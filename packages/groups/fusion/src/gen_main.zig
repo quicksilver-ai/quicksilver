@@ -331,7 +331,7 @@ fn emitFusionKernelsModule(
 pub fn unitIncludeName(allocator: std.mem.Allocator, full_path: []const u8) ![]u8 {
     const base = std.fs.path.basename(full_path);
     const marker = "packages/groups/";
-    if (std.mem.indexOf(u8, full_path, marker)) |pos| {
+    if (std.mem.lastIndexOf(u8, full_path, marker)) |pos| {
         const rest = full_path[pos + marker.len ..];
         if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
             const pkg = rest[0..slash];
@@ -826,6 +826,7 @@ test "gen_main: unitIncludeName resolves multi-package kernel group prefixes cle
         .{ .path = "packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp", .want = "nax_bf16/nax_bf16_matmul_core.qkh.hpp" },
         .{ .path = "packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp", .want = "nax_int8/nax_int8_matmul_core.qkh.hpp" },
         .{ .path = "packages/groups/formats/kernels/qs_formats_primitives.qkh.hpp", .want = "formats/qs_formats_primitives.qkh.hpp" },
+        .{ .path = "/work/packages/groups/checkout/packages/groups/nax_bf16/kernels/core.qkh.hpp", .want = "nax_bf16/core.qkh.hpp" },
         .{ .path = "/tmp/local/map_core.qkh.hpp", .want = "fusion/map_core.qkh.hpp" },
     };
     for (cases) |tc| {
@@ -833,4 +834,17 @@ test "gen_main: unitIncludeName resolves multi-package kernel group prefixes cle
         defer a.free(got);
         try std.testing.expectEqualStrings(tc.want, got);
     }
+
+    // Verify recordHeaderManifest preserves non-fusion `<pkg>/<basename>` paths while stripping `fusion/`.
+    var hdrs: std.ArrayList(ManifestHeaderEntry) = .empty;
+    defer {
+        for (hdrs.items) |*e| e.deinit(a);
+        hdrs.deinit(a);
+    }
+    try recordHeaderManifest(a, &hdrs, "fusion/map_core.qkh.hpp", "smoke_map_identity", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, false);
+    try recordHeaderManifest(a, &hdrs, "nax_bf16/nax_bf16_matmul_core.qkh.hpp", "nax_bf16_gemm_nt", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, true);
+    try std.testing.expectEqual(@as(usize, 2), hdrs.items.len);
+    try std.testing.expectEqualStrings("map_core.qkh.hpp", hdrs.items[0].path);
+    try std.testing.expectEqualStrings("nax_bf16/nax_bf16_matmul_core.qkh.hpp", hdrs.items[1].path);
+    try std.testing.expect(hdrs.items[1].is_metal4);
 }

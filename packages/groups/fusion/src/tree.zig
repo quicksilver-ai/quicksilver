@@ -750,17 +750,12 @@ pub fn findMatchingEpilogueTypePair(
 }
 
 /// Check that a core's `(in -> out)` TypePair is compatible with an attached slot's matched pair.
-/// For `.weight`, accepts `core_tp.out` (accumulator type), `core_tp.in` (symmetric compute type),
-/// or `int8` when `core_tp` is mixed-precision `bf16/fp16 -> f32` (W8A16 NAX matmul).
+/// For `.weight`, the weight loader outputs into the core's compute/accumulator type (`core_tp.out`).
 fn corePairCompatibleWithSlot(core_tp: c.TypePair, slot_kind: c.SlotKind, child_tp: c.TypePair) bool {
     return switch (slot_kind) {
         .act, .map_in => child_tp.out.eql(core_tp.in),
         .act_prepass => child_tp.in.eql(core_tp.in),
-        .weight => child_tp.out.eql(core_tp.out) or
-            child_tp.out.eql(core_tp.in) or
-            ((core_tp.in.eql(.{ .dtype = .bfloat16 }) or core_tp.in.eql(.{ .dtype = .float16 })) and
-                core_tp.out.eql(.{ .dtype = .float32 }) and
-                child_tp.out.eql(.{ .dtype = .int8 })),
+        .weight => child_tp.out.eql(core_tp.out) or child_tp.out.eql(core_tp.in),
         .k_fold => child_tp.in.eql(core_tp.out) and child_tp.out.eql(core_tp.out),
         .store, .rope_epilogue => child_tp.in.eql(core_tp.out),
         .prologue_chain, .epilogue_chain, .root_core => unreachable,

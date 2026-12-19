@@ -669,7 +669,7 @@ pub fn main(init: std.process.Init) !void {
                     const k_pos = std.mem.indexOf(u8, nax_src, k_marker) orelse return error.MissingGeneratedKernelMarker;
                     const direct_nax_tail =
                         \\struct QsDirectNaxBinding {
-                        \\    typedef ::qs_gen__nax_gemm_i8_b256f_bf16__metal::Tile Tile;
+                        \\    typedef ::qs_gen__nax_gemm_i8_b256f_bf16__metal::Binding::Tile Tile;
                         \\    typedef ::qs_hooks::B256fScaleFold k_fold_t;
                         \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
                         \\};
@@ -693,16 +693,7 @@ pub fn main(init: std.process.Init) !void {
                         \\}
                         \\
                     ;
-                    // NOTE: Tile lives inside Binding, so reference Binding::Tile directly in QsDirectNaxBinding.
-                    const direct_nax_tail_fixed = try std.mem.replaceOwned(
-                        u8,
-                        allocator,
-                        direct_nax_tail,
-                        "::qs_gen__nax_gemm_i8_b256f_bf16__metal::Tile",
-                        "::qs_gen__nax_gemm_i8_b256f_bf16__metal::Binding::Tile",
-                    );
-                    defer allocator.free(direct_nax_tail_fixed);
-                    const nax_dir_src = try std.mem.concat(allocator, u8, &.{ nax_src[0..k_pos], direct_nax_tail_fixed });
+                    const nax_dir_src = try std.mem.concat(allocator, u8, &.{ nax_src[0..k_pos], direct_nax_tail });
                     defer allocator.free(nax_dir_src);
 
                     const fold_needle = "return metal::fma(c_val, sxb[r] * swb[n], acc);";

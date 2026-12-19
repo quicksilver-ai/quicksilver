@@ -695,13 +695,6 @@ fn writeRootHeader(
                 "        QS_STATIC_CONSTEXPR qs_u32 SWZ = {d}u;\n" ++
                 "        QS_STATIC_CONSTEXPR qs_u32 COMPTIME_N = {d}u;\n" ++
                 "        QS_STATIC_CONSTEXPR qs_u32 COMPTIME_K = {d}u;\n" ++
-                "        QS_STATIC_CONSTEXPR bool TRANSPOSE_B = {s};\n" ++
-                "        QS_STATIC_CONSTEXPR bool ALIGN_M = {s};\n" ++
-                "        QS_STATIC_CONSTEXPR bool ALIGN_N = {s};\n" ++
-                "        QS_STATIC_CONSTEXPR bool ALIGN_K = {s};\n" ++
-                "        QS_STATIC_CONSTEXPR qs_u32 WM = {d}u;\n" ++
-                "        QS_STATIC_CONSTEXPR qs_u32 WN = {d}u;\n" ++
-                "        QS_STATIC_CONSTEXPR qs_u32 KS_IN_TG = {d}u;\n" ++
                 "    }};\n",
             .{
                 tc.bm,
@@ -715,13 +708,6 @@ fn writeRootHeader(
                 tc.swz,
                 tc.comptime_n,
                 tc.comptime_k,
-                if (tc.transpose_b) "true" else "false",
-                if (tc.align_m) "true" else "false",
-                if (tc.align_n) "true" else "false",
-                if (tc.align_k) "true" else "false",
-                tc.wm,
-                tc.wn,
-                tc.ks_in_tg,
             },
         );
     }
