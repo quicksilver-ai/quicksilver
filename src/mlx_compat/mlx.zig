@@ -9884,15 +9884,13 @@ fn bf16KernelAdmits(out_dt: ext.DType) bool {
 }
 
 /// Gather matmul in the dtype of its inputs, for result dtypes the bf16 kernels refuse.
-/// `a_rows` is [rows, 1, K] and `b_sel` is [gi.count, K, N], already taken by gi.rhs.
-fn gatherMatmulRows(res: *mlx_array, a_rows: mlx_array, b_sel: mlx_array, gi: GatherIndices, out_dims: []const i32, s: mlx_stream) c_int {
+/// `a_rows` is [rows, 1, K] and `b_sel` is gi.shape + [K, N], already taken by gi.rhs.
+/// gi.lhs carries gi.shape, so the result is gi.shape + [1, N] with no reshape.
+fn gatherMatmulRows(res: *mlx_array, a_rows: mlx_array, b_sel: mlx_array, gi: GatherIndices, s: mlx_stream) c_int {
     var a_sel = mlx_array_new();
     defer _ = mlx_array_free(a_sel);
     if (mlx_take_axis(&a_sel, a_rows, arrFromBox(gi.lhs), 0, s) != 0) return -1;
-    var y = mlx_array_new();
-    defer _ = mlx_array_free(y);
-    if (mlx_matmul(&y, a_sel, b_sel, s) != 0) return -1;
-    return mlx_reshape(res, y, out_dims.ptr, out_dims.len, s);
+    return mlx_matmul(res, a_sel, b_sel, s);
 }
 
 /// Batch indices for gather_mm and gather_qmm, built as stock builds them (ops.cpp
@@ -10032,7 +10030,7 @@ pub fn mlx_gather_mm(
         var b_sel = mlx_array_new();
         defer _ = mlx_array_free(b_sel);
         if (mlx_take_axis(&b_sel, arrFromBox(bb), arrFromBox(gi.rhs), 0, s) != 0) return -1;
-        return gatherMatmulRows(res, a_rows, b_sel, gi, out_dims[0 .. gi.ndim + 2], s);
+        return gatherMatmulRows(res, a_rows, b_sel, gi, s);
     }
 
     const out: *ArrayBox = if (gi.count > 0 and N > 0) blk: {
