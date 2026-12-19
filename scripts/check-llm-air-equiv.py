@@ -528,16 +528,16 @@ def main() -> int:
     ap.add_argument(
         "--baseline-path",
         default="src/metal/qs_llm.metal",
-        help="repo-relative path of the baseline Metal file in git (default: src/metal/qs_llm.metal)",
+        help="repo-relative baseline Metal shader path in git (default: src/metal/qs_llm.metal)",
     )
     ap.add_argument("--baseline-file", help="optional baseline Metal file override")
-    ap.add_argument("--repo-root", default=".", help="repository root containing packages/groups/{common,llm} and src/ext/llm.zig")
     ap.add_argument(
         "--unit",
         action="append",
         default=[],
-        help="extra unit=path mapping for non-llm kernel groups (repeatable, repo-relative or absolute path)",
+        help="repeatable unit=repo_rel_path override (default: quickgroup-llm core & transcendental)",
     )
+    ap.add_argument("--repo-root", default=".", help="repository root containing packages/groups and src/")
     ap.add_argument("--kernels", nargs="+", required=True, help="unit:kernel_name pairs")
     ap.add_argument("--skip-negative", action="store_true", help="skip negative fixtures")
     args = ap.parse_args()
@@ -566,19 +566,18 @@ def main() -> int:
     cand_manifest_modes = load_manifest_math_modes(args.repo_root)
 
     hdr_src = read_text(os.path.join(args.repo_root, "packages/groups/common/include/qs_kernel.h"))
-    unit_paths = {
-        "core": os.path.join(args.repo_root, "packages/groups/llm/kernels/qs_llm_core.qk.hpp"),
-        "transcendental": os.path.join(args.repo_root, "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp"),
-    }
-    raw_units: set[str] = set()
-    for u_spec in args.unit:
-        if "=" not in u_spec:
-            ap.error(f"invalid --unit {u_spec!r}; expected name=path")
-        uname, upath = u_spec.split("=", 1)
-        if not os.path.isabs(upath):
-            upath = os.path.join(args.repo_root, upath)
-        unit_paths[uname] = upath
-        raw_units.add(uname)
+    if args.unit:
+        unit_paths: dict[str, str] = {}
+        for u_spec in args.unit:
+            if "=" not in u_spec:
+                ap.error(f"invalid --unit {u_spec!r}; expected name=path")
+            u_name, u_rel = u_spec.split("=", 1)
+            unit_paths[u_name] = u_rel if os.path.isabs(u_rel) else os.path.join(args.repo_root, u_rel)
+    else:
+        unit_paths = {
+            "core": os.path.join(args.repo_root, "packages/groups/llm/kernels/qs_llm_core.qk.hpp"),
+            "transcendental": os.path.join(args.repo_root, "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp"),
+        }
 
     print(f"metal_compiler: {metal_compiler_version()}")
     print(f"baseline_sha: {baseline_desc}")
@@ -609,10 +608,7 @@ def main() -> int:
             for std in ("metal3.2", "metal4.0"):
                 if (unit_key, std) not in compiled_units:
                     unit_src = read_text(unit_paths[unit])
-                    if unit in raw_units and '#include "qs_kernel.h"' not in unit_src:
-                        msl = unit_src
-                    else:
-                        msl = assemble_portable(hdr_src, unit_src)
+                    msl = assemble_portable(hdr_src, unit_src) if '#include "qs_kernel.h"' in unit_src else unit_src
                     compiled_units[(unit_key, std)] = compile_to_air_ll(
                         msl, tmp, f"{unit}_{len(cand_defines)}", std=std, extra_defines=cand_defines
                     )

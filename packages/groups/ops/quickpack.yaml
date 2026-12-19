@@ -1,0 +1,17 @@
+package:
+  name: quickgroup-ops
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Single-owner foundation compute kernels (migrated verbatim from src/metal/qs_ops.metal)"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal
+
+scripts:
+  test: zig build quickgroup-ops-test
