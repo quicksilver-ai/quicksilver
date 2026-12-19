@@ -147,6 +147,18 @@ fn fusionParamsSlot(comptime root: kg_fusion.tree.Root) u32 {
     return abi.params_buffer_index;
 }
 
+fn bindParamsIfRequired(
+    comptime root: kg_fusion.tree.Root,
+    comptime has_params: bool,
+    comptime ParamsT: type,
+    enc: *qs.Encoder,
+    params_val: ParamsT,
+) !void {
+    if (comptime has_params) {
+        try enc.setValue(ParamsT, &params_val, fusionParamsSlot(root));
+    }
+}
+
 pub fn launchDagKit02(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -180,7 +192,7 @@ pub fn launchDagKit02(
     try enc.setTensorReadOnly(v_new, fusionBufSlot(root, "v_new"));
     try enc.setTensor(k_cache, fusionBufSlot(root, "k_cache"));
     try enc.setTensor(v_cache, fusionBufSlot(root, "v_cache"));
-    try enc.setValue(g.Qwen4Kit02KvPairAppendD256Params, &params, fusionParamsSlot(root));
+    try bindParamsIfRequired(root, fusion_gen.qwen4_kit02_kv_pair_append_d256_metal_has_params, g.Qwen4Kit02KvPairAppendD256Params, enc, params);
     try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 256, 1, 1 });
 }
 
@@ -210,7 +222,7 @@ pub fn launchDagMoe19(
     try enc.setTensorReadOnly(w, fusionBufSlot(root, "w_packed"));
     try enc.setTensorReadOnly(ms, fusionBufSlot(root, "mscales"));
     try enc.setTensor(out_i8, fusionBufSlot(root, "q_out"));
-    try enc.setValue(g.Qwen4Moe19UnpackHint4lG16V43Params, &params, fusionParamsSlot(root));
+    try bindParamsIfRequired(root, fusion_gen.qwen4_moe19_unpack_hint4l_g16_v4_3_metal_has_params, g.Qwen4Moe19UnpackHint4lG16V43Params, enc, params);
     try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 256, 1, 1 });
 }
 
@@ -242,7 +254,7 @@ pub fn launchDagHead04Q2(
     try enc.setTensor(ws_q2, fusionBufSlot(root, "ws_q2"));
     try enc.setTensor(wb_q2, fusionBufSlot(root, "wb_q2"));
     try enc.setTensor(wq_q2, fusionBufSlot(root, "wq_q2"));
-    try enc.setValue(g.Qwen4Head04Hint8ToQ2G64K2048Params, &params, fusionParamsSlot(root));
+    try bindParamsIfRequired(root, fusion_gen.qwen4_head04_hint8_to_q2_g64_k2048_metal_has_params, g.Qwen4Head04Hint8ToQ2G64K2048Params, enc, params);
     try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 256, 1, 1 });
 }
 
@@ -272,7 +284,7 @@ pub fn launchDagHead04Q4(
     try enc.setTensorReadOnly(ws, fusionBufSlot(root, "w_s"));
     try enc.setTensor(ws_q4, fusionBufSlot(root, "ws_q4"));
     try enc.setTensor(wq_q4, fusionBufSlot(root, "wq_q4"));
-    try enc.setValue(g.Qwen4Head04Hint8ToQ4G64K2048Params, &params, fusionParamsSlot(root));
+    try bindParamsIfRequired(root, fusion_gen.qwen4_head04_hint8_to_q4_g64_k2048_metal_has_params, g.Qwen4Head04Hint8ToQ4G64K2048Params, enc, params);
     try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 256, 1, 1 });
 }
 
@@ -297,24 +309,28 @@ pub fn launchDagSmp05(
         .fn_name = fusion_gen.qwen4_smp05_bf16_w1_m0_metal_fn,
         .msl = fusion_gen.qwen4_smp05_bf16_w1_m0_metal_msl,
         .mode = fusion_gen.qwen4_smp05_bf16_w1_m0_metal_math_mode,
+        .has_params = fusion_gen.qwen4_smp05_bf16_w1_m0_metal_has_params,
     } else if (is_bf16 and use_mask) .{
         .root = g.graph_qwen4_smp05_bf16_w8_m1.single,
         .Params = g.Qwen4Smp05Bf16W8M1Params,
         .fn_name = fusion_gen.qwen4_smp05_bf16_w8_m1_metal_fn,
         .msl = fusion_gen.qwen4_smp05_bf16_w8_m1_metal_msl,
         .mode = fusion_gen.qwen4_smp05_bf16_w8_m1_metal_math_mode,
+        .has_params = fusion_gen.qwen4_smp05_bf16_w8_m1_metal_has_params,
     } else if (!is_bf16 and !use_mask) .{
         .root = g.graph_qwen4_smp05_f32_w1_m0.single,
         .Params = g.Qwen4Smp05F32W1M0Params,
         .fn_name = fusion_gen.qwen4_smp05_f32_w1_m0_metal_fn,
         .msl = fusion_gen.qwen4_smp05_f32_w1_m0_metal_msl,
         .mode = fusion_gen.qwen4_smp05_f32_w1_m0_metal_math_mode,
+        .has_params = fusion_gen.qwen4_smp05_f32_w1_m0_metal_has_params,
     } else .{
         .root = g.graph_qwen4_smp05_f32_w8_m1.single,
         .Params = g.Qwen4Smp05F32W8M1Params,
         .fn_name = fusion_gen.qwen4_smp05_f32_w8_m1_metal_fn,
         .msl = fusion_gen.qwen4_smp05_f32_w8_m1_metal_msl,
         .mode = fusion_gen.qwen4_smp05_f32_w8_m1_metal_math_mode,
+        .has_params = fusion_gen.qwen4_smp05_f32_w8_m1_metal_has_params,
     };
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = spec.fn_name,
@@ -327,6 +343,7 @@ pub fn launchDagSmp05(
     try enc.setTensorReadOnly(lparams, fusionBufSlot(spec.root, "lparams"));
     try enc.setTensor(shard_vals, fusionBufSlot(spec.root, "shard_vals"));
     try enc.setTensor(shard_ids, fusionBufSlot(spec.root, "shard_ids"));
+    try bindParamsIfRequired(spec.root, spec.has_params, spec.Params, enc, .{ .qs__empty = 0 });
     try enc.dispatchThreadgroups(.{ shards, rows, 1 }, .{ 256, 1, 1 });
 }
 
@@ -351,12 +368,14 @@ pub fn launchDagSmp06(
         .fn_name = fusion_gen.qwen4_smp06_w1_d0_metal_fn,
         .msl = fusion_gen.qwen4_smp06_w1_d0_metal_msl,
         .mode = fusion_gen.qwen4_smp06_w1_d0_metal_math_mode,
+        .has_params = fusion_gen.qwen4_smp06_w1_d0_metal_has_params,
     } else .{
         .root = g.graph_qwen4_smp06_w8_d1.single,
         .Params = g.Qwen4Smp06W8D1Params,
         .fn_name = fusion_gen.qwen4_smp06_w8_d1_metal_fn,
         .msl = fusion_gen.qwen4_smp06_w8_d1_metal_msl,
         .mode = fusion_gen.qwen4_smp06_w8_d1_metal_math_mode,
+        .has_params = fusion_gen.qwen4_smp06_w8_d1_metal_has_params,
     };
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = spec.fn_name,
@@ -371,6 +390,7 @@ pub fn launchDagSmp06(
     try enc.setTensor(topk_probs, fusionBufSlot(spec.root, "topk_probs"));
     try enc.setTensor(accept_p, fusionBufSlot(spec.root, "accept_p"));
     try enc.setTensor(topk_ids, fusionBufSlot(spec.root, "topk_ids"));
+    try bindParamsIfRequired(spec.root, spec.has_params, spec.Params, enc, .{ .qs__empty = 0 });
     try enc.dispatchThreadgroups(.{ 1, rows, 1 }, .{ 256, 1, 1 });
 }
 
@@ -394,18 +414,21 @@ pub fn launchDagSmp07(
         .fn_name = fusion_gen.qwen4_smp07_bf16_w1_m0_metal_fn,
         .msl = fusion_gen.qwen4_smp07_bf16_w1_m0_metal_msl,
         .mode = fusion_gen.qwen4_smp07_bf16_w1_m0_metal_math_mode,
+        .has_params = fusion_gen.qwen4_smp07_bf16_w1_m0_metal_has_params,
     } else if (is_bf16 and use_mask) .{
         .root = g.graph_qwen4_smp07_bf16_w8_m1.single,
         .Params = g.Qwen4Smp07Bf16W8M1Params,
         .fn_name = fusion_gen.qwen4_smp07_bf16_w8_m1_metal_fn,
         .msl = fusion_gen.qwen4_smp07_bf16_w8_m1_metal_msl,
         .mode = fusion_gen.qwen4_smp07_bf16_w8_m1_metal_math_mode,
+        .has_params = fusion_gen.qwen4_smp07_bf16_w8_m1_metal_has_params,
     } else .{
         .root = g.graph_qwen4_smp07_f32_w8_m1.single,
         .Params = g.Qwen4Smp07F32W8M1Params,
         .fn_name = fusion_gen.qwen4_smp07_f32_w8_m1_metal_fn,
         .msl = fusion_gen.qwen4_smp07_f32_w8_m1_metal_msl,
         .mode = fusion_gen.qwen4_smp07_f32_w8_m1_metal_math_mode,
+        .has_params = fusion_gen.qwen4_smp07_f32_w8_m1_metal_has_params,
     };
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = spec.fn_name,
@@ -417,6 +440,7 @@ pub fn launchDagSmp07(
     try enc.setTensorReadOnly(suppress, fusionBufSlot(spec.root, "suppress"));
     try enc.setTensorReadOnly(lparams, fusionBufSlot(spec.root, "lparams"));
     try enc.setTensor(pmass, fusionBufSlot(spec.root, "pmass"));
+    try bindParamsIfRequired(spec.root, spec.has_params, spec.Params, enc, .{ .qs__empty = 0 });
     try enc.dispatchThreadgroups(.{ shards, rows, 1 }, .{ 256, 1, 1 });
 }
 

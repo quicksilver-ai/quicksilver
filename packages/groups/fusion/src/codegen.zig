@@ -734,8 +734,7 @@ fn writeRootHeader(
     try w.print("\n}} // namespace qs_gen__{s}__{s}\n\n", .{ rid, be_name });
 
     // 6. Generated buffer binding macro using qs_kernel.h macros directly.
-    const has_scalars = !(abi.param_fields.len == 1 and std.mem.eql(u8, abi.param_fields[0].name, "qs__empty"));
-    const emit_params_arg = has_scalars or abi.buffers.len == 0;
+    const emit_params_arg = abi.hasParamsBinding();
     try w.print("#define QS_ARGS__{s}__{s} \\\n", .{ rid, be_name });
     for (abi.buffers, 0..) |b, idx| {
         const trailing = if (emit_params_arg or idx + 1 < abi.buffers.len) ", \\\n" else "\n\n";
@@ -839,8 +838,7 @@ pub fn emitDeviceKernelBody(
         @tagName(order),
     });
 
-    const has_scalars = !(abi.param_fields.len == 1 and std.mem.eql(u8, abi.param_fields[0].name, "qs__empty"));
-    const emit_params_arg = has_scalars or abi.buffers.len == 0;
+    const emit_params_arg = abi.hasParamsBinding();
     if (!emit_params_arg) {
         try w.print(
             "#if defined(__METAL_VERSION__)\n" ++
@@ -903,4 +901,69 @@ test "emitRootHeader uses portable QS_OFFSETOF rather than __builtin_offsetof" {
     defer std.testing.allocator.free(hdr);
     try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_ASSERT(QS_OFFSETOF(Params, ") != null);
     try std.testing.expect(std.mem.indexOf(u8, hdr, "__builtin_offsetof") == null);
+}
+
+test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
+    const graphs = @import("graphs.zig");
+
+    // 1. Zero-scalar graph with buffers: elides QS_PARAM and emits qs__empty_params__.
+    {
+        const root = graphs.graph_qwen4_smp05_bf16_w8_m1.single;
+        const abi = comptime params.deriveRootAbiLayout(root, .metal);
+        try std.testing.expect(!abi.has_scalars);
+        try std.testing.expect(!abi.hasParamsBinding());
+
+        const hdr = try emitRootHeader(std.testing.allocator, root, abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(hdr);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_PARAM(") == null);
+
+        const body = try emitDeviceKernelBody(std.testing.allocator, root, abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "qs__empty_params__qwen4_smp05_bf16_w8_m1") != null);
+    }
+
+    // 2. Graph with scalars: keeps QS_PARAM and emits no qs__empty_params__.
+    {
+        const root = graphs.graph_smoke_map_identity.single;
+        const abi = comptime params.deriveRootAbiLayout(root, .metal);
+        try std.testing.expect(abi.has_scalars);
+        try std.testing.expect(abi.hasParamsBinding());
+
+        const hdr = try emitRootHeader(std.testing.allocator, root, abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(hdr);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_PARAM(") != null);
+
+        const body = try emitDeviceKernelBody(std.testing.allocator, root, abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "qs__empty_params__") == null);
+    }
+
+    // 3. Zero-scalar graph with zero buffers: keeps QS_PARAM so QS_ARGS stays non-empty.
+    {
+        const zero_buf_abi: params.RootAbiLayout = .{
+            .params_size = 4,
+            .params_align = 4,
+            .param_fields = &.{.{
+                .name = "qs__empty",
+                .role = .scalar_u32,
+                .cpp_type = "qs_u32",
+                .offset = 0,
+                .size = 4,
+            }},
+            .buffers = &.{},
+            .params_buffer_index = 0,
+            .has_scalars = false,
+        };
+        try std.testing.expect(!zero_buf_abi.has_scalars);
+        try std.testing.expect(zero_buf_abi.hasParamsBinding());
+
+        const root = graphs.graph_qwen4_smp05_bf16_w8_m1.single;
+        const hdr = try emitRootHeader(std.testing.allocator, root, zero_buf_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(hdr);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_PARAM(") != null);
+
+        const body = try emitDeviceKernelBody(std.testing.allocator, root, zero_buf_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "qs__empty_params__") == null);
+    }
 }

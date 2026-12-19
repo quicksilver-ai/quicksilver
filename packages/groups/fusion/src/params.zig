@@ -149,6 +149,14 @@ pub const RootAbiLayout = struct {
     param_fields: []const ParamFieldLayout,
     buffers: []const BufferBinding,
     params_buffer_index: u8,
+    has_scalars: bool,
+
+    /// Single owner for whether the generated kernel signature carries a `QS_PARAM` binding.
+    /// Zero-scalar graphs elide `QS_PARAM` when at least one buffer argument is present;
+    /// zero-buffer graphs keep `QS_PARAM` so `QS_ARGS__<id>__<backend>` stays syntactically non-empty.
+    pub fn hasParamsBinding(self: RootAbiLayout) bool {
+        return self.has_scalars or self.buffers.len == 0;
+    }
 };
 
 /// Compute exact Zig `Params` size/align/field-offsets and backend buffer bindings at comptime.
@@ -227,6 +235,7 @@ pub fn deriveRootAbiLayoutWithLimit(
             .param_fields = &final_fields,
             .buffers = &final_bufs,
             .params_buffer_index = @intCast(collected.buffer_count),
+            .has_scalars = collected.scalar_count > 0,
         };
     }
 }
