@@ -718,6 +718,125 @@ else
   fail "T5m SIGHUP forwarding" "HUP forwarding probe failed"
 fi
 
+cat > "$TMP/t5n_tty_stderr.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+echo "BODY-OUT"
+echo "BODY-STDERR-MARK" >&2
+SH
+if python3 - "$RUN_TEST" "$TMP/t5n_tty_stderr.sh" <<'PY'
+import fcntl, os, pty, signal, subprocess, sys, termios
+
+run_test, script = sys.argv[1:3]
+master, slave = pty.openpty()
+def attach_ctty():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(
+    ["/bin/bash", run_test, script],
+    stdin=slave,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    preexec_fn=attach_ctty,
+    close_fds=True,
+    text=True,
+)
+os.close(slave)
+try:
+    try:
+        out, err = p.communicate(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        os.kill(p.pid, signal.SIGKILL)
+        p.wait(timeout=2.0)
+        raise SystemExit("T5n: TTY stderr probe timed out")
+finally:
+    os.close(master)
+if p.returncode != 0 or out != "BODY-OUT\n" or err != "BODY-STDERR-MARK\n":
+    raise SystemExit(f"T5n: rc={p.returncode} out={out!r} err={err!r}")
+PY
+then
+  pass "T5n TTY-stdin body stderr reaches run-test stderr intact"
+else
+  fail "T5n TTY stderr" "TTY-stdin body lost stderr or failed"
+fi
+
+cat > "$TMP/t5o_no_fd9.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+if [ -e /dev/fd/9 ]; then
+  echo "BODY-HAS-FD9" >&2
+  exit 1
+fi
+if ( : >&9 ) 2>/dev/null; then
+  echo "BODY-WRITABLE-FD9" >&2
+  exit 1
+fi
+echo "BODY-NO-FD9"
+SH
+if python3 - "$RUN_TEST" "$TMP/t5o_no_fd9.sh" "$TMP/t5o_caller_fd9.txt" <<'PY'
+import fcntl, os, pty, signal, subprocess, sys, termios
+
+run_test, script, fd9_path = sys.argv[1:4]
+fd9_raw = os.open(fd9_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+if fd9_raw != 9:
+    os.dup2(fd9_raw, 9)
+    os.close(fd9_raw)
+try:
+    # Piped (non-TTY) branch with caller fd 9 open.
+    p_pipe = subprocess.run(
+        ["/bin/bash", run_test, script],
+        input="",
+        capture_output=True,
+        text=True,
+        close_fds=True,
+        pass_fds=(9,),
+        timeout=5.0,
+    )
+    if p_pipe.returncode != 0 or p_pipe.stdout != "BODY-NO-FD9\n" or p_pipe.stderr != "":
+        raise SystemExit(
+            f"T5o piped failed: rc={p_pipe.returncode} out={p_pipe.stdout!r} err={p_pipe.stderr!r}"
+        )
+
+    # TTY branch with caller fd 9 open.
+    master, slave = pty.openpty()
+    def attach_ctty():
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    p_tty = subprocess.Popen(
+        ["/bin/bash", run_test, script],
+        stdin=slave,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        preexec_fn=attach_ctty,
+        close_fds=True,
+        pass_fds=(9,),
+        text=True,
+    )
+    os.close(slave)
+    try:
+        try:
+            out, err = p_tty.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            os.kill(p_tty.pid, signal.SIGKILL)
+            p_tty.wait(timeout=2.0)
+            raise SystemExit("T5o tty timed out")
+    finally:
+        os.close(master)
+    if p_tty.returncode != 0 or out != "BODY-NO-FD9\n" or err != "":
+        raise SystemExit(
+            f"T5o tty failed: rc={p_tty.returncode} out={out!r} err={err!r}"
+        )
+finally:
+    os.close(9)
+PY
+then
+  pass "T5o body does not inherit caller fd 9 in piped or TTY branch"
+else
+  fail "T5o fd 9 closed" "body inherited fd 9 in piped or TTY branch"
+fi
+
 # T6: live [[ ]] fixes (G12 check-mlx-abi.sh:7-8, G14 package-qpk.sh:15) fail closed on /bin/bash.
 MLX_FAKE="$TMP/mlx-c-fake"
 mkdir -p "$MLX_FAKE/mlx/c"
