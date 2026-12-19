@@ -293,6 +293,10 @@ pub fn fusedGateUp(
     const two_i: u32 = @intCast(gate_up.shape[gate_up.ndim - 1]);
     if (two_i == 0 or (two_i & 1) != 0) return Error.InvalidShape;
     const I = two_i >> 1;
+    // Compact output can overwrite another thread's unread gate or up values on any backend.
+    if (gate_up.mtl_buf != null and gate_up.mtl_buf == out.mtl_buf and
+        gate_up.byte_offset < out.byte_offset +| out.nbytes() and
+        out.byte_offset < gate_up.byte_offset +| gate_up.nbytes()) return Error.UnsupportedOperation;
     if (dev.vt.kind == .cuda) {
         comptime std.debug.assert(@sizeOf(QsGateUpParams) == 16);
         const last = gate_up.ndim - 1;
@@ -305,10 +309,6 @@ pub fn fusedGateUp(
             if (t.mtl_buf == null) return Error.UnsupportedOperation;
             if (t.byte_offset % 2 != 0) return Error.InvalidShape;
         }
-        // Compact output can overwrite another block's unread gate or up values.
-        if (gate_up.mtl_buf == out.mtl_buf and
-            gate_up.byte_offset < out.byte_offset +| out.nbytes() and
-            out.byte_offset < gate_up.byte_offset +| gate_up.nbytes()) return Error.UnsupportedOperation;
     }
     const M: u32 = @intCast(gate_up.elemCount() / two_i);
     if (M == 0) return;
