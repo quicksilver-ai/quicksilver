@@ -3561,7 +3561,10 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     defer _ = std.c.close(fd);
     try recover(a, io);
     const current_epoch = try activation.readEpoch(a, io, history);
-    const id = try readSmall(a, io, live ++ "/.qpk-previous");
+    const id = readSmall(a, io, live ++ "/.qpk-previous") catch |err| switch (err) {
+        error.FileNotFound => return error.NoPreviousInstallation,
+        else => return err,
+    };
     if (!manifest.isSafeName(id) or !std.mem.startsWith(u8, id, "qpk-")) return error.PathEscape;
     const slot = try childPath(a, history, id);
     const stage = try childPath(a, slot, "store");
