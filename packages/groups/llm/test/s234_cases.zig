@@ -470,6 +470,10 @@ pub fn runSlice3(comptime Runner: type, allocator: std.mem.Allocator) !void {
             .params = params,
         };
         try Runner.runPair(cfg.key, "bf16", &c, Ctx.runCtrl, Ctx.runCand, Ctx.check);
+        const pso_a2 = try compileCandidate(ctx.dev, &ctx.pipelines, BASELINE_MAIN_MSL ++ "\n// distinct_pso_s3_kv\n", "qs_llm_rope_paged_kv_bf16");
+        var two_pso = c;
+        two_pso.pso_b = pso_a2;
+        try Runner.runPair(if (cfg.M == 1) "s3_rope_paged_kv_m1_hq32_hkv8_d128_2pso_same" else "s3_rope_paged_kv_m64_hq32_hkv8_d128_2pso_same", "bf16", &two_pso, Ctx.runCtrl, Ctx.runCand, Ctx.check);
     }
 
     // 2. qs_llm_rope_positions_bf16 & _f32
@@ -580,6 +584,12 @@ pub fn runSlice3(comptime Runner: type, allocator: std.mem.Allocator) !void {
             .is_f32 = cfg.is_f32,
         };
         try Runner.runPair(cfg.key, if (cfg.is_f32) "f32" else "bf16", &c, Ctx.runCtrl, Ctx.runCand, Ctx.check);
+        if (cfg.is_f32) {
+            const pso_a2 = try compileCandidate(ctx.dev, &ctx.pipelines, BASELINE_MAIN_MSL ++ "\n// distinct_pso_s3_pos\n", fn_name);
+            var two_pso = c;
+            two_pso.pso_b = pso_a2;
+            try Runner.runPair("s3_rope_pos_f32_b1_h32_s64_d128_2pso_same", "f32", &two_pso, Ctx.runCtrl, Ctx.runCand, Ctx.check);
+        }
     }
 }
 
