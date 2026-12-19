@@ -997,7 +997,7 @@ pub fn q4G64GemmWithScratch(
 
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
     if (types.isMlxMathOrder()) {
-        return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, .bf16);
+        return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, mlx_nax_qmm.DEFAULT_DISPATCH_MODE);
     }
     // Under MathOrder.fast_lossless on NAX Metal GPUs, dispatch BF16-activation NAX QMM
     // (`qmm_nax_staged`, `qmm_splitk_nax`, `qmv_nax`, compiled `.fast`) for large Q4-G64 shapes
@@ -1006,7 +1006,7 @@ pub fn q4G64GemmWithScratch(
     if (dev.vt.kind == .metal and dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
         (scratch_opt != null or mlx_nax_qmm.scratchBytesNeeded(dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset) == 0))
     {
-        return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, .bf16);
+        return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, mlx_nax_qmm.DEFAULT_DISPATCH_MODE);
     }
     // Auto-dispatch Metal 4.0 NAX tiled Q4-G64 GEMM (BM=64, BN=64, BK=64) for M >= 16 on M5/Apple9+
     // for 16x..64x weight reuse and hardware NAX matmul2d throughput (preserves M=1..15 0-ULP row invariance).

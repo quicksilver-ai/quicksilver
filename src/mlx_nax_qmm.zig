@@ -63,12 +63,6 @@ const QsMlxQmmParams = extern struct {
     tiles_n: i32 = 0,
 };
 
-/// Single owner of the default Q4-G64 INT8 activation QMM dispatch policy.
-/// Disabled by default (no environment knob) to match the FP activation contract until
-/// INT8 QMM numerical parity is proven; callers route through BF16-activation
-/// `qmm_nax_staged` / `qmm_splitk_nax` unless explicitly opting in via `QmmDispatchMode`.
-pub const INT8_QMM_DEFAULT_ENABLED: bool = false;
-
 /// Explicit activation and tile dispatch mode for `q4G64Mlx`.
 /// - `.bf16`: default production mode; never selects `qmm_int_nax`.
 /// - `.int8_auto` / `.int8_bm64` / `.int8_bm128`: explicit opt-in to `qmm_int_nax` (test-only).
@@ -82,6 +76,12 @@ pub const QmmDispatchMode = enum {
         return self != .bf16;
     }
 };
+
+/// Single owner of the default Q4-G64 activation dispatch mode (governing both dispatch and
+/// scratch sizing across `mlx_nax_qmm.zig` and `ops.zig`).
+/// Disabled by default (no environment knob) to match the FP activation contract until
+/// INT8 QMM numerical parity is proven.
+pub const DEFAULT_DISPATCH_MODE: QmmDispatchMode = .bf16;
 
 const QsMlxQmmSplitKAccumParams = extern struct {
     k_partitions: i32,
@@ -291,7 +291,7 @@ pub fn selectDispatchPlanDetailsWithMode(
     return .{ .plan = .qmv_general };
 }
 
-/// Detailed dispatch planner for default BF16-activation dispatch (`INT8_QMM_DEFAULT_ENABLED = false`).
+/// Detailed dispatch planner for default dispatch (`DEFAULT_DISPATCH_MODE`).
 pub fn selectDispatchPlanDetails(
     dev_class: DeviceClass,
     supports_nax: bool,
@@ -315,7 +315,7 @@ pub fn selectDispatchPlanDetails(
         N,
         K,
         bits,
-        if (INT8_QMM_DEFAULT_ENABLED) .int8_auto else .bf16,
+        DEFAULT_DISPATCH_MODE,
     );
 }
 
@@ -423,7 +423,7 @@ pub fn scratchBytesNeededFor(
         x_byte_offset,
         w_byte_offset,
         s_byte_offset,
-        if (INT8_QMM_DEFAULT_ENABLED) .int8_auto else .bf16,
+        DEFAULT_DISPATCH_MODE,
     );
 }
 
@@ -475,7 +475,7 @@ pub fn scratchBytesNeeded(
         x_byte_offset,
         w_byte_offset,
         s_byte_offset,
-        if (INT8_QMM_DEFAULT_ENABLED) .int8_auto else .bf16,
+        DEFAULT_DISPATCH_MODE,
     );
 }
 
