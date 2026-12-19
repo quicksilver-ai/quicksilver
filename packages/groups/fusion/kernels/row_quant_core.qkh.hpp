@@ -14,9 +14,16 @@ struct RowQuantCore {
         QS_METAL_ATTRS
     ) {
         const qs_u32 sg_per_tg = QS_BLOCK_DIM_X() >> 5u;
-        const qs_u32 id = QS_BLOCK_IDX_X() * sg_per_tg + QS_HW_WARP_ID();
-        if (id >= p.qs__op_num_rows) return;
+#if defined(__METAL_VERSION__)
+        const qs_u32 sg_id = QS_HW_WARP_ID();
         const qs_u32 lane = QS_HW_LANE_ID();
+#else
+        // `qs_simd_max_fast` uses 32-lane logical sub-groups in precise mode (Wave32 == Wave64).
+        const qs_u32 sg_id = QS_WARP_ID();
+        const qs_u32 lane = QS_LANE_ID();
+#endif
+        const qs_u32 id = QS_BLOCK_IDX_X() * sg_per_tg + sg_id;
+        if (id >= p.qs__op_num_rows) return;
         const qs_u32 col0 = lane << 2u;
 
         float v[4];
@@ -32,7 +39,7 @@ struct RowQuantCore {
             coord.batch_idx = 0u;
             coord.group_idx = 0u;
             coord.lane_idx = lane;
-            coord.warp_idx = QS_HW_WARP_ID();
+            coord.warp_idx = sg_id;
             coord.row_len = 128u;
             coord.head_idx = 0u;
             const float val = Binding::eval_in(b, p, coord);
@@ -55,7 +62,7 @@ struct RowQuantCore {
                 coord.batch_idx = 0u;
                 coord.group_idx = 0u;
                 coord.lane_idx = lane;
-                coord.warp_idx = QS_HW_WARP_ID();
+                coord.warp_idx = sg_id;
                 coord.row_len = 128u;
                 coord.head_idx = 0u;
                 (void)Binding::eval_store(v[e] / sc, b, p, coord);
@@ -73,7 +80,7 @@ struct RowQuantCore {
                 coord.batch_idx = 0u;
                 coord.group_idx = 0u;
                 coord.lane_idx = lane;
-                coord.warp_idx = QS_HW_WARP_ID();
+                coord.warp_idx = sg_id;
                 coord.row_len = 128u;
                 coord.head_idx = 0u;
                 (void)Binding::eval_store(v[e] * inv, b, p, coord);
