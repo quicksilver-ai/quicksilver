@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// quickgroup-elem Slice 3: CopySlice, Tile, Reduce, Argmax, Softmax, CumSum/Prod/Max Metal kernels.
+// quickgroup-elem Slice 3: CopySlice, Tile, Reduce, Argmax, CumSum/Prod/Max Metal kernels.
 // Moved verbatim from src/metal/qs_elem_ops.metal.
 #include <metal_stdlib>
 #include <metal_math>
@@ -538,114 +538,6 @@ kernel void qs_argmax_axis_i32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) out[tgid] = (tg_idx[0] == 0xFFFFFFFFu) ? 0u : tg_idx[0];
-}
-
-// Deterministic Softmax along any axis
-struct QsSoftmaxParams {
-    uint outer;
-    uint axis_len;
-    uint inner;
-    uint _pad;
-};
-
-kernel void qs_elem_softmax_axis_f32(
-    const device float* x       [[buffer(0)]],
-    device float* out           [[buffer(1)]],
-    constant QsSoftmaxParams& p [[buffer(2)]],
-    uint tgid                   [[threadgroup_position_in_grid]],
-    uint tid                    [[thread_index_in_threadgroup]],
-    uint lane                   [[thread_index_in_simdgroup]],
-    uint sgi                    [[simdgroup_index_in_threadgroup]]) {
-    const uint total_lanes = p.outer * p.inner;
-    if (tgid >= total_lanes) return;
-    const uint o = tgid / p.inner;
-    const uint inn = tgid - o * p.inner;
-    const size_t base = size_t(o) * size_t(p.axis_len) * size_t(p.inner) + size_t(inn);
-    const size_t stride = size_t(p.inner);
-    threadgroup float sg_buf[8];
-
-    float m = -INFINITY;
-    for (uint k = tid; k < p.axis_len; k += 256u) m = metal::fmax(m, x[base + size_t(k) * stride]);
-    const float sm = simd_max(m);
-    if (lane == 0u) sg_buf[sgi] = sm;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float gm = sg_buf[0];
-        for (uint i = 1u; i < 8u; ++i) gm = metal::fmax(gm, sg_buf[i]);
-        sg_buf[0] = gm;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float max_v = sg_buf[0];
-
-    float acc = 0.0f;
-    for (uint k = tid; k < p.axis_len; k += 256u) {
-        acc += metal::exp(x[base + size_t(k) * stride] - max_v);
-    }
-    const float s = simd_sum(acc);
-    if (lane == 0u) sg_buf[sgi] = s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float tot = 0.0f;
-        for (uint i = 0u; i < 8u; ++i) tot += sg_buf[i];
-        sg_buf[0] = 1.0f / tot;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_sum = sg_buf[0];
-
-    for (uint k = tid; k < p.axis_len; k += 256u) {
-        const size_t idx = base + size_t(k) * stride;
-        out[idx] = metal::exp(x[idx] - max_v) * inv_sum;
-    }
-}
-
-kernel void qs_elem_softmax_axis_bf16(
-    const device bfloat16_t* x  [[buffer(0)]],
-    device bfloat16_t* out      [[buffer(1)]],
-    constant QsSoftmaxParams& p [[buffer(2)]],
-    uint tgid                   [[threadgroup_position_in_grid]],
-    uint tid                    [[thread_index_in_threadgroup]],
-    uint lane                   [[thread_index_in_simdgroup]],
-    uint sgi                    [[simdgroup_index_in_threadgroup]]) {
-    const uint total_lanes = p.outer * p.inner;
-    if (tgid >= total_lanes) return;
-    const uint o = tgid / p.inner;
-    const uint inn = tgid - o * p.inner;
-    const size_t base = size_t(o) * size_t(p.axis_len) * size_t(p.inner) + size_t(inn);
-    const size_t stride = size_t(p.inner);
-    threadgroup float sg_buf[8];
-
-    float m = -INFINITY;
-    for (uint k = tid; k < p.axis_len; k += 256u) m = metal::fmax(m, float(x[base + size_t(k) * stride]));
-    const float sm = simd_max(m);
-    if (lane == 0u) sg_buf[sgi] = sm;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float gm = sg_buf[0];
-        for (uint i = 1u; i < 8u; ++i) gm = metal::fmax(gm, sg_buf[i]);
-        sg_buf[0] = gm;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float max_v = sg_buf[0];
-
-    float acc = 0.0f;
-    for (uint k = tid; k < p.axis_len; k += 256u) {
-        acc += metal::exp(float(x[base + size_t(k) * stride]) - max_v);
-    }
-    const float s = simd_sum(acc);
-    if (lane == 0u) sg_buf[sgi] = s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float tot = 0.0f;
-        for (uint i = 0u; i < 8u; ++i) tot += sg_buf[i];
-        sg_buf[0] = 1.0f / tot;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_sum = sg_buf[0];
-
-    for (uint k = tid; k < p.axis_len; k += 256u) {
-        const size_t idx = base + size_t(k) * stride;
-        out[idx] = bfloat16_t(metal::exp(float(x[idx]) - max_v) * inv_sum);
-    }
 }
 
 // Deterministic CumSum / CumMax (1 TG = 256 threads per (outer, inner) lane, chunked parallel prefix scan)
