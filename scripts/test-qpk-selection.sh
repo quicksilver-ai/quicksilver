@@ -503,8 +503,14 @@ grep -Fq "TagMoved" m13.log
 cmp lock.before quickpack.lock
 test "$(cat .quickpack/libs/m13/data.txt)" = v1
 
-# Also verify checkoutSelection (`files:` path) fails closed with TagMoved.
+# Positive control (full checkout): unmoved annotated tag v1.3.0 locks to its peeled commit SHA.
 git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "release v1.3.0" "$m13_v130_sha"
+PATH="$tmp/m13-bin:$PATH" "$qpk" lock
+test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
+grep -Fq "git+https://github.com/fixture/m13.git@$m13_v130_sha" quickpack.lock
+"$qpk" verify
+
+# Also verify checkoutSelection (`files:` path) fails closed with TagMoved.
 mkdir "$tmp/m13-files"
 cd "$tmp/m13-files"
 cat > quickpack.yaml <<'YAML'
@@ -539,6 +545,13 @@ fi
 grep -Fq "TagMoved" m13-files.log
 cmp lock.before quickpack.lock
 test "$(cat .quickpack/libs/m13/data.txt)" = v1
+
+# Positive control (`files:` checkout): unmoved annotated tag v1.3.0 locks to its peeled commit SHA.
+git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "release v1.3.0" "$m13_v130_sha"
+PATH="$tmp/m13-bin:$PATH" "$qpk" lock
+test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
+grep -Fq "git+https://github.com/fixture/m13.git@$m13_v130_sha" quickpack.lock
+"$qpk" verify
 
 # (b) Two SemVer deps referencing the same git URL invoke ls-remote at most once on lock, and 0 times on frozen install.
 mkdir "$tmp/ls-cache-proj"
