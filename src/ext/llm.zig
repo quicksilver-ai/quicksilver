@@ -34,7 +34,6 @@ fn getLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = LLM_MSL,
-        .cuda_source = if (std.mem.eql(u8, fn_name_z, gate_up_entry)) @embedFile("../cuda/fused_gate_up.cu") else null,
         .math_mode = .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);
@@ -49,19 +48,15 @@ fn getGroupLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) E
     return cache.getOrCompileBundle(dev, bundle);
 }
 
-const QsRmsResParams = extern struct {
-    M: u32,
-    H: u32,
-    eps: f32,
-    has_weight: u32,
-};
-
-const QsGateUpParams = extern struct {
-    M: u32,
-    I: u32,
-    mode: u32,
-    _pad: u32 = 0,
-};
+fn getGroupLlmTranscendentalPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const bundle: KernelBundle = .{
+        .fn_name_z = fn_name_z,
+        .msl_source = kg_llm.TRANSCENDENTAL_MSL,
+        .cuda_source = if (std.mem.eql(u8, fn_name_z, gate_up_entry)) @embedFile("../cuda/fused_gate_up.cu") else null,
+        .math_mode = .precise,
+    };
+    return cache.getOrCompileBundle(dev, bundle);
+}
 
 const QsRopeKvParams = extern struct {
     M: u32,
@@ -91,17 +86,6 @@ const QsPagedAttnParams = extern struct {
     scale: f32,
     softcap: f32,
     num_pages: u32,
-};
-
-const QsMoeRouteParams = extern struct {
-    M: u32,
-    E: u32,
-    K: u32,
-    use_sigmoid: u32,
-    has_bias: u32,
-    renorm: u32,
-    route_scale: f32,
-    _pad: u32 = 0,
 };
 
 pub const RmsNormResidualArg = enum(u8) {
@@ -231,13 +215,13 @@ fn dispatchRmsNormResidualMetal(
     v: op_contract.Validated(RmsNormResidualRoute, RmsNormResidualDims),
 ) Error!void {
     if (v.dims.M == 0) return;
-    const params: QsRmsResParams = .{
+    const params: kg_llm.RmsResParams = .{
         .M = v.dims.M,
         .H = v.dims.H,
         .eps = eps,
         .has_weight = if (weight != null) 1 else 0,
     };
-    const pso = try getLlmPso(dev, cache, rms_norm_residual_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupLlmPso(dev, cache, rms_norm_residual_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
@@ -245,7 +229,7 @@ fn dispatchRmsNormResidualMetal(
     try enc.setTensorReadOnly(weight orelse x, 2);
     try enc.setTensor(x_out, 3);
     try enc.setTensor(normed, 4);
-    try enc.setValue(QsRmsResParams, &params, 5);
+    try enc.setValue(kg_llm.RmsResParams, &params, 5);
     try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ 256, 1, 1 });
 }
 
@@ -394,18 +378,18 @@ fn dispatchFusedGateUpImpl(
 ) Error!void {
     if (v.dims.M == 0) return;
     if (v.route == .cuda) {
-        comptime std.debug.assert(@sizeOf(QsGateUpParams) == 16);
+        comptime std.debug.assert(@sizeOf(kg_llm.GateUpParams) == 16);
         // The shared dispatch maps flattened rows to CUDA grid.y.
         if (v.dims.M > 65535) return Error.UnsupportedOperation;
         if (gate_up.mtl_buf == null or out.mtl_buf == null) return Error.UnsupportedOperation;
     }
-    const params: QsGateUpParams = .{ .M = v.dims.M, .I = v.dims.I, .mode = @backingInt(kind) };
-    const pso = try getLlmPso(dev, cache, fused_gate_up_contract.kernels.get(v.route)[0]);
+    const params: kg_llm.GateUpParams = .{ .M = v.dims.M, .I = v.dims.I, .mode = @backingInt(kind), ._pad = 0 };
+    const pso = try getGroupLlmTranscendentalPso(dev, cache, fused_gate_up_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(gate_up, 0);
     try enc.setTensor(out, 1);
-    try enc.setValue(QsGateUpParams, &params, 2);
+    try enc.setValue(kg_llm.GateUpParams, &params, 2);
     try enc.launchThreads(ticket, .{ v.dims.I, v.dims.M, 1 }, .{ @min(v.dims.I, 256), 1, 1 });
 }
 
@@ -1040,7 +1024,7 @@ fn dispatchMoeRouteTopKMetal(
     v: op_contract.Validated(MoeRouteTopKRoute, MoeRouteTopKDims),
 ) Error!void {
     if (v.dims.M == 0) return;
-    const params: QsMoeRouteParams = .{
+    const params: kg_llm.MoeRouteParams = .{
         .M = v.dims.M,
         .E = v.dims.E,
         .K = cfg.top_k,
@@ -1048,15 +1032,16 @@ fn dispatchMoeRouteTopKMetal(
         .has_bias = if (bias != null) 1 else 0,
         .renorm = if (cfg.renorm) 1 else 0,
         .route_scale = cfg.route_scale,
+        ._pad = 0,
     };
-    const pso = try getLlmPso(dev, cache, moe_route_topk_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupLlmTranscendentalPso(dev, cache, moe_route_topk_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(logits, 0);
     try enc.setTensorReadOnly(bias orelse logits, 1);
     try enc.setTensor(out_ids, 2);
     try enc.setTensor(out_weights, 3);
-    try enc.setValue(QsMoeRouteParams, &params, 4);
+    try enc.setValue(kg_llm.MoeRouteParams, &params, 4);
     try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ 32, 1, 1 });
 }
 
@@ -1805,21 +1790,15 @@ fn dispatchCombineMetal(
     v: op_contract.Validated(MetalOnlyRoute, CombineDims),
 ) Error!void {
     if (v.dims.tokens == 0 or v.dims.width == 0) return;
-    const params: kg_llm.CombineParams = .{
-        .tokens = v.dims.tokens,
-        .routes = v.dims.routes,
-        .width = v.dims.width,
-    };
+    const dims = [_]u32{ v.dims.tokens, v.dims.routes, v.dims.width };
     const pso = try getGroupLlmPso(dev, cache, combine_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
-    const tg_x: u32 = @min(256, v.dims.width);
-    const grid_x: u32 = (v.dims.width + tg_x - 1) / tg_x;
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(weights, 1);
     try enc.setTensor(out, 2);
-    try enc.setValue(kg_llm.CombineParams, &params, 3);
-    try enc.launchThreadgroups(ticket, .{ grid_x, v.dims.tokens, 1 }, .{ tg_x, 1, 1 });
+    try enc.setValue([3]u32, &dims, 3);
+    try enc.launchThreads(ticket, .{ dims[2], dims[0], 1 }, .{ @min(256, dims[2]), 1, 1 });
 }
 
 pub fn dispatchCombine(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, weights: Tensor, out: Tensor) Error!void {

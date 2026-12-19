@@ -8200,6 +8200,205 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
 
         try std.testing.expectEqualSlices(u16, ref_out, out.hostSlice(u16).?);
     }
+
+    // 4. rmsNormResidual (weighted non-multiple H=300 and unweighted in-place H=2048): parity vs qs.llm_ref + repeat determinism.
+    {
+        const M: usize = 4;
+        const H: usize = 300;
+        const x = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const res = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const w = try arena.allocTensor(&.{@intCast(H)}, .bfloat16);
+        const x_out = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const normed = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+
+        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+        for (res.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+        for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.25, 2.0));
+
+        const ref_x_out = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(ref_x_out);
+        const ref_normed = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(ref_normed);
+        try qs.llm_ref.rmsNormResidual(x.hostSlice(u16).?, res.hostSlice(u16).?, w.hostSlice(u16).?, ref_x_out, ref_normed, M, H, 1e-6);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x, res, w, x_out, normed, 1e-6);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, ref_x_out, x_out.hostSlice(u16).?);
+        var max_err: f32 = 0.0;
+        for (ref_normed, normed.hostSlice(u16).?) |e, g| {
+            max_err = @max(max_err, @abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)));
+        }
+        try std.testing.expect(max_err <= 2e-2);
+
+        const first_normed = try std.testing.allocator.dupe(u16, normed.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_normed);
+        @memset(x_out.hostSlice(u16).?, 0);
+        @memset(normed.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc2, x, res, w, x_out, normed, 1e-6);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        try std.testing.expectEqualSlices(u16, ref_x_out, x_out.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, first_normed, normed.hostSlice(u16).?);
+
+        // Unweighted in-place (`x_out == x`).
+        const x_ip = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        @memcpy(x_ip.hostSlice(u16).?, x.hostSlice(u16).?);
+        try qs.llm_ref.rmsNormResidual(x.hostSlice(u16).?, res.hostSlice(u16).?, null, ref_x_out, ref_normed, M, H, 1e-6);
+        var cb3 = try ctx.beginCommandBuffer(true);
+        var enc3 = try cb3.beginCompute();
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc3, x_ip, res, null, x_ip, normed, 1e-6);
+        enc3.end();
+        _ = try cb3.commitAndWait();
+        try std.testing.expectEqualSlices(u16, ref_x_out, x_ip.hostSlice(u16).?);
+        var max_ip_err: f32 = 0.0;
+        for (ref_normed, normed.hostSlice(u16).?) |e, g| {
+            max_ip_err = @max(max_ip_err, @abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)));
+        }
+        try std.testing.expect(max_ip_err <= 2e-2);
+    }
+
+    // 5. fusedSwiglu & fusedGeglu (M=5, I=300 non-multiple of 256): parity vs qs.llm_ref + repeat determinism.
+    {
+        const M: usize = 5;
+        const I: usize = 300;
+        const gate_up = try arena.allocTensor(&.{ @intCast(M), @intCast(2 * I) }, .bfloat16);
+        const out_sw = try arena.allocTensor(&.{ @intCast(M), @intCast(I) }, .bfloat16);
+        const out_ge = try arena.allocTensor(&.{ @intCast(M), @intCast(I) }, .bfloat16);
+
+        for (gate_up.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -4.0, 4.0));
+        // Pin extreme negative gate value to verify the `g < -80.0f` clamp path.
+        gate_up.hostSlice(u16).?[0] = qs.f32ToBf16(-90.0);
+
+        const ref_sw = try std.testing.allocator.alloc(u16, M * I);
+        defer std.testing.allocator.free(ref_sw);
+        const ref_ge = try std.testing.allocator.alloc(u16, M * I);
+        defer std.testing.allocator.free(ref_ge);
+        try qs.llm_ref.gated(gate_up.hostSlice(u16).?, ref_sw, M, I, .silu);
+        try qs.llm_ref.gated(gate_up.hostSlice(u16).?, ref_ge, M, I, .geglu);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gate_up, out_sw);
+        try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gate_up, out_ge);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(qs.f32ToBf16(0.0), out_sw.hostSlice(u16).?[0]);
+        for (ref_sw, out_sw.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 5e-2);
+        }
+        for (ref_ge, out_ge.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 5e-2);
+        }
+
+        const first_sw = try std.testing.allocator.dupe(u16, out_sw.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_sw);
+        const first_ge = try std.testing.allocator.dupe(u16, out_ge.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_ge);
+        @memset(out_sw.hostSlice(u16).?, 0);
+        @memset(out_ge.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc2, gate_up, out_sw);
+        try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc2, gate_up, out_ge);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        try std.testing.expectEqualSlices(u16, first_sw, out_sw.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, first_ge, out_ge.hostSlice(u16).?);
+    }
+
+    // 6. moeRouteTopK (softmax f32, sigmoid+bias f32, softmax bf16_out): exact IDs, weight parity, repeat determinism.
+    {
+        const M: usize = 4;
+        const E: usize = 128;
+        const K: usize = 8;
+        const logits = try arena.allocTensor(&.{ @intCast(M), @intCast(E) }, .bfloat16);
+        const bias = try arena.allocTensor(&.{@intCast(E)}, .float32);
+        const ids_f32 = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .int32);
+        const w_f32 = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .float32);
+        const ids_sig = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .int32);
+        const w_sig = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .float32);
+        const ids_bf16 = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .int32);
+        const w_bf16 = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
+
+        // Distinct spaced logits per row so top-K ordering is unambiguous, plus one exact tie on row 0.
+        for (0..M) |m| {
+            for (0..E) |e| {
+                const v = @as(f32, @floatFromInt(@as(i32, @intCast((e * 37 + m * 13) % E)) - 64)) * 0.125;
+                logits.hostSlice(u16).?[m * E + e] = qs.f32ToBf16(v);
+            }
+        }
+        logits.hostSlice(u16).?[5] = qs.f32ToBf16(10.0);
+        logits.hostSlice(u16).?[70] = qs.f32ToBf16(10.0);
+        for (bias.hostSlice(f32).?, 0..) |*b, e| b.* = @as(f32, @floatFromInt(@as(i32, @intCast(e % 11)) - 5)) * 0.05;
+
+        const cfg_sm: qs.ext.llm.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = false, .renorm = true, .route_scale = 1.0 };
+        const cfg_sig: qs.ext.llm.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = true, .renorm = true, .route_scale = 2.5 };
+        const ref_cfg_sm: qs.llm_ref.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = false, .renorm = true, .route_scale = 1.0 };
+        const ref_cfg_sig: qs.llm_ref.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = true, .renorm = true, .route_scale = 2.5 };
+
+        var ref_ids_sm: [M * K]i32 = undefined;
+        var ref_w_sm: [M * K]f32 = undefined;
+        try qs.llm_ref.moeRouteTopK(logits.hostSlice(u16).?, null, &ref_ids_sm, &ref_w_sm, M, E, ref_cfg_sm);
+
+        var ref_ids_sig: [M * K]i32 = undefined;
+        var ref_w_sig: [M * K]f32 = undefined;
+        try qs.llm_ref.moeRouteTopK(logits.hostSlice(u16).?, bias.hostSlice(f32).?, &ref_ids_sig, &ref_w_sig, M, E, ref_cfg_sig);
+
+        var ref_ids_bf: [M * K]i32 = undefined;
+        var ref_w_bf: [M * K]u16 = undefined;
+        try qs.llm_ref.moeRouteTopKBf16Weights(logits.hostSlice(u16).?, null, &ref_ids_bf, &ref_w_bf, M, E, ref_cfg_sm);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits, null, ids_f32, w_f32, cfg_sm);
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits, bias, ids_sig, w_sig, cfg_sig);
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits, null, ids_bf16, w_bf16, cfg_sm);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(i32, &ref_ids_sm, ids_f32.hostSlice(i32).?);
+        try std.testing.expectEqual(@as(i32, 5), ids_f32.hostSlice(i32).?[0]);
+        try std.testing.expectEqual(@as(i32, 70), ids_f32.hostSlice(i32).?[1]);
+        for (ref_w_sm, w_f32.hostSlice(f32).?) |e, g| {
+            try std.testing.expect(@abs(e - g) <= 1e-4);
+        }
+
+        try std.testing.expectEqualSlices(i32, &ref_ids_sig, ids_sig.hostSlice(i32).?);
+        for (ref_w_sig, w_sig.hostSlice(f32).?) |e, g| {
+            try std.testing.expect(@abs(e - g) <= 1e-4);
+        }
+
+        try std.testing.expectEqualSlices(i32, &ref_ids_bf, ids_bf16.hostSlice(i32).?);
+        for (ref_w_bf, w_bf16.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 2e-2);
+        }
+
+        // Repeat determinism across all 3 MoE router dispatches.
+        const first_w_sm = try std.testing.allocator.alloc(u32, M * K);
+        defer std.testing.allocator.free(first_w_sm);
+        for (w_f32.hostSlice(f32).?, first_w_sm) |v, *dst| dst.* = @bitCast(v);
+        const first_w_bf = try std.testing.allocator.dupe(u16, w_bf16.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_w_bf);
+        @memset(w_f32.hostSlice(f32).?, 0);
+        @memset(w_bf16.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc2, logits, null, ids_f32, w_f32, cfg_sm);
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc2, logits, null, ids_bf16, w_bf16, cfg_sm);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        for (w_f32.hostSlice(f32).?, first_w_sm) |v, exp_bits| {
+            try std.testing.expectEqual(exp_bits, @as(u32, @bitCast(v)));
+        }
+        try std.testing.expectEqualSlices(u16, first_w_bf, w_bf16.hostSlice(u16).?);
+    }
 }
 
 test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bit-exact vs unfused add+rmsNorm" {
