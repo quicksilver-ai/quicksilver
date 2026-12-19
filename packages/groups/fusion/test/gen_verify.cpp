@@ -75,6 +75,9 @@ struct AppendKvEpilogue {
 #include "../kernels/map_core.qkh.hpp"
 #include "../kernels/rope_core.qkh.hpp"
 #include "../kernels/smoke_bf16_hooks.qkh.hpp"
+#include "../kernels/nax_k_fold_hooks.qkh.hpp"
+#include "../kernels/nax_gemm_epilogues.qkh.hpp"
+#include "../kernels/nax_matmul_core.qkh.hpp"
 
 static const bool kAllMatrixRowsOk = QS_FUSION_VERIFY_ALL_MATRIX_ROWS();
 

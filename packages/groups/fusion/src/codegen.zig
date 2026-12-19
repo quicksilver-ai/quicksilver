@@ -680,6 +680,37 @@ fn writeRootHeader(
     try w.print("    typedef ::qs_gen__{s}__{s}::Coord Coord;\n", .{ rid, be_name });
     try w.print("    typedef ::qs_gen__{s}__{s}::Bindings Bindings;\n", .{ rid, be_name });
     try w.print("    typedef ::qs_gen__{s}__{s}::Params Params;\n", .{ rid, be_name });
+    if (root == .matmul) {
+        const tc = root.matmul.tile_config;
+        try w.print(
+            "    struct Tile {{\n" ++
+                "        QS_STATIC_CONSTEXPR qs_u32 BM = {d}u;\n" ++
+                "        QS_STATIC_CONSTEXPR qs_u32 BN = {d}u;\n" ++
+                "        QS_STATIC_CONSTEXPR qs_u32 FG = {d}u;\n" ++
+                "        QS_STATIC_CONSTEXPR qs_u32 NSG = {d}u;\n" ++
+                "        QS_STATIC_CONSTEXPR qs_u32 SG_B = {d}u;\n" ++
+                "        QS_STATIC_CONSTEXPR bool MODE2_PIPE = {s};\n" ++
+                "        QS_STATIC_CONSTEXPR bool PAIRED_N = {s};\n" ++
+                "        QS_STATIC_CONSTEXPR qs_u32 SPLIT_K = {d}u;\n" ++
+                "        QS_STATIC_CONSTEXPR qs_u32 SWZ = {d}u;\n" ++
+                "        QS_STATIC_CONSTEXPR qs_u32 COMPTIME_N = {d}u;\n" ++
+                "        QS_STATIC_CONSTEXPR qs_u32 COMPTIME_K = {d}u;\n" ++
+                "    }};\n",
+            .{
+                tc.bm,
+                tc.bn,
+                tc.fg,
+                tc.nsg,
+                tc.sg_b,
+                if (tc.mode2_pipe) "true" else "false",
+                if (tc.paired_n) "true" else "false",
+                tc.split_k,
+                tc.swz,
+                tc.comptime_n,
+                tc.comptime_k,
+            },
+        );
+    }
     var td_b: BindingSlotAliasVisitor = .{ .w = w };
     try tree.walk(root, &td_b);
     try w.writeAll("    template <typename Qs__T, typename> struct qs__defer { typedef Qs__T type; };\n");
@@ -800,10 +831,13 @@ pub fn emitDeviceKernelBody(
         @tagName(order),
     });
 
-    try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    QS_METAL_ATTRS\n) {{\n", .{
+    const metal_attrs = if (root == .matmul) "QS_METAL_NAX_ATTRS" else "QS_METAL_ATTRS";
+    const metal_pass_attrs = if (root == .matmul) "QS_METAL_NAX_PASS_ATTRS" else "QS_METAL_PASS_ATTRS";
+    try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    {s}\n) {{\n", .{
         rid,
         rid,
         be_name,
+        metal_attrs,
     });
     try w.print("    ::qs_gen__{s}__{s}::Bindings qs__b = {{ ", .{ rid, be_name });
     if (abi.buffers.len == 0) {
@@ -815,10 +849,18 @@ pub fn emitDeviceKernelBody(
         }
     }
     try w.writeAll(" };\n");
-    try w.print(
-        "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params QS_METAL_PASS_ATTRS);\n",
-        .{ core_sym, rid, be_name },
-    );
+    if (root == .matmul) {
+        try w.print(
+            "    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::{s}::template smem_bytes<::qs_gen__{s}__{s}::Binding>()) __attribute__((aligned(16)));\n" ++
+                "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params, qs__tg_smem {s});\n",
+            .{ core_sym, rid, be_name, core_sym, rid, be_name, metal_pass_attrs },
+        );
+    } else {
+        try w.print(
+            "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params {s});\n",
+            .{ core_sym, rid, be_name, metal_pass_attrs },
+        );
+    }
     try w.writeAll("}\n");
 
     return aw.toOwnedSlice();

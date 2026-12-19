@@ -2,7 +2,7 @@
 //! Shared MLX-free, timing-free acceptance harness for `packages/groups/qwen4/`.
 //!
 //! Owns:
-//!   - The canonical 26-row class-A ID ledger (`ALL_CLASS_A_IDS`, `QWEN4_FUS_RAN` / `QWEN4_FUS_MISSING`).
+//!   - The canonical 29-row class-A + FUS-4 ID ledger (`ALL_CLASS_A_IDS`, `QWEN4_FUS_RAN` / `QWEN4_FUS_MISSING`).
 //!   - Deterministic seeded operand generators (`normal` + `wide` dynamic range) on Quicksilver `Buffer`/`Tensor`.
 //!   - Exact raw-byte bit-for-bit comparison (`BitCmp`, `compareTensorsBitExact`).
 //!   - Single-command-buffer Metal submission (`submitOne`, using `beginCommandBuffer(true)` so
@@ -16,7 +16,7 @@ const qs = @import("quicksilver");
 const build_opts = @import("qwen4_build_opts");
 pub const expected_keys = @import("expected_keys.zig");
 
-/// Per-GPU-family control-fidelity golden table (224 keys per verified family).
+/// Per-GPU-family control-fidelity golden table (260 keys per verified family).
 /// Any update to `reference/CTRL_FIDELITY.tsv` requires a fresh `#16` bespoke receipt proving
 /// the updated control wrappers match upstream bespoke kernels on identical inputs.
 pub const CTRL_FIDELITY_TSV = @embedFile("../reference/CTRL_FIDELITY.tsv");
@@ -27,13 +27,13 @@ pub const PIN_KIT = "7fbc9abe35457b0450fd84c66c46d2a3fc8049d1";
 pub const PIN_LLM_TEST_INFRA = build_opts.pin_llm_test_infra;
 
 pub const ALL_CLASS_A_IDS = [_][]const u8{
-    "EPI-01", "LIN-01", "LIN-03", "MOE-02", "MOE-06", "MOE-15", "MOE-19",
+    "EPI-01", "LIN-01", "LIN-02", "LIN-03", "LIN-04", "MOE-02", "MOE-06", "MOE-11", "MOE-15", "MOE-19",
     "ATT-02", "ATT-04", "ATT-17", "DRF-01", "DRF-02", "DRF-04", "DRF-05",
     "DRF-06", "DRF-07", "DRF-10", "DRF-11", "HEAD-04", "SMP-05", "SMP-06",
     "SMP-07", "MTP-01", "KIT-02", "QS-01",  "QS-02",
 };
 
-// ── Process-wide 26-ID coverage ledger (diagnostic summary only) ─────────────
+// ── Process-wide 29-ID coverage ledger (diagnostic summary only) ─────────────
 
 pub const RanIdTracker = struct {
     mask: u32 = 0,
@@ -326,7 +326,7 @@ pub fn validateControlFidelityTable(tsv: []const u8) !usize {
         return error.InvalidControlFidelityHeader;
     }
 
-    // Collect distinct families (up to 16) and validate every family covers all 224 expected keys.
+    // Collect distinct families (up to 16) and validate every family covers all 260 expected keys.
     var families: [16][]const u8 = undefined;
     var fam_count: usize = 0;
     var row_total: usize = 0;
@@ -935,12 +935,24 @@ pub const ParityRunner = struct {
         comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
         comptime check_last: fn (@TypeOf(ctx)) BitCmp,
     ) !void {
-        return runPairImpl(key, dtype, ctx, run_ctrl, run_cand, check_last, true, true);
+        return runPairImpl(key, dtype, "candidate_stub", ctx, run_ctrl, run_cand, check_last, true, true);
+    }
+
+    pub fn runCandidatePair(
+        key: []const u8,
+        dtype: []const u8,
+        ctx: anytype,
+        comptime run_ctrl: fn (@TypeOf(ctx)) anyerror!void,
+        comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
+        comptime check_last: fn (@TypeOf(ctx)) BitCmp,
+    ) !void {
+        return runPairImpl(key, dtype, "candidate", ctx, run_ctrl, run_cand, check_last, true, true);
     }
 
     pub fn runPairImpl(
         key: []const u8,
         dtype: []const u8,
+        arm_label: []const u8,
         ctx: anytype,
         comptime run_ctrl: fn (@TypeOf(ctx)) anyerror!void,
         comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
@@ -955,8 +967,8 @@ pub const ParityRunner = struct {
         if (log_output) {
             const sha_hex = std.fmt.bytesToHex(cmp.ctrl_sha, .lower);
             std.debug.print(
-                "PARITYROW key={s} dtype={s} arm=candidate_stub bits={s} bytes={d} ctrl_sha={s}\n",
-                .{ key, dtype, if (cmp.same) "same" else "differ", cmp.total_bytes, sha_hex },
+                "PARITYROW key={s} dtype={s} arm={s} bits={s} bytes={d} ctrl_sha={s}\n",
+                .{ key, dtype, arm_label, if (cmp.same) "same" else "differ", cmp.total_bytes, sha_hex },
             );
         }
         try verifyBitExactOrFail("PARITY_FAIL", key, cmp, log_output);
@@ -1079,8 +1091,8 @@ test "qwen4_fus_unit: Rng and fillBf16/fillF32 match pinned #16 golden values" {
 }
 
 test "qwen4_fus_unit: RowKeyTracker enforces exact per-row normal+wide key sets" {
-    // Structural check on EXPECTED_ROW_KEYS: 21 rows, 224 keys, every row balanced norm+wide.
-    try std.testing.expectEqual(@as(usize, 21), expected_keys.EXPECTED_ROW_KEYS.len);
+    // Structural check on EXPECTED_ROW_KEYS: 24 rows (21 class-A + LIN-02/LIN-04/MOE-11), 260 keys, every row balanced norm+wide.
+    try std.testing.expectEqual(@as(usize, 24), expected_keys.EXPECTED_ROW_KEYS.len);
     var total_keys: usize = 0;
     for (expected_keys.EXPECTED_ROW_KEYS) |entry| {
         var norm_n: usize = 0;
@@ -1094,7 +1106,7 @@ test "qwen4_fus_unit: RowKeyTracker enforces exact per-row normal+wide key sets"
         try std.testing.expectEqual(entry.keys.len, norm_n + wide_n);
         total_keys += entry.keys.len;
     }
-    try std.testing.expectEqual(@as(usize, 224), total_keys);
+    try std.testing.expectEqual(@as(usize, 260), total_keys);
 
     const drf04 = expected_keys.expectedKeysForRow("DRF-04").?;
     // Recording without begin() fails closed with RowNotStarted.
@@ -1148,12 +1160,12 @@ test "qwen4_fus_unit: ParityRunner.runPair and verifyBitExactOrFail reject diffe
     };
 
     var same_ctx: FakeCtx = .{ .cand_xor = 0 };
-    try ParityRunner.runPairImpl("UNIT/same", "bf16", &same_ctx, FakeCtx.runCtrl, FakeCtx.runCand, FakeCtx.check, false, false);
+    try ParityRunner.runPairImpl("UNIT/same", "bf16", "candidate", &same_ctx, FakeCtx.runCtrl, FakeCtx.runCand, FakeCtx.check, false, false);
 
     var diff_ctx: FakeCtx = .{ .cand_xor = 0x01 };
     try std.testing.expectError(
         error.ParityBitMismatch,
-        ParityRunner.runPairImpl("UNIT/diff", "bf16", &diff_ctx, FakeCtx.runCtrl, FakeCtx.runCand, FakeCtx.check, false, false),
+        ParityRunner.runPairImpl("UNIT/diff", "bf16", "candidate", &diff_ctx, FakeCtx.runCtrl, FakeCtx.runCand, FakeCtx.check, false, false),
     );
 
     const bad_cmp = compareBytesBitExact("abcd", "abce");
@@ -1196,10 +1208,10 @@ test "qwen4_fus_unit: RanIdTracker refuses duplicate and unknown row ids" {
     try std.testing.expectError(error.UnknownRowId, ids.record("NO-SUCH-ROW"));
 }
 
-test "qwen4_fus_unit: CTRL_FIDELITY.tsv golden table validates 224 keys and per-family check" {
-    // 1. Embedded CTRL_FIDELITY.tsv covers all 224 canonical keys with valid 64-hex SHA-256s.
+test "qwen4_fus_unit: CTRL_FIDELITY.tsv golden table validates 260 keys and per-family check" {
+    // 1. Embedded CTRL_FIDELITY.tsv covers all 260 canonical keys with valid 64-hex SHA-256s.
     const total_rows = try validateControlFidelityTable(CTRL_FIDELITY_TSV);
-    try std.testing.expect(total_rows >= 224 and (total_rows % 224) == 0);
+    try std.testing.expect(total_rows >= 260 and (total_rows % 260) == 0);
 
     // 2. Family formatting helper extracts macOS major cleanly.
     var fbuf: [128]u8 = undefined;

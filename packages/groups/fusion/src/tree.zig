@@ -112,10 +112,25 @@ pub const RopeCore = struct {
     slot_contracts: RopeSlotContracts,
 };
 
+/// Named slots on a 2D tile Matmul core (NAX MPP `matmul2d`, zero positional swapping, zero defaults).
+/// Shares `GemvSlots` / `GemvSlotContracts` so `.act_prepass`, `.act`, `.weight`, `.k_fold`, `.store`
+/// keep one canonical slot vocabulary.
+pub const MatmulCore = struct {
+    id: []const u8,
+    contract: c.NodeContract,
+    operand_constraints: c.OperandConstraints,
+    tile_config: c.MatmulTileConfig,
+    cpu_ref: CpuRefFn,
+    impls: c.BackendImpls,
+    slots: GemvSlots,
+    slot_contracts: GemvSlotContracts,
+};
+
 pub const Root = union(enum) {
     gemv: GemvCore,
     map: MapCore,
     rope: RopeCore,
+    matmul: MatmulCore,
 
     pub fn id(self: Root) []const u8 {
         return switch (self) {
@@ -159,6 +174,7 @@ pub fn expectedCoreRole(core_tag: RootTag) c.NodeRole {
         .gemv => .core_gemv,
         .map => .core_map,
         .rope => .core_rope,
+        .matmul => .core_matmul,
     };
 }
 
@@ -167,6 +183,7 @@ pub fn expectedCoreInArity(core_tag: RootTag) u8 {
         .gemv => 2,
         .map => 1,
         .rope => 1,
+        .matmul => 2,
     };
 }
 
@@ -174,7 +191,7 @@ pub fn expectedCoreInArity(core_tag: RootTag) u8 {
 /// Adding a slot field without mapping it here is a Zig compile error (never fail-open).
 pub fn slotKindForField(comptime core_tag: RootTag, comptime field_name: []const u8) c.SlotKind {
     return switch (core_tag) {
-        .gemv => if (std.mem.eql(u8, field_name, "act_prepass"))
+        .gemv, .matmul => if (std.mem.eql(u8, field_name, "act_prepass"))
             .act_prepass
         else if (std.mem.eql(u8, field_name, "act"))
             .act
@@ -453,19 +470,36 @@ pub fn walk(root: Root, visitor: anytype) WalkReturnType(@TypeOf(visitor)) {
     }
 }
 
-/// Phase 1 graph wrapper (`Horizontal` and `TwoStage` composites are added in FUS-4).
+/// Single owner of X7 split-K / two-stage partials layout and reduction split count (zero defaults).
+pub const PartialsLayout = struct {
+    dtype: c.DType,
+    split_k: u16,
+};
+
+/// X7 TwoStage composite: two ordered dispatches sharing an explicit `PartialsLayout` scratch buffer.
+pub const TwoStage = struct {
+    id: []const u8,
+    stage1: Root,
+    stage2: Root,
+    partials: PartialsLayout,
+};
+
+/// KernelGroup graph wrapper (`single` root or `two_stage` X7 split-K/two-stage composite).
 pub const Graph = union(enum) {
     single: Root,
+    two_stage: TwoStage,
 
     pub fn id(self: Graph) []const u8 {
         return switch (self) {
             .single => |r| r.id(),
+            .two_stage => |ts| ts.id,
         };
     }
 
     pub fn stageCount(self: Graph) u8 {
         return switch (self) {
             .single => 1,
+            .two_stage => 2,
         };
     }
 };
@@ -597,7 +631,7 @@ fn corePairCompatibleWithSlot(core_tp: c.TypePair, slot_kind: c.SlotKind, child_
     return switch (slot_kind) {
         .act, .map_in => child_tp.out.eql(core_tp.in),
         .act_prepass => child_tp.in.eql(core_tp.in),
-        .weight => child_tp.out.eql(core_tp.out),
+        .weight => child_tp.out.eql(core_tp.out) or child_tp.out.eql(core_tp.in),
         .k_fold => child_tp.in.eql(core_tp.out) and child_tp.out.eql(core_tp.out),
         .store, .rope_epilogue => child_tp.in.eql(core_tp.out),
         .prologue_chain, .epilogue_chain, .root_core => unreachable,
@@ -1279,6 +1313,18 @@ fn validateRoot(
         } };
     }
 
+    if (root == .matmul) {
+        if (!root.matmul.tile_config.isValid()) {
+            return .{ .err = .{
+                .parent = root.id(),
+                .child = root.id(),
+                .slot = .root_core,
+                .rule = .rule2_granularity_and_tile,
+                .reason = "invalid MatmulTileConfig (bm/bn/fg/nsg/sg_b/split_k or CAP > 64)",
+            } };
+        }
+    }
+
     return .{ .ok = .{
         .node_count = v.node_count,
         .buffer_count = total_bindings,
@@ -1287,7 +1333,7 @@ fn validateRoot(
     } };
 }
 
-/// Validate a complete `Graph` against all Phase 1 rules for a target `MathOrder` and `BackendKind`.
+/// Validate a complete `Graph` against all rules for a target `MathOrder` and `BackendKind`.
 pub fn validateGraph(
     graph: Graph,
     order: c.MathOrder,
@@ -1295,6 +1341,58 @@ pub fn validateGraph(
 ) ValidationOutcome {
     return switch (graph) {
         .single => |r| validateRoot(r, order, backend_limit),
+        .two_stage => |ts| blk: {
+            if (!c.isValidCppIdent(ts.id)) {
+                break :blk .{ .err = .{
+                    .parent = ts.id,
+                    .child = ts.id,
+                    .slot = .root_core,
+                    .rule = .rule1_role_and_arity,
+                    .reason = "two_stage id must be a valid unreserved C++ identifier",
+                } };
+            }
+            if (std.mem.eql(u8, ts.stage1.id(), ts.stage2.id())) {
+                break :blk .{ .err = .{
+                    .parent = ts.id,
+                    .child = ts.stage2.id(),
+                    .slot = .root_core,
+                    .rule = .rule1_role_and_arity,
+                    .reason = "two_stage stage1 and stage2 ids must be distinct",
+                } };
+            }
+            if (ts.partials.split_k < 2) {
+                break :blk .{ .err = .{
+                    .parent = ts.id,
+                    .child = ts.stage1.id(),
+                    .slot = .root_core,
+                    .rule = .rule2_granularity_and_tile,
+                    .reason = "TwoStage partials.split_k must be >= 2",
+                } };
+            }
+            if (ts.stage1 == .matmul and ts.stage1.matmul.tile_config.split_k != ts.partials.split_k) {
+                break :blk .{ .err = .{
+                    .parent = ts.id,
+                    .child = ts.stage1.id(),
+                    .slot = .root_core,
+                    .rule = .rule2_granularity_and_tile,
+                    .reason = "TwoStage stage1 tile_config.split_k disagrees with partials.split_k",
+                } };
+            }
+            const s1 = switch (validateRoot(ts.stage1, order, backend_limit)) {
+                .ok => |v| v,
+                .err => |e| break :blk .{ .err = e },
+            };
+            const s2 = switch (validateRoot(ts.stage2, order, backend_limit)) {
+                .ok => |v| v,
+                .err => |e| break :blk .{ .err = e },
+            };
+            break :blk .{ .ok = .{
+                .node_count = s1.node_count + s2.node_count,
+                .buffer_count = @max(s1.buffer_count, s2.buffer_count),
+                .available_backends = s1.available_backends.intersect(s2.available_backends),
+                .stage_count = 2,
+            } };
+        },
     };
 }
 
@@ -1374,6 +1472,14 @@ pub fn checkBackendAvailability(graph: Graph, backend: c.BackendKind) Availabili
             walk(r, &v);
             break :blk if (v.missing) |m| .{ .missing = m } else .ok;
         },
+        .two_stage => |ts| blk: {
+            var v1: AvailabilityVisitor = .{ .graph_id = ts.id, .backend = backend, .missing = null };
+            walk(ts.stage1, &v1);
+            if (v1.missing) |m| break :blk .{ .missing = m };
+            var v2: AvailabilityVisitor = .{ .graph_id = ts.id, .backend = backend, .missing = null };
+            walk(ts.stage2, &v2);
+            break :blk if (v2.missing) |m| .{ .missing = m } else .ok;
+        },
     };
 }
 
@@ -1399,6 +1505,12 @@ pub fn runComposedCpuRef(graph: Graph, ctx: *CpuRefContext) anyerror!void {
         .single => |r| {
             var v: CpuRefVisitor = .{ .ctx = ctx };
             try walk(r, &v);
+        },
+        .two_stage => |ts| {
+            var v1: CpuRefVisitor = .{ .ctx = ctx };
+            try walk(ts.stage1, &v1);
+            var v2: CpuRefVisitor = .{ .ctx = ctx };
+            try walk(ts.stage2, &v2);
         },
     }
 }

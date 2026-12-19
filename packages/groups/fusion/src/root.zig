@@ -1091,6 +1091,115 @@ test "fusion: emitRootHeaderBody, collectUniqueHeaders, and emitDeviceKernelBody
     );
 }
 
+test "fusion: MatmulCore tile_config validation, X7 TwoStage validation, and NAX HostParams layout" {
+    // Valid NAX MatmulCore and TwoStage graphs pass validation on Metal and refuse unsupported CUDA.
+    switch (tree.validateGraph(graphs.graph_nax_gemm_i8_b256f_bf16, .fast_lossless, .metal)) {
+        .ok => |s| {
+            try std.testing.expectEqual(@as(u8, 1), s.stage_count);
+            try std.testing.expect(s.available_backends.metal);
+            try std.testing.expect(!s.available_backends.cuda);
+        },
+        .err => return error.UnexpectedValidationFailure,
+    }
+    switch (tree.checkBackendAvailability(graphs.graph_nax_gemm_i8_b256f_bf16, .cuda)) {
+        .missing => {},
+        .ok => return error.ExpectedMetalOnlyAvailabilityFailure,
+    }
+    switch (tree.validateGraph(graphs.graph_nax_gemm_i8_b256f_splitk2, .fast_lossless, .metal)) {
+        .ok => |s| {
+            try std.testing.expectEqual(@as(u8, 2), s.stage_count);
+            try std.testing.expect(s.available_backends.metal);
+            try std.testing.expect(!s.available_backends.cuda);
+        },
+        .err => return error.UnexpectedValidationFailure,
+    }
+
+    // Invalid tile_config checks (every guard in MatmulTileConfig.isValid refused by Rule 2).
+    const bad_tiles = [_]contract.MatmulTileConfig{
+        .{ .bm = 0, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
+        .{ .bm = 64, .bn = 0, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
+        .{ .bm = 64, .bn = 128, .fg = 0, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 0, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 0, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 0, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 5, .comptime_n = 0, .comptime_k = 0 },
+        .{ .bm = 30, .bn = 30, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0 }, // 900 % 256 != 0
+        .{ .bm = 256, .bn = 256, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0 }, // CAP=256 > 64
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 128 }, // comptime_k % fg != 0
+        .{ .bm = 32, .bn = 256, .fg = 256, .nsg = 8, .sg_b = 4, .mode2_pipe = false, .paired_n = true, .split_k = 1, .swz = 0, .comptime_n = 128, .comptime_k = 2048 }, // paired_n comptime_n < 256
+    };
+    for (bad_tiles) |tc| {
+        try std.testing.expect(!tc.isValid());
+        var bad_tile = graphs.graph_nax_gemm_i8_b256f_bf16;
+        bad_tile.single.matmul.tile_config = tc;
+        switch (tree.validateGraph(bad_tile, .fast_lossless, .metal)) {
+            .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+            .ok => return error.ExpectedInvalidTileConfigRefusal,
+        }
+    }
+
+    // TwoStage validation: invalid id, duplicate stage ids, split_k < 2, stage1 split_k mismatch, backend availability.
+    var bad_ts_id = graphs.graph_nax_gemm_i8_b256f_splitk2;
+    bad_ts_id.two_stage.id = "bad-id";
+    switch (tree.validateGraph(bad_ts_id, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, f.rule),
+        .ok => return error.ExpectedBadTwoStageIdRefusal,
+    }
+    var dup_stage_ids = graphs.graph_nax_gemm_i8_b256f_splitk2;
+    dup_stage_ids.two_stage.stage2.map.id = dup_stage_ids.two_stage.stage1.id();
+    switch (tree.validateGraph(dup_stage_ids, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, f.rule),
+        .ok => return error.ExpectedDuplicateTwoStageIdRefusal,
+    }
+    var bad_split_lt2 = graphs.graph_nax_gemm_i8_b256f_splitk2;
+    bad_split_lt2.two_stage.partials.split_k = 1;
+    switch (tree.validateGraph(bad_split_lt2, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+        .ok => return error.ExpectedSplitKLt2Refusal,
+    }
+    var bad_split_mismatch = graphs.graph_nax_gemm_i8_b256f_splitk2;
+    bad_split_mismatch.two_stage.partials.split_k = 4;
+    switch (tree.validateGraph(bad_split_mismatch, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+        .ok => return error.ExpectedSplitKMismatchRefusal,
+    }
+    switch (tree.checkBackendAvailability(graphs.graph_nax_gemm_i8_b256f_splitk2, .cuda)) {
+        .missing => {},
+        .ok => return error.ExpectedTwoStageMetalOnlyAvailabilityFailure,
+    }
+    var ts_trace: std.ArrayList([]const u8) = .empty;
+    defer ts_trace.deinit(std.testing.allocator);
+    var ts_vals = [_]f32{ 1.0, 2.0 };
+    var ts_ctx: tree.CpuRefContext = .{
+        .trace = &ts_trace,
+        .allocator = std.testing.allocator,
+        .values = &ts_vals,
+        .aux = &.{},
+        .weights = &.{},
+        .rows = 1,
+        .cols = 2,
+        .math_order = .fast_lossless,
+    };
+    try tree.runComposedCpuRef(graphs.graph_nax_gemm_i8_b256f_splitk2, &ts_ctx);
+    try std.testing.expect(ts_trace.items.len >= 4);
+
+    // NAX HostParams layouts match C++ static_assert ABI expectations.
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8B256fBf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8B256f128x64Bf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8BrBf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8B256fSplitK2S1Params));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(graphs.NaxGemmI8B256fSplitK2S2Params));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(graphs.NaxGemmI8SwigluFwhtQuantParams));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(graphs.NaxGemmI8SwigluFwhtQuantParams, "floor_s"));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowB256fBf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxW8a16B256fBf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxW8a16B256fBn32Ks4Bf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowM16Bn64Bf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowM16Bn32Bf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowM16Bn64XsbmBf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowM16Bn32XsbmBf16Params));
+}
+
 test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across BOTH matrices (no name heuristic)" {
     // Single-owner groupMathMode table.
     try std.testing.expectEqual(@as(?contract.MathMode, null), contract.groupMathMode(.smoke));
@@ -1102,7 +1211,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     try std.testing.expectEqual(contract.MathMode.mlx_safe, contract.pipelineMathMode(.fast_lossless, .qwen4));
     try std.testing.expectEqual(contract.MathMode.mlx_safe, contract.pipelineMathMode(.mlx, .qwen4));
 
-    // Single-owner graphGroup lookup for every device smoke entry.
+    // Single-owner graphGroup lookup for every smoke entry.
     try std.testing.expectEqual(contract.KernelGroup.smoke, graphs.graphGroup("smoke_map_identity"));
     try std.testing.expectEqual(contract.KernelGroup.smoke, graphs.graphGroup("smoke_map_scaled"));
     try std.testing.expectEqual(contract.KernelGroup.smoke, graphs.graphGroup("smoke_rope_empty"));
@@ -1122,7 +1231,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .smoke => dev_smoke += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 0), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 16), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 3), dev_smoke);
 
     var aot_qwen4: usize = 0;
@@ -1139,6 +1248,6 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .smoke => aot_smoke += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 0), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 16), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 18), aot_smoke);
 }

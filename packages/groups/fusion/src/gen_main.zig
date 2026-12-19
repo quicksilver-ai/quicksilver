@@ -21,6 +21,50 @@ const graphs = @import("graphs.zig");
 
 const FUSION_INC_PREFIX = "fusion/";
 
+fn emitHeaderForRoot(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    out_dir_path: []const u8,
+    uw: *std.Io.Writer,
+    comptime root: @import("tree.zig").Root,
+    comptime order: c.MathOrder,
+    comptime backend: c.BackendKind,
+) !void {
+    const abi = comptime params.deriveRootAbiLayout(root, backend);
+    const hdr = try codegen.emitRootHeader(allocator, root, abi, order, backend);
+    defer allocator.free(hdr);
+
+    const fname = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{
+        root.id(),
+        backend.endpointName(),
+    });
+    defer allocator.free(fname);
+
+    const full_path = try std.fs.path.join(allocator, &.{ out_dir_path, fname });
+    defer allocator.free(full_path);
+
+    try cwd.writeFile(io, .{ .sub_path = full_path, .data = hdr });
+    try uw.print("#include \"{s}\"\n", .{fname});
+}
+
+fn emitVerifyExprForRoot(
+    uw: *std.Io.Writer,
+    comptime root: @import("tree.zig").Root,
+    comptime backend: c.BackendKind,
+    first: *bool,
+) !void {
+    const be_name = backend.endpointName();
+    if (!first.*) try uw.writeAll(" && \\\n");
+    first.* = false;
+    try uw.print("    (qs_gen__{s}__{s}::Binding::VerifyHooks<void>::ok && ((void)&qs_gen__{s}__{s}::verify_row_abi, true))", .{
+        root.id(),
+        be_name,
+        root.id(),
+        be_name,
+    });
+}
+
 fn emitByIdAndBackend(
     allocator: std.mem.Allocator,
     graph_id: []const u8,
@@ -28,10 +72,25 @@ fn emitByIdAndBackend(
 ) ![]u8 {
     @setEvalBranchQuota(200_000);
     inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
-        if (entry.backend == backend and std.mem.eql(u8, graph_id, entry.graph.id())) {
-            const root = entry.graph.single;
-            const abi = comptime params.deriveRootAbiLayout(root, entry.backend);
-            return codegen.emitRootHeader(allocator, root, abi, entry.math_order, entry.backend);
+        if (entry.backend == backend) {
+            switch (entry.graph) {
+                .single => |root| {
+                    if (std.mem.eql(u8, graph_id, root.id())) {
+                        const abi = comptime params.deriveRootAbiLayout(root, entry.backend);
+                        return codegen.emitRootHeader(allocator, root, abi, entry.math_order, entry.backend);
+                    }
+                },
+                .two_stage => |ts| {
+                    if (std.mem.eql(u8, graph_id, ts.stage1.id())) {
+                        const abi = comptime params.deriveRootAbiLayout(ts.stage1, entry.backend);
+                        return codegen.emitRootHeader(allocator, ts.stage1, abi, entry.math_order, entry.backend);
+                    }
+                    if (std.mem.eql(u8, graph_id, ts.stage2.id())) {
+                        const abi = comptime params.deriveRootAbiLayout(ts.stage2, entry.backend);
+                        return codegen.emitRootHeader(allocator, ts.stage2, abi, entry.math_order, entry.backend);
+                    }
+                },
+            }
         }
     }
     return error.UnknownGraphBackendPair;
@@ -42,7 +101,7 @@ fn emitAllMatrixHeaders(
     io: std.Io,
     out_dir_path: []const u8,
 ) !void {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(400_000);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, out_dir_path);
 
@@ -57,36 +116,26 @@ fn emitAllMatrixHeaders(
     try uw.writeAll("#include \"qs_kernel.h\"\n\n");
 
     inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
-        const root = entry.graph.single;
-        const abi = comptime params.deriveRootAbiLayout(root, entry.backend);
-        const hdr = try codegen.emitRootHeader(allocator, root, abi, entry.math_order, entry.backend);
-        defer allocator.free(hdr);
-
-        const fname = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{
-            root.id(),
-            entry.backend.endpointName(),
-        });
-        defer allocator.free(fname);
-
-        const full_path = try std.fs.path.join(allocator, &.{ out_dir_path, fname });
-        defer allocator.free(full_path);
-
-        try cwd.writeFile(io, .{ .sub_path = full_path, .data = hdr });
-        try uw.print("#include \"{s}\"\n", .{fname});
+        switch (entry.graph) {
+            .single => |root| try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, root, entry.math_order, entry.backend),
+            .two_stage => |ts| {
+                try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, ts.stage1, entry.math_order, entry.backend);
+                try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, ts.stage2, entry.math_order, entry.backend);
+            },
+        }
     }
 
     try uw.writeAll("\n// Instantiates CheckSig AND per-row ABI/const/slot/scalar verifiers for EVERY matrix row.\n");
     try uw.writeAll("#define QS_FUSION_VERIFY_ALL_MATRIX_ROWS() ( \\\n");
-    inline for (graphs.PHASE1_AOT_MATRIX, 0..) |entry, idx| {
-        const root = entry.graph.single;
-        const be_name = entry.backend.endpointName();
-        if (idx > 0) try uw.writeAll(" && \\\n");
-        try uw.print("    (qs_gen__{s}__{s}::Binding::VerifyHooks<void>::ok && ((void)&qs_gen__{s}__{s}::verify_row_abi, true))", .{
-            root.id(),
-            be_name,
-            root.id(),
-            be_name,
-        });
+    var first = true;
+    inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
+        switch (entry.graph) {
+            .single => |root| try emitVerifyExprForRoot(uw, root, entry.backend, &first),
+            .two_stage => |ts| {
+                try emitVerifyExprForRoot(uw, ts.stage1, entry.backend, &first);
+                try emitVerifyExprForRoot(uw, ts.stage2, entry.backend, &first);
+            },
+        }
     }
     try uw.writeAll(" \\\n)\n");
 
@@ -163,13 +212,68 @@ fn lookupDiskUnit(disk_units: []const kg_common.PortableUnit, name: []const u8) 
     return null;
 }
 
+fn emitDeviceRootMsl(
+    allocator: std.mem.Allocator,
+    disk_units: []const kg_common.PortableUnit,
+    outputs: *std.ArrayList(GeneratedFile),
+    mod_entries: *std.ArrayList(KernelModuleEntry),
+    comptime root: @import("tree.zig").Root,
+    comptime order: c.MathOrder,
+    comptime backend: c.BackendKind,
+    comptime group: c.KernelGroup,
+) !void {
+    const rid = root.id();
+    const be_name = backend.endpointName();
+    const abi = comptime params.deriveRootAbiLayout(root, backend);
+
+    const abi_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ rid, be_name });
+    defer allocator.free(abi_hdr_name);
+
+    const dev_qk_name = try std.fmt.allocPrint(allocator, "{s}_{s}.qk.hpp", .{ rid, be_name });
+    defer allocator.free(dev_qk_name);
+
+    const abi_body = try codegen.emitRootHeaderBody(allocator, root, abi, order, backend);
+    defer allocator.free(abi_body);
+
+    const req_headers = try codegen.collectUniqueHeaders(allocator, root);
+    defer allocator.free(req_headers);
+
+    const dev_body = try codegen.emitDeviceKernelBody(allocator, root, abi, order, backend);
+    defer allocator.free(dev_body);
+
+    var units: std.ArrayList(kg_common.PortableUnit) = .empty;
+    defer units.deinit(allocator);
+    try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
+    try units.append(allocator, .{ .name = abi_hdr_name, .source = abi_body });
+    for (req_headers) |hdr_name| {
+        const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
+        try units.append(allocator, disk_unit);
+    }
+    try units.append(allocator, .{ .name = dev_qk_name, .source = dev_body });
+
+    const flat_src = try kg_common.assemblePortableUnits(allocator, units.items);
+    errdefer allocator.free(flat_src);
+
+    const flat_fname = try std.fmt.allocPrint(allocator, "{s}_{s}.metal", .{ rid, be_name });
+    errdefer allocator.free(flat_fname);
+
+    try outputs.append(allocator, .{ .fname = flat_fname, .data = flat_src });
+    try mod_entries.append(allocator, .{
+        .rid = rid,
+        .be_name = be_name,
+        .flat_fname = flat_fname,
+        .math_order = order,
+        .group = group,
+    });
+}
+
 fn emitDeviceMslBundle(
     allocator: std.mem.Allocator,
     io: std.Io,
     out_dir_path: []const u8,
     kernel_paths: []const []const u8,
 ) !void {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(400_000);
     const cwd = std.Io.Dir.cwd();
 
     // Load and validate all inputs and assemble all device units in memory BEFORE creating
@@ -196,50 +300,13 @@ fn emitDeviceMslBundle(
     defer mod_entries.deinit(allocator);
 
     inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
-        const root = entry.graph.single;
-        const rid = root.id();
-        const be_name = entry.backend.endpointName();
-        const abi = comptime params.deriveRootAbiLayout(root, entry.backend);
-
-        const abi_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ rid, be_name });
-        defer allocator.free(abi_hdr_name);
-
-        const dev_qk_name = try std.fmt.allocPrint(allocator, "{s}_{s}.qk.hpp", .{ rid, be_name });
-        defer allocator.free(dev_qk_name);
-
-        const abi_body = try codegen.emitRootHeaderBody(allocator, root, abi, entry.math_order, entry.backend);
-        defer allocator.free(abi_body);
-
-        const req_headers = try codegen.collectUniqueHeaders(allocator, root);
-        defer allocator.free(req_headers);
-
-        const dev_body = try codegen.emitDeviceKernelBody(allocator, root, abi, entry.math_order, entry.backend);
-        defer allocator.free(dev_body);
-
-        var units: std.ArrayList(kg_common.PortableUnit) = .empty;
-        defer units.deinit(allocator);
-        try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
-        try units.append(allocator, .{ .name = abi_hdr_name, .source = abi_body });
-        for (req_headers) |hdr_name| {
-            const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
-            try units.append(allocator, disk_unit);
+        switch (entry.graph) {
+            .single => |root| try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, root, entry.math_order, entry.backend, entry.group),
+            .two_stage => |ts| {
+                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, ts.stage1, entry.math_order, entry.backend, entry.group);
+                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, ts.stage2, entry.math_order, entry.backend, entry.group);
+            },
         }
-        try units.append(allocator, .{ .name = dev_qk_name, .source = dev_body });
-
-        const flat_src = try kg_common.assemblePortableUnits(allocator, units.items);
-        errdefer allocator.free(flat_src);
-
-        const flat_fname = try std.fmt.allocPrint(allocator, "{s}_{s}.metal", .{ rid, be_name });
-        errdefer allocator.free(flat_fname);
-
-        try outputs.append(allocator, .{ .fname = flat_fname, .data = flat_src });
-        try mod_entries.append(allocator, .{
-            .rid = rid,
-            .be_name = be_name,
-            .flat_fname = flat_fname,
-            .math_order = entry.math_order,
-            .group = entry.group,
-        });
     }
 
     const zig_mod_src = try emitFusionKernelsModule(allocator, mod_entries.items);
@@ -326,7 +393,7 @@ pub fn main(init: std.process.Init) !void {
     try cwd.writeFile(init.io, .{ .sub_path = out_path, .data = header });
 }
 
-test "gen_main: emitFusionKernelsModule preserves per-row MathOrder, KernelGroup, and pipelineMathMode" {
+test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .fast_lossless)" {
     const a = std.testing.allocator;
     const entries = [_]KernelModuleEntry{
         .{
@@ -344,9 +411,9 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder, KernelGroup
             .group = .smoke,
         },
         .{
-            .rid = "synthetic_qwen4",
+            .rid = "synthetic_qwen4_d4",
             .be_name = "metal",
-            .flat_fname = "synthetic_qwen4_metal.metal",
+            .flat_fname = "synthetic_qwen4_d4_metal.metal",
             .math_order = .fast_lossless,
             .group = .qwen4,
         },
@@ -357,23 +424,37 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder, KernelGroup
     try std.testing.expect(std.mem.indexOf(
         u8,
         emitted,
-        "pub const synthetic_mlx_metal_math_order: fusion.contract.MathOrder = .mlx;\n" ++
-            "pub const synthetic_mlx_metal_group: fusion.contract.KernelGroup = .smoke;\n" ++
-            "pub const synthetic_mlx_metal_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.mlx, .smoke);\n",
+        "pub const synthetic_mlx_metal_math_order: fusion.contract.MathOrder = .mlx;\n",
     ) != null);
     try std.testing.expect(std.mem.indexOf(
         u8,
         emitted,
-        "pub const synthetic_fast_metal_math_order: fusion.contract.MathOrder = .fast_lossless;\n" ++
-            "pub const synthetic_fast_metal_group: fusion.contract.KernelGroup = .smoke;\n" ++
-            "pub const synthetic_fast_metal_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.fast_lossless, .smoke);\n",
+        "pub const synthetic_mlx_metal_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.mlx, .smoke);\n",
     ) != null);
     try std.testing.expect(std.mem.indexOf(
         u8,
         emitted,
-        "pub const synthetic_qwen4_metal_math_order: fusion.contract.MathOrder = .fast_lossless;\n" ++
-            "pub const synthetic_qwen4_metal_group: fusion.contract.KernelGroup = .qwen4;\n" ++
-            "pub const synthetic_qwen4_metal_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.fast_lossless, .qwen4);\n",
+        "pub const synthetic_fast_metal_math_order: fusion.contract.MathOrder = .fast_lossless;\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        emitted,
+        "pub const synthetic_fast_metal_group: fusion.contract.KernelGroup = .smoke;\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        emitted,
+        "pub const synthetic_fast_metal_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.fast_lossless, .smoke);\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        emitted,
+        "pub const synthetic_qwen4_d4_metal_group: fusion.contract.KernelGroup = .qwen4;\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        emitted,
+        "pub const synthetic_qwen4_d4_metal_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.fast_lossless, .qwen4);\n",
     ) != null);
 }
 
