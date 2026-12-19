@@ -1,72 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Single-owner portable C++14 FWHT-256 + SplitMix64 sign + Block256MapCore / Fwht256Core primitives.
+// Portable C++14 Fwht256Core and Block256MapCore primitives (shared `qs_fwht` helpers live in `qs_kernel.h`).
 // 1 simdgroup = 32 lanes x 8 elements = 256 per block; zero threadgroup memory, zero barriers.
 // Hooks are templated on narrowed `CtxT` (zero `#ifdef` guards); `Coord` filled by field name.
 // Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
-
-#ifndef QS_FWHT256_HELPERS_DEFINED
-#define QS_FWHT256_HELPERS_DEFINED
-namespace qs_fwht {
-
-/// Single-owner SplitMix64 deterministic +/-1 sign generator (matches served HINT8 rotation).
-QS_FUNC QS_FORCEINLINE float splitmix64_sign(qs_u64 k_global) {
-    qs_u64 z = k_global + 0x9E3779B97F4A7C15ull;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-    z = z ^ (z >> 31);
-    return ((z & 1ull) == 0ull) ? 1.0f : -1.0f;
-}
-
-/// Single-owner 32-lane x 8-elem register-resident orthonormal FWHT-256 (exact 1/16 = 0x3D800000).
-#if defined(__METAL_VERSION__)
-QS_FUNC QS_FORCEINLINE void fwht256_in_reg(thread float (&v)[8], qs_u32 lane) {
-#else
-QS_FUNC QS_FORCEINLINE void fwht256_in_reg(float (&v)[8], qs_u32 lane) {
-#endif
-    // 3 in-register butterfly stages (strides 1, 2, 4).
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 bit = 1u; bit < 8u; bit <<= 1u) {
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-        for (qs_u32 r = 0u; r < 8u; ++r) {
-            if ((r & bit) == 0u) {
-                const float p0 = v[r];
-                const float q0 = v[r + bit];
-                v[r] = p0 + q0;
-                v[r + bit] = p0 - q0;
-            }
-        }
-    }
-
-    // 5 warp-shuffle stages (lane masks 1, 2, 4, 8, 16).
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 lb = 1u; lb < 32u; lb <<= 1u) {
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-        for (qs_u32 r = 0u; r < 8u; ++r) {
-            const float o = QS_SHFL_XOR_F32(v[r], lb);
-            v[r] = ((lane & lb) != 0u) ? (o - v[r]) : (v[r] + o);
-        }
-    }
-
-    // Exact 1 / sqrt(256) = 1/16 = 0x3D800000.
-    const float inv_s256 = qs_bits_to_f32(0x3D800000u);
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (qs_u32 r = 0u; r < 8u; ++r) {
-        v[r] *= inv_s256;
-    }
-}
-
-} // namespace qs_fwht
-#endif
 
 namespace qs_cores {
 
@@ -149,8 +85,10 @@ struct Block256MapCore {
         coord.row_len = 256u;
         coord.head_idx = blk;
 
-        // 1. Load 8 contiguous elements per lane (plus optional declared SplitMix64 sign hook).
+        // 1. Load 8 contiguous elements per lane (plus optional declared SplitMix64 sign hook)
+        // and track non-finite elements for the served qNaN row-scale policy.
         float v[8];
+        bool local_nonfinite = false;
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
@@ -158,27 +96,22 @@ struct Block256MapCore {
             const qs_u32 idx = blk_base + lane * 8u + r;
             coord.col_idx = idx;
             coord.k_idx = lane * 8u + r;
-            v[r] = (idx < p.qs__op_total_elems) ? Binding::eval_in(b, p, coord) : 0.0f;
+            const float x_val = (idx < p.qs__op_total_elems) ? Binding::eval_in(b, p, coord) : 0.0f;
+            if (!qs_fwht::isfinite_f32(x_val)) local_nonfinite = true;
+            v[r] = x_val;
         }
+        const bool row_nonfinite = (qs_simd32_or_u32_precise(local_nonfinite ? 1u : 0u) != 0u);
 
         // 2. Single-owner orthonormal FWHT-256 (exact 1/16 scale).
         qs_fwht::fwht256_in_reg(v, lane);
 
-        // 3. In-block absmax reduction across all 256 rotated elements (matches served block-256 quant math).
-        float local_amax = 0.0f;
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-        for (qs_u32 r = 0u; r < 8u; ++r) {
-            local_amax = qs_fmax(local_amax, qs_fabs(v[r]));
-        }
-        const float amax = qs_simd32_max_precise(local_amax);
-        const float sv = qs_fmax(amax / 127.0f, p.qs__op_floor_s);
+        // 3. Single-owner served Block-256 absmax scale + reciprocal + non-finite qNaN policy.
+        const qs_fwht::Block256QuantScale q = qs_fwht::block256_quant_scale(v, p.qs__op_floor_s, row_nonfinite);
         if (lane == 0u) {
-            b.qs__op_out_scales[blk] = sv;
+            b.qs__op_out_scales[blk] = q.sv;
         }
 
-        // 4. Scale & store via declared block encoder + RNE int8 store epilogue.
+        // 4. Multiply by precise reciprocal and store via declared block encoder + RNE int8 store epilogue.
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
@@ -187,7 +120,7 @@ struct Block256MapCore {
             if (idx < p.qs__op_total_elems) {
                 coord.col_idx = idx;
                 coord.k_idx = lane * 8u + r;
-                (void)Binding::eval_store(v[r] / sv, b, p, coord);
+                (void)Binding::eval_store(v[r] * q.inv, b, p, coord);
             }
         }
     }
@@ -222,11 +155,11 @@ struct Fwht256BlockEncoder {
     }
 };
 
-/// Round-to-nearest-even symmetric INT8 block-256 store (matches served `StoreQuantI8` RNE math).
+/// Round-to-nearest-even symmetric INT8 block-256 store (shares `qs_fwht::quant_i8_elem` with MOE-11).
 struct QuantI8Block256Store {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(float scaled, QS_CONST_REF(CtxT) ctx) {
-        const qs_i8 q8 = qs_round_rne_clamp_i8(scaled);
+        const qs_i8 q8 = qs_fwht::quant_i8_elem(scaled);
         ctx.qs__op_out_i8[ctx.col_idx] = q8;
         return q8;
     }

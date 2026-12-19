@@ -332,40 +332,9 @@ struct Hint8RotateCore {
         float v[RR];
 #pragma clang loop unroll(full)
         for (int r = 0; r < RR; ++r) {
-            const ulong idx = ulong(k0 + r);
-            ulong z = idx + 0x9E3779B97F4A7C15ul;
-            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
-            z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
-            z = z ^ (z >> 31);
-            const float sgn = (z & 1ul) == 0ul ? 1.0f : -1.0f;
-            v[r] = float(x_row[size_t(k0 + r)]) * sgn;
+            v[r] = float(x_row[size_t(k0 + r)]) * qs_fwht::splitmix64_sign(ulong(k0 + r));
         }
-
-#pragma clang loop unroll(full)
-        for (int bit = 1; bit < H_BLK; bit <<= 1) {
-            if (bit < RR) {
-#pragma clang loop unroll(full)
-                for (int r = 0; r < RR; ++r) {
-                    if ((r & bit) == 0) {
-                        const float p_val = v[r];
-                        const float q2 = v[r + bit];
-                        v[r] = p_val + q2;
-                        v[r + bit] = p_val - q2;
-                    }
-                }
-            } else {
-                const ushort lb = ushort(bit / RR);
-#pragma clang loop unroll(full)
-                for (int r = 0; r < RR; ++r) {
-                    const float o = simd_shuffle_xor(v[r], lb);
-                    v[r] = (lane & lb) != 0 ? o - v[r] : v[r] + o;
-                }
-            }
-        }
-
-        const float c = 0.0625f; // 1.0f / sqrt(256.0f)
-#pragma clang loop unroll(full)
-        for (int r = 0; r < RR; ++r) v[r] *= c;
+        qs_fwht::fwht256_in_reg(v, lane);
 
 #pragma clang loop unroll(full)
         for (int r = 0; r < RR; r += 2) {

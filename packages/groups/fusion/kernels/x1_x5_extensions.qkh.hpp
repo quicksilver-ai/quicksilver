@@ -145,7 +145,7 @@ struct RowPrepassMapCore {
         }
         QS_BARRIER_TG();
 
-        // Fixed 8-lane binary tree reduction matching production `qs_llm_rmsnorm_residual_bf16`.
+        // Fixed 8-lane binary tree reduction across the 8 logical 32-lane sub-groups (256 threads).
         if (sg32 == 0u) {
             const float v = (lane32 < 8u) ? sm_warp[lane32] : 0.0f;
             const float total_ss = qs_simd32_sum_precise(v);

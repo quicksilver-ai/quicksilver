@@ -8617,9 +8617,10 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    // 1. X1: Declared SplitMix64 sign + single-owner FWHT-256 + in-block absmax (`out_scales`) + RNE int8 store (2 blocks = 512 elems).
+    // 1. X1: Declared SplitMix64 sign + single-owner FWHT-256 + served absmax scale (`inv = 1/sv`, qNaN on non-finite) + RNE int8 store.
     {
-        const n: usize = 512;
+        const n_blocks: usize = 3; // blocks 0-1 finite; block 2 has +Inf to prove served non-finite qNaN scale policy.
+        const n: usize = n_blocks * 256;
         const floor_s: f32 = 1e-6;
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.x1_fwht256_quant_i8_metal_fn,
@@ -8628,18 +8629,22 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         });
         var bx = try qs.Buffer.alloc(ctx.dev, n * 2);
         defer bx.deinit();
-        var bs = try qs.Buffer.alloc(ctx.dev, 2 * 4);
+        var bs = try qs.Buffer.alloc(ctx.dev, n_blocks * 4);
         defer bs.deinit();
         var bo = try qs.Buffer.alloc(ctx.dev, n);
         defer bo.deinit();
 
         const x_h = bx.sliceAs(u16, n).?;
-        var ref_f32: [n]f32 = undefined;
-        for (0..n) |i| {
+        var ref_f32: [2 * 256]f32 = undefined;
+        for (0..2 * 256) |i| {
             const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.25;
             x_h[i] = qs.f32ToBf16(v);
             ref_f32[i] = qs.bf16ToF32(x_h[i]);
         }
+        // Block 2: finite elements except one +Inf (bf16 0x7F80) -> served policy must emit qNaN scale.
+        for (2 * 256..n) |i| x_h[i] = qs.f32ToBf16(1.0);
+        x_h[2 * 256 + 137] = 0x7F80;
+
         var ref_ctx: kg_fusion.tree.CpuRefContext = .{
             .trace = null,
             .allocator = null,
@@ -8653,9 +8658,8 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         try kg_fusion.tree.runComposedCpuRef(g.graph_x1_fwht256_quant_i8, &ref_ctx);
 
         // Zero output scale buffer before GPU launch to prove the kernel computes & writes `out_scales`.
-        const s_h = bs.sliceAs(f32, 2).?;
-        s_h[0] = 0.0;
-        s_h[1] = 0.0;
+        const s_h = bs.sliceAs(f32, n_blocks).?;
+        for (s_h) |*sv_slot| sv_slot.* = 0.0;
 
         const p: g.X1Fwht256QuantI8Params = .{ .total_elems = n, .floor_s = floor_s };
         var cb = try ctx.beginCommandBuffer(true);
@@ -8665,19 +8669,20 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         try enc.setBuffer(bx.raw, 0, 1);
         try enc.setBuffer(bo.raw, 0, 2);
         try enc.setValue(g.X1Fwht256QuantI8Params, &p, 3);
-        try enc.dispatchThreadgroups(.{ 2, 1, 1 }, .{ 32, 1, 1 });
+        try enc.dispatchThreadgroups(.{ n_blocks, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        // Check BOTH GPU-computed `out_scales` and RNE `out_i8` bit-for-bit against CPU reference.
+        // Check BOTH GPU-computed `out_scales` and served `inv = 1/sv`, `clamp(rint(v * inv), -127, 127)` bit-for-bit.
         const o_h = bo.sliceAs(i8, n).?;
         for (0..2) |b| {
             var amax: f32 = 0.0;
             for (0..256) |j| amax = @max(amax, @abs(ref_f32[b * 256 + j]));
             const want_s: f32 = @max(amax / 127.0, floor_s);
+            const inv: f32 = 1.0 / want_s;
             try std.testing.expectEqual(@as(u32, @bitCast(want_s)), @as(u32, @bitCast(s_h[b])));
             for (0..256) |j| {
-                const scaled = ref_f32[b * 256 + j] / want_s;
+                const scaled = ref_f32[b * 256 + j] * inv;
                 const lower = @floor(scaled);
                 const frac = scaled - lower;
                 const base_i: i32 = @intFromFloat(lower);
@@ -8686,6 +8691,8 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
                 try std.testing.expectEqual(want_q, o_h[b * 256 + j]);
             }
         }
+        // Block 2 non-finite row must produce qNaN scale (`0x7fc00000`).
+        try std.testing.expect(std.math.isNan(s_h[2]));
     }
 
     // 2. X2: O(row_len) 256-thread (8x32) warp-tree RMSNorm prepass on wide rows (4 rows x 2048 cols).

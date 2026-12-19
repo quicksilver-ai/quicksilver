@@ -706,6 +706,158 @@ QS_FUNC QS_FORCEINLINE qs_i8 qs_round_rne_clamp_i8(float v) {
     return (qs_i8)((int)r);
 }
 
+// Single-owner SplitMix64 sign + orthonormal H256 FWHT + served Block-256 INT8 quantization tail.
+namespace qs_fwht {
+
+QS_FUNC QS_FORCEINLINE qs_u64 splitmix64_bit(qs_u64 k_global) {
+    qs_u64 z = k_global + 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z = z ^ (z >> 31);
+    return z & 1ull;
+}
+
+QS_FUNC QS_FORCEINLINE float splitmix64_sign(qs_u64 k_global) {
+    return (splitmix64_bit(k_global) == 0ull) ? 1.0f : -1.0f;
+}
+
+QS_FUNC QS_FORCEINLINE qs_u32 splitmix_sign_mask8(qs_u64 k0) {
+    qs_u32 mask = 0u;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (qs_u32 r = 0u; r < 8u; ++r) {
+        if (splitmix64_bit(k0 + (qs_u64)r) != 0ull) mask |= (1u << r);
+    }
+    return mask;
+}
+
+#if defined(__METAL_VERSION__)
+QS_FUNC QS_FORCEINLINE void fwht256_in_reg(thread float (&v)[8], qs_u32 lane) {
+#else
+QS_FUNC QS_FORCEINLINE void fwht256_in_reg(float (&v)[8], qs_u32 lane) {
+#endif
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (int bit = 1; bit < 256; bit <<= 1) {
+        if (bit < 8) {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+            for (int r = 0; r < 8; ++r) {
+                if ((r & bit) == 0) {
+                    const float p0 = v[r];
+                    const float q0 = v[r + bit];
+                    v[r] = p0 + q0;
+                    v[r + bit] = p0 - q0;
+                }
+            }
+        } else {
+            const qs_u32 lb = (qs_u32)(bit / 8);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+            for (int r = 0; r < 8; ++r) {
+                const float o = QS_SHFL_XOR_F32(v[r], lb);
+                v[r] = ((lane & lb) != 0u) ? (o - v[r]) : (v[r] + o);
+            }
+        }
+    }
+#if defined(__METAL_VERSION__)
+    const float inv_s256 = as_type<float>(0x3D800000u);
+#else
+    const float inv_s256 = 0.0625f;
+#endif
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (int r = 0; r < 8; ++r) {
+        v[r] *= inv_s256;
+    }
+}
+
+QS_FUNC QS_FORCEINLINE float qnan_f32() {
+#if defined(__METAL_VERSION__)
+    return as_type<float>(0x7fc00000u);
+#else
+    union { qs_u32 u; float f; } c;
+    c.u = 0x7fc00000u;
+    return c.f;
+#endif
+}
+
+QS_FUNC QS_FORCEINLINE bool isfinite_f32(float x) {
+#if defined(__METAL_VERSION__)
+    return metal::isfinite(x);
+#else
+    union { float f; qs_u32 u; } c;
+    c.f = x;
+    return (c.u & 0x7f800000u) != 0x7f800000u;
+#endif
+}
+
+QS_FUNC QS_FORCEINLINE float precise_div_f32(float a, float b) {
+#if defined(__METAL_VERSION__)
+    return metal::precise::divide(a, b);
+#else
+    return a / b;
+#endif
+}
+
+struct Block256QuantScale {
+    float sv;
+    float inv;
+};
+
+#if defined(__METAL_VERSION__)
+QS_FUNC QS_FORCEINLINE Block256QuantScale block256_quant_scale(
+    const thread float (&v)[8],
+    float floor_s,
+    bool force_qnan
+) {
+    float t = 0.0f;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) t = metal::max(t, metal::abs(v[r]));
+    const float a = simd_max(t);
+    const float sv = force_qnan ? qnan_f32() : metal::max(metal::precise::divide(a, 127.0f), floor_s);
+    const float inv = metal::precise::divide(1.0f, sv);
+    Block256QuantScale out;
+    out.sv = sv;
+    out.inv = inv;
+    return out;
+}
+#else
+QS_FUNC QS_FORCEINLINE Block256QuantScale block256_quant_scale(
+    const float (&v)[8],
+    float floor_s,
+    bool force_qnan
+) {
+    float t = 0.0f;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (int r = 0; r < 8; ++r) t = qs_fmax(t, qs_fabs(v[r]));
+    const float a = qs_simd32_max_precise(t);
+    const float sv = force_qnan ? qnan_f32() : qs_fmax(precise_div_f32(a, 127.0f), floor_s);
+    const float inv = precise_div_f32(1.0f, sv);
+    Block256QuantScale out;
+    out.sv = sv;
+    out.inv = inv;
+    return out;
+}
+#endif
+
+QS_FUNC QS_FORCEINLINE qs_i8 quant_i8_elem(float x) {
+#if defined(__METAL_VERSION__)
+    return (qs_i8)(metal::clamp(metal::rint(x), -127.0f, 127.0f));
+#else
+    return qs_round_rne_clamp_i8(x);
+#endif
+}
+
+} // namespace qs_fwht
+
 // Locked #181/#111/#223 5-slot StorageRefs loader parameter block with per-slot expert/row strides.
 struct QsLoaderParams {
     QS_GLOBAL_CONST_PTR(qs_u8) data;
