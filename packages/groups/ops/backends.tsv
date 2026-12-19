@@ -6,3 +6,5 @@ kernels/qs_ops_copy.qk.hpp	metal	precise
 kernels/qs_ops_layout.qk.hpp	metal	precise
 kernels/qs_ops_norm_reduce.qk.hpp	metal	precise
 kernels/qs_ops_matmul_mlx.qk.hpp	metal	precise
+kernels/qs_ops_matmul.qk.hpp	metal	precise
+kernels/qs_ops_sdpa.qk.hpp	metal	precise

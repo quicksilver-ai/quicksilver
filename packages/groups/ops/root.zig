@@ -5,6 +5,8 @@ pub const COPY_MSL: []const u8 = @embedFile("kernels/qs_ops_copy.qk.hpp");
 pub const LAYOUT_MSL: []const u8 = @embedFile("kernels/qs_ops_layout.qk.hpp");
 pub const NORM_REDUCE_MSL: []const u8 = @embedFile("kernels/qs_ops_norm_reduce.qk.hpp");
 pub const MATMUL_MLX_MSL: []const u8 = @embedFile("kernels/qs_ops_matmul_mlx.qk.hpp");
+pub const MATMUL_MSL: []const u8 = @embedFile("kernels/qs_ops_matmul.qk.hpp");
+pub const SDPA_MSL: []const u8 = @embedFile("kernels/qs_ops_sdpa.qk.hpp");
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 
@@ -131,4 +133,29 @@ pub const MATMUL_MLX_ENTRIES = [_][:0]const u8{
     "qs_bf16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4",
     "qs_q4_g64_mlx_qmv_fast_bf16",
     "qs_q4_g64_mlx_qmv_wide_bf16",
+};
+
+pub const MATMUL_ENTRIES = [_][:0]const u8{
+    "qs_bf16_gemm_nt",
+    "qs_bf16_gemm_nt_bm8",
+    "qs_bf16_gemm_nt_small_n_bm8",
+    "qs_bf16_gemm_nn",
+    "qs_bf16_gemm_nn_bm8",
+    "qs_bf16_gemm_nn_small_n_bm8",
+    "qs_bf16_gemv_n1",
+    "qs_q4_g64_gemm_bf16",
+    "qs_q4_g64_gemm_bm4_bf16",
+    "qs_q4_g64_gemm_bm8_bf16",
+    "qs_q2_g64_gemm_bm4_bf16",
+    "qs_q2_g64_gemm_bm8_bf16",
+    "qs_bf16_gemm_nn_tiled",
+};
+
+pub const SDPA_ENTRIES = [_][:0]const u8{
+    "qs_dense_sdpa_mlx_bf16",
+    "qs_dense_sdpa_mlx_2pass_1_bf16",
+    "qs_dense_sdpa_mlx_2pass_2_bf16",
+    "qs_dense_sdpa_splitk_bf16",
+    "qs_dense_sdpa_merge_bf16",
+    "qs_flash_sdpa_prefill_portable_bf16",
 };

@@ -5322,7 +5322,7 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const metallib = qs.backend.metal.precompiledMetallibBytes("qs_ops.metal") orelse {
+    const metallib = qs.backend.metal.precompiledMetallibBytes("qs_mlx_nax_qmm.metal") orelse {
         return error.MissingPrecompiledMetallib;
     };
     try std.testing.expect(std.mem.startsWith(u8, metallib, "MTLB"));
@@ -5337,84 +5337,43 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
 
     // Compile strictly from raw prebuilt `.metallib` bytes (no `.msl_source`), dispatch, and check output.
     const bundle: qs.KernelBundle = .{
-        .fn_name_z = "qs_dense_sdpa_mlx_bf16",
+        .fn_name_z = "qs_mlx_bf16_copy",
         .metallib_binary = metallib,
         .math_mode = .fast,
     };
     var pipe = try ctx.dev.compileBundle(bundle);
     defer pipe.deinit();
 
-    const SdpaParams = extern struct {
-        B: u32,
-        HQ: u32,
-        HKV: u32,
-        SQ: u32,
-        SK: u32,
-        D: u32,
-        causal_offset: u32,
-        is_causal: u32,
-        scale: f32,
-        n_splits: u32,
-        k_sb: u64,
-        k_sh: u64,
-        k_ss: u64,
-        v_sb: u64,
-        v_sh: u64,
-        v_ss: u64,
+    const CopyParams = extern struct {
+        count: u64,
     };
     var arena = try ctx.createArena(1024 * 1024);
     defer arena.deinit();
 
-    const q = try arena.allocTensor(&.{ 1, 1, 1, 4 }, .bfloat16);
-    const k = try arena.allocTensor(&.{ 1, 1, 1, 4 }, .bfloat16);
-    const v = try arena.allocTensor(&.{ 1, 1, 1, 4 }, .bfloat16);
-    const out = try arena.allocTensor(&.{ 1, 1, 1, 4 }, .bfloat16);
+    const n: usize = 8;
+    const src = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
+    const dst = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
 
-    // Single key (SK=1): softmax weight is exactly 1.0, so O == V bit-for-bit.
-    const q_s = q.hostSlice(u16).?;
-    const k_s = k.hostSlice(u16).?;
-    const v_s = v.hostSlice(u16).?;
-    const expected_bf16 = [_]u16{ 0x3f80, 0x4000, 0xc040, 0x3f00 }; // 1.0, 2.0, -3.0, 0.5
-    @memset(q_s, 0x3f80);
-    @memset(k_s, 0x3f80);
-    @memcpy(v_s, &expected_bf16);
-    @memset(out.hostSlice(u16).?, 0xdead);
+    const expected_bf16 = [_]u16{ 0x3f80, 0x4000, 0xc040, 0x3f00, 0x0000, 0x8000, 0x7f80, 0x4120 };
+    @memcpy(src.hostSlice(u16).?, &expected_bf16);
+    @memset(dst.hostSlice(u16).?, 0xdead);
 
-    const params: SdpaParams = .{
-        .B = 1,
-        .HQ = 1,
-        .HKV = 1,
-        .SQ = 1,
-        .SK = 1,
-        .D = 4,
-        .causal_offset = 0,
-        .is_causal = 0,
-        .scale = 1.0,
-        .n_splits = 1,
-        .k_sb = 4,
-        .k_sh = 4,
-        .k_ss = 4,
-        .v_sb = 4,
-        .v_sh = 4,
-        .v_ss = 4,
-    };
+    const params: CopyParams = .{ .count = n };
 
     const tt = qs.op_contract.mintTestTicket();
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
     try enc.bindPipeline(tt, pipe);
-    try enc.setTensorReadOnly(q, 0);
-    try enc.setTensorReadOnly(k, 1);
-    try enc.setTensorReadOnly(v, 2);
-    try enc.setTensor(out, 3);
-    try enc.setValue(SdpaParams, &params, 4);
-    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(CopyParams, &params, 2);
+    try enc.launchThreads(tt, .{ @intCast(n), 1, 1 }, .{ @intCast(n), 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
-    const out_s = out.hostSlice(u16).?;
+    const dst_s = dst.hostSlice(u16).?;
     for (expected_bf16, 0..) |exp, i| {
-        try std.testing.expectEqual(exp, out_s[i]);
+        try std.testing.expectEqual(exp, dst_s[i]);
     }
 }
 

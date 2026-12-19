@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Headless conformance tests for `quickgroup-ops`:
-//! - Every declared entry exists in its single-owner `.qk.hpp` unit and is absent from `src/metal/qs_ops.metal`.
+//! - Every declared entry exists in its single-owner `.qk.hpp` unit with zero duplicates.
+//! - Legacy `src/metal/qs_ops.metal` has been retired (`OPS_MSL` removed from `qs.ops`).
 //! - `backends.tsv` declares each unit as Metal-only `.precise`.
 
 const std = @import("std");
@@ -14,12 +15,15 @@ fn hasKernelDef(msl: []const u8, entry: []const u8, buf: []u8) !bool {
     return std.mem.indexOf(u8, msl, inst) != null;
 }
 
-test "quickgroup-ops: unit entries are unique, present in unit MSL, and removed from legacy OPS_MSL" {
+test "quickgroup-ops: all 132 unit entries are unique, present in unit MSL, and legacy OPS_MSL is retired" {
+    try std.testing.expect(!@hasDecl(qs.ops, "OPS_MSL"));
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.PACKAGE_MANIFEST, "name: quickgroup-ops") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_copy.qk.hpp\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_layout.qk.hpp\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_norm_reduce.qk.hpp\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_matmul_mlx.qk.hpp\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_matmul.qk.hpp\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_sdpa.qk.hpp\tmetal\tprecise") != null);
 
     const Unit = struct {
         msl: []const u8,
@@ -30,6 +34,8 @@ test "quickgroup-ops: unit entries are unique, present in unit MSL, and removed 
         .{ .msl = kg_ops.LAYOUT_MSL, .entries = &kg_ops.LAYOUT_ENTRIES },
         .{ .msl = kg_ops.NORM_REDUCE_MSL, .entries = &kg_ops.NORM_REDUCE_ENTRIES },
         .{ .msl = kg_ops.MATMUL_MLX_MSL, .entries = &kg_ops.MATMUL_MLX_ENTRIES },
+        .{ .msl = kg_ops.MATMUL_MSL, .entries = &kg_ops.MATMUL_ENTRIES },
+        .{ .msl = kg_ops.SDPA_MSL, .entries = &kg_ops.SDPA_ENTRIES },
     };
 
     var seen = std.StringHashMap(void).init(std.testing.allocator);
@@ -40,7 +46,7 @@ test "quickgroup-ops: unit entries are unique, present in unit MSL, and removed 
             const gop = try seen.getOrPut(entry);
             try std.testing.expect(!gop.found_existing);
             try std.testing.expect(try hasKernelDef(u.msl, entry, &buf));
-            try std.testing.expect(!(try hasKernelDef(qs.ops.OPS_MSL, entry, &buf)));
         }
     }
+    try std.testing.expectEqual(@as(usize, 132), seen.count());
 }
