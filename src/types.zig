@@ -52,6 +52,9 @@ pub const MathMode = enum(c_int) {
     fast = 0,
     precise = 1,
     relaxed = 2,
+    /// Metal-only: `MTLMathModeSafe` with FP contraction ON (matching Stock MLX).
+    /// Value `2` (`relaxed`) is never reused to preserve ABI refusal compatibility.
+    mlx_safe = 3,
 };
 
 /// Reduction-order policy for deterministic kernels:

@@ -134,6 +134,7 @@ pub const Device = struct {
             .raw = ck.raw,
             .max_tg_threads = ck.max_threads_per_block,
             .simd_width = ck.warp_size,
+            .math_mode = math_mode,
         };
     }
 
@@ -207,6 +208,7 @@ pub const Pipeline = struct {
     raw: *anyopaque,
     max_tg_threads: u32,
     simd_width: u32,
+    math_mode: MathMode,
 
     pub fn deinit(self: *Pipeline) void {
         self.vt.kernelRelease(self.raw);

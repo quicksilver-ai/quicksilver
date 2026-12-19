@@ -920,45 +920,78 @@ pub const AotMatrixEntry = struct {
     graph: tree.Graph,
     math_order: c.MathOrder,
     backend: c.BackendKind,
+    group: c.KernelGroup,
 };
 
 /// Graphs with complete portable device core + hook `.qkh.hpp` implementations emitted by
 /// `qs-fusion-gen --device-msl` into the build-time generated `qs_fusion_generated` module.
 pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
-    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal },
-    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal },
-    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal },
+    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
 /// OpContract unfused output dtypes and verdict-ledger parity evidence).
 /// `qs-fusion-gen --all` consumes this table directly to emit all headers and `all_matrix_headers.hpp`.
 pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
-    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .metal },
-    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .cuda },
-    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .hip },
-    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .rdna4_hsa },
-    .{ .graph = graph_map_hint8_to_bf16, .math_order = .fast_lossless, .backend = .metal },
-    .{ .graph = graph_map_hint8_to_bf16, .math_order = .fast_lossless, .backend = .cuda },
-    .{ .graph = graph_linear_rms_scale, .math_order = .fast_lossless, .backend = .metal },
-    .{ .graph = graph_linear_rms_scale, .math_order = .fast_lossless, .backend = .cuda },
-    .{ .graph = graph_linear_down_residual, .math_order = .fast_lossless, .backend = .metal },
-    .{ .graph = graph_linear_down_residual, .math_order = .fast_lossless, .backend = .rdna4_hsa },
-    .{ .graph = graph_rope_append_kv, .math_order = .fast_lossless, .backend = .metal },
-    .{ .graph = graph_rope_append_kv, .math_order = .fast_lossless, .backend = .hip },
-    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal },
-    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .cuda },
-    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal },
-    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .cuda },
-    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal },
-    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .cuda },
+    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .hip, .group = .smoke },
+    .{ .graph = graph_down_proj_hint8_residual, .math_order = .fast_lossless, .backend = .rdna4_hsa, .group = .smoke },
+    .{ .graph = graph_map_hint8_to_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_map_hint8_to_bf16, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_linear_rms_scale, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_linear_rms_scale, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_linear_down_residual, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_linear_down_residual, .math_order = .fast_lossless, .backend = .rdna4_hsa, .group = .smoke },
+    .{ .graph = graph_rope_append_kv, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_rope_append_kv, .math_order = .fast_lossless, .backend = .hip, .group = .smoke },
+    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
 };
 
-// Comptime proof that every Phase 1 AOT matrix entry satisfies all Phase 1 rules & backend availability.
+pub fn graphRootId(graph: tree.Graph) []const u8 {
+    return switch (graph) {
+        .single => |r| r.id(),
+    };
+}
+
+/// Comptime lookup of a device graph's `KernelGroup` by graph root ID (single source of truth).
+pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
+    inline for (DEVICE_SMOKE_GRAPHS) |entry| {
+        if (comptime std.mem.eql(u8, graphRootId(entry.graph), root_id)) {
+            return entry.group;
+        }
+    }
+    @compileError("graph root id not found in DEVICE_SMOKE_GRAPHS: " ++ root_id);
+}
+
+// Comptime proof that every Phase 1 AOT matrix entry satisfies all Phase 1 rules & backend
+// availability, and that every DEVICE_SMOKE_GRAPHS entry agrees on `.group` with PHASE1_AOT_MATRIX.
 comptime {
     @setEvalBranchQuota(200_000);
     for (PHASE1_AOT_MATRIX) |entry| {
         _ = tree.assertValidGraph(entry.graph, entry.math_order, entry.backend);
+    }
+    for (DEVICE_SMOKE_GRAPHS) |dev_entry| {
+        const dev_id = graphRootId(dev_entry.graph);
+        var found = false;
+        for (PHASE1_AOT_MATRIX) |aot_entry| {
+            if (std.mem.eql(u8, graphRootId(aot_entry.graph), dev_id) and aot_entry.backend == dev_entry.backend) {
+                if (aot_entry.group != dev_entry.group) {
+                    @compileError("KernelGroup mismatch between DEVICE_SMOKE_GRAPHS and PHASE1_AOT_MATRIX for " ++ dev_id);
+                }
+                found = true;
+            }
+        }
+        if (!found) {
+            @compileError("DEVICE_SMOKE_GRAPHS entry missing from PHASE1_AOT_MATRIX: " ++ dev_id);
+        }
     }
 }
 

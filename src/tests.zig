@@ -206,6 +206,7 @@ test "replay: command recording, inline bytes pool, and patch slot bounds" {
         .raw = @ptrFromInt(0x1234),
         .max_tg_threads = 1024,
         .simd_width = 32,
+        .math_mode = .fast,
     };
     var b = g.beginCmd();
     try b.bindBuffer(0, @ptrFromInt(0x2000), 512);
@@ -260,7 +261,7 @@ test "backend: HAL VTable selection and KernelBundle multi-target routing" {
 
     // Verify NVRTC and HIPRTC strict precise-mode flags disable FMA contraction, denormal flush,
     // and enforce QS_REQUIRE_PRECISE (preventing silent QS_FAST_MATH in precise compiles).
-    const cuda_precise = qs.backend.cuda.nvrtcCompileFlags(.precise);
+    const cuda_precise = try qs.backend.cuda.nvrtcCompileFlags(.precise);
     try std.testing.expectEqual(@as(usize, 5), cuda_precise.len);
     try std.testing.expectEqualStrings("--fmad=false", std.mem.span(cuda_precise[0]));
     try std.testing.expectEqualStrings("--prec-div=true", std.mem.span(cuda_precise[1]));
@@ -268,9 +269,35 @@ test "backend: HAL VTable selection and KernelBundle multi-target routing" {
     try std.testing.expectEqualStrings("--ftz=false", std.mem.span(cuda_precise[3]));
     try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", std.mem.span(cuda_precise[4]));
 
-    const cuda_fast = qs.backend.cuda.nvrtcCompileFlags(.fast);
+    const cuda_fast = try qs.backend.cuda.nvrtcCompileFlags(.fast);
     try std.testing.expectEqual(@as(usize, 2), cuda_fast.len);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", std.mem.span(cuda_fast[1]));
+
+    // `.mlx_safe` (= 3, never reusing `relaxed` = 2) is Metal-only and fails closed on non-Metal and prebuilt binaries.
+    try std.testing.expectEqual(@as(c_int, 2), @intFromEnum(qs.types.MathMode.relaxed));
+    try std.testing.expectEqual(@as(c_int, 3), @intFromEnum(qs.types.MathMode.mlx_safe));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.cuda.nvrtcCompileFlags(.mlx_safe));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.cuda.vtable.kernelCompile(@ptrFromInt(0x1000), .cuda_c, "x", "k", .mlx_safe));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.cuda.vtable.kernelCompile(@ptrFromInt(0x1000), .ptx, "x", "k", .mlx_safe));
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, qs.backend.metal.vtable.kernelCompile(@ptrFromInt(0x1000), .metallib, "MTLB", "k", .mlx_safe));
+    const mlx_safe_cuda_bundle: qs.KernelBundle = .{ .fn_name_z = "k", .cuda_source = "extern \"C\" __global__ void k() {}", .math_mode = .mlx_safe };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, mlx_safe_cuda_bundle.preflight(.cuda));
+    const mlx_safe_hip_bundle: qs.KernelBundle = .{ .fn_name_z = "k", .hip_source = "extern \"C\" __global__ void k() {}", .math_mode = .mlx_safe };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, mlx_safe_hip_bundle.preflight(.hip));
+    const mlx_safe_rdna4_bundle: qs.KernelBundle = .{ .fn_name_z = "k", .hsaco_binary = "ELF", .math_mode = .mlx_safe };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, mlx_safe_rdna4_bundle.preflight(.rdna4_hsa));
+    const mlx_safe_prebuilt_bundle: qs.KernelBundle = .{ .fn_name_z = "k", .metallib_binary = "MTLB", .math_mode = .mlx_safe };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, mlx_safe_prebuilt_bundle.preflight(.metal));
+
+    // PipelineCache keys stay distinct across `.fast`, `.precise`, and `.mlx_safe`.
+    const k_fast = qs.PipelineCache.hashKey(.metal, .msl, "src", "fn", .fast);
+    const k_prec = qs.PipelineCache.hashKey(.metal, .msl, "src", "fn", .precise);
+    const k_safe = qs.PipelineCache.hashKey(.metal, .msl, "src", "fn", .mlx_safe);
+    try std.testing.expect(k_safe != k_fast and k_safe != k_prec and k_prec != k_fast);
+    const ks_fast = qs.PipelineCache.hashStaticKey(.metal, .msl, "src", "fn", .fast);
+    const ks_prec = qs.PipelineCache.hashStaticKey(.metal, .msl, "src", "fn", .precise);
+    const ks_safe = qs.PipelineCache.hashStaticKey(.metal, .msl, "src", "fn", .mlx_safe);
+    try std.testing.expect(ks_safe != ks_fast and ks_safe != ks_prec and ks_prec != ks_fast);
 
     // HIP runtime source compilation is unsupported and refused at preflight (AOT HSACO only).
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.hip.preflightCompile(.hip_c));
@@ -3334,7 +3361,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
     _ = try qs.device.latchEagerV2FromEnv();
     const stream: qs.Stream = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x200) };
     const ev: qs.Event = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x500), .owned = false };
-    const pso: qs.Pipeline = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x400), .max_tg_threads = 1024, .simd_width = 32 };
+    const pso: qs.Pipeline = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x400), .max_tg_threads = 1024, .simd_width = 32, .math_mode = .fast };
     const dummy_buf: *anyopaque = @ptrFromInt(0x300);
     var scalar: u32 = 7;
     const dummy_tensor = qs.Tensor{
@@ -3946,7 +3973,7 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         var fake_pso_val: u8 = 0;
         var fake_buf_val: u8 = 0;
         var fake_stream_val: u8 = 0;
-        const pso: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&fake_pso_val), .max_tg_threads = 256, .simd_width = 32 };
+        const pso: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&fake_pso_val), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
         var cmd_b = graph.beginCmd();
         try cmd_b.bindBuffer(0, @ptrCast(&fake_buf_val), 0);
         try cmd_b.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, false, false);
@@ -4039,8 +4066,8 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     var pso_a_raw: u8 = 0;
     var pso_b_raw: u8 = 0;
     var stream_raw: u8 = 0;
-    const pso_a: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_a_raw), .max_tg_threads = 256, .simd_width = 32 };
-    const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32 };
+    const pso_a: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_a_raw), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
+    const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&stream_raw) };
 
     // Exercises the active process `QS_EAGER_V2` mode (`=0` baseline vs `=1` eager) in `quicksilver-test`;

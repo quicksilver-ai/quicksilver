@@ -429,7 +429,7 @@ fn kernelCompile(
             );
         },
         .metallib => blk: {
-            if (math_mode == .precise) return Error.PipelineCompileFailed;
+            if (math_mode == .precise or math_mode == .mlx_safe) return Error.PipelineCompileFailed;
             break :blk c.qs_pipeline_compile_metallib(
                 dev,
                 source.ptr,

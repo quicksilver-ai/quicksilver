@@ -1090,3 +1090,55 @@ test "fusion: emitRootHeaderBody, collectUniqueHeaders, and emitDeviceKernelBody
         codegen.emitDeviceKernelBody(std.testing.allocator, root, big_abi, .fast_lossless, .metal),
     );
 }
+
+test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across BOTH matrices (no name heuristic)" {
+    // Single-owner groupMathMode table.
+    try std.testing.expectEqual(@as(?contract.MathMode, null), contract.groupMathMode(.smoke));
+    try std.testing.expectEqual(@as(?contract.MathMode, .mlx_safe), contract.groupMathMode(.qwen4));
+
+    // Global MathOrder default unchanged (D5/MM-2 owns any global fast_lossless flip).
+    try std.testing.expectEqual(contract.MathMode.fast, contract.pipelineMathMode(.fast_lossless, .smoke));
+    try std.testing.expectEqual(contract.MathMode.precise, contract.pipelineMathMode(.mlx, .smoke));
+    try std.testing.expectEqual(contract.MathMode.mlx_safe, contract.pipelineMathMode(.fast_lossless, .qwen4));
+    try std.testing.expectEqual(contract.MathMode.mlx_safe, contract.pipelineMathMode(.mlx, .qwen4));
+
+    // Single-owner graphGroup lookup for every device smoke entry.
+    try std.testing.expectEqual(contract.KernelGroup.smoke, graphs.graphGroup("smoke_map_identity"));
+    try std.testing.expectEqual(contract.KernelGroup.smoke, graphs.graphGroup("smoke_map_scaled"));
+    try std.testing.expectEqual(contract.KernelGroup.smoke, graphs.graphGroup("smoke_rope_empty"));
+
+    // Iterate BOTH DEVICE_SMOKE_GRAPHS and PHASE1_AOT_MATRIX with zero name heuristic.
+    var dev_qwen4: usize = 0;
+    var dev_smoke: usize = 0;
+    inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+        const mode = contract.pipelineMathMode(entry.math_order, entry.group);
+        const want = contract.groupMathMode(entry.group) orelse switch (entry.math_order) {
+            .fast_lossless => contract.MathMode.fast,
+            .mlx => contract.MathMode.precise,
+        };
+        try std.testing.expectEqual(want, mode);
+        switch (entry.group) {
+            .qwen4 => dev_qwen4 += 1,
+            .smoke => dev_smoke += 1,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 3), dev_smoke);
+
+    var aot_qwen4: usize = 0;
+    var aot_smoke: usize = 0;
+    inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
+        const mode = contract.pipelineMathMode(entry.math_order, entry.group);
+        const want = contract.groupMathMode(entry.group) orelse switch (entry.math_order) {
+            .fast_lossless => contract.MathMode.fast,
+            .mlx => contract.MathMode.precise,
+        };
+        try std.testing.expectEqual(want, mode);
+        switch (entry.group) {
+            .qwen4 => aot_qwen4 += 1,
+            .smoke => aot_smoke += 1,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 18), aot_smoke);
+}

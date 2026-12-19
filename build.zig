@@ -1251,6 +1251,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_host_mod },
         },
     });
     const kg_fusion_zo_exe = b.addExecutable(.{

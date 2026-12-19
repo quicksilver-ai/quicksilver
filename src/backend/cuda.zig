@@ -184,7 +184,7 @@ const Kernel = struct {
         _ = k.d.cu.cuModuleUnload(k.module);
     }
 };
-pub fn nvrtcCompileFlags(mode: types.MathMode) []const [*:0]const u8 {
+pub fn nvrtcCompileFlags(mode: types.MathMode) Error![]const [*:0]const u8 {
     return switch (mode) {
         .precise => &.{
             "--fmad=false",
@@ -198,6 +198,8 @@ pub fn nvrtcCompileFlags(mode: types.MathMode) []const [*:0]const u8 {
             "--use_fast_math",
             "-DQS_FAST_MATH=1",
         },
+        // `.mlx_safe` is Metal-only (MTLMathModeSafe + contraction ON); fail closed on CUDA.
+        .mlx_safe => error.UnsupportedOperation,
     };
 }
 
@@ -233,6 +235,7 @@ fn loadPtxModule(d: *Device, ptx: [*:0]const u8, name: [:0]const u8) Error!hal.C
 }
 
 fn compile(p: H, lang: hal.KernelLanguage, source: []const u8, name: [:0]const u8, mode: types.MathMode) Error!hal.CompiledKernel {
+    if (mode == .mlx_safe) return error.UnsupportedOperation;
     const d = as(Device, p);
     if (lang == .ptx) {
         if (mode == .precise) return error.PipelineCompileFailed;
@@ -254,7 +257,7 @@ fn compile(p: H, lang: hal.KernelLanguage, source: []const u8, name: [:0]const u
     defer _ = rtc.nvrtcDestroyProgram(&prog);
     var buf: [64]u8 = undefined;
     const arch = std.fmt.bufPrintSentinel(&buf,"--gpu-architecture=compute_{d}{d}",.{d.major,d.minor},0) catch return failed;
-    const mode_flags = nvrtcCompileFlags(mode);
+    const mode_flags = try nvrtcCompileFlags(mode);
     var opts: [8][*:0]const u8 = undefined;
     opts[0] = arch.ptr;
     for (mode_flags, 0..) |flag, i| opts[i + 1] = flag;
