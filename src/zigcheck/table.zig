@@ -3219,20 +3219,6 @@ pub const rows = [_]Row{
                 .remover = "none: build audit tool outside quickpack",
             },
             .{
-                .site = .{ .path = "src/op_contract/neg_check.zig", .decl = "runExpectCompileFail" },
-                .name = "argv",
-                .count = 1,
-                .reason = "op-contract negative compile-check tool invokes zig compiler",
-                .remover = "none: build negative-check tool outside quickpack",
-            },
-            .{
-                .site = .{ .path = "src/op_contract/neg_check.zig", .decl = "runWithCore" },
-                .name = "argv",
-                .count = 10,
-                .reason = "op-contract negative compile-check tool constructs zig compiler argv",
-                .remover = "none: build negative-check tool outside quickpack",
-            },
-            .{
                 .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "fork" },
                 .name = "fork",
                 .count = 1,
