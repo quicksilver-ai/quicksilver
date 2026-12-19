@@ -7216,3 +7216,322 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         }
     }
 }
+
+fn compareRow0(ref: []const u16, got: []const u16) struct { diffs: usize, max_ulp: u32, hash: u64 } {
+    var diffs: usize = 0;
+    var max_ulp: u32 = 0;
+    for (ref, got) |r, g| {
+        if (r != g) {
+            diffs += 1;
+            const u = bf16UlpDiff(r, g);
+            if (u > max_ulp) max_ulp = u;
+        }
+    }
+    return .{ .diffs = diffs, .max_ulp = max_ulp, .hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(got)) };
+}
+
+test "gpu: #592 row-invariance probe across M={1,3,4,7,8,12,16}" {
+    defer qs.types.setMathOrder(null);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(512 * 1024 * 1024);
+    defer arena.deinit();
+
+    const dev = ctx.dev;
+    const ms = [_]i32{ 1, 3, 4, 7, 8, 12, 16 };
+    const orders = [_]qs.types.MathOrder{ .fast_lossless, .mlx };
+    var rng: u64 = 0x0592_BA7C_1234_5678;
+
+    std.debug.print(
+        "\n#592_ENV dev={s} nax={} cores={d}\n",
+        .{ dev.info.name(), dev.info.supportsNax(), qs.mlx_nax_qmm.gpuCoreCount(dev) },
+    );
+
+    // ── 1. q4G64GemmWithScratch (with scratch AND without scratch) ────────────
+    const q4_shapes = [_]struct { tag: []const u8, n: i32, k: i32 }{
+        .{ .tag = "N512_K2048", .n = 512, .k = 2048 },
+        .{ .tag = "N2048_K2048", .n = 2048, .k = 2048 },
+        .{ .tag = "N6144_K2048", .n = 6144, .k = 2048 },
+        .{ .tag = "N12288_K2048", .n = 12288, .k = 2048 },
+        .{ .tag = "N256_K256_nonNAX_path", .n = 256, .k = 256 },
+    };
+    for (q4_shapes) |sh| {
+        for ([_]bool{ true, false }) |use_scratch| {
+            for (orders) |ord| {
+                arena.reset();
+                qs.types.setMathOrder(ord);
+                const x_full = try arena.allocTensor(&.{ 16, sh.k }, .bfloat16);
+                const wq = try arena.allocTensor(&.{ sh.n, @divExact(sh.k, 8) }, .uint32);
+                const sc = try arena.allocTensor(&.{ sh.n, @divExact(sh.k, 64) }, .bfloat16);
+                const bi = try arena.allocTensor(&.{ sh.n, @divExact(sh.k, 64) }, .bfloat16);
+                const scratch = try arena.allocTensor(&.{ 64 * 1024 * 1024 }, .uint8);
+                for (x_full.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+                for (wq.hostSlice(u32).?) |*v| v.* = lcgNext(&rng);
+                for (sc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.01, 0.05));
+                for (bi.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.3, 0.3));
+
+                const y_ref = try arena.allocTensor(&.{ 1, sh.n }, .bfloat16);
+                {
+                    const x1 = try x_full.sliceDim0(0, 1);
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    try qs.ops.q4G64GemmWithScratch(dev, &ctx.pipelines, &enc, x1, wq, sc, bi, y_ref, if (use_scratch) scratch else null);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                const ref_row = y_ref.hostSlice(u16).?;
+                const n_u: usize = @intCast(sh.n);
+
+                for (ms) |m| {
+                    const xm = try x_full.sliceDim0(0, @intCast(m));
+                    const ym = try arena.allocTensor(&.{ m, sh.n }, .bfloat16);
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    try qs.ops.q4G64GemmWithScratch(dev, &ctx.pipelines, &enc, xm, wq, sc, bi, ym, if (use_scratch) scratch else null);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                    const cmp = compareRow0(ref_row, ym.hostSlice(u16).?[0..n_u]);
+                    const pd = qs.mlx_nax_qmm.selectDispatchPlanDetails(qs.mlx_nax_qmm.detectDeviceClass(dev), dev.info.supportsNax(), qs.mlx_nax_qmm.int8QmmEnabled(), qs.mlx_nax_qmm.gpuCoreCount(dev), xm.byte_offset, wq.byte_offset, sc.byte_offset, @intCast(m), @intCast(sh.n), @intCast(sh.k), 4);
+                    const sk_bytes = qs.mlx_nax_qmm.scratchBytesNeeded(dev, @intCast(m), @intCast(sh.n), @intCast(sh.k), 4, xm.byte_offset, wq.byte_offset, sc.byte_offset);
+                    std.debug.print(
+                        "ROW_INV op=q4G64 shape={s} scratch={} order={s} M={d:2} diffs={d}/{d} max_ulp={d} h={x:0>16} qmm_plan={s}(sk={d}) need_scratch={d}\n",
+                        .{ sh.tag, use_scratch, @tagName(ord), m, cmp.diffs, n_u, cmp.max_ulp, cmp.hash, @tagName(pd.plan), pd.split_k, sk_bytes },
+                    );
+                }
+            }
+        }
+    }
+
+    // ── 2. q2G64GemmWithScratch (with scratch AND without scratch) ────────────
+    const q2_shapes = [_]struct { tag: []const u8, n: i32, k: i32 }{
+        .{ .tag = "N8192_K2048", .n = 8192, .k = 2048 },
+        .{ .tag = "N248320_K2048", .n = 248320, .k = 2048 },
+        .{ .tag = "N256_K256_nonNAX_path", .n = 256, .k = 256 },
+    };
+    for (q2_shapes) |sh| {
+        for ([_]bool{ true, false }) |use_scratch| {
+            for (orders) |ord| {
+                arena.reset();
+                qs.types.setMathOrder(ord);
+                const x_full = try arena.allocTensor(&.{ 16, sh.k }, .bfloat16);
+                const wq = try arena.allocTensor(&.{ sh.n, @divExact(sh.k, 16) }, .uint32);
+                const sc = try arena.allocTensor(&.{ sh.n, @divExact(sh.k, 64) }, .bfloat16);
+                const bi = try arena.allocTensor(&.{ sh.n, @divExact(sh.k, 64) }, .bfloat16);
+                const scratch = try arena.allocTensor(&.{ 128 * 1024 * 1024 }, .uint8);
+                for (x_full.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+                for (wq.hostSlice(u32).?) |*v| v.* = lcgNext(&rng);
+                for (sc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.01, 0.05));
+                for (bi.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.3, 0.3));
+
+                const y_ref = try arena.allocTensor(&.{ 1, sh.n }, .bfloat16);
+                {
+                    const x1 = try x_full.sliceDim0(0, 1);
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    try qs.ops.q2G64GemmWithScratch(dev, &ctx.pipelines, &enc, x1, wq, sc, bi, y_ref, if (use_scratch) scratch else null);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                const ref_row = y_ref.hostSlice(u16).?;
+                const n_u: usize = @intCast(sh.n);
+
+                for (ms) |m| {
+                    const xm = try x_full.sliceDim0(0, @intCast(m));
+                    const ym = try arena.allocTensor(&.{ m, sh.n }, .bfloat16);
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    try qs.ops.q2G64GemmWithScratch(dev, &ctx.pipelines, &enc, xm, wq, sc, bi, ym, if (use_scratch) scratch else null);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                    const cmp = compareRow0(ref_row, ym.hostSlice(u16).?[0..n_u]);
+                    const pd = qs.mlx_nax_qmm.selectDispatchPlanDetails(qs.mlx_nax_qmm.detectDeviceClass(dev), dev.info.supportsNax(), qs.mlx_nax_qmm.int8QmmEnabled(), qs.mlx_nax_qmm.gpuCoreCount(dev), xm.byte_offset, wq.byte_offset, sc.byte_offset, @intCast(m), @intCast(sh.n), @intCast(sh.k), 2);
+                    const sk_bytes = qs.mlx_nax_qmm.scratchBytesNeeded(dev, @intCast(m), @intCast(sh.n), @intCast(sh.k), 2, xm.byte_offset, wq.byte_offset, sc.byte_offset);
+                    std.debug.print(
+                        "ROW_INV op=q2G64 shape={s} scratch={} order={s} M={d:2} diffs={d}/{d} max_ulp={d} h={x:0>16} qmm_plan={s}(sk={d}) need_scratch={d}\n",
+                        .{ sh.tag, use_scratch, @tagName(ord), m, cmp.diffs, n_u, cmp.max_ulp, cmp.hash, @tagName(pd.plan), pd.split_k, sk_bytes },
+                    );
+                }
+            }
+        }
+    }
+
+    // ── 3. bf16GemmNt & bf16GemmNn ────────────────────────────────────────────
+    const bf_shapes = [_]struct { tag: []const u8, n: i32, k: i32 }{
+        .{ .tag = "N256_K2048", .n = 256, .k = 2048 },
+        .{ .tag = "N2048_K2048", .n = 2048, .k = 2048 },
+        .{ .tag = "N9856_K2048", .n = 9856, .k = 2048 },
+    };
+    for (bf_shapes) |sh| {
+        for ([_]bool{ true, false }) |is_nt| {
+            for (orders) |ord| {
+                arena.reset();
+                qs.types.setMathOrder(ord);
+                const x_full = try arena.allocTensor(&.{ 16, sh.k }, .bfloat16);
+                const w = if (is_nt)
+                    try arena.allocTensor(&.{ sh.n, sh.k }, .bfloat16)
+                else
+                    try arena.allocTensor(&.{ sh.k, sh.n }, .bfloat16);
+                for (x_full.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+                for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+
+                const y_ref = try arena.allocTensor(&.{ 1, sh.n }, .bfloat16);
+                {
+                    const x1 = try x_full.sliceDim0(0, 1);
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    if (is_nt) try qs.ops.bf16GemmNt(dev, &ctx.pipelines, &enc, x1, w, y_ref) else try qs.ops.bf16GemmNn(dev, &ctx.pipelines, &enc, x1, w, y_ref);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                const ref_row = y_ref.hostSlice(u16).?;
+                const n_u: usize = @intCast(sh.n);
+
+                for (ms) |m| {
+                    const xm = try x_full.sliceDim0(0, @intCast(m));
+                    const ym = try arena.allocTensor(&.{ m, sh.n }, .bfloat16);
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    if (is_nt) try qs.ops.bf16GemmNt(dev, &ctx.pipelines, &enc, xm, w, ym) else try qs.ops.bf16GemmNn(dev, &ctx.pipelines, &enc, xm, w, ym);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                    const cmp = compareRow0(ref_row, ym.hostSlice(u16).?[0..n_u]);
+                    std.debug.print(
+                        "ROW_INV op={s} shape={s} order={s} M={d:2} diffs={d}/{d} max_ulp={d} h={x:0>16}\n",
+                        .{ if (is_nt) "bf16GemmNt" else "bf16GemmNn", sh.tag, @tagName(ord), m, cmp.diffs, n_u, cmp.max_ulp, cmp.hash },
+                    );
+                }
+            }
+        }
+    }
+
+    // ── 4. SDPA verify variants: ops.sdpa, denseSdpaBf16, flashSdpaPrefillBf16,
+    //       denseSdpaMlx2PassBf16, splitSdpaMlxNax, fullSdpaMlxNax ─────────────
+    for ([_]i32{ 512, 2048 }) |sk| {
+        for (orders) |ord| {
+            arena.reset();
+            qs.types.setMathOrder(ord);
+            const hq: i32 = 16;
+            const hkv: i32 = 2;
+            const d: i32 = 256;
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+            const q_full = try arena.allocTensor(&.{ 1, hq, 16, d }, .bfloat16);
+            const k_full = try arena.allocTensor(&.{ 1, hkv, sk, d }, .bfloat16);
+            const v_full = try arena.allocTensor(&.{ 1, hkv, sk, d }, .bfloat16);
+            for (q_full.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+            for (k_full.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+            for (v_full.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+
+            // Helper to extract contiguous [1, hq, sq, d] from q_full (row 0 of every head identical across sq!)
+            const makeQ = struct {
+                fn run(ar: *qs.Arena, qf: qs.Tensor, sq: i32) !qs.Tensor {
+                    const qt = try ar.allocTensor(&.{ 1, 16, sq, 256 }, .bfloat16);
+                    const src = qf.hostSlice(u16).?;
+                    const dst = qt.hostSlice(u16).?;
+                    for (0..16) |h| {
+                        const s_off = h * 16 * 256;
+                        const d_off = h * @as(usize, @intCast(sq)) * 256;
+                        @memcpy(dst[d_off .. d_off + @as(usize, @intCast(sq)) * 256], src[s_off .. s_off + @as(usize, @intCast(sq)) * 256]);
+                    }
+                    return qt;
+                }
+            }.run;
+
+            const extractRow0 = struct {
+                fn run(buf: []u16, out: qs.Tensor, sq: i32) []const u16 {
+                    const src = out.hostSlice(u16).?;
+                    for (0..16) |h| {
+                        const s_off = h * @as(usize, @intCast(sq)) * 256;
+                        @memcpy(buf[h * 256 .. (h + 1) * 256], src[s_off .. s_off + 256]);
+                    }
+                    return buf[0 .. 16 * 256];
+                }
+            }.run;
+
+            var ref_buf: [16 * 256]u16 = undefined;
+            var got_buf: [16 * 256]u16 = undefined;
+            const causal_off: u32 = @intCast(sk - 16);
+
+            // 4a. ops.sdpa (causal=true, fixed causal_offset = SK - 16 so row 0 always sees keys 0..SK-16)
+            {
+                const q1 = try makeQ(&arena, q_full, 1);
+                const o1 = try arena.allocTensor(&.{ 1, hq, 1, d }, .bfloat16);
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.ops.sdpa(dev, &ctx.pipelines, &enc, q1, k_full, v_full, o1, scale, true, causal_off);
+                enc.end();
+                _ = try cb.commitAndWait();
+                const ref0 = extractRow0(&ref_buf, o1, 1);
+
+                for (ms) |sq| {
+                    const qm = try makeQ(&arena, q_full, sq);
+                    const om = try arena.allocTensor(&.{ 1, hq, sq, d }, .bfloat16);
+                    var cb2 = try ctx.beginCommandBuffer(true);
+                    var enc2 = try cb2.beginCompute();
+                    try qs.ops.sdpa(dev, &ctx.pipelines, &enc2, qm, k_full, v_full, om, scale, true, causal_off);
+                    enc2.end();
+                    _ = try cb2.commitAndWait();
+                    const got0 = extractRow0(&got_buf, om, sq);
+                    const cmp = compareRow0(ref0, got0);
+                    std.debug.print(
+                        "ROW_INV op=ops.sdpa_causal SK={d} order={s} M={d:2} diffs={d}/{d} max_ulp={d} h={x:0>16}\n",
+                        .{ sk, @tagName(ord), sq, cmp.diffs, 16 * 256, cmp.max_ulp, cmp.hash },
+                    );
+                }
+            }
+
+            // 4b. mlx_nax_sdpa.splitSdpaMlxNax (SQ in {1,3,4,7,8}, non-causal so every SQ sees all SK keys)
+            if (dev.info.supportsNax()) {
+                const q1 = try makeQ(&arena, q_full, 1);
+                const o1 = try arena.allocTensor(&.{ 1, hq, 1, d }, .bfloat16);
+                const sb1 = qs.mlx_nax_sdpa.splitNaxBlocks(dev, 1, @intCast(hq), @intCast(hkv), 1, @intCast(sk));
+                const p1 = try arena.allocTensor(&.{ 1, hq, 1, @intCast(sb1.blocks), d }, .float32);
+                const s1 = try arena.allocTensor(&.{ 1, hq, 1, @intCast(sb1.blocks) }, .float32);
+                const m1 = try arena.allocTensor(&.{ 1, hq, 1, @intCast(sb1.blocks) }, .float32);
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.mlx_nax_sdpa.splitSdpaMlxNax(dev, &ctx.pipelines, &enc, q1, k_full, v_full, p1, s1, m1, o1, scale, false);
+                enc.end();
+                _ = try cb.commitAndWait();
+                const ref0 = extractRow0(&ref_buf, o1, 1);
+
+                for ([_]i32{ 1, 3, 4, 7, 8 }) |sq| {
+                    const qm = try makeQ(&arena, q_full, sq);
+                    const om = try arena.allocTensor(&.{ 1, hq, sq, d }, .bfloat16);
+                    const sb = qs.mlx_nax_sdpa.splitNaxBlocks(dev, 1, @intCast(hq), @intCast(hkv), @intCast(sq), @intCast(sk));
+                    const pm = try arena.allocTensor(&.{ 1, hq, sq, @intCast(sb.blocks), d }, .float32);
+                    const sm = try arena.allocTensor(&.{ 1, hq, sq, @intCast(sb.blocks) }, .float32);
+                    const mm = try arena.allocTensor(&.{ 1, hq, sq, @intCast(sb.blocks) }, .float32);
+                    var cb2 = try ctx.beginCommandBuffer(true);
+                    var enc2 = try cb2.beginCompute();
+                    try qs.mlx_nax_sdpa.splitSdpaMlxNax(dev, &ctx.pipelines, &enc2, qm, k_full, v_full, pm, sm, mm, om, scale, false);
+                    enc2.end();
+                    _ = try cb2.commitAndWait();
+                    const got0 = extractRow0(&got_buf, om, sq);
+                    const cmp = compareRow0(ref0, got0);
+                    std.debug.print(
+                        "ROW_INV op=splitSdpaMlxNax_noncausal SK={d} order={s} M={d:2} blocks={d} diffs={d}/{d} max_ulp={d} h={x:0>16}\n",
+                        .{ sk, @tagName(ord), sq, sb.blocks, cmp.diffs, 16 * 256, cmp.max_ulp, cmp.hash },
+                    );
+                }
+
+                // 4c. Compare splitSdpaMlxNax (M=1,8) vs fullSdpaMlxNax (M=12,16) — the SQ<=8 vs SQ>8 mlx.zig switch!
+                for ([_]i32{ 1, 8, 12, 16 }) |sq| {
+                    const qm = try makeQ(&arena, q_full, sq);
+                    const om = try arena.allocTensor(&.{ 1, hq, sq, d }, .bfloat16);
+                    var cb2 = try ctx.beginCommandBuffer(true);
+                    var enc2 = try cb2.beginCompute();
+                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(dev, &ctx.pipelines, &enc2, qm, k_full, v_full, om, scale, false);
+                    enc2.end();
+                    _ = try cb2.commitAndWait();
+                    const got0 = extractRow0(&got_buf, om, sq);
+                    const cmp = compareRow0(ref0, got0);
+                    std.debug.print(
+                        "ROW_INV op=fullSdpaMlxNax_vs_splitM1 SK={d} order={s} M={d:2} diffs={d}/{d} max_ulp={d} h={x:0>16}\n",
+                        .{ sk, @tagName(ord), sq, cmp.diffs, 16 * 256, cmp.max_ulp, cmp.hash },
+                    );
+                }
+            }
+        }
+    }
+}
