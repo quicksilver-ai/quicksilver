@@ -7229,6 +7229,8 @@ const GatherCase = struct {
     want_lhs: ?[]const u32 = null,
     want_rhs: []const u32 = &.{},
     want_shape: []const c_int = &.{},
+    // gather_qmm hands this call to mlx_quantized_matmul, which has no bf16 path for a 3-D w and refuses it.
+    qmm_refused: bool = false,
 };
 
 /// The bit pattern of the int32 index -v, for the u32 case tables.
@@ -7255,8 +7257,9 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
     const GS = 64;
     const NG = K / GS;
 
-    var x_host: [T * K]u16 = undefined;
-    for (0..T) |t| for (0..K) |k| {
+    const X_ROWS = 6;
+    var x_host: [X_ROWS * K]u16 = undefined;
+    for (0..X_ROWS) |t| for (0..K) |k| {
         x_host[t * K + k] = qs.f32ToBf16(@floatFromInt(@as(i32, @intCast((t * 7 + k * 3) % 9)) - 4));
     };
     // 4-bit affine weights with dyadic scales and integer biases: every product and partial sum is exact
@@ -7311,7 +7314,10 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
         // Negative int32 indices wrap once, as qs_read_idx does on main: -1 is the last row or expert.
         .{ .name = "negative i32 lhs [4,1], rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ neg(1), 0, neg(2), 1 }, .lhs_shape = &.{ T, 1 }, .rhs = &.{ neg(1), 0, 1, neg(1), 0, 0, 2, 1 }, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 3, 3, 0, 0, 2, 2, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
         .{ .name = "float lhs", .a_shape = &.{ T, 1, K }, .lhs = &.{ 0, 0 }, .lhs_shape = &.{2}, .lhs_dtype = .float32 },
-        .{ .name = "a [2,2,K], no indices", .a_shape = &.{ 2, 2, K } },
+        // No indices: stock returns matmul / quantized_matmul instead of gathering.
+        .{ .name = "a [3,1,K], no indices", .a_shape = &.{ E, 1, K }, .want_lhs = &.{ 0, 1, 2 }, .want_rhs = &.{ 0, 1, 2 }, .want_shape = &.{ E, 1, N } },
+        .{ .name = "a [3,2,K], no indices", .a_shape = &.{ E, 2, K }, .want_lhs = &.{ 0, 1, 2, 3, 4, 5 }, .want_rhs = &.{ 0, 0, 1, 1, 2, 2 }, .want_shape = &.{ E, 2, N }, .qmm_refused = true },
+        .{ .name = "a [2,K], no indices", .a_shape = &.{ 2, K }, .want_lhs = &.{ 0, 1, 0, 1, 0, 1 }, .want_rhs = &.{ 0, 0, 1, 1, 2, 2 }, .want_shape = &.{ E, 2, N }, .qmm_refused = true },
     };
 
     var failed: usize = 0;
@@ -7329,7 +7335,8 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
                 m.mlx_gather_qmm(&out, a_arr, wq, sc, bi, lhs, rhs, true, m.mlx_optional_int.some(GS), m.mlx_optional_int.some(4), "affine", no_scale, false, s)
             else
                 m.mlx_gather_mm(&out, a_arr, b_arr, lhs, rhs, false, s);
-            const want_lhs = c.want_lhs orelse {
+            const expected = if (quantized and c.qmm_refused) null else c.want_lhs;
+            const want_lhs = expected orelse {
                 if (rc == 0) {
                     std.debug.print("[quicksilver] gather quantized={} '{s}': want an error, got rc=0\n", .{ quantized, c.name });
                     failed += 1;
