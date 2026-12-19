@@ -721,6 +721,10 @@ fn parseDepOverride(
     kind: manifest.DepKind,
     tbl: *const qsyaml.Map,
 ) !DepOverride {
+    if (manifest.isGitMetadataSegment(name)) {
+        std.debug.print("qpk: refusing recipe dependency '{s}': git metadata name is not allowed\n", .{name});
+        return error.GitMetadataPath;
+    }
     if (!manifest.isSafeName(name)) return error.InvalidName;
     tbl.expectOnly(&OVERRIDE_DEP_KEYS, null) catch return error.InvalidRecipe;
     var ov: DepOverride = .{

@@ -11,7 +11,10 @@
 //!   HIGH `spoofed-weight-file` and are still fully text-scanned)
 //! - Flags unsafe deserialization weight formats (`.pkl`, `.pickle`, `.pt`, `.pth`, `.ckpt`, `.joblib`)
 //! - Flags unexpected Mach-O (32/64/Fat32/Fat64) / ELF / PE native binaries outside anchored store dirs
-//! - Scans `.git/hooks` and `.git/config` (skipping only `.git/objects`, `.git/logs`, `.git/refs`)
+//! - Package mode (`ScanMode.package`) skips nothing. Project mode (`ScanMode.project`) skips only
+//!   real root `.git` storage (`objects`, `logs`, `refs` under a `manifest.isGitMetadataSegment` dir)
+//!   while text-scanning every hook and config (`hooks/*`, `config`, `config.worktree`,
+//!   `modules/*/hooks/*`, `modules/*/config`, `worktrees/*/config`)
 //! - Flags Unicode Trojan Source bidirectional control characters (U+061C, U+202A..U+202E, U+2066..U+2069)
 //! - Chunk-scans text/source/build/script files (up to 64 MiB, flagging >2 MiB and embedded NULs)
 //!   for network exfiltration, credential harvesting, persistence/privilege escalation, obfuscation,
@@ -19,8 +22,17 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const manifest = @import("manifest.zig");
 
 const Allocator = std.mem.Allocator;
+
+pub const ScanMode = enum {
+    /// Installed package tree: skips nothing.
+    package,
+    /// Project root: skips only real `.git` storage (`objects`, `logs`, `refs`) matched via
+    /// `manifest.isGitMetadataSegment`, while text-scanning every hook and config.
+    project,
+};
 
 pub const ScanError = error{
     TargetNotFound,
@@ -240,11 +252,41 @@ fn isKnownTextExt(path: []const u8) bool {
     return false;
 }
 
+fn isGitHookOrConfigSubpath(segs: []const []const u8) bool {
+    if (segs.len == 0) return false;
+    if (segs.len == 1) {
+        return std.ascii.eqlIgnoreCase(segs[0], "config") or
+            std.ascii.eqlIgnoreCase(segs[0], "config.worktree");
+    }
+    if (std.ascii.eqlIgnoreCase(segs[0], "hooks")) return true;
+    if (std.ascii.eqlIgnoreCase(segs[0], "modules") or
+        std.ascii.eqlIgnoreCase(segs[0], "worktrees"))
+    {
+        var i: usize = 1;
+        while (i + 1 < segs.len) : (i += 1) {
+            if (isGitHookOrConfigSubpath(segs[i + 1 ..])) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 fn isGitHookOrConfig(path: []const u8) bool {
-    return std.mem.indexOf(u8, path, "/.git/hooks/") != null or
-        std.mem.startsWith(u8, path, ".git/hooks/") or
-        std.mem.endsWith(u8, path, "/.git/config") or
-        std.mem.eql(u8, path, ".git/config");
+    var seg_buf: [MAX_SCAN_DEPTH + 16][]const u8 = undefined;
+    var count: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (count >= seg_buf.len) break;
+        seg_buf[count] = seg;
+        count += 1;
+    }
+    const segs = seg_buf[0..count];
+    for (segs, 0..) |seg, idx| {
+        if (manifest.isGitMetadataSegment(seg)) {
+            if (isGitHookOrConfigSubpath(segs[idx + 1 ..])) return true;
+        }
+    }
+    return false;
 }
 
 fn hasDotDotSegment(path: []const u8) bool {
@@ -912,12 +954,40 @@ fn scanSingleFile(allocator: Allocator, report: *ScanReport, path: []const u8, i
     report.bytes_scanned +|= total_read;
 }
 
+const GitDirState = enum {
+    outside,
+    git_dir,
+    git_modules,
+    git_worktrees,
+};
+
+fn isGitStorageDirName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "objects") or
+        std.mem.eql(u8, name, "logs") or
+        std.mem.eql(u8, name, "refs");
+}
+
+fn nextGitDirState(mode: ScanMode, state: GitDirState, depth: usize, name: []const u8) GitDirState {
+    if (mode == .package) return .outside;
+    return switch (state) {
+        .outside => if (depth == 0 and manifest.isGitMetadataSegment(name)) .git_dir else .outside,
+        .git_dir => if (std.ascii.eqlIgnoreCase(name, "modules"))
+            .git_modules
+        else if (std.ascii.eqlIgnoreCase(name, "worktrees"))
+            .git_worktrees
+        else
+            .outside,
+        .git_modules, .git_worktrees => .git_dir,
+    };
+}
+
 fn scanDirRec(
     allocator: Allocator,
     report: *ScanReport,
     dir_path: []const u8,
     depth: usize,
-    in_git_root: bool,
+    mode: ScanMode,
+    git_state: GitDirState,
 ) ScanError!void {
     if (depth > MAX_SCAN_DEPTH) {
         try report.addFinding(.high, dir_path, 0, "max-depth-exceeded", "directory nesting depth exceeded 64");
@@ -958,10 +1028,6 @@ fn scanDirRec(
     while (std.c.readdir(dir)) |ent| {
         const name = std.mem.sliceTo(&ent.name, 0);
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        // Inside `.git/`, skip only pure git object/ref/log storage; keep scanning `.git/hooks` & `.git/config`.
-        if (in_git_root and (std.mem.eql(u8, name, "objects") or std.mem.eql(u8, name, "logs") or std.mem.eql(u8, name, "refs"))) {
-            continue;
-        }
 
         const child = if (std.mem.eql(u8, dir_path, "/"))
             try std.fmt.allocPrint(allocator, "/{s}", .{name})
@@ -984,7 +1050,13 @@ fn scanDirRec(
                         try report.addFinding(.high, child, 0, "symlink-detected", "symlink inside downloaded package (verify target does not escape .quickpack/)");
                     },
                     std.c.S.IFDIR => {
-                        try scanDirRec(allocator, report, child, depth + 1, std.mem.eql(u8, name, ".git"));
+                        // Project-root mode only: skip real `.git` storage directories (`objects`, `logs`, `refs`).
+                        // Package-tree mode skips nothing.
+                        if (mode == .project and git_state == .git_dir and isGitStorageDirName(name)) {
+                            continue;
+                        }
+                        const child_state = nextGitDirState(mode, git_state, depth, name);
+                        try scanDirRec(allocator, report, child, depth + 1, mode, child_state);
                     },
                     std.c.S.IFREG => {
                         try scanSingleFile(allocator, report, child, false);
@@ -998,9 +1070,10 @@ fn scanDirRec(
     }
 }
 
-/// Recursively scan `target_path` (default `.quickpack`) and return a full `ScanReport`.
+/// Recursively scan `target_path` in the requested `mode` (`.package` skips nothing;
+/// `.project` skips only real root `.git` storage while text-scanning hooks and config).
 /// Returns `error.TargetNotFound` / `error.UnreadableTarget` if `target_path` does not exist or cannot be stat'd.
-pub fn scanPath(allocator: Allocator, target_path: []const u8) ScanError!ScanReport {
+pub fn scanPath(allocator: Allocator, target_path: []const u8, mode: ScanMode) ScanError!ScanReport {
     if (target_path.len == 0) return error.TargetNotFound;
     const clean_target = trimTrailingSlashes(target_path);
 
@@ -1022,8 +1095,11 @@ pub fn scanPath(allocator: Allocator, target_path: []const u8) ScanError!ScanRep
             try report.addFinding(.high, clean_target, 0, "symlink-detected", "top-level scan target is a symlink (refusing to follow)");
         },
         std.c.S.IFDIR => {
-            const is_git = std.mem.eql(u8, clean_target, ".git") or std.mem.endsWith(u8, clean_target, "/.git");
-            try scanDirRec(allocator, &report, clean_target, 0, is_git);
+            const initial_state: GitDirState = if (mode == .project and manifest.isGitMetadataSegment(pathBasename(clean_target)))
+                .git_dir
+            else
+                .outside;
+            try scanDirRec(allocator, &report, clean_target, 0, mode, initial_state);
         },
         std.c.S.IFREG => {
             try scanSingleFile(allocator, &report, clean_target, true);
@@ -1133,7 +1209,7 @@ test "quickpack.scanner: nonexistent target, symlinks, FIFO, spoofed weights, NU
     const alloc = std.testing.allocator;
 
     // 1. Nonexistent target returns error.TargetNotFound.
-    try std.testing.expectError(error.TargetNotFound, scanPath(alloc, "/nonexistent_qpk_scanner_target_999999"));
+    try std.testing.expectError(error.TargetNotFound, scanPath(alloc, "/nonexistent_qpk_scanner_target_999999", .package));
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1155,7 +1231,7 @@ test "quickpack.scanner: nonexistent target, symlinks, FIFO, spoofed weights, NU
     defer alloc.free(top_link_z);
     try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(real_dir_z.ptr, top_link_z.ptr));
 
-    var rep_top_link = try scanPath(alloc, top_link);
+    var rep_top_link = try scanPath(alloc, top_link, .package);
     defer rep_top_link.deinit();
     try std.testing.expect(hasFindingRule(&rep_top_link, .high, "symlink-detected"));
     try std.testing.expectEqual(@as(usize, 0), rep_top_link.files_scanned);
@@ -1163,7 +1239,7 @@ test "quickpack.scanner: nonexistent target, symlinks, FIFO, spoofed weights, NU
     // Trailing slash on a top-level symlink must ALSO be caught as symlink-detected.
     const top_link_slash = try std.fmt.allocPrint(alloc, "{s}/", .{top_link});
     defer alloc.free(top_link_slash);
-    var rep_top_slash = try scanPath(alloc, top_link_slash);
+    var rep_top_slash = try scanPath(alloc, top_link_slash, .package);
     defer rep_top_slash.deinit();
     try std.testing.expect(hasFindingRule(&rep_top_slash, .high, "symlink-detected"));
 
@@ -1250,7 +1326,7 @@ test "quickpack.scanner: nonexistent target, symlinks, FIFO, spoofed weights, NU
 
     const pkg_root = try std.fmt.allocPrint(alloc, "{s}/pkg", .{root});
     defer alloc.free(pkg_root);
-    var rep = try scanPath(alloc, pkg_root);
+    var rep = try scanPath(alloc, pkg_root, .project);
     defer rep.deinit();
 
     try std.testing.expect(hasFindingRule(&rep, .high, "symlink-detected"));
@@ -1281,4 +1357,15 @@ test "quickpack.scanner: nonexistent target, symlinks, FIFO, spoofed weights, NU
     try std.testing.expect(saw_padded_pipe);
     try std.testing.expect(!saw_good_weight_finding);
     try std.testing.expect(!saw_git_objects_finding);
+
+    // Package-tree mode skips nothing: `.git/objects/ignored_blob` MUST be scanned.
+    var rep_pkg = try scanPath(alloc, pkg_root, .package);
+    defer rep_pkg.deinit();
+    var saw_pkg_git_objects = false;
+    for (rep_pkg.findings.items) |f| {
+        if (std.mem.indexOf(u8, f.path, ".git/objects/") != null) {
+            saw_pkg_git_objects = true;
+        }
+    }
+    try std.testing.expect(saw_pkg_git_objects);
 }

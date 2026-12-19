@@ -486,6 +486,7 @@ pub const AdapterOverlay = struct {
         }
         if (map.getOptionalNullableString("shim", null) catch return error.InvalidAdapter) |s| {
             if (!manifest.isSafeRelPath(s)) return error.InvalidAdapter;
+            if (manifest.hasGitMetadataSegment(s)) return error.GitMetadataPath;
             ov.shim = try a.dupe(u8, s);
         }
         if (map.get("env")) |env_val| {
@@ -517,6 +518,7 @@ pub const AdapterOverlay = struct {
                 var it = ed_map.entries.iterator();
                 while (it.next()) |kv| {
                     const dep_name = kv.key_ptr.*;
+                    if (manifest.isGitMetadataSegment(dep_name)) return error.GitMetadataPath;
                     if (!manifest.isSafeName(dep_name)) return error.InvalidName;
                     switch (kv.value_ptr.*) {
                         .scalar => {

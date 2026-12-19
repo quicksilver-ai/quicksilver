@@ -134,11 +134,13 @@ pub const SourceKind = enum {
 };
 
 /// Validates safe single-component names (dep names, runtime versions, filenames):
-/// non-empty, ASCII `[A-Za-z0-9._-]`, not `.`/`..`, no `..`, not starting with `-`.
+/// non-empty, ASCII `[A-Za-z0-9._-]`, not `.`/`..`, no `..`, not starting with `-`,
+/// and not matching `isGitMetadataSegment`.
 pub fn isSafeName(s: []const u8) bool {
     if (s.len == 0 or s.len > 128) return false;
     if (s[0] == '-' or std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) return false;
     if (std.mem.indexOf(u8, s, "..") != null) return false;
+    if (isGitMetadataSegment(s)) return false;
     for (s) |c| {
         if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return false;
     }
@@ -198,10 +200,11 @@ pub fn isSafeRelPath(p: []const u8) bool {
     return true;
 }
 
-/// Matches `.git` metadata directory aliases refused by git itself on case-insensitive / NTFS filesystems:
-/// case-insensitive `.git` (with any trailing dots or ASCII spaces, e.g. `.GIT`, `.git.`, `.git `)
-/// and 8.3 short names `git~<digits>` (case-insensitive, with optional trailing dots or spaces).
-fn isGitMetadataSegment(seg: []const u8) bool {
+/// Single owner for matching `.git` metadata directory aliases refused by git itself on
+/// case-insensitive / NTFS filesystems: case-insensitive `.git` (with any trailing dots or
+/// ASCII spaces, e.g. `.GIT`, `.git.`, `.git `) and 8.3 short names `git~<digits>`
+/// (case-insensitive, with optional trailing dots or spaces).
+pub fn isGitMetadataSegment(seg: []const u8) bool {
     const trimmed = std.mem.trimEnd(u8, seg, ". ");
     if (std.ascii.eqlIgnoreCase(trimmed, ".git")) return true;
     if (trimmed.len >= 5 and std.ascii.eqlIgnoreCase(trimmed[0..4], "git~")) {
@@ -209,6 +212,15 @@ fn isGitMetadataSegment(seg: []const u8) bool {
             if (!std.ascii.isDigit(c)) return false;
         }
         return true;
+    }
+    return false;
+}
+
+/// Returns true if any `/`- or `\`-separated segment of `p` matches `isGitMetadataSegment`.
+pub fn hasGitMetadataSegment(p: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, p, "/\\");
+    while (it.next()) |seg| {
+        if (isGitMetadataSegment(seg)) return true;
     }
     return false;
 }
@@ -1110,6 +1122,10 @@ fn parseDepFromMap(
     default_kind: DepKind,
     entries: *const qsyaml.Map,
 ) !DepSpec {
+    if (isGitMetadataSegment(name)) {
+        std.debug.print("qpk: refusing dependency '{s}': git metadata name is not allowed\n", .{name});
+        return error.GitMetadataPath;
+    }
     if (!isSafeName(name)) return error.InvalidName;
     entries.expectOnly(&DEP_KEYS, null) catch return error.InvalidManifest;
 
@@ -1319,6 +1335,10 @@ pub fn parseShorthandSpec(
     }
 
     if (explicit_name) |en| {
+        if (isGitMetadataSegment(en)) {
+            std.debug.print("qpk: refusing dependency '{s}': git metadata name is not allowed\n", .{en});
+            return error.GitMetadataPath;
+        }
         if (!isSafeName(en)) return error.InvalidName;
     }
 
@@ -1770,6 +1790,7 @@ pub const Lockfile = struct {
         var it = pkgs.entries.iterator();
         while (it.next()) |kv| {
             const name = kv.key_ptr.*;
+            if (isGitMetadataSegment(name)) return error.GitMetadataPath;
             if (!isSafeName(name)) return error.InvalidName;
             const tbl = kv.value_ptr.asMap(name, null) catch return error.InvalidLockfile;
             tbl.expectOnly(&LOCK_ENTRY_KEYS, null) catch return error.InvalidLockfile;
