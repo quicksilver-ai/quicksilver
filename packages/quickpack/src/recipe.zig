@@ -242,6 +242,19 @@ pub const OwnedHostProbe = struct {
     }
 };
 
+pub const ENDPOINT_ENV_VAR = "QUICKSILVER_ENDPOINT";
+pub const DEVICE_ENV_VAR = "QPK_DEVICE";
+pub const DEVICE_FILE_ENV_VAR = "QPK_DEVICE_FILE";
+pub const RECIPES_ENV_VAR = "QPK_RECIPES";
+
+/// All environment variables that influence target or recipe resolution.
+/// Shared by `detectHostProbeWithIoAlloc`, `collectAndApplyRecipes`, and `resolution.hasEnvTargetOrRecipes`.
+pub const TARGET_ENV_VARS = [_][:0]const u8{
+    ENDPOINT_ENV_VAR,
+    DEVICE_ENV_VAR,
+    DEVICE_FILE_ENV_VAR,
+};
+
 fn getEnvOpt(env_map: ?*const std.process.Environ.Map, key: [:0]const u8) ?[]const u8 {
     if (env_map) |em| {
         if (em.get(key)) |v| {
@@ -584,8 +597,8 @@ pub fn detectHostProbeWithIoAlloc(
     if (hostDefaultArch()) |da| out.arch = try allocator.dupe(u8, da);
     if (hostDefaultOs()) |do| out.os = try allocator.dupe(u8, do);
 
-    const has_explicit_ep = requested != null or getEnvOpt(env_map, "QUICKSILVER_ENDPOINT") != null;
-    const device = explicit_device orelse getEnvOpt(env_map, "QPK_DEVICE");
+    const has_explicit_ep = requested != null or getEnvOpt(env_map, ENDPOINT_ENV_VAR) != null;
+    const device = explicit_device orelse getEnvOpt(env_map, DEVICE_ENV_VAR);
     if (device) |raw| {
         const id = std.mem.trim(u8, raw, " \t\r\n");
         if (looksLikeYamlPath(id) or std.mem.indexOfScalar(u8, id, '/') != null) {
@@ -601,7 +614,7 @@ pub fn detectHostProbeWithIoAlloc(
             // project-local `./quickdevice.yaml` or `~/.quickdevice/device.yaml` on its own.
             // Device profiles and their overlays are owned by `quickdevice`; reading them
             // through a second parser here would bypass its `.project` elevation guard.
-            if (getEnvOpt(env_map, "QPK_DEVICE_FILE")) |df| {
+            if (getEnvOpt(env_map, DEVICE_FILE_ENV_VAR)) |df| {
                 try loadDeviceProfileFile(allocator, io, df, &out, !has_explicit_ep);
             }
             if (out.profile_path != null and device != null) {

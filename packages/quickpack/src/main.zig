@@ -172,7 +172,7 @@ fn collectAndApplyRecipes(
     defer paths.deinit(allocator);
 
     // 1. Environment variable `QPK_RECIPES` (colon or comma separated).
-    if (env_map.get("QPK_RECIPES")) |env_val| {
+    if (env_map.get(recipe.RECIPES_ENV_VAR)) |env_val| {
         var it = std.mem.tokenizeAny(u8, env_val, ":,");
         while (it.next()) |raw| {
             const p = std.mem.trim(u8, raw, " \t\r\n");
@@ -628,24 +628,24 @@ fn cmdInstallWithMode(
             return error.UnsupportedEndpoint;
         }
     }
-    const inputs = try resolution.prepare(&m, env_map.get("QPK_RECIPES") orelse "", cli_recipes.items);
+    const env_recipes = env_map.get(recipe.RECIPES_ENV_VAR) orelse "";
+    var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
     var sort_lists = true;
     if (locked_mode) {
-        // Locks written before endpoints:/files: were canonicalized carry a
-        // fingerprint computed in declaration order. Replay those with the
-        // legacy order so an unchanged manifest does not report drift.
-        var expected = try lf.fingerprint(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs);
-        if (lf.resolution) |locked| {
-            if (!std.mem.eql(u8, &locked, &expected)) {
-                const legacy = try lf.fingerprintOrder(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs, false);
-                if (std.mem.eql(u8, &locked, &legacy)) {
-                    expected = legacy;
-                    sort_lists = false;
-                }
-            }
-        }
-        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, expected, offline)) {
+        const fm = try resolution.checkFingerprint(
+            &lf,
+            &m,
+            rc.probe.endpoint,
+            rc.probe.device,
+            allow_builds,
+            env_recipes,
+            cli_recipes.items,
+            "qpk",
+        );
+        inputs = fm.inputs;
+        sort_lists = fm.sort_lists;
+        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, fm.expected, offline)) {
             .warm => {
                 try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
                 std.debug.print("qpk: verified {d} locked packages from local store\n", .{lf.entries.items.len});
@@ -653,9 +653,11 @@ fn cmdInstallWithMode(
             },
             .stage => {
                 if (offline) return error.StoreMiss;
-                expected_fingerprint = expected;
+                expected_fingerprint = fm.expected;
             },
         }
+    } else {
+        inputs = try resolution.prepare(&m, env_recipes, cli_recipes.items);
     }
 
     if (reader_lease) |*rl| {
@@ -1024,34 +1026,21 @@ fn cmdVerify(
         return error.EmptyLockfile;
     }
 
-    if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0) {
+    if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0 or resolution.hasEnvTargetOrRecipes(env_map)) {
         var m = try readManifest(allocator, io);
         defer m.deinit();
         var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
-        const inputs = try resolution.prepare(&m, env_map.get("QPK_RECIPES") orelse "", cli_recipes.items);
-        const locked = lf.resolution orelse {
-            std.debug.print("qpk verify: FAIL '{s}' has no resolution fingerprint to verify target/recipes against\n", .{manifest.LOCK_FILE});
-            return error.LegacyLockfile;
-        };
-        var matched = false;
-        for ([_]bool{ false, true }) |builds| {
-            for ([_]bool{ true, false }) |sort_lists| {
-                const candidate = try lf.fingerprintOrder(&m, rc.probe.endpoint, rc.probe.device, builds, inputs, sort_lists);
-                if (std.mem.eql(u8, &locked, &candidate)) {
-                    matched = true;
-                    break;
-                }
-            }
-            if (matched) break;
-        }
-        if (!matched) {
-            std.debug.print("qpk verify: FAIL resolution drift for endpoint={s}, device={s}\n", .{
-                rc.probe.endpoint,
-                rc.probe.device orelse "<none>",
-            });
-            return error.ResolutionDrift;
-        }
+        _ = try resolution.checkFingerprint(
+            &lf,
+            &m,
+            rc.probe.endpoint,
+            rc.probe.device,
+            null,
+            env_map.get(recipe.RECIPES_ENV_VAR) orelse "",
+            cli_recipes.items,
+            "qpk verify",
+        );
     }
 
     // A symlinked store always fails PathEscape. A missing store is fine only
@@ -2818,7 +2807,7 @@ pub fn main(init: std.process.Init) !void {
         defer m.deinit();
         var rc = try collectAndApplyRecipes(gpa, io, init.environ_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(gpa);
-        const exit_code = try runner.runScriptWithOverrides(
+        const exit_code = try runner.runScriptWithRecipes(
             gpa,
             io,
             init.environ_map,
@@ -2827,6 +2816,7 @@ pub fn main(init: std.process.Init) !void {
             extra_args.items,
             explicit_ep,
             explicit_dev,
+            cli_recipes.items,
             if (rc.applied.env.count() > 0) &rc.applied.env else null,
             if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
         );
@@ -2875,7 +2865,7 @@ pub fn main(init: std.process.Init) !void {
             }
             var rc = try collectAndApplyRecipes(gpa, io, init.environ_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
             defer rc.deinit(gpa);
-            const exit_code = try runner.runScriptWithOverrides(
+            const exit_code = try runner.runScriptWithRecipes(
                 gpa,
                 io,
                 init.environ_map,
@@ -2884,6 +2874,7 @@ pub fn main(init: std.process.Init) !void {
                 extra_args.items,
                 explicit_ep,
                 explicit_dev,
+                cli_recipes.items,
                 if (rc.applied.env.count() > 0) &rc.applied.env else null,
                 if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
             );
