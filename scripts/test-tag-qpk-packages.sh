@@ -101,12 +101,13 @@ else
   fail "T02 --apply" "out=$out2 tag_a=$tag_a_obj"
 fi
 
-out3="$(cd "$R1" && "$QPK_BIN" publish --apply 2>&1)"
-if printf '%s\n' "$out3" | grep -Fq "skip pkg-a@0.1.0 (already points at HEAD)" \
+rc3=0
+out3="$(cd "$R1" && "$QPK_BIN" publish --apply 2>&1)" || rc3=$?
+if [ "$rc3" -eq 0 ] && printf '%s\n' "$out3" | grep -Fq "skip pkg-a@0.1.0 (already points at HEAD)" \
    && printf '%s\n' "$out3" | grep -Fq "nothing to push"; then
   pass "T03 --apply is idempotent when tags already point at HEAD"
 else
-  fail "T03 idempotency" "out=$out3"
+  fail "T03 idempotency" "rc=$rc3 out=$out3"
 fi
 
 git_f "$R1" checkout -- packages/pkg-a/quickpack.yaml
@@ -374,7 +375,7 @@ package:
   license: Apache-2.0
 YAML
 git_f "$R_M8" add -A && git_f "$R_M8" commit -qm "dot-name"
-expect_validation_refused "T06k leading-dot package name (.bad) refused by update-ref on --check and --apply with zero tags" "$R_M8" ".bad@0.2.0"
+expect_validation_refused "T06k leading-dot package name (.bad) refused by update-ref on --check and --apply with zero tags" "$R_M8" "package '.bad' (tag '.bad@0.2.0')"
 
 R_M9="$TMP/val-lock-tag"
 make_monorepo "$R_M9"
@@ -385,7 +386,7 @@ package:
   license: Apache-2.0
 YAML
 git_f "$R_M9" add -A && git_f "$R_M9" commit -qm "lock-tag"
-expect_validation_refused "T06l .lock tag suffix refused by update-ref on --check and --apply with zero tags" "$R_M9" "pkg-a@0.1.0-rc.lock"
+expect_validation_refused "T06l .lock tag suffix refused by update-ref on --check and --apply with zero tags" "$R_M9" "package 'pkg-a' (tag 'pkg-a@0.1.0-rc.lock')"
 
 R_M10="$TMP/val-namemax"
 make_monorepo "$R_M10"
@@ -398,7 +399,7 @@ package:
   license: Apache-2.0
 YAML
 git_f "$R_M10" add -A && git_f "$R_M10" commit -qm "namemax-tag"
-expect_validation_refused "T06m tag over NAME_MAX refused by update-ref on --check and --apply with zero tags" "$R_M10" "${LONG_NAME}@${LONG_VER}"
+expect_validation_refused "T06m tag over NAME_MAX refused by update-ref on --check and --apply with zero tags" "$R_M10" "package '${LONG_NAME}' (tag '${LONG_NAME}@${LONG_VER}')"
 
 R_M11="$TMP/val-existing-tag"
 make_monorepo "$R_M11"
@@ -408,8 +409,8 @@ printf '# second\n' >> "$R_M11/packages/pkg-a/quickpack.yaml"
 git_f "$R_M11" add -A && git_f "$R_M11" commit -qm "second commit"
 rc6n_c=0; out6n_c="$(cd "$R_M11" && "$QPK_BIN" publish --check 2>&1)" || rc6n_c=$?
 rc6n_a=0; out6n_a="$(cd "$R_M11" && "$QPK_BIN" publish --apply 2>&1)" || rc6n_a=$?
-if [ "$rc6n_c" -ne 0 ] && grep -Fq "pkg-a@0.1.0" <<< "$out6n_c" \
-   && [ "$rc6n_a" -ne 0 ] && grep -Fq "pkg-a@0.1.0" <<< "$out6n_a" \
+if [ "$rc6n_c" -ne 0 ] && grep -Fq "package 'pkg-a' (tag 'pkg-a@0.1.0')" <<< "$out6n_c" \
+   && [ "$rc6n_a" -ne 0 ] && grep -Fq "package 'pkg-a' (tag 'pkg-a@0.1.0')" <<< "$out6n_a" \
    && [ "$(git -C "$R_M11" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$OLD_H11" ] \
    && [ -z "$(git -C "$R_M11" tag -l 'pkg-b@0.2.0')" ]; then
   pass "T06n existing tag at earlier commit refused by --check and --apply with zero new refs"
@@ -423,8 +424,8 @@ H12="$(git -C "$R_M12" rev-parse HEAD)"
 git -C "$R_M12" update-ref refs/tags/pkg-a@0.1.0/sub "$H12"
 rc6o_c=0; out6o_c="$(cd "$R_M12" && "$QPK_BIN" publish --check 2>&1)" || rc6o_c=$?
 rc6o_a=0; out6o_a="$(cd "$R_M12" && "$QPK_BIN" publish --apply 2>&1)" || rc6o_a=$?
-if [ "$rc6o_c" -ne 0 ] && grep -Fq "pkg-a@0.1.0" <<< "$out6o_c" \
-   && [ "$rc6o_a" -ne 0 ] && grep -Fq "pkg-a@0.1.0" <<< "$out6o_a" \
+if [ "$rc6o_c" -ne 0 ] && grep -Fq "package 'pkg-a' (tag 'pkg-a@0.1.0')" <<< "$out6o_c" \
+   && [ "$rc6o_a" -ne 0 ] && grep -Fq "package 'pkg-a' (tag 'pkg-a@0.1.0')" <<< "$out6o_a" \
    && [ "$(git -C "$R_M12" rev-parse refs/tags/pkg-a@0.1.0/sub)" = "$H12" ] \
    && [ -z "$(git -C "$R_M12" tag -l 'pkg-a@0.1.0')" ] \
    && [ -z "$(git -C "$R_M12" tag -l 'pkg-b@0.2.0')" ]; then
@@ -432,6 +433,30 @@ if [ "$rc6o_c" -ne 0 ] && grep -Fq "pkg-a@0.1.0" <<< "$out6o_c" \
 else
   fail "T06o D/F conflict" "rc_c=$rc6o_c rc_a=$rc6o_a check=$out6o_c apply=$out6o_a"
 fi
+
+R_M13="$TMP/val-odd-ident"
+make_monorepo "$R_M13"
+git -C "$R_M13" config --local user.name "$(printf 'Alice <bad>\nline2')"
+git -C "$R_M13" config --local user.email "alice@example.invalid"
+H13="$(git -C "$R_M13" rev-parse HEAD)"
+rc6p_c=0; out6p_c="$(cd "$R_M13" && "$QPK_BIN" publish --check 2>&1)" || rc6p_c=$?
+tags_after_check="$(git -C "$R_M13" tag -l)"
+rc6p_a=0; out6p_a="$(cd "$R_M13" && "$QPK_BIN" publish --apply 2>&1)" || rc6p_a=$?
+tag_p_obj="$(git -C "$R_M13" cat-file -p refs/tags/pkg-a@0.1.0 2>/dev/null || true)"
+if [ "$rc6p_c" -eq 0 ] && [ -z "$tags_after_check" ] \
+   && [ "$rc6p_a" -eq 0 ] \
+   && [ "$(git -C "$R_M13" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$H13" ] \
+   && grep -Eq '^tagger Alice badline2 <alice@example\.invalid> [0-9]+ [+-][0-9]{4}$' <<< "$tag_p_obj"; then
+  pass "T06p user.name with < and newline sanitized via GIT_COMMITTER_IDENT matches in --check and --apply"
+else
+  fail "T06p odd user.name" "rc_c=$rc6p_c tags_c=$tags_after_check rc_a=$rc6p_a tag=$tag_p_obj check=$out6p_c apply=$out6p_a"
+fi
+
+R_M14="$TMP/val-empty-ident"
+make_monorepo "$R_M14"
+git -C "$R_M14" config --local user.name "$(printf '<\n>')"
+git -C "$R_M14" config --local user.email "alice@example.invalid"
+expect_validation_refused "T06q disallowed-only user.name refused equally by --check and --apply with zero tags" "$R_M14" "GIT_COMMITTER_IDENT failed"
 
 R_ISO="$TMP/isolated"
 R_OTHER="$TMP/other-poison-repo"

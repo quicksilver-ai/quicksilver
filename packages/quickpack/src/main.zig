@@ -1744,24 +1744,47 @@ fn extractCommitTreeFromOdb(
     if (!ok) return error.CommandFailed;
 }
 
-fn readLocalGitConfigOrDefault(
+fn hasLocalGitConfig(
     allocator: std.mem.Allocator,
     io: std.Io,
     env_map: *const std.process.Environ.Map,
     repo_dir: []const u8,
     key: []const u8,
-    fallback: []const u8,
+) bool {
+    const res = runPublishGit(allocator, io, env_map, repo_dir, &.{ "config", "--local", "--get", key }, .limited(256)) catch return false;
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    return gitRunSucceeded(res) and std.mem.trim(u8, res.stdout, " \t\r\n").len > 0;
+}
+
+/// Resolves the sanitized tagger identity line (`Name <email> epoch tz`) through git itself
+/// (`git var GIT_COMMITTER_IDENT`), falling back to `quickpack-release` when repo-local
+/// `user.name` or `user.email` is unset.
+fn resolvePublishTaggerIdent(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    repo_dir: []const u8,
 ) ![]u8 {
-    const res = runPublishGit(allocator, io, env_map, repo_dir, &.{ "config", "--local", "--get", key }, .limited(256)) catch null;
-    if (res) |r| {
-        defer allocator.free(r.stdout);
-        defer allocator.free(r.stderr);
-        const trimmed = std.mem.trim(u8, r.stdout, " \t\r\n");
-        if (gitRunSucceeded(r) and trimmed.len > 0) {
-            return allocator.dupe(u8, trimmed);
-        }
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(allocator);
+    if (!hasLocalGitConfig(allocator, io, env_map, repo_dir, "user.name")) {
+        try args.appendSlice(allocator, &.{ "-c", "user.name=quickpack-release" });
     }
-    return allocator.dupe(u8, fallback);
+    if (!hasLocalGitConfig(allocator, io, env_map, repo_dir, "user.email")) {
+        try args.appendSlice(allocator, &.{ "-c", "user.email=quickpack-release" });
+    }
+    try args.appendSlice(allocator, &.{ "var", "GIT_COMMITTER_IDENT" });
+
+    const res = try runPublishGit(allocator, io, env_map, repo_dir, args.items, .limited(4096));
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    const ident = stripSingleTrailingNewline(res.stdout);
+    if (!gitRunSucceeded(res) or ident.len == 0) {
+        std.debug.print("qpk publish: git var GIT_COMMITTER_IDENT failed: {s}\n", .{std.mem.trim(u8, res.stderr, " \t\r\n")});
+        return error.CommandFailed;
+    }
+    return allocator.dupe(u8, ident);
 }
 
 fn createAnnotatedTagObject(
@@ -1769,16 +1792,15 @@ fn createAnnotatedTagObject(
     io: std.Io,
     env_map: *const std.process.Environ.Map,
     repo_dir: []const u8,
+    pkg_name: []const u8,
     git_tag: []const u8,
     target_sha: []const u8,
-    tagger_name: []const u8,
-    tagger_email: []const u8,
-    epoch_sec: i64,
+    tagger_ident: []const u8,
 ) ![]u8 {
     const payload = try std.fmt.allocPrint(
         allocator,
-        "object {s}\ntype commit\ntag {s}\ntagger {s} <{s}> {d} +0000\n\nRelease {s}\n",
-        .{ target_sha, git_tag, tagger_name, tagger_email, epoch_sec, git_tag },
+        "object {s}\ntype commit\ntag {s}\ntagger {s}\n\nRelease {s}\n",
+        .{ target_sha, git_tag, tagger_ident, git_tag },
     );
     defer allocator.free(payload);
 
@@ -1786,12 +1808,12 @@ fn createAnnotatedTagObject(
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
     if (!gitRunSucceeded(res)) {
-        std.debug.print("qpk publish: git mktag failed for tag '{s}': {s}\n", .{ git_tag, std.mem.trim(u8, res.stderr, " \t\r\n") });
+        std.debug.print("qpk publish: git mktag failed for package '{s}' (tag '{s}'): {s}\n", .{ pkg_name, git_tag, std.mem.trim(u8, res.stderr, " \t\r\n") });
         return error.CommandFailed;
     }
     const oid = std.mem.trim(u8, res.stdout, " \t\r\n");
     if (!manifest.isFullCommitSha(oid)) {
-        std.debug.print("qpk publish: git mktag returned invalid OID '{s}' for tag '{s}'\n", .{ oid, git_tag });
+        std.debug.print("qpk publish: git mktag returned invalid OID '{s}' for package '{s}' (tag '{s}')\n", .{ oid, pkg_name, git_tag });
         return error.CommandFailed;
     }
     return allocator.dupe(u8, oid);
@@ -1800,14 +1822,14 @@ fn createAnnotatedTagObject(
 const RefTxMode = enum { check_abort, apply_commit };
 
 const RefTxEntry = struct {
+    name: []const u8,
     tag: []const u8,
     oid: []const u8,
 };
 
 /// Single owner of the release ref transaction (`git update-ref --stdin`).
-/// `--check` runs `start`, `create refs/tags/<tag> <oid>` for each tag, `prepare`, `abort`
-/// so git validates ref syntax, filesystem `NAME_MAX`, existing refs, and D/F conflicts
-/// without leaving any refs behind. `--apply` runs the same transaction with `commit`.
+/// `--check` and `--apply` run the identical mktag + update-ref path, differing only
+/// in the final verb (`abort` vs `commit`).
 fn runPublishRefTransaction(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1844,7 +1866,29 @@ fn runPublishRefTransaction(
         std.mem.indexOf(u8, res.stdout, "prepare: ok") == null or
         std.mem.indexOf(u8, res.stdout, expected_end) == null)
     {
-        std.debug.print("qpk publish: git ref transaction failed: {s}\n", .{std.mem.trim(u8, res.stderr, " \t\r\n")});
+        const err_msg = std.mem.trim(u8, res.stderr, " \t\r\n");
+        var matched: ?RefTxEntry = null;
+        for (entries) |entry| {
+            const needle = std.fmt.allocPrint(allocator, "refs/tags/{s}", .{entry.tag}) catch null;
+            defer if (needle) |n| allocator.free(n);
+            if (needle) |n| {
+                if (std.mem.indexOf(u8, err_msg, n) != null) {
+                    matched = entry;
+                    break;
+                }
+            }
+        }
+        if (matched) |e| {
+            std.debug.print("qpk publish: git ref transaction failed for package '{s}' (tag '{s}'): {s}\n", .{ e.name, e.tag, err_msg });
+        } else {
+            var names_buf: std.ArrayList(u8) = .empty;
+            defer names_buf.deinit(allocator);
+            for (entries, 0..) |entry, idx| {
+                if (idx > 0) names_buf.appendSlice(allocator, ", ") catch {};
+                names_buf.appendSlice(allocator, entry.name) catch {};
+            }
+            std.debug.print("qpk publish: git ref transaction failed for package(s) [{s}]: {s}\n", .{ names_buf.items, err_msg });
+        }
         return error.CommandFailed;
     }
 }
@@ -2296,29 +2340,10 @@ fn cmdPublish(
         }
     }
 
-    if (check_only) {
-        var check_entries: std.ArrayList(RefTxEntry) = .empty;
-        defer check_entries.deinit(allocator);
-        for (packages.items) |p| {
-            if (!p.skip_existing) {
-                try check_entries.append(allocator, .{ .tag = p.tag, .oid = wt.head });
-            }
-        }
-        try runPublishRefTransaction(allocator, io, env_map, wt.top, check_entries.items, .check_abort);
-
-        for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
-        for (packages.items) |p| try writeStdoutFmt(allocator, io, "ok {s} ({s})\n", .{ p.tag, p.rel });
-        try writeStdoutFmt(allocator, io, "tag-qpk-packages: {d} package manifest(s) valid\n", .{packages.items.len});
-        return;
-    }
-
-    for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
-    for (packages.items) |p| try writeStdoutFmt(allocator, io, "publish-check {s}: ok\n", .{p.tag});
-
-    var apply_entries: std.ArrayList(RefTxEntry) = .empty;
+    var tx_entries: std.ArrayList(RefTxEntry) = .empty;
     defer {
-        for (apply_entries.items) |e| allocator.free(e.oid);
-        apply_entries.deinit(allocator);
+        for (tx_entries.items) |e| allocator.free(e.oid);
+        tx_entries.deinit(allocator);
     }
 
     var has_pending = false;
@@ -2330,11 +2355,8 @@ fn cmdPublish(
     }
 
     if (has_pending) {
-        const tagger_name = try readLocalGitConfigOrDefault(allocator, io, env_map, wt.top, "user.name", "quickpack-release");
-        defer allocator.free(tagger_name);
-        const tagger_email = try readLocalGitConfigOrDefault(allocator, io, env_map, wt.top, "user.email", "quickpack-release");
-        defer allocator.free(tagger_email);
-        const epoch_sec = std.Io.Clock.real.now(io).toSeconds();
+        const tagger_ident = try resolvePublishTaggerIdent(allocator, io, env_map, wt.top);
+        defer allocator.free(tagger_ident);
 
         for (packages.items) |p| {
             if (p.skip_existing) continue;
@@ -2343,34 +2365,44 @@ fn cmdPublish(
                 io,
                 env_map,
                 wt.top,
+                p.name,
                 p.tag,
                 wt.head,
-                tagger_name,
-                tagger_email,
-                epoch_sec,
+                tagger_ident,
             );
             errdefer allocator.free(tag_oid);
-            try apply_entries.append(allocator, .{ .tag = p.tag, .oid = tag_oid });
+            try tx_entries.append(allocator, .{ .name = p.name, .tag = p.tag, .oid = tag_oid });
         }
 
-        try runPublishRefTransaction(allocator, io, env_map, wt.top, apply_entries.items, .apply_commit);
+        const tx_mode: RefTxMode = if (check_only) .check_abort else .apply_commit;
+        try runPublishRefTransaction(allocator, io, env_map, wt.top, tx_entries.items, tx_mode);
+    }
 
-        for (apply_entries.items) |entry| {
-            const tag_ref = try std.fmt.allocPrint(allocator, "refs/tags/{s}^{{commit}}", .{entry.tag});
-            defer allocator.free(tag_ref);
-            const verify_res = runPublishGit(allocator, io, env_map, wt.top, &.{ "rev-parse", "--verify", "--quiet", tag_ref }, .limited(256)) catch {
-                rollbackCreatedTags(allocator, io, env_map, wt.top, apply_entries.items);
-                std.debug.print("qpk publish: created tag '{s}' does not point at validated commit {s}\n", .{ entry.tag, wt.head });
-                return error.CommandFailed;
-            };
-            defer allocator.free(verify_res.stdout);
-            defer allocator.free(verify_res.stderr);
-            const tagged_sha = std.mem.trim(u8, verify_res.stdout, " \t\r\n");
-            if (!gitRunSucceeded(verify_res) or !std.mem.eql(u8, tagged_sha, wt.head)) {
-                rollbackCreatedTags(allocator, io, env_map, wt.top, apply_entries.items);
-                std.debug.print("qpk publish: created tag '{s}' does not point at validated commit {s}\n", .{ entry.tag, wt.head });
-                return error.CommandFailed;
-            }
+    if (check_only) {
+        for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
+        for (packages.items) |p| try writeStdoutFmt(allocator, io, "ok {s} ({s})\n", .{ p.tag, p.rel });
+        try writeStdoutFmt(allocator, io, "tag-qpk-packages: {d} package manifest(s) valid\n", .{packages.items.len});
+        return;
+    }
+
+    for (skipped.items) |s| try writeStdoutFmt(allocator, io, "skip {s} (publish: false)\n", .{s});
+    for (packages.items) |p| try writeStdoutFmt(allocator, io, "publish-check {s}: ok\n", .{p.tag});
+
+    for (tx_entries.items) |entry| {
+        const tag_ref = try std.fmt.allocPrint(allocator, "refs/tags/{s}^{{commit}}", .{entry.tag});
+        defer allocator.free(tag_ref);
+        const verify_res = runPublishGit(allocator, io, env_map, wt.top, &.{ "rev-parse", "--verify", "--quiet", tag_ref }, .limited(256)) catch {
+            rollbackCreatedTags(allocator, io, env_map, wt.top, tx_entries.items);
+            std.debug.print("qpk publish: created tag '{s}' does not point at validated commit {s}\n", .{ entry.tag, wt.head });
+            return error.CommandFailed;
+        };
+        defer allocator.free(verify_res.stdout);
+        defer allocator.free(verify_res.stderr);
+        const tagged_sha = std.mem.trim(u8, verify_res.stdout, " \t\r\n");
+        if (!gitRunSucceeded(verify_res) or !std.mem.eql(u8, tagged_sha, wt.head)) {
+            rollbackCreatedTags(allocator, io, env_map, wt.top, tx_entries.items);
+            std.debug.print("qpk publish: created tag '{s}' does not point at validated commit {s}\n", .{ entry.tag, wt.head });
+            return error.CommandFailed;
         }
     }
 
