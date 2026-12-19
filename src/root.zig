@@ -188,7 +188,7 @@ pub const Context = struct {
     }
 
     pub fn allocBuffer(self: *Context, length: usize) Error!Buffer {
-        return Buffer.alloc(self.dev, length);
+        return Buffer.allocWithHoldContext(self.dev, length, self.holdContext());
     }
 
     pub fn deviceArchName(self: *const Context, out: []u8) []const u8 {

@@ -1856,8 +1856,6 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
         var tail: usize = 0;
         var next_ev_id: std.atomic.Value(usize) = .init(0x7000);
         var ev_vals: [8]std.atomic.Value(u64) = @splat(.init(0));
-        var saw_cross_wait: std.atomic.Value(bool) = .init(false);
-        var producer_committed_before_consumer: std.atomic.Value(bool) = .init(false);
         var last_stream0_sig_committed: std.atomic.Value(u64) = .init(0);
 
         fn reset() void {
@@ -1868,8 +1866,6 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
             tail = 0;
             next_ev_id.store(0x7000, .release);
             for (&ev_vals) |*v| v.store(0, .release);
-            saw_cross_wait.store(false, .release);
-            producer_committed_before_consumer.store(false, .release);
             last_stream0_sig_committed.store(0, .release);
         }
 
@@ -1936,10 +1932,6 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
             const cb: *EventCb = @ptrCast(@alignCast(raw));
             cb.wait_ev = ev;
             cb.wait_val = val;
-            saw_cross_wait.store(true, .release);
-            if (last_stream0_sig_committed.load(.acquire) >= val) {
-                producer_committed_before_consumer.store(true, .release);
-            }
         }
         fn cmdSignalEvent(raw: *anyopaque, ev: *anyopaque, val: u64) Error!void {
             const cb: *EventCb = @ptrCast(@alignCast(raw));
@@ -2127,4 +2119,149 @@ test "residency #528 (D3): built-in CUDA/HIP/rdna4 hooks refuse commits cleanly 
         try std.testing.expect(hc.isFaulted());
         cb.release();
     }
+}
+
+// ── Test 22 (D4 one-way invariant, kills M8b): status-0 CB never clears faulted ──
+
+test "residency #528 (D4): faulted is permanently one-way and is not cleared by a later status-0 CB" {
+    FakeBackend.reset();
+    const hc = try HoldContext.create();
+    defer hc.destroy();
+
+    const Res = struct {
+        hold: Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+    var res1 = Res{ .hold = Hold.init(Res.onDrop, hc) };
+    var res2 = Res{ .hold = Hold.init(Res.onDrop, hc) };
+    var t1 = try qs.Tensor.initContiguous(@ptrFromInt(0x9A00), 0, null, &.{4}, .float32);
+    t1.owner = &res1.hold;
+    var t2 = try qs.Tensor.initContiguous(@ptrFromInt(0x9A10), 0, null, &.{4}, .float32);
+    t2.owner = &res2.hold;
+
+    // 1. Fault `hc` with CMD_STATUS_NOT_TERMINAL on CB 1 holding `res1`.
+    var cb1 = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+    const raw_cb1 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb1);
+    {
+        var enc1 = try cb1.beginCompute();
+        try enc1.setTensor(t1, 0);
+        enc1.end();
+    }
+    try cb1.commitAsync();
+    FakeBackend.fireCb(raw_cb1, hal.CMD_STATUS_NOT_TERMINAL);
+    try std.testing.expect(hc.isFaulted());
+    try std.testing.expectEqual(@as(u32, 1), res1.hold.gpuCount());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, res1.hold.waitForReuse());
+
+    // 2. Commit and complete a status-0 CB 2 holding `res2` on the SAME `hc` (triggers `notifyDrops`).
+    var cb2 = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+    const raw_cb2 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb2);
+    {
+        var enc2 = try cb2.beginCompute();
+        try enc2.setTensor(t2, 0);
+        enc2.end();
+    }
+    try cb2.commitAsync();
+    FakeBackend.fireCb(raw_cb2, 0);
+    try std.testing.expectEqual(@as(u32, 0), res2.hold.gpuCount());
+    try res2.hold.waitForReuse();
+
+    // `hc.isFaulted()` MUST remain permanently true, and `res1.hold.waitForReuse()` MUST still fail!
+    try std.testing.expect(hc.isFaulted());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, res1.hold.waitForReuse());
+
+    res2.hold.release();
+    try std.testing.expect(res2.dropped.load(.acquire));
+    res1.hold.release();
+    try std.testing.expect(!res1.dropped.load(.acquire));
+    cb2.release();
+    cb1.release();
+}
+
+// ── Test 23 (D4 Context recovery): NOT_TERMINAL on Context A leaves fresh Context B healthy ──
+
+test "residency #528 (D4): Context.allocBuffer binds to Context hold_ctx so recreating Context recovers cleanly" {
+    FakeBackend.reset();
+    const fallback = qs.lifecycle.hold.fallbackContext();
+    try std.testing.expect(!fallback.isFaulted());
+
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    // 1. Context A allocates a buffer via `ctx_a.allocBuffer`, binds it into a CB, and suffers NOT_TERMINAL.
+    const hc_a = try HoldContext.create();
+    var ctx_a: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_a),
+        .hold_ctx = hc_a,
+    };
+    var buf_a = try ctx_a.allocBuffer(4096);
+    const t_a = try buf_a.asTensor(&.{16}, .float32);
+
+    var cb_a = try ctx_a.beginCommandBuffer(false);
+    const raw_cb_a = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_a);
+    {
+        var enc_a = try cb_a.beginCompute();
+        try enc_a.setTensor(t_a, 0);
+        enc_a.end();
+    }
+    try cb_a.commitAsync();
+    FakeBackend.fireCb(raw_cb_a, hal.CMD_STATUS_NOT_TERMINAL);
+
+    try std.testing.expect(hc_a.isFaulted());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, buf_a.ownerHold().?.waitForReuse());
+    // Critical: `Context.allocBuffer` did NOT attach to the static process-wide fallback context!
+    try std.testing.expect(!fallback.isFaulted());
+
+    // Teardown of lost Context A is best-effort (`buf_a`'s leaked GPU hold keeps `hc_a` alive safely).
+    cb_a.release();
+    buf_a.deinit();
+    ctx_a.deinit();
+
+    // 2. Recreate a fresh Context B: its buffers are completely healthy and reuse/free normally.
+    const hc_b = try HoldContext.create();
+    var ctx_b: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_b),
+        .hold_ctx = hc_b,
+    };
+    defer ctx_b.deinit();
+
+    var buf_b = try ctx_b.allocBuffer(4096);
+    const t_b = try buf_b.asTensor(&.{16}, .float32);
+    try std.testing.expect(!hc_b.isFaulted());
+    try std.testing.expect(!buf_b.ownerHold().?.ctx.isFaulted());
+
+    var cb_b = try ctx_b.beginCommandBuffer(false);
+    const raw_cb_b = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_b);
+    {
+        var enc_b = try cb_b.beginCompute();
+        try enc_b.setTensor(t_b, 0);
+        enc_b.end();
+    }
+    try cb_b.commitAsync();
+    FakeBackend.fireCb(raw_cb_b, 0);
+    cb_b.release();
+
+    try std.testing.expect(!hc_b.isFaulted());
+    try buf_b.ownerHold().?.waitForReuse();
+    const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+    buf_b.deinit();
+    try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
 }

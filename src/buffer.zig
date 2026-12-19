@@ -50,15 +50,34 @@ pub const Buffer = struct {
     domain: MemoryDomain,
     hold: ?*BufferHold = null,
 
+    /// Allocate a standalone `Buffer` attached to the process-wide fallback `HoldContext`.
+    /// Because a bare `Buffer.alloc` has no owning `Context`, a `CMD_STATUS_NOT_TERMINAL`
+    /// completion on a command buffer binding it faults the process-wide fallback context,
+    /// which only a process restart recovers. Prefer `Context.allocBuffer` (or
+    /// `allocWithHoldContext`) so D4 recovery works by destroying and recreating the `Context`.
     pub fn alloc(dev: device.Device, length: usize) Error!Buffer {
         const default_domain: MemoryDomain = if (dev.info.has_unified_memory) .unified_shared else .device_local;
         return allocDomain(dev, length, default_domain);
     }
 
+    /// Allocate a `Buffer` in `dev`'s default memory domain attached to `hold_ctx` so D4
+    /// context-lost faults stay scoped to `hold_ctx` and recreating the `Context` recovers cleanly.
+    pub fn allocWithHoldContext(dev: device.Device, length: usize, hold_ctx: *HoldContext) Error!Buffer {
+        const default_domain: MemoryDomain = if (dev.info.has_unified_memory) .unified_shared else .device_local;
+        return allocDomainWithHoldContext(dev, length, default_domain, hold_ctx);
+    }
+
+    /// Allocate a standalone `Buffer` in `domain` attached to the process-wide fallback `HoldContext`.
+    /// See `alloc` for D4 recovery semantics; prefer `allocDomainWithHoldContext` for per-`Context` recovery.
     pub fn allocDomain(dev: device.Device, length: usize, domain: MemoryDomain) Error!Buffer {
+        return allocDomainWithHoldContext(dev, length, domain, hold_mod.fallbackContext());
+    }
+
+    /// Allocate a `Buffer` in `domain` attached to `hold_ctx`.
+    pub fn allocDomainWithHoldContext(dev: device.Device, length: usize, domain: MemoryDomain, hold_ctx: *HoldContext) Error!Buffer {
         const rb = try dev.vt.bufferAlloc(dev.raw, length, domain);
         errdefer dev.vt.bufferRelease(rb.raw);
-        const bh = try BufferHold.create(dev.vt, rb.raw, hold_mod.fallbackContext());
+        const bh = try BufferHold.create(dev.vt, rb.raw, hold_ctx);
         return .{
             .vt = dev.vt,
             .raw = rb.raw,

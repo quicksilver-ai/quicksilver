@@ -163,6 +163,14 @@ typedef struct QsBackendReplayPatchTensor {
 // Command-buffer completion callback installed via `cmd_add_completed_handler`.
 // `status == 0` indicates successful GPU completion; `QS_BACKEND_CMD_STATUS_NOT_TERMINAL` (-2)
 // indicates unproven completion (context lost); any other non-zero value indicates a terminal GPU fault.
+//
+// Invocation contract (required for every backend plugin):
+// - If `cmd_add_completed_handler` returned 0 AND `cmd_commit_async` returned 0, the backend MUST
+//   invoke `fn(ctx, status)` EXACTLY ONCE, on any thread (possibly before `cmd_commit_async` returns).
+// - If `cmd_commit_async` returned non-zero (failed commit) or the command buffer is released
+//   uncommitted via `cmd_release`, the backend MUST NEVER invoke `fn`. The runtime frees `ctx`
+//   immediately on commit failure and on uncommitted release; invoking a pending handler on either
+//   path causes a use-after-free and double-completes the stream epoch.
 typedef void (*QsBackendCmdCompletedFn)(void* ctx, int status);
 
 typedef struct QsBackendVTable {
@@ -251,6 +259,9 @@ typedef struct QsBackendVTable {
     void (*enc_launch_threads)(void* enc, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz);
     void (*enc_end)(void* enc);
     // Mandatory for all backend kinds (NULL is refused at plugin load with PluginAbiMismatch).
+    // Returns 0 on success; see `QsBackendCmdCompletedFn` for the exact-once invocation contract
+    // (runs once per CB whose `cmd_commit_async` returned 0, possibly before commit returns, on any
+    // thread; never runs on a failed `cmd_commit_async` or uncommitted `cmd_release`).
     int (*cmd_add_completed_handler)(void* cmd, QsBackendCmdCompletedFn fn, void* ctx);
     int (*cmd_commit_async)(void* cmd);
     int (*cmd_wait)(void* cmd, QsBackendTiming* out_timing);

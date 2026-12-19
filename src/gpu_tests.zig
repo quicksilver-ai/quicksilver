@@ -6289,12 +6289,53 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
 }
 
 test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .macos) {
+        std.debug.print("T-P0-RSET-LOCK skipped: Metal residency sets require macOS 15+\n", .{});
+        return error.SkipZigTest;
+    }
+    if (comptime !qs.backend.metal.c.has_test_probes) {
+        std.debug.print("T-P0-RSET-LOCK skipped: QS_ENABLE_TEST_PROBES not compiled in\n", .{});
+        return error.SkipZigTest;
+    }
+    if (qs.BackendRegistry.isDynamicallyLoaded(.metal)) {
+        std.debug.print("T-P0-RSET-LOCK skipped: dynamic Metal plugin does not expose internal test probes\n", .{});
+        return error.SkipZigTest;
+    }
+    const MacOsVer = struct {
+        extern "c" fn sysctlbyname(
+            name: [*:0]const u8,
+            oldp: ?*anyopaque,
+            oldlenp: *usize,
+            newp: ?*anyopaque,
+            newlen: usize,
+        ) c_int;
+
+        fn majorVersion() ?u32 {
+            var buf: [64]u8 = @splat(0);
+            var len: usize = buf.len - 1;
+            if (sysctlbyname("kern.osproductversion", &buf, &len, null, 0) != 0 or len == 0) return null;
+            const s = std.mem.sliceTo(buf[0..len], 0);
+            const dot = std.mem.indexOfScalar(u8, s, '.') orelse s.len;
+            return std.fmt.parseInt(u32, s[0..dot], 10) catch null;
+        }
+    };
+    const macos_major = MacOsVer.majorVersion() orelse return error.MissingMacOsVersion;
+    if (macos_major < 15) {
+        std.debug.print("T-P0-RSET-LOCK skipped: macOS {d} < 15 lacks MTLResidencySet\n", .{macos_major});
+        return error.SkipZigTest;
+    }
+
     var dev = try qs.Device.initBackend(.metal);
     defer dev.deinit();
 
     var q_primary = try dev.createStream();
     var q_primary_released = false;
     defer if (!q_primary_released) q_primary.deinit();
+
+    // On macOS 15+ with test probes compiled in, a missing residency set is a hard test failure, never a skip.
+    const st_before_workers = qs.backend.metal.residencyStatsForTest(q_primary.raw) orelse return error.MissingResidencySet;
+    try std.testing.expectEqual(@as(u32, 1), st_before_workers.refs);
 
     var b1 = try qs.Buffer.alloc(dev, 4096);
     defer b1.deinit();
@@ -6322,8 +6363,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     t1.join();
     t2.join();
 
-    // B6: skip explicitly when residency set or Debug test probes are unavailable.
-    const st_init = qs.backend.metal.residencyStatsForTest(q_primary.raw) orelse return error.SkipZigTest;
+    const st_init = qs.backend.metal.residencyStatsForTest(q_primary.raw) orelse return error.MissingResidencySet;
     try std.testing.expectEqual(@as(u32, 1), st_init.refs);
 
     // Commit-path dirty residency flush + Context-owned residency lifetime:
