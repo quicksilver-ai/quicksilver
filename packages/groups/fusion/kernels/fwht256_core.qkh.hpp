@@ -138,14 +138,15 @@ struct SplitmixSignHook {
     }
 };
 
-/// Declared SplitMix64 sign option for flat block-256 streams (`k_global = col_idx % row_stride`).
+/// Declared SplitMix64 sign option for flat block-256 streams (`k_in_row = (blk % blocks_per_row) * 256 + k_idx`).
 struct SplitmixBlockSignHook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float x, QS_CONST_REF(CtxT) ctx) {
-        const qs_u64 k_col = (ctx.qs__op_row_stride != 0u)
-            ? ((qs_u64)ctx.col_idx % (qs_u64)ctx.qs__op_row_stride)
-            : (qs_u64)ctx.col_idx;
-        return x * qs_fwht::splitmix64_sign(k_col);
+        const qs_u32 blk_in_row = (ctx.qs__op_blocks_per_row != 0u)
+            ? (ctx.group_idx % ctx.qs__op_blocks_per_row)
+            : 0u;
+        const qs_u32 k_in_row = blk_in_row * 256u + ctx.k_idx;
+        return x * qs_fwht::splitmix64_sign((qs_u64)k_in_row);
     }
 };
 

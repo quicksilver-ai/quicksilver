@@ -1622,20 +1622,38 @@ pub fn build(b: *std.Build) void {
         .contains = "tee_store (X3) must declare out_arity == 2",
     };
 
-    const kg_fusion_rq_w64_mod = b.createModule(.{
+    const kg_fusion_rq_w64_precise_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
         .link_libcpp = true,
     });
-    kg_fusion_rq_w64_mod.addIncludePath(b.path("packages/groups/common/include"));
-    kg_fusion_rq_w64_mod.addIncludePath(b.path("packages/groups/fusion/kernels"));
-    kg_fusion_rq_w64_mod.addCSourceFile(.{
+    kg_fusion_rq_w64_precise_mod.addIncludePath(b.path("packages/groups/common/include"));
+    kg_fusion_rq_w64_precise_mod.addIncludePath(b.path("packages/groups/common/test"));
+    kg_fusion_rq_w64_precise_mod.addIncludePath(b.path("packages/groups/fusion/kernels"));
+    kg_fusion_rq_w64_precise_mod.addCSourceFile(.{
         .file = b.path("packages/groups/fusion/test/row_quant_wave64_harness.cpp"),
-        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror" },
+        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", "-DQS_REQUIRE_PRECISE=1" },
     });
-    const run_kg_fusion_rq_w64 = b.addRunArtifact(b.addExecutable(.{
-        .name = "qs-fusion-row-quant-wave64",
-        .root_module = kg_fusion_rq_w64_mod,
+    const run_kg_fusion_rq_w64_precise = b.addRunArtifact(b.addExecutable(.{
+        .name = "qs-fusion-row-quant-wave64-precise",
+        .root_module = kg_fusion_rq_w64_precise_mod,
+    }));
+
+    const kg_fusion_rq_w64_fast_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libcpp = true,
+    });
+    kg_fusion_rq_w64_fast_mod.addIncludePath(b.path("packages/groups/common/include"));
+    kg_fusion_rq_w64_fast_mod.addIncludePath(b.path("packages/groups/common/test"));
+    kg_fusion_rq_w64_fast_mod.addIncludePath(b.path("packages/groups/fusion/kernels"));
+    kg_fusion_rq_w64_fast_mod.addCSourceFile(.{
+        .file = b.path("packages/groups/fusion/test/row_quant_wave64_harness.cpp"),
+        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", "-DQS_FAST_MATH=1" },
+    });
+    const run_kg_fusion_rq_w64_fast = b.addRunArtifact(b.addExecutable(.{
+        .name = "qs-fusion-row-quant-wave64-fast",
+        .root_module = kg_fusion_rq_w64_fast_mod,
     }));
 
     // Host C++14 negative checks (CheckSig, QS_HOST_ABI_CHECK, verify_row_abi; builds no Zig graph).
@@ -1667,7 +1685,8 @@ pub fn build(b: *std.Build) void {
     kg_fusion_step.dependOn(&kg_fusion_bad_graph_obj.step);
     kg_fusion_step.dependOn(&kg_fusion_neg_inline_obj.step);
     kg_fusion_step.dependOn(&kg_fusion_neg_tee_obj.step);
-    kg_fusion_step.dependOn(&run_kg_fusion_rq_w64.step);
+    kg_fusion_step.dependOn(&run_kg_fusion_rq_w64_precise.step);
+    kg_fusion_step.dependOn(&run_kg_fusion_rq_w64_fast.step);
     kg_fusion_step.dependOn(&run_kg_fusion_neg.step);
     kg_fusion_step.dependOn(&run_kg_fusion_zo.step);
     test_step.dependOn(kg_fusion_step);

@@ -980,6 +980,22 @@ QS_FUNC QS_FORCEINLINE qs_i8 quant_i8_elem(float x) {
 
 } // namespace qs_fwht
 
+// Single-owner ring destination slot mapping shared by RingCopyCore (mode 3) and KvRingStore:
+// wraps once by `cap` and sets `valid = true` iff the wrapped slot lies in `[0, cap)` (false for `cap <= 0`).
+struct QsRingDstPos {
+    qs_i32 pos;
+    bool valid;
+};
+
+QS_FUNC QS_FORCEINLINE QsRingDstPos qs_ring_dst_pos(qs_i32 write_start, qs_u32 m, qs_i32 cap) {
+    qs_i32 pos = write_start + (qs_i32)m;
+    if (pos >= cap) pos -= cap;
+    QsRingDstPos out;
+    out.pos = pos;
+    out.valid = (pos >= 0 && pos < cap);
+    return out;
+}
+
 // Locked #181/#111/#223 5-slot StorageRefs loader parameter block with per-slot expert/row strides.
 struct QsLoaderParams {
     QS_GLOBAL_CONST_PTR(qs_u8) data;
