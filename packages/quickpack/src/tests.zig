@@ -5887,6 +5887,101 @@ test "quickpack.recipe (#561): reserved qpk run output keys QPK_ENDPOINT and QPK
     }
 }
 
+fn containsCaseInsensitive(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn checkConsumerManifestNoQuickmetal(alloc: std.mem.Allocator, io: std.Io, rel_path: []const u8) !void {
+    const txt = try std.Io.Dir.cwd().readFileAlloc(io, rel_path, alloc, .limited(manifest.manifest_max_bytes));
+    defer alloc.free(txt);
+    var m = try manifest.Manifest.parseFromYaml(alloc, txt);
+    defer m.deinit();
+    for (m.deps.items) |dep| {
+        if (std.ascii.eqlIgnoreCase(dep.name, "quickmetal")) {
+            std.debug.print("PG-0Q (#587): consumer manifest {s} declares quickmetal dependency\n", .{rel_path});
+            return error.UnexpectedQuickmetalDep;
+        }
+        if (dep.subdir) |sub| {
+            if (containsCaseInsensitive(sub, "quickmetal")) {
+                std.debug.print("PG-0Q (#587): consumer manifest {s} declares subdir targeting quickmetal: {s}\n", .{ rel_path, sub });
+                return error.UnexpectedQuickmetalDep;
+            }
+        }
+        if (dep.path) |p| {
+            if (containsCaseInsensitive(p, "quickmetal")) {
+                std.debug.print("PG-0Q (#587): consumer manifest {s} declares path targeting quickmetal: {s}\n", .{ rel_path, p });
+                return error.UnexpectedQuickmetalDep;
+            }
+        }
+        if (dep.url) |u| {
+            if (containsCaseInsensitive(u, "quickmetal")) {
+                std.debug.print("PG-0Q (#587): consumer manifest {s} declares url targeting quickmetal: {s}\n", .{ rel_path, u });
+                return error.UnexpectedQuickmetalDep;
+            }
+        }
+    }
+}
+
+fn walkPackagesQuickpackManifests(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    root_prefix: []const u8,
+    rel_dir: []const u8,
+    checked: *usize,
+) !void {
+    const open_path = try std.fmt.allocPrint(alloc, "{s}{s}", .{ root_prefix, rel_dir });
+    defer alloc.free(open_path);
+    var dir = try store_mod.Dir.openPath(alloc, open_path);
+    defer dir.close();
+    var it = try dir.iterate();
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (ent.kind == .directory) {
+            if (std.mem.eql(u8, ent.name, ".git") or
+                std.mem.eql(u8, ent.name, ".zig-cache") or
+                std.mem.eql(u8, ent.name, "zig-out") or
+                std.mem.eql(u8, ent.name, ".quickpack") or
+                std.mem.eql(u8, ent.name, "node_modules"))
+            {
+                continue;
+            }
+            const sub = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ rel_dir, ent.name });
+            defer alloc.free(sub);
+            try walkPackagesQuickpackManifests(alloc, io, root_prefix, sub, checked);
+        } else if (ent.kind == .file and std.mem.eql(u8, ent.name, "quickpack.yaml")) {
+            const rel_full = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ rel_dir, ent.name });
+            defer alloc.free(rel_full);
+            // `packages/backends/quickmetal/quickpack.yaml` is the quickmetal package's own manifest, not a consumer.
+            if (std.mem.eql(u8, rel_full, "packages/backends/quickmetal/quickpack.yaml")) continue;
+            const disk_path = try std.fmt.allocPrint(alloc, "{s}{s}", .{ root_prefix, rel_full });
+            defer alloc.free(disk_path);
+            try checkConsumerManifestNoQuickmetal(alloc, io, disk_path);
+            checked.* += 1;
+        }
+    }
+}
+
+test "PG-0Q (#587): no shipped consumer quickpack.yaml declares quickmetal backend dependency" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const root_prefix = repoRootPrefix(io);
+
+    var checked: usize = 0;
+    const root_manifest = try std.fmt.allocPrint(alloc, "{s}quickpack.yaml", .{root_prefix});
+    defer alloc.free(root_manifest);
+    try checkConsumerManifestNoQuickmetal(alloc, io, root_manifest);
+    checked += 1;
+    try walkPackagesQuickpackManifests(alloc, io, root_prefix, "packages", &checked);
+    // Guard against vacuous pass if directory layout changes.
+    try std.testing.expect(checked >= 10);
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
