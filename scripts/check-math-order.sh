@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/ci/test-lib.sh
+source "$PWD/scripts/ci/test-lib.sh"
 headers=${1:?MLX-C checkout}
 stock=${2:?directory containing libmlxc.dylib}
 tmp=$(mktemp -d)

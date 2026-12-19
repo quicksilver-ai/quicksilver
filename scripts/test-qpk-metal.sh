@@ -3,6 +3,8 @@
 # versioned backend vtable lands (PG-V3 / PG-Q). Verify clean refusal and zero side effects.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$root/scripts/ci/test-lib.sh"
 qpk="$root/zig-out/bin/qpk"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
