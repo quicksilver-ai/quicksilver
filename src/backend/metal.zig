@@ -46,7 +46,6 @@ const c_impl = struct {
     pub extern "c" fn qs_device_arch_name(dev: ?*anyopaque, out_buf: [*]u8, cap: usize) c_int;
 
     pub extern "c" fn qs_queue_create(dev: ?*anyopaque) ?*anyopaque;
-    pub extern "c" fn qs_queue_create_sharing_residency(dev: ?*anyopaque, primary_queue: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_queue_release(queue: ?*anyopaque) void;
     pub extern "c" fn qs_queue_make_resident(queue: ?*anyopaque, buf: ?*anyopaque) void;
     pub extern "c" fn qs_queue_evict_resident(queue: ?*anyopaque, buf: ?*anyopaque) void;
@@ -159,13 +158,13 @@ else
 var g_precompiled_registered: std.atomic.Value(u8) = .init(0);
 var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 
-// ── Temporary PG-V2b / ENV-D1b / #528 Legacy `pub` Allow-List (PG-V2a) ──────────────────────────
+// ── Temporary PG-V2b / #528 Legacy `pub` Allow-List (PG-V2a) ─────────────────────────────────────
 // No new `pub` free functions may be added here; new backend operations MUST be `hal.VTable` slots.
 // PG-V2a emptied `purgeBuffer`, `deviceArchName`, `registerPrecompiledLibraries`, and `latchEagerV2`.
 // ENV-D1 emptied `fenceCreate`, `fenceRelease`, `encoderWaitFence`, and `encoderUpdateFence`.
+// ENV-D1b emptied `streamCreateSharingResidency`.
 // Remaining items are emptied by their named follow-up PRs:
 //   - PG-V2b:   `makeBufferResident`, `evictBufferResident`, `commitResidency` (6 mlx.zig sites)
-//   - ENV-D1b:  `streamCreateSharingResidency`
 //   - #528:     `notifySharedEvent`
 
 /// Register all build-time AOT precompiled `.metallib` archives with the Metal C runtime.
@@ -254,13 +253,6 @@ fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
         return out[0..len];
     }
     return "";
-}
-
-pub fn streamCreateSharingResidency(dev_raw: *anyopaque, primary_queue_raw: *anyopaque) Error!*anyopaque {
-    if (comptime is_macos) {
-        return c_impl.qs_queue_create_sharing_residency(dev_raw, primary_queue_raw) orelse Error.QueueCreateFailed;
-    }
-    return Error.UnsupportedOperation;
 }
 
 pub fn notifySharedEvent(ev_raw: *anyopaque, value: u64, fn_ptr: c_impl.QsEventNotifyFn, ctx: ?*anyopaque) bool {
@@ -841,8 +833,6 @@ const TEMP_MIGRATION_PUB_DECLS = [_][]const u8{
     "makeBufferResident",
     "evictBufferResident",
     "commitResidency",
-    // ENV-D1b
-    "streamCreateSharingResidency",
     // #528
     "notifySharedEvent",
 };

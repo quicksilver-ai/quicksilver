@@ -169,9 +169,9 @@ QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap) {
 }
 
 // Single-owner refcounted residency-set wrapper (#392 R01, #481).
-// Primary and secondary queues sharing one MTLResidencySet hold a ref to the exact
-// same QsResidencyState (one mutex, one _Atomic dirty flag, one timer).
-// Teardown runs only when the final queue and all in-flight CBs release their refs.
+// The command queue and its in-flight CBs hold refs to one QsResidencyState
+// (one mutex, one _Atomic dirty flag, one timer).
+// Teardown runs only when the queue and all in-flight CBs release their refs.
 typedef struct QsResidencyState {
     void* rset;               // retained id<MTLResidencySet> (macOS 15+)
     void* refresh_queue;      // retained dispatch_queue_t
@@ -362,48 +362,6 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
                         }
                         st->rs = rs;
                     }
-                }
-            }
-        }
-        return (void*)st;
-    }
-}
-
-// Caller contract: `primary_queue` must remain live (not concurrently released) for the
-// duration of this call; after return, either queue may be released in any order.
-QS_HIDDEN void* qs_queue_create_sharing_residency(void* dev, void* primary_queue) {
-    if (dev == NULL) {
-        set_err("qs_queue_create_sharing_residency: null device");
-        return NULL;
-    }
-    @autoreleasepool {
-        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
-        id<MTLCommandQueue> q = [d newCommandQueueWithMaxCommandBufferCount:2048];
-        if (q == nil) q = [d newCommandQueue];
-        if (q == nil) {
-            set_err("newCommandQueue returned nil");
-            return NULL;
-        }
-        QsQueueState* st = (QsQueueState*)calloc(1, sizeof(QsQueueState));
-        if (st == NULL) {
-            set_err("qs_queue_create_sharing_residency: OOM");
-            return NULL;
-        }
-        st->queue = (void*)CFBridgingRetain(q);
-        st->rs = NULL;
-        if (primary_queue != NULL) {
-            if (@available(macOS 15, *)) {
-                QsQueueState* pst = (QsQueueState*)primary_queue;
-                if (pst->rs != NULL) {
-                    QsResidencyState* rs = pst->rs;
-                    pthread_mutex_lock(&rs->mu);
-                    if (rs->rset != NULL) {
-                        id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
-                        [q addResidencySet:r];
-                        atomic_fetch_add_explicit(&rs->refs, 1u, memory_order_acq_rel);
-                        st->rs = rs;
-                    }
-                    pthread_mutex_unlock(&rs->mu);
                 }
             }
         }

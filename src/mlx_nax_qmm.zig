@@ -147,7 +147,6 @@ pub fn getQmvBatchLimitFor(dev_class: DeviceClass, supports_nax: bool, K: u32, N
 /// Exact port of MLX `use_qmm_int_nax` (`quantized.cpp:1094-1110`) for `group_size=64, bf16`.
 pub fn useQmmIntNaxFor(
     supports_nax: bool,
-    int8_enabled: bool,
     cores: u32,
     x_offset: usize,
     M: u32,
@@ -155,7 +154,7 @@ pub fn useQmmIntNaxFor(
     K: u32,
     bits: u32,
 ) bool {
-    if (!int8_enabled or !supports_nax) return false;
+    if (!supports_nax) return false;
     if (bits != 4) return false;
     if ((K % 64) != 0 or (N % 64) != 0 or (x_offset % 16) != 0) return false;
     const tiles: u64 = (@as(u64, N) / 64) * @as(u64, ceilDiv(M, 64));
@@ -211,7 +210,6 @@ pub fn qmmNaxKPartitionsFor(cores: u32, M: u32, N: u32, K: u32) u32 {
 pub fn selectDispatchPlanDetails(
     dev_class: DeviceClass,
     supports_nax: bool,
-    int8_enabled: bool,
     cores: u32,
     x_offset: usize,
     w_offset: usize,
@@ -232,7 +230,7 @@ pub fn selectDispatchPlanDetails(
     }
 
     // Branch 2: affine_qmm_t_int_nax (bits == 4, M >= 32, 2*tiles >= 3*cores)
-    if (useQmmIntNaxFor(supports_nax, int8_enabled, cores, x_offset, M, N, K, bits)) {
+    if (useQmmIntNaxFor(supports_nax, cores, x_offset, M, N, K, bits)) {
         return .{
             .plan = .qmm_int_nax,
             .split_k = qmmIntNaxKPartitionsFor(cores, M, N, K),
@@ -281,7 +279,6 @@ pub fn selectDispatchPlanDetails(
 pub fn selectDispatchPlan(
     dev_class: DeviceClass,
     supports_nax: bool,
-    int8_enabled: bool,
     cores: u32,
     x_offset: usize,
     w_offset: usize,
@@ -294,7 +291,6 @@ pub fn selectDispatchPlan(
     return selectDispatchPlanDetails(
         dev_class,
         supports_nax,
-        int8_enabled,
         cores,
         x_offset,
         w_offset,
@@ -311,7 +307,6 @@ pub fn selectDispatchPlan(
 pub fn scratchBytesNeededFor(
     dev_class: DeviceClass,
     supports_nax: bool,
-    int8_enabled: bool,
     cores: u32,
     M: u32,
     N: u32,
@@ -325,7 +320,6 @@ pub fn scratchBytesNeededFor(
     const d = selectDispatchPlanDetails(
         dev_class,
         supports_nax,
-        int8_enabled and bits == 4,
         cores,
         x_byte_offset,
         w_byte_offset,
@@ -374,7 +368,6 @@ pub fn scratchBytesNeeded(
     return scratchBytesNeededFor(
         detectDeviceClass(dev),
         dev.info.supportsNax(),
-        true,
         gpuCoreCount(dev),
         M,
         N,
@@ -953,7 +946,6 @@ fn dispatchMlxQmmCommon(
     const details = selectDispatchPlanDetails(
         dev_class,
         dev.info.supportsNax(),
-        bits == 4,
         cores,
         x.byte_offset,
         w_q.byte_offset,
@@ -967,7 +959,6 @@ fn dispatchMlxQmmCommon(
     const needed = scratchBytesNeededFor(
         dev_class,
         dev.info.supportsNax(),
-        bits == 4,
         cores,
         M,
         N,
@@ -1067,61 +1058,61 @@ pub fn q2G64Mlx(
 
 test "selectDispatchPlan matches MLX quantized.cpp on 80-core M5 Ultra" {
     // Q4-G64 M=1..16
-    try std.testing.expectEqual(DispatchPlan.qmv_fast, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 1, 2048, 10240, 4));
-    try std.testing.expectEqual(DispatchPlan.qmv_wide, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 2, 2048, 10240, 4));
-    try std.testing.expectEqual(DispatchPlan.qmv_wide, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 3, 2048, 10240, 4));
-    try std.testing.expectEqual(DispatchPlan.qmv_nax, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 4, 2048, 10240, 4));
-    try std.testing.expectEqual(DispatchPlan.qmv_nax, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 16, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmv_fast, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 1, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmv_wide, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmv_wide, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 3, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmv_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 4, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmv_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 16, 2048, 10240, 4));
 
     // Q4-G64 WEB S=26 shapes:
     //   kv_proj (M=26, N=512, K=2048): vector_limit=32, M*N=13312 < 16384 -> qmv_wide!
-    try std.testing.expectEqual(DispatchPlan.qmv_wide, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 26, 512, 2048, 4));
+    try std.testing.expectEqual(DispatchPlan.qmv_wide, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 26, 512, 2048, 4));
     //   w.fc (M=26, N=2048, K=10240): vector_limit=12 -> qmm_splitk_nax (split_k=4)!
-    try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 26, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 26, 2048, 10240, 4));
     try std.testing.expectEqual(@as(u32, 4), qmmNaxKPartitionsFor(80, 26, 2048, 10240));
 
     // Q4-G64 M=64, 128 on w.fc (tiles=32, 64 < 120) -> qmm_splitk_nax (split_k=4)!
-    try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 64, 2048, 10240, 4));
-    try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 128, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 64, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 128, 2048, 10240, 4));
 
     // Q4-G64 16K prefill M=2048 shapes (tiles=256 and 1024 >= 120) -> qmm_int_nax (split_k=1)!
-    try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 2048, 512, 2048, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2048, 512, 2048, 4));
     try std.testing.expectEqual(@as(u32, 1), qmmIntNaxKPartitionsFor(80, 2048, 512, 2048));
-    try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 2048, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2048, 2048, 10240, 4));
     try std.testing.expectEqual(@as(u32, 1), qmmIntNaxKPartitionsFor(80, 2048, 2048, 10240));
 
     // Q4-G64 M=256 N=2048 K=10240 (tiles=128 >= 120) -> qmm_int_nax with split_k=2!
-    try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 256, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 256, 2048, 10240, 4));
     try std.testing.expectEqual(@as(u32, 2), qmmIntNaxKPartitionsFor(80, 256, 2048, 10240));
 
-    // Q4-G64 with int8_enabled=false on M=2048 -> qmm_nax_staged!
-    try std.testing.expectEqual(DispatchPlan.qmm_nax_staged, selectDispatchPlan(.ultra, true, false, 80, 0, 0, 0, 2048, 2048, 10240, 4));
+    // Q2-G64 on M=2048 (bits != 4 skips qmm_int_nax) -> qmm_nax_staged!
+    try std.testing.expectEqual(DispatchPlan.qmm_nax_staged, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2048, 2048, 10240, 2));
 
     // Q2-G64 oracle shapes:
     //   M=1, N=4096, K=2048 -> qmv_fast
-    try std.testing.expectEqual(DispatchPlan.qmv_fast, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 1, 4096, 2048, 2));
+    try std.testing.expectEqual(DispatchPlan.qmv_fast, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 1, 4096, 2048, 2));
     //   M=2, N=4096, K=2048 -> qmv_wide
-    try std.testing.expectEqual(DispatchPlan.qmv_wide, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 2, 4096, 2048, 2));
+    try std.testing.expectEqual(DispatchPlan.qmv_wide, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2, 4096, 2048, 2));
     //   M=8, N=4096, K=2048 -> qmm_splitk_nax (split_k=4)!
-    try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 8, 4096, 2048, 2));
+    try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 8, 4096, 2048, 2));
     try std.testing.expectEqual(@as(u32, 4), qmmNaxKPartitionsFor(80, 8, 4096, 2048));
 
     // dispatch counterexample #12: K == 64 or K == 128 routes to qmv_quad (both Q4 and Q2, M=1 and M=2)
-    try std.testing.expectEqual(DispatchPlan.qmv_quad, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 1, 256, 64, 4));
-    try std.testing.expectEqual(DispatchPlan.qmv_quad, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 2, 256, 128, 4));
-    try std.testing.expectEqual(DispatchPlan.qmv_quad, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 1, 256, 128, 2));
+    try std.testing.expectEqual(DispatchPlan.qmv_quad, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 1, 256, 64, 4));
+    try std.testing.expectEqual(DispatchPlan.qmv_quad, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2, 256, 128, 4));
+    try std.testing.expectEqual(DispatchPlan.qmv_quad, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 1, 256, 128, 2));
 
     // dispatch counterexample #13: M == 1 with K % 512 != 0 (and K > 128) routes to qmv_general
-    try std.testing.expectEqual(DispatchPlan.qmv_general, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 1, 2048, 256, 4));
-    try std.testing.expectEqual(DispatchPlan.qmv_general, selectDispatchPlan(.ultra, true, true, 80, 0, 0, 0, 1, 2048, 384, 2));
+    try std.testing.expectEqual(DispatchPlan.qmv_general, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 1, 2048, 256, 4));
+    try std.testing.expectEqual(DispatchPlan.qmv_general, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 1, 2048, 384, 2));
 
     // Scratch byte calculations
-    try std.testing.expectEqual(@as(usize, 0), scratchBytesNeededFor(.ultra, true, true, 80, 1, 2048, 10240, 4, 0, 0, 0));
-    try std.testing.expectEqual(@as(usize, 0), scratchBytesNeededFor(.ultra, true, true, 80, 8, 2048, 10240, 4, 0, 0, 0));
-    try std.testing.expect(scratchBytesNeededFor(.ultra, true, true, 80, 26, 2048, 10240, 4, 0, 0, 0) >= 4 * 26 * 2048 * 4);
-    try std.testing.expect(scratchBytesNeededFor(.ultra, true, true, 80, 2048, 2048, 10240, 4, 0, 0, 0) > 0);
+    try std.testing.expectEqual(@as(usize, 0), scratchBytesNeededFor(.ultra, true, 80, 1, 2048, 10240, 4, 0, 0, 0));
+    try std.testing.expectEqual(@as(usize, 0), scratchBytesNeededFor(.ultra, true, 80, 8, 2048, 10240, 4, 0, 0, 0));
+    try std.testing.expect(scratchBytesNeededFor(.ultra, true, 80, 26, 2048, 10240, 4, 0, 0, 0) >= 4 * 26 * 2048 * 4);
+    try std.testing.expect(scratchBytesNeededFor(.ultra, true, 80, 2048, 2048, 10240, 4, 0, 0, 0) > 0);
     // Unaligned x_byte_offset % 8 != 0 on split-K path adds aligned x copy bytes
-    const aligned_sk = scratchBytesNeededFor(.ultra, true, true, 80, 26, 2048, 10240, 4, 0, 0, 0);
-    const unaligned_sk = scratchBytesNeededFor(.ultra, true, true, 80, 26, 2048, 10240, 4, 2, 0, 0);
+    const aligned_sk = scratchBytesNeededFor(.ultra, true, 80, 26, 2048, 10240, 4, 0, 0, 0);
+    const unaligned_sk = scratchBytesNeededFor(.ultra, true, 80, 26, 2048, 10240, 4, 2, 0, 0);
     try std.testing.expectEqual(aligned_sk + types.alignUp(26 * 10240 * 2, 256), unaligned_sk);
 }

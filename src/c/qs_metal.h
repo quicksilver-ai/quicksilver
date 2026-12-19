@@ -67,7 +67,6 @@ QS_HIDDEN int qs_device_info(void* dev, QsDeviceInfo* out_info);
 QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap);
 
 QS_HIDDEN void* qs_queue_create(void* dev);
-QS_HIDDEN void* qs_queue_create_sharing_residency(void* dev, void* primary_queue);
 QS_HIDDEN void qs_queue_release(void* queue);
 QS_HIDDEN void qs_queue_make_resident(void* queue, void* buf);
 QS_HIDDEN void qs_queue_evict_resident(void* queue, void* buf);
