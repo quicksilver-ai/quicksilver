@@ -1081,15 +1081,18 @@ test "tools (TL-2): deadline timeout kills child process group including backgro
     const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
     defer fakebin_dir.close(io);
 
-    // Fake git spawns a background grandchild `sleep 30`, records its PID, then sleeps past deadline.
+    // Fake git spawns a background grandchild `sleep 30`, atomically publishes its PID,
+    // prints a readiness line to stdout (arming the deadline), then sleeps past deadline.
     const pg_script = try std.fmt.allocPrint(alloc,
         \\#!/bin/sh
         \\sleep 30 </dev/null >/dev/null 2>&1 &
         \\gc=$!
-        \\printf '%d\n' "$gc" > "{s}/gc.pid"
+        \\printf '%d\n' "$gc" > "{s}/gc.pid.tmp"
+        \\mv "{s}/gc.pid.tmp" "{s}/gc.pid"
+        \\printf 'READY\n'
         \\sleep 30
         \\
-    , .{abs_root});
+    , .{ abs_root, abs_root, abs_root });
     defer alloc.free(pg_script);
     try writeExecScript(fakebin_dir, io, "git", pg_script);
 
@@ -1105,13 +1108,20 @@ test "tools (TL-2): deadline timeout kills child process group including backgro
         tools.run(alloc, io, .git_publish, .{
             .git_args = &.{"status"},
             .env_lookup = tools.EnvLookup.fromMap(&env_map),
-            .test_deadline_ms = 300,
+            .test_deadline_ms = 1,
+            .test_deadline_after_stdout = true,
             .out_status = &st,
         }),
     );
     try std.testing.expectEqual(tools.Status.timed_out, st);
 
-    const pid_txt = try tmp.dir.readFileAlloc(io, "gc.pid", alloc, .limited(64));
+    const pid_txt = tmp.dir.readFileAlloc(io, "gc.pid", alloc, .limited(64)) catch |err| {
+        if (err == error.FileNotFound) {
+            std.debug.print("tools (TL-2): grandchild never started before deadline (gc.pid missing)\n", .{});
+            return error.GrandchildNeverStarted;
+        }
+        return err;
+    };
     defer alloc.free(pid_txt);
     const gc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_txt, " \t\r\n"), 10);
     const c_probe = struct {
