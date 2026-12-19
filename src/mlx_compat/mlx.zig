@@ -8811,8 +8811,10 @@ const QuantDims = struct {
     x_rows: u32,
     x_rows_dim: i32,
     /// The dtype the call computes in, by stock's rule for the op: f32 for quantize, the scales
-    /// dtype for dequantize. quantized_matmul and gather_qmm compute in out_dtype until the stock
-    /// kernel port (gather-materialize G6) owns their rounding.
+    /// dtype for dequantize. quantized_matmul and gather_qmm dequantize w in f32 and round it
+    /// once to the result dtype, as stock's qmm loaders do (bf16 keeps the bf16 kernel), until the
+    /// stock kernel port (gather-materialize G6) owns their rounding. Each compute dtype runs its
+    /// own kernel.
     compute_dtype: ext.DType,
     /// The result dtype. A route computes in compute_dtype and casts only its result to this.
     out_dtype: ext.DType,
@@ -8951,7 +8953,7 @@ fn quantAdmit(a: QuantArgs) ?QuantDims {
     qd.x_rows_dim = quantDim(x_rows) orelse return quantRefuse(a.op, "x.size / x.shape[-1] must fit i32");
     qd.x_rows = @intCast(qd.x_rows_dim);
     qd.out_dtype = affineQmmDType(xt.dtype, sb.tensor.dtype, bb.tensor.dtype);
-    qd.compute_dtype = qd.out_dtype;
+    qd.compute_dtype = if (qd.out_dtype == .bfloat16) .bfloat16 else .float32;
     return qd;
 }
 
@@ -9016,7 +9018,12 @@ const QuantKernel = struct {
     fn dequantize(qd: QuantDims, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!*ArrayBox {
         if (qd.w_rows == 0) return allocOutputBox(spec.dims, spec.dt);
         _ = quant_dequantized_rows.fetchAdd(qd.w_rows, .monotonic);
-        const fn_name: [:0]const u8 = if (spec.dt == .bfloat16) "qs_dequantize_affine_bf16" else "qs_dequantize_affine_f32";
+        const fn_name: [:0]const u8 = switch (spec.dt) {
+            .bfloat16 => "qs_dequantize_affine_bf16",
+            .float16 => "qs_dequantize_affine_f16",
+            .float32 => "qs_dequantize_affine_f32",
+            else => return ext.Error.InvalidDType,
+        };
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, p: QsQuantParams, nm: [:0]const u8) ext.Error!void {
                 const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
@@ -9073,11 +9080,10 @@ const QuantKernel = struct {
     }
 };
 
-/// Dequantizes an admitted w in qd.compute_dtype, then casts the result to qd.out_dtype. The bf16
-/// kernel computes in bf16; f16 runs the f32 kernel on exactly widened scales and biases and
-/// rounds once to f16, which gives stock's f16 bytes.
+/// Dequantizes an admitted w with qd.compute_dtype's own kernel, then casts the result to
+/// qd.out_dtype. Scales and biases are only ever widened to the compute dtype.
 fn dequantizeAdmitted(qd: QuantDims, w: mlx_array, scales: mlx_array, biases: mlx_array) ext.Error!*ArrayBox {
-    const work_dt: ext.DType = if (qd.compute_dtype == .bfloat16) .bfloat16 else .float32;
+    const work_dt = qd.compute_dtype;
     const wb = try ensureContiguousBox(boxFromArr(w).?);
     defer wb.release();
     const sb_c = try ensureContiguousBox(boxFromArr(scales).?);
@@ -9093,9 +9099,7 @@ fn dequantizeAdmitted(qd: QuantDims, w: mlx_array, scales: mlx_array, biases: ml
     out_dims[wb.tensor.ndim - 1] = qd.k_dim;
     const out = try QuantKernel.dequantize(qd, wb, sb, bb, .{ .dims = out_dims[0..wb.tensor.ndim], .dt = work_dt });
     defer out.release();
-    const computed = try castBox(out, qd.compute_dtype);
-    defer computed.release();
-    return castBox(computed, qd.out_dtype);
+    return castBox(out, qd.out_dtype);
 }
 
 /// The experts gather_qmm's non-bf16 path dequantizes: the selected ones when fewer than E are
