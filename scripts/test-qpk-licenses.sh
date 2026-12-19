@@ -2,6 +2,8 @@
 # Exercise `qpk licenses` and `qpk publish` against local fixtures. No network or builds.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$repo/scripts/ci/test-lib.sh"
 qpk=$repo/zig-out/bin/qpk
 [[ -x $qpk ]] || { echo "Missing executable $qpk" >&2; exit 1; }
 work=$(mktemp -d)

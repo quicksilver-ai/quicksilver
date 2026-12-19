@@ -1,6 +1,9 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Pass the absolute path to qpk. All fixtures are local.
-set -eu
+set -euo pipefail
+repo_root=$(cd "$(dirname "$0")/../../.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$repo_root/scripts/ci/test-lib.sh"
 qpk=${1:?absolute qpk executable}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -12,7 +15,7 @@ reject() {
     fi
 }
 lock_inode() {
-    ls -di quickpack.lock | awk '{print $1}'
+    python3 -c 'import os; print(os.stat("quickpack.lock").st_ino)'
 }
 # Every reader of quickpack.lock must fail closed with its own distinct
 # diagnostic instead of falling back to an empty lock or "unlocked".
@@ -92,8 +95,8 @@ YAML
     reject "$qpk" install
     "$qpk" lock
     cp quickpack.lock original
-    "$qpk" tree > tree
-    grep -Fq '[local snapshot]' tree
+    "$qpk" tree > tree.out
+    grep -Fq '[local snapshot]' tree.out
     if [ "$(id -u)" != 0 ]; then
         chmod 000 quickpack.lock
         for mode in install update; do

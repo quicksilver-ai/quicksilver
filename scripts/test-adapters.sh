@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Q4. Default mode exercises synthetic + deterministic local Git mirror fixtures,
 # checks docs/evidence/qpk-adapters.json for drift, and never executes package builds.
-# Regenerate evidence: bash scripts/test-adapters.sh --write-evidence
+# Regenerate evidence: scripts/ci/run-test scripts/test-adapters.sh --write-evidence
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$root/scripts/ci/test-lib.sh"
 export LC_ALL=C
 external=false
 write_evidence=false
+pin_only=false
 evidence_path="$root/docs/evidence/qpk-adapters.json"
 mlx_sha=f988e354617dee7682d27f78a4eb4d4155428f89
 # The mlx-serve example lives only in recipes/adapters; the root manifest must not drift from it.
@@ -29,7 +32,7 @@ case ${1:-} in
     checkout=$(cd "$3" && pwd)
     commit=$4
     export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
-    [[ $(git -C "$checkout" rev-parse --verify "$commit^{commit}") = "$commit" ]]
+    test "$(git -C "$checkout" rev-parse --verify "$commit^{commit}")" = "$commit"
     set -- "$2" ;;
   --write-evidence)
     if [[ $# -gt 2 ]]; then
@@ -61,10 +64,11 @@ libs:
     endpoints: [metal]
     adapter: recipes/adapters/mlx-serve-primitives.yaml
 YAML
-    exit 0 ;;
+    pin_only=true ;;
   ''|metal) ;;
   *) echo "Unsupported adapter endpoint '$1'. Choose metal." >&2; exit 2 ;;
 esac
+if ! "$pin_only"; then
 if [[ -z ${QPK:-} && -x $root/zig-out/bin/qpk ]]; then QPK=$root/zig-out/bin/qpk; fi
 qpk=$(command -v "${QPK:-qpk}") || { echo "Set QPK to the qpk binary" >&2; exit 2; }
 [[ $qpk = /* ]] || qpk="$PWD/$qpk"
@@ -76,7 +80,7 @@ else
   echo "Evidence directory $tmp"
 fi
 
-bash "$root/scripts/test-adapters.sh" --pin | cmp - "$root/recipes/adapters/pinned-example.yaml"
+"$root/scripts/ci/run-test" "$root/scripts/test-adapters.sh" --pin | cmp - "$root/recipes/adapters/pinned-example.yaml"
 
 snapshot() {
   "$qpk" verify
@@ -301,8 +305,8 @@ def collect_fixture(snap_dir, mirror_commit=None):
 mirror_rev = Path(rev_path).read_text(encoding='utf-8').strip()
 actual = {
     'schema_version': 1,
-    'regeneration_command': 'bash scripts/test-adapters.sh --write-evidence',
-    'manual_gpu_command': 'RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 bash scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"',
+    'regeneration_command': 'scripts/ci/run-test scripts/test-adapters.sh --write-evidence',
+    'manual_gpu_command': 'RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 scripts/ci/run-test scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"',
     'pinned_upstream': {
         'adapter': 'recipes/adapters/mlx-serve-primitives.yaml',
         'commit': mlx_sha,
@@ -326,7 +330,7 @@ if write_mode == 'true':
 if not evidence_path.is_file():
     raise SystemExit(
         f'Missing Q4 adapter evidence file: {evidence_path}\n'
-        'Regenerate with: bash scripts/test-adapters.sh --write-evidence'
+        'Regenerate with: scripts/ci/run-test scripts/test-adapters.sh --write-evidence'
     )
 
 def assert_matches(expected_obj, actual_obj, label):
@@ -337,7 +341,7 @@ def assert_matches(expected_obj, actual_obj, label):
     diff = ''.join(difflib.unified_diff(exp_text, act_text, fromfile=label, tofile='actual'))
     raise SystemExit(
         f'Q4 adapter evidence drift detected against {label}:\n{diff}\n'
-        'If this change is intentional, regenerate with: bash scripts/test-adapters.sh --write-evidence'
+        'If this change is intentional, regenerate with: scripts/ci/run-test scripts/test-adapters.sh --write-evidence'
     )
 
 expected = json.loads(evidence_path.read_text(encoding='utf-8'))
@@ -557,4 +561,5 @@ if [[ ${RUN_METAL_GPU:-0} == 1 ]]; then
   "$tmp/probe" "$body" >metal-result.txt
   cat metal-result.txt
   "$qpk" verify
+fi
 fi

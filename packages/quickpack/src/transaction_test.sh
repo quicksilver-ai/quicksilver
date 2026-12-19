@@ -1,6 +1,9 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Run with an absolute path to the built qpk.
-set -eu
+set -euo pipefail
+repo_root=$(cd "$(dirname "$0")/../../.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$repo_root/scripts/ci/test-lib.sh"
 qpk=${1:?absolute qpk executable}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

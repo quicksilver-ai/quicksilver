@@ -12,5 +12,5 @@ zig build-exe -lc --dep quickpack_skill --dep devmatch --dep qsyaml --dep fsopen
     -Mqsyaml=packages/qsyaml/src/qsyaml.zig \
     -Mfsopen=packages/fsopen/src/fsopen.zig \
     -femit-bin="$tmp/qpk-test"
-bash scripts/test-qpk-recovery.sh "$tmp/qpk-test"
-bash scripts/test-qpk-runtime.sh "$tmp/qpk-test"
+scripts/ci/run-test scripts/test-qpk-recovery.sh "$tmp/qpk-test"
+scripts/ci/run-test scripts/test-qpk-runtime.sh "$tmp/qpk-test"

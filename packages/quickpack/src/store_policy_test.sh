@@ -1,7 +1,10 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Store path owner policy (#336): parser refusals, no-follow store walk,
 # missing-package-folder table and in-package symlinks. Local fixtures only.
-set -eu
+set -euo pipefail
+repo_root=$(cd "$(dirname "$0")/../../.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$repo_root/scripts/ci/test-lib.sh"
 qpk=${1:?absolute qpk executable}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

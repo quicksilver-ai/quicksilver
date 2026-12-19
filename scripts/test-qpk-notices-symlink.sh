@@ -2,6 +2,9 @@
 # qpk notices/licenses/publish must never write through a symlink at the output path or in a
 # parent directory component. Uses only the CLI binary in $1 (absolute path) and local fixtures.
 set -euo pipefail
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$repo_root/scripts/ci/test-lib.sh"
 qpk=${1:?absolute qpk executable}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
