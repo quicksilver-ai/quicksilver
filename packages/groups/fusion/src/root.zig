@@ -1359,6 +1359,8 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(graphs.X3HorizontalSiblingParams));
     try std.testing.expectEqual(@as(u32, 0), graphs.x3HorizontalSiblingGridX(0, 64));
     try std.testing.expectEqual(@as(u32, 0), graphs.x3HorizontalSiblingGridX(64, 0));
+    try std.testing.expectEqual(@as(u32, 2), graphs.x3HorizontalSiblingGridX(1, 64));
+    try std.testing.expectEqual(@as(u32, 2), graphs.x3HorizontalSiblingGridX(63, 64));
     try std.testing.expectEqual(@as(u32, 2), graphs.x3HorizontalSiblingGridX(64, 64));
     try std.testing.expectEqual(@as(u32, 4), graphs.x3HorizontalSiblingGridX(65, 64));
     try std.testing.expectEqual(@as(u32, 4), graphs.x3HorizontalSiblingGridX(128, 64));

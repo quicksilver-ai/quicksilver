@@ -8814,7 +8814,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
     }
 
     // 4. X3 part 2: Horizontal sibling fusion — 1 launch, 2 disjoint runtime-partitioned TG branches sharing `x_in`.
-    // Exercises single-TG (n=64), partial multi-TG (n=65), and multi-TG (n=128) with sentinel prefill so stale outputs fail.
+    // Exercises sub-TG (n=1, 63), single-TG (n=64), partial multi-TG (n=65), and multi-TG (n=128) with sentinel prefill.
     {
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.x3_horizontal_sibling_metal_fn,
@@ -8822,7 +8822,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
             .math_mode = fusion_gen.x3_horizontal_sibling_metal_math_mode,
         });
         const sentinel: u16 = qs.f32ToBf16(123.0);
-        for ([_]usize{ 64, 65, 128 }) |n| {
+        for ([_]usize{ 1, 63, 64, 65, 128 }) |n| {
             var bx = try qs.Buffer.alloc(ctx.dev, n * 2);
             defer bx.deinit();
             var b_scaled = try qs.Buffer.alloc(ctx.dev, n * 2);
