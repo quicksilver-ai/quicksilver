@@ -21,6 +21,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
+const manifest = @import("manifest.zig");
 const store = @import("store.zig");
 const toml = @import("toml.zig");
 
@@ -835,7 +836,7 @@ fn scanSourceSpdxHeadersRec(
 
     while (it.next() catch null) |ent| {
         const name = ent.name;
-        if (std.mem.eql(u8, name, ".git")) continue;
+        if (manifest.isGitMetadataSegment(name)) continue;
         const child_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, name });
         defer allocator.free(child_path);
         if (ent.kind == .directory) {

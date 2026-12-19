@@ -5888,4 +5888,5 @@ test {
 comptime {
     _ = @import("patcher_table_test.zig");
     _ = @import("tools_tests.zig");
+    _ = @import("git_meta_tests.zig");
 }

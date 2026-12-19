@@ -1051,6 +1051,12 @@ fn cmdVerify(
             error.IoFailed => return error.IoFailed,
         };
         defer pkg.close();
+        fetcher.assertNoGitMetadataFd(allocator, pkg.fd) catch |err| {
+            if (err == fetcher.FetchError.GitMetadataPath) {
+                std.debug.print("qpk verify: FAIL {s} ({s}): git metadata entry found inside installed package; reinstall with `qpk lock && qpk install`\n", .{ e.name, pkg.path });
+            }
+            return err;
+        };
         const got = try fetcher.hashTreeFd(allocator, pkg.fd);
         if (!std.ascii.eqlIgnoreCase(expected_hex, &got)) {
             std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, pkg.path, e.sha256, got });
@@ -1587,7 +1593,7 @@ fn isSafeTreeRelPath(path: []const u8) bool {
     if (path.len == 0 or path[0] == '/') return false;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..") or std.mem.eql(u8, seg, ".git")) {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..") or manifest.isGitMetadataSegment(seg)) {
             return false;
         }
     }
@@ -2798,14 +2804,19 @@ pub fn main(init: std.process.Init) !void {
         var had_error = false;
 
         for (targets) |target| {
-            const is_store_target = std.mem.eql(u8, std.mem.trimEnd(u8, target, "/"), manifest.STORE_DIR);
+            const trimmed_target = std.mem.trimEnd(u8, target, "/");
+            const is_store_target = std.mem.eql(u8, trimmed_target, manifest.STORE_DIR);
+            const is_pkg_tree = is_store_target or
+                std.mem.startsWith(u8, trimmed_target, manifest.STORE_DIR ++ "/") or
+                std.mem.startsWith(u8, trimmed_target, "./" ++ manifest.STORE_DIR ++ "/") or
+                std.mem.eql(u8, trimmed_target, "./" ++ manifest.STORE_DIR);
             var scan_lease: ?@import("activation.zig").ReaderLease = if (is_store_target)
                 try fetcher.openReaderLease(gpa, io)
             else
                 null;
             defer if (scan_lease) |*sl| sl.deinit();
 
-            var rep = scanner.scanPath(gpa, target) catch |err| {
+            var rep = scanner.scanPath(gpa, target, if (is_pkg_tree) .package else .project) catch |err| {
                 std.debug.print("qpk scan: failed to scan '{s}': {s}\n", .{ target, @errorName(err) });
                 had_error = true;
                 continue;

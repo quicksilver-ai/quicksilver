@@ -30,7 +30,12 @@ const c_sys = struct {
     extern "c" fn free(ptr: ?*anyopaque) void;
     extern "c" fn getpid() c_int;
     extern "c" fn rmdir(path: [*:0]const u8) c_int;
+    extern "c" fn unlinkat(dirfd: c_int, pathname: [*:0]const u8, flags: c_int) c_int;
+    extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
+    extern "c" fn fchmodat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t, flags: c_int) c_int;
 };
+
+const AT_REMOVEDIR: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.REMOVEDIR else std.c.AT.REMOVEDIR;
 
 var staging_counter: std.atomic.Value(u64) = .init(0);
 
@@ -39,6 +44,7 @@ pub const FetchError = error{
     InvalidSubdir,
     SubdirNotFound,
     PathEscape,
+    GitMetadataPath,
     SecurityScanFailed,
     BuildApprovalRequired,
     InvalidVersion,
@@ -166,10 +172,138 @@ fn readlinkAllocZ(allocator: Allocator, path_z: [*:0]const u8) FetchError![]u8 {
 
 pub var test_fail_readdir: bool = false;
 
-pub fn pathExists(a: Allocator, dir_path: []const u8, name: []const u8) bool {
-    var dir = store.Dir.openPath(a, dir_path) catch return false;
+const AdmitChild = struct {
+    name: []u8,
+    kind: fsopen.Kind,
+};
+
+fn unlinkatWithWritableParent(dir_fd: fsopen.Fd, name_z: [*:0]const u8, flags: c_int) FetchError!void {
+    if (c_sys.unlinkat(dir_fd, name_z, flags) == 0) return;
+    const err = std.posix.errno(@as(c_int, -1));
+    if (err == .ACCES or err == .PERM) {
+        const st = fsopen.fstatFd(dir_fd) catch return FetchError.IoFailed;
+        const orig_mode: std.c.mode_t = @intCast(st.mode & 0o7777);
+        if (c_sys.fchmod(dir_fd, orig_mode | 0o700) != 0) return FetchError.IoFailed;
+        defer _ = c_sys.fchmod(dir_fd, orig_mode);
+        if (c_sys.unlinkat(dir_fd, name_z, flags) == 0) return;
+    }
+    return FetchError.IoFailed;
+}
+
+fn removeEntryAt(
+    allocator: Allocator,
+    dir_fd: fsopen.Fd,
+    name: []const u8,
+    kind: fsopen.Kind,
+    depth: usize,
+) FetchError!void {
+    if (depth > 64) return FetchError.PathEscape;
+    const name_z = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(name_z);
+    if (kind != .directory) {
+        return unlinkatWithWritableParent(dir_fd, name_z.ptr, 0);
+    }
+
+    var sub = fsopen.openDirBeneath(allocator, dir_fd, name) catch |err| switch (err) {
+        fsopen.Error.AccessDenied => blk_chmod: {
+            // Confirm entry is still a non-symlink directory before relaxing mode to remove it.
+            const st = fsopen.statNoFollow(allocator, dir_fd, name) catch |e| return hashMapFsErr(e);
+            if (st.kind != .directory) return FetchError.PathEscape;
+            if (c_sys.fchmodat(dir_fd, name_z.ptr, 0o700, 0) != 0) return FetchError.IoFailed;
+            break :blk_chmod fsopen.openDirBeneath(allocator, dir_fd, name) catch |e| return hashMapFsErr(e);
+        },
+        else => return hashMapFsErr(err),
+    };
+    {
+        defer sub.close();
+        _ = c_sys.fchmod(sub.fd, 0o700);
+        var children: std.ArrayListUnmanaged(AdmitChild) = .empty;
+        defer {
+            for (children.items) |c| allocator.free(c.name);
+            children.deinit(allocator);
+        }
+        {
+            var it = fsopen.iterate(allocator, sub.fd) catch |err| return hashMapFsErr(err);
+            defer it.deinit();
+            while (try nextDirEntry(&it)) |ent| {
+                const dup = try allocator.dupe(u8, ent.name);
+                errdefer allocator.free(dup);
+                try children.append(allocator, .{ .name = dup, .kind = ent.kind });
+            }
+        }
+        for (children.items) |child| {
+            try removeEntryAt(allocator, sub.fd, child.name, child.kind, depth + 1);
+        }
+    }
+    try unlinkatWithWritableParent(dir_fd, name_z.ptr, AT_REMOVEDIR);
+}
+
+fn admitTreeFdRec(
+    allocator: Allocator,
+    dir_fd: fsopen.Fd,
+    rel_prefix: []const u8,
+    depth: usize,
+) FetchError!void {
+    if (depth > 64) return FetchError.PathEscape;
+    var children: std.ArrayListUnmanaged(AdmitChild) = .empty;
+    defer {
+        for (children.items) |c| allocator.free(c.name);
+        children.deinit(allocator);
+    }
+    {
+        var it = fsopen.iterate(allocator, dir_fd) catch |err| return hashMapFsErr(err);
+        defer it.deinit();
+        while (try nextDirEntry(&it)) |ent| {
+            const dup = try allocator.dupe(u8, ent.name);
+            errdefer allocator.free(dup);
+            try children.append(allocator, .{ .name = dup, .kind = ent.kind });
+        }
+    }
+    for (children.items) |child| {
+        const child_rel = if (rel_prefix.len == 0)
+            try allocator.dupe(u8, child.name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, child.name });
+        defer allocator.free(child_rel);
+
+        if (manifest.isGitMetadataSegment(child.name)) {
+            try removeEntryAt(allocator, dir_fd, child.name, child.kind, 0);
+            std.debug.print("qpk: stripped git metadata entry '{s}' from package tree\n", .{child_rel});
+        } else if (child.kind == .directory) {
+            var sub = fsopen.openDirBeneath(allocator, dir_fd, child.name) catch |err| return hashMapFsErr(err);
+            defer sub.close();
+            try admitTreeFdRec(allocator, sub.fd, child_rel, depth + 1);
+        }
+    }
+}
+
+/// Single owner for package-tree git metadata admission (I1): walks `dir_path` through
+/// no-follow `fsopen` handles and strips every entry of any type at any depth whose name
+/// matches `manifest.isGitMetadataSegment`, printing each removal once.
+pub fn admitTree(allocator: Allocator, dir_path: []const u8) FetchError!void {
+    var dir = store.Dir.openPath(allocator, dir_path) catch |err| return hashMapErr(err);
     defer dir.close();
-    return if (dir.statChild(name)) |_| true else |_| false;
+    try admitTreeFdRec(allocator, dir.fd, "", 0);
+}
+
+fn assertNoGitMetadataFdRec(allocator: Allocator, dir_fd: fsopen.Fd, depth: usize) FetchError!void {
+    if (depth > 64) return FetchError.PathEscape;
+    var it = fsopen.iterate(allocator, dir_fd) catch |err| return hashMapFsErr(err);
+    defer it.deinit();
+    while (try nextDirEntry(&it)) |ent| {
+        if (manifest.isGitMetadataSegment(ent.name)) return FetchError.GitMetadataPath;
+        if (ent.kind == .directory) {
+            var sub = fsopen.openDirBeneath(allocator, dir_fd, ent.name) catch |err| return hashMapFsErr(err);
+            defer sub.close();
+            try assertNoGitMetadataFdRec(allocator, sub.fd, depth + 1);
+        }
+    }
+}
+
+/// Refuses any directory tree containing an entry of any type at any depth whose name
+/// matches `manifest.isGitMetadataSegment` (used by `verifyGeneration` and `qpk verify`).
+pub fn assertNoGitMetadataFd(allocator: Allocator, dir_fd: fsopen.Fd) FetchError!void {
+    return assertNoGitMetadataFdRec(allocator, dir_fd, 0);
 }
 
 fn nextDirEntry(it: *fsopen.Iterator) FetchError!?fsopen.Entry {
@@ -546,15 +680,28 @@ pub fn validateSubdirContained(
     return cur;
 }
 
-/// Runs the paranoid static supply-chain security scanner over `target_path` and fails closed on any HIGH finding.
+/// Runs the paranoid static supply-chain security scanner in package mode (skips nothing)
+/// over `target_path` and fails closed on any HIGH finding.
 pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: []const u8) FetchError!void {
-    return scanPackage(allocator, target_path, dep_name, null);
+    return scanPackage(allocator, target_path, dep_name, null, .package);
+}
+
+/// Runs the paranoid scanner in project-root mode (skips only real root `.git` storage while
+/// scanning hooks/config; used by `runtime.zig`, which keeps its `.git` on purpose).
+pub fn runParanoidScanProject(allocator: Allocator, target_path: []const u8, dep_name: []const u8) FetchError!void {
+    return scanPackage(allocator, target_path, dep_name, null, .project);
 }
 
 // A native entrypoint is expected only after its approved build. All
 // pre-build scans and every other binary still use the strict policy.
-fn scanPackage(allocator: Allocator, target_path: []const u8, dep_name: []const u8, built_library: ?[]const u8) FetchError!void {
-    var rep = scanner.scanPath(allocator, target_path) catch |err| switch (err) {
+fn scanPackage(
+    allocator: Allocator,
+    target_path: []const u8,
+    dep_name: []const u8,
+    built_library: ?[]const u8,
+    mode: scanner.ScanMode,
+) FetchError!void {
+    var rep = scanner.scanPath(allocator, target_path, mode) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         else => return FetchError.SecurityScanFailed,
     };
@@ -693,25 +840,21 @@ pub fn extractSubdirClean(
     const src_sub = try validateSubdirContained(allocator, staging_root, subdir);
     defer allocator.free(src_sub);
 
-    try runParanoidScan(allocator, src_sub, dep_name);
-
     const cwd = std.Io.Dir.cwd();
     if (std.mem.lastIndexOfScalar(u8, install_rel, '/')) |slash| {
         cwd.createDirPath(io, install_rel[0..slash]) catch return FetchError.IoFailed;
     }
     cwd.deleteTree(io, install_rel) catch {};
+    errdefer cwd.deleteTree(io, install_rel) catch {};
     try tools.runVoid(allocator, io, .copy_fs, .{
         .copy_mode = .recursive_no_deref,
         .copy_src = src_sub,
         .copy_dst = install_rel,
     });
 
-    // Never leave any nested `.git` directory inside an extracted subdir install.
-    if (pathExists(allocator, install_rel, ".git")) {
-        const nested_git = try std.fmt.allocPrintSentinel(allocator, "{s}/.git", .{install_rel}, 0);
-        defer allocator.free(nested_git);
-        cwd.deleteTree(io, nested_git) catch return FetchError.IoFailed;
-    }
+    // Invariant I1 point (a): strip any git metadata at any depth BEFORE scan and hash.
+    try admitTree(allocator, install_rel);
+    try runParanoidScan(allocator, install_rel, dep_name);
 
     // Always preserve monorepo root `LICENSE` & `NOTICE` attribution files when not shipped in subdir.
     license.preserveMonorepoAttribution(allocator, io, staging_root, install_rel) catch return FetchError.IoFailed;
@@ -1015,15 +1158,7 @@ fn cloneAndCheckoutGitInStaging(
     const commit_dup = try allocator.dupe(u8, sha_trim);
     errdefer allocator.free(commit_dup);
 
-    // Strip checkout `.git` metadata so installed packages are deterministic and
-    // cannot retain hooks or config; any `.git` added later breaks `sha256Path`.
-    if (pathExists(allocator, install_rel, ".git")) {
-        const top_git = try std.fmt.allocPrintSentinel(allocator, "{s}/.git", .{install_rel}, 0);
-        defer allocator.free(top_git);
-        cwd.deleteTree(io, top_git) catch return FetchError.IoFailed;
-    }
-
-    try runParanoidScan(allocator, install_rel, dep_name);
+    // Caller (`installDepWithOptions`) runs `admitTree` (point b), symlink check, scan, and hash.
     return .{ .commit_sha = commit_dup, .pre_digest = null };
 }
 
@@ -1324,6 +1459,22 @@ pub fn installDepWithOptions(
         .path => {
             const src_p = dep.path orelse return FetchError.MissingSourceField;
             if (src_p.len == 0 or src_p[0] == '-') return FetchError.MissingSourceField;
+            if (manifest.hasGitMetadataSegment(src_p)) {
+                std.debug.print("qpk: refusing path dependency '{s}' ('{s}'): git metadata path is not allowed\n", .{ dep.name, src_p });
+                return FetchError.GitMetadataPath;
+            }
+            const src_z = try allocator.dupeSentinel(u8, src_p, 0);
+            defer allocator.free(src_z);
+            const kind = lstatFileTypeZ(src_z.ptr) orelse {
+                std.debug.print("qpk: local dependency '{s}' not found or inaccessible at '{s}'\n", .{ dep.name, src_p });
+                return FetchError.MissingSourceField;
+            };
+            const source_real = try realpathAlloc(allocator, src_p);
+            defer allocator.free(source_real);
+            if (manifest.hasGitMetadataSegment(source_real)) {
+                std.debug.print("qpk: refusing path dependency '{s}' ('{s}'): resolved target is git metadata\n", .{ dep.name, src_p });
+                return FetchError.GitMetadataPath;
+            }
             if (dep.files.items.len > 0) {
                 try copySelection(allocator, io, src_p, install_rel, dep.files.items);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}", .{src_p});
@@ -1331,14 +1482,6 @@ pub fn installDepWithOptions(
                 computed_pre_digest = try extractSubdirClean(allocator, io, src_p, subdir, install_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}//{s}", .{ src_p, subdir });
             } else {
-                const src_z = try allocator.dupeSentinel(u8, src_p, 0);
-                defer allocator.free(src_z);
-                const kind = lstatFileTypeZ(src_z.ptr) orelse {
-                    std.debug.print("qpk: local dependency '{s}' not found or inaccessible at '{s}'\n", .{ dep.name, src_p });
-                    return FetchError.MissingSourceField;
-                };
-                const source_real = try realpathAlloc(allocator, src_p);
-                defer allocator.free(source_real);
                 const parent_real = try realpathAlloc(allocator, parent_dir);
                 defer allocator.free(parent_real);
                 if (std.mem.eql(u8, source_real, parent_real) or isStrictlyInside(parent_real, source_real)) return FetchError.PathEscape;
@@ -1360,7 +1503,6 @@ pub fn installDepWithOptions(
                         .copy_dst = install_rel,
                     });
                 } else return FetchError.PathEscape;
-                try runParanoidScan(allocator, install_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}", .{src_p});
             }
         },
@@ -1661,7 +1803,6 @@ pub fn installDepWithOptions(
             }
             resolved_commit = try allocator.dupe(u8, rev);
             if (dep.subdir) |sd| {
-                try runParanoidScan(allocator, install_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "hf://{s}//{s}@{s}", .{ repo, sd, rev });
             } else {
                 resolved = try std.fmt.allocPrint(allocator, "hf://{s}@{s}", .{ repo, rev });
@@ -1669,6 +1810,8 @@ pub fn installDepWithOptions(
         },
     }
 
+    // Invariant I1 point (b): strip any git metadata at any depth BEFORE scan and hash.
+    try admitTree(allocator, install_rel);
     const real_install = try realpathAlloc(allocator, install_rel);
     defer allocator.free(real_install);
     try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
@@ -1731,6 +1874,7 @@ pub fn installDepWithOptions(
     else if (dep.adapter_recipe) |recipe_path| blk_rec: {
         loaded_recipe_overlay = adapter.AdapterOverlay.loadRecipeFile(allocator, io, recipe_path) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
+            error.GitMetadataPath => return FetchError.GitMetadataPath,
             else => return FetchError.InvalidAdapter,
         };
         break :blk_rec &loaded_recipe_overlay.?;
@@ -1749,14 +1893,30 @@ pub fn installDepWithOptions(
     };
     defer adapted.deinit(allocator);
 
-    // If the overlay specifies a local ABI shim file, validate, paranoid-scan, and copy it into the package dir.
+    // If the overlay specifies a local ABI shim file, open no-follow at every segment via
+    // `fsopen`, refuse git metadata segments, paranoid-scan, and write the opened bytes.
     var wrote_adapter_files = false;
     if (adapted.shim) |shim_src| {
         if (!manifest.isSafeRelPath(shim_src)) return FetchError.InvalidAdapter;
-        const shim_z = try allocator.dupeSentinel(u8, shim_src, 0);
-        defer allocator.free(shim_z);
-        const ftype = lstatFileTypeZ(shim_z.ptr) orelse return FetchError.InvalidAdapter;
-        if (ftype != std.c.S.IFREG) return FetchError.PathEscape;
+        if (manifest.hasGitMetadataSegment(shim_src)) {
+            std.debug.print("qpk: refusing adapter shim '{s}' for '{s}': git metadata path is not allowed\n", .{ shim_src, dep.name });
+            return FetchError.GitMetadataPath;
+        }
+        var shim_file = fsopen.openFile(allocator, fsopen.CWD, shim_src, .{
+            .source = .field,
+            .max_bytes = 4 * 1024 * 1024,
+        }) catch |err| return switch (err) {
+            fsopen.Error.OutOfMemory => FetchError.OutOfMemory,
+            fsopen.Error.NotFound => FetchError.InvalidAdapter,
+            fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape, fsopen.Error.NotRegular, fsopen.Error.Changed => FetchError.PathEscape,
+            else => FetchError.IoFailed,
+        };
+        defer shim_file.close();
+        const shim_bytes = fsopen.readFdAlloc(allocator, shim_file.fd, 4 * 1024 * 1024) catch |err| return switch (err) {
+            fsopen.Error.OutOfMemory => FetchError.OutOfMemory,
+            else => FetchError.IoFailed,
+        };
+        defer allocator.free(shim_bytes);
         try runParanoidScan(allocator, shim_src, dep.name);
 
         const shim_base = if (std.mem.lastIndexOfScalar(u8, shim_src, '/')) |i| shim_src[i + 1 ..] else shim_src;
@@ -1764,13 +1924,9 @@ pub fn installDepWithOptions(
         const shim_dir = try std.fmt.allocPrint(allocator, "{s}/.quickpack-shim", .{install_rel});
         defer allocator.free(shim_dir);
         cwd.createDirPath(io, shim_dir) catch return FetchError.IoFailed;
-        const shim_dst = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ shim_dir, shim_base });
-        defer allocator.free(shim_dst);
-        try tools.runVoid(allocator, io, .copy_fs, .{
-            .copy_mode = .force,
-            .copy_src = shim_src,
-            .copy_dst = shim_dst,
-        });
+        var shim_dir_h = fsopen.openDir(allocator, fsopen.CWD, shim_dir, .{ .source = .typed, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
+        defer shim_dir_h.close();
+        fsopen.replaceFile(allocator, shim_dir_h.fd, shim_base, shim_bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
         wrote_adapter_files = true;
     }
 
@@ -1883,6 +2039,10 @@ pub fn installDepWithOptions(
         }
     }
 
+    // Invariant I1 point (c): strip any git metadata produced by `build_cmd` BEFORE scan and wiring.
+    if (ran_build) {
+        try admitTree(allocator, install_rel);
+    }
     if (ran_build or wrote_adapter_files) {
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
         var built_library: ?[]u8 = null;
@@ -1897,7 +2057,7 @@ pub fn installDepWithOptions(
                 }
             }
         }
-        try scanPackage(allocator, install_rel, dep.name, built_library);
+        try scanPackage(allocator, install_rel, dep.name, built_library, .package);
     }
     // Standalone API callers have no transaction to publish the runtime copies.
     if (!options.defer_wiring) {
@@ -3231,6 +3391,7 @@ pub fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lock
         const real = try realpathAlloc(a, fs_path);
         defer a.free(real);
         try checkNoEscapingSymlinksDir(a, &pkg, real, "", 0);
+        try assertNoGitMetadataFd(a, pkg.fd);
         const digest = try hashTreeFd(a, pkg.fd);
         if (!std.ascii.eqlIgnoreCase(&digest, expected_hex)) return error.HashMismatch;
     }

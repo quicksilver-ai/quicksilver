@@ -263,7 +263,7 @@ pub fn installVersion(
     }
 
     try fetcher.checkpoint("crash:runtime-fetched");
-    try fetcher.runParanoidScan(allocator, dest, version);
+    try fetcher.runParanoidScanProject(allocator, dest, version);
     // Build `libquicksilver` (`-Dexport-mlx-abi=true`) and `qpk` directly via argv (zero shell interpolation!).
     const dest_cwd: std.process.Child.Cwd = .{ .path = dest };
     try runProc(io, &.{ "zig", "build", "lib", "-Doptimize=ReleaseFast", "-Dexport-mlx-abi=true" }, dest_cwd);

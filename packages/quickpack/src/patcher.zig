@@ -161,7 +161,7 @@ pub fn validateTargetContained(allocator: Allocator, pkg_dir: []const u8, rel_pa
 }
 
 fn scanPatchFileParanoid(allocator: Allocator, patch_path: []const u8, dep_name: []const u8) PatchError!void {
-    var rep = scanner.scanPath(allocator, patch_path) catch |err| switch (err) {
+    var rep = scanner.scanPath(allocator, patch_path, .package) catch |err| switch (err) {
         error.OutOfMemory => return PatchError.OutOfMemory,
         else => return PatchError.PatchSecurityScanFailed,
     };
