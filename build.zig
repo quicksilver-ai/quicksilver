@@ -221,6 +221,7 @@ const CoreSharedId = enum {
     op_contract,
     devmatch,
     quickgroup_common_header,
+    quickgroup_elem,
     quickgroup_llm,
 };
 
@@ -241,6 +242,7 @@ const CORE_SHARED_SPECS = [_]CoreSharedSpec{
     .{ .id = .op_contract, .name = "op_contract", .path = "src/op_contract/root.zig" },
     .{ .id = .devmatch, .name = "devmatch", .path = "packages/quickdevice/src/devmatch.zig" },
     .{ .id = .quickgroup_common_header, .name = "quickgroup_common_header", .path = "packages/groups/common/header.zig" },
+    .{ .id = .quickgroup_elem, .name = "quickgroup_elem", .path = "packages/groups/elem/root.zig" },
     .{ .id = .quickgroup_llm, .name = "quickgroup_llm", .path = "packages/groups/llm/root.zig" },
 };
 
@@ -252,6 +254,7 @@ const CoreSharedModules = struct {
     op_contract: *std.Build.Module,
     devmatch: *std.Build.Module,
     quickgroup_common_header: *std.Build.Module,
+    quickgroup_elem: *std.Build.Module,
     quickgroup_llm: *std.Build.Module,
 
     fn get(self: CoreSharedModules, id: CoreSharedId) *std.Build.Module {
@@ -263,6 +266,7 @@ const CoreSharedModules = struct {
             .op_contract => self.op_contract,
             .devmatch => self.devmatch,
             .quickgroup_common_header => self.quickgroup_common_header,
+            .quickgroup_elem => self.quickgroup_elem,
             .quickgroup_llm => self.quickgroup_llm,
         };
     }
@@ -335,6 +339,11 @@ pub fn createModule(
         .target = target,
         .optimize = optimize,
     });
+    const kg_elem_dep_mod = b.createModule(.{
+        .root_source_file = dep.path("packages/groups/elem/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const kg_llm_dep_mod = b.createModule(.{
         .root_source_file = dep.path("packages/groups/llm/root.zig"),
         .target = target,
@@ -355,6 +364,7 @@ pub fn createModule(
         .op_contract = op_contract_mod,
         .devmatch = devmatch_mod,
         .quickgroup_common_header = kg_hdr_mod,
+        .quickgroup_elem = kg_elem_dep_mod,
         .quickgroup_llm = kg_llm_dep_mod,
     });
     mod.addIncludePath(dep.path("src/c"));
@@ -462,6 +472,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const kg_elem_mod = b.addModule("quickgroup_elem", .{
+        .root_source_file = b.path("packages/groups/elem/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const kg_llm_mod = b.addModule("quickgroup_llm", .{
         .root_source_file = b.path("packages/groups/llm/root.zig"),
         .target = target,
@@ -483,6 +498,7 @@ pub fn build(b: *std.Build) void {
         .op_contract = op_contract_mod,
         .devmatch = devmatch_mod,
         .quickgroup_common_header = kg_common_hdr_mod,
+        .quickgroup_elem = kg_elem_mod,
         .quickgroup_llm = kg_llm_mod,
     });
     const enable_test_probes = (optimize == .debug);
@@ -785,6 +801,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .sanitize_thread = true,
     });
+    const kg_elem_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/elem/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
     const kg_llm_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/llm/root.zig"),
         .target = target,
@@ -807,6 +829,7 @@ pub fn build(b: *std.Build) void {
         .op_contract = op_contract_tsan_mod,
         .devmatch = devmatch_tsan_mod,
         .quickgroup_common_header = kg_hdr_tsan_mod,
+        .quickgroup_elem = kg_elem_tsan_mod,
         .quickgroup_llm = kg_llm_tsan_mod,
     });
     attachMetalHeader(b, qs_tsan_mod, b.path("src/c/qs_metal.h"), target, optimize, enable_test_probes);
@@ -1309,6 +1332,11 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
+    const kg_elem_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/elem/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
     const kg_llm_host_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/llm/root.zig"),
         .target = b.graph.host,
@@ -1331,6 +1359,7 @@ pub fn build(b: *std.Build) void {
         .op_contract = op_contract_host_mod,
         .devmatch = devmatch_host_mod,
         .quickgroup_common_header = kg_hdr_host_mod,
+        .quickgroup_elem = kg_elem_host_mod,
         .quickgroup_llm = kg_llm_host_mod,
     });
     const kg_common_host_mod = b.createModule(.{
