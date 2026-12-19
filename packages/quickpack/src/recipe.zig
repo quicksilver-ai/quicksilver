@@ -694,19 +694,26 @@ fn valueToStringAlloc(a: Allocator, v: *const qsyaml.Node) ![]u8 {
 }
 
 fn resolveRelativeToRecipe(allocator: Allocator, io: ?std.Io, recipe_path: ?[]const u8, raw_rel: []const u8) ![]u8 {
-    if (!manifest.isSafeRelPath(raw_rel)) return error.InvalidPatch;
+    if (!manifest.isSafeRelPath(raw_rel)) return error.InvalidPath;
     if (io) |io_val| {
         if (recipe_path) |rp| {
             if (std.mem.lastIndexOfScalar(u8, rp, '/')) |slash| {
-                const dir = rp[0..slash];
-                if (dir.len > 0) {
-                    const candidate = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, raw_rel });
-                    if (std.Io.Dir.cwd().statFile(io_val, candidate, .{})) |_| {
-                        return candidate;
-                    } else |_| {
-                        allocator.free(candidate);
-                    }
+                const dir = if (slash == 0) "/" else rp[0..slash];
+                const lex = try std.fs.path.resolveAlloc(allocator, &.{ dir, raw_rel });
+                const normalized = if (manifest.isSafePatchSourcePath(lex))
+                    lex
+                else blk: {
+                    allocator.free(lex);
+                    const cwd = try std.process.currentPathAlloc(io_val, allocator);
+                    defer allocator.free(cwd);
+                    break :blk try std.fs.path.resolveAlloc(allocator, &.{ cwd, dir, raw_rel });
+                };
+                if (manifest.isSafePatchSourcePath(normalized)) {
+                    if (std.Io.Dir.cwd().statFile(io_val, normalized, .{})) |_| {
+                        return normalized;
+                    } else |_| {}
                 }
+                allocator.free(normalized);
             }
         }
     }
@@ -818,8 +825,12 @@ fn parseDepOverride(
         switch (av.*) {
             .scalar => {
                 const rec = av.asString("adapter", null) catch return error.InvalidAdapter;
-                if (!manifest.isSafeRelPath(rec)) return error.InvalidAdapter;
-                try setOptDup(a, &ov.adapter_recipe, rec);
+                const resolved_a = resolveRelativeToRecipe(a, io_opt, recipe_path, rec) catch |err| switch (err) {
+                    error.InvalidPath => return error.InvalidAdapter,
+                    else => return err,
+                };
+                defer a.free(resolved_a);
+                try setOptDup(a, &ov.adapter_recipe, resolved_a);
             },
             .map => |*amap| {
                 ov.adapter_overlay = try adapter.AdapterOverlay.parseFromMap(a, amap);
@@ -836,7 +847,10 @@ fn parseDepOverride(
         }
         try manifest.parsePatchList(a, arr, &raw_patches);
         for (raw_patches.items) |*rp| {
-            const resolved_p = try resolveRelativeToRecipe(a, io_opt, recipe_path, rp.path);
+            const resolved_p = resolveRelativeToRecipe(a, io_opt, recipe_path, rp.path) catch |err| switch (err) {
+                error.InvalidPath => return error.InvalidPatch,
+                else => return err,
+            };
             errdefer a.free(resolved_p);
             const rep_d = if (rp.replace) |r| try a.dupe(u8, r) else null;
             errdefer if (rep_d) |r| a.free(r);

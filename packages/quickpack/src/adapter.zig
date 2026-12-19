@@ -566,7 +566,7 @@ pub const AdapterOverlay = struct {
     }
 
     pub fn loadRecipeFile(a: Allocator, io: std.Io, recipe_path: []const u8) !AdapterOverlay {
-        if (!manifest.isSafeRelPath(recipe_path)) return error.InvalidAdapter;
+        if (!manifest.isSafePatchSourcePath(recipe_path)) return error.InvalidAdapter;
         if (!isRegularFileNoFollow(a, recipe_path)) return error.InvalidAdapter;
         const text = std.Io.Dir.cwd().readFileAlloc(io, recipe_path, a, .limited(adapter_max_bytes)) catch return error.InvalidAdapter;
         defer a.free(text);

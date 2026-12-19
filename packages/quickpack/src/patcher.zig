@@ -1189,8 +1189,20 @@ pub fn applyPatchRef(
 ) PatchError![64]u8 {
     if (!manifest.isSafePatchSourcePath(patch_ref.path)) return PatchError.InvalidPatchPath;
 
+    const patch_source: fsopen.Source = if (patch_ref.path[0] == '/') blk: {
+        // Recipe-resolved absolute patch paths live outside CWD (e.g. `--recipe ../recipes/r.yaml`
+        // or `--recipe /abs/r.yaml`), so they open under `.typed` after rejecting a leaf symlink.
+        const st = fsopen.statNoFollow(allocator, fsopen.CWD, patch_ref.path) catch |err| switch (err) {
+            fsopen.Error.NotFound => return PatchError.InvalidPatchPath,
+            else => return mapFsTargetErr(err),
+        };
+        if (st.kind == .symlink) return PatchError.PatchTargetEscape;
+        if (st.kind != .file) return PatchError.InvalidPatchPath;
+        break :blk .typed;
+    } else .project;
+
     const patch_bytes = fsopen.readAlloc(allocator, fsopen.CWD, patch_ref.path, .{
-        .source = .project,
+        .source = patch_source,
         .max_bytes = 16 * 1024 * 1024,
     }) catch |err| switch (err) {
         fsopen.Error.NotFound => return PatchError.InvalidPatchPath,
