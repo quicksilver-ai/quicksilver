@@ -226,14 +226,17 @@ test "golden: THIRD_PARTY_NOTICES.md output is byte-identical" {
             .kind = e.kind,
             .source = .path,
             .resolved = try a.dupe(u8, e.resolved),
-            .version = try a.dupe(u8, "1.2.3"),
+            .base_identity_sha256 = try a.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ d0),
             .commit = if (e.commit) |c| try a.dupe(u8, c) else null,
             .license = if (e.license) |l| try a.dupe(u8, l) else null,
             .sha256 = try a.dupe(u8, e.sha),
-            .transitive = e.transitive,
-            .required_by = blk: {
-                var list: std.ArrayListUnmanaged([]u8) = .empty;
-                if (!e.transitive) try list.append(a, try a.dupe(u8, "golden-app"));
+            .edges = blk: {
+                var list: std.ArrayListUnmanaged(manifest.LockEdge) = .empty;
+                try list.append(a, .{
+                    .from = try a.dupe(u8, if (e.transitive) "alpha" else "root:golden-app"),
+                    .want = try a.dupe(u8, "^1.0.0"),
+                    .tag = try a.dupe(u8, "v1.2.3"),
+                });
                 break :blk list;
             },
         });

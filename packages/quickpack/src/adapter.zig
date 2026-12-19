@@ -169,6 +169,37 @@ pub const ExtraDep = struct {
         if (self.build_cmd) |s| a.free(s);
     }
 
+    fn orderOptSlice(x: ?[]const u8, y: ?[]const u8) std.math.Order {
+        if (x == null and y == null) return .eq;
+        if (x == null) return .lt;
+        if (y == null) return .gt;
+        return std.mem.order(u8, x.?, y.?);
+    }
+
+    /// Total order over every serialized/hashed field of `ExtraDep` so sorting
+    /// same-name entries appended across a recipe chain is completely order-independent.
+    pub fn order(x: *const ExtraDep, y: *const ExtraDep) std.math.Order {
+        var o = std.mem.order(u8, x.name, y.name);
+        if (o != .eq) return o;
+        if (x.kind != y.kind) return std.math.order(@intFromEnum(x.kind), @intFromEnum(y.kind));
+        if (x.source != y.source) return std.math.order(@intFromEnum(x.source), @intFromEnum(y.source));
+        o = orderOptSlice(x.repo, y.repo);
+        if (o != .eq) return o;
+        o = orderOptSlice(x.url, y.url);
+        if (o != .eq) return o;
+        o = orderOptSlice(x.path, y.path);
+        if (o != .eq) return o;
+        o = orderOptSlice(x.subdir, y.subdir);
+        if (o != .eq) return o;
+        o = orderOptSlice(x.version, y.version);
+        if (o != .eq) return o;
+        o = orderOptSlice(x.rev, y.rev);
+        if (o != .eq) return o;
+        o = orderOptSlice(x.sha256, y.sha256);
+        if (o != .eq) return o;
+        return orderOptSlice(x.build_cmd, y.build_cmd);
+    }
+
     pub fn clone(self: *const ExtraDep, a: Allocator) Allocator.Error!ExtraDep {
         const name_d = try a.dupe(u8, self.name);
         errdefer a.free(name_d);
@@ -322,14 +353,22 @@ fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.
         if (ed.subdir) |old| a.free(old);
         ed.subdir = d;
     }
+    const has_ver = (dmap.getOptionalNullableString("version", null) catch return error.InvalidVersion) != null;
+    const has_rev = dmap.get("rev") != null;
+    if (has_ver and has_rev) return error.ConflictingRevision;
     if (dmap.getOptionalNullableString("version", null) catch return error.InvalidVersion) |v| {
         var r = semver.Range.parse(a, v) catch return error.InvalidVersion;
         r.deinit(a);
         const d = try a.dupe(u8, v);
         if (ed.version) |old| a.free(old);
         ed.version = d;
+        if (ed.rev) |old| {
+            a.free(old);
+            ed.rev = null;
+        }
     }
     if (dmap.getOptionalString("rev", null) catch return error.InvalidAdapter) |s| {
+        if (ed.version != null) return error.ConflictingRevision;
         const d = try a.dupe(u8, s);
         if (ed.rev) |old| a.free(old);
         ed.rev = d;
@@ -382,6 +421,19 @@ pub const AdapterOverlay = struct {
         manifest.deinitEntrypointMap(&self.entrypoints, a);
         for (self.extra_deps.items) |*ed| ed.deinit(a);
         self.extra_deps.deinit(a);
+    }
+
+    /// Returns indices into `self.extra_deps` sorted by `ExtraDep.order` (total order
+    /// over all fields). Shared by serialization, synthesis, and `baseIdentityDigest`.
+    pub fn sortedExtraDepIndices(self: *const AdapterOverlay, a: Allocator) Allocator.Error![]usize {
+        const order = try a.alloc(usize, self.extra_deps.items.len);
+        for (order, 0..) |*slot, i| slot.* = i;
+        std.mem.sort(usize, order, self.extra_deps.items, struct {
+            fn lessThan(items: []const ExtraDep, x: usize, y: usize) bool {
+                return ExtraDep.order(&items[x], &items[y]) == .lt;
+            }
+        }.lessThan);
+        return order;
     }
 
     pub fn clone(self: *const AdapterOverlay, a: Allocator) Allocator.Error!AdapterOverlay {
@@ -643,14 +695,8 @@ pub const AdapterOverlay = struct {
             try manifest.writeSortedEntrypoints(w, a, &self.entrypoints, ep_indent);
         }
         if (self.extra_deps.items.len > 0) {
-            const order = try a.alloc(usize, self.extra_deps.items.len);
+            const order = try self.sortedExtraDepIndices(a);
             defer a.free(order);
-            for (order, 0..) |*slot, i| slot.* = i;
-            std.mem.sort(usize, order, self.extra_deps.items, struct {
-                fn lessThan(items: []const ExtraDep, x: usize, y: usize) bool {
-                    return std.mem.lessThan(u8, items[x].name, items[y].name);
-                }
-            }.lessThan);
 
             try w.print("{s}  extra_deps:\n", .{base_indent});
             for (order) |idx| {
@@ -1182,10 +1228,15 @@ pub fn detectAndSynthesize(
                 try synth.entrypoints.put(allocator, k_dup, spec_dup);
             }
         }
-        for (ov.extra_deps.items) |*ed| {
-            var ds = try ed.toDepSpec(allocator);
-            errdefer ds.deinit(allocator);
-            try synth.deps.append(allocator, ds);
+        if (ov.extra_deps.items.len > 0) {
+            const ed_order = try ov.sortedExtraDepIndices(allocator);
+            defer allocator.free(ed_order);
+            for (ed_order) |idx| {
+                const ed = &ov.extra_deps.items[idx];
+                var ds = try ed.toDepSpec(allocator);
+                errdefer ds.deinit(allocator);
+                try synth.deps.append(allocator, ds);
+            }
         }
     }
 

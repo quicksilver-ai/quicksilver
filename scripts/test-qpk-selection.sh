@@ -61,7 +61,7 @@ if "$qpk" install >unpinned.log 2>&1; then
   echo "bare install accepted unlocked moving tag" >&2
   exit 1
 fi
-grep -q "UnpinnedDependency" unpinned.log
+grep -q "UnboundEdge" unpinned.log
 "$qpk" lock
 cp quickpack.lock tagged.lock
 echo changed >> upstream/src/core/file.zig
@@ -86,7 +86,7 @@ if "$qpk" install >unpinned2.log 2>&1; then
   echo "bare install accepted changed moving tag without qpk lock" >&2
   exit 1
 fi
-grep -q "UnpinnedDependency" unpinned2.log
+grep -q "UnboundEdge" unpinned2.log
 "$qpk" lock
 git -C upstream show HEAD^:src/core/file.zig | cmp - "$pkg/src/core/file.zig"
 
@@ -94,6 +94,8 @@ git -C upstream show HEAD^:src/core/file.zig | cmp - "$pkg/src/core/file.zig"
 # satisfies both. An incompatible major must still get its own flat slot.
 git -C upstream tag v1.0.0 HEAD^
 git -C upstream tag v1.8.0 HEAD
+echo v2-major >> upstream/src/core/file.zig
+git -C upstream -c user.email=test@example.invalid -c user.name=fixture commit -qam v2-major
 git -C upstream tag v2.0.0 HEAD
 mkdir diamond
 cd diamond
@@ -118,13 +120,13 @@ if "$qpk" install ./a ./b >log 2>&1; then
   echo "ERROR: qpk install resolved unpinned transitive SemVer ranges without qpk lock" >&2
   exit 1
 fi
-grep -q UnpinnedDependency log
+grep -q UnboundEdge log
 "$qpk" add ./a --no-install
 "$qpk" add ./b --no-install
 "$qpk" lock
 left=$("$qpk" path selected --from a)
 test "$left" = "$("$qpk" path selected --from b)"
-git -C ../upstream show HEAD^:src/core/file.zig | cmp - "$left/src/core/file.zig"
+git -C ../upstream show v1.0.0:src/core/file.zig | cmp - "$left/src/core/file.zig"
 cp quickpack.lock original
 "$qpk" install
 cmp original quickpack.lock
@@ -290,7 +292,9 @@ if grep -Fq "clone --depth 1 -- " "$tmp/git.log"; then
   echo "sparse-checkout fell back to a full clone" >&2
   exit 1
 fi
-grep -Fq "git+https://github.com/fixture/mono.git//packages/alpha@$alpha_sha" quickpack.lock
+grep -Fq "resolved: git+https://github.com/fixture/mono.git" quickpack.lock
+grep -Fq "subdir: packages/alpha" quickpack.lock
+grep -Fq "commit: $alpha_sha" quickpack.lock
 test "$(cat .quickpack/kernels/alpha/data.txt)" = alpha-v2
 cmp "$tmp/mono/LICENSE" .quickpack/kernels/alpha/LICENSE
 test ! -e .quickpack/kernels/alpha/packages
@@ -303,7 +307,8 @@ if grep -Fq "clone --depth 1 -- " "$tmp/git.log"; then
   exit 1
 fi
 beta_sha=$(git -C "$tmp/mono" rev-parse 'main^{commit}')
-grep -Fq "git+https://github.com/fixture/mono.git//packages/beta@$beta_sha" quickpack.lock
+grep -Fq "subdir: packages/beta" quickpack.lock
+grep -Fq "commit: $beta_sha" quickpack.lock
 test "$(cat .quickpack/kernels/beta/data.txt)" = beta-v1
 test "$(cat .quickpack/kernels/alpha/data.txt)" = alpha-v2
 "$qpk" verify
@@ -328,13 +333,13 @@ if "$qpk" install >unpinned_scoped.log 2>&1; then
   echo "bare install accepted unlocked SemVer range" >&2
   exit 1
 fi
-grep -q "UnpinnedDependency" unpinned_scoped.log
+grep -q "UnboundEdge" unpinned_scoped.log
 "$qpk" lock
 grep -Fxq scoped-1-2-0 .quickpack/libs/lib/lib.txt
 grep -Fxq other-1-5-0 .quickpack/libs/other/lib.txt
-grep -Fq "    version: 1.2.0" quickpack.lock
-grep -Fq "git+https://github.com/fixture/scoped.git@$lib_120" quickpack.lock
-grep -Fq "git+https://github.com/fixture/scoped.git@$other_150" quickpack.lock
+grep -Fq "tag: lib@1.2.0" quickpack.lock
+grep -Fq "commit: $lib_120" quickpack.lock
+grep -Fq "commit: $other_150" quickpack.lock
 if grep -Fq "$root_120" quickpack.lock; then echo "root tag selected over scoped tag" >&2; exit 1; fi
 "$qpk" verify
 
@@ -605,7 +610,11 @@ YAML
   [ "$variant" = "sparse-co-fail" ] && touch "$tmp/m13-fail-sparse-checkout"
   PATH="$tmp/m13-bin:$PATH" "$qpk" lock
   test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
-  grep -Fq "git+https://github.com/fixture/m13.git${lock_sub}@$m13_v130_sha" quickpack.lock
+  grep -Fq "resolved: git+https://github.com/fixture/m13.git" quickpack.lock
+  grep -Fq "commit: $m13_v130_sha" quickpack.lock
+  if [ -n "$lock_sub" ]; then
+    grep -Fq "subdir: sub" quickpack.lock
+  fi
   if [ "$variant" = "unshallow" ]; then
     test "$(wc -l < "$tmp/m13-unshallow.count" | tr -d ' ')" -ge 1
   fi
@@ -748,7 +757,8 @@ m13_reset
 PATH="$tmp/m13-bin:$PATH" "$qpk" lock
 test "$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')" -eq 0
 test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
-grep -Fq "git+https://github.com/fixture/m13.git@$m13_v130_sha" quickpack.lock
+grep -Fq "resolved: git+https://github.com/fixture/m13.git" quickpack.lock
+grep -Fq "commit: $m13_v130_sha" quickpack.lock
 "$qpk" verify
 cp quickpack.lock lock.before
 
@@ -828,7 +838,8 @@ git -C "$tmp/m13-repo" tag -f main "$m13_v1_sha"
 PATH="$tmp/m13-bin:$PATH" "$qpk" lock
 git -C "$tmp/m13-repo" tag -d main >/dev/null
 test "$(cat .quickpack/libs/m13/data.txt)" = v1
-grep -Fq "git+https://github.com/fixture/m13.git@$m13_v1_sha" quickpack.lock
+grep -Fq "resolved: git+https://github.com/fixture/m13.git" quickpack.lock
+grep -Fq "commit: $m13_v1_sha" quickpack.lock
 "$qpk" verify
 m13_reset
 
@@ -970,3 +981,1442 @@ YAML
 test "$(cat .quickpack/libs/unborn/data.txt)" = unborn-c1
 grep -Fq "git+https://github.com/fixture/unborn-head.git@$unborn_c1" quickpack.lock
 "$qpk" verify
+
+# ==============================================================================
+# Slot-Identity PR 2 Test Suite: Groups 1-6 + #418 Fixtures
+# ==============================================================================
+cd "$tmp"
+
+# Helper: git shim that counts ls-remote invocations into $tmp/si-ls.count
+mkdir -p "$tmp/si-bin"
+cat > "$tmp/si-bin/git" <<EOF
+#!/bin/sh
+set -eu
+for arg in "\$@"; do
+  if [ "\$arg" = "ls-remote" ]; then
+    printf 'ls-remote\n' >> "$tmp/si-ls.count"
+    break
+  fi
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$tmp/si-bin/git"
+
+# Repo g1x: tags v1.0.0, v1.3.0, plus untagged HEAD whose quickpack.yaml says 1.4.0.
+mkdir -p "$tmp/g1x"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$tmp/g1x/LICENSE"
+git init -q "$tmp/g1x"
+git -C "$tmp/g1x" symbolic-ref HEAD refs/heads/main
+g1x_commit() {
+  cat > "$tmp/g1x/quickpack.yaml" <<YAML
+package:
+  name: x
+  version: $1
+  license: MIT
+YAML
+  printf '%s\n' "$2" > "$tmp/g1x/data.txt"
+  git -C "$tmp/g1x" add .
+  git -C "$tmp/g1x" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qm "$2"
+  if [ -n "${3:-}" ]; then
+    git -C "$tmp/g1x" tag "$3"
+  fi
+}
+g1x_commit 1.0.0 v1.0.0 v1.0.0
+g1x_commit 1.3.0 v1.3.0 v1.3.0
+g1x_commit 1.4.0 head-1.4.0 ""
+g1x_v130_sha=$(git -C "$tmp/g1x" rev-parse 'v1.3.0^{commit}')
+g1x_head_sha=$(git -C "$tmp/g1x" rev-parse 'HEAD^{commit}')
+
+# Repo g2x: tags v1.0.0, v1.3.0, v1.5.0, v2.0.0.
+mkdir -p "$tmp/g2x"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$tmp/g2x/LICENSE"
+git init -q "$tmp/g2x"
+git -C "$tmp/g2x" symbolic-ref HEAD refs/heads/main
+g2x_commit() {
+  cat > "$tmp/g2x/quickpack.yaml" <<YAML
+package:
+  name: x
+  version: $1
+  license: MIT
+YAML
+  printf '%s\n' "$2" > "$tmp/g2x/data.txt"
+  git -C "$tmp/g2x" add .
+  git -C "$tmp/g2x" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qm "$2"
+  git -C "$tmp/g2x" tag "$2"
+}
+g2x_commit 1.0.0 v1.0.0
+g2x_commit 1.3.0 v1.3.0
+g2x_commit 1.5.0 v1.5.0
+g2x_commit 2.0.0 v2.0.0
+g2x_v100_sha=$(git -C "$tmp/g2x" rev-parse 'v1.0.0^{commit}')
+g2x_v130_sha=$(git -C "$tmp/g2x" rev-parse 'v1.3.0^{commit}')
+g2x_v150_sha=$(git -C "$tmp/g2x" rev-parse 'v1.5.0^{commit}')
+
+# Repo g2p (for stale-edge 1a & late-pin 1b):
+# p@v1.0.0 depends on backend x ^1.3; p@v1.5.0 depends on backend x <1.2.
+mkdir -p "$tmp/g2p"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$tmp/g2p/LICENSE"
+git init -q "$tmp/g2p"
+git -C "$tmp/g2p" symbolic-ref HEAD refs/heads/main
+cat > "$tmp/g2p/quickpack.yaml" <<'YAML'
+package:
+  name: p
+  version: 1.0.0
+  license: MIT
+backends:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^1.3"
+YAML
+echo p-1.0.0 > "$tmp/g2p/p.txt"
+git -C "$tmp/g2p" add .
+git -C "$tmp/g2p" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qm v1.0.0
+git -C "$tmp/g2p" tag v1.0.0
+g2p_v100_sha=$(git -C "$tmp/g2p" rev-parse 'v1.0.0^{commit}')
+
+cat > "$tmp/g2p/quickpack.yaml" <<'YAML'
+package:
+  name: p
+  version: 1.5.0
+  license: MIT
+backends:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "<1.2"
+YAML
+echo p-1.5.0 > "$tmp/g2p/p.txt"
+git -C "$tmp/g2p" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qam v1.5.0
+git -C "$tmp/g2p" tag v1.5.0
+
+# Repo mono-418 (from PR #678 #418 fixtures):
+mkdir -p "$tmp/mono-418/packages/quickbatch" "$tmp/mono-418/packages/quickengine"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$tmp/mono-418/LICENSE"
+cat > "$tmp/mono-418/packages/quickbatch/quickpack.yaml" <<'YAML'
+package:
+  name: quickbatch
+  version: 0.1.0
+  license: MIT
+YAML
+echo qb-010 > "$tmp/mono-418/packages/quickbatch/lib.txt"
+cat > "$tmp/mono-418/packages/quickengine/quickpack.yaml" <<'YAML'
+package:
+  name: quickengine
+  version: 0.1.0
+  license: MIT
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    version: "^0.1.0"
+YAML
+echo qe-010 > "$tmp/mono-418/packages/quickengine/lib.txt"
+git init -q "$tmp/mono-418"
+git -C "$tmp/mono-418" symbolic-ref HEAD refs/heads/main
+git -C "$tmp/mono-418" config uploadpack.allowfilter true
+git -C "$tmp/mono-418" add .
+git -C "$tmp/mono-418" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qm "v0.1.0"
+git -C "$tmp/mono-418" tag v0.1.0
+git -C "$tmp/mono-418" tag quickbatch@0.1.0
+echo qb-020 > "$tmp/mono-418/packages/quickbatch/lib.txt"
+git -C "$tmp/mono-418" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qam "v0.2.0"
+git -C "$tmp/mono-418" tag v0.2.0
+echo qb-untagged > "$tmp/mono-418/packages/quickbatch/lib.txt"
+git -C "$tmp/mono-418" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qam "untagged main"
+qb_010_sha=$(git -C "$tmp/mono-418" rev-parse 'v0.1.0^{commit}')
+
+export GIT_CONFIG_COUNT=10
+export GIT_CONFIG_KEY_6="url.file://$tmp/g1x.insteadOf"
+export GIT_CONFIG_VALUE_6=https://github.com/fixture/g1x.git
+export GIT_CONFIG_KEY_7="url.file://$tmp/g2x.insteadOf"
+export GIT_CONFIG_VALUE_7=https://github.com/fixture/g2x.git
+export GIT_CONFIG_KEY_8="url.file://$tmp/g2p.insteadOf"
+export GIT_CONFIG_VALUE_8=https://github.com/fixture/g2p.git
+export GIT_CONFIG_KEY_9="url.file://$tmp/mono-418.insteadOf"
+export GIT_CONFIG_VALUE_9=https://github.com/fixture/mono418.git
+
+# ------------------------------------------------------------------------------
+# Group 1: Wrong share (M03, M04a, M04b, M25, Decision 11 short-SHA)
+# ------------------------------------------------------------------------------
+mkdir -p "$tmp/g1-b" "$tmp/g1-z-head"
+cat > "$tmp/g1-b/quickpack.yaml" <<'YAML'
+package:
+  name: b
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g1x
+    version: "^1.0"
+YAML
+cat > "$tmp/g1-z-head/quickpack.yaml" <<'YAML'
+package:
+  name: z
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g1x
+YAML
+
+# 1a (M03): root x tracks HEAD (says 1.4.0); b needs x ^1.0 -> b MUST get v1.3.0, NOT HEAD!
+mkdir "$tmp/g1-m03"
+cd "$tmp/g1-m03"
+cat > quickpack.yaml <<YAML
+package:
+  name: g1m03
+libs:
+  x:
+    source: github
+    repo: fixture/g1x
+  b:
+    source: path
+    path: $tmp/g1-b
+YAML
+"$qpk" lock
+test "$(cat .quickpack/libs/x/data.txt)" = head-1.4.0
+b_slot=$("$qpk" path x --from b)
+test "$b_slot" != ".quickpack/libs/x"
+test "$(cat "$b_slot/data.txt")" = v1.3.0
+"$qpk" verify
+
+# 1b (M04a): lock has z -> x (HEAD); add root x ^1 and run partial `qpk lock x` -> root x gets v1.3.0!
+mkdir "$tmp/g1-m04a"
+cd "$tmp/g1-m04a"
+cat > quickpack.yaml <<YAML
+package:
+  name: g1m04a
+libs:
+  z:
+    source: path
+    path: $tmp/g1-z-head
+YAML
+"$qpk" lock
+test "$(cat .quickpack/libs/x/data.txt)" = head-1.4.0
+cat > quickpack.yaml <<YAML
+package:
+  name: g1m04a
+libs:
+  x:
+    source: github
+    repo: fixture/g1x
+    version: "^1"
+  z:
+    source: path
+    path: $tmp/g1-z-head
+YAML
+"$qpk" lock x
+test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
+z_slot=$("$qpk" path x --from z)
+test "$z_slot" != ".quickpack/libs/x"
+test "$(cat "$z_slot/data.txt")" = head-1.4.0
+"$qpk" verify
+
+# 1c (M04b): root x ^1 (v1.3.0) + transitive z (unversioned HEAD) -> z gets HEAD, not v1.3.0!
+mkdir "$tmp/g1-m04b"
+cd "$tmp/g1-m04b"
+cat > quickpack.yaml <<YAML
+package:
+  name: g1m04b
+libs:
+  x:
+    source: github
+    repo: fixture/g1x
+    version: "^1"
+  z:
+    source: path
+    path: $tmp/g1-z-head
+YAML
+"$qpk" lock
+test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
+z_slot_b=$("$qpk" path x --from z)
+test "$(cat "$z_slot_b/data.txt")" = head-1.4.0
+"$qpk" verify
+
+# 1d (M25 / Decision 10): version + rev fails at parse time!
+mkdir "$tmp/g1-m25"
+cd "$tmp/g1-m25"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: g1m25
+libs:
+  x:
+    source: github
+    repo: fixture/g1x
+    version: "^1.0"
+    rev: main
+YAML
+if "$qpk" lock >m25.log 2>&1; then
+  echo "M25: version+rev was unexpectedly accepted" >&2
+  exit 1
+fi
+grep -q "ConflictingRevision" m25.log
+
+# 1e (Decision 11): short-SHA rev fails closed at lock time (no unshallow fallback).
+mkdir "$tmp/g1-shortsha"
+cd "$tmp/g1-shortsha"
+short_sha=$(printf '%s' "$g1x_v130_sha" | cut -c1-8)
+cat > quickpack.yaml <<YAML
+package:
+  name: g1short
+libs:
+  x:
+    source: github
+    repo: fixture/g1x
+    rev: $short_sha
+YAML
+if "$qpk" lock >shortsha.log 2>&1; then
+  echo "Decision 11: short-SHA rev was unexpectedly accepted" >&2
+  exit 1
+fi
+grep -q "ShortCommitSha" shortsha.log
+
+# ------------------------------------------------------------------------------
+# Group 2: Wrong denial, Singleton Restart, Stale Edge 1a, Late Pin 1b, #418
+# ------------------------------------------------------------------------------
+mkdir -p "$tmp/g2-p1" "$tmp/g2-p2" "$tmp/g2-be-rev" "$tmp/g2-be-tag"
+cat > "$tmp/g2-p1/quickpack.yaml" <<'YAML'
+package:
+  name: p1
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^1.0"
+YAML
+cat > "$tmp/g2-p2/quickpack.yaml" <<'YAML'
+package:
+  name: p2
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^1.0.0"
+YAML
+cat > "$tmp/g2-be-rev/quickpack.yaml" <<YAML
+package:
+  name: berev
+  version: 0.1.0
+  license: MIT
+backends:
+  x:
+    source: github
+    repo: fixture/g2x
+    rev: $g2x_v130_sha
+YAML
+cat > "$tmp/g2-be-tag/quickpack.yaml" <<'YAML'
+package:
+  name: betag
+  version: 0.1.0
+  license: MIT
+backends:
+  x:
+    source: github
+    repo: fixture/g2x
+    tag: v1.3.0
+YAML
+
+# 2a (M05): root rev: <v1.3.0 sha> + transitive ^1.0 & ^1.0.0 -> ONE lib slot at v1.3.0.
+mkdir "$tmp/g2-m05"
+cd "$tmp/g2-m05"
+cat > quickpack.yaml <<YAML
+package:
+  name: g2m05
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    rev: $g2x_v130_sha
+  p1:
+    source: path
+    path: $tmp/g2-p1
+  p2:
+    source: path
+    path: $tmp/g2-p2
+YAML
+"$qpk" lock
+test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1
+test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
+"$qpk" verify
+
+# 2b (M06): backend root ^1.0 / <1.5 with transitive rev: <v1.3.0 sha> and tag: v1.3.0 -> ONE slot each.
+for rng in "^1.0" "<1.5"; do
+  for pdir in "$tmp/g2-be-rev" "$tmp/g2-be-tag"; do
+    d="$tmp/g2-m06-$(printf '%s' "$rng" | tr -cd 'a-z0-9')-$(basename "$pdir")"
+    mkdir "$d"
+    cd "$d"
+    cat > quickpack.yaml <<YAML
+package:
+  name: g2m06
+backends:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "$rng"
+libs:
+  holder:
+    source: path
+    path: $pdir
+YAML
+    "$qpk" lock
+    test "$(find .quickpack/backends -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1
+    test "$(cat .quickpack/backends/x/data.txt)" = v1.3.0
+    "$qpk" verify
+  done
+done
+
+# 2c: Backend edges ^1.0, <1.5, <1.2 in that visit order (nested so peers don't collapse it) ->
+# singleton restart converges to ONE backend slot at v1.0.0 with ls-remote count == 1!
+mkdir -p "$tmp/g2-3r/a" "$tmp/g2-3r/a2" "$tmp/g2-3r/b" "$tmp/g2-3r/b2" "$tmp/g2-3r/c" "$tmp/g2-3r/c2"
+for pair in "a:a2:^1.0" "b:b2:<1.5" "c:c2:<1.2"; do
+  outer=$(printf '%s' "$pair" | cut -d: -f1)
+  inner=$(printf '%s' "$pair" | cut -d: -f2)
+  rng=$(printf '%s' "$pair" | cut -d: -f3)
+  cat > "$tmp/g2-3r/$outer/quickpack.yaml" <<YAML
+package:
+  name: $outer
+  version: 0.1.0
+  license: MIT
+libs:
+  $inner:
+    source: path
+    path: $tmp/g2-3r/$inner
+YAML
+  cat > "$tmp/g2-3r/$inner/quickpack.yaml" <<YAML
+package:
+  name: $inner
+  version: 0.1.0
+  license: MIT
+backends:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "$rng"
+YAML
+done
+mkdir "$tmp/g2-3r-proj"
+cd "$tmp/g2-3r-proj"
+cat > quickpack.yaml <<YAML
+package:
+  name: g23r
+libs:
+  a:
+    source: path
+    path: $tmp/g2-3r/a
+  b:
+    source: path
+    path: $tmp/g2-3r/b
+  c:
+    source: path
+    path: $tmp/g2-3r/c
+YAML
+: > "$tmp/si-ls.count"
+PATH="$tmp/si-bin:$PATH" "$qpk" lock
+ls_restart_cnt=$(wc -l < "$tmp/si-ls.count" | tr -d ' ')
+if [ "$ls_restart_cnt" -ne 1 ]; then
+  echo "Group 2c/4: expected 1 ls-remote across singleton restart, got $ls_restart_cnt" >&2
+  exit 1
+fi
+test "$(find .quickpack/backends -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1
+test "$(cat .quickpack/backends/x/data.txt)" = v1.0.0
+: > "$tmp/si-ls.count"
+PATH="$tmp/si-bin:$PATH" "$qpk" install
+PATH="$tmp/si-bin:$PATH" "$qpk" install --frozen
+ls_replay_cnt=$(wc -l < "$tmp/si-ls.count" | tr -d ' ')
+if [ "$ls_replay_cnt" -ne 0 ]; then
+  echo "Group 4: expected 0 ls-remote on install/frozen, got $ls_replay_cnt" >&2
+  exit 1
+fi
+"$qpk" verify
+
+# 2d & 2e: Stale edge (review 4, 1a) and Late pin (review 4, 1b):
+# Lib p (v1.0.0 has x ^1.3; v1.5.0 has x <1.2); r has p ^1; q pins p@v1.0.0 & x ^1.3;
+# s has x <1.5; t has x ^1.3 (triggers conflict before q when q is placed last!).
+mkdir -p "$tmp/g2-stale/r" "$tmp/g2-stale/q" "$tmp/g2-stale/s" "$tmp/g2-stale/s2" "$tmp/g2-stale/t"
+cat > "$tmp/g2-stale/r/quickpack.yaml" <<'YAML'
+package:
+  name: r
+  version: 0.1.0
+  license: MIT
+libs:
+  p:
+    source: github
+    repo: fixture/g2p
+    version: "^1"
+YAML
+cat > "$tmp/g2-stale/q/quickpack.yaml" <<YAML
+package:
+  name: q
+  version: 0.1.0
+  license: MIT
+libs:
+  p:
+    source: github
+    repo: fixture/g2p
+    rev: $g2p_v100_sha
+backends:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^1.3"
+YAML
+cat > "$tmp/g2-stale/s/quickpack.yaml" <<YAML
+package:
+  name: s
+  version: 0.1.0
+  license: MIT
+libs:
+  s2:
+    source: path
+    path: $tmp/g2-stale/s2
+YAML
+cat > "$tmp/g2-stale/s2/quickpack.yaml" <<'YAML'
+package:
+  name: s2
+  version: 0.1.0
+  license: MIT
+backends:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "<1.5"
+YAML
+cat > "$tmp/g2-stale/t/quickpack.yaml" <<'YAML'
+package:
+  name: t
+  version: 0.1.0
+  license: MIT
+backends:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^1.3"
+YAML
+
+# Early pin (q before conflict point t):
+mkdir "$tmp/g2-early-pin"
+cd "$tmp/g2-early-pin"
+cat > quickpack.yaml <<YAML
+package:
+  name: stale1ab
+libs:
+  q:
+    source: path
+    path: $tmp/g2-stale/q
+  r:
+    source: path
+    path: $tmp/g2-stale/r
+  s:
+    source: path
+    path: $tmp/g2-stale/s
+  t:
+    source: path
+    path: $tmp/g2-stale/t
+YAML
+: > "$tmp/si-ls.count"
+PATH="$tmp/si-bin:$PATH" "$qpk" lock
+ls_stale_early=$(wc -l < "$tmp/si-ls.count" | tr -d ' ')
+if [ "$ls_stale_early" -ne 2 ]; then
+  echo "Group 2d: expected 2 ls-remote calls (p and x), got $ls_stale_early" >&2
+  exit 1
+fi
+test "$(cat .quickpack/libs/p/p.txt)" = p-1.0.0
+test "$(cat .quickpack/backends/x/data.txt)" = v1.3.0
+"$qpk" verify
+
+# Late pin (r -> p@v1.5.0 -> x <1.2, then t -> x ^1.3 CONFLICTS before q is visited!):
+mkdir "$tmp/g2-late-pin"
+cd "$tmp/g2-late-pin"
+cat > quickpack.yaml <<YAML
+package:
+  name: stale1ab
+libs:
+  r:
+    source: path
+    path: $tmp/g2-stale/r
+  t:
+    source: path
+    path: $tmp/g2-stale/t
+  s:
+    source: path
+    path: $tmp/g2-stale/s
+  q:
+    source: path
+    path: $tmp/g2-stale/q
+YAML
+: > "$tmp/si-ls.count"
+PATH="$tmp/si-bin:$PATH" "$qpk" lock
+ls_stale_late=$(wc -l < "$tmp/si-ls.count" | tr -d ' ')
+if [ "$ls_stale_late" -ne 2 ]; then
+  echo "Group 2e: expected 2 ls-remote calls across late-pin restarts, got $ls_stale_late" >&2
+  exit 1
+fi
+test "$(cat .quickpack/libs/p/p.txt)" = p-1.0.0
+test "$(cat .quickpack/backends/x/data.txt)" = v1.3.0
+cmp "$tmp/g2-early-pin/quickpack.lock" "$tmp/g2-late-pin/quickpack.lock"
+"$qpk" verify
+
+# 2f: PR #678 #418 fixtures (dedup-418*, separate-v020-418, separate-main-418, conflict-418-rev, nongit-418)
+mkdir "$tmp/dedup-418"
+cd "$tmp/dedup-418"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: dedup418
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: v0.1.0
+  quickengine:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickengine
+    rev: v0.1.0
+YAML
+"$qpk" lock
+"$qpk" install --no-build
+if grep -q 'quickbatch__qpk_' quickpack.lock; then
+  echo "dedup-418: duplicate __qpk_ slot created" >&2
+  exit 1
+fi
+test "$(find .quickpack/libs -maxdepth 1 -name 'quickbatch*' -type d | wc -l)" -eq 1
+test -d "$("$qpk" path quickbatch)"
+"$qpk" verify
+"$qpk" install quickengine --no-build
+if grep -q 'quickbatch__qpk_' quickpack.lock; then
+  echo "dedup-418: partial install split deduplicated slot" >&2
+  exit 1
+fi
+test "$(find .quickpack/libs -maxdepth 1 -name 'quickbatch*' -type d | wc -l)" -eq 1
+"$qpk" verify
+
+mkdir "$tmp/separate-v020-418"
+cd "$tmp/separate-v020-418"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: sepv020
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: v0.2.0
+  quickengine:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickengine
+    rev: v0.1.0
+YAML
+"$qpk" lock
+grep -q 'quickbatch__qpk_' quickpack.lock
+grep -Fxq qb-020 .quickpack/libs/quickbatch/lib.txt
+qb_suf=$(find .quickpack/libs -maxdepth 1 -name 'quickbatch__qpk_*' -type d | head -n 1)
+grep -Fxq qb-010 "$qb_suf/lib.txt"
+"$qpk" verify
+
+mkdir "$tmp/separate-main-418"
+cd "$tmp/separate-main-418"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: sepmain
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: main
+  quickengine:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickengine
+    rev: v0.1.0
+YAML
+"$qpk" lock
+grep -q 'quickbatch__qpk_' quickpack.lock
+grep -Fxq qb-untagged .quickpack/libs/quickbatch/lib.txt
+qb_suf_m=$(find .quickpack/libs -maxdepth 1 -name 'quickbatch__qpk_*' -type d | head -n 1)
+grep -Fxq qb-010 "$qb_suf_m/lib.txt"
+"$qpk" verify
+
+mkdir -p "$tmp/rev-parents/parent_range" "$tmp/rev-parents/parent_rev_tag" "$tmp/rev-parents/parent_rev_sha" \
+  "$tmp/rev-parents/parent_rev_v020" "$tmp/rev-parents/parent_range_be" "$tmp/rev-parents/parent_rev_v020_be"
+cat > "$tmp/rev-parents/parent_range/quickpack.yaml" <<'YAML'
+package:
+  name: parent_range
+  version: 0.1.0
+  license: MIT
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    version: "^0.1.0"
+YAML
+cat > "$tmp/rev-parents/parent_rev_tag/quickpack.yaml" <<'YAML'
+package:
+  name: parent_rev_tag
+  version: 0.1.0
+  license: MIT
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: v0.1.0
+YAML
+cat > "$tmp/rev-parents/parent_rev_sha/quickpack.yaml" <<YAML
+package:
+  name: parent_rev_sha
+  version: 0.1.0
+  license: MIT
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: $qb_010_sha
+YAML
+cat > "$tmp/rev-parents/parent_rev_v020/quickpack.yaml" <<'YAML'
+package:
+  name: parent_rev_v020
+  version: 0.1.0
+  license: MIT
+libs:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: v0.2.0
+YAML
+cat > "$tmp/rev-parents/parent_range_be/quickpack.yaml" <<'YAML'
+package:
+  name: parent_range_be
+  version: 0.1.0
+  license: MIT
+backends:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    version: "^0.1.0"
+YAML
+cat > "$tmp/rev-parents/parent_rev_v020_be/quickpack.yaml" <<'YAML'
+package:
+  name: parent_rev_v020_be
+  version: 0.1.0
+  license: MIT
+backends:
+  quickbatch:
+    source: github
+    repo: fixture/mono418
+    subdir: packages/quickbatch
+    rev: v0.2.0
+YAML
+
+for form in tag sha; do
+  mkdir "$tmp/dedup-418-rev-$form"
+  cd "$tmp/dedup-418-rev-$form"
+  cat > quickpack.yaml <<YAML
+package:
+  name: dedup418rev$form
+libs:
+  parent_range:
+    source: path
+    path: $tmp/rev-parents/parent_range
+  parent_rev_$form:
+    source: path
+    path: $tmp/rev-parents/parent_rev_$form
+YAML
+  "$qpk" lock
+  if grep -q 'quickbatch__qpk_' quickpack.lock; then
+    echo "dedup-418-rev-$form: duplicate __qpk_ slot created in reverse visit order" >&2
+    exit 1
+  fi
+  test "$(find .quickpack/libs -maxdepth 1 -name 'quickbatch*' -type d | wc -l)" -eq 1
+  "$qpk" verify
+done
+
+# conflict-418-rev: lib splits into 2 commit-keyed slots; backend singleton conflicts with pin hint!
+mkdir "$tmp/conflict-418-lib"
+cd "$tmp/conflict-418-lib"
+cat > quickpack.yaml <<YAML
+package:
+  name: conflict418lib
+libs:
+  parent_range:
+    source: path
+    path: $tmp/rev-parents/parent_range
+  parent_rev_v020:
+    source: path
+    path: $tmp/rev-parents/parent_rev_v020
+YAML
+"$qpk" lock
+test "$(find .quickpack/libs -maxdepth 1 -name 'quickbatch*' -type d | wc -l)" -eq 2
+test "$(cat "$("$qpk" path quickbatch --from parent_range)/lib.txt")" = qb-010
+test "$(cat "$("$qpk" path quickbatch --from parent_rev_v020)/lib.txt")" = qb-020
+"$qpk" verify
+
+mkdir "$tmp/conflict-418-rev"
+cd "$tmp/conflict-418-rev"
+cat > quickpack.yaml <<YAML
+package:
+  name: conflict418rev
+libs:
+  parent_range_be:
+    source: path
+    path: $tmp/rev-parents/parent_range_be
+  parent_rev_v020_be:
+    source: path
+    path: $tmp/rev-parents/parent_rev_v020_be
+YAML
+if "$qpk" lock >conflict418rev.log 2>&1; then
+  echo "conflict-418-rev: singleton backend conflict was unexpectedly accepted" >&2
+  exit 1
+fi
+grep -q "DependencyVersionConflict" conflict418rev.log
+grep -q "pin an explicit version" conflict418rev.log
+
+# nongit-418: path is keyed by base inputs alone (one path = one slot); compatible range shares,
+# incompatible range fails closed (M26).
+mkdir -p "$tmp/nongit-418/dep" "$tmp/nongit-418/mid" "$tmp/nongit-418/mid_bad"
+cat > "$tmp/nongit-418/dep/quickpack.yaml" <<'YAML'
+package:
+  name: localdep
+  version: 1.0.0
+  license: MIT
+YAML
+cat > "$tmp/nongit-418/mid/quickpack.yaml" <<YAML
+package:
+  name: mid
+  version: 0.1.0
+  license: MIT
+libs:
+  localdep:
+    source: path
+    path: $tmp/nongit-418/dep
+    version: "^1.0.0"
+YAML
+cat > "$tmp/nongit-418/mid_bad/quickpack.yaml" <<YAML
+package:
+  name: mid_bad
+  version: 0.1.0
+  license: MIT
+libs:
+  localdep:
+    source: path
+    path: $tmp/nongit-418/dep
+    version: "^2.0.0"
+YAML
+mkdir "$tmp/nongit-418-proj"
+cd "$tmp/nongit-418-proj"
+cat > quickpack.yaml <<YAML
+package:
+  name: nongit418
+libs:
+  localdep:
+    source: path
+    path: $tmp/nongit-418/dep
+    rev: pin-a
+  mid:
+    source: path
+    path: $tmp/nongit-418/mid
+YAML
+"$qpk" lock
+test "$(find .quickpack/libs -maxdepth 1 -name 'localdep*' -type d | wc -l)" -eq 1
+"$qpk" verify
+cat > quickpack.yaml <<YAML
+package:
+  name: nongit418
+libs:
+  localdep:
+    source: path
+    path: $tmp/nongit-418/dep
+    rev: pin-a
+  mid_bad:
+    source: path
+    path: $tmp/nongit-418/mid_bad
+YAML
+if "$qpk" lock >nongit_bad.log 2>&1; then
+  echo "nongit-418: incompatible path range was accepted" >&2
+  exit 1
+fi
+grep -q "DependencyVersionConflict" nongit_bad.log
+
+# ------------------------------------------------------------------------------
+# Group 3: Partial vs Full Equality (i)-(vi)
+# ------------------------------------------------------------------------------
+mkdir -p "$tmp/g3/z_v1" "$tmp/g3/y_v2" "$tmp/g3/z_lt14" "$tmp/g3/y_v13" \
+  "$tmp/g3/z_pin13" "$tmp/g3/w_v1" "$tmp/g3/y_v1" "$tmp/g3/be_v1" "$tmp/g3/be_pin13"
+cat > "$tmp/g3/z_v1/quickpack.yaml" <<'YAML'
+package:
+  name: z
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^1"
+YAML
+cat > "$tmp/g3/y_v2/quickpack.yaml" <<'YAML'
+package:
+  name: yy
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^2"
+YAML
+cat > "$tmp/g3/z_lt14/quickpack.yaml" <<'YAML'
+package:
+  name: z
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: ">=1.0 <1.4"
+YAML
+cat > "$tmp/g3/y_v13/quickpack.yaml" <<'YAML'
+package:
+  name: yy
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^1.3"
+YAML
+cat > "$tmp/g3/z_pin13/quickpack.yaml" <<YAML
+package:
+  name: z
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    rev: $g2x_v130_sha
+YAML
+cat > "$tmp/g3/w_v1/quickpack.yaml" <<'YAML'
+package:
+  name: w
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^1"
+YAML
+cat > "$tmp/g3/y_v1/quickpack.yaml" <<'YAML'
+package:
+  name: yy
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^1"
+YAML
+cat > "$tmp/g3/be_v1/quickpack.yaml" <<'YAML'
+package:
+  name: z
+  version: 0.1.0
+  license: MIT
+backends:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^1.0"
+YAML
+cat > "$tmp/g3/be_pin13/quickpack.yaml" <<YAML
+package:
+  name: yy
+  version: 0.1.0
+  license: MIT
+backends:
+  x:
+    source: github
+    repo: fixture/g2x
+    rev: $g2x_v130_sha
+YAML
+
+# 3(i) M17: partial `qpk lock yy` == full `qpk lock`, then cold --frozen passes!
+mkdir "$tmp/g3-i-part" "$tmp/g3-i-full"
+cd "$tmp/g3-i-part"
+cat > quickpack.yaml <<YAML
+package:
+  name: g3i
+libs:
+  z:
+    source: path
+    path: $tmp/g3/z_v1
+YAML
+"$qpk" lock
+cp -Rp . "$tmp/g3-i-full/"
+for dir in "$tmp/g3-i-part" "$tmp/g3-i-full"; do
+  cat > "$dir/quickpack.yaml" <<YAML
+package:
+  name: g3i
+libs:
+  yy:
+    source: path
+    path: $tmp/g3/y_v2
+  z:
+    source: path
+    path: $tmp/g3/z_v1
+YAML
+done
+(cd "$tmp/g3-i-part" && "$qpk" lock yy)
+(cd "$tmp/g3-i-full" && "$qpk" lock)
+cmp "$tmp/g3-i-part/quickpack.lock" "$tmp/g3-i-full/quickpack.lock"
+(cd "$tmp/g3-i-part" && rm -rf .quickpack && "$qpk" install --frozen && "$qpk" verify)
+
+# 3(ii): Kept z needs x >=1.0 <1.4 locked at v1.0.0; new yy needs x ^1.3 -> equal locks!
+mkdir "$tmp/g3-ii-part" "$tmp/g3-ii-full"
+cd "$tmp/g3-ii-part"
+cat > quickpack.yaml <<YAML
+package:
+  name: g3ii
+libs:
+  z:
+    source: path
+    path: $tmp/g3/z_lt14
+YAML
+# Temporarily lock z at v1.0.0 via `=1.0.0`, then edit range to `>=1.0 <1.4` (Decision 8 keeps v1.0.0!).
+cat > "$tmp/g3/z_lt14/quickpack.yaml" <<'YAML'
+package:
+  name: z
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "=1.0.0"
+YAML
+"$qpk" lock
+test "$(cat .quickpack/libs/x/data.txt)" = v1.0.0
+cat > "$tmp/g3/z_lt14/quickpack.yaml" <<'YAML'
+package:
+  name: z
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: ">=1.0 <1.4"
+YAML
+"$qpk" lock
+test "$(cat .quickpack/libs/x/data.txt)" = v1.0.0
+cp -Rp . "$tmp/g3-ii-full/"
+for dir in "$tmp/g3-ii-part" "$tmp/g3-ii-full"; do
+  cat > "$dir/quickpack.yaml" <<YAML
+package:
+  name: g3ii
+libs:
+  z:
+    source: path
+    path: $tmp/g3/z_lt14
+  yy:
+    source: path
+    path: $tmp/g3/y_v13
+YAML
+done
+(cd "$tmp/g3-ii-part" && "$qpk" lock yy)
+(cd "$tmp/g3-ii-full" && "$qpk" lock)
+cmp "$tmp/g3-ii-part/quickpack.lock" "$tmp/g3-ii-full/quickpack.lock"
+(cd "$tmp/g3-ii-part" && test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 2 && "$qpk" verify)
+
+# 3(iii): Kept z holds x rev:<v1.3.0 sha> and w holds x ^1; new yy needs x ^1 -> yy gets v1.3.0 in both!
+mkdir "$tmp/g3-iii-part" "$tmp/g3-iii-full"
+cd "$tmp/g3-iii-part"
+cat > quickpack.yaml <<YAML
+package:
+  name: g3iii
+libs:
+  z:
+    source: path
+    path: $tmp/g3/z_pin13
+  w:
+    source: path
+    path: $tmp/g3/w_v1
+YAML
+"$qpk" lock
+cp -Rp . "$tmp/g3-iii-full/"
+for dir in "$tmp/g3-iii-part" "$tmp/g3-iii-full"; do
+  cat > "$dir/quickpack.yaml" <<YAML
+package:
+  name: g3iii
+libs:
+  z:
+    source: path
+    path: $tmp/g3/z_pin13
+  w:
+    source: path
+    path: $tmp/g3/w_v1
+  yy:
+    source: path
+    path: $tmp/g3/y_v1
+YAML
+done
+(cd "$tmp/g3-iii-part" && "$qpk" lock yy)
+(cd "$tmp/g3-iii-full" && "$qpk" lock)
+cmp "$tmp/g3-iii-part/quickpack.lock" "$tmp/g3-iii-full/quickpack.lock"
+(cd "$tmp/g3-iii-part" && test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1 && test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0 && "$qpk" verify)
+
+# 3(iv): Lock binds backend x ^1.0 to v1.5.0; add transitive backend x rev:<v1.3.0 sha> ->
+# partial `qpk lock yy` escalates and yields ONE slot at v1.3.0, equal to fresh lock!
+mkdir "$tmp/g3-iv-part" "$tmp/g3-iv-fresh"
+cd "$tmp/g3-iv-part"
+cat > quickpack.yaml <<YAML
+package:
+  name: g3iv
+libs:
+  z:
+    source: path
+    path: $tmp/g3/be_v1
+YAML
+"$qpk" lock
+test "$(cat .quickpack/backends/x/data.txt)" = v1.5.0
+for dir in "$tmp/g3-iv-part" "$tmp/g3-iv-fresh"; do
+  cat > "$dir/quickpack.yaml" <<YAML
+package:
+  name: g3iv
+libs:
+  z:
+    source: path
+    path: $tmp/g3/be_v1
+  yy:
+    source: path
+    path: $tmp/g3/be_pin13
+YAML
+done
+(cd "$tmp/g3-iv-part" && "$qpk" lock yy)
+(cd "$tmp/g3-iv-fresh" && "$qpk" lock)
+cmp "$tmp/g3-iv-part/quickpack.lock" "$tmp/g3-iv-fresh/quickpack.lock"
+(cd "$tmp/g3-iv-part" && test "$(cat .quickpack/backends/x/data.txt)" = v1.3.0 && "$qpk" verify)
+
+# 3(v) M18: Lock has transitive x at v1.5.0 kept for z; add root x ^2 and run `qpk lock x` ->
+# escalates, root x owns plain x (v2.0.0), equal to full `qpk lock`!
+mkdir "$tmp/g3-v-part" "$tmp/g3-v-full"
+cd "$tmp/g3-v-part"
+cat > quickpack.yaml <<YAML
+package:
+  name: g3v
+libs:
+  z:
+    source: path
+    path: $tmp/g3/z_v1
+YAML
+"$qpk" lock
+cp -Rp . "$tmp/g3-v-full/"
+for dir in "$tmp/g3-v-part" "$tmp/g3-v-full"; do
+  cat > "$dir/quickpack.yaml" <<YAML
+package:
+  name: g3v
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^2"
+  z:
+    source: path
+    path: $tmp/g3/z_v1
+YAML
+done
+(cd "$tmp/g3-v-part" && "$qpk" lock x)
+(cd "$tmp/g3-v-full" && "$qpk" lock)
+cmp "$tmp/g3-v-part/quickpack.lock" "$tmp/g3-v-full/quickpack.lock"
+(cd "$tmp/g3-v-part" && test "$(cat .quickpack/libs/x/data.txt)" = v2.0.0 && test "$(cat "$("$qpk" path x --from z)/data.txt")" = v1.5.0 && "$qpk" verify)
+
+# 3(vi): Checked-in v2 lock pinning x at v1.3.0 (v1.5.0 exists): install/frozen fail LegacyLockfile;
+# `qpk lock` migrates to v3 and keeps v1.3.0!
+mkdir "$tmp/g3-vi"
+cd "$tmp/g3-vi"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: g3vi
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^1.0"
+YAML
+cat > quickpack.lock <<YAML
+version: 2
+resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+packages:
+  x:
+    kind: libs
+    source: github
+    resolved: git+https://github.com/fixture/g2x.git@$g2x_v130_sha
+    version: 1.3.0
+    commit: $g2x_v130_sha
+    install_path: .quickpack/libs/x
+    sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    required_by:
+      - g3vi
+YAML
+for args in "install" "install --frozen" "install --offline" "verify"; do
+  # shellcheck disable=SC2086
+  if "$qpk" $args >v2fail.log 2>&1; then
+    echo "3(vi): $args unexpectedly succeeded on v2 lock" >&2
+    exit 1
+  fi
+  grep -q "LegacyLockfile" v2fail.log
+  grep -q "qpk lock" v2fail.log
+done
+"$qpk" lock
+grep -q '^version: 3$' quickpack.lock
+grep -Fq "commit: $g2x_v130_sha" quickpack.lock
+test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
+"$qpk" install --frozen
+"$qpk" verify
+
+# ------------------------------------------------------------------------------
+# Group 5: PR #678 regressions (P02 adapted parent, P06 requester-bypass)
+# ------------------------------------------------------------------------------
+# P02: Partial lock under an adapted parent (edges in .quickpack-adapted.yaml).
+mkdir -p "$tmp/g5-p02/raw_parent" "$tmp/g5-p02/extra_y"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$tmp/g5-p02/raw_parent/LICENSE"
+echo 'pub const ok = true;' > "$tmp/g5-p02/raw_parent/lib.zig"
+cat > "$tmp/g5-p02/extra_y/quickpack.yaml" <<'YAML'
+package:
+  name: extra_y
+  version: 0.1.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    version: "^1.0"
+YAML
+mkdir "$tmp/g5-p02-part" "$tmp/g5-p02-full"
+cd "$tmp/g5-p02-part"
+cat > quickpack.yaml <<YAML
+package:
+  name: g5p02
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    rev: $g2x_v130_sha
+  adapted_parent:
+    source: path
+    path: $tmp/g5-p02/raw_parent
+    adapter:
+      kind: raw_asset
+      extra_deps:
+        x:
+          source: github
+          repo: fixture/g2x
+          version: "^1.0"
+YAML
+"$qpk" lock
+test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1
+cp -Rp . "$tmp/g5-p02-full/"
+for dir in "$tmp/g5-p02-part" "$tmp/g5-p02-full"; do
+  cat > "$dir/quickpack.yaml" <<YAML
+package:
+  name: g5p02
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    rev: $g2x_v130_sha
+  adapted_parent:
+    source: path
+    path: $tmp/g5-p02/raw_parent
+    adapter:
+      kind: raw_asset
+      extra_deps:
+        x:
+          source: github
+          repo: fixture/g2x
+          version: "^1.0"
+  extra_y:
+    source: path
+    path: $tmp/g5-p02/extra_y
+YAML
+done
+(cd "$tmp/g5-p02-part" && "$qpk" lock extra_y)
+(cd "$tmp/g5-p02-full" && "$qpk" lock)
+cmp "$tmp/g5-p02-part/quickpack.lock" "$tmp/g5-p02-full/quickpack.lock"
+(cd "$tmp/g5-p02-part" && test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1 && test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0 && "$qpk" verify)
+
+# P06: yy@1 required x rev:<untagged HEAD> (manifest 1.4.0) sharing root x; bump yy to yy@2
+# requiring x ^1.0 -> partial `qpk lock yy` MUST bind tag v1.3.0 (NOT untagged HEAD)!
+mkdir -p "$tmp/g5-p06/y_v1" "$tmp/g5-p06/y_v2"
+cat > "$tmp/g5-p06/y_v1/quickpack.yaml" <<YAML
+package:
+  name: yy
+  version: 1.0.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g1x
+    rev: $g1x_head_sha
+YAML
+cat > "$tmp/g5-p06/y_v2/quickpack.yaml" <<'YAML'
+package:
+  name: yy
+  version: 2.0.0
+  license: MIT
+libs:
+  x:
+    source: github
+    repo: fixture/g1x
+    version: "^1.0"
+YAML
+mkdir "$tmp/g5-p06-part" "$tmp/g5-p06-full"
+cd "$tmp/g5-p06-part"
+cat > quickpack.yaml <<YAML
+package:
+  name: g5p06
+libs:
+  x:
+    source: github
+    repo: fixture/g1x
+    rev: $g1x_head_sha
+  yy:
+    source: path
+    path: $tmp/g5-p06/y_v1
+YAML
+"$qpk" lock
+test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1
+cp -Rp . "$tmp/g5-p06-full/"
+for dir in "$tmp/g5-p06-part" "$tmp/g5-p06-full"; do
+  cat > "$dir/quickpack.yaml" <<YAML
+package:
+  name: g5p06
+libs:
+  x:
+    source: github
+    repo: fixture/g1x
+    rev: $g1x_head_sha
+  yy:
+    source: path
+    path: $tmp/g5-p06/y_v2
+YAML
+done
+(cd "$tmp/g5-p06-part" && "$qpk" lock yy)
+(cd "$tmp/g5-p06-full" && "$qpk" lock)
+cmp "$tmp/g5-p06-part/quickpack.lock" "$tmp/g5-p06-full/quickpack.lock"
+(cd "$tmp/g5-p06-part" && test "$(cat .quickpack/libs/x/data.txt)" = head-1.4.0 && test "$(cat "$("$qpk" path x --from yy)/data.txt")" = v1.3.0 && "$qpk" verify)
+
+# ------------------------------------------------------------------------------
+# Group 6: Self-pinned install without lock + Hand-made v3 M22 lock fails UnboundEdge
+# ------------------------------------------------------------------------------
+mkdir "$tmp/g6-selfpin"
+cd "$tmp/g6-selfpin"
+cat > quickpack.yaml <<YAML
+package:
+  name: g6selfpin
+libs:
+  x:
+    source: github
+    repo: fixture/g2x
+    rev: $g2x_v130_sha
+  localp:
+    source: path
+    path: $tmp/nongit-418/dep
+YAML
+test ! -e quickpack.lock
+: > "$tmp/si-ls.count"
+PATH="$tmp/si-bin:$PATH" "$qpk" install
+test "$(wc -l < "$tmp/si-ls.count" | tr -d ' ')" -eq 0
+test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
+"$qpk" verify
+
+# M22 hand-made v3 lock: slot x is bound to untagged HEAD (want: head), b (installed) requires x ^1.0,
+# resolution fingerprint is recomputed to match -> BOTH warm and cold `--frozen` fail UnboundEdge with 0 ls-remote!
+mkdir "$tmp/g6-m22"
+cd "$tmp/g6-m22"
+cat > quickpack.yaml <<YAML
+package:
+  name: g6m22
+libs:
+  x:
+    source: github
+    repo: fixture/g1x
+  b:
+    source: path
+    path: $tmp/g1-b
+YAML
+"$qpk" lock --endpoint metal
+# Tamper lock into M22 state: delete b's valid v1.3.0 suffixed slot and point nothing (or untagged HEAD) at b,
+# recomputing `resolution` so preflight reaches the warm transitive check!
+python3 - "$tmp/g6-m22/quickpack.lock" "$tmp/g6-m22/quickpack.yaml" "$qpk" <<'PY'
+import hashlib, pathlib, re, struct, sys
+
+lock_p = pathlib.Path(sys.argv[1])
+text = lock_p.read_text()
+# Drop the suffixed x__qpk_* entry so only plain x (HEAD) and b remain!
+lines = text.splitlines(True)
+out = []
+skip = False
+for ln in lines:
+    if re.match(r"^  x__qpk_[0-9a-f]+:\n$", ln):
+        skip = True
+        continue
+    if skip and re.match(r"^  [^ ]", ln):
+        skip = False
+    if not skip:
+        out.append(ln)
+tampered = "".join(out)
+# Compute canonical manifest serialization matching Manifest.serializeOrder(true).
+# Read actual manifest to extract b's path.
+m_text = pathlib.Path(sys.argv[2]).read_text()
+b_path = re.search(r"path: (.+)", m_text).group(1).strip()
+proj = (
+    "schema: 1\npackage:\n  name: g6m22\n  version: 0.1.0\n\nlibs:\n"
+    f"  b:\n    source: path\n    path: {b_path}\n"
+    "  x:\n    source: github\n    repo: fixture/g1x\n"
+).encode()
+graph_null, n = re.subn(r'^version: 3\nresolution: "[0-9a-f]{64}"\n', "version: 3\nresolution: null\n", tampered, count=1, flags=re.M)
+assert n == 1
+h = hashlib.sha256()
+recipes = hashlib.sha256(b"").digest()
+for field in (b"qpk-resolution-v3", proj, b"metal", b"", b"no-build", recipes, graph_null.encode()):
+    h.update(struct.pack("<Q", len(field)))
+    h.update(field)
+new_res = h.hexdigest()
+final = re.sub(r'^resolution: "[0-9a-f]{64}"$', f'resolution: "{new_res}"', tampered, count=1, flags=re.M)
+lock_p.write_text(final)
+PY
+# Remove the suffixed slot from store so store matches the tampered lock.
+rm -rf .quickpack/libs/x__qpk_*
+: > "$tmp/si-ls.count"
+if PATH="$tmp/si-bin:$PATH" "$qpk" install --frozen --no-build --endpoint metal >m22_warm.log 2>&1; then
+  echo "Group 6 M22: warm --frozen unexpectedly accepted unbound transitive range edge" >&2
+  exit 1
+fi
+grep -q "UnboundEdge" m22_warm.log
+test "$(wc -l < "$tmp/si-ls.count" | tr -d ' ')" -eq 0
+
+rm -rf .quickpack
+: > "$tmp/si-ls.count"
+if PATH="$tmp/si-bin:$PATH" "$qpk" install --frozen --no-build --endpoint metal >m22_cold.log 2>&1; then
+  echo "Group 6 M22: cold --frozen unexpectedly accepted unbound transitive range edge" >&2
+  exit 1
+fi
+grep -q "UnboundEdge" m22_cold.log
+test "$(wc -l < "$tmp/si-ls.count" | tr -d ' ')" -eq 0

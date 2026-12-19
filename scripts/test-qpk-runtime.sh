@@ -168,7 +168,8 @@ weights:
     repo: fixture/model
 YAML
 if (cd "$r24_dir" && "$qpk" install) >log 2>&1; then cat log; exit 1; fi
-grep -q "no commit SHA pin" log
+grep -q "UnboundEdge" log
+grep -q "qpk lock" log
 cat > "$r24_dir/quickpack.yaml" <<'YAML'
 package:
   name: r24-hf-floating
@@ -181,7 +182,8 @@ weights:
     rev: main
 YAML
 if (cd "$r24_dir" && "$qpk" install) >log 2>&1; then cat log; exit 1; fi
-grep -q "moving ref 'main'" log
+grep -q "UnboundEdge" log
+grep -q "qpk lock" log
 test ! -d "$r24_dir/.quickpack/weights/floating_hf"
 echo 'PASS R24 unpinned and floating hf refused'
 

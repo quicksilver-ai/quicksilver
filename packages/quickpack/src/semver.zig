@@ -809,6 +809,101 @@ pub fn selectBestTagSatisfyingAll(
     return selectSharedTag(allocator, ls_remote_stdout, range_exprs, scope_names, &.{});
 }
 
+/// Returns true when `s` looks like an abbreviated git commit SHA (4..63 hex chars,
+/// excluding full 40-char SHA-1 and 64-char SHA-256 commits).
+pub fn isShortCommitSha(s: []const u8) bool {
+    if (s.len < 4 or s.len >= 64 or s.len == 40) return false;
+    for (s) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
+pub const ResolvedRefKind = enum { head, tag, branch };
+
+pub const ResolvedRef = struct {
+    commit_sha: []const u8,
+    kind: ResolvedRefKind,
+    /// Full ref name without `^{}` (e.g. `"HEAD"`, `"refs/tags/v1.0.0"`, `"refs/heads/main"`),
+    /// slicing directly into `ls_remote_stdout`.
+    canonical_ref: []const u8,
+};
+
+/// Resolves `HEAD`, `refs/tags/<t>`, `refs/heads/<b>`, or a bare tag/branch name
+/// from cached `git ls-remote -- <url> HEAD refs/heads/* refs/tags/*` stdout.
+/// Annotated tags are peeled (`^{}` overrides the tag object SHA).
+pub fn resolveRefFromListing(ls_remote_stdout: []const u8, ref: []const u8) ?ResolvedRef {
+    if (ref.len == 0) return null;
+    const want_head = std.mem.eql(u8, ref, "HEAD");
+    const explicit_tag = if (std.mem.startsWith(u8, ref, "refs/tags/")) ref["refs/tags/".len..] else null;
+    const explicit_branch = if (std.mem.startsWith(u8, ref, "refs/heads/")) ref["refs/heads/".len..] else null;
+
+    var head_match: ?ResolvedRef = null;
+    var tag_unpeeled: ?ResolvedRef = null;
+    var tag_peeled: ?ResolvedRef = null;
+    var branch_match: ?ResolvedRef = null;
+
+    var line_it = std.mem.splitScalar(u8, ls_remote_stdout, '\n');
+    while (line_it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        const tab = std.mem.indexOfAny(u8, line, "\t ") orelse continue;
+        const sha = std.mem.trim(u8, line[0..tab], " \t");
+        const r = std.mem.trim(u8, line[tab + 1 ..], " \t");
+        if (sha.len != 40 and sha.len != 64) continue;
+
+        if (want_head) {
+            if (std.mem.eql(u8, r, "HEAD")) {
+                head_match = .{ .commit_sha = sha, .kind = .head, .canonical_ref = r };
+            }
+            continue;
+        }
+        if (explicit_tag) |tname| {
+            if (std.mem.startsWith(u8, r, "refs/tags/")) {
+                const raw_t = r["refs/tags/".len..];
+                if (std.mem.endsWith(u8, raw_t, "^{}")) {
+                    const clean = raw_t[0 .. raw_t.len - 3];
+                    if (std.mem.eql(u8, clean, tname)) {
+                        tag_peeled = .{ .commit_sha = sha, .kind = .tag, .canonical_ref = r[0 .. r.len - 3] };
+                    }
+                } else if (std.mem.eql(u8, raw_t, tname)) {
+                    tag_unpeeled = .{ .commit_sha = sha, .kind = .tag, .canonical_ref = r };
+                }
+            }
+            continue;
+        }
+        if (explicit_branch) |bname| {
+            if (std.mem.startsWith(u8, r, "refs/heads/")) {
+                if (std.mem.eql(u8, r["refs/heads/".len..], bname)) {
+                    branch_match = .{ .commit_sha = sha, .kind = .branch, .canonical_ref = r };
+                }
+            }
+            continue;
+        }
+        // Bare ref name: check tags (peeled > unpeeled) and heads.
+        if (std.mem.startsWith(u8, r, "refs/tags/")) {
+            const raw_t = r["refs/tags/".len..];
+            if (std.mem.endsWith(u8, raw_t, "^{}")) {
+                const clean = raw_t[0 .. raw_t.len - 3];
+                if (std.mem.eql(u8, clean, ref)) {
+                    tag_peeled = .{ .commit_sha = sha, .kind = .tag, .canonical_ref = r[0 .. r.len - 3] };
+                }
+            } else if (std.mem.eql(u8, raw_t, ref)) {
+                tag_unpeeled = .{ .commit_sha = sha, .kind = .tag, .canonical_ref = r };
+            }
+        } else if (std.mem.startsWith(u8, r, "refs/heads/")) {
+            if (std.mem.eql(u8, r["refs/heads/".len..], ref)) {
+                branch_match = .{ .commit_sha = sha, .kind = .branch, .canonical_ref = r };
+            }
+        }
+    }
+
+    if (want_head) return head_match;
+    if (explicit_tag != null) return tag_peeled orelse tag_unpeeled;
+    if (explicit_branch != null) return branch_match;
+    return tag_peeled orelse tag_unpeeled orelse branch_match;
+}
+
 /// Enforce all required ranges. Prefer releases that can satisfy more
 /// pending requesters, breaking ties by the usual SemVer and scope rules.
 pub fn selectSharedTag(
@@ -818,7 +913,24 @@ pub fn selectSharedTag(
     scope_names: []const []const u8,
     peers: []const Range,
 ) SemverError!?TagMatch {
+    return selectTagForCommits(allocator, ls_remote_stdout, range_exprs, scope_names, null, peers);
+}
+
+/// Single-owner tag selector used by `bindEdge` tiers (a), (b), (c), fallback,
+/// and singleton restart. When `allowed_commits` is non-null, only tags whose
+/// peeled commit SHA appears in `allowed_commits` (case-insensitive) are eligible.
+pub fn selectTagForCommits(
+    allocator: Allocator,
+    ls_remote_stdout: []const u8,
+    range_exprs: []const []const u8,
+    scope_names: []const []const u8,
+    allowed_commits: ?[]const []const u8,
+    peers: []const Range,
+) SemverError!?TagMatch {
     if (range_exprs.len == 0) return SemverError.InvalidRange;
+    if (allowed_commits) |ac| {
+        if (ac.len == 0) return null;
+    }
     var ranges: std.ArrayListUnmanaged(Range) = .empty;
     defer {
         for (ranges.items) |*r| r.deinit(allocator);
@@ -869,6 +981,16 @@ pub fn selectSharedTag(
     while (it.next()) |kv| {
         const tag = kv.key_ptr.*;
         const sha = kv.value_ptr.*;
+        if (allowed_commits) |ac| {
+            var commit_ok = false;
+            for (ac) |cand| {
+                if (std.ascii.eqlIgnoreCase(sha, cand)) {
+                    commit_ok = true;
+                    break;
+                }
+            }
+            if (!commit_ok) continue;
+        }
         const parsed = parseTagVersion(tag, scope_names) orelse continue;
 
         var satisfies_all = true;
