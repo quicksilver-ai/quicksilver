@@ -25,7 +25,12 @@ pub fn build(b: *std.Build) void {
         .root_module = tests_mod,
     });
 
+    const run_unit_tests = b.addRunArtifact(unit_tests);
+    const run_suite_tests = b.addRunArtifact(suite_tests);
+    // qsyaml-test reads repo/fixture files at run time without declaring them as build inputs,
+    // so it must never return a cached pass after a data-only edit.
+    run_suite_tests.has_side_effects = true;
     const test_step = b.step("test", "Run qsyaml unit and fixture tests");
-    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
-    test_step.dependOn(&b.addRunArtifact(suite_tests).step);
+    test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_suite_tests.step);
 }
