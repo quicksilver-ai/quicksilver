@@ -6,18 +6,18 @@ cd "$(dirname "$0")/.."
 source "$PWD/scripts/ci/test-lib.sh"
 qpk=$PWD/zig-out/bin/qpk
 "$qpk" --version
-bash packages/quickpack/src/resolution_test.sh "$qpk"
-bash packages/quickpack/src/transaction_test.sh "$qpk"
-bash packages/quickpack/src/store_policy_test.sh "$qpk"
-bash scripts/test-qpk-migration.sh "$qpk"
-bash scripts/test-qpk-patches.sh
-bash scripts/test-qpk-graph.sh
-bash scripts/test-adapters.sh
-bash scripts/test-qpk-licenses.sh
-bash scripts/test-qpk-selection.sh
-bash scripts/test-qpk-kernel-recipes.sh
-bash scripts/test-qpk-device-profile.sh
-bash scripts/test-tag-qpk-packages.sh
-bash scripts/test-qpk-notices-symlink.sh "$qpk"
+scripts/ci/run-test packages/quickpack/src/resolution_test.sh "$qpk"
+scripts/ci/run-test packages/quickpack/src/transaction_test.sh "$qpk"
+scripts/ci/run-test packages/quickpack/src/store_policy_test.sh "$qpk"
+scripts/ci/run-test scripts/test-qpk-migration.sh "$qpk"
+scripts/ci/run-test scripts/test-qpk-patches.sh
+scripts/ci/run-test scripts/test-qpk-graph.sh
+scripts/ci/run-test scripts/test-adapters.sh
+scripts/ci/run-test scripts/test-qpk-licenses.sh
+scripts/ci/run-test scripts/test-qpk-selection.sh
+scripts/ci/run-test scripts/test-qpk-kernel-recipes.sh
+scripts/ci/run-test scripts/test-qpk-device-profile.sh
+scripts/ci/run-test scripts/test-tag-qpk-packages.sh
+scripts/ci/run-test scripts/test-qpk-notices-symlink.sh "$qpk"
 python3 scripts/test-qpk-sources.py
 python3 packages/quickpack/src/gc_test.py "$qpk"

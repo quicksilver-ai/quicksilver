@@ -2,6 +2,9 @@
 # Populated v1 lock migration fixture and partial-lock state checks.
 # Run with the absolute path to a built qpk.
 set -euo pipefail
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$repo_root/scripts/ci/test-lib.sh"
 qpk=${1:?absolute qpk executable}
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT

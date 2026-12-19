@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# bash scripts/test-qpk-recovery.sh /absolute/path/to/test-qpk
+# scripts/ci/run-test scripts/test-qpk-recovery.sh /absolute/path/to/test-qpk
 # Requires Python 3.9+ and a test build implementing QPK_TEST_FAILPOINT.
 # crash:locked (after recover), staged, draft, pending, exchanged, published
 # exit immediately with status 86. enospc:stage, draft, publish return
 # NoSpaceLeft before writes/rename, exercising ordinary cleanup and swap-back.
 set -euo pipefail
-exec python3 -I - "${1:-./zig-out/bin/qpk}" <<'PY'
+root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$root/scripts/ci/test-lib.sh"
+python3 -I - "${1:-./zig-out/bin/qpk}" <<'PY'
 import os
 import json
 import shlex

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$repo_root/scripts/ci/test-lib.sh"
 qpk=$PWD/zig-out/bin/qpk
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

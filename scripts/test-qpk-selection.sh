@@ -2,6 +2,8 @@
 # Exercise the GitHub fetch path without outbound traffic.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$root/scripts/ci/test-lib.sh"
 qpk=$PWD/zig-out/bin/qpk
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

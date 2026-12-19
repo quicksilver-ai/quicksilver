@@ -3,6 +3,8 @@
 # binary nor a local build is present.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$repo/scripts/ci/test-lib.sh"
 qpk=$repo/zig-out/bin/qpk
 if [[ $# -gt 0 ]]; then
   qpk=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")

@@ -3,6 +3,8 @@
 set -euo pipefail
 qpk=$1
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/ci/test-lib.sh
+source "$repo_root/scripts/ci/test-lib.sh"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -70,21 +72,25 @@ fault() {
 marker="$work/zig-ran"
 export QPK_TEST_BUILD_MARKER="$marker"
 if "$qpk" runtime install latest --repo "$url" >log 2>&1; then exit 1; fi
-test ! -e "$installed" && test ! -e "$marker"
+test ! -e "$installed"
+test ! -e "$marker"
 # Bare --allow-builds on a floating ref without --commit or prior `runtime approve` MUST fail before building.
 if "$qpk" runtime install latest --repo "$url" --allow-builds >log 2>&1; then cat log; exit 1; fi
 grep -q "unapproved commit $prior_sha" log
-test ! -e "$installed" && test ! -e "$marker"
+test ! -e "$installed"
+test ! -e "$marker"
 # User approves `prior_sha`, then upstream moves to `moved_sha`: neither permit nor stale `--commit` may build `moved_sha`.
 "$qpk" runtime approve latest --repo "$url" --commit "$prior_sha"
 commit moved
 moved_sha=$(git -C upstream rev-parse HEAD)
 if "$qpk" runtime install latest --repo "$url" --allow-builds >log 2>&1; then cat log; exit 1; fi
 grep -q "unapproved commit $moved_sha" log
-test ! -e "$installed" && test ! -e "$marker"
+test ! -e "$installed"
+test ! -e "$marker"
 if "$qpk" runtime install latest --repo "$url" --commit "$prior_sha" --allow-builds >log 2>&1; then cat log; exit 1; fi
 grep -q "resolved to commit $moved_sha, but approval is bound to $prior_sha" log
-test ! -e "$installed" && test ! -e "$marker"
+test ! -e "$installed"
+test ! -e "$marker"
 # Reset upstream back to prior_sha: approved permit now matches and builds `prior`!
 git -C upstream reset --hard -q "$prior_sha"
 "$qpk" runtime install latest --repo "$url" --allow-builds
@@ -235,17 +241,21 @@ echo 'PASS runtime writers and held reader'
 export GIT_ALLOW_PROTOCOL=file
 rt_hist=$QUICKPACK_HOME/toolchains/quicksilver/.history/latest
 fault crash:runtime-exchanged "${update[@]}"
-test -f "$rt_hist/pending" && test -f "$rt_hist/journal"
+test -f "$rt_hist/pending"
+test -f "$rt_hist/journal"
 echo corrupted > "$installed/bin/qpk"
 fault crash:runtime-locked "${update[@]}"
 check prior
-test ! -e "$rt_hist/pending" && test ! -e "$rt_hist/journal"
+test ! -e "$rt_hist/pending"
+test ! -e "$rt_hist/journal"
 echo 'PASS runtime corrupt exchanged restore'
 
 fault crash:runtime-exchanged "${update[@]}"
-test -f "$rt_hist/pending" && test -f "$rt_hist/journal"
+test -f "$rt_hist/pending"
+test -f "$rt_hist/journal"
 fault crash:runtime-locked "${update[@]}"
 check replacement
-test ! -e "$rt_hist/pending" && test ! -e "$rt_hist/journal"
+test ! -e "$rt_hist/pending"
+test ! -e "$rt_hist/journal"
 test -f "$rt_hist/epoch"
 echo 'PASS runtime healthy exchanged recovery'

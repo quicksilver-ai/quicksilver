@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/ci/test-lib.sh
+source "${ROOT}/scripts/ci/test-lib.sh"
 QPK_BIN="${ROOT}/zig-out/bin/qpk"
 WRAPPER="${ROOT}/scripts/tag-qpk-packages.sh"
 

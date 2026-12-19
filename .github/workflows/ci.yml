@@ -159,7 +159,7 @@ jobs:
           sh_files=()
           while IFS= read -r f; do
             sh_files+=("$f")
-          done < <(git ls-files 'scripts/*.sh' 'scripts/**/*.sh' 'scripts/ci/run-test' | LC_ALL=C sort)
+          done < <(git ls-files 'scripts/*.sh' 'scripts/**/*.sh' 'scripts/ci/run-test' 'packages/quickpack/src/*_test.sh' | LC_ALL=C sort)
           test "${#sh_files[@]}" -gt 0
           "$sc_dir/shellcheck-v0.12.0/shellcheck" -x "${sh_files[@]}"
           scripts/ci/run-test scripts/ci/test-run-test.sh

@@ -4,7 +4,7 @@
 
 ## What CI validates
 
-On every run of `bash scripts/test-adapters.sh`, CI exercises two clean workspaces with repeated `--no-build` installs for both:
+On every run of `scripts/ci/run-test scripts/test-adapters.sh`, CI exercises two clean workspaces with repeated `--no-build` installs for both:
 
 1. `synthetic_metal`: local path fixture with `recipes/adapters/mlx-serve-primitives.yaml` (`raw_asset`), unselected `Makefile` suppression, and a `replace:` patch (`replacement.txt` -> `tune.txt`).
 2. `mirrored_checkout_metal`: deterministic local Git mirror exported via the `--checkout metal` (`git archive`) path with `files: [src/mlx, src/kernels]` and `recipes/adapters/mlx-serve-primitives.yaml`.
@@ -17,7 +17,7 @@ After intentionally changing adapter synthesis, lock serialization, notice gener
 
 ```sh
 zig build qpk -Doptimize=ReleaseFast
-bash scripts/test-adapters.sh --write-evidence
+scripts/ci/run-test scripts/test-adapters.sh --write-evidence
 ```
 
 Review the diff in `docs/evidence/qpk-adapters.json` before committing.
@@ -27,5 +27,5 @@ Review the diff in `docs/evidence/qpk-adapters.json` before committing.
 Hardware execution of the pinned upstream Metal primitive remains a separate manual host verification run and is not executed by CI:
 
 ```sh
-RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 bash scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"
+RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 scripts/ci/run-test scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"
 ```

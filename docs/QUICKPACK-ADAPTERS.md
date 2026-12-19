@@ -18,7 +18,7 @@ qpk adapt upstream --name mlx_serve_primitives --overlay recipes/adapters/mlx-se
 Use Bash, shasum and a prebuilt qpk on PATH or set QPK to its absolute path. The default harness generates MIT fixtures, including a project with no build manifest. It compares previews, installed manifests, lockfiles, notices and file hashes across two installs in each of two clean workspaces. It also checks replacement patch hashes, changed patch rejection and unchanged sources.
 
 ```sh
-QPK_KEEP_EVIDENCE=1 scripts/test-adapters.sh
+QPK_KEEP_EVIDENCE=1 scripts/ci/run-test scripts/test-adapters.sh
 ```
 
 ## Verified commit metadata
@@ -33,13 +33,13 @@ For approved local repositories containing these commits, checkout mode exports 
 
 ```sh
 export QPK_KEEP_EVIDENCE=1
-scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"
-scripts/test-adapters.sh --pin > external-example.yaml
+scripts/ci/run-test scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"
+scripts/ci/run-test scripts/test-adapters.sh --pin > external-example.yaml
 ```
 
 Pass one full lowercase mlx-serve commit SHA to `--pin` to override the example. Quickpack checks its syntax only.
 
-For CI, run `bash scripts/test-adapters.sh` after building qpk. The default path compares --pin output against the checked-in example and uses synthetic sources without GitHub credentials. All harness installs request --no-build. Preserve the printed evidence directories. Record actual hardware, toolchain, compiled library hashes, exported symbols and execution results separately before claiming runtime support.
+For CI, run `scripts/ci/run-test scripts/test-adapters.sh` after building qpk. The default path compares --pin output against the checked-in example and uses synthetic sources without GitHub credentials. All harness installs request --no-build. Preserve the printed evidence directories. Record actual hardware, toolchain, compiled library hashes, exported symbols and execution results separately before claiming runtime support.
 
 ## Source selection and measured replay
 
@@ -58,7 +58,7 @@ The inventory checks above operate on source packages. Hardware checks run separ
 On a Metal-capable Apple Silicon verification host with the macOS 15 SDK or newer, use a local Git repository containing the pinned mlx-serve revision. Build qpk first and run the following from the repository root.
 
 ```sh
-RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 bash scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"
+RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 scripts/ci/run-test scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"
 ```
 
 This verifies the reinstalled package and checks the SHA-256 of the installed SwiGLU body before compiling it into a minimal Metal kernel. The CPU reference uses the same half-precision sigmoid table and rounds after each multiplication. The probe checks every output and the unused end of the buffer. The evidence directory contains `metal two/metal-result.txt` alongside the manifest, lock, notices and inventories.
