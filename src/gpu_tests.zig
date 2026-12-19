@@ -9963,7 +9963,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             .msl_source = chk.src,
             .math_mode = chk.mode,
         });
-        try std.testing.expectEqual(@as(c_int, 1), mc.test_probes.qs_library_is_precompiled(
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
             ctx.dev.raw,
             chk.src.ptr,
             chk.src.len,
@@ -9980,7 +9980,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .msl_source = qs.mlx.ELEM_OPS_MSL,
         .math_mode = .precise,
     });
-    try std.testing.expectEqual(@as(c_int, 1), mc.test_probes.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
         ctx.dev.raw,
         qs.mlx.ELEM_OPS_MSL.ptr,
         qs.mlx.ELEM_OPS_MSL.len,
@@ -9991,7 +9991,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     // 2. Kernel-group LLM units through production bundle helpers (G01 precise, G02 mlx_safe).
     const core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, core_b);
-    try std.testing.expectEqual(@as(c_int, 1), mc.test_probes.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
         ctx.dev.raw,
         core_b.msl_source.?.ptr,
         core_b.msl_source.?.len,
@@ -10001,7 +10001,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
 
     const tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, tr_b);
-    try std.testing.expectEqual(@as(c_int, 1), mc.test_probes.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
         ctx.dev.raw,
         tr_b.msl_source.?.ptr,
         tr_b.msl_source.?.len,
@@ -10017,7 +10017,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .msl_source = fmt_msl,
         .math_mode = .precise,
     });
-    try std.testing.expectEqual(@as(c_int, 1), mc.test_probes.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
         ctx.dev.raw,
         fmt_msl.ptr,
         fmt_msl.len,
@@ -10032,7 +10032,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .msl_source = smoke_msl,
         .math_mode = .precise,
     });
-    try std.testing.expectEqual(@as(c_int, 1), mc.test_probes.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
         ctx.dev.raw,
         smoke_msl.ptr,
         smoke_msl.len,
@@ -10057,7 +10057,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                     .msl_source = chk.src,
                     .math_mode = mode,
                 });
-                try std.testing.expectEqual(@as(c_int, 1), mc.test_probes.qs_library_is_precompiled(
+                try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
                     ctx.dev.raw,
                     chk.src.ptr,
                     chk.src.len,
@@ -10084,7 +10084,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .msl_source = inline_msl,
         .math_mode = .precise,
     });
-    try std.testing.expectEqual(@as(c_int, 0), mc.test_probes.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 0), mc.qs_library_is_precompiled(
         ctx.dev.raw,
         inline_msl.ptr,
         inline_msl.len,
