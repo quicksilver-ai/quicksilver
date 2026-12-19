@@ -3,6 +3,7 @@
 
 pub const COPY_MSL: []const u8 = @embedFile("kernels/qs_ops_copy.qk.hpp");
 pub const LAYOUT_MSL: []const u8 = @embedFile("kernels/qs_ops_layout.qk.hpp");
+pub const NORM_REDUCE_MSL: []const u8 = @embedFile("kernels/qs_ops_norm_reduce.qk.hpp");
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 
@@ -65,4 +66,36 @@ pub const LAYOUT_ENTRIES = [_][:0]const u8{
     "qs_transpose_tiled_u16",
     "qs_copy_strided_2d_u16",
     "qs_copy_strided_3d_u16",
+};
+
+pub const NORM_REDUCE_ENTRIES = [_][:0]const u8{
+    "qs_rms_norm_bf16",
+    "qs_rms_norm_mlx_bf16",
+    "qs_rms_norm_f32",
+    "qs_rms_norm_mlx_f32",
+    "qs_rope_bf16",
+    "qs_rope_f32",
+    "qs_rope_dynamic_bf16",
+    "qs_rope_dynamic_f32",
+    "qs_rope_mlx_bf16",
+    "qs_rope_dynamic_mlx_bf16",
+    "qs_reduce_axis_small_bf16",
+    "qs_reduce_axis_small_bf16_to_f32",
+    "qs_reduce_axis_small_f32",
+    "qs_reduce_axis_small_i32",
+    "qs_reduce_axis_bf16",
+    "qs_reduce_axis_mlx_small_bf16",
+    "qs_reduce_axis_mlx_row_bf16",
+    "qs_reduce_axis_bf16_to_f32",
+    "qs_reduce_axis_f32",
+    "qs_reduce_axis_i32",
+    "qs_softmax_axis_small_bf16",
+    "qs_softmax_axis_small_bf16_to_f32",
+    "qs_softmax_axis_small_f32",
+    "qs_softmax_axis_bf16",
+    "qs_softmax_axis_bf16_to_f32",
+    "qs_softmax_axis_f32",
+    "qs_softmax_mlx_precise_bf16",
+    "qs_softmax_mlx_precise_f32",
+    "qs_softmax_mlx_bf16",
 };

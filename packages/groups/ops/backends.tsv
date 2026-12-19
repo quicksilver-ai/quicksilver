@@ -4,3 +4,4 @@
 # Any `.qk.hpp` without an entry here fails closed by compiling on ALL backends in `precise` mode.
 kernels/qs_ops_copy.qk.hpp	metal	precise
 kernels/qs_ops_layout.qk.hpp	metal	precise
+kernels/qs_ops_norm_reduce.qk.hpp	metal	precise

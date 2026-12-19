@@ -1,0 +1,1657 @@
+// SPDX-License-Identifier: Apache-2.0
+// Single-owner foundation RMSNorm/RoPE/Reduce/Softmax kernels
+// (migrated verbatim from src/metal/qs_ops.metal).
+#include <metal_stdlib>
+#include <metal_math>
+#include <metal_simdgroup>
+
+using namespace metal;
+
+typedef bfloat bfloat16_t;
+typedef half float16_t;
+
+// ---------------------------------------------------------------------------
+// 2. Deterministic RMSNorm (`qs_rms_norm_bf16`, `qs_rms_norm_f32`)
+//    1 threadgroup (256 threads = 8 simdgroups) per row m.
+//    Deterministic ascending thread order + simd_sum + 8-slot TG reduction.
+// ---------------------------------------------------------------------------
+struct QsRmsNormParams {
+    uint M;
+    uint H;
+    float eps;
+    uint has_weight;
+};
+
+kernel void qs_rms_norm_bf16(
+    const device bfloat16_t* x [[buffer(0)]],
+    const device bfloat16_t* w [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsRmsNormParams& p [[buffer(3)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    if (tgid >= p.M) return;
+    const device bfloat16_t* x_row = x + size_t(tgid) * size_t(p.H);
+    device bfloat16_t* o_row = out + size_t(tgid) * size_t(p.H);
+
+    threadgroup float sg_sums[8];
+    const bool vec8 = ((p.H & 7u) == 0u) &&
+                      ((reinterpret_cast<ulong>(x_row) & 15ul) == 0ul) &&
+                      ((reinterpret_cast<ulong>(o_row) & 15ul) == 0ul) &&
+                      ((p.has_weight == 0u) || ((reinterpret_cast<ulong>(w) & 15ul) == 0ul));
+
+    if (vec8) {
+        const uint h_v8 = p.H >> 3;
+        const device uint4* xv = reinterpret_cast<const device uint4*>(x_row);
+        const device uint4* wv = reinterpret_cast<const device uint4*>(w);
+        device uint4* ov = reinterpret_cast<device uint4*>(o_row);
+
+        if (h_v8 <= 256u) {
+            // Single-pass register-cached uint4 fast path (e.g. H=2048 -> h_v8=256:
+            // 1 uint4 load, 1 uint4 weight load, 1 uint4 store per thread, 0 loop overhead).
+            float4 x0 = float4(0.0f);
+            float4 x1 = float4(0.0f);
+            float sum_sq = 0.0f;
+            if (tid < h_v8) {
+                const uint4 xu = xv[tid];
+                x0 = float4(as_type<vec<bfloat16_t, 4>>(xu.xy));
+                x1 = float4(as_type<vec<bfloat16_t, 4>>(xu.zw));
+                float4 sq = x0 * x0;
+                sq = metal::fma(x1, x1, sq);
+                sum_sq = (sq.x + sq.y) + (sq.z + sq.w);
+            }
+            const float sg = simd_sum(sum_sq);
+            if (lane == 0u) sg_sums[sgi] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0u) {
+                float total = 0.0f;
+                for (uint s = 0u; s < 8u; ++s) total += sg_sums[s];
+                sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float inv_rms = sg_sums[0];
+
+            if (tid < h_v8) {
+                if (p.has_weight != 0u) {
+                    const uint4 wu = wv[tid];
+                    const float4 w0 = float4(as_type<vec<bfloat16_t, 4>>(wu.xy));
+                    const float4 w1 = float4(as_type<vec<bfloat16_t, 4>>(wu.zw));
+                    const uint2 lo = as_type<uint2>(bfloat4(x0 * inv_rms * w0));
+                    const uint2 hi = as_type<uint2>(bfloat4(x1 * inv_rms * w1));
+                    ov[tid] = uint4(lo.x, lo.y, hi.x, hi.y);
+                } else {
+                    const uint2 lo = as_type<uint2>(bfloat4(x0 * inv_rms));
+                    const uint2 hi = as_type<uint2>(bfloat4(x1 * inv_rms));
+                    ov[tid] = uint4(lo.x, lo.y, hi.x, hi.y);
+                }
+            }
+            return;
+        }
+
+        // Vectorized uint4 path for H > 2048.
+        float4 sq_acc = float4(0.0f);
+        for (uint v = tid; v < h_v8; v += 256u) {
+            const uint4 xu = xv[v];
+            const float4 x0 = float4(as_type<vec<bfloat16_t, 4>>(xu.xy));
+            const float4 x1 = float4(as_type<vec<bfloat16_t, 4>>(xu.zw));
+            sq_acc = metal::fma(x0, x0, sq_acc);
+            sq_acc = metal::fma(x1, x1, sq_acc);
+        }
+        const float sum_sq = (sq_acc.x + sq_acc.y) + (sq_acc.z + sq_acc.w);
+        const float sg = simd_sum(sum_sq);
+        if (lane == 0u) sg_sums[sgi] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint s = 0u; s < 8u; ++s) total += sg_sums[s];
+            sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = sg_sums[0];
+
+        if (p.has_weight != 0u) {
+            for (uint v = tid; v < h_v8; v += 256u) {
+                const uint4 xu = xv[v];
+                const uint4 wu = wv[v];
+                const float4 x0 = float4(as_type<vec<bfloat16_t, 4>>(xu.xy));
+                const float4 x1 = float4(as_type<vec<bfloat16_t, 4>>(xu.zw));
+                const float4 w0 = float4(as_type<vec<bfloat16_t, 4>>(wu.xy));
+                const float4 w1 = float4(as_type<vec<bfloat16_t, 4>>(wu.zw));
+                const uint2 lo = as_type<uint2>(bfloat4(x0 * inv_rms * w0));
+                const uint2 hi = as_type<uint2>(bfloat4(x1 * inv_rms * w1));
+                ov[v] = uint4(lo.x, lo.y, hi.x, hi.y);
+            }
+        } else {
+            for (uint v = tid; v < h_v8; v += 256u) {
+                const uint4 xu = xv[v];
+                const float4 x0 = float4(as_type<vec<bfloat16_t, 4>>(xu.xy));
+                const float4 x1 = float4(as_type<vec<bfloat16_t, 4>>(xu.zw));
+                const uint2 lo = as_type<uint2>(bfloat4(x0 * inv_rms));
+                const uint2 hi = as_type<uint2>(bfloat4(x1 * inv_rms));
+                ov[v] = uint4(lo.x, lo.y, hi.x, hi.y);
+            }
+        }
+        return;
+    }
+
+    float sum_sq = 0.0f;
+    for (uint h = tid; h < p.H; h += 256u) {
+        const float v = float(x_row[h]);
+        sum_sq = metal::fma(v, v, sum_sq);
+    }
+    const float sg = simd_sum(sum_sq);
+    if (lane == 0u) sg_sums[sgi] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = 0.0f;
+    if (tid == 0u) {
+        for (uint s = 0; s < 8u; ++s) total += sg_sums[s];
+        sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = sg_sums[0];
+
+    if (p.has_weight != 0u) {
+        for (uint h = tid; h < p.H; h += 256u) {
+            o_row[h] = bfloat16_t(float(x_row[h]) * inv_rms * float(w[h]));
+        }
+    } else {
+        for (uint h = tid; h < p.H; h += 256u) {
+            o_row[h] = bfloat16_t(float(x_row[h]) * inv_rms);
+        }
+    }
+}
+
+// Exact MLX-order RMSNorm for BF16 (`QUICKSILVER_MATH_ORDER=mlx`):
+// matches MLX `rms_norm.metal` (`N_READS=4`, contiguous lane reads, `simd_sum`
+// reduction tree, `metal::precise::rsqrt`, and BF16 cast before weight multiply).
+// Single-pass `vec<bfloat16_t, 4>` register-cached fast path (when `H <= lsize * 4` and 8B-aligned)
+// eliminates the second DRAM read of `x` and skips TG barriers when `lsize <= 32`, staying 0-ULP exact.
+kernel void qs_rms_norm_mlx_bf16(
+    const device bfloat16_t* x [[buffer(0)]],
+    const device bfloat16_t* w [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsRmsNormParams& p [[buffer(3)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lsize                 [[threads_per_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    if (tgid >= p.M) return;
+    const device bfloat16_t* x_row = x + size_t(tgid) * size_t(p.H);
+    device bfloat16_t* o_row = out + size_t(tgid) * size_t(p.H);
+
+    threadgroup float local_sums[32];
+    threadgroup float local_inv_rms[1];
+
+    const uint stride = lsize * 4u;
+    const bool single_pass = (p.H <= stride) && ((p.H & 3u) == 0u) &&
+        ((reinterpret_cast<ulong>(x_row) & 7ul) == 0ul) &&
+        ((reinterpret_cast<ulong>(o_row) & 7ul) == 0ul) &&
+        ((p.has_weight == 0u) || ((reinterpret_cast<ulong>(w) & 7ul) == 0ul));
+
+    vec<bfloat16_t, 4> cached_x = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
+    float acc = 0.0f;
+    if (single_pass) {
+        const uint base = tid * 4u;
+        if (base < p.H) {
+            cached_x = *(const device vec<bfloat16_t, 4>*)(x_row + base);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                const float v = float(cached_x[i]);
+                acc += v * v;
+            }
+        }
+    } else {
+        for (uint base = tid * 4u; base < p.H; base += stride) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    const float v = float(x_row[h]);
+                    acc += v * v;
+                }
+            }
+        }
+    }
+    acc = simd_sum(acc);
+    float inv_rms;
+    if (lsize <= 32u) {
+        inv_rms = simd_broadcast(metal::precise::rsqrt(acc / float(p.H) + p.eps), 0u);
+    } else {
+        if (sgi == 0u) local_sums[lane] = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) local_sums[sgi] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            const float total = simd_sum(local_sums[lane]);
+            if (lane == 0u) {
+                local_inv_rms[0] = metal::precise::rsqrt(total / float(p.H) + p.eps);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        inv_rms = local_inv_rms[0];
+    }
+
+    if (single_pass) {
+        const uint base = tid * 4u;
+        if (base < p.H) {
+            vec<bfloat16_t, 4> ov;
+            if (p.has_weight != 0u) {
+                const vec<bfloat16_t, 4> wv = *(const device vec<bfloat16_t, 4>*)(w + base);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    ov[i] = wv[i] * bfloat16_t(float(cached_x[i]) * inv_rms);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    ov[i] = bfloat16_t(float(cached_x[i]) * inv_rms);
+                }
+            }
+            *(device vec<bfloat16_t, 4>*)(o_row + base) = ov;
+        }
+    } else if (p.has_weight != 0u) {
+        for (uint base = tid * 4u; base < p.H; base += stride) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    o_row[h] = w[h] * bfloat16_t(float(x_row[h]) * inv_rms);
+                }
+            }
+        }
+    } else {
+        for (uint base = tid * 4u; base < p.H; base += stride) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    o_row[h] = bfloat16_t(float(x_row[h]) * inv_rms);
+                }
+            }
+        }
+    }
+}
+
+kernel void qs_rms_norm_f32(
+    const device float* x      [[buffer(0)]],
+    const device float* w      [[buffer(1)]],
+    device float* out          [[buffer(2)]],
+    constant QsRmsNormParams& p [[buffer(3)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    if (tgid >= p.M) return;
+    const device float* x_row = x + size_t(tgid) * size_t(p.H);
+    device float* o_row = out + size_t(tgid) * size_t(p.H);
+
+    threadgroup float sg_sums[8];
+    float sum_sq = 0.0f;
+    for (uint h = tid; h < p.H; h += 256u) {
+        const float v = x_row[h];
+        sum_sq = metal::fma(v, v, sum_sq);
+    }
+    const float sg = simd_sum(sum_sq);
+    if (lane == 0u) sg_sums[sgi] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint s = 0; s < 8u; ++s) total += sg_sums[s];
+        sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = sg_sums[0];
+
+    if (p.has_weight != 0u) {
+        for (uint h = tid; h < p.H; h += 256u) {
+            o_row[h] = x_row[h] * inv_rms * w[h];
+        }
+    } else {
+        for (uint h = tid; h < p.H; h += 256u) {
+            o_row[h] = x_row[h] * inv_rms;
+        }
+    }
+}
+
+// Exact MLX-order RMSNorm for float32 (`QUICKSILVER_MATH_ORDER=mlx`):
+// matches MLX `rms_norm.metal` (`N_READS=4`, contiguous lane reads, non-FMA `acc += v * v`,
+// `simd_sum` reduction tree, `metal::precise::rsqrt`, `w[h] * (x_row[h] * inv_rms)`).
+kernel void qs_rms_norm_mlx_f32(
+    const device float* x      [[buffer(0)]],
+    const device float* w      [[buffer(1)]],
+    device float* out          [[buffer(2)]],
+    constant QsRmsNormParams& p [[buffer(3)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lsize                 [[threads_per_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    if (tgid >= p.M) return;
+    const device float* x_row = x + size_t(tgid) * size_t(p.H);
+    device float* o_row = out + size_t(tgid) * size_t(p.H);
+
+    threadgroup float local_sums[32];
+    threadgroup float local_inv_rms[1];
+
+    float acc = 0.0f;
+    const uint stride = lsize * 4u;
+    for (uint base = tid * 4u; base < p.H; base += stride) {
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint h = base + i;
+            if (h < p.H) {
+                const float v = x_row[h];
+                acc += v * v;
+            }
+        }
+    }
+    acc = simd_sum(acc);
+    if (sgi == 0u) local_sums[lane] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) local_sums[sgi] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgi == 0u) {
+        const float total = simd_sum(local_sums[lane]);
+        if (lane == 0u) {
+            local_inv_rms[0] = metal::precise::rsqrt(total / float(p.H) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = local_inv_rms[0];
+
+    if (p.has_weight != 0u) {
+        for (uint base = tid * 4u; base < p.H; base += stride) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    o_row[h] = w[h] * (x_row[h] * inv_rms);
+                }
+            }
+        }
+    } else {
+        for (uint base = tid * 4u; base < p.H; base += stride) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    o_row[h] = x_row[h] * inv_rms;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Standalone RoPE (`qs_rope_bf16`, `qs_rope_f32`, `qs_rope_dynamic_*`)
+//     Supports [B, H, S, D] (strided input with stride_d == 1, contiguous output),
+//     traditional (interleaved 2i, 2i+1) & NeoX (split halves i, i + dims/2),
+//     arbitrary even dims <= D with vectorized pass-through for d >= dims,
+//     pos = float(offset + seq_idx) * scale, deterministic f32 trig.
+//     Grid: (ceil(D / 4), S, B * H) — 2 pairs (4 elems) per thread, coalesced!
+// ---------------------------------------------------------------------------
+struct QsRopeParams {
+    uint B;
+    uint H;
+    uint S;
+    uint D;
+    uint dims;            // rotated dims (even, <= D)
+    uint traditional;     // 0 = NeoX (i, i+half), 1 = interleaved (2i, 2i+1)
+    int static_offset;    // used by static qs_rope_*
+    uint offset_stride_b; // 0 = scalar offsets[0], 1 = per-batch offsets[b]
+    float scale;          // pos = float(off + s) * scale
+    float inv_freq_scale; // -2.0 * log2(base) / float(dims)
+    float log2_base;      // f32 log2(base) for exact MLX rope order
+    uint _pad1;
+    ulong x_sb;
+    ulong x_sh;
+    ulong x_ss;
+};
+
+inline void qs_rope_exec_bf16(
+    const device bfloat16_t* src,
+    device bfloat16_t* dst,
+    constant QsRopeParams& p,
+    float pos,
+    uint q) {
+    const uint d0 = q * 4u;
+    if (d0 >= p.D) return;
+
+    // Fast 64-bit coalesced pass-through when all 4 elements are >= dims.
+    if (d0 >= p.dims) {
+        if (d0 + 4u <= p.D &&
+            ((reinterpret_cast<ulong>(src + d0) & 7ul) == 0ul) &&
+            ((reinterpret_cast<ulong>(dst + d0) & 7ul) == 0ul)) {
+            *(device uint2*)(dst + d0) = *(const device uint2*)(src + d0);
+        } else {
+            for (uint k = 0; k < 4u && d0 + k < p.D; ++k) {
+                dst[d0 + k] = src[d0 + k];
+            }
+        }
+        return;
+    }
+
+    const uint half_d = p.dims >> 1;
+    const uint i0 = q * 2u;
+    const uint i1 = i0 + 1u;
+
+    if (p.traditional != 0u) {
+        if (i1 < half_d) {
+            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
+            const float th1 = pos * metal::exp2(float(i1) * p.inv_freq_scale);
+            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
+            const float c1 = metal::cos(th1), s1 = metal::sin(th1);
+            float4 v;
+            const bool al8 = ((reinterpret_cast<ulong>(src + d0) & 7ul) == 0ul);
+            if (al8) {
+                v = float4(*(const device bfloat4*)(src + d0));
+            } else {
+                v = float4(float(src[d0 + 0u]), float(src[d0 + 1u]), float(src[d0 + 2u]), float(src[d0 + 3u]));
+            }
+            const float4 out_v = float4(
+                v.x * c0 - v.y * s0,
+                v.x * s0 + v.y * c0,
+                v.z * c1 - v.w * s1,
+                v.z * s1 + v.w * c1);
+            if ((reinterpret_cast<ulong>(dst + d0) & 7ul) == 0ul) {
+                *(device bfloat4*)(dst + d0) = bfloat4(out_v);
+            } else {
+                dst[d0 + 0u] = bfloat16_t(out_v.x);
+                dst[d0 + 1u] = bfloat16_t(out_v.y);
+                dst[d0 + 2u] = bfloat16_t(out_v.z);
+                dst[d0 + 3u] = bfloat16_t(out_v.w);
+            }
+        } else {
+            // Pair i0 is rotated (2*i0, 2*i0+1); pair i1 is pass-through (d0+2, d0+3).
+            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
+            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
+            const float x0 = float(src[d0 + 0u]);
+            const float x1 = float(src[d0 + 1u]);
+            dst[d0 + 0u] = bfloat16_t(x0 * c0 - x1 * s0);
+            dst[d0 + 1u] = bfloat16_t(x0 * s0 + x1 * c0);
+            if (d0 + 2u < p.D) dst[d0 + 2u] = src[d0 + 2u];
+            if (d0 + 3u < p.D) dst[d0 + 3u] = src[d0 + 3u];
+        }
+    } else {
+        // NeoX split halves: (i, i + half_d)
+        if (i1 < half_d) {
+            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
+            const float th1 = pos * metal::exp2(float(i1) * p.inv_freq_scale);
+            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
+            const float c1 = metal::cos(th1), s1 = metal::sin(th1);
+            const float x0a = float(src[i0]);
+            const float x0b = float(src[i0 + half_d]);
+            const float x1a = float(src[i1]);
+            const float x1b = float(src[i1 + half_d]);
+            dst[i0]          = bfloat16_t(x0a * c0 - x0b * s0);
+            dst[i0 + half_d] = bfloat16_t(x0a * s0 + x0b * c0);
+            dst[i1]          = bfloat16_t(x1a * c1 - x1b * s1);
+            dst[i1 + half_d] = bfloat16_t(x1a * s1 + x1b * c1);
+        } else {
+            // Odd half_d: i0 is last rotated pair (i0, i0 + half_d); i1 covers pass-through (dims, dims + 1).
+            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
+            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
+            const float x0a = float(src[i0]);
+            const float x0b = float(src[i0 + half_d]);
+            dst[i0]          = bfloat16_t(x0a * c0 - x0b * s0);
+            dst[i0 + half_d] = bfloat16_t(x0a * s0 + x0b * c0);
+            const uint pt = p.dims;
+            if (pt < p.D) dst[pt] = src[pt];
+            if (pt + 1u < p.D) dst[pt + 1u] = src[pt + 1u];
+        }
+    }
+}
+
+inline void qs_rope_exec_f32(
+    const device float* src,
+    device float* dst,
+    constant QsRopeParams& p,
+    float pos,
+    uint q) {
+    const uint d0 = q * 4u;
+    if (d0 >= p.D) return;
+
+    if (d0 >= p.dims) {
+        if (d0 + 4u <= p.D &&
+            ((reinterpret_cast<ulong>(src + d0) & 15ul) == 0ul) &&
+            ((reinterpret_cast<ulong>(dst + d0) & 15ul) == 0ul)) {
+            *(device float4*)(dst + d0) = *(const device float4*)(src + d0);
+        } else {
+            for (uint k = 0; k < 4u && d0 + k < p.D; ++k) {
+                dst[d0 + k] = src[d0 + k];
+            }
+        }
+        return;
+    }
+
+    const uint half_d = p.dims >> 1;
+    const uint i0 = q * 2u;
+    const uint i1 = i0 + 1u;
+
+    if (p.traditional != 0u) {
+        if (i1 < half_d) {
+            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
+            const float th1 = pos * metal::exp2(float(i1) * p.inv_freq_scale);
+            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
+            const float c1 = metal::cos(th1), s1 = metal::sin(th1);
+            const float x0 = src[d0 + 0u], y0 = src[d0 + 1u];
+            const float x1 = src[d0 + 2u], y1 = src[d0 + 3u];
+            dst[d0 + 0u] = x0 * c0 - y0 * s0;
+            dst[d0 + 1u] = x0 * s0 + y0 * c0;
+            dst[d0 + 2u] = x1 * c1 - y1 * s1;
+            dst[d0 + 3u] = x1 * s1 + y1 * c1;
+        } else {
+            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
+            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
+            const float x0 = src[d0 + 0u], y0 = src[d0 + 1u];
+            dst[d0 + 0u] = x0 * c0 - y0 * s0;
+            dst[d0 + 1u] = x0 * s0 + y0 * c0;
+            if (d0 + 2u < p.D) dst[d0 + 2u] = src[d0 + 2u];
+            if (d0 + 3u < p.D) dst[d0 + 3u] = src[d0 + 3u];
+        }
+    } else {
+        if (i1 < half_d) {
+            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
+            const float th1 = pos * metal::exp2(float(i1) * p.inv_freq_scale);
+            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
+            const float c1 = metal::cos(th1), s1 = metal::sin(th1);
+            const float x0a = src[i0], x0b = src[i0 + half_d];
+            const float x1a = src[i1], x1b = src[i1 + half_d];
+            dst[i0]          = x0a * c0 - x0b * s0;
+            dst[i0 + half_d] = x0a * s0 + x0b * c0;
+            dst[i1]          = x1a * c1 - x1b * s1;
+            dst[i1 + half_d] = x1a * s1 + x1b * c1;
+        } else {
+            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
+            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
+            const float x0a = src[i0], x0b = src[i0 + half_d];
+            dst[i0]          = x0a * c0 - x0b * s0;
+            dst[i0 + half_d] = x0a * s0 + x0b * c0;
+            const uint pt = p.dims;
+            if (pt < p.D) dst[pt] = src[pt];
+            if (pt + 1u < p.D) dst[pt + 1u] = src[pt + 1u];
+        }
+    }
+}
+
+kernel void qs_rope_bf16(
+    const device bfloat16_t* x [[buffer(0)]],
+    device bfloat16_t* out     [[buffer(1)]],
+    constant QsRopeParams& p   [[buffer(2)]],
+    uint3 gid                  [[thread_position_in_grid]]) {
+    const uint q = gid.x;
+    const uint s = gid.y;
+    const uint bh = gid.z;
+    const uint total_bh = p.B * p.H;
+    if (s >= p.S || bh >= total_bh || q * 4u >= p.D) return;
+    const uint b = bh / p.H;
+    const uint h = bh - b * p.H;
+    const device bfloat16_t* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
+    device bfloat16_t* dst = out + ((size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D));
+    const float pos = float(p.static_offset + int(s)) * p.scale;
+    qs_rope_exec_bf16(src, dst, p, pos, q);
+}
+
+kernel void qs_rope_f32(
+    const device float* x    [[buffer(0)]],
+    device float* out        [[buffer(1)]],
+    constant QsRopeParams& p [[buffer(2)]],
+    uint3 gid                [[thread_position_in_grid]]) {
+    const uint q = gid.x;
+    const uint s = gid.y;
+    const uint bh = gid.z;
+    const uint total_bh = p.B * p.H;
+    if (s >= p.S || bh >= total_bh || q * 4u >= p.D) return;
+    const uint b = bh / p.H;
+    const uint h = bh - b * p.H;
+    const device float* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
+    device float* dst = out + ((size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D));
+    const float pos = float(p.static_offset + int(s)) * p.scale;
+    qs_rope_exec_f32(src, dst, p, pos, q);
+}
+
+kernel void qs_rope_dynamic_bf16(
+    const device bfloat16_t* x [[buffer(0)]],
+    const device int* offsets  [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsRopeParams& p   [[buffer(3)]],
+    uint3 gid                  [[thread_position_in_grid]]) {
+    const uint q = gid.x;
+    const uint s = gid.y;
+    const uint bh = gid.z;
+    const uint total_bh = p.B * p.H;
+    if (s >= p.S || bh >= total_bh || q * 4u >= p.D) return;
+    const uint b = bh / p.H;
+    const uint h = bh - b * p.H;
+    const device bfloat16_t* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
+    device bfloat16_t* dst = out + ((size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D));
+    const int off = offsets[b * p.offset_stride_b];
+    const float pos = float(off + int(s)) * p.scale;
+    qs_rope_exec_bf16(src, dst, p, pos, q);
+}
+
+kernel void qs_rope_dynamic_f32(
+    const device float* x     [[buffer(0)]],
+    const device int* offsets [[buffer(1)]],
+    device float* out         [[buffer(2)]],
+    constant QsRopeParams& p  [[buffer(3)]],
+    uint3 gid                 [[thread_position_in_grid]]) {
+    const uint q = gid.x;
+    const uint s = gid.y;
+    const uint bh = gid.z;
+    const uint total_bh = p.B * p.H;
+    if (s >= p.S || bh >= total_bh || q * 4u >= p.D) return;
+    const uint b = bh / p.H;
+    const uint h = bh - b * p.H;
+    const device float* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
+    device float* dst = out + ((size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D));
+    const int off = offsets[b * p.offset_stride_b];
+    const float pos = float(off + int(s)) * p.scale;
+    qs_rope_exec_f32(src, dst, p, pos, q);
+}
+
+// Exact MathOrder.mlx RoPE (`qs_rope_mlx_bf16`, `qs_rope_dynamic_mlx_bf16`):
+// Matches Stock MLX `rope.metal:20-180` (`d = float(i) / float(half_d)`,
+// `inv_freq = metal::exp2(-d * log2_base)`, `metal::fast::cos(theta)` / `metal::fast::sin(theta)`).
+inline void qs_rope_exec_mlx_bf16(
+    const device bfloat16_t* src,
+    device bfloat16_t* dst,
+    constant QsRopeParams& p,
+    float pos,
+    uint q) {
+    const uint d0 = q * 4u;
+    if (d0 >= p.D) return;
+
+    if (d0 >= p.dims) {
+        if (d0 + 4u <= p.D &&
+            ((reinterpret_cast<ulong>(src + d0) & 7ul) == 0ul) &&
+            ((reinterpret_cast<ulong>(dst + d0) & 7ul) == 0ul)) {
+            *(device uint2*)(dst + d0) = *(const device uint2*)(src + d0);
+        } else {
+            for (uint k = 0; k < 4u && d0 + k < p.D; ++k) {
+                dst[d0 + k] = src[d0 + k];
+            }
+        }
+        return;
+    }
+
+    const uint half_d = p.dims >> 1;
+    const float inv_half_denom = float(half_d);
+    const uint i0 = q * 2u;
+    const uint i1 = i0 + 1u;
+
+    const float d_f0 = float(i0) / inv_half_denom;
+    const float inv_freq0 = metal::exp2(-d_f0 * p.log2_base);
+    const float th0 = pos * inv_freq0;
+    const float c0 = metal::fast::cos(th0);
+    const float s0 = metal::fast::sin(th0);
+
+    if (p.traditional != 0u) {
+        if (i1 < half_d) {
+            const float d_f1 = float(i1) / inv_half_denom;
+            const float inv_freq1 = metal::exp2(-d_f1 * p.log2_base);
+            const float th1 = pos * inv_freq1;
+            const float c1 = metal::fast::cos(th1);
+            const float s1 = metal::fast::sin(th1);
+            const float x0a = float(src[d0 + 0u]);
+            const float x0b = float(src[d0 + 1u]);
+            const float x1a = float(src[d0 + 2u]);
+            const float x1b = float(src[d0 + 3u]);
+            dst[d0 + 0u] = bfloat16_t(x0a * c0 - x0b * s0);
+            dst[d0 + 1u] = bfloat16_t(x0a * s0 + x0b * c0);
+            dst[d0 + 2u] = bfloat16_t(x1a * c1 - x1b * s1);
+            dst[d0 + 3u] = bfloat16_t(x1a * s1 + x1b * c1);
+        } else {
+            const float x0a = float(src[d0 + 0u]);
+            const float x0b = float(src[d0 + 1u]);
+            dst[d0 + 0u] = bfloat16_t(x0a * c0 - x0b * s0);
+            dst[d0 + 1u] = bfloat16_t(x0a * s0 + x0b * c0);
+            if (d0 + 2u < p.D) dst[d0 + 2u] = src[d0 + 2u];
+            if (d0 + 3u < p.D) dst[d0 + 3u] = src[d0 + 3u];
+        }
+    } else {
+        if (i1 < half_d) {
+            const float d_f1 = float(i1) / inv_half_denom;
+            const float inv_freq1 = metal::exp2(-d_f1 * p.log2_base);
+            const float th1 = pos * inv_freq1;
+            const float c1 = metal::fast::cos(th1);
+            const float s1 = metal::fast::sin(th1);
+            const float x0a = float(src[i0]);
+            const float x0b = float(src[i0 + half_d]);
+            const float x1a = float(src[i1]);
+            const float x1b = float(src[i1 + half_d]);
+            dst[i0]          = bfloat16_t(x0a * c0 - x0b * s0);
+            dst[i0 + half_d] = bfloat16_t(x0a * s0 + x0b * c0);
+            dst[i1]          = bfloat16_t(x1a * c1 - x1b * s1);
+            dst[i1 + half_d] = bfloat16_t(x1a * s1 + x1b * c1);
+        } else {
+            const float x0a = float(src[i0]);
+            const float x0b = float(src[i0 + half_d]);
+            dst[i0]          = bfloat16_t(x0a * c0 - x0b * s0);
+            dst[i0 + half_d] = bfloat16_t(x0a * s0 + x0b * c0);
+            const uint pt = p.dims;
+            if (pt < p.D) dst[pt] = src[pt];
+            if (pt + 1u < p.D) dst[pt + 1u] = src[pt + 1u];
+        }
+    }
+}
+
+kernel void qs_rope_mlx_bf16(
+    const device bfloat16_t* x [[buffer(0)]],
+    device bfloat16_t* out     [[buffer(1)]],
+    constant QsRopeParams& p   [[buffer(2)]],
+    uint3 gid                  [[thread_position_in_grid]]) {
+    const uint q = gid.x;
+    const uint s = gid.y;
+    const uint bh = gid.z;
+    const uint total_bh = p.B * p.H;
+    if (s >= p.S || bh >= total_bh || q * 4u >= p.D) return;
+    const uint b = bh / p.H;
+    const uint h = bh - b * p.H;
+    const device bfloat16_t* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
+    device bfloat16_t* dst = out + ((size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D));
+    const float pos = p.scale * float(int(s) + p.static_offset);
+    qs_rope_exec_mlx_bf16(src, dst, p, pos, q);
+}
+
+kernel void qs_rope_dynamic_mlx_bf16(
+    const device bfloat16_t* x [[buffer(0)]],
+    const device int* offsets  [[buffer(1)]],
+    device bfloat16_t* out     [[buffer(2)]],
+    constant QsRopeParams& p   [[buffer(3)]],
+    uint3 gid                  [[thread_position_in_grid]]) {
+    const uint q = gid.x;
+    const uint s = gid.y;
+    const uint bh = gid.z;
+    const uint total_bh = p.B * p.H;
+    if (s >= p.S || bh >= total_bh || q * 4u >= p.D) return;
+    const uint b = bh / p.H;
+    const uint h = bh - b * p.H;
+    const device bfloat16_t* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
+    device bfloat16_t* dst = out + ((size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D));
+    const int off = offsets[b * p.offset_stride_b];
+    const float pos = p.scale * float(int(s) + off);
+    qs_rope_exec_mlx_bf16(src, dst, p, pos, q);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Deterministic Axis Reductions & Softmax (`qs_reduce_axis_*`, `qs_softmax_axis_*`)
+//     Fast small-reduce path (reduce_len <= 32, e.g. QSA pooling reduce_len == 4):
+//       1 thread per (outer, inner), deterministic serial loop in f32/i32.
+//     General tree-reduce path (reduce_len > 32, e.g. vocab 248,320 or seq S):
+//       1 TG (256 threads = 8 simdgroups) per (outer, inner), simd_sum/simd_max + 8-slot TG reduce.
+//     Zero float atomics, 100% deterministic.
+// ---------------------------------------------------------------------------
+struct QsReduceParams {
+    uint outer;
+    uint reduce_len;
+    uint inner;
+    uint op; // 0=sum, 1=mean, 2=max, 3=min, 4=logsumexp
+};
+
+template <typename InT, typename OutT>
+inline void qs_reduce_small_float_impl(
+    const device InT* src,
+    device OutT* dst,
+    constant QsReduceParams& p,
+    uint2 gid) {
+    const uint i = gid.x;
+    const uint o = gid.y;
+    if (i >= p.inner || o >= p.outer) return;
+
+    const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(i);
+    const size_t step = size_t(p.inner);
+    const uint R = p.reduce_len;
+
+    float res = 0.0f;
+    if (p.op <= 1u) {
+        // Fast unrolled QSA pooling path for reduce_len == 4.
+        if (R == 4u) {
+            const float v0 = float(src[base + 0ul * step]);
+            const float v1 = float(src[base + 1ul * step]);
+            const float v2 = float(src[base + 2ul * step]);
+            const float v3 = float(src[base + 3ul * step]);
+            res = ((v0 + v1) + v2) + v3;
+        } else {
+            float acc = 0.0f;
+            for (uint r = 0; r < R; ++r) {
+                acc += float(src[base + size_t(r) * step]);
+            }
+            res = acc;
+        }
+        if (p.op == 1u) res /= float(R);
+    } else if (p.op == 2u) {
+        float acc = -INFINITY;
+        for (uint r = 0; r < R; ++r) {
+            acc = metal::max(acc, float(src[base + size_t(r) * step]));
+        }
+        res = acc;
+    } else if (p.op == 3u) {
+        float acc = INFINITY;
+        for (uint r = 0; r < R; ++r) {
+            acc = metal::min(acc, float(src[base + size_t(r) * step]));
+        }
+        res = acc;
+    } else {
+        // op == 4: logsumexp
+        float m = -INFINITY;
+        for (uint r = 0; r < R; ++r) {
+            m = metal::max(m, float(src[base + size_t(r) * step]));
+        }
+        if (!metal::isfinite(m)) {
+            res = m;
+        } else {
+            float s = 0.0f;
+            for (uint r = 0; r < R; ++r) {
+                s += metal::exp(float(src[base + size_t(r) * step]) - m);
+            }
+            res = m + metal::log(s);
+        }
+    }
+    dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(res);
+}
+
+template <typename InT, typename OutT>
+inline void qs_reduce_tree_float_impl(
+    const device InT* src,
+    device OutT* dst,
+    constant QsReduceParams& p,
+    uint2 tgid,
+    uint tid,
+    uint lane,
+    uint sgi,
+    threadgroup float* sg_buf) {
+    const uint i = tgid.x;
+    const uint o = tgid.y;
+    if (i >= p.inner || o >= p.outer) return;
+
+    const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(i);
+    const size_t step = size_t(p.inner);
+    const uint R = p.reduce_len;
+
+    if (p.op <= 1u) {
+        float acc = 0.0f;
+        for (uint r = tid; r < R; r += 256u) {
+            acc += float(src[base + size_t(r) * step]);
+        }
+        const float sg = simd_sum(acc);
+        if (lane == 0u) sg_buf[sgi] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot = 0.0f;
+            for (uint s = 0; s < 8u; ++s) tot += sg_buf[s];
+            if (p.op == 1u) tot /= float(R);
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(tot);
+        }
+    } else if (p.op == 2u) {
+        float acc = -INFINITY;
+        for (uint r = tid; r < R; r += 256u) {
+            acc = metal::max(acc, float(src[base + size_t(r) * step]));
+        }
+        const float sg = simd_max(acc);
+        if (lane == 0u) sg_buf[sgi] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot = sg_buf[0];
+            for (uint s = 1u; s < 8u; ++s) tot = metal::max(tot, sg_buf[s]);
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(tot);
+        }
+    } else if (p.op == 3u) {
+        float acc = INFINITY;
+        for (uint r = tid; r < R; r += 256u) {
+            acc = metal::min(acc, float(src[base + size_t(r) * step]));
+        }
+        const float sg = simd_min(acc);
+        if (lane == 0u) sg_buf[sgi] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot = sg_buf[0];
+            for (uint s = 1u; s < 8u; ++s) tot = metal::min(tot, sg_buf[s]);
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(tot);
+        }
+    } else {
+        // op == 4: logsumexp (2-pass numerically stable deterministic reduction)
+        float acc_m = -INFINITY;
+        for (uint r = tid; r < R; r += 256u) {
+            acc_m = metal::max(acc_m, float(src[base + size_t(r) * step]));
+        }
+        const float sg_m = simd_max(acc_m);
+        if (lane == 0u) sg_buf[sgi] = sg_m;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float m = sg_buf[0];
+            for (uint s = 1u; s < 8u; ++s) m = metal::max(m, sg_buf[s]);
+            sg_buf[0] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float m_tot = sg_buf[0];
+        if (!metal::isfinite(m_tot)) {
+            if (tid == 0u) dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(m_tot);
+            return;
+        }
+        float acc_s = 0.0f;
+        for (uint r = tid; r < R; r += 256u) {
+            acc_s += metal::exp(float(src[base + size_t(r) * step]) - m_tot);
+        }
+        const float sg_s = simd_sum(acc_s);
+        if (lane == 0u) sg_buf[sgi] = sg_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot = 0.0f;
+            for (uint s = 0; s < 8u; ++s) tot += sg_buf[s];
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(m_tot + metal::log(tot));
+        }
+    }
+}
+
+kernel void qs_reduce_axis_small_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]]) {
+    qs_reduce_small_float_impl(src, dst, p, gid);
+}
+
+kernel void qs_reduce_axis_small_bf16_to_f32(
+    const device bfloat16_t* src [[buffer(0)]],
+    device float* dst            [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]]) {
+    qs_reduce_small_float_impl(src, dst, p, gid);
+}
+
+kernel void qs_reduce_axis_small_f32(
+    const device float* src    [[buffer(0)]],
+    device float* dst          [[buffer(1)]],
+    constant QsReduceParams& p [[buffer(2)]],
+    uint2 gid                  [[thread_position_in_grid]]) {
+    qs_reduce_small_float_impl(src, dst, p, gid);
+}
+
+kernel void qs_reduce_axis_small_i32(
+    const device int* src      [[buffer(0)]],
+    device int* dst            [[buffer(1)]],
+    constant QsReduceParams& p [[buffer(2)]],
+    uint2 gid                  [[thread_position_in_grid]]) {
+    const uint i = gid.x;
+    const uint o = gid.y;
+    if (i >= p.inner || o >= p.outer) return;
+
+    const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(i);
+    const size_t step = size_t(p.inner);
+    const uint R = p.reduce_len;
+
+    int res = 0;
+    if (p.op <= 1u) {
+        int64_t acc = 0;
+        for (uint r = 0; r < R; ++r) acc += int64_t(src[base + size_t(r) * step]);
+        res = (p.op == 1u) ? int(acc / int64_t(R)) : int(acc);
+    } else if (p.op == 2u) {
+        int acc = metal::numeric_limits<int>::min();
+        for (uint r = 0; r < R; ++r) acc = metal::max(acc, src[base + size_t(r) * step]);
+        res = acc;
+    } else {
+        int acc = metal::numeric_limits<int>::max();
+        for (uint r = 0; r < R; ++r) acc = metal::min(acc, src[base + size_t(r) * step]);
+        res = acc;
+    }
+    dst[size_t(o) * size_t(p.inner) + size_t(i)] = res;
+}
+
+kernel void qs_reduce_axis_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint sgi                     [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sg_buf[8];
+    qs_reduce_tree_float_impl(src, dst, p, tgid, tid, lane, sgi, sg_buf);
+}
+
+// Exact MathOrder.mlx BF16 Sum/Mean small/col reduction (`col_reduce_small` / `thread_reduce`):
+// Accumulates strictly in `bfloat16_t` (`op(x, acc)`) and multiplies by `bfloat16_t(1.0f / R)` for Mean.
+kernel void qs_reduce_axis_mlx_small_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]]) {
+    const uint i = gid.x;
+    const uint o = gid.y;
+    if (i >= p.inner || o >= p.outer) return;
+
+    const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(i);
+    const size_t step = size_t(p.inner);
+    const uint R = p.reduce_len;
+
+    bfloat16_t acc = bfloat16_t(0.0f);
+    for (uint r = 0u; r < R; ++r) {
+        acc = bfloat16_t(float(src[base + size_t(r) * step]) + float(acc));
+    }
+    if (p.op == 1u) {
+        const bfloat16_t inv = bfloat16_t(1.0f / float(R));
+        acc = bfloat16_t(float(acc) * float(inv));
+    }
+    dst[size_t(o) * size_t(p.inner) + size_t(i)] = acc;
+}
+
+// Exact MathOrder.mlx BF16 Sum/Mean contiguous row reduction (`reduce_row.h:19-59,129-162`):
+// N_READS = 4, lsize_x = min(1024, max(32, ceil(R/4) rounded up to 32)), bfloat16_t accumulation + simd_sum(bfloat16_t).
+kernel void qs_reduce_axis_mlx_row_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint2 lsize                  [[threads_per_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint sgi                     [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg            [[simdgroups_per_threadgroup]]) {
+    const uint o = tgid.y;
+    if (o >= p.outer) return;
+
+    const uint R = p.reduce_len;
+    const device bfloat16_t* row = src + size_t(o) * size_t(R);
+    constexpr uint N_READS = 4u;
+    const uint stride = lsize.x * N_READS;
+    const uint blocks = R / stride;
+    const uint extra = R - blocks * stride;
+
+    const device bfloat16_t* ptr = row + tid * N_READS;
+    bfloat16_t total = bfloat16_t(0.0f);
+    for (uint b = 0u; b < blocks; ++b) {
+        for (uint j = 0u; j < N_READS; ++j) {
+            total = bfloat16_t(float(ptr[j]) + float(total));
+        }
+        ptr += stride;
+    }
+    const uint idx = tid * N_READS;
+    if (idx + N_READS <= extra) {
+        for (uint j = 0u; j < N_READS; ++j) {
+            total = bfloat16_t(float(ptr[j]) + float(total));
+        }
+    } else {
+        for (uint j = 0u; idx + j < extra; ++j) {
+            total = bfloat16_t(float(ptr[j]) + float(total));
+        }
+    }
+
+    // Exact match to Stock MLX `bf16_math.h:362-378` (`instantiate_metal_simd_reduction_funcs(bfloat16_t, bfloat16_t, float)`),
+    // where `metal::simd_sum(bfloat16_t)` is defined as `static_cast<bfloat16_t>(__metal_simd_sum(static_cast<float>(data)))`.
+    total = bfloat16_t(simd_sum(float(total)));
+    threadgroup bfloat16_t shared_vals[32];
+    if (simds_per_tg > 1u) {
+        if (lane == 0u) shared_vals[sgi] = total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bfloat16_t v = (tid < simds_per_tg) ? shared_vals[tid] : bfloat16_t(0.0f);
+        total = bfloat16_t(simd_sum(float(v)));
+    }
+    if (tid == 0u) {
+        if (p.op == 1u) {
+            const bfloat16_t inv = bfloat16_t(1.0f / float(R));
+            total = bfloat16_t(float(total) * float(inv));
+        }
+        dst[o] = total;
+    }
+}
+
+kernel void qs_reduce_axis_bf16_to_f32(
+    const device bfloat16_t* src [[buffer(0)]],
+    device float* dst            [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint sgi                     [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sg_buf[8];
+    qs_reduce_tree_float_impl(src, dst, p, tgid, tid, lane, sgi, sg_buf);
+}
+
+kernel void qs_reduce_axis_f32(
+    const device float* src    [[buffer(0)]],
+    device float* dst          [[buffer(1)]],
+    constant QsReduceParams& p [[buffer(2)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sg_buf[8];
+    qs_reduce_tree_float_impl(src, dst, p, tgid, tid, lane, sgi, sg_buf);
+}
+
+kernel void qs_reduce_axis_i32(
+    const device int* src      [[buffer(0)]],
+    device int* dst            [[buffer(1)]],
+    constant QsReduceParams& p [[buffer(2)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    const uint i = tgid.x;
+    const uint o = tgid.y;
+    if (i >= p.inner || o >= p.outer) return;
+
+    const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(i);
+    const size_t step = size_t(p.inner);
+    const uint R = p.reduce_len;
+
+    threadgroup int sg_buf[8];
+    if (p.op <= 1u) {
+        int acc = 0;
+        for (uint r = tid; r < R; r += 256u) acc += src[base + size_t(r) * step];
+        const int sg = simd_sum(acc);
+        if (lane == 0u) sg_buf[sgi] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            int64_t tot = 0;
+            for (uint s = 0; s < 8u; ++s) tot += int64_t(sg_buf[s]);
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = (p.op == 1u) ? int(tot / int64_t(R)) : int(tot);
+        }
+    } else if (p.op == 2u) {
+        int acc = metal::numeric_limits<int>::min();
+        for (uint r = tid; r < R; r += 256u) acc = metal::max(acc, src[base + size_t(r) * step]);
+        const int sg = simd_max(acc);
+        if (lane == 0u) sg_buf[sgi] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            int tot = sg_buf[0];
+            for (uint s = 1u; s < 8u; ++s) tot = metal::max(tot, sg_buf[s]);
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = tot;
+        }
+    } else {
+        int acc = metal::numeric_limits<int>::max();
+        for (uint r = tid; r < R; r += 256u) acc = metal::min(acc, src[base + size_t(r) * step]);
+        const int sg = simd_min(acc);
+        if (lane == 0u) sg_buf[sgi] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            int tot = sg_buf[0];
+            for (uint s = 1u; s < 8u; ++s) tot = metal::min(tot, sg_buf[s]);
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = tot;
+        }
+    }
+}
+
+template <typename InT, typename OutT>
+inline void qs_softmax_small_impl(
+    const device InT* src,
+    device OutT* dst,
+    constant QsReduceParams& p,
+    uint2 gid) {
+    const uint i = gid.x;
+    const uint o = gid.y;
+    if (i >= p.inner || o >= p.outer) return;
+
+    const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(i);
+    const size_t step = size_t(p.inner);
+    const uint R = p.reduce_len;
+
+    float m = -INFINITY;
+    for (uint r = 0; r < R; ++r) {
+        m = metal::max(m, float(src[base + size_t(r) * step]));
+    }
+    if (!metal::isfinite(m)) {
+        for (uint r = 0; r < R; ++r) dst[base + size_t(r) * step] = OutT(0.0f);
+        return;
+    }
+    float s = 0.0f;
+    for (uint r = 0; r < R; ++r) {
+        s += metal::exp(float(src[base + size_t(r) * step]) - m);
+    }
+    const float inv_s = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    for (uint r = 0; r < R; ++r) {
+        const float w = metal::exp(float(src[base + size_t(r) * step]) - m) * inv_s;
+        dst[base + size_t(r) * step] = OutT(w);
+    }
+}
+
+template <typename InT, typename OutT>
+inline void qs_softmax_tree_impl(
+    const device InT* src,
+    device OutT* dst,
+    constant QsReduceParams& p,
+    uint2 tgid,
+    uint tid,
+    uint lane,
+    uint sgi,
+    threadgroup float* sg_buf) {
+    const uint i = tgid.x;
+    const uint o = tgid.y;
+    if (i >= p.inner || o >= p.outer) return;
+
+    const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(i);
+    const size_t step = size_t(p.inner);
+    const uint R = p.reduce_len;
+
+    float acc_m = -INFINITY;
+    for (uint r = tid; r < R; r += 256u) {
+        acc_m = metal::max(acc_m, float(src[base + size_t(r) * step]));
+    }
+    const float sg_m = simd_max(acc_m);
+    if (lane == 0u) sg_buf[sgi] = sg_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float m = sg_buf[0];
+        for (uint s = 1u; s < 8u; ++s) m = metal::max(m, sg_buf[s]);
+        sg_buf[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float m_tot = sg_buf[0];
+    if (!metal::isfinite(m_tot)) {
+        for (uint r = tid; r < R; r += 256u) dst[base + size_t(r) * step] = OutT(0.0f);
+        return;
+    }
+
+    float acc_s = 0.0f;
+    for (uint r = tid; r < R; r += 256u) {
+        acc_s += metal::exp(float(src[base + size_t(r) * step]) - m_tot);
+    }
+    const float sg_s = simd_sum(acc_s);
+    if (lane == 0u) sg_buf[sgi] = sg_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint s = 0; s < 8u; ++s) tot += sg_buf[s];
+        sg_buf[0] = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_s = sg_buf[0];
+
+    for (uint r = tid; r < R; r += 256u) {
+        const float w = metal::exp(float(src[base + size_t(r) * step]) - m_tot) * inv_s;
+        dst[base + size_t(r) * step] = OutT(w);
+    }
+}
+
+kernel void qs_softmax_axis_small_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]]) {
+    qs_softmax_small_impl(src, dst, p, gid);
+}
+
+kernel void qs_softmax_axis_small_bf16_to_f32(
+    const device bfloat16_t* src [[buffer(0)]],
+    device float* dst            [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 gid                    [[thread_position_in_grid]]) {
+    qs_softmax_small_impl(src, dst, p, gid);
+}
+
+kernel void qs_softmax_axis_small_f32(
+    const device float* src    [[buffer(0)]],
+    device float* dst          [[buffer(1)]],
+    constant QsReduceParams& p [[buffer(2)]],
+    uint2 gid                  [[thread_position_in_grid]]) {
+    qs_softmax_small_impl(src, dst, p, gid);
+}
+
+kernel void qs_softmax_axis_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint sgi                     [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sg_buf[8];
+    qs_softmax_tree_impl(src, dst, p, tgid, tid, lane, sgi, sg_buf);
+}
+
+kernel void qs_softmax_axis_bf16_to_f32(
+    const device bfloat16_t* src [[buffer(0)]],
+    device float* dst            [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint sgi                     [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sg_buf[8];
+    qs_softmax_tree_impl(src, dst, p, tgid, tid, lane, sgi, sg_buf);
+}
+
+kernel void qs_softmax_axis_f32(
+    const device float* src    [[buffer(0)]],
+    device float* dst          [[buffer(1)]],
+    constant QsReduceParams& p [[buffer(2)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sg_buf[8];
+    qs_softmax_tree_impl(src, dst, p, tgid, tid, lane, sgi, sg_buf);
+}
+
+// Exact MathOrder.mlx Softmax (`qs_softmax_mlx_precise_bf16`, `qs_softmax_mlx_bf16`):
+// Matches Stock MLX `softmax.h:1-190` (`N_READS=4`, `metal::fast::exp`, single-row for R <= 4096,
+// looped online max+normalizer for R > 4096, `precise` uses AccT=float, non-precise uses AccT=bfloat16_t).
+// Grid: (outer, 1, 1), TG: (clamp(ceilDiv(ceilDiv(R,4),32)*32, 32, 1024), 1, 1) (1024 for R > 4096).
+template<typename T>
+inline void qs_softmax_mlx_precise(
+    const device T* src,
+    device T* dst,
+    constant QsReduceParams& p,
+    uint gid,
+    uint lid,
+    uint lsize,
+    uint lane,
+    uint sgi, threadgroup float* local_max, threadgroup float* local_normalizer) {
+    if (gid >= p.outer) return;
+    const uint R = p.reduce_len;
+
+
+
+    if (R <= 4096u) {
+        const device T* row_in = src + size_t(gid) * size_t(R) + size_t(lid) * 4ul;
+        float ld[4];
+        if (lid * 4u + 4u <= R) {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) ld[i] = float(row_in[i]);
+        } else {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                ld[i] = ((lid * 4u + uint(i)) < R) ? float(row_in[i]) : -INFINITY;
+            }
+        }
+        if (sgi == 0u) {
+            local_max[lane] = -INFINITY;
+            local_normalizer[lane] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float maxval = -metal::numeric_limits<float>::max();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) maxval = (maxval < ld[i]) ? ld[i] : maxval;
+        maxval = simd_max(maxval);
+        if (lane == 0u) local_max[sgi] = maxval;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            maxval = simd_max(local_max[lane]);
+            if (lane == 0u) local_max[0] = maxval;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        maxval = local_max[0];
+
+        float normalizer = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            const float exp_x = metal::fast::exp(ld[i] - maxval);
+            ld[i] = exp_x;
+            normalizer += exp_x;
+        }
+        normalizer = simd_sum(normalizer);
+        if (lane == 0u) local_normalizer[sgi] = normalizer;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            normalizer = simd_sum(local_normalizer[lane]);
+            if (lane == 0u) local_normalizer[0] = normalizer;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        normalizer = 1.0f / local_normalizer[0];
+
+        device T* row_out = dst + size_t(gid) * size_t(R) + size_t(lid) * 4ul;
+        if (lid * 4u + 4u <= R) {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) row_out[i] = T(ld[i] * normalizer);
+        } else {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                if ((lid * 4u + uint(i)) < R) row_out[i] = T(ld[i] * normalizer);
+            }
+        }
+        return;
+    }
+
+    // Looped path for R > 4096 matching Stock MLX `softmax_looped` (`softmax.h:101-190`).
+    const device T* row_in = src + size_t(gid) * size_t(R);
+    device T* row_out = dst + size_t(gid) * size_t(R);
+    if (sgi == 0u) {
+        local_max[lane] = -INFINITY;
+        local_normalizer[lane] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint chunk = 4u * lsize;
+    const uint n_iters = (R + chunk - 1u) / chunk;
+    float prevmax;
+    float maxval = -metal::numeric_limits<float>::max();
+    float normalizer = 0.0f;
+    for (uint r = 0u; r < n_iters; ++r) {
+        const uint offset = r * chunk + lid * 4u;
+        float vals[4];
+        if (offset + 4u <= R) {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) vals[i] = float(row_in[offset + uint(i)]);
+        } else {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                vals[i] = (offset + uint(i) < R) ? float(row_in[offset + uint(i)]) : -INFINITY;
+            }
+        }
+        prevmax = maxval;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) maxval = (maxval < vals[i]) ? vals[i] : maxval;
+        normalizer *= metal::fast::exp(prevmax - maxval);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) normalizer += metal::fast::exp(vals[i] - maxval);
+    }
+
+    prevmax = maxval;
+    maxval = simd_max(maxval);
+    normalizer *= metal::fast::exp(prevmax - maxval);
+    normalizer = simd_sum(normalizer);
+
+    prevmax = maxval;
+    if (lane == 0u) local_max[sgi] = maxval;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    maxval = simd_max(local_max[lane]);
+    normalizer *= metal::fast::exp(prevmax - maxval);
+    if (lane == 0u) local_normalizer[sgi] = normalizer;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    normalizer = simd_sum(local_normalizer[lane]);
+    normalizer = 1.0f / normalizer;
+
+    for (uint r = 0u; r < n_iters; ++r) {
+        const uint offset = r * chunk + lid * 4u;
+        if (offset + 4u <= R) {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                row_out[offset + uint(i)] = T(metal::fast::exp(float(row_in[offset + uint(i)]) - maxval) * normalizer);
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                if (offset + uint(i) < R) {
+                    row_out[offset + uint(i)] = T(metal::fast::exp(float(row_in[offset + uint(i)]) - maxval) * normalizer);
+                }
+            }
+        }
+    }
+}
+
+kernel void qs_softmax_mlx_precise_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint gid                     [[threadgroup_position_in_grid]],
+    uint lid                     [[thread_position_in_threadgroup]],
+    uint lsize                   [[threads_per_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint sgi                     [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float maxima[32], sums[32];
+    qs_softmax_mlx_precise(src,dst,p,gid,lid,lsize,lane,sgi,maxima,sums);
+}
+
+kernel void qs_softmax_mlx_precise_f32(
+    const device float* src [[buffer(0)]],
+    device float* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint gid                     [[threadgroup_position_in_grid]],
+    uint lid                     [[thread_position_in_threadgroup]],
+    uint lsize                   [[threads_per_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint sgi                     [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float maxima[32], sums[32];
+    qs_softmax_mlx_precise(src,dst,p,gid,lid,lsize,lane,sgi,maxima,sums);
+}
+
+kernel void qs_softmax_mlx_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsReduceParams& p   [[buffer(2)]],
+    uint gid                     [[threadgroup_position_in_grid]],
+    uint lid                     [[thread_position_in_threadgroup]],
+    uint lsize                   [[threads_per_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]],
+    uint sgi                     [[simdgroup_index_in_threadgroup]]) {
+    if (gid >= p.outer) return;
+    const uint R = p.reduce_len;
+
+    const bfloat16_t bf_neg_inf = bfloat16_t(-INFINITY);
+    const bfloat16_t bf_finite_min = as_type<bfloat16_t>(ushort(0xff7fu));
+
+    threadgroup bfloat16_t local_max[32];
+    threadgroup bfloat16_t local_normalizer[32];
+
+    if (R <= 4096u) {
+        const device bfloat16_t* row_in = src + size_t(gid) * size_t(R) + size_t(lid) * 4ul;
+        bfloat16_t ld[4];
+        if (lid * 4u + 4u <= R) {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) ld[i] = row_in[i];
+        } else {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                ld[i] = ((lid * 4u + uint(i)) < R) ? row_in[i] : bf_neg_inf;
+            }
+        }
+        if (sgi == 0u) {
+            local_max[lane] = bf_neg_inf;
+            local_normalizer[lane] = bfloat16_t(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bfloat16_t maxval = bf_finite_min;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) maxval = (maxval < ld[i]) ? ld[i] : maxval;
+        maxval = bfloat16_t(simd_max(float(maxval)));
+        if (lane == 0u) local_max[sgi] = maxval;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            maxval = bfloat16_t(simd_max(float(local_max[lane])));
+            if (lane == 0u) local_max[0] = maxval;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        maxval = local_max[0];
+
+        bfloat16_t normalizer = bfloat16_t(0.0f);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            const bfloat16_t diff = bfloat16_t(float(ld[i]) - float(maxval));
+            const bfloat16_t exp_x = bfloat16_t(metal::fast::exp(float(diff)));
+            ld[i] = exp_x;
+            normalizer = bfloat16_t(float(normalizer) + float(exp_x));
+        }
+        normalizer = bfloat16_t(simd_sum(float(normalizer)));
+        if (lane == 0u) local_normalizer[sgi] = normalizer;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            normalizer = bfloat16_t(simd_sum(float(local_normalizer[lane])));
+            if (lane == 0u) local_normalizer[0] = normalizer;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        normalizer = bfloat16_t(1.0f / float(local_normalizer[0]));
+
+        device bfloat16_t* row_out = dst + size_t(gid) * size_t(R) + size_t(lid) * 4ul;
+        if (lid * 4u + 4u <= R) {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) row_out[i] = bfloat16_t(float(ld[i]) * float(normalizer));
+        } else {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                if ((lid * 4u + uint(i)) < R) row_out[i] = bfloat16_t(float(ld[i]) * float(normalizer));
+            }
+        }
+        return;
+    }
+
+    const device bfloat16_t* row_in = src + size_t(gid) * size_t(R);
+    device bfloat16_t* row_out = dst + size_t(gid) * size_t(R);
+    if (sgi == 0u) {
+        local_max[lane] = bf_neg_inf;
+        local_normalizer[lane] = bfloat16_t(0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint chunk = 4u * lsize;
+    const uint n_iters = (R + chunk - 1u) / chunk;
+    bfloat16_t prevmax;
+    bfloat16_t maxval = bf_finite_min;
+    bfloat16_t normalizer = bfloat16_t(0.0f);
+    for (uint r = 0u; r < n_iters; ++r) {
+        const uint offset = r * chunk + lid * 4u;
+        bfloat16_t vals[4];
+        if (offset + 4u <= R) {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) vals[i] = row_in[offset + uint(i)];
+        } else {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                vals[i] = (offset + uint(i) < R) ? row_in[offset + uint(i)] : bf_neg_inf;
+            }
+        }
+        prevmax = maxval;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) maxval = (maxval < vals[i]) ? vals[i] : maxval;
+        const bfloat16_t decay = bfloat16_t(metal::fast::exp(float(bfloat16_t(float(prevmax) - float(maxval)))));
+        normalizer = bfloat16_t(float(normalizer) * float(decay));
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            const bfloat16_t ex = bfloat16_t(metal::fast::exp(float(bfloat16_t(float(vals[i]) - float(maxval)))));
+            normalizer = bfloat16_t(float(normalizer) + float(ex));
+        }
+    }
+
+    prevmax = maxval;
+    maxval = bfloat16_t(simd_max(float(maxval)));
+    normalizer = bfloat16_t(float(normalizer) * float(bfloat16_t(metal::fast::exp(float(bfloat16_t(float(prevmax) - float(maxval)))))));
+    normalizer = bfloat16_t(simd_sum(float(normalizer)));
+
+    prevmax = maxval;
+    if (lane == 0u) local_max[sgi] = maxval;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    maxval = bfloat16_t(simd_max(float(local_max[lane])));
+    normalizer = bfloat16_t(float(normalizer) * float(bfloat16_t(metal::fast::exp(float(bfloat16_t(float(prevmax) - float(maxval)))))));
+    if (lane == 0u) local_normalizer[sgi] = normalizer;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    normalizer = bfloat16_t(simd_sum(float(local_normalizer[lane])));
+    normalizer = bfloat16_t(1.0f / float(normalizer));
+
+    for (uint r = 0u; r < n_iters; ++r) {
+        const uint offset = r * chunk + lid * 4u;
+        if (offset + 4u <= R) {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                const bfloat16_t ex = bfloat16_t(metal::fast::exp(float(bfloat16_t(float(row_in[offset + uint(i)]) - float(maxval)))));
+                row_out[offset + uint(i)] = bfloat16_t(float(ex) * float(normalizer));
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                if (offset + uint(i) < R) {
+                    const bfloat16_t ex = bfloat16_t(metal::fast::exp(float(bfloat16_t(float(row_in[offset + uint(i)]) - float(maxval)))));
+                    row_out[offset + uint(i)] = bfloat16_t(float(ex) * float(normalizer));
+                }
+            }
+        }
+    }
+}
+
