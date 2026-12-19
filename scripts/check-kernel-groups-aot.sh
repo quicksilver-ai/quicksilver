@@ -65,13 +65,18 @@ if [ "${#KERNEL_SRCS[@]}" -eq 0 ]; then
 fi
 
 QKH_SRCS=()
-while IFS= read -r qfile; do
-    [ -n "$qfile" ] && QKH_SRCS+=("$qfile")
-done < <(find "${ROOT_DIR}/packages/groups/fusion/kernels" -type f -name '*.qkh.hpp' | sort)
-
-if [ "${#QKH_SRCS[@]}" -eq 0 ]; then
-    echo "ERROR: no .qkh.hpp fusion kernel headers found under packages/groups/fusion/kernels/" >&2
-    exit 1
+if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
+    if [ ! -d "${ROOT_DIR}/packages/groups/fusion/kernels" ]; then
+        echo "ERROR: packages/groups/fusion/kernels directory missing" >&2
+        exit 1
+    fi
+    while IFS= read -r qfile; do
+        [ -n "$qfile" ] && QKH_SRCS+=("$qfile")
+    done < <(find "${ROOT_DIR}/packages/groups/fusion/kernels" -type f -name '*.qkh.hpp' | sort)
+    if [ "${#QKH_SRCS[@]}" -eq 0 ]; then
+        echo "ERROR: no .qkh.hpp fusion kernel headers found under packages/groups/fusion/kernels/" >&2
+        exit 1
+    fi
 fi
 
 FUSION_GEN_SRCS=()
@@ -247,7 +252,7 @@ if [ "$MODE" = "metal" ]; then
     done
 
     qidx=0
-    for QSRC in "${QKH_SRCS[@]}"; do
+    for QSRC in ${QKH_SRCS[@]+"${QKH_SRCS[@]}"}; do
         qidx=$((qidx + 1))
         QTAG="qkh${qidx}_$(basename "$QSRC" .qkh.hpp)"
         MSTD="metal3.2"
@@ -303,7 +308,7 @@ elif [ "$MODE" = "zig-cuda" ]; then
     done
     qidx=0
     PORTABLE_QKH_COUNT=0
-    for QSRC in "${QKH_SRCS[@]}"; do
+    for QSRC in ${QKH_SRCS[@]+"${QKH_SRCS[@]}"}; do
         qidx=$((qidx + 1))
         QTAG="qkh${qidx}_$(basename "$QSRC" .qkh.hpp)"
         if is_metal_only_qkh "$QSRC"; then
@@ -316,7 +321,7 @@ elif [ "$MODE" = "zig-cuda" ]; then
         ALL_TAGS+=("$QTAG")
         PORTABLE_QKH_COUNT=$((PORTABLE_QKH_COUNT + 1))
     done
-    if [ "$PORTABLE_QKH_COUNT" -eq 0 ]; then
+    if [ "${#QKH_SRCS[@]}" -gt 0 ] && [ "$PORTABLE_QKH_COUNT" -eq 0 ]; then
         echo "ERROR: zero portable .qkh.hpp headers found for NVPTX AOT compilation" >&2
         exit 1
     fi
@@ -387,7 +392,7 @@ for KSRC in "${KERNEL_SRCS[@]}"; do
 done
 qidx=0
 PORTABLE_QKH_COUNT=0
-for QSRC in "${QKH_SRCS[@]}"; do
+for QSRC in ${QKH_SRCS[@]+"${QKH_SRCS[@]}"}; do
     qidx=$((qidx + 1))
     QTAG="qkh${qidx}_$(basename "$QSRC" .qkh.hpp)"
     if is_metal_only_qkh "$QSRC"; then
@@ -400,7 +405,7 @@ for QSRC in "${QKH_SRCS[@]}"; do
     ALL_TAGS+=("$QTAG")
     PORTABLE_QKH_COUNT=$((PORTABLE_QKH_COUNT + 1))
 done
-if [ "$PORTABLE_QKH_COUNT" -eq 0 ]; then
+if [ "${#QKH_SRCS[@]}" -gt 0 ] && [ "$PORTABLE_QKH_COUNT" -eq 0 ]; then
     echo "ERROR: zero portable .qkh.hpp headers found for CUDA/AMDGPU AOT compilation" >&2
     exit 1
 fi
