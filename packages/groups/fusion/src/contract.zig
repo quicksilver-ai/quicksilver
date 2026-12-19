@@ -175,6 +175,11 @@ pub const NodeRole = enum(u8) {
     prepass_reduce = 6,
     k_fold = 7,
     core_matmul = 8,
+    block_encoder = 9,
+    tee_store = 10,
+    indexed_gather = 11,
+    indexed_scatter = 12,
+    grouped_reduce = 13,
 
     pub fn fromInt(v: u8) ParseError!NodeRole {
         return std.enums.fromInt(NodeRole, v) orelse ParseError.UnknownEnumValue;
@@ -492,6 +497,7 @@ pub const IndexDomain = enum(u8) {
     group = 5,
     tile = 6,
     flat_param = 7,
+    indexed_list = 8,
 
     pub fn fromInt(v: u8) ParseError!IndexDomain {
         return std.enums.fromInt(IndexDomain, v) orelse ParseError.UnknownEnumValue;
@@ -506,6 +512,7 @@ pub const IndexDomainSet = struct {
     group: bool,
     tile: bool,
     flat_param: bool,
+    indexed_list: bool,
 
     pub fn contains(self: IndexDomainSet, d: IndexDomain) bool {
         return switch (d) {
@@ -516,6 +523,7 @@ pub const IndexDomainSet = struct {
             .group => self.group,
             .tile => self.tile,
             .flat_param => self.flat_param,
+            .indexed_list => self.indexed_list,
         };
     }
 };

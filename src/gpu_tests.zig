@@ -8608,3 +8608,424 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         }
     }
 }
+
+test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrepassRmsNorm, TeeStore/Horizontal, BoundsCheckedGatherScatter, and FMA GroupedCombine" {
+    const kg_fusion = @import("quickgroup_fusion");
+    const g = kg_fusion.graphs;
+    const fusion_gen = @import("qs_fusion_generated");
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // 1. X1: Declared SplitMix64 sign + single-owner FWHT-256 + served absmax scale (`inv = 1/sv`, qNaN on non-finite) + RNE int8 store.
+    {
+        const n_blocks: usize = 3; // blocks 0-1 finite; block 2 has +Inf to prove served non-finite qNaN scale policy.
+        const n: usize = n_blocks * 256;
+        const floor_s: f32 = 1e-6;
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x1_fwht256_quant_i8_metal_fn,
+            .msl_source = fusion_gen.x1_fwht256_quant_i8_metal_msl,
+            .math_mode = fusion_gen.x1_fwht256_quant_i8_metal_math_mode,
+        });
+        var bx = try qs.Buffer.alloc(ctx.dev, n * 2);
+        defer bx.deinit();
+        var bs = try qs.Buffer.alloc(ctx.dev, n_blocks * 4);
+        defer bs.deinit();
+        var bo = try qs.Buffer.alloc(ctx.dev, n);
+        defer bo.deinit();
+
+        const x_h = bx.sliceAs(u16, n).?;
+        var ref_f32: [2 * 256]f32 = undefined;
+        for (0..2 * 256) |i| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.25;
+            x_h[i] = qs.f32ToBf16(v);
+            ref_f32[i] = qs.bf16ToF32(x_h[i]);
+        }
+        // Block 2: finite elements except one +Inf (bf16 0x7F80) -> served policy must emit qNaN scale.
+        for (2 * 256..n) |i| x_h[i] = qs.f32ToBf16(1.0);
+        x_h[2 * 256 + 137] = 0x7F80;
+
+        var ref_ctx: kg_fusion.tree.CpuRefContext = .{
+            .trace = null,
+            .allocator = null,
+            .values = &ref_f32,
+            .aux = &.{},
+            .weights = &.{},
+            .rows = 2,
+            .cols = 256,
+            .math_order = .fast_lossless,
+        };
+        try kg_fusion.tree.runComposedCpuRef(g.graph_x1_fwht256_quant_i8, &ref_ctx);
+
+        // Zero output scale buffer before GPU launch to prove the kernel computes & writes `out_scales`.
+        const s_h = bs.sliceAs(f32, n_blocks).?;
+        for (s_h) |*sv_slot| sv_slot.* = 0.0;
+
+        const p: g.X1Fwht256QuantI8Params = .{ .total_elems = n, .floor_s = floor_s };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBuffer(bs.raw, 0, 0);
+        try enc.setBuffer(bx.raw, 0, 1);
+        try enc.setBuffer(bo.raw, 0, 2);
+        try enc.setValue(g.X1Fwht256QuantI8Params, &p, 3);
+        try enc.dispatchThreadgroups(.{ n_blocks, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // Check BOTH GPU-computed `out_scales` and served `inv = 1/sv`, `clamp(rint(v * inv), -127, 127)` bit-for-bit.
+        const o_h = bo.sliceAs(i8, n).?;
+        for (0..2) |b| {
+            var amax: f32 = 0.0;
+            for (0..256) |j| amax = @max(amax, @abs(ref_f32[b * 256 + j]));
+            const want_s: f32 = @max(amax / 127.0, floor_s);
+            const inv: f32 = 1.0 / want_s;
+            try std.testing.expectEqual(@as(u32, @bitCast(want_s)), @as(u32, @bitCast(s_h[b])));
+            for (0..256) |j| {
+                const scaled = ref_f32[b * 256 + j] * inv;
+                const lower = @floor(scaled);
+                const frac = scaled - lower;
+                const base_i: i32 = @intFromFloat(lower);
+                const rne_i: i32 = if (frac > 0.5 or (frac == 0.5 and (@mod(base_i, 2) != 0))) base_i + 1 else base_i;
+                const want_q: i8 = @intCast(std.math.clamp(rne_i, -127, 127));
+                try std.testing.expectEqual(want_q, o_h[b * 256 + j]);
+            }
+        }
+        // Block 2 non-finite row must produce qNaN scale (`0x7fc00000`).
+        try std.testing.expect(std.math.isNan(s_h[2]));
+    }
+
+    // 2. X2: O(row_len) 256-thread (8x32) warp-tree RMSNorm prepass on wide rows (4 rows x 2048 cols).
+    {
+        const rows: usize = 4;
+        const row_len: usize = 2048;
+        const eps: f32 = 1e-6;
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x2_row_prepass_rmsnorm_metal_fn,
+            .msl_source = fusion_gen.x2_row_prepass_rmsnorm_metal_msl,
+            .math_mode = fusion_gen.x2_row_prepass_rmsnorm_metal_math_mode,
+        });
+        var bx = try qs.Buffer.alloc(ctx.dev, rows * row_len * 2);
+        defer bx.deinit();
+        var bw = try qs.Buffer.alloc(ctx.dev, row_len * 2);
+        defer bw.deinit();
+        var bo = try qs.Buffer.alloc(ctx.dev, rows * row_len * 2);
+        defer bo.deinit();
+
+        const x_h = bx.sliceAs(u16, rows * row_len).?;
+        const w_h = bw.sliceAs(u16, row_len).?;
+        for (0..row_len) |c| w_h[c] = qs.f32ToBf16(0.5 + @as(f32, @floatFromInt(c % 17)) * 0.0625);
+        for (0..rows) |r| {
+            for (0..row_len) |c| {
+                const v = @as(f32, @floatFromInt(@as(i32, @intCast((r * 131 + c * 7) % 63)) - 31)) * 0.125;
+                x_h[r * row_len + c] = qs.f32ToBf16(v);
+            }
+        }
+
+        const p: g.X2RowPrepassRmsNormParams = .{ .num_rows = rows, .row_len = row_len, .rms_eps = eps };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBuffer(bx.raw, 0, 0);
+        try enc.setBuffer(bw.raw, 0, 1);
+        try enc.setBuffer(bo.raw, 0, 2);
+        try enc.setValue(g.X2RowPrepassRmsNormParams, &p, 3);
+        try enc.dispatchThreadgroups(.{ rows, 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // Exact 8x32 XOR-butterfly tree reduction reference matching GPU threadgroup order.
+        // Note: inputs are normal-range bf16 values; Metal GPU float32 arithmetic flushes subnormals to zero (FTZ).
+        const out_h = bo.sliceAs(u16, rows * row_len).?;
+        for (0..rows) |r| {
+            var lane_ss: [256]f32 = @splat(0.0);
+            for (0..256) |tid| {
+                var s: f32 = 0.0;
+                var c: usize = tid;
+                while (c < row_len) : (c += 256) {
+                    const xv = qs.bf16ToF32(x_h[r * row_len + c]);
+                    s += xv * xv;
+                }
+                lane_ss[tid] = s;
+            }
+            var warp_ss: [8]f32 = undefined;
+            for (0..8) |sg| {
+                var wv: [32]f32 = undefined;
+                for (0..32) |l| wv[l] = lane_ss[sg * 32 + l];
+                for ([_]usize{ 16, 8, 4, 2, 1 }) |mask| {
+                    var nxt: [32]f32 = undefined;
+                    for (0..32) |l| nxt[l] = wv[l] + wv[l ^ mask];
+                    wv = nxt;
+                }
+                warp_ss[sg] = wv[0];
+            }
+            var top: [32]f32 = @splat(0.0);
+            for (0..8) |sg| top[sg] = warp_ss[sg];
+            for ([_]usize{ 16, 8, 4, 2, 1 }) |mask| {
+                var nxt: [32]f32 = undefined;
+                for (0..32) |l| nxt[l] = top[l] + top[l ^ mask];
+                top = nxt;
+            }
+            const inv_rms: f32 = 1.0 / @sqrt(top[0] / @as(f32, @floatFromInt(row_len)) + eps);
+            for (0..row_len) |c| {
+                const want = qs.f32ToBf16((qs.bf16ToF32(x_h[r * row_len + c]) * inv_rms) * qs.bf16ToF32(w_h[c]));
+                try std.testing.expectEqual(want, out_h[r * row_len + c]);
+            }
+        }
+    }
+
+    // 3. X3 part 1: Multi-output TeeStore writes both `out_primary` and `out_secondary` bit-exact.
+    {
+        const n: usize = 64;
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x3_tee_store_metal_fn,
+            .msl_source = fusion_gen.x3_tee_store_metal_msl,
+            .math_mode = fusion_gen.x3_tee_store_metal_math_mode,
+        });
+        var bx = try qs.Buffer.alloc(ctx.dev, n * 2);
+        defer bx.deinit();
+        var bo1 = try qs.Buffer.alloc(ctx.dev, n * 2);
+        defer bo1.deinit();
+        var bo2 = try qs.Buffer.alloc(ctx.dev, n * 2);
+        defer bo2.deinit();
+
+        const x_h = bx.sliceAs(u16, n).?;
+        for (0..n) |i| x_h[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i)) * 0.5 - 8.0);
+        const p: g.X3TeeStoreParams = .{ .total_elems = n, .scale = 1.5 };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBuffer(bx.raw, 0, 0);
+        try enc.setBuffer(bo1.raw, 0, 1);
+        try enc.setBuffer(bo2.raw, 0, 2);
+        try enc.setValue(g.X3TeeStoreParams, &p, 3);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const o1 = bo1.sliceAs(u16, n).?;
+        const o2 = bo2.sliceAs(u16, n).?;
+        for (0..n) |i| {
+            const want = qs.f32ToBf16(qs.bf16ToF32(x_h[i]) * 1.5);
+            try std.testing.expectEqual(want, o1[i]);
+            try std.testing.expectEqual(want, o2[i]);
+        }
+    }
+
+    // 4. X3 part 2: Horizontal sibling fusion — 1 launch, 2 disjoint runtime-partitioned TG branches sharing `x_in`.
+    // Exercises sub-TG (n=1, 63), single-TG (n=64), partial multi-TG (n=65), and multi-TG (n=128) with sentinel prefill.
+    {
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x3_horizontal_sibling_metal_fn,
+            .msl_source = fusion_gen.x3_horizontal_sibling_metal_msl,
+            .math_mode = fusion_gen.x3_horizontal_sibling_metal_math_mode,
+        });
+        const sentinel: u16 = qs.f32ToBf16(123.0);
+        for ([_]usize{ 1, 63, 64, 65, 128 }) |n| {
+            var bx = try qs.Buffer.alloc(ctx.dev, n * 2);
+            defer bx.deinit();
+            var b_scaled = try qs.Buffer.alloc(ctx.dev, n * 2);
+            defer b_scaled.deinit();
+            var b_p1 = try qs.Buffer.alloc(ctx.dev, n * 2);
+            defer b_p1.deinit();
+            var b_p2 = try qs.Buffer.alloc(ctx.dev, n * 2);
+            defer b_p2.deinit();
+
+            const x_h = bx.sliceAs(u16, n).?;
+            const o_sc = b_scaled.sliceAs(u16, n).?;
+            const o_p1 = b_p1.sliceAs(u16, n).?;
+            const o_p2 = b_p2.sliceAs(u16, n).?;
+            for (0..n) |i| {
+                x_h[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i)) * 0.25 - 4.0);
+                o_sc[i] = sentinel;
+                o_p1[i] = sentinel;
+                o_p2[i] = sentinel;
+            }
+            const p: g.X3HorizontalSiblingParams = .{ .total_elems = @intCast(n), .scale = 2.0 };
+            const grid_x = g.x3HorizontalSiblingGridX(@intCast(n), 64);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pso);
+            try enc.setBuffer(bx.raw, 0, 0);
+            try enc.setBuffer(b_scaled.raw, 0, 1);
+            try enc.setBuffer(b_p1.raw, 0, 2);
+            try enc.setBuffer(b_p2.raw, 0, 3);
+            try enc.setValue(g.X3HorizontalSiblingParams, &p, 4);
+            try enc.dispatchThreadgroups(.{ grid_x, 1, 1 }, .{ 64, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            for (0..n) |i| {
+                try std.testing.expectEqual(qs.f32ToBf16(qs.bf16ToF32(x_h[i]) * 2.0), o_sc[i]);
+                try std.testing.expectEqual(x_h[i], o_p1[i]);
+                try std.testing.expectEqual(x_h[i], o_p2[i]);
+            }
+        }
+    }
+
+    // 5. X4: Bounds-checked IndexedGather + IndexedScatter (in-bounds permutation + exact boundary == table_len + negative OOB safety).
+    {
+        const n: usize = 64;
+        const sentinel: u16 = qs.f32ToBf16(99.0);
+        const guard_src_val: u16 = qs.f32ToBf16(77.0);
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x4_indexed_gather_scatter_metal_fn,
+            .msl_source = fusion_gen.x4_indexed_gather_scatter_metal_msl,
+            .math_mode = fusion_gen.x4_indexed_gather_scatter_metal_math_mode,
+        });
+        // Allocate 1 extra guard element past `n` in both `b_src` and `b_dst` so an off-by-one `<=`
+        // boundary bug at index == table_len is caught deterministically without relying on unmapped memory.
+        var b_src = try qs.Buffer.alloc(ctx.dev, (n + 1) * 2);
+        defer b_src.deinit();
+        var b_gidx = try qs.Buffer.alloc(ctx.dev, n * 4);
+        defer b_gidx.deinit();
+        var b_sidx = try qs.Buffer.alloc(ctx.dev, n * 4);
+        defer b_sidx.deinit();
+        var b_dst = try qs.Buffer.alloc(ctx.dev, (n + 1) * 2);
+        defer b_dst.deinit();
+
+        const src_h = b_src.sliceAs(u16, n + 1).?;
+        const gidx_h = b_gidx.sliceAs(i32, n).?;
+        const sidx_h = b_sidx.sliceAs(i32, n).?;
+        const dst_h = b_dst.sliceAs(u16, n + 1).?;
+        for (0..n) |i| {
+            src_h[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i)) + 1.0);
+            gidx_h[i] = @intCast((i * 7 + 3) % n);
+            sidx_h[i] = @intCast(n - 1 - i);
+            dst_h[i] = sentinel;
+        }
+        src_h[n] = guard_src_val;
+        dst_h[n] = sentinel;
+        // Inject exact boundary (== table_len) & negative OOB cases:
+        // - i = 63 normally scatters to dst[0]; make sidx[63] = -1 so dst[0] MUST remain `sentinel`!
+        sidx_h[63] = -1;
+        // - i = 62 normally scatters to dst[1]; make sidx[62] = n (exact == dst_table_len) so dst[1] AND guard dst[n] MUST remain `sentinel`!
+        sidx_h[62] = @intCast(n);
+        // - i = 0 scatters to dst[63]; make gidx[0] = -5 (negative gather) -> dst[63] MUST be 0.0!
+        gidx_h[0] = -5;
+        // - i = 1 scatters to dst[62]; make gidx[1] = n (exact == src_table_len; guard src[n] = 77.0) -> dst[62] MUST be 0.0!
+        gidx_h[1] = @intCast(n);
+
+        const p: g.X4IndexedGatherScatterParams = .{
+            .total_elems = n,
+            .src_table_len = n,
+            .dst_table_len = n,
+        };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBuffer(b_src.raw, 0, 0);
+        try enc.setBuffer(b_gidx.raw, 0, 1);
+        try enc.setBuffer(b_sidx.raw, 0, 2);
+        try enc.setBuffer(b_dst.raw, 0, 3);
+        try enc.setValue(g.X4IndexedGatherScatterParams, &p, 4);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(sentinel, dst_h[0]);
+        try std.testing.expectEqual(sentinel, dst_h[1]);
+        try std.testing.expectEqual(sentinel, dst_h[n]);
+        try std.testing.expectEqual(qs.f32ToBf16(0.0), dst_h[63]);
+        try std.testing.expectEqual(qs.f32ToBf16(0.0), dst_h[62]);
+        for (2..62) |i| {
+            const want = src_h[@intCast(gidx_h[i])];
+            try std.testing.expectEqual(want, dst_h[@intCast(sidx_h[i])]);
+        }
+    }
+
+    // 6. X5: GroupedWeightedCombineBf16 — 0-ULP bit-exact vs CPU FMA AND live production `ext.llm.combine`.
+    {
+        const rows: usize = 4;
+        const k_groups: usize = 8;
+        const hidden: usize = 256;
+        const total_out: usize = rows * hidden;
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x5_grouped_combine_metal_fn,
+            .msl_source = fusion_gen.x5_grouped_combine_metal_msl,
+            .math_mode = fusion_gen.x5_grouped_combine_metal_math_mode,
+        });
+        var b_gin = try qs.Buffer.alloc(ctx.dev, rows * k_groups * hidden * 2);
+        defer b_gin.deinit();
+        var b_gw = try qs.Buffer.alloc(ctx.dev, rows * k_groups * 4);
+        defer b_gw.deinit();
+        var b_out = try qs.Buffer.alloc(ctx.dev, total_out * 2);
+        defer b_out.deinit();
+
+        const gin_h = b_gin.sliceAs(u16, rows * k_groups * hidden).?;
+        const gw_h = b_gw.sliceAs(f32, rows * k_groups).?;
+        for (0..rows) |r| {
+            for (0..k_groups) |gr| {
+                gw_h[r * k_groups + gr] = 0.07 * @as(f32, @floatFromInt(gr + 1 + r));
+                for (0..hidden) |c| {
+                    gin_h[(r * k_groups + gr) * hidden + c] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((r * 17 + gr * 11 + c * 3) % 41)) - 20)) * 0.125);
+                }
+            }
+        }
+        const p: g.X5GroupedCombineParams = .{
+            .num_rows = rows,
+            .hidden_dim = hidden,
+            .num_groups = k_groups,
+        };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBuffer(b_gin.raw, 0, 0);
+        try enc.setBuffer(b_gw.raw, 0, 1);
+        try enc.setBuffer(b_out.raw, 0, 2);
+        try enc.setValue(g.X5GroupedCombineParams, &p, 3);
+        try enc.dispatchThreadgroups(.{ (total_out + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        var arena_p = try qs.Arena.init(ctx.dev, 256 * 1024);
+        defer arena_p.deinit();
+        const t_in = try arena_p.allocTensor(&.{ @intCast(rows), @intCast(k_groups), @intCast(hidden) }, .bfloat16);
+        const t_w = try arena_p.allocTensor(&.{ @intCast(rows), @intCast(k_groups) }, .float32);
+        const t_prod = try arena_p.allocTensor(&.{ @intCast(rows), @intCast(hidden) }, .bfloat16);
+        @memcpy(t_in.hostSlice(u16).?, gin_h);
+        @memcpy(t_w.hostSlice(f32).?, gw_h);
+        var cb_p = try ctx.beginCommandBuffer(true);
+        var enc_p = try cb_p.beginCompute();
+        try qs.ext.llm.dispatchCombine(ctx.dev, &ctx.pipelines, &enc_p, t_in, t_w, t_prod);
+        enc_p.end();
+        _ = try cb_p.commitAndWait();
+
+        const out_h = b_out.sliceAs(u16, total_out).?;
+        const prod_h = t_prod.hostSlice(u16).?;
+        for (0..rows) |r| {
+            for (0..hidden) |c| {
+                var acc: f32 = 0.0;
+                for (0..k_groups) |gr| {
+                    acc = @mulAdd(f32, qs.bf16ToF32(gin_h[(r * k_groups + gr) * hidden + c]), gw_h[r * k_groups + gr], acc);
+                }
+                const want = qs.f32ToBf16(acc);
+                try std.testing.expectEqual(want, out_h[r * hidden + c]);
+                try std.testing.expectEqual(prod_h[r * hidden + c], out_h[r * hidden + c]);
+            }
+        }
+
+        // Empty-shape safety: hidden_dim == 0 and num_rows == 0 must early-return without touching output.
+        const empty_sentinel: u16 = qs.f32ToBf16(-77.0);
+        for ([_]g.X5GroupedCombineParams{
+            .{ .num_rows = 4, .hidden_dim = 0, .num_groups = k_groups },
+            .{ .num_rows = 0, .hidden_dim = 16, .num_groups = k_groups },
+        }) |empty_p| {
+            @memset(out_h, empty_sentinel);
+            var cb_e = try ctx.beginCommandBuffer(true);
+            var enc_e = try cb_e.beginCompute();
+            enc_e.setPipeline(pso);
+            try enc_e.setBuffer(b_gin.raw, 0, 0);
+            try enc_e.setBuffer(b_gw.raw, 0, 1);
+            try enc_e.setBuffer(b_out.raw, 0, 2);
+            try enc_e.setValue(g.X5GroupedCombineParams, &empty_p, 3);
+            try enc_e.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+            enc_e.end();
+            _ = try cb_e.commitAndWait();
+            for (out_h) |v| try std.testing.expectEqual(empty_sentinel, v);
+        }
+    }
+}

@@ -41,6 +41,24 @@ pub const KernelNode = struct {
     impls: c.BackendImpls,
     prologue: ?*const KernelNode,
     epilogue: ?*const KernelNode,
+
+    pub fn init(
+        id: []const u8,
+        contract: c.NodeContract,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        pro: ?*const KernelNode,
+        epi: ?*const KernelNode,
+    ) KernelNode {
+        return .{
+            .id = id,
+            .contract = contract,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .prologue = pro,
+            .epilogue = epi,
+        };
+    }
 };
 
 /// Named slots on a GEMV/Matmul core (zero positional swapping, zero defaults).
@@ -70,6 +88,26 @@ pub const GemvCore = struct {
     impls: c.BackendImpls,
     slots: GemvSlots,
     slot_contracts: GemvSlotContracts,
+
+    pub fn init(
+        id: []const u8,
+        contract: c.NodeContract,
+        operand_constraints: c.OperandConstraints,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        gemv_slots: GemvSlots,
+        gemv_slot_contracts: GemvSlotContracts,
+    ) GemvCore {
+        return .{
+            .id = id,
+            .contract = contract,
+            .operand_constraints = operand_constraints,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .slots = gemv_slots,
+            .slot_contracts = gemv_slot_contracts,
+        };
+    }
 };
 
 /// Named slots on a Map core (standalone decode = `MapCore{ .in = LoaderTree, .store = Store }`).
@@ -93,6 +131,51 @@ pub const MapCore = struct {
     impls: c.BackendImpls,
     slots: MapSlots,
     slot_contracts: MapSlotContracts,
+
+    pub fn init(
+        id: []const u8,
+        contract: c.NodeContract,
+        operand_constraints: c.OperandConstraints,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        map_slots: MapSlots,
+        map_slot_contracts: MapSlotContracts,
+    ) MapCore {
+        return .{
+            .id = id,
+            .contract = contract,
+            .operand_constraints = operand_constraints,
+            .smem_bytes = 0,
+            .minimal_metal_attrs = false,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .slots = map_slots,
+            .slot_contracts = map_slot_contracts,
+        };
+    }
+
+    pub fn initMinimalMetal(
+        id: []const u8,
+        contract: c.NodeContract,
+        operand_constraints: c.OperandConstraints,
+        smem_bytes: u32,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        map_slots: MapSlots,
+        map_slot_contracts: MapSlotContracts,
+    ) MapCore {
+        return .{
+            .id = id,
+            .contract = contract,
+            .operand_constraints = operand_constraints,
+            .smem_bytes = smem_bytes,
+            .minimal_metal_attrs = true,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .slots = map_slots,
+            .slot_contracts = map_slot_contracts,
+        };
+    }
 };
 
 /// Named slots on a RoPE core (e.g. `RoPE(.epilogue = AppendKV)`).
@@ -486,15 +569,34 @@ pub const TwoStage = struct {
     partials: PartialsLayout,
 };
 
-/// KernelGroup graph wrapper (`single` root or `two_stage` X7 split-K/two-stage composite).
+pub const MAX_HORIZONTAL_BRANCHES: usize = 8;
+
+/// Single sibling branch inside an X3 `Horizontal` composite (zero defaults).
+/// Each branch owns a strictly disjoint `[tg_offset, tg_offset + tg_count)` threadgroup slice.
+pub const HorizontalBranch = struct {
+    tg_offset: u32,
+    tg_count: u32,
+    root: Root,
+};
+
+/// X3 Horizontal sibling composite: one fused launch partitioning threadgroups across
+/// 2..=MAX_HORIZONTAL_BRANCHES independent sibling roots sharing read-only inputs.
+pub const Horizontal = struct {
+    id: []const u8,
+    branches: []const HorizontalBranch,
+};
+
+/// KernelGroup graph wrapper (`single` root, `two_stage` X7 composite, or `horizontal` X3 sibling composite).
 pub const Graph = union(enum) {
     single: Root,
     two_stage: TwoStage,
+    horizontal: Horizontal,
 
     pub fn id(self: Graph) []const u8 {
         return switch (self) {
             .single => |r| r.id(),
             .two_stage => |ts| ts.id,
+            .horizontal => |h| h.id,
         };
     }
 
@@ -502,6 +604,7 @@ pub const Graph = union(enum) {
         return switch (self) {
             .single => 1,
             .two_stage => 2,
+            .horizontal => 1,
         };
     }
 };
@@ -552,13 +655,31 @@ pub const AvailabilityResult = union(enum) {
 
 fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind) bool {
     return switch (slot) {
-        .weight, .map_in => (role == .source_loader and in_arity == 0) or (role == .hook_prologue and in_arity == 1),
-        .act => role == .hook_prologue and in_arity == 1,
+        .weight, .map_in => (role == .source_loader and in_arity == 0) or
+            (role == .hook_prologue and in_arity == 1) or
+            (role == .block_encoder and in_arity == 1) or
+            (role == .indexed_gather and (in_arity == 0 or in_arity == 1)),
+        .act => (role == .hook_prologue and in_arity == 1) or
+            (role == .block_encoder and in_arity == 1) or
+            (role == .indexed_gather and in_arity == 1),
         .act_prepass => role == .prepass_reduce and in_arity == 1,
         .k_fold => role == .k_fold and in_arity == 1,
-        .store, .rope_epilogue => role == .hook_epilogue and in_arity == 1,
-        .prologue_chain => (role == .source_loader and in_arity == 0) or (role == .hook_prologue and in_arity == 1),
-        .epilogue_chain => role == .hook_epilogue and in_arity == 1,
+        .store, .rope_epilogue => (role == .hook_epilogue and in_arity == 1) or
+            (role == .block_encoder and in_arity == 1) or
+            (role == .prepass_reduce and in_arity == 1) or
+            (role == .tee_store and in_arity == 1) or
+            (role == .indexed_scatter and in_arity == 1) or
+            (role == .grouped_reduce and in_arity == 1),
+        .prologue_chain => (role == .source_loader and in_arity == 0) or
+            (role == .hook_prologue and in_arity == 1) or
+            (role == .block_encoder and in_arity == 1) or
+            (role == .indexed_gather and (in_arity == 0 or in_arity == 1)),
+        .epilogue_chain => (role == .hook_epilogue and in_arity == 1) or
+            (role == .block_encoder and in_arity == 1) or
+            (role == .prepass_reduce and in_arity == 1) or
+            (role == .tee_store and in_arity == 1) or
+            (role == .indexed_scatter and in_arity == 1) or
+            (role == .grouped_reduce and in_arity == 1),
         .root_core => false,
     };
 }
@@ -814,8 +935,59 @@ fn checkNodeSelf(
             .reason = "cpp_symbol must be a valid unreserved C++ identifier",
         };
     }
-    if (nc.out_arity != 1) {
-        return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule1_role_and_arity, .reason = "Phase 1 nodes must declare out_arity == 1" };
+    if (nc.role == .tee_store) {
+        if (nc.out_arity != 2) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule1_role_and_arity, .reason = "tee_store (X3) must declare out_arity == 2" };
+        }
+        var written_bufs: u8 = 0;
+        for (nc.operands) |op| {
+            if (op.spec.role().isWritten()) written_bufs += 1;
+        }
+        if (written_bufs < nc.out_arity) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "tee_store (X3) must declare at least out_arity writable output buffers" };
+        }
+    } else if (nc.out_arity != 1) {
+        return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule1_role_and_arity, .reason = "non-tee_store nodes must declare out_arity == 1" };
+    }
+    if (nc.role == .block_encoder) {
+        if (nc.granularity != .block_1d or nc.block_k != 256) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule2_granularity_and_tile, .reason = "block_encoder (X1) requires granularity == .block_1d and block_k == 256" };
+        }
+    }
+    if (nc.role == .prepass_reduce) {
+        if (nc.granularity != .row_segment) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule2_granularity_and_tile, .reason = "prepass_reduce (X2) requires granularity == .row_segment" };
+        }
+    }
+    if (nc.role == .indexed_gather or nc.role == .indexed_scatter) {
+        var has_idx_list = false;
+        for (nc.operands) |op| {
+            if (op.spec == .buffer_ro) {
+                const buf = op.spec.buffer_ro;
+                if (buf.index_domain == .indexed_list and buf.value_type.eql(.{ .dtype = .int32 })) {
+                    has_idx_list = true;
+                    break;
+                }
+            }
+        }
+        if (!has_idx_list) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "indexed_gather/indexed_scatter (X4) requires a read-only i32 buffer with index_domain == .indexed_list" };
+        }
+    }
+    if (nc.role == .grouped_reduce) {
+        if (!nc.needs_context.group_idx) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule4_context_availability, .reason = "grouped_reduce (X5) must require needs_context.group_idx" };
+        }
+        var has_group_weights = false;
+        for (nc.operands) |op| {
+            if (op.spec == .buffer_ro and op.spec.buffer_ro.index_domain == .group) {
+                has_group_weights = true;
+                break;
+            }
+        }
+        if (!has_group_weights) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "grouped_reduce (X5) requires a read-only buffer operand with index_domain == .group" };
+        }
     }
     if (nc.supported_tiles.len == 0) {
         return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule2_granularity_and_tile, .reason = "empty supported_tiles" };
@@ -911,6 +1083,15 @@ pub fn validateEdge(
     }
 
     // Rule 4: context availability (`child.needs_context <= slot.available_context`).
+    if (nc.role == .prepass_reduce and !nc.needs_context.row_len) {
+        return .{
+            .parent = parent_id,
+            .child = child.id,
+            .slot = slot_kind,
+            .rule = .rule4_context_availability,
+            .reason = "prepass_reduce (X2) must require needs_context.row_len",
+        };
+    }
     if (!nc.needs_context.isSubsetOf(slot.available_context)) {
         return .{
             .parent = parent_id,
@@ -1408,6 +1589,172 @@ pub fn validateGraph(
                 .stage_count = 2,
             } };
         },
+        .horizontal => |h| blk: {
+            if (!c.isValidCppIdent(h.id)) {
+                break :blk .{ .err = .{
+                    .parent = h.id,
+                    .child = h.id,
+                    .slot = .root_core,
+                    .rule = .rule1_role_and_arity,
+                    .reason = "horizontal id must be a valid unreserved C++ identifier",
+                } };
+            }
+            if (h.branches.len < 2 or h.branches.len > MAX_HORIZONTAL_BRANCHES) {
+                break :blk .{ .err = .{
+                    .parent = h.id,
+                    .child = h.id,
+                    .slot = .root_core,
+                    .rule = .rule1_role_and_arity,
+                    .reason = "horizontal graph (X3) must declare 2..=MAX_HORIZONTAL_BRANCHES sibling branches",
+                } };
+            }
+
+            const SeenBuf = struct {
+                name: []const u8,
+                is_written: bool,
+                value_type: c.ValueType,
+                addr_space: c.AddrSpace,
+            };
+            const HorizBufCollector = struct {
+                seen: *[MAX_GRAPH_TRACKED_ITEMS]SeenBuf,
+                count: *usize,
+                parent_id: []const u8,
+                branch_id: []const u8,
+                fail: ?ValidationFailure = null,
+
+                fn addOps(self: *@This(), ops: []const c.OperandDecl) void {
+                    if (self.fail != null) return;
+                    for (ops) |op| {
+                        const buf = op.spec.buffer() orelse continue;
+                        const is_written = op.spec.role().isWritten();
+                        for (self.seen[0..self.count.*]) |prev| {
+                            if (std.mem.eql(u8, prev.name, op.name)) {
+                                // Sibling branches may share identical read-only inputs; writable aliasing is refused.
+                                if (prev.is_written or is_written) {
+                                    self.fail = .{
+                                        .parent = self.parent_id,
+                                        .child = self.branch_id,
+                                        .slot = .root_core,
+                                        .rule = .rule5_operands_and_bindings,
+                                        .reason = "horizontal sibling branches cannot share writable buffer operand",
+                                    };
+                                    return;
+                                }
+                                if (!prev.value_type.eql(buf.value_type) or prev.addr_space != buf.addr_space) {
+                                    self.fail = .{
+                                        .parent = self.parent_id,
+                                        .child = self.branch_id,
+                                        .slot = .root_core,
+                                        .rule = .rule5_operands_and_bindings,
+                                        .reason = "horizontal shared read-only buffer operand has mismatched ValueType or AddrSpace",
+                                    };
+                                    return;
+                                }
+                                return;
+                            }
+                        }
+                        if (self.count.* >= MAX_GRAPH_TRACKED_ITEMS) {
+                            self.fail = .{
+                                .parent = self.parent_id,
+                                .child = self.branch_id,
+                                .slot = .root_core,
+                                .rule = .rule5_operands_and_bindings,
+                                .reason = "horizontal combined buffer operands exceed tracking limit",
+                            };
+                            return;
+                        }
+                        self.seen[self.count.*] = .{
+                            .name = op.name,
+                            .is_written = is_written,
+                            .value_type = buf.value_type,
+                            .addr_space = buf.addr_space,
+                        };
+                        self.count.* += 1;
+                    }
+                }
+
+                pub fn onRoot(self: *@This(), r: Root) void {
+                    self.addOps(r.contract().operands);
+                }
+                pub fn onNodeInOrder(self: *@This(), info: WalkNodeInfo) void {
+                    self.addOps(info.node.contract.operands);
+                }
+            };
+
+            var seen_bufs: [MAX_GRAPH_TRACKED_ITEMS]SeenBuf = undefined;
+            var seen_buf_count: usize = 0;
+            var total_nodes: usize = 0;
+            var avail: c.BackendMask = .{ .metal = true, .cuda = true, .hip = true, .rdna4_hsa = true };
+
+            for (h.branches, 0..) |br, bi| {
+                if (br.tg_count == 0) {
+                    break :blk .{ .err = .{
+                        .parent = h.id,
+                        .child = br.root.id(),
+                        .slot = .root_core,
+                        .rule = .rule2_granularity_and_tile,
+                        .reason = "horizontal branch tg_count must be > 0",
+                    } };
+                }
+                const br_end: u64 = @as(u64, br.tg_offset) + @as(u64, br.tg_count);
+                for (h.branches[0..bi]) |prev| {
+                    if (std.mem.eql(u8, prev.root.id(), br.root.id())) {
+                        break :blk .{ .err = .{
+                            .parent = h.id,
+                            .child = br.root.id(),
+                            .slot = .root_core,
+                            .rule = .rule1_role_and_arity,
+                            .reason = "horizontal branch root ids must be distinct",
+                        } };
+                    }
+                    const prev_end: u64 = @as(u64, prev.tg_offset) + @as(u64, prev.tg_count);
+                    const overlaps = (@as(u64, br.tg_offset) < prev_end) and (@as(u64, prev.tg_offset) < br_end);
+                    if (overlaps) {
+                        break :blk .{ .err = .{
+                            .parent = h.id,
+                            .child = br.root.id(),
+                            .slot = .root_core,
+                            .rule = .rule2_granularity_and_tile,
+                            .reason = "horizontal branch [tg_offset, tg_offset + tg_count) partitions must be disjoint",
+                        } };
+                    }
+                }
+
+                const res = switch (validateRoot(br.root, order, backend_limit)) {
+                    .ok => |v| v,
+                    .err => |e| break :blk .{ .err = e },
+                };
+                total_nodes += res.node_count;
+                avail = avail.intersect(res.available_backends);
+
+                var collector: HorizBufCollector = .{
+                    .seen = &seen_bufs,
+                    .count = &seen_buf_count,
+                    .parent_id = h.id,
+                    .branch_id = br.root.id(),
+                };
+                walk(br.root, &collector);
+                if (collector.fail) |f| break :blk .{ .err = f };
+            }
+
+            const total_bindings = seen_buf_count + 1;
+            if (total_bindings > c.maxBufferBindings(backend_limit)) {
+                break :blk .{ .err = .{
+                    .parent = h.id,
+                    .child = h.id,
+                    .slot = .root_core,
+                    .rule = .rule5_operands_and_bindings,
+                    .reason = "horizontal combined buffer bindings (including Params) exceed backend limit",
+                } };
+            }
+
+            break :blk .{ .ok = .{
+                .node_count = total_nodes,
+                .buffer_count = total_bindings,
+                .available_backends = avail,
+                .stage_count = 1,
+            } };
+        },
     };
 }
 
@@ -1495,6 +1842,14 @@ pub fn checkBackendAvailability(graph: Graph, backend: c.BackendKind) Availabili
             walk(ts.stage2, &v2);
             break :blk if (v2.missing) |m| .{ .missing = m } else .ok;
         },
+        .horizontal => |h| blk: {
+            for (h.branches) |br| {
+                var v: AvailabilityVisitor = .{ .graph_id = h.id, .backend = backend, .missing = null };
+                walk(br.root, &v);
+                if (v.missing) |m| break :blk .{ .missing = m };
+            }
+            break :blk .ok;
+        },
     };
 }
 
@@ -1526,6 +1881,12 @@ pub fn runComposedCpuRef(graph: Graph, ctx: *CpuRefContext) anyerror!void {
             try walk(ts.stage1, &v1);
             var v2: CpuRefVisitor = .{ .ctx = ctx };
             try walk(ts.stage2, &v2);
+        },
+        .horizontal => |h| {
+            for (h.branches) |br| {
+                var v: CpuRefVisitor = .{ .ctx = ctx };
+                try walk(br.root, &v);
+            }
         },
     }
 }

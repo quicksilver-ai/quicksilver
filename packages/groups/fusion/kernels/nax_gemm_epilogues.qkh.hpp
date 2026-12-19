@@ -242,46 +242,6 @@ struct NaxSwigluFwhtQuantStore {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    static QS_DEVICE QS_FORCEINLINE qs_u32 splitmix_sign_mask8(size_t k0) {
-        qs_u32 mask = 0u;
-#pragma clang loop unroll(full)
-        for (qs_u32 r = 0u; r < 8u; ++r) {
-            qs_u64 z = (qs_u64)(k0 + (size_t)r) + 0x9E3779B97F4A7C15ul;
-            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
-            z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
-            z = z ^ (z >> 31);
-            if ((z & 1ul) != 0ul) mask |= (1u << r);
-        }
-        return mask;
-    }
-
-    static QS_DEVICE QS_FORCEINLINE void fwht256_in_reg(thread float (&v)[8], qs_u32 lane) {
-#pragma clang loop unroll(full)
-        for (int bit = 1; bit < 256; bit <<= 1) {
-            if (bit < 8) {
-#pragma clang loop unroll(full)
-                for (int r = 0; r < 8; ++r) {
-                    if ((r & bit) == 0) {
-                        const float p = v[r];
-                        const float q2 = v[r + bit];
-                        v[r] = p + q2;
-                        v[r + bit] = p - q2;
-                    }
-                }
-            } else {
-                const ushort lb = ushort(bit / 8);
-#pragma clang loop unroll(full)
-                for (int r = 0; r < 8; ++r) {
-                    const float o = simd_shuffle_xor(v[r], lb);
-                    v[r] = ((lane & (qs_u32)lb) != 0u) ? (o - v[r]) : (v[r] + o);
-                }
-            }
-        }
-        const float inv_s256 = as_type<float>(0x3D800000u);
-#pragma clang loop unroll(full)
-        for (int r = 0; r < 8; ++r) v[r] *= inv_s256;
-    }
-
     template <qs_u32 BM, qs_u32 NSG, qs_u32 CAP, typename C0, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void store_paired_tile(
         thread C0& c0,
@@ -347,31 +307,26 @@ struct NaxSwigluFwhtQuantStore {
             const int row = OT_ROWS * h + lr;
             if (row < tile_rows) {
                 const int k0 = n_base + (int)lane * 8;
-                const qs_u32 smask = splitmix_sign_mask8((size_t)k0);
+                const qs_u32 smask = qs_fwht::splitmix_sign_mask8((qs_u64)(size_t)k0);
                 float v[8];
 #pragma clang loop unroll(full)
                 for (int r = 0; r < 8; ++r) {
                     const float raw = ot[lr * 256 + r * 32 + (int)lane];
                     v[r] = (((smask >> (qs_u32)r) & 1u) != 0u) ? -raw : raw;
                 }
-                fwht256_in_reg(v, lane);
-                float t = 0.0f;
-#pragma clang loop unroll(full)
-                for (int r = 0; r < 8; ++r) t = metal::max(t, metal::abs(v[r]));
-                const float a = simd_max(t);
-                const float sv = hover ? qnan : metal::max(metal::precise::divide(a, 127.0f), floor_s);
-                const float inv = metal::precise::divide(1.0f, sv);
+                qs_fwht::fwht256_in_reg(v, lane);
+                const qs_fwht::Block256QuantScale q = qs_fwht::block256_quant_scale(v, floor_s, hover);
                 char4 q0, q1;
 #pragma clang loop unroll(full)
                 for (int r = 0; r < 4; ++r) {
-                    q0[r] = char(metal::clamp(metal::rint(v[r] * inv), -127.0f, 127.0f));
-                    q1[r] = char(metal::clamp(metal::rint(v[4 + r] * inv), -127.0f, 127.0f));
+                    q0[r] = qs_fwht::quant_i8_elem(v[r] * q.inv);
+                    q1[r] = qs_fwht::quant_i8_elem(v[4 + r] * q.inv);
                 }
                 const int out_row = m0 + row;
                 *reinterpret_cast<device uint2*>(b.qs__op_act_q + (size_t)out_row * (size_t)INTER + (size_t)k0) =
                     uint2(as_type<uint>(q0), as_type<uint>(q1));
                 if (lane == 0u) {
-                    b.qs__op_act_s[(size_t)g_inter * (size_t)M + (size_t)out_row] = sv;
+                    b.qs__op_act_s[(size_t)g_inter * (size_t)M + (size_t)out_row] = q.sv;
                 }
             }
         }

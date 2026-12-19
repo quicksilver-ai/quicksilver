@@ -91,6 +91,18 @@ fn emitByIdAndBackend(
                         return codegen.emitRootHeader(allocator, ts.stage2, abi, entry.math_order, entry.backend);
                     }
                 },
+                .horizontal => |h| {
+                    if (std.mem.eql(u8, graph_id, h.id)) {
+                        const abi = comptime params.deriveHorizontalAbiLayout(h, entry.backend);
+                        return codegen.emitHorizontalHeaderBody(allocator, h, abi, entry.math_order, entry.backend, true);
+                    }
+                    inline for (h.branches) |br| {
+                        if (std.mem.eql(u8, graph_id, br.root.id())) {
+                            const abi = comptime params.deriveRootAbiLayout(br.root, entry.backend);
+                            return codegen.emitRootHeader(allocator, br.root, abi, entry.math_order, entry.backend);
+                        }
+                    }
+                },
             }
         }
     }
@@ -123,6 +135,20 @@ fn emitAllMatrixHeaders(
                 try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, ts.stage1, entry.math_order, entry.backend);
                 try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, ts.stage2, entry.math_order, entry.backend);
             },
+            .horizontal => |h| {
+                inline for (h.branches) |br| {
+                    try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, br.root, entry.math_order, entry.backend);
+                }
+                const habi = comptime params.deriveHorizontalAbiLayout(h, entry.backend);
+                const hhdr = try codegen.emitHorizontalHeaderBody(allocator, h, habi, entry.math_order, entry.backend, true);
+                defer allocator.free(hhdr);
+                const hfname = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ h.id, entry.backend.endpointName() });
+                defer allocator.free(hfname);
+                const hfull = try std.fs.path.join(allocator, &.{ out_dir_path, hfname });
+                defer allocator.free(hfull);
+                try cwd.writeFile(io, .{ .sub_path = hfull, .data = hhdr });
+                try uw.print("#include \"{s}\"\n", .{hfname});
+            },
         }
     }
 
@@ -135,6 +161,11 @@ fn emitAllMatrixHeaders(
             .two_stage => |ts| {
                 try emitVerifyExprForRoot(uw, ts.stage1, entry.backend, &first);
                 try emitVerifyExprForRoot(uw, ts.stage2, entry.backend, &first);
+            },
+            .horizontal => |h| {
+                inline for (h.branches) |br| {
+                    try emitVerifyExprForRoot(uw, br.root, entry.backend, &first);
+                }
             },
         }
     }
@@ -444,6 +475,83 @@ fn emitDeviceMslBundle(
             .two_stage => |ts| {
                 try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, ts.stage1, entry.math_order, entry.backend, entry.group);
                 try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, ts.stage2, entry.math_order, entry.backend, entry.group);
+            },
+            .horizontal => |h| {
+                const hid = h.id;
+                const be_name = entry.backend.endpointName();
+                const habi = comptime params.deriveHorizontalAbiLayout(h, entry.backend);
+
+                var units: std.ArrayList(kg_common.PortableUnit) = .empty;
+                defer units.deinit(allocator);
+                var owned_bufs: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (owned_bufs.items) |buf| allocator.free(buf);
+                    owned_bufs.deinit(allocator);
+                }
+
+                try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
+
+                inline for (h.branches) |br| {
+                    const br_abi = comptime params.deriveRootAbiLayout(br.root, entry.backend);
+                    const br_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ br.root.id(), be_name });
+                    try owned_bufs.append(allocator, br_hdr_name);
+                    const br_hdr_body = try codegen.emitRootHeaderBody(allocator, br.root, br_abi, entry.math_order, entry.backend);
+                    try owned_bufs.append(allocator, br_hdr_body);
+                    try units.append(allocator, .{ .name = br_hdr_name, .source = br_hdr_body });
+                }
+
+                const h_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ hid, be_name });
+                try owned_bufs.append(allocator, h_hdr_name);
+                const h_hdr_body = try codegen.emitHorizontalHeaderBody(allocator, h, habi, entry.math_order, entry.backend, false);
+                try owned_bufs.append(allocator, h_hdr_body);
+                try units.append(allocator, .{ .name = h_hdr_name, .source = h_hdr_body });
+
+                const avail_backends: c.BackendMask = comptime blk: {
+                    var m: c.BackendMask = .{ .metal = true, .cuda = true, .hip = true, .rdna4_hsa = true };
+                    for (h.branches) |br| m = m.intersect(rootBackendMask(br.root));
+                    break :blk m;
+                };
+                const is_metal4: bool = comptime blk: {
+                    for (h.branches) |br| {
+                        if (br.root == .matmul) break :blk true;
+                    }
+                    break :blk false;
+                };
+                const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
+
+                const req_headers = try codegen.collectUniqueHeadersForHorizontal(allocator, h);
+                defer allocator.free(req_headers);
+                for (req_headers) |hdr_name| {
+                    const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
+                    try units.append(allocator, disk_unit);
+                    try recordHeaderManifest(allocator, &manifest_headers, hdr_name, hid, avail_backends, is_metal4);
+                }
+
+                const dev_qk_name = try std.fmt.allocPrint(allocator, "{s}_{s}.qk.hpp", .{ hid, be_name });
+                try owned_bufs.append(allocator, dev_qk_name);
+                const dev_body = try codegen.emitHorizontalDeviceKernelBody(allocator, h, habi, entry.math_order, entry.backend);
+                try owned_bufs.append(allocator, dev_body);
+                try units.append(allocator, .{ .name = dev_qk_name, .source = dev_body });
+
+                const flat_src = try kg_common.assemblePortableUnits(allocator, units.items);
+                errdefer allocator.free(flat_src);
+                const flat_fname = try std.fmt.allocPrint(allocator, "{s}_{s}.metal", .{ hid, be_name });
+                errdefer allocator.free(flat_fname);
+                try outputs.append(allocator, .{ .fname = flat_fname, .data = flat_src });
+                try mod_entries.append(allocator, .{
+                    .rid = hid,
+                    .be_name = be_name,
+                    .flat_fname = flat_fname,
+                    .math_order = entry.math_order,
+                    .group = entry.group,
+                    .has_params = habi.hasParamsBinding(),
+                });
+                try manifest_units.append(allocator, .{
+                    .path = flat_fname,
+                    .rid = hid,
+                    .backends = avail_backends,
+                    .metal_std = metal_std,
+                });
             },
         }
     }

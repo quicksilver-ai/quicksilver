@@ -586,5 +586,37 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
+    // 8. Negative Zig comptime check: tee_store with out_arity == 3 fails assertValidGraph at comptime.
+    {
+        const bad_tee_path = try std.fs.path.join(allocator, &.{ work_dir, "neg_tee_arity.zig" });
+        defer allocator.free(bad_tee_path);
+        const bad_tee_src =
+            \\const fusion = @import("quickgroup_fusion");
+            \\comptime {
+            \\    var bad_store = fusion.graphs.node_x3_bf16_tee_store;
+            \\    bad_store.contract.out_arity = 3;
+            \\    var bad_graph = fusion.graphs.graph_x3_tee_store;
+            \\    bad_graph.single.map.slots.store = &bad_store;
+            \\    fusion.tree.assertValidGraph(bad_graph, .fast_lossless, .metal);
+            \\}
+            \\pub export fn trigger() void {}
+            \\
+        ;
+        try cwd.writeFile(init.io, .{ .sub_path = bad_tee_path, .data = bad_tee_src });
+        const m_bad_tee = try std.fmt.allocPrint(allocator, "-Mroot={s}", .{bad_tee_path});
+        defer allocator.free(m_bad_tee);
+        var tee_argv: std.ArrayList([]const u8) = .empty;
+        defer tee_argv.deinit(allocator);
+        try tee_argv.appendSlice(allocator, zig_argv.items);
+        tee_argv.items[5] = m_bad_tee;
+        try runExpectFail(
+            allocator,
+            init.io,
+            "neg_tee_arity.zig",
+            tee_argv.items,
+            &.{"tee_store (X3) must declare out_arity == 2"},
+        );
+    }
+
     try cwd.writeFile(init.io, .{ .sub_path = stamp_out, .data = "ok\n" });
 }

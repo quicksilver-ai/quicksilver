@@ -92,6 +92,7 @@ struct AppendKvEpilogue {
 #include "../kernels/pr3a_hint4l_moe_core.qkh.hpp"
 #include "../kernels/pr3b_moe_router_core.qkh.hpp"
 #include "../kernels/pr3b_qsa_tail_commit_core.qkh.hpp"
+#include "../kernels/x1_x5_extensions.qkh.hpp"
 
 static const bool kAllMatrixRowsOk = QS_FUSION_VERIFY_ALL_MATRIX_ROWS();
 
