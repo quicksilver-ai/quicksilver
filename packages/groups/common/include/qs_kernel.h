@@ -477,6 +477,23 @@ QS_FUNC QS_FORCEINLINE float qs_rsqrt_precise(float x) {
 QS_FUNC QS_FORCEINLINE float qs_hw_precise_rsqrt_f32(float x) { return qs_rsqrt_precise(x); }
 // Fast hardware transcendentals on Metal (metal::{rsqrt,exp,cos,sin}); precise equivalents on non-Metal.
 QS_FUNC QS_FORCEINLINE float qs_rsqrt_f32(float x) { return qs_rsqrt_precise(x); }
+#if defined(__has_builtin)
+#  if __has_builtin(__builtin_amdgcn_cosf)
+#    define QS_AMDGCN_REAL_DEVICE 1
+#  endif
+#endif
+#if (defined(__CUDA_ARCH__) && !defined(__CUDACC_RTC__)) || (defined(__HIP__) && defined(__AMDGCN__) && defined(QS_AMDGCN_REAL_DEVICE))
+// Option (c): Freestanding NVPTX (--nocudalib) and AMDGCN (-nogpulib) have no libdevice/ocml
+// math library. Refuse transcendental calls at compile time rather than silently lowering
+// precise or safe-mode helpers to hardware .approx instructions.
+QS_FUNC float qs_exp_f32(float) = delete;
+QS_FUNC float qs_cos_f32(float) = delete;
+QS_FUNC float qs_sin_f32(float) = delete;
+QS_FUNC float qs_exp2_precise_f32(float) = delete;
+QS_FUNC float qs_log2_precise_f32(float) = delete;
+QS_FUNC float qs_cos_precise_f32(float) = delete;
+QS_FUNC float qs_sin_precise_f32(float) = delete;
+#else
 QS_FUNC QS_FORCEINLINE float qs_exp_f32(float x) {
 #if defined(__CUDACC_RTC__)
     return expf(x);
@@ -514,6 +531,8 @@ QS_FUNC QS_FORCEINLINE float qs_log2_precise_f32(float x) {
 }
 QS_FUNC QS_FORCEINLINE float qs_cos_precise_f32(float x) { return qs_cos_f32(x); }
 QS_FUNC QS_FORCEINLINE float qs_sin_precise_f32(float x) { return qs_sin_f32(x); }
+#endif
+#undef QS_AMDGCN_REAL_DEVICE
 
 #endif // __METAL_VERSION__
 
