@@ -335,7 +335,7 @@ fn observeCount(slot: *?u64, value: *const qsyaml.Node) !void {
     slot.* = n;
 }
 
-fn ingestDeviceMap(a: Allocator, m: *const qsyaml.Map, out: *OwnedHostProbe, preferred: *?[]u8) !void {
+fn ingestDeviceMap(a: Allocator, m: *const qsyaml.Map, out: *OwnedHostProbe, preferred: *?[]u8, source_path_opt: ?[]const u8) !void {
     if (m.getOptionalInt(i64, "schema_version", null) catch return error.InvalidDeviceProfile) |version| {
         if (version != profile_schema_version)
             return error.UnsupportedDeviceSchema;
@@ -415,6 +415,7 @@ fn ingestDeviceMap(a: Allocator, m: *const qsyaml.Map, out: *OwnedHostProbe, pre
         while (it.next()) |kv| {
             const key = kv.key_ptr.*;
             if (!manifest.isSafeCIdent(key)) return error.InvalidDeviceProfile;
+            try checkNotReservedOutputKey(key, "device profile", source_path_opt);
             const val = valueToStringAlloc(a, kv.value_ptr) catch return error.InvalidDeviceProfile;
             defer a.free(val);
             if (!isSafeEnvVal(val)) return error.InvalidDeviceProfile;
@@ -425,6 +426,23 @@ fn ingestDeviceMap(a: Allocator, m: *const qsyaml.Map, out: *OwnedHostProbe, pre
             try AppliedRecipes.putOverwrite(a, &out.overrides, key, val);
         }
     }
+}
+
+/// Single owner for output-only environment keys computed and exported by `qpk run`.
+/// Refused in device profile `overrides:` and recipe `env:` so child processes cannot
+/// observe a different `QPK_ENDPOINT` or `QPK_DEVICE` than the active resolution.
+pub fn isReservedOutputKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "QPK_ENDPOINT") or std.mem.eql(u8, key, "QPK_DEVICE");
+}
+
+fn checkNotReservedOutputKey(key: []const u8, kind_label: []const u8, source_path_opt: ?[]const u8) error{ReservedOutputKey}!void {
+    if (!isReservedOutputKey(key)) return;
+    std.debug.print("qpk: reserved output key '{s}' cannot be set in {s} '{s}' (owned by qpk run)\n", .{
+        key,
+        kind_label,
+        source_path_opt orelse "<inline>",
+    });
+    return error.ReservedOutputKey;
 }
 
 fn isEndpointOverride(key: []const u8) bool {
@@ -439,6 +457,16 @@ pub fn parseDeviceProfileYaml(
     out: *OwnedHostProbe,
     allow_endpoint_override: bool,
 ) !void {
+    return parseDeviceProfileYamlAt(allocator, text, null, out, allow_endpoint_override);
+}
+
+pub fn parseDeviceProfileYamlAt(
+    allocator: Allocator,
+    text: []const u8,
+    source_path_opt: ?[]const u8,
+    out: *OwnedHostProbe,
+    allow_endpoint_override: bool,
+) !void {
     var doc = qsyaml.parse(allocator, text, .{ .max_bytes = profile_max_bytes }) catch return error.InvalidDeviceProfile;
     defer doc.deinit();
     const root_map = doc.asMap(null) catch return error.InvalidDeviceProfile;
@@ -448,11 +476,11 @@ pub fn parseDeviceProfileYaml(
     errdefer next.deinit(allocator);
     var preferred: ?[]u8 = null;
     defer if (preferred) |ep| allocator.free(ep);
-    try ingestDeviceMap(allocator, root_map, &next, &preferred);
+    try ingestDeviceMap(allocator, root_map, &next, &preferred, source_path_opt);
     const sub_sections = [_][]const u8{ "host", "hardware", "device", "gpu", "memory" };
     for (sub_sections) |sec| {
         if (root_map.get(sec)) |sv| {
-            if (sv.* == .map) try ingestDeviceMap(allocator, &sv.map, &next, &preferred);
+            if (sv.* == .map) try ingestDeviceMap(allocator, &sv.map, &next, &preferred, source_path_opt);
         }
     }
     const wrapped_version = if (root_map.get("device")) |dv| (if (dv.* == .map) dv.map.get("schema_version") else null) else null;
@@ -528,7 +556,7 @@ pub fn loadDeviceProfileFile(
         else => return err,
     };
     defer allocator.free(text);
-    try parseDeviceProfileYaml(allocator, text, out, allow_endpoint_override);
+    try parseDeviceProfileYamlAt(allocator, text, file_path, out, allow_endpoint_override);
     try setOptDup(allocator, &out.profile_path, file_path);
 }
 
@@ -931,6 +959,7 @@ pub const Recipe = struct {
             var it = em.entries.iterator();
             while (it.next()) |kv| {
                 if (!manifest.isSafeCIdent(kv.key_ptr.*)) return error.InvalidRecipe;
+                try checkNotReservedOutputKey(kv.key_ptr.*, "recipe", source_path_opt);
                 const val = try valueToStringAlloc(allocator, kv.value_ptr);
                 errdefer allocator.free(val);
                 if (!isSafeEnvVal(val)) return error.InvalidRecipe;

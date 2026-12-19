@@ -451,6 +451,29 @@ p = subprocess.run(
 )
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 
+# #561: QPK_ENDPOINT and QPK_DEVICE are reserved qpk run outputs; refused in both
+# device profile `overrides:` and recipe `env:` naming both key and file.
+for rkey in ('QPK_ENDPOINT', 'QPK_DEVICE'):
+    bad_prof = os.path.join(rt_dir, f'reserved-profile-{rkey}.yaml')
+    with open(bad_prof, 'w') as fh:
+        fh.write(f'schema_version: 1\nendpoints: [metal, cuda]\noverrides:\n  {rkey}: cuda\n')
+    p = subprocess.run(
+        [qpk, 'recipe', 'inspect', any_recipe, '--device', bad_prof],
+        cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    )
+    out = p.stdout + p.stderr
+    assert p.returncode != 0 and 'ReservedOutputKey' in out and rkey in out and bad_prof in out, (rkey, p.returncode, out)
+
+    bad_rec = os.path.join(rt_dir, f'reserved-recipe-{rkey}.yaml')
+    with open(bad_rec, 'w') as fh:
+        fh.write(f'recipe:\n  name: bad-{rkey.lower()}\ntarget:\n  endpoint: metal\nenv:\n  {rkey}: cuda\n')
+    p = subprocess.run(
+        [qpk, 'recipe', 'inspect', bad_rec, '--device', probed_profile],
+        cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    )
+    out = p.stdout + p.stderr
+    assert p.returncode != 0 and 'ReservedOutputKey' in out and rkey in out and bad_rec in out, (rkey, p.returncode, out)
+
 print('qpk/quickdevice parity checks passed')
 PY
 echo 'qpk device profile checks passed'
