@@ -14,6 +14,7 @@
 const std = @import("std");
 const op_contract = @import("op_contract");
 const kg_llm = @import("quickgroup_llm");
+const kg_elem = @import("quickgroup_elem");
 const types = @import("../types.zig");
 const device = @import("../device.zig");
 const encoder = @import("../encoder.zig");
@@ -1670,7 +1671,7 @@ fn dispatchGroupedMetal(
         .rhs_is_u32 = 0,
     };
     const pipe = try cache.getOrCompileBundle(dev, .{
-        .msl_source = @embedFile("../metal/qs_elem_ops.metal"),
+        .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
         .fn_name_z = grouped_contract.kernels.get(v.route)[0],
         .math_mode = .precise,
     });
