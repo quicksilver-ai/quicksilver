@@ -12,7 +12,10 @@ case "$target" in
   *) echo "Unsupported target $target" >&2; exit 2 ;;
 esac
 version=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+  echo "package-qpk: invalid version '$version' in packages/quickpack/quickpack.yaml" >&2
+  exit 1
+}
 out="$PWD/zig-out/packages"
 mkdir -p "$out"
 stage=$(mktemp -d "$out/build.XXXXXX")
