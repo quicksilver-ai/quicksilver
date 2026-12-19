@@ -459,7 +459,11 @@ fn kernelCompile(
                 &max_tg,
                 &simd_w,
             );
-            if (compiled != null and comptime precompiled_metallibs.precompile_enabled) {
+            const precompile_enabled: bool = if (@hasDecl(precompiled_metallibs, "precompile_enabled"))
+                precompiled_metallibs.precompile_enabled
+            else
+                precompiled_metallibs.entries.len > 0;
+            if (compiled != null and comptime precompile_enabled) {
                 if (metal_units.expectsPrecompiled(source)) {
                     const hit = c_impl.qs_library_is_precompiled(dev, source.ptr, source.len, @intFromEnum(math_mode));
                     if (hit != 1) {
