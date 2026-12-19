@@ -1443,13 +1443,6 @@ pub const rows = [_]Row{
                 .remover = "op-args PR 3",
             },
             .{
-                .site = .{ .path = "src/mlx_nax_sdpa.zig", .decl = "fullSdpaMlxNaxWithOffset" },
-                .name = "validateBf16AttnTensors",
-                .count = 1,
-                .reason = "legacy hand check 'validateBf16AttnTensors' prior to op_contract migration",
-                .remover = "op-args PR 3",
-            },
-            .{
                 .site = .{ .path = "src/mlx_nax_sdpa.zig", .decl = "splitSdpaMlxNax" },
                 .name = "isRowContiguous",
                 .count = 3,
@@ -2005,13 +1998,6 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "src/mlx_nax_sdpa.zig", .decl = "fullSdpaMlxNax" },
                 .name = "fullSdpaMlxNax",
-                .count = 1,
-                .reason = "unmigrated op entrypoint prior to op_contract.validate adoption",
-                .remover = "op-args PR 3",
-            },
-            .{
-                .site = .{ .path = "src/mlx_nax_sdpa.zig", .decl = "fullSdpaMlxNaxWithOffset" },
-                .name = "fullSdpaMlxNaxWithOffset",
                 .count = 1,
                 .reason = "unmigrated op entrypoint prior to op_contract.validate adoption",
                 .remover = "op-args PR 3",
