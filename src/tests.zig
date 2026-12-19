@@ -7562,7 +7562,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     // expectsPrecompiled recognizes static .rodata slices and rejects uncataloged inline MSL.
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_copy).source));
     try std.testing.expect(mu.expectsPrecompiled(qs.mlx.ELEM_OPS_MSL));
-    try std.testing.expect(mu.expectsPrecompiled(qs.ext.llm.LLM_MSL));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source));
     try std.testing.expect(!mu.expectsPrecompiled("kernel void inline_only() {}"));
 
     // B-T6 (X04): Metal 4 lang_ver matching accepts >= declared std (4.0 hits on 4.0 and 4.1, refuses 3.2).

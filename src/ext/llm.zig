@@ -25,6 +25,7 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
+const metal_units = @import("metal_units");
 
 const gate_up_entry = "qs_llm_fused_gate_up_bf16";
 
