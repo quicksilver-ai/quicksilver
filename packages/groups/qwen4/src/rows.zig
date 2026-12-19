@@ -17,6 +17,7 @@ const qs = @import("quicksilver");
 const h = @import("harness.zig");
 const ctl = @import("controls.zig");
 const cand1b = @import("candidates_pr1b.zig");
+const pr2 = @import("candidates_pr2.zig");
 
 pub fn Rows(comptime Runner: type) type {
     // Parity tests both `.normal` and `.wide` dynamic ranges (0-ULP bit-exactness, ~8s total).
@@ -945,10 +946,11 @@ pub fn Rows(comptime Runner: type) type {
             defer qctx.deinit();
 
             var seed_idx: u64 = 0;
-            for ([_]struct { tag: []const u8, e: i32, n: i32, k: i32 }{
-                .{ .tag = "gate_up", .e = 256, .n = 1024, .k = 2048 },
-                .{ .tag = "down", .e = 256, .n = 2048, .k = 512 },
+            inline for (.{
+                .{ .tag = "gate_up", .e = @as(i32, 256), .n = @as(i32, 1024), .k = @as(i32, 2048) },
+                .{ .tag = "down", .e = @as(i32, 256), .n = @as(i32, 2048), .k = @as(i32, 512) },
             }) |sh| {
+                const owner = comptime pr2.fus2Pr2Owner("MOE-19", sh.tag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
                     var w = try h.makeU8(qctx.dev, &.{ sh.e, sh.n, @divExact(sh.k, 2) }, 0xF19_0000 +% seed_idx * 17);
@@ -974,21 +976,24 @@ pub fn Rows(comptime Runner: type) type {
                             try ctl.launchUnpackHint4lMoeToI8Served(p.alloc, p.q.dev, &p.q.pipelines, e, p.w, p.ms, p.oa.tensor, p.e, p.n, p.k);
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            try ctl.launchUnpackHint4lMoeToI8Served(p.alloc, p.q.dev, &p.q.pipelines, e, p.w, p.ms, p.ob.tensor, p.e, p.n, p.k);
+                            if (comptime owner == .fused_dag) {
+                                try pr2.launchDagMoe19(p.q.dev, &p.q.pipelines, e, p.w, p.ms, p.ob.tensor, @intCast(p.e), @intCast(p.n), @intCast(p.k));
+                            } else {
+                                try ctl.launchUnpackHint4lMoeToI8Served(p.alloc, p.q.dev, &p.q.pipelines, e, p.w, p.ms, p.ob.tensor, p.e, p.n, p.k);
+                            }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            try h.candidateStubSubmit("MOE-19", p, struct {
-                                fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                const P = @TypeOf(p.*);
-                            }.go);
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn check(p: *@This()) h.BitCmp { return h.compareTensorsBitExact(p.oa, p.ob); }
                     };
                     var c: Ctx = .{ .alloc = allocator, .q = &qctx, .w = w.tensor, .ms = ms.tensor, .oa = oa, .ob = ob, .e = sh.e, .n = sh.n, .k = sh.k };
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "MOE-19/{s}_E{d}_N{d}_K{d}_v4_3_{s}", .{ sh.tag, sh.e, sh.n, sh.k, dist.tag() });
-                    try Runner.runPair(key, "i8", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    if (comptime owner == .fused_dag) {
+                        try Runner.runCandidatePair(key, "i8", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    } else {
+                        try Runner.runPair(key, "i8", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    }
                 }
             }
             try Runner.endRow("MOE-19");
@@ -1318,6 +1323,7 @@ pub fn Rows(comptime Runner: type) type {
                 var b2b = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 64) }, .float16);
                 defer b2b.deinit();
 
+                const q2_owner = comptime pr2.fus2Pr2Owner("HEAD-04", "q2_g64");
                 const Q2Ctx = struct {
                     alloc: std.mem.Allocator,
                     q: *qs.Context,
@@ -1333,15 +1339,14 @@ pub fn Rows(comptime Runner: type) type {
                         try ctl.launchQuantizeHint8ToQ2G64(p.alloc, p.q.dev, &p.q.pipelines, e, p.wq, p.ws, p.qa.tensor, p.sa.tensor, p.ba.tensor, vocab, k_dim);
                     }
                     fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                        try ctl.launchQuantizeHint8ToQ2G64(p.alloc, p.q.dev, &p.q.pipelines, e, p.wq, p.ws, p.qb.tensor, p.sb.tensor, p.bb.tensor, vocab, k_dim);
+                        if (comptime q2_owner == .fused_dag) {
+                            try pr2.launchDagHead04Q2(p.q.dev, &p.q.pipelines, e, p.wq, p.ws, p.qb.tensor, p.sb.tensor, p.bb.tensor, @intCast(vocab), @intCast(k_dim));
+                        } else {
+                            try ctl.launchQuantizeHint8ToQ2G64(p.alloc, p.q.dev, &p.q.pipelines, e, p.wq, p.ws, p.qb.tensor, p.sb.tensor, p.bb.tensor, vocab, k_dim);
+                        }
                     }
                     fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                    fn runB(p: *@This()) anyerror!void {
-                        try h.candidateStubSubmit("HEAD-04/q2", p, struct {
-                            fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                            const P = @TypeOf(p.*);
-                        }.go);
-                    }
+                    fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                     fn check(p: *@This()) h.BitCmp {
                         return h.mergeCmp(h.compareTensorsBitExact(p.qa, p.qb), h.mergeCmp(h.compareTensorsBitExact(p.sa, p.sb), h.compareTensorsBitExact(p.ba, p.bb)));
                     }
@@ -1349,7 +1354,11 @@ pub fn Rows(comptime Runner: type) type {
                 var c2: Q2Ctx = .{ .alloc = allocator, .q = &qctx, .wq = wq.tensor, .ws = ws.tensor, .qa = q2a, .qb = q2b, .sa = s2a, .sb = s2b, .ba = b2a, .bb = b2b };
                 var kbuf: [96]u8 = undefined;
                 const k2 = try std.fmt.bufPrint(&kbuf, "HEAD-04/q2_g64_V{d}_K{d}_{s}", .{ vocab, k_dim, dist.tag() });
-                try Runner.runPair(k2, "u8_f16", &c2, Q2Ctx.runA, Q2Ctx.runB, Q2Ctx.check);
+                if (comptime q2_owner == .fused_dag) {
+                    try Runner.runCandidatePair(k2, "u8_f16", &c2, Q2Ctx.runA, Q2Ctx.runB, Q2Ctx.check);
+                } else {
+                    try Runner.runPair(k2, "u8_f16", &c2, Q2Ctx.runA, Q2Ctx.runB, Q2Ctx.check);
+                }
 
                 // Q4-G64
                 var q4a = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 2) }, .uint8);
@@ -1361,6 +1370,7 @@ pub fn Rows(comptime Runner: type) type {
                 var s4b = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 64) }, .float16);
                 defer s4b.deinit();
 
+                const q4_owner = comptime pr2.fus2Pr2Owner("HEAD-04", "q4_g64");
                 const Q4Ctx = struct {
                     alloc: std.mem.Allocator,
                     q: *qs.Context,
@@ -1374,22 +1384,25 @@ pub fn Rows(comptime Runner: type) type {
                         try ctl.launchQuantizeHint8ToQ4G64(p.alloc, p.q.dev, &p.q.pipelines, e, p.wq, p.ws, p.qa.tensor, p.sa.tensor, vocab, k_dim);
                     }
                     fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                        try ctl.launchQuantizeHint8ToQ4G64(p.alloc, p.q.dev, &p.q.pipelines, e, p.wq, p.ws, p.qb.tensor, p.sb.tensor, vocab, k_dim);
+                        if (comptime q4_owner == .fused_dag) {
+                            try pr2.launchDagHead04Q4(p.q.dev, &p.q.pipelines, e, p.wq, p.ws, p.qb.tensor, p.sb.tensor, @intCast(vocab), @intCast(k_dim));
+                        } else {
+                            try ctl.launchQuantizeHint8ToQ4G64(p.alloc, p.q.dev, &p.q.pipelines, e, p.wq, p.ws, p.qb.tensor, p.sb.tensor, vocab, k_dim);
+                        }
                     }
                     fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                    fn runB(p: *@This()) anyerror!void {
-                        try h.candidateStubSubmit("HEAD-04/q4", p, struct {
-                            fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                            const P = @TypeOf(p.*);
-                        }.go);
-                    }
+                    fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                     fn check(p: *@This()) h.BitCmp {
                         return h.mergeCmp(h.compareTensorsBitExact(p.qa, p.qb), h.compareTensorsBitExact(p.sa, p.sb));
                     }
                 };
                 var c4: Q4Ctx = .{ .alloc = allocator, .q = &qctx, .wq = wq.tensor, .ws = ws.tensor, .qa = q4a, .qb = q4b, .sa = s4a, .sb = s4b };
                 const k4 = try std.fmt.bufPrint(&kbuf, "HEAD-04/q4_g64_V{d}_K{d}_{s}", .{ vocab, k_dim, dist.tag() });
-                try Runner.runPair(k4, "u8_f16", &c4, Q4Ctx.runA, Q4Ctx.runB, Q4Ctx.check);
+                if (comptime q4_owner == .fused_dag) {
+                    try Runner.runCandidatePair(k4, "u8_f16", &c4, Q4Ctx.runA, Q4Ctx.runB, Q4Ctx.check);
+                } else {
+                    try Runner.runPair(k4, "u8_f16", &c4, Q4Ctx.runA, Q4Ctx.runB, Q4Ctx.check);
+                }
             }
             try Runner.endRow("HEAD-04");
         }
@@ -1406,7 +1419,13 @@ pub fn Rows(comptime Runner: type) type {
             const prefix_len: i32 = 64;
             var seed_idx: u64 = 0;
 
-            for ([_]i32{ 1, 8, 16 }) |t_new| {
+            inline for (.{
+                .{ .tag = "T1", .t_new = @as(i32, 1) },
+                .{ .tag = "T8", .t_new = @as(i32, 8) },
+                .{ .tag = "T16", .t_new = @as(i32, 16) },
+            }) |sh| {
+                const t_new = sh.t_new;
+                const owner = comptime pr2.fus2Pr2Owner("KIT-02", sh.tag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
                     var k_init = try h.makeBf16(qctx.dev, &.{ 1, hkv, prefix_len, d_dim }, 0xC02_0000 +% seed_idx * 17, dist);
@@ -1469,16 +1488,15 @@ pub fn Rows(comptime Runner: type) type {
                             try ctl.launchKvAppend4D(p.alloc, p.q.dev, &p.q.pipelines, e, p.vn, p.va.tensor, 1, hkv, p.t_new, cap, d_dim, prefix_len);
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            try ctl.launchKvAppend4D(p.alloc, p.q.dev, &p.q.pipelines, e, p.kn, p.kb.tensor, 1, hkv, p.t_new, cap, d_dim, prefix_len);
-                            try ctl.launchKvAppend4D(p.alloc, p.q.dev, &p.q.pipelines, e, p.vn, p.vb.tensor, 1, hkv, p.t_new, cap, d_dim, prefix_len);
+                            if (comptime owner == .fused_dag) {
+                                try pr2.launchDagKit02(p.q.dev, &p.q.pipelines, e, p.kn, p.vn, p.kb.tensor, p.vb.tensor, @intCast(hkv), @intCast(p.t_new), @intCast(cap), @intCast(prefix_len));
+                            } else {
+                                try ctl.launchKvAppend4D(p.alloc, p.q.dev, &p.q.pipelines, e, p.kn, p.kb.tensor, 1, hkv, p.t_new, cap, d_dim, prefix_len);
+                                try ctl.launchKvAppend4D(p.alloc, p.q.dev, &p.q.pipelines, e, p.vn, p.vb.tensor, 1, hkv, p.t_new, cap, d_dim, prefix_len);
+                            }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            try h.candidateStubSubmit("KIT-02", p, struct {
-                                fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                const P = @TypeOf(p.*);
-                            }.go);
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn cmpView(a: h.OwnedTensor, b: h.OwnedTensor, valid_len: i32) h.BitCmp {
                             const ab = a.bytes();
                             const bb = b.bytes();
@@ -1509,7 +1527,11 @@ pub fn Rows(comptime Runner: type) type {
                     var c: Ctx = .{ .alloc = allocator, .q = &qctx, .kn = k_new.tensor, .vn = v_new.tensor, .ka = ka, .kb = kb, .va = va, .vb = vb, .t_new = t_new };
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "KIT-02/trunk_H{d}_D{d}_T{d}_{s}", .{ hkv, d_dim, t_new, dist.tag() });
-                    try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    if (comptime owner == .fused_dag) {
+                        try Runner.runCandidatePair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    } else {
+                        try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    }
                 }
             }
             try Runner.endRow("KIT-02");
@@ -1531,19 +1553,17 @@ pub fn Rows(comptime Runner: type) type {
             var mask_on = try h.makeBoolMask(qctx.dev, vocab, 0x505_AAAA);
             defer mask_on.deinit();
 
-            const Variant = struct { dt: qs.DType, dt_name: []const u8, rows: i32, use_mask: bool };
-            const variants = [_]Variant{
-                .{ .dt = .bfloat16, .dt_name = "bf16", .rows = 1, .use_mask = false },
-                .{ .dt = .bfloat16, .dt_name = "bf16", .rows = 8, .use_mask = true },
-                .{ .dt = .float32, .dt_name = "f32", .rows = 1, .use_mask = false },
-                .{ .dt = .float32, .dt_name = "f32", .rows = 8, .use_mask = true },
-            };
             var seed_idx: u64 = 0;
-
-            for (variants) |v| {
+            inline for (.{
+                .{ .tag = "bf16_W1_M0", .dt = qs.DType.bfloat16, .dt_name = "bf16", .rows = @as(i32, 1), .use_mask = false },
+                .{ .tag = "bf16_W8_M1", .dt = qs.DType.bfloat16, .dt_name = "bf16", .rows = @as(i32, 8), .use_mask = true },
+                .{ .tag = "f32_W1_M0", .dt = qs.DType.float32, .dt_name = "f32", .rows = @as(i32, 1), .use_mask = false },
+                .{ .tag = "f32_W8_M1", .dt = qs.DType.float32, .dt_name = "f32", .rows = @as(i32, 8), .use_mask = true },
+            }) |v| {
+                const owner = comptime pr2.fus2Pr2Owner("SMP-05", v.tag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var logits = if (v.dt == .bfloat16)
+                    var logits = if (comptime v.dt == .bfloat16)
                         try h.makeBf16(qctx.dev, &.{ v.rows, vocab }, 0x505_0000 +% seed_idx * 17, dist)
                     else
                         try h.makeF32(qctx.dev, &.{ v.rows, vocab }, 0x505_0000 +% seed_idx * 17, dist);
@@ -1573,15 +1593,14 @@ pub fn Rows(comptime Runner: type) type {
                             try ctl.launchSampleTopkShard(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.va.tensor, p.ia.tensor, p.rows, vocab, vocab, shards, p.use_mask, k_cap);
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            try ctl.launchSampleTopkShard(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.vb.tensor, p.ib.tensor, p.rows, vocab, vocab, shards, p.use_mask, k_cap);
+                            if (comptime owner == .fused_dag) {
+                                try pr2.launchDagSmp05(v.dt == .bfloat16, v.use_mask, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.vb.tensor, p.ib.tensor, @intCast(p.rows), @intCast(shards));
+                            } else {
+                                try ctl.launchSampleTopkShard(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.vb.tensor, p.ib.tensor, p.rows, vocab, vocab, shards, p.use_mask, k_cap);
+                            }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            try h.candidateStubSubmit("SMP-05", p, struct {
-                                fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                const P = @TypeOf(p.*);
-                            }.go);
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn check(p: *@This()) h.BitCmp {
                             return h.mergeCmp(h.compareTensorsBitExact(p.va, p.vb), h.compareTensorsBitExact(p.ia, p.ib));
                         }
@@ -1601,7 +1620,11 @@ pub fn Rows(comptime Runner: type) type {
                     };
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "SMP-05/{s}_W{d}_M{d}_{s}", .{ v.dt_name, v.rows, if (v.use_mask) @as(u8, 1) else 0, dist.tag() });
-                    try Runner.runPair(key, v.dt_name, &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    if (comptime owner == .fused_dag) {
+                        try Runner.runCandidatePair(key, v.dt_name, &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    } else {
+                        try Runner.runPair(key, v.dt_name, &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    }
                 }
             }
             try Runner.endRow("SMP-05");
@@ -1621,10 +1644,13 @@ pub fn Rows(comptime Runner: type) type {
             var mask_off = try h.makeBoolZeros(qctx.dev, vocab);
             defer mask_off.deinit();
 
-            const Variant = struct { rows: i32, has_draft: i32 };
             var seed_idx: u64 = 0;
 
-            for ([_]Variant{ .{ .rows = 1, .has_draft = 0 }, .{ .rows = 8, .has_draft = 1 } }) |v| {
+            inline for (.{
+                .{ .tag = "W1_D0", .rows = @as(i32, 1), .has_draft = @as(i32, 0) },
+                .{ .tag = "W8_D1", .rows = @as(i32, 8), .has_draft = @as(i32, 1) },
+            }) |v| {
+                const owner = comptime pr2.fus2Pr2Owner("SMP-06", v.tag);
                 var dtoks = try h.makeI32Seq(qctx.dev, v.rows, 42, 13);
                 defer dtoks.deinit();
                 for (active_dists) |dist| {
@@ -1692,15 +1718,14 @@ pub fn Rows(comptime Runner: type) type {
                             try ctl.launchSampleTopkMerge(p.alloc, p.q.dev, &p.q.pipelines, e, p.sv, p.si, p.lp, p.dt, p.ia.tensor, p.pa.tensor, p.aa.tensor, p.rows, shards, k_cap, p.has_draft);
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            try ctl.launchSampleTopkMerge(p.alloc, p.q.dev, &p.q.pipelines, e, p.sv, p.si, p.lp, p.dt, p.ib.tensor, p.pb.tensor, p.ab.tensor, p.rows, shards, k_cap, p.has_draft);
+                            if (comptime owner == .fused_dag) {
+                                try pr2.launchDagSmp06(v.has_draft != 0, p.q.dev, &p.q.pipelines, e, p.sv, p.si, p.lp, p.dt, p.ib.tensor, p.pb.tensor, p.ab.tensor, @intCast(p.rows));
+                            } else {
+                                try ctl.launchSampleTopkMerge(p.alloc, p.q.dev, &p.q.pipelines, e, p.sv, p.si, p.lp, p.dt, p.ib.tensor, p.pb.tensor, p.ab.tensor, p.rows, shards, k_cap, p.has_draft);
+                            }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            try h.candidateStubSubmit("SMP-06", p, struct {
-                                fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                const P = @TypeOf(p.*);
-                            }.go);
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn check(p: *@This()) h.BitCmp {
                             return h.mergeCmp(h.compareTensorsBitExact(p.ia, p.ib), h.mergeCmp(h.compareTensorsBitExact(p.pa, p.pb), h.compareTensorsBitExact(p.aa, p.ab)));
                         }
@@ -1723,7 +1748,11 @@ pub fn Rows(comptime Runner: type) type {
                     };
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "SMP-06/W{d}_D{d}_{s}", .{ v.rows, v.has_draft, dist.tag() });
-                    try Runner.runPair(key, "f32_i32", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    if (comptime owner == .fused_dag) {
+                        try Runner.runCandidatePair(key, "f32_i32", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    } else {
+                        try Runner.runPair(key, "f32_i32", &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    }
                 }
             }
             try Runner.endRow("SMP-06");
@@ -1744,17 +1773,16 @@ pub fn Rows(comptime Runner: type) type {
             var mask_on = try h.makeBoolMask(qctx.dev, vocab, 0x507_AAAA);
             defer mask_on.deinit();
 
-            const Variant = struct { dt: qs.DType, dt_name: []const u8, rows: i32, use_mask: bool };
             var seed_idx: u64 = 0;
-
-            for ([_]Variant{
-                .{ .dt = .bfloat16, .dt_name = "bf16", .rows = 1, .use_mask = false },
-                .{ .dt = .bfloat16, .dt_name = "bf16", .rows = 8, .use_mask = true },
-                .{ .dt = .float32, .dt_name = "f32", .rows = 8, .use_mask = true },
+            inline for (.{
+                .{ .tag = "bf16_W1_M0", .dt = qs.DType.bfloat16, .dt_name = "bf16", .rows = @as(i32, 1), .use_mask = false },
+                .{ .tag = "bf16_W8_M1", .dt = qs.DType.bfloat16, .dt_name = "bf16", .rows = @as(i32, 8), .use_mask = true },
+                .{ .tag = "f32_W8_M1", .dt = qs.DType.float32, .dt_name = "f32", .rows = @as(i32, 8), .use_mask = true },
             }) |v| {
+                const owner = comptime pr2.fus2Pr2Owner("SMP-07", v.tag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var logits = if (v.dt == .bfloat16)
+                    var logits = if (comptime v.dt == .bfloat16)
                         try h.makeBf16(qctx.dev, &.{ v.rows, vocab }, 0x507_0000 +% seed_idx * 17, dist)
                     else
                         try h.makeF32(qctx.dev, &.{ v.rows, vocab }, 0x507_0000 +% seed_idx * 17, dist);
@@ -1778,15 +1806,14 @@ pub fn Rows(comptime Runner: type) type {
                             try ctl.launchSampleMass(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.oa.tensor, p.rows, vocab, vocab, shards, p.use_mask);
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            try ctl.launchSampleMass(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.ob.tensor, p.rows, vocab, vocab, shards, p.use_mask);
+                            if (comptime owner == .fused_dag) {
+                                try pr2.launchDagSmp07(v.dt == .bfloat16, v.use_mask, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.ob.tensor, @intCast(p.rows), @intCast(shards));
+                            } else {
+                                try ctl.launchSampleMass(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.ob.tensor, p.rows, vocab, vocab, shards, p.use_mask);
+                            }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            try h.candidateStubSubmit("SMP-07", p, struct {
-                                fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                const P = @TypeOf(p.*);
-                            }.go);
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn check(p: *@This()) h.BitCmp { return h.compareTensorsBitExact(p.oa, p.ob); }
                     };
                     var c: Ctx = .{
@@ -1802,7 +1829,11 @@ pub fn Rows(comptime Runner: type) type {
                     };
                     var kbuf: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&kbuf, "SMP-07/{s}_W{d}_M{d}_{s}", .{ v.dt_name, v.rows, if (v.use_mask) @as(u8, 1) else 0, dist.tag() });
-                    try Runner.runPair(key, v.dt_name, &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    if (comptime owner == .fused_dag) {
+                        try Runner.runCandidatePair(key, v.dt_name, &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    } else {
+                        try Runner.runPair(key, v.dt_name, &c, Ctx.runA, Ctx.runB, Ctx.check);
+                    }
                 }
             }
             try Runner.endRow("SMP-07");

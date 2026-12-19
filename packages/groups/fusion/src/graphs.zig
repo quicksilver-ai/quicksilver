@@ -755,6 +755,7 @@ pub const graph_map_hint8_to_bf16: tree.Graph = .{
                 .cpp_header = "fusion/map_core.qkh.hpp",
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -896,6 +897,7 @@ pub const graph_smoke_map_identity: tree.Graph = .{
                 .cpp_header = "fusion/map_core.qkh.hpp",
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -936,6 +938,7 @@ pub const graph_smoke_map_scaled: tree.Graph = .{
             .id = "smoke_map_scaled",
             .contract = graph_smoke_map_identity.single.map.contract,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -1729,6 +1732,7 @@ pub const graph_nax_gemm_i8_b256f_splitk2: tree.Graph = .{
                 .id = "nax_gemm_i8_b256f_splitk2_s2",
                 .contract = graph_smoke_map_identity.single.map.contract,
                 .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+                .smem_bytes = 0,
                 .cpu_ref = refMapCore,
                 .impls = ALL_BACKENDS,
                 .slots = .{
@@ -2166,6 +2170,7 @@ pub const graph_drf04_swiglu: tree.Graph = .{
             .id = "drf04_swiglu",
             .contract = graph_smoke_map_identity.single.map.contract,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{
@@ -2284,6 +2289,7 @@ pub const graph_epi01_attn_gate_mul_rot: tree.Graph = .{
                 .cpp_header = "fusion/fwht256_core.qkh.hpp",
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{
@@ -2377,6 +2383,7 @@ pub const graph_att04_row_quant_i8: tree.Graph = .{
                 .cpp_header = "fusion/row_quant_core.qkh.hpp",
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -2576,6 +2583,7 @@ pub const graph_drf05_qkv_norm_rope: tree.Graph = .{
             .id = "drf05_qkv_norm_rope",
             .contract = HEAD_NORM_ROPE_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_qkv_split_store },
@@ -2590,6 +2598,7 @@ pub const graph_drf06_kv_norm_rope_split: tree.Graph = .{
             .id = "drf06_kv_norm_rope_split",
             .contract = HEAD_NORM_ROPE_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_split_store },
@@ -2604,6 +2613,7 @@ pub const graph_drf06_kv_norm_rope_unified: tree.Graph = .{
             .id = "drf06_kv_norm_rope_unified",
             .contract = HEAD_NORM_ROPE_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_unified_store },
@@ -2618,6 +2628,7 @@ pub const graph_drf06_kv_norm_rope_ring: tree.Graph = .{
             .id = "drf06_kv_norm_rope_ring",
             .contract = HEAD_NORM_ROPE_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_packed_head_loader, .store = &node_kv_ring_store },
@@ -2713,6 +2724,7 @@ pub const graph_att02_idx_q_norm_rope: tree.Graph = .{
                 .cpp_header = "fusion/head_norm_rope_core.qkh.hpp",
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = METAL_ONLY_BACKEND,
             .slots = .{ .in = &node_idx_q_head_loader, .store = &node_transposed_head_store },
@@ -2908,6 +2920,7 @@ pub const graph_drf07_ring_copy_sync: tree.Graph = .{
             .id = "drf07_ring_copy_sync",
             .contract = RING_COPY_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{ .in = &node_ring_kv_loader, .store = &node_ring_kv_store_with_sync },
@@ -2922,6 +2935,7 @@ pub const graph_drf07_pool_import: tree.Graph = .{
             .id = "drf07_pool_import",
             .contract = RING_COPY_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{ .in = &node_ring_import_loader, .store = &node_ring_kv_store_with_sync },
@@ -2936,6 +2950,7 @@ pub const graph_drf07_ring_export: tree.Graph = .{
             .id = "drf07_ring_export",
             .contract = RING_COPY_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{ .in = &node_ring_export_loader, .store = &node_ring_kv_store },
@@ -2950,6 +2965,7 @@ pub const graph_drf06_ring_write_inplace: tree.Graph = .{
             .id = "drf06_ring_write_inplace",
             .contract = RING_COPY_CONTRACT,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .smem_bytes = 0,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{ .in = &node_ring_inplace_loader, .store = &node_ring_kv_store_with_sync },
@@ -2957,6 +2973,381 @@ pub const graph_drf06_ring_write_inplace: tree.Graph = .{
         },
     },
 };
+
+// ── FUS-2 PR 2 Graphs: Sampling (SMP-05/06/07), Load-Time Format (MOE-19, HEAD-04), Cache (KIT-02) ──
+
+const PR2_DTYPES = [_]c.DType{ .bool_, .float32, .bfloat16, .float16, .int8, .uint8, .uint32, .int32, .uint64 };
+const PR2_VT: c.ValueTypeSet = .{ .dtypes = &PR2_DTYPES, .quants = &ALL_QUANTS };
+const PR2_OPERAND_CONSTRAINTS: c.OperandConstraints = .{
+    .allowed_value_types = PR2_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS,
+    .max_buffers = 16,
+};
+const PR2_CTX: c.ContextMask = .{
+    .row_idx = false,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = false,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = false,
+    .head_idx = false,
+};
+const VT_U8: c.ValueType = .{ .dtype = .uint8 };
+const VT_U64: c.ValueType = .{ .dtype = .uint64 };
+const VT_F16: c.ValueType = .{ .dtype = .float16 };
+const VT_BOOL: c.ValueType = .{ .dtype = .bool_ };
+
+fn pr2MapCoreContract(
+    comptime sym: []const u8,
+    comptime hdr: []const u8,
+    comptime tp: c.TypePair,
+    comptime ops: []const c.OperandDecl,
+) c.NodeContract {
+    return .{
+        .role = .core_map,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{tp},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = ops,
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = sym,
+        .cpp_header = hdr,
+    };
+}
+
+fn pr2SlotContract(comptime pairs: []const c.TypePair, comptime max_bufs: u8) c.SlotContract {
+    return .{
+        .accepted_granularity = .element,
+        .accepted_tiles = &TILE_1x64x16,
+        .accepted_type_pairs = pairs,
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+        .operand_constraints = .{ .allowed_value_types = PR2_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = max_bufs },
+        .supports_load_before_prologue = false,
+    };
+}
+
+fn pr2HookNode(
+    comptime id: []const u8,
+    comptime role: c.NodeRole,
+    comptime in_arity: u8,
+    comptime tp: c.TypePair,
+    comptime ops: []const c.OperandDecl,
+    comptime sym: []const u8,
+    comptime hdr: []const u8,
+    comptime next_hook: ?*const tree.KernelNode,
+) tree.KernelNode {
+    return .{
+        .id = id,
+        .contract = .{
+            .role = role,
+            .in_arity = in_arity,
+            .out_arity = 1,
+            .granularity = .element,
+            .supported_tiles = &TILE_1x64x16,
+            .type_pairs = &.{tp},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = ops,
+            .needs_context = PR2_CTX,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 1,
+            .cpp_symbol = sym,
+            .cpp_header = hdr,
+        },
+        .cpu_ref = refMapCore,
+        .impls = METAL_ONLY_BACKEND,
+        .prologue = null,
+        .epilogue = next_hook,
+    };
+}
+
+fn makePr2MapGraph(
+    comptime id: []const u8,
+    comptime core_sym: []const u8,
+    comptime core_hdr: []const u8,
+    comptime core_tp: c.TypePair,
+    comptime core_ops: []const c.OperandDecl,
+    comptime smem_bytes: u32,
+    comptime loader: *const tree.KernelNode,
+    comptime store: *const tree.KernelNode,
+    comptime in_pairs: []const c.TypePair,
+    comptime in_max_ops: u8,
+    comptime store_pairs: []const c.TypePair,
+    comptime store_max_ops: u8,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = .{
+                .id = id,
+                .contract = pr2MapCoreContract(core_sym, core_hdr, core_tp, core_ops),
+                .operand_constraints = PR2_OPERAND_CONSTRAINTS,
+                .smem_bytes = smem_bytes,
+                .cpu_ref = refMapCore,
+                .impls = METAL_ONLY_BACKEND,
+                .slots = .{ .in = loader, .store = store },
+                .slot_contracts = .{
+                    .in = pr2SlotContract(in_pairs, in_max_ops),
+                    .store = pr2SlotContract(store_pairs, store_max_ops),
+                },
+            },
+        },
+    };
+}
+
+// ── KIT-02: Fused K+V 4D slice-update append (1 dispatch, uint4 D=256) ──
+const node_kit02_loader = pr2HookNode(
+    "kit02_kv_pair_loader_d256",
+    .source_loader,
+    0,
+    .{ .in = VT_BF16, .out = VT_BF16 },
+    &.{
+        .{ .name = "k_new", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "v_new", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    },
+    "KvPairAppendLoaderD256",
+    "fusion/pr2_kv_append_core.qkh.hpp",
+    null,
+);
+const node_kit02_store = pr2HookNode(
+    "kit02_kv_pair_store_d256",
+    .hook_epilogue,
+    1,
+    .{ .in = VT_BF16, .out = VT_BF16 },
+    &.{
+        .{ .name = "k_cache", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "v_cache", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    },
+    "KvPairAppendStoreD256",
+    "fusion/pr2_kv_append_core.qkh.hpp",
+    null,
+);
+pub const graph_qwen4_kit02_kv_pair_append_d256: tree.Graph = makePr2MapGraph(
+    "qwen4_kit02_kv_pair_append_d256",
+    "KvPairAppendCore",
+    "fusion/pr2_kv_append_core.qkh.hpp",
+    .{ .in = VT_BF16, .out = VT_BF16 },
+    &.{
+        .{ .name = "bh_cnt", .spec = .scalar_u32, .required = true },
+        .{ .name = "new_len", .spec = .scalar_u32, .required = true },
+        .{ .name = "cap", .spec = .scalar_u32, .required = true },
+        .{ .name = "seq_off", .spec = .scalar_u32, .required = true },
+    },
+    0,
+    &node_kit02_loader,
+    &node_kit02_store,
+    &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+    4,
+    &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+    4,
+);
+
+// ── MOE-19: HINT4L MoE -> INT8 unpack (UNPACK_V4=3, 8 KiB TG lut_u16) ──
+const node_moe19_loader = pr2HookNode(
+    "moe19_hint4l_g16_loader",
+    .source_loader,
+    0,
+    .{ .in = VT_I8, .out = VT_I8 },
+    &.{
+        .{ .name = "w_packed", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        .{ .name = "mscales", .spec = .{ .buffer_ro = .{ .value_type = VT_U64, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+    },
+    "Hint4lMoeG16Loader",
+    "fusion/pr2_hint4l_unpack_core.qkh.hpp",
+    null,
+);
+const node_moe19_store = pr2HookNode(
+    "moe19_hint4l_store_i8",
+    .hook_epilogue,
+    1,
+    .{ .in = VT_I8, .out = VT_I8 },
+    &.{
+        .{ .name = "q_out", .spec = .{ .buffer_wo = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    },
+    "StoreHint4lMoeI8",
+    "fusion/pr2_hint4l_unpack_core.qkh.hpp",
+    null,
+);
+pub const graph_qwen4_moe19_unpack_hint4l_g16_v4_3: tree.Graph = makePr2MapGraph(
+    "qwen4_moe19_unpack_hint4l_g16_v4_3",
+    "Hint4lUnpackV43Core",
+    "fusion/pr2_hint4l_unpack_core.qkh.hpp",
+    .{ .in = VT_I8, .out = VT_I8 },
+    &.{
+        .{ .name = "total_chunks16", .spec = .scalar_u32, .required = true },
+    },
+    8192,
+    &node_moe19_loader,
+    &node_moe19_store,
+    &.{.{ .in = VT_I8, .out = VT_I8 }},
+    4,
+    &.{.{ .in = VT_I8, .out = VT_I8 }},
+    2,
+);
+
+// ── HEAD-04: HINT8 -> Q2-G64 & Q4-G64 block quantizer (comptime K=2048) ──
+const HEAD04_IN_OPS = [_]c.OperandDecl{
+    .{ .name = "w_q", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "w_s", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+};
+const HEAD04_CORE_OPS = [_]c.OperandDecl{
+    .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+};
+const node_head04_q2_loader = pr2HookNode("head04_q2_k2048_loader", .source_loader, 0, .{ .in = VT_F16, .out = VT_F16 }, &HEAD04_IN_OPS, "Hint8Block64Q2K2048Loader", "fusion/pr2_block_quant_core.qkh.hpp", null);
+const node_head04_q2_packed = pr2HookNode("head04_q2_packed_u8", .hook_epilogue, 1, .{ .in = VT_F16, .out = VT_U8 }, &.{.{ .name = "wq_q2", .spec = .{ .buffer_wo = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .block } }, .required = true }}, "StoreQ2PackedU8", "fusion/pr2_block_quant_core.qkh.hpp", null);
+const node_head04_q2_scales = pr2HookNode("head04_q2_scales_f16", .hook_epilogue, 1, .{ .in = VT_F16, .out = VT_F16 }, &.{
+    .{ .name = "ws_q2", .spec = .{ .buffer_wo = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+    .{ .name = "wb_q2", .spec = .{ .buffer_wo = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+}, "StoreQ2ScalesF16", "fusion/pr2_block_quant_core.qkh.hpp", &node_head04_q2_packed);
+
+pub const graph_qwen4_head04_hint8_to_q2_g64_k2048: tree.Graph = makePr2MapGraph(
+    "qwen4_head04_hint8_to_q2_g64_k2048",
+    "BlockQuantConvCore",
+    "fusion/pr2_block_quant_core.qkh.hpp",
+    .{ .in = VT_F16, .out = VT_F16 },
+    &HEAD04_CORE_OPS,
+    0,
+    &node_head04_q2_loader,
+    &node_head04_q2_scales,
+    &.{.{ .in = VT_F16, .out = VT_F16 }},
+    4,
+    &.{ .{ .in = VT_F16, .out = VT_F16 }, .{ .in = VT_F16, .out = VT_U8 } },
+    4,
+);
+
+const node_head04_q4_loader = pr2HookNode("head04_q4_k2048_loader", .source_loader, 0, .{ .in = VT_F16, .out = VT_F16 }, &HEAD04_IN_OPS, "Hint8Block64Q4K2048Loader", "fusion/pr2_block_quant_core.qkh.hpp", null);
+const node_head04_q4_packed = pr2HookNode("head04_q4_packed_u8", .hook_epilogue, 1, .{ .in = VT_F16, .out = VT_U8 }, &.{.{ .name = "wq_q4", .spec = .{ .buffer_wo = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .block } }, .required = true }}, "StoreQ4PackedU8", "fusion/pr2_block_quant_core.qkh.hpp", null);
+const node_head04_q4_scales = pr2HookNode("head04_q4_scales_f16", .hook_epilogue, 1, .{ .in = VT_F16, .out = VT_F16 }, &.{
+    .{ .name = "ws_q4", .spec = .{ .buffer_wo = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+}, "StoreQ4ScalesF16", "fusion/pr2_block_quant_core.qkh.hpp", &node_head04_q4_packed);
+
+pub const graph_qwen4_head04_hint8_to_q4_g64_k2048: tree.Graph = makePr2MapGraph(
+    "qwen4_head04_hint8_to_q4_g64_k2048",
+    "BlockQuantConvCore",
+    "fusion/pr2_block_quant_core.qkh.hpp",
+    .{ .in = VT_F16, .out = VT_F16 },
+    &HEAD04_CORE_OPS,
+    0,
+    &node_head04_q4_loader,
+    &node_head04_q4_scales,
+    &.{.{ .in = VT_F16, .out = VT_F16 }},
+    4,
+    &.{ .{ .in = VT_F16, .out = VT_F16 }, .{ .in = VT_F16, .out = VT_U8 } },
+    4,
+);
+
+// ── SMP-05 / SMP-06 / SMP-07: Sampling tree kernels (served-shape comptime specialization) ──
+const SMP_LOGITS_BF16_OPS = [_]c.OperandDecl{
+    .{ .name = "logits", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "suppress", .spec = .{ .buffer_ro = .{ .value_type = VT_BOOL, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+    .{ .name = "lparams", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+};
+const SMP_LOGITS_F32_OPS = [_]c.OperandDecl{
+    .{ .name = "logits", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "suppress", .spec = .{ .buffer_ro = .{ .value_type = VT_BOOL, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+    .{ .name = "lparams", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+};
+const SMP_NO_SCALARS = [_]c.OperandDecl{};
+
+const node_smp_bf16_w1_m0 = pr2HookNode("smp_logits_bf16_w1_m0", .source_loader, 0, .{ .in = VT_F32, .out = VT_F32 }, &SMP_LOGITS_BF16_OPS, "SampleLogitsBf16W1M0Loader", "fusion/pr2_sampling_cores.qkh.hpp", null);
+const node_smp_bf16_w8_m1 = pr2HookNode("smp_logits_bf16_w8_m1", .source_loader, 0, .{ .in = VT_F32, .out = VT_F32 }, &SMP_LOGITS_BF16_OPS, "SampleLogitsBf16W8M1Loader", "fusion/pr2_sampling_cores.qkh.hpp", null);
+const node_smp_f32_w1_m0 = pr2HookNode("smp_logits_f32_w1_m0", .source_loader, 0, .{ .in = VT_F32, .out = VT_F32 }, &SMP_LOGITS_F32_OPS, "SampleLogitsF32W1M0Loader", "fusion/pr2_sampling_cores.qkh.hpp", null);
+const node_smp_f32_w8_m1 = pr2HookNode("smp_logits_f32_w8_m1", .source_loader, 0, .{ .in = VT_F32, .out = VT_F32 }, &SMP_LOGITS_F32_OPS, "SampleLogitsF32W8M1Loader", "fusion/pr2_sampling_cores.qkh.hpp", null);
+
+const node_smp05_store_ids = pr2HookNode("smp05_store_shard_ids", .hook_epilogue, 1, .{ .in = VT_F32, .out = VT_I32 }, &.{.{ .name = "shard_ids", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .element } }, .required = true }}, "StoreShardIdsI32", "fusion/pr2_sampling_cores.qkh.hpp", null);
+const node_smp05_store_vals = pr2HookNode("smp05_store_shard_vals", .hook_epilogue, 1, .{ .in = VT_F32, .out = VT_F32 }, &.{.{ .name = "shard_vals", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .element } }, .required = true }}, "StoreShardValsF32", "fusion/pr2_sampling_cores.qkh.hpp", &node_smp05_store_ids);
+
+fn makeSmp05Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode) tree.Graph {
+    return makePr2MapGraph(
+        id,
+        "SamplingTopkShardCore",
+        "fusion/pr2_sampling_cores.qkh.hpp",
+        .{ .in = VT_F32, .out = VT_F32 },
+        &SMP_NO_SCALARS,
+        3056,
+        loader,
+        &node_smp05_store_vals,
+        &.{.{ .in = VT_F32, .out = VT_F32 }},
+        4,
+        &.{ .{ .in = VT_F32, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_I32 } },
+        4,
+    );
+}
+
+pub const graph_qwen4_smp05_bf16_w1_m0 = makeSmp05Graph("qwen4_smp05_bf16_w1_m0", &node_smp_bf16_w1_m0);
+pub const graph_qwen4_smp05_bf16_w8_m1 = makeSmp05Graph("qwen4_smp05_bf16_w8_m1", &node_smp_bf16_w8_m1);
+pub const graph_qwen4_smp05_f32_w1_m0 = makeSmp05Graph("qwen4_smp05_f32_w1_m0", &node_smp_f32_w1_m0);
+pub const graph_qwen4_smp05_f32_w8_m1 = makeSmp05Graph("qwen4_smp05_f32_w8_m1", &node_smp_f32_w8_m1);
+
+const SMP06_IN_OPS = [_]c.OperandDecl{
+    .{ .name = "shard_vals", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "shard_ids", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "lparams", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+    .{ .name = "draft_toks", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+};
+const node_smp06_w1_d0 = pr2HookNode("smp06_merge_w1_d0_loader", .source_loader, 0, .{ .in = VT_F32, .out = VT_F32 }, &SMP06_IN_OPS, "SampleMergeW1D0Loader", "fusion/pr2_sampling_cores.qkh.hpp", null);
+const node_smp06_w8_d1 = pr2HookNode("smp06_merge_w8_d1_loader", .source_loader, 0, .{ .in = VT_F32, .out = VT_F32 }, &SMP06_IN_OPS, "SampleMergeW8D1Loader", "fusion/pr2_sampling_cores.qkh.hpp", null);
+const node_smp06_store_ids = pr2HookNode("smp06_store_topk_ids", .hook_epilogue, 1, .{ .in = VT_F32, .out = VT_I32 }, &.{.{ .name = "topk_ids", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .element } }, .required = true }}, "StoreMergeIdsI32", "fusion/pr2_sampling_cores.qkh.hpp", null);
+const node_smp06_store_probs = pr2HookNode("smp06_store_topk_probs", .hook_epilogue, 1, .{ .in = VT_F32, .out = VT_F32 }, &.{
+    .{ .name = "topk_probs", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "accept_p", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+}, "StoreMergeProbsF32", "fusion/pr2_sampling_cores.qkh.hpp", &node_smp06_store_ids);
+
+fn makeSmp06Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode) tree.Graph {
+    return makePr2MapGraph(
+        id,
+        "SamplingTopkMergeCore",
+        "fusion/pr2_sampling_cores.qkh.hpp",
+        .{ .in = VT_F32, .out = VT_F32 },
+        &SMP_NO_SCALARS,
+        512,
+        loader,
+        &node_smp06_store_probs,
+        &.{.{ .in = VT_F32, .out = VT_F32 }},
+        4,
+        &.{ .{ .in = VT_F32, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_I32 } },
+        4,
+    );
+}
+
+pub const graph_qwen4_smp06_w1_d0 = makeSmp06Graph("qwen4_smp06_w1_d0", &node_smp06_w1_d0);
+pub const graph_qwen4_smp06_w8_d1 = makeSmp06Graph("qwen4_smp06_w8_d1", &node_smp06_w8_d1);
+
+const node_smp07_store_pmass = pr2HookNode("smp07_store_pmass", .hook_epilogue, 1, .{ .in = VT_F32, .out = VT_F32 }, &.{.{ .name = "pmass", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .element } }, .required = true }}, "StorePmassF32", "fusion/pr2_sampling_cores.qkh.hpp", null);
+
+fn makeSmp07Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode) tree.Graph {
+    return makePr2MapGraph(
+        id,
+        "SamplingMassCore",
+        "fusion/pr2_sampling_cores.qkh.hpp",
+        .{ .in = VT_F32, .out = VT_F32 },
+        &SMP_NO_SCALARS,
+        128,
+        loader,
+        &node_smp07_store_pmass,
+        &.{.{ .in = VT_F32, .out = VT_F32 }},
+        4,
+        &.{.{ .in = VT_F32, .out = VT_F32 }},
+        2,
+    );
+}
+
+pub const graph_qwen4_smp07_bf16_w1_m0 = makeSmp07Graph("qwen4_smp07_bf16_w1_m0", &node_smp_bf16_w1_m0);
+pub const graph_qwen4_smp07_bf16_w8_m1 = makeSmp07Graph("qwen4_smp07_bf16_w8_m1", &node_smp_bf16_w8_m1);
+pub const graph_qwen4_smp07_f32_w8_m1 = makeSmp07Graph("qwen4_smp07_f32_w8_m1", &node_smp_f32_w8_m1);
 
 /// Graphs with complete portable device core + hook `.qkh.hpp` implementations emitted by
 /// `qs-fusion-gen --device-msl` into the build-time generated `qs_fusion_generated` module.
@@ -2992,6 +3383,19 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_drf07_pool_import, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_drf07_ring_export, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_drf06_ring_write_inplace, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_kit02_kv_pair_append_d256, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_moe19_unpack_hint4l_g16_v4_3, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_head04_hint8_to_q2_g64_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_head04_hint8_to_q4_g64_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp05_bf16_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp05_bf16_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp05_f32_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp05_f32_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp06_w1_d0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp06_w8_d1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp07_bf16_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp07_bf16_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp07_f32_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -3044,6 +3448,19 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_drf07_pool_import, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_drf07_ring_export, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_drf06_ring_write_inplace, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_kit02_kv_pair_append_d256, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_moe19_unpack_hint4l_g16_v4_3, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_head04_hint8_to_q2_g64_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_head04_hint8_to_q4_g64_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp05_bf16_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp05_bf16_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp05_f32_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp05_f32_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp06_w1_d0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp06_w8_d1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp07_bf16_w1_m0, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp07_bf16_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_smp07_f32_w8_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
 };
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
@@ -3127,3 +3544,16 @@ pub const Drf06RingWriteInplaceParams = params.HostParamsType(graph_drf06_ring_w
 pub const Att02IdxQNormRopeParams = params.HostParamsType(graph_att02_idx_q_norm_rope.single);
 pub const Att04RowQuantI8Params = params.HostParamsType(graph_att04_row_quant_i8.single);
 pub const Epi01AttnGateMulRotParams = params.HostParamsType(graph_epi01_attn_gate_mul_rot.single);
+pub const Qwen4Kit02KvPairAppendD256Params = params.HostParamsType(graph_qwen4_kit02_kv_pair_append_d256.single);
+pub const Qwen4Moe19UnpackHint4lG16V43Params = params.HostParamsType(graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single);
+pub const Qwen4Head04Hint8ToQ2G64K2048Params = params.HostParamsType(graph_qwen4_head04_hint8_to_q2_g64_k2048.single);
+pub const Qwen4Head04Hint8ToQ4G64K2048Params = params.HostParamsType(graph_qwen4_head04_hint8_to_q4_g64_k2048.single);
+pub const Qwen4Smp05Bf16W1M0Params = params.HostParamsType(graph_qwen4_smp05_bf16_w1_m0.single);
+pub const Qwen4Smp05Bf16W8M1Params = params.HostParamsType(graph_qwen4_smp05_bf16_w8_m1.single);
+pub const Qwen4Smp05F32W1M0Params = params.HostParamsType(graph_qwen4_smp05_f32_w1_m0.single);
+pub const Qwen4Smp05F32W8M1Params = params.HostParamsType(graph_qwen4_smp05_f32_w8_m1.single);
+pub const Qwen4Smp06W1D0Params = params.HostParamsType(graph_qwen4_smp06_w1_d0.single);
+pub const Qwen4Smp06W8D1Params = params.HostParamsType(graph_qwen4_smp06_w8_d1.single);
+pub const Qwen4Smp07Bf16W1M0Params = params.HostParamsType(graph_qwen4_smp07_bf16_w1_m0.single);
+pub const Qwen4Smp07Bf16W8M1Params = params.HostParamsType(graph_qwen4_smp07_bf16_w8_m1.single);
+pub const Qwen4Smp07F32W8M1Params = params.HostParamsType(graph_qwen4_smp07_f32_w8_m1.single);

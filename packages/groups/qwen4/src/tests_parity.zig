@@ -13,7 +13,12 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const h = @import("harness.zig");
 const ctl = @import("controls.zig");
+const pr2 = @import("candidates_pr2.zig");
 const R = @import("rows.zig").Rows(h.ParityRunner);
+
+comptime {
+    std.testing.refAllDecls(pr2);
+}
 
 test "qwen4_fus: PROVENANCE.tsv SHA-256 matches every copied reference blob" {
     try h.verifyProvenance(&ctl.REF_BLOBS, ctl.PROVENANCE_TSV);

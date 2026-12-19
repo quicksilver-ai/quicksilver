@@ -1249,6 +1249,10 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/row_quant_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/head_norm_rope_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/drf07_hooks.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr2_kv_append_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr2_hint4l_unpack_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr2_block_quant_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr2_sampling_cores.qkh.hpp"));
 
     const kg_fusion_generated_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),

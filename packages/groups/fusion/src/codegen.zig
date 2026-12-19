@@ -734,30 +734,34 @@ fn writeRootHeader(
     try w.print("\n}} // namespace qs_gen__{s}__{s}\n\n", .{ rid, be_name });
 
     // 6. Generated buffer binding macro using qs_kernel.h macros directly.
+    const emit_params_arg = abi.hasParamsBinding();
     try w.print("#define QS_ARGS__{s}__{s} \\\n", .{ rid, be_name });
-    for (abi.buffers) |b| {
+    for (abi.buffers, 0..) |b, idx| {
+        const trailing = if (emit_params_arg or idx + 1 < abi.buffers.len) ", \\\n" else "\n\n";
         switch (b.addr_space) {
             .constant => {
                 // Defensive check against direct codegen calls with an unvalidated layout.
                 if (!b.isConst()) return error.WritableConstantBuffer;
-                try w.print("    QS_BUF_CONST({s}, qs__op_{s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
+                try w.print("    QS_BUF_CONST({s}, qs__op_{s}, {d}){s}", .{ b.cpp_elem_type, b.name, b.index, trailing });
             },
             // Defensive check against direct codegen calls with an unvalidated layout.
             .threadgroup => return error.ThreadgroupBufferUnsupportedInHostBindings,
             .device_global => {
                 if (b.isConst()) {
-                    try w.print("    QS_BUF_IN({s}, qs__op_{s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
+                    try w.print("    QS_BUF_IN({s}, qs__op_{s}, {d}){s}", .{ b.cpp_elem_type, b.name, b.index, trailing });
                 } else {
-                    try w.print("    QS_BUF_OUT({s}, qs__op_{s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
+                    try w.print("    QS_BUF_OUT({s}, qs__op_{s}, {d}){s}", .{ b.cpp_elem_type, b.name, b.index, trailing });
                 }
             },
         }
     }
-    try w.print("    QS_PARAM(::qs_gen__{s}__{s}::Params, qs__params, {d})\n\n", .{
-        rid,
-        be_name,
-        abi.params_buffer_index,
-    });
+    if (emit_params_arg) {
+        try w.print("    QS_PARAM(::qs_gen__{s}__{s}::Params, qs__params, {d})\n\n", .{
+            rid,
+            be_name,
+            abi.params_buffer_index,
+        });
+    }
 
     // 7. Host-only per-row constness, writability, dense-slot, and scalar-type verifier.
     try w.writeAll("#ifdef QS_HOST_ABI_CHECK\n");
@@ -769,7 +773,10 @@ fn writeRootHeader(
         "    QS_STATIC_ASSERT(::qs_gen__{s}__{s}::BindingSlots::slot_params == {d}u, \"Params slot must equal buffer_count\");\n",
         .{ rid, be_name, abi_v.buf_idx },
     );
-    try w.writeAll("    (void)qs__params;\n}\n");
+    if (emit_params_arg) {
+        try w.writeAll("    (void)qs__params;\n");
+    }
+    try w.writeAll("}\n");
     try w.print("}} // namespace qs_gen__{s}__{s}\n", .{ rid, be_name });
     try w.writeAll("#endif // QS_HOST_ABI_CHECK\n");
 }
@@ -831,6 +838,18 @@ pub fn emitDeviceKernelBody(
         @tagName(order),
     });
 
+    const emit_params_arg = abi.hasParamsBinding();
+    if (!emit_params_arg) {
+        try w.print(
+            "#if defined(__METAL_VERSION__)\n" ++
+                "constant constexpr ::qs_gen__{s}__{s}::Params qs__empty_params__{s} = {{ 0u }};\n" ++
+                "#else\n" ++
+                "static constexpr ::qs_gen__{s}__{s}::Params qs__empty_params__{s} = {{ 0u }};\n" ++
+                "#endif\n\n",
+            .{ rid, be_name, rid, rid, be_name, rid },
+        );
+    }
+
     const metal_attrs = if (root == .matmul) "QS_METAL_NAX_ATTRS" else "QS_METAL_ATTRS";
     const metal_pass_attrs = if (root == .matmul) "QS_METAL_NAX_PASS_ATTRS" else "QS_METAL_PASS_ATTRS";
     try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    {s}\n) {{\n", .{
@@ -849,16 +868,24 @@ pub fn emitDeviceKernelBody(
         }
     }
     try w.writeAll(" };\n");
+    const params_expr = if (emit_params_arg) "qs__params" else try std.fmt.allocPrint(allocator, "qs__empty_params__{s}", .{rid});
+    defer if (!emit_params_arg) allocator.free(params_expr);
     if (root == .matmul) {
         try w.print(
             "    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::{s}::template smem_bytes<::qs_gen__{s}__{s}::Binding>()) __attribute__((aligned(16)));\n" ++
-                "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params, qs__tg_smem {s});\n",
-            .{ core_sym, rid, be_name, core_sym, rid, be_name, metal_pass_attrs },
+                "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, {s}, qs__tg_smem {s});\n",
+            .{ core_sym, rid, be_name, core_sym, rid, be_name, params_expr, metal_pass_attrs },
+        );
+    } else if (root == .map and root.map.smem_bytes > 0) {
+        try w.print(
+            "    QS_SHARED(qs_u8, qs__tg_smem, {d}u) __attribute__((aligned(16)));\n" ++
+                "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, {s}, qs__tg_smem {s});\n",
+            .{ root.map.smem_bytes, core_sym, rid, be_name, params_expr, metal_pass_attrs },
         );
     } else {
         try w.print(
-            "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params {s});\n",
-            .{ core_sym, rid, be_name, metal_pass_attrs },
+            "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, {s} {s});\n",
+            .{ core_sym, rid, be_name, params_expr, metal_pass_attrs },
         );
     }
     try w.writeAll("}\n");
@@ -874,4 +901,69 @@ test "emitRootHeader uses portable QS_OFFSETOF rather than __builtin_offsetof" {
     defer std.testing.allocator.free(hdr);
     try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_ASSERT(QS_OFFSETOF(Params, ") != null);
     try std.testing.expect(std.mem.indexOf(u8, hdr, "__builtin_offsetof") == null);
+}
+
+test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
+    const graphs = @import("graphs.zig");
+
+    // 1. Zero-scalar graph with buffers: elides QS_PARAM and emits qs__empty_params__.
+    {
+        const root = graphs.graph_qwen4_smp05_bf16_w8_m1.single;
+        const abi = comptime params.deriveRootAbiLayout(root, .metal);
+        try std.testing.expect(!abi.has_scalars);
+        try std.testing.expect(!abi.hasParamsBinding());
+
+        const hdr = try emitRootHeader(std.testing.allocator, root, abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(hdr);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_PARAM(") == null);
+
+        const body = try emitDeviceKernelBody(std.testing.allocator, root, abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "qs__empty_params__qwen4_smp05_bf16_w8_m1") != null);
+    }
+
+    // 2. Graph with scalars: keeps QS_PARAM and emits no qs__empty_params__.
+    {
+        const root = graphs.graph_smoke_map_identity.single;
+        const abi = comptime params.deriveRootAbiLayout(root, .metal);
+        try std.testing.expect(abi.has_scalars);
+        try std.testing.expect(abi.hasParamsBinding());
+
+        const hdr = try emitRootHeader(std.testing.allocator, root, abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(hdr);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_PARAM(") != null);
+
+        const body = try emitDeviceKernelBody(std.testing.allocator, root, abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "qs__empty_params__") == null);
+    }
+
+    // 3. Zero-scalar graph with zero buffers: keeps QS_PARAM so QS_ARGS stays non-empty.
+    {
+        const zero_buf_abi: params.RootAbiLayout = .{
+            .params_size = 4,
+            .params_align = 4,
+            .param_fields = &.{.{
+                .name = "qs__empty",
+                .role = .scalar_u32,
+                .cpp_type = "qs_u32",
+                .offset = 0,
+                .size = 4,
+            }},
+            .buffers = &.{},
+            .params_buffer_index = 0,
+            .has_scalars = false,
+        };
+        try std.testing.expect(!zero_buf_abi.has_scalars);
+        try std.testing.expect(zero_buf_abi.hasParamsBinding());
+
+        const root = graphs.graph_qwen4_smp05_bf16_w8_m1.single;
+        const hdr = try emitRootHeader(std.testing.allocator, root, zero_buf_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(hdr);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_PARAM(") != null);
+
+        const body = try emitDeviceKernelBody(std.testing.allocator, root, zero_buf_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "qs__empty_params__") == null);
+    }
 }

@@ -156,6 +156,7 @@ const KernelModuleEntry = struct {
     flat_fname: []const u8,
     math_order: c.MathOrder,
     group: c.KernelGroup,
+    has_params: bool,
 };
 
 const ManifestUnitEntry = struct {
@@ -288,6 +289,7 @@ fn emitFusionKernelsModule(
         try zw.print("pub const {s}_{s}_math_order: fusion.contract.MathOrder = .{s};\n", .{ entry.rid, entry.be_name, @tagName(entry.math_order) });
         try zw.print("pub const {s}_{s}_group: fusion.contract.KernelGroup = .{s};\n", .{ entry.rid, entry.be_name, @tagName(entry.group) });
         try zw.print("pub const {s}_{s}_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.{s}, .{s});\n", .{ entry.rid, entry.be_name, @tagName(entry.math_order), @tagName(entry.group) });
+        try zw.print("pub const {s}_{s}_has_params: bool = {};\n", .{ entry.rid, entry.be_name, entry.has_params });
     }
     return allocator.dupe(u8, zig_mod.written());
 }
@@ -385,6 +387,7 @@ fn emitDeviceRootMsl(
         .flat_fname = flat_fname,
         .math_order = order,
         .group = group,
+        .has_params = abi.hasParamsBinding(),
     });
     try manifest_units.append(allocator, .{
         .path = flat_fname,
@@ -545,6 +548,7 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .flat_fname = "synthetic_mlx_metal.metal",
             .math_order = .mlx,
             .group = .smoke,
+            .has_params = true,
         },
         .{
             .rid = "synthetic_fast",
@@ -552,6 +556,7 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .flat_fname = "synthetic_fast_metal.metal",
             .math_order = .fast_lossless,
             .group = .smoke,
+            .has_params = true,
         },
         .{
             .rid = "synthetic_qwen4_d4",
@@ -559,6 +564,7 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .flat_fname = "synthetic_qwen4_d4_metal.metal",
             .math_order = .fast_lossless,
             .group = .qwen4,
+            .has_params = false,
         },
     };
     const emitted = try emitFusionKernelsModule(a, &entries);
@@ -573,6 +579,11 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
         u8,
         emitted,
         "pub const synthetic_mlx_metal_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.mlx, .smoke);\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        emitted,
+        "pub const synthetic_mlx_metal_has_params: bool = true;\n",
     ) != null);
     try std.testing.expect(std.mem.indexOf(
         u8,
@@ -598,6 +609,11 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
         u8,
         emitted,
         "pub const synthetic_qwen4_d4_metal_math_mode: fusion.contract.MathMode = fusion.contract.pipelineMathMode(.fast_lossless, .qwen4);\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        emitted,
+        "pub const synthetic_qwen4_d4_metal_has_params: bool = false;\n",
     ) != null);
 }
 
