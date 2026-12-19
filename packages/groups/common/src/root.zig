@@ -3,10 +3,13 @@
 //! for Kernel Groups (#221) and Zero-Overhead Fusion (#223).
 
 const std = @import("std");
+const common_header = @import("quickgroup_common_header");
 
 pub const validators = @import("validators.zig");
 
-pub const QS_KERNEL_HEADER: []const u8 = @embedFile("qs_kernel.h");
+pub const QS_KERNEL_HEADER = common_header.QS_KERNEL_HEADER;
+pub const assembleStaticMsl = common_header.assembleStaticMsl;
+pub const assemblePortableMsl = common_header.assemblePortableMsl;
 pub const QS_SMOKE_KERNEL_SRC: []const u8 = @embedFile("qs_smoke_kernel.qk.hpp");
 pub const QS_SMOKE_SM86_PTX: []const u8 = @embedFile("qs_smoke_sm86.ptx");
 
@@ -82,24 +85,6 @@ pub fn assemblePortableUnits(
         try out.appendSlice(allocator, unit.source);
     }
     return out.toOwnedSlice(allocator);
-}
-
-/// Inline `qs_kernel.h` into a portable `.qk.hpp` source for Metal runtime compilation
-/// (`MTLDevice.newLibraryWithSource:`) with zero AST translator.
-pub fn assemblePortableMsl(
-    allocator: std.mem.Allocator,
-    header_src: []const u8,
-    kernel_src: []const u8,
-) error{OutOfMemory}![]u8 {
-    const marker = "#include \"qs_kernel.h\"";
-    if (std.mem.indexOf(u8, kernel_src, marker)) |idx| {
-        return std.fmt.allocPrint(allocator, "{s}{s}\n{s}", .{
-            kernel_src[0..idx],
-            header_src,
-            kernel_src[idx + marker.len ..],
-        });
-    }
-    return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ header_src, kernel_src });
 }
 
 pub fn assembleSmokeMsl(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {

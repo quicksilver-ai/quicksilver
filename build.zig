@@ -1199,8 +1199,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/groups/common/src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
     });
-    kg_common_mod.addAnonymousImport("qs_kernel.h", .{ .root_source_file = b.path("packages/groups/common/include/qs_kernel.h") });
     kg_common_mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp") });
     kg_common_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
     kg_common_mod.addOptions("kg_val_opts", kg_val_opts);
@@ -1334,8 +1334,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/groups/common/src/root.zig"),
         .target = b.graph.host,
         .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host_mod }},
     });
-    kg_common_host_mod.addAnonymousImport("qs_kernel.h", .{ .root_source_file = b.path("packages/groups/common/include/qs_kernel.h") });
     kg_common_host_mod.addAnonymousImport("qs_smoke_kernel.qk.hpp", .{ .root_source_file = b.path("packages/groups/common/include/qs_smoke_kernel.qk.hpp") });
     kg_common_host_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
 

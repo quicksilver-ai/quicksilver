@@ -8118,7 +8118,9 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
         for (beta.hostSlice(f32).?) |*x| x.* = randUniform(&rng, 0.1, 0.9);
         for (state.hostSlice(f32).?) |*x| x.* = randUniform(&rng, -0.25, 0.25);
 
-        const ref_state = try std.testing.allocator.dupe(f32, state.hostSlice(f32).?);
+        const init_state = try std.testing.allocator.dupe(f32, state.hostSlice(f32).?);
+        defer std.testing.allocator.free(init_state);
+        const ref_state = try std.testing.allocator.dupe(f32, init_state);
         defer std.testing.allocator.free(ref_state);
         const ref_out = try std.testing.allocator.alloc(u16, B * H * DV);
         defer std.testing.allocator.free(ref_out);
@@ -8142,6 +8144,12 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
         enc.end();
         _ = try cb.commitAndWait();
 
+        const first_state_bits = try std.testing.allocator.alloc(u32, init_state.len);
+        defer std.testing.allocator.free(first_state_bits);
+        for (state.hostSlice(f32).?, first_state_bits) |v_f32, *dst| dst.* = @bitCast(v_f32);
+        const first_out = try std.testing.allocator.dupe(u16, out.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_out);
+
         var max_state_err: f32 = 0.0;
         for (ref_state, state.hostSlice(f32).?) |e, g| {
             max_state_err = @max(max_state_err, @abs(e - g));
@@ -8153,6 +8161,19 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
             max_out_err = @max(max_out_err, @abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)));
         }
         try std.testing.expect(max_out_err <= 2e-2);
+
+        // Repeat from identical initial state and confirm bit-exact determinism.
+        @memcpy(state.hostSlice(f32).?, init_state);
+        @memset(out.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc2, q, k, v, decay, beta, state, out);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        for (state.hostSlice(f32).?, first_state_bits) |v_f32, expected_bits| {
+            try std.testing.expectEqual(expected_bits, @as(u32, @bitCast(v_f32)));
+        }
+        try std.testing.expectEqualSlices(u16, first_out, out.hostSlice(u16).?);
     }
 
     // 3. dispatchCombine (tokens=4, routes=8, width=300 non-multiple of 256): 0-ULP bit-exact vs qs.llm_ref.
@@ -8180,6 +8201,3 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
         try std.testing.expectEqualSlices(u16, ref_out, out.hostSlice(u16).?);
     }
 }
-
-
-
