@@ -159,7 +159,7 @@ copy	mlx_copy	unary	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,flo
 cos	mlx_cos	unary	-	bool,uint8,uint16,int8,int16,float16,float32,bfloat16	16x16	normal,wide	101
 cos	mlx_cos	unary	-	bool,uint8,uint16,int8,int16	16x16	edge	101
 divide	mlx_divide	binary	-	float16,float32,bfloat16	16x16	normal,wide,edge	101,202
-divide_int	mlx_divide	binary	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64	16x16	nonzero	101,202
+divide_int	mlx_divide	binary	-	uint8,uint16,uint32,uint64,int8,int16,int32,int64	16x16	nonzero	101,202
 equal	mlx_equal	binary	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,float16,float32,bfloat16	16x16	normal,wide,edge	101,202
 erf	mlx_erf	unary	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,float16,float32,bfloat16	16x16	normal,wide,edge	101
 exp	mlx_exp	unary	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,float16,float32,bfloat16	16x16	normal,wide,edge	101

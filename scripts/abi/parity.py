@@ -260,9 +260,12 @@ SIGNATURES = {
     'gather_qmm': Form(R2, (Table('w'), Table('a', shape='2,1,d1'), IDS)),
     'dequantize': Form(R2, (Table('w'),)),
 }
-BANNED = [r'\b(in|make|make_set|RAMP|host_mask|key_of|table_op|key_op|seed_op|const_op)\(',
-          r'\bmlx_random_(seed|key)\b', r'\bmlx_array_new_(data|float|int|bool)\b', r'r->(seeds|dims)\[']
-SHORTHANDS = {'f32': 'float32', 'f16': 'float16', 'bf16': 'bfloat16'}
+BANNED = [r'\b(in|make|make_set|RAMP|host_mask|key_of|table_op|key_op|seed_op|const_op|host_floats)\(',
+          r'\bmlx_random_(seed|key)\b', r'\bmlx_array_new_(data|float|int|bool)\b', r'r->(seeds|dims)\[',
+          r'\(void\)\s*\w+\s*;']
+BUILDER_CALLS = r'\b(host_bits|make_set|mlx_array_new_(data|float|int|bool)|mlx_random_(seed|key))\b'
+CFLAGS = ['-std=c11', '-Wall', '-Wunused-parameter', '-Werror']
+SHORTHANDS ={'f32': 'float32', 'f16': 'float16', 'bf16': 'bfloat16'}
 # make() builds host bits for these dtypes, so a dtype cell or an astype target is one of them.
 BUILT = [d for d in DTYPES if d not in ('float64', 'complex64')]
 DECIMAL = re.compile(r'0|[1-9][0-9]*')  # ASCII only, no leading zero: C would read 023 as octal
@@ -282,6 +285,17 @@ def set_kind(form):
     if not any(map(seeded, form.ops)):
         return 'fixed'
     return 'seeded' if any(map(follows, form.ops)) else 'key'
+
+
+def effective_set(row_set, dtype, digit):
+    """The set an operand's bytes actually have, which is the set it is built and reported with:
+    wide is normal on a non-float, nonzero is normal at digit 0 or on a float, and None (refused) on
+    bool, whose only nonzero value is 1."""
+    if row_set == 'wide':
+        return 'wide' if dtype in FLOATS else 'normal'
+    if row_set == 'nonzero':
+        return None if dtype == 'bool' else 'nonzero' if digit > 0 and dtype not in FLOATS else 'normal'
+    return row_set
 
 
 def op_dims(shape, dims):
@@ -330,8 +344,10 @@ def check_signatures(sigs):
 
 def check_source(source, sigs):
     """parity.c's case bodies match SIGNATURES: a body per form without a call, its parameters the
-    form's roles in order, and no body that builds, seeds or indexes an operand (BANNED), since
-    render() does that from SIGNATURES."""
+    form's roles in order, and no body that builds, seeds or indexes an operand or discards one
+    with a (void) cast (BANNED), since render() builds every operand from SIGNATURES. Arrays are
+    made from host data, or keys and seeds drawn, only in the builders region (BUILDER_CALLS);
+    -Wunused-parameter makes the compiler refuse a body that leaves an operand unused."""
     fail = lambda msg: sys.exit(f'parity.c: {msg}')
     bodies = {name: re.findall(r'mlx_array (\w+)', params) for name, params in
               re.findall(r'^static void f_(\w+)\(const row \*r((?:,mlx_array \w+)*)\)', source, re.M)}
@@ -346,14 +362,24 @@ def check_source(source, sigs):
         roles = [op.role for op in sigs[name].ops if not isinstance(op, GlobalSeed)]
         if params != roles:
             fail(f'f_{name} takes ({", ".join(params)}), but SIGNATURES lists ({", ".join(roles)})')
-    start, end = source.find('// Case bodies.'), source.find('// End of case bodies.')
-    if not 0 <= start < end:
-        fail('no case-body region')
+    def region(name, end_name):
+        start, end = source.find(f'// {name}'), source.find(f'// {end_name}')
+        if not 0 <= start < end:
+            fail(f'no "// {name}" ... "// {end_name}" region')
+        return start, end
+    def line_of(offset):
+        return source[:offset].count('\n') + 1
+    start, end = region('Builders:', 'End of builders.')
+    for hit in re.finditer(BUILDER_CALLS, source):
+        if not start <= hit.start() < end:
+            fail(f'line {line_of(hit.start())}: {hit.group(0)!r} outside the builders region; only '
+                 'builders make arrays from host data')
+    start, end = region('Case bodies.', 'End of case bodies.')
     for pattern in BANNED:
         hit = re.search(pattern, source[start:end])
         if hit:
-            fail(f'line {source[:start + hit.start()].count(chr(10)) + 1}: a case body uses {hit.group(0)!r}; '
-                 'render() builds every operand')
+            fail(f'line {line_of(start + hit.start())}: a case body uses {hit.group(0)!r}; '
+                 'render() builds every operand, and the body uses each one')
 
 
 def load_table(text, sigs=None, source=None):
@@ -409,12 +435,7 @@ def load_table(text, sigs=None, source=None):
         if not (set(sets) <= set(SEEDED) if kind == 'seeded' else sets == [kind]):
             fail(f'{rid}: form {form_name} takes ' +
                  ('seeded input sets' if kind == 'seeded' else f'input set {kind} alone'))
-        if 'wide' in sets and not set(dtypes) & set(FLOATS):
-            fail(f'{rid}: wide needs a float dtype')
         following = [op for op in form.ops if follows(op)]
-        if 'nonzero' in sets and len(following) < 2:
-            fail(f'{rid}: nonzero acts on the second row-set operand, and form {form_name} has '
-                 f'{len(following)}')
         for j, op in enumerate(following if 'edge' in sets else []):
             n = math.prod(op_dims(op.shape, dims))
             if n % 16 ** (j + 1):
@@ -426,15 +447,28 @@ def load_table(text, sigs=None, source=None):
             if word in SHORTHANDS and dtypes != [SHORTHANDS[word]]:
                 fail(f'{rid}: .{word} names {SHORTHANDS[word]}, but the row lists {",".join(dtypes)}')
         expand = len(dtypes) > 1 or len(sets) > 1
+        wide_cases = 0
         for dtype in dtypes:
             for input_set in sets:
-                if input_set == 'wide' and dtype not in FLOATS:
-                    continue
+                built = [(op, effective_set(input_set, dtype if op.dtype == 'row' else op.dtype, j))
+                         for j, op in enumerate(following)]
+                refused = [op.role for op, got in built if got is None]
+                if refused:
+                    fail(f'{rid}: {input_set} is refused on operand {refused[0]} of the {dtype} case: '
+                         f'its bytes would not be {input_set}')
+                if input_set == 'wide' and 'wide' not in (got for _, got in built):
+                    continue  # every operand would be normal: the normal case covers it
+                if input_set == 'nonzero' and 'nonzero' not in (got for _, got in built):
+                    fail(f'{rid}: nonzero needs an int operand at edge digit > 0, and the {dtype} case '
+                         'has none')
+                wide_cases += input_set == 'wide'
                 case = f'{rid}.{dtype}.{input_set}' if expand else rid
                 if not re.fullmatch(r'[a-z][a-z0-9_]*(\.[a-z0-9_]+)*', case) or any(r['id'] == case for r in rows):
                     fail(f'{case}: ids are unique, lowercase, dot-separated words')
                 rows.append(dict(row, id=case, dtype=dtype, input_set=input_set, exports=exports,
                                  seeds=seeds, dims=dims))
+        if 'wide' in sets and not wide_cases:
+            fail(f'{rid}: wide needs a float operand')
     if not rows:
         fail('no cases')
     return rows
@@ -448,10 +482,11 @@ def operands(r):
         e = dict(pos=pos, role=op.role, kind=KIND[type(op)], set='-', digit='-', dtype='-', dims=None,
                  seed=next(seeds) if seeded(op) else '-')
         if isinstance(op, Table):
-            e.update(set=r['input_set'] if op.set == 'row' else op.set,
-                     dtype=r['dtype'] if op.dtype == 'row' else op.dtype, dims=op_dims(op.shape, r['dims']))
+            e.update(dtype=r['dtype'] if op.dtype == 'row' else op.dtype, dims=op_dims(op.shape, r['dims']))
             if follows(op):
                 e['digit'], digit = digit, digit + 1
+            e['set'] = effective_set(r['input_set'] if follows(op) else op.set, e['dtype'],
+                                     0 if e['digit'] == '-' else e['digit'])
         elif isinstance(op, Key):
             e['dims'] = KEY_SHAPE
         elif isinstance(op, Const):
@@ -623,7 +658,7 @@ def parse(provider, stdout, stderr):
 def run(tmp,inc,lib,provider):
     binary=tmp/provider
     old='window_size' not in (inc/'mlx/c/fast.h').read_text()
-    subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),'-I'+str(inc),'-I'+str(tmp),
+    subprocess.run(['clang',*CFLAGS,*(['-DOLD_SDPA'] if old else []),'-I'+str(inc),'-I'+str(tmp),
                     str(here/'parity.c'),'-L'+str(lib),'-l'+provider,'-Wl,-rpath,'+str(lib),'-o',str(binary)],check=True)
     p=subprocess.run([binary],env=child_env,capture_output=True,text=True)
     if p.returncode:
@@ -703,7 +738,14 @@ def selftest():
     source = (here/'parity.c').read_text()
     for label, table, message in [
         ('wide with no float dtype', ['x\tmlx_abs\tunary\t-\tint32,uint8\t16x16\tnormal,wide\t1'],
-         'wide needs a float dtype'),
+         'wide needs a float operand'),
+        ('wide on a bool-only row (rev 2.3)', ['x\tmlx_abs\tunary\t-\tbool\t2x17\twide\t1'], 'wide needs a float operand'),
+        ('nonzero on where, whose bool mask would be all 1 (rev 2.3)',
+         ['x\tmlx_where\twhere\t-\tint32\t2x17\tnonzero\t1,2,3'], 'nonzero is refused on operand mask'),
+        ('nonzero on a bool row (rev 2.3)', ['x\tmlx_divide\tbinary\t-\tbool\t16x16\tnonzero\t1,2'],
+         'nonzero is refused on operand x'),
+        ('nonzero on a float-only row (rev 2.3)', ['x\tmlx_divide\tbinary\t-\tfloat32\t16x16\tnonzero\t1,2'],
+         'nonzero needs an int operand at edge digit > 0'),
         ('edge on too few elements', ['x\tmlx_add\tbinary\t-\tfloat32\t2x17\tedge\t1,2'], 'multiple of 16^1'),
         ('edge on too few elements for a later operand (P38, P55)',
          ['x\tmlx_fast_scaled_dot_product_attention\tsdpa\t-\tfloat32\t1x1x256x16\tedge\t1,2,3'],
@@ -726,7 +768,7 @@ def selftest():
         ('a rank outside the range (P09)', ['x\tmlx_reshape\treshape\t-\tfloat32\t2x17x1\tramp\t1'], 'rank 2 to 2'),
         ('a wrong param kind', ['x\tmlx_astype\tastype\t7\tfloat32\t2x17\tramp\t1'], 'takes param dtype'),
         ('nonzero on a form with one row-set operand (P39)', ['x\tmlx_abs\tunary\t-\tint32\t16x16\tnonzero\t1'],
-         'nonzero acts on the second row-set operand'),
+         'nonzero needs an int operand at edge digit > 0'),
         ('a bf16 row of a float32-only form (P33)', ['x\tmlx_array_new_float+mlx_clip\tclip\t-\tbfloat16\t2x17\tramp\t1'],
          'takes dtypes float32'),
         ('a hand-written .<dtype>.<set> suffix (P48)', ['x.float32.edge\tmlx_abs\tunary\t-\tfloat32\t16x16\tedge\t1'],
@@ -766,13 +808,20 @@ def selftest():
          'f_sdpa takes (q, k, v), but SIGNATURES lists (k, q, v)'),
         ('a body that builds an operand (P14)', SIGNATURES,
          source.replace('mlx_clip(&y,x,low,high,s)', 'mlx_clip(&y,x,mlx_array_new_float(.5f),high,s)'),
-         "a case body uses 'mlx_array_new_float'"),
+         "'mlx_array_new_float' outside the builders region"),
+        ('a body that discards an operand with a (void) cast (rev 2.3)', SIGNATURES,
+         source.replace('RUN(mlx_where(&y,mask,x,b,s));', '(void)b; RUN(mlx_where(&y,mask,x,x,s));'),
+         "a case body uses '(void)b;'"),
+        ('an operand built by a helper outside the builders region (rev 2.3)', SIGNATURES,
+         source.replace('// Case bodies.', 'static mlx_array helper(void) { return mlx_array_new_data((float[]){1},'
+                        '(int[]){1},1,MLX_FLOAT32); }\n// Case bodies.'),
+         "'mlx_array_new_data' outside the builders region"),
         ('a body that indexes the row shape', SIGNATURES, source.replace('D(2),s)); }', 'r->dims[2],s)); }'),
          "a case body uses 'r->dims['"),
         ('a body that seeds the generator', SIGNATURES,
          source.replace('{ RUN(mlx_random_bits(&y,r->dims,r->rank,r->param,none,s)); }',
                         '{ OK(mlx_random_seed(1)); RUN(mlx_random_bits(&y,r->dims,r->rank,r->param,none,s)); }'),
-         "a case body uses 'mlx_random_seed'"),
+         "'mlx_random_seed' outside the builders region"),
     ]:
         expect(label, verdict_of(lambda: load_table(plain, sigs, src)), message)
 
@@ -824,6 +873,7 @@ def selftest():
     where = first(lambda r: r['form'] == 'where')
     clip = first(lambda r: r['form'] == 'clip')
     keyed = first(lambda r: r['form'] == 'random_bits')
+    nonzero = first(lambda r: r['input_set'] == 'nonzero')
     seeded_global = first(lambda r: r['form'] == 'random_bits_default')
     fixed = first(lambda r: r['form'] == 'ones')
     fixed_line = next(line for line in good[0] if line.startswith(fixed['id'] + ' '))
@@ -862,6 +912,8 @@ def selftest():
         ('the where mask with the wrong set (P28)', edit(where, 2, 3, 'normal'), f'{where["id"]} operand 2'),
         ('the where mask with the wrong dtype (P28)', edit(where, 2, 5, 'float32'), f'{where["id"]} operand 2'),
         ('a constant with the wrong dtype (P33)', edit(clip, 1, 5, 'bfloat16'), f'{clip["id"]} operand 1'),
+        ('a report whose set is the row set, not the effective set (rev 2.3)', edit(nonzero, 0, 3, 'nonzero'),
+         f"{nonzero['id']} operand 0: built '0 x table nonzero 0"),
         ('a key with the wrong seed', edit(keyed, 0, 7, '1'), f'{keyed["id"]} operand 0'),
         ('a global seed with the wrong seed', edit(seeded_global, 0, 7, '1'), f'{seeded_global["id"]} operand 0'),
         ('a key row with a table input',
@@ -887,8 +939,19 @@ with tempfile.TemporaryDirectory() as path:
     (tmp/'constants.inc').write_text(render_constants())
     (tmp/'cases.inc').write_text(render(rows))
     if sys.argv[1]=='--compile':
-        subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only','-I'+sys.argv[2],
-                        '-I'+str(tmp),str(here/'parity.c')],check=True)
+        compile_c = lambda path: subprocess.run(['clang',*CFLAGS,'-fsyntax-only','-I'+sys.argv[2],'-I'+str(tmp),
+                                                 '-I'+str(here),str(path)],capture_output=True,text=True)
+        p = compile_c(here/'parity.c')
+        if p.returncode:
+            sys.exit(p.stderr)
+        # The compiler owns "every operand reaches the case": a body that drops one must not build.
+        dropped = tmp/'dropped.c'
+        source = (here/'parity.c').read_text()
+        dropped.write_text(source.replace('RUN(mlx_where(&y,mask,x,b,s));', 'RUN(mlx_where(&y,mask,x,x,s));', 1))
+        p = compile_c(dropped)
+        if dropped.read_text() == source or not p.returncode or 'unused parameter' not in p.stderr:
+            sys.exit(f'f_where with b unused compiled: {p.stderr[-300:]}')
+        print('compile: parity.c builds with', ' '.join(CFLAGS), "and f_where with b unused doesn't")
         sys.exit(0)
     stock=Path(sys.argv[2]).resolve()
     # The stock side is a stage from scripts/abi/oracle.sh; its record names the wheel, the mlx-c

@@ -43,8 +43,10 @@ static uint64_t splitmix64(uint64_t x) {
     x=(x^(x>>27))*0x94d049bb133111ebull;
     return x^(x>>31);
 }
+// Builders: the only code that calls host_bits or an mlx_array_new_* constructor.
+static bool case_open;
 // Element i of table input k. `edge`: pattern (i/16^k)%16. `normal`, `wide`: splitmix64, floats in
-// [-1,1] and [-50,50]. `nonzero`: `normal` with 0 and all-ones divisors (k>0) replaced by 1.
+// [-1,1] and [-50,50]. `nonzero`: `normal` with 0 and all-ones replaced by 1.
 static uint64_t host_bits(mlx_dtype dt,int set,int seed,size_t i,int k) {
     if(set==SET_RAMP) {
         float v=ramp_value((int)i,seed);
@@ -59,7 +61,7 @@ static uint64_t host_bits(mlx_dtype dt,int set,int seed,size_t i,int k) {
     if(dtype_float[dt]) return float_bits(dt,(float)((set==SET_WIDE?50:1)*(2*((r>>11)*0x1p-53)-1)));
     uint64_t mask=dtype_bytes[dt]==8?~0ull:(1ull<<(8*dtype_bytes[dt]))-1;
     if(dt==MLX_BOOL) mask=1;
-    if(set==SET_NONZERO && k>0 && ((r&mask)==0 || (r&mask)==mask)) r=1;
+    if(set==SET_NONZERO && ((r&mask)==0 || (r&mask)==mask)) r=1;
     return r&mask;
 }
 // Known vectors for the generators and the host converters.
@@ -67,8 +69,7 @@ static void host_bit_checks(void) {
     assert(splitmix64(0)==0xe220a8397b1dcdafull && splitmix64(1)==0x910a2dec89025cc1ull);
     assert(host_bits(MLX_FLOAT32,SET_NORMAL,101,5,0)==0xbd079f06);
     for(size_t i=0;i<64;i++) {
-        assert(host_bits(MLX_BOOL,SET_NONZERO,101,i,1)==1 && host_bits(MLX_INT8,SET_NONZERO,101,i,1)!=0);
-        assert(host_bits(MLX_INT8,SET_NONZERO,101,i,1)!=0xff && host_bits(MLX_UINT64,SET_NONZERO,101,i,1)!=0);
+        assert(host_bits(MLX_INT8,SET_NONZERO,101,i,1)!=0 && host_bits(MLX_INT8,SET_NONZERO,101,i,1)!=0xff && host_bits(MLX_UINT64,SET_NONZERO,101,i,1)!=0);
         assert(host_bits(MLX_BOOL,SET_RAMP,29,i,0)==((i*29+7)%61>=31));
     }
     static const struct { uint32_t f32; uint16_t bf16,f16; } v[]={
@@ -157,7 +158,7 @@ static void table_checks(void) {
         {MLX_FLOAT32,SET_NORMAL,101,0,2,"913c04bf99090cbe","0 check table normal 0 float32 2 101"},
         {MLX_FLOAT32,SET_WIDE,101,1,2,"a29ecec1ffcedac0","0 check table wide 1 float32 2 101"},
         {MLX_BFLOAT16,SET_RAMP,23,1,4,"803e783fd83f003f","0 check table ramp 1 bfloat16 4 23"},
-        {MLX_INT8,SET_NONZERO,34,0,8,"b573d050d944c300","0 check table nonzero 0 int8 8 34"},
+        {MLX_INT8,SET_NONZERO,34,0,8,"b573d050d944c301","0 check table nonzero 0 int8 8 34"},
         {MLX_INT8,SET_NONZERO,34,1,8,"b573d050d944c301","0 check table nonzero 1 int8 8 34"},
         {MLX_INT32,SET_EDGE,101,0,4,"0000000001000000ffffffff02000000","0 check table edge 0 int32 4 101"},
         {MLX_UINT8,SET_EDGE,101,1,17,"0000000000000000000000000000000001","0 check table edge 1 uint8 17 101"},
@@ -193,14 +194,27 @@ static void emit_ints(const char *name,const int32_t *values,int n){
     emit(name,a);
     release(a);
 }
+// A float32 vector for the checks outside cases; inside a case every operand comes from SIGNATURES.
+static mlx_array host_floats(const float *values,int n) {
+    if(case_open) { fprintf(stderr,"host_floats called inside a case\n"); exit(7); }
+    return mlx_array_new_data(values,(int[]){n},1,MLX_FLOAT32);
+}
+// End of builders.
 #define RUN(expr) do { OK(expr); emit(r->id,y); } while(0)
-#define BEGIN(...) { const row row_={__VA_ARGS__}; fprintf(stderr,"CASE %s\n",row_.id); const row *r=&row_;
-#define END }
+#define BEGIN(...) { const row row_={__VA_ARGS__}; case_open=true; fprintf(stderr,"CASE %s\n",row_.id); const row *r=&row_;
+#define END case_open=false; }
 
 // MLX's default handler exits; this one reports, so a failing call names itself through OK().
 static void report_error(const char *msg,void *data) {
     (void)data;
     fprintf(stderr,"MLX error: %s\n",msg);
+}
+typedef struct { int calls,destroyed; } handler_payload;
+static void count_payload(const char *msg,void *data) { (void)msg; ++((handler_payload *)data)->calls; }
+static void destroy_payload(void *data) { ++((handler_payload *)data)->destroyed; }
+static int dependent_identity(mlx_vector_array *out, const mlx_vector_array input, void *payload) {
+    ++*(unsigned *)payload;
+    return mlx_depends(out,input,input);
 }
 
 // Case bodies. Each f_<form> takes the row and its SIGNATURES operands, in order, by role name.
@@ -428,9 +442,6 @@ static void f_limits(const row *r) {
                                 (int32_t)(cache0>>32),(int32_t)cache0,(int32_t)(mem0>>32),(int32_t)mem0,
                                 (int32_t)(wired0>>32),(int32_t)wired0},12);
 }
-typedef struct { int calls,destroyed; } handler_payload;
-static void count_payload(const char *msg,void *data) { (void)msg; ++((handler_payload *)data)->calls; }
-static void destroy_payload(void *data) { ++((handler_payload *)data)->destroyed; }
 // Install a handler with a payload and destructor, raise an error both providers report (a bitwise
 // op on floats), then put the reporting handler back, which must destroy the payload. The subject
 // is the handler: the return code belongs to the refusal rows (#546).
@@ -463,10 +474,6 @@ static void f_custom_kernel(const row *r,mlx_array x) {
     mlx_fast_metal_kernel_config_free(cfg);mlx_fast_metal_kernel_free(kernel);
     OK(mlx_vector_string_free(in_names));OK(mlx_vector_string_free(out_names));
     OK(mlx_vector_array_free(inputs));OK(mlx_vector_array_free(outputs));
-}
-static int dependent_identity(mlx_vector_array *out, const mlx_vector_array input, void *payload) {
-    ++*(unsigned *)payload;
-    return mlx_depends(out,input,input);
 }
 static void f_compile_closure(const row *r,mlx_array x) {
     static unsigned calls;
@@ -521,7 +528,7 @@ static void runtime_checks(void) {
     assert(mlx_stream_equal(current,s));
     OK(mlx_stream_free(current));
     OK(mlx_device_free(dev));
-    mlx_array x=mlx_array_new_data((float[]){1,2},(int[]){2},1,MLX_FLOAT32);
+    mlx_array x=host_floats((float[]){1,2},2);
     mlx_vector_array inputs=mlx_vector_array_new_value(x);
     OK(mlx_async_eval(inputs));
     OK(mlx_eval(inputs));
@@ -534,7 +541,7 @@ static void runtime_checks(void) {
 static void memory_checks(void) {
     size_t active,peak,cached;
     // A GPU result, so both providers hold an active allocation.
-    mlx_array x=mlx_array_new_data((float[]){1,2},(int[]){2},1,MLX_FLOAT32),live=mlx_array_new();
+    mlx_array x=host_floats((float[]){1,2},2),live=mlx_array_new();
     OK(mlx_add(&live,x,x,s));
     OK(mlx_array_eval(live));
     release(x);

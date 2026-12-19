@@ -97,7 +97,7 @@ mlx_device_is_available	stock comparison, Metal checks	-
 mlx_device_new	stock comparison, Metal checks	-
 mlx_device_new_type	stock comparison, Metal checks	runtime.device
 mlx_device_set	stock comparison, Metal checks	-
-mlx_divide	stock comparison	mlx_divide,divide.float16.normal,divide.float16.wide,divide.float16.edge,divide.float32.normal,divide.float32.wide,divide.float32.edge,divide.bfloat16.normal,divide.bfloat16.wide,divide.bfloat16.edge,divide_int.bool.nonzero,divide_int.uint8.nonzero,divide_int.uint16.nonzero,divide_int.uint32.nonzero,divide_int.uint64.nonzero,divide_int.int8.nonzero,divide_int.int16.nonzero,divide_int.int32.nonzero,divide_int.int64.nonzero
+mlx_divide	stock comparison	mlx_divide,divide.float16.normal,divide.float16.wide,divide.float16.edge,divide.float32.normal,divide.float32.wide,divide.float32.edge,divide.bfloat16.normal,divide.bfloat16.wide,divide.bfloat16.edge,divide_int.uint8.nonzero,divide_int.uint16.nonzero,divide_int.uint32.nonzero,divide_int.uint64.nonzero,divide_int.int8.nonzero,divide_int.int16.nonzero,divide_int.int32.nonzero,divide_int.int64.nonzero
 mlx_dtype_size	stock comparison, ABI smoke	-
 mlx_empty	Metal checks	-
 mlx_equal	stock comparison	mlx_equal,equal.bool.normal,equal.bool.edge,equal.uint8.normal,equal.uint8.edge,equal.uint16.normal,equal.uint16.edge,equal.uint32.normal,equal.uint32.edge,equal.uint64.normal,equal.uint64.edge,equal.int8.normal,equal.int8.edge,equal.int16.normal,equal.int16.edge,equal.int32.normal,equal.int32.edge,equal.int64.normal,equal.int64.edge,equal.float16.normal,equal.float16.wide,equal.float16.edge,equal.float32.normal,equal.float32.wide,equal.float32.edge,equal.bfloat16.normal,equal.bfloat16.wide,equal.bfloat16.edge
