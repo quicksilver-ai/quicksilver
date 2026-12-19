@@ -261,6 +261,15 @@ fn getGroupOpsCopyPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u
     return cache.getOrCompileBundle(dev, bundle);
 }
 
+fn getGroupOpsLayoutPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const bundle: KernelBundle = .{
+        .fn_name_z = fn_name_z,
+        .msl_source = kg_ops.LAYOUT_MSL,
+        .math_mode = .precise,
+    };
+    return cache.getOrCompileBundle(dev, bundle);
+}
+
 fn getFastOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
@@ -1368,7 +1377,7 @@ pub fn concatAxis(
                 .dst_off = dst_off,
                 .inner = inner_v,
             };
-            const pso_v = try getOpPso(dev, cache, "qs_concat_place_vec16");
+            const pso_v = try getGroupOpsLayoutPso(dev, cache, "qs_concat_place_vec16");
             try enc.bindPipeline(ticket, pso_v);
             try enc.setTensorReadOnly(inp, 0);
             try enc.setTensor(out, 1);
@@ -1384,7 +1393,7 @@ pub fn concatAxis(
                 .dst_off = dst_off,
                 .inner = inner,
             };
-            const pso = try getOpPso(dev, cache, scalar_fn);
+            const pso = try getGroupOpsLayoutPso(dev, cache, scalar_fn);
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(inp, 0);
             try enc.setTensor(out, 1);
@@ -1432,7 +1441,7 @@ pub fn elemwiseBf16(
     if (count == 0) return;
     const params: QsElemParams = .{ .count = count, .op = @intFromEnum(op), .val_f = 0, .val_u = 0 };
     if (count >= 8 and count <= 0xFFFF_FFF8 and (a.byte_offset & 7) == 0 and (b.byte_offset & 7) == 0 and (out.byte_offset & 7) == 0) {
-        const pso_v8 = try getOpPso(dev, cache, "qs_elemwise_bf16_v8");
+        const pso_v8 = try getGroupOpsLayoutPso(dev, cache, "qs_elemwise_bf16_v8");
         const n_v8: u32 = (count + 7) >> 3;
         try enc.bindPipeline(ticket, pso_v8);
         try enc.setTensorReadOnly(a, 0);
@@ -1442,7 +1451,7 @@ pub fn elemwiseBf16(
         try enc.launchThreads(ticket, .{ n_v8, 1, 1 }, .{ @min(n_v8, 256), 1, 1 });
         return;
     }
-    const pso = try getOpPso(dev, cache, "qs_elemwise_bf16");
+    const pso = try getGroupOpsLayoutPso(dev, cache, "qs_elemwise_bf16");
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
     try enc.setTensorReadOnly(b, 1);
@@ -1524,7 +1533,7 @@ pub fn elemwiseBroadcast(
         .a_strides = a_st,
         .b_strides = b_st,
     };
-    const pso = try getOpPso(dev, cache, fn_name);
+    const pso = try getGroupOpsLayoutPso(dev, cache, fn_name);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
     try enc.setTensorReadOnly(b, 1);
@@ -1716,7 +1725,7 @@ pub fn sigmoid(
         else => return Error.InvalidDType,
     };
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = 0 };
-    const pso = try getOpPso(dev, cache, fn_name);
+    const pso = try getGroupOpsLayoutPso(dev, cache, fn_name);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
@@ -1852,7 +1861,7 @@ pub fn copyStrided(
                                 .cols_v4 = cols_v16,
                                 .src_row_stride = row_stride_bytes,
                             };
-                            const pso2d = try getOpPso(dev, cache, "qs_copy_strided_2d_vec16");
+                            const pso2d = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_2d_vec16");
                             try enc.bindPipeline(ticket, pso2d);
                             try enc.setTensorReadOnly(src, 0);
                             try enc.setTensor(dst, 1);
@@ -1878,7 +1887,7 @@ pub fn copyStrided(
                                 .shape = shape_v16,
                                 .strides = byte_strides,
                             };
-                            const psond = try getOpPso(dev, cache, "qs_copy_strided_nd_vec16");
+                            const psond = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_nd_vec16");
                             try enc.bindPipeline(ticket, psond);
                             try enc.setTensorReadOnly(src, 0);
                             try enc.setTensor(dst, 1);
@@ -1938,7 +1947,7 @@ pub fn copyStrided(
                 .cols_v4 = cols_v4,
                 .src_row_stride = row_stride,
             };
-            const pso2d = try getOpPso(dev, cache, "qs_copy_strided_2d_bf16x4");
+            const pso2d = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_2d_bf16x4");
             try enc.bindPipeline(ticket, pso2d);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -1954,7 +1963,7 @@ pub fn copyStrided(
             .shape = c_shape,
             .strides = c_strides,
         };
-        const psond = try getOpPso(dev, cache, "qs_copy_strided_nd_bf16x4");
+        const psond = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_nd_bf16x4");
         try enc.bindPipeline(ticket, psond);
         try enc.setTensorReadOnly(src, 0);
         try enc.setTensor(dst, 1);
@@ -1977,7 +1986,7 @@ pub fn copyStrided(
                 .stride_b = 0,
                 .stride_c = c_strides[1],
             };
-            const pso_t = try getOpPso(dev, cache, "qs_transpose_tiled_u16");
+            const pso_t = try getGroupOpsLayoutPso(dev, cache, "qs_transpose_tiled_u16");
             try enc.bindPipeline(ticket, pso_t);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -1996,7 +2005,7 @@ pub fn copyStrided(
                 .stride_b = c_strides[0],
                 .stride_c = c_strides[2],
             };
-            const pso_t = try getOpPso(dev, cache, "qs_transpose_tiled_u16");
+            const pso_t = try getGroupOpsLayoutPso(dev, cache, "qs_transpose_tiled_u16");
             try enc.bindPipeline(ticket, pso_t);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -2013,7 +2022,7 @@ pub fn copyStrided(
                 .stride0 = c_strides[0],
                 .stride1 = c_strides[1],
             };
-            const pso2 = try getOpPso(dev, cache, "qs_copy_strided_2d_u16");
+            const pso2 = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_2d_u16");
             const tg_x: u32 = @min(cols, 256);
             const tg_y: u32 = @min(rows, @max(@as(u32, 1), 256 / tg_x));
             try enc.bindPipeline(ticket, pso2);
@@ -2035,7 +2044,7 @@ pub fn copyStrided(
                 .stride1 = c_strides[1],
                 .stride2 = c_strides[2],
             };
-            const pso3 = try getOpPso(dev, cache, "qs_copy_strided_3d_u16");
+            const pso3 = try getGroupOpsLayoutPso(dev, cache, "qs_copy_strided_3d_u16");
             const tg_x: u32 = @min(d2, 256);
             const tg_y: u32 = @min(d1, @max(@as(u32, 1), 256 / tg_x));
             try enc.bindPipeline(ticket, pso3);
@@ -2872,7 +2881,7 @@ pub fn sliceUpdate(
             .upd_strides = upd_st_v,
             .dst_strides = dst_st_v,
         };
-        const pso_v = try getOpPso(dev, cache, "qs_slice_update_vec16");
+        const pso_v = try getGroupOpsLayoutPso(dev, cache, "qs_slice_update_vec16");
         try enc.bindPipeline(ticket, pso_v);
         try enc.setTensorReadOnly(update, 0);
         try enc.setTensor(dst, 1);
@@ -2899,7 +2908,7 @@ pub fn sliceUpdate(
         .upd_strides = update.strides,
         .dst_strides = dst.strides,
     };
-    const pso = try getOpPso(dev, cache, fn_name);
+    const pso = try getGroupOpsLayoutPso(dev, cache, fn_name);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(update, 0);
     try enc.setTensor(dst, 1);
@@ -2973,7 +2982,7 @@ pub fn kvAppendBf16(
         .dst_sh = @intCast(dst.strides[1]),
         .dst_ss = @intCast(dst.strides[2]),
     };
-    const pso = try getOpPso(dev, cache, "qs_kv_append_bf16");
+    const pso = try getGroupOpsLayoutPso(dev, cache, "qs_kv_append_bf16");
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
@@ -3033,7 +3042,7 @@ pub fn kvAppendPairBf16(
             .dst_sh = @intCast(k_dst.strides[1]),
             .dst_ss = @intCast(k_dst.strides[2]),
         };
-        const pso = try getOpPso(dev, cache, "qs_kv_append_pair_bf16");
+        const pso = try getGroupOpsLayoutPso(dev, cache, "qs_kv_append_pair_bf16");
         try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(k_src, 0);
         try enc.setTensorReadOnly(v_src, 1);
