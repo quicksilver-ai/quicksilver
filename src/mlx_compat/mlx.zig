@@ -330,8 +330,7 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
         const Self = @This();
         mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
         buf: ?ext.Buffer = null,
-        queue_raw: ?*anyopaque = null,
-        is_metal: bool = false,
+        queue: ?ext.Stream = null,
         cursor: usize = 0,
         slot_in_use: [num_slots]bool = @splat(false),
         slot_retired_epochs: [num_slots]EpochVec = @splat(ZERO_EPOCHS),
@@ -339,8 +338,7 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
         fn initInPlace(self: *Self, ctx: *root.Context) void {
             self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
             self.buf = null;
-            self.queue_raw = ctx.queue.raw;
-            self.is_metal = (ctx.dev.info.backend == .metal);
+            self.queue = ctx.queue;
             self.cursor = 0;
             @memset(&self.slot_in_use, false);
             @memset(&self.slot_retired_epochs, ZERO_EPOCHS);
@@ -351,25 +349,22 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
                 tmp.deinit();
                 return;
             }
-            if (self.is_metal) {
-                root.backend.metal.makeBufferResident(ctx.queue.raw, b.raw);
-                root.backend.metal.commitResidency(ctx.queue.raw);
-            }
+            ctx.queue.makeBufferResident(b.raw);
+            ctx.queue.commitResidency();
             self.buf = b;
         }
 
         fn deinit(self: *Self) void {
             _ = std.c.pthread_mutex_lock(&self.mu);
             if (self.buf) |*b| {
-                if (self.is_metal) {
-                    if (self.queue_raw) |qr| {
-                        root.backend.metal.evictBufferResident(qr, b.raw);
-                        root.backend.metal.commitResidency(qr);
-                    }
+                if (self.queue) |q| {
+                    q.evictBufferResident(b.raw);
+                    q.commitResidency();
                 }
                 b.deinit();
                 self.buf = null;
             }
+            self.queue = null;
             _ = std.c.pthread_mutex_unlock(&self.mu);
             _ = std.c.pthread_mutex_destroy(&self.mu);
         }
@@ -853,9 +848,8 @@ const ActiveStream = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     open_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
     queue: ext.Stream = undefined,
-    residency_queue_raw: ?*anyopaque = null,
+    residency_stream: ?ext.Stream = null,
     event: ext.Event = undefined,
-    is_metal: bool = false,
     next_epoch_counter: std.atomic.Value(u64) = .init(EPOCH_NONE),
     open: OpenSlot = .none,
     open_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
@@ -896,16 +890,14 @@ const ActiveStream = struct {
     fn initInPlace(
         self: *ActiveStream,
         queue: ext.Stream,
-        residency_queue_raw: ?*anyopaque,
+        residency_stream: ?ext.Stream,
         event: ext.Event,
-        is_metal: bool,
     ) void {
         self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.open_cv = std.c.PTHREAD_COND_INITIALIZER;
         self.queue = queue;
-        self.residency_queue_raw = residency_queue_raw;
+        self.residency_stream = residency_stream;
         self.event = event;
-        self.is_metal = is_metal;
         self.next_epoch_counter = .init(EPOCH_NONE);
         self.open = .none;
         self.open_epoch = .init(EPOCH_NONE);
@@ -1663,10 +1655,8 @@ const ActiveStream = struct {
             _ = self.submitted_epoch.fetchMax(ep, .release);
             return e;
         };
-        if (self.is_metal) {
-            if (self.residency_queue_raw) |rq| {
-                root.backend.metal.commitResidency(rq);
-            }
+        if (self.residency_stream) |rs| {
+            rs.commitResidency();
         }
 
         // 4. Commit async and record in inflight ring.
@@ -2041,9 +2031,8 @@ const Runtime = struct {
         if (root.pool.maxPoolBytesOverride() == null) _ = self.pool.setCacheLimit(memory_default);
         self.streams[0].initInPlace(
             self.ctx.queue,
-            self.ctx.queue.raw,
+            self.ctx.queue,
             self.pool.event,
-            self.ctx.dev.info.backend == .metal,
         );
         self.pool.registerStreamSubmittedEpoch(0, &self.streams[0].submitted_epoch);
         self.pool.setBackpressureWaiter(self, &Runtime.backpressureWait);
@@ -12556,7 +12545,26 @@ pub const slice_a_test = struct {
 
     pub fn initInPlace(self: *EpochStream, queue: ext.Stream, event: ext.Event) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        self.initInPlace(queue, null, event, false);
+        self.initInPlace(queue, null, event);
+    }
+
+    pub fn initInPlaceWithResidency(
+        self: *EpochStream,
+        queue: ext.Stream,
+        residency_stream: ?ext.Stream,
+        event: ext.Event,
+    ) ext.Error!void {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        self.initInPlace(queue, residency_stream, event);
+    }
+
+    pub fn exerciseConstRingForTest(ctx: *root.Context) bool {
+        if (comptime !@import("builtin").is_test) @compileError("test-only");
+        var ring: ConstRing(256, 8) = .{};
+        ring.initInPlace(ctx);
+        const allocated = (ring.buf != null);
+        ring.deinit();
+        return allocated;
     }
 
     pub fn deinit(self: *EpochStream) void {
