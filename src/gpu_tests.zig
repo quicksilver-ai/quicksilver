@@ -7216,3 +7216,176 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         }
     }
 }
+
+const GatherCase = struct {
+    name: []const u8,
+    a_shape: []const c_int,
+    lhs: ?[]const u32 = null,
+    lhs_shape: []const c_int = &.{},
+    lhs_dtype: qs.mlx.mlx_dtype = .int32,
+    rhs: ?[]const u32 = null,
+    rhs_shape: []const c_int = &.{},
+    rhs_dtype: qs.mlx.mlx_dtype = .int32,
+    // Flattened broadcast indices and output shape stock produces; null when stock refuses the call.
+    want_lhs: ?[]const u32 = null,
+    want_rhs: []const u32 = &.{},
+    want_shape: []const c_int = &.{},
+    // gather_qmm hands this call to mlx_quantized_matmul, which has no bf16 path for a 3-D w and refuses it.
+    qmm_refused: bool = false,
+};
+
+/// The bit pattern of the int32 index -v, for the u32 case tables.
+fn neg(comptime v: i32) u32 {
+    return @bitCast(-v);
+}
+
+/// An index array of dtype `dt` holding `vals`: each entry is a u32 bit pattern, read as i32
+/// for signed dtypes (sign-extended to 64 bits) and as u32 otherwise.
+fn gatherIndexArray(vals: ?[]const u32, shape: []const c_int, dt: qs.mlx.mlx_dtype) qs.mlx.mlx_array {
+    const v = vals orelse return qs.mlx.mlx_array_new();
+    var buf: [16 * 8]u8 align(8) = undefined;
+    for (v, 0..) |bits, i| {
+        const sv: i32 = @bitCast(bits);
+        switch (dt) {
+            .int8 => std.mem.writeInt(i8, buf[i..][0..1], @intCast(sv), .little),
+            .uint8 => std.mem.writeInt(u8, buf[i..][0..1], @intCast(bits), .little),
+            .int16 => std.mem.writeInt(i16, buf[i * 2 ..][0..2], @intCast(sv), .little),
+            .uint16 => std.mem.writeInt(u16, buf[i * 2 ..][0..2], @intCast(bits), .little),
+            .int64 => std.mem.writeInt(i64, buf[i * 8 ..][0..8], sv, .little),
+            .uint64 => std.mem.writeInt(u64, buf[i * 8 ..][0..8], bits, .little),
+            .float32 => std.mem.writeInt(u32, buf[i * 4 ..][0..4], @bitCast(@as(f32, @floatFromInt(sv))), .little),
+            else => std.mem.writeInt(u32, buf[i * 4 ..][0..4], bits, .little),
+        }
+    }
+    return qs.mlx.mlx_array_new_data(@ptrCast(&buf), shape.ptr, @intCast(shape.len), dt);
+}
+
+test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock does" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const T = 4;
+    const E = 3;
+    const K = 128;
+    const N = 8;
+    const GS = 64;
+    const NG = K / GS;
+
+    const X_ROWS = 6;
+    var x_host: [X_ROWS * K]u16 = undefined;
+    for (0..X_ROWS) |t| for (0..K) |k| {
+        x_host[t * K + k] = qs.f32ToBf16(@floatFromInt(@as(i32, @intCast((t * 7 + k * 3) % 9)) - 4));
+    };
+    // 4-bit affine weights with dyadic scales and integer biases: every product and partial sum is exact
+    // in f32, so the only rounding is the final one to bf16. gather_mm gets the same weights dequantized.
+    var wq_host: [E * N * K / 8]u32 = @splat(0);
+    var sc_host: [E * N * NG]u16 = undefined;
+    var bi_host: [E * N * NG]u16 = undefined;
+    var deq: [E * N * K]f32 = undefined;
+    var w_dense: [E * K * N]u16 = undefined;
+    for (0..E) |e| for (0..N) |n| {
+        for (0..NG) |g| {
+            const half = (e + n + g) % 2 == 0;
+            sc_host[(e * N + n) * NG + g] = qs.f32ToBf16(if (half) 0.5 else 1.0);
+            bi_host[(e * N + n) * NG + g] = qs.f32ToBf16(if (half) -4.0 else -8.0);
+        }
+        for (0..K) |k| {
+            const i = (e * N + n) * K + k;
+            const code: u32 = @intCast((e * 5 + n * 3 + k * 7 + (k / 16) * e) % 16);
+            wq_host[i / 8] |= code << @intCast((k % 8) * 4);
+            const sg = (e * N + n) * NG + k / GS;
+            deq[i] = @as(f32, @floatFromInt(code)) * qs.bf16ToF32(sc_host[sg]) + qs.bf16ToF32(bi_host[sg]);
+            w_dense[(e * K + k) * N + n] = qs.f32ToBf16(deq[i]);
+        }
+    };
+    const w_dense_sh = [_]c_int{ E, K, N };
+    const wq_sh = [_]c_int{ E, N, K / 8 };
+    const sb_sh = [_]c_int{ E, N, NG };
+    const b_arr = m.mlx_array_new_data(@ptrCast(&w_dense), &w_dense_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(b_arr);
+    const wq = m.mlx_array_new_data(@ptrCast(&wq_host), &wq_sh, 3, .uint32);
+    defer _ = m.mlx_array_free(wq);
+    const sc = m.mlx_array_new_data(@ptrCast(&sc_host), &sb_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(sc);
+    const bi = m.mlx_array_new_data(@ptrCast(&bi_host), &sb_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(bi);
+    const no_scale = m.mlx_array_new();
+    defer _ = m.mlx_array_free(no_scale);
+
+    const rhs_tk = [_]u32{ 2, 0, 1, 2, 0, 0, 2, 1 };
+    const rhs_kt = [_]u32{ 2, 0, 1, 2, 0, 1, 2, 0 };
+    const cases = [_]GatherCase{
+        // The MoE call: a batch [T,1] against rhs [T,topk]; lhs defaults to arange(T).reshape(T,1).
+        .{ .name = "a [4,1,1,K], rhs [4,2]", .a_shape = &.{ T, 1, 1, K }, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 0, 0, 1, 1, 2, 2, 3, 3 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        // The default lhs has shape [4], which does not broadcast against [4,2].
+        .{ .name = "a [4,1,K], rhs [4,2]", .a_shape = &.{ T, 1, K }, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 } },
+        // a batch [1,T] against rhs [topk,T]: the default lhs is m % T, not m / topk.
+        .{ .name = "a [1,4,1,K], rhs [2,4]", .a_shape = &.{ 1, T, 1, K }, .rhs = &rhs_kt, .rhs_shape = &.{ 2, T }, .want_lhs = &.{ 0, 1, 2, 3, 0, 1, 2, 3 }, .want_rhs = &rhs_kt, .want_shape = &.{ 2, T, 1, N } },
+        // lhs [T,1] against rhs [T,topk]: lhs has fewer elements than the output batch.
+        .{ .name = "lhs [4,1] u32, rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ 2, 0, 3, 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .uint32, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 2, 2, 0, 0, 3, 3, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        // lhs given, rhs absent: rhs defaults to arange(E), and the output shape is the broadcast's.
+        .{ .name = "lhs [2,1], no rhs", .a_shape = &.{ T, 1, K }, .lhs = &.{ 3, 1 }, .lhs_shape = &.{ 2, 1 }, .want_lhs = &.{ 3, 3, 3, 1, 1, 1 }, .want_rhs = &.{ 0, 1, 2, 0, 1, 2 }, .want_shape = &.{ 2, E, 1, N } },
+        // Negative int32 indices wrap once, as qs_read_idx does on main: -1 is the last row or expert.
+        .{ .name = "negative i32 lhs [4,1], rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ neg(1), 0, neg(2), 1 }, .lhs_shape = &.{ T, 1 }, .rhs = &.{ neg(1), 0, 1, neg(1), 0, 0, 2, 1 }, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 3, 3, 0, 0, 2, 2, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        // 1-, 2- and 8-byte integer indices are converted to 32 bits before the kernel reads them.
+        .{ .name = "int8 lhs [4,1], int64 rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ neg(1), 0, neg(2), 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .int8, .rhs = &.{ neg(1), 0, 1, neg(1), 0, 0, 2, 1 }, .rhs_shape = &.{ T, 2 }, .rhs_dtype = .int64, .want_lhs = &.{ 3, 3, 0, 0, 2, 2, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        .{ .name = "uint16 lhs [4,1], uint64 rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ 2, 0, 3, 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .uint16, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .rhs_dtype = .uint64, .want_lhs = &.{ 2, 2, 0, 0, 3, 3, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        .{ .name = "int16 lhs [4,1], uint8 rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ 2, neg(4), 3, 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .int16, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .rhs_dtype = .uint8, .want_lhs = &.{ 2, 2, 0, 0, 3, 3, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        .{ .name = "bool lhs", .a_shape = &.{ T, 1, K }, .lhs = &.{ 0, 1 }, .lhs_shape = &.{2}, .lhs_dtype = .bool_ },
+        .{ .name = "float lhs", .a_shape = &.{ T, 1, K }, .lhs = &.{ 0, 0 }, .lhs_shape = &.{2}, .lhs_dtype = .float32 },
+        // No indices: stock returns matmul / quantized_matmul instead of gathering.
+        .{ .name = "a [3,1,K], no indices", .a_shape = &.{ E, 1, K }, .want_lhs = &.{ 0, 1, 2 }, .want_rhs = &.{ 0, 1, 2 }, .want_shape = &.{ E, 1, N } },
+        .{ .name = "a [3,2,K], no indices", .a_shape = &.{ E, 2, K }, .want_lhs = &.{ 0, 1, 2, 3, 4, 5 }, .want_rhs = &.{ 0, 0, 1, 1, 2, 2 }, .want_shape = &.{ E, 2, N }, .qmm_refused = true },
+        .{ .name = "a [2,K], no indices", .a_shape = &.{ 2, K }, .want_lhs = &.{ 0, 1, 0, 1, 0, 1 }, .want_rhs = &.{ 0, 0, 1, 1, 2, 2 }, .want_shape = &.{ E, 2, N }, .qmm_refused = true },
+    };
+
+    var failed: usize = 0;
+    inline for (.{ false, true }) |quantized| {
+        cases: for (cases) |c| {
+            const a_arr = m.mlx_array_new_data(@ptrCast(&x_host), c.a_shape.ptr, @intCast(c.a_shape.len), .bfloat16);
+            defer _ = m.mlx_array_free(a_arr);
+            const lhs = gatherIndexArray(c.lhs, c.lhs_shape, c.lhs_dtype);
+            defer _ = m.mlx_array_free(lhs);
+            const rhs = gatherIndexArray(c.rhs, c.rhs_shape, c.rhs_dtype);
+            defer _ = m.mlx_array_free(rhs);
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const rc = if (quantized)
+                m.mlx_gather_qmm(&out, a_arr, wq, sc, bi, lhs, rhs, true, m.mlx_optional_int.some(GS), m.mlx_optional_int.some(4), "affine", no_scale, false, s)
+            else
+                m.mlx_gather_mm(&out, a_arr, b_arr, lhs, rhs, false, s);
+            const expected = if (quantized and c.qmm_refused) null else c.want_lhs;
+            const want_lhs = expected orelse {
+                if (rc == 0) {
+                    std.debug.print("[quicksilver] gather quantized={} '{s}': want an error, got rc=0\n", .{ quantized, c.name });
+                    failed += 1;
+                }
+                continue;
+            };
+            if (rc != 0) {
+                std.debug.print("[quicksilver] gather quantized={} '{s}': rc={d}\n", .{ quantized, c.name, rc });
+                failed += 1;
+                continue;
+            }
+            const got_shape = m.mlx_array_shape(out)[0..m.mlx_array_ndim(out)];
+            if (!std.mem.eql(c_int, c.want_shape, got_shape)) {
+                std.debug.print("[quicksilver] gather quantized={} '{s}': shape {any}, want {any}\n", .{ quantized, c.name, got_shape, c.want_shape });
+                failed += 1;
+                continue;
+            }
+            const got = m.mlx_array_data_bfloat16(out).?[0 .. want_lhs.len * N];
+            for (want_lhs, c.want_rhs, 0..) |xr, e, p| for (0..N) |n| {
+                var acc: f32 = 0;
+                for (0..K) |k| acc += qs.bf16ToF32(x_host[xr * K + k]) * deq[(e * N + n) * K + k];
+                const want = qs.f32ToBf16(acc);
+                if (got[p * N + n] != want) {
+                    std.debug.print("[quicksilver] gather quantized={} '{s}': row {d} col {d} got {d}, want {d}\n", .{ quantized, c.name, p, n, qs.bf16ToF32(got[p * N + n]), qs.bf16ToF32(want) });
+                    failed += 1;
+                    continue :cases;
+                }
+            };
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
