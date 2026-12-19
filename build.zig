@@ -1722,6 +1722,25 @@ pub fn build(b: *std.Build) void {
     const kg_ops_step = b.step("quickgroup-ops-test", "Run quickgroup-ops single-owner manifest and entry conformance tests");
     kg_ops_step.dependOn(&run_kg_ops.step);
     test_step.dependOn(kg_ops_step);
+
+    // Single-owner elementwise kernel group conformance tests.
+    const kg_elem_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/elem/test/conformance_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
+        },
+    });
+    const kg_elem_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-elem-test",
+        .root_module = kg_elem_test_mod,
+    });
+    const run_kg_elem = b.addRunArtifact(kg_elem_tests);
+    const kg_elem_step = b.step("quickgroup-elem-test", "Run quickgroup-elem single-owner manifest and entry conformance tests");
+    kg_elem_step.dependOn(&run_kg_elem.step);
+    test_step.dependOn(kg_elem_step);
     // Portable .qk.hpp quickformats decode kernels (OCP FP8 E5M2, GGUF Q4_0, Q8_0, Q4_K).
     const kg_formats_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/formats/src/root.zig"),
