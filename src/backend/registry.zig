@@ -86,12 +86,12 @@ pub const QsBackendTiming = extern struct {
 pub const QsBackendVTable = extern struct {
     struct_size: u32,
     kind: u8,
-    name: [*:0]const u8,
-    version: [*:0]const u8,
+    name: ?[*:0]const u8,
+    version: ?[*:0]const u8,
 
     device_init_default: ?*const fn (?*const QsBackendConfig, *QsBackendDeviceInfo, *?*anyopaque) callconv(.c) c_int,
     device_release: ?*const fn (*anyopaque) callconv(.c) void,
-    device_arch_name: ?*const fn (*anyopaque, [*]u8, usize) callconv(.c) c_int,
+    device_arch_name: ?*const fn (*anyopaque, ?[*]u8, usize) callconv(.c) c_int,
     stream_create: ?*const fn (*anyopaque, *?*anyopaque) callconv(.c) c_int,
     stream_release: ?*const fn (*anyopaque) callconv(.c) void,
 
@@ -125,9 +125,9 @@ pub const QsBackendVTable = extern struct {
     enc_set_buffers: ?*const fn (*anyopaque, ?[*]const *anyopaque, ?[*]const usize, u32, u32) callconv(.c) c_int,
     enc_replay_batch: ?*const fn (
         *anyopaque,
-        [*]const ReplayCmd,
+        ?[*]const ReplayCmd,
         u32,
-        [*]const ReplayBind,
+        ?[*]const ReplayBind,
         u32,
         ?[*]const u8,
         usize,
@@ -340,9 +340,11 @@ fn slotPresentInHal(vt: *const VTable, slot: SlotId) bool {
     };
 }
 
-/// Returns the first mandatory C slot name that is NULL for `kind`, or null if every
-/// mandatory slot is populated.
+/// Returns the first mandatory C field/slot name that is NULL for `kind`, or null if every
+/// mandatory header string and function slot is populated.
 pub fn firstMissingMandatorySlot(c_vt: *const QsBackendVTable, kind: BackendKind) ?[]const u8 {
+    if (c_vt.name == null) return "name";
+    if (c_vt.version == null) return "version";
     for (SLOT_MAP) |m| {
         const required = m.required_all or (kind == .metal and m.required_metal);
         if (required and !slotPresentInC(c_vt, m.id)) {
@@ -488,13 +490,13 @@ fn pluginIdentity(c_vt_opt: ?*const QsBackendVTable) struct {
     struct_size: ?u32,
 } {
     const c_vt = c_vt_opt orelse return .{ .name = "<null>", .version = "<unknown>", .struct_size = null };
-    const header_min_size: u32 = @offsetOf(QsBackendVTable, "version") + @sizeOf([*:0]const u8);
-    const name = if (c_vt.struct_size >= header_min_size and @intFromPtr(c_vt.name) != 0)
-        std.mem.span(c_vt.name)
+    const header_min_size: u32 = @offsetOf(QsBackendVTable, "version") + @sizeOf(?[*:0]const u8);
+    const name = if (c_vt.struct_size >= header_min_size)
+        if (c_vt.name) |n| std.mem.span(n) else "<null>"
     else
         "<unknown>";
-    const version = if (c_vt.struct_size >= header_min_size and @intFromPtr(c_vt.version) != 0)
-        std.mem.span(c_vt.version)
+    const version = if (c_vt.struct_size >= header_min_size)
+        if (c_vt.version) |v| std.mem.span(v) else "<null>"
     else
         "<unknown>";
     return .{ .name = name, .version = version, .struct_size = c_vt.struct_size };
@@ -615,8 +617,9 @@ fn bindDynamicVTableLocked(kind: BackendKind, c_vt: *const QsBackendVTable) *con
 /// Supersedes any earlier failure record for `kind` atomically with publishing the VTable.
 fn commitLoadedVTableLocked(kind: BackendKind, c_vt: *const QsBackendVTable, handle: ?*anyopaque) void {
     const idx = @backingInt(kind);
+    const dyn_vt = bindDynamicVTableLocked(kind, c_vt);
     @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], c_vt, .release);
-    g_registered_vtables[idx] = bindDynamicVTableLocked(kind, c_vt);
+    g_registered_vtables[idx] = dyn_vt;
     if (handle) |h| g_dl_handles[idx] = h;
     clearKindFailureLocked(kind);
 }
@@ -1043,8 +1046,9 @@ pub fn exportZigVTable(
         fn devRel(d: *anyopaque) callconv(.c) void {
             vt.deviceRelease(d);
         }
-        fn devArchName(d: *anyopaque, out_buf: [*]u8, cap: usize) callconv(.c) c_int {
-            if (cap == 0) return 0;
+        fn devArchName(d: *anyopaque, out_buf_opt: ?[*]u8, cap: usize) callconv(.c) c_int {
+            const out_buf = out_buf_opt orelse return -1;
+            if (cap == 0) return -1;
             const f = vt.deviceArchName orelse return -1;
             const s = f(d, out_buf[0..cap]);
             if (s.len == 0) {
@@ -1166,9 +1170,9 @@ pub fn exportZigVTable(
         }
         fn eReplayBatch(
             e: *anyopaque,
-            cmds: [*]const ReplayCmd,
+            cmds_opt: ?[*]const ReplayCmd,
             n_cmds: u32,
-            binds: [*]const ReplayBind,
+            binds_opt: ?[*]const ReplayBind,
             n_binds: u32,
             bytes_pool: ?[*]const u8,
             bytes_pool_len: usize,
@@ -1177,6 +1181,14 @@ pub fn exportZigVTable(
             barrier_mode: u8,
         ) callconv(.c) c_int {
             const f = vt.encReplayBatch orelse return QS_BACKEND_RC_BAD_ARG;
+            if (barrier_mode > QS_BACKEND_BARRIER_ALL) return QS_BACKEND_RC_BAD_SHAPE;
+            if (n_cmds == 0) return QS_BACKEND_RC_OK;
+            const cmds = cmds_opt orelse return QS_BACKEND_RC_BAD_ARG;
+            var empty_bind: [1]ReplayBind = undefined;
+            const binds: [*]const ReplayBind = if (n_binds == 0)
+                &empty_bind
+            else
+                binds_opt orelse return QS_BACKEND_RC_BAD_ARG;
             f(e, cmds, n_cmds, binds, n_binds, bytes_pool, bytes_pool_len, patches, n_patches, barrier_mode) catch |err| return mapReplayErr(err);
             return QS_BACKEND_RC_OK;
         }
@@ -1754,7 +1766,7 @@ pub fn isDynamicallyLoaded(kind: BackendKind) bool {
 pub fn loadedBackendName(kind: BackendKind) ?[]const u8 {
     const idx = @backingInt(kind);
     if (@atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire)) |cvt| {
-        return std.mem.span(cvt.name);
+        if (cvt.name) |n| return std.mem.span(n);
     }
     return null;
 }

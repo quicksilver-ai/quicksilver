@@ -667,7 +667,7 @@ test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration"
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.cuda)), cuda_c.kind);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.rdna4_hsa)), rdna4_c.kind);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.hip)), hip_c.kind);
-    try std.testing.expectEqualStrings("quickrdna4", std.mem.span(rdna4_c.name));
+    try std.testing.expectEqualStrings("quickrdna4", std.mem.span(rdna4_c.name.?));
 
     // Backend filename discovery accepts quickrdna4 and rejects generic quickrdna.
     try std.testing.expect(reg.isBackendLibFilename("libquickrdna4.dylib", ".dylib"));
@@ -1157,7 +1157,8 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             out_dev.* = @ptrFromInt(0x1010);
             return reg.QS_BACKEND_INIT_OK;
         }
-        fn archName(_: *anyopaque, out_buf: [*]u8, cap: usize) callconv(.c) c_int {
+        fn archName(_: *anyopaque, out_buf_opt: ?[*]u8, cap: usize) callconv(.c) c_int {
+            const out_buf = out_buf_opt orelse return -1;
             arch_calls += 1;
             const s = "applegpu_g17g";
             if (cap <= s.len) return -1;
@@ -1196,9 +1197,9 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
         }
         fn replayBatch(
             _: *anyopaque,
-            _: [*]const hal.ReplayCmd,
+            _: ?[*]const hal.ReplayCmd,
             n_cmds: u32,
-            _: [*]const hal.ReplayBind,
+            _: ?[*]const hal.ReplayBind,
             n_binds: u32,
             _: ?[*]const u8,
             _: usize,
@@ -1226,8 +1227,33 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     rec_c.enc_set_buffers = Rec.setBufs;
     rec_c.enc_replay_batch = Rec.replayBatch;
 
-    // Complete Metal table passes `validatePluginVTable`.
+    // Complete Metal table passes `validatePluginVTable`; null header strings are refused naming field.
     try reg.validatePluginVTable(&rec_c, .metal, null);
+    {
+        var null_name = rec_c;
+        null_name.name = null;
+        var diag_buf: [reg.MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&null_name, .metal, &diag_buf));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag_buf, 0), "'name'") != null);
+
+        var null_ver = rec_c;
+        null_ver.version = null;
+        diag_buf = @splat(0);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&null_ver, .metal, &diag_buf));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag_buf, 0), "'version'") != null);
+    }
+
+    // Exported C wrappers guard NULL buffer/replay pointers and cap == 0 cleanly.
+    if (comptime @import("builtin").os.tag == .macos) {
+        const exp_metal = reg.exportZigVTable(&hal.metal.vtable, "exp_metal_bounds", "0.2.0");
+        const dummy_h: *anyopaque = @ptrFromInt(0x1010);
+        var small_buf: [4]u8 = undefined;
+        try std.testing.expectEqual(@as(c_int, -1), exp_metal.device_arch_name.?(dummy_h, null, 16));
+        try std.testing.expectEqual(@as(c_int, -1), exp_metal.device_arch_name.?(dummy_h, &small_buf, 0));
+        try std.testing.expectEqual(reg.QS_BACKEND_RC_OK, exp_metal.enc_replay_batch.?(dummy_h, null, 0, null, 0, null, 0, null, 0, reg.QS_BACKEND_BARRIER_SCHEDULED));
+        try std.testing.expectEqual(reg.QS_BACKEND_RC_BAD_SHAPE, exp_metal.enc_replay_batch.?(dummy_h, null, 0, null, 0, null, 0, null, 0, 99));
+        try std.testing.expectEqual(reg.QS_BACKEND_RC_BAD_ARG, exp_metal.enc_replay_batch.?(dummy_h, null, 1, null, 0, null, 0, null, 0, reg.QS_BACKEND_BARRIER_SCHEDULED));
+    }
 
     reg.registerCBridgeForTest(.metal, &rec_c);
     defer reg.registerCBridgeForTest(.metal, null);
