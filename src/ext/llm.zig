@@ -1392,6 +1392,160 @@ pub const QuantWeight = struct {
     biases: ?Tensor = null,
 };
 
+pub const QuantLinearArg = enum(u8) {
+    x = 0,
+    weight = 1,
+    scales = 2,
+    biases = 3,
+    y = 4,
+};
+
+pub const QuantLinearRoute = enum(u8) {
+    bf16_nt = 0,
+    bf16_nn = 1,
+    q4_g64_affine = 2,
+};
+
+pub const QuantLinearDims = struct {
+    M: u32,
+    N: u32,
+    K: u32,
+};
+
+fn quantLinearDims(
+    facts: *const op_contract.Facts(QuantLinearArg),
+    format: QuantFormat,
+) op_contract.Error!op_contract.Need(QuantLinearArg, QuantLinearDims) {
+    const xf = facts.get(.x) orelse return error.InvalidShape;
+    const wf = facts.get(.weight) orelse return error.InvalidShape;
+
+    const w0 = try op_contract.checkedDimU32(wf.shape[0]);
+    const w1 = try op_contract.checkedDimU32(wf.shape[1]);
+    var N: u32 = 0;
+    var K: u32 = 0;
+    var expected_sb: u64 = 0;
+
+    switch (format) {
+        .bf16_nt => {
+            if (wf.dtype != .bfloat16) return error.InvalidDType;
+            N = w0;
+            K = w1;
+            if (K == 0) return error.InvalidShape;
+        },
+        .bf16_nn => {
+            if (wf.dtype != .bfloat16) return error.InvalidDType;
+            K = w0;
+            N = w1;
+            if (K == 0) return error.InvalidShape;
+        },
+        .q4_g64_affine => {
+            if (wf.dtype != .uint32) return error.InvalidDType;
+            if (facts.get(.scales) == null or facts.get(.biases) == null) return error.InvalidShape;
+            N = w0;
+            const K_u64 = try op_contract.checkedMulU64(w1, 8);
+            if (K_u64 == 0 or K_u64 > op_contract.index_limit or (K_u64 % 64) != 0) return error.InvalidShape;
+            K = @intCast(K_u64);
+            expected_sb = try op_contract.checkedMulU64(N, @as(u64, K) / 64);
+        },
+    }
+
+    if (xf.shape[xf.ndim - 1] != @as(i32, @intCast(K))) return error.InvalidShape;
+    const total_x = try op_contract.checkedElemCount(xf);
+    const total_w = try op_contract.checkedElemCount(wf);
+    const m_u64 = total_x / @as(u64, K);
+    if (m_u64 > op_contract.index_limit) return error.InvalidShape;
+    const M: u32 = @intCast(m_u64);
+    const expected_y = try op_contract.checkedMulU64(M, N);
+
+    return .{
+        .dims = .{ .M = M, .N = N, .K = K },
+        .elems = .init(.{
+            .x = total_x,
+            .weight = total_w,
+            .scales = expected_sb,
+            .biases = expected_sb,
+            .y = expected_y,
+        }),
+    };
+}
+
+pub const quant_linear_contract: op_contract.OpContract(
+    QuantLinearArg,
+    QuantLinearRoute,
+    QuantFormat,
+    QuantLinearDims,
+) = .{
+    .args = .init(.{
+        .x = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.range(2, op_contract.MAX_DIMS),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = op_contract.LayoutCap(QuantLinearRoute).initFill(.row_contiguous),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .weight = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(2),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .uint32 }),
+            .dtype_as = null,
+            .layout = op_contract.LayoutCap(QuantLinearRoute).initFill(.row_contiguous),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .scales = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(QuantLinearArg.x),
+            .layout = op_contract.LayoutCap(QuantLinearRoute).initFill(.row_contiguous),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .biases = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(QuantLinearArg.x),
+            .layout = op_contract.LayoutCap(QuantLinearRoute).initFill(.row_contiguous),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .y = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(QuantLinearArg.x),
+            .layout = op_contract.LayoutCap(QuantLinearRoute).initFill(.row_contiguous),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .bf16_nt = &ops.BF16_GEMM_NT_ALL_KERNELS,
+        .bf16_nn = &ops.BF16_GEMM_NN_ALL_KERNELS,
+        .q4_g64_affine = &ops.Q4_G64_GEMM_ALL_KERNELS,
+    }),
+    .dims = quantLinearDims,
+};
+
+fn quantLinearRoute(dev: Device, w: QuantWeight) Error!QuantLinearRoute {
+    return switch (dev.vt.kind) {
+        .metal => switch (w.format) {
+            .bf16_nt => .bf16_nt,
+            .bf16_nn => .bf16_nn,
+            .q4_g64_affine => .q4_g64_affine,
+        },
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
 pub fn quantLinear(
     dev: Device,
     cache: *PipelineCache,
@@ -1400,20 +1554,20 @@ pub fn quantLinear(
     w: QuantWeight,
     y: Tensor,
 ) Error!void {
-    return switch (w.format) {
-        .bf16_nt => ops.bf16GemmNt(dev, cache, enc, x, w.weight, y),
-        .bf16_nn => ops.bf16GemmNn(dev, cache, enc, x, w.weight, y),
-        .q4_g64_affine => ops.q4G64Gemm(
-            dev,
-            cache,
-            enc,
-            x,
-            w.weight,
-            w.scales orelse return Error.InvalidShape,
-            w.biases orelse return Error.InvalidShape,
-            y,
-        ),
-    };
+    const r = try quantLinearRoute(dev, w);
+    const facts: op_contract.Facts(QuantLinearArg) = .init(.{
+        .x = x.facts(),
+        .weight = w.weight.facts(),
+        .scales = if (w.format == .q4_g64_affine) (if (w.scales) |s| s.facts() else null) else null,
+        .biases = if (w.format == .q4_g64_affine) (if (w.biases) |b| b.facts() else null) else null,
+        .y = y.facts(),
+    });
+    const v = try op_contract.validate(&quant_linear_contract, r, &facts, w.format);
+    switch (v.route) {
+        .bf16_nt => try ops.bf16GemmNt(dev, cache, enc, x, w.weight, y),
+        .bf16_nn => try ops.bf16GemmNn(dev, cache, enc, x, w.weight, y),
+        .q4_g64_affine => try ops.q4G64Gemm(dev, cache, enc, x, w.weight, w.scales.?, w.biases.?, y),
+    }
 }
 
 pub const QsGatherMmParams = extern struct {

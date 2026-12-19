@@ -69,6 +69,7 @@ pub fn pipelineKernelId(name: []const u8) u64 {
 /// or duplicate/colliding IDs.
 pub fn comptimeKernelIds(comptime names: []const [:0]const u8) []const u64 {
     comptime {
+        @setEvalBranchQuota(100_000);
         if (names.len == 0) {
             @compileError("OpContract route kernel list must be non-empty");
         }
@@ -465,6 +466,38 @@ pub fn isByteOffsetAligned(f: ArgFacts, alignment: usize) bool {
     return (f.byte_offset % alignment) == 0;
 }
 
+/// Returns the tensor's starting byte offset inside its backing buffer.
+pub fn byteOffset(f: ArgFacts) usize {
+    return f.byte_offset;
+}
+
+/// Verifies that a raw-stride batched 2D kernel access (`b * batch_stride + r * ld + c`
+/// for `0 <= b < batch`, `0 <= r < rows`, `0 <= c < cols`) stays within `computeSpan(f)`.
+pub fn checkStridedAccess(
+    f: ArgFacts,
+    batch: u32,
+    rows: u32,
+    cols: u32,
+    ld: u32,
+    batch_stride: i64,
+) Error!void {
+    if (batch == 0 or rows == 0 or cols == 0) return;
+    const span = try computeSpan(f);
+    if (span.elems == 0) return Error.InvalidShape;
+    const b_m1: i128 = @as(i128, batch) - 1;
+    const b_delta: i128 = b_m1 * @as(i128, batch_stride);
+    const min_b: i128 = if (b_delta < 0) b_delta else 0;
+    const max_b: i128 = if (b_delta > 0) b_delta else 0;
+    const max_rc: i128 = (@as(i128, rows) - 1) * @as(i128, ld) + (@as(i128, cols) - 1);
+    const elem_bytes: i128 = @intCast(f.dtype.byteSize());
+    const base: i128 = @intCast(f.byte_offset);
+    const acc_lo: i128 = base + min_b * elem_bytes;
+    const acc_hi: i128 = base + (max_b + max_rc + 1) * elem_bytes;
+    if (acc_lo < @as(i128, span.byte_lo) or acc_hi > @as(i128, span.byte_hi)) {
+        return Error.InvalidShape;
+    }
+}
+
 /// Checked element count (`<= index_limit`), failing closed on negative dims or overflow.
 pub fn checkedElemCount(f: ArgFacts) Error!u64 {
     if (f.ndim > MAX_DIMS) return Error.InvalidShape;
@@ -579,6 +612,7 @@ pub fn isExactSameView(a: ArgFacts, b: ArgFacts) bool {
 
 /// Comptime structural check for an `OpContract` declaration.
 pub fn assertValidDecl(comptime contract_ptr: anytype) void {
+    @setEvalBranchQuota(100_000);
     const Contract = @typeInfo(@TypeOf(contract_ptr)).pointer.child;
     const Arg = Contract.ArgType;
     const Route = Contract.RouteType;
@@ -652,6 +686,7 @@ pub fn validate(
     const contract = contract_ptr.*;
 
     const route_kernel_ids: std.enums.EnumArray(Route, []const u64) = comptime blk: {
+        @setEvalBranchQuota(100_000);
         var arr: std.enums.EnumArray(Route, []const u64) = undefined;
         for (std.enums.values(Route)) |r| {
             arr.set(r, comptimeKernelIds(contract.kernels.get(r)));
