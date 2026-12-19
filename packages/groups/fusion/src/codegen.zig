@@ -734,30 +734,35 @@ fn writeRootHeader(
     try w.print("\n}} // namespace qs_gen__{s}__{s}\n\n", .{ rid, be_name });
 
     // 6. Generated buffer binding macro using qs_kernel.h macros directly.
+    const has_scalars = !(abi.param_fields.len == 1 and std.mem.eql(u8, abi.param_fields[0].name, "qs__empty"));
+    const emit_params_arg = has_scalars or abi.buffers.len == 0;
     try w.print("#define QS_ARGS__{s}__{s} \\\n", .{ rid, be_name });
-    for (abi.buffers) |b| {
+    for (abi.buffers, 0..) |b, idx| {
+        const trailing = if (emit_params_arg or idx + 1 < abi.buffers.len) ", \\\n" else "\n\n";
         switch (b.addr_space) {
             .constant => {
                 // Defensive check against direct codegen calls with an unvalidated layout.
                 if (!b.isConst()) return error.WritableConstantBuffer;
-                try w.print("    QS_BUF_CONST({s}, qs__op_{s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
+                try w.print("    QS_BUF_CONST({s}, qs__op_{s}, {d}){s}", .{ b.cpp_elem_type, b.name, b.index, trailing });
             },
             // Defensive check against direct codegen calls with an unvalidated layout.
             .threadgroup => return error.ThreadgroupBufferUnsupportedInHostBindings,
             .device_global => {
                 if (b.isConst()) {
-                    try w.print("    QS_BUF_IN({s}, qs__op_{s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
+                    try w.print("    QS_BUF_IN({s}, qs__op_{s}, {d}){s}", .{ b.cpp_elem_type, b.name, b.index, trailing });
                 } else {
-                    try w.print("    QS_BUF_OUT({s}, qs__op_{s}, {d}), \\\n", .{ b.cpp_elem_type, b.name, b.index });
+                    try w.print("    QS_BUF_OUT({s}, qs__op_{s}, {d}){s}", .{ b.cpp_elem_type, b.name, b.index, trailing });
                 }
             },
         }
     }
-    try w.print("    QS_PARAM(::qs_gen__{s}__{s}::Params, qs__params, {d})\n\n", .{
-        rid,
-        be_name,
-        abi.params_buffer_index,
-    });
+    if (emit_params_arg) {
+        try w.print("    QS_PARAM(::qs_gen__{s}__{s}::Params, qs__params, {d})\n\n", .{
+            rid,
+            be_name,
+            abi.params_buffer_index,
+        });
+    }
 
     // 7. Host-only per-row constness, writability, dense-slot, and scalar-type verifier.
     try w.writeAll("#ifdef QS_HOST_ABI_CHECK\n");
@@ -769,7 +774,10 @@ fn writeRootHeader(
         "    QS_STATIC_ASSERT(::qs_gen__{s}__{s}::BindingSlots::slot_params == {d}u, \"Params slot must equal buffer_count\");\n",
         .{ rid, be_name, abi_v.buf_idx },
     );
-    try w.writeAll("    (void)qs__params;\n}\n");
+    if (emit_params_arg) {
+        try w.writeAll("    (void)qs__params;\n");
+    }
+    try w.writeAll("}\n");
     try w.print("}} // namespace qs_gen__{s}__{s}\n", .{ rid, be_name });
     try w.writeAll("#endif // QS_HOST_ABI_CHECK\n");
 }
@@ -831,6 +839,19 @@ pub fn emitDeviceKernelBody(
         @tagName(order),
     });
 
+    const has_scalars = !(abi.param_fields.len == 1 and std.mem.eql(u8, abi.param_fields[0].name, "qs__empty"));
+    const emit_params_arg = has_scalars or abi.buffers.len == 0;
+    if (!emit_params_arg) {
+        try w.print(
+            "#if defined(__METAL_VERSION__)\n" ++
+                "constant constexpr ::qs_gen__{s}__{s}::Params qs__empty_params__{s} = {{ 0u }};\n" ++
+                "#else\n" ++
+                "static constexpr ::qs_gen__{s}__{s}::Params qs__empty_params__{s} = {{ 0u }};\n" ++
+                "#endif\n\n",
+            .{ rid, be_name, rid, rid, be_name, rid },
+        );
+    }
+
     const metal_attrs = if (root == .matmul) "QS_METAL_NAX_ATTRS" else "QS_METAL_ATTRS";
     const metal_pass_attrs = if (root == .matmul) "QS_METAL_NAX_PASS_ATTRS" else "QS_METAL_PASS_ATTRS";
     try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    {s}\n) {{\n", .{
@@ -849,22 +870,24 @@ pub fn emitDeviceKernelBody(
         }
     }
     try w.writeAll(" };\n");
+    const params_expr = if (emit_params_arg) "qs__params" else try std.fmt.allocPrint(allocator, "qs__empty_params__{s}", .{rid});
+    defer if (!emit_params_arg) allocator.free(params_expr);
     if (root == .matmul) {
         try w.print(
             "    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::{s}::template smem_bytes<::qs_gen__{s}__{s}::Binding>()) __attribute__((aligned(16)));\n" ++
-                "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params, qs__tg_smem {s});\n",
-            .{ core_sym, rid, be_name, core_sym, rid, be_name, metal_pass_attrs },
+                "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, {s}, qs__tg_smem {s});\n",
+            .{ core_sym, rid, be_name, core_sym, rid, be_name, params_expr, metal_pass_attrs },
         );
     } else if (root == .map and root.map.smem_bytes > 0) {
         try w.print(
             "    QS_SHARED(qs_u8, qs__tg_smem, {d}u) __attribute__((aligned(16)));\n" ++
-                "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params, qs__tg_smem {s});\n",
-            .{ root.map.smem_bytes, core_sym, rid, be_name, metal_pass_attrs },
+                "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, {s}, qs__tg_smem {s});\n",
+            .{ root.map.smem_bytes, core_sym, rid, be_name, params_expr, metal_pass_attrs },
         );
     } else {
         try w.print(
-            "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params {s});\n",
-            .{ core_sym, rid, be_name, metal_pass_attrs },
+            "    ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, {s} {s});\n",
+            .{ core_sym, rid, be_name, params_expr, metal_pass_attrs },
         );
     }
     try w.writeAll("}\n");

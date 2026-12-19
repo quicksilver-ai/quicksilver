@@ -321,14 +321,12 @@ pub fn launchDagSmp05(
         .msl_source = spec.msl,
         .math_mode = spec.mode,
     });
-    const params: spec.Params = .{ .rows_dim = rows };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(logits, fusionBufSlot(spec.root, "logits"));
     try enc.setTensorReadOnly(suppress, fusionBufSlot(spec.root, "suppress"));
     try enc.setTensorReadOnly(lparams, fusionBufSlot(spec.root, "lparams"));
     try enc.setTensor(shard_vals, fusionBufSlot(spec.root, "shard_vals"));
     try enc.setTensor(shard_ids, fusionBufSlot(spec.root, "shard_ids"));
-    try enc.setValue(spec.Params, &params, fusionParamsSlot(spec.root));
     try enc.dispatchThreadgroups(.{ shards, rows, 1 }, .{ 256, 1, 1 });
 }
 
@@ -365,7 +363,6 @@ pub fn launchDagSmp06(
         .msl_source = spec.msl,
         .math_mode = spec.mode,
     });
-    const params: spec.Params = .{ .rows_dim = rows };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(shard_vals, fusionBufSlot(spec.root, "shard_vals"));
     try enc.setTensorReadOnly(shard_ids, fusionBufSlot(spec.root, "shard_ids"));
@@ -374,7 +371,6 @@ pub fn launchDagSmp06(
     try enc.setTensor(topk_probs, fusionBufSlot(spec.root, "topk_probs"));
     try enc.setTensor(accept_p, fusionBufSlot(spec.root, "accept_p"));
     try enc.setTensor(topk_ids, fusionBufSlot(spec.root, "topk_ids"));
-    try enc.setValue(spec.Params, &params, fusionParamsSlot(spec.root));
     try enc.dispatchThreadgroups(.{ 1, rows, 1 }, .{ 256, 1, 1 });
 }
 
@@ -416,13 +412,11 @@ pub fn launchDagSmp07(
         .msl_source = spec.msl,
         .math_mode = spec.mode,
     });
-    const params: spec.Params = .{ .rows_dim = rows };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(logits, fusionBufSlot(spec.root, "logits"));
     try enc.setTensorReadOnly(suppress, fusionBufSlot(spec.root, "suppress"));
     try enc.setTensorReadOnly(lparams, fusionBufSlot(spec.root, "lparams"));
     try enc.setTensor(pmass, fusionBufSlot(spec.root, "pmass"));
-    try enc.setValue(spec.Params, &params, fusionParamsSlot(spec.root));
     try enc.dispatchThreadgroups(.{ shards, rows, 1 }, .{ 256, 1, 1 });
 }
 

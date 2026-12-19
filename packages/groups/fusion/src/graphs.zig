@@ -3244,9 +3244,7 @@ const SMP_LOGITS_F32_OPS = [_]c.OperandDecl{
     .{ .name = "suppress", .spec = .{ .buffer_ro = .{ .value_type = VT_BOOL, .addr_space = .device_global, .index_domain = .col } }, .required = true },
     .{ .name = "lparams", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
 };
-const SMP_NO_SCALARS = [_]c.OperandDecl{
-    .{ .name = "rows_dim", .spec = .scalar_u32, .required = true },
-};
+const SMP_NO_SCALARS = [_]c.OperandDecl{};
 
 const node_smp_bf16_w1_m0 = pr2HookNode("smp_logits_bf16_w1_m0", .source_loader, 0, .{ .in = VT_F32, .out = VT_F32 }, &SMP_LOGITS_BF16_OPS, "SampleLogitsBf16W1M0Loader", "fusion/pr2_sampling_cores.qkh.hpp", null);
 const node_smp_bf16_w8_m1 = pr2HookNode("smp_logits_bf16_w8_m1", .source_loader, 0, .{ .in = VT_F32, .out = VT_F32 }, &SMP_LOGITS_BF16_OPS, "SampleLogitsBf16W8M1Loader", "fusion/pr2_sampling_cores.qkh.hpp", null);
@@ -3263,7 +3261,7 @@ fn makeSmp05Graph(comptime id: []const u8, comptime loader: *const tree.KernelNo
         "fusion/pr2_sampling_cores.qkh.hpp",
         .{ .in = VT_F32, .out = VT_F32 },
         &SMP_NO_SCALARS,
-        3200,
+        3056,
         loader,
         &node_smp05_store_vals,
         &.{.{ .in = VT_F32, .out = VT_F32 }},

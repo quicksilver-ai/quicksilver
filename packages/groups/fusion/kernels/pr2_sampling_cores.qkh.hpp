@@ -146,15 +146,23 @@ struct QsLogitReader;
 
 template <>
 struct QsLogitReader<true> {
-    static inline float load(const device qs_bf16* base, size_t off) {
-        return float(reinterpret_cast<const device bfloat*>(base)[off]);
+    typedef const device bfloat* ptr_t;
+    static inline ptr_t rowPtr(const device qs_bf16* base, size_t row_off) {
+        return reinterpret_cast<const device bfloat*>(base) + row_off;
+    }
+    static inline float load(ptr_t src, uint col) {
+        return float(src[col]);
     }
 };
 
 template <>
 struct QsLogitReader<false> {
-    static inline float load(const device float* base, size_t off) {
-        return base[off];
+    typedef const device float* ptr_t;
+    static inline ptr_t rowPtr(const device float* base, size_t row_off) {
+        return base + row_off;
+    }
+    static inline float load(ptr_t src, uint col) {
+        return src[col];
     }
 };
 
@@ -225,7 +233,7 @@ struct QsSmp05Smem {
     uint sh_out_cnt;
     uint sg_cnt[8];
 };
-static_assert(sizeof(QsSmp05Smem) <= 3200u, "QsSmp05Smem exceeds 3200 bytes");
+static_assert(sizeof(QsSmp05Smem) <= 3056u, "QsSmp05Smem exceeds 3056 bytes");
 
 struct QsSmp06Smem {
     float top_v[64];
@@ -286,6 +294,7 @@ struct SamplingTopkShardCore {
         const uint lo = shard * chunk;
         const uint hi = metal::min(V, lo + chunk);
         const size_t row_off = size_t(row) * size_t(STRIDE);
+        const typename QsLogitReader<IS_BF16>::ptr_t src = QsLogitReader<IS_BF16>::rowPtr(b.qs__op_logits, row_off);
         const size_t out_base = (size_t(row) * size_t(SHARDS) + size_t(shard)) * size_t(K_CAP);
 
         threadgroup QsSmp05Smem* sm = reinterpret_cast<threadgroup QsSmp05Smem*>(smem);
@@ -300,7 +309,7 @@ struct SamplingTopkShardCore {
             if (USE_MASK) {
                 if (SUPPRESS[col]) continue;
             }
-            const float raw = QsLogitReader<IS_BF16>::load(b.qs__op_logits, row_off + size_t(col));
+            const float raw = QsLogitReader<IS_BF16>::load(src, col);
             if (isnan(raw) || raw == MASKED) continue;
             const float v = unit_t ? raw : (raw / temp);
             if (isnan(v) || v == MASKED) continue;
@@ -382,7 +391,7 @@ struct SamplingTopkShardCore {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint col = lo + tid; col < hi; col += 256u) {
                 if (USE_MASK) if (SUPPRESS[col]) continue;
-                const float raw = QsLogitReader<IS_BF16>::load(b.qs__op_logits, row_off + size_t(col));
+                const float raw = QsLogitReader<IS_BF16>::load(src, col);
                 if (isnan(raw) || raw == MASKED) continue;
                 const float v = unit_t ? raw : (raw / temp);
                 if (isnan(v) || v == MASKED) continue;
@@ -433,7 +442,7 @@ struct SamplingTopkShardCore {
                 uint loc_above = 0u;
                 for (uint col = lo + tid; col < hi; col += 256u) {
                     if (USE_MASK) if (SUPPRESS[col]) continue;
-                    const float raw = QsLogitReader<IS_BF16>::load(b.qs__op_logits, row_off + size_t(col));
+                    const float raw = QsLogitReader<IS_BF16>::load(src, col);
                     if (isnan(raw) || raw == MASKED) continue;
                     const float v = unit_t ? raw : (raw / temp);
                     if (isnan(v) || v == MASKED) continue;
@@ -557,7 +566,7 @@ struct SamplingTopkShardCore {
 
             for (uint col = lo + tid; col < hi; col += 256u) {
                 if (USE_MASK) if (SUPPRESS[col]) continue;
-                const float raw = QsLogitReader<IS_BF16>::load(b.qs__op_logits, row_off + size_t(col));
+                const float raw = QsLogitReader<IS_BF16>::load(src, col);
                 if (isnan(raw) || raw == MASKED) continue;
                 const float v = unit_t ? raw : (raw / temp);
                 if (isnan(v) || v == MASKED) continue;
@@ -613,7 +622,7 @@ struct SamplingTopkShardCore {
             const uint tie_o = sm->sh_tie_ord;
             for (uint col = lo + tid; col < hi; col += 256u) {
                 if (USE_MASK) if (SUPPRESS[col]) continue;
-                const float raw = QsLogitReader<IS_BF16>::load(b.qs__op_logits, row_off + size_t(col));
+                const float raw = QsLogitReader<IS_BF16>::load(src, col);
                 if (isnan(raw) || raw == MASKED) continue;
                 const float v = unit_t ? raw : (raw / temp);
                 if (isnan(v) || v == MASKED) continue;
@@ -643,7 +652,7 @@ struct SamplingTopkShardCore {
 
                 for (uint col = clo + tid; col < chi; col += 256u) {
                     if (USE_MASK) if (SUPPRESS[col]) continue;
-                    const float raw = QsLogitReader<IS_BF16>::load(b.qs__op_logits, row_off + size_t(col));
+                    const float raw = QsLogitReader<IS_BF16>::load(src, col);
                     if (isnan(raw) || raw == MASKED) continue;
                     const float v = unit_t ? raw : (raw / temp);
                     if (isnan(v) || v == MASKED) continue;
@@ -684,7 +693,7 @@ struct SamplingTopkShardCore {
                 const bool collect_b = (sm->sh_col_done != 0u);
                 for (uint col = clo + tid; col < chi; col += 256u) {
                     if (USE_MASK) if (SUPPRESS[col]) continue;
-                    const float raw = QsLogitReader<IS_BF16>::load(b.qs__op_logits, row_off + size_t(col));
+                    const float raw = QsLogitReader<IS_BF16>::load(src, col);
                     if (isnan(raw) || raw == MASKED) continue;
                     const float v = unit_t ? raw : (raw / temp);
                     if (isnan(v) || v == MASKED) continue;
@@ -773,13 +782,15 @@ struct SamplingTopkMergeCore {
         const uint k_lim = (!sampled || top_k == 1u) ? 1u : metal::min(metal::max(top_k, 1u), K_CAP);
 
         const size_t row_shard_base = size_t(row) * size_t(SHARDS) * size_t(K_CAP);
+        const size_t lane_base = row_shard_base + size_t(lane) * size_t(K_CAP);
+        const device float* lane_vals = SHARD_VALS + lane_base;
+        const device int* lane_ids = SHARD_IDS + lane_base;
         uint ptr = 0u;
         float v_cur = MASKED;
         int id_cur = 0x7FFFFFFF;
         if (lane < SHARDS) {
-            const size_t idx = row_shard_base + size_t(lane) * size_t(K_CAP);
-            const int lid = SHARD_IDS[idx];
-            const float lv = SHARD_VALS[idx];
+            const int lid = lane_ids[0];
+            const float lv = lane_vals[0];
             if (lid >= 0 && lv > MASKED) {
                 v_cur = lv;
                 id_cur = lid;
@@ -814,9 +825,8 @@ struct SamplingTopkMergeCore {
                 v_cur = MASKED;
                 id_cur = 0x7FFFFFFF;
                 if (ptr < k_lim) {
-                    const size_t idx = row_shard_base + size_t(lane) * size_t(K_CAP) + ptr;
-                    const int lid = SHARD_IDS[idx];
-                    const float lv = SHARD_VALS[idx];
+                    const int lid = lane_ids[ptr];
+                    const float lv = lane_vals[ptr];
                     if (lid >= 0 && lv > MASKED) {
                         v_cur = lv;
                         id_cur = lid;
@@ -826,18 +836,20 @@ struct SamplingTopkMergeCore {
         }
 
         const size_t out_base = size_t(row) * size_t(K_CAP);
+        device int* out_ids = TOPK_IDS + out_base;
+        device float* out_probs = TOPK_PROBS + out_base;
         if (lane == 0u) {
             if (k_cnt == 0u) {
                 for (uint i = 0u; i < K_CAP; ++i) {
-                    TOPK_IDS[out_base + i] = (i == 0u) ? 0 : -1;
-                    TOPK_PROBS[out_base + i] = (i == 0u) ? 1.0f : 0.0f;
+                    out_ids[i] = (i == 0u) ? 0 : -1;
+                    out_probs[i] = (i == 0u) ? 1.0f : 0.0f;
                 }
                 ACCEPT_P[row] = 0.0f;
             } else if (!sampled || top_k == 1u) {
                 const int best_tok = sm->top_id[0];
                 for (uint i = 0u; i < K_CAP; ++i) {
-                    TOPK_IDS[out_base + i] = (i == 0u) ? best_tok : -1;
-                    TOPK_PROBS[out_base + i] = (i == 0u) ? 1.0f : 0.0f;
+                    out_ids[i] = (i == 0u) ? best_tok : -1;
+                    out_probs[i] = (i == 0u) ? 1.0f : 0.0f;
                 }
                 float ap = 0.0f;
                 if (HAS_DRAFT) {
@@ -864,11 +876,11 @@ struct SamplingTopkMergeCore {
                 const float denom = (cm > 0.0f) ? cm : 1.0f;
                 for (uint i = 0u; i < K_CAP; ++i) {
                     if (i < kept_n) {
-                        TOPK_IDS[out_base + i] = sm->top_id[i];
-                        TOPK_PROBS[out_base + i] = metal::exp(sm->top_v[i] - rmax) / denom;
+                        out_ids[i] = sm->top_id[i];
+                        out_probs[i] = metal::exp(sm->top_v[i] - rmax) / denom;
                     } else {
-                        TOPK_IDS[out_base + i] = -1;
-                        TOPK_PROBS[out_base + i] = 0.0f;
+                        out_ids[i] = -1;
+                        out_probs[i] = 0.0f;
                     }
                 }
                 float ap = 0.0f;
@@ -933,26 +945,57 @@ struct SamplingMassCore {
         const uint lo = shard * chunk;
         const uint hi = metal::min(V, lo + chunk);
         const size_t row_off = size_t(row) * size_t(STRIDE);
+        const typename QsLogitReader<IS_BF16>::ptr_t src = QsLogitReader<IS_BF16>::rowPtr(b.qs__op_logits, row_off);
 
         float mx = -INFINITY;
         int best_id = int(V);
         float sum = 0.0f;
         uint adm = 0u;
 
-        for (uint col = lo + tid; col < hi; col += 256u) {
-            if (USE_MASK) {
-                if (SUPPRESS[col]) continue;
+        if (!sampled) {
+            for (uint col = lo + tid; col < hi; col += 256u) {
+                if (USE_MASK) {
+                    if (SUPPRESS[col]) continue;
+                }
+                const float v = QsLogitReader<IS_BF16>::load(src, col);
+                if (isnan(v) || v == -INFINITY) continue;
+                ++adm;
+                if (v > mx || (v == mx && int(col) < best_id)) {
+                    mx = v;
+                    best_id = int(col);
+                }
             }
-            const float raw = QsLogitReader<IS_BF16>::load(b.qs__op_logits, row_off + size_t(col));
-            if (isnan(raw) || raw == -INFINITY) continue;
-            const float v = unit_t ? raw : (raw / temp);
-            ++adm;
-            if (v > mx || (v == mx && int(col) < best_id)) {
-                if (sampled && mx > -INFINITY && v > mx) sum *= metal::exp(mx - v);
-                mx = v;
-                best_id = int(col);
+        } else if (unit_t) {
+            for (uint col = lo + tid; col < hi; col += 256u) {
+                if (USE_MASK) {
+                    if (SUPPRESS[col]) continue;
+                }
+                const float v = QsLogitReader<IS_BF16>::load(src, col);
+                if (isnan(v) || v == -INFINITY) continue;
+                ++adm;
+                if (v > mx || (v == mx && int(col) < best_id)) {
+                    if (mx > -INFINITY && v > mx) sum *= metal::exp(mx - v);
+                    mx = v;
+                    best_id = int(col);
+                }
+                sum += metal::exp(v - mx);
             }
-            if (sampled) sum += metal::exp(v - mx);
+        } else {
+            for (uint col = lo + tid; col < hi; col += 256u) {
+                if (USE_MASK) {
+                    if (SUPPRESS[col]) continue;
+                }
+                const float raw = QsLogitReader<IS_BF16>::load(src, col);
+                if (isnan(raw) || raw == -INFINITY) continue;
+                const float v = raw / temp;
+                ++adm;
+                if (v > mx || (v == mx && int(col) < best_id)) {
+                    if (mx > -INFINITY && v > mx) sum *= metal::exp(mx - v);
+                    mx = v;
+                    best_id = int(col);
+                }
+                sum += metal::exp(v - mx);
+            }
         }
 
         float smx = mx;
