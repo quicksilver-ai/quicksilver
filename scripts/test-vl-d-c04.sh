@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/ci/test-lib.sh
+source "$ROOT/scripts/ci/test-lib.sh"
 CHECKER="$ROOT/scripts/check-workflow-pipefail.rb"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/vl-d-c04.XXXXXX")"
@@ -16,7 +18,7 @@ expect_fail_msg() {
   local label="$1" dir="$2" needle1="$3"
   local out rc=0
   out=$(ruby "$CHECKER" "$dir" 2>&1) || rc=$?
-  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -Fq "FAIL: $needle1"; then
+  if [ "$rc" -ne 0 ] && grep -Fq "FAIL: $needle1" <<< "$out"; then
     pass "$label"
   else
     fail "$label" "rc=$rc expected FAIL: $needle1 got: $out"
@@ -908,7 +910,7 @@ for step_state in ok bad absent; do
           echo "FAIL combo $step_state/$job_state/$wf_state expected PASS got: $out" >&2
         fi
       else
-        if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -Fq "FAIL: $f: jobs.build.steps[Step].shell: effective shell must equal"; then
+        if [ "$rc" -ne 0 ] && grep -Fq "FAIL: $f: jobs.build.steps[Step].shell: effective shell must equal" <<< "$out"; then
           combo_pass=$((combo_pass + 1))
         else
           combo_fail=$((combo_fail + 1))

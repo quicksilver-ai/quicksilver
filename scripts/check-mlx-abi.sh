@@ -2,6 +2,8 @@
 # macOS smoke test and inventory. Counts alone cannot certify compatibility.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/ci/test-lib.sh
+source "$PWD/scripts/ci/test-lib.sh"
 headers=${1:?provide a clean mlx-c checkout}
 pin=3a6834635226a4c3d72135ade8a5cbc8fd2cfd76
 actual_pin=$(git -C "$headers" rev-parse HEAD)

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # SPDX-License-Identifier: Apache-2.0
 # Shared runtime guard for shell test scripts (#538, silent-test-pass rev 3.1).
 # Source from a test script run through scripts/ci/run-test; completion is

@@ -32,8 +32,8 @@ for ((i=0; i<=70; i++)); do
 done
 "$qpk" install
 "$qpk" tree > graph
-"$qpk" why shared > why
-test "$(wc -l < why)" -eq 8
+"$qpk" why shared > why.out
+test "$(wc -l < why.out)" -eq 8
 test "$(find .quickpack/libs -name 'shared*' -type d | wc -l)" -eq 2
 if "$qpk" path shared; then exit 1; fi
 for major in 1 2; do
@@ -48,6 +48,7 @@ grep -q 'chain70 -> chain0' graph
 # beyond the old 64-level reporting limit. Trap network tools on both paths.
 mkdir trap-bin
 for program in git curl wget; do
+  # shellcheck disable=SC2016
   printf '#!/bin/sh\ntouch "$PWD/network-attempt"\nexit 97\n' > "trap-bin/$program"
   chmod +x "trap-bin/$program"
 done

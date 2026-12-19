@@ -23,7 +23,7 @@ expect_fail() {
   shift 2
   local rc=0 out=""
   out="$("$@" 2>&1)" || rc=$?
-  if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -Fq "$needle"; then
+  if [ "$rc" -ne 0 ] && grep -Fq -- "$needle" <<< "$out"; then
     pass "$label"
   else
     fail "$label" "rc=$rc expected '$needle' got: $out"
@@ -68,7 +68,7 @@ echo "REACHED-END"
 SH
     raw_rc=0
     raw_out="$(/bin/bash "$TMP/t1_raw_32.sh" 2>&1)" || raw_rc=$?
-    if [ "$raw_rc" -eq 0 ] && ! printf '%s\n' "$raw_out" | grep -Fq "REACHED-END"; then
+    if [ "$raw_rc" -eq 0 ] && ! grep -Fq "REACHED-END" <<< "$raw_out"; then
       pass "T1b macOS /bin/bash 3.2 raw set -u in if-or with EXIT trap reproduces silent exit-0 skip"
     else
       fail "T1b bash 3.2 raw repro" "rc=$raw_rc out=$raw_out"
@@ -91,7 +91,7 @@ source "$TEST_LIB"
 echo "ran-under-bin-bash"
 SH
 t1c_out="$(PATH="$FAKE_BASH_DIR:$PATH" /bin/bash "$RUN_TEST" "$TMP/t1c_bin_bash.sh" 2>&1)"
-if printf '%s\n' "$t1c_out" | grep -Fq "ran-under-bin-bash" && ! printf '%s\n' "$t1c_out" | grep -Fq "FAKE-PATH-BASH-RAN"; then
+if grep -Fq "ran-under-bin-bash" <<< "$t1c_out" && ! grep -Fq "FAKE-PATH-BASH-RAN" <<< "$t1c_out"; then
   pass "T1c run-test invokes /bin/bash explicitly and ignores PATH bash"
 else
   fail "T1c /bin/bash explicit" "out=$t1c_out"
@@ -268,8 +268,8 @@ ln -s "$TMP/t4a_happy.sh" "$TMP/t4a_symlink.sh"
 mkdir -p "$TMP/reltmp"
 t4a_out="$(cd "$TMP" && printf 'stdin-payload' | TMPDIR="reltmp" /bin/bash "$RUN_TEST" "$TMP/t4a_symlink.sh" "hello world" "" "--flag=1")"
 tmp_real="$(cd "$TMP" && pwd -P)"
-if printf '%s\n' "$t4a_out" | grep -Fq "dir=${tmp_real} argc=3 a1=[hello world] a2=[] a3=[--flag=1] in=[stdin-payload]" \
-   && printf '%s\n' "$t4a_out" | grep -Fq "child ok"; then
+if grep -Fq "dir=${tmp_real} argc=3 a1=[hello world] a2=[] a3=[--flag=1] in=[stdin-payload]" <<< "$t4a_out" \
+   && grep -Fq "child ok" <<< "$t4a_out"; then
   pass "T4a happy path preserves \$0, args with spaces, stdin, cd+relative TMPDIR, symlink, and nested run-test"
 else
   fail "T4a happy path" "out=$t4a_out"
@@ -303,7 +303,7 @@ fi
 
 # T5: runner error paths and INT/TERM signal forwarding with live streaming.
 rc_5a=0; out_5a="$(/bin/bash "$RUN_TEST" 2>&1)" || rc_5a=$?
-if [ "$rc_5a" -eq 2 ] && printf '%s\n' "$out_5a" | grep -Fq "usage:"; then
+if [ "$rc_5a" -eq 2 ] && grep -Fq "usage:" <<< "$out_5a"; then
   pass "T5a run-test with no args exits 2"
 else
   fail "T5a no args" "rc=$rc_5a out=$out_5a"
@@ -318,7 +318,7 @@ source "$TEST_LIB"
 exit 7
 SH
 rc_5d=0; out_5d="$(/bin/bash "$RUN_TEST" "$TMP/t5d_rc7.sh" 2>&1)" || rc_5d=$?
-if [ "$rc_5d" -eq 7 ] && printf '%s\n' "$out_5d" | grep -Fq "exit 7"; then
+if [ "$rc_5d" -eq 7 ] && grep -Fq "exit 7" <<< "$out_5d"; then
   pass "T5d non-zero exit code preserved (exit 7)"
 else
   fail "T5d exit 7" "rc=$rc_5d out=$out_5d"
@@ -384,6 +384,69 @@ else
   fail "T5f bad TMPDIR" "rc=$rc_5f keep=$(test -f "$TMP/keep-cwd/keep.txt" && echo yes || echo no)"
 fi
 
+cat > "$TMP/t5g_int_default.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+kill -INT "\$\$"
+echo "AFTER-INT"
+SH
+rc_5g1=0; out_5g1="$(/bin/bash "$RUN_TEST" "$TMP/t5g_int_default.sh" 2>&1)" || rc_5g1=$?
+
+cat > "$TMP/t5g_int_trap.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+trap 'echo "CAUGHT-BODY-INT"; exit 130' INT
+kill -INT "\$\$"
+echo "AFTER-INT"
+SH
+rc_5g2=0; out_5g2="$(/bin/bash "$RUN_TEST" "$TMP/t5g_int_trap.sh" 2>&1)" || rc_5g2=$?
+if [ "$rc_5g1" -eq 130 ] && ! grep -Fq "AFTER-INT" <<< "$out_5g1" \
+   && [ "$rc_5g2" -eq 130 ] && grep -Fq "CAUGHT-BODY-INT" <<< "$out_5g2" && ! grep -Fq "AFTER-INT" <<< "$out_5g2"; then
+  pass "T5g eval body has SIGINT restored to SIG_DFL (default termination and body INT trap both work)"
+else
+  fail "T5g body SIGINT" "rc1=$rc_5g1 out1=$out_5g1 rc2=$rc_5g2 out2=$out_5g2"
+fi
+
+CLEAN_TMP="$TMP/clean-tmpdir"
+mkdir -p "$CLEAN_TMP"
+TMPDIR="$CLEAN_TMP" /bin/bash "$RUN_TEST" "$TMP/t2_child_ok.sh" >/dev/null 2>&1
+left_pass="$(find "$CLEAN_TMP" -mindepth 1 -name 'qs-run-test.*' | wc -l | tr -d ' ')"
+TMPDIR="$CLEAN_TMP" /bin/bash "$RUN_TEST" "$TMP/t5d_rc7.sh" >/dev/null 2>&1 || true
+left_fail="$(find "$CLEAN_TMP" -mindepth 1 -name 'qs-run-test.*' | wc -l | tr -d ' ')"
+python3 - "$RUN_TEST" "$TEST_LIB" "$TMP" "$CLEAN_TMP" <<'PY'
+import os, signal, subprocess, sys, time
+
+run_test, test_lib, tmp, clean_tmp = sys.argv[1:5]
+env = os.environ.copy()
+env["TMPDIR"] = clean_tmp
+for sig_name, sig in [("TERM", signal.SIGTERM), ("INT", signal.SIGINT)]:
+    pid_file = os.path.join(tmp, f"clean_sig_{sig_name}.pid")
+    script = os.path.join(tmp, f"t5h_sig_{sig_name}.sh")
+    with open(script, "w") as f:
+        f.write(f"#!/usr/bin/env bash\nset -euo pipefail\nsource {test_lib!r}\necho \"$$\" > {pid_file!r}\nsleep 30\n")
+    def reset_sigs():
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    p = subprocess.Popen(["/bin/bash", run_test, script], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=reset_sigs)
+    t0 = time.monotonic()
+    while not (os.path.exists(pid_file) and os.path.getsize(pid_file) > 0):
+        if time.monotonic() - t0 > 5.0:
+            p.kill()
+            raise SystemExit(f"{sig_name}: start timeout")
+        time.sleep(0.05)
+    time.sleep(0.1)
+    p.send_signal(sig)
+    p.wait(timeout=5.0)
+PY
+left_sig="$(find "$CLEAN_TMP" -mindepth 1 -name 'qs-run-test.*' | wc -l | tr -d ' ')"
+if [ "$left_pass" = "0" ] && [ "$left_fail" = "0" ] && [ "$left_sig" = "0" ]; then
+  pass "T5h zero leftover qs-run-test.* temp dirs after pass, fail, TERM, and INT"
+else
+  fail "T5h leftover temp dirs" "pass=$left_pass fail=$left_fail sig=$left_sig"
+fi
+
 # T6: live [[ ]] fixes (G12 check-mlx-abi.sh:7-8, G14 package-qpk.sh:15) fail closed on /bin/bash.
 MLX_FAKE="$TMP/mlx-c-fake"
 mkdir -p "$MLX_FAKE/mlx/c"
@@ -392,14 +455,15 @@ git -C "$MLX_FAKE" init -q -b main
 git -C "$MLX_FAKE" -c commit.gpgsign=false -c user.name=fx -c user.email=fx add -A
 git -C "$MLX_FAKE" -c commit.gpgsign=false -c user.name=fx -c user.email=fx commit -qm init
 expect_fail "T6a check-mlx-abi.sh fails closed on wrong mlx-c commit under /bin/bash" "does not match pin" \
-  /bin/bash "$ROOT/scripts/check-mlx-abi.sh" "$MLX_FAKE"
+  /bin/bash "$RUN_TEST" "$ROOT/scripts/check-mlx-abi.sh" "$MLX_FAKE"
 
 FAKE_SHA="$(git -C "$MLX_FAKE" rev-parse HEAD)"
-mkdir -p "$TMP/abi-repo/scripts"
+mkdir -p "$TMP/abi-repo/scripts/ci"
+cp "$TEST_LIB" "$TMP/abi-repo/scripts/ci/test-lib.sh"
 sed "s/^pin=.*/pin=${FAKE_SHA}/" "$ROOT/scripts/check-mlx-abi.sh" > "$TMP/abi-repo/scripts/check-mlx-abi.sh"
 printf '// dirty\n' >> "$MLX_FAKE/mlx/c/mlx.h"
 expect_fail "T6b check-mlx-abi.sh fails closed on dirty mlx/c tree under /bin/bash" "dirty mlx/c tree" \
-  /bin/bash "$TMP/abi-repo/scripts/check-mlx-abi.sh" "$MLX_FAKE"
+  /bin/bash "$RUN_TEST" "$TMP/abi-repo/scripts/check-mlx-abi.sh" "$MLX_FAKE"
 
 mkdir -p "$TMP/pkg-repo/scripts" "$TMP/pkg-repo/packages/quickpack"
 cp "$ROOT/scripts/package-qpk.sh" "$TMP/pkg-repo/scripts/package-qpk.sh"

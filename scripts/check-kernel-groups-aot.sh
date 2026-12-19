@@ -13,6 +13,8 @@ if [ "${1:-}" = "--zig-cuda" ] || [ "${1:-}" = "--metal" ]; then
 fi
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/ci/test-lib.sh
+source "${ROOT_DIR}/scripts/ci/test-lib.sh"
 INC_DIR="${ROOT_DIR}/packages/groups/common/include"
 ZIG_BIN="${ZIG_BIN:-zig}"
 CLANG_BIN="${CLANG_BIN:-clang++}"
@@ -143,12 +145,8 @@ if [ "$MODE" = "metal" ]; then
         "$METAL_BIN" -std=metal3.2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -I"$INC_DIR" -c "${TMP_DIR}/bad_fp.metal" -o "${TMP_DIR}/bad_fp.air"
 
     echo "[kg-aot] Metal AOT compile finished (${#KERNEL_SRCS[@]} kernel file(s), compile-only, no precision claim)"
-    exit 0
-fi
-
-NVRTC_UNVERIFIED=0
-
-if [ "$MODE" = "zig-cuda" ]; then
+elif [ "$MODE" = "zig-cuda" ]; then
+    NVRTC_UNVERIFIED=0
     echo "[kg-aot] Compiler: $("$ZIG_BIN" version) (zig c++ freestanding NVPTX; ${#KERNEL_SRCS[@]} kernel file(s))"
     idx=0
     for KSRC in "${KERNEL_SRCS[@]}"; do
@@ -187,9 +185,8 @@ if [ "$MODE" = "zig-cuda" ]; then
         exit 3
     fi
     echo "[kg-aot] NVPTX + NVRTC AOT compile finished (${#KERNEL_SRCS[@]} kernel file(s), compile-only, no precision claim)"
-    exit 0
-fi
-
+else
+NVRTC_UNVERIFIED=0
 echo "[kg-aot] Compiler: $("$CLANG_BIN" --version | head -n 1) (${#KERNEL_SRCS[@]} kernel file(s))"
 
 expect_compile_error "Clang CUDA opaque qs_bf16" "$BF16_ERR_RE" \
@@ -263,3 +260,4 @@ if [ "$NVRTC_UNVERIFIED" -ne 0 ]; then
     exit 3
 fi
 echo "[kg-aot] AOT compile finished (${#KERNEL_SRCS[@]} kernel file(s), compile-only, no precision claim)"
+fi

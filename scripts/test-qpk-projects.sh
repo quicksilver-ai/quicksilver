@@ -2,6 +2,8 @@
 # Use only fixture sources and the CLI in zig-out/bin.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/ci/test-lib.sh
+source "$PWD/scripts/ci/test-lib.sh"
 qpk=$PWD/zig-out/bin/qpk
 "$qpk" --version
 bash packages/quickpack/src/resolution_test.sh "$qpk"

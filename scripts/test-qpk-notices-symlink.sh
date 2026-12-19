@@ -158,7 +158,7 @@ ln -s "$work/outside" "$work/pubsym/.quickpack"
     git commit -q -m init
     expect_refused "publish --apply (committed symlink store)" "$qpk" publish --apply
     expect_unchanged "$work/outside/outside6.md" 'EXTERNAL-SECRET-6'
-    if git tag -l | grep -q .; then
+    if [ -n "$(git tag -l)" ]; then
         echo "FAIL: publish created a tag after refusing committed symlink store" >&2
         exit 1
     fi

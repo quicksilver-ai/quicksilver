@@ -55,7 +55,7 @@ jobs:
           CLANG_BIN: /usr/lib/llvm-19/bin/clang++
         run: |
           zig build quickgroup-common-test
-          bash scripts/check-kernel-groups-aot.sh
+          scripts/ci/run-test scripts/check-kernel-groups-aot.sh
 
   route:
     uses: ./.github/workflows/darkbloom-route.yml
@@ -85,4 +85,4 @@ jobs:
       - name: Compile all .qk.hpp kernels to Metal 3.2 metallibs
         run: |
           zig build quickgroup-common-test
-          bash scripts/check-kernel-groups-aot.sh --metal
+          scripts/ci/run-test scripts/check-kernel-groups-aot.sh --metal

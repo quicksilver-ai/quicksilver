@@ -55,7 +55,12 @@ fault() {
   QPK_TEST_FAILPOINT="$point" "$qpk" "$@" >log 2>&1 || rc=$?
   case "$point" in
     crash:*) test "$rc" = 86 || { cat log; exit 1; } ;;
-    enospc:*) test "$rc" != 0 && grep -q NoSpaceLeft log || { cat log; exit 1; } ;;
+    enospc:*)
+      if [ "$rc" -eq 0 ] || ! grep -q NoSpaceLeft log; then
+        cat log
+        exit 1
+      fi
+      ;;
   esac
   echo "PASS $point"
 }

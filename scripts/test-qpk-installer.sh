@@ -2,6 +2,8 @@
 # Native staging rehearsal. Run after package-qpk.sh in a clean checkout.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/ci/test-lib.sh
+source "$PWD/scripts/ci/test-lib.sh"
 version=${1:?version}
 target=${2:?target}
 case "$(uname -s)-$(uname -m)/$target" in
@@ -27,7 +29,7 @@ export QPK_RELEASE_KEY_SHA256
 QPK_RELEASE_KEY_SHA256=$(openssl pkey -pubin -in "$QPK_RELEASE_KEY" -outform DER | shasum -a 256 | awk '{print $1}')
 sign_release() (
   cd "$release"
-  shasum -a 256 *.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
+  shasum -a 256 ./*.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
   openssl dgst -sha256 -sign "$work/private.pem" -out SHA256SUMS.sig SHA256SUMS
   openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS >/dev/null
   shasum -a 256 -c SHA256SUMS >/dev/null
@@ -78,7 +80,7 @@ case_name=signed-release-pem-mismatch
 openssl rsa -in "$work/other.pem" -pubout -out "$release/release.pem"
 (
   cd "$release"
-  shasum -a 256 *.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
+  shasum -a 256 ./*.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
   openssl dgst -sha256 -sign "$work/private.pem" -out SHA256SUMS.sig SHA256SUMS
 )
 expect_failure
@@ -159,8 +161,8 @@ QPK_INSTALL_DIR="$legacy_dir" QPK_INSTALL_FAULT=between_tool_renames run_expect_
 for tool in qpk quickdevice; do cmp "$work/$tool" "$legacy_dir/$tool"; done
 QPK_INSTALL_DIR="$legacy_dir" install_staged
 test ! -e "$legacy_dir/.qpk-generations/journal.json"
-"$legacy_dir/qpk" --version 2>&1 | grep -Fq "qpk $version"
-"$legacy_dir/quickdevice" --version 2>&1 | grep -Fq "quickdevice $device"
+grep -Fq "qpk $version" <<< "$("$legacy_dir/qpk" --version 2>&1)"
+grep -Fq "quickdevice $device" <<< "$("$legacy_dir/quickdevice" --version 2>&1)"
 
 # 2. Steady-state crash before and after the atomic current-generation swap.
 gen_before=$(readlink "$legacy_dir/.qpk-generations/current")
@@ -182,8 +184,8 @@ QPK_INSTALL_DIR="$legacy_dir" scripts/install-qpk.sh --recover
 test ! -e "$legacy_dir/.qpk-generations/journal.json"
 test "$(readlink "$legacy_dir/.qpk-generations/current")" = "$gen_after"
 test "$(find "$legacy_dir/.qpk-generations" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' ')" = 1
-"$legacy_dir/qpk" --version 2>&1 | grep -Fq "qpk $version"
-"$legacy_dir/quickdevice" --version 2>&1 | grep -Fq "quickdevice $device"
+grep -Fq "qpk $version" <<< "$("$legacy_dir/qpk" --version 2>&1)"
+grep -Fq "quickdevice $device" <<< "$("$legacy_dir/quickdevice" --version 2>&1)"
 
 # 3. Crash between tool links on a fresh install directory leaves no runnable partial pair.
 fresh_dir="$work/fresh bin with spaces"
@@ -197,8 +199,8 @@ test ! -L "$fresh_dir/qpk"
 test ! -L "$fresh_dir/quickdevice"
 test ! -e "$fresh_dir/.qpk-generations/journal.json"
 QPK_INSTALL_DIR="$fresh_dir" install_staged
-"$fresh_dir/qpk" --version 2>&1 | grep -Fq "qpk $version"
-"$fresh_dir/quickdevice" --version 2>&1 | grep -Fq "quickdevice $device"
+grep -Fq "qpk $version" <<< "$("$fresh_dir/qpk" --version 2>&1)"
+grep -Fq "quickdevice $device" <<< "$("$fresh_dir/quickdevice" --version 2>&1)"
 
 # 4. Concurrent writers serialize under .qpk-install.lock and leave one complete generation.
 lock_ready="$work/lock-ready"
@@ -236,5 +238,5 @@ wait "$w1"
 wait "$w2"
 test ! -e "$legacy_dir/.qpk-generations/journal.json"
 test "$(find "$legacy_dir/.qpk-generations" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' ')" = 1
-"$legacy_dir/qpk" --version 2>&1 | grep -Fq "qpk $version"
-"$legacy_dir/quickdevice" --version 2>&1 | grep -Fq "quickdevice $device"
+grep -Fq "qpk $version" <<< "$("$legacy_dir/qpk" --version 2>&1)"
+grep -Fq "quickdevice $device" <<< "$("$legacy_dir/quickdevice" --version 2>&1)"

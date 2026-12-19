@@ -58,12 +58,17 @@ trap 'forward_signal 129' HUP
 
 unset qs_run_test_shell
 
+# shellcheck disable=SC2016
 runner_cmd='set -euo pipefail; qs_run_test_shell=1; qs_body=$(cat -- "$0"); eval "$qs_body"
 [ "$?" -eq 0 ] || exit 1
 builtin printf "done\n" > '"$(printf %q "$done_file")"
 
 set +e
-/bin/bash -c "$runner_cmd" "$script_real" "$@" <&0 &
+# Backgrounded jobs inherit SIG_IGN for SIGINT in non-interactive shells, which
+# bash cannot reset with `trap - INT`. Reset SIGINT to SIG_DFL before exec'ing
+# /bin/bash so the eval body receives and can trap SIGINT normally.
+python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv("/bin/bash", ["/bin/bash"] + sys.argv[1:])' \
+  -c "$runner_cmd" "$script_real" "$@" <&0 &
 child_pid=$!
 wait "$child_pid"
 rc=$?

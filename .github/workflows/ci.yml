@@ -40,7 +40,7 @@ jobs:
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
       - name: License check (root LICENSE and Apache-2.0 in every package manifest)
-        run: bash scripts/check-license.sh
+        run: scripts/ci/run-test scripts/check-license.sh
 
       - name: Static checks (zero @cImport, workflow pipefail)
         run: |
@@ -49,8 +49,9 @@ jobs:
             exit 1
           fi
           ruby scripts/check-workflow-pipefail.rb
-          bash scripts/test-vl-d-c04.sh
-          bash scripts/ci/test-fetch-pinned.sh
+          scripts/ci/run-test scripts/test-vl-d-c04.sh
+          scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
+          scripts/ci/run-test scripts/ci/test-run-test.sh
 
       - name: Headless unit tests & TSan (`QS_EAGER_V2=0` default and `QS_EAGER_V2=1`)
         run: |
@@ -77,7 +78,7 @@ jobs:
           git init -q "$RUNNER_TEMP/mlx-c"
           git -C "$RUNNER_TEMP/mlx-c" fetch --depth 1 https://github.com/ml-explore/mlx-c.git 3a6834635226a4c3d72135ade8a5cbc8fd2cfd76
           git -C "$RUNNER_TEMP/mlx-c" checkout --detach FETCH_HEAD
-          bash scripts/check-mlx-abi.sh "$RUNNER_TEMP/mlx-c"
+          scripts/ci/run-test scripts/check-mlx-abi.sh "$RUNNER_TEMP/mlx-c"
           clang -std=c11 -Wall -Werror -fsyntax-only -I"$RUNNER_TEMP/mlx-c" scripts/metal-inference.c scripts/math-order.c
           python3 scripts/abi/parity.py --compile "$RUNNER_TEMP/mlx-c"
           python3 scripts/abi/test-check-model.py -v
@@ -92,10 +93,10 @@ jobs:
       - name: Build Quickpack (`qpk`) & Quickquant (`qquant`) CLIs
         run: |
           zig build qpk -Doptimize=ReleaseFast
-          bash scripts/test-qpk-projects.sh
+          scripts/ci/run-test scripts/test-qpk-projects.sh
           zig build qpk-patch-probe
           python3 scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
-          bash scripts/check-qpk-recovery.sh
+          scripts/ci/run-test scripts/check-qpk-recovery.sh
           (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
           skill_out=$(./zig-out/bin/qpk skill print)
           test -n "$skill_out"
@@ -119,7 +120,7 @@ jobs:
           done
 
       - name: VL-D C and AOT gate regression tests (`scripts/test-vl-d-c-gates.sh`)
-        run: bash scripts/test-vl-d-c-gates.sh
+        run: scripts/ci/run-test scripts/test-vl-d-c-gates.sh
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
         run: zig build gpu-test-build -Doptimize=ReleaseFast
@@ -148,3 +149,17 @@ jobs:
           zig build fsopen-test
           (cd packages/fsopen && zig build test)
           zig build quickdevice-test
+
+      - name: ShellCheck and shell test runner checks (Linux)
+        run: |
+          sc_dir="$(mktemp -d "$RUNNER_TEMP/shellcheck.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" shellcheck "$sc_dir/shellcheck.tar.xz"
+          tar -xf "$sc_dir/shellcheck.tar.xz" -C "$sc_dir"
+          "$sc_dir/shellcheck-v0.12.0/shellcheck" --version
+          sh_files=()
+          while IFS= read -r f; do
+            sh_files+=("$f")
+          done < <(git ls-files 'scripts/*.sh' 'scripts/**/*.sh' 'scripts/ci/run-test' | LC_ALL=C sort)
+          test "${#sh_files[@]}" -gt 0
+          "$sc_dir/shellcheck-v0.12.0/shellcheck" -x "${sh_files[@]}"
+          scripts/ci/run-test scripts/ci/test-run-test.sh
