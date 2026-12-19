@@ -374,7 +374,10 @@ def check_source(source, sigs):
         if not start <= hit.start() < end:
             fail(f'line {line_of(hit.start())}: {hit.group(0)!r} outside the builders region; only '
                  'builders make arrays from host data')
+    builders_end = end
     start, end = region('Case bodies.', 'End of case bodies.')
+    if builders_end > start:
+        fail('the builders region must end before the case bodies begin')
     for pattern in BANNED:
         hit = re.search(pattern, source[start:end])
         if hit:
@@ -816,6 +819,10 @@ def selftest():
          source.replace('// Case bodies.', 'static mlx_array helper(void) { return mlx_array_new_data((float[]){1},'
                         '(int[]){1},1,MLX_FLOAT32); }\n// Case bodies.'),
          "'mlx_array_new_data' outside the builders region"),
+        ('the builders region stretched over the case bodies', SIGNATURES,
+         source.replace('// End of builders.\n', '').replace('// End of case bodies.',
+                                                             '// End of builders.\n// End of case bodies.'),
+         'the builders region must end before the case bodies begin'),
         ('a body that indexes the row shape', SIGNATURES, source.replace('D(2),s)); }', 'r->dims[2],s)); }'),
          "a case body uses 'r->dims['"),
         ('a body that seeds the generator', SIGNATURES,

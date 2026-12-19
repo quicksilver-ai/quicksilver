@@ -44,7 +44,6 @@ static uint64_t splitmix64(uint64_t x) {
     return x^(x>>31);
 }
 // Builders: the only code that calls host_bits or an mlx_array_new_* constructor.
-static bool case_open;
 // Element i of table input k. `edge`: pattern (i/16^k)%16. `normal`, `wide`: splitmix64, floats in
 // [-1,1] and [-50,50]. `nonzero`: `normal` with 0 and all-ones replaced by 1.
 static uint64_t host_bits(mlx_dtype dt,int set,int seed,size_t i,int k) {
@@ -195,15 +194,14 @@ static void emit_ints(const char *name,const int32_t *values,int n){
     emit(name,a);
     release(a);
 }
-// A float32 vector for the checks outside cases; inside a case every operand comes from SIGNATURES.
+// A float32 vector for the checks outside cases; parity.py bans it in case bodies.
 static mlx_array host_floats(const float *values,int n) {
-    if(case_open) { fprintf(stderr,"host_floats called inside a case\n"); exit(7); }
     return mlx_array_new_data(values,(int[]){n},1,MLX_FLOAT32);
 }
 // End of builders.
 #define RUN(expr) do { OK(expr); emit(r->id,y); } while(0)
-#define BEGIN(...) { const row row_={__VA_ARGS__}; case_open=true; fprintf(stderr,"CASE %s\n",row_.id); const row *r=&row_;
-#define END case_open=false; }
+#define BEGIN(...) { const row row_={__VA_ARGS__}; fprintf(stderr,"CASE %s\n",row_.id); const row *r=&row_;
+#define END }
 
 // MLX's default handler exits; this one reports, so a failing call names itself through OK().
 static void report_error(const char *msg,void *data) {
