@@ -1229,9 +1229,32 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     const mk_stdin = try tmp.dir.readFileAlloc(io, "rec/mktag.stdin", alloc, .limited(64 * 1024));
     defer alloc.free(mk_stdin);
     try std.testing.expectEqualStrings("object 3333\n", mk_stdin);
-    try std.testing.expect(containsLine(mk_argv, "--no-replace-objects"));
-    try std.testing.expect(containsLine(mk_argv, "safe.bareRepository=explicit"));
-    try std.testing.expect(containsLine(mk_argv, "tag.gpgSign=false"));
+    // Assert the FULL publish hardening flag list in exact order (kills any single-flag mutation).
+    const expected_publish_prefix = [_][]const u8{
+        "--no-replace-objects",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.attributesFile=/dev/null",
+        "-c", "init.templateDir=",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.autocrlf=false",
+        "-c", "safe.bareRepository=explicit",
+        "-c", "filter.lfs.smudge=",
+        "-c", "filter.lfs.process=",
+        "-c", "filter.lfs.clean=",
+        "-c", "filter.lfs.required=false",
+        "-c", "tag.gpgSign=false",
+        "-c", "gpg.program=",
+        "-C", abs_root,
+    };
+    {
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, mk_argv, "\n"), '\n');
+        for (expected_publish_prefix) |exp| {
+            const got = lines.next() orelse return error.MissingPublishArgvFlag;
+            try std.testing.expectEqualStrings(exp, got);
+        }
+        try std.testing.expectEqualStrings("mktag", lines.next() orelse return error.MissingPublishArgvFlag);
+        try std.testing.expect(lines.next() == null);
+    }
     try std.testing.expect(containsLine(mk_env, "GIT_TERMINAL_PROMPT=0"));
     try std.testing.expect(containsLine(mk_env, "GIT_NO_REPLACE_OBJECTS=1"));
     try std.testing.expect(containsLine(mk_env, "GIT_CONFIG_GLOBAL=/dev/null"));
@@ -1280,10 +1303,105 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     try std.testing.expectEqual(@as(usize, 1), ok_manifests.items.len);
     const st_big = try tmp.dir.statFile(io, "out_ok/big.bin", .{});
     try std.testing.expectEqual(@as(u64, 4 * 1024 * 1024), st_big.size);
+    const batch_argv = try tmp.dir.readFileAlloc(io, "rec/cat-file.argv", alloc, .limited(64 * 1024));
+    defer alloc.free(batch_argv);
+    {
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, batch_argv, "\n"), '\n');
+        for (expected_publish_prefix) |exp| {
+            const got = lines.next() orelse return error.MissingPublishArgvFlag;
+            try std.testing.expectEqualStrings(exp, got);
+        }
+        try std.testing.expectEqualStrings("cat-file", lines.next() orelse return error.MissingPublishArgvFlag);
+        try std.testing.expectEqualStrings("--batch", lines.next() orelse return error.MissingPublishArgvFlag);
+        try std.testing.expect(lines.next() == null);
+    }
     const batch_env = try tmp.dir.readFileAlloc(io, "rec/cat-file.env", alloc, .limited(64 * 1024));
     defer alloc.free(batch_env);
     try std.testing.expect(containsLine(batch_env, "GIT_CONFIG_GLOBAL=/dev/null"));
     try std.testing.expect(!containsKeyPrefix(batch_env, "HF_TOKEN="));
+}
+
+test "tools (TL-2): openBatch deinit without finish kills child and background grandchild process group" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    // Fake git spawns a background grandchild, atomically writes both PIDs, emits one ready line
+    // on stdout, and sleeps forever without answering any batch request.
+    const fake_git = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\sleep 30 >/dev/null 2>&1 &
+        \\gc=$!
+        \\printf '%s\n' "$gc" > "{s}/gc.pid.tmp" && mv "{s}/gc.pid.tmp" "{s}/gc.pid"
+        \\printf '%s\n' "$$" > "{s}/child.pid.tmp" && mv "{s}/child.pid.tmp" "{s}/child.pid"
+        \\printf 'ready\n'
+        \\exec sleep 30
+        \\
+    , .{ abs_root, abs_root, abs_root, abs_root, abs_root, abs_root });
+    defer alloc.free(fake_git);
+    try writeExecScript(fakebin_dir, io, "git", fake_git);
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+
+    var batch = try tools.openBatch(alloc, io, .git_publish_batch, .{
+        .git_dir = abs_root,
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    });
+
+    // Wait for the child to write both PID files and signal readiness.
+    const out_file = try batch.stdoutFile();
+    var ready_buf: [6]u8 = undefined;
+    var got: usize = 0;
+    while (got < ready_buf.len) {
+        const n_rc = std.c.read(out_file.handle, ready_buf[got..].ptr, ready_buf.len - got);
+        if (n_rc <= 0) return error.UnexpectedEof;
+        got += @intCast(n_rc);
+    }
+    try std.testing.expectEqualStrings("ready\n", &ready_buf);
+
+    const child_txt = try tmp.dir.readFileAlloc(io, "child.pid", alloc, .limited(64));
+    defer alloc.free(child_txt);
+    const child_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, child_txt, " \t\r\n"), 10);
+
+    const gc_txt = try tmp.dir.readFileAlloc(io, "gc.pid", alloc, .limited(64));
+    defer alloc.free(gc_txt);
+    const gc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, gc_txt, " \t\r\n"), 10);
+
+    // Call deinit WITHOUT calling finish: must kill the entire process group (child + grandchild).
+    batch.deinit();
+
+    const c_probe = struct {
+        extern "c" fn kill(pid: std.posix.pid_t, sig: c_int) c_int;
+    };
+    const pids = [_]std.posix.pid_t{ child_pid, gc_pid };
+    for (pids) |pid| {
+        var alive = true;
+        var tries: usize = 0;
+        while (tries < 30) : (tries += 1) {
+            const rc = c_probe.kill(pid, 0);
+            if (rc != 0 and std.c.errno(rc) == .SRCH) {
+                alive = false;
+                break;
+            }
+            const req: std.c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&req, null);
+        }
+        if (alive) {
+            _ = std.posix.system.kill(pid, .KILL);
+        }
+        try std.testing.expect(!alive);
+    }
 }
 
 test "tools (TL-2): build_dep sets GIT_TERMINAL_PROMPT=0 and no non-test file outside tools.zig calls std.process.spawn or std.process.run" {
