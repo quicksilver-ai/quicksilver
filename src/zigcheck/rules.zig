@@ -52,6 +52,22 @@ pub const StringOccurrence = struct {
     }
 };
 
+pub const ExportedModule = struct {
+    mod_name: []u8,
+    build_file: []u8,
+    decl: []u8,
+    root_path: []u8,
+    root_line: u32,
+    root_col: u32,
+
+    fn deinit(self: *ExportedModule, allocator: std.mem.Allocator) void {
+        allocator.free(self.mod_name);
+        allocator.free(self.build_file);
+        allocator.free(self.decl);
+        allocator.free(self.root_path);
+    }
+};
+
 /// Mutable cross-file state tracking matched scopes, seen owners, allowlist hit counts,
 /// and cross-file string/import data for `strings_only_in_owners`.
 pub const RunState = struct {
@@ -60,8 +76,15 @@ pub const RunState = struct {
     extra_owner_seen: [][]bool,
     allow_hits: [][]u32,
     computed_hits: []u32,
+    root_dir: ?[]const u8 = null,
+    io: ?std.Io = null,
     walked_files: std.StringHashMapUnmanaged(void) = .empty,
+    /// Non-test relative `@import("...zig")` edges (used to build `core_closure`).
     relative_imports: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]u8)) = .empty,
+    /// All relative `@import("...zig")` edges including `test {}` blocks (used to detect alias roots).
+    relative_imports_all: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]u8)) = .empty,
+    exported_modules: std.ArrayListUnmanaged(ExportedModule) = .empty,
+    owner_dep_modules: []std.StringHashMapUnmanaged(void),
     derived_strings: []std.StringHashMapUnmanaged(void),
     string_occurrences: []std.ArrayListUnmanaged(StringOccurrence),
 
@@ -112,6 +135,10 @@ pub const RunState = struct {
         errdefer allocator.free(derived_strings);
         for (derived_strings) |*m| m.* = .empty;
 
+        const owner_dep_modules = try allocator.alloc(std.StringHashMapUnmanaged(void), rows.len);
+        errdefer allocator.free(owner_dep_modules);
+        for (owner_dep_modules) |*m| m.* = .empty;
+
         const string_occurrences = try allocator.alloc(std.ArrayListUnmanaged(StringOccurrence), rows.len);
         errdefer allocator.free(string_occurrences);
         for (string_occurrences) |*l| l.* = .empty;
@@ -122,6 +149,7 @@ pub const RunState = struct {
             .extra_owner_seen = extra_owner_seen,
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
+            .owner_dep_modules = owner_dep_modules,
             .derived_strings = derived_strings,
             .string_occurrences = string_occurrences,
         };
@@ -146,6 +174,21 @@ pub const RunState = struct {
             entry.value_ptr.deinit(allocator);
         }
         self.relative_imports.deinit(allocator);
+        var ria_it = self.relative_imports_all.iterator();
+        while (ria_it.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            for (entry.value_ptr.items) |p| allocator.free(p);
+            entry.value_ptr.deinit(allocator);
+        }
+        self.relative_imports_all.deinit(allocator);
+        for (self.exported_modules.items) |*em| em.deinit(allocator);
+        self.exported_modules.deinit(allocator);
+        for (self.owner_dep_modules) |*m| {
+            var it = m.keyIterator();
+            while (it.next()) |k| allocator.free(k.*);
+            m.deinit(allocator);
+        }
+        allocator.free(self.owner_dep_modules);
         for (self.derived_strings) |*m| {
             var it = m.keyIterator();
             while (it.next()) |k| allocator.free(k.*);
@@ -157,6 +200,16 @@ pub const RunState = struct {
             list.deinit(allocator);
         }
         allocator.free(self.string_occurrences);
+    }
+
+    fn isKnownRepoFile(self: *const RunState, allocator: std.mem.Allocator, rel_path: []const u8) bool {
+        if (self.walked_files.contains(rel_path)) return true;
+        const rdir = self.root_dir orelse return false;
+        const io_val = self.io orelse return false;
+        const full = std.fmt.allocPrint(allocator, "{s}/{s}", .{ rdir, rel_path }) catch return false;
+        defer allocator.free(full);
+        _ = std.Io.Dir.cwd().statFile(io_val, full, .{ .follow_symlinks = false }) catch return false;
+        return true;
     }
 
     fn consumeAllowInFinalize(
@@ -227,37 +280,114 @@ pub const RunState = struct {
                 }
             }
 
+            const DepOwner = struct {
+                build_file: []const u8,
+                decl: []const u8,
+                line: u32,
+                col: u32,
+
+                fn allows(self_do: @This(), occ: StringOccurrence) bool {
+                    if (std.mem.eql(u8, occ.rel_path, self_do.build_file) and
+                        std.mem.eql(u8, occ.decl, self_do.decl) and
+                        occ.line == self_do.line and
+                        occ.col == self_do.col)
+                    {
+                        return true;
+                    }
+                    if (!std.mem.eql(u8, std.fs.path.basename(occ.rel_path), "build.zig")) {
+                        if (std.mem.lastIndexOfScalar(u8, self_do.build_file, '/')) |slash| {
+                            const pkg_prefix = self_do.build_file[0 .. slash + 1];
+                            if (std.mem.startsWith(u8, occ.rel_path, pkg_prefix)) return true;
+                        }
+                    }
+                    return false;
+                }
+            };
+            var dep_derived: std.StringHashMapUnmanaged(DepOwner) = .empty;
+            defer dep_derived.deinit(allocator);
+            if (spec.derive_dep_modules) {
+                var dm_it = self.owner_dep_modules[ri].keyIterator();
+                while (dm_it.next()) |mod_name_ptr| {
+                    const mod_name = mod_name_ptr.*;
+                    var matched_provider = false;
+                    for (self.exported_modules.items) |em| {
+                        if (!std.mem.eql(u8, em.mod_name, mod_name)) continue;
+                        matched_provider = true;
+                        try dep_derived.put(allocator, em.root_path, .{
+                            .build_file = em.build_file,
+                            .decl = em.decl,
+                            .line = em.root_line,
+                            .col = em.root_col,
+                        });
+                    }
+                    if (!matched_provider) {
+                        const msg = try std.fmt.allocPrint(
+                            allocator,
+                            "row '{s}' owner requested dependency module '{s}' with no matching addModule provider",
+                            .{ row.id, mod_name },
+                        );
+                        defer allocator.free(msg);
+                        const owner_path = if (row.owners.len > 0) row.owners[0].path else ".";
+                        const owner_decl = if (row.owners.len > 0) (row.owners[0].decl orelse "") else "";
+                        try report.addFinding(allocator, owner_path, 1, 1, "ZC-SCOPE", msg, owner_decl);
+                    }
+                }
+            }
+
             for (self.string_occurrences[ri].items) |occ| {
                 const has_dir = std.mem.indexOfScalar(u8, occ.rel_path, '/') != null;
                 const is_explicit_rel = std.mem.startsWith(u8, occ.raw_value, "./") or
                     std.mem.startsWith(u8, occ.raw_value, "../");
                 const is_local_subpkg_file = has_dir and !is_explicit_rel and
                     occ.resolved_value != null and
-                    self.walked_files.contains(occ.resolved_value.?);
+                    self.isKnownRepoFile(allocator, occ.resolved_value.?);
 
                 var matched_literal: ?[]const u8 = null;
+                var matched_dep_owner: ?DepOwner = null;
                 if (is_local_subpkg_file) {
                     const rv = occ.resolved_value.?;
                     if (self.derived_strings[ri].contains(rv) or listContains(spec.extra, rv)) {
                         matched_literal = rv;
+                    } else if (dep_derived.get(rv)) |do| {
+                        if (!do.allows(occ)) {
+                            matched_literal = rv;
+                            matched_dep_owner = do;
+                        }
                     }
                 } else {
                     if (self.derived_strings[ri].contains(occ.raw_value) or listContains(spec.extra, occ.raw_value)) {
                         matched_literal = occ.raw_value;
+                    } else if (dep_derived.get(occ.raw_value)) |do| {
+                        if (!do.allows(occ)) {
+                            matched_literal = occ.raw_value;
+                            matched_dep_owner = do;
+                        }
                     } else if (occ.resolved_value) |rv| {
                         if (self.derived_strings[ri].contains(rv) or listContains(spec.extra, rv)) {
                             matched_literal = rv;
+                        } else if (dep_derived.get(rv)) |do| {
+                            if (!do.allows(occ)) {
+                                matched_literal = rv;
+                                matched_dep_owner = do;
+                            }
                         }
                     }
                 }
 
                 if (matched_literal) |hit| {
                     if (self.consumeAllowInFinalize(ri, row, occ.rel_path, occ.decl, hit)) continue;
-                    const msg = try std.fmt.allocPrint(
-                        allocator,
-                        "path literal '{s}' is owned exclusively by {s} owners",
-                        .{ hit, row.id },
-                    );
+                    const msg = if (matched_dep_owner) |do|
+                        try std.fmt.allocPrint(
+                            allocator,
+                            "path literal '{s}' is owned exclusively by package '{s}' ({s})",
+                            .{ hit, do.build_file, row.id },
+                        )
+                    else
+                        try std.fmt.allocPrint(
+                            allocator,
+                            "path literal '{s}' is owned exclusively by {s} owners",
+                            .{ hit, row.id },
+                        );
                     defer allocator.free(msg);
                     try report.addFinding(allocator, occ.rel_path, occ.line, occ.col, row.id, msg, occ.decl);
                     continue;
@@ -266,14 +396,14 @@ pub const RunState = struct {
                 if (spec.forbid_alias_roots_from != null and std.mem.endsWith(u8, occ.raw_value, ".zig")) {
                     const target_path = if (is_local_subpkg_file or is_explicit_rel)
                         (occ.resolved_value orelse occ.raw_value)
-                    else if (self.relative_imports.contains(occ.raw_value))
+                    else if (self.relative_imports_all.contains(occ.raw_value))
                         occ.raw_value
                     else if (occ.resolved_value) |rv|
                         rv
                     else
                         occ.raw_value;
 
-                    if (self.relative_imports.contains(target_path)) {
+                    if (self.relative_imports_all.contains(target_path)) {
                         var visited: std.StringHashMapUnmanaged(void) = .empty;
                         defer visited.deinit(allocator);
                         var tqueue: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -284,7 +414,7 @@ pub const RunState = struct {
                         var tq_idx: usize = 0;
                         while (tq_idx < tqueue.items.len and alias_target == null) : (tq_idx += 1) {
                             const cur = tqueue.items[tq_idx];
-                            if (self.relative_imports.get(cur)) |cur_imps| {
+                            if (self.relative_imports_all.get(cur)) |cur_imps| {
                                 for (cur_imps.items) |imp| {
                                     if (core_closure.contains(imp)) {
                                         alias_target = imp;
@@ -376,6 +506,45 @@ pub const RunState = struct {
         }
     }
 };
+
+const AddModuleRoot = struct {
+    path: []u8,
+    tok: Ast.TokenIndex,
+};
+
+fn extractAddModuleRoot(
+    allocator: std.mem.Allocator,
+    tree: *const Ast,
+    opts_node: Ast.Node.Index,
+) !?AddModuleRoot {
+    const unwrapped = ast.unwrapNameExpr(tree, opts_node);
+    var sbuf: [2]Ast.Node.Index = undefined;
+    const si = tree.fullStructInit(&sbuf, unwrapped) orelse return null;
+    for (si.ast.fields) |val_node| {
+        const val_first = tree.firstToken(val_node);
+        if (val_first < 2) continue;
+        if (tree.tokenTag(val_first - 1) != .equal) continue;
+        const field_tok = val_first - 2;
+        if (tree.tokenTag(field_tok) != .identifier) continue;
+        const field_name = try ast.decodeIdent(allocator, tree.tokenSlice(field_tok));
+        defer allocator.free(field_name);
+        if (!std.mem.eql(u8, field_name, "root_source_file")) continue;
+        const rhs = ast.unwrapNameExpr(tree, val_node);
+        var cbuf: [1]Ast.Node.Index = undefined;
+        const str_node = if (tree.fullCall(&cbuf, rhs)) |call| blk: {
+            if (call.ast.params.len < 1) return null;
+            break :blk ast.unwrapNameExpr(tree, call.ast.params[0]);
+        } else rhs;
+        if (try ast.decodeStringNode(allocator, tree, str_node)) |decoded| {
+            return .{
+                .path = decoded,
+                .tok = tree.nodeMainToken(str_node),
+            };
+        }
+        return null;
+    }
+    return null;
+}
 
 fn isTestFilePath(rel_path: []const u8) bool {
     const base = if (std.mem.lastIndexOfScalar(u8, rel_path, '/')) |idx| rel_path[idx + 1 ..] else rel_path;
@@ -552,6 +721,7 @@ const Walker = struct {
     has_untrusted_git_rule: bool = false,
     has_string_rule: bool = false,
     has_alias_root_rule: bool = false,
+    has_dep_module_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
@@ -889,18 +1059,31 @@ const Walker = struct {
                 }
 
                 // 1b. Collect relative `@import("...zig")` edges for `strings_only_in_owners.forbid_alias_roots_from`.
-                if (self.has_alias_root_rule and !self.in_test and std.mem.eql(u8, bname, "@import") and params.len >= 1) {
+                // Non-test edges expand `core_closure` from `forbid_alias_roots_from`; all edges
+                // (including `test {}` blocks) check whether a candidate module root aliases core.
+                if (self.has_alias_root_rule and std.mem.eql(u8, bname, "@import") and params.len >= 1) {
                     const imp_node = ast.unwrapNameExpr(tree, params[0]);
                     if (try ast.decodeStringNode(self.allocator, tree, imp_node)) |imp_str| {
                         defer self.allocator.free(imp_str);
                         if (std.mem.endsWith(u8, imp_str, ".zig")) {
                             if (try resolveRepoRelPath(self.allocator, self.rel_path, imp_str)) |resolved| {
-                                const gop = try self.state.relative_imports.getOrPut(self.allocator, self.rel_path);
-                                if (!gop.found_existing) {
-                                    gop.key_ptr.* = try self.allocator.dupe(u8, self.rel_path);
-                                    gop.value_ptr.* = .empty;
+                                errdefer self.allocator.free(resolved);
+                                const gop_all = try self.state.relative_imports_all.getOrPut(self.allocator, self.rel_path);
+                                if (!gop_all.found_existing) {
+                                    gop_all.key_ptr.* = try self.allocator.dupe(u8, self.rel_path);
+                                    gop_all.value_ptr.* = .empty;
                                 }
-                                try gop.value_ptr.append(self.allocator, resolved);
+                                try gop_all.value_ptr.append(self.allocator, resolved);
+                                if (!self.in_test) {
+                                    const resolved_copy = try self.allocator.dupe(u8, resolved);
+                                    errdefer self.allocator.free(resolved_copy);
+                                    const gop = try self.state.relative_imports.getOrPut(self.allocator, self.rel_path);
+                                    if (!gop.found_existing) {
+                                        gop.key_ptr.* = try self.allocator.dupe(u8, self.rel_path);
+                                        gop.value_ptr.* = .empty;
+                                    }
+                                    try gop.value_ptr.append(self.allocator, resolved_copy);
+                                }
                             }
                         }
                     }
@@ -948,6 +1131,65 @@ const Walker = struct {
                     },
                 }
             },
+            .call_one, .call_one_comma, .call, .call_comma => {
+                if (self.has_dep_module_rule) {
+                    var cbuf: [1]Ast.Node.Index = undefined;
+                    if (tree.fullCall(&cbuf, node)) |call| {
+                        if (tree.nodeTag(call.ast.fn_expr) == .field_access) {
+                            const rhs_tok = tree.nodeData(call.ast.fn_expr).node_and_token[1];
+                            const method_name = tree.tokenSlice(rhs_tok);
+                            if (std.mem.eql(u8, method_name, "addModule") and call.ast.params.len >= 2) {
+                                const name_node = ast.unwrapNameExpr(tree, call.ast.params[0]);
+                                if (try ast.decodeStringNode(self.allocator, tree, name_node)) |mod_name| {
+                                    errdefer self.allocator.free(mod_name);
+                                    if (try extractAddModuleRoot(self.allocator, tree, call.ast.params[1])) |root_hit| {
+                                        defer self.allocator.free(root_hit.path);
+                                        const resolved_root = if (std.mem.indexOfScalar(u8, self.rel_path, '/') != null)
+                                            (try resolveRepoRelPath(self.allocator, self.rel_path, root_hit.path)) orelse try self.allocator.dupe(u8, root_hit.path)
+                                        else
+                                            try self.allocator.dupe(u8, root_hit.path);
+                                        errdefer self.allocator.free(resolved_root);
+                                        const build_copy = try self.allocator.dupe(u8, self.rel_path);
+                                        errdefer self.allocator.free(build_copy);
+                                        const decl_copy = try self.currentDeclAlloc();
+                                        errdefer self.allocator.free(decl_copy);
+                                        const rlc = tokenLineCol(tree, root_hit.tok);
+                                        try self.state.exported_modules.append(self.allocator, .{
+                                            .mod_name = mod_name,
+                                            .build_file = build_copy,
+                                            .decl = decl_copy,
+                                            .root_path = resolved_root,
+                                            .root_line = rlc.line,
+                                            .root_col = rlc.col,
+                                        });
+                                    } else {
+                                        self.allocator.free(mod_name);
+                                    }
+                                }
+                            } else if (std.mem.eql(u8, method_name, "module") and call.ast.params.len >= 1) {
+                                const name_node = ast.unwrapNameExpr(tree, call.ast.params[0]);
+                                if (try ast.decodeStringNode(self.allocator, tree, name_node)) |mod_name| {
+                                    defer self.allocator.free(mod_name);
+                                    const cur_decl = try self.currentDeclAlloc();
+                                    defer self.allocator.free(cur_decl);
+                                    for (self.rows, 0..) |row, ri| {
+                                        const spec = switch (row.rule) {
+                                            .strings_only_in_owners => |s| s,
+                                            else => continue,
+                                        };
+                                        if (!spec.derive_dep_modules) continue;
+                                        if (!self.isOwnedHere(row, cur_decl)) continue;
+                                        const gop = try self.state.owner_dep_modules[ri].getOrPut(self.allocator, mod_name);
+                                        if (!gop.found_existing) {
+                                            gop.key_ptr.* = try self.allocator.dupe(u8, mod_name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
             .string_literal, .multiline_string_literal => {
                 if (self.has_string_rule) {
                     if (try ast.decodeStringNode(self.allocator, tree, node)) |decoded| {
@@ -962,9 +1204,16 @@ const Walker = struct {
                             };
                             if (self.isOwnedHere(row, cur_decl)) {
                                 if (endsWithAny(decoded, spec.derive_suffixes)) {
-                                    const gop = try self.state.derived_strings[ri].getOrPut(self.allocator, decoded);
-                                    if (!gop.found_existing) {
-                                        gop.key_ptr.* = try self.allocator.dupe(u8, decoded);
+                                    const canonical = if (std.mem.indexOfScalar(u8, self.rel_path, '/') != null)
+                                        (try resolveRepoRelPath(self.allocator, self.rel_path, decoded)) orelse try self.allocator.dupe(u8, decoded)
+                                    else
+                                        try self.allocator.dupe(u8, decoded);
+                                    errdefer self.allocator.free(canonical);
+                                    const gop = try self.state.derived_strings[ri].getOrPut(self.allocator, canonical);
+                                    if (gop.found_existing) {
+                                        self.allocator.free(canonical);
+                                    } else {
+                                        gop.key_ptr.* = canonical;
                                     }
                                 }
                                 continue;
@@ -2220,7 +2469,9 @@ pub fn checkBytes(
     var has_untrusted_git_rule = false;
     var has_string_rule = false;
     var has_alias_root_rule = false;
+    var has_dep_module_rule = false;
     var has_decl_owners = false;
+    const is_build_zig = std.mem.eql(u8, std.fs.path.basename(rel_path), "build.zig");
     for (rows) |row| {
         for (row.owners) |owner| {
             if (owner.decl != null and sitePathMatches(rel_path, owner.path)) has_decl_owners = true;
@@ -2228,8 +2479,10 @@ pub fn checkBytes(
                 has_string_rule = true;
             }
         }
-        if (row.rule == .strings_only_in_owners and row.rule.strings_only_in_owners.forbid_alias_roots_from != null) {
-            has_alias_root_rule = true;
+        if (row.rule == .strings_only_in_owners) {
+            const spec = row.rule.strings_only_in_owners;
+            if (spec.forbid_alias_roots_from != null) has_alias_root_rule = true;
+            if (spec.derive_dep_modules and is_build_zig) has_dep_module_rule = true;
         }
         for (0..rowExtraOwnerCount(row)) |ei| {
             const owner = rowExtraOwnerAt(row, ei);
@@ -2268,6 +2521,7 @@ pub fn checkBytes(
         .has_untrusted_git_rule = has_untrusted_git_rule,
         .has_string_rule = has_string_rule,
         .has_alias_root_rule = has_alias_root_rule,
+        .has_dep_module_rule = has_dep_module_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();

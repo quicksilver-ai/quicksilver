@@ -98,6 +98,11 @@ pub const UntrustedGitSubcommands = struct {
 pub const StringsOnlyInOwners = struct {
     derive_suffixes: []const []const u8,
     extra: []const []const u8 = &.{},
+    /// When true, follows `dep.module("<name>")` calls inside `owners` to the matching
+    /// `b.addModule("<name>", .{ .root_source_file = b.path(...) })` declarations in walked
+    /// package `build.zig` files, so every package-owned leaf root path is also derived and
+    /// forbidden outside its package owner.
+    derive_dep_modules: bool = false,
     forbid_alias_roots_from: ?[]const u8 = null,
 };
 
@@ -253,6 +258,8 @@ pub fn checkTreeWithOptions(
 
     var state = try rules.RunState.init(allocator, rows, computed_allow);
     defer state.deinit(allocator);
+    state.root_dir = root_dir;
+    state.io = io;
 
     for (files.items) |f| {
         try rules.checkBytes(allocator, f.rel_path, f.bytes, rows, computed_allow, &state, &report);

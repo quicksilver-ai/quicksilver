@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# G-fixture gate: proves Quicksilver's root module (`dep.module("quicksilver")`) compiles
-# cleanly for external consumers both via path dependency (Run 1) and via a `.paths`-filtered
-# hash archive created with `git archive HEAD` + `zig fetch` with macOS precompile ON (Run 2).
+# G-fixture gate: proves Quicksilver's exported modules (`dep.module("quicksilver")` and every
+# named module exported by `quicksilverModules`) compile cleanly for external consumers both via
+# path dependency (Run 1) and via a `.paths`-filtered hash archive created with `git archive HEAD`
+# + `zig fetch` with macOS precompile ON (Run 2).
+# Note: Run 2 archives `HEAD`, so local uncommitted `build.zig.zon` `.paths` changes are not
+# visible to Run 2 until committed.
 # All cache, global-cache, and output directories live strictly outside the repository so
 # `zigcheck` never walks fetched copies of core.
 set -euo pipefail
@@ -51,6 +54,10 @@ awk -v hash="$qs_hash" '
   }
   { print }
 ' "$CONSUMER/build.zig.zon" > "$TMP/hash-consumer/build.zig.zon"
+if ! grep -Fq ".hash = \"$qs_hash\"" "$TMP/hash-consumer/build.zig.zon" || grep -Fq ".path =" "$TMP/hash-consumer/build.zig.zon"; then
+  echo "FAIL: Run 2 zon rewrite did not replace .path with .hash (refusing silent path fallback)" >&2
+  exit 1
+fi
 
 (
   cd "$TMP/hash-consumer"
@@ -58,8 +65,12 @@ awk -v hash="$qs_hash" '
     zig build \
       --cache-dir "$TMP/cache-hash" \
       --prefix "$TMP/out-hash"
+  ZIG_GLOBAL_CACHE_DIR="$TMP/gc-hash" \
+    zig build test \
+      --cache-dir "$TMP/cache-hash" \
+      --prefix "$TMP/out-hash"
 )
-echo "PASS G-fixture Run 2: .paths-filtered archive dependency compiles with default precompile"
+echo "PASS G-fixture Run 2: .paths-filtered archive dependency compiles and passes B-T4 with default precompile"
 
 # Assert repository working tree stayed spotless (no cache/pkg artifacts under tests/consumer/).
 for stray in .zig-cache zig-out zig-pkg; do

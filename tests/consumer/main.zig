@@ -4,13 +4,28 @@
 //! `quickgroup_llm` + `quickgroup_common_header`, `qs_metal_c`, `precompiled_metallibs`)
 //! so Zig cannot skip broken module imports via lazy resolution.
 
+const std = @import("std");
+const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const op_contract = @import("op_contract");
+const qsenv = @import("qsenv");
+const quickformats = @import("quickformats");
+const quickgroup_elem = @import("quickgroup_elem");
+const quickgroup_llm = @import("quickgroup_llm");
+const quickgroup_ops = @import("quickgroup_ops");
+const metal_units = @import("metal_units");
 
 export fn consumerSurfaceCheck() usize {
-    // Core types, env, op_contract
+    // Core types, env, op_contract (both via `quicksilver` and direct exported named modules)
     const dt_sz = @sizeOf(qs.DType);
-    const env_sz = @sizeOf(qs.EnvConfig);
+    const env_sz = @sizeOf(qs.EnvConfig) + @sizeOf(qsenv.Config);
     _ = &qs.op_contract.validate;
+    _ = &op_contract.validate;
+    _ = &quickformats.safetensors_meta.parseHeader;
+    _ = quickgroup_elem.UNARY_BINARY_MSL.len;
+    _ = &quickgroup_llm.lookupManifestMathMode;
+    _ = quickgroup_ops.COPY_MSL.len;
+    _ = &metal_units.expectedPrecompiledEntryCount;
 
     // devmatch -> qsyaml (nested leaf import)
     _ = &qs.kernel_groups.devmatch.parseTargetYaml;
@@ -28,4 +43,15 @@ export fn consumerSurfaceCheck() usize {
     _ = &qs.backend.metal.vtable;
 
     return dt_sz + env_sz;
+}
+
+test "B-T4 consumer dep.module embeds all precompiled metal_units entries on macOS" {
+    if (builtin.os.tag != .macos) return;
+    const expected = qs.metal_units.expectedPrecompiledEntryCount();
+    try std.testing.expect(expected >= 11);
+    for (qs.metal_units.units) |u| {
+        if (u.aot != .precompiled) continue;
+        const bytes = qs.backend.metal.precompiledMetallibBytes(u.name) orelse return error.MissingConsumerPrecompiledMetallib;
+        try std.testing.expect(std.mem.startsWith(u8, bytes, "MTLB"));
+    }
 }

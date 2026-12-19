@@ -1707,12 +1707,15 @@ pub const rows = [_]Row{
         .scope = &.{ "build.zig", "packages/" },
         .owners = &.{
             .{ .path = "build.zig", .decl = "quicksilverModules" },
+            .{ .path = "packages/quickdevice/build.zig", .decl = "objcFlagsForDep" },
+            .{ .path = "packages/quickdevice/build.zig", .decl = "attachMetal" },
         },
         .allow = &.{},
         .include_tests = false,
         .rule = .{
             .strings_only_in_owners = .{
                 .derive_suffixes = &.{ ".zig", ".m", ".h" },
+                .derive_dep_modules = true,
                 .forbid_alias_roots_from = "src/root.zig",
             },
         },

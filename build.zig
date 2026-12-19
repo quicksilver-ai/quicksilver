@@ -91,6 +91,9 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .optimize = opts.optimize,
     });
     const qsenv_mod = qsenv_dep.module("qsenv");
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("qsenv"), qsenv_mod) catch @panic("OOM");
+    }
 
     const qf_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
