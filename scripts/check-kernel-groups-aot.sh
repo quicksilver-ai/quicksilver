@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Headless AOT compile checks for all .qk.hpp group kernels (compile-only; no precision or
-# bit-exact claims — MLX rounding-order evidence comes from GPU bit-exact parity vs stock MLX,
-# dispatch-plan comparison, and #274 build lint).
+# Headless AOT compile checks for all .qk.hpp group kernels and fusion kernels/headers
+# (compile-only; no precision or bit-exact claims — MLX rounding-order evidence comes from
+# GPU bit-exact parity vs stock MLX, dispatch-plan comparison, and #274 build lint).
+#
+# Single owner of backend portability and Metal language standard:
+# `qs-fusion-gen --device-msl` emits `manifest.tsv` beside the generated `.metal` units
+# directly from each graph's declared `.impls` (`ALL_BACKENDS` vs `METAL_ONLY_BACKEND`) and
+# root kind (`MatmulCore` -> `metal4.0`, else `metal3.2`). Zero source-regex classification.
+#
 # Modes: --zig-cuda | --metal | default (Linux CI Clang + NVRTC + AMDGPU COv6 + LLVM IR).
 set -euo pipefail
 
@@ -64,80 +70,158 @@ if [ "${#KERNEL_SRCS[@]}" -eq 0 ]; then
     exit 1
 fi
 
-QKH_SRCS=()
-if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
-    if [ ! -d "${ROOT_DIR}/packages/groups/fusion/kernels" ]; then
-        echo "ERROR: packages/groups/fusion/kernels directory missing" >&2
-        exit 1
-    fi
-    while IFS= read -r qfile; do
-        [ -n "$qfile" ] && QKH_SRCS+=("$qfile")
-    done < <(find "${ROOT_DIR}/packages/groups/fusion/kernels" -type f -name '*.qkh.hpp' | sort)
-    if [ "${#QKH_SRCS[@]}" -eq 0 ]; then
-        echo "ERROR: no .qkh.hpp fusion kernel headers found under packages/groups/fusion/kernels/" >&2
-        exit 1
-    fi
-fi
+backends_has() {
+    local list="$1"
+    local needle="$2"
+    case ",${list}," in
+        *",${needle},"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
-FUSION_GEN_SRCS=()
-if [ -n "$FUSION_DIR" ]; then
+validate_backends_list() {
+    local list="$1"
+    if [ -z "$list" ]; then
+        return 1
+    fi
+    local old_ifs="$IFS"
+    IFS=','
+    for tok in $list; do
+        case "$tok" in
+            metal|cuda|hip|rdna4_hsa) ;;
+            *)
+                IFS="$old_ifs"
+                return 1
+                ;;
+        esac
+    done
+    IFS="$old_ifs"
+    return 0
+}
+
+QKH_PATHS=()
+QKH_BACKENDS=()
+QKH_MSTDS=()
+UNIT_PATHS=()
+UNIT_BACKENDS=()
+UNIT_MSTDS=()
+
+if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
+    if [ -z "$FUSION_DIR" ]; then
+        echo "ERROR: packages/groups/fusion present; --fusion-dir containing manifest.tsv is required" >&2
+        exit 1
+    fi
     if [ ! -d "$FUSION_DIR" ]; then
         echo "ERROR: --fusion-dir does not exist: ${FUSION_DIR}" >&2
         exit 1
     fi
-    while IFS= read -r ffile; do
-        [ -n "$ffile" ] && FUSION_GEN_SRCS+=("$ffile")
-    done < <(find "$FUSION_DIR" -maxdepth 1 -type f -name '*.metal' | sort)
-    if [ "${#FUSION_GEN_SRCS[@]}" -eq 0 ]; then
-        echo "ERROR: no generated *.metal kernels found in --fusion-dir ${FUSION_DIR}" >&2
+    MANIFEST_FILE="${FUSION_DIR}/manifest.tsv"
+    if [ ! -r "$MANIFEST_FILE" ]; then
+        echo "ERROR: fusion manifest missing or unreadable: ${MANIFEST_FILE}" >&2
         exit 1
     fi
+    if [ ! -d "$FUSION_HDR_INC_DIR" ]; then
+        echo "ERROR: packages/groups/fusion/kernels directory missing" >&2
+        exit 1
+    fi
+
+    line_no=0
+    while IFS=$'\t' read -r kind rel_path graphs_col backends_col metal_std_col extra_col; do
+        line_no=$((line_no + 1))
+        if [ "$line_no" -eq 1 ]; then
+            if [ "${kind}" != "kind" ] || [ "${rel_path}" != "path" ] || [ "${graphs_col}" != "graphs" ] || \
+               [ "${backends_col}" != "backends" ] || [ "${metal_std_col}" != "metal_std" ] || [ -n "${extra_col:-}" ]; then
+                echo "ERROR: invalid manifest.tsv header in ${MANIFEST_FILE}" >&2
+                exit 1
+            fi
+            continue
+        fi
+        if [ -z "$kind" ] && [ -z "$rel_path" ]; then
+            continue
+        fi
+        if [ -n "${extra_col:-}" ] || [ -z "$rel_path" ] || [ -z "$graphs_col" ] || ! validate_backends_list "$backends_col"; then
+            echo "ERROR: malformed manifest.tsv row ${line_no} in ${MANIFEST_FILE}" >&2
+            exit 1
+        fi
+        case "$metal_std_col" in
+            metal3.2|metal4.0) ;;
+            *)
+                echo "ERROR: invalid metal_std '${metal_std_col}' at manifest.tsv row ${line_no}" >&2
+                exit 1
+                ;;
+        esac
+        case "$kind" in
+            unit)
+                full_unit="${FUSION_DIR}/${rel_path}"
+                if [ ! -f "$full_unit" ]; then
+                    echo "ERROR: manifest.tsv lists missing unit file: ${full_unit}" >&2
+                    exit 1
+                fi
+                UNIT_PATHS+=("$full_unit")
+                UNIT_BACKENDS+=("$backends_col")
+                UNIT_MSTDS+=("$metal_std_col")
+                ;;
+            header)
+                full_hdr="${FUSION_HDR_INC_DIR}/${rel_path}"
+                if [ ! -f "$full_hdr" ]; then
+                    echo "ERROR: manifest.tsv lists missing header file: ${full_hdr}" >&2
+                    exit 1
+                fi
+                QKH_PATHS+=("$full_hdr")
+                QKH_BACKENDS+=("$backends_col")
+                QKH_MSTDS+=("$metal_std_col")
+                ;;
+            *)
+                echo "ERROR: unknown manifest.tsv kind '${kind}' at row ${line_no}" >&2
+                exit 1
+                ;;
+        esac
+    done < "$MANIFEST_FILE"
+
+    if [ "${#UNIT_PATHS[@]}" -eq 0 ]; then
+        echo "ERROR: manifest.tsv contains zero generated unit entries: ${MANIFEST_FILE}" >&2
+        exit 1
+    fi
+    if [ "${#QKH_PATHS[@]}" -eq 0 ]; then
+        echo "ERROR: manifest.tsv contains zero .qkh.hpp header entries: ${MANIFEST_FILE}" >&2
+        exit 1
+    fi
+
+    # Fail closed if any .metal file in --fusion-dir is missing from manifest.tsv.
+    while IFS= read -r disk_unit; do
+        [ -z "$disk_unit" ] && continue
+        found=0
+        for u in "${UNIT_PATHS[@]}"; do
+            if [ "$u" = "$disk_unit" ]; then
+                found=1
+                break
+            fi
+        done
+        if [ "$found" -eq 0 ]; then
+            echo "ERROR: generated .metal unit missing from manifest.tsv: ${disk_unit}" >&2
+            exit 1
+        fi
+    done < <(find "$FUSION_DIR" -maxdepth 1 -type f -name '*.metal' | sort)
+
+    # Fail closed if any .qkh.hpp header on disk is missing from manifest.tsv.
+    while IFS= read -r disk_hdr; do
+        [ -z "$disk_hdr" ] && continue
+        found=0
+        for h in "${QKH_PATHS[@]}"; do
+            if [ "$h" = "$disk_hdr" ]; then
+                found=1
+                break
+            fi
+        done
+        if [ "$found" -eq 0 ]; then
+            echo "ERROR: .qkh.hpp header missing from manifest.tsv: ${disk_hdr}" >&2
+            exit 1
+        fi
+    done < <(find "$FUSION_HDR_INC_DIR" -type f -name '*.qkh.hpp' | sort)
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qs_kg_aot.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
-
-is_metal_only_fusion_body() {
-    awk '
-        /^#line 1 "/ && $0 !~ /"qs_kernel\.h"/ { seen = 1 }
-        seen && /<metal_tensor>|mpp::tensor_ops|(^|[^A-Za-z0-9_])metal::|threadgroup_barrier|(^|[^A-Za-z0-9_])threadgroup[[:space:]]|QS_METAL_NAX_ATTRS/ {
-            found = 1
-            exit 0
-        }
-        END { exit(found ? 0 : 1) }
-    ' "$1"
-}
-
-is_metal4_fusion_body() {
-    awk '
-        /^#line 1 "/ && $0 !~ /"qs_kernel\.h"/ { seen = 1 }
-        seen && /<metal_tensor>|mpp::tensor_ops|QS_METAL_NAX_ATTRS/ {
-            found = 1
-            exit 0
-        }
-        END { exit(found ? 0 : 1) }
-    ' "$1"
-}
-
-is_metal_only_qkh() {
-    awk '
-        /<metal_tensor>|mpp::tensor_ops|(^|[^A-Za-z0-9_])metal::|threadgroup_barrier|(^|[^A-Za-z0-9_])threadgroup[[:space:]]|QS_METAL_NAX_ATTRS/ {
-            found = 1
-            exit 0
-        }
-        END { exit(found ? 0 : 1) }
-    ' "$1"
-}
-
-is_metal4_qkh() {
-    awk '
-        /<metal_tensor>|mpp::tensor_ops|QS_METAL_NAX_ATTRS/ {
-            found = 1
-            exit 0
-        }
-        END { exit(found ? 0 : 1) }
-    ' "$1"
-}
 
 make_qkh_wrapper() {
     local qsrc="$1"
@@ -223,8 +307,19 @@ cat > "$BAD_FAST_IN_PRECISE" <<'EOF'
 QS_KERNEL bad_fp(QS_BUF_OUT(float, y, 0) QS_METAL_ATTRS) { y[0] = 1.0f; }
 EOF
 
+# Negative portability fixture: a unit declared portable (ALL_BACKENDS) that calls metal::
+# must fail CUDA/NVPTX compilation instead of being silently skipped by source regexes.
+BAD_METAL_IN_PORTABLE="${TMP_DIR}/bad_metal_in_portable.qk.hpp"
+cat > "$BAD_METAL_IN_PORTABLE" <<'EOF'
+#include "qs_kernel.h"
+QS_KERNEL bad_metal_portable(QS_BUF_IN(float, x, 0), QS_BUF_OUT(float, y, 1) QS_METAL_ATTRS) {
+    y[0] = metal::exp(x[0]);
+}
+EOF
+
 BF16_ERR_RE="invalid operands to binary expression|no match for .operator\\*"
 FAST_PRECISE_ERR_RE="QS_FAST_MATH is forbidden when QS_REQUIRE_PRECISE is set"
+METAL_PORTABLE_ERR_RE="use of undeclared identifier 'metal'|'metal' is not a class, namespace, or enumeration"
 
 if [ "$MODE" = "metal" ]; then
     FETCH_PINNED="${ROOT_DIR}/scripts/ci/fetch-pinned.sh"
@@ -251,13 +346,14 @@ if [ "$MODE" = "metal" ]; then
         echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=unknown"
     done
 
-    qidx=0
-    for QSRC in ${QKH_SRCS[@]+"${QKH_SRCS[@]}"}; do
-        qidx=$((qidx + 1))
-        QTAG="qkh${qidx}_$(basename "$QSRC" .qkh.hpp)"
-        MSTD="metal3.2"
-        if is_metal4_qkh "$QSRC"; then
-            MSTD="metal4.0"
+    METAL_QKH_COUNT=0
+    for i in "${!QKH_PATHS[@]}"; do
+        QSRC="${QKH_PATHS[$i]}"
+        QBE="${QKH_BACKENDS[$i]}"
+        MSTD="${QKH_MSTDS[$i]}"
+        QTAG="qkh$((i + 1))_$(basename "$QSRC" .qkh.hpp)"
+        if ! backends_has "$QBE" metal; then
+            continue
         fi
         MSL_FILE="${TMP_DIR}/${QTAG}.metal"
         AIR_FILE="${TMP_DIR}/${QTAG}.air"
@@ -267,16 +363,18 @@ if [ "$MODE" = "metal" ]; then
             -I"$INC_DIR" -I"$FUSION_HDR_INC_DIR" -c "$MSL_FILE" -o "$AIR_FILE"
         "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
         test -s "$LIB_FILE"
+        METAL_QKH_COUNT=$((METAL_QKH_COUNT + 1))
         echo "[kg-aot] compiled target=metal std=${MSTD} qkh=${QTAG} math_mode=unknown"
     done
 
-    fidx=0
-    for FSRC in ${FUSION_GEN_SRCS[@]+"${FUSION_GEN_SRCS[@]}"}; do
-        fidx=$((fidx + 1))
-        FTAG="fus${fidx}_$(basename "$FSRC" .metal)"
-        MSTD="metal3.2"
-        if is_metal4_fusion_body "$FSRC"; then
-            MSTD="metal4.0"
+    METAL_UNIT_COUNT=0
+    for i in "${!UNIT_PATHS[@]}"; do
+        FSRC="${UNIT_PATHS[$i]}"
+        FBE="${UNIT_BACKENDS[$i]}"
+        MSTD="${UNIT_MSTDS[$i]}"
+        FTAG="fus$((i + 1))_$(basename "$FSRC" .metal)"
+        if ! backends_has "$FBE" metal; then
+            continue
         fi
         AIR_FILE="${TMP_DIR}/${FTAG}.air"
         LIB_FILE="${TMP_DIR}/${FTAG}.metallib"
@@ -284,6 +382,7 @@ if [ "$MODE" = "metal" ]; then
             -I"$INC_DIR" -c "$FSRC" -o "$AIR_FILE"
         "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
         test -s "$LIB_FILE"
+        METAL_UNIT_COUNT=$((METAL_UNIT_COUNT + 1))
         echo "[kg-aot] compiled target=metal std=${MSTD} fusion=${FTAG} math_mode=unknown"
     done
 
@@ -295,7 +394,7 @@ if [ "$MODE" = "metal" ]; then
     expect_compile_error "Metal QS_FAST_MATH+QS_REQUIRE_PRECISE" "$FAST_PRECISE_ERR_RE" \
         "$METAL_BIN" -std=metal3.2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -I"$INC_DIR" -c "${TMP_DIR}/bad_fp.metal" -o "${TMP_DIR}/bad_fp.air"
 
-    echo "[kg-aot] Metal AOT compile finished (${#KERNEL_SRCS[@]} .qk.hpp, ${#QKH_SRCS[@]} .qkh.hpp, ${#FUSION_GEN_SRCS[@]} generated fusion kernel(s); compile-only, no precision claim)"
+    echo "[kg-aot] Metal AOT compile finished (${#KERNEL_SRCS[@]} .qk.hpp, ${METAL_QKH_COUNT} .qkh.hpp, ${METAL_UNIT_COUNT} generated fusion kernel(s); compile-only, no precision claim)"
 elif [ "$MODE" = "zig-cuda" ]; then
     NVRTC_UNVERIFIED=0
     ALL_SRCS=()
@@ -306,13 +405,14 @@ elif [ "$MODE" = "zig-cuda" ]; then
         ALL_SRCS+=("$KSRC")
         ALL_TAGS+=("k${idx}_$(basename "$KSRC" .qk.hpp)")
     done
-    qidx=0
+
     PORTABLE_QKH_COUNT=0
-    for QSRC in ${QKH_SRCS[@]+"${QKH_SRCS[@]}"}; do
-        qidx=$((qidx + 1))
-        QTAG="qkh${qidx}_$(basename "$QSRC" .qkh.hpp)"
-        if is_metal_only_qkh "$QSRC"; then
-            echo "[kg-aot] metal-only qkh=${QTAG} (verified by aot-metal-msl)"
+    for i in "${!QKH_PATHS[@]}"; do
+        QSRC="${QKH_PATHS[$i]}"
+        QBE="${QKH_BACKENDS[$i]}"
+        QTAG="qkh$((i + 1))_$(basename "$QSRC" .qkh.hpp)"
+        if ! backends_has "$QBE" cuda; then
+            echo "[kg-aot] manifest backends=${QBE} qkh=${QTAG} (no cuda target; verified by aot-metal-msl)"
             continue
         fi
         WRAP="${TMP_DIR}/${QTAG}.qk.hpp"
@@ -321,25 +421,26 @@ elif [ "$MODE" = "zig-cuda" ]; then
         ALL_TAGS+=("$QTAG")
         PORTABLE_QKH_COUNT=$((PORTABLE_QKH_COUNT + 1))
     done
-    if [ "${#QKH_SRCS[@]}" -gt 0 ] && [ "$PORTABLE_QKH_COUNT" -eq 0 ]; then
-        echo "ERROR: zero portable .qkh.hpp headers found for NVPTX AOT compilation" >&2
+    if [ "${#QKH_PATHS[@]}" -gt 0 ] && [ "$PORTABLE_QKH_COUNT" -eq 0 ]; then
+        echo "ERROR: manifest.tsv lists zero CUDA-portable .qkh.hpp headers" >&2
         exit 1
     fi
-    fidx=0
+
     PORTABLE_FUSION_COUNT=0
-    for FSRC in ${FUSION_GEN_SRCS[@]+"${FUSION_GEN_SRCS[@]}"}; do
-        fidx=$((fidx + 1))
-        FTAG="fus${fidx}_$(basename "$FSRC" .metal)"
-        if is_metal_only_fusion_body "$FSRC"; then
-            echo "[kg-aot] metal-only fusion=${FTAG} (verified by aot-metal-msl)"
+    for i in "${!UNIT_PATHS[@]}"; do
+        FSRC="${UNIT_PATHS[$i]}"
+        FBE="${UNIT_BACKENDS[$i]}"
+        FTAG="fus$((i + 1))_$(basename "$FSRC" .metal)"
+        if ! backends_has "$FBE" cuda; then
+            echo "[kg-aot] manifest backends=${FBE} fusion=${FTAG} (no cuda target; verified by aot-metal-msl)"
             continue
         fi
         ALL_SRCS+=("$FSRC")
         ALL_TAGS+=("$FTAG")
         PORTABLE_FUSION_COUNT=$((PORTABLE_FUSION_COUNT + 1))
     done
-    if [ "${#FUSION_GEN_SRCS[@]}" -gt 0 ] && [ "$PORTABLE_FUSION_COUNT" -eq 0 ]; then
-        echo "ERROR: --fusion-dir provided but zero portable generated fusion kernels found" >&2
+    if [ "${#UNIT_PATHS[@]}" -gt 0 ] && [ "$PORTABLE_FUSION_COUNT" -eq 0 ]; then
+        echo "ERROR: manifest.tsv lists zero CUDA-portable generated fusion units" >&2
         exit 1
     fi
 
@@ -373,130 +474,160 @@ elif [ "$MODE" = "zig-cuda" ]; then
         "$ZIG_BIN" c++ -x c++ -target nvptx64-cuda -mcpu=sm_86 -std=c++14 -S -I"$INC_DIR" "$BAD_CPP" -o "${TMP_DIR}/bad.ptx"
     expect_compile_error "NVPTX QS_FAST_MATH+QS_REQUIRE_PRECISE" "$FAST_PRECISE_ERR_RE" \
         "$ZIG_BIN" c++ -x c++ -target nvptx64-cuda -mcpu=sm_86 -std=c++14 -DQS_REQUIRE_PRECISE=1 -S -I"$INC_DIR" "$BAD_FAST_IN_PRECISE" -o "${TMP_DIR}/bad_fp.ptx"
+    expect_compile_error "NVPTX rejects metal:: in portable unit" "$METAL_PORTABLE_ERR_RE" \
+        "$ZIG_BIN" c++ -x c++ -target nvptx64-cuda -mcpu=sm_86 -std=c++14 -DQS_REQUIRE_PRECISE=1 -S -I"$INC_DIR" "$BAD_METAL_IN_PORTABLE" -o "${TMP_DIR}/bad_metal.ptx"
 
     if [ "$NVRTC_UNVERIFIED" -ne 0 ]; then
         echo "[kg-aot] status=unverified component=nvrtc reason=NVRTC_LIB_unset_or_unreadable" >&2
         echo "[kg-aot] INCOMPLETE: NVRTC verification was unverified (never treated as pass)" >&2
         exit 3
     fi
-    echo "[kg-aot] NVPTX + NVRTC AOT compile finished (${#KERNEL_SRCS[@]} .qk.hpp, ${PORTABLE_QKH_COUNT} portable .qkh.hpp, ${PORTABLE_FUSION_COUNT} portable fusion kernel(s); compile-only, no precision claim)"
+    echo "[kg-aot] NVPTX + NVRTC AOT compile finished (${#KERNEL_SRCS[@]} .qk.hpp, ${PORTABLE_QKH_COUNT} CUDA-portable .qkh.hpp, ${PORTABLE_FUSION_COUNT} CUDA-portable fusion kernel(s); compile-only, no precision claim)"
 else
-NVRTC_UNVERIFIED=0
-ALL_SRCS=()
-ALL_TAGS=()
-idx=0
-for KSRC in "${KERNEL_SRCS[@]}"; do
-    idx=$((idx + 1))
-    ALL_SRCS+=("$KSRC")
-    ALL_TAGS+=("k${idx}_$(basename "$KSRC" .qk.hpp)")
-done
-qidx=0
-PORTABLE_QKH_COUNT=0
-for QSRC in ${QKH_SRCS[@]+"${QKH_SRCS[@]}"}; do
-    qidx=$((qidx + 1))
-    QTAG="qkh${qidx}_$(basename "$QSRC" .qkh.hpp)"
-    if is_metal_only_qkh "$QSRC"; then
-        echo "[kg-aot] metal-only qkh=${QTAG} (verified by aot-metal-msl)"
-        continue
-    fi
-    WRAP="${TMP_DIR}/${QTAG}.qk.hpp"
-    make_qkh_wrapper "$QSRC" "$WRAP"
-    ALL_SRCS+=("$WRAP")
-    ALL_TAGS+=("$QTAG")
-    PORTABLE_QKH_COUNT=$((PORTABLE_QKH_COUNT + 1))
-done
-if [ "${#QKH_SRCS[@]}" -gt 0 ] && [ "$PORTABLE_QKH_COUNT" -eq 0 ]; then
-    echo "ERROR: zero portable .qkh.hpp headers found for CUDA/AMDGPU AOT compilation" >&2
-    exit 1
-fi
-fidx=0
-PORTABLE_FUSION_COUNT=0
-for FSRC in ${FUSION_GEN_SRCS[@]+"${FUSION_GEN_SRCS[@]}"}; do
-    fidx=$((fidx + 1))
-    FTAG="fus${fidx}_$(basename "$FSRC" .metal)"
-    if is_metal_only_fusion_body "$FSRC"; then
-        echo "[kg-aot] metal-only fusion=${FTAG} (verified by aot-metal-msl)"
-        continue
-    fi
-    ALL_SRCS+=("$FSRC")
-    ALL_TAGS+=("$FTAG")
-    PORTABLE_FUSION_COUNT=$((PORTABLE_FUSION_COUNT + 1))
-done
-if [ "${#FUSION_GEN_SRCS[@]}" -gt 0 ] && [ "$PORTABLE_FUSION_COUNT" -eq 0 ]; then
-    echo "ERROR: --fusion-dir provided but zero portable generated fusion kernels found" >&2
-    exit 1
-fi
-
-echo "[kg-aot] Compiler: $("$CLANG_BIN" --version | head -n 1) (${#ALL_SRCS[@]} unit(s))"
-
-expect_compile_error "Clang CUDA opaque qs_bf16" "$BF16_ERR_RE" \
-    "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc -std=c++14 -S -I"$INC_DIR" "$BAD_CPP" -o "${TMP_DIR}/bad.ptx"
-expect_compile_error "Clang CUDA QS_FAST_MATH+QS_REQUIRE_PRECISE" "$FAST_PRECISE_ERR_RE" \
-    "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc -std=c++14 -DQS_REQUIRE_PRECISE=1 -S -I"$INC_DIR" "$BAD_FAST_IN_PRECISE" -o "${TMP_DIR}/bad_fp.ptx"
-
-for i in "${!ALL_SRCS[@]}"; do
-    KSRC="${ALL_SRCS[$i]}"
-    KDIR="$(dirname "$KSRC")"
-    KTAG="${ALL_TAGS[$i]}"
-
-    PTX_OUT="${TMP_DIR}/${KTAG}_sm86.ptx"
-    "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc \
-        -std=c++14 -O2 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 -S \
-        -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$PTX_OUT"
-    test -s "$PTX_OUT"
-    echo "[kg-aot] compiled target=cuda_ptx kernel=${KTAG} math_mode=unknown"
-
-    if [ -z "${NVRTC_LIB:-}" ] || [ ! -r "${NVRTC_LIB}" ]; then
-        NVRTC_UNVERIFIED=1
-    else
-        run_nvrtc_check "$KSRC" "$KTAG"
-    fi
-
-    for ARCH_SPEC in "gfx1201:w32:" "gfx1201:w64:-mwavefrontsize64" "gfx942:w64:"; do
-        IFS=":" read -r ARCH TAG EXTRA_FLAG <<< "$ARCH_SPEC"
-        EXTRA_ARGS=()
-        if [ -n "$EXTRA_FLAG" ]; then EXTRA_ARGS+=("$EXTRA_FLAG"); fi
-
-        HSACO_OUT="${TMP_DIR}/${KTAG}_${ARCH}_${TAG}.hsaco"
-        "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-            --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
-            -std=c++14 -O2 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
-            -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$HSACO_OUT"
-        test -s "$HSACO_OUT"
-        echo "[kg-aot] compiled target=amdgpu_hsaco arch=${ARCH}_${TAG} kernel=${KTAG} math_mode=unknown"
-
-        HSACO_FAST="${TMP_DIR}/${KTAG}_${ARCH}_${TAG}_fast.hsaco"
-        "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-            --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
-            -std=c++14 -O2 -DQS_FAST_MATH=1 \
-            -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$HSACO_FAST"
-        test -s "$HSACO_FAST"
+    NVRTC_UNVERIFIED=0
+    CUDA_SRCS=()
+    CUDA_TAGS=()
+    AMDGPU_SRCS=()
+    AMDGPU_TAGS=()
+    idx=0
+    for KSRC in "${KERNEL_SRCS[@]}"; do
+        idx=$((idx + 1))
+        KTAG="k${idx}_$(basename "$KSRC" .qk.hpp)"
+        CUDA_SRCS+=("$KSRC")
+        CUDA_TAGS+=("$KTAG")
+        AMDGPU_SRCS+=("$KSRC")
+        AMDGPU_TAGS+=("$KTAG")
     done
 
-    LL_CUDA_O2="${TMP_DIR}/${KTAG}_sm86_o2.ll"
-    "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc \
-        -std=c++14 -O2 -gline-tables-only -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
-        -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_CUDA_O2"
-    test -s "$LL_CUDA_O2"
+    PORTABLE_QKH_COUNT=0
+    for i in "${!QKH_PATHS[@]}"; do
+        QSRC="${QKH_PATHS[$i]}"
+        QBE="${QKH_BACKENDS[$i]}"
+        QTAG="qkh$((i + 1))_$(basename "$QSRC" .qkh.hpp)"
+        WRAP="${TMP_DIR}/${QTAG}.qk.hpp"
+        added=0
+        if backends_has "$QBE" cuda; then
+            make_qkh_wrapper "$QSRC" "$WRAP"
+            CUDA_SRCS+=("$WRAP")
+            CUDA_TAGS+=("$QTAG")
+            added=1
+        fi
+        if backends_has "$QBE" hip || backends_has "$QBE" rdna4_hsa; then
+            [ -f "$WRAP" ] || make_qkh_wrapper "$QSRC" "$WRAP"
+            AMDGPU_SRCS+=("$WRAP")
+            AMDGPU_TAGS+=("$QTAG")
+            added=1
+        fi
+        if [ "$added" -eq 1 ]; then
+            PORTABLE_QKH_COUNT=$((PORTABLE_QKH_COUNT + 1))
+        else
+            echo "[kg-aot] manifest backends=${QBE} qkh=${QTAG} (metal-only; verified by aot-metal-msl)"
+        fi
+    done
+    if [ "${#QKH_PATHS[@]}" -gt 0 ] && [ "$PORTABLE_QKH_COUNT" -eq 0 ]; then
+        echo "ERROR: manifest.tsv lists zero CUDA/AMDGPU-portable .qkh.hpp headers" >&2
+        exit 1
+    fi
 
-    for ARCH_SPEC in "gfx1201:w32:" "gfx1201:w64:-mwavefrontsize64" "gfx942:w64:"; do
-        IFS=":" read -r ARCH TAG EXTRA_FLAG <<< "$ARCH_SPEC"
-        EXTRA_ARGS=()
-        if [ -n "$EXTRA_FLAG" ]; then EXTRA_ARGS+=("$EXTRA_FLAG"); fi
+    PORTABLE_FUSION_COUNT=0
+    for i in "${!UNIT_PATHS[@]}"; do
+        FSRC="${UNIT_PATHS[$i]}"
+        FBE="${UNIT_BACKENDS[$i]}"
+        FTAG="fus$((i + 1))_$(basename "$FSRC" .metal)"
+        added=0
+        if backends_has "$FBE" cuda; then
+            CUDA_SRCS+=("$FSRC")
+            CUDA_TAGS+=("$FTAG")
+            added=1
+        fi
+        if backends_has "$FBE" hip || backends_has "$FBE" rdna4_hsa; then
+            AMDGPU_SRCS+=("$FSRC")
+            AMDGPU_TAGS+=("$FTAG")
+            added=1
+        fi
+        if [ "$added" -eq 1 ]; then
+            PORTABLE_FUSION_COUNT=$((PORTABLE_FUSION_COUNT + 1))
+        else
+            echo "[kg-aot] manifest backends=${FBE} fusion=${FTAG} (metal-only; verified by aot-metal-msl)"
+        fi
+    done
+    if [ "${#UNIT_PATHS[@]}" -gt 0 ] && [ "$PORTABLE_FUSION_COUNT" -eq 0 ]; then
+        echo "ERROR: manifest.tsv lists zero CUDA/AMDGPU-portable generated fusion units" >&2
+        exit 1
+    fi
 
-        LL_HIP_O2="${TMP_DIR}/${KTAG}_${ARCH}_${TAG}_o2.ll"
-        "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-            --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+    echo "[kg-aot] Compiler: $("$CLANG_BIN" --version | head -n 1) (cuda=${#CUDA_SRCS[@]}, amdgpu=${#AMDGPU_SRCS[@]})"
+
+    expect_compile_error "Clang CUDA opaque qs_bf16" "$BF16_ERR_RE" \
+        "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc -std=c++14 -S -I"$INC_DIR" "$BAD_CPP" -o "${TMP_DIR}/bad.ptx"
+    expect_compile_error "Clang CUDA QS_FAST_MATH+QS_REQUIRE_PRECISE" "$FAST_PRECISE_ERR_RE" \
+        "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc -std=c++14 -DQS_REQUIRE_PRECISE=1 -S -I"$INC_DIR" "$BAD_FAST_IN_PRECISE" -o "${TMP_DIR}/bad_fp.ptx"
+    expect_compile_error "Clang CUDA rejects metal:: in portable unit" "$METAL_PORTABLE_ERR_RE" \
+        "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc -std=c++14 -DQS_REQUIRE_PRECISE=1 -S -I"$INC_DIR" "$BAD_METAL_IN_PORTABLE" -o "${TMP_DIR}/bad_metal.ptx"
+
+    for i in "${!CUDA_SRCS[@]}"; do
+        KSRC="${CUDA_SRCS[$i]}"
+        KDIR="$(dirname "$KSRC")"
+        KTAG="${CUDA_TAGS[$i]}"
+
+        PTX_OUT="${TMP_DIR}/${KTAG}_sm86.ptx"
+        "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc \
+            -std=c++14 -O2 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 -S \
+            -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$PTX_OUT"
+        test -s "$PTX_OUT"
+        echo "[kg-aot] compiled target=cuda_ptx kernel=${KTAG} math_mode=unknown"
+
+        if [ -z "${NVRTC_LIB:-}" ] || [ ! -r "${NVRTC_LIB}" ]; then
+            NVRTC_UNVERIFIED=1
+        else
+            run_nvrtc_check "$KSRC" "$KTAG"
+        fi
+
+        LL_CUDA_O2="${TMP_DIR}/${KTAG}_sm86_o2.ll"
+        "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc \
             -std=c++14 -O2 -gline-tables-only -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
-            -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_HIP_O2"
-        test -s "$LL_HIP_O2"
+            -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_CUDA_O2"
+        test -s "$LL_CUDA_O2"
     done
-done
 
-if [ "$NVRTC_UNVERIFIED" -ne 0 ]; then
-    echo "[kg-aot] status=unverified component=nvrtc reason=NVRTC_LIB_unset_or_unreadable" >&2
-    echo "[kg-aot] INCOMPLETE: NVRTC verification was unverified (never treated as pass)" >&2
-    exit 3
-fi
-echo "[kg-aot] AOT compile finished (${#KERNEL_SRCS[@]} .qk.hpp, ${PORTABLE_QKH_COUNT} portable .qkh.hpp, ${PORTABLE_FUSION_COUNT} portable fusion kernel(s); compile-only, no precision claim)"
+    for i in "${!AMDGPU_SRCS[@]}"; do
+        KSRC="${AMDGPU_SRCS[$i]}"
+        KDIR="$(dirname "$KSRC")"
+        KTAG="${AMDGPU_TAGS[$i]}"
+
+        for ARCH_SPEC in "gfx1201:w32:" "gfx1201:w64:-mwavefrontsize64" "gfx942:w64:"; do
+            IFS=":" read -r ARCH TAG EXTRA_FLAG <<< "$ARCH_SPEC"
+            EXTRA_ARGS=()
+            if [ -n "$EXTRA_FLAG" ]; then EXTRA_ARGS+=("$EXTRA_FLAG"); fi
+
+            HSACO_OUT="${TMP_DIR}/${KTAG}_${ARCH}_${TAG}.hsaco"
+            "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+                --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+                -std=c++14 -O2 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+                -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$HSACO_OUT"
+            test -s "$HSACO_OUT"
+            echo "[kg-aot] compiled target=amdgpu_hsaco arch=${ARCH}_${TAG} kernel=${KTAG} math_mode=unknown"
+
+            HSACO_FAST="${TMP_DIR}/${KTAG}_${ARCH}_${TAG}_fast.hsaco"
+            "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+                --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+                -std=c++14 -O2 -DQS_FAST_MATH=1 \
+                -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$HSACO_FAST"
+            test -s "$HSACO_FAST"
+
+            LL_HIP_O2="${TMP_DIR}/${KTAG}_${ARCH}_${TAG}_o2.ll"
+            "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+                --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+                -std=c++14 -O2 -gline-tables-only -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+                -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_HIP_O2"
+            test -s "$LL_HIP_O2"
+        done
+    done
+
+    if [ "$NVRTC_UNVERIFIED" -ne 0 ]; then
+        echo "[kg-aot] status=unverified component=nvrtc reason=NVRTC_LIB_unset_or_unreadable" >&2
+        echo "[kg-aot] INCOMPLETE: NVRTC verification was unverified (never treated as pass)" >&2
+        exit 3
+    fi
+    echo "[kg-aot] AOT compile finished (${#KERNEL_SRCS[@]} .qk.hpp, ${PORTABLE_QKH_COUNT} portable .qkh.hpp, ${PORTABLE_FUSION_COUNT} portable fusion kernel(s); compile-only, no precision claim)"
 fi

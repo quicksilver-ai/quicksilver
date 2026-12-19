@@ -15,6 +15,7 @@
 const std = @import("std");
 const kg_common = @import("quickgroup_common");
 const c = @import("contract.zig");
+const tree = @import("tree.zig");
 const params = @import("params.zig");
 const codegen = @import("codegen.zig");
 const graphs = @import("graphs.zig");
@@ -157,6 +158,120 @@ const KernelModuleEntry = struct {
     group: c.KernelGroup,
 };
 
+const ManifestUnitEntry = struct {
+    path: []const u8,
+    rid: []const u8,
+    backends: c.BackendMask,
+    metal_std: []const u8,
+};
+
+const ManifestHeaderEntry = struct {
+    path: []u8,
+    graphs: std.ArrayList([]const u8) = .empty,
+    backends: c.BackendMask,
+    is_metal4: bool,
+
+    fn deinit(self: *ManifestHeaderEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+        self.graphs.deinit(allocator);
+    }
+};
+
+fn rootBackendMask(comptime root: tree.Root) c.BackendMask {
+    @setEvalBranchQuota(20_000);
+    return .{
+        .metal = tree.checkBackendAvailability(.{ .single = root }, .metal) == .ok,
+        .cuda = tree.checkBackendAvailability(.{ .single = root }, .cuda) == .ok,
+        .hip = tree.checkBackendAvailability(.{ .single = root }, .hip) == .ok,
+        .rdna4_hsa = tree.checkBackendAvailability(.{ .single = root }, .rdna4_hsa) == .ok,
+    };
+}
+
+fn unionBackendMask(a: c.BackendMask, b: c.BackendMask) c.BackendMask {
+    return .{
+        .metal = a.metal or b.metal,
+        .cuda = a.cuda or b.cuda,
+        .hip = a.hip or b.hip,
+        .rdna4_hsa = a.rdna4_hsa or b.rdna4_hsa,
+    };
+}
+
+fn writeBackendList(w: *std.Io.Writer, mask: c.BackendMask) !void {
+    var first = true;
+    inline for (.{
+        .{ .ok = mask.metal, .name = "metal" },
+        .{ .ok = mask.cuda, .name = "cuda" },
+        .{ .ok = mask.hip, .name = "hip" },
+        .{ .ok = mask.rdna4_hsa, .name = "rdna4_hsa" },
+    }) |item| {
+        if (item.ok) {
+            if (!first) try w.writeByte(',');
+            try w.writeAll(item.name);
+            first = false;
+        }
+    }
+}
+
+fn recordHeaderManifest(
+    allocator: std.mem.Allocator,
+    headers: *std.ArrayList(ManifestHeaderEntry),
+    hdr_name: []const u8,
+    rid: []const u8,
+    backends: c.BackendMask,
+    is_metal4: bool,
+) !void {
+    const rel = if (std.mem.startsWith(u8, hdr_name, FUSION_INC_PREFIX))
+        hdr_name[FUSION_INC_PREFIX.len..]
+    else
+        hdr_name;
+    for (headers.items) |*existing| {
+        if (std.mem.eql(u8, existing.path, rel)) {
+            existing.backends = unionBackendMask(existing.backends, backends);
+            existing.is_metal4 = existing.is_metal4 or is_metal4;
+            for (existing.graphs.items) |g| {
+                if (std.mem.eql(u8, g, rid)) return;
+            }
+            try existing.graphs.append(allocator, rid);
+            return;
+        }
+    }
+    var entry: ManifestHeaderEntry = .{
+        .path = try allocator.dupe(u8, rel),
+        .backends = backends,
+        .is_metal4 = is_metal4,
+    };
+    errdefer entry.deinit(allocator);
+    try entry.graphs.append(allocator, rid);
+    try headers.append(allocator, entry);
+}
+
+fn emitManifestTsv(
+    allocator: std.mem.Allocator,
+    units: []const ManifestUnitEntry,
+    headers: []const ManifestHeaderEntry,
+) ![]u8 {
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
+    const w = &buf.writer;
+    try w.writeAll("kind\tpath\tgraphs\tbackends\tmetal_std\n");
+    for (units) |u| {
+        try w.print("unit\t{s}\t{s}\t", .{ u.path, u.rid });
+        try writeBackendList(w, u.backends);
+        try w.print("\t{s}\n", .{u.metal_std});
+    }
+    for (headers) |h| {
+        try w.print("header\t{s}\t", .{h.path});
+        for (h.graphs.items, 0..) |g, gi| {
+            if (gi > 0) try w.writeByte(',');
+            try w.writeAll(g);
+        }
+        try w.writeByte('\t');
+        try writeBackendList(w, h.backends);
+        try w.print("\t{s}\n", .{if (h.is_metal4) "metal4.0" else "metal3.2"});
+    }
+    return allocator.dupe(u8, buf.written());
+}
+
 fn emitFusionKernelsModule(
     allocator: std.mem.Allocator,
     entries: []const KernelModuleEntry,
@@ -217,7 +332,9 @@ fn emitDeviceRootMsl(
     disk_units: []const kg_common.PortableUnit,
     outputs: *std.ArrayList(GeneratedFile),
     mod_entries: *std.ArrayList(KernelModuleEntry),
-    comptime root: @import("tree.zig").Root,
+    manifest_units: *std.ArrayList(ManifestUnitEntry),
+    manifest_headers: *std.ArrayList(ManifestHeaderEntry),
+    comptime root: tree.Root,
     comptime order: c.MathOrder,
     comptime backend: c.BackendKind,
     comptime group: c.KernelGroup,
@@ -225,6 +342,9 @@ fn emitDeviceRootMsl(
     const rid = root.id();
     const be_name = backend.endpointName();
     const abi = comptime params.deriveRootAbiLayout(root, backend);
+    const avail_backends = comptime rootBackendMask(root);
+    const is_metal4 = comptime (root == .matmul);
+    const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
 
     const abi_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ rid, be_name });
     defer allocator.free(abi_hdr_name);
@@ -248,6 +368,7 @@ fn emitDeviceRootMsl(
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
         try units.append(allocator, disk_unit);
+        try recordHeaderManifest(allocator, manifest_headers, hdr_name, rid, avail_backends, is_metal4);
     }
     try units.append(allocator, .{ .name = dev_qk_name, .source = dev_body });
 
@@ -264,6 +385,12 @@ fn emitDeviceRootMsl(
         .flat_fname = flat_fname,
         .math_order = order,
         .group = group,
+    });
+    try manifest_units.append(allocator, .{
+        .path = flat_fname,
+        .rid = rid,
+        .backends = avail_backends,
+        .metal_std = metal_std,
     });
 }
 
@@ -299,18 +426,30 @@ fn emitDeviceMslBundle(
     var mod_entries: std.ArrayList(KernelModuleEntry) = .empty;
     defer mod_entries.deinit(allocator);
 
+    var manifest_units: std.ArrayList(ManifestUnitEntry) = .empty;
+    defer manifest_units.deinit(allocator);
+
+    var manifest_headers: std.ArrayList(ManifestHeaderEntry) = .empty;
+    defer {
+        for (manifest_headers.items) |*mh| mh.deinit(allocator);
+        manifest_headers.deinit(allocator);
+    }
+
     inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
         switch (entry.graph) {
-            .single => |root| try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, root, entry.math_order, entry.backend, entry.group),
+            .single => |root| try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, root, entry.math_order, entry.backend, entry.group),
             .two_stage => |ts| {
-                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, ts.stage1, entry.math_order, entry.backend, entry.group);
-                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, ts.stage2, entry.math_order, entry.backend, entry.group);
+                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, ts.stage1, entry.math_order, entry.backend, entry.group);
+                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, ts.stage2, entry.math_order, entry.backend, entry.group);
             },
         }
     }
 
     const zig_mod_src = try emitFusionKernelsModule(allocator, mod_entries.items);
     defer allocator.free(zig_mod_src);
+
+    const manifest_tsv = try emitManifestTsv(allocator, manifest_units.items, manifest_headers.items);
+    defer allocator.free(manifest_tsv);
 
     try cwd.createDirPath(io, out_dir_path);
     for (outputs.items) |f| {
@@ -322,6 +461,10 @@ fn emitDeviceMslBundle(
     const zig_path = try std.fs.path.join(allocator, &.{ out_dir_path, "fusion_kernels.zig" });
     defer allocator.free(zig_path);
     try cwd.writeFile(io, .{ .sub_path = zig_path, .data = zig_mod_src });
+
+    const manifest_path = try std.fs.path.join(allocator, &.{ out_dir_path, "manifest.tsv" });
+    defer allocator.free(manifest_path);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = manifest_tsv });
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -503,4 +646,34 @@ test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, dupl
         emitDeviceMslBundle(a, io, out_missing_hdr, &.{k_a}),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_missing_hdr", .{}));
+}
+
+test "gen_main: emitManifestTsv derives backends and metal_std from declared graph contracts" {
+    const a = std.testing.allocator;
+    const smoke_mask = comptime rootBackendMask(graphs.graph_smoke_map_identity.single);
+    try std.testing.expect(smoke_mask.metal and smoke_mask.cuda and smoke_mask.hip and smoke_mask.rdna4_hsa);
+
+    const nax_mask = comptime rootBackendMask(graphs.graph_nax_gemm_i8_b256f_bf16.single);
+    try std.testing.expect(nax_mask.metal and !nax_mask.cuda and !nax_mask.hip and !nax_mask.rdna4_hsa);
+
+    var hdrs: std.ArrayList(ManifestHeaderEntry) = .empty;
+    defer {
+        for (hdrs.items) |*h| h.deinit(a);
+        hdrs.deinit(a);
+    }
+    try recordHeaderManifest(a, &hdrs, "fusion/map_core.qkh.hpp", "smoke_map_identity", smoke_mask, false);
+    try recordHeaderManifest(a, &hdrs, "fusion/nax_matmul_core.qkh.hpp", "nax_gemm_i8_b256f_bf16", nax_mask, true);
+
+    const units = [_]ManifestUnitEntry{
+        .{ .path = "smoke_map_identity_metal.metal", .rid = "smoke_map_identity", .backends = smoke_mask, .metal_std = "metal3.2" },
+        .{ .path = "nax_gemm_i8_b256f_bf16_metal.metal", .rid = "nax_gemm_i8_b256f_bf16", .backends = nax_mask, .metal_std = "metal4.0" },
+    };
+    const tsv = try emitManifestTsv(a, &units, hdrs.items);
+    defer a.free(tsv);
+
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "kind\tpath\tgraphs\tbackends\tmetal_std\n") == 0);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "unit\tsmoke_map_identity_metal.metal\tsmoke_map_identity\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "unit\tnax_gemm_i8_b256f_bf16_metal.metal\tnax_gemm_i8_b256f_bf16\tmetal\tmetal4.0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "header\tmap_core.qkh.hpp\tsmoke_map_identity\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "header\tnax_matmul_core.qkh.hpp\tnax_gemm_i8_b256f_bf16\tmetal\tmetal4.0\n") != null);
 }

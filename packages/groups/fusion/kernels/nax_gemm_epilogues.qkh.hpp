@@ -212,11 +212,11 @@ struct SplitKReduceLoader {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         if (ctx.qs__op_split_k == 0u) return 0.0f;
-        const size_t total = (size_t)ctx.row_len;
-        const size_t idx = (size_t)ctx.col_idx;
+        const qs_u64 total = (qs_u64)ctx.row_len;
+        const qs_u64 idx = (qs_u64)ctx.col_idx;
         float acc = ctx.qs__op_part_in[idx];
         for (qs_u32 s = 1u; s < ctx.qs__op_split_k; ++s) {
-            acc += ctx.qs__op_part_in[(size_t)s * total + idx];
+            acc += ctx.qs__op_part_in[(qs_u64)s * total + idx];
         }
         return acc;
     }
