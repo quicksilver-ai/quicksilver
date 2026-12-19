@@ -176,9 +176,16 @@ fn implArenaDestroy(raw: ?*anyopaque) void {
     std.heap.c_allocator.destroy(a);
 }
 
-fn implArenaReset(raw: ?*anyopaque) void {
+fn implArenaReset(raw: ?*anyopaque) AbiError!void {
     const a: *ext.Arena = @ptrCast(@alignCast(raw orelse return));
-    a.reset();
+    a.reset() catch |err| {
+        switch (err) {
+            error.Busy => Err.set("qs_ext_arena_reset: arena is held by an uncommitted command buffer"),
+            error.CommandBufferExecutionFailed => Err.set("qs_ext_arena_reset: command buffer execution failed (context lost)"),
+            else => Err.setFmtIfEmpty("qs_ext_arena_reset: {s}", .{@errorName(err)}),
+        }
+        return error.Failed;
+    };
 }
 
 fn implArenaUsed(raw: ?*anyopaque) AbiError!usize {
@@ -358,7 +365,7 @@ pub export fn qs_ext_arena_destroy(raw: ?*anyopaque) callconv(.c) void {
 }
 
 pub export fn qs_ext_arena_reset(raw: ?*anyopaque) callconv(.c) void {
-    Err.callValue(void, implArenaReset, .{raw});
+    return Err.callOrDefault(void, "qs_ext_arena_reset", {}, implArenaReset, .{raw});
 }
 
 pub export fn qs_ext_arena_used(raw: ?*anyopaque) callconv(.c) usize {
@@ -478,7 +485,6 @@ pub const infallible_symbols = [_][]const u8{
     "qs_backend_discover",
     "qs_ext_get_math_order",
     "qs_ext_arena_destroy",
-    "qs_ext_arena_reset",
     "qs_ext_graph_destroy",
 };
 

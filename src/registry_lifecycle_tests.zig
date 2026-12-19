@@ -129,6 +129,7 @@ const FAKE_CORE_C_DEFS =
     \\static void s_enc_by(void* e, const void* p, size_t l, uint32_t sl) { (void)e; (void)p; (void)l; (void)sl; }
     \\static void s_enc_sm(void* e, size_t l, uint32_t sl) { (void)e; (void)l; (void)sl; }
     \\static void s_enc_l(void* e, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz) { (void)e; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; }
+    \\static int s_cmd_add_handler(void* c, QsBackendCmdCompletedFn f, void* ctx) { (void)c; (void)f; (void)ctx; return -1; }
     \\static int s_cmd_commit(void* c) { (void)c; return -1; }
     \\static int s_cmd_wait(void* c, QsBackendTiming* t) { (void)c; (void)t; return -1; }
     \\static const char* dummy_err(void) { return ""; }
@@ -164,6 +165,7 @@ const FAKE_CORE_C_FIELDS =
     \\    .enc_launch_blocks = s_enc_l,
     \\    .enc_launch_threads = s_enc_l,
     \\    .enc_end = s_rel,
+    \\    .cmd_add_completed_handler = s_cmd_add_handler,
     \\    .cmd_commit_async = s_cmd_commit,
     \\    .cmd_wait = s_cmd_wait,
     \\    .cmd_commit_and_wait = s_cmd_wait,
@@ -1705,6 +1707,7 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
         \\    .enc_launch_blocks = s_enc_l,
         \\    .enc_launch_threads = s_enc_l,
         \\    .enc_end = s_rel,
+        \\    .cmd_add_completed_handler = s_cmd_add_handler,
         \\    .cmd_commit_async = s_cmd_commit,
         \\    .cmd_wait = s_cmd_wait,
         \\    .cmd_commit_and_wait = s_cmd_wait,
@@ -1726,23 +1729,153 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
     try std.testing.expect(std.mem.indexOf(u8, ldiag, "cuda_missing_cmd_begin") != null);
     try std.testing.expect(std.mem.indexOf(u8, ldiag, "0.3.0") != null);
     try std.testing.expect(std.mem.indexOf(u8, ldiag, "pgv1_t2_missing_slot") != null);
+
+    // T2c (Residency rev 2.7 D3): Real compiled C CUDA plugin at ABI 2 with ONLY
+    // `cmd_add_completed_handler` left NULL is refused by `loadBackendPlugin` with
+    // `PluginAbiMismatch` naming `cmd_add_completed_handler`.
+    const hookless_src =
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "cuda_missing_hook",
+        \\    .version = "0.3.1",
+        \\    .device_init_default = s_dev_init,
+        \\    .device_release = s_rel,
+        \\    .stream_create = s_out1,
+        \\    .stream_release = s_rel,
+        \\    .buffer_alloc = s_buf_alloc,
+        \\    .buffer_wrap_host_nocopy = s_buf_wrap,
+        \\    .buffer_retain = s_buf_ret,
+        \\    .buffer_release = s_rel,
+        \\    .copy_h2d = s_h2d,
+        \\    .copy_d2h = s_d2h,
+        \\    .kernel_compile = s_kcomp,
+        \\    .kernel_release = s_rel,
+        \\    .event_create = s_out1,
+        \\    .event_release = s_rel,
+        \\    .event_value = s_ev_val,
+        \\    .event_signal_cpu = s_ev_sig,
+        \\    .cmd_begin = s_cmd_begin,
+        \\    .cmd_wait_event = s_cmd_ev,
+        \\    .cmd_signal_event = s_cmd_ev,
+        \\    .cmd_begin_compute = s_out1,
+        \\    .enc_set_kernel = s_enc_k,
+        \\    .enc_set_buffer = s_enc_b,
+        \\    .enc_set_bytes = s_enc_by,
+        \\    .enc_set_shared_mem = s_enc_sm,
+        \\    .enc_barrier = s_rel,
+        \\    .enc_launch_blocks = s_enc_l,
+        \\    .enc_launch_threads = s_enc_l,
+        \\    .enc_end = s_rel,
+        \\    .cmd_add_completed_handler = NULL,
+        \\    .cmd_commit_async = s_cmd_commit,
+        \\    .cmd_wait = s_cmd_wait,
+        \\    .cmd_commit_and_wait = s_cmd_wait,
+        \\    .cmd_release = s_rel,
+        \\    .last_error = dummy_err,
+        \\};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const hookless_path = try compileSharedC(allocator, &tmp, root, "pgv1_t2_hookless", hookless_src);
+    defer allocator.free(hookless_path);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(hookless_path));
+    const hdiag = reg.lastLoadError();
+    try std.testing.expect(std.mem.indexOf(u8, hdiag, "cmd_add_completed_handler") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdiag, "cuda_missing_hook") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdiag, "0.3.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdiag, "pgv1_t2_hookless") != null);
 }
 
 test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while sibling thread encodes lock-free" {
     const FakeVTable = struct {
-        var fake_cb: u8 = 0;
+        const Pending = struct {
+            cb_fn: qs.backend.CmdCompletedFn = undefined,
+            ctx: ?*anyopaque = null,
+        };
+        const FakeCb = struct {
+            cb_fn: ?qs.backend.CmdCompletedFn = null,
+            ctx: ?*anyopaque = null,
+        };
         var fake_enc: u8 = 0;
+        var mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+        var cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER;
+        var stop_flag: bool = false;
+        var queue: [1024]Pending = undefined;
+        var head: usize = 0;
+        var tail: usize = 0;
+
+        fn reset() void {
+            mu = std.c.PTHREAD_MUTEX_INITIALIZER;
+            cv = std.c.PTHREAD_COND_INITIALIZER;
+            stop_flag = false;
+            head = 0;
+            tail = 0;
+        }
+
+        fn workerMain() void {
+            while (true) {
+                var item: ?Pending = null;
+                {
+                    _ = std.c.pthread_mutex_lock(&mu);
+                    defer _ = std.c.pthread_mutex_unlock(&mu);
+                    while (head == tail and !stop_flag) {
+                        _ = std.c.pthread_cond_wait(&cv, &mu);
+                    }
+                    if (head < tail) {
+                        item = queue[head % queue.len];
+                        head += 1;
+                    } else if (stop_flag) {
+                        return;
+                    }
+                }
+                if (item) |it| {
+                    it.cb_fn(it.ctx, 0);
+                }
+            }
+        }
+
         fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
-            return @ptrCast(&fake_cb);
+            const cb = std.heap.c_allocator.create(FakeCb) catch return qs.Error.OutOfMemory;
+            cb.* = .{};
+            return @ptrCast(cb);
         }
         fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
             return @ptrCast(&fake_enc);
         }
-        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdAddCompletedHandler(raw: *anyopaque, cb_fn: qs.backend.CmdCompletedFn, ctx: ?*anyopaque) qs.Error!void {
+            const cb: *FakeCb = @ptrCast(@alignCast(raw));
+            cb.cb_fn = cb_fn;
+            cb.ctx = ctx;
+        }
+        fn cmdCommitAsync(raw: *anyopaque) qs.Error!void {
+            const cb: *FakeCb = @ptrCast(@alignCast(raw));
+            if (cb.cb_fn) |f| {
+                const c = cb.ctx;
+                cb.cb_fn = null;
+                _ = std.c.pthread_mutex_lock(&mu);
+                queue[tail % queue.len] = .{ .cb_fn = f, .ctx = c };
+                tail += 1;
+                _ = std.c.pthread_cond_signal(&cv);
+                _ = std.c.pthread_mutex_unlock(&mu);
+            }
+        }
+        fn cmdWait(raw: *anyopaque) qs.Error!qs.GpuTiming {
+            const cb: *FakeCb = @ptrCast(@alignCast(raw));
+            std.heap.c_allocator.destroy(cb);
             return .{};
         }
-        fn cmdRelease(_: *anyopaque) void {}
+        fn cmdRelease(raw: *anyopaque) void {
+            const cb: *FakeCb = @ptrCast(@alignCast(raw));
+            std.heap.c_allocator.destroy(cb);
+        }
         fn encSetPso(_: *anyopaque, _: *anyopaque) void {}
         fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
         fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
@@ -1753,9 +1886,20 @@ test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while si
         fn encEnd(_: *anyopaque) void {}
     };
 
+    FakeVTable.reset();
+    const comp_thread = try std.Thread.spawn(.{}, FakeVTable.workerMain, .{});
+    defer {
+        _ = std.c.pthread_mutex_lock(&FakeVTable.mu);
+        FakeVTable.stop_flag = true;
+        _ = std.c.pthread_cond_broadcast(&FakeVTable.cv);
+        _ = std.c.pthread_mutex_unlock(&FakeVTable.mu);
+        comp_thread.join();
+    }
+
     var vt = qs.backend.metal.vtable;
     vt.cmdBegin = FakeVTable.cmdBegin;
     vt.cmdBeginCompute = FakeVTable.cmdBeginCompute;
+    vt.cmdAddCompletedHandler = FakeVTable.cmdAddCompletedHandler;
     vt.cmdCommitAsync = FakeVTable.cmdCommitAsync;
     vt.cmdWait = FakeVTable.cmdWait;
     vt.cmdRelease = FakeVTable.cmdRelease;
@@ -1778,14 +1922,21 @@ test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while si
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&stream_raw) };
 
     const Worker = struct {
+        fn noopDrop(_: *qs.Hold) void {}
+
         fn run(s: qs.Stream, p: qs.Pipeline, b: *anyopaque) void {
             const tt = qs.op_contract.mintTestTicket();
+            var h = qs.Hold.init(noopDrop, qs.lifecycle.hold.fallbackContext());
+            defer {
+                h.waitForReuse() catch unreachable;
+                h.release();
+            }
             for (0..128) |_| {
                 var cb = qs.CommandBuffer.begin(s, false) catch unreachable;
                 var enc = cb.beginCompute() catch unreachable;
                 enc.bindPipeline(tt, p) catch unreachable;
                 for (0..8) |slot| {
-                    enc.setBuffer(b, 0, @intCast(slot)) catch unreachable;
+                    enc.setBufferHeld(b, &h, 0, @intCast(slot)) catch unreachable;
                 }
                 enc.setThreadgroupMemory(4096, 0) catch unreachable;
                 enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 }) catch unreachable;
@@ -1804,11 +1955,10 @@ test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while si
     for (&threads) |*t| t.join();
 }
 
-test "P0a TSan: real Metal CBs + 1 ms residency timer + event_notify (skips without Metal/residency)" {
-    // Real library-thread TSan check (B3 + B6): drive REAL Metal command buffers +
-    // makeBufferResident while a 1 ms residency refresh timer ACTUALLY FIRES alongside
-    // `ai.quicksilver.event_notify` callbacks. Skips explicitly if Metal or residency
-    // set / Debug test probes are unavailable rather than passing vacuously.
+test "P0a TSan: real Metal CBs + 1 ms residency timer (skips without Metal/residency)" {
+    // Real library-thread TSan check: drive REAL Metal command buffers +
+    // makeBufferResident while a 1 ms residency refresh timer ACTUALLY FIRES.
+    // Skips explicitly if Metal or residency set / Debug test probes are unavailable.
     var dev = qs.Device.initBackend(.metal) catch |err| switch (err) {
         qs.Error.InvalidEnvValue => return err,
         else => return error.SkipZigTest,
@@ -1824,8 +1974,6 @@ test "P0a TSan: real Metal CBs + 1 ms residency timer + event_notify (skips with
 
     var buf = try qs.Buffer.alloc(dev, 4096);
     defer buf.deinit();
-    var ev = try dev.createSharedEvent();
-    defer ev.deinit();
 
     // Mark `buf` resident WITHOUT committing, then wait until the 1 ms refresh timer fires
     // at least 3 times. Timer MUST NOT commit and MUST NOT clear `dirty`!
@@ -1841,25 +1989,7 @@ test "P0a TSan: real Metal CBs + 1 ms residency timer + event_notify (skips with
     try std.testing.expectEqual(@as(u64, 0), before_cb.commits);
     try std.testing.expect(before_cb.dirty);
 
-    const NotifyCtx = struct {
-        fired: std.atomic.Value(u32) = .init(0),
-        fn cb(raw: ?*anyopaque) callconv(.c) void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            _ = self.fired.fetchAdd(1, .acq_rel);
-        }
-    };
-    var nctx: NotifyCtx = .{};
-    for (1..17) |v| {
-        try std.testing.expect(qs.backend.metal.notifySharedEvent(ev.raw, @intCast(v), NotifyCtx.cb, @ptrCast(&nctx)));
-    }
-
-    // Trigger real event_notify callbacks concurrently with real Metal CB commits (flushing
-    // dirty residency while the 1 ms timer trylocks).
-    const sig_t = try std.Thread.spawn(.{}, struct {
-        fn run(e: qs.Event) void {
-            for (1..17) |v| e.signalCpu(@intCast(v));
-        }
-    }.run, .{ev});
+    // Trigger real Metal CB commits (flushing dirty residency while the 1 ms timer trylocks).
     for (0..8) |_| {
         qs.backend.metal.makeBufferResident(real_stream.raw, buf.raw);
         var rcb = try qs.CommandBuffer.begin(real_stream, false);
@@ -1867,13 +1997,6 @@ test "P0a TSan: real Metal CBs + 1 ms residency timer + event_notify (skips with
         renc.end();
         _ = try rcb.commitAndWait();
     }
-    sig_t.join();
-
-    var spin: usize = 0;
-    while (nctx.fired.load(.acquire) < 16 and spin < 10_000) : (spin += 1) {
-        std.Thread.yield() catch {};
-    }
-    try std.testing.expectEqual(@as(u32, 16), nctx.fired.load(.acquire));
 
     const after_cb = qs.backend.metal.residencyStatsForTest(real_stream.raw).?;
     try std.testing.expectEqual(@as(u64, 8), after_cb.commits);

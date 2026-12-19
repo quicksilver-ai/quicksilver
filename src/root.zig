@@ -39,7 +39,10 @@ pub const arena = @import("arena.zig");
 pub const encoder = @import("encoder.zig");
 pub const lifecycle = struct {
     pub const handle = @import("lifecycle/handle.zig");
+    pub const hold = @import("lifecycle/hold.zig");
 };
+pub const Hold = lifecycle.hold.Hold;
+pub const HoldContext = lifecycle.hold.HoldContext;
 pub const custom_kernel = @import("custom_kernel.zig");
 pub const ops = @import("ops.zig");
 pub const kv = @import("kv/root.zig");
@@ -101,13 +104,15 @@ pub const lastEnvError = config.lastEnvError;
 pub const f32ToBf16 = types.f32ToBf16;
 pub const bf16ToF32 = types.bf16ToF32;
 
-/// Convenience runtime context bundling `Device`, `Stream` (`Queue`), `PipelineCache`, and `WrapCache`.
+/// Convenience runtime context bundling `Device`, `Stream` (`Queue`), `PipelineCache`,
+/// `WrapCache`, and the per-context `HoldContext` (teardown handler drain & reuse gate).
 pub const Context = struct {
     allocator: std.mem.Allocator,
     dev: Device,
     queue: Stream,
     pipelines: PipelineCache,
     wraps: WrapCache,
+    hold_ctx: ?*HoldContext = null,
 
     pub fn init(allocator: std.mem.Allocator) Error!Context {
         const vt = try backend.defaultVTableChecked();
@@ -117,29 +122,47 @@ pub const Context = struct {
     pub fn initBackend(allocator: std.mem.Allocator, kind: BackendKind) Error!Context {
         var dev = try Device.initBackend(kind);
         errdefer dev.deinit();
-        const stream = try dev.createStream();
+        var stream = try dev.createStream();
+        errdefer stream.deinit();
+        const hold_ctx = try HoldContext.create();
         return .{
             .allocator = allocator,
             .dev = dev,
             .queue = stream,
             .pipelines = PipelineCache.init(allocator),
-            .wraps = WrapCache.initWithVTable(allocator, dev.vt),
+            .wraps = WrapCache.initWithVTableAndHoldContext(allocator, dev.vt, hold_ctx),
+            .hold_ctx = hold_ctx,
         };
     }
 
     pub fn deinit(self: *Context) void {
+        // Wait for every in-flight completion handler on this Context before freeing
+        // wraps, pipelines, queues, residency set, or device.
+        if (self.hold_ctx) |hc| hc.waitForInflightHandlers();
         self.wraps.deinit();
         self.pipelines.deinit();
         self.queue.deinit();
         self.dev.deinit();
+        if (self.hold_ctx) |hc| {
+            hc.destroy();
+            self.hold_ctx = null;
+        }
+    }
+
+    pub fn holdContext(self: *const Context) *HoldContext {
+        return self.hold_ctx orelse lifecycle.hold.fallbackContext();
+    }
+
+    pub fn waitForInflightHandlers(self: *const Context) void {
+        if (self.hold_ctx) |hc| hc.waitForInflightHandlers();
     }
 
     pub fn beginCommandBuffer(self: *Context, unretained: bool) Error!CommandBuffer {
-        return CommandBuffer.begin(self.queue, unretained);
+        return CommandBuffer.beginWithHoldContext(self.queue, unretained, self.holdContext());
     }
 
     pub fn createArena(self: *Context, capacity_bytes: usize) Error!Arena {
-        return Arena.init(self.dev, capacity_bytes);
+        return Arena.initWithHoldContext(self.dev, capacity_bytes, self.holdContext());
     }
 
     pub fn makeBufferResident(self: *Context, buf_raw: *anyopaque) void {
@@ -165,7 +188,7 @@ pub const Context = struct {
     }
 
     pub fn allocBuffer(self: *Context, length: usize) Error!Buffer {
-        return Buffer.alloc(self.dev, length);
+        return Buffer.allocWithHoldContext(self.dev, length, self.holdContext());
     }
 
     pub fn deviceArchName(self: *const Context, out: []u8) []const u8 {

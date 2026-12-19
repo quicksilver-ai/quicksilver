@@ -300,6 +300,22 @@ pub const ReplayGraph = struct {
         barrier_mode: BarrierMode,
     ) Error!void {
         try enc.checkLive();
+        if (enc.raw != null) {
+            for (patch_tensors) |pt| {
+                if (pt.owner) |own| {
+                    try enc.addHoldForBuf(own, pt.mtl_buf);
+                } else if (pt.mtl_buf) |mb| {
+                    enc.recordUnboundBufForDebug(mb);
+                }
+            }
+            if (!enc.hasGraphHoldForDebug()) {
+                for (self.bindings.items) |b| {
+                    if (b.kind == .buffer) {
+                        if (b.mtl_buf) |mb| enc.recordUnboundBufForDebug(mb);
+                    }
+                }
+            }
+        }
         if (self.baked_valid and
             enc.raw != null and
             enc.recorder == null and
@@ -436,7 +452,7 @@ pub const ReplayGraph = struct {
             } else {
                 for (self.bindings.items[start..end]) |b| {
                     switch (b.kind) {
-                        .buffer => try enc.setBuffer(b.mtl_buf.?, b.offset_or_len, b.slot),
+                        .buffer => try enc.setBufferFromReplay(b.mtl_buf.?, b.offset_or_len, b.slot),
                         .inline_bytes => {
                             const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
                             try enc.setBytes(slice.ptr, slice.len, b.slot);
