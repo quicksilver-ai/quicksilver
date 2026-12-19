@@ -592,6 +592,8 @@ reject env QPK_DEVICE_FILE="profiles/dev-b.yaml" QPK_RECIPES="recipes/base.yaml:
 grep -q ResolutionDrift log
 reject env QPK_DEVICE="dev-b" "$qpk" verify
 grep -q ResolutionDrift log
+reject env QUICKSILVER_ENDPOINT="metal" "$qpk" verify
+grep -q ResolutionDrift log
 
 # #413: qpk run and qpk <script> must refuse resolution drift before running any script.
 rm -f ran.marker

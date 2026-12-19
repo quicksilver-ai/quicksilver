@@ -275,7 +275,7 @@ fn runScriptImpl(
                 active_endpoint,
                 probe.device,
                 null,
-                base_env.get("QPK_RECIPES") orelse "",
+                base_env.get(recipe.RECIPES_ENV_VAR) orelse "",
                 lc.cli_recipes,
                 "qpk run",
             );

@@ -172,7 +172,7 @@ fn collectAndApplyRecipes(
     defer paths.deinit(allocator);
 
     // 1. Environment variable `QPK_RECIPES` (colon or comma separated).
-    if (env_map.get("QPK_RECIPES")) |env_val| {
+    if (env_map.get(recipe.RECIPES_ENV_VAR)) |env_val| {
         var it = std.mem.tokenizeAny(u8, env_val, ":,");
         while (it.next()) |raw| {
             const p = std.mem.trim(u8, raw, " \t\r\n");
@@ -628,7 +628,7 @@ fn cmdInstallWithMode(
             return error.UnsupportedEndpoint;
         }
     }
-    const env_recipes = env_map.get("QPK_RECIPES") orelse "";
+    const env_recipes = env_map.get(recipe.RECIPES_ENV_VAR) orelse "";
     var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
     var sort_lists = true;
@@ -1037,7 +1037,7 @@ fn cmdVerify(
             rc.probe.endpoint,
             rc.probe.device,
             null,
-            env_map.get("QPK_RECIPES") orelse "",
+            env_map.get(recipe.RECIPES_ENV_VAR) orelse "",
             cli_recipes.items,
             "qpk verify",
         );

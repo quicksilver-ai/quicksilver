@@ -2,6 +2,7 @@
 const std = @import("std");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
+const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 const Allocator = std.mem.Allocator;
 
@@ -55,10 +56,10 @@ pub fn loadReader(
 }
 
 pub fn hasEnvTargetOrRecipes(env_map: *const std.process.Environ.Map) bool {
-    if (env_map.get("QPK_RECIPES")) |raw| {
+    if (env_map.get(recipe.RECIPES_ENV_VAR)) |raw| {
         if (std.mem.trim(u8, raw, " \t\r\n:,").len > 0) return true;
     }
-    for ([_][]const u8{ "QPK_DEVICE_FILE", "QPK_DEVICE", "QUICKSILVER_ENDPOINT" }) |key| {
+    for (recipe.TARGET_ENV_VARS) |key| {
         if (env_map.get(key)) |raw| {
             if (std.mem.trim(u8, raw, " \t\r\n").len > 0) return true;
         }
