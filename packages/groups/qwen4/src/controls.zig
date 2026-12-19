@@ -97,6 +97,167 @@ pub fn ensureProvenanceVerifiedOnce() !void {
     try harness.ensureGlobalProvenanceVerifiedOnce(&REF_BLOBS, PROVENANCE_TSV);
 }
 
+// ── Per-row prepared custom-kernel dispatch cache ────────────────────────────
+// `ck.dispatch` runs `generateSource` + `computeShapeInfosWithHeader` + `computeWriteInMaskDesc`
+// over the full MSL source (up to 1.43 MB for `qsa.metal`) on every call. Under microbench's
+// warm-up loop (up to 5,000 submits per pair on fast ~4 us kernels), re-parsing 1.43 MB per
+// submit burns tens of seconds of CPU per pair. Caching `(pso, shape_infos, write_in_mask)`
+// keyed by `(dev, cache, desc metadata, input/output dtypes+ndims, template_args)` and clearing
+// on row boundaries (`beginRow`/`endRow`) keeps the exact same compiled PSO and GPU work with
+// zero per-submit heap allocation or source scanning.
+
+const MAX_CACHED_DISPATCHES: usize = 64;
+const MAX_CACHED_INPUTS: usize = 32;
+
+const CachedDispatch = struct {
+    h1: u64,
+    h2: u64,
+    dev_raw: *anyopaque,
+    cache_ptr: usize,
+    pso: qs.Pipeline,
+    write_in_mask: u32,
+    shape_infos_len: usize,
+    shape_infos: [MAX_CACHED_INPUTS]ck.ShapeInfo,
+};
+
+var dispatch_cache: [MAX_CACHED_DISPATCHES]CachedDispatch = undefined;
+var dispatch_cache_len: usize = 0;
+
+pub fn clearDispatchCache() void {
+    dispatch_cache_len = 0;
+}
+
+fn hashDispatchKey(
+    seed: u64,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    desc: ck.KernelDesc,
+    inputs: []const qs.Tensor,
+    outputs: []const qs.Tensor,
+    template_args: []const ck.TemplateBinding,
+) u64 {
+    var h = std.hash.Wyhash.init(seed);
+    const meta = [_]usize{
+        @intFromPtr(dev.raw),
+        @intFromPtr(cache),
+        @intFromPtr(desc.source.ptr),
+        desc.source.len,
+        @intFromPtr(desc.header.ptr),
+        desc.header.len,
+        @intCast(@intFromEnum(desc.math_mode)),
+        @intFromBool(desc.atomic_outputs),
+        desc.input_names.len,
+        desc.output_names.len,
+        inputs.len,
+        outputs.len,
+        template_args.len,
+    };
+    h.update(std.mem.asBytes(&meta));
+    h.update(desc.name);
+    for (desc.input_names) |n| {
+        h.update(&.{0x1F});
+        h.update(n);
+    }
+    for (desc.output_names) |n| {
+        h.update(&.{0x1E});
+        h.update(n);
+    }
+    for (inputs) |t| {
+        const tm = [2]u32{ @intFromEnum(t.dtype), t.ndim };
+        h.update(std.mem.asBytes(&tm));
+    }
+    for (outputs) |t| {
+        const tm = [2]u32{ @intFromEnum(t.dtype), t.ndim };
+        h.update(std.mem.asBytes(&tm));
+    }
+    for (template_args) |ta| {
+        h.update(&.{0x1D});
+        h.update(ta.name);
+        switch (ta.value) {
+            .int => |v| {
+                h.update(&.{1});
+                h.update(std.mem.asBytes(&v));
+            },
+            .bool_ => |b| {
+                h.update(&.{2});
+                h.update(&.{@intFromBool(b)});
+            },
+            .dtype => |dt| {
+                h.update(&.{3});
+                const d: u32 = @intFromEnum(dt);
+                h.update(std.mem.asBytes(&d));
+            },
+        }
+    }
+    return h.final();
+}
+
+fn dispatchCached(
+    allocator: std.mem.Allocator,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    desc: ck.KernelDesc,
+    inputs: []const qs.Tensor,
+    outputs: []const qs.Tensor,
+    template_args: []const ck.TemplateBinding,
+    grid_threads: [3]u32,
+    tg_threads: [3]u32,
+) qs.Error!void {
+    const h1 = hashDispatchKey(0x5153_4354_4C31, dev, cache, desc, inputs, outputs, template_args);
+    const h2 = hashDispatchKey(0x9E37_79B9_7F4A, dev, cache, desc, inputs, outputs, template_args);
+    const cache_ptr = @intFromPtr(cache);
+    for (dispatch_cache[0..dispatch_cache_len]) |*entry| {
+        if (entry.h1 == h1 and entry.h2 == h2 and entry.dev_raw == dev.raw and entry.cache_ptr == cache_ptr and entry.shape_infos_len == inputs.len) {
+            return ck.dispatchPsoRw(
+                dev,
+                cache,
+                enc,
+                entry.pso,
+                entry.shape_infos[0..entry.shape_infos_len],
+                inputs,
+                outputs,
+                grid_threads,
+                tg_threads,
+                null,
+                entry.write_in_mask,
+            );
+        }
+    }
+
+    var gen = try ck.generateSource(allocator, desc, inputs, outputs, template_args);
+    defer gen.deinit(allocator);
+    const pso: qs.Pipeline = try cache.getOrCompile(dev, gen.source, gen.fn_name_z, desc.math_mode);
+    const write_in_mask = ck.computeWriteInMaskDesc(desc);
+
+    if (dispatch_cache_len < MAX_CACHED_DISPATCHES and gen.shape_infos.len <= MAX_CACHED_INPUTS) {
+        var entry = &dispatch_cache[dispatch_cache_len];
+        entry.h1 = h1;
+        entry.h2 = h2;
+        entry.dev_raw = dev.raw;
+        entry.cache_ptr = cache_ptr;
+        entry.pso = pso;
+        entry.write_in_mask = write_in_mask;
+        entry.shape_infos_len = gen.shape_infos.len;
+        @memcpy(entry.shape_infos[0..gen.shape_infos.len], gen.shape_infos);
+        dispatch_cache_len += 1;
+    }
+
+    return ck.dispatchPsoRw(
+        dev,
+        cache,
+        enc,
+        pso,
+        gen.shape_infos,
+        inputs,
+        outputs,
+        grid_threads,
+        tg_threads,
+        null,
+        write_in_mask,
+    );
+}
+
 const LUT_HEADER = sign_lut.SIGN_LUT_HEADER ++ "\n" ++ SRC_TNX_LUT;
 
 // ── 1. EPI-01: attnGateMulRot ────────────────────────────────────────────────
@@ -129,7 +290,7 @@ pub fn launchAttnGateMulRot(
         .{ .name = "H_COUNT", .value = .{ .int = h_count } },
         .{ .name = "Q_STRIDE", .value = .{ .int = q_stride } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -173,7 +334,7 @@ pub fn launchRotateH8X(
         .{ .name = "INVB", .value = .{ .int = INV_SQRT_256_BITS } },
         .{ .name = "OT", .value = .{ .dtype = x_rot.dtype } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -257,7 +418,7 @@ pub fn launchGemvH8PreRotatedServed(
         .{ .name = "XT", .value = .{ .dtype = x_rot.dtype } },
         .{ .name = "TY", .value = .{ .dtype = y.dtype } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -316,7 +477,7 @@ pub fn launchGemvW8a16B256PreRotated(
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = y.dtype } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -398,7 +559,7 @@ pub fn launchMoeRouterTopK(
             .{ .name = "TG", .value = .{ .int = tg } },
             .{ .name = "NORM", .value = .{ .int = 1 } },
         };
-        try ck.dispatch(
+        try dispatchCached(
             allocator,
             dev,
             cache,
@@ -424,7 +585,7 @@ pub fn launchMoeRouterTopK(
             .{ .name = "TG", .value = .{ .int = tg } },
             .{ .name = "NORM", .value = .{ .int = 1 } },
         };
-        try ck.dispatch(
+        try dispatchCached(
             allocator,
             dev,
             cache,
@@ -484,7 +645,7 @@ pub fn launchMoeGemvStage1B256(
         .{ .name = "NSG", .value = .{ .int = nsg } },
         .{ .name = "ROWS_SG", .value = .{ .int = rows_sg } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -527,7 +688,7 @@ pub fn launchMoeGroupSmallM(
     const targs = [_]ck.TemplateBinding{
         .{ .name = "E", .value = .{ .int = e_cnt } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -597,7 +758,7 @@ pub fn launchMoeGroupedGemvHint4lB256Served(
         .{ .name = "APPLY_SCORE", .value = .{ .int = @intFromBool(apply_score) } },
         .{ .name = "S2_ITERS", .value = .{ .int = s2_iters } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -646,7 +807,7 @@ pub fn launchUnpackHint4lMoeToI8Served(
         .{ .name = "TOTAL_ROWS", .value = .{ .int = total_rows } },
         .{ .name = "ROW_OFF", .value = .{ .int = 0 } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -686,7 +847,7 @@ pub fn launchQsaPrepIdxQ(
     const targs = [_]ck.TemplateBinding{
         .{ .name = "QNORM_T", .value = .{ .dtype = q_norm.dtype } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -732,7 +893,7 @@ pub fn launchQsaQuantPooledK(
         .{ .name = "DIVIDE", .value = .{ .bool_ = true } },
         .{ .name = "CONTIG", .value = .{ .bool_ = true } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -791,7 +952,7 @@ pub fn launchQsaTailCommitBatch(
         .{ .name = "RATIO", .value = .{ .int = ratio } },
         .{ .name = "D", .value = .{ .int = dim } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -830,7 +991,7 @@ pub fn launchQuantizeHint8ToQ2G64(
         .output_names = &.{ "wq_q2", "ws_q2", "wb_q2" },
         .source = "#define HINT8_STEP 14\n#define IS_ROW_MODE 0\n" ++ SRC_TNX_HINT8_DECODE,
     };
-    try ck.dispatch(allocator, dev, cache, enc, desc, &.{ wq, ws }, &.{ wq_q2, ws_q2, wb_q2 }, &.{}, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
+    try dispatchCached(allocator, dev, cache, enc, desc, &.{ wq, ws }, &.{ wq_q2, ws_q2, wb_q2 }, &.{}, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
 }
 
 pub fn launchQuantizeHint8ToQ4G64(
@@ -853,7 +1014,7 @@ pub fn launchQuantizeHint8ToQ4G64(
         .output_names = &.{ "wq_q4", "ws_q4" },
         .source = "#define HINT8_STEP 9\n#define IS_ROW_MODE 0\n" ++ SRC_TNX_HINT8_DECODE,
     };
-    try ck.dispatch(allocator, dev, cache, enc, desc, &.{ wq, ws }, &.{ wq_q4, ws_q4 }, &.{}, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
+    try dispatchCached(allocator, dev, cache, enc, desc, &.{ wq, ws }, &.{ wq_q4, ws_q4 }, &.{}, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
 }
 
 // ── 12. KIT-02: cacheOpsAppend ───────────────────────────────────────────────
@@ -903,7 +1064,7 @@ pub fn launchKvAppend4D(
         .{ .name = "D", .value = .{ .int = d } },
         .{ .name = "OFF", .value = .{ .int = offset } },
     };
-    try ck.dispatch(allocator, dev, cache, enc, desc, &.{src}, &.{dst}, &targs, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
+    try dispatchCached(allocator, dev, cache, enc, desc, &.{src}, &.{dst}, &targs, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
 }
 
 // ── 13-15. SMP-05 / SMP-06 / SMP-07: sampling tree kernels (plugins) ─────────
@@ -941,7 +1102,7 @@ pub fn launchSampleTopkShard(
         .{ .name = "MASK", .value = .{ .int = if (use_mask) 1 else 0 } },
         .{ .name = "K_CAP", .value = .{ .int = k_cap } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -984,7 +1145,7 @@ pub fn launchSampleTopkMerge(
         .{ .name = "K_CAP", .value = .{ .int = k_cap } },
         .{ .name = "HAS_DRAFT", .value = .{ .int = has_draft } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1027,7 +1188,7 @@ pub fn launchSampleMass(
         .{ .name = "W", .value = .{ .int = rows } },
         .{ .name = "MASK", .value = .{ .int = if (use_mask) 1 else 0 } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1065,7 +1226,7 @@ pub fn launchDflash2Swiglu(
         .{ .name = "T", .value = .{ .dtype = gu.dtype } },
         .{ .name = "I", .value = .{ .int = inter } },
     };
-    try ck.dispatch(allocator, dev, cache, enc, desc, &.{gu}, &.{act}, &targs, .{ @intCast(b_len * inter), 1, 1 }, .{ 256, 1, 1 });
+    try dispatchCached(allocator, dev, cache, enc, desc, &.{gu}, &.{act}, &targs, .{ @intCast(b_len * inter), 1, 1 }, .{ 256, 1, 1 });
 }
 
 pub fn launchDflash2QkvNormRope(
@@ -1103,7 +1264,7 @@ pub fn launchDflash2QkvNormRope(
         .{ .name = "D", .value = .{ .int = hd } },
         .{ .name = "TRAD", .value = .{ .int = 0 } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1147,7 +1308,7 @@ pub fn launchDflash2KvNormRope(
         .{ .name = "D", .value = .{ .int = hd } },
         .{ .name = "TRAD", .value = .{ .int = 0 } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1189,7 +1350,7 @@ pub fn launchDflash2KvNormRopePosArrUnified(
         .{ .name = "D", .value = .{ .int = hd } },
         .{ .name = "TRAD", .value = .{ .int = 0 } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1229,7 +1390,7 @@ pub fn launchDflash2RingWriteInplace(
         .{ .name = "HKV", .value = .{ .int = hkv } },
         .{ .name = "D", .value = .{ .int = hd } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1271,7 +1432,7 @@ pub fn launchDflash2RingWriteBatch(
         .{ .name = "D", .value = .{ .int = hd } },
         .{ .name = "RING_CAP", .value = .{ .int = ring_cap } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1311,7 +1472,7 @@ pub fn launchDflash2PoolImportRow(
         .{ .name = "HKV", .value = .{ .int = hkv } },
         .{ .name = "D", .value = .{ .int = hd } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,
@@ -1350,7 +1511,7 @@ pub fn launchDflash2PoolExportRow(
         .{ .name = "HKV", .value = .{ .int = hkv } },
         .{ .name = "D", .value = .{ .int = hd } },
     };
-    try ck.dispatch(
+    try dispatchCached(
         allocator,
         dev,
         cache,

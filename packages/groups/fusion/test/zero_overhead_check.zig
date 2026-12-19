@@ -214,7 +214,9 @@ fn checkMutantDiffers(
     ir_mutant: []const u8,
 ) !void {
     if (std.mem.eql(u8, ir_gen, ir_mutant)) {
-        std.debug.print("[zero-overhead] FAIL ({s}): +1.0f mutant produced identical IR (diff did not catch it)!\n", .{label});
+        if (!builtin.is_test) {
+            std.debug.print("[zero-overhead] FAIL ({s}): +1.0f mutant produced identical IR (diff did not catch it)!\n", .{label});
+        }
         return error.MutantSurvived;
     }
 }
@@ -226,19 +228,23 @@ fn checkPairAndMutant(
     ir_mutant: []const u8,
 ) !void {
     if (!std.mem.eql(u8, ir_gen, ir_direct)) {
-        std.debug.print("[zero-overhead] FAIL ({s}): generated IR/attrs differ from direct core!\n--- GENERATED ---\n{s}\n--- DIRECT ---\n{s}\n", .{
-            label,
-            ir_gen,
-            ir_direct,
-        });
+        if (!builtin.is_test) {
+            std.debug.print("[zero-overhead] FAIL ({s}): generated IR/attrs differ from direct core!\n--- GENERATED ---\n{s}\n--- DIRECT ---\n{s}\n", .{
+                label,
+                ir_gen,
+                ir_direct,
+            });
+        }
         return error.EmptyHookOverheadDetected;
     }
     try checkMutantDiffers(label, ir_gen, ir_mutant);
-    std.debug.print("[zero-overhead] PASS ({s}): empty-hook == direct ({d} bytes incl. attrs), +1.0f mutant caught ({d} bytes)\n", .{
-        label,
-        ir_gen.len,
-        ir_mutant.len,
-    });
+    if (!builtin.is_test) {
+        std.debug.print("[zero-overhead] PASS ({s}): empty-hook == direct ({d} bytes incl. attrs), +1.0f mutant caught ({d} bytes)\n", .{
+            label,
+            ir_gen.len,
+            ir_mutant.len,
+        });
+    }
 }
 
 fn mathModeForGraphId(graph_id: []const u8) !fusion.contract.MathMode {

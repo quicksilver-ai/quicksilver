@@ -16,6 +16,7 @@ const BenchRunner = struct {
 
     pub fn beginRow(id: []const u8) !void {
         try ctl.ensureProvenanceVerifiedOnce();
+        ctl.clearDispatchCache();
         h.installRanAtexit();
         if (!mb.init()) return error.SkipZigTest;
         h.printPinsOnce("bench");
@@ -24,7 +25,8 @@ const BenchRunner = struct {
     }
 
     pub fn endRow(id: []const u8) !void {
-        try h.endRowKeys(id);
+        ctl.clearDispatchCache();
+        try h.endBenchRowKeys(id);
         try mb.done();
     }
 

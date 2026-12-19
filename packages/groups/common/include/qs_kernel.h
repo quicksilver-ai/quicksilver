@@ -103,6 +103,7 @@ typedef long               qs_i64;
 #define QS_HW_WARP_SIZE       32u
 #define QS_BLOCK_IDX_X()      (qs_tgid3.x)
 #define QS_BLOCK_IDX_Y()      (qs_tgid3.y)
+#define QS_BLOCK_IDX_Z()      (qs_tgid3.z)
 #define QS_THREAD_IDX_X()     (qs_tid3.x)
 #define QS_THREAD_IDX_Y()     (qs_tid3.y)
 #define QS_THREAD_IDX_FLAT()  (qs_tflat)
@@ -135,7 +136,21 @@ QS_FUNC QS_FORCEINLINE float  qs_fmax(float a, float b) { return metal::fmax(a, 
 QS_FUNC QS_FORCEINLINE bool   qs_isfinite(float x) { return metal::isfinite(x); }
 QS_FUNC QS_FORCEINLINE float  qs_rint_rne(float x) { return metal::rint(x); }
 QS_FUNC QS_FORCEINLINE float  qs_fma(float a, float b, float c) { return metal::fma(a, b, c); }
+// Exact 1.0f / precise::sqrt(x) on Metal and non-Metal.
 QS_FUNC QS_FORCEINLINE float  qs_rsqrt_precise(float x) { return 1.0f / metal::precise::sqrt(x); }
+// Hardware precise reciprocal sqrt: metal::precise::rsqrt(x) on Metal (may differ by <=1 ULP from 1/sqrt(x)); falls back to 1.0f / sqrt(x) elsewhere.
+QS_FUNC QS_FORCEINLINE float  qs_hw_precise_rsqrt_f32(float x) { return metal::precise::rsqrt(x); }
+// Fast hardware transcendentals on Metal (metal::{rsqrt,exp,cos,sin}); precise equivalents on non-Metal.
+QS_FUNC QS_FORCEINLINE float  qs_rsqrt_f32(float x) { return metal::rsqrt(x); }
+QS_FUNC QS_FORCEINLINE float  qs_exp_f32(float x) { return metal::exp(x); }
+QS_FUNC QS_FORCEINLINE float  qs_cos_f32(float x) { return metal::cos(x); }
+QS_FUNC QS_FORCEINLINE float  qs_sin_f32(float x) { return metal::sin(x); }
+QS_FUNC QS_FORCEINLINE float  qs_exp2_precise_f32(float x) { return metal::precise::exp2(x); }
+QS_FUNC QS_FORCEINLINE float  qs_log2_precise_f32(float x) { return metal::precise::log2(x); }
+QS_FUNC QS_FORCEINLINE float  qs_cos_precise_f32(float x) { return metal::precise::cos(x); }
+QS_FUNC QS_FORCEINLINE float  qs_sin_precise_f32(float x) { return metal::precise::sin(x); }
+QS_FUNC QS_FORCEINLINE float  qs_simd_sum_fast(float v) { return metal::simd_sum(v); }
+QS_FUNC QS_FORCEINLINE float  qs_simd_max_fast(float v) { return metal::simd_max(v); }
 
 QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_add_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u32 val) {
     return atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(addr), val, memory_order_relaxed);
@@ -186,6 +201,7 @@ typedef long long          qs_i64;
 #define QS_HW_WARP_SIZE       32u
 #define QS_BLOCK_IDX_X()      ((qs_u32)blockIdx.x)
 #define QS_BLOCK_IDX_Y()      ((qs_u32)blockIdx.y)
+#define QS_BLOCK_IDX_Z()      ((qs_u32)blockIdx.z)
 #define QS_THREAD_IDX_X()     ((qs_u32)threadIdx.x)
 #define QS_THREAD_IDX_Y()     ((qs_u32)threadIdx.y)
 #define QS_BLOCK_DIM_X()      ((qs_u32)blockDim.x)
@@ -229,6 +245,7 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u
 #define QS_HW_WARP_SIZE       32u
 #define QS_BLOCK_IDX_X()      ((qs_u32)__nvvm_read_ptx_sreg_ctaid_x())
 #define QS_BLOCK_IDX_Y()      ((qs_u32)__nvvm_read_ptx_sreg_ctaid_y())
+#define QS_BLOCK_IDX_Z()      ((qs_u32)__nvvm_read_ptx_sreg_ctaid_z())
 #define QS_THREAD_IDX_X()     ((qs_u32)__nvvm_read_ptx_sreg_tid_x())
 #define QS_THREAD_IDX_Y()     ((qs_u32)__nvvm_read_ptx_sreg_tid_y())
 #define QS_BLOCK_DIM_X()      ((qs_u32)__nvvm_read_ptx_sreg_ntid_x())
@@ -302,6 +319,7 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u
 #define QS_HW_WARP_SIZE       ((qs_u32)__builtin_amdgcn_wavefrontsize())
 #define QS_BLOCK_IDX_X()      ((qs_u32)__builtin_amdgcn_workgroup_id_x())
 #define QS_BLOCK_IDX_Y()      ((qs_u32)__builtin_amdgcn_workgroup_id_y())
+#define QS_BLOCK_IDX_Z()      ((qs_u32)__builtin_amdgcn_workgroup_id_z())
 #define QS_THREAD_IDX_X()     ((qs_u32)__builtin_amdgcn_workitem_id_x())
 #define QS_THREAD_IDX_Y()     ((qs_u32)__builtin_amdgcn_workitem_id_y())
 #define QS_BLOCK_DIM_X()      ((qs_u32)__builtin_amdgcn_workgroup_size_x())
@@ -390,6 +408,7 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_atomic_max_u32(QS_GLOBAL_PTR(qs_u32) addr, qs_u
 #define QS_HW_WARP_SIZE       32u
 #define QS_BLOCK_IDX_X()      0u
 #define QS_BLOCK_IDX_Y()      0u
+#define QS_BLOCK_IDX_Z()      0u
 #define QS_THREAD_IDX_X()     0u
 #define QS_THREAD_IDX_Y()     0u
 #define QS_BLOCK_DIM_X()      1u
@@ -454,6 +473,47 @@ QS_FUNC QS_FORCEINLINE float qs_rsqrt_precise(float x) {
     return 1.0f / __builtin_sqrtf(x);
 #endif
 }
+// Hardware precise reciprocal sqrt: metal::precise::rsqrt on Metal, 1.0f / sqrt(x) on non-Metal.
+QS_FUNC QS_FORCEINLINE float qs_hw_precise_rsqrt_f32(float x) { return qs_rsqrt_precise(x); }
+// Fast hardware transcendentals on Metal (metal::{rsqrt,exp,cos,sin}); precise equivalents on non-Metal.
+QS_FUNC QS_FORCEINLINE float qs_rsqrt_f32(float x) { return qs_rsqrt_precise(x); }
+QS_FUNC QS_FORCEINLINE float qs_exp_f32(float x) {
+#if defined(__CUDACC_RTC__)
+    return expf(x);
+#else
+    return __builtin_expf(x);
+#endif
+}
+QS_FUNC QS_FORCEINLINE float qs_cos_f32(float x) {
+#if defined(__CUDACC_RTC__)
+    return cosf(x);
+#else
+    return __builtin_cosf(x);
+#endif
+}
+QS_FUNC QS_FORCEINLINE float qs_sin_f32(float x) {
+#if defined(__CUDACC_RTC__)
+    return sinf(x);
+#else
+    return __builtin_sinf(x);
+#endif
+}
+QS_FUNC QS_FORCEINLINE float qs_exp2_precise_f32(float x) {
+#if defined(__CUDACC_RTC__)
+    return exp2f(x);
+#else
+    return __builtin_exp2f(x);
+#endif
+}
+QS_FUNC QS_FORCEINLINE float qs_log2_precise_f32(float x) {
+#if defined(__CUDACC_RTC__)
+    return log2f(x);
+#else
+    return __builtin_log2f(x);
+#endif
+}
+QS_FUNC QS_FORCEINLINE float qs_cos_precise_f32(float x) { return qs_cos_f32(x); }
+QS_FUNC QS_FORCEINLINE float qs_sin_precise_f32(float x) { return qs_sin_f32(x); }
 
 #endif // __METAL_VERSION__
 
@@ -595,6 +655,28 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_simd_or_u32_wave(qs_u32 v) {
 #endif
 // Broadcasts lane 0 of the current logical warp (sub-group lane 0 in precise mode; HW lane 0 in fast mode).
 #define QS_SIMD_BROADCAST0(v) QS_SHFL_IDX_F32((v), 0u)
+
+#if !defined(__METAL_VERSION__)
+QS_FUNC QS_FORCEINLINE float qs_simd_sum_fast(float v) { return QS_SIMD_SUM(v); }
+QS_FUNC QS_FORCEINLINE float qs_simd_max_fast(float v) { return QS_SIMD_MAX(v); }
+#endif
+
+QS_FUNC QS_FORCEINLINE qs_bf16 qs_bf16_from_f32_hw(float v) {
+#if defined(__METAL_VERSION__)
+    qs_bf16 out;
+    out.bits = as_type<qs_u16>(bfloat(v));
+    return out;
+#else
+    return qs_f32_to_bf16_rne(v);
+#endif
+}
+QS_FUNC QS_FORCEINLINE float qs_f32_from_bf16_hw(qs_bf16 v) {
+#if defined(__METAL_VERSION__)
+    return float(as_type<bfloat>(v.bits));
+#else
+    return qs_bf16_to_f32(v);
+#endif
+}
 
 // Symmetric INT8 RNE quantizer matching #111 / #177 policy (saturate to [-127, 127]).
 QS_FUNC QS_FORCEINLINE qs_i8 qs_round_rne_clamp_i8(float v) {
