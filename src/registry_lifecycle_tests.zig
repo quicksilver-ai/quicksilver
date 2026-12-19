@@ -1779,16 +1779,17 @@ test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while si
 
     const Worker = struct {
         fn run(s: qs.Stream, p: qs.Pipeline, b: *anyopaque) void {
+            const tt = qs.op_contract.mintTestTicket();
             for (0..128) |_| {
                 var cb = qs.CommandBuffer.begin(s, false) catch unreachable;
                 var enc = cb.beginCompute() catch unreachable;
-                enc.setPipeline(p);
+                enc.bindPipeline(tt, p) catch unreachable;
                 for (0..8) |slot| {
                     enc.setBuffer(b, 0, @intCast(slot)) catch unreachable;
                 }
                 enc.setThreadgroupMemory(4096, 0) catch unreachable;
-                enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 }) catch unreachable;
-                enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 }) catch unreachable;
+                enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 }) catch unreachable;
+                enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 }) catch unreachable;
                 enc.end();
                 cb.commitAsync() catch unreachable;
                 _ = cb.wait() catch unreachable;

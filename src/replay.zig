@@ -5,6 +5,7 @@
 //! directly onto an active `Encoder` with zero heap allocations.
 
 const std = @import("std");
+const op_contract = @import("op_contract");
 const qs_metal_c = @import("qs_metal_c");
 const types = @import("types.zig");
 const hal = @import("backend/backend.zig");
@@ -344,6 +345,7 @@ pub const ReplayGraph = struct {
             }
         }
 
+        const replay_ticket = op_contract.mintReplayTicket();
         var last_pso_raw: ?*anyopaque = null;
         for (self.cmds.items, 0..) |cmd, ci| {
             if (cmd.pso.vt != enc.vt) return Error.UnsupportedOperation;
@@ -354,7 +356,7 @@ pub const ReplayGraph = struct {
             };
             if (do_barrier) enc.memoryBarrierBuffers();
             if (last_pso_raw != cmd.pso.raw) {
-                enc.setPipeline(cmd.pso);
+                try enc.bindPipeline(replay_ticket, cmd.pso);
                 last_pso_raw = cmd.pso.raw;
             }
             if (cmd.tgmem_len > 0) {
@@ -456,9 +458,9 @@ pub const ReplayGraph = struct {
                 }
             }
             if (cmd.use_threadgroups) {
-                try enc.dispatchThreadgroups(cmd.grid, cmd.tg);
+                try enc.launchThreadgroups(replay_ticket, cmd.grid, cmd.tg);
             } else {
-                try enc.dispatchThreads(cmd.grid, cmd.tg);
+                try enc.launchThreads(replay_ticket, cmd.grid, cmd.tg);
             }
         }
     }

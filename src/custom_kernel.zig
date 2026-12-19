@@ -4,6 +4,7 @@
 //! bodies to compile and execute directly on Quicksilver's `Encoder` with zero MSL edits.
 
 const std = @import("std");
+const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -21,6 +22,12 @@ pub const PRELUDE_MSL = @embedFile("metal/qs_prelude.h");
 
 /// Matches MLX's `max_constant_array_size = 8` for `constant` vs `device` input address space.
 pub const MAX_CONSTANT_ARRAY_SIZE: usize = 8;
+
+/// Single owner of the `constant` vs `device` input address-space threshold, shared by
+/// variant naming and MSL parameter generation.
+pub fn isConstantInput(t: Tensor) bool {
+    return t.elemCount() < MAX_CONSTANT_ARRAY_SIZE;
+}
 
 pub const TemplateArg = union(enum) {
     int: i32,
@@ -152,7 +159,7 @@ pub fn generateSource(
         nw.print("_{s}", .{in_t.dtype.mslName()}) catch return Error.OutOfMemory;
         if (in_t.ndim == 0) {
             nw.writeAll("s") catch return Error.OutOfMemory;
-        } else if (in_t.elemCount() < MAX_CONSTANT_ARRAY_SIZE) {
+        } else if (isConstantInput(in_t)) {
             nw.writeAll("c") catch return Error.OutOfMemory;
         }
     }
@@ -194,7 +201,7 @@ pub fn generateSource(
     var buf_idx: u32 = 0;
     for (inputs, 0..) |in_t, i| {
         const iname = desc.input_names[i];
-        const loc = if (in_t.elemCount() < MAX_CONSTANT_ARRAY_SIZE) "constant" else "device";
+        const loc = if (isConstantInput(in_t)) "constant" else "device";
         const ref_ch: []const u8 = if (in_t.ndim == 0) "&" else "*";
         pw.print("  const {s} {s}{s} {s} [[buffer({d})]],\n", .{
             loc,
@@ -1328,9 +1335,104 @@ pub fn computeWriteInMaskDesc(desc: KernelDesc) u32 {
     return mask;
 }
 
-/// Fast-path dispatch for a pre-cached `Pipeline` and precomputed `shape_infos` (zero allocations),
-/// binding inputs read-only (`setTensorReadOnly`) unless their bit is set in `write_in_mask`.
-pub fn dispatchPsoRw(
+pub const CustomKernelArg = enum(u8) {
+    output0 = 0,
+};
+
+pub const CustomKernelRoute = enum(u8) {
+    metal = 0,
+};
+
+pub const CustomKernelScalars = struct {
+    inputs: []const Tensor,
+    outputs: []const Tensor,
+    shape_infos: ?[]const ShapeInfo,
+    expected_in_names: ?usize,
+    expected_out_names: ?usize,
+    grid_threads: [3]u32,
+};
+
+pub const CustomKernelDims = struct {
+    slot_count: u32,
+};
+
+fn customKernelDims(
+    _: *const op_contract.Facts(CustomKernelArg),
+    s: CustomKernelScalars,
+) op_contract.Error!op_contract.Need(CustomKernelArg, CustomKernelDims) {
+    if (s.outputs.len == 0) return error.InvalidShape;
+    if (s.expected_in_names) |n_in| {
+        if (s.inputs.len != n_in) return error.InvalidShape;
+    }
+    if (s.expected_out_names) |n_out| {
+        if (s.outputs.len != n_out) return error.InvalidShape;
+    }
+    if (s.shape_infos) |sis| {
+        if (sis.len < s.inputs.len) return error.InvalidShape;
+    }
+    if (s.grid_threads[0] == 0 or s.grid_threads[1] == 0 or s.grid_threads[2] == 0) {
+        return error.InvalidShape;
+    }
+    var slots: u64 = 0;
+    for (s.inputs, 0..) |in_t, i| {
+        _ = try op_contract.computeSpan(in_t.facts());
+        slots += 1;
+        if (s.shape_infos) |sis| {
+            if (in_t.ndim > 0) {
+                if (sis[i].has_shape) slots += 1;
+                if (sis[i].has_strides) slots += 1;
+                if (sis[i].has_ndim) slots += 1;
+            }
+        }
+    }
+    var out0_elems: u64 = 0;
+    for (s.outputs, 0..) |out_t, i| {
+        const sp = try op_contract.computeSpan(out_t.facts());
+        if (i == 0) out0_elems = sp.elems;
+        slots += 1;
+    }
+    if (slots > std.math.maxInt(u32)) return error.InvalidShape;
+    return .{
+        .dims = .{ .slot_count = @intCast(slots) },
+        .elems = .init(.{ .output0 = out0_elems }),
+    };
+}
+
+/// Family-level argument contract for runtime-generated custom Metal kernels (`qs_ck_*`).
+/// Authorizes `op_contract.CUSTOM_KERNEL_FAMILY_NAME`; pipelines compiled from non-`qs_ck_*`
+/// entry points (and default `kernel_id = 0` pipelines) fail closed with `UnvalidatedDispatch`.
+pub const custom_kernel_contract: op_contract.OpContract(
+    CustomKernelArg,
+    CustomKernelRoute,
+    CustomKernelScalars,
+    CustomKernelDims,
+) = .{
+    .args = .init(.{
+        .output0 = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.any,
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .strided }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal = &.{op_contract.CUSTOM_KERNEL_FAMILY_NAME},
+    }),
+    .dims = customKernelDims,
+};
+
+fn customKernelRoute(dev: Device) Error!CustomKernelRoute {
+    return switch (dev.vt.kind) {
+        .metal => .metal,
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+fn dispatchPsoRwMetal(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -1342,7 +1444,13 @@ pub fn dispatchPsoRw(
     tg_threads: [3]u32,
     init_value: ?f32,
     write_in_mask: u32,
+    v: op_contract.Validated(CustomKernelRoute, CustomKernelDims),
 ) Error!void {
+    if (v.dims.slot_count > types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
+    const ticket = v.ticket();
+    // Verify family kernel ID before any optional fillAny dispatches so a non-family pipeline
+    // is refused with zero backend calls even when `init_value != null`.
+    op_contract.checkBind(ticket, pso.kernel_id) catch return Error.UnvalidatedDispatch;
     if (init_value) |iv| {
         for (outputs) |out_t| {
             try ops_mod.fillAny(dev, cache, enc, out_t, iv);
@@ -1352,7 +1460,7 @@ pub fn dispatchPsoRw(
         // inserting only the local fill -> kernel edge instead of a full-graph fence.
         if (enc.recorder == null) enc.memoryBarrierBuffers();
     }
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     var slot: u32 = 0;
     for (inputs, 0..) |in_t, i| {
         const is_in_write = (i >= 31) or (((write_in_mask >> @as(u5, @intCast(i))) & 1) != 0);
@@ -1382,7 +1490,53 @@ pub fn dispatchPsoRw(
         try enc.setTensor(out_t, slot);
         slot += 1;
     }
-    try enc.dispatchThreads(grid_threads, tg_threads);
+    try enc.launchThreads(ticket, grid_threads, tg_threads);
+}
+
+/// Fast-path dispatch for a pre-cached `Pipeline` and precomputed `shape_infos` (zero allocations),
+/// binding inputs read-only (`setTensorReadOnly`) unless their bit is set in `write_in_mask`.
+pub fn dispatchPsoRw(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    pso: Pipeline,
+    shape_infos: []const ShapeInfo,
+    inputs: []const Tensor,
+    outputs: []const Tensor,
+    grid_threads: [3]u32,
+    tg_threads: [3]u32,
+    init_value: ?f32,
+    write_in_mask: u32,
+) Error!void {
+    const r = try customKernelRoute(dev);
+    const facts: op_contract.Facts(CustomKernelArg) = .init(.{
+        .output0 = if (outputs.len > 0) outputs[0].facts() else null,
+    });
+    const scalars: CustomKernelScalars = .{
+        .inputs = inputs,
+        .outputs = outputs,
+        .shape_infos = shape_infos,
+        .expected_in_names = null,
+        .expected_out_names = null,
+        .grid_threads = grid_threads,
+    };
+    const v = try op_contract.validate(&custom_kernel_contract, r, &facts, scalars);
+    switch (v.route) {
+        .metal => try dispatchPsoRwMetal(
+            dev,
+            cache,
+            enc,
+            pso,
+            shape_infos,
+            inputs,
+            outputs,
+            grid_threads,
+            tg_threads,
+            init_value,
+            write_in_mask,
+            v,
+        ),
+    }
 }
 
 /// Fast-path dispatch for a pre-cached `Pipeline` and precomputed `shape_infos` (zero allocations).
@@ -1415,6 +1569,41 @@ pub fn dispatchPso(
     );
 }
 
+fn dispatchWithInitMetal(
+    allocator: std.mem.Allocator,
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    desc: KernelDesc,
+    inputs: []const Tensor,
+    outputs: []const Tensor,
+    template_args: []const TemplateBinding,
+    grid_threads: [3]u32,
+    tg_threads: [3]u32,
+    init_value: ?f32,
+    v: op_contract.Validated(CustomKernelRoute, CustomKernelDims),
+) Error!void {
+    var gen = try generateSource(allocator, desc, inputs, outputs, template_args);
+    defer gen.deinit(allocator);
+
+    const pso: Pipeline = try cache.getOrCompile(dev, gen.source, gen.fn_name_z, desc.math_mode);
+    const write_in_mask = computeWriteInMaskDesc(desc);
+    return dispatchPsoRwMetal(
+        dev,
+        cache,
+        enc,
+        pso,
+        gen.shape_infos,
+        inputs,
+        outputs,
+        grid_threads,
+        tg_threads,
+        init_value,
+        write_in_mask,
+        v,
+    );
+}
+
 /// Compile (with caching) and encode a `KernelDesc` directly onto `enc`, optionally
 /// pre-filling outputs with `init_value` (matches MLX `set_init_value(c, val)`).
 pub fn dispatchWithInit(
@@ -1430,24 +1619,35 @@ pub fn dispatchWithInit(
     tg_threads: [3]u32,
     init_value: ?f32,
 ) Error!void {
-    var gen = try generateSource(allocator, desc, inputs, outputs, template_args);
-    defer gen.deinit(allocator);
-
-    const pso: Pipeline = try cache.getOrCompile(dev, gen.source, gen.fn_name_z, desc.math_mode);
-    const write_in_mask = computeWriteInMaskDesc(desc);
-    return dispatchPsoRw(
-        dev,
-        cache,
-        enc,
-        pso,
-        gen.shape_infos,
-        inputs,
-        outputs,
-        grid_threads,
-        tg_threads,
-        init_value,
-        write_in_mask,
-    );
+    const r = try customKernelRoute(dev);
+    const facts: op_contract.Facts(CustomKernelArg) = .init(.{
+        .output0 = if (outputs.len > 0) outputs[0].facts() else null,
+    });
+    const scalars: CustomKernelScalars = .{
+        .inputs = inputs,
+        .outputs = outputs,
+        .shape_infos = null,
+        .expected_in_names = desc.input_names.len,
+        .expected_out_names = desc.output_names.len,
+        .grid_threads = grid_threads,
+    };
+    const v = try op_contract.validate(&custom_kernel_contract, r, &facts, scalars);
+    switch (v.route) {
+        .metal => try dispatchWithInitMetal(
+            allocator,
+            dev,
+            cache,
+            enc,
+            desc,
+            inputs,
+            outputs,
+            template_args,
+            grid_threads,
+            tg_threads,
+            init_value,
+            v,
+        ),
+    }
 }
 
 pub fn dispatch(
@@ -1568,4 +1768,30 @@ test "computeWriteInMaskDesc eliminates false positives while catching real in-p
         .output_names = &.{"out"},
         .source = "const int do_inplace = 1; out[0] = buf[0];",
     }));
+}
+
+test "isConstantInput boundary agrees between generated variant name and MSL address space" {
+    const a = std.testing.allocator;
+    const scalar_t = try Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{}, .float32);
+    const small_t = try Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{MAX_CONSTANT_ARRAY_SIZE - 1}, .float32);
+    const exact_t = try Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{MAX_CONSTANT_ARRAY_SIZE}, .float32);
+    const out_t = try Tensor.initContiguous(@ptrFromInt(0x20000), 0, null, &.{16}, .float32);
+
+    try std.testing.expect(isConstantInput(scalar_t));
+    try std.testing.expect(isConstantInput(small_t));
+    try std.testing.expect(!isConstantInput(exact_t));
+
+    const desc: KernelDesc = .{
+        .name = "const_thresh",
+        .input_names = &.{ "sc", "sm", "ex" },
+        .output_names = &.{"y"},
+        .source = "y[0] = sc + sm[0] + ex[0];",
+    };
+    var gen = try generateSource(a, desc, &.{ scalar_t, small_t, exact_t }, &.{out_t}, &.{});
+    defer gen.deinit(a);
+
+    try std.testing.expectEqualStrings("qs_ck_const_thresh_floats_floatc_float_float", gen.fn_name_z);
+    try std.testing.expect(std.mem.indexOf(u8, gen.source, "const constant float& sc [[buffer(0)]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gen.source, "const constant float* sm [[buffer(1)]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gen.source, "const device float* ex [[buffer(2)]]") != null);
 }

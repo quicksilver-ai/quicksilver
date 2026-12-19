@@ -278,6 +278,139 @@ pub fn rmsNormResidual(
     }
 }
 
+pub const MetalOnlyRoute = enum(u8) {
+    metal = 0,
+};
+
+fn metalOnlyRoute(dev: Device) Error!MetalOnlyRoute {
+    return switch (dev.vt.kind) {
+        .metal => .metal,
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+pub const GateUpKind = enum(u32) {
+    swiglu = 0,
+    geglu = 1,
+};
+
+pub const FusedGateUpArg = enum(u8) {
+    gate_up = 0,
+    out = 1,
+};
+
+pub const FusedGateUpRoute = enum(u8) {
+    metal = 0,
+    cuda = 1,
+};
+
+pub const FusedGateUpDims = struct {
+    M: u32,
+    I: u32,
+};
+
+fn fusedGateUpDims(
+    facts: *const op_contract.Facts(FusedGateUpArg),
+    route: FusedGateUpRoute,
+) op_contract.Error!op_contract.Need(FusedGateUpArg, FusedGateUpDims) {
+    const gf = facts.get(.gate_up) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+    const two_i = try op_contract.checkedPosDimU32(gf.shape[gf.ndim - 1]);
+    if ((two_i & 1) != 0) return error.InvalidShape;
+    const I = two_i >> 1;
+    const total_in = try op_contract.checkedElemCount(gf);
+    const M_u64 = total_in / two_i;
+    if (M_u64 > op_contract.index_limit) return error.InvalidShape;
+    const expected_out = try op_contract.checkedMulU64(M_u64, I);
+    if (route == .cuda) {
+        const last = gf.ndim - 1;
+        if (of.ndim != gf.ndim or of.shape[last] != @as(i32, @intCast(I)) or
+            !std.mem.eql(i32, gf.shape[0..last], of.shape[0..last]))
+        {
+            return error.InvalidShape;
+        }
+        if (!op_contract.isByteOffsetAligned(gf, 2) or !op_contract.isByteOffsetAligned(of, 2)) {
+            return error.InvalidShape;
+        }
+    }
+    return .{
+        .dims = .{ .M = @intCast(M_u64), .I = I },
+        .elems = .init(.{
+            .gate_up = total_in,
+            .out = expected_out,
+        }),
+    };
+}
+
+pub const fused_gate_up_contract: op_contract.OpContract(
+    FusedGateUpArg,
+    FusedGateUpRoute,
+    FusedGateUpRoute,
+    FusedGateUpDims,
+) = .{
+    .args = .init(.{
+        .gate_up = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.at_least_1,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous, .cuda = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.at_least_1,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(FusedGateUpArg.gate_up),
+            .layout = .init(.{ .metal = .row_contiguous, .cuda = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal = &.{gate_up_entry},
+        .cuda = &.{gate_up_entry},
+    }),
+    .dims = fusedGateUpDims,
+};
+
+fn fusedGateUpRoute(dev: Device) Error!FusedGateUpRoute {
+    return switch (dev.vt.kind) {
+        .metal => .metal,
+        .cuda => .cuda,
+        .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+fn dispatchFusedGateUpImpl(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    gate_up: Tensor,
+    out: Tensor,
+    kind: GateUpKind,
+    v: op_contract.Validated(FusedGateUpRoute, FusedGateUpDims),
+) Error!void {
+    if (v.dims.M == 0) return;
+    if (v.route == .cuda) {
+        comptime std.debug.assert(@sizeOf(QsGateUpParams) == 16);
+        // The shared dispatch maps flattened rows to CUDA grid.y.
+        if (v.dims.M > 65535) return Error.UnsupportedOperation;
+        if (gate_up.mtl_buf == null or out.mtl_buf == null) return Error.UnsupportedOperation;
+    }
+    const params: QsGateUpParams = .{ .M = v.dims.M, .I = v.dims.I, .mode = @backingInt(kind) };
+    const pso = try getLlmPso(dev, cache, fused_gate_up_contract.kernels.get(v.route)[0]);
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(gate_up, 0);
+    try enc.setTensor(out, 1);
+    try enc.setValue(QsGateUpParams, &params, 2);
+    try enc.launchThreads(ticket, .{ v.dims.I, v.dims.M, 1 }, .{ @min(v.dims.I, 256), 1, 1 });
+}
+
 /// Fused split Gate+Up activation (`gate_up [..., 2*I]` -> `out [..., I]`).
 pub fn fusedGateUp(
     dev: Device,
@@ -285,42 +418,17 @@ pub fn fusedGateUp(
     enc: *Encoder,
     gate_up: Tensor,
     out: Tensor,
-    kind: enum(u32) { swiglu = 0, geglu = 1 },
+    kind: GateUpKind,
 ) Error!void {
-    if (gate_up.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
-    if (gate_up.ndim == 0 or out.ndim == 0 or !gate_up.isRowContiguous() or !out.isRowContiguous()) return Error.InvalidShape;
-    const two_i: u32 = @intCast(gate_up.shape[gate_up.ndim - 1]);
-    if (two_i == 0 or (two_i & 1) != 0) return Error.InvalidShape;
-    const I = two_i >> 1;
-    if (dev.vt.kind == .cuda) {
-        comptime std.debug.assert(@sizeOf(QsGateUpParams) == 16);
-        const last = gate_up.ndim - 1;
-        if (out.ndim != gate_up.ndim or out.shape[last] != I or
-            !std.mem.eql(i32, gate_up.shape[0..last], out.shape[0..last])) return Error.InvalidShape;
-        if (gate_up.elemCount() == 0) return;
-        // The shared dispatch maps flattened rows to CUDA grid.y.
-        if (gate_up.elemCount() / two_i > 65535) return Error.UnsupportedOperation;
-        for ([_]Tensor{ gate_up, out }) |t| {
-            if (t.mtl_buf == null) return Error.UnsupportedOperation;
-            if (t.byte_offset % 2 != 0) return Error.InvalidShape;
-        }
-        // Compact output can overwrite another block's unread gate or up values.
-        if (gate_up.mtl_buf == out.mtl_buf and
-            gate_up.byte_offset < out.byte_offset +| out.nbytes() and
-            out.byte_offset < gate_up.byte_offset +| gate_up.nbytes()) return Error.UnsupportedOperation;
+    const r = try fusedGateUpRoute(dev);
+    const facts: op_contract.Facts(FusedGateUpArg) = .init(.{
+        .gate_up = gate_up.facts(),
+        .out = out.facts(),
+    });
+    const v = try op_contract.validate(&fused_gate_up_contract, r, &facts, r);
+    switch (v.route) {
+        .metal, .cuda => try dispatchFusedGateUpImpl(dev, cache, enc, gate_up, out, kind, v),
     }
-    const M: u32 = @intCast(gate_up.elemCount() / two_i);
-    if (M == 0) return;
-    const expected_out = std.math.mul(usize, @as(usize, M), @as(usize, I)) catch return Error.InvalidShape;
-    if (out.elemCount() < expected_out) return Error.InvalidShape;
-
-    const params: QsGateUpParams = .{ .M = M, .I = I, .mode = @backingInt(kind) };
-    const pso = try getLlmPso(dev, cache, gate_up_entry);
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(gate_up, 0);
-    try enc.setTensor(out, 1);
-    try enc.setValue(QsGateUpParams, &params, 2);
-    try enc.dispatchThreads(.{ I, M, 1 }, .{ @min(I, 256), 1, 1 });
 }
 
 pub fn fusedSwiglu(dev: Device, cache: *PipelineCache, enc: *Encoder, gate_up: Tensor, out: Tensor) Error!void {
@@ -342,6 +450,214 @@ pub const RopeConfig = struct {
     eps: f32 = 1e-6,
 };
 
+pub const RopePagedKvArg = enum(u8) {
+    qkv = 0,
+    q_norm_w = 1,
+    k_norm_w = 2,
+    positions = 3,
+    slot_mapping = 4,
+    q_out = 5,
+    k_cache = 6,
+    v_cache = 7,
+};
+
+pub const RopePagedKvDims = struct {
+    M: u32,
+    total_slots: u32,
+    has_norm: bool,
+};
+
+fn ropePagedKvDims(
+    facts: *const op_contract.Facts(RopePagedKvArg),
+    cfg: RopeConfig,
+) op_contract.Error!op_contract.Need(RopePagedKvArg, RopePagedKvDims) {
+    if (cfg.hq == 0 or cfg.hkv == 0 or cfg.head_dim == 0 or cfg.head_dim > 256 or
+        cfg.rope_dims > cfg.head_dim or (cfg.rope_dims & 1) != 0 or
+        !std.math.isFinite(cfg.rope_theta) or cfg.rope_theta <= 0.0 or
+        !std.math.isFinite(cfg.pos_scale) or !std.math.isFinite(cfg.eps))
+    {
+        return error.InvalidShape;
+    }
+    const qnw = facts.get(.q_norm_w);
+    const knw = facts.get(.k_norm_w);
+    if ((qnw == null) != (knw == null)) return error.InvalidShape;
+    const has_norm = (qnw != null);
+
+    const pos_f = facts.get(.positions) orelse return error.InvalidShape;
+    const kc_f = facts.get(.k_cache) orelse return error.InvalidShape;
+    const vc_f = facts.get(.v_cache) orelse return error.InvalidShape;
+    const M_u64 = try op_contract.checkedElemCount(pos_f);
+
+    const two_hkv = try op_contract.checkedMulU64(2, cfg.hkv);
+    const total_heads = try op_contract.checkedAddU64(cfg.hq, two_hkv);
+    const qkv_row = try op_contract.checkedMulU64(total_heads, cfg.head_dim);
+    const need_qkv = try op_contract.checkedMulU64(M_u64, qkv_row);
+    const q_row = try op_contract.checkedMulU64(cfg.hq, cfg.head_dim);
+    const need_q = try op_contract.checkedMulU64(M_u64, q_row);
+
+    const slot_stride = try op_contract.checkedMulU64(cfg.hkv, cfg.head_dim);
+    const k_slots = (try op_contract.checkedElemCount(kc_f)) / slot_stride;
+    const v_slots = (try op_contract.checkedElemCount(vc_f)) / slot_stride;
+    const total_slots_u64 = @min(k_slots, v_slots);
+    if (total_slots_u64 > op_contract.index_limit) return error.InvalidShape;
+
+    return .{
+        .dims = .{
+            .M = @intCast(M_u64),
+            .total_slots = @intCast(total_slots_u64),
+            .has_norm = has_norm,
+        },
+        .elems = .init(.{
+            .qkv = need_qkv,
+            .q_norm_w = cfg.head_dim,
+            .k_norm_w = cfg.head_dim,
+            .positions = M_u64,
+            .slot_mapping = M_u64,
+            .q_out = need_q,
+            .k_cache = 0,
+            .v_cache = 0,
+        }),
+    };
+}
+
+pub const rope_paged_kv_contract: op_contract.OpContract(
+    RopePagedKvArg,
+    MetalOnlyRoute,
+    RopeConfig,
+    RopePagedKvDims,
+) = .{
+    .args = .init(.{
+        .qkv = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .q_norm_w = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .k_norm_w = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .positions = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.int32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .slot_mapping = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.int32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .q_out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .k_cache = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.range(3, op_contract.MAX_DIMS),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .v_cache = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.range(3, op_contract.MAX_DIMS),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal = &.{"qs_llm_rope_paged_kv_bf16"},
+    }),
+    .dims = ropePagedKvDims,
+};
+
+fn dispatchRopePagedKvMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    qkv: Tensor,
+    q_norm_w: ?Tensor,
+    k_norm_w: ?Tensor,
+    positions: Tensor,
+    slot_mapping: Tensor,
+    q_out: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    cfg: RopeConfig,
+    v: op_contract.Validated(MetalOnlyRoute, RopePagedKvDims),
+) Error!void {
+    if (v.dims.M == 0) return;
+    const params: QsRopeKvParams = .{
+        .M = v.dims.M,
+        .HQ = cfg.hq,
+        .HKV = cfg.hkv,
+        .D = cfg.head_dim,
+        .rope_dims = cfg.rope_dims,
+        .traditional = if (cfg.traditional) 1 else 0,
+        .has_qk_norm = if (v.dims.has_norm) 1 else 0,
+        .total_slots = v.dims.total_slots,
+        .eps = cfg.eps,
+        .log_theta = @floatCast(@log(cfg.rope_theta)),
+        .pos_scale = cfg.pos_scale,
+    };
+    const pso = try getLlmPso(dev, cache, rope_paged_kv_contract.kernels.get(v.route)[0]);
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensor(qkv, 0);
+    try enc.setTensor(q_norm_w orelse qkv, 1);
+    try enc.setTensor(k_norm_w orelse qkv, 2);
+    try enc.setTensor(positions, 3);
+    try enc.setTensor(slot_mapping, 4);
+    try enc.setTensor(q_out, 5);
+    try enc.setTensor(k_cache, 6);
+    try enc.setTensor(v_cache, 7);
+    try enc.setValue(QsRopeKvParams, &params, 8);
+    try enc.launchThreadgroups(ticket, .{ cfg.hq + cfg.hkv, v.dims.M, 1 }, .{ 32, 1, 1 });
+}
+
 /// Fused QK-RMSNorm + RoPE + in-place Paged KV Cache append (`qkv [M, (HQ+2*HKV)*D]` -> `q_out [M, HQ, D]`, updates `k_cache`, `v_cache`).
 pub fn ropePagedKvAppend(
     dev: Device,
@@ -357,61 +673,21 @@ pub fn ropePagedKvAppend(
     v_cache: Tensor,
     cfg: RopeConfig,
 ) Error!void {
-    if (qkv.dtype != .bfloat16 or q_out.dtype != .bfloat16 or k_cache.dtype != .bfloat16 or v_cache.dtype != .bfloat16) {
-        return Error.InvalidDType;
+    const r = try metalOnlyRoute(dev);
+    const facts: op_contract.Facts(RopePagedKvArg) = .init(.{
+        .qkv = qkv.facts(),
+        .q_norm_w = if (q_norm_w) |t| t.facts() else null,
+        .k_norm_w = if (k_norm_w) |t| t.facts() else null,
+        .positions = positions.facts(),
+        .slot_mapping = slot_mapping.facts(),
+        .q_out = q_out.facts(),
+        .k_cache = k_cache.facts(),
+        .v_cache = v_cache.facts(),
+    });
+    const v = try op_contract.validate(&rope_paged_kv_contract, r, &facts, cfg);
+    switch (v.route) {
+        .metal => try dispatchRopePagedKvMetal(dev, cache, enc, qkv, q_norm_w, k_norm_w, positions, slot_mapping, q_out, k_cache, v_cache, cfg, v),
     }
-    if (positions.dtype != .int32 or slot_mapping.dtype != .int32) return Error.InvalidDType;
-    if (!qkv.isRowContiguous() or !q_out.isRowContiguous() or !k_cache.isRowContiguous() or !v_cache.isRowContiguous()) {
-        return Error.InvalidShape;
-    }
-    if (cfg.hq == 0 or cfg.hkv == 0 or cfg.head_dim == 0 or cfg.head_dim > 256 or
-        cfg.rope_dims > cfg.head_dim or (cfg.rope_dims & 1) != 0 or cfg.rope_theta <= 0.0)
-    {
-        return Error.InvalidShape;
-    }
-    if ((q_norm_w == null) != (k_norm_w == null)) return Error.InvalidShape;
-    const has_norm: bool = (q_norm_w != null and k_norm_w != null);
-    if (has_norm) {
-        if (q_norm_w.?.dtype != .bfloat16 or k_norm_w.?.dtype != .bfloat16) return Error.InvalidDType;
-        if (q_norm_w.?.elemCount() < cfg.head_dim or k_norm_w.?.elemCount() < cfg.head_dim) return Error.InvalidShape;
-    }
-    const M: u32 = std.math.cast(u32, positions.elemCount()) orelse return Error.InvalidShape;
-    if (M == 0) return;
-    if (slot_mapping.elemCount() < M) return Error.InvalidShape;
-    const need_qkv = @as(usize, M) * @as(usize, cfg.hq + 2 * cfg.hkv) * @as(usize, cfg.head_dim);
-    const need_q = @as(usize, M) * @as(usize, cfg.hq) * @as(usize, cfg.head_dim);
-    if (qkv.elemCount() < need_qkv or q_out.elemCount() < need_q) return Error.InvalidShape;
-    if (k_cache.ndim < 3 or v_cache.ndim < 3) return Error.InvalidShape;
-    const slot_stride = @as(usize, cfg.hkv) * @as(usize, cfg.head_dim);
-    const k_slots = k_cache.elemCount() / slot_stride;
-    const v_slots = v_cache.elemCount() / slot_stride;
-    const total_slots: u32 = std.math.cast(u32, @min(k_slots, v_slots)) orelse return Error.InvalidShape;
-
-    const params: QsRopeKvParams = .{
-        .M = M,
-        .HQ = cfg.hq,
-        .HKV = cfg.hkv,
-        .D = cfg.head_dim,
-        .rope_dims = cfg.rope_dims,
-        .traditional = if (cfg.traditional) 1 else 0,
-        .has_qk_norm = if (has_norm) 1 else 0,
-        .total_slots = total_slots,
-        .eps = cfg.eps,
-        .log_theta = @floatCast(@log(cfg.rope_theta)),
-        .pos_scale = cfg.pos_scale,
-    };
-    const pso = try getLlmPso(dev, cache, "qs_llm_rope_paged_kv_bf16");
-    enc.setPipeline(pso);
-    try enc.setTensor(qkv, 0);
-    try enc.setTensor(q_norm_w orelse qkv, 1);
-    try enc.setTensor(k_norm_w orelse qkv, 2);
-    try enc.setTensor(positions, 3);
-    try enc.setTensor(slot_mapping, 4);
-    try enc.setTensor(q_out, 5);
-    try enc.setTensor(k_cache, 6);
-    try enc.setTensor(v_cache, 7);
-    try enc.setValue(QsRopeKvParams, &params, 8);
-    try enc.dispatchThreadgroups(.{ cfg.hq + cfg.hkv, M, 1 }, .{ 32, 1, 1 });
 }
 
 pub const PagedAttnConfig = struct {
@@ -421,6 +697,192 @@ pub const PagedAttnConfig = struct {
     window_size: u32 = 0,
     softcap: f32 = 0.0,
 };
+
+pub const PagedGqaAttnArg = enum(u8) {
+    q = 0,
+    k_cache = 1,
+    v_cache = 2,
+    block_tables = 3,
+    seq_lens = 4,
+    out = 5,
+};
+
+pub const PagedGqaAttnDims = struct {
+    B: u32,
+    SQ: u32,
+    HQ: u32,
+    HKV: u32,
+    D: u32,
+    num_pages: u32,
+    max_pages: u32,
+};
+
+fn pagedGqaAttnDims(
+    facts: *const op_contract.Facts(PagedGqaAttnArg),
+    cfg: PagedAttnConfig,
+) op_contract.Error!op_contract.Need(PagedGqaAttnArg, PagedGqaAttnDims) {
+    if (cfg.page_size == 0 or !std.math.isFinite(cfg.scale) or !std.math.isFinite(cfg.softcap) or cfg.softcap < 0.0) {
+        return error.InvalidShape;
+    }
+    const qf = facts.get(.q) orelse return error.InvalidShape;
+    const kcf = facts.get(.k_cache) orelse return error.InvalidShape;
+    const vcf = facts.get(.v_cache) orelse return error.InvalidShape;
+    const btf = facts.get(.block_tables) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+
+    const B = try op_contract.checkedDimU32(qf.shape[0]);
+    const SQ = try op_contract.checkedDimU32(qf.shape[1]);
+    const HQ = try op_contract.checkedPosDimU32(qf.shape[2]);
+    const D = try op_contract.checkedPosDimU32(qf.shape[3]);
+    const num_pages = try op_contract.checkedDimU32(kcf.shape[0]);
+    const HKV = try op_contract.checkedPosDimU32(kcf.shape[2]);
+    const max_pages = try op_contract.checkedDimU32(btf.shape[1]);
+
+    if (D > 256 or (HQ % HKV) != 0) return error.InvalidShape;
+    if (kcf.shape[1] != @as(i32, @intCast(cfg.page_size)) or kcf.shape[3] != qf.shape[3]) return error.InvalidShape;
+    if (!std.mem.eql(i32, kcf.shape[0..4], vcf.shape[0..4])) return error.InvalidShape;
+    if (!std.mem.eql(i32, qf.shape[0..4], of.shape[0..4])) return error.InvalidShape;
+    if (btf.shape[0] < qf.shape[0]) return error.InvalidShape;
+
+    const q_elems = try op_contract.checkedElemCount(qf);
+    const kc_elems = try op_contract.checkedElemCount(kcf);
+    const bt_elems = try op_contract.checkedMulU64(B, max_pages);
+
+    return .{
+        .dims = .{
+            .B = B,
+            .SQ = SQ,
+            .HQ = HQ,
+            .HKV = HKV,
+            .D = D,
+            .num_pages = num_pages,
+            .max_pages = max_pages,
+        },
+        .elems = .init(.{
+            .q = q_elems,
+            .k_cache = kc_elems,
+            .v_cache = kc_elems,
+            .block_tables = bt_elems,
+            .seq_lens = B,
+            .out = q_elems,
+        }),
+    };
+}
+
+pub const paged_gqa_attn_contract: op_contract.OpContract(
+    PagedGqaAttnArg,
+    MetalOnlyRoute,
+    PagedAttnConfig,
+    PagedGqaAttnDims,
+) = .{
+    .args = .init(.{
+        .q = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .k_cache = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .v_cache = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .block_tables = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(2),
+            .dtypes = op_contract.DTypeSet.only(.int32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .seq_lens = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.int32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal = &.{"qs_llm_paged_gqa_attn_bf16"},
+    }),
+    .dims = pagedGqaAttnDims,
+};
+
+fn dispatchPagedGqaAttnMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    block_tables: Tensor,
+    seq_lens: Tensor,
+    out: Tensor,
+    cfg: PagedAttnConfig,
+    v: op_contract.Validated(MetalOnlyRoute, PagedGqaAttnDims),
+) Error!void {
+    if (v.dims.B == 0 or v.dims.SQ == 0) return;
+    const params: QsPagedAttnParams = .{
+        .B = v.dims.B,
+        .SQ = v.dims.SQ,
+        .HQ = v.dims.HQ,
+        .HKV = v.dims.HKV,
+        .D = v.dims.D,
+        .page_size = cfg.page_size,
+        .max_pages = v.dims.max_pages,
+        .is_causal = if (cfg.is_causal) 1 else 0,
+        .window_size = cfg.window_size,
+        .scale = cfg.scale,
+        .softcap = cfg.softcap,
+        .num_pages = v.dims.num_pages,
+    };
+    const pso = try getLlmPso(dev, cache, paged_gqa_attn_contract.kernels.get(v.route)[0]);
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensor(q, 0);
+    try enc.setTensor(k_cache, 1);
+    try enc.setTensor(v_cache, 2);
+    try enc.setTensor(block_tables, 3);
+    try enc.setTensor(seq_lens, 4);
+    try enc.setTensor(out, 5);
+    try enc.setValue(QsPagedAttnParams, &params, 6);
+    try enc.launchThreadgroups(ticket, .{ v.dims.SQ, v.dims.HQ, v.dims.B }, .{ 32, 1, 1 });
+}
 
 /// Deterministic Paged GQA FlashAttention (`Q [B, SQ, HQ, D]`, paged `k_cache`/`v_cache` -> `O [B, SQ, HQ, D]`).
 pub fn pagedGqaAttention(
@@ -435,53 +897,19 @@ pub fn pagedGqaAttention(
     out: Tensor,
     cfg: PagedAttnConfig,
 ) Error!void {
-    if (q.dtype != .bfloat16 or k_cache.dtype != .bfloat16 or v_cache.dtype != .bfloat16 or out.dtype != .bfloat16) {
-        return Error.InvalidDType;
+    const r = try metalOnlyRoute(dev);
+    const facts: op_contract.Facts(PagedGqaAttnArg) = .init(.{
+        .q = q.facts(),
+        .k_cache = k_cache.facts(),
+        .v_cache = v_cache.facts(),
+        .block_tables = block_tables.facts(),
+        .seq_lens = seq_lens.facts(),
+        .out = out.facts(),
+    });
+    const v = try op_contract.validate(&paged_gqa_attn_contract, r, &facts, cfg);
+    switch (v.route) {
+        .metal => try dispatchPagedGqaAttnMetal(dev, cache, enc, q, k_cache, v_cache, block_tables, seq_lens, out, cfg, v),
     }
-    if (block_tables.dtype != .int32 or seq_lens.dtype != .int32) return Error.InvalidDType;
-    if (q.ndim != 4 or out.ndim != 4 or block_tables.ndim != 2 or k_cache.ndim != 4 or v_cache.ndim != 4) return Error.InvalidShape;
-    if (!q.isRowContiguous() or !k_cache.isRowContiguous() or !v_cache.isRowContiguous() or !out.isRowContiguous()) {
-        return Error.InvalidShape;
-    }
-
-    const B: u32 = @intCast(q.shape[0]);
-    const SQ: u32 = @intCast(q.shape[1]);
-    const HQ: u32 = @intCast(q.shape[2]);
-    const D: u32 = @intCast(q.shape[3]);
-    const num_pages: u32 = @intCast(k_cache.shape[0]);
-    const HKV: u32 = @intCast(k_cache.shape[2]);
-    const max_pages: u32 = @intCast(block_tables.shape[1]);
-    if (D == 0 or D > 256 or HQ == 0 or HKV == 0 or (HQ % HKV) != 0 or cfg.page_size == 0) return Error.InvalidShape;
-    if (k_cache.shape[1] != @as(i32, @intCast(cfg.page_size)) or k_cache.shape[3] != q.shape[3]) return Error.InvalidShape;
-    if (!std.mem.eql(i32, k_cache.shape[0..4], v_cache.shape[0..4])) return Error.InvalidShape;
-    if (!std.mem.eql(i32, q.shape[0..4], out.shape[0..4])) return Error.InvalidShape;
-    if (block_tables.shape[0] < q.shape[0] or seq_lens.elemCount() < B) return Error.InvalidShape;
-    if (B == 0 or SQ == 0) return;
-
-    const params: QsPagedAttnParams = .{
-        .B = B,
-        .SQ = SQ,
-        .HQ = HQ,
-        .HKV = HKV,
-        .D = D,
-        .page_size = cfg.page_size,
-        .max_pages = max_pages,
-        .is_causal = if (cfg.is_causal) 1 else 0,
-        .window_size = cfg.window_size,
-        .scale = cfg.scale,
-        .softcap = cfg.softcap,
-        .num_pages = num_pages,
-    };
-    const pso = try getLlmPso(dev, cache, "qs_llm_paged_gqa_attn_bf16");
-    enc.setPipeline(pso);
-    try enc.setTensor(q, 0);
-    try enc.setTensor(k_cache, 1);
-    try enc.setTensor(v_cache, 2);
-    try enc.setTensor(block_tables, 3);
-    try enc.setTensor(seq_lens, 4);
-    try enc.setTensor(out, 5);
-    try enc.setValue(QsPagedAttnParams, &params, 6);
-    try enc.dispatchThreadgroups(.{ SQ, HQ, B }, .{ 32, 1, 1 });
 }
 
 pub const MoeRouteConfig = struct {
@@ -490,6 +918,145 @@ pub const MoeRouteConfig = struct {
     renorm: bool = true,
     route_scale: f32 = 1.0,
 };
+
+pub const MoeRouteTopKArg = enum(u8) {
+    logits = 0,
+    bias = 1,
+    out_ids = 2,
+    out_weights = 3,
+};
+
+pub const MoeRouteTopKRoute = enum(u8) {
+    metal_f32 = 0,
+    metal_bf16 = 1,
+};
+
+pub const MoeRouteTopKDims = struct {
+    M: u32,
+    E: u32,
+};
+
+fn moeRouteTopKDims(
+    facts: *const op_contract.Facts(MoeRouteTopKArg),
+    cfg: MoeRouteConfig,
+) op_contract.Error!op_contract.Need(MoeRouteTopKArg, MoeRouteTopKDims) {
+    const lf = facts.get(.logits) orelse return error.InvalidShape;
+    const owf = facts.get(.out_weights) orelse return error.InvalidShape;
+    if (owf.dtype == .bfloat16 and cfg.use_sigmoid) return error.InvalidDType;
+
+    const M = try op_contract.checkedDimU32(lf.shape[0]);
+    const E = try op_contract.checkedPosDimU32(lf.shape[1]);
+    if (E > 512 or cfg.top_k == 0 or cfg.top_k > 16 or cfg.top_k > E) return error.InvalidShape;
+    const need_out = try op_contract.checkedMulU64(M, cfg.top_k);
+
+    return .{
+        .dims = .{ .M = M, .E = E },
+        .elems = .init(.{
+            .logits = try op_contract.checkedMulU64(M, E),
+            .bias = E,
+            .out_ids = need_out,
+            .out_weights = need_out,
+        }),
+    };
+}
+
+pub const moe_route_topk_contract: op_contract.OpContract(
+    MoeRouteTopKArg,
+    MoeRouteTopKRoute,
+    MoeRouteConfig,
+    MoeRouteTopKDims,
+) = .{
+    .args = .init(.{
+        .logits = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(2),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_f32 = .row_contiguous, .metal_bf16 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .bias = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.float32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_f32 = .row_contiguous, .metal_bf16 = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .out_ids = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.int32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_f32 = .row_contiguous, .metal_bf16 = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .out_weights = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .float32, .bfloat16 }),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_f32 = .row_contiguous, .metal_bf16 = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal_f32 = &.{"qs_llm_moe_route_topk_bf16"},
+        .metal_bf16 = &.{"qs_llm_moe_route_topk_bf16_out_bf16"},
+    }),
+    .dims = moeRouteTopKDims,
+};
+
+fn moeRouteTopKRoute(dev: Device, out_weights: Tensor) Error!MoeRouteTopKRoute {
+    return switch (dev.vt.kind) {
+        .metal => switch (out_weights.dtype) {
+            .bfloat16 => .metal_bf16,
+            .float32 => .metal_f32,
+            else => Error.InvalidDType,
+        },
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+fn dispatchMoeRouteTopKMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    logits: Tensor,
+    bias: ?Tensor,
+    out_ids: Tensor,
+    out_weights: Tensor,
+    cfg: MoeRouteConfig,
+    v: op_contract.Validated(MoeRouteTopKRoute, MoeRouteTopKDims),
+) Error!void {
+    if (v.dims.M == 0) return;
+    const params: QsMoeRouteParams = .{
+        .M = v.dims.M,
+        .E = v.dims.E,
+        .K = cfg.top_k,
+        .use_sigmoid = if (cfg.use_sigmoid) 1 else 0,
+        .has_bias = if (bias != null) 1 else 0,
+        .renorm = if (cfg.renorm) 1 else 0,
+        .route_scale = cfg.route_scale,
+    };
+    const pso = try getLlmPso(dev, cache, moe_route_topk_contract.kernels.get(v.route)[0]);
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(logits, 0);
+    try enc.setTensorReadOnly(bias orelse logits, 1);
+    try enc.setTensor(out_ids, 2);
+    try enc.setTensor(out_weights, 3);
+    try enc.setValue(QsMoeRouteParams, &params, 4);
+    try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ 32, 1, 1 });
+}
 
 /// Deterministic Fused MoE Router (`logits [M, E]` -> `out_ids [M, K] i32`, `out_weights [M, K] f32|bf16`).
 pub fn moeRouteTopK(
@@ -502,48 +1069,129 @@ pub fn moeRouteTopK(
     out_weights: Tensor,
     cfg: MoeRouteConfig,
 ) Error!void {
-    if (logits.dtype != .bfloat16 or out_ids.dtype != .int32 or
-        (out_weights.dtype != .float32 and out_weights.dtype != .bfloat16))
-    {
-        return Error.InvalidDType;
+    const r = try moeRouteTopKRoute(dev, out_weights);
+    const facts: op_contract.Facts(MoeRouteTopKArg) = .init(.{
+        .logits = logits.facts(),
+        .bias = if (bias) |b_t| b_t.facts() else null,
+        .out_ids = out_ids.facts(),
+        .out_weights = out_weights.facts(),
+    });
+    const v = try op_contract.validate(&moe_route_topk_contract, r, &facts, cfg);
+    switch (v.route) {
+        .metal_f32, .metal_bf16 => try dispatchMoeRouteTopKMetal(dev, cache, enc, logits, bias, out_ids, out_weights, cfg, v),
     }
-    if (out_weights.dtype == .bfloat16 and cfg.use_sigmoid) return Error.InvalidDType;
-    if (logits.ndim != 2 or !logits.isRowContiguous() or !out_ids.isRowContiguous() or !out_weights.isRowContiguous()) {
-        return Error.InvalidShape;
-    }
-    const M: u32 = @intCast(logits.shape[0]);
-    const E: u32 = @intCast(logits.shape[1]);
-    if (E == 0 or E > 512 or cfg.top_k == 0 or cfg.top_k > 16 or cfg.top_k > E) return Error.InvalidShape;
-    if (M == 0) return;
-    if (out_ids.elemCount() < @as(usize, M) * @as(usize, cfg.top_k) or out_weights.elemCount() < @as(usize, M) * @as(usize, cfg.top_k)) {
-        return Error.InvalidShape;
-    }
-    if (bias) |b_t| {
-        if (b_t.dtype != .float32) return Error.InvalidDType;
-        if (!b_t.isRowContiguous() or b_t.elemCount() < E) return Error.InvalidShape;
-    }
+}
 
-    const params: QsMoeRouteParams = .{
-        .M = M,
-        .E = E,
-        .K = cfg.top_k,
-        .use_sigmoid = if (cfg.use_sigmoid) 1 else 0,
-        .has_bias = if (bias != null) 1 else 0,
-        .renorm = if (cfg.renorm) 1 else 0,
-        .route_scale = cfg.route_scale,
+pub const GreedyArgmaxArg = enum(u8) {
+    logits = 0,
+    out_ids = 1,
+    out_vals = 2,
+};
+
+pub const GreedyArgmaxRoute = enum(u8) {
+    metal_bf16 = 0,
+    metal_f32 = 1,
+};
+
+pub const GreedyArgmaxDims = struct {
+    B: u32,
+    V: u32,
+};
+
+fn greedyArgmaxDims(
+    facts: *const op_contract.Facts(GreedyArgmaxArg),
+    _: void,
+) op_contract.Error!op_contract.Need(GreedyArgmaxArg, GreedyArgmaxDims) {
+    const lf = facts.get(.logits) orelse return error.InvalidShape;
+    const V = try op_contract.checkedPosDimU32(lf.shape[lf.ndim - 1]);
+    const total = try op_contract.checkedElemCount(lf);
+    const B_u64 = total / V;
+    if (B_u64 > op_contract.index_limit) return error.InvalidShape;
+    return .{
+        .dims = .{ .B = @intCast(B_u64), .V = V },
+        .elems = .init(.{
+            .logits = total,
+            .out_ids = B_u64,
+            .out_vals = B_u64,
+        }),
     };
-    const fn_name: [:0]const u8 = if (out_weights.dtype == .bfloat16)
-        "qs_llm_moe_route_topk_bf16_out_bf16"
-    else
-        "qs_llm_moe_route_topk_bf16";
-    const pso = try getLlmPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+}
+
+pub const greedy_argmax_contract: op_contract.OpContract(
+    GreedyArgmaxArg,
+    GreedyArgmaxRoute,
+    void,
+    GreedyArgmaxDims,
+) = .{
+    .args = .init(.{
+        .logits = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.range(2, op_contract.MAX_DIMS),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_f32 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .out_ids = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.int32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_f32 = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .out_vals = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.float32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_f32 = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal_bf16 = &.{"qs_llm_greedy_argmax_bf16"},
+        .metal_f32 = &.{"qs_llm_greedy_argmax_f32"},
+    }),
+    .dims = greedyArgmaxDims,
+};
+
+fn greedyArgmaxRoute(dev: Device, logits: Tensor) Error!GreedyArgmaxRoute {
+    return switch (dev.vt.kind) {
+        .metal => switch (logits.dtype) {
+            .bfloat16 => .metal_bf16,
+            .float32 => .metal_f32,
+            else => Error.InvalidDType,
+        },
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+fn dispatchGreedyArgmaxMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    logits: Tensor,
+    out_ids: Tensor,
+    out_vals: Tensor,
+    v: op_contract.Validated(GreedyArgmaxRoute, GreedyArgmaxDims),
+) Error!void {
+    if (v.dims.B == 0) return;
+    const params: QsArgmaxParams = .{ .B = v.dims.B, .V = v.dims.V };
+    const pso = try getLlmPso(dev, cache, greedy_argmax_contract.kernels.get(v.route)[0]);
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(logits, 0);
-    try enc.setTensorReadOnly(bias orelse logits, 1);
-    try enc.setTensor(out_ids, 2);
-    try enc.setTensor(out_weights, 3);
-    try enc.setValue(QsMoeRouteParams, &params, 4);
-    try enc.dispatchThreadgroups(.{ M, 1, 1 }, .{ 32, 1, 1 });
+    try enc.setTensor(out_ids, 1);
+    try enc.setTensor(out_vals, 2);
+    try enc.setValue(QsArgmaxParams, &params, 3);
+    try enc.launchThreadgroups(ticket, .{ v.dims.B, 1, 1 }, .{ 256, 1, 1 });
 }
 
 /// Deterministic Parallel Greedy Argmax (`logits [B, V]` -> `out_ids [B] i32`, `out_vals [B] f32`).
@@ -555,27 +1203,187 @@ pub fn greedyArgmax(
     out_ids: Tensor,
     out_vals: Tensor,
 ) Error!void {
-    if (out_ids.dtype != .int32 or out_vals.dtype != .float32) return Error.InvalidDType;
-    if (logits.ndim < 2 or !logits.isRowContiguous() or !out_ids.isRowContiguous() or !out_vals.isRowContiguous()) return Error.InvalidShape;
-    const V: u32 = @intCast(logits.shape[logits.ndim - 1]);
-    if (V == 0) return Error.InvalidShape;
-    const B: u32 = @intCast(logits.elemCount() / V);
-    if (B == 0) return;
-    if (out_ids.elemCount() < B or out_vals.elemCount() < B) return Error.InvalidShape;
+    const r = try greedyArgmaxRoute(dev, logits);
+    const facts: op_contract.Facts(GreedyArgmaxArg) = .init(.{
+        .logits = logits.facts(),
+        .out_ids = out_ids.facts(),
+        .out_vals = out_vals.facts(),
+    });
+    const v = try op_contract.validate(&greedy_argmax_contract, r, &facts, {});
+    switch (v.route) {
+        .metal_bf16, .metal_f32 => try dispatchGreedyArgmaxMetal(dev, cache, enc, logits, out_ids, out_vals, v),
+    }
+}
 
-    const fn_name: [:0]const u8 = switch (logits.dtype) {
-        .bfloat16 => "qs_llm_greedy_argmax_bf16",
-        .float32 => "qs_llm_greedy_argmax_f32",
-        else => return Error.InvalidDType,
+pub const GdnStepArg = enum(u8) {
+    q = 0,
+    k = 1,
+    v = 2,
+    decay = 3,
+    beta = 4,
+    state = 5,
+    out = 6,
+};
+
+pub const GdnStepDims = struct {
+    B: u32,
+    H: u32,
+    DK: u32,
+    DV: u32,
+};
+
+fn gdnStepDims(
+    facts: *const op_contract.Facts(GdnStepArg),
+    _: void,
+) op_contract.Error!op_contract.Need(GdnStepArg, GdnStepDims) {
+    const qf = facts.get(.q) orelse return error.InvalidShape;
+    const kf = facts.get(.k) orelse return error.InvalidShape;
+    const vf = facts.get(.v) orelse return error.InvalidShape;
+    const sf = facts.get(.state) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+
+    const B = try op_contract.checkedDimU32(qf.shape[0]);
+    const H = try op_contract.checkedDimU32(qf.shape[1]);
+    const DK = try op_contract.checkedDimU32(qf.shape[2]);
+    const DV = try op_contract.checkedDimU32(vf.shape[2]);
+
+    if (!std.mem.eql(i32, kf.shape[0..3], qf.shape[0..3])) return error.InvalidShape;
+    if (vf.shape[0] != qf.shape[0] or vf.shape[1] != qf.shape[1]) return error.InvalidShape;
+    if (sf.shape[0] != qf.shape[0] or sf.shape[1] != qf.shape[1] or sf.shape[2] != vf.shape[2] or sf.shape[3] != qf.shape[2]) {
+        return error.InvalidShape;
+    }
+    if (of.shape[0] != qf.shape[0] or of.shape[1] != qf.shape[1] or of.shape[2] != vf.shape[2]) return error.InvalidShape;
+
+    const bh = try op_contract.checkedMulU64(B, H);
+    const q_elems = try op_contract.checkedMulU64(bh, DK);
+    const v_elems = try op_contract.checkedMulU64(bh, DV);
+    const s_elems = try op_contract.checkedMulU64(v_elems, DK);
+
+    return .{
+        .dims = .{ .B = B, .H = H, .DK = DK, .DV = DV },
+        .elems = .init(.{
+            .q = q_elems,
+            .k = q_elems,
+            .v = v_elems,
+            .decay = bh,
+            .beta = bh,
+            .state = s_elems,
+            .out = v_elems,
+        }),
     };
-    const params: QsArgmaxParams = .{ .B = B, .V = V };
-    const pso = try getLlmPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(logits, 0);
-    try enc.setTensor(out_ids, 1);
-    try enc.setTensor(out_vals, 2);
-    try enc.setValue(QsArgmaxParams, &params, 3);
-    try enc.dispatchThreadgroups(.{ B, 1, 1 }, .{ 256, 1, 1 });
+}
+
+pub const gdn_step_contract: op_contract.OpContract(
+    GdnStepArg,
+    MetalOnlyRoute,
+    void,
+    GdnStepDims,
+) = .{
+    .args = .init(.{
+        .q = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(3),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .k = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(3),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .v = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(3),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .decay = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.float32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .beta = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.float32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .state = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.float32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.exact(3),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal = &.{"qs_llm_gdn_step_bf16"},
+    }),
+    .dims = gdnStepDims,
+};
+
+fn dispatchGdnStepMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v_t: Tensor,
+    decay: Tensor,
+    beta: Tensor,
+    state: Tensor,
+    out: Tensor,
+    v: op_contract.Validated(MetalOnlyRoute, GdnStepDims),
+) Error!void {
+    if (v.dims.B == 0 or v.dims.H == 0 or v.dims.DK == 0 or v.dims.DV == 0) return;
+    const params: QsGdnStepParams = .{ .B = v.dims.B, .H = v.dims.H, .DK = v.dims.DK, .DV = v.dims.DV };
+    const pso = try getLlmPso(dev, cache, gdn_step_contract.kernels.get(v.route)[0]);
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensor(q, 0);
+    try enc.setTensor(k, 1);
+    try enc.setTensor(v_t, 2);
+    try enc.setTensor(decay, 3);
+    try enc.setTensor(beta, 4);
+    try enc.setTensor(state, 5);
+    try enc.setTensor(out, 6);
+    try enc.setValue(QsGdnStepParams, &params, 7);
+    try enc.launchThreadgroups(ticket, .{ v.dims.DV, v.dims.H, v.dims.B }, .{ 32, 1, 1 });
 }
 
 /// Fused DeltaNet / GDN single-token recurrent state update (mutates `state [B, H, DV, DK] f32` in-place).
@@ -591,35 +1399,20 @@ pub fn gdnStep(
     state: Tensor,
     out: Tensor,
 ) Error!void {
-    if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16 or
-        decay.dtype != .float32 or beta.dtype != .float32 or state.dtype != .float32) return Error.InvalidDType;
-    if (q.ndim != 3 or k.ndim != 3 or v.ndim != 3 or state.ndim != 4 or out.ndim != 3) return Error.InvalidShape;
-    if (!q.isRowContiguous() or !k.isRowContiguous() or !v.isRowContiguous() or !state.isRowContiguous() or !out.isRowContiguous()) {
-        return Error.InvalidShape;
+    const r = try metalOnlyRoute(dev);
+    const facts: op_contract.Facts(GdnStepArg) = .init(.{
+        .q = q.facts(),
+        .k = k.facts(),
+        .v = v.facts(),
+        .decay = decay.facts(),
+        .beta = beta.facts(),
+        .state = state.facts(),
+        .out = out.facts(),
+    });
+    const val = try op_contract.validate(&gdn_step_contract, r, &facts, {});
+    switch (val.route) {
+        .metal => try dispatchGdnStepMetal(dev, cache, enc, q, k, v, decay, beta, state, out, val),
     }
-    const B: u32 = @intCast(q.shape[0]);
-    const H: u32 = @intCast(q.shape[1]);
-    const DK: u32 = @intCast(q.shape[2]);
-    const DV: u32 = @intCast(v.shape[2]);
-    if (k.shape[0] != q.shape[0] or k.shape[1] != q.shape[1] or k.shape[2] != q.shape[2]) return Error.InvalidShape;
-    if (v.shape[0] != q.shape[0] or v.shape[1] != q.shape[1]) return Error.InvalidShape;
-    if (state.shape[0] != q.shape[0] or state.shape[1] != q.shape[1] or state.shape[2] != v.shape[2] or state.shape[3] != q.shape[2]) return Error.InvalidShape;
-    if (out.shape[0] != q.shape[0] or out.shape[1] != q.shape[1] or out.shape[2] != v.shape[2]) return Error.InvalidShape;
-    if (decay.elemCount() < @as(usize, B) * @as(usize, H) or beta.elemCount() < @as(usize, B) * @as(usize, H)) return Error.InvalidShape;
-    if (B == 0 or H == 0 or DK == 0 or DV == 0) return;
-
-    const params: QsGdnStepParams = .{ .B = B, .H = H, .DK = DK, .DV = DV };
-    const pso = try getLlmPso(dev, cache, "qs_llm_gdn_step_bf16");
-    enc.setPipeline(pso);
-    try enc.setTensor(q, 0);
-    try enc.setTensor(k, 1);
-    try enc.setTensor(v, 2);
-    try enc.setTensor(decay, 3);
-    try enc.setTensor(beta, 4);
-    try enc.setTensor(state, 5);
-    try enc.setTensor(out, 6);
-    try enc.setValue(QsGdnStepParams, &params, 7);
-    try enc.dispatchThreadgroups(.{ DV, H, B }, .{ 32, 1, 1 });
 }
 
 /// Unified Multi-Format Quantized Linear Descriptor (single high-level linear interface across formats).
@@ -675,18 +1468,206 @@ pub const QsGatherMmParams = extern struct {
     rhs_is_u32: u32,
 };
 
-/// Internal encoding for prevalidated token-major assignments. Reuse the MLX gather kernel ABI.
-pub fn dispatchGrouped(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, bank: QuantWeight, ids: Tensor, out: Tensor) Error!void {
-    const q4 = bank.format == .q4_g64_affine;
+pub const GroupedArg = enum(u8) {
+    x = 0,
+    weight = 1,
+    scales = 2,
+    biases = 3,
+    ids = 4,
+    out = 5,
+};
+
+pub const GroupedRoute = enum(u8) {
+    metal_bf16 = 0,
+    metal_q4 = 1,
+};
+
+pub const GroupedDims = struct {
+    M: u32,
+    N: u32,
+    K: u32,
+    E: u32,
+    lhs_rows: u32,
+    has_lhs_idx: u32,
+    transpose_w: u32,
+};
+
+fn groupedDims(
+    facts: *const op_contract.Facts(GroupedArg),
+    format: QuantFormat,
+) op_contract.Error!op_contract.Need(GroupedArg, GroupedDims) {
+    const xf = facts.get(.x) orelse return error.InvalidShape;
+    const wf = facts.get(.weight) orelse return error.InvalidShape;
+    const idf = facts.get(.ids) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+
+    if (xf.shape[0] != idf.shape[0]) return error.InvalidShape;
+    if (xf.ndim == 3 and xf.shape[1] != idf.shape[1]) return error.InvalidShape;
+    if (of.shape[0] != idf.shape[0] or of.shape[1] != idf.shape[1]) return error.InvalidShape;
+
+    const M_u64 = try op_contract.checkedElemCount(idf);
+    const N = try op_contract.checkedDimU32(of.shape[2]);
+    const K = try op_contract.checkedDimU32(xf.shape[xf.ndim - 1]);
+    const E = try op_contract.checkedPosDimU32(wf.shape[0]);
+    const lhs_rows: u32 = if (xf.ndim == 2) try op_contract.checkedDimU32(xf.shape[0]) else @intCast(M_u64);
+    const has_lhs_idx: u32 = if (xf.ndim == 2) 2 else 0;
+    const transpose_w: u32 = @intFromBool(format != .bf16_nn);
+
+    const x_elems = try op_contract.checkedElemCount(xf);
+    const out_elems = try op_contract.checkedMulU64(M_u64, N);
+
+    var w_elems: u64 = 0;
+    var sb_elems: u64 = 0;
+    switch (format) {
+        .bf16_nt => {
+            if (wf.dtype != .bfloat16) return error.InvalidDType;
+            if (wf.shape[1] != @as(i32, @intCast(N)) or wf.shape[2] != @as(i32, @intCast(K))) return error.InvalidShape;
+            w_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(E, N), K);
+        },
+        .bf16_nn => {
+            if (wf.dtype != .bfloat16) return error.InvalidDType;
+            if (wf.shape[1] != @as(i32, @intCast(K)) or wf.shape[2] != @as(i32, @intCast(N))) return error.InvalidShape;
+            w_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(E, K), N);
+        },
+        .q4_g64_affine => {
+            if (wf.dtype != .uint32) return error.InvalidDType;
+            const sf = facts.get(.scales) orelse return error.InvalidShape;
+            const bf = facts.get(.biases) orelse return error.InvalidShape;
+            if (K == 0 or (K % 64) != 0) return error.InvalidShape;
+            const words_per_row = K / 8;
+            const ng = K / 64;
+            if (wf.shape[1] != @as(i32, @intCast(N)) or wf.shape[2] != @as(i32, @intCast(words_per_row))) return error.InvalidShape;
+            if (sf.shape[0] != wf.shape[0] or sf.shape[1] != @as(i32, @intCast(N)) or sf.shape[2] != @as(i32, @intCast(ng))) return error.InvalidShape;
+            if (bf.shape[0] != wf.shape[0] or bf.shape[1] != @as(i32, @intCast(N)) or bf.shape[2] != @as(i32, @intCast(ng))) return error.InvalidShape;
+            w_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(E, N), words_per_row);
+            sb_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(E, N), ng);
+        },
+    }
+
+    return .{
+        .dims = .{
+            .M = @intCast(M_u64),
+            .N = N,
+            .K = K,
+            .E = E,
+            .lhs_rows = lhs_rows,
+            .has_lhs_idx = has_lhs_idx,
+            .transpose_w = transpose_w,
+        },
+        .elems = .init(.{
+            .x = x_elems,
+            .weight = w_elems,
+            .scales = sb_elems,
+            .biases = sb_elems,
+            .ids = M_u64,
+            .out = out_elems,
+        }),
+    };
+}
+
+pub const grouped_contract: op_contract.OpContract(
+    GroupedArg,
+    GroupedRoute,
+    QuantFormat,
+    GroupedDims,
+) = .{
+    .args = .init(.{
+        .x = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.range(2, 3),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_q4 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .weight = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(3),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .uint32 }),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_q4 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .scales = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.exact(3),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_q4 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .biases = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.exact(3),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_q4 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .ids = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(2),
+            .dtypes = op_contract.DTypeSet.only(.int32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_q4 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.exact(3),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_q4 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal_bf16 = &.{"qs_gather_mm_bf16"},
+        .metal_q4 = &.{"qs_gather_qmm_affine_bf16"},
+    }),
+    .dims = groupedDims,
+};
+
+fn groupedRoute(dev: Device, bank: QuantWeight) Error!GroupedRoute {
+    return switch (dev.vt.kind) {
+        .metal => if (bank.format == .q4_g64_affine) .metal_q4 else .metal_bf16,
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+fn dispatchGroupedMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    bank: QuantWeight,
+    ids: Tensor,
+    out: Tensor,
+    v: op_contract.Validated(GroupedRoute, GroupedDims),
+) Error!void {
+    if (v.dims.M == 0 or v.dims.N == 0) return;
+    const q4 = v.route == .metal_q4;
     const p: QsGatherMmParams = .{
-        .M = @intCast(ids.elemCount()),
-        .N = @intCast(out.shape[2]),
-        .K = @intCast(x.shape[x.ndim - 1]),
-        .E = @intCast(bank.weight.shape[0]),
-        .lhs_rows = @intCast(if (x.ndim == 2) @as(usize, @intCast(x.shape[0])) else ids.elemCount()),
-        .has_lhs_idx = if (x.ndim == 2) 2 else 0,
+        .M = v.dims.M,
+        .N = v.dims.N,
+        .K = v.dims.K,
+        .E = v.dims.E,
+        .lhs_rows = v.dims.lhs_rows,
+        .has_lhs_idx = v.dims.has_lhs_idx,
         .has_rhs_idx = 1,
-        .transpose_w = @intFromBool(bank.format != .bf16_nn),
+        .transpose_w = v.dims.transpose_w,
         .group_size = 64,
         .bits = 4,
         .lhs_is_u32 = 0,
@@ -694,32 +1675,156 @@ pub fn dispatchGrouped(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Ten
     };
     const pipe = try cache.getOrCompileBundle(dev, .{
         .msl_source = @embedFile("../metal/qs_elem_ops.metal"),
-        .fn_name_z = if (q4) "qs_gather_qmm_affine_bf16" else "qs_gather_mm_bf16",
+        .fn_name_z = grouped_contract.kernels.get(v.route)[0],
         .math_mode = .precise,
     });
-    enc.setPipeline(pipe);
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pipe);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(bank.weight, 1);
     if (q4) {
-        try enc.setTensorReadOnly(bank.scales orelse return error.InvalidShape, 2);
-        try enc.setTensorReadOnly(bank.biases orelse return error.InvalidShape, 3);
+        try enc.setTensorReadOnly(bank.scales.?, 2);
+        try enc.setTensorReadOnly(bank.biases.?, 3);
     }
     const base: u32 = if (q4) 4 else 2;
     try enc.setTensorReadOnly(ids, base);
     try enc.setTensorReadOnly(ids, base + 1);
     try enc.setTensor(out, base + 2);
     try enc.setValue(QsGatherMmParams, &p, base + 3);
-    try enc.dispatchThreadgroups(.{ p.M, (p.N + 7) / 8, 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ p.M, (p.N + 7) / 8, 1 }, .{ 64, 1, 1 });
 }
 
-pub fn dispatchCombine(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, weights: Tensor, out: Tensor) Error!void {
-    const dims = [_]u32{ @intCast(x.shape[0]), @intCast(x.shape[1]), @intCast(x.shape[2]) };
-    enc.setPipeline(try getLlmPso(dev, cache, "qs_llm_combine_bf16"));
+/// Token-major grouped expert projection reusing the MLX gather kernel ABI.
+pub fn dispatchGrouped(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, bank: QuantWeight, ids: Tensor, out: Tensor) Error!void {
+    const r = try groupedRoute(dev, bank);
+    const facts: op_contract.Facts(GroupedArg) = .init(.{
+        .x = x.facts(),
+        .weight = bank.weight.facts(),
+        .scales = if (bank.scales) |t| t.facts() else null,
+        .biases = if (bank.biases) |t| t.facts() else null,
+        .ids = ids.facts(),
+        .out = out.facts(),
+    });
+    const v = try op_contract.validate(&grouped_contract, r, &facts, bank.format);
+    switch (v.route) {
+        .metal_bf16, .metal_q4 => try dispatchGroupedMetal(dev, cache, enc, x, bank, ids, out, v),
+    }
+}
+
+pub const CombineArg = enum(u8) {
+    x = 0,
+    weights = 1,
+    out = 2,
+};
+
+pub const CombineDims = struct {
+    tokens: u32,
+    routes: u32,
+    width: u32,
+};
+
+fn combineDims(
+    facts: *const op_contract.Facts(CombineArg),
+    _: void,
+) op_contract.Error!op_contract.Need(CombineArg, CombineDims) {
+    const xf = facts.get(.x) orelse return error.InvalidShape;
+    const wf = facts.get(.weights) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+
+    const tokens = try op_contract.checkedDimU32(xf.shape[0]);
+    const routes = try op_contract.checkedDimU32(xf.shape[1]);
+    const width = try op_contract.checkedDimU32(xf.shape[2]);
+
+    if (wf.shape[0] != xf.shape[0] or wf.shape[1] != xf.shape[1]) return error.InvalidShape;
+    if (of.shape[0] != xf.shape[0] or of.shape[1] != xf.shape[2]) return error.InvalidShape;
+
+    const tr = try op_contract.checkedMulU64(tokens, routes);
+    return .{
+        .dims = .{ .tokens = tokens, .routes = routes, .width = width },
+        .elems = .init(.{
+            .x = try op_contract.checkedMulU64(tr, width),
+            .weights = tr,
+            .out = try op_contract.checkedMulU64(tokens, width),
+        }),
+    };
+}
+
+pub const combine_contract: op_contract.OpContract(
+    CombineArg,
+    MetalOnlyRoute,
+    void,
+    CombineDims,
+) = .{
+    .args = .init(.{
+        .x = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(3),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .weights = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(2),
+            .dtypes = op_contract.DTypeSet.only(.float32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.exact(2),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal = &.{"qs_llm_combine_bf16"},
+    }),
+    .dims = combineDims,
+};
+
+fn dispatchCombineMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    weights: Tensor,
+    out: Tensor,
+    v: op_contract.Validated(MetalOnlyRoute, CombineDims),
+) Error!void {
+    if (v.dims.tokens == 0 or v.dims.width == 0) return;
+    const dims = [_]u32{ v.dims.tokens, v.dims.routes, v.dims.width };
+    const pso = try getLlmPso(dev, cache, combine_contract.kernels.get(v.route)[0]);
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(weights, 1);
     try enc.setTensor(out, 2);
     try enc.setValue([3]u32, &dims, 3);
-    try enc.dispatchThreads(.{ dims[2], dims[0], 1 }, .{ @min(256, dims[2]), 1, 1 });
+    try enc.launchThreads(ticket, .{ dims[2], dims[0], 1 }, .{ @min(256, dims[2]), 1, 1 });
+}
+
+pub fn dispatchCombine(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Tensor, weights: Tensor, out: Tensor) Error!void {
+    const r = try metalOnlyRoute(dev);
+    const facts: op_contract.Facts(CombineArg) = .init(.{
+        .x = x.facts(),
+        .weights = weights.facts(),
+        .out = out.facts(),
+    });
+    const v = try op_contract.validate(&combine_contract, r, &facts, {});
+    switch (v.route) {
+        .metal => try dispatchCombineMetal(dev, cache, enc, x, weights, out, v),
+    }
 }
 
 pub const RopeLayoutKind = enum(u8) {
@@ -755,24 +1860,44 @@ const QsRopePositionsParams = extern struct {
     pos_sb: u64,
 };
 
-/// Deterministic RoPE with explicit per-token `positions` (`[B, S]` or `[S]` int32).
-/// Supports `bf16` and `f32`, 2D `[S, D]`, 3D `[H, S, D]` / `[S, H, D]`, or 4D `[B, H, S, D]` / `[B, S, H, D]`.
-pub fn ropePositions(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    x: Tensor,
-    positions: Tensor,
-    out: Tensor,
+pub const RopePositionsArg = enum(u8) {
+    x = 0,
+    positions = 1,
+    out = 2,
+};
+
+pub const RopePositionsRoute = enum(u8) {
+    metal_bf16 = 0,
+    metal_f32 = 1,
+};
+
+pub const RopePositionsDims = struct {
+    B: u32,
+    H: u32,
+    S: u32,
+    D: u32,
+    total_bh: u32,
+    total_work: u32,
+    x_sb: u64,
+    x_sh: u64,
+    x_ss: u64,
+    o_sb: u64,
+    o_sh: u64,
+    o_ss: u64,
+    pos_sb: u64,
+};
+
+fn ropePositionsDims(
+    facts: *const op_contract.Facts(RopePositionsArg),
     cfg: RopePositionsConfig,
-) Error!void {
-    if (x.dtype != .bfloat16 and x.dtype != .float32) return Error.InvalidDType;
-    if (out.dtype != x.dtype or positions.dtype != .int32) return Error.InvalidDType;
-    if (!std.math.isFinite(cfg.base) or cfg.base <= 0.0 or !std.math.isFinite(cfg.scale)) return Error.InvalidShape;
-    if (x.ndim < 2 or x.ndim > 4 or out.ndim != x.ndim) return Error.InvalidShape;
-    if (!std.mem.eql(i32, x.shapeSlice(), out.shapeSlice())) return Error.InvalidShape;
-    if (!out.isRowContiguous() or !positions.isRowContiguous()) return Error.InvalidShape;
-    if (x.strides[x.ndim - 1] != 1) return Error.InvalidShape;
+) op_contract.Error!op_contract.Need(RopePositionsArg, RopePositionsDims) {
+    if (!std.math.isFinite(cfg.base) or cfg.base <= 0.0 or !std.math.isFinite(cfg.scale)) return error.InvalidShape;
+    const xf = facts.get(.x) orelse return error.InvalidShape;
+    const pf = facts.get(.positions) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+
+    if (of.ndim != xf.ndim or !std.mem.eql(i32, xf.shape[0..xf.ndim], of.shape[0..of.ndim])) return error.InvalidShape;
+    if (xf.strides[xf.ndim - 1] != 1) return error.InvalidShape;
 
     var B: u32 = 1;
     var H: u32 = 1;
@@ -784,112 +1909,222 @@ pub fn ropePositions(
     var o_sb: i64 = 0;
     var o_sh: i64 = 0;
     var o_ss: i64 = 0;
-    switch (x.ndim) {
+    switch (xf.ndim) {
         2 => {
-            S = std.math.cast(u32, x.shape[0]) orelse return Error.InvalidShape;
-            D = std.math.cast(u32, x.shape[1]) orelse return Error.InvalidShape;
-            x_ss = x.strides[0];
-            o_ss = out.strides[0];
+            S = try op_contract.checkedDimU32(xf.shape[0]);
+            D = try op_contract.checkedDimU32(xf.shape[1]);
+            x_ss = xf.strides[0];
+            o_ss = of.strides[0];
         },
         3 => switch (cfg.layout) {
             .bhsd => {
-                H = std.math.cast(u32, x.shape[0]) orelse return Error.InvalidShape;
-                S = std.math.cast(u32, x.shape[1]) orelse return Error.InvalidShape;
-                D = std.math.cast(u32, x.shape[2]) orelse return Error.InvalidShape;
-                x_sh = x.strides[0];
-                x_ss = x.strides[1];
-                o_sh = out.strides[0];
-                o_ss = out.strides[1];
+                H = try op_contract.checkedDimU32(xf.shape[0]);
+                S = try op_contract.checkedDimU32(xf.shape[1]);
+                D = try op_contract.checkedDimU32(xf.shape[2]);
+                x_sh = xf.strides[0];
+                x_ss = xf.strides[1];
+                o_sh = of.strides[0];
+                o_ss = of.strides[1];
             },
             .bshd => {
-                S = std.math.cast(u32, x.shape[0]) orelse return Error.InvalidShape;
-                H = std.math.cast(u32, x.shape[1]) orelse return Error.InvalidShape;
-                D = std.math.cast(u32, x.shape[2]) orelse return Error.InvalidShape;
-                x_ss = x.strides[0];
-                x_sh = x.strides[1];
-                o_ss = out.strides[0];
-                o_sh = out.strides[1];
+                S = try op_contract.checkedDimU32(xf.shape[0]);
+                H = try op_contract.checkedDimU32(xf.shape[1]);
+                D = try op_contract.checkedDimU32(xf.shape[2]);
+                x_ss = xf.strides[0];
+                x_sh = xf.strides[1];
+                o_ss = of.strides[0];
+                o_sh = of.strides[1];
             },
         },
         4 => switch (cfg.layout) {
             .bhsd => {
-                B = std.math.cast(u32, x.shape[0]) orelse return Error.InvalidShape;
-                H = std.math.cast(u32, x.shape[1]) orelse return Error.InvalidShape;
-                S = std.math.cast(u32, x.shape[2]) orelse return Error.InvalidShape;
-                D = std.math.cast(u32, x.shape[3]) orelse return Error.InvalidShape;
-                x_sb = x.strides[0];
-                x_sh = x.strides[1];
-                x_ss = x.strides[2];
-                o_sb = out.strides[0];
-                o_sh = out.strides[1];
-                o_ss = out.strides[2];
+                B = try op_contract.checkedDimU32(xf.shape[0]);
+                H = try op_contract.checkedDimU32(xf.shape[1]);
+                S = try op_contract.checkedDimU32(xf.shape[2]);
+                D = try op_contract.checkedDimU32(xf.shape[3]);
+                x_sb = xf.strides[0];
+                x_sh = xf.strides[1];
+                x_ss = xf.strides[2];
+                o_sb = of.strides[0];
+                o_sh = of.strides[1];
+                o_ss = of.strides[2];
             },
             .bshd => {
-                B = std.math.cast(u32, x.shape[0]) orelse return Error.InvalidShape;
-                S = std.math.cast(u32, x.shape[1]) orelse return Error.InvalidShape;
-                H = std.math.cast(u32, x.shape[2]) orelse return Error.InvalidShape;
-                D = std.math.cast(u32, x.shape[3]) orelse return Error.InvalidShape;
-                x_sb = x.strides[0];
-                x_ss = x.strides[1];
-                x_sh = x.strides[2];
-                o_sb = out.strides[0];
-                o_ss = out.strides[1];
-                o_sh = out.strides[2];
+                B = try op_contract.checkedDimU32(xf.shape[0]);
+                S = try op_contract.checkedDimU32(xf.shape[1]);
+                H = try op_contract.checkedDimU32(xf.shape[2]);
+                D = try op_contract.checkedDimU32(xf.shape[3]);
+                x_sb = xf.strides[0];
+                x_ss = xf.strides[1];
+                x_sh = xf.strides[2];
+                o_sb = of.strides[0];
+                o_ss = of.strides[1];
+                o_sh = of.strides[2];
             },
         },
-        else => unreachable,
+        else => return error.InvalidShape,
     }
-    if (x_sb < 0 or x_sh < 0 or x_ss < 0 or o_sb < 0 or o_sh < 0 or o_ss < 0) return Error.InvalidShape;
-    if (cfg.dims > D or (cfg.dims & 1) != 0) return Error.InvalidShape;
+    if (x_sb < 0 or x_sh < 0 or x_ss < 0 or o_sb < 0 or o_sh < 0 or o_ss < 0) return error.InvalidShape;
+    if (cfg.dims > D or (cfg.dims & 1) != 0) return error.InvalidShape;
 
-    const pos_sb: u64 = if (positions.ndim == 1) blk: {
-        if (positions.shape[0] != @as(i32, @intCast(S))) return Error.InvalidShape;
+    const pos_sb: u64 = if (pf.ndim == 1) blk: {
+        if (pf.shape[0] != @as(i32, @intCast(S))) return error.InvalidShape;
         break :blk 0;
-    } else if (positions.ndim == 2) blk: {
-        if (positions.shape[0] != @as(i32, @intCast(B)) or positions.shape[1] != @as(i32, @intCast(S))) return Error.InvalidShape;
+    } else if (pf.ndim == 2) blk: {
+        if (pf.shape[0] != @as(i32, @intCast(B)) or pf.shape[1] != @as(i32, @intCast(S))) return error.InvalidShape;
         break :blk @intCast(S);
-    } else return Error.InvalidShape;
+    } else return error.InvalidShape;
 
-    if (B == 0 or H == 0 or S == 0 or D == 0) return;
-    const total_bh = std.math.mul(u32, B, H) catch return Error.InvalidShape;
+    const total_bh = std.math.mul(u32, B, H) catch return error.InvalidShape;
     const total_work: u32 = (cfg.dims >> 1) + (D - cfg.dims);
-    if (total_work == 0) return;
+    const x_elems = try op_contract.checkedElemCount(xf);
+    const pos_elems: u64 = if (pf.ndim == 1) S else try op_contract.checkedMulU64(B, S);
 
+    return .{
+        .dims = .{
+            .B = B,
+            .H = H,
+            .S = S,
+            .D = D,
+            .total_bh = total_bh,
+            .total_work = total_work,
+            .x_sb = @intCast(x_sb),
+            .x_sh = @intCast(x_sh),
+            .x_ss = @intCast(x_ss),
+            .o_sb = @intCast(o_sb),
+            .o_sh = @intCast(o_sh),
+            .o_ss = @intCast(o_ss),
+            .pos_sb = pos_sb,
+        },
+        .elems = .init(.{
+            .x = x_elems,
+            .positions = pos_elems,
+            .out = x_elems,
+        }),
+    };
+}
+
+pub const rope_positions_contract: op_contract.OpContract(
+    RopePositionsArg,
+    RopePositionsRoute,
+    RopePositionsConfig,
+    RopePositionsDims,
+) = .{
+    .args = .init(.{
+        .x = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.range(2, 4),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_bf16 = .inner_unit, .metal_f32 = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .positions = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.range(1, 2),
+            .dtypes = op_contract.DTypeSet.only(.int32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_f32 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.range(2, 4),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtype_as = @intFromEnum(RopePositionsArg.x),
+            .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_f32 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal_bf16 = &.{"qs_llm_rope_positions_bf16"},
+        .metal_f32 = &.{"qs_llm_rope_positions_f32"},
+    }),
+    .dims = ropePositionsDims,
+};
+
+fn ropePositionsRoute(dev: Device, x: Tensor) Error!RopePositionsRoute {
+    return switch (dev.vt.kind) {
+        .metal => switch (x.dtype) {
+            .bfloat16 => .metal_bf16,
+            .float32 => .metal_f32,
+            else => Error.InvalidDType,
+        },
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+fn dispatchRopePositionsMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    positions: Tensor,
+    out: Tensor,
+    cfg: RopePositionsConfig,
+    v: op_contract.Validated(RopePositionsRoute, RopePositionsDims),
+) Error!void {
+    if (v.dims.B == 0 or v.dims.H == 0 or v.dims.S == 0 or v.dims.D == 0 or v.dims.total_work == 0) return;
     const inv_freq_scale: f32 = if (cfg.dims > 0)
         @floatCast(-2.0 * std.math.log2(@as(f64, cfg.base)) / @as(f64, @floatFromInt(cfg.dims)))
     else
         0.0;
     const params: QsRopePositionsParams = .{
-        .B = B,
-        .H = H,
-        .S = S,
-        .D = D,
+        .B = v.dims.B,
+        .H = v.dims.H,
+        .S = v.dims.S,
+        .D = v.dims.D,
         .dims = cfg.dims,
         .traditional = if (cfg.traditional) 1 else 0,
         .scale = cfg.scale,
         .inv_freq_scale = inv_freq_scale,
-        .x_sb = @intCast(x_sb),
-        .x_sh = @intCast(x_sh),
-        .x_ss = @intCast(x_ss),
-        .o_sb = @intCast(o_sb),
-        .o_sh = @intCast(o_sh),
-        .o_ss = @intCast(o_ss),
-        .pos_sb = pos_sb,
+        .x_sb = v.dims.x_sb,
+        .x_sh = v.dims.x_sh,
+        .x_ss = v.dims.x_ss,
+        .o_sb = v.dims.o_sb,
+        .o_sh = v.dims.o_sh,
+        .o_ss = v.dims.o_ss,
+        .pos_sb = v.dims.pos_sb,
     };
-    const fn_name: [:0]const u8 = switch (x.dtype) {
-        .bfloat16 => "qs_llm_rope_positions_bf16",
-        .float32 => "qs_llm_rope_positions_f32",
-        else => unreachable,
-    };
-    const pso = try getLlmPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+    const pso = try getLlmPso(dev, cache, rope_positions_contract.kernels.get(v.route)[0]);
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(positions, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsRopePositionsParams, &params, 3);
-    const tg_x: u32 = @min(total_work, 64);
-    const tg_y: u32 = @min(S, 256 / tg_x);
-    try enc.dispatchThreads(.{ total_work, S, total_bh }, .{ tg_x, tg_y, 1 });
+    const tg_x: u32 = @min(v.dims.total_work, 64);
+    const tg_y: u32 = @min(v.dims.S, 256 / tg_x);
+    try enc.launchThreads(ticket, .{ v.dims.total_work, v.dims.S, v.dims.total_bh }, .{ tg_x, tg_y, 1 });
+}
+
+/// Deterministic RoPE with explicit per-token `positions` (`[B, S]` or `[S]` int32).
+/// Supports `bf16` and `f32`, 2D `[S, D]`, 3D `[H, S, D]` / `[S, H, D]`, or 4D `[B, H, S, D]` / `[B, S, H, D]`.
+pub fn ropePositions(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    positions: Tensor,
+    out: Tensor,
+    cfg: RopePositionsConfig,
+) Error!void {
+    const r = try ropePositionsRoute(dev, x);
+    const facts: op_contract.Facts(RopePositionsArg) = .init(.{
+        .x = x.facts(),
+        .positions = positions.facts(),
+        .out = out.facts(),
+    });
+    const v = try op_contract.validate(&rope_positions_contract, r, &facts, cfg);
+    switch (v.route) {
+        .metal_bf16, .metal_f32 => try dispatchRopePositionsMetal(dev, cache, enc, x, positions, out, cfg, v),
+    }
 }
 
 pub const DenseAttnConfig = struct {
@@ -921,6 +2156,179 @@ const QsDenseAttnParams = extern struct {
     v_ss: u64,
 };
 
+pub const DenseGqaAttnArg = enum(u8) {
+    q = 0,
+    k = 1,
+    v = 2,
+    out = 3,
+};
+
+pub const DenseGqaAttnDims = struct {
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    k_sb: u64,
+    k_sh: u64,
+    k_ss: u64,
+    v_sb: u64,
+    v_sh: u64,
+    v_ss: u64,
+};
+
+fn denseGqaAttnDims(
+    facts: *const op_contract.Facts(DenseGqaAttnArg),
+    cfg: DenseAttnConfig,
+) op_contract.Error!op_contract.Need(DenseGqaAttnArg, DenseGqaAttnDims) {
+    if (!std.math.isFinite(cfg.scale) or !std.math.isFinite(cfg.softcap) or cfg.softcap < 0.0) return error.InvalidShape;
+    const qf = facts.get(.q) orelse return error.InvalidShape;
+    const kf = facts.get(.k) orelse return error.InvalidShape;
+    const vf = facts.get(.v) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+
+    if (kf.strides[3] != 1 or vf.strides[3] != 1) return error.InvalidShape;
+    if (kf.strides[0] < 0 or kf.strides[1] < 0 or kf.strides[2] < 0) return error.InvalidShape;
+    if (vf.strides[0] < 0 or vf.strides[1] < 0 or vf.strides[2] < 0) return error.InvalidShape;
+    if (!std.mem.eql(i32, qf.shape[0..4], of.shape[0..4]) or !std.mem.eql(i32, kf.shape[0..4], vf.shape[0..4])) {
+        return error.InvalidShape;
+    }
+
+    const B = try op_contract.checkedDimU32(qf.shape[0]);
+    const HQ = try op_contract.checkedPosDimU32(qf.shape[1]);
+    const SQ = try op_contract.checkedDimU32(qf.shape[2]);
+    const D = try op_contract.checkedPosDimU32(qf.shape[3]);
+    const HKV = try op_contract.checkedPosDimU32(kf.shape[1]);
+    const SK = try op_contract.checkedDimU32(kf.shape[2]);
+
+    if (kf.shape[0] != qf.shape[0] or kf.shape[3] != qf.shape[3]) return error.InvalidShape;
+    if (D > 256 or (HQ % HKV) != 0) return error.InvalidShape;
+    if (!cfg.is_causal and cfg.window_size > 0 and SQ > 1) return error.InvalidShape;
+
+    const q_elems = try op_contract.checkedElemCount(qf);
+    const k_elems = try op_contract.checkedElemCount(kf);
+
+    return .{
+        .dims = .{
+            .B = B,
+            .HQ = HQ,
+            .HKV = HKV,
+            .SQ = SQ,
+            .SK = SK,
+            .D = D,
+            .k_sb = @intCast(kf.strides[0]),
+            .k_sh = @intCast(kf.strides[1]),
+            .k_ss = @intCast(kf.strides[2]),
+            .v_sb = @intCast(vf.strides[0]),
+            .v_sh = @intCast(vf.strides[1]),
+            .v_ss = @intCast(vf.strides[2]),
+        },
+        .elems = .init(.{
+            .q = q_elems,
+            .k = k_elems,
+            .v = k_elems,
+            .out = q_elems,
+        }),
+    };
+}
+
+pub const dense_gqa_attn_contract: op_contract.OpContract(
+    DenseGqaAttnArg,
+    MetalOnlyRoute,
+    DenseAttnConfig,
+    DenseGqaAttnDims,
+) = .{
+    .args = .init(.{
+        .q = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .k = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .v = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal = &.{"qs_llm_dense_gqa_attn_bf16"},
+    }),
+    .dims = denseGqaAttnDims,
+};
+
+fn dispatchDenseGqaAttnMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v_t: Tensor,
+    out: Tensor,
+    cfg: DenseAttnConfig,
+    val: op_contract.Validated(MetalOnlyRoute, DenseGqaAttnDims),
+) Error!void {
+    if (val.dims.B == 0 or val.dims.SQ == 0 or val.dims.SK == 0) return;
+    const params: QsDenseAttnParams = .{
+        .B = val.dims.B,
+        .HQ = val.dims.HQ,
+        .HKV = val.dims.HKV,
+        .SQ = val.dims.SQ,
+        .SK = val.dims.SK,
+        .D = val.dims.D,
+        .causal_offset = cfg.causal_offset,
+        .is_causal = if (cfg.is_causal) 1 else 0,
+        .window_size = cfg.window_size,
+        .scale = cfg.scale,
+        .softcap = cfg.softcap,
+        .k_sb = val.dims.k_sb,
+        .k_sh = val.dims.k_sh,
+        .k_ss = val.dims.k_ss,
+        .v_sb = val.dims.v_sb,
+        .v_sh = val.dims.v_sh,
+        .v_ss = val.dims.v_ss,
+    };
+    const pso = try getLlmPso(dev, cache, dense_gqa_attn_contract.kernels.get(val.route)[0]);
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(q, 0);
+    try enc.setTensorReadOnly(k, 1);
+    try enc.setTensorReadOnly(v_t, 2);
+    try enc.setTensor(out, 3);
+    try enc.setValue(QsDenseAttnParams, &params, 4);
+    try enc.launchThreadgroups(ticket, .{ val.dims.SQ, val.dims.HQ, val.dims.B }, .{ 32, 1, 1 });
+}
+
 /// Deterministic Dense GQA Attention with causal masking, sliding window, and logit softcap.
 /// `Q [B, HQ, SQ, D]`, strided `K/V [B, HKV, SK, D]` (`stride[3] == 1`) -> `O [B, HQ, SQ, D]`, `D <= 256`.
 /// Sliding window (`window_size > 0`) requires `is_causal == true` or `SQ == 1`.
@@ -934,54 +2342,15 @@ pub fn denseGqaAttention(
     out: Tensor,
     cfg: DenseAttnConfig,
 ) Error!void {
-    if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16) {
-        return Error.InvalidDType;
+    const r = try metalOnlyRoute(dev);
+    const facts: op_contract.Facts(DenseGqaAttnArg) = .init(.{
+        .q = q.facts(),
+        .k = k.facts(),
+        .v = v.facts(),
+        .out = out.facts(),
+    });
+    const val = try op_contract.validate(&dense_gqa_attn_contract, r, &facts, cfg);
+    switch (val.route) {
+        .metal => try dispatchDenseGqaAttnMetal(dev, cache, enc, q, k, v, out, cfg, val),
     }
-    if (!std.math.isFinite(cfg.scale) or !std.math.isFinite(cfg.softcap) or cfg.softcap < 0.0) return Error.InvalidShape;
-    if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or out.ndim != 4) return Error.InvalidShape;
-    if (!q.isRowContiguous() or !out.isRowContiguous()) return Error.InvalidShape;
-    if (k.strides[3] != 1 or v.strides[3] != 1) return Error.InvalidShape;
-    if (k.strides[0] < 0 or k.strides[1] < 0 or k.strides[2] < 0) return Error.InvalidShape;
-    if (v.strides[0] < 0 or v.strides[1] < 0 or v.strides[2] < 0) return Error.InvalidShape;
-    if (!std.mem.eql(i32, q.shapeSlice(), out.shapeSlice()) or !std.mem.eql(i32, k.shapeSlice(), v.shapeSlice())) {
-        return Error.InvalidShape;
-    }
-    const B: u32 = std.math.cast(u32, q.shape[0]) orelse return Error.InvalidShape;
-    const HQ: u32 = std.math.cast(u32, q.shape[1]) orelse return Error.InvalidShape;
-    const SQ: u32 = std.math.cast(u32, q.shape[2]) orelse return Error.InvalidShape;
-    const D: u32 = std.math.cast(u32, q.shape[3]) orelse return Error.InvalidShape;
-    const HKV: u32 = std.math.cast(u32, k.shape[1]) orelse return Error.InvalidShape;
-    const SK: u32 = std.math.cast(u32, k.shape[2]) orelse return Error.InvalidShape;
-    if (k.shape[0] != q.shape[0] or k.shape[3] != q.shape[3]) return Error.InvalidShape;
-    if (D == 0 or D > 256 or HQ == 0 or HKV == 0 or (HQ % HKV) != 0) return Error.InvalidShape;
-    if (!cfg.is_causal and cfg.window_size > 0 and SQ > 1) return Error.InvalidShape;
-    if (B == 0 or SQ == 0 or SK == 0) return;
-
-    const params: QsDenseAttnParams = .{
-        .B = B,
-        .HQ = HQ,
-        .HKV = HKV,
-        .SQ = SQ,
-        .SK = SK,
-        .D = D,
-        .causal_offset = cfg.causal_offset,
-        .is_causal = if (cfg.is_causal) 1 else 0,
-        .window_size = cfg.window_size,
-        .scale = cfg.scale,
-        .softcap = cfg.softcap,
-        .k_sb = @intCast(k.strides[0]),
-        .k_sh = @intCast(k.strides[1]),
-        .k_ss = @intCast(k.strides[2]),
-        .v_sb = @intCast(v.strides[0]),
-        .v_sh = @intCast(v.strides[1]),
-        .v_ss = @intCast(v.strides[2]),
-    };
-    const pso = try getLlmPso(dev, cache, "qs_llm_dense_gqa_attn_bf16");
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(q, 0);
-    try enc.setTensorReadOnly(k, 1);
-    try enc.setTensorReadOnly(v, 2);
-    try enc.setTensor(out, 3);
-    try enc.setValue(QsDenseAttnParams, &params, 4);
-    try enc.dispatchThreadgroups(.{ SQ, HQ, B }, .{ 32, 1, 1 });
 }

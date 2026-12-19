@@ -135,18 +135,19 @@ test "T-TOGGLE-1 latch-off" {
     defer stream.deinit();
 
     qs.encoder.resetVerifyLiveStatsForTest();
+    const tt = qs.op_contract.mintTestTicket();
     var cb = try qs.CommandBuffer.begin(stream, false);
     defer cb.release();
     var enc = try cb.beginCompute();
     defer enc.end();
-    try std.testing.expectError(qs.Error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+    try std.testing.expectError(qs.Error.FunctionNotFound, enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
     try std.testing.expectError(qs.Error.BufferSlotOverflow, enc.setThreadgroupMemory(256, qs.types.MAX_METAL_BUFFERS));
-    enc.setPipeline(pso_a);
-    enc.setPipeline(pso_a); // NOT deduped when off
+    try enc.bindPipeline(tt, pso_a);
+    try enc.bindPipeline(tt, pso_a); // NOT deduped when off
     try std.testing.expectEqual(@as(usize, 2), MockHooks.pso_calls);
     try enc.setThreadgroupMemory(16384, 0);
-    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
-    enc.setPipeline(pso_b);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+    try enc.bindPipeline(tt, pso_b);
     try std.testing.expectEqual(@as(usize, 3), MockHooks.pso_calls);
     try std.testing.expectEqual(@as(usize, 1), MockHooks.tgmem_zeros);
     try std.testing.expectEqual(@as(u32, 0), MockHooks.last_tgmem_idx);
@@ -186,28 +187,29 @@ test "T-TOGGLE-1 latch-on" {
     defer stream.deinit();
 
     qs.encoder.resetVerifyLiveStatsForTest();
+    const tt = qs.op_contract.mintTestTicket();
     var cb = try qs.CommandBuffer.begin(stream, false);
     defer cb.release();
     {
         var enc = try cb.beginCompute();
         defer enc.end();
-        try std.testing.expectError(qs.Error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(qs.Error.FunctionNotFound, enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
         try std.testing.expectError(qs.Error.BufferSlotOverflow, enc.setThreadgroupMemory(256, qs.types.MAX_METAL_BUFFERS));
 
-        enc.setPipeline(pso_a);
-        enc.setPipeline(pso_a); // deduped!
+        try enc.bindPipeline(tt, pso_a);
+        try enc.bindPipeline(tt, pso_a); // deduped!
         try std.testing.expectEqual(@as(usize, 1), MockHooks.pso_calls);
 
         try enc.setThreadgroupMemory(16384, 0);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         try std.testing.expectEqual(@as(usize, 0), MockHooks.tgmem_zeros);
 
         // Same-PSO 2nd dispatch preserves slot 0.
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         try std.testing.expectEqual(@as(usize, 0), MockHooks.tgmem_zeros);
 
         // Switch to pso_b resets stale slot 0.
-        enc.setPipeline(pso_b);
+        try enc.bindPipeline(tt, pso_b);
         try std.testing.expectEqual(@as(usize, 2), MockHooks.pso_calls);
         try std.testing.expectEqual(@as(usize, 1), MockHooks.tgmem_zeros);
         try std.testing.expectEqual(@as(usize, 0), MockHooks.last_tgmem_len);
@@ -215,9 +217,9 @@ test "T-TOGGLE-1 latch-on" {
 
         // Bind slot 1 on pso_b, dispatch, bind slot 2 before switching back to pso_a: only slot 1 resets.
         try enc.setThreadgroupMemory(8192, 1);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         try enc.setThreadgroupMemory(4096, 2);
-        enc.setPipeline(pso_a);
+        try enc.bindPipeline(tt, pso_a);
         try std.testing.expectEqual(@as(usize, 3), MockHooks.pso_calls);
         try std.testing.expectEqual(@as(usize, 2), MockHooks.tgmem_zeros);
         try std.testing.expectEqual(@as(u32, 1), MockHooks.last_tgmem_idx);
@@ -227,9 +229,9 @@ test "T-TOGGLE-1 latch-on" {
     {
         var enc2 = try cb.beginCompute();
         defer enc2.end();
-        enc2.setPipeline(pso_a);
+        try enc2.bindPipeline(tt, pso_a);
         try std.testing.expectEqual(@as(usize, 4), MockHooks.pso_calls);
-        try enc2.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc2.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
     }
 
     const vstats = qs.encoder.verifyLiveStatsForTest();

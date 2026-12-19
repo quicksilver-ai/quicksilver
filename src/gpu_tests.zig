@@ -504,13 +504,14 @@ test "gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)"
         return err;
     };
 
+    const tt = qs.op_contract.mintTestTicket();
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    enc.setPipeline(pso);
+    try enc.bindPipeline(tt, pso);
     try enc.setTensor(A, 0);
     try enc.setTensor(B, 1);
     try enc.setTensor(C, 2);
-    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 128, 1, 1 });
     enc.end();
     const timing = try cb.commitAndWait();
     std.debug.print("[quicksilver] Native Metal 4.0 NAX matmul2d 32x32x32 PASS ({d:.4} ms)\n", .{timing.elapsedMs()});
@@ -1161,14 +1162,15 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r6, wq, sc, bi, y_r6);
     try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r7, wq, sc, bi, y_r7);
 
-    enc.setPipeline(gen_pso);
+    const tt = qs.op_contract.mintTestTicket();
+    try enc.bindPipeline(tt, gen_pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(wq, 1);
     try enc.setTensorReadOnly(sc, 2);
     try enc.setTensorReadOnly(bi, 3);
     try enc.setTensor(y_gen, 4);
     try enc.setValue(QsGatherMmParams, &gen_params, 5);
-    try enc.dispatchThreadgroups(.{ @intCast(M), (@as(u32, @intCast(N)) + 7) / 8, 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(tt, .{ @intCast(M), (@as(u32, @intCast(N)) + 7) / 8, 1 }, .{ 64, 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -5311,14 +5313,15 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
         .tile_copies = 1,
     };
 
+    const tt = qs.op_contract.mintTestTicket();
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    enc.setPipeline(pipe);
+    try enc.bindPipeline(tt, pipe);
     try enc.setTensorReadOnly(table, 0);
     try enc.setTensorReadOnly(ids, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(EmbedParams, &params, 3);
-    try enc.dispatchThreads(.{ @intCast(h_cols), @intCast(m_ids), 1 }, .{ @intCast(h_cols), @intCast(m_ids), 1 });
+    try enc.launchThreads(tt, .{ @intCast(h_cols), @intCast(m_ids), 1 }, .{ @intCast(h_cols), @intCast(m_ids), 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -5426,16 +5429,17 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
         gmax.hostSlice(f32).?[0] = 0;
         gsum.hostSlice(f32).?[0] = 0;
 
+        const tt = qs.op_contract.mintTestTicket();
         const params: kg.SmokeParams = .{ .rows = 1, .width = special_x.len, .scale = 1.0 };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(id_pipe);
+        try enc.bindPipeline(tt, id_pipe);
         try enc.setTensorReadOnly(gx, 0);
         try enc.setTensor(gy, 1);
         try enc.setTensor(gmax, 2);
         try enc.setTensor(gsum, 3);
         try enc.setValue(kg.SmokeParams, &params, 4);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -5463,17 +5467,18 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
 
         // scale = 2.0f: subnormal input 0x0001 flushes to 0x0000; normals double exactly.
         {
+            const tt = qs.op_contract.mintTestTicket();
             @memset(gy.hostSlice(u16).?, 0);
             const params: kg.SmokeParams = .{ .rows = 1, .width = sub_x.len, .scale = 2.0 };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pipe);
+            try enc.bindPipeline(tt, pipe);
             try enc.setTensorReadOnly(gx, 0);
             try enc.setTensor(gy, 1);
             try enc.setTensor(gmax, 2);
             try enc.setTensor(gsum, 3);
             try enc.setValue(kg.SmokeParams, &params, 4);
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+            try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -5483,17 +5488,18 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
 
         // scale = 0.5f: 0x0080 * 0.5 underflows to subnormal -> flushed to 0x0000; 0x0100 * 0.5 -> exact 0x0080.
         {
+            const tt = qs.op_contract.mintTestTicket();
             @memset(gy.hostSlice(u16).?, 0);
             const params: kg.SmokeParams = .{ .rows = 1, .width = sub_x.len, .scale = 0.5 };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            enc.setPipeline(pipe);
+            try enc.bindPipeline(tt, pipe);
             try enc.setTensorReadOnly(gx, 0);
             try enc.setTensor(gy, 1);
             try enc.setTensor(gmax, 2);
             try enc.setTensor(gsum, 3);
             try enc.setValue(kg.SmokeParams, &params, 4);
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+            try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -5517,13 +5523,14 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
         gdst.hostSlice(u32).?[0] = 0;
         gacc.hostSlice(u32).?[0] = 0;
 
+        const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(sync_pipe);
+        try enc.bindPipeline(tt, sync_pipe);
         try enc.setTensorReadOnly(gsrc, 0);
         try enc.setTensor(gdst, 1);
         try enc.setTensor(gacc, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -5553,15 +5560,16 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
         const tg_x: u32 = if (width <= 32) 32 else if (width <= 128) 128 else 256;
         const params: kg.SmokeParams = .{ .rows = rows, .width = width, .scale = scale };
 
+        const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pipe);
+        try enc.bindPipeline(tt, pipe);
         try enc.setTensorReadOnly(gx, 0);
         try enc.setTensor(gy, 1);
         try enc.setTensor(gmax, 2);
         try enc.setTensor(gsum, 3);
         try enc.setValue(kg.SmokeParams, &params, 4);
-        try enc.dispatchThreadgroups(.{ rows, 1, 1 }, .{ tg_x, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ rows, 1, 1 }, .{ tg_x, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -5659,12 +5667,13 @@ test "gpu: Area 4 Slice B (#392 K01-K05) Metal CommandBuffer illegal moves retur
 
     // K05: dispatch with no pipeline set returns FunctionNotFound instead of Metal SIGSEGV.
     {
+        const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
         defer enc.end();
-        try std.testing.expectError(error.FunctionNotFound, enc.dispatchThreads(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
-        try std.testing.expectError(error.FunctionNotFound, enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(error.FunctionNotFound, enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(error.FunctionNotFound, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
     }
 
     // K01 (placed last so a regression hang cannot block K02-K05): wait before commit returns
@@ -5938,29 +5947,30 @@ test "gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCo
     const p_sc: g.SmokeMapScaledParams = .{ .total_elems = @intCast(n), .scale = scale };
     const p_rope: g.SmokeRopeEmptyParams = .{ .total_elems = @intCast(n) };
 
+    const tt = qs.op_contract.mintTestTicket();
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
 
     // 1. Identity MapCore (empty chains): buffer & Params slots derived from RootAbiLayout.
-    enc.setPipeline(pso_id);
+    try enc.bindPipeline(tt, pso_id);
     try enc.setTensorReadOnly(tx, fusionBufSlot(g.graph_smoke_map_identity.single, "x_in"));
     try enc.setTensor(ty_id, fusionBufSlot(g.graph_smoke_map_identity.single, "out_buf"));
     try enc.setValue(g.SmokeMapIdentityParams, &p_id, fusionParamsSlot(g.graph_smoke_map_identity.single));
-    try enc.dispatchThreadgroups(.{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(tt, .{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
 
     // 2. Chained ScaleF32Hook <- Bf16ElemLoader MapCore.
-    enc.setPipeline(pso_sc);
+    try enc.bindPipeline(tt, pso_sc);
     try enc.setTensorReadOnly(tx, fusionBufSlot(g.graph_smoke_map_scaled.single, "x_in"));
     try enc.setTensor(ty_sc, fusionBufSlot(g.graph_smoke_map_scaled.single, "out_buf"));
     try enc.setValue(g.SmokeMapScaledParams, &p_sc, fusionParamsSlot(g.graph_smoke_map_scaled.single));
-    try enc.dispatchThreadgroups(.{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(tt, .{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
 
     // 3. RopeCore with empty optional `.epilogue = null` slot.
-    enc.setPipeline(pso_rope);
+    try enc.bindPipeline(tt, pso_rope);
     try enc.setTensorReadOnly(tx, fusionBufSlot(g.graph_smoke_rope_empty.single, "q_in"));
     try enc.setTensor(ty_rope, fusionBufSlot(g.graph_smoke_rope_empty.single, "q_out"));
     try enc.setValue(g.SmokeRopeEmptyParams, &p_rope, fusionParamsSlot(g.graph_smoke_rope_empty.single));
-    try enc.dispatchThreadgroups(.{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(tt, .{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
 
     enc.end();
     _ = try cb.commitAndWait();
@@ -6054,16 +6064,17 @@ test "gpu: MathMode.mlx_safe compiles with MTLMathModeSafe + FMA contraction ON 
     const tsafe = try bout_safe.asTensor(&.{2}, .float32);
     const tprec = try bout_prec.asTensor(&.{2}, .float32);
 
+    const tt = qs.op_contract.mintTestTicket();
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    enc.setPipeline(pso_safe);
+    try enc.bindPipeline(tt, pso_safe);
     try enc.setTensorReadOnly(tin, 0);
     try enc.setTensor(tsafe, 1);
-    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
-    enc.setPipeline(pso_prec);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    try enc.bindPipeline(tt, pso_prec);
     try enc.setTensorReadOnly(tin, 0);
     try enc.setTensor(tprec, 1);
-    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -6110,21 +6121,22 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
     const out_u32 = out_buf.sliceAs(u32, 4).?;
     @memset(out_u32[0..4], 0);
 
+    const tt = qs.op_contract.mintTestTicket();
     // 1. Same encoder: 24 KiB dynamic tgmem -> repeated same-PSO dispatch -> switch to 20 KiB static.
     {
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso_dyn);
+        try enc.bindPipeline(tt, pso_dyn);
         try enc.setBuffer(out_buf.raw, 0, 0);
         try enc.setThreadgroupMemory(24 * 1024, 0);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         // Second dispatch on same PSO preserves slot 0 (no MTL_DEBUG_LAYER missing-binding abort).
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_static);
+        try enc.bindPipeline(tt, pso_static);
         try enc.setBuffer(out_buf.raw, 0, 0);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -6138,18 +6150,18 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
         defer cb.release();
         {
             var enc1 = try cb.beginCompute();
-            enc1.setPipeline(pso_dyn);
+            try enc1.bindPipeline(tt, pso_dyn);
             try enc1.setBuffer(out_buf.raw, 0, 0);
             try enc1.setThreadgroupMemory(24 * 1024, 0);
-            try enc1.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+            try enc1.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
             enc1.end();
         }
         {
             var enc2 = try cb.beginCompute();
-            enc2.setPipeline(pso_dyn); // must NOT be skipped across encoders!
+            try enc2.bindPipeline(tt, pso_dyn); // must NOT be skipped across encoders!
             try enc2.setBuffer(out_buf.raw, 0, 0);
             try enc2.setThreadgroupMemory(4 * 1024, 0);
-            try enc2.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+            try enc2.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
             enc2.end();
         }
         _ = try cb.commitAndWait();
@@ -6177,9 +6189,9 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
         defer cb.release();
         var enc = try cb.beginCompute();
         try graph.replay(&enc, &.{});
-        enc.setPipeline(pso_static);
+        try enc.bindPipeline(tt, pso_static);
         try enc.setBuffer(out_buf.raw, 0, 0);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -6252,10 +6264,11 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     const st_cb = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
     // Kills "release drops before drain": CB retains its own ref on QsResidencyState.
     try std.testing.expectEqual(@as(u32, 2), st_cb.refs);
+    const tt = qs.op_contract.mintTestTicket();
     var enc = try cb.beginCompute();
-    enc.setPipeline(pso);
+    try enc.bindPipeline(tt, pso);
     try enc.setBuffer(b2.raw, 0, 0);
-    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
     enc.end();
     try cb.commitAsync();
 
@@ -6298,9 +6311,9 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
         var cb_a = try qs.CommandBuffer.begin(q_two, false);
         try cb_a.waitSharedEvent(gate_ev, 1);
         var enc_a = try cb_a.beginCompute();
-        enc_a.setPipeline(pso);
+        try enc_a.bindPipeline(tt, pso);
         try enc_a.setBuffer(b2.raw, 0, 0);
-        try enc_a.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+        try enc_a.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         enc_a.end();
         try cb_a.commitAsync();
 
@@ -6361,15 +6374,16 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
         qs.backend.metal.resetEagerImpHitsForTest();
     }
 
+    const tt = qs.op_contract.mintTestTicket();
     var cb = try qs.CommandBuffer.begin(ctx.queue, false);
     defer cb.release();
     var enc = try cb.beginCompute();
-    enc.setPipeline(pso);
-    enc.setPipeline(pso); // deduped when eager_v2=1, re-emitted when eager_v2=0
+    try enc.bindPipeline(tt, pso);
+    try enc.bindPipeline(tt, pso); // deduped when eager_v2=1, re-emitted when eager_v2=0
     try enc.setBuffer(out_buf.raw, 0, 0);
     try enc.setBytes(&addend, @sizeOf(u32), 1);
     enc.memoryBarrierBuffers();
-    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -6721,9 +6735,10 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         const p1: g.NaxGemmI8B256fBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         const p2: g.NaxGemmI8BrBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
 
+        const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso_b256f);
+        try enc.bindPipeline(tt, pso_b256f);
         try enc.setTensorReadOnly(tx_q, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "x_q"));
         try enc.setTensorReadOnly(tw_q, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "w_q"));
         try enc.setTensorReadOnly(tx_s, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "x_s"));
@@ -6731,11 +6746,11 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         try enc.setTensor(ty_b256f, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "y_out"));
         try enc.setValue(g.NaxGemmI8B256fBf16Params, &p1, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_bf16.single));
         const lin04_tiles = ((M + 63) / 64) * ((N + 127) / 128);
-        try enc.dispatchThreadgroups(.{ @intCast(lin04_tiles), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ @intCast(lin04_tiles), 1, 1 }, .{ 256, 1, 1 });
 
         const ty_b256f_128x64 = try by_b256f_128x64.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
         const p1_128x64: g.NaxGemmI8B256f128x64Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
-        enc.setPipeline(pso_b256f_128x64);
+        try enc.bindPipeline(tt, pso_b256f_128x64);
         try enc.setTensorReadOnly(tx_q, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "x_q"));
         try enc.setTensorReadOnly(tw_q, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "w_q"));
         try enc.setTensorReadOnly(tx_s, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "x_s"));
@@ -6743,16 +6758,16 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         try enc.setTensor(ty_b256f_128x64, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "y_out"));
         try enc.setValue(g.NaxGemmI8B256f128x64Bf16Params, &p1_128x64, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single));
         const lin04_128x64_tiles = ((M + 127) / 128) * ((N + 63) / 64);
-        try enc.dispatchThreadgroups(.{ @intCast(lin04_128x64_tiles), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ @intCast(lin04_128x64_tiles), 1, 1 }, .{ 256, 1, 1 });
 
-        enc.setPipeline(pso_br);
+        try enc.bindPipeline(tt, pso_br);
         try enc.setTensorReadOnly(tx_q, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "x_q"));
         try enc.setTensorReadOnly(tw_q, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "w_q"));
         try enc.setTensorReadOnly(tx_s, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "x_s"));
         try enc.setTensorReadOnly(tw_sr, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "w_s"));
         try enc.setTensor(ty_br, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "y_out"));
         try enc.setValue(g.NaxGemmI8BrBf16Params, &p2, fusionParamsSlot(g.graph_nax_gemm_i8_br_bf16.single));
-        try enc.dispatchThreadgroups(.{ @intCast(lin04_tiles), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ @intCast(lin04_tiles), 1, 1 }, .{ 256, 1, 1 });
 
         enc.end();
         _ = try cb.commitAndWait();
@@ -6825,9 +6840,10 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         const ps1: g.NaxGemmI8B256fSplitK2S1Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         const ps2: g.NaxGemmI8B256fSplitK2S2Params = .{ .total_elems = @intCast(M * N), .split_k = @intCast(SPLIT) };
 
+        const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso_sk1);
+        try enc.bindPipeline(tt, pso_sk1);
         try enc.setTensorReadOnly(tx_q, fusionBufSlot(s1, "x_q"));
         try enc.setTensorReadOnly(tw_q, fusionBufSlot(s1, "w_q"));
         try enc.setTensorReadOnly(tx_s, fusionBufSlot(s1, "x_s"));
@@ -6835,13 +6851,13 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         try enc.setTensor(ty_part, fusionBufSlot(s1, "y_part"));
         try enc.setValue(g.NaxGemmI8B256fSplitK2S1Params, &ps1, fusionParamsSlot(s1));
         const sk_tiles = ((M + 63) / 64) * ((N + 127) / 128) * SPLIT;
-        try enc.dispatchThreadgroups(.{ @intCast(sk_tiles), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ @intCast(sk_tiles), 1, 1 }, .{ 256, 1, 1 });
 
-        enc.setPipeline(pso_sk2);
+        try enc.bindPipeline(tt, pso_sk2);
         try enc.setTensorReadOnly(ty_part, fusionBufSlot(s2, "part_in"));
         try enc.setTensor(ty_out, fusionBufSlot(s2, "out_buf"));
         try enc.setValue(g.NaxGemmI8B256fSplitK2S2Params, &ps2, fusionParamsSlot(s2));
-        try enc.dispatchThreadgroups(.{ @intCast((M * N + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ @intCast((M * N + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
 
         enc.end();
         _ = try cb.commitAndWait();
@@ -6914,9 +6930,10 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
             .floor_s = floor_s,
         };
 
+        const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso_moe11);
+        try enc.bindPipeline(tt, pso_moe11);
         try enc.setTensorReadOnly(tx_q, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "x_q"));
         try enc.setTensorReadOnly(tw_gu, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "w_gu"));
         try enc.setTensorReadOnly(tx_s, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "x_s"));
@@ -6925,7 +6942,7 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         try enc.setTensor(tact_q, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "act_q"));
         try enc.setValue(g.NaxGemmI8SwigluFwhtQuantParams, &pm, fusionParamsSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single));
         const grid_x = ((M + 31) / 32) * NB_I;
-        try enc.dispatchThreadgroups(.{ @intCast(grid_x), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ @intCast(grid_x), 1, 1 }, .{ 256, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -7025,17 +7042,18 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         const tw_s = try bw_s.asTensor(&.{ @intCast(N), @intCast(NB) }, .float32);
         const ty_out = try by_out.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
 
+        const tt = qs.op_contract.mintTestTicket();
         const pn: g.NaxGemmI8NarrowB256fBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso_narrow);
+        try enc.bindPipeline(tt, pso_narrow);
         try enc.setTensorReadOnly(tx_q, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "x_q"));
         try enc.setTensorReadOnly(tw_q, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "w_q"));
         try enc.setTensorReadOnly(tx_s, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "x_s"));
         try enc.setTensorReadOnly(tw_s, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "w_s"));
         try enc.setTensor(ty_out, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "y_out"));
         try enc.setValue(g.NaxGemmI8NarrowB256fBf16Params, &pn, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single));
-        try enc.dispatchThreadgroups(.{ @intCast((N + 63) / 64), @intCast((M + 31) / 32), 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ @intCast((N + 63) / 64), @intCast((M + 31) / 32), 1 }, .{ 128, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -7097,16 +7115,17 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         const tw_s = try bw_s.asTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
         const ty_out = try by_out.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
 
+        const tt = qs.op_contract.mintTestTicket();
         const pw: g.NaxW8a16B256fBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        enc.setPipeline(pso_w8a16);
+        try enc.bindPipeline(tt, pso_w8a16);
         try enc.setTensorReadOnly(tx_rot, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "x_rot"));
         try enc.setTensorReadOnly(tw_q, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "w_q"));
         try enc.setTensorReadOnly(tw_s, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "w_s"));
         try enc.setTensor(ty_out, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "y_out"));
         try enc.setValue(g.NaxW8a16B256fBf16Params, &pw, fusionParamsSlot(g.graph_nax_w8a16_b256f_bf16.single));
-        try enc.dispatchThreadgroups(.{ @intCast((N + 63) / 64), @intCast((M + 15) / 16), 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ @intCast((N + 63) / 64), @intCast((M + 15) / 16), 1 }, .{ 128, 1, 1 });
 
         const pso_w8a16_ks4 = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.nax_w8a16_b256f_bn32_ks4_bf16_metal_fn,
@@ -7123,13 +7142,13 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         defer by_out_ks4.deinit();
         const ty_out_ks4 = try by_out_ks4.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
         const pw4: g.NaxW8a16B256fBn32Ks4Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
-        enc.setPipeline(pso_w8a16_ks4);
+        try enc.bindPipeline(tt, pso_w8a16_ks4);
         try enc.setTensorReadOnly(tx_rot, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "x_rot"));
         try enc.setTensorReadOnly(tw_q, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "w_q"));
         try enc.setTensorReadOnly(tw_s, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "w_s"));
         try enc.setTensor(ty_out_ks4, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "y_out"));
         try enc.setValue(g.NaxW8a16B256fBn32Ks4Bf16Params, &pw4, fusionParamsSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single));
-        try enc.dispatchThreadgroups(.{ @intCast((N + 31) / 32), @intCast((M + 15) / 16), 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(tt, .{ @intCast((N + 31) / 32), @intCast((M + 15) / 16), 1 }, .{ 128, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 

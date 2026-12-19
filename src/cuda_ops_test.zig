@@ -84,7 +84,7 @@ test "CUDA fusedGateUp rejects incompatible shapes, layouts and dtypes" {
     try reject(error.InvalidShape, llm.fusedSwiglu(dev, &cache, &enc, try buf.asTensor(&.{ 2, 3 }, .bfloat16), y));
     try reject(error.InvalidShape, llm.fusedGeglu(dev, &cache, &enc, x, try buf.asTensor(&.{ 1, 4 }, .bfloat16)));
     try reject(error.InvalidShape, llm.fusedSwiglu(dev, &cache, &enc, x, try buf.asTensor(&.{ 2, 1 }, .bfloat16)));
-    try reject(error.UnsupportedOperation, llm.fusedGeglu(dev, &cache, &enc, x, y));
+    try reject(error.InvalidShape, llm.fusedGeglu(dev, &cache, &enc, x, y));
     const data = [_]u16{ 0, 1, 2, 3, 4, 5, 6, 7 };
     const inline_x = try @import("types.zig").Tensor.initInline(&data, &.{ 2, 4 }, .bfloat16);
     try reject(error.UnsupportedOperation, llm.fusedSwiglu(dev, &cache, &enc, inline_x, y));
