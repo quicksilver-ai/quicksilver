@@ -824,25 +824,69 @@ pub const LicenseReport = struct {
     }
 };
 
+const MAX_SPDX_SCAN_DEPTH: usize = 32;
+
 fn scanSourceSpdxHeadersRec(
     allocator: Allocator,
     report: *LicenseReport,
+    err_path: *?[]u8,
+    err_reason: *?[]const u8,
     dir: *const store.Dir,
     depth: usize,
 ) Allocator.Error!void {
-    if (depth > 32) return;
-    var it = dir.iterate() catch return;
+    if (depth > MAX_SPDX_SCAN_DEPTH) {
+        try recordManifestError(
+            allocator,
+            report,
+            err_path,
+            err_reason,
+            dir.path,
+            "directory nesting exceeded SPDX source scan limit of 32 levels (fail-closed)",
+        );
+        return;
+    }
+    var it = dir.iterate() catch {
+        try recordManifestError(
+            allocator,
+            report,
+            err_path,
+            err_reason,
+            dir.path,
+            "directory could not be listed for SPDX source scan (fail-closed)",
+        );
+        return;
+    };
     defer it.deinit();
 
-    while (it.next() catch null) |ent| {
+    while (it.next() catch {
+        try recordManifestError(
+            allocator,
+            report,
+            err_path,
+            err_reason,
+            dir.path,
+            "directory entry could not be read for SPDX source scan (fail-closed)",
+        );
+        return;
+    }) |ent| {
         const name = ent.name;
         if (manifest.isGitMetadataSegment(name)) continue;
         const child_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, name });
         defer allocator.free(child_path);
         if (ent.kind == .directory) {
-            var sub = dir.openSubdir(name) catch continue;
+            var sub = dir.openSubdir(name) catch {
+                try recordManifestError(
+                    allocator,
+                    report,
+                    err_path,
+                    err_reason,
+                    child_path,
+                    "subdirectory could not be opened for SPDX source scan (fail-closed)",
+                );
+                continue;
+            };
             defer sub.close();
-            try scanSourceSpdxHeadersRec(allocator, report, &sub, depth + 1);
+            try scanSourceSpdxHeadersRec(allocator, report, err_path, err_reason, &sub, depth + 1);
         } else if (ent.kind == .file and isSourceFileForSpdxScan(name)) {
             if (dir.readRegularPrefix(name, 4096)) |hdr| {
                 defer allocator.free(hdr);
@@ -999,7 +1043,7 @@ pub fn checkPackageLicense(
     } else |_| {}
 
     // 3. Scan all source files recursively for `SPDX-License-Identifier:` headers.
-    try scanSourceSpdxHeadersRec(allocator, &report, dir, 0);
+    try scanSourceSpdxHeadersRec(allocator, &report, &manifest_err_path, &manifest_err_reason, dir, 0);
 
     // 4. Determine primary license summary (handling dual-license `LICENSE-MIT` + `LICENSE-APACHE` cleanly).
     if (root_has_mit and root_has_apache) {
