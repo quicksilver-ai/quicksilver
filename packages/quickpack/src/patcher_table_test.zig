@@ -753,11 +753,13 @@ test "patcher #697: hunk header starts/counts above i64 max fail closed without 
     }
 
     // Case 5: direct applyHunksDiag call with huge old_count must not overflow start_pos + old_count.
+    // With a 1-line file and old_start == 2, start_pos == 1 passes R2 position bounds while
+    // `start_pos + maxInt(usize)` overflows usize in the old addition check.
     {
         const hunks = [_]patcher.Hunk{.{
-            .old_start = 1,
+            .old_start = 2,
             .old_count = std.math.maxInt(usize),
-            .new_start = 1,
+            .new_start = 2,
             .new_count = 1,
             .header_line = 3,
             .lines = &.{},
@@ -768,6 +770,35 @@ test "patcher #697: hunk header starts/counts above i64 max fail closed without 
             patcher.applyHunksDiag(alloc, "original\n", &hunks, &diag),
         );
         try std.testing.expectEqualStrings("R2", diag.ruleId());
+    }
+
+    // Case 6: direct applyHunksDiag call with new_count == maxInt(usize) updates line_delta
+    // without @intCast panic/wrap and causes the second hunk to fail R2a cleanly.
+    {
+        const hunks = [_]patcher.Hunk{
+            .{
+                .old_start = 1,
+                .old_count = 1,
+                .new_start = 1,
+                .new_count = std.math.maxInt(usize),
+                .header_line = 3,
+                .lines = &.{.{ .kind = .ctx, .bytes = "a\n" }},
+            },
+            .{
+                .old_start = 2,
+                .old_count = 1,
+                .new_start = 2,
+                .new_count = 1,
+                .header_line = 5,
+                .lines = &.{.{ .kind = .ctx, .bytes = "b\n" }},
+            },
+        };
+        var diag: patcher.Diagnostic = .{};
+        try std.testing.expectError(
+            patcher.PatchError.InvalidPatchFormat,
+            patcher.applyHunksDiag(alloc, "a\nb\n", &hunks, &diag),
+        );
+        try std.testing.expectEqualStrings("R2a", diag.ruleId());
     }
 
     // Target file must remain untouched across all refused patches.
