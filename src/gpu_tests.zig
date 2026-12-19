@@ -10681,3 +10681,32 @@ test "gpu: teardown r3 G5 (P12, P13): graph capture, abort, finalize, and deinit
         ng2.deinit(); // Exercises `GraphResources.dropHold` after shutdown via `withOwner`!
     }
 }
+
+test "gpu: teardown r3.1: mlx_split(x, 40000) creates 40,000 live views without refcount overflow panic" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    const N: usize = 40_000;
+    const data = try std.testing.allocator.alloc(f32, N);
+    defer std.testing.allocator.free(data);
+    for (data, 0..) |*v, i| v.* = @floatFromInt(i);
+    const sh = [_]c_int{@intCast(N)};
+    const x = m.mlx_array_new_data(data.ptr, &sh, 1, .float32);
+    defer _ = m.mlx_array_free(x);
+
+    var splits = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(splits);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_split(&splits, x, @intCast(N), 0, gs));
+    try std.testing.expectEqual(N, m.mlx_vector_array_size(splits));
+
+    // Spot-check first and last view values after sync.
+    var first = m.mlx_array_new();
+    defer _ = m.mlx_array_free(first);
+    var last = m.mlx_array_new();
+    defer _ = m.mlx_array_free(last);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&first, splits, 0));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&last, splits, N - 1));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), m.mlx_array_data_float32(first).?[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(N - 1)), m.mlx_array_data_float32(last).?[0], 1e-5);
+}

@@ -71,25 +71,46 @@ threadlocal var tls_in_owner_section: u32 = 0;
 
 /// Intrusive atomic reference count and GPU in-use gate embedded in every GPU-visible resource.
 pub const Hold = struct {
-    const REF_ONE: u64 = 1;
-    const OPEN_ONE: u64 = @as(u64, 1) << 16;
-    const GPU_ONE: u64 = @as(u64, 1) << 32;
-    const FOREIGN_ONE: u64 = @as(u64, 1) << 48;
-    /// Half-range guard (`32,767`) per 16-bit lane so even concurrent racing increments trigger a
-    /// hard `@panic` across all build modes (including `ReleaseFast`) long before any lane can
-    /// carry into an adjacent lane or wrap to 0.
-    const MAX_LANE: u16 = 0x7FFF;
+    // Erratum r3.1 lane layout (32 + 10 + 12 + 10 = 64 bits):
+    // - bits  0..31: `refs`          (32-bit, half-range panic at 2^31 -> MAX_REFS = 2^31 - 1)
+    // - bits 32..41: `open_holds`    (10-bit, half-range panic at 512  -> MAX_OPEN = 511)
+    // - bits 42..53: `gpu_holds`     (12-bit, half-range panic at 2048 -> MAX_GPU = 2047; extra bits cover D4 leaks)
+    // - bits 54..63: `foreign_holds` (10-bit, half-range panic at 512  -> MAX_FOREIGN = 511)
+    const OPEN_SHIFT: u6 = 32;
+    const GPU_SHIFT: u6 = 42;
+    const FOREIGN_SHIFT: u6 = 54;
 
-    /// Packs ALL FOUR counters into one 64-bit atomic:
-    /// - bits  0..15: `refs: u16`
-    /// - bits 16..31: `open_holds: u16`
-    /// - bits 32..47: `gpu_holds: u16`
-    /// - bits 48..63: `foreign_holds: u16`
+    const OPEN_MASK: u32 = 0x3FF; // 10 bits
+    const GPU_MASK: u32 = 0xFFF; // 12 bits
+    const FOREIGN_MASK: u32 = 0x3FF; // 10 bits
+
+    const REF_ONE: u64 = 1;
+    const OPEN_ONE: u64 = @as(u64, 1) << OPEN_SHIFT;
+    const GPU_ONE: u64 = @as(u64, 1) << GPU_SHIFT;
+    const FOREIGN_ONE: u64 = @as(u64, 1) << FOREIGN_SHIFT;
+    /// Bitmask covering `open_holds` (bits 32..41) and `gpu_holds` (bits 42..53), excluding `foreign_holds`.
+    const ACTIVE_MASK: u64 = (@as(u64, OPEN_MASK) << OPEN_SHIFT) | (@as(u64, GPU_MASK) << GPU_SHIFT);
+
+    /// Hard half-range guards across all build modes (including `ReleaseFast`) so no lane can
+    /// carry into an adjacent lane or wrap to 0.
+    pub const MAX_REFS: u32 = 0x7FFF_FFFF; // panics at 2^31
+    pub const MAX_OPEN: u32 = 0x1FF; // 511; panics at 512
+    pub const MAX_GPU: u32 = 0x7FF; // 2047; panics at 2048
+    pub const MAX_FOREIGN: u32 = 0x1FF; // 511; panics at 512
+
+    comptime {
+        std.debug.assert(OPEN_SHIFT == 32);
+        std.debug.assert(GPU_SHIFT == OPEN_SHIFT + 10);
+        std.debug.assert(FOREIGN_SHIFT == GPU_SHIFT + 12);
+        std.debug.assert(@as(u32, FOREIGN_SHIFT) + 10 == 64);
+    }
+
+    /// Packs ALL FOUR counters into one 64-bit atomic (32/10/12/10).
     ///
-    /// Structural lifetime invariant (fixes post-release UAF by construction): every Hold release
-    /// (`release`, `releaseOpenWithKind`, `releaseGpuWithKind`) executes ONE single atomic RMW
-    /// over every counter it changes, and NOTHING reads or writes `self` after that RMW except
-    /// the sole drop owner (`prev_refs == 1`).
+    /// Structural lifetime invariant (Clause 3 / zigcheck `OG-4`): every Hold release (`release`,
+    /// `releaseOpenWithKind`, `releaseGpuWithKind`) executes ONE single atomic RMW over every
+    /// counter it changes, and NOTHING reads or writes `self` after that RMW except the sole
+    /// drop owner (`prev_refs == 1`).
     state: std.atomic.Value(u64) = .init(REF_ONE),
     /// Set by MemPool before dropping its pool reference on a busy slab; `BufferHold.drop`
     /// subtracts `len` from `ctx.inflight_dead_bytes` iff this flag is set.
@@ -119,11 +140,20 @@ pub const Hold = struct {
         };
     }
 
+    /// Test-only helper to position the 32-bit `refs` lane near `MAX_REFS` without 2^31 iterations.
+    pub fn setRefsForTest(self: *Hold, new_refs: u32) void {
+        comptime {
+            if (!builtin.is_test) @compileError("setRefsForTest is test-only");
+        }
+        const upper = self.state.load(.acquire) & ~@as(u64, 0xFFFF_FFFF);
+        self.state.store(upper | @as(u64, new_refs), .release);
+    }
+
     /// Increment total reference count (CPU or command-buffer ownership).
     pub fn retain(self: *Hold) void {
         const prev = self.state.fetchAdd(REF_ONE, .monotonic);
-        const prev_refs: u16 = @truncate(prev);
-        if (prev_refs == 0 or prev_refs >= MAX_LANE) {
+        const prev_refs: u32 = @truncate(prev);
+        if (prev_refs == 0 or prev_refs >= MAX_REFS) {
             @branchHint(.unlikely);
             @panic("Hold.retain: refcount zero or overflow");
         }
@@ -133,7 +163,7 @@ pub const Hold = struct {
     /// releases this hold's reference on `self.ctx` strictly afterwards.
     pub fn release(self: *Hold) void {
         const prev = self.state.fetchSub(REF_ONE, .acq_rel);
-        const prev_refs: u16 = @truncate(prev);
+        const prev_refs: u32 = @truncate(prev);
         if (prev_refs == 0) {
             @branchHint(.unlikely);
             @panic("Hold.release: refcount underflow");
@@ -146,23 +176,23 @@ pub const Hold = struct {
     }
 
     pub fn refCount(self: *const Hold) u32 {
-        return @as(u16, @truncate(self.state.load(.acquire)));
+        return @as(u32, @truncate(self.state.load(.acquire)));
     }
 
     pub fn openCount(self: *const Hold) u32 {
-        return @as(u16, @truncate(self.state.load(.acquire) >> 16));
+        return @as(u32, @truncate(self.state.load(.acquire) >> OPEN_SHIFT)) & OPEN_MASK;
     }
 
     pub fn gpuCount(self: *const Hold) u32 {
-        return @as(u16, @truncate(self.state.load(.acquire) >> 32));
+        return @as(u32, @truncate(self.state.load(.acquire) >> GPU_SHIFT)) & GPU_MASK;
     }
 
     pub fn foreignCount(self: *const Hold) u32 {
-        return @as(u16, @truncate(self.state.load(.acquire) >> 48));
+        return @as(u32, @truncate(self.state.load(.acquire) >> FOREIGN_SHIFT)) & FOREIGN_MASK;
     }
 
     pub fn isIdle(self: *const Hold) bool {
-        return @as(u32, @truncate(self.state.load(.acquire) >> 16)) == 0;
+        return (self.state.load(.acquire) & ACTIVE_MASK) == 0;
     }
 
     /// Single-load consistent snapshot: `refs == 1 and open == 0 and gpu == 0 and foreign == 0`.
@@ -178,10 +208,10 @@ pub const Hold = struct {
             self.state.fetchAdd(REF_ONE + OPEN_ONE, .monotonic)
         else
             self.state.fetchAdd(REF_ONE + OPEN_ONE + FOREIGN_ONE, .release);
-        const prev_refs: u16 = @truncate(prev);
-        const prev_open: u16 = @truncate(prev >> 16);
-        const prev_foreign: u16 = @truncate(prev >> 48);
-        if (prev_refs == 0 or prev_refs >= MAX_LANE or prev_open >= MAX_LANE or (!is_timeline and prev_foreign >= MAX_LANE)) {
+        const prev_refs: u32 = @truncate(prev);
+        const prev_open: u32 = @as(u32, @truncate(prev >> OPEN_SHIFT)) & OPEN_MASK;
+        const prev_foreign: u32 = @as(u32, @truncate(prev >> FOREIGN_SHIFT)) & FOREIGN_MASK;
+        if (prev_refs == 0 or prev_refs >= MAX_REFS or prev_open >= MAX_OPEN or (!is_timeline and prev_foreign >= MAX_FOREIGN)) {
             @branchHint(.unlikely);
             @panic("Hold.acquireOpenWithKind: counter zero or overflow");
         }
@@ -197,9 +227,9 @@ pub const Hold = struct {
     fn releaseOpenWithKind(self: *Hold, is_timeline: bool) void {
         const delta: u64 = if (is_timeline) (REF_ONE + OPEN_ONE) else (REF_ONE + OPEN_ONE + FOREIGN_ONE);
         const prev = self.state.fetchSub(delta, .acq_rel);
-        const prev_refs: u16 = @truncate(prev);
-        const prev_open: u16 = @truncate(prev >> 16);
-        const prev_foreign: u16 = @truncate(prev >> 48);
+        const prev_refs: u32 = @truncate(prev);
+        const prev_open: u32 = @as(u32, @truncate(prev >> OPEN_SHIFT)) & OPEN_MASK;
+        const prev_foreign: u32 = @as(u32, @truncate(prev >> FOREIGN_SHIFT)) & FOREIGN_MASK;
         if (prev_refs == 0 or prev_open == 0 or (!is_timeline and prev_foreign == 0)) {
             @branchHint(.unlikely);
             @panic("Hold.releaseOpenWithKind: counter underflow");
@@ -219,9 +249,9 @@ pub const Hold = struct {
     /// in-flight GPU hold in one atomic RMW (keeps `refs` and `foreign_holds` unchanged).
     pub fn promoteOpenToGpu(self: *Hold) void {
         const prev = self.state.fetchAdd(GPU_ONE - OPEN_ONE, .release);
-        const prev_open: u16 = @truncate(prev >> 16);
-        const prev_gpu: u16 = @truncate(prev >> 32);
-        if (prev_open == 0 or prev_gpu >= MAX_LANE) {
+        const prev_open: u32 = @as(u32, @truncate(prev >> OPEN_SHIFT)) & OPEN_MASK;
+        const prev_gpu: u32 = @as(u32, @truncate(prev >> GPU_SHIFT)) & GPU_MASK;
+        if (prev_open == 0 or prev_gpu >= MAX_GPU) {
             @branchHint(.unlikely);
             @panic("Hold.promoteOpenToGpu: open underflow or gpu overflow");
         }
@@ -233,9 +263,9 @@ pub const Hold = struct {
     fn releaseGpuWithKind(self: *Hold, is_timeline: bool) bool {
         const delta: u64 = if (is_timeline) (REF_ONE + GPU_ONE) else (REF_ONE + GPU_ONE + FOREIGN_ONE);
         const prev = self.state.fetchSub(delta, .acq_rel);
-        const prev_refs: u16 = @truncate(prev);
-        const prev_gpu: u16 = @truncate(prev >> 32);
-        const prev_foreign: u16 = @truncate(prev >> 48);
+        const prev_refs: u32 = @truncate(prev);
+        const prev_gpu: u32 = @as(u32, @truncate(prev >> GPU_SHIFT)) & GPU_MASK;
+        const prev_foreign: u32 = @as(u32, @truncate(prev >> FOREIGN_SHIFT)) & FOREIGN_MASK;
         if (prev_refs == 0 or prev_gpu == 0 or (!is_timeline and prev_foreign == 0)) {
             @branchHint(.unlikely);
             @panic("Hold.releaseGpuWithKind: counter underflow");
@@ -260,8 +290,8 @@ pub const Hold = struct {
     ///   (`gpu_holds == 0`), or returns `Error.CommandBufferExecutionFailed` if `self.ctx` is faulted.
     pub fn waitForReuse(self: *const Hold) Error!void {
         const s = self.state.load(.acquire);
-        if (@as(u16, @truncate(s >> 16)) > 0) return Error.Busy;
-        if (@as(u16, @truncate(s >> 32)) == 0) return;
+        if ((@as(u32, @truncate(s >> OPEN_SHIFT)) & OPEN_MASK) > 0) return Error.Busy;
+        if ((@as(u32, @truncate(s >> GPU_SHIFT)) & GPU_MASK) == 0) return;
         try self.ctx.waitGpuHoldsZero(self);
         if (self.openCount() > 0) return Error.Busy;
     }

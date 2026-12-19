@@ -4331,3 +4331,79 @@ test "teardown r3 H7 (cores): SlabPool core and ConstRingCore stay alive until l
         try std.testing.expect(core.isPoisonedForTest());
     }
 }
+
+// ── Test 50 (Erratum r3.1): 32/10/12/10 packed Hold.state lane widths, >65536 refs, and refs boundary ──
+
+test "teardown r3.1: Hold.state 32/10/12/10 lanes support 70,000+ refs, lane isolation, and 2^31-1 boundary" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+
+    const Box = struct {
+        hold: Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+    var box = Box{ .hold = Hold.init(Box.onDrop, hc) };
+
+    // 1. 70,000 retains (crosses both old 16-bit 0x7FFF and 0xFFFF boundaries without panicking or carrying).
+    const n_views: u32 = 70_000;
+    for (0..n_views) |_| box.hold.retain();
+    try std.testing.expectEqual(@as(u32, 1 + n_views), box.hold.refCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.gpuCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.foreignCount());
+    try std.testing.expect(box.hold.isIdle());
+    try std.testing.expect(!box.hold.isSoleIdle());
+
+    // 2. While `refs > 65536`, verify open/gpu/foreign lane offsets and `waitForReuse` / `isIdle`!
+    box.hold.acquireOpen();
+    try std.testing.expectEqual(@as(u32, 2 + n_views), box.hold.refCount());
+    try std.testing.expectEqual(@as(u32, 1), box.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.gpuCount());
+    try std.testing.expectEqual(@as(u32, 1), box.hold.foreignCount());
+    try std.testing.expect(!box.hold.isIdle());
+    try std.testing.expectError(Error.Busy, box.hold.waitForReuse());
+
+    box.hold.promoteOpenToGpu();
+    try std.testing.expectEqual(@as(u32, 2 + n_views), box.hold.refCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 1), box.hold.gpuCount());
+    try std.testing.expectEqual(@as(u32, 1), box.hold.foreignCount());
+    try std.testing.expect(!box.hold.isIdle());
+
+    try std.testing.expect(box.hold.releaseGpu());
+    try std.testing.expectEqual(@as(u32, 1 + n_views), box.hold.refCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.gpuCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.foreignCount());
+    try std.testing.expect(box.hold.isIdle());
+    try box.hold.waitForReuse();
+
+    for (0..n_views) |_| box.hold.release();
+    try std.testing.expect(box.hold.isSoleIdle());
+
+    // 3. Exact 32-bit half-range boundary (`MAX_REFS = 2^31 - 1`): increment `2^31 - 2 -> 2^31 - 1`
+    //    succeeds with zero carry into `open_holds`, and `release` decrements cleanly back.
+    try std.testing.expectEqual(@as(u32, 0x7FFF_FFFF), Hold.MAX_REFS);
+    try std.testing.expectEqual(@as(u32, 511), Hold.MAX_OPEN);
+    try std.testing.expectEqual(@as(u32, 2047), Hold.MAX_GPU);
+    try std.testing.expectEqual(@as(u32, 511), Hold.MAX_FOREIGN);
+    box.hold.setRefsForTest(Hold.MAX_REFS - 1);
+    box.hold.retain();
+    try std.testing.expectEqual(Hold.MAX_REFS, box.hold.refCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.gpuCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.foreignCount());
+    box.hold.release();
+    try std.testing.expectEqual(Hold.MAX_REFS - 1, box.hold.refCount());
+
+    // Restore to 1 and drop cleanly.
+    box.hold.setRefsForTest(1);
+    try std.testing.expect(box.hold.isSoleIdle());
+    box.hold.release();
+    try std.testing.expect(box.dropped.load(.acquire));
+}
