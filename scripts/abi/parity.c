@@ -12,10 +12,10 @@
 static mlx_stream s;
 static mlx_array none, y;
 
-typedef struct { const char *id; mlx_dtype dt; int rank; int dims[6]; int seeds[4]; int param; } row;
+#include "constants.inc"
+typedef struct { const char *id; mlx_dtype dt; int set; int rank; int dims[6]; int seeds[4]; int param; } row;
 
-// The `ramp` input set: ((i*seed+7)%61+1)/32, written on the host as the target dtype's bits, so
-// both processes get the same bytes and no provider op runs to build an input.
+// Inputs are host bits, so no provider op builds one. `ramp`: ((i*seed+7)%61+1)/32, in [0.03, 1.9].
 static float ramp_value(int i,int seed) { return (((int64_t)i*seed+7)%61+1)/32.f; }
 static uint16_t bf16_bits(float v) {
     uint32_t u;
@@ -23,8 +23,48 @@ static uint16_t bf16_bits(float v) {
     if((u&0x7fffffff)>0x7f800000) return (uint16_t)((u>>16)|0x40); // a NaN stays a (quiet) NaN
     return (uint16_t)((u+0x7fff+((u>>16)&1))>>16); // round to nearest even
 }
-// Known vectors for the host converters; the ramp's values are exact, so they never stress them.
+static uint64_t float_bits(mlx_dtype dt,float v) {
+    uint32_t u32;
+    uint16_t u16;
+    _Float16 h=(_Float16)v;
+    if(dt==MLX_BFLOAT16) return bf16_bits(v);
+    if(dt==MLX_FLOAT16) { memcpy(&u16,&h,2); return u16; }
+    memcpy(&u32,&v,4);
+    return u32;
+}
+static uint64_t splitmix64(uint64_t x) {
+    x+=0x9e3779b97f4a7c15ull;
+    x=(x^(x>>30))*0xbf58476d1ce4e5b9ull;
+    x=(x^(x>>27))*0x94d049bb133111ebull;
+    return x^(x>>31);
+}
+// Element i of table input k. `edge`: pattern (i/16^k)%16. `normal`, `wide`: splitmix64, floats in
+// [-1,1] and [-50,50]. `nonzero`: `normal` with 0 and all-ones divisors (k>0) replaced by 1.
+static uint64_t host_bits(mlx_dtype dt,int set,int seed,size_t i,int k) {
+    if(set==SET_RAMP) {
+        float v=ramp_value((int)i,seed);
+        return dt==MLX_BOOL?v!=0:dtype_float[dt]?float_bits(dt,v):(uint64_t)(int64_t)v;
+    }
+    if(set==SET_EDGE) {
+        size_t e=i;
+        for(int j=0;j<k;j++) e/=16;
+        return edge[dt][e%16];
+    }
+    uint64_t r=splitmix64(((uint64_t)seed<<32)+i);
+    if(dtype_float[dt]) return float_bits(dt,(float)((set==SET_WIDE?50:1)*(2*((r>>11)*0x1p-53)-1)));
+    uint64_t mask=dtype_bytes[dt]==8?~0ull:(1ull<<(8*dtype_bytes[dt]))-1;
+    if(dt==MLX_BOOL) mask=1;
+    if(set==SET_NONZERO && k>0 && ((r&mask)==0 || (r&mask)==mask)) r=1;
+    return r&mask;
+}
+// Known vectors for the generators and the host converters.
 static void host_bit_checks(void) {
+    assert(splitmix64(0)==0xe220a8397b1dcdafull && splitmix64(1)==0x910a2dec89025cc1ull);
+    assert(host_bits(MLX_FLOAT32,SET_NORMAL,101,5,0)==0xbd079f06);
+    for(size_t i=0;i<64;i++) {
+        assert(host_bits(MLX_BOOL,SET_NONZERO,101,i,1)==1 && host_bits(MLX_INT8,SET_NONZERO,101,i,1)!=0);
+        assert(host_bits(MLX_INT8,SET_NONZERO,101,i,1)!=0xff && host_bits(MLX_UINT64,SET_NONZERO,101,i,1)!=0);
+    }
     static const struct { uint32_t f32; uint16_t bf16,f16; } v[]={
         {0x3f800000,0x3f80,0x3c00}, {0xbf800000,0xbf80,0xbc00}, {0x80000000,0x8000,0x8000},
         {0x3f808000,0x3f80,0x3c04}, // 1+2^-8: a bfloat16 tie, to even (down)
@@ -43,37 +83,31 @@ static void host_bit_checks(void) {
         assert(bf16_bits(f)==v[i].bf16 && h==v[i].f16);
     }
 }
-static mlx_array make(mlx_dtype dt,const int *dims,int rank,int seed) {
-    size_t n=1;
+static mlx_array make_set(mlx_dtype dt,const int *dims,int rank,int set,int seed,int k) {
+    if(dt==MLX_FLOAT64 || dt==MLX_COMPLEX64) { fprintf(stderr,"no host bits for dtype %d\n",dt); exit(3); }
+    size_t n=1,size=dtype_bytes[dt];
     for(int i=0;i<rank;i++) n*=dims[i];
-    unsigned char *data=malloc(n*8);
-    for(size_t i=0;i<n;i++){
-        float v=ramp_value((int)i,seed);
-        switch(dt){
-#define HOST(tag,type,expr) case MLX_##tag: ((type*)data)[i]=(expr); break
-            HOST(BOOL,bool,v!=0); HOST(UINT8,uint8_t,(uint8_t)v); HOST(UINT16,uint16_t,(uint16_t)v);
-            HOST(UINT32,uint32_t,(uint32_t)v); HOST(UINT64,uint64_t,(uint64_t)v);
-            HOST(INT8,int8_t,(int8_t)v); HOST(INT16,int16_t,(int16_t)v); HOST(INT32,int32_t,(int32_t)v);
-            HOST(INT64,int64_t,(int64_t)v); HOST(FLOAT16,_Float16,(_Float16)v); HOST(FLOAT32,float,v);
-            HOST(BFLOAT16,uint16_t,bf16_bits(v));
-#undef HOST
-            default: fprintf(stderr,"no host bits for dtype %d\n",dt); exit(3);
-        }
+    unsigned char *data=malloc(n*size);
+    for(size_t i=0;i<n;i++) {
+        uint64_t bits=host_bits(dt,set,seed,i,k);
+        memcpy(data+i*size,&bits,size); // little-endian: the low bytes are the value
     }
     mlx_array x=mlx_array_new_data(data,dims,rank,dt);
     free(data);
     return x;
 }
+static mlx_array make(mlx_dtype dt,const int *dims,int rank,int seed) { return make_set(dt,dims,rank,SET_RAMP,seed,0); }
 #define RAMP(dt,seed,...) make(dt,(int[]){__VA_ARGS__},sizeof((int[]){__VA_ARGS__})/sizeof(int),seed)
-// Every table input prints an INPUT line, which parity.py checks against the dtype and shape cells.
-static void note_input(const row *r,mlx_dtype dt) {
-    fprintf(stderr,"INPUT %d",dt);
+// Every table input prints an INPUT line, which parity.py checks against the input_set, dtype and
+// shape cells.
+static void note_input(const row *r,mlx_dtype dt,int set) {
+    fprintf(stderr,"INPUT %s %d",set_names[set],dt);
     for(int i=0;i<r->rank;i++) fprintf(stderr,",%d",r->dims[i]);
     fputc('\n',stderr);
 }
 static mlx_array in(const row *r,int k) {
-    note_input(r,r->dt);
-    return make(r->dt,r->dims,r->rank,r->seeds[k]);
+    note_input(r,r->dt,r->set);
+    return make_set(r->dt,r->dims,r->rank,r->set,r->seeds[k],k);
 }
 static void release(mlx_array a) { OK(mlx_array_free(a)); }
 
@@ -87,7 +121,8 @@ static void emit(const char *name,mlx_array out){
 #define DATA(dt,suffix) case MLX_##dt: raw=(const unsigned char*)mlx_array_data_##suffix(dense); break
     switch(mlx_array_dtype(dense)){
         DATA(FLOAT32,float32); DATA(FLOAT16,float16); DATA(BFLOAT16,bfloat16);
-        DATA(INT32,int32); DATA(UINT32,uint32); DATA(UINT16,uint16); DATA(UINT8,uint8);
+        DATA(INT8,int8); DATA(INT16,int16); DATA(INT32,int32); DATA(INT64,int64);
+        DATA(UINT8,uint8); DATA(UINT16,uint16); DATA(UINT32,uint32); DATA(UINT64,uint64);
         DATA(BOOL,bool);
         default: exit(3);
     }
@@ -149,7 +184,7 @@ static void f_clip(const row *r) {
 }
 // A bool table input: x > b on the host values of the row's two float ramps.
 static mlx_array host_mask(const row *r) {
-    note_input(r,MLX_BOOL);
+    note_input(r,MLX_BOOL,SET_RAMP);
     int n=r->dims[0]*r->dims[1];
     bool *mask=malloc(n);
     for(int i=0;i<n;i++) mask[i]=ramp_value(i,r->seeds[0])>ramp_value(i,r->seeds[1]);

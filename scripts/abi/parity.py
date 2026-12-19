@@ -1,18 +1,21 @@
 """Bit-exact parity of libquicksilver's mlx_* exports against stock MLX.
 
-scripts/abi/parity-cases.tsv is the one case table. Each row is one compared output. This script
-renders the table into cases.inc for parity.c, compiles parity.c once per provider against that
-provider's headers, runs each in its own process and compares every row's bytes.
+scripts/abi/parity-cases.tsv is the one case table. Each case is one compared output. This script
+renders the table into cases.inc and its dtype, input-set and edge constants into constants.inc
+for parity.c, compiles parity.c once per provider against that provider's headers, runs each in
+its own process and compares every case's bytes.
 
   parity.py <mlx-c checkout> <oracle stage>  run both providers (scripts/abi/oracle.sh) and compare
   parity.py --compile <mlx-c checkout>       syntax-check parity.c with the rendered table
-  parity.py --check                          check the table and the test map (no GPU)
+  parity.py --check                          check the table, the edge patterns and the test map (no GPU)
+  parity.py --selftest                       check every table and run guard on fabricated input (no GPU)
   parity.py --write                          rewrite docs/METAL-TESTS.tsv
 """
 import math
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,11 +24,103 @@ here = Path(__file__).resolve().parent
 root = here.parents[1]
 native = set(re.findall(r'"(mlx_\w+)"',(root/'src/mlx_compat/exports.zig').read_text()))
 TABLE = here/'parity-cases.tsv'
-COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
-# mlx_dtype in enum order (mlx/c/array.h) and the bytes per element of each.
+COLUMNS = ['id','exports','form','param','dtype','shape','input_set','seeds']
+# mlx_dtype in enum order (mlx/c/array.h) and the bytes per element of each. This file owns the
+# dtype, input-set and edge constants; render_constants() writes them into constants.inc for
+# parity.c.
 DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int64',
           'float16','float32','float64','bfloat16','complex64']
 ITEM_BYTES = [1, 1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 8, 2, 8]
+FLOATS = ('float16', 'float32', 'bfloat16')
+SIGNED = ('int8', 'int16', 'int32', 'int64')
+# Input sets, in parity.c's SET_* order. Seeded sets are table inputs (in() in parity.c); key rows
+# take a key seed and fixed rows nothing, and neither prints an INPUT line.
+INPUT_SETS = ['ramp', 'normal', 'wide', 'edge', 'nonzero', 'key', 'fixed']
+SEEDED = ('ramp', 'normal', 'wide', 'edge', 'nonzero')
+# The `edge` set: 16 bit patterns per dtype. Element i of table input k takes entry (i/16^k)%16, so
+# a binary op on 256 elements meets every pair. EDGE_MEANING names each float entry; --check
+# decodes every entry and checks it against its meaning.
+EDGE_MEANING = ['+0', '-0', 'smallest denormal', 'largest denormal', 'smallest normal', '+1', '-1',
+                'max finite', '+inf', '-inf', 'quiet NaN', 'negative NaN with a payload',
+                'ln(max), the exp overflow boundary', '-ln(max)', 'large finite',
+                'float32: 1+2^-8, a bfloat16 tie; otherwise the next value above 1']
+EDGE_FLOAT = {
+    'float32': [0x00000000, 0x80000000, 0x00000001, 0x007fffff, 0x00800000, 0x3f800000, 0xbf800000,
+                0x7f7fffff, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00123, 0x42b17218, 0xc2b17218,
+                0x7149f2ca, 0x3f808000],
+    'float16': [0x0000, 0x8000, 0x0001, 0x03ff, 0x0400, 0x3c00, 0xbc00, 0x7bff, 0x7c00, 0xfc00, 0x7e00,
+                0xfe01, 0x498c, 0xc98c, 0x7b53, 0x3c01],
+    'bfloat16': [0x0000, 0x8000, 0x0001, 0x007f, 0x0080, 0x3f80, 0xbf80, 0x7f7f, 0x7f80, 0xff80, 0x7fc0,
+                 0xffc1, 0x42b1, 0xc2b1, 0x714a, 0x3f81],
+}
+
+
+def int_edge(dtype):
+    """0, 1, -1, 2, MIN, MAX, MIN+1, MAX-1, the bit width -1, +0 and +1 (shift amounts), 3, -3, 7,
+    64 and 0x55, as the dtype's bit patterns. Bool alternates 0 and 1."""
+    if dtype == 'bool':
+        return [e & 1 for e in range(16)]
+    width = 8 * ITEM_BYTES[DTYPES.index(dtype)]
+    mask = (1 << width) - 1
+    low, high = (-(1 << width - 1), (1 << width - 1) - 1) if dtype in SIGNED else (0, mask)
+    return [v & mask for v in (0, 1, -1, 2, low, high, low + 1, high - 1, width - 1, width, width + 1,
+                               3, -3, 7, 64, 0x55)]
+
+
+def edge_bits(dtype):
+    return EDGE_FLOAT[dtype] if dtype in FLOATS else int_edge(dtype)
+
+
+def check_edges():
+    """Decode every float edge entry and check it against EDGE_MEANING; check the integer entries
+    against fixed values."""
+    def decode(dtype, bits):
+        if dtype == 'float16':
+            return struct.unpack('<e', struct.pack('<H', bits))[0]
+        return struct.unpack('<f', struct.pack('<I', bits << 16 if dtype == 'bfloat16' else bits))[0]
+    def nearest(dtype, value):  # round to nearest even in the dtype
+        if dtype == 'float16':
+            return struct.unpack('<e', struct.pack('<e', value))[0]
+        u = struct.unpack('<I', struct.pack('<f', value))[0]
+        return decode('float32', u if dtype == 'float32' else (u + 0x7fff + ((u >> 16) & 1)) >> 16 << 16)
+    for dtype, (mantissa, low_exp, max_finite, large) in {
+            'float32': (23, -126, 0x7f7fffff, 1e30), 'float16': (10, -14, 0x7bff, 60000.0),
+            'bfloat16': (7, -126, 0x7f7f, 1e30)}.items():
+        tiny = 2.0 ** (low_exp - mantissa)
+        top = decode(dtype, max_finite)
+        above_one = 1 + 2.0 ** -8 if dtype == 'float32' else 1 + 2.0 ** -mantissa
+        want = [0.0, -0.0, tiny, (2 ** mantissa - 1) * tiny, 2.0 ** low_exp, 1.0, -1.0, top, math.inf,
+                -math.inf, None, None, nearest(dtype, math.log(top)), -nearest(dtype, math.log(top)),
+                nearest(dtype, large), above_one]
+        bits = EDGE_FLOAT[dtype]
+        width = 8 * ITEM_BYTES[DTYPES.index(dtype)]
+        quiet = 1 << (mantissa - 1)
+        for e, (b, w) in enumerate(zip(bits, want)):
+            got = decode(dtype, b)
+            sign = b >> (width - 1)
+            payload = b & (quiet - 1)
+            ok = (math.isnan(got) and (sign, payload > 0) == ((0, False) if e == 10 else (1, True))
+                  if w is None else got == w and math.copysign(1, got) == math.copysign(1, w))
+            if not ok or len(bits) != 16:
+                sys.exit(f'edge {dtype}[{e}] 0x{b:x} is {got}, not {EDGE_MEANING[e]}')
+    fixed = {'int8': [0, 1, 0xff, 2, 0x80, 0x7f, 0x81, 0x7e, 7, 8, 9, 3, 0xfd, 7, 64, 0x55],
+             'uint64': [0, 1, 2**64 - 1, 2, 0, 2**64 - 1, 1, 2**64 - 2, 63, 64, 65, 3, 2**64 - 3, 7, 64, 0x55]}
+    for dtype, want in fixed.items():
+        if int_edge(dtype) != want:
+            sys.exit(f'edge {dtype} is {int_edge(dtype)}, not {want}')
+
+
+def render_constants():
+    """The dtype, input-set and edge constants as C, for parity.c's constants.inc."""
+    lines = ['enum { ' + ', '.join(f'SET_{s.upper()}' for s in INPUT_SETS) + ' };',
+             'static const char *const set_names[]={' + ','.join(f'"{s}"' for s in INPUT_SETS) + '};',
+             'static const int dtype_bytes[]={' + ','.join(map(str, ITEM_BYTES)) + '};',
+             'static const bool dtype_float[]={' + ','.join(str(int(d in FLOATS)) for d in DTYPES) + '};',
+             'static const uint64_t edge[][16]={']
+    for d in DTYPES:
+        bits = edge_bits(d) if d in BUILT else [0] * 16
+        lines.append(f'    [MLX_{d.upper()}]={{' + ','.join(f'0x{b:x}ull' for b in bits) + '},')
+    return '\n'.join(lines + ['};']) + '\n'
 # Forms parity.py writes as a direct call: (ramp inputs, arguments after them). Every other form is
 # a function f_<form> in parity.c that takes the row.
 GENERIC = {'unary': (1,''), 'binary': (2,''), 'axis': (1,'1,'), 'flag': (1,'true,'),
@@ -83,8 +178,10 @@ DECIMAL = re.compile(r'0|[1-9][0-9]*')  # ASCII only, no leading zero: C would r
 MAX_SEED, MAX_ELEMENTS = 2**31 - 1, 2**26
 
 
-def load_table():
-    text = TABLE.read_bytes().decode()  # not read_text(), which turns \r\n into \n
+def load_table(text):
+    """The table's cases. A row may list several dtypes and input sets; it is then one case per
+    pair, id <id>.<dtype>.<set>, and `wide` (which only differs from `normal` for floats) skips its
+    non-float dtypes."""
     fail = lambda msg: sys.exit(f'{TABLE.name}: {msg}')
     if '\r' in text or not text.endswith('\n') or '\n\n' in text:
         fail('lines end in \\n, with no \\r and no blank line')
@@ -105,16 +202,16 @@ def load_table():
         exports = row['exports'].split('+')
         seeds = [] if row['seeds'] == '-' else row['seeds'].split(',')
         dims = [] if row['shape'] == '-' else row['shape'].split('x')
-        if not re.fullmatch(r'[a-z][a-z0-9_]*(\.[a-z0-9_]+)*', rid) or any(r['id'] == rid for r in rows):
-            fail(f'{rid}: ids are unique, lowercase, dot-separated words')
+        dtypes, sets = row['dtype'].split(','), row['input_set'].split(',')
         if not set(exports) <= native or len(set(exports)) != len(exports):
             fail(f'{rid}: exports are distinct native exports')
         if form not in FORMS:
             fail(f'{rid}: no form {form} (generic, or f_{form} in parity.c)')
         if not all(DECIMAL.fullmatch(n) for n in seeds + dims) or any(int(s) > MAX_SEED for s in seeds):
             fail(f'{rid}: seeds and dims are decimal integers, seeds at most {MAX_SEED}')
-        if row['dtype'] != '-' and row['dtype'] not in BUILT or (row['dtype'] == '-') != (not dims):
-            fail(f'{rid}: dtype is one of {BUILT}, and dtype and shape are both - or both set')
+        if (len(set(dtypes)) != len(dtypes) or dtypes != ['-'] and not set(dtypes) <= set(BUILT)
+                or (dtypes == ['-']) != (not dims)):
+            fail(f'{rid}: dtypes are distinct, from {BUILT}, and dtype and shape are both - or both set')
         if 0 in map(int, dims) or math.prod(map(int, dims)) > MAX_ELEMENTS:
             fail(f'{rid}: dims are positive, at most {MAX_ELEMENTS} elements')
         count, (low, high), kind = FORMS[form]
@@ -125,7 +222,24 @@ def load_table():
             fail(f'{rid}: form {form} takes param {kind or "-"}')
         if form in GENERIC and len(exports) != 1:
             fail(f'{rid}: a {form} row calls one export')
-        rows.append(dict(row, exports=exports, seeds=seeds, dims=dims))
+        if len(set(sets)) != len(sets) or not set(sets) <= set(INPUT_SETS):
+            fail(f'{rid}: input sets are distinct, from {INPUT_SETS}')
+        if ('fixed' in sets) != (count == 0) or 'fixed' in sets and len(sets) > 1:
+            fail(f'{rid}: a form with no seeds takes input set fixed alone, and only such a form does')
+        if 'wide' in sets and not set(dtypes) & set(FLOATS):
+            fail(f'{rid}: wide needs a float dtype')
+        if 'edge' in sets and math.prod(map(int, dims)) % 16**count:
+            fail(f'{rid}: an edge row has a multiple of 16^{count} elements, one per pattern tuple')
+        expand = len(dtypes) > 1 or len(sets) > 1
+        for dtype in dtypes:
+            for input_set in sets:
+                if input_set == 'wide' and dtype not in FLOATS:
+                    continue
+                case = f'{rid}.{dtype}.{input_set}' if expand else rid
+                if not re.fullmatch(r'[a-z][a-z0-9_]*(\.[a-z0-9_]+)*', case) or any(r['id'] == case for r in rows):
+                    fail(f'{case}: ids are unique, lowercase, dot-separated words')
+                rows.append(dict(row, id=case, dtype=dtype, input_set=input_set, exports=exports,
+                                 seeds=seeds, dims=dims))
     if not rows:
         fail('no cases')
     return rows
@@ -138,7 +252,7 @@ def c_value(token):
 def render(rows):
     out = []
     for r in rows:
-        head = (f'BEGIN("{r["id"]}",{c_value(r["dtype"])},{len(r["dims"])},'
+        head = (f'BEGIN("{r["id"]}",{c_value(r["dtype"])},SET_{r["input_set"].upper()},{len(r["dims"])},'
                 f'{{{",".join(r["dims"]) or "0"}}},{{{",".join(r["seeds"]) or "0"}}},{c_value(r["param"])})')
         if r['form'] in GENERIC:
             count, extra = GENERIC[r['form']]
@@ -182,7 +296,7 @@ def inventory(rows):
     return '\n'.join(lines)+'\n'
 
 
-rows = load_table()
+rows = load_table(TABLE.read_bytes().decode())  # not read_text(), which turns \r\n into \n
 ids = [r['id'] for r in rows]
 test_map = root/'docs/METAL-TESTS.tsv'
 if sys.argv[1:] == ['--write']:
@@ -200,7 +314,9 @@ if sys.argv[1:] == ['--check']:
         except SystemExit:
             continue
         sys.exit(f'Coverage gate accepted regression {count}/{total}')
-    print(f'{len(rows)} parity cases. All native exports have test call sites. Coverage guard passed.')
+    check_edges()
+    print(f'{len(rows)} parity cases. All native exports have test call sites. Coverage guard passed. '
+          'Edge patterns match their meanings.')
     sys.exit(0)
 
 
@@ -225,7 +341,8 @@ def parse(provider, stdout, stderr):
         elif line.startswith('TRACE ') and current:
             traced[current].add(line[6:])
         elif line.startswith('INPUT ') and current:
-            inputs[current].append(line[6:])
+            input_set, _, meta = line[6:].partition(' ')
+            inputs[current].append((input_set, meta))
         elif line.startswith('DEVICE '):
             devices.append(line[7:])
     reached = {line[6:] for line in stderr.splitlines() if line.startswith('TRACE ')}
@@ -241,12 +358,15 @@ def parse(provider, stdout, stderr):
         if not listed <= got or {n for n in got - listed if not scaffold(n)}:
             sys.exit(f'{provider}: {r["id"]} lists {"+".join(r["exports"])} but reaches '
                      f'{"+".join(sorted(n for n in got if not scaffold(n)))}')
-        # The dtype and shape cells name the row's first table input, or the output of a form
-        # that takes none; '-' means the form uses neither.
+        # The dtype, shape and input_set cells name the row's first table input. A key or fixed
+        # row takes no table input, and its dtype and shape cells name its output; '-' means the
+        # form uses neither.
         listed = '-' if r['dtype'] == '-' else ','.join([str(DTYPES.index(r['dtype']))] + r['dims'])
-        used = inputs[r['id']][0] if inputs[r['id']] else outputs[r['id']][0]
-        if listed != '-' and listed != used or listed == '-' and inputs[r['id']]:
-            sys.exit(f'{provider}: {r["id"]} lists dtype,shape {listed} but uses {used}')
+        used_set, used = inputs[r['id']][0] if inputs[r['id']] else (r['input_set'], outputs[r['id']][0])
+        if (listed != '-' and listed != used or listed == '-' and inputs[r['id']]
+                or (r['input_set'] in SEEDED) != bool(inputs[r['id']]) or used_set != r['input_set']):
+            sys.exit(f'{provider}: {r["id"]} lists {r["input_set"]} {listed} but uses '
+                     f'{used_set if inputs[r["id"]] else "no table input"} {used}')
     return outputs, reached & native, devices[0]
 
 
@@ -286,13 +406,38 @@ def compare(ref, actual, stock_device, native_device):
 
 
 def selftest():
-    """Every guard of parse() and compare() on fabricated provider output, so each one is tested
-    without a GPU: each broken run must fail with that guard's message."""
+    """Every guard of load_table(), parse() and compare() on a fabricated table or provider
+    output, so each one is tested without a GPU: each broken input must fail with that guard's
+    message."""
+    header = '\t'.join(COLUMNS)
+    for label, table, message in [
+        ('wide with no float dtype', ['x\tmlx_abs\tunary\t-\tint32,uint8\t16x16\tnormal,wide\t1'],
+         'wide needs a float dtype'),
+        ('edge on too few elements', ['x\tmlx_add\tbinary\t-\tfloat32\t2x17\tedge\t1,2'], 'multiple of 16^2'),
+        ('an unknown input set', ['x\tmlx_abs\tunary\t-\tfloat32\t2x17\tsmall\t1'], 'input sets are distinct'),
+        ('a repeated input set', ['x\tmlx_abs\tunary\t-\tfloat32\t2x17\tedge,edge\t1'], 'input sets are distinct'),
+        ('fixed on a seeded form', ['x\tmlx_abs\tunary\t-\tfloat32\t2x17\tfixed\t1'], 'takes input set fixed'),
+        ('a seeded set on a form with no seeds', ['x\tmlx_ones\tones\t-\tfloat32\t17x2\tramp\t-'],
+         'takes input set fixed'),
+        ('a repeated dtype', ['x\tmlx_abs\tunary\t-\tfloat32,float32\t2x17\tramp\t1'], 'dtypes are distinct'),
+        ('a dtype make() cannot build', ['x\tmlx_abs\tunary\t-\tfloat64\t2x17\tramp\t1'], 'dtypes are distinct'),
+        ('an expanded id that repeats', ['x\tmlx_abs\tunary\t-\tfloat32,int32\t2x17\tramp\t1',
+                                         'x.int32.ramp\tmlx_abs\tunary\t-\tint32\t2x17\tramp\t1'], 'ids are unique'),
+    ]:
+        try:
+            load_table('\n'.join([header] + table) + '\n')
+            result = ''
+        except SystemExit as exit:
+            result = str(exit)
+        if message not in result:
+            sys.exit(f'selftest {label}: expected {message!r}, got {result!r}')
+        print(f'selftest {label}: caught: {result}')
+
     def fake(order=rows, device='Fake GPU'):
         out, err = [], [f'DEVICE {device}']
         for r in order:
             meta = ','.join([str(DTYPES.index(r['dtype']))] + r['dims']) if r['dtype'] != '-' else '7,1'
-            err += [f'CASE {r["id"]}'] + ([f'INPUT {meta}'] if r['dtype'] != '-' else [])
+            err += [f'CASE {r["id"]}'] + ([f'INPUT {r["input_set"]} {meta}'] if r['input_set'] in SEEDED else [])
             err += [f'TRACE {e}' for e in r['exports']]
             out.append(f'{r["id"]} {meta} 00 01')
         return out, err + ['CASES END']
@@ -306,13 +451,17 @@ def selftest():
             return str(exit)
         except Exception as error:  # a guard that crashes instead of failing with its message
             return f'{type(error).__name__}: {error}'
-    if rows[0]['dtype'] == '-':
+    if rows[0]['input_set'] not in SEEDED:
         sys.exit('selftest: the first table row must take a table input')
-    first, line0 = rows[0]['id'], good[0][0]
+    first, line0, set0 = rows[0]['id'], good[0][0], rows[0]['input_set']
     meta0 = line0.split()[1]
-    swap = lambda lines, old, new: [new if line == old else line for line in lines]
+    other_set = next(s for s in SEEDED if s != set0)
+    unseeded = next(r['id'] for r in rows if r['input_set'] not in SEEDED)
+    def swap(lines, old, *new):  # replace the first line equal to old with the lines new
+        i = lines.index(old)
+        return lines[:i] + list(new) + lines[i + 1:]
     extra = next(n for n in sorted(native) if not scaffold(n) and n not in rows[0]['exports'])
-    for name, native_run, message in [
+    for label, native_run, message in [
         ('identical runs', good, ''),
         ('two DEVICE lines', (good[0], good[1] + ['DEVICE Fake GPU']), 'reported 2 devices'),
         ('devices that differ', fake(device='Other GPU'), 'different devices'),
@@ -324,14 +473,21 @@ def selftest():
          'metadata mismatch'),
         ('a length mismatch', (swap(good[0], line0, line0 + ' 02'), good[1]), 'metadata mismatch'),
         ('a byte mismatch', (swap(good[0], line0, f'{first} {meta0} 00 02'), good[1]), '1 of 2 bytes differ'),
-        ('an export-list mismatch', (good[0], swap(good[1], f'CASE {first}', f'CASE {first}\nTRACE {extra}')),
+        ('an export-list mismatch', (good[0], swap(good[1], f'CASE {first}', f'CASE {first}', f'TRACE {extra}')),
          'but reaches'),
-        ('a cell mismatch', (good[0], swap(good[1], f'INPUT {meta0}', 'INPUT 10,99')), 'lists dtype,shape'),
+        ('a cell mismatch', (good[0], swap(good[1], f'INPUT {set0} {meta0}', f'INPUT {set0} 10,99')),
+         f'lists {set0} {meta0} but uses {set0} 10,99'),
+        ('an input-set mismatch', (good[0], swap(good[1], f'INPUT {set0} {meta0}', f'INPUT {other_set} {meta0}')),
+         f'lists {set0} {meta0} but uses {other_set} {meta0}'),
+        ('a seeded row with no table input', (good[0], swap(good[1], f'INPUT {set0} {meta0}')),
+         f'{first} lists {set0} {meta0} but uses no table input'),
+        ('a key or fixed row with a table input',
+         (good[0], swap(good[1], f'CASE {unseeded}', f'CASE {unseeded}', 'INPUT ramp 7,1')), f'{unseeded} lists'),
     ]:
         result = verdict(native_run)
         if message not in result or not message and result:
-            sys.exit(f'selftest {name}: expected {message!r}, got {result!r}')
-        print(f'selftest {name}: ' + (f'caught: {result}' if message else 'pass'))
+            sys.exit(f'selftest {label}: expected {message!r}, got {result!r}')
+        print(f'selftest {label}: ' + (f'caught: {result}' if message else 'pass'))
 
 
 if sys.argv[1:] == ['--selftest']:
@@ -345,6 +501,7 @@ with tempfile.TemporaryDirectory() as path:
     (tmp/'trace.inc').write_text('\n'.join(
         f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
         for name in sorted(native))+'\n')
+    (tmp/'constants.inc').write_text(render_constants())
     (tmp/'cases.inc').write_text(render(rows))
     if sys.argv[1]=='--compile':
         subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only','-I'+sys.argv[2],
