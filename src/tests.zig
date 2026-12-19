@@ -6972,3 +6972,241 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
     widened.capabilities.dtypes.mask |= DTypeSet.only(.float16).mask;
     try std.testing.expectError(error.CapabilitiesExceedOpContract, Check.verifySpec(widened));
 }
+
+test "probeKernel selects dispatchable entries ahead of capability_only entries and falls back cleanly" {
+    const allocator = std.testing.allocator;
+    const kg_reg = qs.kernel_groups;
+
+    const metal_profile = testM5Profile();
+
+    const disp_caps: kg_reg.KernelCapabilities = .{
+        .dtypes = .{ .mask = (@as(u32, 1) << @intFromEnum(qs.DType.bfloat16)) | (@as(u32, 1) << @intFromEnum(qs.DType.float16)) },
+        .weight_formats_mask = 0x1,
+        .state_modes_mask = 0x1,
+        .math_orders_mask = 0x1,
+    };
+    const cap_only_caps: kg_reg.KernelCapabilities = .{
+        .dtypes = .{ .mask = (@as(u32, 1) << @intFromEnum(qs.DType.bfloat16)) },
+        .weight_formats_mask = 0x1,
+        .state_modes_mask = 0x1,
+        .math_orders_mask = 0x1,
+    };
+
+    const reg = try qs.ext.Registry.create(allocator);
+    defer {
+        reg.shutdown() catch {};
+        reg.deinit();
+    }
+
+    // Register a higher-priority, higher-tier capability_only entry (gpu_family=apple10, priority 500, v1.2)
+    // alongside a lower-priority, broader dispatchable entry (vendor=apple, priority 10, v1.0).
+    try reg.registerKernel(.{
+        .group_name = "plugin-llm-disp",
+        .op_id = "llm.rms_norm",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .entry = .{
+            .name = "dispatchable_low_prio",
+            .target = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+            },
+        },
+        .kind = .dispatchable,
+        .bundle = testMslBundle("qs_rms_norm_plugin", "kernel void qs_rms_norm_plugin() {}"),
+        .capabilities = disp_caps,
+    });
+    try reg.registerKernel(.{
+        .group_name = "builtin-llm-cap",
+        .op_id = "llm.rms_norm",
+        .contract_version = .{ .major = 1, .minor = 2 },
+        .backend = .metal,
+        .entry = .{
+            .name = "cap_only_high_prio",
+            .fallback = "dispatchable_low_prio",
+            .target = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+                .gpu_family = "apple10",
+            },
+        },
+        .kind = .capability_only,
+        .bundle = .{
+            .fn_name_z = "qs_rms_norm_bf16",
+            .math_mode = .precise,
+        },
+        .capabilities = cap_only_caps,
+    });
+
+    // Also register an op where the only dispatchable entry fails preflight (no Metal source/metallib)
+    // alongside an admissible capability_only entry.
+    try reg.registerKernel(.{
+        .group_name = "builtin-cast-cap",
+        .op_id = "llm.cast",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .entry = .{
+            .name = "cast_cap_only",
+            .target = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+            },
+        },
+        .kind = .capability_only,
+        .bundle = .{
+            .fn_name_z = "qs_cast_bf16",
+            .math_mode = .precise,
+        },
+        .capabilities = cap_only_caps,
+    });
+    try reg.registerKernel(.{
+        .group_name = "plugin-cast-bad-disp",
+        .op_id = "llm.cast",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .entry = .{
+            .name = "cast_bad_disp",
+            .fallback = "cast_cap_only",
+            .target = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+                .gpu_family = "apple10",
+            },
+        },
+        .kind = .dispatchable,
+        .bundle = .{
+            .fn_name_z = "qs_cast_cuda_only",
+            .cuda_source = "extern \"C\" __global__ void qs_cast_cuda_only() {}",
+            .math_mode = .precise,
+        },
+        .capabilities = disp_caps,
+    });
+    // Also register an op with ONLY a capability_only entry (no dispatchable entries at all).
+    try reg.registerKernel(.{
+        .group_name = "builtin-add-cap",
+        .op_id = "llm.add",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .entry = .{
+            .name = "add_cap_only",
+            .target = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+            },
+        },
+        .kind = .capability_only,
+        .bundle = .{
+            .fn_name_z = "qs_add_bf16",
+            .math_mode = .precise,
+        },
+        .capabilities = cap_only_caps,
+    });
+    const req_rms_v10: kg_reg.OpRequirement = .{
+        .op_id = "llm.rms_norm",
+        .min_contract = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+    };
+
+    // Probing before freeze() must fail closed with NotFrozen and leave zero active readers.
+    try std.testing.expectError(qs.Error.NotFrozen, reg.probeKernel(&metal_profile, null, req_rms_v10));
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+
+    try reg.freeze();
+
+    // 1. When min_contract v1.0 admits both, probeKernel MUST pick the dispatchable entry
+    //    and report the exact same contract_version + capabilities as resolveDispatchTable.
+    const res_disp = (try reg.probeKernel(&metal_profile, null, req_rms_v10)) orelse
+        return error.ExpectedDispatchableProbeHit;
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+    {
+        const tbl_rms = try reg.resolveDispatchTable(allocator, .{
+            .device = &metal_profile,
+            .explicit_endpoint = null,
+            .requirements = &.{req_rms_v10},
+            .recipe_pins = &.{},
+        });
+        defer tbl_rms.deinit();
+        const resolved_rms = try tbl_rms.get(0);
+        try std.testing.expectEqualStrings("llm.rms_norm", resolved_rms.op_id);
+        try std.testing.expectEqual(resolved_rms.contract_version, res_disp.contract_version);
+        try std.testing.expectEqual(resolved_rms.capabilities, res_disp.capabilities);
+    }
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+    try std.testing.expectEqual(@as(u16, 0), res_disp.contract_version.minor);
+    try std.testing.expectEqual(disp_caps.dtypes.mask, res_disp.capabilities.dtypes.mask);
+
+    // 2. When min_contract v1.2 excludes the dispatchable entry (v1.0 < v1.2),
+    //    resolveDispatchTable rejects (no admissible dispatchable kernel) and probeKernel
+    //    falls back to the admissible capability_only entry.
+    const req_rms_v12: kg_reg.OpRequirement = .{
+        .op_id = "llm.rms_norm",
+        .min_contract = .{ .major = 1, .minor = 2 },
+        .backend = .metal,
+    };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(allocator, .{
+        .device = &metal_profile,
+        .explicit_endpoint = null,
+        .requirements = &.{req_rms_v12},
+        .recipe_pins = &.{},
+    }));
+    const res_cap = (try reg.probeKernel(&metal_profile, null, req_rms_v12)) orelse
+        return error.ExpectedCapabilityFallbackHit;
+    try std.testing.expectEqual(@as(u16, 2), res_cap.contract_version.minor);
+    try std.testing.expectEqual(cap_only_caps.dtypes.mask, res_cap.capabilities.dtypes.mask);
+
+    // 3. When the dispatchable entry fails preflight for Metal, resolveDispatchTable rejects
+    //    with the preflight error and probeKernel falls back to the admissible capability_only entry.
+    const req_cast: kg_reg.OpRequirement = .{
+        .op_id = "llm.cast",
+        .min_contract = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+    };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(allocator, .{
+        .device = &metal_profile,
+        .explicit_endpoint = null,
+        .requirements = &.{req_cast},
+        .recipe_pins = &.{},
+    }));
+    const res_preflight_fb = (try reg.probeKernel(&metal_profile, null, req_cast)) orelse
+        return error.ExpectedPreflightFallbackHit;
+    try std.testing.expectEqual(cap_only_caps.dtypes.mask, res_preflight_fb.capabilities.dtypes.mask);
+
+    // 4. When only capability_only exists, resolveDispatchTable returns FunctionNotFound
+    //    and probeKernel returns the capability_only entry.
+    const req_add: kg_reg.OpRequirement = .{
+        .op_id = "llm.add",
+        .min_contract = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+    };
+    try std.testing.expectError(qs.Error.FunctionNotFound, reg.resolveDispatchTable(allocator, .{
+        .device = &metal_profile,
+        .explicit_endpoint = null,
+        .requirements = &.{req_add},
+        .recipe_pins = &.{},
+    }));
+    const res_add = (try reg.probeKernel(&metal_profile, null, req_add)) orelse
+        return error.ExpectedCapOnlyProbeHit;
+    try std.testing.expectEqual(cap_only_caps, res_add.capabilities);
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+
+    // 5. When min_contract v1.3 exceeds the only capability_only entry (v1.2), both
+    //    resolveDispatchTable (error) and probeKernel (null) reject it.
+    const req_rms_v13: kg_reg.OpRequirement = .{
+        .op_id = "llm.rms_norm",
+        .min_contract = .{ .major = 1, .minor = 3 },
+        .backend = .metal,
+    };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(allocator, .{
+        .device = &metal_profile,
+        .explicit_endpoint = null,
+        .requirements = &.{req_rms_v13},
+        .recipe_pins = &.{},
+    }));
+    try std.testing.expect((try reg.probeKernel(&metal_profile, null, req_rms_v13)) == null);
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+
+    // 6. After shutdown(), probeKernel fails closed with Closed and leaves zero active readers.
+    try reg.shutdown();
+    try std.testing.expectError(qs.Error.Closed, reg.probeKernel(&metal_profile, null, req_rms_v10));
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+}
