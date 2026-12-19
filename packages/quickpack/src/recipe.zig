@@ -709,13 +709,13 @@ fn valueToStringAlloc(a: Allocator, v: *const qsyaml.Node) ![]u8 {
 
 fn resolveRelativeToRecipe(allocator: Allocator, io: ?std.Io, recipe_path: ?[]const u8, raw_rel: []const u8) ![]u8 {
     if (!manifest.isSafeRelPath(raw_rel)) return error.InvalidPatch;
-    if (io) |io_val| {
+    if (io != null) {
         if (recipe_path) |rp| {
             if (std.mem.lastIndexOfScalar(u8, rp, '/')) |slash| {
                 const dir = rp[0..slash];
                 if (dir.len > 0) {
                     const candidate = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, raw_rel });
-                    if (std.Io.Dir.cwd().statFile(io_val, candidate, .{})) |_| {
+                    if (fsopen.statFollow(allocator, fsopen.CWD, candidate)) |_| {
                         return candidate;
                     } else |_| {
                         allocator.free(candidate);
@@ -1041,7 +1041,14 @@ pub const Recipe = struct {
         return r;
     }
 
-    pub fn loadFromFile(allocator: Allocator, io: std.Io, file_path: []const u8) !Recipe {
+    pub const LoadedRecipe = struct {
+        recipe: Recipe,
+        sha256: [64]u8,
+    };
+
+    /// Opens and reads `file_path` once through `fsopen`, computing the SHA-256 of the
+    /// exact parsed bytes so callers never reopen the recipe file for fingerprinting (#348).
+    pub fn loadFromFileWithDigest(allocator: Allocator, io: std.Io, file_path: []const u8) !LoadedRecipe {
         const text = fsopen.readAlloc(allocator, fsopen.CWD, file_path, .{
             .source = .typed,
             .max_bytes = recipe_max_bytes,
@@ -1050,7 +1057,14 @@ pub const Recipe = struct {
             else => return err,
         };
         defer allocator.free(text);
-        return parseFromYamlWithIo(allocator, io, text, file_path);
+        const sha = fsopen.sha256BytesHex(text);
+        const r = try parseFromYamlWithIo(allocator, io, text, file_path);
+        return .{ .recipe = r, .sha256 = sha };
+    }
+
+    pub fn loadFromFile(allocator: Allocator, io: std.Io, file_path: []const u8) !Recipe {
+        const loaded = try loadFromFileWithDigest(allocator, io, file_path);
+        return loaded.recipe;
     }
 };
 

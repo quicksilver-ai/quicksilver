@@ -1,6 +1,7 @@
 //! Read only the project lock. Expand each node once, preserving all incoming
 //! edges even for diamonds and cycles.
 const std = @import("std");
+const fsopen = @import("fsopen");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const store = @import("store.zig");
@@ -16,7 +17,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const []co
     if ((tree and args.len != 0) or (!tree and args.len != 1 and !(path and args.len == 3 and std.mem.eql(u8, args[1], "--from")))) return error.InvalidArgs;
     var lease = try fetcher.openReaderLease(a, io);
     defer lease.deinit();
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, manifest.LOCK_FILE, a, .limited(4 * 1024 * 1024));
+    const bytes = try fsopen.readAlloc(a, fsopen.CWD, manifest.LOCK_FILE, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    });
     defer a.free(bytes);
     var lf = try manifest.Lockfile.parseFromYaml(a, bytes);
     defer lf.deinit();
