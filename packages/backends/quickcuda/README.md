@@ -36,7 +36,6 @@ From the repository root, expose the CUDA driver and NVRTC on the library search
 zig build quickcuda
 zig test src/cuda_driver_test.zig -lc --test-filter "CUDA driver:"
 QPK="$(command -v qpk)" bash scripts/test-cuda-recipe.sh
-NVIDIA_SMI=/usr/lib/wsl/lib/nvidia-smi bash scripts/test-rtx-3090.sh
 ```
 
 Both ops.rmsNorm and mlx_fast_rms_norm use the same CUDA source. The optional RTX 3090 recipe maps row widths to whole warps. The thresholds are experimental. The generic launch uses 256 threads. Set QS_TRACE_CUDA=1 to inspect actual launches.
