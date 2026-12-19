@@ -25,20 +25,8 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
-const metal_units = @import("metal_units");
-
-pub const LLM_MSL = metal_units.get(.qs_llm).source;
 
 const gate_up_entry = "qs_llm_fused_gate_up_bf16";
-
-fn getLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
-        .fn_name_z = fn_name_z,
-        .msl_source = LLM_MSL,
-        .math_mode = .precise,
-    };
-    return cache.getOrCompileBundle(dev, bundle);
-}
 
 fn resolveGroupMathMode(kind: device.BackendKind, declared: kg_llm.UnitMathMode) types.MathMode {
     return switch (declared) {
@@ -74,28 +62,6 @@ fn getGroupLlmTranscendentalPso(dev: Device, cache: *PipelineCache, fn_name_z: [
     const bundle = groupLlmTranscendentalBundle(dev.vt.kind, fn_name_z);
     return cache.getOrCompileBundle(dev, bundle);
 }
-
-const QsRmsResParams = extern struct {
-    M: u32,
-    H: u32,
-    eps: f32,
-    has_weight: u32,
-};
-
-const QsPagedAttnParams = extern struct {
-    B: u32,
-    SQ: u32,
-    HQ: u32,
-    HKV: u32,
-    D: u32,
-    page_size: u32,
-    max_pages: u32,
-    is_causal: u32,
-    window_size: u32,
-    scale: f32,
-    softcap: f32,
-    num_pages: u32,
-};
 
 pub const RmsNormResidualArg = enum(u8) {
     x = 0,
@@ -136,10 +102,10 @@ fn rmsNormResidualDims(
     };
 }
 
-/// Argument contract for `rmsNormResidual` (`src/metal/qs_llm.metal:24-72`):
-/// - `x_out` is `buffer_rw` (`qs_llm.metal:47` stores `xo[h]`, `:65/:69` loads `xo[h]`) with `in_place_with = .x`.
-/// - `normed` is `buffer_wo` (`qs_llm.metal:65, :69` stores `no[h]` only, never loads it).
-/// - `weight` is optional, `row_contiguous` on `.metal` (`qs_llm.metal:65` reads `w[h]`), with `extent = .at_least`.
+/// Argument contract for `rmsNormResidual` (`packages/groups/llm/kernels/qs_llm_core.qk.hpp`):
+/// - `x_out` is `buffer_rw` (stores `xo[h]` then loads `xo[h]`) with `in_place_with = .x`.
+/// - `normed` is `buffer_wo` (stores `no[h]` only, never loads it).
+/// - `weight` is optional, `row_contiguous` on `.metal` (reads `w[h]`), with `extent = .at_least`.
 pub const rms_norm_residual_contract: op_contract.OpContract(
     RmsNormResidualArg,
     RmsNormResidualRoute,
@@ -224,13 +190,13 @@ fn dispatchRmsNormResidualMetal(
     v: op_contract.Validated(RmsNormResidualRoute, RmsNormResidualDims),
 ) Error!void {
     if (v.dims.M == 0) return;
-    const params: QsRmsResParams = .{
+    const params: kg_llm.RmsResParams = .{
         .M = v.dims.M,
         .H = v.dims.H,
         .eps = eps,
         .has_weight = if (weight != null) 1 else 0,
     };
-    const pso = try getLlmPso(dev, cache, rms_norm_residual_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupLlmTranscendentalPso(dev, cache, rms_norm_residual_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
@@ -238,7 +204,7 @@ fn dispatchRmsNormResidualMetal(
     try enc.setTensorReadOnly(weight orelse x, 2);
     try enc.setTensor(x_out, 3);
     try enc.setTensor(normed, 4);
-    try enc.setValue(QsRmsResParams, &params, 5);
+    try enc.setValue(kg_llm.RmsResParams, &params, 5);
     try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ 256, 1, 1 });
 }
 
@@ -853,7 +819,7 @@ fn dispatchPagedGqaAttnMetal(
     v: op_contract.Validated(MetalOnlyRoute, PagedGqaAttnDims),
 ) Error!void {
     if (v.dims.B == 0 or v.dims.SQ == 0) return;
-    const params: QsPagedAttnParams = .{
+    const params: kg_llm.PagedAttnParams = .{
         .B = v.dims.B,
         .SQ = v.dims.SQ,
         .HQ = v.dims.HQ,
@@ -867,7 +833,7 @@ fn dispatchPagedGqaAttnMetal(
         .softcap = cfg.softcap,
         .num_pages = v.dims.num_pages,
     };
-    const pso = try getLlmPso(dev, cache, paged_gqa_attn_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupLlmTranscendentalPso(dev, cache, paged_gqa_attn_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensor(q, 0);
@@ -876,7 +842,7 @@ fn dispatchPagedGqaAttnMetal(
     try enc.setTensor(block_tables, 3);
     try enc.setTensor(seq_lens, 4);
     try enc.setTensor(out, 5);
-    try enc.setValue(QsPagedAttnParams, &params, 6);
+    try enc.setValue(kg_llm.PagedAttnParams, &params, 6);
     try enc.launchThreadgroups(ticket, .{ v.dims.SQ, v.dims.HQ, v.dims.B }, .{ 32, 1, 1 });
 }
 
@@ -2114,27 +2080,6 @@ pub const DenseAttnConfig = struct {
     softcap: f32 = 0.0,
 };
 
-const QsDenseAttnParams = extern struct {
-    B: u32,
-    HQ: u32,
-    HKV: u32,
-    SQ: u32,
-    SK: u32,
-    D: u32,
-    causal_offset: u32,
-    is_causal: u32,
-    window_size: u32,
-    scale: f32,
-    softcap: f32,
-    _pad: u32 = 0,
-    k_sb: u64,
-    k_sh: u64,
-    k_ss: u64,
-    v_sb: u64,
-    v_sh: u64,
-    v_ss: u64,
-};
-
 pub const DenseGqaAttnArg = enum(u8) {
     q = 0,
     k = 1,
@@ -2278,7 +2223,7 @@ fn dispatchDenseGqaAttnMetal(
     val: op_contract.Validated(MetalOnlyRoute, DenseGqaAttnDims),
 ) Error!void {
     if (val.dims.B == 0 or val.dims.SQ == 0 or val.dims.SK == 0) return;
-    const params: QsDenseAttnParams = .{
+    const params: kg_llm.DenseAttnParams = .{
         .B = val.dims.B,
         .HQ = val.dims.HQ,
         .HKV = val.dims.HKV,
@@ -2290,6 +2235,7 @@ fn dispatchDenseGqaAttnMetal(
         .window_size = cfg.window_size,
         .scale = cfg.scale,
         .softcap = cfg.softcap,
+        ._pad = 0,
         .k_sb = val.dims.k_sb,
         .k_sh = val.dims.k_sh,
         .k_ss = val.dims.k_ss,
@@ -2297,14 +2243,14 @@ fn dispatchDenseGqaAttnMetal(
         .v_sh = val.dims.v_sh,
         .v_ss = val.dims.v_ss,
     };
-    const pso = try getLlmPso(dev, cache, dense_gqa_attn_contract.kernels.get(val.route)[0]);
+    const pso = try getGroupLlmTranscendentalPso(dev, cache, dense_gqa_attn_contract.kernels.get(val.route)[0]);
     const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v_t, 2);
     try enc.setTensor(out, 3);
-    try enc.setValue(QsDenseAttnParams, &params, 4);
+    try enc.setValue(kg_llm.DenseAttnParams, &params, 4);
     try enc.launchThreadgroups(ticket, .{ val.dims.SQ, val.dims.HQ, val.dims.B }, .{ 32, 1, 1 });
 }
 

@@ -133,7 +133,6 @@ pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
 
 pub const UnitId = enum {
     qs_elem_ops,
-    qs_llm,
     qs_nax_ops,
     qs_mlx_nax_qmm,
     qs_mlx_nax_sdpa,
@@ -168,20 +167,13 @@ fn kgLlmMathMode(m: kg_llm.UnitMathMode) MathMode {
 }
 
 /// Single authoritative table of all static Metal compilation units.
-/// Slice 2 adds `.fast` precompilation for all 5 dual-mode units (21 entries total)
+/// Slice 2 adds `.fast` precompilation for all 5 dual-mode units (20 entries total across 15 units)
 /// and routes all production call sites through this table.
 pub const units = [_]Unit{
     .{
         .id = .qs_elem_ops,
         .name = "qs_elem_ops.metal",
         .source = @embedFile("metal/qs_elem_ops.metal"),
-        .modes = &.{.precise},
-        .metal_std = .metal3_2,
-    },
-    .{
-        .id = .qs_llm,
-        .name = "qs_llm.metal",
-        .source = @embedFile("metal/qs_llm.metal"),
         .modes = &.{.precise},
         .metal_std = .metal3_2,
     },

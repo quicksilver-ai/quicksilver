@@ -27,7 +27,7 @@ const c_impl = struct {
 
     pub extern "c" fn qs_metal_last_error() ?[*:0]const u8;
     pub extern "c" fn qs_metal_latch_eager_v2(enabled: c_int) c_int;
-    pub const has_test_probes = builtin.is_test and @hasDecl(qs_metal_c, "qs_queue_residency_stats");
+    pub const has_test_probes = builtin.is_test;
     pub const test_probes = if (has_test_probes) struct {
         pub extern "c" fn qs_metal_set_residency_refresh_ms_override(ms: c_long) void;
         pub extern "c" fn qs_metal_reset_eager_imp_hits() void;

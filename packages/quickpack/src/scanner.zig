@@ -314,9 +314,13 @@ pub fn isExpectedBinaryDir(path: []const u8) bool {
 }
 
 pub fn detectNativeBinaryMagic(header: []const u8) ?[]const u8 {
+    // Unix ar static archive: `!<arch>\n` (8 bytes)
+    if (header.len >= 8 and std.mem.eql(u8, header[0..8], "!<arch>\n")) return "ar static archive";
     if (header.len >= 4) {
         // ELF: 0x7F 'E' 'L' 'F'
         if (header[0] == 0x7f and header[1] == 'E' and header[2] == 'L' and header[3] == 'F') return "ELF binary";
+        // WebAssembly binary module: 0x00 'a' 's' 'm'
+        if (header[0] == 0x00 and header[1] == 'a' and header[2] == 's' and header[3] == 'm') return "WebAssembly binary";
         // Mach-O 32-bit, 64-bit, Fat 32-bit, and Fat 64-bit (big & little endian)
         const m = std.mem.readInt(u32, header[0..4], .big);
         if (m == 0xFEEDFACE or m == 0xCEFAEDFE or
@@ -1368,4 +1372,41 @@ test "quickpack.scanner: nonexistent target, symlinks, FIFO, spoofed weights, NU
         }
     }
     try std.testing.expect(saw_pkg_git_objects);
+}
+
+test "#362: detectNativeBinaryMagic and scanPath flag Unix ar static archives (.a) and WebAssembly (.wasm)" {
+    const alloc = std.testing.allocator;
+
+    // Unit-level magic checks + short-header negative controls.
+    try std.testing.expectEqualStrings("ar static archive", detectNativeBinaryMagic("!<arch>\nrest").?);
+    try std.testing.expectEqualStrings("WebAssembly binary", detectNativeBinaryMagic("\x00asm\x01\x00\x00\x00").?);
+    try std.testing.expect(detectNativeBinaryMagic("!<arch>") == null);
+    try std.testing.expect(detectNativeBinaryMagic("\x00as") == null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(std.testing.io, "pkg");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/LICENSE", .data = "MIT License\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/libnative.a", .data = "!<arch>\n#1/20           " });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/mod.wasm", .data = "\x00asm\x01\x00\x00\x00" });
+
+    const pkg_root = try std.fmt.allocPrint(alloc, "{s}/pkg", .{root});
+    defer alloc.free(pkg_root);
+    var rep = try scanPath(alloc, pkg_root, .package);
+    defer rep.deinit();
+
+    var saw_ar = false;
+    var saw_wasm = false;
+    for (rep.findings.items) |f| {
+        if (f.severity == .high and std.mem.eql(u8, f.rule, "unexpected-native-binary")) {
+            if (std.mem.endsWith(u8, f.path, "libnative.a")) saw_ar = true;
+            if (std.mem.endsWith(u8, f.path, "mod.wasm")) saw_wasm = true;
+        }
+    }
+    try std.testing.expect(saw_ar);
+    try std.testing.expect(saw_wasm);
+    try std.testing.expectEqual(@as(usize, 2), rep.high_count);
 }

@@ -15,6 +15,7 @@ scripts/ci/run-test scripts/test-qpk-graph.sh
 scripts/ci/run-test scripts/test-adapters.sh
 scripts/ci/run-test scripts/test-qpk-licenses.sh
 scripts/ci/run-test scripts/test-qpk-selection.sh
+scripts/ci/run-test scripts/test-qpk-metal.sh
 scripts/ci/run-test scripts/test-qpk-kernel-recipes.sh
 scripts/ci/run-test scripts/test-qpk-device-profile.sh
 scripts/ci/run-test scripts/test-tag-qpk-packages.sh
