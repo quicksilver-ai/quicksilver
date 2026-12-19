@@ -600,3 +600,12 @@ test "qsyaml (#530): writeScalar/writeQuotedString only emit what parse accepts 
         _ = try checkWriteParseRoundTrip(buf[0..len]);
     }
 }
+
+test "qsyaml (#496 M9): oracle_runner uses the pinned fixed seed list only and never reads QSYAML_ORACLE_SEED or env" {
+    const src = @embedFile("oracle_runner.zig");
+    try testing.expect(std.mem.indexOf(u8, src, "QSYAML_ORACLE_SEED") == null);
+    try testing.expect(std.mem.indexOf(u8, src, "getenv") == null);
+    try testing.expect(std.mem.indexOf(u8, src, "environ") == null);
+    try testing.expect(std.mem.indexOf(u8, src, "0x5153_5941_4D4C_0001") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "0x86c5_3954_2b7f_ea05") != null);
+}

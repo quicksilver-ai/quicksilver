@@ -1533,3 +1533,88 @@ test "runtime (#614): runtime install succeeds on repo content containing scanne
         fetcher.runParanoidScan(alloc, third_party_dir, "third_party_pkg"),
     );
 }
+
+test "#496 (#615 L6): runtime install refuses unapproved floating ref with BuildApprovalRequired and mismatched SHA with CommitMismatch" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    try tmp.dir.createDirPath(io, "user_home");
+    try tmp.dir.createDirPath(io, "qp_home");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    const actual_sha = "2222222222222222222222222222222222222222";
+    const wrong_sha = "1111111111111111111111111111111111111111";
+
+    const fake_git = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\set -eu
+        \\dest=""
+        \\is_clone=0
+        \\is_revparse=0
+        \\for a in "$@"; do
+        \\  if [ "$a" = "clone" ]; then is_clone=1; fi
+        \\  if [ "$a" = "rev-parse" ]; then is_revparse=1; fi
+        \\  dest="$a"
+        \\done
+        \\if [ "$is_clone" -eq 1 ]; then
+        \\  mkdir -p "$dest"
+        \\  printf 'runtime-src\n' > "$dest/README.md"
+        \\elif [ "$is_revparse" -eq 1 ]; then
+        \\  printf '{s}\n'
+        \\fi
+        \\
+    , .{actual_sha});
+    defer alloc.free(fake_git);
+    try writeExecScript(fakebin_dir, io, "git", fake_git);
+
+    // Fake zig writes a marker if ever invoked; both refusals must fail BEFORE building.
+    const fake_zig = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\printf 'built\n' > "{s}/zig_ran"
+        \\exit 0
+        \\
+    , .{abs_root});
+    defer alloc.free(fake_zig);
+    try writeExecScript(fakebin_dir, io, "zig", fake_zig);
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    const user_home = try std.fmt.allocPrint(alloc, "{s}/user_home", .{abs_root});
+    defer alloc.free(user_home);
+    const qp_home = try std.fmt.allocPrint(alloc, "{s}/qp_home", .{abs_root});
+    defer alloc.free(qp_home);
+    const repo_url = "https://github.com/example/quicksilver.git";
+
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+    try env_map.put(alloc, "HOME", user_home);
+    try env_map.put(alloc, "QUICKPACK_HOME", qp_home);
+
+    // 1. Floating ref without prior approval and without --commit -> BuildApprovalRequired.
+    try std.testing.expectError(
+        error.BuildApprovalRequired,
+        runtime_mod.installVersionWithToolEnv(alloc, io, "latest", repo_url, null, tools.EnvLookup.fromMap(&env_map)),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "zig_ran", .{}));
+
+    // 2. Explicit --commit that does not match fetched HEAD -> CommitMismatch.
+    try std.testing.expectError(
+        error.CommitMismatch,
+        runtime_mod.installVersionWithToolEnv(alloc, io, "latest", repo_url, wrong_sha, tools.EnvLookup.fromMap(&env_map)),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "zig_ran", .{}));
+
+    // 3. Full 40-char commit version that does not match fetched HEAD -> CommitMismatch.
+    try std.testing.expectError(
+        error.CommitMismatch,
+        runtime_mod.installVersionWithToolEnv(alloc, io, wrong_sha, repo_url, null, tools.EnvLookup.fromMap(&env_map)),
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "zig_ran", .{}));
+}
