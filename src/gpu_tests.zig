@@ -8341,4 +8341,82 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         try std.testing.expectEqualSlices(u16, s_un.hostSlice(u16).?, s_fu.hostSlice(u16).?);
         try std.testing.expectEqualSlices(u16, n_un.hostSlice(u16).?, n_fu.hostSlice(u16).?);
     }
+
+    // 3. Discriminating reduction-tree parity fixtures at H=2048 and H=4096:
+    //    Concentrate large values in the leading elements and sub-half-ULP small values in the
+    //    tail so a strided per-thread reduction absorbs the tail while the `vec8` tree preserves
+    //    it, shifting `inv_rms` across BF16 half-ULP midpoints when `w` sweeps `[1.0, 2.0)`.
+    const DiscCase = struct {
+        h: i32,
+        n_big: usize,
+        big_bits: u16,
+        small_bits: u16,
+    };
+    const disc_cases = [_]DiscCase{
+        .{ .h = 2048, .n_big = 16, .big_bits = 0x428e, .small_bits = 0x3c73 },
+        .{ .h = 4096, .n_big = 8, .big_bits = 0x42c6, .small_bits = 0x3cac },
+    };
+    var total_disc_diff: usize = 0;
+    for (disc_cases) |dc| {
+        const h_u: usize = @intCast(dc.h);
+        const x = try arena_in.allocTensor(&.{ 1, dc.h }, .bfloat16);
+        const r = try arena_in.allocTensor(&.{ 1, dc.h }, .bfloat16);
+        const w = try arena_in.allocTensor(&.{dc.h}, .bfloat16);
+        const xs = x.hostSlice(u16).?;
+        const rs = r.hostSlice(u16).?;
+        const ws = w.hostSlice(u16).?;
+        for (0..h_u) |h| {
+            xs[h] = if (h < dc.n_big) dc.big_bits else dc.small_bits;
+            rs[h] = 0;
+            ws[h] = 0x3f80 + @as(u16, @intCast(h & 0x7f));
+        }
+
+        const ref_sum = try std.testing.allocator.alloc(u16, h_u);
+        defer std.testing.allocator.free(ref_sum);
+        const ref_norm = try std.testing.allocator.alloc(u16, h_u);
+        defer std.testing.allocator.free(ref_norm);
+
+        {
+            var sa = try qs.llm.Step.begin(&ctx, &arena_unfused);
+            defer sa.deinit();
+            const s = try sa.add(x, r);
+            const n = try sa.rmsNorm(s, w, 1e-6);
+            try sa.submit();
+            _ = try sa.wait();
+            @memcpy(ref_sum, s.hostSlice(u16).?);
+            @memcpy(ref_norm, n.hostSlice(u16).?);
+        }
+        {
+            var sb = try qs.llm.Step.beginFused(&ctx, &arena_fused);
+            defer sb.deinit();
+            const s = try sb.add(x, r);
+            const n = try sb.rmsNorm(s, w, 1e-6);
+            try sb.submit();
+            _ = try sb.wait();
+            try std.testing.expectEqual(@as(u32, 1), sb.fusionStats().fusions_applied);
+            try std.testing.expectEqualSlices(u16, ref_sum, s.hostSlice(u16).?);
+            var n_diff: usize = 0;
+            for (ref_norm, n.hostSlice(u16).?) |e, g| {
+                if (e != g) n_diff += 1;
+            }
+            if (n_diff != 0) {
+                std.debug.print("[llm-fusion] discriminating fixture H={d}: {d} elements differ\n", .{ dc.h, n_diff });
+                total_disc_diff += n_diff;
+            }
+        }
+        {
+            var sm = try qs.llm.Step.begin(&ctx, &arena_map);
+            defer sm.deinit();
+            const n = try sm.map(x, &.{ .{ .add = r }, .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } } });
+            try sm.submit();
+            _ = try sm.wait();
+            try std.testing.expectEqual(@as(u32, 1), sm.fusionStats().fusions_applied);
+            var m_diff: usize = 0;
+            for (ref_norm, n.hostSlice(u16).?) |e, g| {
+                if (e != g) m_diff += 1;
+            }
+            total_disc_diff += m_diff;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), total_disc_diff);
 }
