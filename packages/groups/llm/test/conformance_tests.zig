@@ -262,3 +262,45 @@ test "quickgroup-llm: host CPU reference moeRouteTopK (softmax, sigmoid+bias, bf
     try std.testing.expectEqual(qs.f32ToBf16(0.5), wbf16[0]);
     try std.testing.expectEqual(qs.f32ToBf16(0.5), wbf16[1]);
 }
+
+test "quickgroup-llm: host CPU reference ropePagedKvAppend (partial RoPE, QK-norm, negative slot skip)" {
+    const M: usize = 2;
+    const HQ: usize = 2;
+    const HKV: usize = 1;
+    const D: usize = 8;
+    const total_slots: usize = 4;
+    const row_stride = (HQ + 2 * HKV) * D;
+
+    var qkv: [M * row_stride]u16 = undefined;
+    for (&qkv, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((i % 5) + 1)) * 0.25);
+    var qw: [D]u16 = undefined;
+    var kw: [D]u16 = undefined;
+    for (&qw) |*v| v.* = qs.f32ToBf16(1.0);
+    for (&kw) |*v| v.* = qs.f32ToBf16(1.0);
+    const positions = [_]i32{ 0, 3 };
+    const slots = [_]i32{ 2, -1 }; // token 1 skips KV write
+
+    var q_out: [M * HQ * D]u16 = @splat(0);
+    var k_cache: [total_slots * HKV * D]u16 = @splat(qs.f32ToBf16(9.0));
+    var v_cache: [total_slots * HKV * D]u16 = @splat(qs.f32ToBf16(9.0));
+
+    try qs.llm_ref.ropePagedKvAppend(
+        &qkv,
+        &qw,
+        &kw,
+        &positions,
+        &slots,
+        &q_out,
+        &k_cache,
+        &v_cache,
+        M,
+        total_slots,
+        .{ .hq = HQ, .hkv = HKV, .head_dim = D, .rope_dims = 4, .rope_theta = 10000.0, .traditional = false, .pos_scale = 1.0, .eps = 1e-6 },
+    );
+
+    // Slot 2 V matches token 0's V verbatim; slot 0/1/3 remain untouched sentinel 9.0.
+    const v0_off = (HQ + HKV) * D;
+    try std.testing.expectEqualSlices(u16, qkv[v0_off .. v0_off + D], v_cache[2 * D .. 3 * D]);
+    try std.testing.expectEqual(qs.f32ToBf16(9.0), k_cache[0]);
+    try std.testing.expectEqual(qs.f32ToBf16(9.0), v_cache[3 * D]);
+}

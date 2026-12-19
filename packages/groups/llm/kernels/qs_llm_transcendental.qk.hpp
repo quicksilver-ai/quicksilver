@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Portable C++14 qs.llm transcendental kernel group (fused_gate_up, moe_route_topk).
+// Portable C++14 qs.llm transcendental kernel group (fused_gate_up, moe_route_topk, rope_paged_kv, rope_positions).
 // Declared `metal`-only in `packages/groups/llm/backends.tsv` until freestanding CUDA/HIP
 // math libraries (libdevice/ocml) are linked and verified on physical hardware.
 // Match `src/metal/qs_llm.metal`'s `MTLMathModeSafe` default FP contraction while keeping
@@ -42,6 +42,68 @@ QS_STATIC_ASSERT(QS_OFFSETOF(QsMoeRouteParams, has_bias) == 16, "QsMoeRouteParam
 QS_STATIC_ASSERT(QS_OFFSETOF(QsMoeRouteParams, renorm) == 20, "QsMoeRouteParams.renorm offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsMoeRouteParams, route_scale) == 24, "QsMoeRouteParams.route_scale offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsMoeRouteParams, _pad) == 28, "QsMoeRouteParams._pad offset");
+
+struct QsRopeKvParams {
+    qs_u32 M;
+    qs_u32 HQ;
+    qs_u32 HKV;
+    qs_u32 D;
+    qs_u32 rope_dims;
+    qs_u32 traditional;
+    qs_u32 has_qk_norm;
+    qs_u32 total_slots;
+    float eps;
+    float log_theta;
+    float pos_scale;
+    qs_u32 _pad;
+};
+QS_STATIC_ASSERT(sizeof(QsRopeKvParams) == 48, "QsRopeKvParams size mismatch");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, M) == 0, "QsRopeKvParams.M offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, HQ) == 4, "QsRopeKvParams.HQ offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, HKV) == 8, "QsRopeKvParams.HKV offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, D) == 12, "QsRopeKvParams.D offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, rope_dims) == 16, "QsRopeKvParams.rope_dims offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, traditional) == 20, "QsRopeKvParams.traditional offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, has_qk_norm) == 24, "QsRopeKvParams.has_qk_norm offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, total_slots) == 28, "QsRopeKvParams.total_slots offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, eps) == 32, "QsRopeKvParams.eps offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, log_theta) == 36, "QsRopeKvParams.log_theta offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, pos_scale) == 40, "QsRopeKvParams.pos_scale offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, _pad) == 44, "QsRopeKvParams._pad offset");
+
+struct QsRopePositionsParams {
+    qs_u32 B;
+    qs_u32 H;
+    qs_u32 S;
+    qs_u32 D;
+    qs_u32 dims;
+    qs_u32 traditional;
+    float scale;
+    float inv_freq_scale;
+    qs_u64 x_sb;
+    qs_u64 x_sh;
+    qs_u64 x_ss;
+    qs_u64 o_sb;
+    qs_u64 o_sh;
+    qs_u64 o_ss;
+    qs_u64 pos_sb;
+};
+QS_STATIC_ASSERT(sizeof(QsRopePositionsParams) == 88, "QsRopePositionsParams size mismatch");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, B) == 0, "QsRopePositionsParams.B offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, H) == 4, "QsRopePositionsParams.H offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, S) == 8, "QsRopePositionsParams.S offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, D) == 12, "QsRopePositionsParams.D offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, dims) == 16, "QsRopePositionsParams.dims offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, traditional) == 20, "QsRopePositionsParams.traditional offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, scale) == 24, "QsRopePositionsParams.scale offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, inv_freq_scale) == 28, "QsRopePositionsParams.inv_freq_scale offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, x_sb) == 32, "QsRopePositionsParams.x_sb offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, x_sh) == 40, "QsRopePositionsParams.x_sh offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, x_ss) == 48, "QsRopePositionsParams.x_ss offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, o_sb) == 56, "QsRopePositionsParams.o_sb offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, o_sh) == 64, "QsRopePositionsParams.o_sh offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, o_ss) == 72, "QsRopePositionsParams.o_ss offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, pos_sb) == 80, "QsRopePositionsParams.pos_sb offset");
 
 QS_FUNC QS_FORCEINLINE float qs_safe_sigmoid(float x) {
     if (x >= 0.0f) return 1.0f / (1.0f + qs_exp_f32(-x));
@@ -287,5 +349,173 @@ QS_KERNEL qs_llm_moe_route_topk_bf16_out_bf16(
         const float out_w = (p.renorm != 0u && tot > 0.0f) ? (w / qs_nbf16_to_f32(qs_f32_to_nbf16(tot))) * p.route_scale : (w * p.route_scale);
         out_ids[(qs_u64)tgid * (qs_u64)p.K + (qs_u64)lane] = my_id;
         out_weights[(qs_u64)tgid * (qs_u64)p.K + (qs_u64)lane] = qs_f32_to_nbf16(out_w);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Fused QK-RMSNorm + RoPE + In-Place Paged KV Append (`qs_llm_rope_paged_kv_bf16`)
+//    Grid: (HQ + HKV, M, 1) threadgroups of (32, 1, 1) (1 simdgroup per head per token).
+// ---------------------------------------------------------------------------
+
+QS_KERNEL qs_llm_rope_paged_kv_bf16(
+    QS_BUF_IN(qs_native_bf16, qkv, 0),
+    QS_BUF_IN(qs_native_bf16, q_norm_w, 1),
+    QS_BUF_IN(qs_native_bf16, k_norm_w, 2),
+    QS_BUF_IN(qs_i32, positions, 3),
+    QS_BUF_IN(qs_i32, slot_mapping, 4),
+    QS_BUF_OUT(qs_native_bf16, q_out, 5),
+    QS_BUF_OUT(qs_native_bf16, k_cache, 6),
+    QS_BUF_OUT(qs_native_bf16, v_cache, 7),
+    QS_PARAM(QsRopeKvParams, p, 8)
+    QS_METAL_TG2_LANE_ATTRS) {
+    const qs_u32 head_idx = QS_TG2_X();
+    const qs_u32 m = QS_TG2_Y();
+    const qs_u32 lane = QS_HW_SUBGROUP_LANE();
+    const qs_u32 total_qk_heads = p.HQ + p.HKV;
+    if (m >= p.M || head_idx >= total_qk_heads) return;
+
+    const qs_u32 D = p.D;
+    const qs_u32 row_stride = (p.HQ + 2u * p.HKV) * D;
+    QS_GLOBAL_CONST_PTR(qs_native_bf16) row = qkv + (qs_u64)m * (qs_u64)row_stride;
+    const float pos = (float)positions[m] * p.pos_scale;
+    const qs_u32 half_rot = p.rope_dims >> 1;
+
+    const bool is_q = head_idx < p.HQ;
+    const qs_u32 hkv = is_q ? 0u : (head_idx - p.HQ);
+    const qs_i32 slot = slot_mapping[m];
+
+    // If K head and slot is negative or out-of-range, skip writing KV cache.
+    if (!is_q && (slot < 0 || (qs_u32)slot >= p.total_slots)) return;
+
+    QS_GLOBAL_CONST_PTR(qs_native_bf16) src = is_q
+        ? (row + (qs_u64)head_idx * (qs_u64)D)
+        : (row + (qs_u64)(p.HQ + hkv) * (qs_u64)D);
+
+    // Load up to 256 dims into threadgroup memory for clean norm + paired RoPE.
+    QS_SHARED(float, buf, 256);
+    float sum_sq = 0.0f;
+    for (qs_u32 d = lane; d < D; d += 32u) {
+        const float v = qs_nbf16_to_f32(src[d]);
+        buf[d] = v;
+        sum_sq = qs_fma(v, v, sum_sq);
+    }
+    if (p.has_qk_norm != 0u) {
+        const float total_sq = qs_simd_sum_fast(sum_sq);
+        const float inv_rms = qs_rsqrt_f32(total_sq / (float)D + p.eps);
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) nw = is_q ? q_norm_w : k_norm_w;
+        for (qs_u32 d = lane; d < D; d += 32u) {
+            buf[d] = buf[d] * inv_rms * qs_nbf16_to_f32(nw[d]);
+        }
+    }
+    QS_SIMD_BARRIER_TG();
+
+    QS_GLOBAL_PTR(qs_native_bf16) dst = is_q
+        ? (q_out + ((qs_u64)m * p.HQ + head_idx) * D)
+        : (k_cache + ((qs_u64)slot * p.HKV + hkv) * D);
+
+    // Apply RoPE to rotary pairs.
+    for (qs_u32 i = lane; i < half_rot; i += 32u) {
+        const float freq = qs_exp_f32(-p.log_theta * ((float)(2u * i) / (float)p.rope_dims));
+        const float angle = pos * freq;
+        const float c = qs_cos_f32(angle);
+        const float s = qs_sin_f32(angle);
+        const qs_u32 d0 = (p.traditional != 0u) ? (2u * i) : i;
+        const qs_u32 d1 = (p.traditional != 0u) ? (2u * i + 1u) : (i + half_rot);
+        const float x0 = buf[d0];
+        const float x1 = buf[d1];
+        dst[d0] = qs_f32_to_nbf16(x0 * c - x1 * s);
+        dst[d1] = qs_f32_to_nbf16(x0 * s + x1 * c);
+    }
+    // Copy pass-through non-rotary dimensions (for partial RoPE).
+    for (qs_u32 d = p.rope_dims + lane; d < D; d += 32u) {
+        dst[d] = qs_f32_to_nbf16(buf[d]);
+    }
+
+    // For KV heads, also copy V straight into v_cache[slot, hkv, :].
+    if (!is_q) {
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) v_src = row + (qs_u64)(p.HQ + p.HKV + hkv) * D;
+        QS_GLOBAL_PTR(qs_native_bf16) v_dst = v_cache + ((qs_u64)slot * p.HKV + hkv) * D;
+        for (qs_u32 d = lane; d < D; d += 32u) {
+            v_dst[d] = v_src[d];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Per-Token Position RoPE (`qs_llm_rope_positions_bf16`, `_f32`)
+//    Applies RoPE with explicit per-token `positions [B, S]` (or `[S]` when `pos_sb == 0`).
+// ---------------------------------------------------------------------------
+
+QS_KERNEL qs_llm_rope_positions_bf16(
+    QS_BUF_IN(qs_native_bf16, x, 0),
+    QS_BUF_IN(qs_i32, positions, 1),
+    QS_BUF_OUT(qs_native_bf16, out, 2),
+    QS_PARAM(QsRopePositionsParams, p, 3)
+    QS_METAL_GRID3_ATTRS) {
+    const qs_u32 d_idx = QS_GRID3_X();
+    const qs_u32 s = QS_GRID3_Y();
+    const qs_u32 bh = QS_GRID3_Z();
+    const qs_u32 total_bh = p.B * p.H;
+    if (s >= p.S || bh >= total_bh) return;
+    const qs_u32 half_d = p.dims >> 1;
+    const qs_u32 total_work = half_d + (p.D - p.dims);
+    if (d_idx >= total_work) return;
+
+    const qs_u32 b = bh / p.H;
+    const qs_u32 h = bh - b * p.H;
+    QS_GLOBAL_CONST_PTR(qs_native_bf16) src = x + ((qs_u64)b * p.x_sb + (qs_u64)h * p.x_sh + (qs_u64)s * p.x_ss);
+    QS_GLOBAL_PTR(qs_native_bf16) dst = out + ((qs_u64)b * p.o_sb + (qs_u64)h * p.o_sh + (qs_u64)s * p.o_ss);
+
+    if (d_idx < half_d) {
+        const float pos = (float)positions[(qs_u64)b * p.pos_sb + (qs_u64)s] * p.scale;
+        const float th = pos * qs_exp2_f32((float)d_idx * p.inv_freq_scale);
+        const float c = qs_cos_f32(th);
+        const float sn = qs_sin_f32(th);
+        const qs_u32 d0 = (p.traditional != 0u) ? (2u * d_idx) : d_idx;
+        const qs_u32 d1 = (p.traditional != 0u) ? (2u * d_idx + 1u) : (d_idx + half_d);
+        const float x0 = qs_nbf16_to_f32(src[d0]);
+        const float x1 = qs_nbf16_to_f32(src[d1]);
+        dst[d0] = qs_f32_to_nbf16(x0 * c - x1 * sn);
+        dst[d1] = qs_f32_to_nbf16(x0 * sn + x1 * c);
+    } else {
+        const qs_u32 d = p.dims + (d_idx - half_d);
+        dst[d] = src[d];
+    }
+}
+
+QS_KERNEL qs_llm_rope_positions_f32(
+    QS_BUF_IN(float, x, 0),
+    QS_BUF_IN(qs_i32, positions, 1),
+    QS_BUF_OUT(float, out, 2),
+    QS_PARAM(QsRopePositionsParams, p, 3)
+    QS_METAL_GRID3_ATTRS) {
+    const qs_u32 d_idx = QS_GRID3_X();
+    const qs_u32 s = QS_GRID3_Y();
+    const qs_u32 bh = QS_GRID3_Z();
+    const qs_u32 total_bh = p.B * p.H;
+    if (s >= p.S || bh >= total_bh) return;
+    const qs_u32 half_d = p.dims >> 1;
+    const qs_u32 total_work = half_d + (p.D - p.dims);
+    if (d_idx >= total_work) return;
+
+    const qs_u32 b = bh / p.H;
+    const qs_u32 h = bh - b * p.H;
+    QS_GLOBAL_CONST_PTR(float) src = x + ((qs_u64)b * p.x_sb + (qs_u64)h * p.x_sh + (qs_u64)s * p.x_ss);
+    QS_GLOBAL_PTR(float) dst = out + ((qs_u64)b * p.o_sb + (qs_u64)h * p.o_sh + (qs_u64)s * p.o_ss);
+
+    if (d_idx < half_d) {
+        const float pos = (float)positions[(qs_u64)b * p.pos_sb + (qs_u64)s] * p.scale;
+        const float th = pos * qs_exp2_f32((float)d_idx * p.inv_freq_scale);
+        const float c = qs_cos_f32(th);
+        const float sn = qs_sin_f32(th);
+        const qs_u32 d0 = (p.traditional != 0u) ? (2u * d_idx) : d_idx;
+        const qs_u32 d1 = (p.traditional != 0u) ? (2u * d_idx + 1u) : (d_idx + half_d);
+        const float x0 = src[d0];
+        const float x1 = src[d1];
+        dst[d0] = x0 * c - x1 * sn;
+        dst[d1] = x0 * sn + x1 * c;
+    } else {
+        const qs_u32 d = p.dims + (d_idx - half_d);
+        dst[d] = src[d];
     }
 }

@@ -182,6 +182,7 @@ QS_FUNC QS_FORCEINLINE float  qs_hw_precise_rsqrt_f32(float x) { return metal::p
 // Fast hardware transcendentals on Metal (metal::{rsqrt,exp,cos,sin}); precise equivalents on non-Metal.
 QS_FUNC QS_FORCEINLINE float  qs_rsqrt_f32(float x) { return metal::rsqrt(x); }
 QS_FUNC QS_FORCEINLINE float  qs_exp_f32(float x) { return metal::exp(x); }
+QS_FUNC QS_FORCEINLINE float  qs_exp2_f32(float x) { return metal::exp2(x); }
 QS_FUNC QS_FORCEINLINE float  qs_fast_exp_f32(float x) { return metal::fast::exp(x); }
 QS_FUNC QS_FORCEINLINE float  qs_tanh_f32(float x) { return metal::tanh(x); }
 QS_FUNC QS_FORCEINLINE float  qs_clamp_f32(float x, float lo, float hi) { return metal::clamp(x, lo, hi); }
@@ -570,6 +571,7 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_min_u32(qs_u32 a, qs_u32 b) {
 // math library. Refuse transcendental calls at compile time rather than silently lowering
 // precise or safe-mode helpers to hardware .approx instructions.
 QS_FUNC float qs_exp_f32(float) = delete;
+QS_FUNC float qs_exp2_f32(float) = delete;
 QS_FUNC float qs_fast_exp_f32(float) = delete;
 QS_FUNC float qs_tanh_f32(float) = delete;
 QS_FUNC float qs_cos_f32(float) = delete;
@@ -584,6 +586,13 @@ QS_FUNC QS_FORCEINLINE float qs_exp_f32(float x) {
     return expf(x);
 #else
     return __builtin_expf(x);
+#endif
+}
+QS_FUNC QS_FORCEINLINE float qs_exp2_f32(float x) {
+#if defined(__CUDACC_RTC__)
+    return exp2f(x);
+#else
+    return __builtin_exp2f(x);
 #endif
 }
 QS_FUNC QS_FORCEINLINE float qs_fast_exp_f32(float x) {

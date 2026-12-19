@@ -24,6 +24,9 @@ pub const TRANSCENDENTAL_ENTRIES = [_][:0]const u8{
     "qs_llm_fused_gate_up_bf16",
     "qs_llm_moe_route_topk_bf16",
     "qs_llm_moe_route_topk_bf16_out_bf16",
+    "qs_llm_rope_paged_kv_bf16",
+    "qs_llm_rope_positions_bf16",
+    "qs_llm_rope_positions_f32",
 };
 
 // ── Single-source ABI param structs matching `.qk.hpp` kernels (zero defaults) ──
@@ -71,6 +74,39 @@ pub const MoeRouteParams = extern struct {
     _pad: u32,
 };
 
+pub const RopeKvParams = extern struct {
+    M: u32,
+    HQ: u32,
+    HKV: u32,
+    D: u32,
+    rope_dims: u32,
+    traditional: u32,
+    has_qk_norm: u32,
+    total_slots: u32,
+    eps: f32,
+    log_theta: f32,
+    pos_scale: f32,
+    _pad: u32,
+};
+
+pub const RopePositionsParams = extern struct {
+    B: u32,
+    H: u32,
+    S: u32,
+    D: u32,
+    dims: u32,
+    traditional: u32,
+    scale: f32,
+    inv_freq_scale: f32,
+    x_sb: u64,
+    x_sh: u64,
+    x_ss: u64,
+    o_sb: u64,
+    o_sh: u64,
+    o_ss: u64,
+    pos_sb: u64,
+};
+
 comptime {
     if (@sizeOf(ArgmaxParams) != 8) @compileError("ArgmaxParams ABI size mismatch");
     if (@offsetOf(ArgmaxParams, "B") != 0) @compileError("ArgmaxParams.B offset mismatch");
@@ -108,4 +144,35 @@ comptime {
     if (@offsetOf(MoeRouteParams, "renorm") != 20) @compileError("MoeRouteParams.renorm offset mismatch");
     if (@offsetOf(MoeRouteParams, "route_scale") != 24) @compileError("MoeRouteParams.route_scale offset mismatch");
     if (@offsetOf(MoeRouteParams, "_pad") != 28) @compileError("MoeRouteParams._pad offset mismatch");
+
+    if (@sizeOf(RopeKvParams) != 48) @compileError("RopeKvParams ABI size mismatch");
+    if (@offsetOf(RopeKvParams, "M") != 0) @compileError("RopeKvParams.M offset mismatch");
+    if (@offsetOf(RopeKvParams, "HQ") != 4) @compileError("RopeKvParams.HQ offset mismatch");
+    if (@offsetOf(RopeKvParams, "HKV") != 8) @compileError("RopeKvParams.HKV offset mismatch");
+    if (@offsetOf(RopeKvParams, "D") != 12) @compileError("RopeKvParams.D offset mismatch");
+    if (@offsetOf(RopeKvParams, "rope_dims") != 16) @compileError("RopeKvParams.rope_dims offset mismatch");
+    if (@offsetOf(RopeKvParams, "traditional") != 20) @compileError("RopeKvParams.traditional offset mismatch");
+    if (@offsetOf(RopeKvParams, "has_qk_norm") != 24) @compileError("RopeKvParams.has_qk_norm offset mismatch");
+    if (@offsetOf(RopeKvParams, "total_slots") != 28) @compileError("RopeKvParams.total_slots offset mismatch");
+    if (@offsetOf(RopeKvParams, "eps") != 32) @compileError("RopeKvParams.eps offset mismatch");
+    if (@offsetOf(RopeKvParams, "log_theta") != 36) @compileError("RopeKvParams.log_theta offset mismatch");
+    if (@offsetOf(RopeKvParams, "pos_scale") != 40) @compileError("RopeKvParams.pos_scale offset mismatch");
+    if (@offsetOf(RopeKvParams, "_pad") != 44) @compileError("RopeKvParams._pad offset mismatch");
+
+    if (@sizeOf(RopePositionsParams) != 88) @compileError("RopePositionsParams ABI size mismatch");
+    if (@offsetOf(RopePositionsParams, "B") != 0) @compileError("RopePositionsParams.B offset mismatch");
+    if (@offsetOf(RopePositionsParams, "H") != 4) @compileError("RopePositionsParams.H offset mismatch");
+    if (@offsetOf(RopePositionsParams, "S") != 8) @compileError("RopePositionsParams.S offset mismatch");
+    if (@offsetOf(RopePositionsParams, "D") != 12) @compileError("RopePositionsParams.D offset mismatch");
+    if (@offsetOf(RopePositionsParams, "dims") != 16) @compileError("RopePositionsParams.dims offset mismatch");
+    if (@offsetOf(RopePositionsParams, "traditional") != 20) @compileError("RopePositionsParams.traditional offset mismatch");
+    if (@offsetOf(RopePositionsParams, "scale") != 24) @compileError("RopePositionsParams.scale offset mismatch");
+    if (@offsetOf(RopePositionsParams, "inv_freq_scale") != 28) @compileError("RopePositionsParams.inv_freq_scale offset mismatch");
+    if (@offsetOf(RopePositionsParams, "x_sb") != 32) @compileError("RopePositionsParams.x_sb offset mismatch");
+    if (@offsetOf(RopePositionsParams, "x_sh") != 40) @compileError("RopePositionsParams.x_sh offset mismatch");
+    if (@offsetOf(RopePositionsParams, "x_ss") != 48) @compileError("RopePositionsParams.x_ss offset mismatch");
+    if (@offsetOf(RopePositionsParams, "o_sb") != 56) @compileError("RopePositionsParams.o_sb offset mismatch");
+    if (@offsetOf(RopePositionsParams, "o_sh") != 64) @compileError("RopePositionsParams.o_sh offset mismatch");
+    if (@offsetOf(RopePositionsParams, "o_ss") != 72) @compileError("RopePositionsParams.o_ss offset mismatch");
+    if (@offsetOf(RopePositionsParams, "pos_sb") != 80) @compileError("RopePositionsParams.pos_sb offset mismatch");
 }
