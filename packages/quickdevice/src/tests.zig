@@ -3273,3 +3273,41 @@ test "YAML PR 2 (#532): decoded scalar starting with quote and containing backsl
     defer pt.deinit(a);
     try testing.expectEqualSlices(u8, &expected, pt.target.chip.?);
 }
+
+test "YAML PR 2 (#617 F1): refuse device: wrapper with siblings and unread map/list sections" {
+    const a = testing.allocator;
+
+    // L1 repro 1: `device:` wrapper combined with sibling root keys must fail closed (InvalidYaml).
+    const p_wrapper_sibling =
+        \\device:
+        \\  name: wrapped
+        \\  chip: M5
+        \\schema_version: 1
+        \\device_id: did
+        \\endpoints: [metal]
+        \\
+    ;
+    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, p_wrapper_sibling));
+    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, p_wrapper_sibling));
+
+    // L1 repro 2: nested `gpu:`, `memory:`, `host:` sections must fail closed instead of dropping fields.
+    const p_sections =
+        \\schema_version: 1
+        \\name: sec
+        \\gpu:
+        \\  vendor: apple
+        \\  family: apple10
+        \\  cores: 40
+        \\memory:
+        \\  total_gb: 128
+        \\host:
+        \\  chip: HostChip
+        \\
+    ;
+    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, p_sections));
+    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, p_sections));
+
+    // Unread root list key and nested `device:` inside `device:` must also fail closed.
+    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "schema_version: 1\nextra_list: [a, b]\n"));
+    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "device:\n  device:\n    name: nested\n"));
+}

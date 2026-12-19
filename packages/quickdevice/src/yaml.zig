@@ -199,13 +199,15 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
 
     const root_map = doc.asMap(null) catch |err| return mapQsyamlError(err);
     const map: *const qsyaml.Map = blk: {
-        if (root_map.entries.count() == 1) {
-            if (root_map.get("device")) |dev_node| {
-                switch (dev_node.*) {
-                    .map => |*m| break :blk m,
-                    .null_ => return ov,
-                    else => {},
-                }
+        if (root_map.get("device")) |dev_node| {
+            // A `device:` wrapper with sibling root keys is refused rather than silently
+            // dropping either the wrapped map or its siblings.
+            if (root_map.entries.count() > 1) return YamlError.InvalidYaml;
+            switch (dev_node.*) {
+                .map => |*m| break :blk m,
+                .null_ => return ov,
+                .list => return YamlError.InvalidYaml,
+                .scalar => break :blk root_map,
             }
         }
         break :blk root_map;
@@ -299,8 +301,14 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
             }
         } else if (std.mem.eql(u8, key, "capabilities")) {
             // `capabilities:` is not a profile key: features are declared with `features:`.
-            // Refused here and by `qpk` so both tools accept and refuse the same profile YAML.
+            // Both tools share `qsyaml` syntax here; unifying the remaining device-profile
+            // schema differences between `quickdevice` and `qpk` is tracked in #620.
             return YamlError.InvalidValue;
+        } else switch (val.*) {
+            // Refuse unread map/list sections (e.g. `gpu:`, `memory:`, `host:`, or non-profile
+            // files) instead of silently dropping their fields (#620 tracks schema unification).
+            .map, .list => return YamlError.InvalidYaml,
+            .scalar, .null_ => {},
         }
     }
 
