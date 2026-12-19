@@ -30,14 +30,16 @@ const BenchRunner = struct {
         try mb.done();
     }
 
-    pub fn beginRowSlice(label: []const u8) !void {
+    pub fn beginRowSlice(label: []const u8, row_id: []const u8, key_prefix: []const u8) !void {
         try ctl.ensureProvenanceVerifiedOnce();
         if (!mb.init()) return error.SkipZigTest;
         h.printPinsOnce("bench");
+        h.beginRowSliceKeys(row_id, key_prefix);
         std.debug.print("qwen4_fus_bench {s}: start ({s})\n", .{ label, mb.method });
     }
 
-    pub fn endRowSlice() !void {
+    pub fn endRowSlice(row_id: []const u8, key_prefix: []const u8) !void {
+        _ = try h.endRowSliceKeys(row_id, key_prefix);
         try mb.done();
     }
 
@@ -73,7 +75,7 @@ const BenchRunner = struct {
         comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
         comptime check_last: fn (@TypeOf(ctx)) h.BitCmp,
     ) !void {
-        if (h.isRowKeyTrackingActive()) try h.recordRowKey(key);
+        try h.recordRowKey(key);
         var pipes_buf: [mb.pipeinfo.max_pipes]mb.pipeinfo.Pipe = undefined;
         const pipes = try mb.pipeinfo.captureSubmit(ctx, run_ctrl, &pipes_buf);
         for (pipes, 0..) |p, pi| {

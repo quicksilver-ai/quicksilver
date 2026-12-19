@@ -125,8 +125,10 @@ pub fn Rows(comptime Runner: type) type {
         pub fn runLin01Part(allocator: std.mem.Allocator, comptime part: Lin01Part) !void {
             if (comptime part == .all) {
                 try Runner.beginRow("LIN-01");
+            } else if (comptime part == .rotate) {
+                try Runner.beginRowSlice("LIN-01-rot", "LIN-01", "LIN-01/rotate_");
             } else {
-                try Runner.beginRowSlice(if (part == .rotate) "LIN-01-rot" else "LIN-01-gemv");
+                try Runner.beginRowSlice("LIN-01-gemv", "LIN-01", "LIN-01/gemv_");
             }
             var qctx = try qs.Context.init(allocator);
             defer qctx.deinit();
@@ -270,8 +272,10 @@ pub fn Rows(comptime Runner: type) type {
             }
             if (comptime part == .all) {
                 try Runner.endRow("LIN-01");
+            } else if (comptime part == .rotate) {
+                try Runner.endRowSlice("LIN-01", "LIN-01/rotate_");
             } else {
-                try Runner.endRowSlice();
+                try Runner.endRowSlice("LIN-01", "LIN-01/gemv_");
             }
         }
 
