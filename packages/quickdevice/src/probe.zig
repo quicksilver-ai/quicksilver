@@ -1133,6 +1133,15 @@ fn applyOverlayPathIfExists(allocator: Allocator, profile: *DeviceProfile, path:
     }
 }
 
+/// Single owner for the user-level device overlay path (`$HOME/.quickdevice/device.yaml`).
+/// Returns `null` when `HOME` is unset or empty.
+pub fn userOverlayPath(allocator: Allocator) Allocator.Error!?[]u8 {
+    const home_c = std.c.getenv("HOME") orelse return null;
+    const home = std.mem.span(home_c);
+    if (home.len == 0) return null;
+    return try std.fmt.allocPrint(allocator, "{s}/.quickdevice/device.yaml", .{home});
+}
+
 /// Probes the current machine's hardware and optionally merges declared YAML overlays:
 /// 1. Live OS/CPU/GPU probe + built-in catalog enrichment
 /// 2. `~/.quickdevice/device.yaml` (if present)
@@ -1171,13 +1180,9 @@ pub fn probeHost(allocator: Allocator, options: ProbeOptions) !DeviceProfile {
             @field(profile.provenance, field) = .host;
     }
     if (options.load_overlays) {
-        if (std.c.getenv("HOME")) |home_c| {
-            const home = std.mem.span(home_c);
-            if (home.len > 0) {
-                const user_path = try std.fmt.allocPrint(allocator, "{s}/.quickdevice/device.yaml", .{home});
-                defer allocator.free(user_path);
-                try applyOverlayPathIfExists(allocator, &profile, user_path, .user);
-            }
+        if (try userOverlayPath(allocator)) |user_path| {
+            defer allocator.free(user_path);
+            try applyOverlayPathIfExists(allocator, &profile, user_path, .user);
         }
         try applyOverlayPathIfExists(allocator, &profile, "quickdevice.yaml", .project);
 

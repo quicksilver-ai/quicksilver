@@ -130,16 +130,11 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     }
 
     const default_user_path: ?[]u8 = if (out_opt == null) blk_home: {
-        const home_c = std.c.getenv("HOME") orelse {
+        const path = try qd.userOverlayPath(allocator) orelse {
             std.debug.print("quickdevice init: HOME is not set (pass --out <path>)\n", .{});
             std.process.exit(1);
         };
-        const home = std.mem.span(home_c);
-        if (home.len == 0) {
-            std.debug.print("quickdevice init: HOME is empty (pass --out <path>)\n", .{});
-            std.process.exit(1);
-        }
-        break :blk_home try std.fmt.allocPrint(allocator, "{s}/.quickdevice/device.yaml", .{home});
+        break :blk_home path;
     } else null;
     defer if (default_user_path) |p| allocator.free(p);
 

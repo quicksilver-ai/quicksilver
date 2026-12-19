@@ -35,6 +35,7 @@ pub const ProbeOptions = probe.ProbeOptions;
 pub const CatalogEntry = probe.CatalogEntry;
 pub const CATALOG = &probe.CATALOG;
 pub const probeHost = probe.probeHost;
+pub const userOverlayPath = probe.userOverlayPath;
 
 pub const TargetSpec = matcher.TargetSpec;
 pub const Entry = matcher.Entry;
