@@ -542,6 +542,89 @@ YAML
   grep -Fq 'LICENSE BLOCKED' deny.log || { cat deny.log; exit 1; }
   test ! -e upstream/quickpack.yaml
   ! grep -Eq '^(schema|package):' deny.log || { cat deny.log; exit 1; }
+
+  # `qpk adapt --overlay` policy: operator-typed `--overlay` path opens via `.typed`
+  # (`/abs`, `../`, and symlinks allowed), while content-derived paths inside the overlay
+  # (`shim:`, `header:`, `include:`) still enforce `.field` (no symlinks / no `..` escape).
+  mkdir -p "$tmp/adapt-overlay/ext-overlays/shims" "$tmp/adapt-overlay/outside" \
+           "$tmp/adapt-overlay/proj/upstream/include" "$tmp/adapt-overlay/proj/upstream/patches"
+  printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > "$tmp/adapt-overlay/proj/upstream/LICENSE"
+  printf 'int ok(void);\n' > "$tmp/adapt-overlay/proj/upstream/include/ok.h"
+  printf 'int secret(void) { return 0; }\n' > "$tmp/adapt-overlay/outside/secret.c"
+  printf 'int secret(void);\n' > "$tmp/adapt-overlay/outside/secret.h"
+  printf 'int good_shim(void) { return 0; }\n' > "$tmp/adapt-overlay/ext-overlays/shims/good.c"
+  ln -s ../../outside/secret.c "$tmp/adapt-overlay/ext-overlays/shims/sym-leaf.c"
+  ln -s ../outside "$tmp/adapt-overlay/ext-overlays/sym-shims"
+  ln -s ../../outside/secret.h "$tmp/adapt-overlay/proj/upstream/include/sym.h"
+  ln -s ../outside "$tmp/adapt-overlay/proj/upstream/sym-inc"
+  ln -s ../../../outside/secret.c "$tmp/adapt-overlay/proj/upstream/patches/ov.txt"
+  cat > "$tmp/adapt-overlay/ext-overlays/good.yaml" <<'YAML'
+adapter:
+  kind: overlay
+  language: c
+  include: include
+  header: include/ok.h
+  shim: shims/good.c
+YAML
+  cat > "$tmp/adapt-overlay/ext-overlays/sym-leaf-shim.yaml" <<'YAML'
+adapter:
+  kind: overlay
+  language: c
+  shim: shims/sym-leaf.c
+YAML
+  cat > "$tmp/adapt-overlay/ext-overlays/sym-dir-shim.yaml" <<'YAML'
+adapter:
+  kind: overlay
+  language: c
+  shim: sym-shims/secret.c
+YAML
+  cat > "$tmp/adapt-overlay/ext-overlays/sym-header.yaml" <<'YAML'
+adapter:
+  kind: raw_asset
+  header: include/sym.h
+YAML
+  cat > "$tmp/adapt-overlay/ext-overlays/sym-include.yaml" <<'YAML'
+adapter:
+  kind: raw_asset
+  include: sym-inc
+YAML
+  cat > "$tmp/adapt-overlay/ext-overlays/sym-pkg-leaf-shim.yaml" <<'YAML'
+adapter:
+  kind: overlay
+  language: c
+  shim: patches/ov.txt
+YAML
+  cd "$tmp/adapt-overlay/proj"
+  ln -s ../ext-overlays/good.yaml linked-overlay.yaml
+  ln -s ../ext-overlays linked-ov-dir
+  for ovspec in \
+    "$tmp/adapt-overlay/ext-overlays/good.yaml" \
+    "../ext-overlays/good.yaml" \
+    "linked-overlay.yaml" \
+    "linked-ov-dir/good.yaml"
+  do
+    "$qpk" adapt upstream --name typed_ov --overlay "$ovspec" > typed-ov.yaml
+    grep -q 'include=include, header=include/ok.h' typed-ov.yaml
+  done
+  for bad_ov in \
+    "$tmp/adapt-overlay/ext-overlays/sym-leaf-shim.yaml" \
+    "../ext-overlays/sym-dir-shim.yaml" \
+    "linked-ov-dir/sym-leaf-shim.yaml" \
+    "$tmp/adapt-overlay/ext-overlays/sym-header.yaml" \
+    "$tmp/adapt-overlay/ext-overlays/sym-include.yaml" \
+    "$tmp/adapt-overlay/ext-overlays/sym-pkg-leaf-shim.yaml"
+  do
+    rc=0
+    "$qpk" adapt upstream --name bad_ov --overlay "$bad_ov" > bad-ov.log 2>&1 || rc=$?
+    test "$rc" -ne 0 || { echo "qpk adapt accepted symlinked content path in $bad_ov" >&2; cat bad-ov.log; exit 1; }
+    grep -Fq PathEscape bad-ov.log || { echo "Expected PathEscape for $bad_ov" >&2; cat bad-ov.log; exit 1; }
+  done
+  mkfifo "$tmp/adapt-overlay/ext-overlays/trap.fifo"
+  rc=0
+  "$qpk" adapt upstream --name fifo_ov --overlay "$tmp/adapt-overlay/ext-overlays/trap.fifo" > fifo-ov.log 2>&1 || rc=$?
+  test "$rc" -ne 0 || { echo "qpk adapt accepted FIFO overlay" >&2; cat fifo-ov.log; exit 1; }
+  grep -Fq NotRegular fifo-ov.log || { echo "Expected NotRegular for FIFO overlay" >&2; cat fifo-ov.log; exit 1; }
+  rm "$tmp/adapt-overlay/ext-overlays/trap.fifo"
 fi
 
 

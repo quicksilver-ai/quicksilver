@@ -16,12 +16,15 @@
 //!   every directory component and the leaf refuse symlinks (`PathEscape`), non-regular
 //!   files such as FIFOs/devices/dirs fail fast (`NotRegular`), and files > `max_bytes`
 //!   fail (`TooLarge`) rather than hashing in part.
-//! - User-typed `--recipe` paths open raw `dirname(recipe)` with `.typed` (so `/tmp` and
-//!   symlinks in the CLI argument itself work, and `foo/../recipes` resolves identically
-//!   to the kernel without lexical normalization) and read the recipe file from that same
-//!   directory fd.
-//! - Every path derived from recipe contents (`patches:`, string `adapter:`) is resolved
-//!   and opened per component from the recipe directory fd via `.field` (`O_NOFOLLOW`),
+//! - User-typed `--recipe` and `--overlay` paths open raw `dirname(path)` with `.typed`
+//!   (so `/tmp` and symlinks in the CLI argument itself work, and `foo/../recipes` resolves
+//!   identically to the kernel without lexical normalization) and read the file from that
+//!   same directory fd.
+//! - Recipe directories are held open as pinned `fsopen.Dir` handles in `RecipeDirSet` and
+//!   reused across `resolution.prepare`, `resolution.preflight`, patch/adapter reads, and
+//!   `qpk verify` rather than reopening the directory by string path on each read.
+//! - Every path derived from recipe or overlay contents (`patches:`, string `adapter:`,
+//!   overlay `shim:`/`include:`/`header:`) is opened per component via `.field` (`O_NOFOLLOW`),
 //!   refusing symlinks at every intermediate directory component as well as the leaf.
 
 const std = @import("std");
@@ -67,23 +70,110 @@ pub const RecipeDir = struct {
     canonical_cwd: []const u8,
 };
 
-pub const OpenedRecipe = struct {
+/// One recipe directory entry, optionally holding an already-opened `fsopen.Dir` handle
+/// pinned to the kernel inode resolved when the recipe was opened.
+pub const RecipeDirEntry = struct {
+    /// Clean absolute canonical directory path (never degenerate `"/"`).
+    path: []const u8,
+    /// Pinned open directory handle; reused directly by `readWithMaxAndHook` without
+    /// reopening `path` by string. May be `null` for lexical-only unit-test entries.
+    dir: ?fsopen.Dir = null,
+};
+
+/// Owning set of deduplicated `RecipeDirEntry` values holding open `fsopen.Dir` handles
+/// across recipe loading, `resolution.prepare`, `resolution.preflight`, patch/adapter
+/// reads, and `qpk verify`.
+pub const RecipeDirSet = struct {
+    items: std.ArrayListUnmanaged(RecipeDirEntry) = .empty,
+
+    pub const empty: RecipeDirSet = .{};
+
+    pub fn slice(self: *const RecipeDirSet) []const RecipeDirEntry {
+        return self.items.items;
+    }
+
+    pub fn deinit(self: *RecipeDirSet, allocator: Allocator) void {
+        for (self.items.items) |*e| {
+            if (e.dir) |*d| d.close();
+            allocator.free(e.path);
+        }
+        self.items.deinit(allocator);
+    }
+
+    /// Takes ownership of an open `(dir, canonical_path)` pair and inserts or deduplicates
+    /// it by `canonical_path`. Always frees/closes `dir` and `canonical_path` on duplicate,
+    /// degenerate root `"/"`, or allocation error.
+    pub fn adoptOpened(
+        self: *RecipeDirSet,
+        allocator: Allocator,
+        dir_val: fsopen.Dir,
+        canonical_path: []u8,
+    ) Allocator.Error!void {
+        var dir = dir_val;
+        if (canonical_path.len <= 1 or canonical_path[0] != '/') {
+            dir.close();
+            allocator.free(canonical_path);
+            return;
+        }
+        for (self.items.items) |*existing| {
+            if (std.mem.eql(u8, existing.path, canonical_path)) {
+                if (existing.dir == null) {
+                    existing.dir = dir;
+                } else {
+                    dir.close();
+                }
+                allocator.free(canonical_path);
+                return;
+            }
+        }
+        errdefer {
+            dir.close();
+            allocator.free(canonical_path);
+        }
+        try self.items.append(allocator, .{
+            .path = canonical_path,
+            .dir = dir,
+        });
+    }
+};
+
+pub const OpenedTypedFile = struct {
     dir: fsopen.Dir,
-    canonical_dir: []u8,
+    bytes: []u8,
+
+    pub fn deinit(self: *OpenedTypedFile, allocator: Allocator) void {
+        self.dir.close();
+        allocator.free(self.bytes);
+    }
+};
+
+pub const OpenedRecipe = struct {
+    dir: ?fsopen.Dir,
+    canonical_dir: ?[]u8,
     canonical_cwd: []u8,
     bytes: []u8,
 
     pub fn dirContext(self: *const OpenedRecipe) RecipeDir {
         return .{
-            .fd = self.dir.fd,
-            .canonical_dir = self.canonical_dir,
+            .fd = self.dir.?.fd,
+            .canonical_dir = self.canonical_dir.?,
             .canonical_cwd = self.canonical_cwd,
         };
     }
 
+    /// Transfers ownership of the opened `fsopen.Dir` handle and its `canonical_dir`
+    /// into `out_dirs` so subsequent patch/adapter reads reuse the exact same dir fd.
+    pub fn transferDirTo(self: *OpenedRecipe, allocator: Allocator, out_dirs: *RecipeDirSet) Allocator.Error!void {
+        const d = self.dir orelse return;
+        const cdir = self.canonical_dir orelse return;
+        self.dir = null;
+        self.canonical_dir = null;
+        try out_dirs.adoptOpened(allocator, d, cdir);
+    }
+
     pub fn deinit(self: *OpenedRecipe, allocator: Allocator) void {
-        self.dir.close();
-        allocator.free(self.canonical_dir);
+        if (self.dir) |*d| d.close();
+        if (self.canonical_dir) |c| allocator.free(c);
         allocator.free(self.canonical_cwd);
         allocator.free(self.bytes);
     }
@@ -148,6 +238,33 @@ pub fn splitRawDirLeaf(path: []const u8) Error!struct { dir: []const u8, leaf: [
     return .{ .dir = ".", .leaf = path };
 }
 
+/// Opens a CLI-typed file (`--recipe`, `--overlay`) through its raw parent directory
+/// handle (`.typed`) so `/abs`, `../x`, and symlinks in the typed argument resolve
+/// identically to the kernel without lexical collapse, and returns both the opened
+/// parent `fsopen.Dir` handle and the file bytes.
+pub fn openTypedFile(
+    allocator: Allocator,
+    file_path: []const u8,
+    max_bytes: usize,
+) Error!OpenedTypedFile {
+    const parts = try splitRawDirLeaf(file_path);
+    var dir = fsopen.openDir(allocator, fsopen.CWD, parts.dir, .{
+        .source = .typed,
+        .max_bytes = 0,
+    }) catch |err| return mapFsErr(err);
+    errdefer dir.close();
+
+    const bytes = fsopen.readAlloc(allocator, dir.fd, parts.leaf, .{
+        .source = .typed,
+        .max_bytes = max_bytes,
+    }) catch |err| return mapFsErr(err);
+
+    return .{
+        .dir = dir,
+        .bytes = bytes,
+    };
+}
+
 /// Opens a CLI-typed recipe file through its raw parent directory handle (`.typed`) so
 /// kernel path resolution (`foo/../recipes`, `/tmp`) matches the opened recipe dir fd.
 pub fn openRecipeFile(
@@ -165,19 +282,10 @@ pub fn openRecipeFileWithMax(
     max_bytes: usize,
 ) !OpenedRecipe {
     const parts = try splitRawDirLeaf(recipe_path);
-    var dir = fsopen.openDir(allocator, fsopen.CWD, parts.dir, .{
-        .source = .typed,
-        .max_bytes = 0,
-    }) catch |err| return mapFsErr(err);
-    errdefer dir.close();
+    var opened = try openTypedFile(allocator, recipe_path, max_bytes);
+    errdefer opened.deinit(allocator);
 
-    const bytes = fsopen.readAlloc(allocator, dir.fd, parts.leaf, .{
-        .source = .typed,
-        .max_bytes = max_bytes,
-    }) catch |err| return mapFsErr(err);
-    errdefer allocator.free(bytes);
-
-    const canonical_dir = try realPathOfDirFd(allocator, io, dir.fd, parts.dir);
+    const canonical_dir = try realPathOfDirFd(allocator, io, opened.dir.fd, parts.dir);
     errdefer allocator.free(canonical_dir);
 
     var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
@@ -186,10 +294,10 @@ pub fn openRecipeFileWithMax(
     errdefer allocator.free(canonical_cwd);
 
     return .{
-        .dir = dir,
+        .dir = opened.dir,
         .canonical_dir = canonical_dir,
         .canonical_cwd = canonical_cwd,
-        .bytes = bytes,
+        .bytes = opened.bytes,
     };
 }
 
@@ -237,19 +345,21 @@ pub fn resolveRecipeRelative(
     }
 }
 
-/// Purely lexical containment check: returns the longest normalized directory in
-/// `recipe_dirs` strictly containing clean absolute `path`.
+/// Purely lexical containment check: returns the entry with the longest normalized
+/// directory in `recipe_dirs` strictly containing clean absolute `path`.
 /// Degenerate `"/"` is never accepted as a recipe directory (prevents `--recipe /r.yaml`
 /// from unlocking arbitrary absolute paths).
-pub fn findMatchingRecipeDir(path: []const u8, recipe_dirs: []const []const u8) ?[]const u8 {
+pub fn findMatchingRecipeDirEntry(path: []const u8, recipe_dirs: []const RecipeDirEntry) ?RecipeDirEntry {
     if (path.len <= 1 or path[0] != '/') return null;
-    var best: ?[]const u8 = null;
-    for (recipe_dirs) |raw_dir| {
-        const dir = std.mem.trimEnd(u8, raw_dir, "/");
+    var best: ?RecipeDirEntry = null;
+    var best_len: usize = 0;
+    for (recipe_dirs) |entry| {
+        const dir = std.mem.trimEnd(u8, entry.path, "/");
         if (dir.len <= 1 or dir[0] != '/') continue;
         if (path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/') {
-            if (best == null or dir.len > best.?.len) {
-                best = dir;
+            if (best == null or dir.len > best_len) {
+                best = entry;
+                best_len = dir.len;
             }
         }
     }
@@ -258,96 +368,8 @@ pub fn findMatchingRecipeDir(path: []const u8, recipe_dirs: []const []const u8) 
 
 /// Purely lexical containment check: returns true iff clean absolute `path` lies
 /// strictly beneath at least one non-root normalized directory in `recipe_dirs`.
-pub fn isUnderAnyRecipeDir(path: []const u8, recipe_dirs: []const []const u8) bool {
-    return findMatchingRecipeDir(path, recipe_dirs) != null;
-}
-
-fn appendUniqueDir(allocator: Allocator, out: *std.ArrayListUnmanaged([]u8), dir: []u8) !void {
-    for (out.items) |existing| {
-        if (std.mem.eql(u8, existing, dir)) {
-            allocator.free(dir);
-            return;
-        }
-    }
-    try out.append(allocator, dir);
-}
-
-fn appendRecipeDir(
-    allocator: Allocator,
-    io: std.Io,
-    cwd_cache: *?[:0]u8,
-    out: *std.ArrayListUnmanaged([]u8),
-    rp: []const u8,
-) !void {
-    if (rp.len == 0) return;
-    const raw_dir: []const u8 = if (std.mem.lastIndexOfScalar(u8, rp, '/')) |idx|
-        (if (idx == 0) "/" else rp[0..idx])
-    else
-        ".";
-
-    // Prefer kernel resolution of the user-typed recipe directory so symlinks like
-    // `foo/../recipes` or `/tmp` match `openRecipeFile`. Fall back to lexical resolution
-    // only if the directory does not exist (e.g. unit tests or missing recipe).
-    var real_buf: [std.posix.PATH_MAX]u8 = undefined;
-    if (std.Io.Dir.cwd().realPathFile(io, raw_dir, &real_buf)) |n| {
-        const real_dir = try allocator.dupe(u8, real_buf[0..n]);
-        errdefer allocator.free(real_dir);
-        if (real_dir.len > 1) {
-            try appendUniqueDir(allocator, out, real_dir);
-        } else {
-            allocator.free(real_dir);
-        }
-        return;
-    } else |_| {}
-
-    const normalized = if (raw_dir[0] == '/')
-        try std.fs.path.resolveAlloc(allocator, &.{raw_dir})
-    else blk: {
-        if (cwd_cache.* == null) {
-            cwd_cache.* = try std.process.currentPathAlloc(io, allocator);
-        }
-        break :blk try std.fs.path.resolveAlloc(allocator, &.{ cwd_cache.*.?, raw_dir });
-    };
-    errdefer allocator.free(normalized);
-    if (normalized.len <= 1) {
-        allocator.free(normalized);
-        return;
-    }
-    try appendUniqueDir(allocator, out, normalized);
-}
-
-/// Collects deduplicated canonical parent directories of all recipes passed via
-/// `QPK_RECIPES` (`env_recipes`) and `--recipe` (`cli_recipes`).
-/// Never inspects any path from `quickpack.lock`.
-pub fn collectRecipeDirs(
-    allocator: Allocator,
-    io: std.Io,
-    env_recipes: []const u8,
-    cli_recipes: []const []const u8,
-) ![]const []u8 {
-    var out: std.ArrayListUnmanaged([]u8) = .empty;
-    errdefer {
-        for (out.items) |d| allocator.free(d);
-        out.deinit(allocator);
-    }
-    var cwd_cache: ?[:0]u8 = null;
-    defer if (cwd_cache) |c| allocator.free(c);
-
-    var env_it = std.mem.tokenizeAny(u8, env_recipes, ":,");
-    while (env_it.next()) |raw| {
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        try appendRecipeDir(allocator, io, &cwd_cache, &out, trimmed);
-    }
-    for (cli_recipes) |raw| {
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        try appendRecipeDir(allocator, io, &cwd_cache, &out, trimmed);
-    }
-    return try out.toOwnedSlice(allocator);
-}
-
-pub fn freeRecipeDirs(allocator: Allocator, dirs: []const []u8) void {
-    for (dirs) |d| allocator.free(d);
-    allocator.free(dirs);
+pub fn isUnderAnyRecipeDir(path: []const u8, recipe_dirs: []const RecipeDirEntry) bool {
+    return findMatchingRecipeDirEntry(path, recipe_dirs) != null;
 }
 
 /// Internal entry point with configurable size cap and an optional filesystem-access
@@ -356,19 +378,31 @@ pub fn readWithMaxAndHook(
     allocator: Allocator,
     project_fd: fsopen.Fd,
     path: []const u8,
-    recipe_dirs: []const []const u8,
+    recipe_dirs: []const RecipeDirEntry,
     max_bytes: usize,
     on_fs_access: ?*usize,
 ) Error!Result {
     if (!manifest.isSafePatchSourcePath(path)) return Error.InvalidPatchPath;
 
     if (path[0] == '/') {
-        const recipe_dir = findMatchingRecipeDir(path, recipe_dirs) orelse return Error.RecipeRequired;
-        const rel_under = path[recipe_dir.len + 1 ..];
+        const entry = findMatchingRecipeDirEntry(path, recipe_dirs) orelse return Error.RecipeRequired;
+        const dir_clean = std.mem.trimEnd(u8, entry.path, "/");
+        const rel_under = path[dir_clean.len + 1 ..];
         if (!manifest.isSafeRelPath(rel_under)) return Error.InvalidPatchPath;
 
         if (on_fs_access) |cnt| cnt.* += 1;
-        var dir = fsopen.openDir(allocator, fsopen.CWD, recipe_dir, .{
+        if (entry.dir) |pinned| {
+            const bytes = fsopen.readAlloc(allocator, pinned.fd, rel_under, .{
+                .source = .field,
+                .max_bytes = max_bytes,
+            }) catch |err| return mapFsErr(err);
+            return .{
+                .bytes = bytes,
+                .sha256 = fsopen.sha256BytesHex(bytes),
+            };
+        }
+
+        var dir = fsopen.openDir(allocator, fsopen.CWD, dir_clean, .{
             .source = .typed,
             .max_bytes = 0,
         }) catch |err| return mapFsErr(err);
@@ -399,7 +433,7 @@ pub fn readWithHook(
     allocator: Allocator,
     project_fd: fsopen.Fd,
     path: []const u8,
-    recipe_dirs: []const []const u8,
+    recipe_dirs: []const RecipeDirEntry,
     on_fs_access: ?*usize,
 ) Error!Result {
     return readWithMaxAndHook(allocator, project_fd, path, recipe_dirs, MAX_PATCH_BYTES, on_fs_access);
@@ -409,7 +443,7 @@ pub fn readWithMax(
     allocator: Allocator,
     project_fd: fsopen.Fd,
     path: []const u8,
-    recipe_dirs: []const []const u8,
+    recipe_dirs: []const RecipeDirEntry,
     max_bytes: usize,
 ) Error!Result {
     return readWithMaxAndHook(allocator, project_fd, path, recipe_dirs, max_bytes, null);
@@ -420,7 +454,7 @@ pub fn read(
     allocator: Allocator,
     project_fd: fsopen.Fd,
     path: []const u8,
-    recipe_dirs: []const []const u8,
+    recipe_dirs: []const RecipeDirEntry,
 ) Error!Result {
     return readWithMaxAndHook(allocator, project_fd, path, recipe_dirs, MAX_PATCH_BYTES, null);
 }
@@ -432,7 +466,7 @@ pub fn verifyLockedPatch(
     project_fd: fsopen.Fd,
     path: []const u8,
     expected_sha256: []const u8,
-    recipe_dirs: []const []const u8,
+    recipe_dirs: []const RecipeDirEntry,
 ) error{OutOfMemory}!VerifyOutcome {
     if (read(allocator, project_fd, path, recipe_dirs)) |res_val| {
         var src = res_val;
@@ -471,33 +505,33 @@ test "patchsrc: lexical L3 refuses undeclared absolute paths and root '/' recipe
     // Degenerate root `/` recipe dir (e.g. `--recipe /r.yaml`) must NEVER unlock arbitrary paths.
     try std.testing.expectError(
         Error.RecipeRequired,
-        readWithHook(a, fsopen.CWD, "/etc/passwd", &.{"/"}, &fs_calls),
+        readWithHook(a, fsopen.CWD, "/etc/passwd", &.{.{ .path = "/" }}, &fs_calls),
     );
     try std.testing.expectEqual(@as(usize, 0), fs_calls);
     try std.testing.expectError(
         Error.RecipeRequired,
-        readWithHook(a, fsopen.CWD, "/net/example/x.patch", &.{"///"}, &fs_calls),
+        readWithHook(a, fsopen.CWD, "/net/example/x.patch", &.{.{ .path = "///" }}, &fs_calls),
     );
     try std.testing.expectEqual(@as(usize, 0), fs_calls);
 
     // Absolute path outside supplied recipe dir: refused before any syscall.
     try std.testing.expectError(
         Error.RecipeRequired,
-        readWithHook(a, fsopen.CWD, "/etc/passwd", &.{"/tmp/recipes"}, &fs_calls),
+        readWithHook(a, fsopen.CWD, "/etc/passwd", &.{.{ .path = "/tmp/recipes" }}, &fs_calls),
     );
     try std.testing.expectEqual(@as(usize, 0), fs_calls);
 
     // Prefix boundary trick: `/net/ex` must not match `/net/example/x.patch`.
     try std.testing.expectError(
         Error.RecipeRequired,
-        readWithHook(a, fsopen.CWD, "/net/example/x.patch", &.{"/net/ex"}, &fs_calls),
+        readWithHook(a, fsopen.CWD, "/net/example/x.patch", &.{.{ .path = "/net/ex" }}, &fs_calls),
     );
     try std.testing.expectEqual(@as(usize, 0), fs_calls);
 
     // Unsafe traversal path: refused lexically before any syscall.
     try std.testing.expectError(
         Error.InvalidPatchPath,
-        readWithHook(a, fsopen.CWD, "../escape.patch", &.{"/tmp/recipes"}, &fs_calls),
+        readWithHook(a, fsopen.CWD, "../escape.patch", &.{.{ .path = "/tmp/recipes" }}, &fs_calls),
     );
     try std.testing.expectEqual(@as(usize, 0), fs_calls);
 }
@@ -507,7 +541,7 @@ test "patchsrc: refuses /dev/zero, FIFO, oversize > 16 MiB, and symlinks at leaf
     const io = std.testing.io;
 
     // /dev/zero under `/dev` recipe dir fails fast with NotRegular.
-    try std.testing.expectError(Error.NotRegular, read(a, fsopen.CWD, "/dev/zero", &.{"/dev"}));
+    try std.testing.expectError(Error.NotRegular, read(a, fsopen.CWD, "/dev/zero", &.{.{ .path = "/dev" }}));
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -531,11 +565,15 @@ test "patchsrc: refuses /dev/zero, FIFO, oversize > 16 MiB, and symlinks at leaf
     try std.testing.expectEqualStrings(&fsopen.sha256BytesHex("hello patch\n"), &ok_res.sha256);
 
     // Absolute patch under supplied recipe dir succeeds; leaf symlink and subdir symlink both fail with PathEscape.
-    const recipe_dir = try std.fmt.allocPrint(a, "{s}/recipes", .{abs_root});
-    defer a.free(recipe_dir);
+    const recipe_dir_path = try std.fmt.allocPrint(a, "{s}/recipes", .{abs_root});
+    defer a.free(recipe_dir_path);
+    var pinned_recipe_dir = try fsopen.openDir(a, fsopen.CWD, recipe_dir_path, .{ .source = .typed, .max_bytes = 0 });
+    defer pinned_recipe_dir.close();
+    const recipe_entries = [_]RecipeDirEntry{.{ .path = recipe_dir_path, .dir = pinned_recipe_dir }};
+
     const abs_ok = try std.fmt.allocPrint(a, "{s}/recipes/patches/ok.patch", .{abs_root});
     defer a.free(abs_ok);
-    var abs_res = try read(a, project_dir.fd, abs_ok, &.{recipe_dir});
+    var abs_res = try read(a, project_dir.fd, abs_ok, &recipe_entries);
     defer abs_res.deinit(a);
     try std.testing.expectEqualStrings("hello patch\n", abs_res.bytes);
 
@@ -543,14 +581,14 @@ test "patchsrc: refuses /dev/zero, FIFO, oversize > 16 MiB, and symlinks at leaf
     try tmp.dir.symLink(io, "ok.patch", "recipes/patches/leaf-link.patch", .{});
     const abs_link = try std.fmt.allocPrint(a, "{s}/recipes/patches/leaf-link.patch", .{abs_root});
     defer a.free(abs_link);
-    try std.testing.expectError(Error.PathEscape, read(a, project_dir.fd, abs_link, &.{recipe_dir}));
+    try std.testing.expectError(Error.PathEscape, read(a, project_dir.fd, abs_link, &recipe_entries));
     try std.testing.expectError(Error.PathEscape, read(a, project_dir.fd, "recipes/patches/leaf-link.patch", &.{}));
 
     // Symlinked subdirectory beneath recipe dir (`recipes/sym_sub -> ../outside`): PathEscape!
     try tmp.dir.symLink(io, "../outside", "recipes/sym_sub", .{});
     const abs_sub_sym = try std.fmt.allocPrint(a, "{s}/recipes/sym_sub/secret.patch", .{abs_root});
     defer a.free(abs_sub_sym);
-    try std.testing.expectError(Error.PathEscape, read(a, project_dir.fd, abs_sub_sym, &.{recipe_dir}));
+    try std.testing.expectError(Error.PathEscape, read(a, project_dir.fd, abs_sub_sym, &recipe_entries));
     try std.testing.expectError(Error.PathEscape, read(a, project_dir.fd, "recipes/sym_sub/secret.patch", &.{}));
 
     // Oversize file (16 MiB + 1 byte) fails with TooLarge (never hashes in part).
@@ -572,7 +610,7 @@ test "patchsrc: refuses /dev/zero, FIFO, oversize > 16 MiB, and symlinks at leaf
         try std.testing.expectEqual(@as(c_int, 0), c_trunc.ftruncate(fd, @intCast(MAX_PATCH_BYTES + 1)));
     }
     try std.testing.expectError(Error.TooLarge, read(a, project_dir.fd, "recipes/patches/big.patch", &.{}));
-    try std.testing.expectError(Error.TooLarge, read(a, project_dir.fd, big_path, &.{recipe_dir}));
+    try std.testing.expectError(Error.TooLarge, read(a, project_dir.fd, big_path, &recipe_entries));
 
     // FIFO fails fast with NotRegular (verified with a 2s rescue watchdog thread).
     const fifo_path = try std.fmt.allocPrint(a, "{s}/recipes/patches/hang.fifo", .{abs_root});
@@ -607,6 +645,68 @@ test "patchsrc: refuses /dev/zero, FIFO, oversize > 16 MiB, and symlinks at leaf
     wt.join();
     try std.testing.expect(!rescued.load(.acquire));
     try std.testing.expectError(Error.NotRegular, fifo_res);
+}
+
+test "patchsrc: reuses pinned recipe dir fd instead of reopening by string path" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rel_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(rel_root);
+    var abs_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const abs_len = try std.Io.Dir.cwd().realPathFile(io, rel_root, &abs_buf);
+    const abs_root = abs_buf[0..abs_len];
+
+    try tmp.dir.createDirPath(io, "recipes/patches");
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipes/r.yaml", .data = "version: 1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipes/patches/ov.txt", .data = "from-pinned-dir-fd\n" });
+    try tmp.dir.symLink(io, "ov.txt", "recipes/patches/sym.txt", .{});
+
+    const recipe_abs = try std.fmt.allocPrint(a, "{s}/recipes/r.yaml", .{abs_root});
+    defer a.free(recipe_abs);
+
+    // Open recipe once and transfer its open `fsopen.Dir` handle into `RecipeDirSet`.
+    var dirs: RecipeDirSet = .empty;
+    defer dirs.deinit(a);
+    {
+        var opened = try openRecipeFile(a, io, recipe_abs);
+        defer opened.deinit(a);
+        try opened.transferDirTo(a, &dirs);
+    }
+    try std.testing.expectEqual(@as(usize, 1), dirs.slice().len);
+    try std.testing.expect(dirs.slice()[0].dir != null);
+
+    // Swap the directory at the original path string with a decoy directory + decoy file.
+    // A reader that reopens by string path would read "DECOY-reopened-by-string\n".
+    try tmp.dir.rename("recipes", tmp.dir, "recipes_moved", io);
+    try tmp.dir.createDirPath(io, "recipes/patches");
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipes/patches/ov.txt", .data = "DECOY-reopened-by-string\n" });
+
+    const patch_abs = try std.fmt.allocPrint(a, "{s}/recipes/patches/ov.txt", .{abs_root});
+    defer a.free(patch_abs);
+    var res = try read(a, fsopen.CWD, patch_abs, dirs.slice());
+    defer res.deinit(a);
+    try std.testing.expectEqualStrings("from-pinned-dir-fd\n", res.bytes);
+
+    // Symlink beneath the pinned recipe dir fd is still refused via `.field` (`O_NOFOLLOW`).
+    const sym_abs = try std.fmt.allocPrint(a, "{s}/recipes/patches/sym.txt", .{abs_root});
+    defer a.free(sym_abs);
+    try std.testing.expectError(Error.PathEscape, read(a, fsopen.CWD, sym_abs, dirs.slice()));
+
+    // `transferDirTo` deduplicates identical parent directories in `RecipeDirSet`.
+    const recipe_moved_abs = try std.fmt.allocPrint(a, "{s}/recipes_moved/r.yaml", .{abs_root});
+    defer a.free(recipe_moved_abs);
+    var collected: RecipeDirSet = .empty;
+    defer collected.deinit(a);
+    for (0..2) |_| {
+        var opened = try openRecipeFile(a, io, recipe_moved_abs);
+        defer opened.deinit(a);
+        try opened.transferDirTo(a, &collected);
+    }
+    try std.testing.expectEqual(@as(usize, 1), collected.slice().len);
+    try std.testing.expect(collected.slice()[0].dir != null);
 }
 
 test "scanner.scanBytes: runs per-file rules in memory without touching disk" {

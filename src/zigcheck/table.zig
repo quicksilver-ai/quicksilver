@@ -1059,13 +1059,6 @@ pub const rows = [_]Row{
                 .remover = "none: patch target unlinkat",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "appendRecipeDir" },
-                .name = "realPathFile",
-                .count = 1,
-                .reason = "containment realpath check canonicalizing user-typed recipe directory",
-                .remover = "none: containment realpath",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "openRecipeFileWithMax" },
                 .name = "realPathFile",
                 .count = 1,
@@ -1713,13 +1706,6 @@ pub const rows = [_]Row{
                 .remover = "none: staging/store tree cleanup",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "appendRecipeDir" },
-                .name = "Io.Dir",
-                .count = 1,
-                .reason = "containment realpath check canonicalizing user-typed recipe directory",
-                .remover = "none: containment realpath",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "openRecipeFileWithMax" },
                 .name = "Io.Dir",
                 .count = 1,
@@ -2088,7 +2074,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "detectAndSynthesize" },
                 .name = "typed",
-                .count = 2,
+                .count = 3,
                 .reason = "CLI/caller-supplied model directory path",
                 .remover = "none: audited typed source",
             },
@@ -2198,10 +2184,10 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "openRecipeFileWithMax" },
+                .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "openTypedFile" },
                 .name = "typed",
                 .count = 2,
-                .reason = "CLI/env recipe parent directory and recipe file path",
+                .reason = "CLI/env recipe or overlay parent directory and file path",
                 .remover = "none: audited typed source",
             },
             .{

@@ -20,6 +20,7 @@ const license = @import("license.zig");
 const approval = @import("approval.zig");
 const runtime_mod = @import("runtime.zig");
 const patcher = @import("patcher.zig");
+const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const tools = @import("tools.zig");
@@ -368,7 +369,7 @@ pub const InstallOptions = struct {
     /// Optional extra environment variables from active external device recipes (`--recipe`).
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8) = null,
     /// Normalized absolute recipe directories for lexical containment of absolute patch source paths.
-    recipe_dirs: []const []const u8 = &.{},
+    recipe_dirs: []const patchsrc.RecipeDirEntry = &.{},
     /// Parent-environment lookup forwarded to `tools.zig` (tests inject maps).
     tool_env: tools.EnvLookup = .{},
     /// Typed home/path settings resolved once at CLI startup via `qsenv` (for build permits).
@@ -2550,6 +2551,7 @@ pub fn installDepWithOptions(
         overlay_ptr,
     ) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
+        error.PathEscape => return FetchError.PathEscape,
         else => return FetchError.InvalidAdapter,
     };
     defer adapted.deinit(allocator);

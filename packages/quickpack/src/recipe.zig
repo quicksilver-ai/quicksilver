@@ -848,9 +848,16 @@ pub const Recipe = struct {
 
     /// Opens and reads `file_path` once through `patchsrc.openRecipeFileWithMax` (`fsopen`),
     /// computing the SHA-256 of the exact parsed bytes so callers never reopen the recipe
-    /// file for fingerprinting (#348) while resolving recipe-relative `patches:` and
-    /// `adapter:` entries through the opened recipe directory fd (#336 #346 #416).
-    pub fn loadFromFileWithDigest(allocator: Allocator, io: std.Io, file_path: []const u8) !LoadedRecipe {
+    /// file for fingerprinting (#348), resolving recipe-relative `patches:` and `adapter:`
+    /// entries through the opened recipe directory fd (#336 #346 #416), and optionally
+    /// transferring its opened `fsopen.Dir` handle into `out_dirs` so subsequent reads
+    /// reuse the pinned directory fd instead of reopening by string path.
+    pub fn loadFromFileWithDigestIntoDirs(
+        allocator: Allocator,
+        io: std.Io,
+        file_path: []const u8,
+        out_dirs: ?*patchsrc.RecipeDirSet,
+    ) !LoadedRecipe {
         var opened = patchsrc.openRecipeFileWithMax(allocator, io, file_path, recipe_max_bytes) catch |err| switch (err) {
             patchsrc.Error.NotFound => return error.RecipeNotFound,
             patchsrc.Error.NotRegular => return fsopen.Error.NotRegular,
@@ -861,8 +868,16 @@ pub const Recipe = struct {
         };
         defer opened.deinit(allocator);
         const sha = fsopen.sha256BytesHex(opened.bytes);
-        const r = try parseFromYamlWithDir(allocator, opened.dirContext(), opened.bytes, file_path);
+        var r = try parseFromYamlWithDir(allocator, opened.dirContext(), opened.bytes, file_path);
+        errdefer r.deinit();
+        if (out_dirs) |dirs| {
+            try opened.transferDirTo(allocator, dirs);
+        }
         return .{ .recipe = r, .sha256 = sha };
+    }
+
+    pub fn loadFromFileWithDigest(allocator: Allocator, io: std.Io, file_path: []const u8) !LoadedRecipe {
+        return loadFromFileWithDigestIntoDirs(allocator, io, file_path, null);
     }
 
     pub fn loadFromFile(allocator: Allocator, io: std.Io, file_path: []const u8) !Recipe {

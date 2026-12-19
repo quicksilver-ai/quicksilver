@@ -132,11 +132,13 @@ const AppliedTarget = struct {
     probe: recipe.OwnedHostProbe,
     applied: recipe.AppliedRecipes,
     recipe_digests: [][64]u8,
+    recipe_dirs: patchsrc.RecipeDirSet = .empty,
 
     pub fn deinit(self: *AppliedTarget, allocator: std.mem.Allocator) void {
         self.probe.deinit(allocator);
         self.applied.deinit();
         allocator.free(self.recipe_digests);
+        self.recipe_dirs.deinit(allocator);
     }
 };
 
@@ -145,12 +147,14 @@ const RecipeContext = struct {
     probe: recipe.OwnedHostProbe,
     applied: recipe.AppliedRecipes,
     recipe_digests: [][64]u8,
+    recipe_dirs: patchsrc.RecipeDirSet = .empty,
 
     pub fn deinit(self: *RecipeContext, allocator: std.mem.Allocator) void {
         self.decl.deinit(allocator);
         self.probe.deinit(allocator);
         self.applied.deinit();
         allocator.free(self.recipe_digests);
+        self.recipe_dirs.deinit(allocator);
     }
 };
 
@@ -167,6 +171,9 @@ fn applyClassifiedDeclaration(
     errdefer applied.deinit();
     try applied.applyProfile(probe.asProbe());
 
+    var recipe_dirs: patchsrc.RecipeDirSet = .empty;
+    errdefer recipe_dirs.deinit(allocator);
+
     const paths = decl.recipes.items;
     var loaded: std.ArrayListUnmanaged(recipe.Recipe) = .empty;
     defer {
@@ -176,7 +183,7 @@ fn applyClassifiedDeclaration(
     var recipe_digests: std.ArrayListUnmanaged([64]u8) = .empty;
     errdefer recipe_digests.deinit(allocator);
     for (paths) |rp| {
-        const res = recipe.Recipe.loadFromFileWithDigest(allocator, io, rp) catch |err| {
+        const res = recipe.Recipe.loadFromFileWithDigestIntoDirs(allocator, io, rp, &recipe_dirs) catch |err| {
             if (err == error.MissingTarget) {
                 std.debug.print("qpk: failed to load recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{rp});
             } else {
@@ -220,6 +227,7 @@ fn applyClassifiedDeclaration(
         .probe = probe,
         .applied = applied,
         .recipe_digests = owned_digests,
+        .recipe_dirs = recipe_dirs,
     };
 }
 
@@ -247,6 +255,7 @@ fn collectAndApplyRecipes(
         .probe = res.probe,
         .applied = res.applied,
         .recipe_digests = res.recipe_digests,
+        .recipe_dirs = res.recipe_dirs,
     };
 }
 
@@ -476,8 +485,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (lock.findEntry(dep_name) != null) {
         var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
-        const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", rc.decl.recipes.items);
-        defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
+        const recipe_dirs = rc.recipe_dirs.slice();
         const inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests, recipe_dirs);
         _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
             .remove_root = dep_name,
@@ -676,8 +684,7 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
             return error.UnsupportedEndpoint;
         }
     }
-    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", rc.decl.recipes.items);
-    defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
+    const recipe_dirs = rc.recipe_dirs.slice();
     var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
     var sort_lists = true;
@@ -774,7 +781,7 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var loaded_ov: ?adapter.AdapterOverlay = null;
     defer if (loaded_ov) |*ov| ov.deinit(allocator);
     if (overlay_path) |op| {
-        loaded_ov = try adapter.AdapterOverlay.loadRecipeFile(allocator, io, op);
+        loaded_ov = try adapter.AdapterOverlay.loadTypedOverlayFile(allocator, op);
     }
 
     var root_m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
@@ -1001,14 +1008,15 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }, ctx.cli_env.targetEnv(), cwd_path);
     defer decl.deinit(allocator);
 
-    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", decl.recipes.items);
-    defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
+    var target_opt: ?AppliedTarget = null;
+    defer if (target_opt) |*t| t.deinit(allocator);
 
-    if (decl.hasAny()) {
+    const recipe_dirs: []const patchsrc.RecipeDirEntry = if (decl.hasAny()) blk_rc: {
         var m = try readManifest(allocator, io);
         defer m.deinit();
-        var rc = try applyClassifiedDeclaration(allocator, io, &decl, &m);
-        defer rc.deinit(allocator);
+        target_opt = try applyClassifiedDeclaration(allocator, io, &decl, &m);
+        const rc = &target_opt.?;
+        const dirs = rc.recipe_dirs.slice();
         _ = try resolution.checkFingerprintWithRecipeDigests(
             &lf,
             &m,
@@ -1016,10 +1024,11 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             rc.probe.device,
             null,
             rc.recipe_digests,
-            recipe_dirs,
+            dirs,
             "qpk verify",
         );
-    }
+        break :blk_rc dirs;
+    } else &.{};
 
     // A symlinked store always fails PathEscape. A missing store is fine only
     // when the lock has no packages (checked before the loop); with entries it
@@ -2798,6 +2807,7 @@ fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         &rc.decl,
         &rc.probe,
         rc.recipe_digests,
+        rc.recipe_dirs.slice(),
         if (rc.applied.env.count() > 0) &rc.applied.env else null,
         if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
     );
