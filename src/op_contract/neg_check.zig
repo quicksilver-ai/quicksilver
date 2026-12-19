@@ -519,5 +519,75 @@ pub fn main(init: std.process.Init) !void {
         "expected 3 argument(s), found 2",
     );
 
+    // Positive control: public `ext.Registry` kernel-group methods compile cleanly.
+    try runWithCore(
+        allocator,
+        init.io,
+        zig_exe,
+        qs_root,
+        qs_metal_c,
+        precompiled_stub,
+        core_deps.items,
+        work_dir,
+        "positive_control_registry_kernel_api",
+        \\const qs = @import("quicksilver");
+        \\fn runOk(reg: *qs.ext.Registry, desc: qs.kernel_groups.KernelDescriptor) qs.Error!void {
+        \\    try reg.registerKernel(desc);
+        \\    try reg.freeze();
+        \\    _ = try reg.kernelCount();
+        \\}
+        \\comptime { _ = &runOk; }
+    ,
+        null,
+    );
+
+    // Direct `reg.kernel_state.*` calls from outside `plugin_registry.zig` must fail to compile
+    // so callers cannot bypass `build_mu`, freeze phase, or reader-lease discipline.
+    try runWithCore(
+        allocator,
+        init.io,
+        zig_exe,
+        qs_root,
+        qs_metal_c,
+        precompiled_stub,
+        core_deps.items,
+        work_dir,
+        "registry_kernel_state_bypass_register",
+        \\const std = @import("std");
+        \\const qs = @import("quicksilver");
+        \\const DummyErr = struct {
+        \\    pub fn setFmt(comptime _: []const u8, _: anytype) void {}
+        \\};
+        \\fn runBad(reg: *qs.ext.Registry, desc: qs.kernel_groups.KernelDescriptor) qs.Error!void {
+        \\    try reg.kernel_state.register(std.heap.page_allocator, desc, DummyErr);
+        \\}
+        \\comptime { _ = &runBad; }
+    ,
+        "is not marked 'pub'",
+    );
+
+    try runWithCore(
+        allocator,
+        init.io,
+        zig_exe,
+        qs_root,
+        qs_metal_c,
+        precompiled_stub,
+        core_deps.items,
+        work_dir,
+        "registry_kernel_state_bypass_seal",
+        \\const std = @import("std");
+        \\const qs = @import("quicksilver");
+        \\const DummyErr = struct {
+        \\    pub fn setFmt(comptime _: []const u8, _: anytype) void {}
+        \\};
+        \\fn runBad(reg: *qs.ext.Registry) qs.Error!void {
+        \\    try reg.kernel_state.sealAll(std.heap.page_allocator, DummyErr);
+        \\}
+        \\comptime { _ = &runBad; }
+    ,
+        "is not marked 'pub'",
+    );
+
     try cwd.writeFile(init.io, .{ .sub_path = stamp_out, .data = "ok\n" });
 }
