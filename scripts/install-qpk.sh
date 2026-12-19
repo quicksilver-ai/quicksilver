@@ -432,16 +432,57 @@ with tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest) as tmp:
         raise SystemExit('release provenance mismatch')
     flavor = 'source' if args.from_source else target
     archive = verified(f'qpk-{version}-{flavor}.tar.gz')
-    binaries = stage/'bin'
     if args.from_source:
         zig = shutil.which(os.getenv('ZIG', 'zig'))
         if not zig or subprocess.check_output([zig,'version'], text=True).strip() != zig_version:
             raise SystemExit('source install requires Zig ' + zig_version)
         source = stage/'source'
         unpack(archive, source)
-        subprocess.run([os.path.abspath(zig),'build', 'qpk','quickdevice','-Doptimize=ReleaseFast',
-                        '--prefix',stage], cwd=source, check=True)
+        top_entries = sorted(source.iterdir())
+        if (source/'packages'/'quickpack'/'build.zig').is_file():
+            build_root = source/'packages'/'quickpack'
+        elif (len(top_entries) == 1 and top_entries[0].is_dir() and
+              (top_entries[0]/'packages'/'quickpack'/'build.zig').is_file()):
+            build_root = top_entries[0]/'packages'/'quickpack'
+        else:
+            raise SystemExit(
+                'no packages/quickpack/build.zig in the source archive; '
+                'to install 0.6.0 from source, use that release\'s own signed install-qpk.sh'
+            )
+        prefix = stage/'prefix'
+        build_env = os.environ.copy()
+        build_env['ZIG_GLOBAL_CACHE_DIR'] = str(stage/'zig-global-cache')
+        subprocess.run(
+            [
+                os.path.abspath(zig),
+                'build',
+                '-Doptimize=ReleaseFast',
+                '--prefix', str(prefix),
+                '--cache-dir', str(stage/'zig-cache'),
+            ],
+            cwd=build_root,
+            env=build_env,
+            check=True,
+        )
+        prefix_entries = sorted(
+            p.relative_to(prefix).as_posix()
+            for p in prefix.rglob('*')
+            if p.is_symlink() or not p.is_dir()
+        )
+        prefix_dirs = sorted(
+            p.relative_to(prefix).as_posix()
+            for p in prefix.rglob('*')
+            if p.is_dir() and not p.is_symlink()
+        )
+        expected_entries = sorted(f'bin/{t}' for t in tools)
+        if prefix_entries != expected_entries or prefix_dirs != ['bin']:
+            raise SystemExit(
+                'unexpected source-build prefix contents: '
+                + ', '.join(prefix_entries + prefix_dirs)
+            )
+        binaries = prefix/'bin'
     else:
+        binaries = stage/'bin'
         unpack(archive, binaries)
     for tool in tools:
         require_native(binaries/tool)
