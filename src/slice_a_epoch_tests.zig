@@ -39,6 +39,9 @@ const FakeGpuBackend = struct {
     fault_epoch: u64 = 0,
     inject_wait_fail_epoch: u64 = 0,
     use_handler_vtable: bool = true,
+    delay_signal_cpu_ms: u32 = 0,
+    signal_cpu_entered: std.atomic.Value(bool) = .init(false),
+    signal_cpu_done: std.atomic.Value(bool) = .init(false),
 
     committed_epochs: [512]u64 = @splat(0),
     committed_len: usize = 0,
@@ -222,11 +225,18 @@ const FakeGpuBackend = struct {
     fn eventSignalCpu(ev: *anyopaque, value: u64) void {
         const self: *FakeGpuBackend = @ptrCast(@alignCast(ev));
         _ = self.event_value.fetchMax(value, .acq_rel);
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        if (self.cpu_signals_len < self.cpu_signals.len) {
-            self.cpu_signals[self.cpu_signals_len] = value;
-            self.cpu_signals_len += 1;
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            if (self.cpu_signals_len < self.cpu_signals.len) {
+                self.cpu_signals[self.cpu_signals_len] = value;
+                self.cpu_signals_len += 1;
+            }
+        }
+        if (self.delay_signal_cpu_ms > 0) {
+            self.signal_cpu_entered.store(true, .release);
+            sleepMs(self.delay_signal_cpu_ms);
+            self.signal_cpu_done.store(true, .release);
         }
     }
 
@@ -1009,6 +1019,8 @@ test "slice A: 5b out-of-order handlers advance handled_through only over contig
 // ── Test 11: 5c teardown under pending handler (R2-3, TSan/ASan) ────────────
 
 test "slice A: 5c teardown under pending handler waits until drained before freeing stream (R2-3)" {
+    // Part A: delayed handler completion (both ok=true and ok=false) — deinit must drain
+    // `pending_handlers` to 0 and `handled_through` to 1 BEFORE returning and freeing `st`.
     for ([_]bool{ true, false }) |handler_ok| {
         var fake: FakeGpuBackend = .{ .auto_complete = false };
         defer fake.deinit();
@@ -1020,33 +1032,87 @@ test "slice A: 5c teardown under pending handler waits until drained before free
         try sa.flushAsync(st);
         try std.testing.expectEqual(@as(u32, 1), sa.pendingHandlers(st));
 
-        var handler_finished = std.atomic.Value(bool).init(false);
         const DelayedHandlerCtx = struct {
             fake: *FakeGpuBackend,
             ok: bool,
-            finished: *std.atomic.Value(bool),
             fn run(ctx: @This()) void {
                 // Signal GPU completion first (like Metal's waitUntilCompleted returning before
                 // the completed handler callback runs), then sleep before firing the handler!
                 if (ctx.ok) ctx.fake.signalGpuEvent(1);
                 sleepMs(25);
                 ctx.fake.finishEpoch(1, ctx.ok);
-                ctx.finished.store(true, .release);
             }
         };
         const t_h = try std.Thread.spawn(.{}, DelayedHandlerCtx.run, .{DelayedHandlerCtx{
             .fake = &fake,
             .ok = handler_ok,
-            .finished = &handler_finished,
         }});
+        var joined = false;
+        errdefer if (!joined) t_h.join();
 
-        // Immediately tear down and free heap-allocated ActiveStream while handler is still pending.
+        // Immediately tear down heap-allocated ActiveStream while handler is still pending.
         sa.deinit(st);
-        std.heap.c_allocator.destroy(st);
 
-        // deinit MUST have waited for the pending handler to finish completely (including fault CPU-signal).
+        // Assert BEFORE destroy and BEFORE t_h.join(): deinit MUST have waited until the
+        // handler completed its last stream/event action and decremented `pending_handlers`.
+        const pending_after_deinit = sa.pendingHandlers(st);
+        const handled_after_deinit = sa.handledThrough(st);
+        std.heap.c_allocator.destroy(st);
+        try std.testing.expectEqual(@as(u32, 0), pending_after_deinit);
+        try std.testing.expectEqual(@as(u64, 1), handled_after_deinit);
+
         t_h.join();
-        try std.testing.expect(handler_finished.load(.acquire));
+        joined = true;
+    }
+
+    // Part B: handler has ALREADY advanced `handled_through == 1` and `event_value == 1`, so
+    // `syncTerminalLocked()` returns on the fast path while `pending_handlers == 1` and
+    // `signalEventCpuOwner` is still executing. Only `waitForAllHandlersDrained()` blocks
+    // `deinit()` until the handler finishes and decrements `pending_handlers` to 0.
+    {
+        var fake: FakeGpuBackend = .{
+            .auto_complete = false,
+            .delay_signal_cpu_ms = 40,
+        };
+        defer fake.deinit();
+
+        const st = try std.heap.c_allocator.create(sa.EpochStream);
+        try sa.initInPlace(st, fake.stream(), fake.event());
+
+        _ = try sa.openEager(st);
+        try sa.flushAsync(st);
+        try std.testing.expectEqual(@as(u32, 1), sa.pendingHandlers(st));
+
+        const SlowSignalCtx = struct {
+            fake: *FakeGpuBackend,
+            fn run(ctx: @This()) void {
+                ctx.fake.finishEpoch(1, false);
+            }
+        };
+        const t_h = try std.Thread.spawn(.{}, SlowSignalCtx.run, .{SlowSignalCtx{ .fake = &fake }});
+        var joined = false;
+        errdefer if (!joined) t_h.join();
+
+        // Wait until `completeEpoch` has set `handled_through = 1` and `event_value = 1`
+        // and entered `eventSignalCpu` (where it sleeps 40ms before `pending_handlers` hits 0).
+        while (!fake.signal_cpu_entered.load(.acquire)) {
+            sleepMs(1);
+        }
+        try std.testing.expectEqual(@as(u64, 1), sa.handledThrough(st));
+        try std.testing.expect(sa.isTerminal(st, 1));
+        try std.testing.expectEqual(@as(u32, 1), sa.pendingHandlers(st));
+
+        sa.deinit(st);
+
+        // Assert immediately after `sa.deinit(st)` returns, BEFORE destroy and BEFORE join!
+        const pending_after_deinit = sa.pendingHandlers(st);
+        const signal_done_after_deinit = fake.signal_cpu_done.load(.acquire);
+        std.heap.c_allocator.destroy(st);
+        try std.testing.expectEqual(@as(u32, 0), pending_after_deinit);
+        try std.testing.expect(signal_done_after_deinit);
+
+        t_h.join();
+        joined = true;
     }
 }
 
