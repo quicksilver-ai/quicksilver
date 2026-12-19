@@ -4,6 +4,7 @@
 pub const COPY_MSL: []const u8 = @embedFile("kernels/qs_ops_copy.qk.hpp");
 pub const LAYOUT_MSL: []const u8 = @embedFile("kernels/qs_ops_layout.qk.hpp");
 pub const NORM_REDUCE_MSL: []const u8 = @embedFile("kernels/qs_ops_norm_reduce.qk.hpp");
+pub const MATMUL_MLX_MSL: []const u8 = @embedFile("kernels/qs_ops_matmul_mlx.qk.hpp");
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 
@@ -98,4 +99,36 @@ pub const NORM_REDUCE_ENTRIES = [_][:0]const u8{
     "qs_softmax_mlx_precise_bf16",
     "qs_softmax_mlx_precise_f32",
     "qs_softmax_mlx_bf16",
+};
+
+pub const MATMUL_MLX_ENTRIES = [_][:0]const u8{
+    "qs_bf16_mlx_gemv_nt_m1_bf16",
+    "qs_bf16_mlx_gemv_nt_kl32_bf16",
+    "qs_bf16_mlx_gemv_nt_kl16_bf16",
+    "qs_bf16_mlx_gemv_nn_bf16",
+    "qs_bf16_mlx_dot_product_bf16",
+    "qs_bf16_mlx_gemv_wide_nv2_kl16_bf16",
+    "qs_bf16_mlx_gemv_wide_nv3_kl16_bf16",
+    "qs_bf16_mlx_gemv_wide_nv4_kl16_bf16",
+    "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
+    "qs_bf16_mlx_gemv_wide_nv2_kl32_bf16",
+    "qs_bf16_mlx_gemv_wide_nv3_kl32_bf16",
+    "qs_bf16_mlx_gemv_wide_nv4_kl32_bf16",
+    "qs_bf16_mlx_gemv_wide_nv5_kl32_bf16",
+    "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4",
+    "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4",
+    "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4",
+    "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4",
+    "qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm1_tn4",
+    "qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4",
+    "qs_bf16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4",
+    "qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1",
+    "qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4",
+    "qs_bf16_mlx_gemv_t_bm1_bn4_sm8_sn4_tm4_tn4",
+    "qs_bf16_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4",
+    "qs_bf16_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4",
+    "qs_bf16_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4",
+    "qs_bf16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4",
+    "qs_q4_g64_mlx_qmv_fast_bf16",
+    "qs_q4_g64_mlx_qmv_wide_bf16",
 };
