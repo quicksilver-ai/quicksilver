@@ -19,7 +19,6 @@ pub const PrecompiledMetalShader = struct {
 };
 
 pub const precompiled_metal_shaders = [_]PrecompiledMetalShader{
-    .{ .path = "src/metal/qs_ops.metal", .modes = "precise", .std = "metal3.2" },
     .{ .path = "src/metal/qs_elem_ops.metal", .modes = "precise", .std = "metal3.2" },
     .{ .path = "src/metal/qs_llm.metal", .modes = "precise", .std = "metal3.2" },
     .{ .path = "src/metal/qs_nax_ops.metal", .modes = "precise", .std = "metal4" },
