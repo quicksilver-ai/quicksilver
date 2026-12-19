@@ -137,6 +137,16 @@ pub fn runSlice2RmsOnly(comptime Runner: type, allocator: std.mem.Allocator) !vo
             .params = params,
         };
         try Runner.runPair(cfg.key, "bf16", &c, Ctx.runCtrl, Ctx.runCand, Ctx.check);
+        if (cfg.H == 4096) {
+            const pso_a2 = try compileCandidate(ctx.dev, &ctx.pipelines, BASELINE_MAIN_MSL ++ "\n// distinct_pso_diag\n", "qs_llm_rmsnorm_residual_bf16");
+            var swapped = c;
+            swapped.pso_a = pso_b;
+            swapped.pso_b = pso_a;
+            try Runner.runPair(if (cfg.M == 1) "s2_rmsnorm_res_m1_h4096_w_swapped" else "s2_rmsnorm_res_m64_h4096_w_swapped", "bf16", &swapped, Ctx.runCtrl, Ctx.runCand, Ctx.check);
+            var two_pso = c;
+            two_pso.pso_b = pso_a2;
+            try Runner.runPair(if (cfg.M == 1) "s2_rmsnorm_res_m1_h4096_w_2pso_same" else "s2_rmsnorm_res_m64_h4096_w_2pso_same", "bf16", &two_pso, Ctx.runCtrl, Ctx.runCand, Ctx.check);
+        }
         if (cfg.M == 1) {
             var sr = c;
             sr.pso_b = pso_a;
