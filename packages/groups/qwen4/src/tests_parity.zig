@@ -19,7 +19,7 @@ test "qwen4_fus: PROVENANCE.tsv SHA-256 matches every copied reference blob" {
     try h.verifyProvenance(&ctl.REF_BLOBS, ctl.PROVENANCE_TSV);
 }
 
-test "qwen4_fus: NAX host dispatch wrappers refuse K == 0 and K % 256 != 0" {
+test "qwen4_fus_unit: NAX host dispatch wrappers refuse K == 0 and K % 256 != 0" {
     var dummy_cache: qs.PipelineCache = undefined;
     var dummy_enc: qs.Encoder = undefined;
     const dummy_dev: qs.Device = undefined;
