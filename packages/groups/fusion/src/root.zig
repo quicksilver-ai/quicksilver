@@ -1270,15 +1270,21 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
         return error.ExpectedX2MissingRowLenRefusal;
     try std.testing.expectEqual(tree.RuleId.rule4_context_availability, x2_err.rule);
 
-    // X3 TeeStore: out_arity == 1 or fewer than out_arity writable buffers must fail closed.
-    var bad_tee_arity = graphs.node_x3_bf16_tee_store;
-    bad_tee_arity.contract.out_arity = 1;
-    const tee_arity_err = tree.validateEdge("x3_test", .store, graphs.graph_x3_tee_store.single.map.slot_contracts.store, &bad_tee_arity, .fast_lossless) orelse
-        return error.ExpectedX3TeeArityRefusal;
-    try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, tee_arity_err.rule);
+    // X3 TeeStore: out_arity != 2 (1 or 3) and fewer than 2 writable buffers must fail closed.
+    var bad_tee_arity_lo = graphs.node_x3_bf16_tee_store;
+    bad_tee_arity_lo.contract.out_arity = 1;
+    const tee_arity_lo_err = tree.validateEdge("x3_test", .store, graphs.graph_x3_tee_store.single.map.slot_contracts.store, &bad_tee_arity_lo, .fast_lossless) orelse
+        return error.ExpectedX3TeeArityLoRefusal;
+    try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, tee_arity_lo_err.rule);
+
+    var bad_tee_arity_hi = graphs.node_x3_bf16_tee_store;
+    bad_tee_arity_hi.contract.out_arity = 3;
+    const tee_arity_hi_err = tree.validateEdge("x3_test", .store, graphs.graph_x3_tee_store.single.map.slot_contracts.store, &bad_tee_arity_hi, .fast_lossless) orelse
+        return error.ExpectedX3TeeArityHiRefusal;
+    try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, tee_arity_hi_err.rule);
 
     var bad_tee_bufs = graphs.node_x3_bf16_tee_store;
-    bad_tee_bufs.contract.out_arity = 3;
+    bad_tee_bufs.contract.operands = graphs.node_x3_bf16_tee_store.contract.operands[0..1];
     const tee_bufs_err = tree.validateEdge("x3_test", .store, graphs.graph_x3_tee_store.single.map.slot_contracts.store, &bad_tee_bufs, .fast_lossless) orelse
         return error.ExpectedX3TeeBufferCountRefusal;
     try std.testing.expectEqual(tree.RuleId.rule5_operands_and_bindings, tee_bufs_err.rule);
@@ -1314,12 +1320,27 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
         .ok => return error.ExpectedHorizontalWritableAliasRefusal,
     }
 
-    // X4: indexed_gather without .indexed_list operand fails closed; slot with indexed_list = false refuses it.
+    // X4: indexed_gather without .indexed_list i32 operand (missing or u32) fails closed; slot with indexed_list = false refuses it.
     var bad_x4 = graphs.node_x4_indexed_gather;
     bad_x4.contract.operands = graphs.node_x4_indexed_gather.contract.operands[0..1];
     const x4_err = tree.validateEdge("x4_test", .map_in, graphs.graph_x4_indexed_gather_scatter.single.map.slot_contracts.in, &bad_x4, .fast_lossless) orelse
         return error.ExpectedX4MissingIndexListRefusal;
     try std.testing.expectEqual(tree.RuleId.rule5_operands_and_bindings, x4_err.rule);
+
+    const bad_x4_u32_ops = [_]contract.OperandDecl{
+        graphs.node_x4_indexed_gather.contract.operands[0],
+        .{
+            .name = "gather_idx",
+            .spec = .{ .buffer_ro = .{ .value_type = .{ .dtype = .uint32 }, .addr_space = .device_global, .index_domain = .indexed_list } },
+            .required = true,
+        },
+        graphs.node_x4_indexed_gather.contract.operands[2],
+    };
+    var bad_x4_u32 = graphs.node_x4_indexed_gather;
+    bad_x4_u32.contract.operands = &bad_x4_u32_ops;
+    const x4_u32_err = tree.validateEdge("x4_u32_test", .map_in, graphs.graph_x4_indexed_gather_scatter.single.map.slot_contracts.in, &bad_x4_u32, .fast_lossless) orelse
+        return error.ExpectedX4U32IndexListRefusal;
+    try std.testing.expectEqual(tree.RuleId.rule5_operands_and_bindings, x4_u32_err.rule);
 
     const x4_slot_err = tree.validateEdge("x4_slot_deny", .map_in, graphs.graph_smoke_map_identity.single.map.slot_contracts.in, &graphs.node_x4_indexed_gather, .fast_lossless) orelse
         return error.ExpectedX4DisallowedDomainRefusal;

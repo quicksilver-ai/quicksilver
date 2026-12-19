@@ -4807,7 +4807,7 @@ pub const graph_x5_grouped_combine: tree.Graph = .{
                 .width_ratio = RATIO_1_1,
                 .output_transform = .none,
                 .operands = &.{
-                    .{ .name = "total_elems", .spec = .scalar_u32, .required = true },
+                    .{ .name = "num_rows", .spec = .scalar_u32, .required = true },
                     .{ .name = "hidden_dim", .spec = .scalar_u32, .required = true },
                 },
                 .needs_context = c.ContextMask.empty,

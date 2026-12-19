@@ -166,7 +166,7 @@ struct RowPrepassMapCore {
 };
 
 // ── X5 GroupedReduceMapCore: Production-matching FMA route combine with minimal Metal attrs ──
-// Launch with tg_x = 256, grid_x = ceil(total_elems / 256).
+// Launch with tg_x = 256, grid_x = ceil((num_rows * hidden_dim) / 256).
 // Accumulates experts in route order via `qs_fma(x_g, group_weights[route], sum)` and passes `sum`
 // directly to `Binding::eval_store(sum, ...)` (0-ULP bit-exact vs `qs_llm_combine_bf16`).
 struct GroupedReduceMapCore {
@@ -176,13 +176,16 @@ struct GroupedReduceMapCore {
         QS_PARAM_REF(Params) p
         QS_METAL_MIN_ATTRS
     ) {
-        const qs_u32 tid = QS_HW_WARP_ID() * QS_HW_WARP_SIZE + QS_HW_LANE_ID();
-        const qs_u32 idx = QS_BLOCK_IDX_X() * 256u + tid;
-        if (idx >= p.qs__op_total_elems) return;
+        const qs_u32 num_rows = p.qs__op_num_rows;
         const qs_u32 stride = p.qs__op_hidden_dim;
+        if (num_rows == 0u || stride == 0u) return;
+        const qs_u64 total = (qs_u64)num_rows * (qs_u64)stride;
+        const qs_u32 tid = QS_HW_WARP_ID() * QS_HW_WARP_SIZE + QS_HW_LANE_ID();
+        const qs_u64 idx = (qs_u64)QS_BLOCK_IDX_X() * 256ull + (qs_u64)tid;
+        if (idx >= total) return;
         const qs_u32 k = p.qs__op_num_groups;
-        const qs_u32 row = idx / stride;
-        const qs_u32 col = idx % stride;
+        const qs_u32 row = (qs_u32)(idx / (qs_u64)stride);
+        const qs_u32 col = (qs_u32)(idx % (qs_u64)stride);
 
         typename Binding::Coord coord;
         coord.row_idx = row;

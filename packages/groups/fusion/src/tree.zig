@@ -936,8 +936,8 @@ fn checkNodeSelf(
         };
     }
     if (nc.role == .tee_store) {
-        if (nc.out_arity < 2 or nc.out_arity > 4) {
-            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule1_role_and_arity, .reason = "tee_store (X3) must declare out_arity in 2..=4" };
+        if (nc.out_arity != 2) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule1_role_and_arity, .reason = "tee_store (X3) must declare out_arity == 2" };
         }
         var written_bufs: u8 = 0;
         for (nc.operands) |op| {
@@ -964,16 +964,14 @@ fn checkNodeSelf(
         for (nc.operands) |op| {
             if (op.spec == .buffer_ro) {
                 const buf = op.spec.buffer_ro;
-                if (buf.index_domain == .indexed_list and
-                    (buf.value_type.eql(.{ .dtype = .int32 }) or buf.value_type.eql(.{ .dtype = .uint32 })))
-                {
+                if (buf.index_domain == .indexed_list and buf.value_type.eql(.{ .dtype = .int32 })) {
                     has_idx_list = true;
                     break;
                 }
             }
         }
         if (!has_idx_list) {
-            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "indexed_gather/indexed_scatter (X4) requires a read-only i32/u32 buffer with index_domain == .indexed_list" };
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "indexed_gather/indexed_scatter (X4) requires a read-only i32 buffer with index_domain == .indexed_list" };
         }
     }
     if (nc.role == .grouped_reduce) {

@@ -8735,6 +8735,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         _ = try cb.commitAndWait();
 
         // Exact 8x32 XOR-butterfly tree reduction reference matching GPU threadgroup order.
+        // Note: inputs are normal-range bf16 values; Metal GPU float32 arithmetic flushes subnormals to zero (FTZ).
         const out_h = bo.sliceAs(u16, rows * row_len).?;
         for (0..rows) |r| {
             var lane_ss: [256]f32 = @splat(0.0);
@@ -8812,46 +8813,55 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         }
     }
 
-    // 4. X3 part 2: Horizontal sibling fusion — 1 launch, 2 disjoint TG branches sharing read-only `x_in`.
+    // 4. X3 part 2: Horizontal sibling fusion — 1 launch, 2 disjoint runtime-partitioned TG branches sharing `x_in`.
+    // Exercises single-TG (n=64), partial multi-TG (n=65), and multi-TG (n=128) with sentinel prefill so stale outputs fail.
     {
-        const n: usize = 64;
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.x3_horizontal_sibling_metal_fn,
             .msl_source = fusion_gen.x3_horizontal_sibling_metal_msl,
             .math_mode = fusion_gen.x3_horizontal_sibling_metal_math_mode,
         });
-        var bx = try qs.Buffer.alloc(ctx.dev, n * 2);
-        defer bx.deinit();
-        var b_scaled = try qs.Buffer.alloc(ctx.dev, n * 2);
-        defer b_scaled.deinit();
-        var b_p1 = try qs.Buffer.alloc(ctx.dev, n * 2);
-        defer b_p1.deinit();
-        var b_p2 = try qs.Buffer.alloc(ctx.dev, n * 2);
-        defer b_p2.deinit();
+        const sentinel: u16 = qs.f32ToBf16(123.0);
+        for ([_]usize{ 64, 65, 128 }) |n| {
+            var bx = try qs.Buffer.alloc(ctx.dev, n * 2);
+            defer bx.deinit();
+            var b_scaled = try qs.Buffer.alloc(ctx.dev, n * 2);
+            defer b_scaled.deinit();
+            var b_p1 = try qs.Buffer.alloc(ctx.dev, n * 2);
+            defer b_p1.deinit();
+            var b_p2 = try qs.Buffer.alloc(ctx.dev, n * 2);
+            defer b_p2.deinit();
 
-        const x_h = bx.sliceAs(u16, n).?;
-        for (0..n) |i| x_h[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i)) * 0.25 - 4.0);
-        const p: g.X3HorizontalSiblingParams = .{ .total_elems = n, .scale = 2.0 };
+            const x_h = bx.sliceAs(u16, n).?;
+            const o_sc = b_scaled.sliceAs(u16, n).?;
+            const o_p1 = b_p1.sliceAs(u16, n).?;
+            const o_p2 = b_p2.sliceAs(u16, n).?;
+            for (0..n) |i| {
+                x_h[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i)) * 0.25 - 4.0);
+                o_sc[i] = sentinel;
+                o_p1[i] = sentinel;
+                o_p2[i] = sentinel;
+            }
+            const p: g.X3HorizontalSiblingParams = .{ .total_elems = @intCast(n), .scale = 2.0 };
+            const unit_tgs: u32 = @intCast((n + 63) / 64);
 
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
-        try enc.setBuffer(bx.raw, 0, 0);
-        try enc.setBuffer(b_scaled.raw, 0, 1);
-        try enc.setBuffer(b_p1.raw, 0, 2);
-        try enc.setBuffer(b_p2.raw, 0, 3);
-        try enc.setValue(g.X3HorizontalSiblingParams, &p, 4);
-        try enc.dispatchThreadgroups(.{ 2, 1, 1 }, .{ 64, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pso);
+            try enc.setBuffer(bx.raw, 0, 0);
+            try enc.setBuffer(b_scaled.raw, 0, 1);
+            try enc.setBuffer(b_p1.raw, 0, 2);
+            try enc.setBuffer(b_p2.raw, 0, 3);
+            try enc.setValue(g.X3HorizontalSiblingParams, &p, 4);
+            try enc.dispatchThreadgroups(.{ 2 * unit_tgs, 1, 1 }, .{ 64, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
 
-        const o_sc = b_scaled.sliceAs(u16, n).?;
-        const o_p1 = b_p1.sliceAs(u16, n).?;
-        const o_p2 = b_p2.sliceAs(u16, n).?;
-        for (0..n) |i| {
-            try std.testing.expectEqual(qs.f32ToBf16(qs.bf16ToF32(x_h[i]) * 2.0), o_sc[i]);
-            try std.testing.expectEqual(x_h[i], o_p1[i]);
-            try std.testing.expectEqual(x_h[i], o_p2[i]);
+            for (0..n) |i| {
+                try std.testing.expectEqual(qs.f32ToBf16(qs.bf16ToF32(x_h[i]) * 2.0), o_sc[i]);
+                try std.testing.expectEqual(x_h[i], o_p1[i]);
+                try std.testing.expectEqual(x_h[i], o_p2[i]);
+            }
         }
     }
 
@@ -8955,7 +8965,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
             }
         }
         const p: g.X5GroupedCombineParams = .{
-            .total_elems = total_out,
+            .num_rows = rows,
             .hidden_dim = hidden,
             .num_groups = k_groups,
         };
@@ -8996,6 +9006,26 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
                 try std.testing.expectEqual(want, out_h[r * hidden + c]);
                 try std.testing.expectEqual(prod_h[r * hidden + c], out_h[r * hidden + c]);
             }
+        }
+
+        // Empty-shape safety: hidden_dim == 0 and num_rows == 0 must early-return without touching output.
+        const empty_sentinel: u16 = qs.f32ToBf16(-77.0);
+        for ([_]g.X5GroupedCombineParams{
+            .{ .num_rows = 4, .hidden_dim = 0, .num_groups = k_groups },
+            .{ .num_rows = 0, .hidden_dim = 16, .num_groups = k_groups },
+        }) |empty_p| {
+            @memset(out_h, empty_sentinel);
+            var cb_e = try ctx.beginCommandBuffer(true);
+            var enc_e = try cb_e.beginCompute();
+            enc_e.setPipeline(pso);
+            try enc_e.setBuffer(b_gin.raw, 0, 0);
+            try enc_e.setBuffer(b_gw.raw, 0, 1);
+            try enc_e.setBuffer(b_out.raw, 0, 2);
+            try enc_e.setValue(g.X5GroupedCombineParams, &empty_p, 3);
+            try enc_e.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+            enc_e.end();
+            _ = try cb_e.commitAndWait();
+            for (out_h) |v| try std.testing.expectEqual(empty_sentinel, v);
         }
     }
 }

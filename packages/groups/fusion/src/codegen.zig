@@ -1030,16 +1030,32 @@ pub fn emitHorizontalDeviceKernelBody(
         hid,
         be_name,
     });
+    const has_total_elems = comptime blk: {
+        for (abi.param_fields) |f| {
+            if (std.mem.eql(u8, f.name, "total_elems")) break :blk true;
+        }
+        break :blk false;
+    };
+
     try w.writeAll("    const qs_u32 qs__tg_x = QS_BLOCK_IDX_X();\n");
+    if (has_total_elems) {
+        try w.writeAll("    const qs_u32 qs__bdx = QS_BLOCK_DIM_X();\n");
+        try w.writeAll("    if (qs__bdx == 0u || qs__params.qs__op_total_elems == 0u) return;\n");
+        try w.writeAll("    const qs_u32 qs__unit_tgs = (qs__params.qs__op_total_elems - 1u) / qs__bdx + 1u;\n");
+    } else {
+        try w.writeAll("    const qs_u32 qs__unit_tgs = 1u;\n");
+    }
 
     inline for (h.branches) |br| {
         const br_id = br.root.id();
         const br_abi = comptime params.deriveRootAbiLayout(br.root, backend);
         const core_sym = br.root.contract().cpp_symbol;
-        const tg_end = br.tg_offset + br.tg_count;
 
-        try w.print("    if (qs__tg_x >= {d}u && qs__tg_x < {d}u) {{\n", .{ br.tg_offset, tg_end });
-        try w.print("        ::qs_gen__{s}__{s}::Bindings qs__b = {{ ", .{ br_id, be_name });
+        try w.writeAll("    {\n");
+        try w.print("        const qs_u32 qs__br_start = {d}u * qs__unit_tgs;\n", .{br.tg_offset});
+        try w.print("        const qs_u32 qs__br_tgs = {d}u * qs__unit_tgs;\n", .{br.tg_count});
+        try w.writeAll("        if (qs__tg_x >= qs__br_start && qs__tg_x < qs__br_start + qs__br_tgs) {\n");
+        try w.print("            ::qs_gen__{s}__{s}::Bindings qs__b = {{ ", .{ br_id, be_name });
         if (br_abi.buffers.len == 0) {
             try w.writeAll("0u");
         } else {
@@ -1049,18 +1065,11 @@ pub fn emitHorizontalDeviceKernelBody(
             }
         }
         try w.writeAll(" };\n");
-        if (br.tg_offset == 0) {
-            try w.print(
-                "        ::qs_cores::{s}::template run<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params QS_METAL_PASS_ATTRS);\n",
-                .{ core_sym, br_id, be_name },
-            );
-        } else {
-            try w.print(
-                "        ::qs_cores::{s}::template runPartitioned<::qs_gen__{s}__{s}::Binding, {d}u>(qs__b, qs__params QS_METAL_PASS_ATTRS);\n",
-                .{ core_sym, br_id, be_name, br.tg_offset },
-            );
-        }
-        try w.writeAll("        return;\n    }\n");
+        try w.print(
+            "            ::qs_cores::{s}::template runPartitioned<::qs_gen__{s}__{s}::Binding>(qs__b, qs__params, qs__tg_x - qs__br_start, qs__br_tgs QS_METAL_PASS_ATTRS);\n",
+            .{ core_sym, br_id, be_name },
+        );
+        try w.writeAll("            return;\n        }\n    }\n");
     }
 
     try w.writeAll("}\n");
