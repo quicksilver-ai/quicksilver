@@ -496,7 +496,16 @@ fn implSelectYaml(
 
     var conflict: devmatch.SealConflict = undefined;
     const sealed = devmatch.seal(entries, &conflict) catch |err| {
-        const text = if (conflict.second_name.len == 0)
+        const text = if (err == error.MissingFallback and conflict.second_name.len > 0)
+            std.fmt.allocPrint(alloc, "seal {s}: '{s}' requires fallback '{s}', which is missing from the recipe set", .{
+                @errorName(err),
+                conflict.first_name,
+                conflict.second_name,
+            }) catch {
+                Err.set("qs_device_select_yaml: out of memory");
+                return error.OutOfMemory;
+            }
+        else if (conflict.second_name.len == 0)
             std.fmt.allocPrint(alloc, "seal {s}: {s}", .{
                 @errorName(err),
                 conflict.first_name,

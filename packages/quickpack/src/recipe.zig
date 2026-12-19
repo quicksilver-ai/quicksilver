@@ -1261,7 +1261,11 @@ pub fn applyRecipeChain(
     }
     var conflict: devmatch.SealConflict = undefined;
     const sealed = devmatch.seal(entries, &conflict) catch |err| {
-        if (conflict.second_name.len > 0) {
+        if (err == error.MissingFallback and conflict.second_name.len > 0) {
+            std.debug.print("qpk: recipe set refused ({s}): '{s}' requires fallback '{s}', which is missing from the recipe set\n", .{
+                @errorName(err), conflict.first_name, conflict.second_name,
+            });
+        } else if (conflict.second_name.len > 0) {
             std.debug.print("qpk: recipe set refused ({s}): '{s}' conflicts with '{s}'", .{
                 @errorName(err), conflict.first_name, conflict.second_name,
             });

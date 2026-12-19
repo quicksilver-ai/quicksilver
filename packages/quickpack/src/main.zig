@@ -1181,7 +1181,7 @@ fn cmdRecipe(
 
     std.debug.print("Recipe: {s}@{d} ({s})\n", .{ r.name, r.version, recipe_path });
     if (r.description) |desc| std.debug.print("Description: {s}\n", .{desc});
-    if (r.fallback) |fb| std.debug.print("Fallback: {s}\n", .{fb});
+    if (r.fallback) |fb| std.debug.print("Fallback: {s} (pass every fallback in the chain to --recipe / QPK_RECIPES; recipe inspect evaluates one file only)\n", .{fb});
 
     std.debug.print("Host probe: endpoint={s}", .{probe.endpoint});
     if (probe.device_id orelse probe.device) |d| std.debug.print(", device={s}", .{d});
