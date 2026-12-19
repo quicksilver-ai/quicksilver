@@ -39,6 +39,17 @@
 
 #define QS_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
 
+// Portable compile-time offsetof macro.
+// GCC, Clang, Metal, and Clang CUDA/HIP provide __builtin_offsetof.
+// NVIDIA NVRTC (__CUDACC_RTC__, freestanding EDG frontend without <cstddef>) does not
+// define __builtin_offsetof; EDG's built-in __INTADDR__ evaluates member offsets as
+// C++14 constant expressions valid inside QS_STATIC_ASSERT.
+#if defined(__CUDACC_RTC__)
+#define QS_OFFSETOF(T, member) ((unsigned long long)__INTADDR__(&(((const T*)0)->member)))
+#else
+#define QS_OFFSETOF(T, member) __builtin_offsetof(T, member)
+#endif
+
 #if defined(__METAL_VERSION__)
 #include <metal_stdlib>
 #include <metal_simdgroup>
@@ -644,5 +655,12 @@ struct QsIdentityEpilogue {
         return x;
     }
 };
+
+struct qs__offsetof_self_check {
+    qs_u32 first;
+    qs_u32 second;
+};
+QS_STATIC_ASSERT(QS_OFFSETOF(qs__offsetof_self_check, first) == 0u, "QS_OFFSETOF first field mismatch");
+QS_STATIC_ASSERT(QS_OFFSETOF(qs__offsetof_self_check, second) == 4u, "QS_OFFSETOF second field mismatch");
 
 #endif // QS_KERNEL_H

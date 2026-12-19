@@ -7,7 +7,7 @@
 //! Emits:
 //! 1. Dual-mode C++14 ABI header (`<id>_<backend>.hpp`, usable on both host and device):
 //!    - `struct Params` + `QS_STATIC_ASSERT` checks for `sizeof`, `alignof`, and every
-//!      field `__builtin_offsetof` matching Zig's `@Struct(.@"extern", ...)`.
+//!      field `QS_OFFSETOF` matching Zig's `@Struct(.@"extern", ...)`.
 //!    - Dense `BindingSlots`, register-space `Bindings`, and `Coord`.
 //!    - Narrowed `struct qs_hooks::<Node>__Ctx` containing ONLY the coordinates declared in
 //!      `needs_context` plus ONLY the buffer pointers and scalars declared in that node's `operands`.
@@ -609,7 +609,7 @@ fn writeRootHeader(
     try w.print("QS_STATIC_ASSERT(sizeof(Params) == {d}u, \"Params size mismatch vs Zig HostParams\");\n", .{abi.params_size});
     try w.print("QS_STATIC_ASSERT(alignof(Params) == {d}u, \"Params align mismatch vs Zig HostParams\");\n", .{abi.params_align});
     for (abi.param_fields) |f| {
-        try w.writeAll("QS_STATIC_ASSERT(__builtin_offsetof(Params, ");
+        try w.writeAll("QS_STATIC_ASSERT(QS_OFFSETOF(Params, ");
         try emitOperandIdent(w, f.name);
         try w.print(") == {d}u, \"Params.{s} offset mismatch vs Zig HostParams\");\n", .{
             f.offset,
@@ -864,4 +864,14 @@ pub fn emitDeviceKernelBody(
     try w.writeAll("}\n");
 
     return aw.toOwnedSlice();
+}
+
+test "emitRootHeader uses portable QS_OFFSETOF rather than __builtin_offsetof" {
+    const graphs = @import("graphs.zig");
+    const root = graphs.graph_smoke_map_identity.single;
+    const abi = comptime params.deriveRootAbiLayout(root, .metal);
+    const hdr = try emitRootHeader(std.testing.allocator, root, abi, .fast_lossless, .metal);
+    defer std.testing.allocator.free(hdr);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_ASSERT(QS_OFFSETOF(Params, ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "__builtin_offsetof") == null);
 }
