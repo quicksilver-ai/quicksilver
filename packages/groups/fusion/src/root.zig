@@ -1251,7 +1251,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         }
     }
     try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
-    try std.testing.expectEqual(@as(usize, 48), aot_smoke);
+    try std.testing.expectEqual(@as(usize, 39), aot_smoke);
 }
 
 test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizontal validation" {
@@ -1434,12 +1434,12 @@ test "MapCore smem_bytes rejects unaligned or >32KiB threadgroup allocations" {
 }
 
 test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" {
-    // X8: route_sort without i32 indexed_list route_ids (missing or u32) fails closed.
-    var bad_x8 = graphs.node_x8_route_sort_loader;
+    // X8: route_histogram without i32 indexed_list route_ids (missing or u32) fails closed.
+    var bad_x8 = graphs.node_x8_route_histogram_loader;
     bad_x8.contract.operands = &.{};
     try std.testing.expectEqual(
         tree.RuleId.rule5_operands_and_bindings,
-        (tree.validateEdge("x8", .map_in, graphs.graph_x8_route_sort.single.map.slot_contracts.in, &bad_x8, .fast_lossless) orelse return error.ExpectedFailure).rule,
+        (tree.validateEdge("x8", .map_in, graphs.graph_x8_route_histogram.single.map.slot_contracts.in, &bad_x8, .fast_lossless) orelse return error.ExpectedFailure).rule,
     );
     const bad_x8_u32_ops = [_]contract.OperandDecl{
         .{
@@ -1448,16 +1448,16 @@ test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" 
             .required = true,
         },
     };
-    var bad_x8_u32 = graphs.node_x8_route_sort_loader;
+    var bad_x8_u32 = graphs.node_x8_route_histogram_loader;
     bad_x8_u32.contract.operands = &bad_x8_u32_ops;
     try std.testing.expectEqual(
         tree.RuleId.rule5_operands_and_bindings,
-        (tree.validateEdge("x8_u32", .map_in, graphs.graph_x8_route_sort.single.map.slot_contracts.in, &bad_x8_u32, .fast_lossless) orelse return error.ExpectedFailure).rule,
+        (tree.validateEdge("x8_u32", .map_in, graphs.graph_x8_route_histogram.single.map.slot_contracts.in, &bad_x8_u32, .fast_lossless) orelse return error.ExpectedFailure).rule,
     );
 
-    // X9: fixed_point_scatter without hi/ovf_flags buffers, with u32 index, or with i32 accumulator fails closed.
+    // X9: fixed_point_scatter without dst_row_ovf/n_out, with u32 index, or with i32 accumulator fails closed.
     var bad_x9 = graphs.node_x9_fixed_point_scatter;
-    bad_x9.contract.operands = graphs.node_x9_fixed_point_scatter.contract.operands[0..2];
+    bad_x9.contract.operands = graphs.node_x9_fixed_point_scatter.contract.operands[0..4];
     try std.testing.expectEqual(
         tree.RuleId.rule5_operands_and_bindings,
         (tree.validateEdge("x9", .store, graphs.graph_x9_fixed_point_scatter.single.map.slot_contracts.store, &bad_x9, .fast_lossless) orelse return error.ExpectedFailure).rule,
@@ -1472,6 +1472,8 @@ test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" 
         graphs.node_x9_fixed_point_scatter.contract.operands[2],
         graphs.node_x9_fixed_point_scatter.contract.operands[3],
         graphs.node_x9_fixed_point_scatter.contract.operands[4],
+        graphs.node_x9_fixed_point_scatter.contract.operands[5],
+        graphs.node_x9_fixed_point_scatter.contract.operands[6],
     };
     var bad_x9_u32_idx = graphs.node_x9_fixed_point_scatter;
     bad_x9_u32_idx.contract.operands = &bad_x9_u32_idx_ops;
@@ -1489,6 +1491,8 @@ test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" 
         graphs.node_x9_fixed_point_scatter.contract.operands[2],
         graphs.node_x9_fixed_point_scatter.contract.operands[3],
         graphs.node_x9_fixed_point_scatter.contract.operands[4],
+        graphs.node_x9_fixed_point_scatter.contract.operands[5],
+        graphs.node_x9_fixed_point_scatter.contract.operands[6],
     };
     var bad_x9_i32_acc = graphs.node_x9_fixed_point_scatter;
     bad_x9_i32_acc.contract.operands = &bad_x9_i32_acc_ops;
@@ -1504,17 +1508,34 @@ test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" 
         tree.RuleId.rule4_context_availability,
         (tree.validateEdge("x11", .map_in, graphs.graph_x11_tree_window_mask.single.map.slot_contracts.in, &bad_x11_ctx, .fast_lossless) orelse return error.ExpectedFailure).rule,
     );
+    var x11_no_mask_slot = graphs.graph_x11_tree_window_mask.single.map.slot_contracts.in;
+    x11_no_mask_slot.operand_constraints.allowed_index_domains.mask = false;
     try std.testing.expectEqual(
         tree.RuleId.rule5_operands_and_bindings,
-        (tree.validateEdge("x11_deny", .map_in, graphs.graph_smoke_map_identity.single.map.slot_contracts.in, &graphs.node_x11_tree_window_mask, .fast_lossless) orelse return error.ExpectedFailure).rule,
+        (tree.validateEdge("x11_deny", .map_in, x11_no_mask_slot, &graphs.node_x11_tree_window_mask, .fast_lossless) orelse return error.ExpectedFailure).rule,
     );
 
-    // X12: stencil_conv without writable .stencil_state buffer fails closed.
+    // X12: stencil_conv without writable .stencil_state buffer OR with f32 .stencil_state buffer fails closed.
     var bad_x12 = graphs.node_x12_causal_conv_stencil;
     bad_x12.contract.operands = graphs.node_x12_causal_conv_stencil.contract.operands[0..2];
     try std.testing.expectEqual(
         tree.RuleId.rule5_operands_and_bindings,
         (tree.validateEdge("x12", .map_in, graphs.graph_x12_causal_conv_stencil.single.map.slot_contracts.in, &bad_x12, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+    const bad_x12_f32_ops = [_]contract.OperandDecl{
+        graphs.node_x12_causal_conv_stencil.contract.operands[0],
+        graphs.node_x12_causal_conv_stencil.contract.operands[1],
+        .{
+            .name = "conv_state",
+            .spec = .{ .buffer_rw = .{ .value_type = .{ .dtype = .float32 }, .addr_space = .device_global, .index_domain = .stencil_state } },
+            .required = true,
+        },
+    };
+    var bad_x12_f32 = graphs.node_x12_causal_conv_stencil;
+    bad_x12_f32.contract.operands = &bad_x12_f32_ops;
+    try std.testing.expectEqual(
+        tree.RuleId.rule3_type_pair_width_transform,
+        (tree.validateEdge("x12_f32_state", .map_in, graphs.graph_x12_causal_conv_stencil.single.map.slot_contracts.in, &bad_x12_f32, .fast_lossless) orelse return error.ExpectedFailure).rule,
     );
 
     // X13: dual_loader with < 2 read-only buffers fails closed.
@@ -1533,12 +1554,12 @@ test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" 
         (tree.validateEdge("x14", .store, graphs.graph_x14_row_argmax.single.map.slot_contracts.store, &bad_x14, .fast_lossless) orelse return error.ExpectedFailure).rule,
     );
 
-    // X15: radix_topk without per-row bound buffer fails closed.
-    var bad_x15 = graphs.node_x15_radix_topk;
-    bad_x15.contract.operands = graphs.node_x15_radix_topk.contract.operands[1..];
+    // X15: bounded_topk without per-row bound buffer fails closed.
+    var bad_x15 = graphs.node_x15_bounded_topk;
+    bad_x15.contract.operands = graphs.node_x15_bounded_topk.contract.operands[1..];
     try std.testing.expectEqual(
         tree.RuleId.rule5_operands_and_bindings,
-        (tree.validateEdge("x15", .store, graphs.graph_x15_radix_topk_bounded.single.map.slot_contracts.store, &bad_x15, .fast_lossless) orelse return error.ExpectedFailure).rule,
+        (tree.validateEdge("x15", .store, graphs.graph_x15_bounded_topk.single.map.slot_contracts.store, &bad_x15, .fast_lossless) orelse return error.ExpectedFailure).rule,
     );
 
     // X16: int8_attn_quant without per-channel scale buffer fails closed.
@@ -1561,11 +1582,12 @@ test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" 
         (tree.validateEdge("x17_deny", .map_in, graphs.graph_smoke_map_identity.single.map.slot_contracts.in, &graphs.node_x17_ring_kv_loader, .fast_lossless) orelse return error.ExpectedFailure).rule,
     );
 
-    // Verify all new X8/X14/X15 cores emit minimal Metal attributes (zero 6-arg QS_METAL_ATTRS).
+    // Verify all new X8/X11/X14/X15 cores emit minimal Metal attributes (zero 6-arg QS_METAL_ATTRS).
     inline for (.{
-        graphs.graph_x8_route_sort.single,
+        graphs.graph_x8_route_histogram.single,
+        graphs.graph_x11_tree_window_mask.single,
         graphs.graph_x14_row_argmax.single,
-        graphs.graph_x15_radix_topk_bounded.single,
+        graphs.graph_x15_bounded_topk.single,
     }) |min_root| {
         try std.testing.expect(min_root.map.minimal_metal_attrs);
         const min_abi = comptime params.deriveRootAbiLayout(min_root, .metal);

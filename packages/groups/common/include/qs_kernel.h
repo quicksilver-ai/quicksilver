@@ -980,6 +980,76 @@ QS_FUNC QS_FORCEINLINE qs_i8 quant_i8_elem(float x) {
 
 } // namespace qs_fwht
 
+// Single-owner 256-thread shared-memory greedy argmax halving tree (lowest-index tie-breaking,
+// exact NaN semantics). Shared by `qs_llm_greedy_argmax_{bf16,f32}` and fusion `RowArgmaxMapCore`.
+QS_FUNC QS_FORCEINLINE void qs_greedy_argmax_reduce_tg256(
+    bool have,
+    float best_v,
+    qs_u32 best_i,
+    qs_u32 tid,
+    QS_SHARED_PTR(float) tg_val,
+    QS_SHARED_PTR(qs_u32) tg_idx
+) {
+    tg_val[tid] = best_v;
+    tg_idx[tid] = have ? best_i : 0xffffffffu;
+    QS_BARRIER_TG();
+
+    for (qs_u32 stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            const qs_u32 i_other = tg_idx[tid + stride];
+            if (i_other != 0xffffffffu) {
+                const qs_u32 i_me = tg_idx[tid];
+                const float v_other = tg_val[tid + stride];
+                const float v_me = tg_val[tid];
+                if (i_me == 0xffffffffu || v_other > v_me || (v_other == v_me && i_other < i_me)) {
+                    tg_val[tid] = v_other;
+                    tg_idx[tid] = i_other;
+                }
+            }
+        }
+        QS_BARRIER_TG();
+    }
+}
+
+// Single-owner IEEE-754 order-preserving f32 <-> u32 key bijection.
+// Shared by `pr2_sampling_cores.qkh.hpp` (SMP-05) and fusion `RowBoundedTopKMapCore`.
+QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_to_ord(float x) {
+    if (x == 0.0f) x = 0.0f;
+    const qs_u32 u = qs_f32_to_bits(x);
+    return ((u & 0x80000000u) != 0u) ? (~u) : (u ^ 0x80000000u);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_ord_to_f32(qs_u32 o) {
+    const qs_u32 u = ((o & 0x80000000u) != 0u) ? (o ^ 0x80000000u) : (~o);
+    return qs_bits_to_f32(u);
+}
+
+// Single-owner signed-safe ring source slot mapping shared by `RingCopyCore` (modes 1/2) and
+// `RingKvSegmentLoaderBf16`. Uses 64-bit arithmetic (zero i32/u32 wrap UB) and bounds-checks `[0, cap)`.
+struct QsRingSrcPos {
+    qs_i32 pos;
+    bool valid;
+};
+
+QS_FUNC QS_FORCEINLINE QsRingSrcPos qs_ring_src_pos(qs_i32 src_head, qs_u32 m, qs_i32 cap) {
+    QsRingSrcPos out;
+    if (cap <= 0) {
+        out.pos = 0;
+        out.valid = false;
+        return out;
+    }
+    const qs_i64 sp = (qs_i64)src_head + (qs_i64)m;
+    const qs_i64 wrapped = (sp >= (qs_i64)cap) ? (sp - (qs_i64)cap) : sp;
+    out.pos = (qs_i32)wrapped;
+    out.valid = (wrapped >= 0 && wrapped < (qs_i64)cap);
+    return out;
+}
+
+// Single-owner boolean SDPA mask predicate matching `qs_sdpa_mask_active` (mask_kind == 2 u8 bool mask).
+QS_FUNC QS_FORCEINLINE bool qs_sdpa_mask_active_u8(QS_GLOBAL_CONST_PTR(qs_u8) mask_raw, qs_u64 idx) {
+    return mask_raw[idx] != 0u;
+}
+
 // Locked #181/#111/#223 5-slot StorageRefs loader parameter block with per-slot expert/row strides.
 struct QsLoaderParams {
     QS_GLOBAL_CONST_PTR(qs_u8) data;

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Portable C++14 Class-B Fusion Extensions X8, X9, X11-X17 (Metal MSL, CUDA/NVPTX, AMD HIP, Host).
 // - X8: RouteHistogramLoader + RouteHistogramStore + IntMapCore (O(N) single atomic pass per route)
-// - X9: FixedPointScatterU32 (served DET_I32 Q31.22 hi/lo split + NaN flag + OOB guard)
-// - X11: TreeWindowMaskHook (tree-ancestor / sliding-window / block-causal -inf mask)
-// - X12: CausalConvStencilLoader (k=4 channel-major [C, 4] weights + BF16 [C, 3] state carry)
+// - X9: FixedPointScatterU32 (served DET_I32_MODE == 2 Q31.22 hi/lo split + per-row ovf bitmask)
+// - X11: TreeWindowMaskHook + MaskedRowSoftmaxCore (calls single-owner `qs_sdpa_mask_active_u8`; 0 on fully masked row)
+// - X12: CausalConvStencilLoader (k=4 channel-major [C, 4] weights + time-major BF16 [3, C] state carry)
 // - X13: DualStreamLoaderBf16 (two read-only weight/activation loaders in one grouped launch)
-// - X14: RowArgmaxMapCore + RowArgmaxStore (256-thread shared-memory tree matching qs_llm_greedy_argmax)
-// - X15: RowTopKMapCore + BoundedTopKStore (256-thread parallel IEEE order-key top-k with +/-inf/NaN/exhaustion)
+// - X14: RowArgmaxMapCore + RowArgmaxStore (calls single-owner `qs_greedy_argmax_reduce_tg256` from `qs_kernel.h`)
+// - X15: RowBoundedTopKMapCore + BoundedTopKStore (calls single-owner `qs_f32_to_ord`; skips NaN and -inf)
 // - X16: Int8PerChannelDequantLoader (int8 attention operand with per-head per-channel scale & mean)
-// - X17: RingKvSegmentLoaderBf16 (ring KV loader with wraparound and valid_len zero-fill guard)
+// - X17: RingKvSegmentLoaderBf16 (calls single-owner `qs_ring_src_pos` with `min(valid_len, ring_capacity)`)
 // All new cores in this header use minimal Metal system attributes (`QS_METAL_MIN_ATTRS`).
 // Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
 
@@ -19,17 +19,8 @@ QS_FUNC QS_FORCEINLINE bool qs_ext_is_nan(float x) {
     return ((b & 0x7F800000u) == 0x7F800000u) && ((b & 0x007FFFFFu) != 0u);
 }
 
-QS_FUNC QS_FORCEINLINE float qs_ext_neg_inf() {
-    return qs_bits_to_f32(0xFF800000u);
-}
-
-// IEEE-754 order-preserving float32 -> u32 key (same bijection as `pr2_sampling_cores.qkh.hpp`):
-// `-0.0f` normalizes to `+0.0f` so +/-0 tie-break strictly by lowest index; `-inf` -> 0x007FFFFF;
-// `+inf` -> 0xFF800000. Callers filter NaNs with `qs_ext_is_nan` before ordering.
-QS_FUNC QS_FORCEINLINE qs_u32 qs_ext_f32_to_ord(float x) {
-    const float xn = (x == 0.0f) ? 0.0f : x;
-    const qs_u32 b = qs_f32_to_bits(xn);
-    return ((b & 0x80000000u) != 0u) ? (~b) : (b ^ 0x80000000u);
+QS_FUNC QS_FORCEINLINE bool qs_ext_is_neg_inf(float x) {
+    return qs_f32_to_bits(x) == 0xFF800000u;
 }
 
 } // namespace qs_ext
@@ -38,14 +29,14 @@ namespace qs_hooks {
 
 // ── X8: O(N) per-expert route histogram (one coalesced load + atomic increment per route) ──
 
-struct RouteSortCountLoader {
+struct RouteHistogramLoader {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i32 apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_route_ids[ctx.col_idx];
     }
 };
 
-struct RouteSortCountStore {
+struct RouteHistogramStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_u32 apply(qs_i32 route_id, QS_CONST_REF(CtxT) ctx) {
         if (route_id >= 0 && (qs_u32)route_id < ctx.qs__op_num_experts) {
@@ -56,23 +47,20 @@ struct RouteSortCountStore {
     }
 };
 
-// ── X9: Served DET_I32 Q31.22 fixed-point atomic scatter epilogue ──
-// Matches served `hint8_moe_fused.metal:830-845, 910-922`:
+// ── X9: Served DET_I32_MODE == 2 Q31.22 fixed-point atomic scatter epilogue ──
+// Matches served `hint8_moe_fused.metal:827-845` (DET_I32_MODE == 2) exactly:
 //   - Out-of-range `raw_idx < 0 || raw_idx >= dst_table_len`: skipped (no-op).
-//   - NaN: sets bit `0x80000000u` in `dst_ovf_flags[0]` without silent integer wrap.
 //   - |v| < 32.0f: atomic_add `dst_fp_acc[idx]` by `(i32)rint(v * 2^22)`.
-//   - |v| >= 32.0f (incl. +/-inf): clamps to [-2^31, 2^31], splits into `hi = (i32)trunc(fc / 32)`
-//     and `lo = (i32)rint((fc - hi * 32) * 2^22)`, adds to `dst_fp_acc`/`dst_fp_hi`, sets bit `1u`.
+//   - else (|v| >= 32.0f or non-finite): clamp `[-2^31, 2^31]`, split `hi = (i32)trunc(fc * 2^-5)`,
+//     `lo = (i32)rint((fc - hi * 32) * 2^22)`, atomic_add `dst_fp_acc[idx]` & `dst_fp_hi[idx]`,
+//     set `dst_ovf_flags[0] |= 1u`, and set bit `(row_idx & 31)` in `dst_row_ovf[row_idx >> 5]`
+//     where `row_idx = idx / n_out`.
 
 struct FixedPointScatterU32 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_u32 apply(float v, QS_CONST_REF(CtxT) ctx) {
         const qs_i32 raw_idx = ctx.qs__op_scatter_idx[ctx.col_idx];
         if (raw_idx < 0 || (qs_u32)raw_idx >= ctx.qs__op_dst_table_len) {
-            return 0u;
-        }
-        if (qs_ext::qs_ext_is_nan(v)) {
-            (void)qs_atomic_or_u32(&ctx.qs__op_dst_ovf_flags[0], 0x80000000u);
             return 0u;
         }
         const qs_u32 idx = (qs_u32)raw_idx;
@@ -88,37 +76,39 @@ struct FixedPointScatterU32 {
         (void)qs_atomic_add_u32(&ctx.qs__op_dst_fp_acc[idx], (qs_u32)lo);
         (void)qs_atomic_add_u32(&ctx.qs__op_dst_fp_hi[idx], (qs_u32)hi);
         (void)qs_atomic_or_u32(&ctx.qs__op_dst_ovf_flags[0], 1u);
+        const qs_u32 row_idx = (ctx.qs__op_n_out > 0u) ? (idx / ctx.qs__op_n_out) : 0u;
+        (void)qs_atomic_or_u32(&ctx.qs__op_dst_row_ovf[row_idx >> 5u], 1u << (row_idx & 31u));
         return (qs_u32)lo;
     }
 };
 
-// ── X11: Mask operand (tree ancestor / sliding window / block-causal, IEEE -inf fill) ──
+// ── X11: Dense u8 mask predicate hook calling single-owner `qs_sdpa_mask_active_u8` ──
+// Returns `1.0f` when active and `0.0f` when masked; paired with `MaskedRowSoftmaxCore` so
+// partially masked rows assign weight 0 to masked keys and fully masked rows yield exact 0.0f (never NaN).
 
 struct TreeWindowMaskHook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
         const qs_u64 mask_pos = (qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx;
-        const qs_u8 allow = ctx.qs__op_attn_mask[mask_pos];
-        return (allow != 0u) ? v : qs_ext::qs_ext_neg_inf();
+        return qs_sdpa_mask_active_u8(ctx.qs__op_attn_mask, mask_pos) ? v : qs_bits_to_f32(0xFF800000u);
     }
 };
 
-// ── X12: Causal-conv stencil operand (k=4, channel-major [C, 4] weights + BF16 [C, 3] state) ──
-// Matches production `qs_conv1d_bf16` channel-major weights `[C, K]` (`qs_elem_ops.metal:2950`)
-// and activation-dtype BF16 persistent state carry `[C, 3]`; single channel count `ctx.row_len`.
+// ── X12: Causal-conv stencil operand (k=4, channel-major [C, 4] weights + time-major BF16 [3, C] state) ──
+// Matches served GDN conv (`epilogue.metal:697-707`) and `qs_conv1d_bf16` (`qs_elem_ops.metal:2950`):
+// weights `[C, 4]` (`ch * 4 + tap`), persistent state `[3, C]` (`w * C + ch`), channel count `ctx.row_len`.
 
 struct CausalConvStencilLoader {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         const qs_u32 ch = ctx.col_idx;
-        if (ch >= ctx.row_len) return 0.0f;
+        const qs_u64 c_stride = (qs_u64)ctx.row_len;
         const qs_bf16 x_cur_bf = ctx.qs__op_x_in[ch];
         const float x_cur = qs_bf16_to_f32(x_cur_bf);
-        const qs_u64 st_base = (qs_u64)ch * 3ull;
         const qs_u64 w_base = (qs_u64)ch * 4ull;
-        const qs_bf16 s0_bf = ctx.qs__op_conv_state[st_base + 0u];
-        const qs_bf16 s1_bf = ctx.qs__op_conv_state[st_base + 1u];
-        const qs_bf16 s2_bf = ctx.qs__op_conv_state[st_base + 2u];
+        const qs_bf16 s0_bf = ctx.qs__op_conv_state[0ull * c_stride + (qs_u64)ch];
+        const qs_bf16 s1_bf = ctx.qs__op_conv_state[1ull * c_stride + (qs_u64)ch];
+        const qs_bf16 s2_bf = ctx.qs__op_conv_state[2ull * c_stride + (qs_u64)ch];
         const float w0 = qs_bf16_to_f32(ctx.qs__op_conv_w[w_base + 0u]);
         const float w1 = qs_bf16_to_f32(ctx.qs__op_conv_w[w_base + 1u]);
         const float w2 = qs_bf16_to_f32(ctx.qs__op_conv_w[w_base + 2u]);
@@ -128,10 +118,10 @@ struct CausalConvStencilLoader {
         acc = qs_bf16_to_f32(s1_bf) * w1 + acc;
         acc = qs_bf16_to_f32(s2_bf) * w2 + acc;
         acc = x_cur * w3 + acc;
-        // Shift activation-dtype BF16 causal state carry in place.
-        ctx.qs__op_conv_state[st_base + 0u] = s1_bf;
-        ctx.qs__op_conv_state[st_base + 1u] = s2_bf;
-        ctx.qs__op_conv_state[st_base + 2u] = x_cur_bf;
+        // Shift time-major [3, C] activation-dtype BF16 causal state carry in place.
+        ctx.qs__op_conv_state[0ull * c_stride + (qs_u64)ch] = s1_bf;
+        ctx.qs__op_conv_state[1ull * c_stride + (qs_u64)ch] = s2_bf;
+        ctx.qs__op_conv_state[2ull * c_stride + (qs_u64)ch] = x_cur_bf;
         return acc;
     }
 };
@@ -157,9 +147,9 @@ struct RowArgmaxStore {
     }
 };
 
-// ── X15: Per-row bounded top-k store (consumes selected index per slot from RowTopKMapCore) ──
+// ── X15: Per-row bounded top-k store (consumes selected index per slot from RowBoundedTopKMapCore) ──
 
-struct RadixTopKBoundedStore {
+struct BoundedTopKStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i32 apply(qs_i32 selected_idx, QS_CONST_REF(CtxT) ctx) {
         const qs_u64 out_pos = (qs_u64)ctx.row_idx * (qs_u64)ctx.qs__op_max_k + (qs_u64)ctx.k_idx;
@@ -184,17 +174,17 @@ struct Int8PerChannelDequantLoader {
     }
 };
 
-// ── X17: Ring KV loader with wraparound and valid_len zero-fill guard ──
-// Matches served `RingCopyCore` export (`drf07_hooks.qkh.hpp:68-73`): elements at `col_idx >= valid_len`
-// return `0.0f` rather than stale ring slots.
+// ── X17: Ring KV loader calling single-owner `qs_ring_src_pos` with bounded `valid_len` ──
 
 struct RingKvSegmentLoaderBf16 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         const qs_u32 cap = ctx.qs__op_ring_capacity;
-        if (cap == 0u || ctx.col_idx >= ctx.qs__op_valid_len) return 0.0f;
-        const qs_u32 phys = (ctx.qs__op_ring_head + ctx.col_idx) % cap;
-        return qs_bf16_to_f32(ctx.qs__op_kv_ring[phys]);
+        const qs_u32 eff_valid = (ctx.qs__op_valid_len < cap) ? ctx.qs__op_valid_len : cap;
+        if (cap == 0u || ctx.col_idx >= eff_valid) return 0.0f;
+        const QsRingSrcPos sp = qs_ring_src_pos((qs_i32)ctx.qs__op_ring_head, ctx.col_idx, (qs_i32)cap);
+        if (!sp.valid) return 0.0f;
+        return qs_bf16_to_f32(ctx.qs__op_kv_ring[(qs_u32)sp.pos]);
     }
 };
 
@@ -228,9 +218,117 @@ struct IntMapCore {
     }
 };
 
-// ── X14 RowArgmaxMapCore: 256-thread shared-memory halving tree matching `qs_llm_greedy_argmax` ──
+// ── X11 MaskedRowSoftmaxCore: 2-D per-row masked softmax matching `qs_sdpa_masked_bf16` ──
+// Launch with grid_x = num_rows, tg_x = 256, smem_bytes = 256 (`float[64]`).
+// Evaluates the declared `.mask_hook` (calling single-owner `qs_sdpa_mask_active_u8`), skips masked
+// (`-inf`) entries, and emits exact `0.0f` across every column when a row is fully masked (never NaN).
+struct MaskedRowSoftmaxCore {
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem
+        QS_METAL_MIN_ATTRS
+    ) {
+        const qs_u32 row = QS_BLOCK_IDX_X();
+        if (row >= p.qs__op_num_rows) return;
+        const qs_u32 width = p.qs__op_row_width;
+        if (width == 0u) return;
+
+        const qs_u32 tid = QS_HW_WARP_ID() * QS_HW_WARP_SIZE + QS_HW_LANE_ID();
+        if (tid >= 256u) return;
+        const qs_u32 sgi = tid >> 5u;
+        const qs_u32 lane = tid & 31u;
+
+        typename Binding::Coord coord;
+        coord.row_idx = row;
+        coord.k_idx = 0u;
+        coord.batch_idx = 0u;
+        coord.group_idx = 0u;
+        coord.lane_idx = lane;
+        coord.warp_idx = sgi;
+        coord.row_len = width;
+        coord.head_idx = 0u;
+
+        // Pass 1: find max over active (non-`-inf`) entries in this row.
+        bool local_any = false;
+        float local_max = qs_bits_to_f32(0xFF800000u);
+        for (qs_u32 col = tid; col < width; col += 256u) {
+            coord.col_idx = col;
+            const float v = Binding::eval_in(b, p, coord);
+            if (!qs_ext::qs_ext_is_neg_inf(v) && !qs_ext::qs_ext_is_nan(v)) {
+                if (!local_any || v > local_max) local_max = v;
+                local_any = true;
+            }
+        }
+
+        QS_SHARED_PTR(float) sm_vals = reinterpret_cast<QS_SHARED_PTR(float)>(smem);
+        QS_SHARED_PTR(qs_u32) sm_any = reinterpret_cast<QS_SHARED_PTR(qs_u32)>(smem + 64u);
+        const float sg_max = qs_simd_max_fast(local_max);
+        const qs_u32 sg_any = qs_simd32_or_u32_precise(local_any ? 1u : 0u);
+        if (lane == 0u) {
+            sm_vals[sgi] = sg_max;
+            sm_any[sgi] = sg_any;
+        }
+        QS_BARRIER_TG();
+
+        if (tid == 0u) {
+            bool any = false;
+            float row_max = qs_bits_to_f32(0xFF800000u);
+            for (qs_u32 s = 0u; s < 8u; ++s) {
+                if (sm_any[s] != 0u) {
+                    if (!any || sm_vals[s] > row_max) row_max = sm_vals[s];
+                    any = true;
+                }
+            }
+            sm_vals[0] = row_max;
+            sm_any[0] = any ? 1u : 0u;
+        }
+        QS_BARRIER_TG();
+
+        const bool row_has_active = (sm_any[0] != 0u);
+        const float row_max = sm_vals[0];
+
+        // Pass 2: sum exp(v - row_max) over active entries.
+        float local_sum = 0.0f;
+        if (row_has_active) {
+            for (qs_u32 col = tid; col < width; col += 256u) {
+                coord.col_idx = col;
+                const float v = Binding::eval_in(b, p, coord);
+                if (!qs_ext::qs_ext_is_neg_inf(v) && !qs_ext::qs_ext_is_nan(v)) {
+                    local_sum += qs_exp_f32(v - row_max);
+                }
+            }
+        }
+        const float sg_sum = qs_simd_sum_fast(local_sum);
+        if (lane == 0u) sm_vals[sgi] = sg_sum;
+        QS_BARRIER_TG();
+
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (qs_u32 s = 0u; s < 8u; ++s) total += sm_vals[s];
+            sm_vals[0] = (row_has_active && total > 0.0f) ? (1.0f / total) : 0.0f;
+        }
+        QS_BARRIER_TG();
+        const float inv_sum = sm_vals[0];
+
+        // Pass 3: write normalized weights (exact 0.0f for masked keys and fully masked rows).
+        for (qs_u32 col = tid; col < width; col += 256u) {
+            coord.col_idx = col;
+            float out_w = 0.0f;
+            if (row_has_active && inv_sum > 0.0f) {
+                const float v = Binding::eval_in(b, p, coord);
+                if (!qs_ext::qs_ext_is_neg_inf(v) && !qs_ext::qs_ext_is_nan(v)) {
+                    out_w = qs_exp_f32(v - row_max) * inv_sum;
+                }
+            }
+            (void)Binding::eval_store(out_w, b, p, coord);
+        }
+    }
+};
+
+// ── X14 RowArgmaxMapCore: calls single-owner `qs_greedy_argmax_reduce_tg256` from `qs_kernel.h` ──
 // Launch with grid_x = num_rows, tg_x = 256, smem_bytes = 2048 (`float[256] + u32[256]`).
-// Exact same tree and NaN / tie-breaking semantics as `packages/groups/llm/kernels/qs_llm_core.qk.hpp:61-95`.
 struct RowArgmaxMapCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
@@ -272,25 +370,7 @@ struct RowArgmaxMapCore {
 
         QS_SHARED_PTR(float) tg_val = reinterpret_cast<QS_SHARED_PTR(float)>(smem);
         QS_SHARED_PTR(qs_u32) tg_idx = reinterpret_cast<QS_SHARED_PTR(qs_u32)>(smem + 1024u);
-        tg_val[tid] = best_v;
-        tg_idx[tid] = have ? best_i : 0xFFFFFFFFu;
-        QS_BARRIER_TG();
-
-        for (qs_u32 stride = 128u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) {
-                const qs_u32 i_other = tg_idx[tid + stride];
-                if (i_other != 0xFFFFFFFFu) {
-                    const qs_u32 i_me = tg_idx[tid];
-                    const float v_other = tg_val[tid + stride];
-                    const float v_me = tg_val[tid];
-                    if (i_me == 0xFFFFFFFFu || v_other > v_me || (v_other == v_me && i_other < i_me)) {
-                        tg_val[tid] = v_other;
-                        tg_idx[tid] = i_other;
-                    }
-                }
-            }
-            QS_BARRIER_TG();
-        }
+        qs_greedy_argmax_reduce_tg256(have, best_v, best_i, tid, tg_val, tg_idx);
 
         if (tid == 0u) {
             const qs_u32 win = tg_idx[0];
@@ -300,11 +380,12 @@ struct RowArgmaxMapCore {
     }
 };
 
-// ── X15 RowTopKMapCore: 256-thread parallel IEEE order-key top-k per row (minimal Metal attrs) ──
+// ── X15 RowBoundedTopKMapCore: 256-thread parallel bounded top-k selection per row ──
 // Launch with grid_x = num_rows, tg_x = 256, smem_bytes = 2048 (`u32 ord[256] + u32 idx[256]`).
-// Coalesced O(k * width / 256) parallel reduction per row; selects +inf first, handles -inf,
-// skips NaNs, and stops emitting duplicates when valid items < bound (padding remaining slots with -1).
-struct RowTopKMapCore {
+// Calls single-owner `qs_f32_to_ord` from `qs_kernel.h` (shared with `SamplingTopkShardCore` in
+// `pr2_sampling_cores.qkh.hpp`, which owns large-vocab 64-bin shard top-k). Selects `+inf` first,
+// skips both `NaN` and `-inf` (matching SMP-05), and pads remaining slots with `-1` on exhaustion.
+struct RowBoundedTopKMapCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
@@ -356,8 +437,8 @@ struct RowTopKMapCore {
             for (qs_u32 j = tid; j < width; j += 256u) {
                 coord.col_idx = j;
                 const float cur = Binding::eval_in(b, p, coord);
-                if (qs_ext::qs_ext_is_nan(cur)) continue;
-                const qs_u32 ord = qs_ext::qs_ext_f32_to_ord(cur);
+                if (qs_ext::qs_ext_is_nan(cur) || qs_ext::qs_ext_is_neg_inf(cur)) continue;
+                const qs_u32 ord = qs_f32_to_ord(cur);
                 if (have_prev) {
                     const bool below_prev = (ord < prev_ord) || (ord == prev_ord && j > prev_idx);
                     if (!below_prev) continue;

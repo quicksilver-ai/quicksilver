@@ -58,25 +58,7 @@ QS_KERNEL qs_llm_greedy_argmax_bf16(
             best_i = v;
         }
     }
-    tg_val[tid] = best_v;
-    tg_idx[tid] = have ? best_i : 0xffffffffu;
-    QS_BARRIER_TG();
-
-    for (qs_u32 stride = 128u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) {
-            const qs_u32 i_other = tg_idx[tid + stride];
-            if (i_other != 0xffffffffu) {
-                const qs_u32 i_me = tg_idx[tid];
-                const float v_other = tg_val[tid + stride];
-                const float v_me = tg_val[tid];
-                if (i_me == 0xffffffffu || v_other > v_me || (v_other == v_me && i_other < i_me)) {
-                    tg_val[tid] = v_other;
-                    tg_idx[tid] = i_other;
-                }
-            }
-        }
-        QS_BARRIER_TG();
-    }
+    qs_greedy_argmax_reduce_tg256(have, best_v, best_i, tid, tg_val, tg_idx);
 
     if (tid == 0u) {
         out_ids[tgid] = (qs_i32)tg_idx[0];
@@ -109,25 +91,7 @@ QS_KERNEL qs_llm_greedy_argmax_f32(
             best_i = v;
         }
     }
-    tg_val[tid] = best_v;
-    tg_idx[tid] = have ? best_i : 0xffffffffu;
-    QS_BARRIER_TG();
-
-    for (qs_u32 stride = 128u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) {
-            const qs_u32 i_other = tg_idx[tid + stride];
-            if (i_other != 0xffffffffu) {
-                const qs_u32 i_me = tg_idx[tid];
-                const float v_other = tg_val[tid + stride];
-                const float v_me = tg_val[tid];
-                if (i_me == 0xffffffffu || v_other > v_me || (v_other == v_me && i_other < i_me)) {
-                    tg_val[tid] = v_other;
-                    tg_idx[tid] = i_other;
-                }
-            }
-        }
-        QS_BARRIER_TG();
-    }
+    qs_greedy_argmax_reduce_tg256(have, best_v, best_i, tid, tg_val, tg_idx);
 
     if (tid == 0u) {
         out_ids[tgid] = (qs_i32)tg_idx[0];
