@@ -76,10 +76,10 @@ make_monorepo "$R1"
 printf 'corrupt: [\n' > "$R1/packages/pkg-a/quickpack.yaml"
 rc1=0
 out1="$(cd "$R1" && "$QPK_BIN" publish --check 2>&1)" || rc1=$?
-if [ "$rc1" -eq 0 ] && printf '%s\n' "$out1" | grep -Fq "skip . (publish: false)" \
-   && printf '%s\n' "$out1" | grep -Fq "ok pkg-a@0.1.0 (packages/pkg-a)" \
-   && printf '%s\n' "$out1" | grep -Fq "ok pkg-b@0.2.0 (packages/backends/pkg-b)" \
-   && printf '%s\n' "$out1" | grep -Fq "2 package manifest(s) valid" \
+if [ "$rc1" -eq 0 ] && grep -Fq "skip . (publish: false)" <<< "$out1" \
+   && grep -Fq "ok pkg-a@0.1.0 (packages/pkg-a)" <<< "$out1" \
+   && grep -Fq "ok pkg-b@0.2.0 (packages/backends/pkg-b)" <<< "$out1" \
+   && grep -Fq "2 package manifest(s) valid" <<< "$out1" \
    && assert_zero_tags "T01 --check" "$R1"; then
   pass "T01 --check validates ODB HEAD (ignores working-tree tampering) and creates zero tags"
 else
@@ -94,12 +94,12 @@ out2="$(cd "$R1" && "$QPK_BIN" publish --apply 2>&1)" || rc2=$?
 rc2_obj=0
 tag_a_obj="$(git -C "$R1" cat-file -p refs/tags/pkg-a@0.1.0 2>&1)" || rc2_obj=$?
 if [ "$rc2" -eq 0 ] && [ "$rc2_obj" -eq 0 ] \
-   && printf '%s\n' "$out2" | grep -Fq "created annotated tag pkg-a@0.1.0 -> ${HEAD1}" \
-   && printf '%s\n' "$out2" | grep -Fq "created annotated tag pkg-b@0.2.0 -> ${HEAD1}" \
-   && printf '%s\n' "$out2" | grep -Fq "git push origin pkg-b@0.2.0 pkg-a@0.1.0" \
+   && grep -Fq "created annotated tag pkg-a@0.1.0 -> ${HEAD1}" <<< "$out2" \
+   && grep -Fq "created annotated tag pkg-b@0.2.0 -> ${HEAD1}" <<< "$out2" \
+   && grep -Fq "git push origin pkg-b@0.2.0 pkg-a@0.1.0" <<< "$out2" \
    && [ "$(git -C "$R1" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}' 2>/dev/null || true)" = "$HEAD1" ] \
    && [ "$(git -C "$R1" rev-parse 'refs/tags/pkg-b@0.2.0^{commit}' 2>/dev/null || true)" = "$HEAD1" ] \
-   && printf '%s\n' "$tag_a_obj" | grep -Eq '^tagger quickpack-release <quickpack-release> [0-9]+ [+-][0-9]{4}$'; then
+   && grep -Eq '^tagger quickpack-release <quickpack-release> [0-9]+ [+-][0-9]{4}$' <<< "$tag_a_obj"; then
   pass "T02 --apply creates annotated tags at HEAD with exact quickpack-release tagger fallback"
 else
   fail "T02 --apply" "rc=$rc2 rc_obj=$rc2_obj out=$out2 tag_a=$tag_a_obj"
@@ -107,8 +107,8 @@ fi
 
 rc3=0
 out3="$(cd "$R1" && "$QPK_BIN" publish --apply 2>&1)" || rc3=$?
-if [ "$rc3" -eq 0 ] && printf '%s\n' "$out3" | grep -Fq "skip pkg-a@0.1.0 (already points at HEAD)" \
-   && printf '%s\n' "$out3" | grep -Fq "nothing to push"; then
+if [ "$rc3" -eq 0 ] && grep -Fq "skip pkg-a@0.1.0 (already points at HEAD)" <<< "$out3" \
+   && grep -Fq "nothing to push" <<< "$out3"; then
   pass "T03 --apply is idempotent when tags already point at HEAD"
 else
   fail "T03 idempotency" "rc=$rc3 out=$out3"
@@ -120,7 +120,7 @@ git_f "$R1" add packages/pkg-a/quickpack.yaml
 git_f "$R1" commit -qm "second commit"
 rc4=0
 out4="$(cd "$R1" && "$QPK_BIN" publish --apply 2>&1)" || rc4=$?
-if [ "$rc4" -ne 0 ] && printf '%s\n' "$out4" | grep -Fq "already exists at ${HEAD1}" \
+if [ "$rc4" -ne 0 ] && grep -Fq "already exists at ${HEAD1}" <<< "$out4" \
    && [ "$(git -C "$R1" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$HEAD1" ]; then
   pass "T04 --apply refuses tag already pointing at an earlier commit and leaves it untouched"
 else
@@ -133,7 +133,7 @@ blob_oid="$(git -C "$R_BLOB" hash-object -w --stdin <<< 'not-a-commit')"
 git -C "$R_BLOB" update-ref refs/tags/pkg-a@0.1.0 "$blob_oid"
 rc4b=0
 out4b="$(cd "$R_BLOB" && "$QPK_BIN" publish --apply 2>&1)" || rc4b=$?
-if [ "$rc4b" -ne 0 ] && printf '%s\n' "$out4b" | grep -Fq "does not point to a commit" \
+if [ "$rc4b" -ne 0 ] && grep -Fq "does not point to a commit" <<< "$out4b" \
    && [ "$(git -C "$R_BLOB" rev-parse refs/tags/pkg-a@0.1.0)" = "$blob_oid" ] \
    && [ -z "$(git -C "$R_BLOB" tag -l 'pkg-b@0.2.0')" ]; then
   pass "T04b --apply refuses pre-existing non-commit tag and creates no other tags"
@@ -200,7 +200,7 @@ chmod 755 "$MIS_BIN/git"
 rc5b=0
 out5b="$(cd "$R_MISMATCH" && PATH="$MIS_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply 2>&1)" || rc5b=$?
 if [ "$rc5b" -ne 0 ] && [ -e "$MIS_FLAG" ] \
-   && printf '%s\n' "$out5b" | grep -Fq "does not point at validated commit" \
+   && grep -Fq "does not point at validated commit" <<< "$out5b" \
    && assert_zero_tags "T05b post-create verify mismatch rollback" "$R_MISMATCH"; then
   pass "T05b --apply refuses post-create tag SHA mismatch and deletes the created tag"
 else
@@ -223,7 +223,7 @@ YAML
 git_f "$R_VAL" add -A && git_f "$R_VAL" commit -qm "branch dep"
 rc6a=0
 out6a="$(cd "$R_VAL" && "$QPK_BIN" publish --apply 2>&1)" || rc6a=$?
-if [ "$rc6a" -ne 0 ] && printf '%s\n' "$out6a" | grep -Fq "UnpinnedDependency" && assert_zero_tags "T06a branch dep" "$R_VAL"; then
+if [ "$rc6a" -ne 0 ] && grep -Fq "UnpinnedDependency" <<< "$out6a" && assert_zero_tags "T06a branch dep" "$R_VAL"; then
   pass "T06a unpinned branch dependency refused with zero tags"
 else
   fail "T06a branch dep" "rc=$rc6a out=$out6a"
@@ -257,7 +257,7 @@ YAML
 git_f "$R_VAL" add -A && git_f "$R_VAL" commit -qm "root lock only"
 rc6b=0
 out6b="$(cd "$R_VAL" && "$QPK_BIN" publish --apply 2>&1)" || rc6b=$?
-if [ "$rc6b" -ne 0 ] && printf '%s\n' "$out6b" | grep -Fq "missing entry for required dependency" && assert_zero_tags "T06b root lock only" "$R_VAL"; then
+if [ "$rc6b" -ne 0 ] && grep -Fq "missing entry for required dependency" <<< "$out6b" && assert_zero_tags "T06b root lock only" "$R_VAL"; then
   pass "T06b package with only root lock refused with zero tags"
 else
   fail "T06b root lock only" "rc=$rc6b out=$out6b"
@@ -287,8 +287,8 @@ expect_validation_refused() {
   local rc_c=0 out_c="" rc_a=0 out_a=""
   out_c="$(cd "$repo" && "$QPK_BIN" publish --check 2>&1)" || rc_c=$?
   out_a="$(cd "$repo" && "$QPK_BIN" publish --apply 2>&1)" || rc_a=$?
-  if [ "$rc_c" -ne 0 ] && printf '%s\n' "$out_c" | grep -Fq "$needle" \
-     && [ "$rc_a" -ne 0 ] && printf '%s\n' "$out_a" | grep -Fq "$needle" \
+  if [ "$rc_c" -ne 0 ] && grep -Fq "$needle" <<< "$out_c" \
+     && [ "$rc_a" -ne 0 ] && grep -Fq "$needle" <<< "$out_a" \
      && assert_zero_tags "$label" "$repo"; then
     pass "$label"
   else
@@ -568,7 +568,7 @@ R_SUB="$TMP/subdir-refuse"
 make_monorepo "$R_SUB"
 rc_s1=0
 out_s1="$(cd "$R_SUB/packages/pkg-a" && "$QPK_BIN" publish --apply 2>&1)" || rc_s1=$?
-if [ "$rc_s1" -ne 0 ] && printf '%s\n' "$out_s1" | grep -Eiq "top of the git worktree|subdirectory" \
+if [ "$rc_s1" -ne 0 ] && grep -Eiq "top of the git worktree|subdirectory" <<< "$out_s1" \
    && assert_zero_tags "T08 subdir refused" "$R_SUB"; then
   pass "T08 design#1: qpk publish --apply from subdirectory refused with zero tags"
 else
@@ -583,8 +583,8 @@ rc_s2a=0
 out_s2a="$(cd "$R_DOTGIT/.git" && "$QPK_BIN" publish --apply 2>&1)" || rc_s2a=$?
 rc_s2b=0
 out_s2b="$(cd "$R_BARE" && "$QPK_BIN" publish --apply 2>&1)" || rc_s2b=$?
-if [ "$rc_s2a" -ne 0 ] && printf '%s\n' "$out_s2a" | grep -Fq "not inside a git worktree" \
-   && [ "$rc_s2b" -ne 0 ] && printf '%s\n' "$out_s2b" | grep -Fq "not inside a git worktree" \
+if [ "$rc_s2a" -ne 0 ] && grep -Fq "not inside a git worktree" <<< "$out_s2a" \
+   && [ "$rc_s2b" -ne 0 ] && grep -Fq "not inside a git worktree" <<< "$out_s2b" \
    && assert_zero_tags "T09 .git and bare refused" "$R_DOTGIT" "$R_BARE"; then
   pass "T09 design#2: qpk publish --apply inside .git and inside bare repo refused with zero tags"
 else
@@ -597,7 +597,7 @@ check_refused_qpk_args() {
   local label="$1"; shift
   local rc=0 out=""
   out="$(cd "$R_ARGS" && "$QPK_BIN" publish "$@" 2>&1)" || rc=$?
-  if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -Eiq "unknown option|expected exactly one mode flag" \
+  if [ "$rc" -ne 0 ] && grep -Eiq "unknown option|expected exactly one mode flag" <<< "$out" \
      && assert_zero_tags "$label" "$R_ARGS"; then
     pass "$label"
   else
@@ -627,10 +627,10 @@ rc_w1=0; out_w1="$(bash "$R_WARGS/scripts/tag-qpk-packages.sh" --root x 2>&1)" |
 rc_w2=0; out_w2="$(bash "$R_WARGS/scripts/tag-qpk-packages.sh" 2>&1)" || rc_w2=$?
 rc_w3=0; out_w3="$(bash "$R_WARGS/scripts/tag-qpk-packages.sh" --dry-run 2>&1)" || rc_w3=$?
 rc_w4=0; out_w4="$(bash "$R_WARGS/scripts/tag-qpk-packages.sh" --all --apply 2>&1)" || rc_w4=$?
-if [ "$rc_w1" -ne 0 ] && printf '%s\n' "$out_w1" | grep -Fq "usage:" \
-   && [ "$rc_w2" -ne 0 ] && printf '%s\n' "$out_w2" | grep -Fq "usage:" \
-   && [ "$rc_w3" -ne 0 ] && printf '%s\n' "$out_w3" | grep -Fq "usage:" \
-   && [ "$rc_w4" -ne 0 ] && printf '%s\n' "$out_w4" | grep -Fq "usage:" \
+if [ "$rc_w1" -ne 0 ] && grep -Fq "usage:" <<< "$out_w1" \
+   && [ "$rc_w2" -ne 0 ] && grep -Fq "usage:" <<< "$out_w2" \
+   && [ "$rc_w3" -ne 0 ] && grep -Fq "usage:" <<< "$out_w3" \
+   && [ "$rc_w4" -ne 0 ] && grep -Fq "usage:" <<< "$out_w4" \
    && assert_zero_tags "T10j wrapper deleted args" "$R_WARGS"; then
   pass "T10j design#3: wrapper refuses --root x, no argument, --dry-run, and --all --apply with zero tags"
 else
@@ -665,7 +665,7 @@ SH
 chmod 755 "$FAIL_LS_BIN/git"
 rc_s4=0
 out_s4="$(cd "$R_ROOTTAG" && PATH="$FAIL_LS_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply 2>&1)" || rc_s4=$?
-if [ "$rc_s4" -ne 0 ] && printf '%s\n' "$out_s4" | grep -Fq "root tag scope" \
+if [ "$rc_s4" -ne 0 ] && grep -Fq "root tag scope" <<< "$out_s4" \
    && assert_zero_tags "T11 root tag scope fail closed" "$R_ROOTTAG"; then
   pass "T11 design#4: root tag-name check git failure refuses run with zero tags (no unscoped v1.0.0)"
 else
@@ -702,7 +702,7 @@ fi
 rm -f "$R_WRAP/zig-out/bin/qpk"
 rc_wmiss=0
 out_wmiss="$(QPK="$QPK_BIN" PATH="$(dirname "$QPK_BIN"):$PATH" bash "$R_WRAP/scripts/tag-qpk-packages.sh" --check 2>&1)" || rc_wmiss=$?
-if [ "$rc_wmiss" -ne 0 ] && printf '%s\n' "$out_wmiss" | grep -Fq "zig build qpk"; then
+if [ "$rc_wmiss" -ne 0 ] && grep -Fq "zig build qpk" <<< "$out_wmiss"; then
   pass "T12b design#5: wrapper refuses when checkout zig-out/bin/qpk is missing"
 else
   fail "T12b wrapper missing qpk" "rc=$rc_wmiss out=$out_wmiss"
@@ -741,9 +741,9 @@ chmod 755 "$R_MONO_MIX/zig-out/bin/qpk"
 rc_mix=0
 out_mix="$(bash "$R_MONO_MIX/scripts/tag-qpk-packages.sh" --check 2>&1)" || rc_mix=$?
 if [ "$rc_mix" -ne 0 ] \
-   && printf '%s\n' "$out_mix" | grep -Fq "package 'demo-root' has publish: false (not publishable)" \
-   && printf '%s\n' "$out_mix" | grep -Fq "missing entry for required dependency 'dep1'" \
-   && printf '%s\n' "$out_mix" | grep -Fq "error: packages/pkg-a: qpk publish validation failed" \
+   && grep -Fq "package 'demo-root' has publish: false (not publishable)" <<< "$out_mix" \
+   && grep -Fq "missing entry for required dependency 'dep1'" <<< "$out_mix" \
+   && grep -Fq "error: packages/pkg-a: qpk publish validation failed" <<< "$out_mix" \
    && assert_zero_tags "T14 mixed monorepo --check" "$R_MONO_MIX"; then
   pass "T14 wrapper --check skips publish:false root and refuses unlocked package with exact reason"
 else

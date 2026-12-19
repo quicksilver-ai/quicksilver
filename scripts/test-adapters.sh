@@ -203,6 +203,7 @@ if ! "$external"; then
     git -C "$mirror" -c commit.gpgsign=false -c core.autocrlf=false commit -q -m "fixture: deterministic metal primitives mirror"
   )
   mirror_commit=$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$mirror" rev-parse HEAD)
+  # shellcheck disable=SC2030
   (
     export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
     external=true
@@ -516,6 +517,7 @@ test ! -e .quickpack/libs/rdna_only
 test -f .quickpack/libs/rdna_only/data
 
 # A project `licenses:` policy denies adaptation of an otherwise-permissive package.
+# shellcheck disable=SC2031
 if ! "$external"; then
   mkdir "$tmp/adapt-deny"
   cd "$tmp/adapt-deny"
@@ -541,6 +543,7 @@ fi
 
 # Only execute the reviewed, installed primitive when explicitly requested.
 if [[ ${RUN_METAL_GPU:-0} == 1 ]]; then
+  # shellcheck disable=SC2031
   if ! "$external" || [[ $1 != metal || $commit != "$mlx_sha" ]]; then
     echo "Metal execution requires --checkout metal at the reviewed pin" >&2
     exit 2

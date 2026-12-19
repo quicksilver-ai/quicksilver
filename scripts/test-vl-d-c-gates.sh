@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/ci/test-lib.sh
+source "$ROOT/scripts/ci/test-lib.sh"
 PRECOMPILE="$ROOT/scripts/precompile_metallibs.sh"
 READ_DEPFILE="$ROOT/scripts/read_depfile.zig"
 RTX="$ROOT/scripts/test-rtx-3090.sh"
@@ -166,7 +168,7 @@ if out=$(env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK
 else
   code=$?
 fi
-if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'broken.metal' \
+if [ "$code" -ne 0 ] && grep -q 'broken.metal' <<< "$out" \
    && [ ! -f "$out_dir/precompiled_metallibs.zig" ]; then
   pass "C06a broken shader fails precompile"
 else
@@ -180,8 +182,8 @@ if out=$(env -u QS_REQUIRE_METAL_AOT CI=true PATH="$min_bin" \
 else
   code=$?
 fi
-if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'INCOMPLETE' \
-   && printf '%s' "$out" | grep -q 'unverified'; then
+if [ "$code" -ne 0 ] && grep -q 'INCOMPLETE' <<< "$out" \
+   && grep -q 'unverified' <<< "$out"; then
   pass "C06b missing toolchain fails closed under CI=true"
 else
   fail "C06b missing toolchain fails closed under CI=true" "exit=$code out=$out"
@@ -194,8 +196,8 @@ if out=$(env -u CI QS_REQUIRE_METAL_AOT=1 PATH="$min_bin" \
 else
   code=$?
 fi
-if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'INCOMPLETE' \
-   && printf '%s' "$out" | grep -q 'unverified'; then
+if [ "$code" -ne 0 ] && grep -q 'INCOMPLETE' <<< "$out" \
+   && grep -q 'unverified' <<< "$out"; then
   pass "C06c missing toolchain fails closed under QS_REQUIRE_METAL_AOT=1"
 else
   fail "C06c missing toolchain fails closed under QS_REQUIRE_METAL_AOT=1" "exit=$code out=$out"
@@ -227,7 +229,7 @@ if out=$(env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK
 else
   code=$?
 fi
-if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'missing.metal' \
+if [ "$code" -ne 0 ] && grep -q 'missing.metal' <<< "$out" \
    && [ ! -f "$out_dir/precompiled_metallibs.zig" ]; then
   pass "C06e missing shader input fails precompile"
 else
@@ -320,7 +322,7 @@ if out=$(env -u QS_REQUIRE_METAL_AOT CI=1 PATH="$min_bin" \
 else
   code=$?
 fi
-if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'INCOMPLETE'; then
+if [ "$code" -ne 0 ] && grep -q 'INCOMPLETE' <<< "$out"; then
   pass "C06h CI=1 fails closed without Metal toolchain"
 else
   fail "C06h CI=1 fails closed without Metal toolchain" "exit=$code out=$out"
@@ -374,8 +376,8 @@ for order in ab ba; do
   else
     code=$?
   fi
-  if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'duplicate precompile inputs refused' \
-     && printf '%s' "$out" | grep -q 'basename' \
+  if [ "$code" -ne 0 ] && grep -q 'duplicate precompile inputs refused' <<< "$out" \
+     && grep -q 'basename' <<< "$out" \
      && [ ! -f "$out_dir/precompiled_metallibs.zig" ]; then
     pass "C06j-$order duplicate basename refused before compile (order $order)"
   else
@@ -393,8 +395,8 @@ if out=$(env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK
 else
   code=$?
 fi
-if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'duplicate precompile inputs refused' \
-   && printf '%s' "$out" | grep -q 'source sha256' \
+if [ "$code" -ne 0 ] && grep -q 'duplicate precompile inputs refused' <<< "$out" \
+   && grep -q 'source sha256' <<< "$out" \
    && [ ! -f "$out_dir/precompiled_metallibs.zig" ]; then
   pass "C06k duplicate content hash refused before compile"
 else
@@ -408,8 +410,8 @@ if out=$(env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK
 else
   code=$?
 fi
-if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'duplicate precompile inputs refused' \
-   && printf '%s' "$out" | grep -q 'canonical path' \
+if [ "$code" -ne 0 ] && grep -q 'duplicate precompile inputs refused' <<< "$out" \
+   && grep -q 'canonical path' <<< "$out" \
    && [ ! -f "$out_dir/precompiled_metallibs.zig" ]; then
   pass "C06l duplicate canonical path refused before compile"
 else
@@ -1247,8 +1249,8 @@ if out=$(env -u MLX_C_HEADERS -u CI -u QS_REQUIRE_METAL_AOT PATH="$c18_tools:/us
 else
   code=$?
 fi
-if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'INCOMPLETE' \
-   && printf '%s' "$out" | grep -q 'unverified' && [ ! -f "$log_a" ]; then
+if [ "$code" -ne 0 ] && grep -q 'INCOMPLETE' <<< "$out" \
+   && grep -q 'unverified' <<< "$out" && [ ! -f "$log_a" ]; then
   pass "C18a unset MLX_C_HEADERS fails closed with INCOMPLETE"
 else
   fail "C18a unset MLX_C_HEADERS fails closed with INCOMPLETE" "exit=$code out=$out"
@@ -1262,8 +1264,8 @@ if out=$(env -u CI -u QS_REQUIRE_METAL_AOT MLX_C_HEADERS="$TMP/no-such-mlx-c" PA
 else
   code=$?
 fi
-if [ "$code" -ne 0 ] && printf '%s' "$out" | grep -q 'INCOMPLETE' \
-   && printf '%s' "$out" | grep -q 'unverified' && [ ! -f "$log_b" ]; then
+if [ "$code" -ne 0 ] && grep -q 'INCOMPLETE' <<< "$out" \
+   && grep -q 'unverified' <<< "$out" && [ ! -f "$log_b" ]; then
   pass "C18b missing MLX_C_HEADERS directory fails closed with INCOMPLETE"
 else
   fail "C18b missing MLX_C_HEADERS directory fails closed with INCOMPLETE" "exit=$code out=$out"

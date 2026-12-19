@@ -634,9 +634,9 @@ if [ "$TOOLCHAIN_STATE" = "absent" ]; then
     j=0
     while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
         sidx="${JOB_SHADER[$j]}"
-        JOB_STATE[$j]="unverified"
-        JOB_REASON[$j]="Metal toolchain unavailable (${TOOLCHAIN_REASON})"
-        JOB_CONTENT_SHA[$j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
+        JOB_STATE[j]="unverified"
+        JOB_REASON[j]="Metal toolchain unavailable (${TOOLCHAIN_REASON})"
+        JOB_CONTENT_SHA[j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
         j=$((j + 1))
     done
     i=0
@@ -655,6 +655,7 @@ if [ "$TOOLCHAIN_STATE" = "absent" ]; then
     exit 0
 fi
 
+# shellcheck disable=SC2086
 if ! "$METAL_BIN" $METAL32_STD -MMD -MF "${TMP_DIR}/probe32.d" -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe32_md.air" >"$PROBE32_LOG" 2>&1 \
    || [ ! -s "${TMP_DIR}/probe32.d" ]; then
     echo "[quicksilver] ERROR: metal compiler does not support -MMD -MF dependency output; failing closed." >&2
@@ -690,6 +691,7 @@ if [ -n "$INSTALLED_DIR" ] && [ -d "$INSTALLED_DIR" ]; then
     fi
 fi
 
+# shellcheck disable=SC2086
 if "$METAL_BIN" $METAL32_STD -O2 -fmetal-math-mode=safe -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe_safe.air" >/dev/null 2>&1 \
    && "$METAL_BIN" $METAL32_STD -O2 -fmetal-math-mode=fast -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe_fast.air" >/dev/null 2>&1; then
     PRECISE_FLAG="-O2 -fmetal-math-mode=safe"
@@ -745,22 +747,22 @@ j=0
 while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
     sidx="${JOB_SHADER[$j]}"
     if [ "${S_REQUIRES4[$sidx]}" -eq 1 ] && [ "$HAS_METAL4" -ne 1 ]; then
-        JOB_STATE[$j]="unverified"
-        JOB_REASON[$j]="$NO_METAL4_REASON"
-        JOB_FLAGS[$j]=""
-        JOB_CONTENT_SHA[$j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
+        JOB_STATE[j]="unverified"
+        JOB_REASON[j]="$NO_METAL4_REASON"
+        JOB_FLAGS[j]=""
+        JOB_CONTENT_SHA[j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
     else
         if [ "${S_REQUIRES4[$sidx]}" -eq 1 ]; then
-            JOB_STD_FLAGS[$j]="$METAL4_STD"
-            JOB_LANG_VERS[$j]="$METAL4_LANG_VER"
+            JOB_STD_FLAGS[j]="$METAL4_STD"
+            JOB_LANG_VERS[j]="$METAL4_LANG_VER"
         else
-            JOB_STD_FLAGS[$j]="$METAL32_STD"
-            JOB_LANG_VERS[$j]="0"
+            JOB_STD_FLAGS[j]="$METAL32_STD"
+            JOB_LANG_VERS[j]="0"
         fi
         if [ "${JOB_MODES[$j]}" = "fast" ]; then
-            JOB_FLAGS[$j]="${JOB_STD_FLAGS[$j]} $FAST_FLAG"
+            JOB_FLAGS[j]="${JOB_STD_FLAGS[$j]} $FAST_FLAG"
         else
-            JOB_FLAGS[$j]="${JOB_STD_FLAGS[$j]} $PRECISE_FLAG"
+            JOB_FLAGS[j]="${JOB_STD_FLAGS[$j]} $PRECISE_FLAG"
         fi
     fi
     j=$((j + 1))
@@ -779,6 +781,7 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
         dep_path="${TMP_DIR}/job_${j}.d"
         rm -f "$air_path" "$tmp_lib" "$err_path" "$ok_path" "$dep_path"
         (
+            # shellcheck disable=SC2086
             if "$METAL_BIN" ${JOB_FLAGS[$j]} -I "$inc_dir" -MMD -MF "$dep_path" -c "$src" -o "$air_path" >"$err_path" 2>&1 \
                && [ -s "$dep_path" ] \
                && "$METALLIB_BIN" "$air_path" -o "$tmp_lib" >>"$err_path" 2>&1 \
@@ -814,16 +817,16 @@ while [ "$j" -lt "${#JOB_SHADER[@]}" ]; do
                 FAILED_SHADERS="${FAILED_SHADERS} ${JOB_NAMES[$j]}(${JOB_MODES[$j]})"
                 rm -f "$tmp_lib"
             else
-                JOB_INCLUDES[$j]="$md_incs"
-                JOB_CONTENT_SHA[$j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
+                JOB_INCLUDES[j]="$md_incs"
+                JOB_CONTENT_SHA[j]="$(compute_job_content_sha "$j" "$sidx" "${S_PATHS[$sidx]}")"
                 key="${JOB_CONTENT_SHA[$j]}_${JOB_MODES[$j]}"
                 lib_path="${OUT_DIR}/${key}.metallib"
                 make_atomic_temp "$lib_path"
                 lib_tmp="$LAST_TEMP"
                 cp -- "$tmp_lib" "$lib_tmp"
                 mv -f -- "$lib_tmp" "$lib_path"
-                JOB_STATE[$j]="compiled"
-                JOB_ARTIFACT_SHA[$j]="$(compute_sha256_hex "$lib_path")"
+                JOB_STATE[j]="compiled"
+                JOB_ARTIFACT_SHA[j]="$(compute_sha256_hex "$lib_path")"
             fi
         else
             NUM_FAILED=$((NUM_FAILED + 1))

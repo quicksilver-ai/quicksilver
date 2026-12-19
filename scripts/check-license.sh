@@ -2,6 +2,8 @@
 # The repository carries the Apache-2.0 license text and every package manifest declares it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/ci/test-lib.sh
+source "$PWD/scripts/ci/test-lib.sh"
 fail=0
 if [[ ! -f LICENSE ]] || ! grep -Fq 'Apache License' LICENSE || ! grep -Fq 'Version 2.0' LICENSE; then
   echo "Missing Apache-2.0 LICENSE at repository root" >&2
@@ -17,4 +19,4 @@ while IFS= read -r manifest; do
     fail=1
   fi
 done < <(find . -name quickpack.yaml -not -path './.git/*' -not -path './.quickpack/*' -not -path './zig-out/*' -not -path './.zig-cache/*' -not -path './zig-cache/*' | LC_ALL=C sort)
-exit "$fail"
+[ "$fail" -eq 0 ]

@@ -71,7 +71,7 @@ jobs:
           test "$(zig version)" = 0.17.1
           zig build quickpack-test
           zig build quickdevice-test
-          bash scripts/check-qpk-recovery.sh
+          scripts/ci/run-test scripts/check-qpk-recovery.sh
       - name: Rehearse binary and source installation
         run: |
           version=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
@@ -80,7 +80,7 @@ jobs:
           fi
           echo "QPK_VERSION=$version" >> "$GITHUB_ENV"
           scripts/package-qpk.sh ${{ matrix.target }}
-          scripts/test-qpk-installer.sh "$version" ${{ matrix.target }}
+          scripts/ci/run-test scripts/test-qpk-installer.sh "$version" ${{ matrix.target }}
       - name: Verify the packaged CLIs in an isolated project
         run: |
           mkdir -p "$RUNNER_TEMP/qpk-native-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -88,11 +88,11 @@ jobs:
           export QPK_ARCHIVE="$GITHUB_WORKSPACE/zig-out/packages/qpk-$QPK_VERSION-${{ matrix.target }}.tar.gz"
           tar -xzf "$QPK_ARCHIVE"
           export QPK="$PWD/qpk" QUICKDEVICE="$PWD/quickdevice"
-          bash "$GITHUB_WORKSPACE/scripts/test-qpk-acceptance.sh" "$GITHUB_WORKSPACE/acceptance-${{ matrix.target }}"
+          "$GITHUB_WORKSPACE/scripts/ci/run-test" "$GITHUB_WORKSPACE/scripts/test-qpk-acceptance.sh" "$GITHUB_WORKSPACE/acceptance-${{ matrix.target }}"
           cd "$GITHUB_WORKSPACE"
           mkdir -p zig-out/bin
           cp "$QPK" zig-out/bin/qpk
-          bash scripts/test-qpk-projects.sh
+          scripts/ci/run-test scripts/test-qpk-projects.sh
           python3 scripts/test-qpk-receipts.py "$QPK_ARCHIVE" "acceptance-${{ matrix.target }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

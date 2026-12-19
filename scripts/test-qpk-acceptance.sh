@@ -2,7 +2,9 @@
 # Q6 local acceptance. Pass a NEW evidence directory, or use the printed temp path.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-exec python3 -I - "$root" "$@" <<'PY'
+# shellcheck source=scripts/ci/test-lib.sh
+source "$root/scripts/ci/test-lib.sh"
+python3 -I - "$root" "$@" <<'PY'
 import datetime, hashlib, json, os, platform, re, shlex, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
