@@ -2524,6 +2524,96 @@ fn clearTrustedSet(allocator: std.mem.Allocator, set: *std.StringHashMapUnmanage
     set.* = .empty;
 }
 
+const ScanStoreTrust = struct {
+    lease: ?activation.ReaderLease = null,
+    lockfile: ?manifest.Lockfile = null,
+    trusted_files: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn deinit(self: *ScanStoreTrust, gpa: std.mem.Allocator) void {
+        clearTrustedSet(gpa, &self.trusted_files);
+        if (self.lockfile) |*lf| lf.deinit();
+        if (self.lease) |*sl| sl.deinit();
+    }
+};
+
+fn verifyStoreTrusted(
+    gpa: std.mem.Allocator,
+    store_root_path: []const u8,
+    lf: *const manifest.Lockfile,
+    trusted_files: *std.StringHashMapUnmanaged(void),
+) !void {
+    const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
+    try fetcher.verifyGenerationKinds(gpa, manifest.STORE_DIR, lf, &wired_kinds);
+    try fetcher.verifyRuntimeLibrariesTrusted(gpa, store_root_path, lf, trusted_files);
+}
+
+/// Single owner for `qpk scan` lockfile validation and verified-store native trust.
+/// Used identically for store-root (`qpk scan .quickpack`) and project-root (`qpk scan .`) targets:
+/// - A present but malformed, unreadable, or directory `quickpack.lock` always fails closed.
+/// - A missing `quickpack.lock` grants zero store trust and lets scanning continue.
+/// - Any store lease/read/verification failure (symlinked `.quickpack`, unreadable package file,
+///   hash mismatch, missing package, etc.) revokes store binary trust so the scanner still runs
+///   and reports all HIGH findings instead of aborting with zero findings.
+fn buildScanTrust(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    store_root_path: []const u8,
+) !ScanStoreTrust {
+    const resolution = @import("resolution.zig");
+
+    var out: ScanStoreTrust = .{};
+    errdefer out.deinit(gpa);
+
+    var store_accessible = true;
+    out.lease = fetcher.openReaderLease(gpa, io) catch |err| switch (err) {
+        error.PathEscape, error.AccessDenied => blk_l: {
+            std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
+            store_accessible = false;
+            break :blk_l null;
+        },
+        else => return err,
+    };
+
+    const lock_present = blk_lp: {
+        if (fsopen.statNoFollow(gpa, fsopen.CWD, manifest.LOCK_FILE)) |_| {
+            break :blk_lp true;
+        } else |err| switch (err) {
+            fsopen.Error.NotFound => {
+                if (store_accessible) {
+                    std.debug.print("qpk scan: store verification skipped (no lockfile); trusting no store binaries\n", .{});
+                }
+                break :blk_lp false;
+            },
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk_lp true,
+        }
+    };
+    if (!lock_present) return out;
+
+    out.lockfile = try resolution.loadReader(gpa, io, manifest.LOCK_FILE, "qpk scan", false, "");
+    if (!store_accessible) return out;
+
+    const lf = &out.lockfile.?;
+    if (lf.entries.items.len == 0) {
+        std.debug.print("qpk scan: store has no wired libraries\n", .{});
+        return out;
+    }
+
+    const verify_ok = blk_v: {
+        verifyStoreTrusted(gpa, store_root_path, lf, &out.trusted_files) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            clearTrustedSet(gpa, &out.trusted_files);
+            std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
+            break :blk_v false;
+        };
+        break :blk_v true;
+    };
+    if (verify_ok and out.trusted_files.count() == 0) {
+        std.debug.print("qpk scan: store has no wired libraries\n", .{});
+    }
+    return out;
+}
+
 fn cmdScan(gpa: std.mem.Allocator, io: std.Io, rest: []const []const u8) !void {
     const cwd_real = try fetcher.realpathAlloc(gpa, ".");
     defer gpa.free(cwd_real);
@@ -2564,79 +2654,20 @@ fn cmdScan(gpa: std.mem.Allocator, io: std.Io, rest: []const []const u8) !void {
     var total_medium: usize = 0;
     var had_error = false;
 
-    const resolution = @import("resolution.zig");
-    const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
-
     for (resolved_targets.items) |rt| {
         const is_project_root = proj.found and !rt.is_symlink and std.mem.eql(u8, rt.path, proj.root);
         const is_store_root = std.mem.eql(u8, rt.path, store_root_path);
         const mode: scanner.ScanMode = if (is_project_root) .project else .package;
-        const needs_lease = is_store_root or is_project_root;
+        const needs_trust = is_store_root or is_project_root;
 
-        var scan_lease: ?activation.ReaderLease = if (needs_lease)
-            try fetcher.openReaderLease(gpa, io)
+        var scan_trust: ScanStoreTrust = if (needs_trust)
+            try buildScanTrust(gpa, io, store_root_path)
         else
-            null;
-        defer if (scan_lease) |*sl| sl.deinit();
-
-        var trusted_files: std.StringHashMapUnmanaged(void) = .empty;
-        defer clearTrustedSet(gpa, &trusted_files);
-
-        var loaded_lf: ?manifest.Lockfile = null;
-        defer if (loaded_lf) |*lf| lf.deinit();
-
-        if (needs_lease) {
-            const lock_present = blk_lp: {
-                if (fsopen.statNoFollow(gpa, fsopen.CWD, manifest.LOCK_FILE)) |_| {
-                    break :blk_lp true;
-                } else |err| switch (err) {
-                    fsopen.Error.NotFound => {
-                        std.debug.print("qpk scan: store verification skipped (no lockfile); trusting no store binaries\n", .{});
-                        break :blk_lp false;
-                    },
-                    fsopen.Error.Io => return error.IoFailed,
-                    fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
-                        break :blk_lp false;
-                    },
-                }
-            };
-            if (lock_present) {
-                const lf_res = resolution.loadReader(gpa, io, manifest.LOCK_FILE, "qpk scan", false, "");
-                if (lf_res) |lf_val| {
-                    loaded_lf = lf_val;
-                    const lf = &loaded_lf.?;
-                    if (lf.entries.items.len == 0) {
-                        std.debug.print("qpk scan: store has no wired libraries\n", .{});
-                    } else {
-                        const verify_ok = blk_v: {
-                            fetcher.verifyGenerationKinds(gpa, manifest.STORE_DIR, lf, &wired_kinds) catch |err| {
-                                if (err == error.IoFailed or err == error.OutOfMemory) return err;
-                                std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
-                                break :blk_v false;
-                            };
-                            fetcher.verifyRuntimeLibrariesTrusted(gpa, store_root_path, lf, &trusted_files) catch |err| {
-                                if (err == error.IoFailed or err == error.OutOfMemory) return err;
-                                clearTrustedSet(gpa, &trusted_files);
-                                std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
-                                break :blk_v false;
-                            };
-                            break :blk_v true;
-                        };
-                        if (verify_ok and trusted_files.count() == 0) {
-                            std.debug.print("qpk scan: store has no wired libraries\n", .{});
-                        }
-                    }
-                } else |err| {
-                    if (is_store_root or err == error.IoFailed or err == error.OutOfMemory) return err;
-                    std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
-                }
-            }
-        }
+            .{};
+        defer scan_trust.deinit(gpa);
 
         const trust: scanner.NativeTrust = .{
-            .trusted_files = if (needs_lease and trusted_files.count() > 0) &trusted_files else null,
+            .trusted_files = if (needs_trust and scan_trust.trusted_files.count() > 0) &scan_trust.trusted_files else null,
             .project_root = if (is_project_root) proj.root else null,
         };
 
@@ -2664,7 +2695,7 @@ fn cmdScan(gpa: std.mem.Allocator, io: std.Io, rest: []const []const u8) !void {
         if (is_store_root) {
             var empty_lf = manifest.Lockfile.init(gpa);
             defer empty_lf.deinit();
-            const lf = if (loaded_lf) |*lf_ptr| lf_ptr else &empty_lf;
+            const lf = if (scan_trust.lockfile) |*lf_ptr| lf_ptr else &empty_lf;
             var st = store.Store.open(gpa, ".", .live) catch |err| switch (err) {
                 error.NotInstalled => {
                     if (lf.entries.items.len > 0) {
@@ -2721,16 +2752,22 @@ fn cmdScan(gpa: std.mem.Allocator, io: std.Io, rest: []const []const u8) !void {
                     total_high += 1;
                 }
             }
-        } else {
-            var lrep = try license.checkPackageLicenseAt(gpa, io, rt.path, true, policy_opt);
-            defer lrep.deinit();
-            if (lrep.blocked) {
-                std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
-                    lrep.block_path orelse rt.path,
-                    lrep.block_spdx orelse "UNKNOWN",
-                    lrep.block_reason orelse "disallowed license",
-                });
-                total_high += 1;
+        } else if (!rt.is_symlink) {
+            const is_dir = if (fsopen.statNoFollow(gpa, fsopen.CWD, rt.path)) |st|
+                st.kind == .directory
+            else |_|
+                false;
+            if (is_dir) {
+                var lrep = try license.checkPackageLicenseAt(gpa, io, rt.path, true, policy_opt);
+                defer lrep.deinit();
+                if (lrep.blocked) {
+                    std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
+                        lrep.block_path orelse rt.path,
+                        lrep.block_spdx orelse "UNKNOWN",
+                        lrep.block_reason orelse "disallowed license",
+                    });
+                    total_high += 1;
+                }
             }
         }
     }
