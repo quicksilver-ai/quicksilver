@@ -63,11 +63,25 @@ const QsMlxQmmParams = extern struct {
     tiles_n: i32 = 0,
 };
 
-pub const QmmTileMode = enum {
-    auto,
-    bm64,
-    bm128,
+/// Explicit activation and tile dispatch mode for `q4G64Mlx`.
+/// - `.bf16`: default production mode; never selects `qmm_int_nax`.
+/// - `.int8_auto` / `.int8_bm64` / `.int8_bm128`: explicit opt-in to `qmm_int_nax` (test-only).
+pub const QmmDispatchMode = enum {
+    bf16,
+    int8_auto,
+    int8_bm64,
+    int8_bm128,
+
+    pub fn int8Enabled(self: QmmDispatchMode) bool {
+        return self != .bf16;
+    }
 };
+
+/// Single owner of the default Q4-G64 activation dispatch mode (governing both dispatch and
+/// scratch sizing across `mlx_nax_qmm.zig` and `ops.zig`).
+/// Disabled by default (no environment knob) to match the FP activation contract until
+/// INT8 QMM numerical parity is proven.
+pub const DEFAULT_DISPATCH_MODE: QmmDispatchMode = .bf16;
 
 const QsMlxQmmSplitKAccumParams = extern struct {
     k_partitions: i32,
@@ -206,9 +220,9 @@ pub fn qmmNaxKPartitionsFor(cores: u32, M: u32, N: u32, K: u32) u32 {
     return split_k;
 }
 
-/// Detailed dispatch planner matching MLX `dispatch_qmm_t` (`quantized.cpp:2366-2448`)
-/// and `qmm_splitk_nax` (`quantized.cpp:1528-1533`) for `bits in {2, 4}, gs=64`.
-pub fn selectDispatchPlanDetails(
+/// Detailed dispatch planner for `bits in {2, 4}, gs=64` with explicit activation mode.
+/// `qmm_int_nax` is selected ONLY when `mode.int8Enabled()` is true.
+pub fn selectDispatchPlanDetailsWithMode(
     dev_class: DeviceClass,
     supports_nax: bool,
     cores: u32,
@@ -219,6 +233,7 @@ pub fn selectDispatchPlanDetails(
     N: u32,
     K: u32,
     bits: u32,
+    mode: QmmDispatchMode,
 ) DispatchPlanDetails {
     const vector_limit = getQmvBatchLimitFor(dev_class, supports_nax, K, N);
 
@@ -230,8 +245,8 @@ pub fn selectDispatchPlanDetails(
         return .{ .plan = .qmv_nax };
     }
 
-    // Branch 2: affine_qmm_t_int_nax (bits == 4, M >= 32, 2*tiles >= 3*cores)
-    if (useQmmIntNaxFor(supports_nax, cores, x_offset, M, N, K, bits)) {
+    // Branch 2: affine_qmm_t_int_nax (bits == 4, M >= 32, 2*tiles >= 3*cores) — opt-in only.
+    if (mode.int8Enabled() and useQmmIntNaxFor(supports_nax, cores, x_offset, M, N, K, bits)) {
         return .{
             .plan = .qmm_int_nax,
             .split_k = qmmIntNaxKPartitionsFor(cores, M, N, K),
@@ -276,6 +291,34 @@ pub fn selectDispatchPlanDetails(
     return .{ .plan = .qmv_general };
 }
 
+/// Detailed dispatch planner for default dispatch (`DEFAULT_DISPATCH_MODE`).
+pub fn selectDispatchPlanDetails(
+    dev_class: DeviceClass,
+    supports_nax: bool,
+    cores: u32,
+    x_offset: usize,
+    w_offset: usize,
+    s_offset: usize,
+    M: u32,
+    N: u32,
+    K: u32,
+    bits: u32,
+) DispatchPlanDetails {
+    return selectDispatchPlanDetailsWithMode(
+        dev_class,
+        supports_nax,
+        cores,
+        x_offset,
+        w_offset,
+        s_offset,
+        M,
+        N,
+        K,
+        bits,
+        DEFAULT_DISPATCH_MODE,
+    );
+}
+
 /// Pure dispatch planner matching MLX `dispatch_qmm_t` (`quantized.cpp:2366-2448`) for `bits in {2, 4}, gs=64`.
 pub fn selectDispatchPlan(
     dev_class: DeviceClass,
@@ -303,9 +346,9 @@ pub fn selectDispatchPlan(
     ).plan;
 }
 
-/// Pure scratch byte calculation (caller-allocated `SlabPool` / `Arena` tensor, 256B-aligned sub-slices).
-/// Returns `0` for single-stage kernels that require no scratch.
-pub fn scratchBytesNeededFor(
+/// Pure scratch byte calculation (caller-allocated `SlabPool` / `Arena` tensor, 256B-aligned sub-slices)
+/// for an explicit `QmmDispatchMode`. Returns `0` for single-stage kernels that require no scratch.
+pub fn scratchBytesNeededForWithMode(
     dev_class: DeviceClass,
     supports_nax: bool,
     cores: u32,
@@ -316,9 +359,10 @@ pub fn scratchBytesNeededFor(
     x_byte_offset: usize,
     w_byte_offset: usize,
     s_byte_offset: usize,
+    mode: QmmDispatchMode,
 ) usize {
     if (M == 0 or N == 0 or K == 0 or (bits != 2 and bits != 4)) return 0;
-    const d = selectDispatchPlanDetails(
+    const d = selectDispatchPlanDetailsWithMode(
         dev_class,
         supports_nax,
         cores,
@@ -329,6 +373,7 @@ pub fn scratchBytesNeededFor(
         N,
         K,
         bits,
+        mode,
     );
     const copy_x_bytes: usize = if (d.copy_x)
         types.alignUp(@as(usize, M) *| @as(usize, K) *| 2, 256)
@@ -354,7 +399,62 @@ pub fn scratchBytesNeededFor(
     };
 }
 
-/// Exact scratch bytes needed from caller's `SlabPool` / `Arena` for `q4G64Mlx` / `q2G64Mlx`.
+/// Pure scratch byte calculation for default BF16-activation dispatch.
+pub fn scratchBytesNeededFor(
+    dev_class: DeviceClass,
+    supports_nax: bool,
+    cores: u32,
+    M: u32,
+    N: u32,
+    K: u32,
+    bits: u32,
+    x_byte_offset: usize,
+    w_byte_offset: usize,
+    s_byte_offset: usize,
+) usize {
+    return scratchBytesNeededForWithMode(
+        dev_class,
+        supports_nax,
+        cores,
+        M,
+        N,
+        K,
+        bits,
+        x_byte_offset,
+        w_byte_offset,
+        s_byte_offset,
+        DEFAULT_DISPATCH_MODE,
+    );
+}
+
+/// Exact scratch bytes needed from caller's `SlabPool` / `Arena` for an explicit `QmmDispatchMode`.
+pub fn scratchBytesNeededWithMode(
+    dev: Device,
+    M: u32,
+    N: u32,
+    K: u32,
+    bits: u32,
+    x_byte_offset: usize,
+    w_byte_offset: usize,
+    s_byte_offset: usize,
+    mode: QmmDispatchMode,
+) usize {
+    return scratchBytesNeededForWithMode(
+        detectDeviceClass(dev),
+        dev.info.supportsNax(),
+        gpuCoreCount(dev),
+        M,
+        N,
+        K,
+        bits,
+        x_byte_offset,
+        w_byte_offset,
+        s_byte_offset,
+        mode,
+    );
+}
+
+/// Exact scratch bytes needed from caller's `SlabPool` / `Arena` for default BF16 `q4G64Mlx` / `q2G64Mlx`.
 /// Returns `0` when the selected MLX path is single-stage and requires no scratch buffer.
 pub fn scratchBytesNeeded(
     dev: Device,
@@ -366,10 +466,8 @@ pub fn scratchBytesNeeded(
     w_byte_offset: usize,
     s_byte_offset: usize,
 ) usize {
-    return scratchBytesNeededFor(
-        detectDeviceClass(dev),
-        dev.info.supportsNax(),
-        gpuCoreCount(dev),
+    return scratchBytesNeededWithMode(
+        dev,
         M,
         N,
         K,
@@ -377,6 +475,7 @@ pub fn scratchBytesNeeded(
         x_byte_offset,
         w_byte_offset,
         s_byte_offset,
+        DEFAULT_DISPATCH_MODE,
     );
 }
 
@@ -809,7 +908,7 @@ fn dispatchQ4IntNax(
     N: u32,
     K: u32,
     split_k: u32,
-    tile_mode: QmmTileMode,
+    mode: QmmDispatchMode,
 ) Error!void {
     const ticket = op_contract.mintUnmigratedOpTicket();
     const rows: usize = std.math.mul(usize, @as(usize, ceilDiv(M, 64)), 64) catch return Error.InvalidShape;
@@ -850,10 +949,11 @@ fn dispatchQ4IntNax(
         // 4.8-9.6 full waves on 80-core Ultra; keep BM=64 on narrow N=2048/2560 where 128-thread TGs
         // maintain 2x wave count and avoid tail-wave stalls (strictly 0-ULP bit-identical).
         const tiles_m128: u32 = ceilDiv(M, 128);
-        const use_bm128 = switch (tile_mode) {
-            .auto => (M >= 128) and (tiles_n >= 128),
-            .bm64 => false,
-            .bm128 => true,
+        const use_bm128 = switch (mode) {
+            .bf16 => unreachable,
+            .int8_auto => (M >= 128) and (tiles_n >= 128),
+            .int8_bm64 => false,
+            .int8_bm128 => true,
         };
         const tiles_m: u32 = if (use_bm128) tiles_m128 else ceilDiv(M, 64);
         const pso = try getPso(dev, cache, if (use_bm128) "qs_q4_g64_mlx_qmm_t_int_nax_bm128_bf16" else "qs_q4_g64_mlx_qmm_t_int_nax_bf16");
@@ -947,7 +1047,7 @@ fn dispatchMlxQmmCommon(
     N: u32,
     K: u32,
     scratch_opt: ?Tensor,
-    tile_mode: QmmTileMode,
+    mode: QmmDispatchMode,
     comptime bits: u32,
 ) Error!void {
     try validateQmmInputs(x, w_q, scales, biases, y, M, N, K, bits);
@@ -955,7 +1055,7 @@ fn dispatchMlxQmmCommon(
 
     const dev_class = detectDeviceClass(dev);
     const cores = gpuCoreCount(dev);
-    const details = selectDispatchPlanDetails(
+    const details = selectDispatchPlanDetailsWithMode(
         dev_class,
         dev.info.supportsNax(),
         cores,
@@ -966,9 +1066,10 @@ fn dispatchMlxQmmCommon(
         N,
         K,
         bits,
+        mode,
     );
 
-    const needed = scratchBytesNeededFor(
+    const needed = scratchBytesNeededForWithMode(
         dev_class,
         dev.info.supportsNax(),
         cores,
@@ -979,6 +1080,7 @@ fn dispatchMlxQmmCommon(
         x.byte_offset,
         w_q.byte_offset,
         scales.byte_offset,
+        mode,
     );
     if (needed > 0) {
         const scratch = scratch_opt orelse return Error.InvalidShape;
@@ -1014,7 +1116,7 @@ fn dispatchMlxQmmCommon(
         .qmm_int_nax => {
             if (bits == 4) {
                 const scratch = scratch_opt orelse return Error.InvalidShape;
-                return dispatchQ4IntNax(dev, cache, enc, x, w_q, scales, biases, y, scratch, M, N, K, details.split_k, tile_mode);
+                return dispatchQ4IntNax(dev, cache, enc, x, w_q, scales, biases, y, scratch, M, N, K, details.split_k, mode);
             }
             return dispatchQmmNaxStaged(dev, cache, enc, eff_x, w_q, scales, biases, y, M, N, K, bits);
         },
@@ -1043,9 +1145,9 @@ pub fn q4G64Mlx(
     N: u32,
     K: u32,
     scratch_opt: ?Tensor,
-    tile_mode: QmmTileMode,
+    mode: QmmDispatchMode,
 ) Error!void {
-    return dispatchMlxQmmCommon(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, tile_mode, 4);
+    return dispatchMlxQmmCommon(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, mode, 4);
 }
 
 /// Exact `MathOrder.mlx` Q2-G64 dispatcher for ALL `M >= 1` (`qmv_quad`, `qmv_general`,
@@ -1065,7 +1167,7 @@ pub fn q2G64Mlx(
     K: u32,
     scratch_opt: ?Tensor,
 ) Error!void {
-    return dispatchMlxQmmCommon(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, .auto, 2);
+    return dispatchMlxQmmCommon(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, .bf16, 2);
 }
 
 test "selectDispatchPlan matches MLX quantized.cpp on 80-core M5 Ultra" {
@@ -1087,18 +1189,24 @@ test "selectDispatchPlan matches MLX quantized.cpp on 80-core M5 Ultra" {
     try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 64, 2048, 10240, 4));
     try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 128, 2048, 10240, 4));
 
-    // Q4-G64 16K prefill M=2048 shapes (tiles=256 and 1024 >= 120) -> qmm_int_nax (split_k=1)!
-    try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2048, 512, 2048, 4));
+    // Q4-G64 16K prefill M=2048 shapes default to BF16-activation qmm_nax_staged (int8 off by default);
+    // explicit .int8_auto opts into qmm_int_nax (split_k=1).
+    try std.testing.expectEqual(DispatchPlan.qmm_nax_staged, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2048, 512, 2048, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlanDetailsWithMode(.ultra, true, 80, 0, 0, 0, 2048, 512, 2048, 4, .int8_auto).plan);
     try std.testing.expectEqual(@as(u32, 1), qmmIntNaxKPartitionsFor(80, 2048, 512, 2048));
-    try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2048, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_nax_staged, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2048, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlanDetailsWithMode(.ultra, true, 80, 0, 0, 0, 2048, 2048, 10240, 4, .int8_auto).plan);
     try std.testing.expectEqual(@as(u32, 1), qmmIntNaxKPartitionsFor(80, 2048, 2048, 10240));
 
-    // Q4-G64 M=256 N=2048 K=10240 (tiles=128 >= 120) -> qmm_int_nax with split_k=2!
-    try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 256, 2048, 10240, 4));
+    // Q4-G64 M=256 N=2048 K=10240 defaults to BF16 qmm_splitk_nax (split_k=2); explicit .int8_auto -> qmm_int_nax (split_k=2).
+    try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 256, 2048, 10240, 4));
+    try std.testing.expectEqual(@as(u32, 2), qmmNaxKPartitionsFor(80, 256, 2048, 10240));
+    try std.testing.expectEqual(DispatchPlan.qmm_int_nax, selectDispatchPlanDetailsWithMode(.ultra, true, 80, 0, 0, 0, 256, 2048, 10240, 4, .int8_auto).plan);
     try std.testing.expectEqual(@as(u32, 2), qmmIntNaxKPartitionsFor(80, 256, 2048, 10240));
 
-    // Q2-G64 on M=2048 (bits != 4 skips qmm_int_nax) -> qmm_nax_staged!
+    // Q2-G64 on M=2048 (bits != 4 skips qmm_int_nax even with .int8_auto) -> qmm_nax_staged!
     try std.testing.expectEqual(DispatchPlan.qmm_nax_staged, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2048, 2048, 10240, 2));
+    try std.testing.expectEqual(DispatchPlan.qmm_nax_staged, selectDispatchPlanDetailsWithMode(.ultra, true, 80, 0, 0, 0, 2048, 2048, 10240, 2, .int8_auto).plan);
 
     // Q2-G64 oracle shapes:
     //   M=1, N=4096, K=2048 -> qmv_fast
@@ -1122,9 +1230,23 @@ test "selectDispatchPlan matches MLX quantized.cpp on 80-core M5 Ultra" {
     try std.testing.expectEqual(@as(usize, 0), scratchBytesNeededFor(.ultra, true, 80, 1, 2048, 10240, 4, 0, 0, 0));
     try std.testing.expectEqual(@as(usize, 0), scratchBytesNeededFor(.ultra, true, 80, 8, 2048, 10240, 4, 0, 0, 0));
     try std.testing.expect(scratchBytesNeededFor(.ultra, true, 80, 26, 2048, 10240, 4, 0, 0, 0) >= 4 * 26 * 2048 * 4);
-    try std.testing.expect(scratchBytesNeededFor(.ultra, true, 80, 2048, 2048, 10240, 4, 0, 0, 0) > 0);
+    try std.testing.expectEqual(@as(usize, 0), scratchBytesNeededFor(.ultra, true, 80, 2048, 2048, 10240, 4, 0, 0, 0));
+    try std.testing.expect(scratchBytesNeededForWithMode(.ultra, true, 80, 2048, 2048, 10240, 4, 0, 0, 0, .int8_auto) > 0);
     // Unaligned x_byte_offset % 8 != 0 on split-K path adds aligned x copy bytes
     const aligned_sk = scratchBytesNeededFor(.ultra, true, 80, 26, 2048, 10240, 4, 0, 0, 0);
     const unaligned_sk = scratchBytesNeededFor(.ultra, true, 80, 26, 2048, 10240, 4, 2, 0, 0);
     try std.testing.expectEqual(aligned_sk + types.alignUp(26 * 10240 * 2, 256), unaligned_sk);
+}
+
+test "selectDispatchPlan defaults Q4-G64 M>=32 served shapes to BF16 path (int8 off by default)" {
+    // Served Q4-G64 prefill and drafter shapes (M >= 32, 2*tiles >= 3*cores) must route to the
+    // BF16-activation qmm_nax_staged path by default (never qmm_int_nax) with zero scratch bytes
+    // when aligned, matching the server FP pin ("off until the contract proves it").
+    try std.testing.expectEqual(DispatchPlan.qmm_nax_staged, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2048, 512, 2048, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_nax_staged, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 2048, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_splitk_nax, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 256, 2048, 10240, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_nax_staged, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 128, 12288, 2048, 4));
+    try std.testing.expectEqual(DispatchPlan.qmm_nax_staged, selectDispatchPlan(.ultra, true, 80, 0, 0, 0, 520, 1024, 512, 4));
+    try std.testing.expectEqual(@as(usize, 0), scratchBytesNeededFor(.ultra, true, 80, 2048, 2048, 10240, 4, 0, 0, 0));
+    try std.testing.expectEqual(@as(usize, 0), scratchBytesNeededFor(.ultra, true, 80, 128, 12288, 2048, 4, 0, 0, 0));
 }

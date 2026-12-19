@@ -2848,7 +2848,7 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
     const scales = try arena.allocTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
     const biases = try arena.allocTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
     const y = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-    const scratch_bytes = qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset);
+    const scratch_bytes = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset, .int8_auto);
     const scratch = try arena.allocTensor(&.{@intCast(@max(scratch_bytes, 4096))}, .uint8);
 
     var rng: u64 = 0x55AA_1234_9876_CAFE;
@@ -2876,11 +2876,77 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y, M, N, K, scratch, .auto);
+    try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y, M, N, K, scratch, .int8_auto);
     enc.end();
     _ = try cb.commitAndWait();
 
     // Boundary check: row 0 x col 0 = 512 * (127 * 15) = 975,360 (exact, zero INT32 saturation/truncation).
+    try std.testing.expectEqual(qs.f32ToBf16(975_360.0), y.hostSlice(u16).?[0]);
+
+    // Default served path (`ops.q4G64GemmWithScratch` / `q4G64Mlx(..., .bf16)`) on the same
+    // M=520, N=1024, K=512 shape must select BF16-activation `qs_q4_g64_mlx_qmm_t_nax_staged_bf16`
+    // and never compile `qmm_int_nax` kernels.
+    var served_cache = qs.PipelineCache.init(std.testing.allocator);
+    defer served_cache.deinit();
+    const staged_key = qs.PipelineCache.hashStaticKey(
+        ctx.dev.vt.kind,
+        .msl,
+        qs.mlx_nax_qmm.SOURCE,
+        "qs_q4_g64_mlx_qmm_t_nax_staged_bf16",
+        .precise,
+    );
+    const int8_key = qs.PipelineCache.hashStaticKey(
+        ctx.dev.vt.kind,
+        .msl,
+        qs.mlx_nax_qmm.SOURCE,
+        "qs_q4_g64_mlx_qmm_t_int_nax_bf16",
+        .precise,
+    );
+    const int8_q_key = qs.PipelineCache.hashStaticKey(
+        ctx.dev.vt.kind,
+        .msl,
+        qs.mlx_nax_qmm.SOURCE,
+        "qs_q4_g64_mlx_quantize_rows_bf16",
+        .precise,
+    );
+    qs.types.setMathOrder(.mlx);
+    defer qs.types.setMathOrder(null);
+    try std.testing.expectEqual(@as(usize, 0), qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset));
+    var cb_bf16 = try ctx.beginCommandBuffer(true);
+    var enc_bf16 = try cb_bf16.beginCompute();
+    try qs.ops.q4G64GemmWithScratch(ctx.dev, &served_cache, &enc_bf16, x, w_q, scales, biases, y, null);
+    enc_bf16.end();
+    _ = try cb_bf16.commitAndWait();
+    try std.testing.expect(served_cache.map.contains(staged_key));
+    try std.testing.expect(!served_cache.map.contains(int8_key));
+    try std.testing.expect(!served_cache.map.contains(int8_q_key));
+    try std.testing.expectEqual(qs.f32ToBf16(975_360.0), y.hostSlice(u16).?[0]);
+
+    // Same guarantee under `.fast_lossless` (`ops.q4G64GemmWithScratch` fast path).
+    var fast_cache = qs.PipelineCache.init(std.testing.allocator);
+    defer fast_cache.deinit();
+    const staged_fast_key = qs.PipelineCache.hashStaticKey(
+        ctx.dev.vt.kind,
+        .msl,
+        qs.mlx_nax_qmm.SOURCE,
+        "qs_q4_g64_mlx_qmm_t_nax_staged_bf16",
+        .fast,
+    );
+    const int8_fast_key = qs.PipelineCache.hashStaticKey(
+        ctx.dev.vt.kind,
+        .msl,
+        qs.mlx_nax_qmm.SOURCE,
+        "qs_q4_g64_mlx_qmm_t_int_nax_bf16",
+        .fast,
+    );
+    qs.types.setMathOrder(.fast_lossless);
+    var cb_fast = try ctx.beginCommandBuffer(true);
+    var enc_fast = try cb_fast.beginCompute();
+    try qs.ops.q4G64GemmWithScratch(ctx.dev, &fast_cache, &enc_fast, x, w_q, scales, biases, y, null);
+    enc_fast.end();
+    _ = try cb_fast.commitAndWait();
+    try std.testing.expect(fast_cache.map.contains(staged_fast_key));
+    try std.testing.expect(!fast_cache.map.contains(int8_fast_key));
     try std.testing.expectEqual(qs.f32ToBf16(975_360.0), y.hostSlice(u16).?[0]);
 }
 
@@ -3449,13 +3515,13 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
             @memset(y64.hostSlice(u16).?, 0x1234);
             @memset(y128.hostSlice(u16).?, 0x5678);
             @memset(y_auto.hostSlice(u16).?, 0x9abc);
-            const sb = qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset);
+            const sb = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset, .int8_auto);
             const scratch = try arena.allocTensor(&.{@intCast(@max(sb, 4096))}, .uint8);
 
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &bm64_cache, &enc, x, w_q, scales, biases, y64, M, N, K, scratch, .bm64);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &bm64_cache, &enc, x, w_q, scales, biases, y64, M, N, K, scratch, .int8_bm64);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -3465,7 +3531,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
                 const cache128 = if (M < 128) &bm128_lo_cache else &bm128_cache;
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, cache128, &enc, x, w_q, scales, biases, y128, M, N, K, scratch, .bm128);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, cache128, &enc, x, w_q, scales, biases, y128, M, N, K, scratch, .int8_bm128);
                 enc.end();
                 _ = try cb.commitAndWait();
                 try std.testing.expect(cache128.map.contains(bm128_key));
@@ -3475,7 +3541,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
                 const auto_cache = if (M >= 128) &auto_hi_cache else &auto_lo_cache;
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, auto_cache, &enc, x, w_q, scales, biases, y_auto, M, N, K, scratch, .auto);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, auto_cache, &enc, x, w_q, scales, biases, y_auto, M, N, K, scratch, .int8_auto);
                 enc.end();
                 _ = try cb.commitAndWait();
                 if (M >= 128) {
@@ -3540,7 +3606,7 @@ test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determini
 
     defer qs.types.setMathOrder(null);
 
-    // 1. Q4-G64 INT8 NAX QMM (`BM=128`, M=128, N=8192, K=256)
+    // 1. Q4-G64 NAX QMM (`qmm_nax_staged`, M=128, N=8192, K=256)
     const M: u32 = 128;
     const N: u32 = 8192;
     const K: u32 = 256;
