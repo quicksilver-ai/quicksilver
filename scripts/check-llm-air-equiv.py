@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from __future__ import annotations
 # SPDX-License-Identifier: Apache-2.0
 """Verify Metal AIR + host launch-geometry + runtime compile-option equivalence for `quickgroup-llm`.
 
@@ -129,8 +130,77 @@ def extract_function_ir(ll_text: str, fn_name: str) -> str:
     return ll_text[start : end + 3]
 
 
-def normalize_air(fn_ir: str) -> list[str]:
-    """Apply ONLY the two approved normalizations (+ TU-local #attr/!md numeric IDs)."""
+def parse_attribute_groups(ll_text: str) -> dict[str, str]:
+    """Map numeric LLVM attribute group IDs ('0', '1', ...) to their exact `{ ... }` contents."""
+    attrs: dict[str, str] = {}
+    for m in re.finditer(r"^attributes #(\d+)\s*=\s*(\{.*\})\s*$", ll_text, re.M):
+        attrs[m.group(1)] = re.sub(r"\s+", " ", m.group(2).strip())
+    return attrs
+
+
+def parse_metadata_nodes(ll_text: str) -> dict[str, str]:
+    """Map numeric LLVM metadata IDs ('0', '1', ...) to their raw RHS definitions."""
+    mds: dict[str, str] = {}
+    for m in re.finditer(r"^!(\d+)\s*=\s*(.*)$", ll_text, re.M):
+        mds[m.group(1)] = m.group(2).strip()
+    return mds
+
+
+def expand_md(md_id: str, mds: dict[str, str], seen: set[str] | None = None) -> str:
+    """Recursively expand a metadata node, replacing numeric IDs with their exact contents."""
+    if seen is None:
+        seen = set()
+    if md_id in seen or md_id not in mds:
+        return f"!{md_id}"
+    next_seen = seen | {md_id}
+    rhs = mds[md_id]
+    rhs = re.sub(r"^distinct\s+", "", rhs)
+    return re.sub(r"!(\d+)", lambda m: expand_md(m.group(1), mds, next_seen), rhs)
+
+
+def extract_air_kernel_metadata(ll_text: str, fn_name: str) -> list[str]:
+    """Extract and canonicalize the module-level `!air.kernel` descriptor subtree for `@fn_name`."""
+    mds = parse_metadata_nodes(ll_text)
+    km = re.search(r"^!air\.kernel\s*=\s*!\{([^}]*)\}\s*$", ll_text, re.M)
+    if not km:
+        raise KeyError("!air.kernel metadata root not found in compiled AIR")
+    target_token = f"@{fn_name},"
+    kernel_md_id = None
+    for mid in re.findall(r"!(\d+)", km.group(1)):
+        if target_token in mds.get(mid, ""):
+            kernel_md_id = mid
+            break
+    if kernel_md_id is None:
+        raise KeyError(f"!air.kernel entry for @{fn_name} not found in compiled AIR")
+
+    # Entry format: !{void (...)* @fn_name, !kernel_attrs, !arg_list}
+    entry_rhs = mds[kernel_md_id]
+    child_ids = re.findall(r"!(\d+)", entry_rhs)
+    if len(child_ids) < 2:
+        raise KeyError(f"malformed !air.kernel entry for @{fn_name}: {entry_rhs}")
+    kattrs_id, args_id = child_ids[-2], child_ids[-1]
+
+    def normalize_md_line(s: str) -> str:
+        # Approved normalization #1: fold `qs_bf16` 2-byte struct wrapper to `bfloat`.
+        s = s.replace('!"qs_bf16"', '!"bfloat"')
+        # Ignore debug reflection parameter spelling (`air.arg_name`) while keeping
+        # address space, access (`air.read` vs `air.read_write`), location index,
+        # arg_type_size, arg_type_align_size, buffer_size, struct_type_info, and
+        # system-value semantics exact.
+        s = re.sub(r'(!"air\.arg_name",\s*!)"[^"]*"', r'\1"<ARG>"', s)
+        return s
+
+    out = [f"air.kernel.attrs: {normalize_md_line(expand_md(kattrs_id, mds))}"]
+    args_rhs = mds.get(args_id, "")
+    arg_ids = re.findall(r"!(\d+)", args_rhs)
+    for idx, aid in enumerate(arg_ids):
+        out.append(f"air.kernel.arg[{idx}]: {normalize_md_line(expand_md(aid, mds))}")
+    return out
+
+
+def normalize_air(fn_ir: str, ll_text: str) -> list[str]:
+    """Apply ONLY the two approved normalizations while resolving attribute-group contents."""
+    attr_map = parse_attribute_groups(ll_text)
     out: list[str] = []
     for raw_line in fn_ir.splitlines():
         line = raw_line
@@ -146,16 +216,25 @@ def normalize_air(fn_ir: str) -> list[str]:
         line = line.replace("!tbaa.struct ", "!tbaa ")
         # 2. Ignore nuw/nsw flags on integer arithmetic.
         line = re.sub(r"\b(add|sub|mul|shl)\s+(?:nuw\s+nsw|nsw\s+nuw|nuw|nsw)\b", r"\1", line)
-        # TU-local attribute group & metadata numeric IDs (file-order dependent across TUs).
-        line = re.sub(r"#[0-9]+", "#ATTR", line)
+        # Resolve attribute-group numeric IDs to their exact `{ ... }` contents.
+        line = re.sub(
+            r"#([0-9]+)",
+            lambda m: f"#ATTR{attr_map.get(m.group(1), '{MISSING:' + m.group(1) + '}')}",
+            line,
+        )
+        # TU-local per-instruction metadata numeric IDs (file-order dependent across TUs).
         line = re.sub(r"![0-9]+", "!MD", line)
         out.append(line)
     return out
 
 
 def compare_kernel(baseline_ll: str, candidate_ll: str, fn_name: str) -> tuple[bool, list[str], int, int]:
-    base_ir = normalize_air(extract_function_ir(baseline_ll, fn_name))
-    cand_ir = normalize_air(extract_function_ir(candidate_ll, fn_name))
+    base_body = normalize_air(extract_function_ir(baseline_ll, fn_name), baseline_ll)
+    cand_body = normalize_air(extract_function_ir(candidate_ll, fn_name), candidate_ll)
+    base_meta = extract_air_kernel_metadata(baseline_ll, fn_name)
+    cand_meta = extract_air_kernel_metadata(candidate_ll, fn_name)
+    base_ir = base_meta + base_body
+    cand_ir = cand_meta + cand_body
     diff = list(
         difflib.unified_diff(
             base_ir,
@@ -166,7 +245,7 @@ def compare_kernel(baseline_ll: str, candidate_ll: str, fn_name: str) -> tuple[b
             n=2,
         )
     )
-    return (len(diff) == 0, diff, len(base_ir), len(cand_ir))
+    return (len(diff) == 0, diff, len(base_body), len(cand_body))
 
 
 def extract_zig_fn_body(zig_src: str, fn_name: str) -> str:
@@ -306,14 +385,26 @@ kernel void neg_test_fn(
     out[tid] = metal::fma(a[tid], b[tid], 2.0f);
 }
 """
+    mut_drop_const_src = """#include <metal_stdlib>
+using namespace metal;
+kernel void neg_test_fn(
+    device float* a [[buffer(0)]],
+    const device float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]) {
+    out[tid] = metal::fma(a[tid], b[tid], 1.0f);
+}
+"""
     base_ll = compile_to_air_ll(base_src, tmpdir, "neg_base")
     fma_ll = compile_to_air_ll(mut_fma_src, tmpdir, "neg_fma")
     attr_ll = compile_to_air_ll(mut_attr_src, tmpdir, "neg_attr")
     main_adv_ll = compile_to_air_ll(main_advanced_src, tmpdir, "neg_main_adv")
+    drop_const_ll = compile_to_air_ll(mut_drop_const_src, tmpdir, "neg_drop_const")
 
     ok_fma, _, _, _ = compare_kernel(base_ll, fma_ll, "neg_test_fn")
     ok_attr, _, _, _ = compare_kernel(base_ll, attr_ll, "neg_test_fn")
     ok_stale_revert, _, _, _ = compare_kernel(main_adv_ll, base_ll, "neg_test_fn")
+    ok_drop_const, _, _, _ = compare_kernel(base_ll, drop_const_ll, "neg_test_fn")
     if ok_fma:
         print("[FAIL] negative fixture (fma -> mul+add) unexpectedly PASSED", file=sys.stderr)
         return False
@@ -322,6 +413,9 @@ kernel void neg_test_fn(
         return False
     if ok_stale_revert:
         print("[FAIL] negative fixture (stale-base revert after main change) unexpectedly PASSED", file=sys.stderr)
+        return False
+    if ok_drop_const:
+        print("[FAIL] negative fixture (drop const on input buffer: read -> read_write) unexpectedly PASSED", file=sys.stderr)
         return False
     host_a = "fn dispatchNeg() void { const b = .{ .math_mode = .precise }; try enc.setTensorReadOnly(a, 0); try enc.setValue(P, &p, 1); try enc.launchThreads(ticket, .{ n, 1, 1 }, .{ 256, 1, 1 }); }"
     host_b = "fn dispatchNeg() void { const b = .{ .math_mode = .precise }; try enc.setTensorReadOnly(a, 0); try enc.setValue(P, &p, 1); try enc.launchThreadgroups(ticket, .{ g, 1, 1 }, .{ 256, 1, 1 }); }"
@@ -335,6 +429,7 @@ kernel void neg_test_fn(
     print("[PASS] negative fixture: fma -> mul+add rejected")
     print("[PASS] negative fixture: unused system-value attribute rejected")
     print("[PASS] negative fixture: stale-base revert against advanced main rejected")
+    print("[PASS] negative fixture: drop const on input buffer (air.read -> air.read_write) rejected")
     print("[PASS] negative fixture: launch kind/grid mismatch rejected")
     print("[PASS] negative fixture: runtime compile-option math_mode mismatch rejected")
     return True
@@ -440,7 +535,7 @@ def main() -> int:
                     continue
 
             if ok:
-                print(f"[PASS] {unit}:{fn_name} (AIR identical metal3.2+metal4.0, {n_base} IR lines{extra_info})")
+                print(f"[PASS] {unit}:{fn_name} (AIR+attrs+!air.kernel identical metal3.2+metal4.0, {n_base} IR lines{extra_info})")
             else:
                 all_ok = False
                 print(f"[FAIL] {unit}:{fn_name} (baseline={n_base}, candidate={n_cand}, diff={len(diff)} lines)")
