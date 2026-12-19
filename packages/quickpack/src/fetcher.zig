@@ -683,13 +683,7 @@ pub fn validateSubdirContained(
 /// Runs the paranoid static supply-chain security scanner in package mode (skips nothing)
 /// over `target_path` and fails closed on any HIGH finding.
 pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: []const u8) FetchError!void {
-    return scanPackage(allocator, target_path, dep_name, null, .package);
-}
-
-/// Runs the paranoid scanner in project-root mode (skips only real root `.git` storage while
-/// scanning hooks/config; used by `runtime.zig`, which keeps its `.git` on purpose).
-pub fn runParanoidScanProject(allocator: Allocator, target_path: []const u8, dep_name: []const u8) FetchError!void {
-    return scanPackage(allocator, target_path, dep_name, null, .project);
+    return scanPackage(allocator, target_path, dep_name, null);
 }
 
 // A native entrypoint is expected only after its approved build. All
@@ -699,9 +693,8 @@ fn scanPackage(
     target_path: []const u8,
     dep_name: []const u8,
     built_library: ?[]const u8,
-    mode: scanner.ScanMode,
 ) FetchError!void {
-    var rep = scanner.scanPath(allocator, target_path, mode) catch |err| switch (err) {
+    var rep = scanner.scanPath(allocator, target_path, .package) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         else => return FetchError.SecurityScanFailed,
     };
@@ -2057,7 +2050,7 @@ pub fn installDepWithOptions(
                 }
             }
         }
-        try scanPackage(allocator, install_rel, dep.name, built_library, .package);
+        try scanPackage(allocator, install_rel, dep.name, built_library);
     }
     // Standalone API callers have no transaction to publish the runtime copies.
     if (!options.defer_wiring) {
