@@ -13,7 +13,12 @@ static mlx_stream s;
 static mlx_array none, y;
 
 #include "constants.inc"
-typedef struct { const char *id; mlx_dtype dt; int set; int rank; int dims[6]; int seeds[4]; int param; } row;
+typedef struct { const char *id; mlx_dtype dt; int rank; int dims[6]; int param; } row;
+static int dim(const row *r,int j) {
+    if(j>=r->rank) { fprintf(stderr,"%s: D(%d) is past rank %d\n",r->id,j,r->rank); exit(5); }
+    return r->dims[j];
+}
+#define D(j) dim(r,j)
 
 // Inputs are host bits, so no provider op builds one. `ramp`: ((i*seed+7)%61+1)/32, in [0.03, 1.9].
 static float ramp_value(int i,int seed) { return (((int64_t)i*seed+7)%61+1)/32.f; }
@@ -43,7 +48,7 @@ static uint64_t splitmix64(uint64_t x) {
 static uint64_t host_bits(mlx_dtype dt,int set,int seed,size_t i,int k) {
     if(set==SET_RAMP) {
         float v=ramp_value((int)i,seed);
-        return dt==MLX_BOOL?v!=0:dtype_float[dt]?float_bits(dt,v):(uint64_t)(int64_t)v;
+        return dtype_float[dt]?float_bits(dt,v):(uint64_t)(int64_t)v;
     }
     if(set==SET_EDGE) {
         size_t e=i;
@@ -64,6 +69,7 @@ static void host_bit_checks(void) {
     for(size_t i=0;i<64;i++) {
         assert(host_bits(MLX_BOOL,SET_NONZERO,101,i,1)==1 && host_bits(MLX_INT8,SET_NONZERO,101,i,1)!=0);
         assert(host_bits(MLX_INT8,SET_NONZERO,101,i,1)!=0xff && host_bits(MLX_UINT64,SET_NONZERO,101,i,1)!=0);
+        assert(host_bits(MLX_BOOL,SET_RAMP,29,i,0)==((i*29+7)%61>=31));
     }
     static const struct { uint32_t f32; uint16_t bf16,f16; } v[]={
         {0x3f800000,0x3f80,0x3c00}, {0xbf800000,0xbf80,0xbc00}, {0x80000000,0x8000,0x8000},
@@ -83,31 +89,49 @@ static void host_bit_checks(void) {
         assert(bf16_bits(f)==v[i].bf16 && h==v[i].f16);
     }
 }
-static mlx_array make_set(mlx_dtype dt,const int *dims,int rank,int set,int seed,int k) {
+// INPUT <pos> <role> <kind> <set> <digit> <dtype> <shape> <seed>. The array is read before any
+// printing, because its traced accessors print lines too.
+static void note(int pos,const char *role,const char *kind,int set,int digit,int seed,mlx_array a,bool dtype) {
+    const char *name=dtype?dtype_names[mlx_array_dtype(a)]:"-";
+    char shape[96]="scalar",number[16];
+    size_t rank=mlx_array_ndim(a);
+    for(size_t i=0;i<rank;i++) {
+        snprintf(number,sizeof number,"%d",mlx_array_dim(a,(int)i));
+        if(!i) shape[0]=0; else strcat(shape,"x");
+        strcat(shape,number);
+    }
+    fprintf(stderr,"INPUT %d %s %s %s",pos,role,kind,set<0?"-":set_names[set]);
+    if(digit<0) fputs(" -",stderr); else fprintf(stderr," %d",digit);
+    fprintf(stderr," %s %s",name,shape);
+    if(seed<0) fputs(" -\n",stderr); else fprintf(stderr," %d\n",seed);
+}
+static mlx_array table_op(int pos,const char *role,mlx_dtype dt,int rank,const int *dims,int set,int seed,int digit) {
     if(dt==MLX_FLOAT64 || dt==MLX_COMPLEX64) { fprintf(stderr,"no host bits for dtype %d\n",dt); exit(3); }
     size_t n=1,size=dtype_bytes[dt];
     for(int i=0;i<rank;i++) n*=dims[i];
     unsigned char *data=malloc(n*size);
     for(size_t i=0;i<n;i++) {
-        uint64_t bits=host_bits(dt,set,seed,i,k);
+        uint64_t bits=host_bits(dt,set,seed,i,digit);
         memcpy(data+i*size,&bits,size); // little-endian: the low bytes are the value
     }
     mlx_array x=mlx_array_new_data(data,dims,rank,dt);
     free(data);
+    note(pos,role,"table",set,digit,seed,x,true);
     return x;
 }
-static mlx_array make(mlx_dtype dt,const int *dims,int rank,int seed) { return make_set(dt,dims,rank,SET_RAMP,seed,0); }
-#define RAMP(dt,seed,...) make(dt,(int[]){__VA_ARGS__},sizeof((int[]){__VA_ARGS__})/sizeof(int),seed)
-// Every table input prints an INPUT line, which parity.py checks against the input_set, dtype and
-// shape cells.
-static void note_input(const row *r,mlx_dtype dt,int set) {
-    fprintf(stderr,"INPUT %s %d",set_names[set],dt);
-    for(int i=0;i<r->rank;i++) fprintf(stderr,",%d",r->dims[i]);
-    fputc('\n',stderr);
+static mlx_array key_op(int pos,const char *role,int seed) {
+    mlx_array key=mlx_array_new();
+    OK(mlx_random_key(&key,seed));
+    note(pos,role,"key",-1,-1,seed,key,false);
+    return key;
 }
-static mlx_array in(const row *r,int k) {
-    note_input(r,r->dt,r->set);
-    return make_set(r->dt,r->dims,r->rank,r->set,r->seeds[k],k);
+static void seed_op(int pos,int seed) {
+    OK(mlx_random_seed(seed));
+    fprintf(stderr,"INPUT %d - global - - - - %d\n",pos,seed);
+}
+static mlx_array const_op(int pos,const char *role,mlx_array a) {
+    note(pos,role,"const",-1,-1,-1,a,true);
+    return a;
 }
 static void release(mlx_array a) { OK(mlx_array_free(a)); }
 
@@ -146,16 +170,17 @@ static void report_error(const char *msg,void *data) {
     fprintf(stderr,"MLX error: %s\n",msg);
 }
 
-// Forms whose only ramp input is x (seeds[0]) or x and b (seeds[0], seeds[1]).
-#define X_FORM(name,call) static void name(const row *r){ mlx_array x=in(r,0); RUN(call); release(x); }
-#define XB_FORM(name,call) static void name(const row *r){ mlx_array x=in(r,0),b=in(r,1); RUN(call); release(x); release(b); }
+// Case bodies. Each f_<form> takes the row and its SIGNATURES operands, in order, by role name.
+#define X_FORM(name,call) static void name(const row *r,mlx_array x){ RUN(call); }
+#define XB_FORM(name,call) static void name(const row *r,mlx_array x,mlx_array b){ RUN(call); }
 static const int axis1[]={1};
 X_FORM(f_mean_axes,mlx_mean_axes(&y,x,axis1,1,true,s))
+X_FORM(f_any_axes,mlx_any_axes(&y,x,axis1,1,true,s))
 X_FORM(f_swapaxes,mlx_swapaxes(&y,x,0,1,s))
 X_FORM(f_transpose_axes,mlx_transpose_axes(&y,x,(int[]){1,0},2,s))
 X_FORM(f_expand_dims,mlx_expand_dims(&y,x,0,s))
-X_FORM(f_reshape,mlx_reshape(&y,x,(int[]){r->dims[1],r->dims[0]},2,s))
-X_FORM(f_as_strided,mlx_as_strided(&y,x,r->dims,2,(int64_t[]){r->dims[1],1},2,0,s))
+X_FORM(f_reshape,mlx_reshape(&y,x,(int[]){D(1),D(0)},2,s))
+X_FORM(f_as_strided,mlx_as_strided(&y,x,r->dims,2,(int64_t[]){D(1),1},2,0,s))
 X_FORM(f_slice,mlx_slice(&y,x,(int[]){0,0},2,r->dims,2,(int[]){1,1},2,s))
 X_FORM(f_repeat_axis,mlx_repeat_axis(&y,x,2,0,s))
 X_FORM(f_tile,mlx_tile(&y,x,(int[]){2,1},2,s))
@@ -171,246 +196,137 @@ X_FORM(f_argpartition_axis,mlx_argpartition_axis(&y,x,0,1,s))
 XB_FORM(f_array_equal,mlx_array_equal(&y,x,b,false,s))
 XB_FORM(f_slice_update,mlx_slice_update(&y,x,b,(int[]){0,0},2,r->dims,2,(int[]){1,1},2,s))
 
-static void f_from_fp8(const row *r) {
-    mlx_array x=in(r,0),codes=mlx_array_new();
+static void f_from_fp8(const row *r,mlx_array x) {
+    mlx_array codes=mlx_array_new();
     OK(mlx_to_fp8(&codes,x,s));
     RUN(mlx_from_fp8(&y,codes,MLX_FLOAT32,s));
-    release(x); release(codes);
+    release(codes);
 }
-static void f_clip(const row *r) {
-    mlx_array x=in(r,0),low=mlx_array_new_float(.25f),high=mlx_array_new_float(1.f);
-    RUN(mlx_clip(&y,x,low,high,s));
-    release(x); release(low); release(high);
-}
-// A bool table input: x > b on the host values of the row's two float ramps.
-static mlx_array host_mask(const row *r) {
-    note_input(r,MLX_BOOL,SET_RAMP);
-    int n=r->dims[0]*r->dims[1];
-    bool *mask=malloc(n);
-    for(int i=0;i<n;i++) mask[i]=ramp_value(i,r->seeds[0])>ramp_value(i,r->seeds[1]);
-    mlx_array m=mlx_array_new_data(mask,r->dims,r->rank,MLX_BOOL);
-    free(mask);
-    return m;
-}
-static void f_any_axes(const row *r) {
-    mlx_array mask=host_mask(r);
-    RUN(mlx_any_axes(&y,mask,axis1,1,true,s));
-    release(mask);
-}
-static void f_where(const row *r) {
-    mlx_array x=in(r,0),b=in(r,1),mask=host_mask(r);
-    RUN(mlx_where(&y,mask,x,b,s));
-    release(mask); release(x); release(b);
-}
-// Index forms: x is the row dtype, the indices are an int32 ramp (seeds[1]) of the same shape.
-static void take_form(const row *r,int which) {
-    mlx_array x=in(r,0),i=make(MLX_INT32,r->dims,r->rank,r->seeds[1]);
-    if(which==0) RUN(mlx_take(&y,x,i,s));
-    else if(which==1) RUN(mlx_take_axis(&y,x,i,1,s));
-    else RUN(mlx_take_along_axis(&y,x,i,1,s));
-    release(x); release(i);
-}
-static void f_take(const row *r) { take_form(r,0); }
-static void f_take_axis(const row *r) { take_form(r,1); }
-static void f_take_along_axis(const row *r) { take_form(r,2); }
-static void f_broadcast_to(const row *r) {
-    mlx_array low=mlx_array_new_float(.25f);
-    RUN(mlx_broadcast_to(&y,low,r->dims,r->rank,s));
-    release(low);
-}
-static void f_arange(const row *r) { RUN(mlx_arange(&y,0,r->dims[0],1,r->dt,s)); }
-static void f_full(const row *r) {
-    mlx_array low=mlx_array_new_float(.25f);
-    RUN(mlx_full(&y,r->dims,r->rank,low,r->dt,s));
-    release(low);
-}
+static void f_clip(const row *r,mlx_array x,mlx_array low,mlx_array high) { RUN(mlx_clip(&y,x,low,high,s)); }
+static void f_where(const row *r,mlx_array x,mlx_array b,mlx_array mask) { RUN(mlx_where(&y,mask,x,b,s)); }
+static void f_take(const row *r,mlx_array x,mlx_array i) { RUN(mlx_take(&y,x,i,s)); }
+static void f_take_axis(const row *r,mlx_array x,mlx_array i) { RUN(mlx_take_axis(&y,x,i,1,s)); }
+static void f_take_along_axis(const row *r,mlx_array x,mlx_array i) { RUN(mlx_take_along_axis(&y,x,i,1,s)); }
+static void f_broadcast_to(const row *r,mlx_array low) { RUN(mlx_broadcast_to(&y,low,r->dims,r->rank,s)); }
+static void f_arange(const row *r) { RUN(mlx_arange(&y,0,D(0),1,r->dt,s)); }
+static void f_full(const row *r,mlx_array low) { RUN(mlx_full(&y,r->dims,r->rank,low,r->dt,s)); }
 static void f_ones(const row *r) { RUN(mlx_ones(&y,r->dims,r->rank,r->dt,s)); }
 static void f_zeros(const row *r) { RUN(mlx_zeros(&y,r->dims,r->rank,r->dt,s)); }
-static void f_transpose_add(const row *r) {
-    mlx_array x=in(r,0),t=mlx_array_new(),low=mlx_array_new_float(.25f);
+static void f_transpose_add(const row *r,mlx_array x,mlx_array low) {
+    mlx_array t=mlx_array_new();
     OK(mlx_transpose(&t,x,s));
     RUN(mlx_add(&y,t,low,s));
-    release(x); release(t); release(low);
+    release(t);
 }
-static void f_transpose_contiguous(const row *r) {
-    mlx_array x=in(r,0),t=mlx_array_new();
+static void f_transpose_contiguous(const row *r,mlx_array x) {
+    mlx_array t=mlx_array_new();
     OK(mlx_transpose(&t,x,s));
     RUN(mlx_contiguous(&y,t,false,s));
-    release(x); release(t);
+    release(t);
 }
-static void split_form(const row *r,bool stack) {
-    mlx_array x=in(r,0);
+static void split_form(const row *r,mlx_array x,bool stack) {
     mlx_vector_array parts=mlx_vector_array_new();
     OK(mlx_split(&parts,x,2,0,s));
     if(stack) RUN(mlx_stack_axis(&y,parts,0,s));
     else RUN(mlx_concatenate_axis(&y,parts,0,s));
     OK(mlx_vector_array_free(parts));
-    release(x);
 }
-static void f_split_concat(const row *r) { split_form(r,false); }
-static void f_split_stack(const row *r) { split_form(r,true); }
-static void f_pad(const row *r) {
-    mlx_array x=in(r,0),low=mlx_array_new_float(.25f);
+static void f_split_concat(const row *r,mlx_array x) { split_form(r,x,false); }
+static void f_split_stack(const row *r,mlx_array x) { split_form(r,x,true); }
+static void f_pad(const row *r,mlx_array x,mlx_array low) {
     RUN(mlx_pad(&y,x,axis1,1,(int[]){1},1,(int[]){2},1,low,"constant",s));
-    release(x); release(low);
 }
-// Unique indices per row, so scatter results don't depend on the GPU's atomic order.
-static void scatter_form(const row *r,int which) {
-    mlx_array x=in(r,0),updates=RAMP(r->dt,r->seeds[1],2,2);
-    mlx_array idx=mlx_array_new_data((int32_t[]){0,1,1,0},(int[]){2,2},2,MLX_INT32);
-    mlx_array start=mlx_array_new_data((int32_t[]){0},(int[]){1},1,MLX_INT32);
-    if(which==0) RUN(mlx_put_along_axis(&y,x,idx,updates,1,s));
-    else if(which==1) RUN(mlx_scatter_add_axis(&y,x,idx,updates,1,s));
-    else RUN(mlx_slice_update_dynamic(&y,x,updates,start,axis1,1,s));
-    release(x); release(updates); release(idx); release(start);
+static void f_put_along_axis(const row *r,mlx_array x,mlx_array updates,mlx_array idx) {
+    RUN(mlx_put_along_axis(&y,x,idx,updates,1,s));
 }
-static void f_put_along_axis(const row *r) { scatter_form(r,0); }
-static void f_scatter_add_axis(const row *r) { scatter_form(r,1); }
-static void f_slice_update_dynamic(const row *r) { scatter_form(r,2); }
+static void f_scatter_add_axis(const row *r,mlx_array x,mlx_array updates,mlx_array idx) {
+    RUN(mlx_scatter_add_axis(&y,x,idx,updates,1,s));
+}
+static void f_slice_update_dynamic(const row *r,mlx_array x,mlx_array updates,mlx_array start) {
+    RUN(mlx_slice_update_dynamic(&y,x,updates,start,axis1,1,s));
+}
 
-// Random forms: the output has the row's shape and dtype; seeds[0] is the key seed. The bits
+// Random forms: the output has the row's shape and dtype. The bits
 // forms take the width in bytes as param.
-static mlx_array key_of(int seed) {
-    mlx_array key=mlx_array_new();
-    OK(mlx_random_key(&key,seed));
-    return key;
-}
-static void f_random_bits_default(const row *r) {
-    OK(mlx_random_seed(r->seeds[0]));
-    RUN(mlx_random_bits(&y,r->dims,r->rank,r->param,none,s));
-}
-static void f_random_split(const row *r) {
-    mlx_array key=key_of(r->seeds[0]),left=mlx_array_new(),right=mlx_array_new();
+static void f_random_bits_default(const row *r) { RUN(mlx_random_bits(&y,r->dims,r->rank,r->param,none,s)); }
+static void f_random_split(const row *r,mlx_array key) {
+    mlx_array left=mlx_array_new(),right=mlx_array_new();
     OK(mlx_random_split(&left,&right,key,s));
     emit(r->id,r->param?right:left);
-    release(key); release(left); release(right);
+    release(left); release(right);
 }
-static void f_random_bits(const row *r) {
-    mlx_array key=key_of(r->seeds[0]);
-    RUN(mlx_random_bits(&y,r->dims,r->rank,r->param,key,s));
-    release(key);
-}
-static void f_random_uniform(const row *r) {
-    mlx_array key=key_of(r->seeds[0]),low=mlx_array_new_float(.25f),high=mlx_array_new_float(1.f);
+static void f_random_bits(const row *r,mlx_array key) { RUN(mlx_random_bits(&y,r->dims,r->rank,r->param,key,s)); }
+static void f_random_uniform(const row *r,mlx_array key,mlx_array low,mlx_array high) {
     RUN(mlx_random_uniform(&y,low,high,r->dims,r->rank,r->dt,key,s));
-    release(key); release(low); release(high);
 }
-static void f_random_normal(const row *r) {
-    mlx_array key=key_of(r->seeds[0]);
-    RUN(mlx_random_normal(&y,r->dims,r->rank,r->dt,0,1,key,s));
-    release(key);
-}
-static void f_random_randint(const row *r) {
-    mlx_array key=key_of(r->seeds[0]),low=mlx_array_new_int(0),high=mlx_array_new_int(13);
+static void f_random_normal(const row *r,mlx_array key) { RUN(mlx_random_normal(&y,r->dims,r->rank,r->dt,0,1,key,s)); }
+static void f_random_randint(const row *r,mlx_array key,mlx_array low,mlx_array high) {
     RUN(mlx_random_randint(&y,low,high,r->dims,r->rank,r->dt,key,s));
-    release(key); release(low); release(high);
 }
-// Categorical forms: logits are the row's ramp (seeds[0]); seeds[1] is the key seed.
-static void categorical_form(const row *r,int which) {
-    mlx_array x=in(r,0),key=key_of(r->seeds[1]);
-    if(which==0) RUN(mlx_random_categorical(&y,x,-1,key,s));
-    else if(which==1) RUN(mlx_random_categorical_shape(&y,x,-1,(int[]){r->dims[0]},1,key,s));
-    else RUN(mlx_random_categorical_num_samples(&y,x,-1,3,key,s));
-    release(x); release(key);
+static void f_random_categorical(const row *r,mlx_array x,mlx_array key) {
+    RUN(mlx_random_categorical(&y,x,-1,key,s));
 }
-static void f_random_categorical(const row *r) { categorical_form(r,0); }
-static void f_random_categorical_shape(const row *r) { categorical_form(r,1); }
-static void f_random_categorical_num_samples(const row *r) { categorical_form(r,2); }
+static void f_random_categorical_shape(const row *r,mlx_array x,mlx_array key) {
+    RUN(mlx_random_categorical_shape(&y,x,-1,(int[]){D(0)},1,key,s));
+}
+static void f_random_categorical_num_samples(const row *r,mlx_array x,mlx_array key) {
+    RUN(mlx_random_categorical_num_samples(&y,x,-1,3,key,s));
+}
 
-static mlx_array expert_ids(void) { return mlx_array_new_data((int32_t[]){0,1},(int[]){2},1,MLX_INT32); }
-// a: (E,1,K) ramp seeds[0]; b: (E,K,32) ramp seeds[1].
-static void f_gather_mm(const row *r) {
-    mlx_array a=in(r,0),b=RAMP(r->dt,r->seeds[1],r->dims[0],r->dims[2],32),ids=expert_ids();
+static void f_gather_mm(const row *r,mlx_array a,mlx_array b,mlx_array ids) {
     RUN(mlx_gather_mm(&y,a,b,ids,ids,false,s));
-    release(a); release(b); release(ids);
 }
-// x: (1,L,C) ramp seeds[0]; depthwise weight (C,3,1) ramp seeds[1].
-static void f_conv1d(const row *r) {
-    mlx_array x=in(r,0),w=RAMP(r->dt,r->seeds[1],r->dims[2],3,1);
-    RUN(mlx_conv1d(&y,x,w,1,0,1,r->dims[2],s));
-    release(x); release(w);
-}
-// q=k: (B,H,T,64) seeds[0]; v: (B,H,T,32) seeds[1]; gate, beta: (B,H,T) seeds[2], seeds[3].
-static void f_gated_delta(const row *r) {
-    const int *d=r->dims;
-    mlx_array qk=in(r,0),v=RAMP(r->dt,r->seeds[1],d[0],d[1],d[2],32);
-    mlx_array gate=RAMP(r->dt,r->seeds[2],d[0],d[1],d[2]),beta=RAMP(r->dt,r->seeds[3],d[0],d[1],d[2]);
+static void f_conv1d(const row *r,mlx_array x,mlx_array w) { RUN(mlx_conv1d(&y,x,w,1,0,1,D(2),s)); }
+// k is passed as both q and k.
+static void f_gated_delta(const row *r,mlx_array k,mlx_array v,mlx_array gate,mlx_array beta) {
     mlx_vector_array out=mlx_vector_array_new();
-    OK(mlx_fast_gated_delta_update(&out,qk,qk,v,gate,beta,none,none,s));
+    OK(mlx_fast_gated_delta_update(&out,k,k,v,gate,beta,none,none,s));
     RUN(mlx_vector_array_get(&y,out,r->param));
     OK(mlx_vector_array_free(out));
-    release(qk); release(v); release(gate); release(beta);
 }
-// x: (1,K) seeds[0]; w: (32,K) seeds[1].
-static void matmul_form(const row *r,int which) {
-    int k=r->dims[1];
-    mlx_array x=in(r,0),w=RAMP(r->dt,r->seeds[1],32,k),wt=mlx_array_new();
-    mlx_optional_int def={0};
-    if(which<2) OK(mlx_transpose(&wt,w,s));
-    if(which==0) {
-        mlx_array segments=mlx_array_new_data((int32_t[]){0,k/2,k/2,k},(int[]){2,2},2,MLX_INT32);
-        RUN(mlx_segmented_mm(&y,x,wt,segments,s));
-        release(segments);
-    } else if(which==1) {
-        mlx_array mask=mlx_array_new_data((bool[]){true},(int[]){1,1},2,MLX_BOOL);
-        RUN(mlx_block_masked_mm(&y,x,wt,32,mask,none,none,s));
-        release(mask);
-    } else RUN(mlx_qqmm(&y,x,w,none,def,def,"mxfp4",none,none,s));
-    release(x); release(w); release(wt);
+static void f_segmented_mm(const row *r,mlx_array x,mlx_array w,mlx_array segments) {
+    mlx_array wt=mlx_array_new();
+    OK(mlx_transpose(&wt,w,s));
+    RUN(mlx_segmented_mm(&y,x,wt,segments,s));
+    release(wt);
 }
-static void f_segmented_mm(const row *r) { matmul_form(r,0); }
-static void f_block_masked_mm(const row *r) { matmul_form(r,1); }
-static void f_qqmm(const row *r) { matmul_form(r,2); }
-// a: (E,1,K) seeds[0]; w: (E,32,K) seeds[1].
-static void f_gather_qqmm(const row *r) {
-    mlx_array a=in(r,0),w=RAMP(r->dt,r->seeds[1],r->dims[0],32,r->dims[2]),ids=expert_ids();
-    mlx_optional_int def={0};
-    RUN(mlx_gather_qqmm(&y,a,w,none,ids,ids,def,def,"mxfp4",none,none,false,s));
-    release(a); release(w); release(ids);
+static void f_block_masked_mm(const row *r,mlx_array x,mlx_array w,mlx_array mask) {
+    mlx_array wt=mlx_array_new();
+    OK(mlx_transpose(&wt,w,s));
+    RUN(mlx_block_masked_mm(&y,x,wt,32,mask,none,none,s));
+    release(wt);
 }
-// a: (1,K) seeds[0]; w: (32,K) seeds[1], used transposed.
-static void f_gemv(const row *r) {
-    mlx_array a=in(r,0),w=RAMP(r->dt,r->seeds[1],32,r->dims[1]),wt=mlx_array_new();
+static const mlx_optional_int no_int={0};
+static void f_qqmm(const row *r,mlx_array x,mlx_array w) {
+    RUN(mlx_qqmm(&y,x,w,none,no_int,no_int,"mxfp4",none,none,s));
+}
+static void f_gather_qqmm(const row *r,mlx_array a,mlx_array w,mlx_array ids) {
+    RUN(mlx_gather_qqmm(&y,a,w,none,ids,ids,no_int,no_int,"mxfp4",none,none,false,s));
+}
+static void f_gemv(const row *r,mlx_array a,mlx_array w) {
+    mlx_array wt=mlx_array_new();
     OK(mlx_transpose(&wt,w,s));
     RUN(mlx_matmul(&y,a,wt,s));
-    release(a); release(w); release(wt);
+    release(wt);
 }
-// c=a: (1,K) seeds[0]; b: (K,K) seeds[1].
-static void f_addmm(const row *r) {
-    int k=r->dims[1];
-    mlx_array a=in(r,0),b=RAMP(r->dt,r->seeds[1],k,k);
-    RUN(mlx_addmm(&y,a,a,b,1,1,s));
-    release(a); release(b);
-}
-// x: (B,H,T,D) seeds[0]; weight: (D) seeds[1].
-static void f_rms_norm(const row *r) {
-    mlx_array x=in(r,0),w=RAMP(r->dt,r->seeds[1],r->dims[3]);
-    RUN(mlx_fast_rms_norm(&y,x,w,1e-5f,s));
-    release(x); release(w);
-}
+// a is passed as both c and a.
+static void f_addmm(const row *r,mlx_array a,mlx_array b) { RUN(mlx_addmm(&y,a,a,b,1,1,s)); }
+static void f_rms_norm(const row *r,mlx_array x,mlx_array w) { RUN(mlx_fast_rms_norm(&y,x,w,1e-5f,s)); }
 static const mlx_optional_float rope_base={10000,true};
-X_FORM(f_rope,mlx_fast_rope(&y,x,r->dims[3],false,rope_base,1,13,none,s))
-static void f_rope_dynamic(const row *r) {
-    mlx_array x=in(r,0),offset=mlx_array_new_int(13);
-    RUN(mlx_fast_rope_dynamic(&y,x,r->dims[3],false,rope_base,1,offset,none,s));
-    release(x); release(offset);
+X_FORM(f_rope,mlx_fast_rope(&y,x,D(3),false,rope_base,1,13,none,s))
+static void f_rope_dynamic(const row *r,mlx_array x,mlx_array offset) {
+    RUN(mlx_fast_rope_dynamic(&y,x,D(3),false,rope_base,1,offset,none,s));
 }
 X_FORM(f_softmax_last,mlx_softmax_axis(&y,x,-1,true,s))
-// k: (B,H,T,D) seeds[0]; q: (B,H,1,D) seeds[1]; v: like k, seeds[2].
-static void f_sdpa(const row *r) {
-    const int *d=r->dims;
-    mlx_array k=in(r,0),q=RAMP(r->dt,r->seeds[1],d[0],d[1],1,d[3]),v=in(r,2);
+static void f_sdpa(const row *r,mlx_array k,mlx_array q,mlx_array v) {
 #ifdef OLD_SDPA
     RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,.125f,"",none,none,false,s));
 #else
     RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,.125f,-1,"",none,none,false,s));
 #endif
-    release(q); release(k); release(v);
 }
-// Affine 4-bit, group 64, of w: (N,K) seeds[0].
 static const mlx_optional_int group64={64,true},bits4={4,true};
-static void quantize(const row *r,mlx_array *packed,mlx_array *scales,mlx_array *biases) {
-    mlx_array w=in(r,0);
+static void quantize(mlx_array w,mlx_array *packed,mlx_array *scales,mlx_array *biases) {
     mlx_vector_array parts=mlx_vector_array_new();
     OK(mlx_quantize(&parts,w,group64,bits4,"affine",none,s));
     *packed=mlx_array_new(); *scales=mlx_array_new(); *biases=mlx_array_new();
@@ -418,37 +334,35 @@ static void quantize(const row *r,mlx_array *packed,mlx_array *scales,mlx_array 
     OK(mlx_vector_array_get(scales,parts,1));
     OK(mlx_vector_array_get(biases,parts,2));
     OK(mlx_vector_array_free(parts));
-    release(w);
 }
-static void f_quantize(const row *r) {
+static void f_quantize(const row *r,mlx_array w) {
     mlx_array part[3];
-    quantize(r,&part[0],&part[1],&part[2]);
+    quantize(w,&part[0],&part[1],&part[2]);
     emit(r->id,part[r->param]);
     for(int i=0;i<3;i++) release(part[i]);
 }
-// x: (1,K) seeds[1].
-static void f_qmm(const row *r) {
-    mlx_array packed,scales,biases,x=RAMP(r->dt,r->seeds[1],1,r->dims[1]);
-    quantize(r,&packed,&scales,&biases);
+static void f_qmm(const row *r,mlx_array w,mlx_array x) {
+    mlx_array packed,scales,biases;
+    quantize(w,&packed,&scales,&biases);
     RUN(mlx_quantized_matmul(&y,x,packed,scales,biases,true,group64,bits4,"affine",s));
-    release(x); release(packed); release(scales); release(biases);
+    release(packed); release(scales); release(biases);
 }
-// The (N,K) weight split into 2 experts; a: (2,1,K) seeds[1].
-static void f_gather_qmm(const row *r) {
-    int n=r->dims[0]/2,k=r->dims[1];
-    mlx_array packed,scales,biases,a=RAMP(r->dt,r->seeds[1],2,1,k),ids=expert_ids();
+// The (N,K) weight split into 2 experts.
+static void f_gather_qmm(const row *r,mlx_array w,mlx_array a,mlx_array ids) {
+    int n=D(0)/2,k=D(1);
+    mlx_array packed,scales,biases;
     mlx_array pw=mlx_array_new(),sw=mlx_array_new(),bw=mlx_array_new();
-    quantize(r,&packed,&scales,&biases);
+    quantize(w,&packed,&scales,&biases);
     OK(mlx_reshape(&pw,packed,(int[]){2,n,k/8},3,s));
     OK(mlx_reshape(&sw,scales,(int[]){2,n,k/64},3,s));
     OK(mlx_reshape(&bw,biases,(int[]){2,n,k/64},3,s));
     RUN(mlx_gather_qmm(&y,a,pw,sw,bw,ids,ids,true,group64,bits4,"affine",none,false,s));
-    release(packed); release(scales); release(biases); release(a); release(ids);
+    release(packed); release(scales); release(biases);
     release(pw); release(sw); release(bw);
 }
-static void f_dequantize(const row *r) {
+static void f_dequantize(const row *r,mlx_array w) {
     mlx_array packed,scales,biases;
-    quantize(r,&packed,&scales,&biases);
+    quantize(w,&packed,&scales,&biases);
     RUN(mlx_dequantize(&y,packed,scales,biases,group64,bits4,"affine",none,(mlx_optional_dtype){r->dt,true},s));
     release(packed); release(scales); release(biases);
 }
@@ -487,21 +401,20 @@ static void destroy_payload(void *data) { ++((handler_payload *)data)->destroyed
 // Install a handler with a payload and destructor, raise an error both providers report (a bitwise
 // op on floats), then put the reporting handler back, which must destroy the payload. The subject
 // is the handler: the return code belongs to the refusal rows (#546).
-static void f_error_handler(const row *r) {
+static void f_error_handler(const row *r,mlx_array x) {
     static handler_payload payload;
-    mlx_array x=in(r,0),out=mlx_array_new();
+    mlx_array out=mlx_array_new();
     mlx_set_error_handler(count_payload,&payload,destroy_payload);
     (void)mlx_bitwise_and(&out,x,x,s);
     mlx_set_error_handler(report_error,NULL,NULL);
     emit_ints(r->id,(int32_t[]){payload.calls,payload.destroyed},2);
-    release(x); release(out);
+    release(out);
 }
-static void f_custom_kernel(const row *r) {
-    mlx_array x=mlx_array_new_data((float[]){1,2},(int[]){2},1,MLX_FLOAT32);
+static void f_custom_kernel(const row *r,mlx_array x) {
     mlx_vector_array inputs=mlx_vector_array_new_value(x),outputs=mlx_vector_array_new();
-    mlx_vector_string in=mlx_vector_string_new_data((const char*[]){"src"},1);
-    mlx_vector_string out=mlx_vector_string_new_data((const char*[]){"dst"},1);
-    mlx_fast_metal_kernel kernel=mlx_fast_metal_kernel_new("qs_check",in,out,
+    mlx_vector_string in_names=mlx_vector_string_new_data((const char*[]){"src"},1);
+    mlx_vector_string out_names=mlx_vector_string_new_data((const char*[]){"dst"},1);
+    mlx_fast_metal_kernel kernel=mlx_fast_metal_kernel_new("qs_check",in_names,out_names,
         "uint i=thread_position_in_grid.x; dst[i]=T(src[i]+K);","",true,false);
     mlx_fast_metal_kernel_config cfg=mlx_fast_metal_kernel_config_new();
     OK(mlx_fast_metal_kernel_config_add_output_arg(cfg,(int[]){2},1,MLX_FLOAT32));
@@ -515,17 +428,15 @@ static void f_custom_kernel(const row *r) {
     OK(mlx_fast_metal_kernel_apply(&outputs,kernel,inputs,cfg,s));
     RUN(mlx_vector_array_get(&y,outputs,0));
     mlx_fast_metal_kernel_config_free(cfg);mlx_fast_metal_kernel_free(kernel);
-    OK(mlx_vector_string_free(in));OK(mlx_vector_string_free(out));
+    OK(mlx_vector_string_free(in_names));OK(mlx_vector_string_free(out_names));
     OK(mlx_vector_array_free(inputs));OK(mlx_vector_array_free(outputs));
-    release(x);
 }
 static int dependent_identity(mlx_vector_array *out, const mlx_vector_array input, void *payload) {
     ++*(unsigned *)payload;
     return mlx_depends(out,input,input);
 }
-static void f_compile_closure(const row *r) {
+static void f_compile_closure(const row *r,mlx_array x) {
     static unsigned calls;
-    mlx_array x=in(r,0);
     mlx_closure identity=mlx_closure_new_func_payload(dependent_identity,&calls,NULL);
     mlx_closure compiled={0};
     OK(mlx_compile(&compiled,identity,false));
@@ -539,8 +450,8 @@ static void f_compile_closure(const row *r) {
     OK(mlx_vector_array_free(inputs));
     OK(mlx_vector_array_free(outputs));
     OK(mlx_closure_free(compiled));
-    release(x);
 }
+// End of case bodies.
 
 #include "values.h"
 
@@ -590,7 +501,7 @@ static void runtime_checks(void) {
 static void memory_checks(void) {
     size_t active,peak,cached;
     // A GPU result, so both providers hold an active allocation.
-    mlx_array x=RAMP(MLX_FLOAT32,23,2,17),live=mlx_array_new();
+    mlx_array x=mlx_array_new_data((float[]){1,2},(int[]){2},1,MLX_FLOAT32),live=mlx_array_new();
     OK(mlx_add(&live,x,x,s));
     OK(mlx_array_eval(live));
     release(x);

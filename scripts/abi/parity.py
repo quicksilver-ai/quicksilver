@@ -1,9 +1,12 @@
 """Bit-exact parity of libquicksilver's mlx_* exports against stock MLX.
 
-scripts/abi/parity-cases.tsv is the one case table. Each case is one compared output. This script
-renders the table into cases.inc and its dtype, input-set and edge constants into constants.inc
-for parity.c, compiles parity.c once per provider against that provider's headers, runs each in
-its own process and compares every case's bytes.
+scripts/abi/parity-cases.tsv is the one case table. Each case is one compared output. SIGNATURES
+below declares every operand of each form. This script renders the table into cases.inc, which
+builds each case's operands from that declaration and passes them to the form, and its dtype,
+input-set and edge constants into constants.inc for parity.c. It compiles parity.c once per
+provider against that provider's headers, runs each in its own process, checks that every case
+built exactly the operands it declares and returned a whole output, and compares every case's
+bytes.
 
   parity.py <mlx-c checkout> <oracle stage>  run both providers (scripts/abi/oracle.sh) and compare
   parity.py --compile <mlx-c checkout>       syntax-check parity.c with the rendered table
@@ -19,6 +22,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 
 here = Path(__file__).resolve().parent
 root = here.parents[1]
@@ -33,8 +37,7 @@ DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int6
 ITEM_BYTES = [1, 1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 8, 2, 8]
 FLOATS = ('float16', 'float32', 'bfloat16')
 SIGNED = ('int8', 'int16', 'int32', 'int64')
-# Input sets, in parity.c's SET_* order. Seeded sets are table inputs (in() in parity.c); key rows
-# take a key seed and fixed rows nothing, and neither prints an INPUT line.
+# Input sets, in parity.c's SET_* order. set_kind() says which ones a form's rows take.
 INPUT_SETS = ['ramp', 'normal', 'wide', 'edge', 'nonzero', 'key', 'fixed']
 SEEDED = ('ramp', 'normal', 'wide', 'edge', 'nonzero')
 # The `edge` set: 16 bit patterns per dtype. Element i of table input k takes entry (i/16^k)%16, so
@@ -114,6 +117,7 @@ def render_constants():
     """The dtype, input-set and edge constants as C, for parity.c's constants.inc."""
     lines = ['enum { ' + ', '.join(f'SET_{s.upper()}' for s in INPUT_SETS) + ' };',
              'static const char *const set_names[]={' + ','.join(f'"{s}"' for s in INPUT_SETS) + '};',
+             'static const char *const dtype_names[]={' + ','.join(f'"{d}"' for d in DTYPES) + '};',
              'static const int dtype_bytes[]={' + ','.join(map(str, ITEM_BYTES)) + '};',
              'static const bool dtype_float[]={' + ','.join(str(int(d in FLOATS)) for d in DTYPES) + '};',
              'static const uint64_t edge[][16]={']
@@ -121,10 +125,6 @@ def render_constants():
         bits = edge_bits(d) if d in BUILT else [0] * 16
         lines.append(f'    [MLX_{d.upper()}]={{' + ','.join(f'0x{b:x}ull' for b in bits) + '},')
     return '\n'.join(lines + ['};']) + '\n'
-# Forms parity.py writes as a direct call: (ramp inputs, arguments after them). Every other form is
-# a function f_<form> in parity.c that takes the row.
-GENERIC = {'unary': (1,''), 'binary': (2,''), 'axis': (1,'1,'), 'flag': (1,'true,'),
-           'axis_keepdims': (1,'1,true,')}
 # Exports no row can call on both providers, each with its reason. Every other export must run.
 UNCALLABLE = {'mlx_detail_compile_clear_cache': 'its only consumer input, the empty handle, is a '
               'refusal; the refusal row waits for #546'}
@@ -137,99 +137,294 @@ def scaffold(name):
     return name in SCAFFOLD or name.startswith('mlx_array_data_')
 
 
-# What each form reads from its row: (seeds, (min rank, max rank), param). param is None for '-',
-# 'dtype' for a dtype make() builds, or the tuple of integers the form accepts. Rows with dtype '-'
-# have rank 0.
+class Table(NamedTuple):
+    """Host bits from parity.c's generators. A dtype or set other than 'row' needs a why; a fixed
+    set is one of FIXED_SETS, which don't depend on the edge digit. A shape is 'row', or
+    comma-separated sizes where dN is dimension N of the row's shape."""
+    role: str
+    dtype: str = 'row'
+    set: str = 'row'
+    shape: str = 'row'
+    why: str = ''
+
+
+class Key(NamedTuple):
+    """A key array from mlx_random_key(seed): KEY_SHAPE, 2 uint32 words."""
+    role: str
+
+
+class GlobalSeed(NamedTuple):
+    """mlx_random_seed(seed): no array, so no role and no parameter."""
+    role: str = '-'
+
+
+class Const(NamedTuple):
+    """A literal operand. shape '' is a 0-d scalar from the constructor CONST_TYPES names, the
+    one stock call sites use. data is a tuple, or a function of the row's dims that returns one."""
+    role: str
+    dtype: str
+    shape: str
+    data: object
+    why: str
+
+
+class Form(NamedTuple):
+    """The operands of a form, in report and parameter order. The seeded ops (Table, Key,
+    GlobalSeed) take the row's seeds in list order. A Table op whose set is 'row' follows the row:
+    its edge digit is its ordinal among those ops. RESERVED names can't be roles: parity.c's
+    globals and the names of the rendered case code.
+
+    rank: (lowest, highest) rank of the row's shape. param: None for '-', 'dtype', or the integers
+    the form accepts. dtypes: the row dtypes the form allows, None for every built dtype. call: the
+    arguments after the operands when the row's one export is called directly; None when parity.c
+    has a body f_<form> that takes the row and the operands."""
+    rank: tuple
+    ops: tuple
+    param: object = None
+    dtypes: tuple = None
+    call: str = None
+
+
+KIND = {Table: 'table', Key: 'key', GlobalSeed: 'global', Const: 'const'}
+FIXED_SETS = ('ramp', 'normal', 'wide')
+CONST_TYPES = {'float32': ('float', 'mlx_array_new_float'), 'int32': ('int32_t', 'mlx_array_new_int'),
+               'bool': ('bool', None)}
+RESERVED = {'r', 's', 'y', 'none', 'row_', 'table_op', 'key_op', 'seed_op', 'const_op', 'release',
+            'emit', 'dim'}
+KEY_SHAPE = [2]
 ANY = (1, 6)
-FORMS = {
-    'unary': (1, ANY, None), 'binary': (2, ANY, None), 'flag': (1, ANY, None),
-    'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
-    'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'limits': (0, (0, 0), None),
-    'error_handler': (1, ANY, None), 'compile_closure': (1, ANY, None), 'custom_kernel': (0, (1, 1), None),
-    'from_fp8': (1, ANY, None), 'clip': (1, ANY, None), 'array_equal': (2, ANY, None),
-    'any_axes': (2, (2, 2), None), 'mean_axes': (1, (2, 2), None), 'where': (2, (2, 2), None),
-    'take': (2, (2, 2), None), 'take_axis': (2, (2, 2), None), 'take_along_axis': (2, (2, 2), None),
-    'swapaxes': (1, (2, 2), None), 'transpose_axes': (1, (2, 2), None), 'expand_dims': (1, ANY, None),
-    'reshape': (1, (2, 2), None), 'broadcast_to': (0, ANY, None), 'as_strided': (1, (2, 2), None),
-    'slice': (1, (2, 2), None), 'slice_update': (2, (2, 2), None), 'repeat_axis': (1, ANY, None),
-    'tile': (1, (2, 2), None), 'arange': (0, (1, 1), None), 'full': (0, ANY, None),
-    'ones': (0, ANY, None), 'zeros': (0, ANY, None), 'cummax_axis': (1, (2, 2), None),
-    'cumsum_axis': (1, (2, 2), None), 'softmax_axes': (1, (2, 2), None),
-    'transpose_add': (1, (2, 2), None), 'transpose_contiguous': (1, (2, 2), None),
-    'astype': (1, ANY, 'dtype'), 'layer_norm': (1, ANY, None), 'topk': (1, ANY, None),
-    'topk_axis': (1, (2, 2), None), 'split_concat': (1, ANY, None), 'split_stack': (1, ANY, None),
-    'view': (1, ANY, None), 'pad': (1, (2, 2), None), 'argpartition_axis': (1, ANY, None),
-    'put_along_axis': (2, (2, 2), None), 'scatter_add_axis': (2, (2, 2), None),
-    'slice_update_dynamic': (2, (2, 2), None),
-    'random_bits_default': (1, ANY, (1, 2, 4)), 'random_split': (1, (1, 1), (0, 1)),
-    'random_bits': (1, ANY, (1, 2, 4)), 'random_uniform': (1, ANY, None), 'random_normal': (1, ANY, None),
-    'random_randint': (1, ANY, None), 'random_categorical': (2, (2, 2), None),
-    'random_categorical_shape': (2, (2, 2), None), 'random_categorical_num_samples': (2, (2, 2), None),
-    'gather_mm': (2, (3, 3), None), 'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)),
-    'segmented_mm': (2, (2, 2), None), 'block_masked_mm': (2, (2, 2), None), 'qqmm': (2, (2, 2), None),
-    'gather_qqmm': (2, (3, 3), None), 'gemv': (2, (2, 2), None), 'addmm': (2, (2, 2), None),
-    'rms_norm': (2, (4, 4), None), 'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), None),
-    'softmax_last': (1, ANY, None), 'sdpa': (3, (4, 4), None), 'quantize': (1, (2, 2), (0, 1, 2)),
-    'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
+R2 = (2, 2)
+X = (Table('x'),)
+XB = (Table('x'), Table('b'))
+LOW = Const('low', 'float32', '', (.25,), 'the float32 scalar stock call sites pass')
+HIGH = Const('high', 'float32', '', (1.,), 'the float32 scalar stock call sites pass')
+IDS = Const('ids', 'int32', '2', (0, 1), 'experts 0 and 1, passed as both lhs and rhs indices')
+INDICES = Table('i', dtype='int32', set='ramp', why='int32 ramp values are 0 or 1, valid indices on any row')
+UPDATES = Table('updates', shape='2,2')
+SCATTER = Const('idx', 'int32', '2,2', (0, 1, 1, 0), 'unique indices per row, so the result does not '
+                'depend on the GPU atomic order')
+F32 = ('float32',)
+SIGNATURES = {
+    'unary': Form(ANY, X, call=''), 'binary': Form(ANY, XB, call=''), 'flag': Form(ANY, X, call='true,'),
+    'axis': Form((2, 6), X, call='1,'), 'axis_keepdims': Form((2, 6), X, call='1,true,'),
+    'device': Form((0, 0), ()), 'nax': Form((0, 0), ()), 'limits': Form((0, 0), ()),
+    'error_handler': Form(ANY, X), 'compile_closure': Form(ANY, X),
+    'custom_kernel': Form((1, 1), (Const('x', 'float32', '2', (1., 2.), 'the kernel adds K to a fixed '
+                                         'input; the row cells name the output'),)),
+    'from_fp8': Form(ANY, X), 'clip': Form(ANY, X + (LOW, HIGH), dtypes=F32),
+    'array_equal': Form(ANY, XB), 'any_axes': Form(R2, X), 'mean_axes': Form(R2, X),
+    'where': Form(R2, XB + (Table('mask', dtype='bool', why='mlx_where takes a bool condition'),)),
+    'take': Form(R2, X + (INDICES,)), 'take_axis': Form(R2, X + (INDICES,)),
+    'take_along_axis': Form(R2, X + (INDICES,)),
+    'swapaxes': Form(R2, X), 'transpose_axes': Form(R2, X), 'expand_dims': Form(ANY, X),
+    'reshape': Form(R2, X), 'broadcast_to': Form(ANY, (LOW,)), 'as_strided': Form(R2, X),
+    'slice': Form(R2, X), 'slice_update': Form(R2, XB), 'repeat_axis': Form(ANY, X), 'tile': Form(R2, X),
+    'arange': Form((1, 1), ()), 'full': Form(ANY, (LOW,)), 'ones': Form(ANY, ()), 'zeros': Form(ANY, ()),
+    'cummax_axis': Form(R2, X), 'cumsum_axis': Form(R2, X), 'softmax_axes': Form(R2, X),
+    'transpose_add': Form(R2, X + (LOW,), dtypes=F32), 'transpose_contiguous': Form(R2, X),
+    'astype': Form(ANY, X, param='dtype'), 'layer_norm': Form(ANY, X), 'topk': Form(ANY, X),
+    'topk_axis': Form(R2, X), 'split_concat': Form(ANY, X), 'split_stack': Form(ANY, X),
+    'view': Form(ANY, X), 'pad': Form(R2, X + (LOW,), dtypes=F32), 'argpartition_axis': Form(ANY, X),
+    'put_along_axis': Form(R2, X + (UPDATES, SCATTER)), 'scatter_add_axis': Form(R2, X + (UPDATES, SCATTER)),
+    'slice_update_dynamic': Form(R2, X + (UPDATES, Const('start', 'int32', '1', (0,), 'the update '
+                                                         'starts at column 0'))),
+    'random_bits_default': Form(ANY, (GlobalSeed(),), param=(1, 2, 4)),
+    'random_split': Form((1, 1), (Key('key'),), param=(0, 1)),
+    'random_bits': Form(ANY, (Key('key'),), param=(1, 2, 4)),
+    'random_uniform': Form(ANY, (Key('key'), LOW, HIGH)), 'random_normal': Form(ANY, (Key('key'),)),
+    'random_randint': Form(ANY, (Key('key'), Const('low', 'int32', '', (0,), 'the int32 bounds stock '
+                                                   'call sites pass'),
+                                 Const('high', 'int32', '', (13,), 'the int32 bounds stock call sites pass'))),
+    'random_categorical': Form(R2, X + (Key('key'),)), 'random_categorical_shape': Form(R2, X + (Key('key'),)),
+    'random_categorical_num_samples': Form(R2, X + (Key('key'),)),
+    'gather_mm': Form((3, 3), (Table('a'), Table('b', shape='d0,d2,32'), IDS)),
+    'conv1d': Form((3, 3), (Table('x'), Table('w', shape='d2,3,1'))),
+    'gated_delta': Form((4, 4), (Table('k'), Table('v', shape='d0,d1,d2,32'), Table('gate', shape='d0,d1,d2'),
+                                 Table('beta', shape='d0,d1,d2')), param=(0, 1)),
+    'segmented_mm': Form(R2, (Table('x'), Table('w', shape='32,d1'),
+                              Const('segments', 'int32', '2,2', lambda d: (0, d[1] // 2, d[1] // 2, d[1]),
+                                    'two segments that split K in half'))),
+    'block_masked_mm': Form(R2, (Table('x'), Table('w', shape='32,d1'),
+                                 Const('mask', 'bool', '1,1', (1,), 'one block, kept'))),
+    'qqmm': Form(R2, (Table('x'), Table('w', shape='32,d1'))),
+    'gather_qqmm': Form((3, 3), (Table('a'), Table('w', shape='d0,32,d2'), IDS)),
+    'gemv': Form(R2, (Table('a'), Table('w', shape='32,d1'))),
+    'addmm': Form(R2, (Table('a'), Table('b', shape='d1,d1'))),
+    'rms_norm': Form((4, 4), (Table('x'), Table('w', shape='d3'))),
+    'rope': Form((4, 4), X),
+    'rope_dynamic': Form((4, 4), X + (Const('offset', 'int32', '', (13,), 'the position offset'),)),
+    'softmax_last': Form(ANY, X),
+    'sdpa': Form((4, 4), (Table('k'), Table('q', shape='d0,d1,1,d3'), Table('v'))),
+    'quantize': Form(R2, (Table('w'),), param=(0, 1, 2)),
+    'qmm': Form(R2, (Table('w'), Table('x', shape='1,d1'))),
+    'gather_qmm': Form(R2, (Table('w'), Table('a', shape='2,1,d1'), IDS)),
+    'dequantize': Form(R2, (Table('w'),)),
 }
+BANNED = [r'\b(in|make|make_set|RAMP|host_mask|key_of|table_op|key_op|seed_op|const_op)\(',
+          r'\bmlx_random_(seed|key)\b', r'\bmlx_array_new_(data|float|int|bool)\b', r'r->(seeds|dims)\[']
+SHORTHANDS = {'f32': 'float32', 'f16': 'float16', 'bf16': 'bfloat16'}
 # make() builds host bits for these dtypes, so a dtype cell or an astype target is one of them.
 BUILT = [d for d in DTYPES if d not in ('float64', 'complex64')]
 DECIMAL = re.compile(r'0|[1-9][0-9]*')  # ASCII only, no leading zero: C would read 023 as octal
 MAX_SEED, MAX_ELEMENTS = 2**31 - 1, 2**26
 
 
-def load_table(text):
+def seeded(op):
+    return not isinstance(op, Const)
+
+
+def follows(op):
+    return isinstance(op, Table) and op.set == 'row'
+
+
+def set_kind(form):
+    """'fixed' with no seeded op, 'seeded' with a Table op that follows the row, 'key' otherwise."""
+    if not any(map(seeded, form.ops)):
+        return 'fixed'
+    return 'seeded' if any(map(follows, form.ops)) else 'key'
+
+
+def op_dims(shape, dims):
+    """An op's shape for a row of shape dims: 'row' is the row's shape, '' a 0-d scalar."""
+    if shape == 'row':
+        return [int(d) for d in dims]
+    return [int(dims[int(t[1:])]) if t[0] == 'd' else int(t) for t in shape.split(',')] if shape else []
+
+
+def check_signatures(sigs):
+    """Every SIGNATURES entry is well formed; exits naming the first one that isn't."""
+    for name, form in sigs.items():
+        fail = lambda msg: sys.exit(f'SIGNATURES {name}: {msg}')
+        low, high = form.rank
+        if not 0 <= low <= high <= 6:
+            fail('rank is (low, high) with 0 <= low <= high <= 6')
+        roles = [op.role for op in form.ops if not isinstance(op, GlobalSeed)]
+        if len(set(roles)) != len(roles) or not all(re.fullmatch(r'[a-z][a-z0-9_]*', role) and
+                                                     role not in RESERVED for role in roles):
+            fail(f'roles are distinct lowercase C names, none of {sorted(RESERVED)}')
+        if not (form.param in (None, 'dtype') or isinstance(form.param, tuple) and form.param
+                and all(isinstance(p, int) for p in form.param)):
+            fail('param is None, "dtype" or a tuple of integers')
+        if form.dtypes is not None and not set(form.dtypes) <= set(BUILT):
+            fail(f'dtypes are from {BUILT}')
+        for op in form.ops:
+            shape = op.shape if isinstance(op, (Table, Const)) else 'row'
+            for token in [] if shape in ('row', '') else shape.split(','):
+                if not (DECIMAL.fullmatch(token) and token != '0' or re.fullmatch(r'd[0-5]', token)):
+                    fail(f'{op.role}: shape {shape!r} is sizes or dN')
+                if token[0] == 'd' and int(token[1:]) >= low:
+                    fail(f'{op.role}: {token} is beyond the lowest rank {low}')
+            if isinstance(op, Table):
+                if op.dtype not in ('row', *BUILT) or op.set not in ('row', *FIXED_SETS) or not shape:
+                    fail(f'{op.role}: dtype is row or from BUILT, set is row or from {FIXED_SETS}, '
+                         'and the shape is not a scalar')
+                if (op.dtype != 'row' or op.set != 'row') and not op.why:
+                    fail(f'{op.role}: a fixed set or dtype needs a why')
+            elif isinstance(op, Const):
+                if op.dtype not in CONST_TYPES or not shape and not CONST_TYPES[op.dtype][1] or not op.why:
+                    fail(f'{op.role}: a constant is {sorted(CONST_TYPES)} (bool not 0-d) with a why')
+        tables = [op for op in form.ops if isinstance(op, Table)]
+        if tables and not any(op.dtype == op.set == op.shape == 'row' for op in tables):
+            fail('the row cells name a table operand: one has dtype, set and shape row')
+
+
+def check_source(source, sigs):
+    """parity.c's case bodies match SIGNATURES: a body per form without a call, its parameters the
+    form's roles in order, and no body that builds, seeds or indexes an operand (BANNED), since
+    render() does that from SIGNATURES."""
+    fail = lambda msg: sys.exit(f'parity.c: {msg}')
+    bodies = {name: re.findall(r'mlx_array (\w+)', params) for name, params in
+              re.findall(r'^static void f_(\w+)\(const row \*r((?:,mlx_array \w+)*)\)', source, re.M)}
+    for macro, params in (('X_FORM', ['x']), ('XB_FORM', ['x', 'b'])):
+        bodies.update({name: params for name in re.findall(rf'^{macro}\(f_(\w+),', source, re.M)})
+    called = {name for name, form in sigs.items() if form.call is not None}
+    if called & set(bodies):
+        fail(f'a call form has an f_ body too: {sorted(called & set(bodies))}')
+    if set(bodies) != set(sigs) - called:
+        fail(f'forms without an f_ body, or bodies without a form: {sorted(set(bodies) ^ (set(sigs) - called))}')
+    for name, params in sorted(bodies.items()):
+        roles = [op.role for op in sigs[name].ops if not isinstance(op, GlobalSeed)]
+        if params != roles:
+            fail(f'f_{name} takes ({", ".join(params)}), but SIGNATURES lists ({", ".join(roles)})')
+    start, end = source.find('// Case bodies.'), source.find('// End of case bodies.')
+    if not 0 <= start < end:
+        fail('no case-body region')
+    for pattern in BANNED:
+        hit = re.search(pattern, source[start:end])
+        if hit:
+            fail(f'line {source[:start + hit.start()].count(chr(10)) + 1}: a case body uses {hit.group(0)!r}; '
+                 'render() builds every operand')
+
+
+def load_table(text, sigs=None, source=None):
     """The table's cases. A row may list several dtypes and input sets; it is then one case per
     pair, id <id>.<dtype>.<set>, and `wide` (which only differs from `normal` for floats) skips its
-    non-float dtypes."""
+    non-float dtypes. sigs and source replace SIGNATURES and parity.c in the selftest."""
+    sigs = SIGNATURES if sigs is None else sigs
     fail = lambda msg: sys.exit(f'{TABLE.name}: {msg}')
     if '\r' in text or not text.endswith('\n') or '\n\n' in text:
         fail('lines end in \\n, with no \\r and no blank line')
     lines = text[:-1].split('\n')
     if lines[0].split('\t') != COLUMNS:
         fail('the header must be: ' + '\t'.join(COLUMNS))
-    source = (here/'parity.c').read_text()
-    defined = set(re.findall(r'^static void f_(\w+)\(const row \*r\)', source, re.M))
-    defined |= set(re.findall(r'^X?B?_FORM\(f_(\w+),', source, re.M))
-    if defined | set(GENERIC) != set(FORMS):
-        fail(f'FORMS and the forms of parity.c differ: {sorted(set(FORMS) ^ (defined | set(GENERIC)))}')
+    check_signatures(sigs)
+    check_source((here/'parity.c').read_text() if source is None else source, sigs)
+    suffix = re.compile(rf'\.({"|".join(DTYPES)})\.({"|".join(INPUT_SETS)})$')
     rows = []
     for line in lines[1:]:
         row = dict(zip(COLUMNS, line.split('\t')))
         if len(line.split('\t')) != len(COLUMNS) or not all(row.values()):
             fail(f'expected {len(COLUMNS)} non-empty columns: {line!r}')
-        rid, form, param = row['id'], row['form'], row['param']
+        rid, form_name, param = row['id'], row['form'], row['param']
         exports = row['exports'].split('+')
         seeds = [] if row['seeds'] == '-' else row['seeds'].split(',')
         dims = [] if row['shape'] == '-' else row['shape'].split('x')
         dtypes, sets = row['dtype'].split(','), row['input_set'].split(',')
         if not set(exports) <= native or len(set(exports)) != len(exports):
             fail(f'{rid}: exports are distinct native exports')
-        if form not in FORMS:
-            fail(f'{rid}: no form {form} (generic, or f_{form} in parity.c)')
+        if form_name not in sigs:
+            fail(f'{rid}: no form {form_name} in SIGNATURES')
+        form = sigs[form_name]
         if not all(DECIMAL.fullmatch(n) for n in seeds + dims) or any(int(s) > MAX_SEED for s in seeds):
             fail(f'{rid}: seeds and dims are decimal integers, seeds at most {MAX_SEED}')
         if (len(set(dtypes)) != len(dtypes) or dtypes != ['-'] and not set(dtypes) <= set(BUILT)
                 or (dtypes == ['-']) != (not dims)):
             fail(f'{rid}: dtypes are distinct, from {BUILT}, and dtype and shape are both - or both set')
+        if form.dtypes is not None and not set(dtypes) <= set(form.dtypes):
+            fail(f'{rid}: form {form_name} takes dtypes {",".join(form.dtypes)}')
         if 0 in map(int, dims) or math.prod(map(int, dims)) > MAX_ELEMENTS:
             fail(f'{rid}: dims are positive, at most {MAX_ELEMENTS} elements')
-        count, (low, high), kind = FORMS[form]
+        count, (low, high) = sum(map(seeded, form.ops)), form.rank
         if len(seeds) != count or not low <= len(dims) <= high:
-            fail(f'{rid}: form {form} takes {count} seeds and rank {low} to {high}')
-        if not (param == '-' if kind is None else param in BUILT if kind == 'dtype'
-                else DECIMAL.fullmatch(param) and int(param) in kind):
-            fail(f'{rid}: form {form} takes param {kind or "-"}')
-        if form in GENERIC and len(exports) != 1:
-            fail(f'{rid}: a {form} row calls one export')
+            fail(f'{rid}: form {form_name} takes {count} seeds and rank {low} to {high}')
+        takes = form.param
+        if not (param == '-' if takes is None else param in BUILT if takes == 'dtype'
+                else DECIMAL.fullmatch(param) and int(param) in takes):
+            fail(f'{rid}: form {form_name} takes param {takes or "-"}')
+        if form.call is not None and len(exports) != 1:
+            fail(f'{rid}: a {form_name} row calls one export')
         if len(set(sets)) != len(sets) or not set(sets) <= set(INPUT_SETS):
             fail(f'{rid}: input sets are distinct, from {INPUT_SETS}')
-        if ('fixed' in sets) != (count == 0) or 'fixed' in sets and len(sets) > 1:
-            fail(f'{rid}: a form with no seeds takes input set fixed alone, and only such a form does')
+        kind = set_kind(form)
+        if not (set(sets) <= set(SEEDED) if kind == 'seeded' else sets == [kind]):
+            fail(f'{rid}: form {form_name} takes ' +
+                 ('seeded input sets' if kind == 'seeded' else f'input set {kind} alone'))
         if 'wide' in sets and not set(dtypes) & set(FLOATS):
             fail(f'{rid}: wide needs a float dtype')
-        if 'edge' in sets and math.prod(map(int, dims)) % 16**count:
-            fail(f'{rid}: an edge row has a multiple of 16^{count} elements, one per pattern tuple')
+        following = [op for op in form.ops if follows(op)]
+        if 'nonzero' in sets and len(following) < 2:
+            fail(f'{rid}: nonzero acts on the second row-set operand, and form {form_name} has '
+                 f'{len(following)}')
+        for j, op in enumerate(following if 'edge' in sets else []):
+            n = math.prod(op_dims(op.shape, dims))
+            if n % 16 ** (j + 1):
+                fail(f'{rid}: an edge row gives row-set operand {j} a multiple of 16^{j + 1} elements, one '
+                     f'per pattern tuple; {op.role} has {n}')
+        if suffix.search(rid):
+            fail(f'{rid}: only expansion writes the .<dtype>.<set> suffix')
+        for word in rid.split('.')[1:]:
+            if word in SHORTHANDS and dtypes != [SHORTHANDS[word]]:
+                fail(f'{rid}: .{word} names {SHORTHANDS[word]}, but the row lists {",".join(dtypes)}')
         expand = len(dtypes) > 1 or len(sets) > 1
         for dtype in dtypes:
             for input_set in sets:
@@ -245,24 +440,66 @@ def load_table(text):
     return rows
 
 
+def operands(r):
+    """Each operand of case r in its form's order: what render() builds and the INPUT line parity.c
+    must print for it (<pos> <role> <kind> <set> <digit> <dtype> <shape> <seed>)."""
+    out, seeds, digit = [], iter(r['seeds']), 0
+    for pos, op in enumerate(SIGNATURES[r['form']].ops):
+        e = dict(pos=pos, role=op.role, kind=KIND[type(op)], set='-', digit='-', dtype='-', dims=None,
+                 seed=next(seeds) if seeded(op) else '-')
+        if isinstance(op, Table):
+            e.update(set=r['input_set'] if op.set == 'row' else op.set,
+                     dtype=r['dtype'] if op.dtype == 'row' else op.dtype, dims=op_dims(op.shape, r['dims']))
+            if follows(op):
+                e['digit'], digit = digit, digit + 1
+        elif isinstance(op, Key):
+            e['dims'] = KEY_SHAPE
+        elif isinstance(op, Const):
+            e.update(dtype=op.dtype, dims=op_dims(op.shape, r['dims']))
+            e['data'] = op.data([int(d) for d in r['dims']]) if callable(op.data) else op.data
+            if len(e['data']) != math.prod(e['dims']):
+                sys.exit(f'{r["id"]}: constant {op.role} has {len(e["data"])} values for shape {e["dims"]}')
+        shape = '-' if e['dims'] is None else 'x'.join(map(str, e['dims'])) or 'scalar'
+        e['line'] = f'{pos} {e["role"]} {e["kind"]} {e["set"]} {e["digit"]} {e["dtype"]} {shape} {e["seed"]}'
+        out.append(e)
+    return out
+
+
 def c_value(token):
     return f'MLX_{token.upper()}' if token in DTYPES else '0' if token == '-' else token
+
+
+def c_operand(e):
+    """The C statement that builds operand e and prints its INPUT line."""
+    pos, role, dims = e['pos'], e['role'], ','.join(map(str, e['dims'] or []))
+    if e['kind'] == 'table':
+        digit = -1 if e['digit'] == '-' else e['digit']
+        return (f'mlx_array {role}=table_op({pos},"{role}",{c_value(e["dtype"])},{len(e["dims"])},'
+                f'(int[]){{{dims}}},SET_{e["set"].upper()},{e["seed"]},{digit});')
+    if e['kind'] == 'key':
+        return f'mlx_array {role}=key_op({pos},"{role}",{e["seed"]});'
+    if e['kind'] == 'global':
+        return f'seed_op({pos},{e["seed"]});'
+    ctype, scalar = CONST_TYPES[e['dtype']]
+    values = [f'{float(v)!r}f' if ctype == 'float' else str(int(v)) for v in e['data']]
+    value = (f'{scalar}({values[0]})' if not e['dims'] else
+             f'mlx_array_new_data(({ctype}[]){{{",".join(values)}}},(int[]){{{dims}}},{len(e["dims"])},'
+             f'{c_value(e["dtype"])})')
+    return f'mlx_array {role}=const_op({pos},"{role}",{value});'
 
 
 def render(rows):
     out = []
     for r in rows:
-        head = (f'BEGIN("{r["id"]}",{c_value(r["dtype"])},SET_{r["input_set"].upper()},{len(r["dims"])},'
-                f'{{{",".join(r["dims"]) or "0"}}},{{{",".join(r["seeds"]) or "0"}}},{c_value(r["param"])})')
-        if r['form'] in GENERIC:
-            count, extra = GENERIC[r['form']]
-            inputs = [f'a{k}' for k in range(count)]
-            body = (f'mlx_array {",".join(f"{a}=in(r,{k})" for k,a in enumerate(inputs))}; '
-                    f'RUN({r["exports"][0]}(&y,{",".join(inputs)},{extra}s)); '
-                    + ' '.join(f'release({a});' for a in inputs))
-        else:
-            body = f'f_{r["form"]}(r);'
-        out.append(f'{head} {body} END')
+        head = (f'BEGIN("{r["id"]}",{c_value(r["dtype"])},{len(r["dims"])},'
+                f'{{{",".join(r["dims"]) or "0"}}},{c_value(r["param"])})')
+        ops = operands(r)
+        arrays = [e['role'] for e in ops if e['kind'] != 'global']
+        form = SIGNATURES[r['form']]
+        call = (f'RUN({r["exports"][0]}(&y,{",".join(arrays)},{form.call}s));' if form.call is not None
+                else f'f_{r["form"]}({",".join(["r"] + arrays)});')
+        body = [c_operand(e) for e in ops] + [call] + [f'release({a});' for a in arrays]
+        out.append(f'{head} {" ".join(body)} END')
     return '\n'.join(out)+'\n'
 
 
@@ -316,19 +553,32 @@ if sys.argv[1:] == ['--check']:
         sys.exit(f'Coverage gate accepted regression {count}/{total}')
     check_edges()
     print(f'{len(rows)} parity cases. All native exports have test call sites. Coverage guard passed. '
-          'Edge patterns match their meanings.')
+          'Edge patterns match their meanings. Every form matches its parity.c body.')
     sys.exit(0)
+
+
+def output_bytes(provider, name, meta):
+    """The byte count an output's own dtype and dims imply."""
+    fields = meta.split(',')
+    if not all(DECIMAL.fullmatch(f) for f in fields) or int(fields[0]) >= len(DTYPES):
+        sys.exit(f'{provider}: {name} has unreadable metadata {meta}')
+    return math.prod(map(int, fields[1:])) * ITEM_BYTES[int(fields[0])]
 
 
 def parse(provider, stdout, stderr):
     """One provider's run: its output per row, the exports it reached and its device. Exits on a
-    broken run: other than one device, rows missing, extra or out of table order, a row that
-    reaches other exports than it lists, or a row whose cells differ from what it used."""
+    broken run: other than one device, rows missing, extra or out of table order, an output whose
+    byte count is not what its dtype and dims imply, a row that reaches other exports than it lists,
+    a row whose built operands differ from what it declares, or a row without a table operand whose
+    output differs from its cells."""
     outputs={}
     for line in stdout.splitlines():
         name,meta,*data=line.split()
         if name in outputs:
             sys.exit(f'{provider}: {name} has two outputs')
+        if len(data) != output_bytes(provider, name, meta):
+            sys.exit(f'{provider}: {name} has {len(data)} bytes, not the {output_bytes(provider, name, meta)} '
+                     f'its metadata {meta} implies')
         outputs[name]=(meta,data)
     # Each traced export and input belongs to the CASE line before it.
     traced, inputs, devices, current = {}, {}, [], None
@@ -341,8 +591,7 @@ def parse(provider, stdout, stderr):
         elif line.startswith('TRACE ') and current:
             traced[current].add(line[6:])
         elif line.startswith('INPUT ') and current:
-            input_set, _, meta = line[6:].partition(' ')
-            inputs[current].append((input_set, meta))
+            inputs[current].append(line[6:])
         elif line.startswith('DEVICE '):
             devices.append(line[7:])
     reached = {line[6:] for line in stderr.splitlines() if line.startswith('TRACE ')}
@@ -358,15 +607,16 @@ def parse(provider, stdout, stderr):
         if not listed <= got or {n for n in got - listed if not scaffold(n)}:
             sys.exit(f'{provider}: {r["id"]} lists {"+".join(r["exports"])} but reaches '
                      f'{"+".join(sorted(n for n in got if not scaffold(n)))}')
-        # The dtype, shape and input_set cells name the row's first table input. A key or fixed
-        # row takes no table input, and its dtype and shape cells name its output; '-' means the
-        # form uses neither.
-        listed = '-' if r['dtype'] == '-' else ','.join([str(DTYPES.index(r['dtype']))] + r['dims'])
-        used_set, used = inputs[r['id']][0] if inputs[r['id']] else (r['input_set'], outputs[r['id']][0])
-        if (listed != '-' and listed != used or listed == '-' and inputs[r['id']]
-                or (r['input_set'] in SEEDED) != bool(inputs[r['id']]) or used_set != r['input_set']):
-            sys.exit(f'{provider}: {r["id"]} lists {r["input_set"]} {listed} but uses '
-                     f'{used_set if inputs[r["id"]] else "no table input"} {used}')
+        built, declared = inputs[r['id']], [e['line'] for e in operands(r)]
+        if built != declared:
+            k = next(k for k in range(max(len(built), len(declared)))
+                     if built[k:k + 1] != declared[k:k + 1])
+            sys.exit(f'{provider}: {r["id"]} operand {k}: built {built[k] if k < len(built) else "nothing"!r}, '
+                     f'declared {declared[k] if k < len(declared) else "nothing"!r}')
+        meta = outputs[r['id']][0]
+        cells = ','.join([str(DTYPES.index(r['dtype']))] + r['dims']) if r['dtype'] != '-' else meta
+        if not any(isinstance(op, Table) for op in SIGNATURES[r['form']].ops) and meta != cells:
+            sys.exit(f'{provider}: {r["id"]} lists output {cells} but returns {meta}')
     return outputs, reached & native, devices[0]
 
 
@@ -405,89 +655,222 @@ def compare(ref, actual, stock_device, native_device):
     return failed
 
 
-def selftest():
-    """Every guard of load_table(), parse() and compare() on a fabricated table or provider
-    output, so each one is tested without a GPU: each broken input must fail with that guard's
-    message."""
-    header = '\t'.join(COLUMNS)
-    for label, table, message in [
-        ('wide with no float dtype', ['x\tmlx_abs\tunary\t-\tint32,uint8\t16x16\tnormal,wide\t1'],
-         'wide needs a float dtype'),
-        ('edge on too few elements', ['x\tmlx_add\tbinary\t-\tfloat32\t2x17\tedge\t1,2'], 'multiple of 16^2'),
-        ('an unknown input set', ['x\tmlx_abs\tunary\t-\tfloat32\t2x17\tsmall\t1'], 'input sets are distinct'),
-        ('a repeated input set', ['x\tmlx_abs\tunary\t-\tfloat32\t2x17\tedge,edge\t1'], 'input sets are distinct'),
-        ('fixed on a seeded form', ['x\tmlx_abs\tunary\t-\tfloat32\t2x17\tfixed\t1'], 'takes input set fixed'),
-        ('a seeded set on a form with no seeds', ['x\tmlx_ones\tones\t-\tfloat32\t17x2\tramp\t-'],
-         'takes input set fixed'),
-        ('a repeated dtype', ['x\tmlx_abs\tunary\t-\tfloat32,float32\t2x17\tramp\t1'], 'dtypes are distinct'),
-        ('a dtype make() cannot build', ['x\tmlx_abs\tunary\t-\tfloat64\t2x17\tramp\t1'], 'dtypes are distinct'),
-        ('an expanded id that repeats', ['x\tmlx_abs\tunary\t-\tfloat32,int32\t2x17\tramp\t1',
-                                         'x.int32.ramp\tmlx_abs\tunary\t-\tint32\t2x17\tramp\t1'], 'ids are unique'),
-    ]:
-        try:
-            load_table('\n'.join([header] + table) + '\n')
-            result = ''
-        except SystemExit as exit:
-            result = str(exit)
-        if message not in result:
-            sys.exit(f'selftest {label}: expected {message!r}, got {result!r}')
-        print(f'selftest {label}: caught: {result}')
+OPERAND_CALL = re.compile(
+    r'table_op\((\d+),"(\w+)",MLX_(\w+),\d+,\(int\[\]\)\{([\d,]+)\},SET_(\w+),(\d+),(-?\d+)\)'
+    r'|key_op\((\d+),"(\w+)",(\d+)\)'
+    r'|seed_op\((\d+),(\d+)\)'
+    r'|const_op\((\d+),"(\w+)",mlx_array_new_(float|int)\('
+    r'|const_op\((\d+),"(\w+)",mlx_array_new_data\(\(\w+\[\]\)\{[^}]*\},\(int\[\]\)\{([\d,]+)\},\d+,MLX_(\w+)\)')
 
-    def fake(order=rows, device='Fake GPU'):
-        out, err = [], [f'DEVICE {device}']
-        for r in order:
-            meta = ','.join([str(DTYPES.index(r['dtype']))] + r['dims']) if r['dtype'] != '-' else '7,1'
-            err += [f'CASE {r["id"]}'] + ([f'INPUT {r["input_set"]} {meta}'] if r['input_set'] in SEEDED else [])
-            err += [f'TRACE {e}' for e in r['exports']]
-            out.append(f'{r["id"]} {meta} 00 01')
-        return out, err + ['CASES END']
-    good = fake()
-    def verdict(native):
+
+def printed_inputs(case):
+    """A model of the INPUT lines parity.c prints for the operand calls of one rendered case. The
+    selftest's fake provider run takes its INPUT lines from render()'s output through this, so a
+    change to render() shows in the selftest as well as on the GPU."""
+    lines = []
+    for g in (m.groups() for m in OPERAND_CALL.finditer(case)):
+        if g[0] is not None:
+            digit = '-' if g[6] == '-1' else g[6]
+            lines.append(f'{g[0]} {g[1]} table {g[4].lower()} {digit} {g[2].lower()} {g[3].replace(",", "x")} {g[5]}')
+        elif g[7] is not None:
+            lines.append(f'{g[7]} {g[8]} key - - - {"x".join(map(str, KEY_SHAPE))} {g[9]}')
+        elif g[10] is not None:
+            lines.append(f'{g[10]} - global - - - - {g[11]}')
+        elif g[12] is not None:
+            lines.append(f'{g[12]} {g[13]} const - - {"float32" if g[14] == "float" else "int32"} scalar -')
+        else:
+            lines.append(f'{g[15]} {g[16]} const - - {g[18].lower()} {g[17].replace(",", "x")} -')
+    return lines
+
+
+def selftest():
+    """Every guard of check_signatures(), check_source(), load_table(), parse() and compare() on a
+    fabricated table, declaration, source or provider output, so each one is tested without a GPU:
+    each broken input must fail with that guard's message."""
+    def verdict_of(call):
         try:
-            ref, _, ref_device = parse('mlxc', '\n'.join(good[0]), '\n'.join(good[1]))
-            got, _, got_device = parse('quicksilver', '\n'.join(native[0]), '\n'.join(native[1]))
-            return ' '.join(message for _, message in compare(ref, got, ref_device, got_device))
+            call()
+            return ''
         except SystemExit as exit:
             return str(exit)
         except Exception as error:  # a guard that crashes instead of failing with its message
             return f'{type(error).__name__}: {error}'
-    if rows[0]['input_set'] not in SEEDED:
-        sys.exit('selftest: the first table row must take a table input')
-    first, line0, set0 = rows[0]['id'], good[0][0], rows[0]['input_set']
-    meta0 = line0.split()[1]
-    other_set = next(s for s in SEEDED if s != set0)
-    unseeded = next(r['id'] for r in rows if r['input_set'] not in SEEDED)
-    def swap(lines, old, *new):  # replace the first line equal to old with the lines new
-        i = lines.index(old)
-        return lines[:i] + list(new) + lines[i + 1:]
-    extra = next(n for n in sorted(native) if not scaffold(n) and n not in rows[0]['exports'])
-    for label, native_run, message in [
-        ('identical runs', good, ''),
-        ('two DEVICE lines', (good[0], good[1] + ['DEVICE Fake GPU']), 'reported 2 devices'),
-        ('devices that differ', fake(device='Other GPU'), 'different devices'),
-        ('reordered cases', fake([rows[1], rows[0]] + rows[2:]), 'case order False'),
-        ('an extra output', (good[0] + ['extra.row 7,1 00'], good[1]), 'outputs not in the table'),
-        ('a missing output', (good[0][1:], good[1]), f"rows without output ['{first}']"),
-        ('two outputs for a row', (good[0] + [line0], good[1]), 'has two outputs'),
-        ('a metadata mismatch with equal bytes', (swap(good[0], line0, f'{first} {meta0},9 00 01'), good[1]),
-         'metadata mismatch'),
-        ('a length mismatch', (swap(good[0], line0, line0 + ' 02'), good[1]), 'metadata mismatch'),
-        ('a byte mismatch', (swap(good[0], line0, f'{first} {meta0} 00 02'), good[1]), '1 of 2 bytes differ'),
-        ('an export-list mismatch', (good[0], swap(good[1], f'CASE {first}', f'CASE {first}', f'TRACE {extra}')),
-         'but reaches'),
-        ('a cell mismatch', (good[0], swap(good[1], f'INPUT {set0} {meta0}', f'INPUT {set0} 10,99')),
-         f'lists {set0} {meta0} but uses {set0} 10,99'),
-        ('an input-set mismatch', (good[0], swap(good[1], f'INPUT {set0} {meta0}', f'INPUT {other_set} {meta0}')),
-         f'lists {set0} {meta0} but uses {other_set} {meta0}'),
-        ('a seeded row with no table input', (good[0], swap(good[1], f'INPUT {set0} {meta0}')),
-         f'{first} lists {set0} {meta0} but uses no table input'),
-        ('a key or fixed row with a table input',
-         (good[0], swap(good[1], f'CASE {unseeded}', f'CASE {unseeded}', 'INPUT ramp 7,1')), f'{unseeded} lists'),
-    ]:
-        result = verdict(native_run)
+    def expect(label, result, message):
         if message not in result or not message and result:
             sys.exit(f'selftest {label}: expected {message!r}, got {result!r}')
         print(f'selftest {label}: ' + (f'caught: {result}' if message else 'pass'))
+    header = '\t'.join(COLUMNS)
+    source = (here/'parity.c').read_text()
+    for label, table, message in [
+        ('wide with no float dtype', ['x\tmlx_abs\tunary\t-\tint32,uint8\t16x16\tnormal,wide\t1'],
+         'wide needs a float dtype'),
+        ('edge on too few elements', ['x\tmlx_add\tbinary\t-\tfloat32\t2x17\tedge\t1,2'], 'multiple of 16^1'),
+        ('edge on too few elements for a later operand (P38, P55)',
+         ['x\tmlx_fast_scaled_dot_product_attention\tsdpa\t-\tfloat32\t1x1x256x16\tedge\t1,2,3'],
+         'operand 1 a multiple of 16^2 elements, one per pattern tuple; q has 16'),
+        ('an unknown input set', ['x\tmlx_abs\tunary\t-\tfloat32\t2x17\tsmall\t1'], 'input sets are distinct'),
+        ('a repeated input set', ['x\tmlx_abs\tunary\t-\tfloat32\t2x17\tedge,edge\t1'], 'input sets are distinct'),
+        ('fixed on a seeded form', ['x\tmlx_abs\tunary\t-\tfloat32\t2x17\tfixed\t1'], 'takes seeded input sets'),
+        ('a seeded set on a form with no seeds', ['x\tmlx_ones\tones\t-\tfloat32\t17x2\tramp\t-'],
+         'takes input set fixed alone'),
+        ('a seeded set on a key form', ['x\tmlx_random_key+mlx_random_bits\trandom_bits\t1\tuint8\t17x2\tnormal\t1'],
+         'takes input set key alone'),
+        ('a repeated dtype', ['x\tmlx_abs\tunary\t-\tfloat32,float32\t2x17\tramp\t1'], 'dtypes are distinct'),
+        ('a dtype make() cannot build', ['x\tmlx_abs\tunary\t-\tfloat64\t2x17\tramp\t1'], 'dtypes are distinct'),
+        ('a repeated id', ['x\tmlx_abs\tunary\t-\tfloat32\t2x17\tramp\t1',
+                           'x\tmlx_abs\tunary\t-\tint32\t2x17\tramp\t1'], 'ids are unique'),
+        ('a row seed count that differs from SIGNATURES', ['x\tmlx_abs\tunary\t-\tfloat32\t2x17\tramp\t1,2'],
+         'takes 1 seeds'),
+        ('where with the 2 seeds it took before its mask had one',
+         ['x\tmlx_where\twhere\t-\tfloat32\t2x17\tramp\t23,13'], 'takes 3 seeds'),
+        ('a rank outside the range (P09)', ['x\tmlx_reshape\treshape\t-\tfloat32\t2x17x1\tramp\t1'], 'rank 2 to 2'),
+        ('a wrong param kind', ['x\tmlx_astype\tastype\t7\tfloat32\t2x17\tramp\t1'], 'takes param dtype'),
+        ('nonzero on a form with one row-set operand (P39)', ['x\tmlx_abs\tunary\t-\tint32\t16x16\tnonzero\t1'],
+         'nonzero acts on the second row-set operand'),
+        ('a bf16 row of a float32-only form (P33)', ['x\tmlx_array_new_float+mlx_clip\tclip\t-\tbfloat16\t2x17\tramp\t1'],
+         'takes dtypes float32'),
+        ('a hand-written .<dtype>.<set> suffix (P48)', ['x.float32.edge\tmlx_abs\tunary\t-\tfloat32\t16x16\tedge\t1'],
+         'only expansion writes'),
+        ('a wrong .bf16 shorthand (P48)', ['x.bf16\tmlx_abs\tunary\t-\tfloat32\t2x17\tramp\t1'],
+         '.bf16 names bfloat16'),
+    ]:
+        expect(label, verdict_of(lambda: load_table('\n'.join([header] + table) + '\n')), message)
+
+    plain = header + '\nx\tmlx_abs\tunary\t-\tfloat32\t2x17\tramp\t1\n'
+    gemv = SIGNATURES['gemv']
+    take = SIGNATURES['take']
+    for label, sigs, src, message in [
+        ('a dN beyond the lowest rank (P09)',
+         dict(SIGNATURES, gemv=gemv._replace(ops=(gemv.ops[0], gemv.ops[1]._replace(shape='32,d2')))), source,
+         'd2 is beyond the lowest rank 2'),
+        ('a fixed set without a why', dict(SIGNATURES, take=take._replace(ops=(take.ops[0], INDICES._replace(why='')))),
+         source, 'a fixed set or dtype needs a why'),
+        ('a fixed set that depends on the edge digit',
+         dict(SIGNATURES, take=take._replace(ops=(take.ops[0], INDICES._replace(set='edge')))), source,
+         'set is row or from'),
+        ('a constant without a why', dict(SIGNATURES, clip=SIGNATURES['clip']._replace(
+            ops=(Table('x'), LOW._replace(why=''), HIGH))), source, 'a constant is'),
+        ('a role that shadows a parity.c name', dict(SIGNATURES, unary=SIGNATURES['unary']._replace(ops=(Table('y'),))),
+         source, 'roles are distinct'),
+        ('a form whose table operands all have fixed cells',
+         dict(SIGNATURES, view=SIGNATURES['view']._replace(ops=(INDICES,))), source, 'the row cells name'),
+        ('a dropped Table op', dict(SIGNATURES, gemv=gemv._replace(ops=gemv.ops[:1])), source,
+         'f_gemv takes (a, w), but SIGNATURES lists (a)'),
+        ('a call form with an f_ body too (P05)', SIGNATURES,
+         source.replace('// End of case bodies.', 'static void f_unary(const row *r,mlx_array x) { (void)r; (void)x; }\n'
+                        '// End of case bodies.'), 'a call form has an f_ body too'),
+        ('a form without a body', SIGNATURES, source.replace('static void f_gemv(', 'static void gemv_body('),
+         'forms without an f_ body'),
+        ('a body prototype whose parameters are swapped', SIGNATURES,
+         source.replace('f_sdpa(const row *r,mlx_array k,mlx_array q,', 'f_sdpa(const row *r,mlx_array q,mlx_array k,'),
+         'f_sdpa takes (q, k, v), but SIGNATURES lists (k, q, v)'),
+        ('a body that builds an operand (P14)', SIGNATURES,
+         source.replace('mlx_clip(&y,x,low,high,s)', 'mlx_clip(&y,x,mlx_array_new_float(.5f),high,s)'),
+         "a case body uses 'mlx_array_new_float'"),
+        ('a body that indexes the row shape', SIGNATURES, source.replace('D(2),s)); }', 'r->dims[2],s)); }'),
+         "a case body uses 'r->dims['"),
+        ('a body that seeds the generator', SIGNATURES,
+         source.replace('{ RUN(mlx_random_bits(&y,r->dims,r->rank,r->param,none,s)); }',
+                        '{ OK(mlx_random_seed(1)); RUN(mlx_random_bits(&y,r->dims,r->rank,r->param,none,s)); }'),
+         "a case body uses 'mlx_random_seed'"),
+    ]:
+        expect(label, verdict_of(lambda: load_table(plain, sigs, src)), message)
+
+    def first(test):
+        return next(r for r in rows if test(r))
+    def fake(order=rows, device='Fake GPU'):
+        out, err = [], [f'DEVICE {device}']
+        for r, case in zip(order, render(order).splitlines()):
+            err += [f'CASE {r["id"]}'] + [f'INPUT {line}' for line in printed_inputs(case)]
+            err += [f'TRACE {e}' for e in r['exports']]
+            if any(isinstance(op, Table) for op in SIGNATURES[r['form']].ops) or r['dtype'] == '-':
+                out.append(f'{r["id"]} 0,2 00 01')
+            else:
+                meta = ','.join([str(DTYPES.index(r['dtype']))] + r['dims'])
+                out.append(f'{r["id"]} {meta} ' + ' '.join(['00'] * output_bytes('fake', r['id'], meta)))
+        return out, err + ['CASES END']
+    good = fake()
+    def verdict(native):
+        def both():
+            ref, _, ref_device = parse('mlxc', '\n'.join(good[0]), '\n'.join(good[1]))
+            got, _, got_device = parse('quicksilver', '\n'.join(native[0]), '\n'.join(native[1]))
+            return ' '.join(message for _, message in compare(ref, got, ref_device, got_device))
+        try:
+            return both()
+        except SystemExit as exit:
+            return str(exit)
+        except Exception as error:
+            return f'{type(error).__name__}: {error}'
+    expect('identical runs', verdict(good), '')
+    def swap(lines, old, *new):  # replace the first line equal to old with the lines new
+        i = lines.index(old)
+        return lines[:i] + list(new) + lines[i + 1:]
+    def lines(case):
+        return [f'INPUT {e["line"]}' for e in operands(case)]
+    def replace_inputs(case, new):  # the INPUT lines of one case, replaced by new
+        i = good[1].index(f'CASE {case["id"]}') + 1
+        if good[1][i:i + len(lines(case))] != lines(case):
+            sys.exit(f'selftest: {case["id"]} does not print its INPUT lines after its CASE line')
+        return (good[0], good[1][:i] + new + good[1][i + len(lines(case)):])
+    def edit(case, pos, field, value):  # one field of one INPUT line of a case
+        new = lines(case)
+        fields = new[pos].split(' ')
+        fields[field + 1] = value
+        new[pos] = ' '.join(fields)
+        return replace_inputs(case, new)
+    head = rows[0]
+    line0 = good[0][0]
+    binary = first(lambda r: r['form'] == 'binary' and r['input_set'] == 'ramp')
+    where = first(lambda r: r['form'] == 'where')
+    clip = first(lambda r: r['form'] == 'clip')
+    keyed = first(lambda r: r['form'] == 'random_bits')
+    seeded_global = first(lambda r: r['form'] == 'random_bits_default')
+    fixed = first(lambda r: r['form'] == 'ones')
+    fixed_line = next(line for line in good[0] if line.startswith(fixed['id'] + ' '))
+    pair = lines(binary)
+    extra = next(n for n in sorted(native) if not scaffold(n) and n not in head['exports'])
+    if [line.split(' ')[4] for line in pair] != ['ramp', 'ramp'] or len(lines(where)) != 3:
+        sys.exit('selftest: expected a binary ramp row and a 3-operand where row')
+    for label, native_run, message in [
+        ('two DEVICE lines', (good[0], good[1] + ['DEVICE Fake GPU']), 'reported 2 devices'),
+        ('devices that differ', fake(device='Other GPU'), 'different devices'),
+        ('reordered cases', fake([rows[1], rows[0]] + rows[2:]), 'case order False'),
+        ('an extra output', (good[0] + ['extra.row 7,1 00 00 00 00'], good[1]), 'outputs not in the table'),
+        ('a missing output', (good[0][1:], good[1]), f"rows without output ['{head['id']}']"),
+        ('two outputs for a row', (good[0] + [line0], good[1]), 'has two outputs'),
+        ('a metadata mismatch with equal bytes', (swap(good[0], line0, f'{head["id"]} 2,1 00 01'), good[1]),
+         'metadata mismatch'),
+        ('a byte mismatch', (swap(good[0], line0, f'{head["id"]} 0,2 00 02'), good[1]), '1 of 2 bytes differ'),
+        ('a long output', (swap(good[0], line0, line0 + ' 02'), good[1]), 'has 3 bytes, not the 2'),
+        ('an output cut to its first byte (#634 L1)', (swap(good[0], line0, f'{head["id"]} 0,2 00'), good[1]),
+         'has 1 bytes, not the 2'),
+        ('an export-list mismatch', (good[0], swap(good[1], f'CASE {head["id"]}', f'CASE {head["id"]}', f'TRACE {extra}')),
+         'but reaches'),
+        ('operand 0 with the wrong dtype', edit(head, 0, 5, 'int32'), f'{head["id"]} operand 0: built'),
+        ('a later operand with the wrong set (R1, P12, P14-P27)', edit(binary, 1, 3, 'normal'),
+         f'{binary["id"]} operand 1: built'),
+        ('a later operand with the wrong shape (P11)', edit(binary, 1, 6, '17x2'), f'{binary["id"]} operand 1'),
+        ('a later operand with the wrong dtype (P11)', edit(binary, 1, 5, 'int32'), f'{binary["id"]} operand 1'),
+        ('a later operand with the wrong edge digit (P38)', edit(binary, 1, 4, '0'), f'{binary["id"]} operand 1'),
+        ('swapped seeds (P53)', replace_inputs(binary, [pair[0].rsplit(' ', 1)[0] + ' ' + pair[1].rsplit(' ', 1)[1],
+                                                        pair[1].rsplit(' ', 1)[0] + ' ' + pair[0].rsplit(' ', 1)[1]]),
+         f'{binary["id"]} operand 0'),
+        ('a missing later operand', replace_inputs(binary, pair[:1]), f"{binary['id']} operand 1: built 'nothing'"),
+        ('an extra operand', replace_inputs(binary, pair + ['INPUT 2 c table ramp 2 float32 2x17 5']),
+         f"{binary['id']} operand 2: built '2 c table"),
+        ('reordered operands', replace_inputs(where, [lines(where)[i] for i in (0, 2, 1)]), f'{where["id"]} operand 1'),
+        ('the where mask with the wrong set (P28)', edit(where, 2, 3, 'normal'), f'{where["id"]} operand 2'),
+        ('the where mask with the wrong dtype (P28)', edit(where, 2, 5, 'float32'), f'{where["id"]} operand 2'),
+        ('a constant with the wrong dtype (P33)', edit(clip, 1, 5, 'bfloat16'), f'{clip["id"]} operand 1'),
+        ('a key with the wrong seed', edit(keyed, 0, 7, '1'), f'{keyed["id"]} operand 0'),
+        ('a global seed with the wrong seed', edit(seeded_global, 0, 7, '1'), f'{seeded_global["id"]} operand 0'),
+        ('a key row with a table input',
+         replace_inputs(keyed, lines(keyed) + ['INPUT 1 x table ramp 0 uint8 17x2 1']), f'{keyed["id"]} operand 1'),
+        ('a fixed row with an output its cells do not name',
+         (swap(good[0], fixed_line, fixed_line.replace(' 10,17,2 ', ' 10,34 ', 1)), good[1]),
+         f'{fixed["id"]} lists output 10,17,2 but returns 10,34'),
+    ]:
+        expect(label, verdict(native_run), message)
 
 
 if sys.argv[1:] == ['--selftest']:

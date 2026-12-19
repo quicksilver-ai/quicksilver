@@ -68,9 +68,9 @@ custom.add	mlx_vector_array_new_value+mlx_vector_array_new+mlx_vector_string_new
 mlx_from_fp8	mlx_to_fp8+mlx_from_fp8	from_fp8	-	float32	2x17	ramp	23
 mlx_clip	mlx_array_new_float+mlx_clip	clip	-	float32	2x17	ramp	23
 mlx_array_equal	mlx_array_equal	array_equal	-	float32	2x17	ramp	23,13
-mlx_any_axes	mlx_any_axes	any_axes	-	bool	2x17	ramp	23,13
+mlx_any_axes	mlx_any_axes	any_axes	-	bool	2x17	ramp	1
 mlx_mean_axes	mlx_mean_axes	mean_axes	-	float32	2x17	ramp	23
-mlx_where	mlx_where	where	-	float32	2x17	ramp	23,13
+mlx_where	mlx_where	where	-	float32	2x17	ramp	23,13,29
 mlx_take	mlx_take	take	-	float32	2x17	ramp	23,11
 mlx_take_axis	mlx_take_axis	take_axis	-	float32	2x17	ramp	23,11
 mlx_take_along_axis	mlx_take_along_axis	take_along_axis	-	float32	2x17	ramp	23,11
@@ -165,7 +165,7 @@ erf	mlx_erf	unary	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,float
 exp	mlx_exp	unary	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,float16,float32,bfloat16	16x16	normal,wide,edge	101
 floor	mlx_floor	unary	-	float16,float32,bfloat16	16x16	normal,wide,edge	101
 floor_divide	mlx_floor_divide	binary	-	float32,bfloat16	16x16	normal	101,202
-floor_divide.float32.edge	mlx_floor_divide	binary	-	float32	16x16	edge	101,202
+floor_divide_edge.f32	mlx_floor_divide	binary	-	float32	16x16	edge	101,202
 floor_divide	mlx_floor_divide	binary	-	float16,float32	16x16	wide	101,202
 floor_divide_int	mlx_floor_divide	binary	-	uint32,uint64,int32,int64	16x16	nonzero	101,202
 greater	mlx_greater	binary	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,float16,float32,bfloat16	16x16	normal,wide,edge	101,202
@@ -195,7 +195,7 @@ maximum	mlx_maximum	binary	-	uint32,uint64,int32,int64,float16,float32,bfloat16	
 maximum	mlx_maximum	binary	-	uint32,uint64,int32,int64,bfloat16	16x16	edge	101,202
 mean	mlx_mean	flag	-	bool,uint8,uint16,int8,int16,float16,bfloat16	16x16	normal	101
 mean	mlx_mean	flag	-	bool,uint8,uint16,int8,int16,float16,float32,bfloat16	16x16	edge	101
-mean.bfloat16.wide	mlx_mean	flag	-	bfloat16	16x16	wide	101
+mean_wide.bf16	mlx_mean	flag	-	bfloat16	16x16	wide	101
 mean_axis	mlx_mean_axis	axis_keepdims	-	bool,uint8,uint16,int8,int16,float32,bfloat16	16x16	normal,wide	101
 mean_axis	mlx_mean_axis	axis_keepdims	-	bool,uint8,uint16,int8,int16,int32,int64,float16,float32,bfloat16	16x16	edge	101
 min_axis	mlx_min_axis	axis_keepdims	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,float16,float32,bfloat16	16x16	normal,wide	101
@@ -227,7 +227,7 @@ squeeze	mlx_squeeze	unary	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int
 subtract	mlx_subtract	binary	-	uint32,uint64,int32,int64,float16,float32,bfloat16	16x16	normal,wide,edge	101,202
 sum	mlx_sum	flag	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,float16,bfloat16	16x16	normal	101
 sum	mlx_sum	flag	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,float16,float32,bfloat16	16x16	edge	101
-sum.bfloat16.wide	mlx_sum	flag	-	bfloat16	16x16	wide	101
+sum_wide.bf16	mlx_sum	flag	-	bfloat16	16x16	wide	101
 sum_axis	mlx_sum_axis	axis_keepdims	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,float32,bfloat16	16x16	normal,wide	101
 sum_axis	mlx_sum_axis	axis_keepdims	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,float16,float32,bfloat16	16x16	edge	101
 tanh	mlx_tanh	unary	-	bool,uint8,uint16,uint32,uint64,int8,int16,int32,int64,float16,float32,bfloat16	16x16	normal,wide,edge	101
