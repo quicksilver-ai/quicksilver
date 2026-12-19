@@ -75,19 +75,26 @@ pub const Purpose = enum {
     url_download,
     git_untrusted_fetch,
     git_untrusted_meta,
+    git_publish,
+    git_publish_batch,
     tar_list,
     zip_list,
     tar_extract,
     zip_extract,
     copy_fs,
     build_dep,
+    zig_build_runtime,
+    runner_script,
 };
 
 pub const EnvPolicy = enum {
     minimal,
     curl,
     git_fetch,
+    git_publish,
     build,
+    /// Caller-built environment for `qpk run` scripts (`runner.zig` is the sole caller).
+    script,
 };
 
 pub const StdoutMode = union(enum) {
@@ -100,12 +107,17 @@ pub const PurposeSpec = struct {
     tool: []const u8,
     env_policy: EnvPolicy,
     uses_hf_secret: bool = false,
+    inherit_stdin: bool = false,
     inherit_stdio: bool = false,
+    /// When true, normal non-zero exits (and for `.runner_script`, signals) return `RunResult`
+    /// with `.status` instead of printing a generic error banner and returning `Error.Exited`.
+    return_nonzero_status: bool = false,
     stdout_mode: StdoutMode = .discard,
     deadline_ms: ?u64 = null,
 };
 
 pub const DEFAULT_STDOUT_CAP: usize = 16 * 1024 * 1024;
+pub const PUBLISH_STDOUT_CAP: usize = 32 * 1024 * 1024;
 pub const STDERR_TAIL_CAP: usize = 8 * 1024;
 pub const MAX_ARCHIVE_LINE_BYTES: usize = 64 * 1024;
 pub const NON_DOWNLOAD_DEADLINE_MS: u64 = 120 * 1000;
@@ -148,6 +160,22 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .uses_hf_secret = false,
         .stdout_mode = .{ .bytes = DEFAULT_STDOUT_CAP },
         .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
+    },
+    .git_publish = .{
+        .tool = "git",
+        .env_policy = .git_publish,
+        .uses_hf_secret = false,
+        .return_nonzero_status = true,
+        .stdout_mode = .{ .bytes = PUBLISH_STDOUT_CAP },
+        .deadline_ms = NON_DOWNLOAD_DEADLINE_MS,
+    },
+    // Streaming `git cat-file --batch` row for ODB commit extraction (`openBatch` only).
+    .git_publish_batch = .{
+        .tool = "git",
+        .env_policy = .git_publish,
+        .uses_hf_secret = false,
+        .stdout_mode = .discard,
+        .deadline_ms = null,
     },
     .tar_list = .{
         .tool = "tar",
@@ -192,7 +220,38 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .stdout_mode = .discard,
         .deadline_ms = null,
     },
+    .zig_build_runtime = .{
+        .tool = "zig",
+        .env_policy = .build,
+        .uses_hf_secret = false,
+        .inherit_stdio = true,
+        .stdout_mode = .discard,
+        .deadline_ms = null,
+    },
+    // The one row that takes a caller-built env map (`Args.script_env`), because `qpk run`
+    // passes the user's environment plus qpk's exports. `runner.zig` is the sole caller.
+    .runner_script = .{
+        .tool = "/bin/sh",
+        .env_policy = .script,
+        .uses_hf_secret = false,
+        .inherit_stdin = true,
+        .inherit_stdio = true,
+        .return_nonzero_status = true,
+        .stdout_mode = .discard,
+        .deadline_ms = null,
+    },
 });
+
+/// Maps a child process termination status to a POSIX shell exit code (`128 + sig` on signal).
+pub fn statusToExitCode(status: Status) u8 {
+    return switch (status) {
+        .exited => |code| code,
+        .signaled => |sig| @intCast(@min(@as(u32, 255), 128 + sig)),
+        .stopped => |sig| @intCast(@min(@as(u32, 255), 128 + sig)),
+        .timed_out => 124,
+        .unknown => 1,
+    };
+}
 
 /// Parent-environment lookup used solely inside `tools.zig`. Defaults to process
 /// `getenv` in production; tests inject an explicit map without mutating process env.
@@ -211,6 +270,13 @@ pub const EnvLookup = struct {
         };
     }
 
+    pub fn fromEnvironMap(map: *const std.process.Environ.Map) EnvLookup {
+        return .{
+            .ctx = @ptrCast(map),
+            .getFn = environMapGetEnv,
+        };
+    }
+
     // TODO(ENV-O): route parent environment reads through packages/qsenv Config once ENV-O lands (#518).
     fn defaultGetEnv(_: ?*const anyopaque, key: [:0]const u8) ?[]const u8 {
         const ptr = std.c.getenv(key.ptr) orelse return null;
@@ -219,6 +285,11 @@ pub const EnvLookup = struct {
 
     fn mapGetEnv(ctx: ?*const anyopaque, key: [:0]const u8) ?[]const u8 {
         const map: *const std.StringHashMapUnmanaged([]const u8) = @ptrCast(@alignCast(ctx.?));
+        return map.get(key);
+    }
+
+    fn environMapGetEnv(ctx: ?*const anyopaque, key: [:0]const u8) ?[]const u8 {
+        const map: *const std.process.Environ.Map = @ptrCast(@alignCast(ctx.?));
         return map.get(key);
     }
 };
@@ -239,11 +310,15 @@ pub const Args = struct {
     out_path: ?[]const u8 = null,
     /// Optional file size from HF tree JSON (`hf_download` `--max-filesize`).
     max_filesize: ?u64 = null,
-    /// Optional `-C <dir>` for git rows (`git_untrusted_fetch`, `git_untrusted_meta`).
+    /// Optional `-C <dir>` for git rows (`git_untrusted_fetch`, `git_untrusted_meta`, `git_publish`, `git_publish_batch`).
     git_dir: ?[]const u8 = null,
-    /// Git subcommand arguments (`git_untrusted_fetch`, `git_untrusted_meta`).
+    /// Git subcommand arguments (`git_untrusted_fetch`, `git_untrusted_meta`, `git_publish`).
     git_args: []const []const u8 = &.{},
-    /// Parent directory for `GIT_CEILING_DIRECTORIES` (git rows and `build_dep`).
+    /// Optional stdin payload (`git_publish` for `mktag` / `update-ref --stdin`).
+    stdin_data: ?[]const u8 = null,
+    /// Optional stdout byte cap override (must not exceed the row's `SPEC_TABLE` cap).
+    stdout_cap_override: ?usize = null,
+    /// Parent directory for `GIT_CEILING_DIRECTORIES` (git rows, `build_dep`, `zig_build_runtime`).
     ceiling_dir: ?[]const u8 = null,
     /// Archive path (`tar_list`, `zip_list`, `tar_extract`, `zip_extract`).
     archive_path: ?[]const u8 = null,
@@ -259,12 +334,18 @@ pub const Args = struct {
     copy_mode: CopyMode = .plain,
     copy_src: ?[]const u8 = null,
     copy_dst: ?[]const u8 = null,
-    /// Shell command string (`build_dep`).
+    /// Shell command string (`build_dep`, `runner_script`).
     build_cmd: ?[]const u8 = null,
-    /// Scratch HOME/TMPDIR path (`build_dep`).
+    /// Zig CLI arguments (`zig_build_runtime`).
+    zig_args: []const []const u8 = &.{},
+    /// Scratch HOME/TMPDIR path (`build_dep`, `zig_build_runtime`).
     build_home: ?[]const u8 = null,
-    /// Overlay + recipe extra environment pairs (`build_dep`).
+    /// qpk-owned `ZIG_GLOBAL_CACHE_DIR` (`zig_build_runtime`).
+    zig_global_cache_dir: ?[]const u8 = null,
+    /// Overlay + recipe extra environment pairs (`build_dep`, `zig_build_runtime`).
     extra_env: []const ExtraEnvPair = &.{},
+    /// Caller-built environment map, permitted ONLY for `.runner_script` (`runner.zig`).
+    script_env: ?*const std.process.Environ.Map = null,
     /// Test-only deadline override (ignored in non-test builds).
     test_deadline_ms: ?u64 = null,
 };
@@ -385,6 +466,22 @@ const GIT_UNTRUSTED_ARGV_FLAGS = [_][]const u8{
     "-c", "filter.lfs.required=false",
 };
 
+const GIT_PUBLISH_ARGV_FLAGS = [_][]const u8{
+    "--no-replace-objects",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.attributesFile=/dev/null",
+    "-c", "init.templateDir=",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.autocrlf=false",
+    "-c", "safe.bareRepository=explicit",
+    "-c", "filter.lfs.smudge=",
+    "-c", "filter.lfs.process=",
+    "-c", "filter.lfs.clean=",
+    "-c", "filter.lfs.required=false",
+    "-c", "tag.gpgSign=false",
+    "-c", "gpg.program=",
+};
+
 fn resolveCeilingDirAlloc(allocator: Allocator, raw: []const u8) Error![]u8 {
     const raw_z = try allocator.dupeSentinel(u8, raw, 0);
     defer allocator.free(raw_z);
@@ -451,6 +548,14 @@ fn buildChildEnv(
     spec: PurposeSpec,
     args: Args,
 ) Error!std.process.Environ.Map {
+    if (args.script_env != null and spec.env_policy != .script) {
+        return Error.ReservedEnvKey;
+    }
+    if (spec.env_policy == .script) {
+        const senv = args.script_env orelse return Error.IoFailed;
+        return try senv.clone(allocator);
+    }
+
     var env = std.process.Environ.Map.init(allocator);
     errdefer env.deinit();
 
@@ -481,6 +586,18 @@ fn buildChildEnv(
                 try env.put("GIT_CEILING_DIRECTORIES", resolved);
             }
         },
+        .git_publish => {
+            const path_val = args.env_lookup.get("PATH") orelse "/usr/bin:/bin";
+            try env.put("PATH", if (path_val.len > 0) path_val else "/usr/bin:/bin");
+            try env.put("GIT_TERMINAL_PROMPT", "0");
+            try env.put("GIT_NO_REPLACE_OBJECTS", "1");
+            try env.put("GIT_LITERAL_PATHSPECS", "1");
+            try env.put("GIT_CONFIG_NOSYSTEM", "1");
+            try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+            try env.put("GIT_TEMPLATE_DIR", "");
+            try env.put("HOME", "");
+            try env.put("XDG_CONFIG_HOME", "");
+        },
         .build => {
             const path_val = args.env_lookup.get("PATH") orelse "/usr/bin:/bin";
             try env.put("PATH", path_val);
@@ -506,6 +623,7 @@ fn buildChildEnv(
 
             try git_cfg.appendSlice(allocator, &GIT_HARDENING_KV);
             try writeGitConfigEntries(&env, git_cfg.items);
+            try env.put("GIT_TERMINAL_PROMPT", "0");
 
             if (args.ceiling_dir) |cdir| {
                 const resolved = try resolveCeilingDirAlloc(allocator, cdir);
@@ -516,7 +634,11 @@ fn buildChildEnv(
                 try env.put("HOME", h);
                 try env.put("TMPDIR", h);
             }
+            if (args.zig_global_cache_dir) |zcache| {
+                try env.put("ZIG_GLOBAL_CACHE_DIR", zcache);
+            }
         },
+        .script => unreachable,
     }
 
     // Ensure PATH always exists when not explicitly stripped to empty in tests.
@@ -635,7 +757,7 @@ fn printFailureStderr(tool: []const u8, stderr_tail: *const StderrTail, status: 
     stderr_tail.printTail();
 }
 
-fn killHardAndReap(child: *std.process.Child, io: std.Io) void {
+fn killHardAndReap(child: *std.process.Child, io: std.Io, own_pgid: bool) void {
     if (child.stdin) |f| {
         f.close(io);
         child.stdin = null;
@@ -649,6 +771,11 @@ fn killHardAndReap(child: *std.process.Child, io: std.Io) void {
         child.stderr = null;
     }
     if (child.id) |pid| {
+        if (own_pgid) {
+            // Child was spawned with pgid=0 (leader of its own process group); kill the whole group
+            // so background grandchildren cannot survive a timeout or early abort.
+            _ = std.posix.system.kill(-pid, .KILL);
+        }
         _ = std.posix.system.kill(pid, .KILL);
         var raw_status: c_int = 0;
         while (true) {
@@ -669,7 +796,7 @@ fn termToStatus(term: std.process.Child.Term) Status {
     };
 }
 
-fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96) Error!Status {
+fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96, own_pgid: bool) Error!Status {
     if (deadline_ns == null) {
         const term = child.wait(io) catch return Error.IoFailed;
         return termToStatus(term);
@@ -680,7 +807,7 @@ fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96) Er
         var raw_status: c_int = 0;
         const wres = std.c.waitpid(pid, &raw_status, std.posix.W.NOHANG);
         if (wres == pid) {
-            // Reaped child ourselves: clear handles so `defer child.kill` is a no-op.
+            // Reaped child ourselves: clear handles so `defer killHardAndReap` is a no-op.
             if (child.stdin) |f| {
                 f.close(io);
                 child.stdin = null;
@@ -706,7 +833,7 @@ fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96) Er
         }
         const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
         if (now >= dl) {
-            killHardAndReap(child, io);
+            killHardAndReap(child, io, own_pgid);
             return Error.TimedOut;
         }
         const rem_ns = dl - now;
@@ -716,7 +843,7 @@ fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96) Er
     }
 }
 
-/// Private process spawner: sole call site of `std.process.spawn` in qpk.
+/// Private process spawner: sole call site of `std.process.spawn` in qpk (shared by `run` and `openBatch`).
 fn spawnAndRun(
     allocator: Allocator,
     io: std.Io,
@@ -725,7 +852,10 @@ fn spawnAndRun(
     cwd: Cwd,
     child_env: *const std.process.Environ.Map,
     stdin_data: ?[]const u8,
+    inherit_stdin: bool,
     inherit_stdio: bool,
+    return_nonzero_status: bool,
+    allow_signal_status: bool,
     stdout_mode: StdoutMode,
     max_entries: usize,
     deadline_ms: ?u64,
@@ -735,20 +865,22 @@ fn spawnAndRun(
         .inherit => .inherit,
         .path => |p| .{ .path = p },
     };
+    const own_pgid = deadline_ms != null;
 
     var child = std.process.spawn(io, .{
         .argv = argv,
         .environ_map = child_env,
         .cwd = child_cwd,
-        .stdin = if (stdin_data != null) .pipe else .ignore,
+        .stdin = if (stdin_data != null) .pipe else if (inherit_stdin) .inherit else .ignore,
         .stdout = if (inherit_stdio) .inherit else .pipe,
         .stderr = if (inherit_stdio) .inherit else .pipe,
+        .pgid = if (own_pgid) 0 else null,
     }) catch |err| switch (err) {
         error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.InvalidExe, error.IsDir, error.NotDir => return Error.ToolNotFound,
         error.OutOfMemory => return Error.OutOfMemory,
         else => return Error.IoFailed,
     };
-    defer killHardAndReap(&child, io);
+    defer killHardAndReap(&child, io, own_pgid);
 
     if (child.stdin) |f| setNonBlocking(f.handle);
     if (child.stdout) |f| setNonBlocking(f.handle);
@@ -781,7 +913,7 @@ fn spawnAndRun(
         if (deadline_ns) |dl| {
             const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
             if (now >= dl) {
-                killHardAndReap(&child, io);
+                killHardAndReap(&child, io, own_pgid);
                 if (out_status) |st| st.* = .timed_out;
                 printFailureStderr(tool_label, &stderr_tail, .timed_out);
                 return Error.TimedOut;
@@ -862,7 +994,7 @@ fn spawnAndRun(
                             .discard => {},
                             .bytes => |cap| {
                                 if (stdout_buf.items.len + chunk.len > cap) {
-                                    killHardAndReap(&child, io);
+                                    killHardAndReap(&child, io, own_pgid);
                                     std.debug.print("qpk: {s} stdout exceeded limit of {d} bytes\n", .{ tool_label, cap });
                                     stderr_tail.printTail();
                                     return Error.OutputTooLarge;
@@ -876,7 +1008,7 @@ fn spawnAndRun(
                                         cur_line_len = 0;
                                         has_partial_line = false;
                                         if (entry_count > max_entries) {
-                                            killHardAndReap(&child, io);
+                                            killHardAndReap(&child, io, own_pgid);
                                             std.debug.print("qpk: {s} archive listing exceeded {d} entries\n", .{ tool_label, max_entries });
                                             stderr_tail.printTail();
                                             return Error.ArchiveTooLarge;
@@ -885,7 +1017,7 @@ fn spawnAndRun(
                                         cur_line_len += 1;
                                         has_partial_line = true;
                                         if (cur_line_len > MAX_ARCHIVE_LINE_BYTES) {
-                                            killHardAndReap(&child, io);
+                                            killHardAndReap(&child, io, own_pgid);
                                             std.debug.print("qpk: {s} archive listing line exceeded {d} bytes\n", .{ tool_label, MAX_ARCHIVE_LINE_BYTES });
                                             stderr_tail.printTail();
                                             return Error.OutputTooLarge;
@@ -899,7 +1031,7 @@ fn spawnAndRun(
                         if (stdout_mode == .stream_entries and has_partial_line) {
                             entry_count += 1;
                             if (entry_count > max_entries) {
-                                killHardAndReap(&child, io);
+                                killHardAndReap(&child, io, own_pgid);
                                 std.debug.print("qpk: {s} archive listing exceeded {d} entries\n", .{ tool_label, max_entries });
                                 stderr_tail.printTail();
                                 return Error.ArchiveTooLarge;
@@ -944,7 +1076,7 @@ fn spawnAndRun(
         }
     }
 
-    const status = waitWithDeadline(&child, io, deadline_ns) catch |err| {
+    const status = waitWithDeadline(&child, io, deadline_ns, own_pgid) catch |err| {
         if (err == Error.TimedOut) {
             if (out_status) |st| st.* = .timed_out;
             printFailureStderr(tool_label, &stderr_tail, .timed_out);
@@ -955,22 +1087,26 @@ fn spawnAndRun(
 
     switch (status) {
         .exited => |code| {
-            if (code != 0) {
+            if (code != 0 and !return_nonzero_status) {
                 printFailureStderr(tool_label, &stderr_tail, status);
                 return Error.Exited;
             }
         },
         .signaled => {
-            printFailureStderr(tool_label, &stderr_tail, status);
-            return Error.Signaled;
+            if (!allow_signal_status) {
+                printFailureStderr(tool_label, &stderr_tail, status);
+                return Error.Signaled;
+            }
         },
         .timed_out => {
             printFailureStderr(tool_label, &stderr_tail, status);
             return Error.TimedOut;
         },
         .stopped, .unknown => {
-            printFailureStderr(tool_label, &stderr_tail, status);
-            return Error.Signaled;
+            if (!allow_signal_status) {
+                printFailureStderr(tool_label, &stderr_tail, status);
+                return Error.Signaled;
+            }
         },
     }
 
@@ -981,8 +1117,101 @@ fn spawnAndRun(
     };
 }
 
+/// Streaming bidirectional pipe handle for `.git_publish_batch` (`git cat-file --batch`).
+/// The child runs in its own process group (`pgid=0`); `deinit` kills the entire group
+/// and reaps the child if `finish` was not already reached cleanly.
+pub const BatchPipe = struct {
+    child: std.process.Child,
+    io: std.Io,
+
+    pub fn writeStdinAll(self: *BatchPipe, bytes: []const u8) Error!void {
+        const sin = self.child.stdin orelse return Error.IoFailed;
+        var off: usize = 0;
+        while (off < bytes.len) {
+            var old_act: std.posix.Sigaction = undefined;
+            const ign_act: std.posix.Sigaction = .{
+                .handler = .{ .handler = std.posix.SIG.IGN },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            std.posix.sigaction(.PIPE, &ign_act, &old_act);
+            const n_rc = std.c.write(sin.handle, bytes[off..].ptr, bytes.len - off);
+            std.posix.sigaction(.PIPE, &old_act, null);
+            if (n_rc > 0) {
+                off += @intCast(n_rc);
+            } else if (n_rc == 0) {
+                return Error.IoFailed;
+            } else {
+                const e = std.posix.errno(n_rc);
+                if (e == .INTR) continue;
+                return Error.IoFailed;
+            }
+        }
+    }
+
+    pub fn stdoutFile(self: *BatchPipe) Error!std.Io.File {
+        return self.child.stdout orelse Error.IoFailed;
+    }
+
+    pub fn finish(self: *BatchPipe) Error!Status {
+        if (self.child.stdin) |f| {
+            f.close(self.io);
+            self.child.stdin = null;
+        }
+        const term = self.child.wait(self.io) catch return Error.IoFailed;
+        self.child.id = null;
+        return termToStatus(term);
+    }
+
+    pub fn deinit(self: *BatchPipe) void {
+        killHardAndReap(&self.child, self.io, true);
+    }
+};
+
+/// Opens a purpose-gated streaming pipe. Only `.git_publish_batch` is permitted (comptime enforced).
+pub fn openBatch(allocator: Allocator, io: std.Io, comptime purpose: Purpose, args: Args) Error!BatchPipe {
+    if (purpose != .git_publish_batch) {
+        @compileError("tools.openBatch only supports Purpose.git_publish_batch");
+    }
+    const spec = SPEC_TABLE.get(purpose);
+    var child_env = try buildChildEnv(allocator, spec, args);
+    defer child_env.deinit();
+
+    const exe_path = try resolveExecutableAlloc(allocator, spec.tool, child_env.get("PATH") orelse "/usr/bin:/bin");
+    defer allocator.free(exe_path);
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.append(allocator, exe_path);
+    try argv.appendSlice(allocator, &GIT_PUBLISH_ARGV_FLAGS);
+    if (args.git_dir) |gd| {
+        try argv.appendSlice(allocator, &.{ "-C", gd });
+    }
+    try argv.appendSlice(allocator, &.{ "cat-file", "--batch" });
+
+    const child_cwd: std.process.Child.Cwd = switch (args.cwd) {
+        .inherit => .inherit,
+        .path => |p| .{ .path = p },
+    };
+    const child = std.process.spawn(io, .{
+        .argv = argv.items,
+        .environ_map = &child_env,
+        .cwd = child_cwd,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .pgid = 0,
+    }) catch |err| switch (err) {
+        error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.InvalidExe, error.IsDir, error.NotDir => return Error.ToolNotFound,
+        error.OutOfMemory => return Error.OutOfMemory,
+        else => return Error.IoFailed,
+    };
+    return .{ .child = child, .io = io };
+}
+
 /// Runs an external tool according to its comptime `Purpose` policy row.
 pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error!RunResult {
+    if (purpose == .git_publish_batch) return Error.IoFailed;
     const spec = SPEC_TABLE.get(purpose);
 
     var auth_cfg: ?[]u8 = null;
@@ -1059,6 +1288,14 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             }
             try argv.appendSlice(allocator, args.git_args);
         },
+        .git_publish => {
+            try argv.appendSlice(allocator, &GIT_PUBLISH_ARGV_FLAGS);
+            if (args.git_dir) |gd| {
+                try argv.appendSlice(allocator, &.{ "-C", gd });
+            }
+            try argv.appendSlice(allocator, args.git_args);
+        },
+        .git_publish_batch => unreachable,
         .tar_list => {
             const path = args.archive_path orelse return Error.IoFailed;
             try argv.appendSlice(allocator, &.{ if (args.archive_verbose) "-tvf" else "-tf", path });
@@ -1100,9 +1337,13 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
                 .plain => try argv.appendSlice(allocator, &.{ "--", src, dst }),
             }
         },
-        .build_dep => {
+        .build_dep, .runner_script => {
             const cmd = args.build_cmd orelse return Error.IoFailed;
             try argv.appendSlice(allocator, &.{ "-c", cmd });
+        },
+        .zig_build_runtime => {
+            if (args.zig_args.len == 0) return Error.IoFailed;
+            try argv.appendSlice(allocator, args.zig_args);
         },
     }
 
@@ -1111,6 +1352,12 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
     else
         spec.deadline_ms;
 
+    const effective_stdin: ?[]const u8 = auth_cfg orelse (if (purpose == .git_publish) args.stdin_data else null);
+    const effective_stdout_mode: StdoutMode = switch (spec.stdout_mode) {
+        .bytes => |cap| .{ .bytes = if (args.stdout_cap_override) |ov| @min(cap, ov) else cap },
+        else => spec.stdout_mode,
+    };
+
     return spawnAndRun(
         allocator,
         io,
@@ -1118,9 +1365,12 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         argv.items,
         args.cwd,
         &child_env,
-        auth_cfg,
+        effective_stdin,
+        spec.inherit_stdin,
         spec.inherit_stdio,
-        spec.stdout_mode,
+        spec.return_nonzero_status,
+        purpose == .runner_script,
+        effective_stdout_mode,
         effective_max_entries,
         deadline_ms,
         args.out_status,

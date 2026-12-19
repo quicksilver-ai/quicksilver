@@ -16,6 +16,7 @@ const runtime_mod = @import("runtime.zig");
 const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
+const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -49,18 +50,12 @@ fn runShellCommand(
         try full_cmd.append(allocator, '\'');
     }
 
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", full_cmd.items },
-        .environ_map = env_map,
-        .stdin = .inherit,
-        .stdout = .inherit,
-        .stderr = .inherit,
+    var res = try tools.run(allocator, io, .runner_script, .{
+        .build_cmd = full_cmd.items,
+        .script_env = env_map,
     });
-    const term = try child.wait(io);
-    return switch (term) {
-        .exited => |code| code,
-        else => 1,
-    };
+    defer res.deinit(allocator);
+    return tools.statusToExitCode(res.status);
 }
 
 /// Runs `script_name` from `m.scripts` (with `pre<script_name>` and `post<script_name>` hooks).

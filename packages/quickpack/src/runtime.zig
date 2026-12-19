@@ -9,6 +9,8 @@ const activation = @import("activation.zig");
 const approval = @import("approval.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
+const store = @import("store.zig");
+const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -19,18 +21,26 @@ pub const BIN_SUBDIR = "bin";
 pub const LIB_SUBDIR = "lib";
 pub const STATE_MARKER = ".qpk-runtime";
 
-pub fn quickpackHome(allocator: Allocator) ![]u8 {
-    if (std.c.getenv("QUICKPACK_HOME")) |h| {
-        return allocator.dupe(u8, std.mem.span(h));
+pub fn quickpackHomeWithLookup(allocator: Allocator, lookup: tools.EnvLookup) ![]u8 {
+    if (lookup.get("QUICKPACK_HOME")) |h| {
+        return allocator.dupe(u8, h);
     }
-    const home = std.c.getenv("HOME") orelse return error.HomeNotSet;
-    return std.fmt.allocPrint(allocator, "{s}/.quickpack", .{std.mem.span(home)});
+    const home = lookup.get("HOME") orelse return error.HomeNotSet;
+    return std.fmt.allocPrint(allocator, "{s}/.quickpack", .{home});
+}
+
+pub fn quickpackHome(allocator: Allocator) ![]u8 {
+    return quickpackHomeWithLookup(allocator, .{});
+}
+
+pub fn toolchainsRootWithLookup(allocator: Allocator, lookup: tools.EnvLookup) ![]u8 {
+    const h = try quickpackHomeWithLookup(allocator, lookup);
+    defer allocator.free(h);
+    return std.fmt.allocPrint(allocator, "{s}/toolchains/quicksilver", .{h});
 }
 
 pub fn toolchainsRoot(allocator: Allocator) ![]u8 {
-    const h = try quickpackHome(allocator);
-    defer allocator.free(h);
-    return std.fmt.allocPrint(allocator, "{s}/toolchains/quicksilver", .{h});
+    return toolchainsRootWithLookup(allocator, .{});
 }
 
 pub fn activeRuntimeDir(allocator: Allocator) ![]u8 {
@@ -39,35 +49,45 @@ pub fn activeRuntimeDir(allocator: Allocator) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/current", .{h});
 }
 
-fn runProc(io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd) !void {
-    var child = try std.process.spawn(io, .{
-        .argv = argv,
-        .cwd = cwd,
-        .stdin = .ignore,
-        .stdout = .inherit,
-        .stderr = .inherit,
-    });
-    const term = try child.wait(io);
-    switch (term) {
-        .exited => |code| if (code != 0) return error.RuntimeCommandFailed,
-        else => return error.RuntimeCommandFailed,
-    }
+fn mapToolError(err: tools.Error) anyerror {
+    return switch (err) {
+        tools.Error.OutOfMemory => error.OutOfMemory,
+        else => error.RuntimeCommandFailed,
+    };
 }
 
-fn runProcCapture(allocator: Allocator, io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd) ![]u8 {
-    const res = try std.process.run(allocator, io, .{
-        .argv = argv,
-        .cwd = cwd,
-        .stdout_limit = .limited(64 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-    });
-    defer allocator.free(res.stderr);
-    errdefer allocator.free(res.stdout);
-    switch (res.term) {
-        .exited => |code| if (code != 0) return error.RuntimeCommandFailed,
-        else => return error.RuntimeCommandFailed,
+fn copyBuiltRuntimeLibs(
+    allocator: Allocator,
+    io: std.Io,
+    dest: []const u8,
+    tool_env: tools.EnvLookup,
+) !void {
+    const lib_src_dir = try std.fmt.allocPrint(allocator, "{s}/zig-out/lib", .{dest});
+    defer allocator.free(lib_src_dir);
+    var dir = store.Dir.openPath(allocator, lib_src_dir) catch return error.RuntimeCommandFailed;
+    defer dir.close();
+    var it = dir.iterate() catch return error.RuntimeCommandFailed;
+    defer it.deinit();
+
+    var copied: usize = 0;
+    while (it.next() catch return error.RuntimeCommandFailed) |ent| {
+        if (ent.kind == .directory) continue;
+        if (!std.mem.startsWith(u8, ent.name, "libquicksilver.")) continue;
+        if (!manifest.isSafeName(ent.name)) return error.InvalidPath;
+        const src_rel = try std.fmt.allocPrint(allocator, "zig-out/lib/{s}", .{ent.name});
+        defer allocator.free(src_rel);
+        const dst_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ LIB_SUBDIR, ent.name });
+        defer allocator.free(dst_rel);
+        tools.runVoid(allocator, io, .copy_fs, .{
+            .cwd = .{ .path = dest },
+            .copy_mode = .force,
+            .copy_src = src_rel,
+            .copy_dst = dst_rel,
+            .env_lookup = tool_env,
+        }) catch |err| return mapToolError(err);
+        copied += 1;
     }
-    return res.stdout;
+    if (copied == 0) return error.RuntimeCommandFailed;
 }
 
 /// Grants a machine-local permit authorizing `qpk runtime install/update` to build `version`
@@ -184,6 +204,17 @@ pub fn installVersion(
     repo_url: []const u8,
     expected_commit: ?[]const u8,
 ) ![]u8 {
+    return installVersionWithToolEnv(allocator, io, version, repo_url, expected_commit, .{});
+}
+
+pub fn installVersionWithToolEnv(
+    allocator: Allocator,
+    io: std.Io,
+    version: []const u8,
+    repo_url: []const u8,
+    expected_commit: ?[]const u8,
+    tool_env: tools.EnvLookup,
+) ![]u8 {
     if (!manifest.isSafeName(version) or version[0] == '.' or !manifest.isSafeGitUrl(repo_url)) return error.InvalidArgs;
     if (expected_commit) |exp| {
         if (!manifest.isFullCommitSha(exp)) {
@@ -191,7 +222,9 @@ pub fn installVersion(
             return error.InvalidCommitPin;
         }
     }
-    const root = try toolchainsRoot(allocator);
+    const qp_home = try quickpackHomeWithLookup(allocator, tool_env);
+    defer allocator.free(qp_home);
+    const root = try std.fmt.allocPrint(allocator, "{s}/toolchains/quicksilver", .{qp_home});
     defer allocator.free(root);
     const installed = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, version }, 0);
     defer allocator.free(installed);
@@ -214,33 +247,48 @@ pub fn installVersion(
     defer if (!retain) cwd.deleteTree(io, dest) catch {};
 
     std.debug.print("qpk: installing Quicksilver runtime '{s}' from {s}...\n", .{ version, repo_url });
-    try runProc(io, &.{
-        "git",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "submodule.recurse=false",
-        "clone",
-        "--depth",
-        "1",
-        "--",
-        repo_url,
-        dest,
-    }, .inherit);
+    tools.runVoid(allocator, io, .git_untrusted_fetch, .{
+        .git_args = &.{ "clone", "--depth", "1", "--", repo_url, dest },
+        .ceiling_dir = versions,
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolError(err);
     if (!std.mem.eql(u8, version, "latest")) {
-        if (runProc(io, &.{ "git", "-C", dest, "-c", "core.hooksPath=/dev/null", "fetch", "--depth", "1", "origin", "--", version }, .inherit)) {
-            try runProc(io, &.{ "git", "-C", dest, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", "FETCH_HEAD" }, .inherit);
+        if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{
+            .git_dir = dest,
+            .git_args = &.{ "fetch", "--depth", "1", "origin", "--", version },
+            .ceiling_dir = versions,
+            .env_lookup = tool_env,
+        })) {
+            tools.runVoid(allocator, io, .git_untrusted_fetch, .{
+                .git_dir = dest,
+                .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" },
+                .ceiling_dir = versions,
+                .env_lookup = tool_env,
+            }) catch |err| return mapToolError(err);
         } else |_| {
-            try runProc(io, &.{ "git", "-C", dest, "-c", "core.hooksPath=/dev/null", "fetch", "--unshallow", "origin" }, .inherit);
-            try runProc(io, &.{ "git", "-C", dest, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", version }, .inherit);
+            tools.runVoid(allocator, io, .git_untrusted_fetch, .{
+                .git_dir = dest,
+                .git_args = &.{ "fetch", "--unshallow", "origin" },
+                .ceiling_dir = versions,
+                .env_lookup = tool_env,
+            }) catch |err| return mapToolError(err);
+            tools.runVoid(allocator, io, .git_untrusted_fetch, .{
+                .git_dir = dest,
+                .git_args = &.{ "checkout", "--detach", version },
+                .ceiling_dir = versions,
+                .env_lookup = tool_env,
+            }) catch |err| return mapToolError(err);
         }
     }
 
-    const head_raw = try runProcCapture(allocator, io, &.{ "git", "-C", dest, "rev-parse", "HEAD" }, .inherit);
-    defer allocator.free(head_raw);
-    const actual_commit = std.mem.trim(u8, head_raw, " \t\r\n");
+    var head_res = tools.run(allocator, io, .git_untrusted_meta, .{
+        .git_dir = dest,
+        .git_args = &.{ "rev-parse", "HEAD" },
+        .ceiling_dir = versions,
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolError(err);
+    defer head_res.deinit(allocator);
+    const actual_commit = std.mem.trim(u8, head_res.stdout, " \t\r\n");
     if (!manifest.isFullCommitSha(actual_commit)) return error.RuntimeCommandFailed;
 
     // R26: enforce commit-bound approval BEFORE scanning, building, or activating.
@@ -264,13 +312,51 @@ pub fn installVersion(
 
     try fetcher.checkpoint("crash:runtime-fetched");
     try fetcher.runParanoidScanProject(allocator, dest, version);
-    // Build `libquicksilver` (`-Dexport-mlx-abi=true`) and `qpk` directly via argv (zero shell interpolation!).
-    const dest_cwd: std.process.Child.Cwd = .{ .path = dest };
-    try runProc(io, &.{ "zig", "build", "lib", "-Doptimize=ReleaseFast", "-Dexport-mlx-abi=true" }, dest_cwd);
-    try runProc(io, &.{ "zig", "build", "qpk", "-Doptimize=ReleaseFast" }, dest_cwd);
-    try runProc(io, &.{ "mkdir", "-p", BIN_SUBDIR, LIB_SUBDIR }, dest_cwd);
-    try runProc(io, &.{ "cp", "-f", "--", "zig-out/bin/qpk", BIN_SUBDIR ++ "/qpk" }, dest_cwd);
-    try runProc(io, &.{ "/bin/sh", "-c", "cp -f zig-out/lib/libquicksilver.* " ++ LIB_SUBDIR ++ "/" }, dest_cwd);
+
+    // Build `libquicksilver` (`-Dexport-mlx-abi=true`) and `qpk` through `tools.zig` with the
+    // scrubbed `.build` environment: scratch HOME/TMPDIR and qpk-owned `ZIG_GLOBAL_CACHE_DIR`.
+    const build_home = try activation.temporary(allocator, versions);
+    defer {
+        cwd.deleteTree(io, build_home) catch {};
+        allocator.free(build_home);
+    }
+    const zig_cache_dir = try std.fmt.allocPrint(allocator, "{s}/zig-cache", .{qp_home});
+    defer allocator.free(zig_cache_dir);
+    try cwd.createDirPath(io, zig_cache_dir);
+
+    const dest_cwd: tools.Cwd = .{ .path = dest };
+    tools.runVoid(allocator, io, .zig_build_runtime, .{
+        .cwd = dest_cwd,
+        .zig_args = &.{ "build", "lib", "-Doptimize=ReleaseFast", "-Dexport-mlx-abi=true" },
+        .build_home = build_home,
+        .zig_global_cache_dir = zig_cache_dir,
+        .ceiling_dir = versions,
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolError(err);
+    tools.runVoid(allocator, io, .zig_build_runtime, .{
+        .cwd = dest_cwd,
+        .zig_args = &.{ "build", "qpk", "-Doptimize=ReleaseFast" },
+        .build_home = build_home,
+        .zig_global_cache_dir = zig_cache_dir,
+        .ceiling_dir = versions,
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolError(err);
+
+    const bin_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest, BIN_SUBDIR });
+    defer allocator.free(bin_dir);
+    const lib_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest, LIB_SUBDIR });
+    defer allocator.free(lib_dir);
+    try cwd.createDirPath(io, bin_dir);
+    try cwd.createDirPath(io, lib_dir);
+
+    tools.runVoid(allocator, io, .copy_fs, .{
+        .cwd = dest_cwd,
+        .copy_mode = .force,
+        .copy_src = "zig-out/bin/qpk",
+        .copy_dst = BIN_SUBDIR ++ "/qpk",
+        .env_lookup = tool_env,
+    }) catch |err| return mapToolError(err);
+    try copyBuiltRuntimeLibs(allocator, io, dest, tool_env);
     try fetcher.checkpoint("crash:runtime-built");
     const current_epoch = try activation.readEpoch(allocator, io, versions);
     const next_epoch = current_epoch + 1;
