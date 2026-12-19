@@ -5209,6 +5209,20 @@ pub const rows = [_]Row{
                 .remover = "none: test helper outside quickpack",
             },
             .{
+                .site = .{ .path = "src/quant_admit_rows.zig", .decl = "main" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "the quantized admission row runner runs each row in its own process, so a row that aborts on an older build fails alone",
+                .remover = "none: test harness tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "src/quant_admit_rows.zig", .decl = "main" },
+                .name = "argv",
+                .count = 1,
+                .reason = "the quantized admission row runner re-runs itself with --row <id>",
+                .remover = "none: test harness tool outside quickpack",
+            },
+            .{
                 .site = .{ .path = "packages/groups/fusion/test/expect_compile_fail.zig", .decl = "runExpectFail" },
                 .name = "argv",
                 .count = 3,
@@ -5362,6 +5376,26 @@ pub const rows = [_]Row{
                 .names = &.{
                     .{ .exact = "has_test_probes" },
                     .{ .exact = "has_is_precompiled" },
+                },
+            },
+        },
+    },
+    .{
+        // Quantized kernel params come only from quantAdmit's QuantDims, built in one place.
+        .id = "QA-1",
+        .added_by = "quantAdmit (#579)",
+        .scope = &.{"src/mlx_compat/mlx.zig"},
+        .owners = &.{
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "QuantKernel" },
+            // Unquantized gather_mm shares the gather kernel's param struct with group_size and bits 0.
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_gather_mm" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "QsGatherMmParams" },
+                    .{ .exact = "QsQuantParams" },
                 },
             },
         },
