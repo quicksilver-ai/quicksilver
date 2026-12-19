@@ -88,7 +88,7 @@ jobs:
           export QPK_ARCHIVE="$GITHUB_WORKSPACE/zig-out/packages/qpk-$QPK_VERSION-${{ matrix.target }}.tar.gz"
           tar -xzf "$QPK_ARCHIVE"
           export QPK="$PWD/qpk" QUICKDEVICE="$PWD/quickdevice"
-          scripts/ci/run-test "$GITHUB_WORKSPACE/scripts/test-qpk-acceptance.sh" "$GITHUB_WORKSPACE/acceptance-${{ matrix.target }}"
+          "$GITHUB_WORKSPACE/scripts/ci/run-test" "$GITHUB_WORKSPACE/scripts/test-qpk-acceptance.sh" "$GITHUB_WORKSPACE/acceptance-${{ matrix.target }}"
           cd "$GITHUB_WORKSPACE"
           mkdir -p zig-out/bin
           cp "$QPK" zig-out/bin/qpk
