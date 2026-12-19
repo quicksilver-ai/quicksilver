@@ -61,6 +61,7 @@ jobs:
           QS_EAGER_V2=1 zig build registry-tsan-test
           zig build slice-a-tsan-test
           zig build residency-tsan-test
+          QS_EAGER_V2=1 zig build residency-hold-test -Doptimize=ReleaseSafe
 
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
         run: zig build quickengine-tsan-test

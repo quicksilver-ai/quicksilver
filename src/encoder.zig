@@ -130,7 +130,13 @@ pub fn setTestAfterPromoteHookForTest(hook: ?TestAfterPromoteHook) void {
 /// On `CMD_STATUS_NOT_TERMINAL` (`-2`), the backend could not prove the GPU stopped: holds stay
 /// elevated (safe leak), every distinct touched `HoldContext` becomes permanently lost, and
 /// `user_fn` still runs with `status` so stream epochs never hang. On `0` or any terminal GPU
-/// fault status, holds drop strictly before `user_fn` runs, and the context stays healthy.
+/// fault status:
+/// 1. All GPU holds drop BEFORE `user_fn` runs (and foreign `HoldContext` waiters are notified).
+/// 2. `user_fn` runs (e.g. `ActiveStream.onCmdBufCompleted`).
+/// 3. The owning `hc`'s own wake (`drop_epoch += 1` + `cv` broadcast) is deferred to
+///    `hc.endHandler()` strictly AFTER `user_fn` (avoiding a spurious wakeup on `waitForCapacity`).
+///    Locking invariant: any waiter sleeping on `hc.cv` MUST NEVER hold a lock that `user_fn`
+///    acquires (today `ActiveStream.completeEpoch` takes only the leaf `handler_mu`).
 fn runCompletionSequence(
     holds: *HoldList,
     hc: *HoldContext,
@@ -145,10 +151,10 @@ fn runCompletionSequence(
         // 1. Drop all GPU holds FIRST (leaf locks: pool.mu, ring mu, WrapCache.mu, hc.mu; plus
         //    `residency_mu -> rs->mu` for deferred slab residency eviction; never `ActiveStream.mu`).
         //    Foreign HoldContexts are notified here; `hc` itself is notified ONCE in `hc.endHandler()`
-        //    immediately after `inflight_handlers` is decremented (eliminating spurious wakeups on
-        //    `waitForCapacity()`).
+        //    after `user_fn` with `inflight_handlers` already decremented.
         holds.releaseAllGpuDeferOwnerNotify(hc);
     }
+    payload_to_release.ready.store(0, .monotonic);
     g_payload_pool.release(payload_to_release);
 
     // 2. Run optional registered completion callback (e.g. `ActiveStream.onCmdBufCompleted`).
@@ -159,7 +165,8 @@ fn runCompletionSequence(
 
 fn onCmdBufCompletedTrampoline(ctx_raw: ?*anyopaque, status: c_int) callconv(.c) void {
     const payload: *HandlerPayload = @ptrCast(@alignCast(ctx_raw orelse return));
-    _ = payload.ready.load(.acquire);
+    const r = payload.ready.load(.acquire);
+    std.debug.assert(r == 1);
     const hc = payload.hold_ctx;
     const user_fn = payload.user_fn;
     const user_ctx = payload.user_ctx;
@@ -553,6 +560,7 @@ pub const CommandBuffer = struct {
 
         self.vt.cmdAddCompletedHandler(raw, onCmdBufCompletedTrampoline, payload) catch |e| {
             payload.holds.releaseAllGpu(hc);
+            payload.ready.store(0, .monotonic);
             g_payload_pool.release(payload);
             hc.endHandler();
             return e;
@@ -565,6 +573,7 @@ pub const CommandBuffer = struct {
         self.vt.cmdCommitAsync(raw) catch |e| {
             // Backend refused commit; handler will never execute. Drop holds & end handler cleanly.
             payload.holds.releaseAllGpu(hc);
+            payload.ready.store(0, .monotonic);
             g_payload_pool.release(payload);
             hc.endHandler();
             return e;

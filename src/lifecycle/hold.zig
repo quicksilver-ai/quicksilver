@@ -55,17 +55,25 @@ pub fn setTestEndHandlerHook(hook: ?TestEndHandlerHook) void {
 /// Intrusive atomic reference count and GPU in-use gate embedded in every GPU-visible resource.
 pub const Hold = struct {
     const REF_ONE: u64 = 1;
-    const OPEN_ONE: u64 = @as(u64, 1) << 32;
-    const GPU_ONE: u64 = @as(u64, 1) << 48;
+    const OPEN_ONE: u64 = @as(u64, 1) << 16;
+    const GPU_ONE: u64 = @as(u64, 1) << 32;
+    const FOREIGN_ONE: u64 = @as(u64, 1) << 48;
+    /// Half-range guard (`32,767`) per 16-bit lane so even concurrent racing increments trigger a
+    /// hard `@panic` across all build modes (including `ReleaseFast`) long before any lane can
+    /// carry into an adjacent lane or wrap to 0.
+    const MAX_LANE: u16 = 0x7FFF;
 
-    /// Packs `refs` (bits 0..31), `open_holds` (bits 32..47), and `gpu_holds` (bits 48..63) in
-    /// one 64-bit atomic so `acquireOpenWithKind`, `promoteOpenToGpu`, `releaseOpenWithKind`, and
-    /// `releaseGpuWithKind` each execute as a SINGLE atomic RMW on the timeline path, and
-    /// `isIdle`/`waitForReuse` execute as a single atomic load.
+    /// Packs ALL FOUR counters into one 64-bit atomic:
+    /// - bits  0..15: `refs: u16`
+    /// - bits 16..31: `open_holds: u16`
+    /// - bits 32..47: `gpu_holds: u16`
+    /// - bits 48..63: `foreign_holds: u16`
+    ///
+    /// Structural lifetime invariant (fixes post-release UAF by construction): every Hold release
+    /// (`release`, `releaseOpenWithKind`, `releaseGpuWithKind`) executes ONE single atomic RMW
+    /// over every counter it changes, and NOTHING reads or writes `self` after that RMW except
+    /// the sole drop owner (`prev_refs == 1`).
     state: std.atomic.Value(u64) = .init(REF_ONE),
-    /// Number of non-timeline (foreign) CBs currently holding this resource (from first bind
-    /// through completion/abort; never decremented at promotion).
-    foreign_holds: std.atomic.Value(u32) = .init(0),
     /// Set by MemPool before dropping its pool reference on a busy slab; `BufferHold.drop`
     /// subtracts `len` from `ctx.inflight_dead_bytes` iff this flag is set.
     counted: std.atomic.Value(bool) = .init(false),
@@ -78,7 +86,6 @@ pub const Hold = struct {
         ctx.retain();
         return .{
             .state = .init(REF_ONE),
-            .foreign_holds = .init(0),
             .counted = .init(false),
             .drop_fn = drop_fn,
             .ctx = ctx,
@@ -89,7 +96,6 @@ pub const Hold = struct {
     pub fn initFallback(drop_fn: DropFn) Hold {
         return .{
             .state = .init(REF_ONE),
-            .foreign_holds = .init(0),
             .counted = .init(false),
             .drop_fn = drop_fn,
             .ctx = &g_fallback_hold_ctx,
@@ -99,15 +105,22 @@ pub const Hold = struct {
     /// Increment total reference count (CPU or command-buffer ownership).
     pub fn retain(self: *Hold) void {
         const prev = self.state.fetchAdd(REF_ONE, .monotonic);
-        std.debug.assert(@as(u32, @truncate(prev)) > 0);
+        const prev_refs: u16 = @truncate(prev);
+        if (prev_refs == 0 or prev_refs >= MAX_LANE) {
+            @branchHint(.unlikely);
+            @panic("Hold.retain: refcount zero or overflow");
+        }
     }
 
     /// Decrement total reference count; invokes `drop_fn(self)` on the 1 -> 0 transition and
     /// releases this hold's reference on `self.ctx` strictly afterwards.
     pub fn release(self: *Hold) void {
         const prev = self.state.fetchSub(REF_ONE, .acq_rel);
-        const prev_refs: u32 = @truncate(prev);
-        std.debug.assert(prev_refs > 0);
+        const prev_refs: u16 = @truncate(prev);
+        if (prev_refs == 0) {
+            @branchHint(.unlikely);
+            @panic("Hold.release: refcount underflow");
+        }
         if (prev_refs == 1) {
             const hc = self.ctx;
             self.drop_fn(self);
@@ -116,34 +129,44 @@ pub const Hold = struct {
     }
 
     pub fn refCount(self: *const Hold) u32 {
-        return @truncate(self.state.load(.acquire));
+        return @as(u16, @truncate(self.state.load(.acquire)));
     }
 
     pub fn openCount(self: *const Hold) u32 {
-        return @as(u16, @truncate(self.state.load(.acquire) >> 32));
+        return @as(u16, @truncate(self.state.load(.acquire) >> 16));
     }
 
     pub fn gpuCount(self: *const Hold) u32 {
-        return @as(u16, @truncate(self.state.load(.acquire) >> 48));
+        return @as(u16, @truncate(self.state.load(.acquire) >> 32));
     }
 
     pub fn foreignCount(self: *const Hold) u32 {
-        return self.foreign_holds.load(.acquire);
+        return @as(u16, @truncate(self.state.load(.acquire) >> 48));
     }
 
     pub fn isIdle(self: *const Hold) bool {
-        return (self.state.load(.acquire) >> 32) == 0;
+        return @as(u32, @truncate(self.state.load(.acquire) >> 16)) == 0;
+    }
+
+    /// Single-load consistent snapshot: `refs == 1 and open == 0 and gpu == 0 and foreign == 0`.
+    pub fn isSoleIdle(self: *const Hold) bool {
+        return self.state.load(.acquire) == REF_ONE;
     }
 
     /// Called by `HoldList` when a resource is first added to a recording/encoding CB.
-    /// Foreign (non-timeline) CBs also raise `foreign_holds` until completion/abort.
+    /// Foreign (non-timeline) CBs also raise `foreign_holds` in the same atomic RMW.
     /// Private so external callers cannot pass a literal `true` to bypass `MP-2`.
     fn acquireOpenWithKind(self: *Hold, is_timeline: bool) void {
-        const prev = self.state.fetchAdd(REF_ONE + OPEN_ONE, .monotonic);
-        std.debug.assert(@as(u32, @truncate(prev)) > 0);
-        std.debug.assert(@as(u16, @truncate(prev >> 32)) < std.math.maxInt(u16));
-        if (!is_timeline) {
-            _ = self.foreign_holds.fetchAdd(1, .release);
+        const prev = if (is_timeline)
+            self.state.fetchAdd(REF_ONE + OPEN_ONE, .monotonic)
+        else
+            self.state.fetchAdd(REF_ONE + OPEN_ONE + FOREIGN_ONE, .release);
+        const prev_refs: u16 = @truncate(prev);
+        const prev_open: u16 = @truncate(prev >> 16);
+        const prev_foreign: u16 = @truncate(prev >> 48);
+        if (prev_refs == 0 or prev_refs >= MAX_LANE or prev_open >= MAX_LANE or (!is_timeline and prev_foreign >= MAX_LANE)) {
+            @branchHint(.unlikely);
+            @panic("Hold.acquireOpenWithKind: counter zero or overflow");
         }
     }
 
@@ -152,14 +175,17 @@ pub const Hold = struct {
     }
 
     /// Called by `HoldList.releaseAllOpen` when an uncommitted CB is discarded.
+    /// Single RMW over `(refs, open_holds, foreign_holds)`; never touches `self` afterwards
+    /// unless `prev_refs == 1`.
     fn releaseOpenWithKind(self: *Hold, is_timeline: bool) void {
-        const prev = self.state.fetchSub(REF_ONE + OPEN_ONE, .acq_rel);
-        const prev_refs: u32 = @truncate(prev);
-        const prev_open: u16 = @truncate(prev >> 32);
-        std.debug.assert(prev_refs > 0 and prev_open > 0);
-        if (!is_timeline) {
-            const prev_f = self.foreign_holds.fetchSub(1, .acq_rel);
-            std.debug.assert(prev_f > 0);
+        const delta: u64 = if (is_timeline) (REF_ONE + OPEN_ONE) else (REF_ONE + OPEN_ONE + FOREIGN_ONE);
+        const prev = self.state.fetchSub(delta, .acq_rel);
+        const prev_refs: u16 = @truncate(prev);
+        const prev_open: u16 = @truncate(prev >> 16);
+        const prev_foreign: u16 = @truncate(prev >> 48);
+        if (prev_refs == 0 or prev_open == 0 or (!is_timeline and prev_foreign == 0)) {
+            @branchHint(.unlikely);
+            @panic("Hold.releaseOpenWithKind: counter underflow");
         }
         if (prev_refs == 1) {
             const hc = self.ctx;
@@ -176,22 +202,26 @@ pub const Hold = struct {
     /// in-flight GPU hold in one atomic RMW (keeps `refs` and `foreign_holds` unchanged).
     pub fn promoteOpenToGpu(self: *Hold) void {
         const prev = self.state.fetchAdd(GPU_ONE - OPEN_ONE, .release);
-        std.debug.assert(@as(u16, @truncate(prev >> 32)) > 0);
-        std.debug.assert(@as(u16, @truncate(prev >> 48)) < std.math.maxInt(u16));
+        const prev_open: u16 = @truncate(prev >> 16);
+        const prev_gpu: u16 = @truncate(prev >> 32);
+        if (prev_open == 0 or prev_gpu >= MAX_LANE) {
+            @branchHint(.unlikely);
+            @panic("Hold.promoteOpenToGpu: open underflow or gpu overflow");
+        }
     }
 
     /// Called by the completion trampoline after a terminal GPU completion (`status != CMD_STATUS_NOT_TERMINAL`).
-    /// Returns `true` if `gpu_holds` reached 0 (caller wakes `self.ctx`).
-    /// Note: `self` may be freed on the 1 -> 0 ref transition, so callers must retain any foreign
-    /// `self.ctx` BEFORE calling `releaseGpuWithKind()`.
+    /// Single RMW over `(refs, gpu_holds, foreign_holds)`; returns `true` if `gpu_holds` reached 0.
+    /// Nothing reads or writes `self` after the RMW unless `prev_refs == 1` (sole drop owner).
     fn releaseGpuWithKind(self: *Hold, is_timeline: bool) bool {
-        const prev = self.state.fetchSub(GPU_ONE + REF_ONE, .acq_rel);
-        const prev_refs: u32 = @truncate(prev);
-        const prev_gpu: u16 = @truncate(prev >> 48);
-        std.debug.assert(prev_refs > 0 and prev_gpu > 0);
-        if (!is_timeline) {
-            const prev_f = self.foreign_holds.fetchSub(1, .acq_rel);
-            std.debug.assert(prev_f > 0);
+        const delta: u64 = if (is_timeline) (REF_ONE + GPU_ONE) else (REF_ONE + GPU_ONE + FOREIGN_ONE);
+        const prev = self.state.fetchSub(delta, .acq_rel);
+        const prev_refs: u16 = @truncate(prev);
+        const prev_gpu: u16 = @truncate(prev >> 32);
+        const prev_foreign: u16 = @truncate(prev >> 48);
+        if (prev_refs == 0 or prev_gpu == 0 or (!is_timeline and prev_foreign == 0)) {
+            @branchHint(.unlikely);
+            @panic("Hold.releaseGpuWithKind: counter underflow");
         }
         const hit_zero = (prev_gpu == 1);
         if (prev_refs == 1) {
@@ -213,8 +243,8 @@ pub const Hold = struct {
     ///   (`gpu_holds == 0`), or returns `Error.CommandBufferExecutionFailed` if `self.ctx` is faulted.
     pub fn waitForReuse(self: *const Hold) Error!void {
         const s = self.state.load(.acquire);
-        if (@as(u16, @truncate(s >> 32)) > 0) return Error.Busy;
-        if (@as(u16, @truncate(s >> 48)) == 0) return;
+        if (@as(u16, @truncate(s >> 16)) > 0) return Error.Busy;
+        if (@as(u16, @truncate(s >> 32)) == 0) return;
         try self.ctx.waitGpuHoldsZero(self);
         if (self.openCount() > 0) return Error.Busy;
     }

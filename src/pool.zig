@@ -327,10 +327,11 @@ pub const SlabPool = struct {
     }
 
     /// Single owner predicate deciding whether MemPool may synchronously evict, purge, and free
-    /// a slab now (Residency rev 3.0 Rule 5): sole reference (`refCount() == 1`) and GPU-idle.
+    /// a slab now (Residency rev 3.0 Rule 5): sole reference (`refCount() == 1`) and GPU-idle
+    /// (single atomic snapshot via `Hold.isSoleIdle`).
     inline fn isSlabSoleIdleForFree(buf: *const buffer.Buffer) bool {
         const h = buf.ownerHold() orelse return true;
-        return h.refCount() == 1 and h.isIdle();
+        return h.isSoleIdle();
     }
 
     inline fn isAvoided(raw: *anyopaque, avoid_a: []const *anyopaque, avoid_b: []const *anyopaque) bool {
