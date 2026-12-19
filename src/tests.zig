@@ -7101,28 +7101,37 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
         },
         .capabilities = cap_only_caps,
     });
-    try reg.freeze();
-
-    // 1. When min_contract v1.0 admits both, probeKernel MUST pick the dispatchable entry
-    //    and report the exact same contract_version + capabilities as resolveDispatchTable.
     const req_rms_v10: kg_reg.OpRequirement = .{
         .op_id = "llm.rms_norm",
         .min_contract = .{ .major = 1, .minor = 0 },
         .backend = .metal,
     };
+
+    // Probing before freeze() must fail closed with NotFrozen and leave zero active readers.
+    try std.testing.expectError(qs.Error.NotFrozen, reg.probeKernel(&metal_profile, null, req_rms_v10));
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+
+    try reg.freeze();
+
+    // 1. When min_contract v1.0 admits both, probeKernel MUST pick the dispatchable entry
+    //    and report the exact same contract_version + capabilities as resolveDispatchTable.
     const res_disp = (try reg.probeKernel(&metal_profile, null, req_rms_v10)) orelse
         return error.ExpectedDispatchableProbeHit;
-    const tbl_rms = try reg.resolveDispatchTable(allocator, .{
-        .device = &metal_profile,
-        .explicit_endpoint = null,
-        .requirements = &.{req_rms_v10},
-        .recipe_pins = &.{},
-    });
-    defer tbl_rms.deinit();
-    const resolved_rms = try tbl_rms.get(0);
-    try std.testing.expectEqualStrings("llm.rms_norm", resolved_rms.op_id);
-    try std.testing.expectEqual(resolved_rms.contract_version, res_disp.contract_version);
-    try std.testing.expectEqual(resolved_rms.capabilities, res_disp.capabilities);
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+    {
+        const tbl_rms = try reg.resolveDispatchTable(allocator, .{
+            .device = &metal_profile,
+            .explicit_endpoint = null,
+            .requirements = &.{req_rms_v10},
+            .recipe_pins = &.{},
+        });
+        defer tbl_rms.deinit();
+        const resolved_rms = try tbl_rms.get(0);
+        try std.testing.expectEqualStrings("llm.rms_norm", resolved_rms.op_id);
+        try std.testing.expectEqual(resolved_rms.contract_version, res_disp.contract_version);
+        try std.testing.expectEqual(resolved_rms.capabilities, res_disp.capabilities);
+    }
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
     try std.testing.expectEqual(@as(u16, 0), res_disp.contract_version.minor);
     try std.testing.expectEqual(disp_caps.dtypes.mask, res_disp.capabilities.dtypes.mask);
 
@@ -7178,4 +7187,26 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
     const res_add = (try reg.probeKernel(&metal_profile, null, req_add)) orelse
         return error.ExpectedCapOnlyProbeHit;
     try std.testing.expectEqual(cap_only_caps, res_add.capabilities);
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+
+    // 5. When min_contract v1.3 exceeds the only capability_only entry (v1.2), both
+    //    resolveDispatchTable (error) and probeKernel (null) reject it.
+    const req_rms_v13: kg_reg.OpRequirement = .{
+        .op_id = "llm.rms_norm",
+        .min_contract = .{ .major = 1, .minor = 3 },
+        .backend = .metal,
+    };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(allocator, .{
+        .device = &metal_profile,
+        .explicit_endpoint = null,
+        .requirements = &.{req_rms_v13},
+        .recipe_pins = &.{},
+    }));
+    try std.testing.expect((try reg.probeKernel(&metal_profile, null, req_rms_v13)) == null);
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+
+    // 6. After shutdown(), probeKernel fails closed with Closed and leaves zero active readers.
+    try reg.shutdown();
+    try std.testing.expectError(qs.Error.Closed, reg.probeKernel(&metal_profile, null, req_rms_v10));
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
 }
