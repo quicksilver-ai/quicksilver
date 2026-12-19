@@ -620,8 +620,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "eager-v2-toggle-latch-off", .filter = "T-TOGGLE-1 latch-off", .env_val = "0", .macos_only = false },
         .{ .name = "eager-v2-toggle-latch-on", .filter = "T-TOGGLE-1 latch-on", .env_val = "1", .macos_only = false },
         .{ .name = "eager-v2-toggle-failed-init", .filter = "T-TOGGLE-1 failed-init-no-latch", .env_val = "1", .macos_only = false },
-        .{ .name = "eager-v2-toggle-c-latch-off", .filter = "T-TOGGLE-2 c-latch-off", .env_val = null, .macos_only = true },
-        .{ .name = "eager-v2-toggle-c-latch-on", .filter = "T-TOGGLE-2 c-latch-on", .env_val = null, .macos_only = true },
+        .{ .name = "eager-v2-toggle-c-latch-off", .filter = "T-TOGGLE-2 c-latch-off", .env_val = "1", .macos_only = true },
+        .{ .name = "eager-v2-toggle-c-latch-on", .filter = "T-TOGGLE-2 c-latch-on", .env_val = "0", .macos_only = true },
+        .{ .name = "pg-v2a-host-latch-decoupled", .filter = "PG-V2a: host latchEagerV2 does not touch Metal C mirror", .env_val = "1", .macos_only = true },
         .{ .name = "pg-v1-t4-plugin-config-on", .filter = "PG-V1 T4: host latches eager_v2 ON", .env_val = "1", .macos_only = false },
         .{ .name = "pg-v1-t4-plugin-config-conflict", .filter = "PG-V1 T4: fake C plugin config conflict", .env_val = "1", .macos_only = false },
     };

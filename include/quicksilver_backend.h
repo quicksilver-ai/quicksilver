@@ -172,7 +172,10 @@ typedef struct QsBackendVTable {
     int (*stream_create)(void* dev, void** out_stream);
     void (*stream_release)(void* stream);
 
-    // Optional stream residency hooks (mandatory for QS_BACKEND_METAL, NULL if unused).
+    // Optional stream residency hooks (mandatory for QS_BACKEND_METAL; all-or-none for every
+    // backend kind — providing a partial subset is refused at load with PluginAbiMismatch).
+    // Callers invoke `residency_commit` explicitly after removals before purging/freeing buffers,
+    // and dirty residency sets are also committed once per command-buffer commit.
     void (*residency_add)(void* stream, void* buf);
     void (*residency_remove)(void* stream, void* buf);
     void (*residency_commit)(void* stream);

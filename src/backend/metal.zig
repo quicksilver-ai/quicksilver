@@ -163,18 +163,18 @@ else
 var g_precompiled_registered: std.atomic.Value(u8) = .init(0);
 var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 
-// ── Temporary PG-V2 / ENV-D1 / #528 Legacy `pub` Allow-List (PG-V1 / F8) ────────────────────────
+// ── Temporary PG-V2b / ENV-D1 / #528 Legacy `pub` Allow-List (PG-V2a) ───────────────────────────
 // No new `pub` free functions may be added here; new backend operations MUST be `hal.VTable` slots.
-// Each item below is emptied by its named follow-up PR:
-//   - PG-V2a/b: `makeBufferResident`, `evictBufferResident`, `commitResidency`, `purgeBuffer`,
-//               `deviceArchName`, `registerPrecompiledLibraries`, `latchEagerV2` (device.zig caller)
+// PG-V2a emptied `purgeBuffer`, `deviceArchName`, `registerPrecompiledLibraries`, and `latchEagerV2`.
+// Remaining items are emptied by their named follow-up PRs:
+//   - PG-V2b:   `makeBufferResident`, `evictBufferResident`, `commitResidency` (6 mlx.zig sites)
 //   - ENV-D1:   `fenceCreate`, `fenceRelease`, `encoderWaitFence`, `encoderUpdateFence`
 //   - ENV-D1b:  `streamCreateSharingResidency`
 //   - #528:     `notifySharedEvent`
 
 /// Register all build-time AOT precompiled `.metallib` archives with the Metal C runtime.
 /// Zero Metal API calls; safe before `MTLCreateSystemDefaultDevice()`, thread-safe, and idempotent.
-pub fn registerPrecompiledLibraries() void {
+fn registerPrecompiledLibraries() void {
     if (comptime !is_macos) return;
     if (g_precompiled_registered.load(.acquire) != 0) return;
     _ = std.c.pthread_mutex_lock(&g_precompiled_reg_mu);
@@ -210,7 +210,6 @@ pub fn precompiledMetallibBytes(name: []const u8) ?[]const u8 {
 fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
     const eager_v2 = try hal.backendConfigEagerV2(cfg);
 
-    registerPrecompiledLibraries();
     const raw = c_impl.qs_device_default() orelse return Error.NoMetalDevice;
     var raw_info: c_impl.QsDeviceInfo = undefined;
     if (c_impl.qs_device_info(raw, &raw_info) != 0) {
@@ -250,7 +249,7 @@ fn streamCreate(dev: *anyopaque) Error!*anyopaque {
     return c_impl.qs_queue_create(dev) orelse Error.QueueCreateFailed;
 }
 
-pub fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
+fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
     if (out.len == 0) return "";
     if (comptime is_macos) {
         const n = c_impl.qs_device_arch_name(dev_raw, out.ptr, out.len);
@@ -298,7 +297,7 @@ pub fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
     }
 }
 
-pub fn purgeBuffer(buf_raw: *anyopaque) void {
+fn purgeBuffer(buf_raw: *anyopaque) void {
     if (comptime is_macos) {
         c_impl.qs_buffer_purge(buf_raw);
     }
@@ -316,13 +315,21 @@ pub fn commitResidency(stream_raw: *anyopaque) void {
     }
 }
 
-/// Internal-by-convention write-once mirror latch called by `deviceInitDefault` and `device.latchEagerV2`.
+/// Backend-internal write-once mirror latch called by `deviceInitDefault`.
 /// Returns `true` on first latch, matching repeat, or non-macOS; `false` on conflict.
-pub fn latchEagerV2(enabled: bool) bool {
+fn latchEagerV2(enabled: bool) bool {
     if (comptime is_macos) {
         return c_impl.qs_metal_latch_eager_v2(if (enabled) 1 else 0) == 0;
     }
     return true;
+}
+
+/// Test-only headless access to the built-in Metal C mirror latch (PG-V2a / F6).
+pub fn latchEagerV2ForTest(enabled: bool) bool {
+    comptime {
+        if (!builtin.is_test) @compileError("latchEagerV2ForTest is test-only");
+    }
+    return latchEagerV2(enabled);
 }
 
 pub const ResidencyStats = struct {
@@ -842,6 +849,7 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "comptimeAssertSameLayout",
     "c",
     "precompiledMetallibBytes",
+    "latchEagerV2ForTest",
     "ResidencyStats",
     "setResidencyRefreshMsOverrideForTest",
     "residencyStatsForTest",
@@ -850,14 +858,10 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
 };
 
 const TEMP_MIGRATION_PUB_DECLS = [_][]const u8{
-    // PG-V2a/b
-    "registerPrecompiledLibraries",
-    "deviceArchName",
+    // PG-V2b
     "makeBufferResident",
-    "purgeBuffer",
     "evictBufferResident",
     "commitResidency",
-    "latchEagerV2",
     // ENV-D1 / ENV-D1b
     "streamCreateSharingResidency",
     "fenceCreate",

@@ -1402,6 +1402,578 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     try std.testing.expectError(qs.Error.InvalidEnvValue, hal.rdna4_hsa.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
 }
 
+test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Context residency, purge, and arch op" {
+    const hal = qs.backend;
+
+    const DEV_RAW: *anyopaque = @ptrFromInt(0x1000);
+    const STREAM_RAW: *anyopaque = @ptrFromInt(0x2000);
+
+    const Rec = struct {
+        var next_buf_id: usize = 0x3000;
+        var res_add_calls: usize = 0;
+        var res_rem_calls: usize = 0;
+        var res_commit_calls: usize = 0;
+        var purge_calls: usize = 0;
+        var arch_calls: usize = 0;
+        var commit_before_purge_ok: bool = true;
+        var handles_ok: bool = true;
+        var evict_dirty: bool = false;
+        var alloc_calls: usize = 0;
+        var release_calls: usize = 0;
+        var event_val: u64 = 10;
+        var last_res_add_buf: ?*anyopaque = null;
+        var last_res_rem_buf: ?*anyopaque = null;
+        var last_purge_buf: ?*anyopaque = null;
+
+        fn reset() void {
+            next_buf_id = 0x3000;
+            res_add_calls = 0;
+            res_rem_calls = 0;
+            res_commit_calls = 0;
+            purge_calls = 0;
+            arch_calls = 0;
+            commit_before_purge_ok = true;
+            handles_ok = true;
+            evict_dirty = false;
+            alloc_calls = 0;
+            release_calls = 0;
+            event_val = 10;
+            last_res_add_buf = null;
+            last_res_rem_buf = null;
+            last_purge_buf = null;
+        }
+
+        fn devInit(_: hal.BackendConfig, out_info: *qs.DeviceInfo) qs.Error!*anyopaque {
+            out_info.* = .{ .backend = .cuda, .has_unified_memory = true };
+            return DEV_RAW;
+        }
+        fn noop1(_: *anyopaque) void {}
+        fn archName(dev_ptr: *anyopaque, out: []u8) []const u8 {
+            if (dev_ptr != DEV_RAW) handles_ok = false;
+            arch_calls += 1;
+            const s = "rec_vtable_arch";
+            const n = @min(s.len, out.len);
+            @memcpy(out[0..n], s[0..n]);
+            return out[0..n];
+        }
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return STREAM_RAW;
+        }
+        fn resAdd(stream_ptr: *anyopaque, buf_ptr: *anyopaque) void {
+            if (stream_ptr != STREAM_RAW or buf_ptr == STREAM_RAW or buf_ptr == DEV_RAW) handles_ok = false;
+            last_res_add_buf = buf_ptr;
+            res_add_calls += 1;
+        }
+        fn resRem(stream_ptr: *anyopaque, buf_ptr: *anyopaque) void {
+            if (stream_ptr != STREAM_RAW or buf_ptr == STREAM_RAW or buf_ptr == DEV_RAW) handles_ok = false;
+            last_res_rem_buf = buf_ptr;
+            res_rem_calls += 1;
+            evict_dirty = true;
+        }
+        fn resCommit(stream_ptr: *anyopaque) void {
+            if (stream_ptr != STREAM_RAW) handles_ok = false;
+            res_commit_calls += 1;
+            evict_dirty = false;
+        }
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!hal.RawBuffer {
+            alloc_calls += 1;
+            next_buf_id += 0x100;
+            return .{ .raw = @ptrFromInt(next_buf_id), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufWrap(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            next_buf_id += 0x100;
+            return @ptrFromInt(next_buf_id);
+        }
+        fn bufRetain(b: *anyopaque) ?*anyopaque {
+            return b;
+        }
+        fn bufPurge(buf_ptr: *anyopaque) void {
+            if (buf_ptr == DEV_RAW or buf_ptr == STREAM_RAW) handles_ok = false;
+            if (evict_dirty) commit_before_purge_ok = false;
+            last_purge_buf = buf_ptr;
+            purge_calls += 1;
+        }
+        fn bufRelease(_: *anyopaque) void {
+            release_calls += 1;
+        }
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn kCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!hal.CompiledKernel {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrFromInt(0x4000);
+        }
+        fn evVal(_: *anyopaque) u64 {
+            return event_val;
+        }
+        fn evSig(_: *anyopaque, v: u64) void {
+            event_val = v;
+        }
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn cmdEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBeginComp(_: *anyopaque) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn encSetK(_: *anyopaque, _: *anyopaque) void {}
+        fn encSetB(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBy(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSm(_: *anyopaque, _: usize, _: u32) void {}
+        fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdCommit(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
+            return .{};
+        }
+        fn lastErr() []const u8 {
+            return "";
+        }
+
+        const vt: hal.VTable = .{
+            .kind = .cuda,
+            .deviceInitDefault = devInit,
+            .deviceRelease = noop1,
+            .deviceArchName = archName,
+            .streamCreate = streamCreate,
+            .streamRelease = noop1,
+            .residencyAdd = resAdd,
+            .residencyRemove = resRem,
+            .residencyCommit = resCommit,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = bufWrap,
+            .bufferRetain = bufRetain,
+            .bufferPurge = bufPurge,
+            .bufferRelease = bufRelease,
+            .copyH2D = copyH2D,
+            .copyD2H = copyD2H,
+            .kernelCompile = kCompile,
+            .kernelRelease = noop1,
+            .eventCreate = evCreate,
+            .eventRelease = noop1,
+            .eventValue = evVal,
+            .eventSignalCpu = evSig,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdEv,
+            .cmdSignalEvent = cmdEv,
+            .cmdBeginCompute = cmdBeginComp,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = encSetK,
+            .encSetBuffer = encSetB,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = encSetBy,
+            .encSetSharedMem = encSetSm,
+            .encBarrier = noop1,
+            .encLaunchBlocks = encLaunch,
+            .encLaunchThreads = encLaunch,
+            .encEnd = noop1,
+            .cmdAddCompletedHandler = null,
+            .cmdCommitAsync = cmdCommit,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdWait,
+            .cmdRelease = noop1,
+            .lastError = lastErr,
+        };
+
+        // Null-slot vtable with `.metal` kind: proves capability checks follow vtable slots,
+        // never `info.backend == .metal`.
+        const null_vt: hal.VTable = blk: {
+            var v = vt;
+            v.kind = .metal;
+            v.deviceArchName = null;
+            v.residencyAdd = null;
+            v.residencyRemove = null;
+            v.residencyCommit = null;
+            v.bufferPurge = null;
+            break :blk v;
+        };
+
+        // Partial residency vtable (`residencyCommit = null`): `supportsResidency()` must be false.
+        const partial_res_vt: hal.VTable = blk: {
+            var v = vt;
+            v.residencyCommit = null;
+            break :blk v;
+        };
+    };
+    Rec.reset();
+
+    // Note: backend kind is `.cuda` (NOT `.metal`), proving every gate checks vtable slots
+    // rather than `info.backend == .metal`.
+    const dev: qs.Device = .{
+        .vt = &Rec.vt,
+        .raw = DEV_RAW,
+        .info = .{ .backend = .cuda, .has_unified_memory = true },
+    };
+    const queue: qs.Stream = .{ .vt = &Rec.vt, .raw = STREAM_RAW };
+    try std.testing.expect(dev.supportsBufferPurge());
+    try std.testing.expect(queue.supportsResidency());
+
+    var ctx: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = queue,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.vt),
+    };
+    defer ctx.deinit();
+
+    // 1. Context residency, archName (including empty-slice short-circuit), and wrap invalidation.
+    var empty_arch: [0]u8 = .{};
+    try std.testing.expectEqualStrings("", ctx.deviceArchName(&empty_arch));
+    try std.testing.expectEqual(@as(usize, 0), Rec.arch_calls);
+
+    var arch_buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("rec_vtable_arch", ctx.deviceArchName(&arch_buf));
+    try std.testing.expectEqual(@as(usize, 1), Rec.arch_calls);
+
+    const ext_buf: *anyopaque = @ptrFromInt(0x7000);
+    ctx.makeBufferResident(ext_buf);
+    try std.testing.expectEqual(ext_buf, Rec.last_res_add_buf.?);
+    ctx.evictBufferResident(ext_buf);
+    try std.testing.expectEqual(ext_buf, Rec.last_res_rem_buf.?);
+    ctx.commitResidency();
+    try std.testing.expectEqual(@as(usize, 1), Rec.res_add_calls);
+    try std.testing.expectEqual(@as(usize, 1), Rec.res_rem_calls);
+    try std.testing.expectEqual(@as(usize, 1), Rec.res_commit_calls);
+
+    const backing = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(qs.types.APPLE_PAGE_SIZE), qs.types.APPLE_PAGE_SIZE);
+    defer std.testing.allocator.free(backing);
+    const wrapped = try ctx.wraps.wrapExternal(dev, backing.ptr, backing.len);
+    ctx.invalidateExternalRange(backing.ptr, backing.len);
+    try std.testing.expectEqual(wrapped.mtl_buf, Rec.last_res_rem_buf.?);
+    try std.testing.expectEqual(@as(usize, 2), Rec.res_rem_calls);
+    try std.testing.expectEqual(@as(usize, 2), Rec.res_commit_calls);
+
+    // 2. SlabPool warmSpecs, acquire, evictToLimitLocked, freeImmediateLocked, reapCompletedLocked,
+    //    clearCache, and deinit (with both completed cached and in-flight pending_free buffers).
+    var pool = try qs.SlabPool.init(std.testing.allocator, dev, queue);
+    const warm_specs = [_]qs.WarmSpec{.{ .bytes = 4096, .count = 2 }};
+    const warmed = pool.warmSpecs(&warm_specs, 64 * 1024);
+    try std.testing.expectEqual(@as(usize, 2 * 4096), warmed);
+    try std.testing.expectEqual(@as(usize, 3), Rec.res_add_calls);
+    try std.testing.expectEqual(@as(usize, 3), Rec.res_commit_calls);
+
+    // 2a. evictToLimitLocked: shrink cache limit from 8 KiB live down to 4 KiB -> evicts 1 slab.
+    const rem_before_evict = Rec.res_rem_calls;
+    const commit_before_evict = Rec.res_commit_calls;
+    const purge_before_evict = Rec.purge_calls;
+    _ = pool.setCacheLimit(4096);
+    try std.testing.expectEqual(rem_before_evict + 1, Rec.res_rem_calls);
+    try std.testing.expectEqual(commit_before_evict + 1, Rec.res_commit_calls);
+    try std.testing.expectEqual(purge_before_evict + 1, Rec.purge_calls);
+
+    // 2b. clearCache: drains the remaining warmed 4 KiB slab.
+    pool.clearCache();
+    try std.testing.expectEqual(rem_before_evict + 2, Rec.res_rem_calls);
+    try std.testing.expectEqual(commit_before_evict + 2, Rec.res_commit_calls);
+    try std.testing.expectEqual(purge_before_evict + 2, Rec.purge_calls);
+
+    // 2c. freeImmediateLocked: with cache_limit == 0, releasing a completed buffer frees immediately.
+    _ = pool.setCacheLimit(0);
+    const pb_imm = try pool.acquire(4096);
+    const rem_before_imm = Rec.res_rem_calls;
+    const commit_before_imm = Rec.res_commit_calls;
+    const purge_before_imm = Rec.purge_calls;
+    pool.release(pb_imm, 5); // completed (5 <= event_val == 10)
+    try std.testing.expectEqual(pb_imm.buf.raw, Rec.last_res_rem_buf.?);
+    try std.testing.expectEqual(pb_imm.buf.raw, Rec.last_purge_buf.?);
+    try std.testing.expectEqual(rem_before_imm + 1, Rec.res_rem_calls);
+    try std.testing.expectEqual(commit_before_imm + 1, Rec.res_commit_calls);
+    try std.testing.expectEqual(purge_before_imm + 1, Rec.purge_calls);
+
+    // 2d. reapCompletedLocked: releasing an in-flight buffer defers to pending_free; advancing the
+    //     event and calling reapCompleted() evicts, commits, and purges it.
+    const pb_reap = try pool.acquire(4096);
+    const rem_before_reap = Rec.res_rem_calls;
+    const commit_before_reap = Rec.res_commit_calls;
+    const purge_before_reap = Rec.purge_calls;
+    pool.release(pb_reap, 20); // in-flight (20 > event_val == 10)
+    try std.testing.expectEqual(rem_before_reap, Rec.res_rem_calls);
+    try std.testing.expectEqual(purge_before_reap, Rec.purge_calls);
+    Rec.event_val = 25;
+    pool.reapCompleted();
+    try std.testing.expectEqual(pb_reap.buf.raw, Rec.last_res_rem_buf.?);
+    try std.testing.expectEqual(pb_reap.buf.raw, Rec.last_purge_buf.?);
+    try std.testing.expectEqual(rem_before_reap + 1, Rec.res_rem_calls);
+    try std.testing.expectEqual(commit_before_reap + 1, Rec.res_commit_calls);
+    try std.testing.expectEqual(purge_before_reap + 1, Rec.purge_calls);
+
+    // 2e. deinit: populate BOTH a completed bucket entry AND an in-flight pending_free entry,
+    //     then call deinit() without clearCache(). Both are evicted & committed, but only the
+    //     completed entry is purged (`allCompleted` guard holds on the in-flight entry).
+    _ = pool.setCacheLimit(4096);
+    const pb_deinit_cached = try pool.acquire(4096);
+    const pb_deinit_inflight = try pool.acquire(8192);
+    pool.release(pb_deinit_cached, 5); // completed -> cached in buckets (4096 bytes)
+    pool.release(pb_deinit_inflight, 30); // > 4096 cache limit & in-flight (30 > 25) -> pending_free
+    try std.testing.expectEqual(@as(usize, 4096), pool.pooledBytes());
+    try std.testing.expectEqual(@as(usize, 8192), pool.pendingFreeBytes());
+    const rem_before_deinit = Rec.res_rem_calls;
+    const commit_before_deinit = Rec.res_commit_calls;
+    const purge_before_deinit = Rec.purge_calls;
+    pool.deinit();
+    try std.testing.expectEqual(rem_before_deinit + 2, Rec.res_rem_calls);
+    try std.testing.expectEqual(commit_before_deinit + 1, Rec.res_commit_calls);
+    try std.testing.expectEqual(purge_before_deinit + 1, Rec.purge_calls);
+    try std.testing.expect(Rec.commit_before_purge_ok);
+    try std.testing.expect(Rec.handles_ok);
+
+    // 3. Null-slot vtable (with `.metal` kind): all optional capabilities report false/empty and
+    //    Context + SlabPool run cleanly with zero residency/purge/arch callbacks.
+    Rec.reset();
+    const null_dev: qs.Device = .{
+        .vt = &Rec.null_vt,
+        .raw = DEV_RAW,
+        .info = .{ .backend = .metal, .has_unified_memory = true },
+    };
+    const null_queue: qs.Stream = .{ .vt = &Rec.null_vt, .raw = STREAM_RAW };
+    try std.testing.expect(!null_dev.supportsBufferPurge());
+    try std.testing.expect(!null_queue.supportsResidency());
+    try std.testing.expectEqualStrings("", null_dev.archName(&arch_buf));
+
+    var null_ctx: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = null_dev,
+        .queue = null_queue,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.null_vt),
+    };
+    defer null_ctx.deinit();
+    _ = try null_ctx.wraps.wrapExternal(null_dev, backing.ptr, backing.len);
+    null_ctx.invalidateExternalRange(backing.ptr, backing.len);
+    try std.testing.expectEqual(@as(usize, 0), null_ctx.wraps.count());
+
+    var null_pool = try qs.SlabPool.init(std.testing.allocator, null_dev, null_queue);
+    const null_pb = try null_pool.acquire(4096);
+    null_pool.release(null_pb, 5);
+    null_pool.clearCache();
+    null_pool.deinit();
+    try std.testing.expectEqual(@as(usize, 0), Rec.arch_calls);
+    try std.testing.expectEqual(@as(usize, 0), Rec.res_add_calls);
+    try std.testing.expectEqual(@as(usize, 0), Rec.res_rem_calls);
+    try std.testing.expectEqual(@as(usize, 0), Rec.res_commit_calls);
+    try std.testing.expectEqual(@as(usize, 0), Rec.purge_calls);
+
+    // 4. Every partial residency vtable (missing add, missing remove, or missing commit) must
+    //    report `supportsResidency() == false` and execute ZERO residency callbacks across
+    //    Stream/Context wrappers, `Context.invalidateExternalRange`, and `SlabPool`.
+    const partial_vts = [_]hal.VTable{
+        blk: {
+            var v = Rec.vt;
+            v.residencyAdd = null;
+            break :blk v;
+        },
+        blk: {
+            var v = Rec.vt;
+            v.residencyRemove = null;
+            break :blk v;
+        },
+        Rec.partial_res_vt,
+    };
+    for (&partial_vts) |*pvt| {
+        Rec.reset();
+        const p_dev: qs.Device = .{
+            .vt = pvt,
+            .raw = DEV_RAW,
+            .info = .{ .backend = .cuda, .has_unified_memory = true },
+        };
+        const p_queue: qs.Stream = .{ .vt = pvt, .raw = STREAM_RAW };
+        try std.testing.expect(!p_queue.supportsResidency());
+
+        var p_ctx: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = p_dev,
+            .queue = p_queue,
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, pvt),
+        };
+        defer p_ctx.deinit();
+        p_ctx.makeBufferResident(ext_buf);
+        p_ctx.evictBufferResident(ext_buf);
+        p_ctx.commitResidency();
+        _ = try p_ctx.wraps.wrapExternal(p_dev, backing.ptr, backing.len);
+        p_ctx.invalidateExternalRange(backing.ptr, backing.len);
+        try std.testing.expectEqual(@as(usize, 0), p_ctx.wraps.count());
+
+        var p_pool = try qs.SlabPool.init(std.testing.allocator, p_dev, p_queue);
+        const p_pb = try p_pool.acquire(4096);
+        p_pool.release(p_pb, 5);
+        p_pool.clearCache();
+        p_pool.deinit();
+
+        try std.testing.expectEqual(@as(usize, 0), Rec.res_add_calls);
+        try std.testing.expectEqual(@as(usize, 0), Rec.res_rem_calls);
+        try std.testing.expectEqual(@as(usize, 0), Rec.res_commit_calls);
+    }
+}
+
+test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot when NULL per kind" {
+    const reg = qs.BackendRegistry;
+    const hal = qs.backend;
+
+    // Build a complete 42-slot Zig VTable (portable across macOS and Linux) so every
+    // mandatory slot for `.metal` and `.cuda` is verified headlessly.
+    const Full = struct {
+        fn devInit(_: hal.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn noop1(_: *anyopaque) void {}
+        fn noop2(_: *anyopaque, _: *anyopaque) void {}
+        fn archName(_: *anyopaque, _: []u8) []const u8 {
+            return "";
+        }
+        fn create1(_: *anyopaque) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn bufAlloc(_: *anyopaque, _: usize, _: qs.MemoryDomain) qs.Error!hal.RawBuffer {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn bufWrap(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn bufRet(_: *anyopaque) ?*anyopaque {
+            return null;
+        }
+        fn cpH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
+        fn cpD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn kComp(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!hal.CompiledKernel {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn evVal(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn evSig(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn cmdEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn encSetBuf(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBufs(_: *anyopaque, _: [*]const *anyopaque, _: [*]const usize, _: u32, _: u32) qs.Error!void {}
+        fn encReplay(_: *anyopaque, _: [*]const hal.ReplayCmd, _: u32, _: [*]const hal.ReplayBind, _: u32, _: ?[*]const u8, _: usize, _: ?[*]const hal.ReplayPatchTensor, _: u32, _: u8) qs.Error!void {}
+        fn encSetBy(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSm(_: *anyopaque, _: usize, _: u32) void {}
+        fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdAddDone(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {}
+        fn cmdCommit(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
+            return .{};
+        }
+        fn lastErr() []const u8 {
+            return "";
+        }
+
+        const metal_vt: hal.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = devInit,
+            .deviceRelease = noop1,
+            .deviceArchName = archName,
+            .streamCreate = create1,
+            .streamRelease = noop1,
+            .residencyAdd = noop2,
+            .residencyRemove = noop2,
+            .residencyCommit = noop1,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = bufWrap,
+            .bufferRetain = bufRet,
+            .bufferPurge = noop1,
+            .bufferRelease = noop1,
+            .copyH2D = cpH2D,
+            .copyD2H = cpD2H,
+            .kernelCompile = kComp,
+            .kernelRelease = noop1,
+            .eventCreate = create1,
+            .eventRelease = noop1,
+            .eventValue = evVal,
+            .eventSignalCpu = evSig,
+            .cmdBegin = cmdBegin,
+            .cmdWaitEvent = cmdEv,
+            .cmdSignalEvent = cmdEv,
+            .cmdBeginCompute = create1,
+            .cmdBeginComputeConcurrent = create1,
+            .encSetKernel = noop2,
+            .encSetBuffer = encSetBuf,
+            .encSetBuffers = encSetBufs,
+            .encReplayBatch = encReplay,
+            .encSetBytes = encSetBy,
+            .encSetSharedMem = encSetSm,
+            .encBarrier = noop1,
+            .encLaunchBlocks = encLaunch,
+            .encLaunchThreads = encLaunch,
+            .encEnd = noop1,
+            .cmdAddCompletedHandler = cmdAddDone,
+            .cmdCommitAsync = cmdCommit,
+            .cmdWait = cmdWait,
+            .cmdCommitAndWait = cmdWait,
+            .cmdRelease = noop1,
+            .lastError = lastErr,
+        };
+    };
+
+    // 1. Metal: every slot in SLOT_MAP is mandatory; nulling any one must fail naming that slot.
+    const full_metal = reg.exportZigVTable(&Full.metal_vt, "metal_slot_sweep", "0.2.0");
+    try std.testing.expectEqual(qs.BackendKind.metal, try reg.validatePluginVTable(&full_metal, .metal, null));
+    inline for (reg.SLOT_MAP) |row| {
+        var bad = full_metal;
+        @field(bad, row.c_name) = null;
+        var diag_buf: [reg.MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&bad, .metal, &diag_buf));
+        const diag = std.mem.sliceTo(&diag_buf, 0);
+        try std.testing.expect(std.mem.indexOf(u8, diag, row.c_name) != null);
+    }
+
+    // 2. Non-Metal (CUDA): every non-optional hal.VTable slot is mandatory (must fail naming
+    //    that slot), while every optional slot may be NULL without failing validation.
+    const full_cuda = reg.exportZigVTable(&hal.cuda.vtable, "cuda_slot_sweep", "0.2.0");
+    try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&full_cuda, .cuda, null));
+    inline for (reg.SLOT_MAP) |row| {
+        var mod = full_cuda;
+        @field(mod, row.c_name) = null;
+        if (comptime !reg.isOptionalHalSlot(row)) {
+            var diag_buf: [reg.MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+            try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&mod, .cuda, &diag_buf));
+            const diag = std.mem.sliceTo(&diag_buf, 0);
+            try std.testing.expect(std.mem.indexOf(u8, diag, row.c_name) != null);
+        } else {
+            try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&mod, .cuda, null));
+        }
+    }
+
+    // 3. All-or-none residency rule for non-Metal plugins: all 3 present passes, all 3 NULL
+    //    passes (covered above), and every one of the 6 partial residency subsets is refused
+    //    with `PluginAbiMismatch` naming the exact missing residency slot.
+    var cuda_all_res = full_cuda;
+    cuda_all_res.residency_add = full_metal.residency_add;
+    cuda_all_res.residency_remove = full_metal.residency_remove;
+    cuda_all_res.residency_commit = full_metal.residency_commit;
+    try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&cuda_all_res, .cuda, null));
+
+    const PartialCase = struct {
+        add: bool,
+        rem: bool,
+        commit: bool,
+        want_missing: []const u8,
+    };
+    const partial_cases = [_]PartialCase{
+        .{ .add = true, .rem = false, .commit = false, .want_missing = "residency_remove" },
+        .{ .add = false, .rem = true, .commit = false, .want_missing = "residency_add" },
+        .{ .add = false, .rem = false, .commit = true, .want_missing = "residency_add" },
+        .{ .add = true, .rem = true, .commit = false, .want_missing = "residency_commit" },
+        .{ .add = true, .rem = false, .commit = true, .want_missing = "residency_remove" },
+        .{ .add = false, .rem = true, .commit = true, .want_missing = "residency_add" },
+    };
+    for (partial_cases) |pc| {
+        var mod = full_cuda;
+        if (pc.add) mod.residency_add = full_metal.residency_add;
+        if (pc.rem) mod.residency_remove = full_metal.residency_remove;
+        if (pc.commit) mod.residency_commit = full_metal.residency_commit;
+        var diag_buf: [reg.MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&mod, .cuda, &diag_buf));
+        const diag = std.mem.sliceTo(&diag_buf, 0);
+        try std.testing.expect(std.mem.indexOf(u8, diag, pc.want_missing) != null);
+    }
+}
+
 test "backend.registry (#428): long plugin path produces non-empty truncated diagnostic preserving filename" {
     const reg = qs.BackendRegistry;
     reg.clearDiscoveryFailuresForTest();

@@ -30,17 +30,14 @@ pub fn isEagerV2Enabled() bool {
     return g_eager_v2_state == .on;
 }
 
-/// Write-once latch (internal to `device.zig` and headless mock tests).
-/// Latches Metal C FIRST (unconditionally on macOS) and sets Zig `g_eager_v2_state` ONLY on
-/// success. Matching repeats are no-ops; opposite-value calls fail closed with `InvalidEnvValue`
-/// as a returned error only (no second stored error slot).
+/// Write-once host latch (internal to `device.zig` and headless mock tests).
+/// Matching repeats are no-ops; opposite-value calls fail closed with `InvalidEnvValue`
+/// as a returned error only (no second stored error slot). Backend-side C mirrors latch
+/// inside `vt.deviceInitDefault(cfg, ...)` before `Device.initWithVTable` publishes host state.
 pub fn latchEagerV2(enabled: bool) Error!void {
     const desired: EagerV2State = if (enabled) .on else .off;
     if (g_eager_v2_state != .unset) {
         if (g_eager_v2_state == desired) return;
-        return Error.InvalidEnvValue;
-    }
-    if (!hal.metal.latchEagerV2(enabled)) {
         return Error.InvalidEnvValue;
     }
     g_eager_v2_state = desired;
@@ -94,14 +91,25 @@ pub const Device = struct {
         const raw = try vt.deviceInitDefault(backend_cfg, &info);
         errdefer vt.deviceRelease(raw);
         try latchEagerV2(eager_v2);
-        if (vt.kind == .metal) {
-            hal.metal.registerPrecompiledLibraries();
-        }
         return .{ .vt = vt, .raw = raw, .info = info };
     }
 
     pub fn deinit(self: *Device) void {
         self.vt.deviceRelease(self.raw);
+    }
+
+    pub fn archName(self: Device, out: []u8) []const u8 {
+        if (out.len == 0) return "";
+        if (self.vt.deviceArchName) |f| return f(self.raw, out);
+        return "";
+    }
+
+    pub fn supportsBufferPurge(self: Device) bool {
+        return self.vt.bufferPurge != null;
+    }
+
+    pub fn purgeBuffer(self: Device, buf_raw: *anyopaque) void {
+        if (self.vt.bufferPurge) |f| f(buf_raw);
     }
 
     pub fn createStream(self: Device) Error!Stream {
@@ -164,6 +172,27 @@ pub const Stream = struct {
 
     pub fn deinit(self: *Stream) void {
         self.vt.streamRelease(self.raw);
+    }
+
+    pub fn supportsResidency(self: Stream) bool {
+        return self.vt.residencyAdd != null and
+            self.vt.residencyRemove != null and
+            self.vt.residencyCommit != null;
+    }
+
+    pub fn makeBufferResident(self: Stream, buf_raw: *anyopaque) void {
+        if (!self.supportsResidency()) return;
+        self.vt.residencyAdd.?(self.raw, buf_raw);
+    }
+
+    pub fn evictBufferResident(self: Stream, buf_raw: *anyopaque) void {
+        if (!self.supportsResidency()) return;
+        self.vt.residencyRemove.?(self.raw, buf_raw);
+    }
+
+    pub fn commitResidency(self: Stream) void {
+        if (!self.supportsResidency()) return;
+        self.vt.residencyCommit.?(self.raw);
     }
 };
 
@@ -245,7 +274,6 @@ pub const PipelineCache = struct {
     fast_sets: [FAST_SETS]FastSet = @splat(.{}),
 
     pub fn init(allocator: std.mem.Allocator) PipelineCache {
-        hal.metal.registerPrecompiledLibraries();
         return .{ .allocator = allocator };
     }
 
