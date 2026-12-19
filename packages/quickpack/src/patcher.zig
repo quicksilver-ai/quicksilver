@@ -24,6 +24,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const manifest = @import("manifest.zig");
+const patchsrc = @import("patchsrc.zig");
 const scanner = @import("scanner.zig");
 
 const Allocator = std.mem.Allocator;
@@ -160,8 +161,8 @@ pub fn validateTargetContained(allocator: Allocator, pkg_dir: []const u8, rel_pa
     try validateTargetContainedInDir(allocator, pkg_root.fd, rel_path);
 }
 
-fn scanPatchFileParanoid(allocator: Allocator, patch_path: []const u8, dep_name: []const u8) PatchError!void {
-    var rep = scanner.scanPath(allocator, patch_path, .package) catch |err| switch (err) {
+fn scanPatchFileParanoid(allocator: Allocator, patch_path: []const u8, patch_bytes: []const u8, dep_name: []const u8) PatchError!void {
+    var rep = scanner.scanBytes(allocator, patch_path, patch_bytes) catch |err| switch (err) {
         error.OutOfMemory => return PatchError.OutOfMemory,
         else => return PatchError.PatchSecurityScanFailed,
     };
@@ -1180,41 +1181,39 @@ pub fn applyUnifiedDiffText(allocator: Allocator, io: std.Io, pkg_dir: []const u
 
 /// Validates, paranoid-scans, hashes, and applies a `PatchRef` (unified diff `.patch` file or explicit
 /// `replace:` file overlay) to `pkg_dir`. Returns the patch file's 64-hex SHA-256 for `quickpack.lock`.
+/// Reads the patch source exactly once through `patchsrc.read` and scans the read bytes in memory.
 pub fn applyPatchRef(
     allocator: Allocator,
     io: std.Io,
     pkg_dir: []const u8,
     patch_ref: *const manifest.PatchRef,
     dep_name: []const u8,
+    recipe_dirs: []const []const u8,
 ) PatchError![64]u8 {
-    if (!manifest.isSafePatchSourcePath(patch_ref.path)) return PatchError.InvalidPatchPath;
-
-    const patch_bytes = fsopen.readAlloc(allocator, fsopen.CWD, patch_ref.path, .{
-        .source = .project,
-        .max_bytes = 16 * 1024 * 1024,
-    }) catch |err| switch (err) {
-        fsopen.Error.NotFound => return PatchError.InvalidPatchPath,
-        else => return mapFsTargetErr(err),
+    var src = patchsrc.read(allocator, fsopen.CWD, patch_ref.path, recipe_dirs) catch |err| switch (err) {
+        patchsrc.Error.OutOfMemory => return PatchError.OutOfMemory,
+        patchsrc.Error.InvalidPatchPath, patchsrc.Error.RecipeRequired, patchsrc.Error.NotFound => return PatchError.InvalidPatchPath,
+        patchsrc.Error.PathEscape, patchsrc.Error.NotRegular => return PatchError.PatchTargetEscape,
+        patchsrc.Error.TooLarge => return PatchError.TooLarge,
+        patchsrc.Error.IoFailed => return PatchError.IoFailed,
     };
-    defer allocator.free(patch_bytes);
+    defer src.deinit(allocator);
 
-    // Paranoid scan on the patch/overlay file BEFORE applying!
-    try scanPatchFileParanoid(allocator, patch_ref.path, dep_name);
-
-    const patch_sha = fsopen.sha256BytesHex(patch_bytes);
+    // Paranoid scan on the already-read patch/overlay bytes BEFORE applying (no second open).
+    try scanPatchFileParanoid(allocator, patch_ref.path, src.bytes, dep_name);
 
     if (patch_ref.replace) |dest_rel| {
         if (!isSafePatchTargetRel(dest_rel)) return PatchError.PatchTargetEscape;
         var pkg_root = try openPkgRootDir(allocator, pkg_dir);
         defer pkg_root.close();
         try validateTargetContainedInDir(allocator, pkg_root.fd, dest_rel);
-        fsopen.replaceFile(allocator, pkg_root.fd, dest_rel, patch_bytes, .{
+        fsopen.replaceFile(allocator, pkg_root.fd, dest_rel, src.bytes, .{
             .source = .project,
             .max_bytes = 0,
         }) catch |err| return mapFsTargetErr(err);
     } else {
-        try applyUnifiedDiffText(allocator, io, pkg_dir, patch_bytes);
+        try applyUnifiedDiffText(allocator, io, pkg_dir, src.bytes);
     }
 
-    return patch_sha;
+    return src.sha256;
 }

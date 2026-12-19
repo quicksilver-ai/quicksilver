@@ -13,6 +13,7 @@ const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
+const patchsrc = @import("patchsrc.zig");
 const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
@@ -704,6 +705,9 @@ fn cmdInstallWithMode(
             return error.UnsupportedEndpoint;
         }
     }
+    const env_recipes = env_map.get(recipe.RECIPES_ENV_VAR) orelse "";
+    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes.items);
+    defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
     var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
     var sort_lists = true;
@@ -719,7 +723,7 @@ fn cmdInstallWithMode(
         );
         inputs = fm.inputs;
         sort_lists = fm.sort_lists;
-        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, fm.expected, offline)) {
+        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, fm.expected, offline, recipe_dirs)) {
             .warm => {
                 try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
                 std.debug.print("qpk: verified {d} locked packages from local store\n", .{lf.entries.items.len});
@@ -757,6 +761,7 @@ fn cmdInstallWithMode(
             .expected_epoch = observed_epoch,
             .sort_lists = sort_lists,
             .recipe_env = if (rc.applied.env.count() > 0) &rc.applied.env else null,
+            .recipe_dirs = recipe_dirs,
         },
     );
 
@@ -1123,6 +1128,14 @@ fn cmdVerify(
         );
     }
 
+    const recipe_dirs = try patchsrc.collectRecipeDirs(
+        allocator,
+        io,
+        env_map.get("QPK_RECIPES") orelse "",
+        cli_recipes.items,
+    );
+    defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
+
     // A symlinked store always fails PathEscape. A missing store is fine only
     // when the lock has no packages (checked before the loop); with entries it
     // fails as NotInstalled.
@@ -1162,18 +1175,31 @@ fn cmdVerify(
             std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, pkg.path, e.sha256, got });
             return error.HashMismatch;
         }
-        // Verify every locked patch file bit-for-bit so tampered or missing patches fail closed!
+        // Verify every locked patch file bit-for-bit through the single patchsrc owner.
+        // Missing, unreadable, symlinked, oversize, and tampered patches all produce one
+        // unified L1 diagnostic without leaking on-disk hashes or existence.
         for (e.patches.items) |lp| {
-            if (!manifest.isSafePatchSourcePath(lp.path)) {
-                std.debug.print("qpk verify: FAIL {s}: unsafe locked patch path '{s}'\n", .{ e.name, lp.path });
-                return error.InvalidPath;
+            var matched = false;
+            var need_recipe = false;
+            if (patchsrc.read(allocator, fsopen.CWD, lp.path, recipe_dirs)) |res_val| {
+                var src = res_val;
+                defer src.deinit(allocator);
+                matched = std.ascii.eqlIgnoreCase(lp.sha256, &src.sha256);
+            } else |err| switch (err) {
+                patchsrc.Error.OutOfMemory => return error.OutOfMemory,
+                patchsrc.Error.InvalidPatchPath => {
+                    std.debug.print("qpk verify: FAIL {s}: unsafe locked patch path '{s}'\n", .{ e.name, lp.path });
+                    return error.InvalidPath;
+                },
+                patchsrc.Error.RecipeRequired => need_recipe = true,
+                else => {},
             }
-            const patch_got = fetcher.sha256File(allocator, lp.path) catch {
-                std.debug.print("qpk verify: FAIL {s}: locked patch file '{s}' missing or unreadable\n", .{ e.name, lp.path });
-                return error.HashMismatch;
-            };
-            if (!std.ascii.eqlIgnoreCase(lp.sha256, &patch_got)) {
-                std.debug.print("qpk verify: FAIL {s}: tampered patch '{s}' (expected {s}, got {s})\n", .{ e.name, lp.path, lp.sha256, patch_got });
+            if (!matched) {
+                if (need_recipe) {
+                    std.debug.print("qpk verify: FAIL {s}: patch source '{s}' does not match quickpack.lock (pass the recipe that declares this patch)\n", .{ e.name, lp.path });
+                } else {
+                    std.debug.print("qpk verify: FAIL {s}: patch source '{s}' does not match quickpack.lock\n", .{ e.name, lp.path });
+                }
                 return error.HashMismatch;
             }
         }

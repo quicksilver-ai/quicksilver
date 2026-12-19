@@ -13,6 +13,7 @@ const adapter = @import("adapter.zig");
 const license = @import("license.zig");
 const toml = @import("toml.zig");
 const patcher = @import("patcher.zig");
+const patchsrc = @import("patchsrc.zig");
 const recipe = @import("recipe.zig");
 const activation = @import("activation.zig");
 const quickdevice = @import("quickdevice");
@@ -3953,7 +3954,7 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
         // `resolution.preflight` refuses the locked entry without a full commit SHA.
         try std.testing.expectError(
             error.UnpinnedLockEntry,
-            resolution.preflight(io, &lf_branch, &m_locked, "metal", sha64[0..64].*, false),
+            resolution.preflight(io, &lf_branch, &m_locked, "metal", sha64[0..64].*, false, &.{}),
         );
         // `fetcher.installDepWithOptions` refuses the bad locked entry instead of falling back to `rev: main`.
         try std.testing.expectError(
@@ -7340,6 +7341,7 @@ test {
     std.testing.refAllDecls(license);
     std.testing.refAllDecls(toml);
     std.testing.refAllDecls(patcher);
+    std.testing.refAllDecls(patchsrc);
     std.testing.refAllDecls(recipe);
     std.testing.refAllDecls(activation);
     std.testing.refAllDecls(golden_tests);

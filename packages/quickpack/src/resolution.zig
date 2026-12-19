@@ -5,6 +5,7 @@ const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const recipe = @import("recipe.zig");
 const adapter = @import("adapter.zig");
+const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
 const Allocator = std.mem.Allocator;
 
@@ -279,6 +280,7 @@ pub fn preflight(
     endpoint: []const u8,
     expected: [64]u8,
     offline: bool,
+    recipe_dirs: []const []const u8,
 ) !Replay {
     _ = io;
     const locked = lf.resolution orelse {
@@ -303,13 +305,27 @@ pub fn preflight(
     for (lf.entries.items) |*e| {
         const expected_hex = try manifest.validateLockedPin(e);
         for (e.patches.items) |patch| {
-            const actual = fetcher.sha256File(lf.allocator, patch.path) catch {
-                std.debug.print("qpk: unavailable patch {s} sha256={s} for ", .{ patch.path, patch.sha256 });
+            var matched = false;
+            var need_recipe = false;
+            if (patchsrc.read(lf.allocator, fsopen.CWD, patch.path, recipe_dirs)) |res_val| {
+                var src = res_val;
+                defer src.deinit(lf.allocator);
+                matched = std.ascii.eqlIgnoreCase(&src.sha256, patch.sha256);
+            } else |err| switch (err) {
+                patchsrc.Error.OutOfMemory => return error.OutOfMemory,
+                patchsrc.Error.RecipeRequired => need_recipe = true,
+                else => {},
+            }
+            if (!matched) {
+                if (need_recipe) {
+                    std.debug.print("qpk: patch source '{s}' does not match quickpack.lock (pass the recipe that declares this patch): sha256={s} for ", .{ patch.path, patch.sha256 });
+                } else {
+                    std.debug.print("qpk: patch source '{s}' does not match quickpack.lock: sha256={s} for ", .{ patch.path, patch.sha256 });
+                }
                 try report(lf, e, m.name);
                 std.debug.print("\n", .{});
-                return error.PatchMissing;
-            };
-            if (!std.ascii.eqlIgnoreCase(&actual, patch.sha256)) return error.PatchDrift;
+                return error.PatchDrift;
+            }
         }
         var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
             error.NotInstalled => {

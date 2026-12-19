@@ -302,6 +302,8 @@ pub const InstallOptions = struct {
     license_policy: ?*const license.LicensePolicy = null,
     /// Optional extra environment variables from active external device recipes (`--recipe`).
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8) = null,
+    /// Normalized absolute recipe directories for lexical containment of absolute patch source paths.
+    recipe_dirs: []const []const u8 = &.{},
     /// Parent-environment lookup forwarded to `tools.zig` (defaults to process env; tests inject maps).
     tool_env: tools.EnvLookup = .{},
     /// Optional per-run in-memory `git ls-remote` listing cache shared across deps in one run.
@@ -2189,7 +2191,7 @@ pub fn installDepWithOptions(
     }
     if (dep.patches.items.len > 0) {
         for (dep.patches.items) |*pref| {
-            const p_sha = patcher.applyPatchRef(allocator, io, install_rel, pref, dep.name) catch |err| switch (err) {
+            const p_sha = patcher.applyPatchRef(allocator, io, install_rel, pref, dep.name, options.recipe_dirs) catch |err| switch (err) {
                 patcher.PatchError.OutOfMemory => return FetchError.OutOfMemory,
                 patcher.PatchError.PatchTargetEscape => return FetchError.PathEscape,
                 patcher.PatchError.PatchSecurityScanFailed => return FetchError.SecurityScanFailed,
@@ -2813,6 +2815,7 @@ const GraphResolver = struct {
             .recipe_digest = self.options.recipe_digest,
             .license_policy = self.options.license_policy,
             .recipe_env = self.options.recipe_env,
+            .recipe_dirs = self.options.recipe_dirs,
             .tool_env = self.options.tool_env,
             .git_listings = self.options.git_listings orelse &self.git_listings,
         });

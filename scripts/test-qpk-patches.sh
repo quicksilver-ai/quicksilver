@@ -122,4 +122,186 @@ awk '{
 }' base.lock > quickpack.lock
 "$qpk" patch edit rdemo src/value.txt
 cmp patches/rdemo/src/value.txt upstream/src/value.txt
+
+# ── lockpath PR 2 (#336): patchsrc single owner, L1/L3 closure, FIFO/size/symlink/recipe-dir ──
+reject_fast() {
+  if perl -e 'alarm 5; exec @ARGV' "$@" >unexpected.log 2>&1; then
+    echo "Unexpected success: $*" >&2
+    exit 1
+  fi
+}
+
+mkdir -p "$root/lockpath-pr2"
+cd "$root/lockpath-pr2"
+mkdir -p upstream/src patches/demo
+printf 'original\n' > upstream/src/value.txt
+cat > upstream/quickpack.yaml <<'YAML'
+package:
+  name: demo
+  version: 1.0.0
+  kind: lib
+  license: MIT
+YAML
+cat > quickpack.yaml <<'YAML'
+package:
+  name: lp2
+  version: 0.1.0
+libs:
+  demo:
+    source: path
+    path: upstream
+YAML
+"$qpk" install
+
+# 1. `qpk patch add` refuses a directory, a FIFO (fast), and a symlink.
+mkdir -p patches/adir
+reject_fast "$qpk" patch add demo patches/adir
+mkfifo patches/trap.fifo
+reject_fast "$qpk" patch add demo patches/trap.fifo
+rm patches/trap.fifo
+printf 'overlay\n' > patches/real.txt
+ln -s real.txt patches/link.txt
+reject_fast "$qpk" patch add demo patches/link.txt
+rm patches/link.txt
+
+# 2. L1: missing vs tampered patch gives byte-identical output and exit code in both
+#    `qpk verify` and frozen/offline preflight, and never leaks the on-disk hash.
+cat > quickpack.yaml <<'YAML'
+package:
+  name: lp2
+  version: 0.1.0
+libs:
+  demo:
+    source: path
+    path: upstream
+    patches:
+      - replace: src/value.txt
+        path: patches/real.txt
+YAML
+"$qpk" install
+"$qpk" verify
+"$qpk" install --frozen --offline
+
+printf 'tampered-on-disk-secret\n' > patches/real.txt
+tampered_sha=$(shasum -a 256 patches/real.txt | awk '{print $1}')
+set +e
+perl -e 'alarm 5; exec @ARGV' "$qpk" verify >verify-tampered.log 2>&1
+rc_vt=$?
+perl -e 'alarm 5; exec @ARGV' "$qpk" install --frozen --offline >pre-tampered.log 2>&1
+rc_pt=$?
+set -e
+test "$rc_vt" -ne 0
+test "$rc_pt" -ne 0
+if grep -Fq "$tampered_sha" verify-tampered.log || grep -Fq "$tampered_sha" pre-tampered.log; then
+  echo "L1 regression: on-disk patch sha256 leaked" >&2
+  exit 1
+fi
+
+rm patches/real.txt
+set +e
+perl -e 'alarm 5; exec @ARGV' "$qpk" verify >verify-missing.log 2>&1
+rc_vm=$?
+perl -e 'alarm 5; exec @ARGV' "$qpk" install --frozen --offline >pre-missing.log 2>&1
+rc_pm=$?
+set -e
+test "$rc_vt" -eq "$rc_vm"
+test "$rc_pt" -eq "$rc_pm"
+# Compare user-facing diagnostic and error lines (Debug builds append stack frames).
+grep -E '^(qpk|error:)' verify-tampered.log > verify-tampered.msg
+grep -E '^(qpk|error:)' verify-missing.log > verify-missing.msg
+grep -E '^(qpk|error:)' pre-tampered.log > pre-tampered.msg
+grep -E '^(qpk|error:)' pre-missing.log > pre-missing.msg
+cmp verify-tampered.msg verify-missing.msg
+cmp pre-tampered.msg pre-missing.msg
+grep -Fq "patch source 'patches/real.txt' does not match quickpack.lock" verify-missing.msg
+grep -Fq "patch source 'patches/real.txt' does not match quickpack.lock" pre-missing.msg
+
+# 3. FIFO, oversize (16 MiB + 1 byte), and symlinked `patches/` fail fast in install, verify, and preflight.
+mkfifo patches/real.txt
+reject_fast "$qpk" verify
+reject_fast "$qpk" install --frozen --offline
+reject_fast "$qpk" install
+rm patches/real.txt
+
+python3 -c 'import os; f=open("patches/real.txt","wb"); f.truncate(16*1024*1024+1); f.close()'
+reject_fast "$qpk" verify
+reject_fast "$qpk" install --frozen --offline
+reject_fast "$qpk" install
+rm patches/real.txt
+
+mkdir -p outside-patches
+printf 'overlay\n' > outside-patches/real.txt
+rm -rf patches
+ln -s outside-patches patches
+reject_fast "$qpk" verify
+reject_fast "$qpk" install --frozen --offline
+reject_fast "$qpk" install
+unlink patches
+
+# 4. Absolute recipe patch path: installs and verifies with `--recipe` or `QPK_RECIPES`,
+#    refuses plain `qpk verify`, wrong recipe dir, leaf symlink, and `/net/example/x.patch`.
+mkdir -p "$root/ext-recipes/patches" "$root/other-recipes"
+printf 'recipe-overlay\n' > "$root/ext-recipes/patches/ov.txt"
+cat > "$root/ext-recipes/r.yaml" <<'YAML'
+version: 1
+name: ext-patch
+target:
+  endpoint: metal
+overrides:
+  libs:
+    demo:
+      patches:
+        - replace: src/value.txt
+          path: patches/ov.txt
+YAML
+cat > "$root/other-recipes/other.yaml" <<'YAML'
+version: 1
+name: other-rec
+target:
+  endpoint: metal
+YAML
+cat > quickpack.yaml <<'YAML'
+package:
+  name: lp2
+  version: 0.1.0
+libs:
+  demo:
+    source: path
+    path: upstream
+YAML
+"$qpk" install --endpoint metal --recipe "$root/ext-recipes/r.yaml"
+grep -qx recipe-overlay .quickpack/libs/demo/src/value.txt
+"$qpk" verify --endpoint metal --recipe "$root/ext-recipes/r.yaml"
+QPK_RECIPES="$root/ext-recipes/r.yaml" "$qpk" verify
+"$qpk" install --frozen --offline --endpoint metal --recipe "$root/ext-recipes/r.yaml"
+
+# Plain verify without recipe refuses with the L1 message + hint.
+reject_fast "$qpk" verify
+grep -Fq "does not match quickpack.lock" unexpected.log
+grep -Fq "pass the recipe that declares this patch" unexpected.log
+
+# Wrong recipe directory refuses: with --recipe (resolution drift) and on a v1 lock with
+# QPK_RECIPES pointing at a different recipe dir (patchsrc lexical recipe-dir check).
+reject_fast "$qpk" verify --endpoint metal --recipe "$root/other-recipes/other.yaml"
+cp quickpack.lock abs-orig.lock
+sed 's/^version: 2$/version: 1/; /^resolution:/d' abs-orig.lock > quickpack.lock
+reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify
+grep -Fq "pass the recipe that declares this patch" unexpected.log || { cat unexpected.log >&2; exit 1; }
+mv abs-orig.lock quickpack.lock
+
+# Leaf symlink under the recipe directory is refused by verify and install.
+mv "$root/ext-recipes/patches/ov.txt" "$root/ext-recipes/patches/ov-target.txt"
+ln -s ov-target.txt "$root/ext-recipes/patches/ov.txt"
+reject_fast "$qpk" verify --endpoint metal --recipe "$root/ext-recipes/r.yaml"
+reject_fast "$qpk" install --endpoint metal --recipe "$root/ext-recipes/r.yaml"
+unlink "$root/ext-recipes/patches/ov.txt"
+mv "$root/ext-recipes/patches/ov-target.txt" "$root/ext-recipes/patches/ov.txt"
+
+# `/net/example/x.patch` injected into quickpack.lock refuses fast without any recipe.
+cp quickpack.lock abs-orig.lock
+sed "s|$root/ext-recipes/patches/ov.txt|/net/example/x.patch|" abs-orig.lock > quickpack.lock
+reject_fast "$qpk" verify
+grep -Fq "pass the recipe that declares this patch" unexpected.log
+mv abs-orig.lock quickpack.lock
+
 echo "Dependency patch checks passed"
