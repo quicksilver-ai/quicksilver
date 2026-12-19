@@ -47,28 +47,6 @@ const QsGemmParams = extern struct {
     swizzle_log: u32 = 0,
 };
 
-var g_nax_gemm_swizzle_env: std.atomic.Value(i8) = .init(-1);
-
-fn resolveNaxGemmSwizzleLog(tiles_m: u32, tiles_n: u32) u32 {
-    if (tiles_m <= 1 or tiles_n <= 1) return 0;
-    var env_v = g_nax_gemm_swizzle_env.load(.acquire);
-    if (env_v < 0) {
-        env_v = 0;
-        if (std.c.getenv("QUICKSILVER_NAX_GEMM_SWIZZLE")) |p| {
-            const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-            if (std.fmt.parseInt(u32, s, 10)) |v| {
-                env_v = @intCast(@min(v, 3));
-            } else |_| {}
-        }
-        g_nax_gemm_swizzle_env.store(env_v, .release);
-    }
-    var swz: u32 = @intCast(env_v);
-    while (swz > 0 and (@as(u32, 1) << @intCast(swz)) > tiles_m) {
-        swz -= 1;
-    }
-    return swz;
-}
-
 const QsMlxDotParams = extern struct {
     K: i32,
     _pad: i32 = 0,
@@ -774,17 +752,12 @@ pub fn bf16GemmNt(
         if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax")) |nax_pso| {
             const tm = ceilDiv(M, 64);
             const tn = ceilDiv(N, 64);
-            const swz = resolveNaxGemmSwizzleLog(tm, tn);
-            var nax_params = params;
-            nax_params.swizzle_log = swz;
-            const grid_x = if (swz > 0) (std.math.mul(u32, tn, @as(u32, 1) << @intCast(swz)) catch return Error.InvalidShape) else tm;
-            const grid_y = if (swz > 0) ceilDiv(tm, @as(u32, 1) << @intCast(swz)) else tn;
             enc.setPipeline(nax_pso);
             try enc.setTensorReadOnly(x, 0);
             try enc.setTensorReadOnly(w_nk, 1);
             try enc.setTensor(y, 2);
-            try enc.setValue(QsGemmParams, &nax_params, 3);
-            try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ 128, 1, 1 });
+            try enc.setValue(QsGemmParams, &params, 3);
+            try enc.dispatchThreadgroups(.{ tm, tn, 1 }, .{ 128, 1, 1 });
             return;
         } else |_| {}
     }
@@ -894,17 +867,12 @@ pub fn bf16GemmNn(
         if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax")) |nax_pso| {
             const tm = ceilDiv(M, 64);
             const tn = ceilDiv(N, 64);
-            const swz = resolveNaxGemmSwizzleLog(tm, tn);
-            var nax_params = params;
-            nax_params.swizzle_log = swz;
-            const grid_x = if (swz > 0) (std.math.mul(u32, tn, @as(u32, 1) << @intCast(swz)) catch return Error.InvalidShape) else tm;
-            const grid_y = if (swz > 0) ceilDiv(tm, @as(u32, 1) << @intCast(swz)) else tn;
             enc.setPipeline(nax_pso);
             try enc.setTensorReadOnly(x, 0);
             try enc.setTensorReadOnly(w_kn, 1);
             try enc.setTensor(y, 2);
-            try enc.setValue(QsGemmParams, &nax_params, 3);
-            try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ 128, 1, 1 });
+            try enc.setValue(QsGemmParams, &params, 3);
+            try enc.dispatchThreadgroups(.{ tm, tn, 1 }, .{ 128, 1, 1 });
             return;
         } else |_| {}
     }
@@ -1027,7 +995,7 @@ pub fn q4G64GemmWithScratch(
 
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
     if (types.isMlxMathOrder()) {
-        return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt);
+        return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, .auto);
     }
     // Under MathOrder.fast_lossless on NAX Metal GPUs, dispatch Wave 13-22 INT8 NAX QMM (`BM=128/64`,
     // `qmv_nax`, compiled `.fast`) for real LLM/DFlash2 shapes whenever scratch is provided or unneeded,
@@ -1035,7 +1003,7 @@ pub fn q4G64GemmWithScratch(
     if (dev.vt.kind == .metal and dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
         (scratch_opt != null or mlx_nax_qmm.scratchBytesNeeded(dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset) == 0))
     {
-        return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt);
+        return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, .auto);
     }
     // Auto-dispatch Metal 4.0 NAX tiled Q4-G64 GEMM (BM=64, BN=64, BK=64) for M >= 16 on M5/Apple9+
     // for 16x..64x weight reuse and hardware NAX matmul2d throughput (preserves M=1..15 0-ULP row invariance).
@@ -1043,19 +1011,14 @@ pub fn q4G64GemmWithScratch(
         if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16")) |nax_pso| {
             const tm = ceilDiv(M, 64);
             const tn = ceilDiv(N, 64);
-            const swz = resolveNaxGemmSwizzleLog(tm, tn);
-            var nax_params = params;
-            nax_params.swizzle_log = swz;
-            const grid_x = if (swz > 0) (std.math.mul(u32, tn, @as(u32, 1) << @intCast(swz)) catch return Error.InvalidShape) else tm;
-            const grid_y = if (swz > 0) ceilDiv(tm, @as(u32, 1) << @intCast(swz)) else tn;
             enc.setPipeline(nax_pso);
             try enc.setTensorReadOnly(x, 0);
             try enc.setTensorReadOnly(w_q, 1);
             try enc.setTensorReadOnly(scales, 2);
             try enc.setTensorReadOnly(biases, 3);
             try enc.setTensor(y, 4);
-            try enc.setValue(QsGemmParams, &nax_params, 5);
-            try enc.dispatchThreadgroups(.{ grid_x, grid_y, 1 }, .{ 128, 1, 1 });
+            try enc.setValue(QsGemmParams, &params, 5);
+            try enc.dispatchThreadgroups(.{ tm, tn, 1 }, .{ 128, 1, 1 });
             return;
         } else |_| {}
     }

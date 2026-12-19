@@ -6,9 +6,8 @@
 //! Architecture:
 //! - Auto-pipelined single-queue `ActiveStream`: keeps an open `CommandBuffer` + `Encoder` on
 //!   `ctx.queue`, auto-committing asynchronously (`signalSharedEvent` + `commitAsync`, ZERO wait)
-//!   every `N` dispatches (adaptive: default 512 for decode/DFlash2; early-kick 48 then 2048 when CB
-//!   contains a heavy prefill op >= 4M elems, env `QS_PREFILL_CB_DISPATCHES` / `QUICKSILVER_PREFILL_CB_DISPATCHES`
-//!   and `QS_PREFILL_EARLY_KICK` / `QUICKSILVER_PREFILL_EARLY_KICK`)
+//!   every `N` dispatches (adaptive: default 48 for decode; early-kick 64 then 4096 when CB
+//!   contains a heavy prefill op >= 4M elems)
 //!   and on `mlx_eval` / `mlx_async_eval` so GPU executes Layer `k` while CPU encodes Layer `k+1`.
 //! - Host readback (`mlx_array_data_*`, `mlx_array_item_*`) checks the owning box's `write_epoch`
 //!   against `pool.completedEpoch()`: static weights (`write_epoch == 0`) and completed tensors
@@ -292,9 +291,9 @@ const INFLIGHT_RING_MASK: usize = INFLIGHT_RING_LEN - 1;
 pub const EPOCH_NONE: u64 = 0;
 pub const EPOCH_UNBOUNDED: u64 = std.math.maxInt(u64);
 
-/// Single owner for whether concurrent/untracked RAW/WAW/WAR barrier tracking is enabled (F07).
-inline fn barrierTrackingEnabled(use_concurrent: bool, has_fence: bool) bool {
-    return use_concurrent or has_fence;
+/// Single owner for whether concurrent RAW/WAW/WAR barrier tracking is enabled (F07).
+inline fn barrierTrackingEnabled(use_concurrent: bool) bool {
+    return use_concurrent;
 }
 
 const TINY_CONST_MAX_BYTES: usize = 256;
@@ -431,97 +430,9 @@ const InflightCb = struct {
     has_handler: bool = false,
 };
 
-fn resolveCbDispatchThreshold() u32 {
-    if (std.c.getenv("QS_CB_DISPATCHES")) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.fmt.parseInt(u32, s, 10)) |v| {
-            return std.math.clamp(v, 1, 4096);
-        } else |_| {}
-    }
-    return DEFAULT_CB_DISPATCHES;
-}
-
-fn resolveGraphCbDispatchThreshold() u32 {
-    if (std.c.getenv("QS_GRAPH_CB_DISPATCHES")) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.fmt.parseInt(u32, s, 10)) |v| {
-            return std.math.clamp(v, 1, 8192);
-        } else |_| {}
-    }
-    if (std.c.getenv("QS_CB_DISPATCHES")) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.fmt.parseInt(u32, s, 10)) |v| {
-            return std.math.clamp(v, 1, 8192);
-        } else |_| {}
-    }
-    return DEFAULT_GRAPH_CB_DISPATCHES;
-}
-
-fn resolvePrefillCbDispatchThreshold() u32 {
-    const env_val = std.c.getenv("QS_PREFILL_CB_DISPATCHES") orelse std.c.getenv("QUICKSILVER_PREFILL_CB_DISPATCHES");
-    if (env_val) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.fmt.parseInt(u32, s, 10)) |v| {
-            return std.math.clamp(v, 1, 8192);
-        } else |_| {}
-    }
-    return DEFAULT_PREFILL_CB_DISPATCHES;
-}
-
-fn resolvePrefillEarlyKickThreshold() u32 {
-    const env_val = std.c.getenv("QS_PREFILL_EARLY_KICK") orelse std.c.getenv("QUICKSILVER_PREFILL_EARLY_KICK");
-    if (env_val) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.fmt.parseInt(u32, s, 10)) |v| {
-            return std.math.clamp(v, 0, 8192);
-        } else |_| {}
-    }
-    return DEFAULT_PREFILL_EARLY_KICK_DISPATCHES;
-}
-
-fn resolveAsyncEvalMinDispatches() u32 {
-    if (std.c.getenv("QS_ASYNC_EVAL_MIN_DISPATCHES")) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.fmt.parseInt(u32, s, 10)) |v| {
-            return std.math.clamp(v, 0, 4096);
-        } else |_| {}
-    }
-    return DEFAULT_ASYNC_EVAL_MIN_DISPATCHES;
-}
-
-fn resolveDirectEarlyKick() u32 {
-    const env_val = std.c.getenv("QS_DIRECT_EARLY_KICK") orelse std.c.getenv("QUICKSILVER_DIRECT_EARLY_KICK");
-    if (env_val) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.fmt.parseInt(u32, s, 10)) |v| {
-            return std.math.clamp(v, 0, 4096);
-        } else |_| {}
-    }
-    return DEFAULT_DIRECT_EARLY_KICK;
-}
-
-var g_concurrent_override: std.atomic.Value(i8) = .init(-1);
-var g_concurrent_env: std.atomic.Value(i8) = .init(-1);
-var g_weight_residency_env: std.atomic.Value(i8) = .init(-1);
-var g_multi_stream_env: std.atomic.Value(i8) = .init(-1);
-var g_untracked_env: std.atomic.Value(i8) = .init(-1);
 var g_unretained_cb_env: std.atomic.Value(i8) = .init(-1);
 
 const WEIGHT_RESIDENCY_MAX_BYTES: usize = 8 * 1024 * 1024 * 1024; // 8 GiB cap (wires GPU weights/shards, never 38 GiB CPU tables)
-
-fn isUntrackedBuffersEnabled() bool {
-    const cached = g_untracked_env.load(.acquire);
-    if (cached >= 0) return cached != 0;
-    var enabled: bool = false;
-    if (std.c.getenv("QUICKSILVER_UNTRACKED")) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "on")) {
-            enabled = true;
-        }
-    }
-    g_untracked_env.store(if (enabled) 1 else 0, .release);
-    return enabled;
-}
 
 fn isUnretainedCbEnabled() bool {
     const cached = g_unretained_cb_env.load(.acquire);
@@ -537,66 +448,6 @@ fn isUnretainedCbEnabled() bool {
     return enabled;
 }
 
-fn isMultiStreamEnabled() bool {
-    const cached = g_multi_stream_env.load(.acquire);
-    if (cached >= 0) return cached != 0;
-    var enabled: bool = false;
-    if (std.c.getenv("QUICKSILVER_MULTI_STREAM")) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "on")) {
-            enabled = true;
-        }
-    }
-    g_multi_stream_env.store(if (enabled) 1 else 0, .release);
-    return enabled;
-}
-
-/// Parses a default-ON boolean environment variable (`"0"`, `"false"`, `"off"` disable).
-pub fn parseBoolEnvDefaultTrue(raw: ?[]const u8) bool {
-    const p = raw orelse return true;
-    const s = std.mem.trim(u8, p, " \t\r\n");
-    if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off")) {
-        return false;
-    }
-    return true;
-}
-
-/// Returns whether lazy GPU residency wiring for `.managed_payload` (mmap weights) and `.owned_buf`
-/// buffers (`<= WEIGHT_RESIDENCY_MAX_BYTES`) is enabled (default ON; opt-out via
-/// `QUICKSILVER_WEIGHT_RESIDENCY=0`/`false`/`off`).
-pub fn isWeightResidencyEnabled() bool {
-    const cached = g_weight_residency_env.load(.acquire);
-    if (cached >= 0) return cached != 0;
-    const raw: ?[]const u8 = if (std.c.getenv("QUICKSILVER_WEIGHT_RESIDENCY")) |p| std.mem.span(p) else null;
-    const enabled = parseBoolEnvDefaultTrue(raw);
-    g_weight_residency_env.store(if (enabled) 1 else 0, .release);
-    return enabled;
-}
-
-/// Test/diagnostic override for `MTLDispatchTypeConcurrent` encoders (`null` restores env default ON).
-pub fn setConcurrentEncoderOverride(opt: ?bool) void {
-    const v: i8 = if (opt) |b| (if (b) 1 else 0) else -1;
-    g_concurrent_override.store(v, .release);
-}
-
-/// Returns whether `ActiveStream` and `NativeDirectSession` use `MTLDispatchTypeConcurrent`
-/// (default ON; set `QS_CONCURRENT_ENCODER=0` to revert to serial for A/B testing).
-pub fn isConcurrentEncoderEnabled() bool {
-    const ov = g_concurrent_override.load(.acquire);
-    if (ov >= 0) return ov != 0;
-    const cached = g_concurrent_env.load(.acquire);
-    if (cached >= 0) return cached != 0;
-    var enabled: bool = true;
-    if (std.c.getenv("QS_CONCURRENT_ENCODER")) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off")) {
-            enabled = false;
-        }
-    }
-    g_concurrent_env.store(if (enabled) 1 else 0, .release);
-    return enabled;
-}
-
 /// Returns true iff input slot `idx` is writable under `write_in_mask`.
 /// Critically, when `write_in_mask == 0` (strictly read-only inputs, e.g. 128-way concat),
 /// slots `idx >= ext.types.MAX_METAL_BUFFERS` are read-only rather than spuriously treated as writable.
@@ -606,7 +457,7 @@ inline fn isWriteInputSlot(write_in_mask: u32, idx: usize) bool {
     return ((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0;
 }
 
-/// Dynamic primary-stream CB dispatch override (`0` = use `resolveCbDispatchThreshold()`).
+/// Dynamic primary-stream CB dispatch override (`0` = use `DEFAULT_CB_DISPATCHES`).
 /// Persisted across lazy `getRuntime()` init so pre-init `setStreamCbDispatches()` calls take effect.
 var g_cb_dispatch_override: std.atomic.Value(u32) = .init(0);
 
@@ -1008,8 +859,6 @@ const ActiveStream = struct {
     event: ext.Event = undefined,
     owns_event: bool = false,
     is_metal: bool = false,
-    fence: ?*anyopaque = null,
-    has_prev_fence: bool = false,
     next_epoch_counter: std.atomic.Value(u64) = .init(EPOCH_NONE),
     open: OpenSlot = .none,
     open_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
@@ -1051,18 +900,13 @@ const ActiveStream = struct {
     fn initInPlace(
         self: *ActiveStream,
         stream_id: u8,
-        dev_raw: *anyopaque,
         queue: ext.Stream,
         owns_queue: bool,
         residency_queue_raw: ?*anyopaque,
         event: ext.Event,
         owns_event: bool,
         is_metal: bool,
-    ) ext.Error!void {
-        var created_fence: ?*anyopaque = null;
-        if (is_metal and isUntrackedBuffersEnabled()) {
-            created_fence = root.backend.metal.fenceCreate(dev_raw) orelse return ext.Error.SharedEventCreateFailed;
-        }
+    ) void {
         self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.open_cv = std.c.PTHREAD_COND_INITIALIZER;
         self.stream_id = stream_id;
@@ -1072,8 +916,6 @@ const ActiveStream = struct {
         self.event = event;
         self.owns_event = owns_event;
         self.is_metal = is_metal;
-        self.fence = created_fence;
-        self.has_prev_fence = false;
         self.next_epoch_counter = .init(EPOCH_NONE);
         self.open = .none;
         self.open_epoch = .init(EPOCH_NONE);
@@ -1083,11 +925,11 @@ const ActiveStream = struct {
         self.cb_has_graph_replay = false;
         self.prefill_early_kicked = false;
         const cb_ovr = if (stream_id == 0) g_cb_dispatch_override.load(.acquire) else 0;
-        self.max_dispatches_per_cb = if (cb_ovr != 0) cb_ovr else resolveCbDispatchThreshold();
-        self.graph_dispatches_per_cb = resolveGraphCbDispatchThreshold();
-        self.prefill_dispatches_per_cb = resolvePrefillCbDispatchThreshold();
-        self.prefill_early_kick_dispatches = @min(resolvePrefillEarlyKickThreshold(), self.prefill_dispatches_per_cb);
-        self.async_eval_min_dispatches = resolveAsyncEvalMinDispatches();
+        self.max_dispatches_per_cb = if (cb_ovr != 0) cb_ovr else DEFAULT_CB_DISPATCHES;
+        self.graph_dispatches_per_cb = DEFAULT_GRAPH_CB_DISPATCHES;
+        self.prefill_dispatches_per_cb = DEFAULT_PREFILL_CB_DISPATCHES;
+        self.prefill_early_kick_dispatches = @min(DEFAULT_PREFILL_EARLY_KICK_DISPATCHES, self.prefill_dispatches_per_cb);
+        self.async_eval_min_dispatches = DEFAULT_ASYNC_EVAL_MIN_DISPATCHES;
         self.waited_epochs = ZERO_EPOCHS;
         self.barrier_tracker.enabled = false;
         self.barrier_tracker.dirty_len = 0;
@@ -1122,11 +964,6 @@ const ActiveStream = struct {
         self.waitForAllHandlersDrained();
 
         self.failed_epochs.deinit(std.heap.c_allocator);
-        if (self.fence) |f| {
-            root.backend.metal.fenceRelease(f);
-            self.fence = null;
-        }
-        self.has_prev_fence = false;
         if (self.owns_event) {
             self.event.deinit();
             self.owns_event = false;
@@ -1226,6 +1063,15 @@ const ActiveStream = struct {
         return switch (self.open) {
             .external => |e| if (e.token == token) self.barrier_tracker.barrier_count else fallback,
             .none, .eager => fallback,
+        };
+    }
+
+    fn externalIsConcurrent(self: *ActiveStream, token: u64) bool {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return switch (self.open) {
+            .external => |e| e.token == token and e.h.use_concurrent and self.barrier_tracker.enabled,
+            .none, .eager => false,
         };
     }
 
@@ -1482,20 +1328,6 @@ const ActiveStream = struct {
         }
     }
 
-    inline fn waitPrevFenceLocked(self: *const ActiveStream, enc: *const ext.Encoder) void {
-        if (self.fence) |f| {
-            if (self.has_prev_fence) {
-                root.backend.metal.encoderWaitFence(enc.raw, f);
-            }
-        }
-    }
-
-    inline fn updateFenceOnEncoder(self: *const ActiveStream, enc: *const ext.Encoder) void {
-        if (self.fence) |f| {
-            root.backend.metal.encoderUpdateFence(enc.raw, f);
-        }
-    }
-
     /// D1 exclusive hold wait under `self.mu`: blocks another thread while `self.open` is `.external`.
     fn waitWhileOtherThreadHoldsExternalLocked(self: *ActiveStream) void {
         const me = std.Thread.getCurrentId();
@@ -1558,12 +1390,8 @@ const ActiveStream = struct {
             }
         }
 
-        const use_concurrent = isConcurrentEncoderEnabled();
-        const enc = if (use_concurrent)
-            try cb.beginComputeConcurrent()
-        else
-            try cb.beginCompute();
-        self.waitPrevFenceLocked(&enc);
+        const use_concurrent = true;
+        const enc = try cb.beginComputeConcurrent();
         self.waited_epochs = next_waited;
         const ep = self.nextEpoch();
         self.setOpenSlotLocked(.{ .eager = .{
@@ -1575,7 +1403,7 @@ const ActiveStream = struct {
         self.pending_dispatches = 0;
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
-        self.barrier_tracker.enabled = barrierTrackingEnabled(use_concurrent, self.fence != null);
+        self.barrier_tracker.enabled = barrierTrackingEnabled(use_concurrent);
         self.barrier_tracker.reset();
     }
 
@@ -1627,7 +1455,6 @@ const ActiveStream = struct {
             try cb.beginComputeConcurrent()
         else
             try cb.beginCompute();
-        self.waitPrevFenceLocked(&enc);
 
         const ep = self.nextEpoch();
         self.next_hold_token += 1;
@@ -1648,7 +1475,7 @@ const ActiveStream = struct {
         self.session_early_kick_dispatches = early_kick_dispatches;
         self.session_early_kicked = false;
         self.session_total_dispatches = 0;
-        self.barrier_tracker.enabled = barrierTrackingEnabled(use_concurrent, self.fence != null);
+        self.barrier_tracker.enabled = barrierTrackingEnabled(use_concurrent);
         self.barrier_tracker.reset();
         self.barrier_tracker.barrier_count = 0;
         return token;
@@ -1676,7 +1503,6 @@ const ActiveStream = struct {
         const me = ext_slot.thread;
 
         self.session_total_dispatches += ext_slot.h.enc.dispatch_count;
-        self.updateFenceOnEncoder(&ext_slot.h.enc);
         ext_slot.h.enc.end();
         var cur_cb = ext_slot.h.cb.take();
         const cur_ep = ext_slot.h.epoch;
@@ -1718,7 +1544,6 @@ const ActiveStream = struct {
             _ = std.c.pthread_cond_broadcast(&self.open_cv);
             return e;
         };
-        self.waitPrevFenceLocked(&next_enc);
         const next_ep = self.nextEpoch();
         self.setOpenSlotLocked(.{ .external = .{
             .h = .{
@@ -1767,7 +1592,6 @@ const ActiveStream = struct {
             try self.verifyExternalTokenLocked(token);
             const ext_slot = &self.open.external;
             self.session_total_dispatches += ext_slot.h.enc.dispatch_count;
-            self.updateFenceOnEncoder(&ext_slot.h.enc);
             ext_slot.h.enc.end();
             var cb = ext_slot.h.cb.take();
             ep = ext_slot.h.epoch;
@@ -1917,9 +1741,6 @@ const ActiveStream = struct {
             return e;
         };
 
-        if (self.fence != null) {
-            self.has_prev_fence = true;
-        }
         self.inflight[slot_idx] = .{ .epoch = ep, .cb = cb, .has_handler = has_handler };
         _ = self.submitted_epoch.fetchMax(ep, .release);
 
@@ -1936,7 +1757,6 @@ const ActiveStream = struct {
         switch (self.open) {
             .none, .external => return,
             .eager => |*h| {
-                self.updateFenceOnEncoder(&h.enc);
                 h.enc.end();
                 var cb = h.cb.take();
                 const ep = h.epoch;
@@ -2279,9 +2099,8 @@ const Runtime = struct {
         inline for (0..MAX_GPU_STREAMS) |k| {
             self.stream_ready[k] = .init(k == 0);
         }
-        try self.streams[0].initInPlace(
+        self.streams[0].initInPlace(
             0,
-            self.ctx.dev.raw,
             self.ctx.queue,
             false,
             self.ctx.queue.raw,
@@ -2592,9 +2411,8 @@ const Runtime = struct {
         var ev = try self.ctx.dev.createEvent();
         errdefer ev.deinit();
 
-        try self.streams[sid].initInPlace(
+        self.streams[sid].initInPlace(
             sid,
-            self.ctx.dev.raw,
             q,
             true,
             self.ctx.queue.raw,
@@ -2710,7 +2528,6 @@ var g_rt: ?*Runtime = null;
 var g_gpu_stream_token: u8 = 1;
 var g_cpu_stream_token: u8 = 2;
 var g_secondary_stream_tokens: [MAX_GPU_STREAMS - 1]u8 = .{ 11, 12, 13 };
-var g_secondary_stream_rr: std.atomic.Value(u32) = .init(0);
 var g_gpu_device_token: u8 = 1;
 var g_cpu_device_token: u8 = 2;
 var g_default_dev_type: mlx_device_type = .gpu;
@@ -2977,7 +2794,6 @@ pub const ArrayBox = struct {
     /// wiring of CPU-only mmap tables like PLE n-gram). Single atomic load on subsequent hits.
     fn ensureGpuResident(self: *ArrayBox) void {
         if (self.resident_rt.load(.acquire) != null) return;
-        if (!isWeightResidencyEnabled()) return;
         switch (self.storage) {
             .managed_payload => |m| {
                 const raw = m.wrapped_raw orelse return;
@@ -3577,12 +3393,17 @@ pub const NativeDirectSession = struct {
     /// Acquire stream 0's exclusive external open slot and push the session onto the thread's
     /// LIFO session stack. Refuses nested same-thread sessions with `UnsupportedOperation` (S02).
     pub fn begin(self: *NativeDirectSession, arena: ?*ext.Arena) ext.Error!void {
+        return self.beginWithOptions(arena, true);
+    }
+
+    /// Acquire stream 0's exclusive external open slot with explicit concurrent/serial encoder
+    /// selection (`enable_concurrent = false` runs serial encoder for 0-ULP reference parity).
+    pub fn beginWithOptions(self: *NativeDirectSession, arena: ?*ext.Arena, enable_concurrent: bool) ext.Error!void {
         if (self.token != 0) return ext.Error.UnsupportedOperation;
         const rt = try getRuntime();
         try rt.syncSecondaryStreams();
         const st = &rt.streams[0];
-        const use_concurrent = isConcurrentEncoderEnabled();
-        const token = try st.openExternal(.session, use_concurrent, resolveDirectEarlyKick());
+        const token = try st.openExternal(.session, enable_concurrent, DEFAULT_DIRECT_EARLY_KICK);
 
         // Populate `st.external_session` via the owner and push onto TLS stack.
         const ext_sess = blk: {
@@ -3607,6 +3428,12 @@ pub const NativeDirectSession = struct {
         if (self.token == 0) return self.last_barriers;
         const st = self.stream orelse return self.last_barriers;
         return st.externalBarrierCount(self.token, self.last_barriers);
+    }
+
+    pub fn isConcurrent(self: *const NativeDirectSession) bool {
+        if (self.token == 0) return false;
+        const st = self.stream orelse return false;
+        return st.externalIsConcurrent(self.token);
     }
 
     /// End encoding, signal the timeline event, commit residency, submit asynchronously into
@@ -3709,7 +3536,7 @@ pub const NativeGraph = struct {
         return .{
             .allocator = allocator,
             .graph = ext.ReplayGraph.init(allocator),
-            .enable_concurrent = isConcurrentEncoderEnabled(),
+            .enable_concurrent = true,
         };
     }
 
@@ -4318,11 +4145,7 @@ pub const NativeGraph = struct {
             return ext.Error.UnsupportedOperation;
         }
         for (resolved.in_boxes) |ib| ib.rootBox().ensureGpuResident();
-        const barrier_mode: ext.ReplayGraph.BarrierMode = if (!self.enable_concurrent and isUntrackedBuffersEnabled())
-            .every_cmd
-        else
-            .scheduled;
-        try self.graph.replayWithMode(enc, resolved.pts, barrier_mode);
+        try self.graph.replayWithMode(enc, resolved.pts, .scheduled);
     }
 
     /// Replays this `NativeGraph` directly into `ActiveStream`'s already-open concurrent
@@ -4677,8 +4500,7 @@ pub const NativeGraph = struct {
             }
         }
 
-        const use_concurrent = self.enable_concurrent and isConcurrentEncoderEnabled();
-        const untracked_active = (rt.streams[0].fence != null);
+        const use_concurrent = self.enable_concurrent;
         // Owner refuses nested same-thread external open (S02) and serializes cross-thread opens (D1).
         const token = try rt.streams[0].openExternal(.replay, use_concurrent, 0);
         var committed = false;
@@ -4694,14 +4516,12 @@ pub const NativeGraph = struct {
             const enc = rt.streams[0].activeEncoderLocked();
             const barrier_mode: ext.ReplayGraph.BarrierMode = if (use_concurrent)
                 .scheduled
-            else if (untracked_active)
-                .every_cmd
             else
                 .none;
             try self.graph.replayWithMode(enc, pts, barrier_mode);
             if (any_copy_out) {
                 // Single barrier after final graph wave so all output copies run concurrently in 1 wave.
-                if (barrierTrackingEnabled(use_concurrent, untracked_active)) enc.memoryBarrierBuffers();
+                if (barrierTrackingEnabled(use_concurrent)) enc.memoryBarrierBuffers();
                 for (self.out_specs.items, 0..) |os, i| {
                     if (self.out_direct_patch_ids.items[i] == null) {
                         if (fresh_outs[i]) |fb| {
@@ -4944,11 +4764,7 @@ pub fn mlx_stream_new_device(dev: mlx_device) callconv(.c) mlx_stream {
     if (dev.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_device_token))) {
         return mlx_default_cpu_stream_new();
     }
-    if (!isMultiStreamEnabled()) {
-        return mlx_default_gpu_stream_new();
-    }
-    const rr = g_secondary_stream_rr.fetchAdd(1, .monotonic) % (MAX_GPU_STREAMS - 1);
-    return .{ .ctx = @ptrCast(&g_secondary_stream_tokens[rr]) };
+    return mlx_default_gpu_stream_new();
 }
 
 pub fn mlx_stream_set(dst: *mlx_stream, src: mlx_stream) callconv(.c) c_int {
@@ -5234,13 +5050,13 @@ pub export fn qs_mlx_commit_residency() callconv(.c) void {
 /// Adjust the primary GPU stream's eager CB dispatch threshold (`max_dispatches_per_cb`) at
 /// runtime (e.g. lifting from `48` to `512` during `B >= 2` eager warmup/drain rounds so
 /// 600-dispatch batched rounds are not fragmented into ~15 tiny command buffers).
-/// Passing `0` restores the startup/env default (`resolveCbDispatchThreshold()`).
+/// Passing `0` restores the default (`DEFAULT_CB_DISPATCHES`).
 /// Returns the previous threshold.
 pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
     const clamped: u32 = if (max_dispatches == 0) 0 else std.math.clamp(max_dispatches, 1, 8192);
     const prev_ovr = g_cb_dispatch_override.swap(clamped, .acq_rel);
-    const next_eff: u32 = if (clamped == 0) resolveCbDispatchThreshold() else clamped;
-    const rt = g_rt orelse return if (prev_ovr != 0) prev_ovr else resolveCbDispatchThreshold();
+    const next_eff: u32 = if (clamped == 0) DEFAULT_CB_DISPATCHES else clamped;
+    const rt = g_rt orelse return if (prev_ovr != 0) prev_ovr else DEFAULT_CB_DISPATCHES;
     const st = &rt.streams[0];
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
@@ -13134,8 +12950,7 @@ pub const slice_a_test = struct {
 
     pub fn initInPlace(self: *EpochStream, queue: ext.Stream, event: ext.Event) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        var dummy_dev: u8 = 0;
-        try self.initInPlace(0, @ptrCast(&dummy_dev), queue, false, null, event, false, false);
+        self.initInPlace(0, queue, false, null, event, false, false);
     }
 
     pub fn deinit(self: *EpochStream) void {
@@ -13264,8 +13079,8 @@ pub const slice_a_test = struct {
         };
     }
 
-    pub fn barrierTracking(use_concurrent: bool, has_fence: bool) bool {
-        return barrierTrackingEnabled(use_concurrent, has_fence);
+    pub fn barrierTracking(use_concurrent: bool) bool {
+        return barrierTrackingEnabled(use_concurrent);
     }
 
     pub fn setAfterFlushHook(hook: ?TestAfterFlushHook) void {

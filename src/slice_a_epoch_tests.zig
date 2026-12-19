@@ -429,10 +429,8 @@ test "slice A: open-slot state table covers every (state, event) transition and 
     try std.testing.expectEqual(@as(u32, 1024), ext.types.DEFAULT_MAX_THREADGROUP_THREADS);
     try std.testing.expectEqual(@as(u64, 0), sa.EPOCH_NONE_VAL);
     try std.testing.expectEqual(std.math.maxInt(u64), sa.EPOCH_UNBOUNDED_VAL);
-    try std.testing.expect(sa.barrierTracking(true, false));
-    try std.testing.expect(sa.barrierTracking(true, true));
-    try std.testing.expect(sa.barrierTracking(false, true));
-    try std.testing.expect(!sa.barrierTracking(false, false));
+    try std.testing.expect(sa.barrierTracking(true));
+    try std.testing.expect(!sa.barrierTracking(false));
 
     var fake: FakeGpuBackend = .{ .auto_complete = true };
     defer fake.deinit();

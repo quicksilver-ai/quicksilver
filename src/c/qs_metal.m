@@ -546,18 +546,6 @@ QS_HIDDEN void qs_queue_release(void* queue) {
     free(st);
 }
 
-static MTLResourceOptions resolve_buffer_options(void) {
-    static dispatch_once_t once;
-    static MTLResourceOptions g_opts = MTLResourceStorageModeShared;
-    dispatch_once(&once, ^{
-        const char* env = getenv("QUICKSILVER_UNTRACKED");
-        if (env != NULL && (strcmp(env, "1") == 0 || strcmp(env, "true") == 0 || strcmp(env, "on") == 0)) {
-            g_opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
-        }
-    });
-    return g_opts;
-}
-
 QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length) {
     if (dev == NULL) {
         set_err("qs_buffer_alloc: null device");
@@ -566,7 +554,7 @@ QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length) {
     if (length == 0) length = QS_METAL_MIN_BUFFER_LEN;
     @autoreleasepool {
         id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
-        id<MTLBuffer> b = [d newBufferWithLength:(NSUInteger)length options:resolve_buffer_options()];
+        id<MTLBuffer> b = [d newBufferWithLength:(NSUInteger)length options:MTLResourceStorageModeShared];
         if (b == nil) {
             set_err("newBufferWithLength returned nil");
             return NULL;
@@ -584,7 +572,7 @@ QS_HIDDEN void* qs_buffer_wrap_nocopy(void* dev, void* page_aligned_ptr, size_t 
         id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
         id<MTLBuffer> b = [d newBufferWithBytesNoCopy:page_aligned_ptr
                                                length:(NSUInteger)page_aligned_len
-                                              options:resolve_buffer_options()
+                                              options:MTLResourceStorageModeShared
                                           deallocator:nil];
         if (b == nil) {
             set_err("newBufferWithBytesNoCopy returned nil");
@@ -1647,38 +1635,6 @@ QS_HIDDEN void qs_encoder_barrier_buffers(void* enc) {
     }
     id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-}
-
-QS_HIDDEN void* qs_fence_create(void* dev) {
-    if (dev == NULL) return NULL;
-    @autoreleasepool {
-        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
-        id<MTLFence> f = [d newFence];
-        if (f == nil) return NULL;
-        return (void*)CFBridgingRetain(f);
-    }
-}
-
-QS_HIDDEN void qs_fence_release(void* fence) {
-    if (fence == NULL) return;
-    @autoreleasepool {
-        id<MTLFence> f = (id<MTLFence>)CFBridgingRelease(fence);
-        (void)f;
-    }
-}
-
-QS_HIDDEN void qs_encoder_wait_fence(void* enc, void* fence) {
-    if (enc == NULL || fence == NULL) return;
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-    id<MTLFence> f = (__bridge id<MTLFence>)fence;
-    [e waitForFence:f];
-}
-
-QS_HIDDEN void qs_encoder_update_fence(void* enc, void* fence) {
-    if (enc == NULL || fence == NULL) return;
-    id<MTLComputeCommandEncoder> e = (__bridge id<MTLComputeCommandEncoder>)enc;
-    id<MTLFence> f = (__bridge id<MTLFence>)fence;
-    [e updateFence:f];
 }
 
 QS_HIDDEN void qs_encoder_dispatch_threadgroups(

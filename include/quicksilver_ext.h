@@ -81,7 +81,7 @@ int qs_ext_get_math_order(void);
 size_t qs_mlx_prewarm_pool(size_t budget_bytes);
 // Commit any pending Metal residency updates (weights, aligned slabs, warm pool) immediately.
 void qs_mlx_commit_residency(void);
-// Tune primary GPU stream eager CB dispatch threshold (0 restores startup/env default). Returns previous value.
+// Tune primary GPU stream eager CB dispatch threshold (0 restores default). Returns previous value.
 uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
 
 // Stream-0 exclusive session holder contract:

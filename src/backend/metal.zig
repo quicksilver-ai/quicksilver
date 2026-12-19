@@ -95,10 +95,6 @@ const c_impl = struct {
     pub extern "c" fn qs_shared_event_value(ev: ?*anyopaque) u64;
     pub extern "c" fn qs_shared_event_signal_cpu(ev: ?*anyopaque, value: u64) void;
     pub extern "c" fn qs_shared_event_notify(ev: ?*anyopaque, value: u64, fn_ptr: QsEventNotifyFn, ctx: ?*anyopaque) c_int;
-    pub extern "c" fn qs_fence_create(dev: ?*anyopaque) ?*anyopaque;
-    pub extern "c" fn qs_fence_release(fence: ?*anyopaque) void;
-    pub extern "c" fn qs_encoder_wait_fence(enc: ?*anyopaque, fence: ?*anyopaque) void;
-    pub extern "c" fn qs_encoder_update_fence(enc: ?*anyopaque, fence: ?*anyopaque) void;
 
     pub extern "c" fn qs_cmdbuf_begin(queue: ?*anyopaque, unretained: c_int) ?*anyopaque;
     pub extern "c" fn qs_cmdbuf_wait_shared_event(cb: ?*anyopaque, shared_event: ?*anyopaque, value: u64) c_int;
@@ -163,12 +159,12 @@ else
 var g_precompiled_registered: std.atomic.Value(u8) = .init(0);
 var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 
-// ── Temporary PG-V2b / ENV-D1 / #528 Legacy `pub` Allow-List (PG-V2a) ───────────────────────────
+// ── Temporary PG-V2b / ENV-D1b / #528 Legacy `pub` Allow-List (PG-V2a) ──────────────────────────
 // No new `pub` free functions may be added here; new backend operations MUST be `hal.VTable` slots.
 // PG-V2a emptied `purgeBuffer`, `deviceArchName`, `registerPrecompiledLibraries`, and `latchEagerV2`.
+// ENV-D1 emptied `fenceCreate`, `fenceRelease`, `encoderWaitFence`, and `encoderUpdateFence`.
 // Remaining items are emptied by their named follow-up PRs:
 //   - PG-V2b:   `makeBufferResident`, `evictBufferResident`, `commitResidency` (6 mlx.zig sites)
-//   - ENV-D1:   `fenceCreate`, `fenceRelease`, `encoderWaitFence`, `encoderUpdateFence`
 //   - ENV-D1b:  `streamCreateSharingResidency`
 //   - #528:     `notifySharedEvent`
 
@@ -272,23 +268,6 @@ pub fn notifySharedEvent(ev_raw: *anyopaque, value: u64, fn_ptr: c_impl.QsEventN
         return c_impl.qs_shared_event_notify(ev_raw, value, fn_ptr, ctx) == 0;
     }
     return false;
-}
-
-pub fn fenceCreate(dev_raw: *anyopaque) ?*anyopaque {
-    if (comptime is_macos) return c_impl.qs_fence_create(dev_raw);
-    return null;
-}
-
-pub fn fenceRelease(fence_raw: ?*anyopaque) void {
-    if (comptime is_macos) c_impl.qs_fence_release(fence_raw);
-}
-
-pub fn encoderWaitFence(enc_raw: ?*anyopaque, fence_raw: ?*anyopaque) void {
-    if (comptime is_macos) c_impl.qs_encoder_wait_fence(enc_raw, fence_raw);
-}
-
-pub fn encoderUpdateFence(enc_raw: ?*anyopaque, fence_raw: ?*anyopaque) void {
-    if (comptime is_macos) c_impl.qs_encoder_update_fence(enc_raw, fence_raw);
 }
 
 pub fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
@@ -862,12 +841,8 @@ const TEMP_MIGRATION_PUB_DECLS = [_][]const u8{
     "makeBufferResident",
     "evictBufferResident",
     "commitResidency",
-    // ENV-D1 / ENV-D1b
+    // ENV-D1b
     "streamCreateSharingResidency",
-    "fenceCreate",
-    "fenceRelease",
-    "encoderWaitFence",
-    "encoderUpdateFence",
     // #528
     "notifySharedEvent",
 };
