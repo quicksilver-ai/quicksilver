@@ -91,6 +91,7 @@ static void host_bit_checks(void) {
 }
 // INPUT <pos> <role> <kind> <set> <digit> <dtype> <shape> <seed>. The array is read before any
 // printing, because its traced accessors print lines too.
+static char last_input[200];
 static void note(int pos,const char *role,const char *kind,int set,int digit,int seed,mlx_array a,bool dtype) {
     const char *name=dtype?dtype_names[mlx_array_dtype(a)]:"-";
     char shape[96]="scalar",number[16];
@@ -100,10 +101,12 @@ static void note(int pos,const char *role,const char *kind,int set,int digit,int
         if(!i) shape[0]=0; else strcat(shape,"x");
         strcat(shape,number);
     }
-    fprintf(stderr,"INPUT %d %s %s %s",pos,role,kind,set<0?"-":set_names[set]);
-    if(digit<0) fputs(" -",stderr); else fprintf(stderr," %d",digit);
-    fprintf(stderr," %s %s",name,shape);
-    if(seed<0) fputs(" -\n",stderr); else fprintf(stderr," %d\n",seed);
+    char digits[16]="-",seeds[16]="-";
+    if(digit>=0) snprintf(digits,sizeof digits,"%d",digit);
+    if(seed>=0) snprintf(seeds,sizeof seeds,"%d",seed);
+    snprintf(last_input,sizeof last_input,"%d %s %s %s %s %s %s %s",pos,role,kind,set<0?"-":set_names[set],
+             digits,name,shape,seeds);
+    fprintf(stderr,"INPUT %s\n",last_input);
 }
 static mlx_array table_op(int pos,const char *role,mlx_dtype dt,int rank,const int *dims,int set,int seed,int digit) {
     if(dt==MLX_FLOAT64 || dt==MLX_COMPLEX64) { fprintf(stderr,"no host bits for dtype %d\n",dt); exit(3); }
@@ -135,15 +138,10 @@ static mlx_array const_op(int pos,const char *role,mlx_array a) {
 }
 static void release(mlx_array a) { OK(mlx_array_free(a)); }
 
-static void emit(const char *name,mlx_array out){
-    mlx_array dense=mlx_array_new();
-    OK(mlx_contiguous(&dense,out,false,s));
-    OK(mlx_array_eval(dense));
-    printf("%s %d",name,mlx_array_dtype(out));
-    for(int i=0;i<mlx_array_ndim(out);i++) printf(",%d",mlx_array_dim(out,i));
+static const unsigned char *array_bytes(mlx_array a) {
     const unsigned char *raw=NULL;
-#define DATA(dt,suffix) case MLX_##dt: raw=(const unsigned char*)mlx_array_data_##suffix(dense); break
-    switch(mlx_array_dtype(dense)){
+#define DATA(dt,suffix) case MLX_##dt: raw=(const unsigned char*)mlx_array_data_##suffix(a); break
+    switch(mlx_array_dtype(a)){
         DATA(FLOAT32,float32); DATA(FLOAT16,float16); DATA(BFLOAT16,bfloat16);
         DATA(INT8,int8); DATA(INT16,int16); DATA(INT32,int32); DATA(INT64,int64);
         DATA(UINT8,uint8); DATA(UINT16,uint16); DATA(UINT32,uint32); DATA(UINT64,uint64);
@@ -151,6 +149,41 @@ static void emit(const char *name,mlx_array out){
         default: exit(3);
     }
     if(!raw) exit(4);
+    return raw;
+}
+// table_op end to end: each grid entry's bytes and INPUT line against known vectors.
+static void table_checks(void) {
+    static const struct { mlx_dtype dt; int set,seed,digit,n; const char *bytes,*line; } grid[]={
+        {MLX_FLOAT32,SET_NORMAL,101,0,2,"913c04bf99090cbe","0 check table normal 0 float32 2 101"},
+        {MLX_FLOAT32,SET_WIDE,101,1,2,"a29ecec1ffcedac0","0 check table wide 1 float32 2 101"},
+        {MLX_BFLOAT16,SET_RAMP,23,1,4,"803e783fd83f003f","0 check table ramp 1 bfloat16 4 23"},
+        {MLX_INT8,SET_NONZERO,34,0,8,"b573d050d944c300","0 check table nonzero 0 int8 8 34"},
+        {MLX_INT8,SET_NONZERO,34,1,8,"b573d050d944c301","0 check table nonzero 1 int8 8 34"},
+        {MLX_INT32,SET_EDGE,101,0,4,"0000000001000000ffffffff02000000","0 check table edge 0 int32 4 101"},
+        {MLX_UINT8,SET_EDGE,101,1,17,"0000000000000000000000000000000001","0 check table edge 1 uint8 17 101"},
+        {MLX_BOOL,SET_RAMP,29,0,8,"0001000100000100","0 check table ramp 0 bool 8 29"},
+    };
+    for(size_t g=0;g<sizeof grid/sizeof grid[0];g++) {
+        mlx_array a=table_op(0,"check",grid[g].dt,1,&grid[g].n,grid[g].set,grid[g].seed,grid[g].digit);
+        OK(mlx_array_eval(a));
+        const unsigned char *raw=array_bytes(a);
+        char hex[80]={0};
+        for(size_t i=0;i<mlx_array_nbytes(a) && 2*i+2<sizeof hex;i++) snprintf(hex+2*i,3,"%02x",raw[i]);
+        if(strcmp(hex,grid[g].bytes) || strcmp(last_input,grid[g].line)) {
+            fprintf(stderr,"table_op check %zu: built %s \"%s\", want %s \"%s\"\n",g,hex,last_input,grid[g].bytes,grid[g].line);
+            exit(6);
+        }
+        release(a);
+    }
+}
+
+static void emit(const char *name,mlx_array out){
+    mlx_array dense=mlx_array_new();
+    OK(mlx_contiguous(&dense,out,false,s));
+    OK(mlx_array_eval(dense));
+    printf("%s %d",name,mlx_array_dtype(out));
+    for(int i=0;i<mlx_array_ndim(out);i++) printf(",%d",mlx_array_dim(out,i));
+    const unsigned char *raw=array_bytes(dense);
     for(size_t i=0;i<mlx_array_nbytes(dense);i++) printf(" %02x",raw[i]);
     puts("");
     release(dense);
@@ -526,6 +559,7 @@ int main(void) {
     y=mlx_array_new();
     mlx_set_error_handler(report_error,NULL,NULL);
     host_bit_checks();
+    table_checks();
     runtime_checks();
     memory_checks();
     #include "cases.inc"
