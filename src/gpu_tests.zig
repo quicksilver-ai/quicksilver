@@ -8638,6 +8638,141 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
             try std.testing.expectEqual(exp_bits, @as(u32, @bitCast(v)));
         }
     }
+
+    // 9. pagedGqaAttention (B=2, SQ=3, HQ=4, HKV=2, D=64, causal + sliding window + softcap + seq_len=0): parity + repeat determinism.
+    {
+        const B: usize = 2;
+        const SQ: usize = 3;
+        const HQ: usize = 4;
+        const HKV: usize = 2;
+        const D: usize = 64;
+        const page_size: usize = 4;
+        const num_pages: usize = 6;
+        const max_pages: usize = 4;
+
+        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
+        const kc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
+        const vc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
+        const bt = try arena.allocTensor(&.{ @intCast(B), @intCast(max_pages) }, .int32);
+        const sl = try arena.allocTensor(&.{@intCast(B)}, .int32);
+        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
+
+        for (q.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        for (kc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        for (vc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        @memcpy(bt.hostSlice(i32).?, &[_]i32{ 3, 1, 5, 0, 2, 4, -1, -1 });
+        @memcpy(sl.hostSlice(i32).?, &[_]i32{ 10, 0 });
+
+        const ref_out = try std.testing.allocator.alloc(u16, B * SQ * HQ * D);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.pagedGqaAttention(
+            q.hostSlice(u16).?,
+            kc.hostSlice(u16).?,
+            vc.hostSlice(u16).?,
+            bt.hostSlice(i32).?,
+            sl.hostSlice(i32).?,
+            ref_out,
+            B,
+            SQ,
+            HQ,
+            HKV,
+            D,
+            num_pages,
+            max_pages,
+            .{ .page_size = page_size, .scale = 0.125, .is_causal = true, .window_size = 5, .softcap = 30.0 },
+        );
+
+        const cfg_pa: qs.ext.llm.PagedAttnConfig = .{
+            .page_size = page_size,
+            .scale = 0.125,
+            .is_causal = true,
+            .window_size = 5,
+            .softcap = 30.0,
+        };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, kc, vc, bt, sl, out, cfg_pa);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        for (ref_out, out.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
+        }
+        // Batch 1 (seq_len == 0) must be exact 0.0.
+        for (out.hostSlice(u16).?[SQ * HQ * D ..]) |g| try std.testing.expectEqual(qs.f32ToBf16(0.0), g);
+
+        const first_pa = try std.testing.allocator.dupe(u16, out.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_pa);
+        @memset(out.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc2, q, kc, vc, bt, sl, out, cfg_pa);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        try std.testing.expectEqualSlices(u16, first_pa, out.hostSlice(u16).?);
+    }
+
+    // 10. denseGqaAttention (B=2, HQ=4, HKV=2, SQ=3, SK=9, D=64, causal_offset=4, sliding window=4, softcap=30): parity + repeat determinism.
+    {
+        const B: usize = 2;
+        const HQ: usize = 4;
+        const HKV: usize = 2;
+        const SQ: usize = 3;
+        const SK: usize = 9;
+        const D: usize = 64;
+
+        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(SK), @intCast(D) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(SK), @intCast(D) }, .bfloat16);
+        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+
+        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+        for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+
+        const ref_out = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.attention(
+            q.hostSlice(u16).?,
+            k.hostSlice(u16).?,
+            v.hostSlice(u16).?,
+            ref_out,
+            B,
+            HQ,
+            HKV,
+            SQ,
+            SK,
+            D,
+            .{ .scale = 0.125, .causal = true, .causal_offset = 4, .window_size = 4, .softcap = 30.0 },
+        );
+
+        const cfg_da: qs.ext.llm.DenseAttnConfig = .{
+            .scale = 0.125,
+            .is_causal = true,
+            .causal_offset = 4,
+            .window_size = 4,
+            .softcap = 30.0,
+        };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, k, v, out, cfg_da);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        for (ref_out, out.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
+        }
+
+        const first_da = try std.testing.allocator.dupe(u16, out.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_da);
+        @memset(out.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc2, q, k, v, out, cfg_da);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        try std.testing.expectEqualSlices(u16, first_da, out.hostSlice(u16).?);
+    }
 }
 
 test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bit-exact vs unfused add+rmsNorm" {

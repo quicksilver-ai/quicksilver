@@ -26,18 +26,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 
-pub const LLM_MSL = @embedFile("../metal/qs_llm.metal");
-
 const gate_up_entry = "qs_llm_fused_gate_up_bf16";
-
-fn getLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
-        .fn_name_z = fn_name_z,
-        .msl_source = LLM_MSL,
-        .math_mode = .precise,
-    };
-    return cache.getOrCompileBundle(dev, bundle);
-}
 
 fn getGroupLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
@@ -57,21 +46,6 @@ fn getGroupLlmTranscendentalPso(dev: Device, cache: *PipelineCache, fn_name_z: [
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
-
-const QsPagedAttnParams = extern struct {
-    B: u32,
-    SQ: u32,
-    HQ: u32,
-    HKV: u32,
-    D: u32,
-    page_size: u32,
-    max_pages: u32,
-    is_causal: u32,
-    window_size: u32,
-    scale: f32,
-    softcap: f32,
-    num_pages: u32,
-};
 
 pub const RmsNormResidualArg = enum(u8) {
     x = 0,
@@ -829,7 +803,7 @@ fn dispatchPagedGqaAttnMetal(
     v: op_contract.Validated(MetalOnlyRoute, PagedGqaAttnDims),
 ) Error!void {
     if (v.dims.B == 0 or v.dims.SQ == 0) return;
-    const params: QsPagedAttnParams = .{
+    const params: kg_llm.PagedAttnParams = .{
         .B = v.dims.B,
         .SQ = v.dims.SQ,
         .HQ = v.dims.HQ,
@@ -843,7 +817,7 @@ fn dispatchPagedGqaAttnMetal(
         .softcap = cfg.softcap,
         .num_pages = v.dims.num_pages,
     };
-    const pso = try getLlmPso(dev, cache, paged_gqa_attn_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupLlmTranscendentalPso(dev, cache, paged_gqa_attn_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensor(q, 0);
@@ -852,7 +826,7 @@ fn dispatchPagedGqaAttnMetal(
     try enc.setTensor(block_tables, 3);
     try enc.setTensor(seq_lens, 4);
     try enc.setTensor(out, 5);
-    try enc.setValue(QsPagedAttnParams, &params, 6);
+    try enc.setValue(kg_llm.PagedAttnParams, &params, 6);
     try enc.launchThreadgroups(ticket, .{ v.dims.SQ, v.dims.HQ, v.dims.B }, .{ 32, 1, 1 });
 }
 
@@ -2090,27 +2064,6 @@ pub const DenseAttnConfig = struct {
     softcap: f32 = 0.0,
 };
 
-const QsDenseAttnParams = extern struct {
-    B: u32,
-    HQ: u32,
-    HKV: u32,
-    SQ: u32,
-    SK: u32,
-    D: u32,
-    causal_offset: u32,
-    is_causal: u32,
-    window_size: u32,
-    scale: f32,
-    softcap: f32,
-    _pad: u32 = 0,
-    k_sb: u64,
-    k_sh: u64,
-    k_ss: u64,
-    v_sb: u64,
-    v_sh: u64,
-    v_ss: u64,
-};
-
 pub const DenseGqaAttnArg = enum(u8) {
     q = 0,
     k = 1,
@@ -2254,7 +2207,7 @@ fn dispatchDenseGqaAttnMetal(
     val: op_contract.Validated(MetalOnlyRoute, DenseGqaAttnDims),
 ) Error!void {
     if (val.dims.B == 0 or val.dims.SQ == 0 or val.dims.SK == 0) return;
-    const params: QsDenseAttnParams = .{
+    const params: kg_llm.DenseAttnParams = .{
         .B = val.dims.B,
         .HQ = val.dims.HQ,
         .HKV = val.dims.HKV,
@@ -2266,6 +2219,7 @@ fn dispatchDenseGqaAttnMetal(
         .window_size = cfg.window_size,
         .scale = cfg.scale,
         .softcap = cfg.softcap,
+        ._pad = 0,
         .k_sb = val.dims.k_sb,
         .k_sh = val.dims.k_sh,
         .k_ss = val.dims.k_ss,
@@ -2273,14 +2227,14 @@ fn dispatchDenseGqaAttnMetal(
         .v_sh = val.dims.v_sh,
         .v_ss = val.dims.v_ss,
     };
-    const pso = try getLlmPso(dev, cache, dense_gqa_attn_contract.kernels.get(val.route)[0]);
+    const pso = try getGroupLlmTranscendentalPso(dev, cache, dense_gqa_attn_contract.kernels.get(val.route)[0]);
     const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v_t, 2);
     try enc.setTensor(out, 3);
-    try enc.setValue(QsDenseAttnParams, &params, 4);
+    try enc.setValue(kg_llm.DenseAttnParams, &params, 4);
     try enc.launchThreadgroups(ticket, .{ val.dims.SQ, val.dims.HQ, val.dims.B }, .{ 32, 1, 1 });
 }
 

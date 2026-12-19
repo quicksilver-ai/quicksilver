@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Portable C++14 qs.llm transcendental kernel group (fused_gate_up, moe_route_topk, rope_paged_kv, rope_positions).
+// Portable C++14 qs.llm transcendental kernel group (fused_gate_up, moe_route_topk, rope_paged_kv, rope_positions, gqa_attn).
 // Declared `metal`-only in `packages/groups/llm/backends.tsv` until freestanding CUDA/HIP
 // math libraries (libdevice/ocml) are linked and verified on physical hardware.
 // Match `src/metal/qs_llm.metal`'s `MTLMathModeSafe` default FP contraction while keeping
@@ -104,6 +104,74 @@ QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, o_sb) == 56, "QsRopePosition
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, o_sh) == 64, "QsRopePositionsParams.o_sh offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, o_ss) == 72, "QsRopePositionsParams.o_ss offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, pos_sb) == 80, "QsRopePositionsParams.pos_sb offset");
+
+struct QsPagedAttnParams {
+    qs_u32 B;
+    qs_u32 SQ;
+    qs_u32 HQ;
+    qs_u32 HKV;
+    qs_u32 D;
+    qs_u32 page_size;
+    qs_u32 max_pages;
+    qs_u32 is_causal;
+    qs_u32 window_size;
+    float scale;
+    float softcap;
+    qs_u32 num_pages;
+};
+QS_STATIC_ASSERT(sizeof(QsPagedAttnParams) == 48, "QsPagedAttnParams size mismatch");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, B) == 0, "QsPagedAttnParams.B offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, SQ) == 4, "QsPagedAttnParams.SQ offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, HQ) == 8, "QsPagedAttnParams.HQ offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, HKV) == 12, "QsPagedAttnParams.HKV offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, D) == 16, "QsPagedAttnParams.D offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, page_size) == 20, "QsPagedAttnParams.page_size offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, max_pages) == 24, "QsPagedAttnParams.max_pages offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, is_causal) == 28, "QsPagedAttnParams.is_causal offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, window_size) == 32, "QsPagedAttnParams.window_size offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, scale) == 36, "QsPagedAttnParams.scale offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, softcap) == 40, "QsPagedAttnParams.softcap offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAttnParams, num_pages) == 44, "QsPagedAttnParams.num_pages offset");
+
+struct QsDenseAttnParams {
+    qs_u32 B;
+    qs_u32 HQ;
+    qs_u32 HKV;
+    qs_u32 SQ;
+    qs_u32 SK;
+    qs_u32 D;
+    qs_u32 causal_offset;
+    qs_u32 is_causal;
+    qs_u32 window_size;
+    float scale;
+    float softcap;
+    qs_u32 _pad;
+    qs_u64 k_sb;
+    qs_u64 k_sh;
+    qs_u64 k_ss;
+    qs_u64 v_sb;
+    qs_u64 v_sh;
+    qs_u64 v_ss;
+};
+QS_STATIC_ASSERT(sizeof(QsDenseAttnParams) == 96, "QsDenseAttnParams size mismatch");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, B) == 0, "QsDenseAttnParams.B offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, HQ) == 4, "QsDenseAttnParams.HQ offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, HKV) == 8, "QsDenseAttnParams.HKV offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, SQ) == 12, "QsDenseAttnParams.SQ offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, SK) == 16, "QsDenseAttnParams.SK offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, D) == 20, "QsDenseAttnParams.D offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, causal_offset) == 24, "QsDenseAttnParams.causal_offset offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, is_causal) == 28, "QsDenseAttnParams.is_causal offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, window_size) == 32, "QsDenseAttnParams.window_size offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, scale) == 36, "QsDenseAttnParams.scale offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, softcap) == 40, "QsDenseAttnParams.softcap offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, _pad) == 44, "QsDenseAttnParams._pad offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, k_sb) == 48, "QsDenseAttnParams.k_sb offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, k_sh) == 56, "QsDenseAttnParams.k_sh offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, k_ss) == 64, "QsDenseAttnParams.k_ss offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, v_sb) == 72, "QsDenseAttnParams.v_sb offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, v_sh) == 80, "QsDenseAttnParams.v_sh offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsDenseAttnParams, v_ss) == 88, "QsDenseAttnParams.v_ss offset");
 
 QS_FUNC QS_FORCEINLINE float qs_safe_sigmoid(float x) {
     if (x >= 0.0f) return 1.0f / (1.0f + qs_exp_f32(-x));
@@ -517,5 +585,181 @@ QS_KERNEL qs_llm_rope_positions_f32(
     } else {
         const qs_u32 d = p.dims + (d_idx - half_d);
         dst[d] = src[d];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Deterministic Paged GQA FlashAttention (`qs_llm_paged_gqa_attn_bf16`)
+//    1 simdgroup (32 threads) per (sq, hq, b). Supports causal, sliding window, and softcap.
+// ---------------------------------------------------------------------------
+
+QS_KERNEL qs_llm_paged_gqa_attn_bf16(
+    QS_BUF_IN(qs_native_bf16, Q, 0),
+    QS_BUF_IN(qs_native_bf16, k_cache, 1),
+    QS_BUF_IN(qs_native_bf16, v_cache, 2),
+    QS_BUF_IN(qs_i32, block_tables, 3),
+    QS_BUF_IN(qs_i32, seq_lens, 4),
+    QS_BUF_OUT(qs_native_bf16, O, 5),
+    QS_PARAM(QsPagedAttnParams, p, 6)
+    QS_METAL_TG3_LANE_ATTRS) {
+    const qs_u32 sq = QS_TG3_X();
+    const qs_u32 hq = QS_TG3_Y();
+    const qs_u32 b = QS_TG3_Z();
+    const qs_u32 lane = QS_HW_SUBGROUP_LANE();
+    if (sq >= p.SQ || hq >= p.HQ || b >= p.B) return;
+
+    const qs_u32 D = p.D;
+    QS_GLOBAL_PTR(qs_native_bf16) o_ptr = O + ((((qs_u64)b * p.SQ + sq) * p.HQ + hq) * D);
+    const qs_u32 n_elem = (D + 31u) >> 5;
+    const qs_i32 sl_raw = seq_lens[b];
+    if (sl_raw <= 0) {
+        for (qs_u32 i = 0u; i < n_elem; ++i) {
+            const qs_u32 d = i * 32u + lane;
+            if (d < D) o_ptr[d] = qs_f32_to_nbf16(0.0f);
+        }
+        return;
+    }
+    const qs_u32 seq_len = (qs_u32)sl_raw;
+    const qs_u32 gqa = p.HQ / p.HKV;
+    const qs_u32 hkv = hq / gqa;
+
+    // For multi-token verify (SQ > 1), query sq sits at logical pos (seq_len - SQ + sq).
+    const qs_u32 q_pos = (seq_len >= p.SQ) ? (seq_len - p.SQ + sq) : sq;
+    const qs_u32 max_k = (p.is_causal != 0u) ? qs_min_u32(seq_len, q_pos + 1u) : seq_len;
+    const qs_u32 min_k = (p.window_size > 0u && max_k > p.window_size) ? (max_k - p.window_size) : 0u;
+
+    QS_GLOBAL_CONST_PTR(qs_native_bf16) q_ptr = Q + ((((qs_u64)b * p.SQ + sq) * p.HQ + hq) * D);
+    QS_GLOBAL_CONST_PTR(qs_i32) bt = block_tables + (qs_u64)b * p.max_pages;
+
+    float q_reg[8];
+    float acc[8];
+    for (qs_u32 i = 0u; i < n_elem; ++i) {
+        const qs_u32 d = i * 32u + lane;
+        q_reg[i] = (d < D) ? qs_nbf16_to_f32(q_ptr[d]) : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    float m_max = 0.0f;
+    float l_sum = 0.0f;
+    bool first = true;
+
+    for (qs_u32 k = min_k; k < max_k; ++k) {
+        const qs_u32 page_idx = k / p.page_size;
+        if (page_idx >= p.max_pages) break;
+        const qs_u32 page_off = k - page_idx * p.page_size;
+        const qs_i32 phys_page = bt[page_idx];
+        if (phys_page < 0 || (qs_u32)phys_page >= p.num_pages) continue;
+        const qs_u64 kv_slot = (qs_u64)phys_page * p.page_size + page_off;
+        const qs_u64 kv_off = (kv_slot * p.HKV + hkv) * D;
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) kp = k_cache + kv_off;
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) vp = v_cache + kv_off;
+
+        float dot = 0.0f;
+        for (qs_u32 i = 0u; i < n_elem; ++i) {
+            const qs_u32 d = i * 32u + lane;
+            const float kv = (d < D) ? qs_nbf16_to_f32(kp[d]) : 0.0f;
+            dot = qs_fma(q_reg[i], kv, dot);
+        }
+        dot = qs_simd_sum_fast(dot) * p.scale;
+        if (p.softcap > 0.0f) {
+            dot = p.softcap * qs_tanh_f32(qs_clamp_f32(dot / p.softcap, -15.0f, 15.0f));
+        }
+
+        const float m_new = first ? dot : qs_max_f32(m_max, dot);
+        const float alpha = first ? 0.0f : qs_exp_f32(m_max - m_new);
+        const float w_k = qs_exp_f32(dot - m_new);
+        l_sum = l_sum * alpha + w_k;
+        for (qs_u32 i = 0u; i < n_elem; ++i) {
+            const qs_u32 d = i * 32u + lane;
+            const float vv = (d < D) ? qs_nbf16_to_f32(vp[d]) : 0.0f;
+            acc[i] = qs_fma(w_k, vv, acc[i] * alpha);
+        }
+        m_max = m_new;
+        first = false;
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    for (qs_u32 i = 0u; i < n_elem; ++i) {
+        const qs_u32 d = i * 32u + lane;
+        if (d < D) o_ptr[d] = qs_f32_to_nbf16(acc[i] * inv_l);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Dense GQA Attention with Causal, Sliding-Window, and Softcap (`qs_llm_dense_gqa_attn_bf16`)
+//    Q [B, HQ, SQ, D], strided K/V [B, HKV, SK, D] -> O [B, HQ, SQ, D], D <= 256.
+// ---------------------------------------------------------------------------
+
+QS_KERNEL qs_llm_dense_gqa_attn_bf16(
+    QS_BUF_IN(qs_native_bf16, Q, 0),
+    QS_BUF_IN(qs_native_bf16, K, 1),
+    QS_BUF_IN(qs_native_bf16, V, 2),
+    QS_BUF_OUT(qs_native_bf16, O, 3),
+    QS_PARAM(QsDenseAttnParams, p, 4)
+    QS_METAL_TG3_LANE_ATTRS) {
+    const qs_u32 sq = QS_TG3_X();
+    const qs_u32 hq = QS_TG3_Y();
+    const qs_u32 b = QS_TG3_Z();
+    const qs_u32 lane = QS_HW_SUBGROUP_LANE();
+    if (sq >= p.SQ || hq >= p.HQ || b >= p.B) return;
+
+    const qs_u32 D = p.D;
+    const qs_u32 n_elem = (D + 31u) >> 5;
+    const qs_u32 gqa = p.HQ / p.HKV;
+    const qs_u32 hkv = hq / gqa;
+
+    const qs_u32 q_pos = p.causal_offset + sq;
+    const qs_u32 max_k = (p.is_causal != 0u) ? qs_min_u32(p.SK, q_pos + 1u) : p.SK;
+    const qs_u32 min_k = (p.window_size > 0u && max_k > p.window_size) ? (max_k - p.window_size) : 0u;
+
+    QS_GLOBAL_CONST_PTR(qs_native_bf16) q_ptr = Q + ((((qs_u64)b * p.HQ + hq) * p.SQ + sq) * D);
+    QS_GLOBAL_PTR(qs_native_bf16) o_ptr = O + ((((qs_u64)b * p.HQ + hq) * p.SQ + sq) * D);
+    QS_GLOBAL_CONST_PTR(qs_native_bf16) k_base = K + (qs_u64)b * p.k_sb + (qs_u64)hkv * p.k_sh;
+    QS_GLOBAL_CONST_PTR(qs_native_bf16) v_base = V + (qs_u64)b * p.v_sb + (qs_u64)hkv * p.v_sh;
+
+    float q_reg[8];
+    float acc[8];
+    for (qs_u32 i = 0u; i < n_elem; ++i) {
+        const qs_u32 d = i * 32u + lane;
+        q_reg[i] = (d < D) ? qs_nbf16_to_f32(q_ptr[d]) : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    float m_max = 0.0f;
+    float l_sum = 0.0f;
+    bool first = true;
+
+    for (qs_u32 k = min_k; k < max_k; ++k) {
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) kp = k_base + (qs_u64)k * p.k_ss;
+        QS_GLOBAL_CONST_PTR(qs_native_bf16) vp = v_base + (qs_u64)k * p.v_ss;
+
+        float dot = 0.0f;
+        for (qs_u32 i = 0u; i < n_elem; ++i) {
+            const qs_u32 d = i * 32u + lane;
+            const float kv = (d < D) ? qs_nbf16_to_f32(kp[d]) : 0.0f;
+            dot = qs_fma(q_reg[i], kv, dot);
+        }
+        dot = qs_simd_sum_fast(dot) * p.scale;
+        if (p.softcap > 0.0f) {
+            dot = p.softcap * qs_tanh_f32(qs_clamp_f32(dot / p.softcap, -15.0f, 15.0f));
+        }
+
+        const float m_new = first ? dot : qs_max_f32(m_max, dot);
+        const float alpha = first ? 0.0f : qs_exp_f32(m_max - m_new);
+        const float w_k = qs_exp_f32(dot - m_new);
+        l_sum = l_sum * alpha + w_k;
+        for (qs_u32 i = 0u; i < n_elem; ++i) {
+            const qs_u32 d = i * 32u + lane;
+            const float vv = (d < D) ? qs_nbf16_to_f32(vp[d]) : 0.0f;
+            acc[i] = qs_fma(w_k, vv, acc[i] * alpha);
+        }
+        m_max = m_new;
+        first = false;
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    for (qs_u32 i = 0u; i < n_elem; ++i) {
+        const qs_u32 d = i * 32u + lane;
+        if (d < D) o_ptr[d] = qs_f32_to_nbf16(acc[i] * inv_l);
     }
 }
