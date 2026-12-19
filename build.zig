@@ -241,7 +241,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     } else blk: {
         const wf = b.addWriteFiles();
         const stub = wf.add("precompiled_metallibs.zig",
-            \\pub const precompile_enabled: bool = false;
             \\pub const Entry = struct {
             \\    name: []const u8,
             \\    source_sha256: [32]u8,
