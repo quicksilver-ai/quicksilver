@@ -63,7 +63,7 @@ struct NaxMatmulDispatch<false, false> {
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
         QS_SHARED_PTR(qs_u8) smem
-        QS_METAL_NAX_ATTRS
+        QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace mpp::tensor_ops;
@@ -373,7 +373,7 @@ struct NaxMatmulDispatch<true, false> {
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
         QS_SHARED_PTR(qs_u8) smem
-        QS_METAL_NAX_ATTRS
+        QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace mpp::tensor_ops;
@@ -524,7 +524,7 @@ struct NaxMatmulDispatch<false, true> {
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
         QS_SHARED_PTR(qs_u8) smem
-        QS_METAL_NAX_ATTRS
+        QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace mpp::tensor_ops;
@@ -708,9 +708,9 @@ struct NaxMatmulCore {
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
         QS_SHARED_PTR(qs_u8) smem
-        QS_METAL_NAX_ATTRS
+        QS_METAL_MIN_ATTRS
     ) {
-        NaxMatmulDispatch<Binding::Tile::PAIRED_N, (!Binding::Tile::PAIRED_N && Binding::Tile::BM == 16u)>::template run<Binding>(b, p, smem QS_METAL_NAX_PASS_ATTRS);
+        NaxMatmulDispatch<Binding::Tile::PAIRED_N, (!Binding::Tile::PAIRED_N && Binding::Tile::BM == 16u)>::template run<Binding>(b, p, smem QS_METAL_MIN_PASS_ATTRS);
     }
 };
 
@@ -726,7 +726,7 @@ struct NaxW8a16Core {
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
         QS_SHARED_PTR(qs_u8) smem
-        QS_METAL_NAX_ATTRS
+        QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace mpp::tensor_ops;

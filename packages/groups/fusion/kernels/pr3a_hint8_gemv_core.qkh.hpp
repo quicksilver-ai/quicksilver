@@ -308,7 +308,7 @@ struct Hint8RotateCore {
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_NAX_ATTRS
+        QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::in_t Loader;
@@ -386,7 +386,7 @@ struct Hint8GemvCore {
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_NAX_ATTRS
+        QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::in_t Loader;

@@ -27,17 +27,17 @@ pub const Fus2Pr3aOwnershipEntry = struct {
 // Any shape whose 3-run A B B A median on Apple Silicon falls below 0.99 moves to `.bespoke`
 // with zero runtime fallback.
 pub const FUS2_PR3A_OWNERSHIP = [_]Fus2Pr3aOwnershipEntry{
-    // LIN-01 Part A: rotateH8X (9 shapes)
-    .{ .row = "LIN-01", .shape_tag = "rotate_M1_K1024", .owner = .fused_dag },
-    .{ .row = "LIN-01", .shape_tag = "rotate_M8_K1024", .owner = .fused_dag },
-    .{ .row = "LIN-01", .shape_tag = "rotate_M16_K1024", .owner = .fused_dag },
-    .{ .row = "LIN-01", .shape_tag = "rotate_M1_K2048", .owner = .fused_dag },
-    .{ .row = "LIN-01", .shape_tag = "rotate_M8_K2048", .owner = .fused_dag },
-    .{ .row = "LIN-01", .shape_tag = "rotate_M16_K2048", .owner = .fused_dag },
-    .{ .row = "LIN-01", .shape_tag = "rotate_M1_K4096", .owner = .fused_dag },
-    .{ .row = "LIN-01", .shape_tag = "rotate_M8_K4096", .owner = .fused_dag },
-    .{ .row = "LIN-01", .shape_tag = "rotate_M16_K4096", .owner = .fused_dag },
-    // LIN-01 Part B: gemvH8PreRotated (16 shapes)
+    // LIN-01 Part A: rotateH8X (9 shapes — all 11-12 us, below measurable floor; tracked in #601)
+    .{ .row = "LIN-01", .shape_tag = "rotate_M1_K1024", .owner = .bespoke },
+    .{ .row = "LIN-01", .shape_tag = "rotate_M8_K1024", .owner = .bespoke },
+    .{ .row = "LIN-01", .shape_tag = "rotate_M16_K1024", .owner = .bespoke },
+    .{ .row = "LIN-01", .shape_tag = "rotate_M1_K2048", .owner = .bespoke },
+    .{ .row = "LIN-01", .shape_tag = "rotate_M8_K2048", .owner = .bespoke },
+    .{ .row = "LIN-01", .shape_tag = "rotate_M16_K2048", .owner = .bespoke },
+    .{ .row = "LIN-01", .shape_tag = "rotate_M1_K4096", .owner = .bespoke },
+    .{ .row = "LIN-01", .shape_tag = "rotate_M8_K4096", .owner = .bespoke },
+    .{ .row = "LIN-01", .shape_tag = "rotate_M16_K4096", .owner = .bespoke },
+    // LIN-01 Part B: gemvH8PreRotated (16 shapes: 15 .fused_dag at 1.020-1.259x, 1 .bespoke tracked in #601)
     .{ .row = "LIN-01", .shape_tag = "qkvi_b256f_M1", .owner = .fused_dag },
     .{ .row = "LIN-01", .shape_tag = "qkvi_b256f_M8", .owner = .fused_dag },
     .{ .row = "LIN-01", .shape_tag = "qkvi_b256f_M16", .owner = .fused_dag },
@@ -50,7 +50,7 @@ pub const FUS2_PR3A_OWNERSHIP = [_]Fus2Pr3aOwnershipEntry{
     .{ .row = "LIN-01", .shape_tag = "oproj_rf_M1", .owner = .fused_dag },
     .{ .row = "LIN-01", .shape_tag = "oproj_rf_M8", .owner = .fused_dag },
     .{ .row = "LIN-01", .shape_tag = "ple_kv_b256f_M1", .owner = .fused_dag },
-    .{ .row = "LIN-01", .shape_tag = "ple_kv_b256f_M8", .owner = .fused_dag },
+    .{ .row = "LIN-01", .shape_tag = "ple_kv_b256f_M8", .owner = .bespoke },
     .{ .row = "LIN-01", .shape_tag = "ple_kv_b256f_M16", .owner = .fused_dag },
     .{ .row = "LIN-01", .shape_tag = "mtp_fc_b256f_M1", .owner = .fused_dag },
     .{ .row = "LIN-01", .shape_tag = "mtp_fc_b256f_M2", .owner = .fused_dag },

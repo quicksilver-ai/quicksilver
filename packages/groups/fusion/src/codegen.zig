@@ -851,8 +851,8 @@ pub fn emitDeviceKernelBody(
     }
 
     const use_minimal_metal_attrs = (root == .matmul) or (root == .map and root.map.minimal_metal_attrs);
-    const metal_attrs = if (use_minimal_metal_attrs) "QS_METAL_NAX_ATTRS" else "QS_METAL_ATTRS";
-    const metal_pass_attrs = if (use_minimal_metal_attrs) "QS_METAL_NAX_PASS_ATTRS" else "QS_METAL_PASS_ATTRS";
+    const metal_attrs = if (use_minimal_metal_attrs) "QS_METAL_MIN_ATTRS" else "QS_METAL_ATTRS";
+    const metal_pass_attrs = if (use_minimal_metal_attrs) "QS_METAL_MIN_PASS_ATTRS" else "QS_METAL_PASS_ATTRS";
     try w.print("QS_KERNEL qs_fus__{s}(\n    QS_ARGS__{s}__{s}\n    {s}\n) {{\n", .{
         rid,
         rid,
@@ -974,14 +974,14 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
         const min_abi = comptime params.deriveRootAbiLayout(min_root, .metal);
         const min_body = try emitDeviceKernelBody(std.testing.allocator, min_root, min_abi, .fast_lossless, .metal);
         defer std.testing.allocator.free(min_body);
-        try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_NAX_ATTRS") != null);
-        try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_NAX_PASS_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_MIN_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_MIN_PASS_ATTRS") != null);
 
         const full_root = graphs.graph_smoke_map_identity.single;
         const full_abi = comptime params.deriveRootAbiLayout(full_root, .metal);
         const full_body = try emitDeviceKernelBody(std.testing.allocator, full_root, full_abi, .fast_lossless, .metal);
         defer std.testing.allocator.free(full_body);
-        try std.testing.expect(std.mem.indexOf(u8, full_body, "QS_METAL_NAX_ATTRS") == null);
+        try std.testing.expect(std.mem.indexOf(u8, full_body, "QS_METAL_MIN_ATTRS") == null);
         try std.testing.expect(std.mem.indexOf(u8, full_body, "QS_METAL_ATTRS") != null);
     }
 }
