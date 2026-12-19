@@ -321,4 +321,25 @@ YAML
     grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock
     "$qpk" verify --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
     "$qpk" install --frozen --no-build --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
+
+    # Removing a dep from a `--allow-builds` lock must also preserve a valid resolution fingerprint.
+    cat > quickpack.yaml <<'YAML'
+package:
+  name: recapp
+  version: 0.1.0
+libs:
+  pc:
+    source: path
+    path: pc
+  pd:
+    source: path
+    path: pd
+YAML
+    rm -rf .quickpack .qpk-history quickpack.lock
+    "$qpk" install --allow-builds --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
+    grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock
+    "$qpk" remove pd --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
+    grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock
+    "$qpk" verify --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
+    "$qpk" install --frozen --allow-builds --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
 )
