@@ -6411,9 +6411,7 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
     const addend: u32 = if (eager_v2) 42 else 7;
 
     qs.encoder.resetVerifyLiveStatsForTest();
-    if (qs.backend.metal.eagerImpHitsForTest() != null) {
-        qs.backend.metal.resetEagerImpHitsForTest();
-    }
+    qs.backend.metal.resetEagerImpHitsForTest();
 
     const tt = qs.op_contract.mintTestTicket();
     var cb = try qs.CommandBuffer.begin(ctx.queue, false);
@@ -6440,15 +6438,14 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
         try std.testing.expect(vstats.locked_hits > 0);
     }
 
-    // Metal C eager IMP cache proof (Debug builds with QS_ENABLE_TEST_PROBES=1).
-    if (qs.backend.metal.eagerImpHitsForTest()) |hits| {
-        if (eager_v2) {
-            // setPipeline (1, 2nd deduped) + setBuffer + setBytes + barrier + dispatch = 5 eager IMP hits.
-            // A mutant dropping `isEagerV2Enabled()` in `Encoder.setPipeline` produces hits == 6 and fails.
-            try std.testing.expectEqual(@as(u64, 5), hits);
-        } else {
-            try std.testing.expectEqual(@as(u64, 0), hits);
-        }
+    // Metal C eager IMP cache proof (enabled on all test artifacts regardless of optimize mode).
+    const hits = qs.backend.metal.eagerImpHitsForTest() orelse return error.SkipZigTest;
+    if (eager_v2) {
+        // setPipeline (1, 2nd deduped) + setBuffer + setBytes + barrier + dispatch = 5 eager IMP hits.
+        // A mutant dropping `isEagerV2Enabled()` in `Encoder.setPipeline` produces hits == 6 and fails.
+        try std.testing.expectEqual(@as(u64, 5), hits);
+    } else {
+        try std.testing.expectEqual(@as(u64, 0), hits);
     }
 }
 
@@ -9946,7 +9943,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
         try std.testing.expect(qs.backend.metal.precompiledMetallibBytes(u.name) != null);
     }
 
-    const has_is_precompiled = comptime qs.backend.metal.c.has_test_probes;
+    var checks_run: usize = 0;
 
     // 1. quickgroup-ops units (6 units replacing deleted qs_ops.metal) + remaining Metal 3.2 legacy units.
     const ops_checks = [_]struct { src: []const u8, fn_z: [:0]const u8 }{
@@ -9963,14 +9960,13 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
             .msl_source = chk.src,
             .math_mode = .precise,
         });
-        if (has_is_precompiled) {
-            try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
-                ctx.dev.raw,
-                chk.src.ptr,
-                chk.src.len,
-                @intFromEnum(qs.metal_units.MathMode.precise),
-            ));
-        }
+        try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+            ctx.dev.raw,
+            chk.src.ptr,
+            chk.src.len,
+            @intFromEnum(qs.metal_units.MathMode.precise),
+        ));
+        checks_run += 1;
     }
     const reg_count = qs.backend.metal.c.qs_library_precompiled_count();
     try std.testing.expectEqual(@as(c_int, @intCast(qs.metal_units.expectedPrecompiledEntryCount())), reg_count);
@@ -9980,37 +9976,34 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
         .msl_source = qs.mlx.ELEM_OPS_MSL,
         .math_mode = .precise,
     });
-    if (has_is_precompiled) {
-        try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
-            ctx.dev.raw,
-            qs.mlx.ELEM_OPS_MSL.ptr,
-            qs.mlx.ELEM_OPS_MSL.len,
-            @intFromEnum(qs.metal_units.MathMode.precise),
-        ));
-    }
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        qs.mlx.ELEM_OPS_MSL.ptr,
+        qs.mlx.ELEM_OPS_MSL.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
 
     // 2. Kernel-group LLM units through production bundle helpers (G01 precise, G02 mlx_safe).
     const core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, core_b);
-    if (has_is_precompiled) {
-        try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
-            ctx.dev.raw,
-            core_b.msl_source.?.ptr,
-            core_b.msl_source.?.len,
-            @intFromEnum(qs.metal_units.MathMode.precise),
-        ));
-    }
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        core_b.msl_source.?.ptr,
+        core_b.msl_source.?.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
 
     const tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, tr_b);
-    if (has_is_precompiled) {
-        try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
-            ctx.dev.raw,
-            tr_b.msl_source.?.ptr,
-            tr_b.msl_source.?.len,
-            @intFromEnum(qs.metal_units.MathMode.mlx_safe),
-        ));
-    }
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        tr_b.msl_source.?.ptr,
+        tr_b.msl_source.?.len,
+        @intFromEnum(qs.metal_units.MathMode.mlx_safe),
+    ));
+    checks_run += 1;
 
     // 3. Kernel-group formats (G03) and common smoke (G04) via runtime assemble* helpers.
     const fmt_msl = try kg_formats.assembleFormatsMsl(allocator);
@@ -10020,14 +10013,13 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
         .msl_source = fmt_msl,
         .math_mode = .precise,
     });
-    if (has_is_precompiled) {
-        try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
-            ctx.dev.raw,
-            fmt_msl.ptr,
-            fmt_msl.len,
-            @intFromEnum(qs.metal_units.MathMode.precise),
-        ));
-    }
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        fmt_msl.ptr,
+        fmt_msl.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
 
     const smoke_msl = try kg_common.assembleSmokeMsl(allocator);
     defer allocator.free(smoke_msl);
@@ -10036,16 +10028,16 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
         .msl_source = smoke_msl,
         .math_mode = .precise,
     });
-    if (has_is_precompiled) {
-        try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
-            ctx.dev.raw,
-            smoke_msl.ptr,
-            smoke_msl.len,
-            @intFromEnum(qs.metal_units.MathMode.precise),
-        ));
-    }
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        smoke_msl.ptr,
+        smoke_msl.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
 
     // 4. Metal 4 NAX units (L03/L04, L08, L09, L10, B-T6: metal4.0 hits on >= 4.0 runtimes).
+    var expected_checks: usize = ops_checks.len + 5 + 1;
     if (ctx.dev.info.supportsNax()) {
         const nax_checks = [_]struct { src: []const u8, fn_z: [:0]const u8 }{
             .{ .src = qs.ops.NAX_OPS_MSL, .fn_z = "qs_bf16_gemm_nt_nax" },
@@ -10053,20 +10045,20 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
             .{ .src = qs.mlx_nax_sdpa.SOURCE, .fn_z = "qs_mlx_attn_split_nax_bf16_d256" },
             .{ .src = qs.mlx_nax_gemm.THIN_SOURCE, .fn_z = "qs_mlx_gemm_thin_nax_nt_sn1_bf16" },
         };
+        expected_checks += nax_checks.len;
         for (nax_checks) |chk| {
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
                 .fn_name_z = chk.fn_z,
                 .msl_source = chk.src,
                 .math_mode = .precise,
             });
-            if (has_is_precompiled) {
-                try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
-                    ctx.dev.raw,
-                    chk.src.ptr,
-                    chk.src.len,
-                    @intFromEnum(qs.metal_units.MathMode.precise),
-                ));
-            }
+            try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+                ctx.dev.raw,
+                chk.src.ptr,
+                chk.src.len,
+                @intFromEnum(qs.metal_units.MathMode.precise),
+            ));
+            checks_run += 1;
         }
     }
 
@@ -10083,12 +10075,14 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
         .msl_source = inline_msl,
         .math_mode = .precise,
     });
-    if (has_is_precompiled) {
-        try std.testing.expectEqual(@as(c_int, 0), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
-            ctx.dev.raw,
-            inline_msl.ptr,
-            inline_msl.len,
-            @intFromEnum(qs.metal_units.MathMode.precise),
-        ));
-    }
+    try std.testing.expectEqual(@as(c_int, 0), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        inline_msl.ptr,
+        inline_msl.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
+
+    // Anti-vacuous gate: prove every declared unit + negative control actually executed.
+    try std.testing.expectEqual(expected_checks, checks_run);
 }

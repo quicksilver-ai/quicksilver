@@ -1279,41 +1279,45 @@ fn runProbeMode(
     const p32_lib = try std.fs.path.join(gpa, &.{ tmp_abs, "probe32.metallib" });
     defer gpa.free(p32_lib);
 
-    // Probe 1: metal3.2 without/with -mmacosx-version-min=15.0
-    const r_m32_base = try runClassifiedProbe(
+    // Probe 1: metal3.2 — prefer explicit -mmacosx-version-min=15.0 so -isysroot never leaks the
+    // host SDK's OS version (e.g. macosx27.2.0) into the Metal 3.2 deployment triple (air64_v27-apple-macosx15.0.0).
+    // Fall back to omitting -mmacosx-version-min only if rejected with an admitted pins.tsv class.
+    const r_m32_min = try runClassifiedProbe(
         gpa,
         io,
         &clean_env,
         id,
         rejects.items,
-        "metal32_base",
+        "metal32_minos",
         p32_src,
         p32_air,
         p32_lib,
-        &.{"-std=metal3.2"},
+        &.{ "-std=metal3.2", "-mmacosx-version-min=15.0" },
     );
-    defer gpa.free(r_m32_base.tag);
+    var p32_tag: []u8 = r_m32_min.tag;
+    defer gpa.free(p32_tag);
 
-    var metal32_needs_min_os = false;
-    if (!r_m32_base.accepted) {
-        const r_m32_min = try runClassifiedProbe(
+    var metal32_needs_min_os = true;
+    if (!r_m32_min.accepted) {
+        const r_m32_base = try runClassifiedProbe(
             gpa,
             io,
             &clean_env,
             id,
             rejects.items,
-            "metal32_minos",
+            "metal32_base",
             p32_src,
             p32_air,
             p32_lib,
-            &.{ "-std=metal3.2", "-mmacosx-version-min=15.0" },
+            &.{"-std=metal3.2"},
         );
-        defer gpa.free(r_m32_min.tag);
-        if (!r_m32_min.accepted) {
-            std.debug.print("[qs-aot] ERROR: Metal 3.2 probe rejected even with -mmacosx-version-min=15.0 ({s})\n", .{r_m32_min.tag});
+        gpa.free(p32_tag);
+        p32_tag = r_m32_base.tag;
+        if (!r_m32_base.accepted) {
+            std.debug.print("[qs-aot] ERROR: Metal 3.2 probe rejected with and without -mmacosx-version-min=15.0 ({s})\n", .{p32_tag});
             return error.ReportedFailure;
         }
-        metal32_needs_min_os = true;
+        metal32_needs_min_os = false;
     }
 
     // Probe 2: math mode flag (-fmetal-math-mode=safe -> -fmath-mode=safe -> -fno-fast-math)
@@ -1414,42 +1418,44 @@ fn runProbeMode(
         const p40_lib = try std.fs.path.join(gpa, &.{ tmp_abs, "probe40.metallib" });
         defer gpa.free(p40_lib);
 
-        const r_m4_base = try runClassifiedProbe(
+        // Prefer explicit -mmacosx-version-min=26.0 so -isysroot pins SDK metadata without bumping
+        // the Metal 4.0 deployment triple above air64_v28-apple-macosx26.0.0.
+        const r_m4_min = try runClassifiedProbe(
             gpa,
             io,
             &clean_env,
             id,
             rejects.items,
-            "metal40_base",
+            "metal40_minos",
             p40_src,
             p40_air,
             p40_lib,
-            &.{"-std=metal4.0"},
+            &.{ "-std=metal4.0", "-mmacosx-version-min=26.0" },
         );
-        gpa.free(p4_base_tag);
-        p4_base_tag = r_m4_base.tag;
+        gpa.free(p4_minos_tag);
+        p4_minos_tag = r_m4_min.tag;
 
-        if (r_m4_base.accepted) {
+        if (r_m4_min.accepted) {
             has_metal4 = true;
-            metal4_needs_min_os = false;
+            metal4_needs_min_os = true;
         } else {
-            const r_m4_min = try runClassifiedProbe(
+            const r_m4_base = try runClassifiedProbe(
                 gpa,
                 io,
                 &clean_env,
                 id,
                 rejects.items,
-                "metal40_minos",
+                "metal40_base",
                 p40_src,
                 p40_air,
                 p40_lib,
-                &.{ "-std=metal4.0", "-mmacosx-version-min=26.0" },
+                &.{"-std=metal4.0"},
             );
-            gpa.free(p4_minos_tag);
-            p4_minos_tag = r_m4_min.tag;
-            if (r_m4_min.accepted) {
+            gpa.free(p4_base_tag);
+            p4_base_tag = r_m4_base.tag;
+            if (r_m4_base.accepted) {
                 has_metal4 = true;
-                metal4_needs_min_os = true;
+                metal4_needs_min_os = false;
             } else {
                 std.debug.print(
                     "[qs-aot] ERROR: declared metal4.0 units require a Metal 4 SDK, but '{s}' rejected -std=metal4.0 (refusing silent Metal 3.2 fallback)\n",
@@ -1465,7 +1471,7 @@ fn runProbeMode(
         .metal32_needs_min_os = metal32_needs_min_os,
         .has_metal4 = has_metal4,
         .metal4_needs_min_os = metal4_needs_min_os,
-        .probe_metal32_base = r_m32_base.tag,
+        .probe_metal32_base = p32_tag,
         .probe_math_fmetal = r_fmetal.tag,
         .probe_math_fmath = r_fmath_tag,
         .probe_metal4_base = p4_base_tag,
