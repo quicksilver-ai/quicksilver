@@ -29,7 +29,7 @@ export QPK_RELEASE_KEY_SHA256
 QPK_RELEASE_KEY_SHA256=$(openssl pkey -pubin -in "$QPK_RELEASE_KEY" -outform DER | shasum -a 256 | awk '{print $1}')
 sign_release() (
   cd "$release"
-  shasum -a 256 ./*.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
+  shasum -a 256 -- *.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
   openssl dgst -sha256 -sign "$work/private.pem" -out SHA256SUMS.sig SHA256SUMS
   openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS >/dev/null
   shasum -a 256 -c SHA256SUMS >/dev/null
@@ -80,7 +80,7 @@ case_name=signed-release-pem-mismatch
 openssl rsa -in "$work/other.pem" -pubout -out "$release/release.pem"
 (
   cd "$release"
-  shasum -a 256 ./*.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
+  shasum -a 256 -- *.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
   openssl dgst -sha256 -sign "$work/private.pem" -out SHA256SUMS.sig SHA256SUMS
 )
 expect_failure
