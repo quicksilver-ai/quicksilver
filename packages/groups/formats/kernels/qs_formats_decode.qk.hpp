@@ -26,17 +26,20 @@
 #define QS_FMT_LANE1_IDX() ((qs_u32)(threadIdx.x & 31u))
 #endif
 
-struct QsFormatDecodeParams {
+// Minimal ABI parameter blocks (zero dead fields).
+struct QsFp8E5M2DecodeParams {
     qs_u32 num_elems;
-    qs_u32 cols;
     qs_u32 group_size;
-    qs_u32 num_experts;
 };
-QS_STATIC_ASSERT(sizeof(QsFormatDecodeParams) == 16, "QsFormatDecodeParams size");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsFormatDecodeParams, num_elems) == 0, "QsFormatDecodeParams.num_elems offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsFormatDecodeParams, cols) == 4, "QsFormatDecodeParams.cols offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsFormatDecodeParams, group_size) == 8, "QsFormatDecodeParams.group_size offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsFormatDecodeParams, num_experts) == 12, "QsFormatDecodeParams.num_experts offset");
+QS_STATIC_ASSERT(sizeof(QsFp8E5M2DecodeParams) == 8, "QsFp8E5M2DecodeParams size");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsFp8E5M2DecodeParams, num_elems) == 0, "QsFp8E5M2DecodeParams.num_elems offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsFp8E5M2DecodeParams, group_size) == 4, "QsFp8E5M2DecodeParams.group_size offset");
+
+struct QsGgufDecodeParams {
+    qs_u32 num_elems;
+};
+QS_STATIC_ASSERT(sizeof(QsGgufDecodeParams) == 4, "QsGgufDecodeParams size");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsGgufDecodeParams, num_elems) == 0, "QsGgufDecodeParams.num_elems offset");
 
 QS_FUNC QS_FORCEINLINE qs_u16 qs_fmt_read_u16_le(QS_GLOBAL_CONST_PTR(qs_u8) p) {
     return (qs_u16)((qs_u32)p[0] | ((qs_u32)p[1] << 8u));
@@ -84,11 +87,12 @@ struct QsFmtFp8E5M2Loader {
 };
 
 // ── 1. OCP FP8 E5M2 -> BF16 (4 elements per thread, 32-bit packed load + 2x 32-bit packed stores) ──
+// Preconditions: group_size > 0; raw and out buffer bindings are 4-byte aligned on the vec4 path.
 QS_KERNEL qs_fmt_decode_fp8_e5m2_bf16(
     QS_BUF_IN(qs_u8, raw, 0),
     QS_BUF_IN(float, scales, 1),
     QS_BUF_OUT(qs_bf16, out, 2),
-    QS_PARAM(QsFormatDecodeParams, p, 3)
+    QS_PARAM(QsFp8E5M2DecodeParams, p, 3)
     QS_FMT_GRID1_ATTRS
 ) {
     if (p.group_size == 0u) return;
@@ -123,10 +127,11 @@ QS_KERNEL qs_fmt_decode_fp8_e5m2_bf16(
 
 // ── 2. GGUF Q4_0 (18-byte blocks: f16 d + 16B split-half nibbles) -> BF16 ──
 // 16 threads per 32-weight block (2 nibbles/thread): reads d once and each nibble byte once.
+// Preconditions: num_elems % 32 == 0.
 QS_KERNEL qs_fmt_decode_gguf_q4_0_bf16(
     QS_BUF_IN(qs_u8, blocks, 0),
     QS_BUF_OUT(qs_bf16, out, 1),
-    QS_PARAM(QsFormatDecodeParams, p, 2)
+    QS_PARAM(QsGgufDecodeParams, p, 2)
     QS_FMT_GRID1_ATTRS
 ) {
     const qs_u32 tid = QS_FMT_GRID1_IDX();
@@ -148,10 +153,11 @@ QS_KERNEL qs_fmt_decode_gguf_q4_0_bf16(
 
 // ── 3. GGUF Q8_0 (34-byte blocks: f16 d + 32B i8) -> BF16 ──
 // 8 threads per 32-weight block (4 weights/thread): reads d once, 2x 16-bit aligned loads, 2x 32-bit packed stores.
+// Preconditions: num_elems % 32 == 0; out buffer binding is 4-byte aligned.
 QS_KERNEL qs_fmt_decode_gguf_q8_0_bf16(
     QS_BUF_IN(qs_u8, blocks, 0),
     QS_BUF_OUT(qs_bf16, out, 1),
-    QS_PARAM(QsFormatDecodeParams, p, 2)
+    QS_PARAM(QsGgufDecodeParams, p, 2)
     QS_FMT_GRID1_ATTRS
 ) {
     const qs_u32 tid = QS_FMT_GRID1_IDX();
@@ -188,10 +194,11 @@ QS_KERNEL qs_fmt_decode_gguf_q8_0_bf16(
 // 1 warp (32 lanes) per 256-weight super-block (8 weights/lane across 4 chunks of 64):
 // 16-byte aligned super-block reads d/dmin + 12B scales via 4 aligned 32-bit loads once,
 // reads each nibble byte once for both low & high sub-blocks with zero warp divergence.
+// Preconditions: num_elems % 256 == 0; blocks buffer binding is 4-byte aligned.
 QS_KERNEL qs_fmt_decode_gguf_q4_k_bf16(
     QS_BUF_IN(qs_u8, blocks, 0),
     QS_BUF_OUT(qs_bf16, out, 1),
-    QS_PARAM(QsFormatDecodeParams, p, 2)
+    QS_PARAM(QsGgufDecodeParams, p, 2)
     QS_FMT_TG1_LANE_ATTRS
 ) {
     const qs_u32 sb = QS_FMT_TG1_IDX();

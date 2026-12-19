@@ -8443,7 +8443,7 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         src_f32[i] = @as(f32, @floatFromInt(centered)) * 0.03125;
     }
 
-    // 1. OCP FP8 E5M2 -> BF16 (served 4x2048 + non-multiple-of-4 tail 515 covering all 256 E5M2 codes)
+    // 1. OCP FP8 E5M2 -> BF16 (served 4x2048, non-multiple-of-4 tail 515, and gs not multiple of 4)
     {
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = "qs_fmt_decode_fp8_e5m2_bf16",
@@ -8453,6 +8453,7 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         const cases = [_]struct { n: usize, gs: usize }{
             .{ .n = n_served, .gs = 128 },
             .{ .n = 515, .gs = 128 },
+            .{ .n = 135, .gs = 6 },
         };
         for (cases) |tc| {
             const n_groups = (tc.n + tc.gs - 1) / tc.gs;
@@ -8472,20 +8473,18 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
             const sc_h = b_sc.sliceAs(f32, n_groups).?;
             for (0..n_groups) |g| sc_h[g] = 0.125 * @as(f32, @floatFromInt((g % 7) + 1));
 
-            const p: kg_fmt.FormatDecodeParams = .{
+            const p: kg_fmt.Fp8E5M2DecodeParams = .{
                 .num_elems = @intCast(tc.n),
-                .cols = @intCast(@min(tc.n, cols)),
                 .group_size = @intCast(tc.gs),
-                .num_experts = 1,
             };
-            const geo = kg_fmt.launchGeometryFp8E5M2(@intCast(tc.n));
+            const geo = try kg_fmt.launchGeometryFp8E5M2(@intCast(tc.n), @intCast(tc.gs));
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso);
             try enc.setBuffer(b_raw.raw, 0, 0);
             try enc.setBuffer(b_sc.raw, 0, 1);
             try enc.setBuffer(b_out.raw, 0, 2);
-            try enc.setValue(kg_fmt.FormatDecodeParams, &p, 3);
+            try enc.setValue(kg_fmt.Fp8E5M2DecodeParams, &p, 3);
             try enc.dispatchThreads(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
@@ -8502,12 +8501,11 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
     const gguf_cases = [_]struct {
         fmt: qf.QuantFormat,
         entry: [:0]const u8,
-        gs: u32,
         geo: kg_fmt.LaunchGeometry,
     }{
-        .{ .fmt = .gguf_q4_0, .entry = "qs_fmt_decode_gguf_q4_0_bf16", .gs = 32, .geo = kg_fmt.launchGeometryGgufQ4_0(n_served) },
-        .{ .fmt = .gguf_q8_0, .entry = "qs_fmt_decode_gguf_q8_0_bf16", .gs = 32, .geo = kg_fmt.launchGeometryGgufQ8_0(n_served) },
-        .{ .fmt = .gguf_q4_k, .entry = "qs_fmt_decode_gguf_q4_k_bf16", .gs = 256, .geo = kg_fmt.launchGeometryGgufQ4K(n_served) },
+        .{ .fmt = .gguf_q4_0, .entry = "qs_fmt_decode_gguf_q4_0_bf16", .geo = try kg_fmt.launchGeometryGgufQ4_0(n_served) },
+        .{ .fmt = .gguf_q8_0, .entry = "qs_fmt_decode_gguf_q8_0_bf16", .geo = try kg_fmt.launchGeometryGgufQ8_0(n_served) },
+        .{ .fmt = .gguf_q4_k, .entry = "qs_fmt_decode_gguf_q4_k_bf16", .geo = try kg_fmt.launchGeometryGgufQ4K(n_served) },
     };
     const scratch = try allocator.alloc(f32, cols);
     defer allocator.free(scratch);
@@ -8529,11 +8527,8 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         defer b_out.deinit();
         @memcpy(b_in.sliceAs(u8, total_bytes).?, packed_bytes);
 
-        const p: kg_fmt.FormatDecodeParams = .{
+        const p: kg_fmt.GgufDecodeParams = .{
             .num_elems = n_served,
-            .cols = cols,
-            .group_size = gc.gs,
-            .num_experts = 1,
         };
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = gc.entry,
@@ -8545,7 +8540,7 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         enc.setPipeline(pso);
         try enc.setBuffer(b_in.raw, 0, 0);
         try enc.setBuffer(b_out.raw, 0, 1);
-        try enc.setValue(kg_fmt.FormatDecodeParams, &p, 2);
+        try enc.setValue(kg_fmt.GgufDecodeParams, &p, 2);
         switch (gc.geo.kind) {
             .threads => try enc.dispatchThreads(.{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
             .threadgroups => try enc.dispatchThreadgroups(.{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
