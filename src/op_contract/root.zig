@@ -359,7 +359,7 @@ const ValidateWitness = struct {
 ///
 /// The single required field has no default value so `.{}` literals fail to compile.
 /// `zigcheck` confines the field name (`OA-V1-W`), the type name (`OA-V1-T`), and
-/// exemption mints (`OA-V1-TM`, `OA-V1-TR`, `OA-V1-W`) to their declared owners.
+/// exemption mints (`OA-V1-TM`, `OA-V1-TR`, `OA-V1-TU`, `OA-V1-W`) to their declared owners.
 pub const DispatchTicket = struct {
     dispatch_ticket_kernels: ?[]const u64,
 };
@@ -409,6 +409,12 @@ pub fn mintMlxCompatTicket() DispatchTicket {
 /// Exempt dispatch ticket for `src/replay.zig` (replays commands recorded under tickets;
 /// confined by `zigcheck` row `OA-V1-TR`).
 pub fn mintReplayTicket() DispatchTicket {
+    return .{ .dispatch_ticket_kernels = null };
+}
+
+/// Exempt dispatch ticket for unmigrated ops (confined by `zigcheck` row `OA-V1-TU`;
+/// transitional; removed by op-args family PRs 3, 4, 5).
+pub fn mintUnmigratedOpTicket() DispatchTicket {
     return .{ .dispatch_ticket_kernels = null };
 }
 
@@ -1213,6 +1219,8 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
     try checkBind(mintTestTicket(), 0);
     try checkBind(mintMlxCompatTicket(), kernelId("mlx_k"));
     try checkBind(mintReplayTicket(), kernelId("replay_k"));
+    try checkBind(mintUnmigratedOpTicket(), kernelId("unmigrated_k"));
+    try checkBind(mintUnmigratedOpTicket(), 0);
 
     // Family-level pipelineKernelId maps runtime-generated `qs_ck_*` names to CUSTOM_KERNEL_FAMILY_NAME,
     // leaving static names, bare `qs_ck_`, and empty names distinct.

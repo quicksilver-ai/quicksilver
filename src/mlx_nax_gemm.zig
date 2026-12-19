@@ -10,6 +10,7 @@
 //! `dev.info.supportsNax()` (Metal 4.0 / Apple9+ / M5 NAX MPP).
 
 const std = @import("std");
+const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -475,6 +476,7 @@ pub fn bf16GemmMlxNax(
     if (y.elemCount() < expected_y) return Error.InvalidShape;
 
     const ldb: u32 = if (transpose_b) K else N;
+    const t = op_contract.mintUnmigratedOpTicket();
 
     switch (selectKind(M, N, K, transpose_b)) {
         .thin => {
@@ -510,12 +512,12 @@ pub fn bf16GemmMlxNax(
                 .gemm_k_iterations_aligned = @intCast(k_iters),
             };
 
-            enc.setPipeline(pso);
+            try enc.bindPipeline(t, pso);
             try enc.setTensorReadOnly(x, 0);
             try enc.setTensorReadOnly(w, 1);
             try enc.setTensor(y, 2);
             try enc.setValue(QsMlxGemmParams, &params, 3);
-            try enc.dispatchThreadgroups(.{ grid_x, 1, 1 }, .{ 32 * sn * ks, 1, 1 });
+            try enc.launchThreadgroups(t, .{ grid_x, 1, 1 }, .{ 32 * sn * ks, 1, 1 });
         },
 
         .splitk => {
@@ -570,12 +572,12 @@ pub fn bf16GemmMlxNax(
             const split_spec = selectSplitkSpec(tile_info.cfg, transpose_b, (M % bm) == 0, (N % bn) == 0);
             const split_pso = try getPsoFrom(dev, cache, split_spec.source, split_spec.fn_name_z);
 
-            enc.setPipeline(split_pso);
+            try enc.bindPipeline(t, split_pso);
             try enc.setTensorReadOnly(x, 0);
             try enc.setTensorReadOnly(w, 1);
             try enc.setTensor(scratch, 2);
             try enc.setValue(QsMlxSplitKParams, &split_params, 3);
-            try enc.dispatchThreadgroups(.{ grid_x, 1, 1 }, .{ 32, wn, wm });
+            try enc.launchThreadgroups(t, .{ grid_x, 1, 1 }, .{ 32, wn, wm });
 
             // Enforce RAW visibility of `scratch` on live concurrent encoders; during ReplayGraph
             // capture (`enc.recorder != null`), `replay.zig` tracks the buffer-level RAW edge
@@ -591,11 +593,11 @@ pub fn bf16GemmMlxNax(
             };
             const tg = getBlockDims2d(N, M, accum_pso.max_tg_threads);
 
-            enc.setPipeline(accum_pso);
+            try enc.bindPipeline(t, accum_pso);
             try enc.setTensorReadOnly(scratch, 0);
             try enc.setTensor(y, 1);
             try enc.setValue(QsMlxSplitKAccumParams, &accum_params, 2);
-            try enc.dispatchThreads(.{ N, M, 1 }, tg);
+            try enc.launchThreads(t, .{ N, M, 1 }, tg);
         },
 
         .fused => {
@@ -681,12 +683,13 @@ fn dispatchFusedCore(
 
     const spec = selectFusedSpec(cfg, transpose_b, (M % bm) == 0, (N % bn) == 0);
     const pso = try getPsoFrom(dev, cache, spec.source, spec.fn_name_z);
-    enc.setPipeline(pso);
+    const t = op_contract.mintUnmigratedOpTicket();
+    try enc.bindPipeline(t, pso);
     try enc.setTensorReadOnly(a, 0);
     try enc.setTensorReadOnly(b, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsMlxGemmParams, &params, 3);
-    try enc.dispatchThreadgroups(.{ grid_x, grid_y, batch }, .{ 32, wn, wm });
+    try enc.launchThreadgroups(t, .{ grid_x, grid_y, batch }, .{ 32, wn, wm });
 }
 
 /// Exact MLX batched NAX BF16 GEMM (`steel_matmul_regular_axpby_nax` with `grid.z = batch`).

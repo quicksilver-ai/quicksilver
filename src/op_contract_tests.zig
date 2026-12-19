@@ -1329,3 +1329,76 @@ test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads vi
     try testing.expectEqual(@as(usize, 2), CountingMock.set_kernel_calls);
     try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
 }
+
+test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and refuses unlisted pipelines with zero dispatches" {
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+    const vt = CountingMock.makeVTable(.metal);
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal, .matrix_accel = .apple_nax },
+    };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. Validate `full_sdpa_nax_contract` and verify its ticket refuses unlisted pipelines with 0 calls.
+    const q_t = makeBufTensor(0x100000, 0, &.{ 1, 16, 32, 64 }, .bfloat16);
+    const k_t = makeBufTensor(0x200000, 0, &.{ 1, 2, 64, 64 }, .bfloat16);
+    const v_t = makeBufTensor(0x300000, 0, &.{ 1, 2, 64, 64 }, .bfloat16);
+    const o_t = makeBufTensor(0x400000, 0, &.{ 1, 16, 32, 64 }, .bfloat16);
+    const facts: op_contract.Facts(qs.mlx_nax_sdpa.FullSdpaNaxArg) = .init(.{
+        .q = q_t.facts(),
+        .k = k_t.facts(),
+        .v = v_t.facts(),
+        .o = o_t.facts(),
+    });
+    const val = try op_contract.validate(&qs.mlx_nax_sdpa.full_sdpa_nax_contract, .metal_nax, &facts, 32);
+    const sdpa_ticket = val.ticket();
+
+    const pso_unlisted = try dev.compileKernel(.msl, "", "qs_mlx_attn_split_nax_bf16_d64", .precise);
+    const pso_other = try dev.compileKernel(.msl, "", "qs_dense_sdpa_bf16", .precise);
+    const pso_synth: qs.Pipeline = .{
+        .vt = &vt,
+        .raw = @ptrFromInt(0x109999),
+        .max_tg_threads = 1024,
+        .simd_width = 32,
+        .math_mode = .precise,
+    };
+
+    CountingMock.resetCounts();
+    try testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(sdpa_ticket, pso_unlisted));
+    try testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(sdpa_ticket, pso_other));
+    try testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(sdpa_ticket, pso_synth));
+    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    // 2. End-to-end headless dispatch of `fullSdpaMlxNaxWithOffset` binds and launches all 3 route
+    //    variants (`d64`, `d128`, `d256`) under `val.ticket()`.
+    CountingMock.resetCounts();
+    const dims_cases = [_]struct { d: i32, name: []const u8 }{
+        .{ .d = 64, .name = "qs_mlx_attn_nax_bf16_d64" },
+        .{ .d = 128, .name = "qs_mlx_attn_nax_bf16_d128" },
+        .{ .d = 256, .name = "qs_mlx_attn_nax_dsplit_bf16_d256" },
+    };
+    for (dims_cases) |cs| {
+        const q = makeBufTensor(0x500000, 0, &.{ 1, 16, 32, cs.d }, .bfloat16);
+        const k = makeBufTensor(0x600000, 0, &.{ 1, 2, 64, cs.d }, .bfloat16);
+        const v = makeBufTensor(0x700000, 0, &.{ 1, 2, 64, cs.d }, .bfloat16);
+        const o = makeBufTensor(0x800000, 0, &.{ 1, 16, 32, cs.d }, .bfloat16);
+        try qs.mlx_nax_sdpa.fullSdpaMlxNaxWithOffset(dev, &cache, &enc, q, k, v, o, 0.125, true, 32);
+    }
+    try testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
+    const dispatched = CountingMock.dispatchedPipelines();
+    try testing.expectEqual(@as(usize, 3), dispatched.len);
+    for (dims_cases, 0..) |cs, idx| {
+        try testing.expectEqualStrings(cs.name, dispatched[idx]);
+    }
+}
