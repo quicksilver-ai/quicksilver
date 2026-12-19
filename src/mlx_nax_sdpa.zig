@@ -182,16 +182,11 @@ fn validateBf16AttnTensors(q: Tensor, k: Tensor, v: Tensor, o: Tensor) Error!Val
     };
 }
 
-const PreparedFullSdpaNax = struct {
-    pso: Pipeline,
-    params: QsMlxAttnParams,
-    grid: [3]u32,
-    tg: [3]u32,
-};
-
-fn prepareFullSdpaNax(
+fn fullSdpaMlxNaxImpl(
     dev: Device,
     cache: *PipelineCache,
+    enc: *Encoder,
+    t: anytype,
     dims: ValidatedAttnDims,
     q: Tensor,
     k: Tensor,
@@ -200,7 +195,7 @@ fn prepareFullSdpaNax(
     scale: f32,
     is_causal: bool,
     ql_off: i32,
-) Error!PreparedFullSdpaNax {
+) Error!void {
     const bq: u32 = 64;
     const bk: u32 = 32;
     const nq: u32 = ceilDiv(dims.SQ, bq);
@@ -248,12 +243,13 @@ fn prepareFullSdpaNax(
     const wn: u32 = if (dims.D == 256) 2 else 1;
 
     const pso = try getPso(dev, cache, fn_name_z);
-    return .{
-        .pso = pso,
-        .params = params,
-        .grid = .{ nq, dims.HQ, dims.B },
-        .tg = .{ 32, wm, wn },
-    };
+    try enc.bindPipeline(t, pso);
+    try enc.setTensorReadOnly(q, 0);
+    try enc.setTensorReadOnly(k, 1);
+    try enc.setTensorReadOnly(v, 2);
+    try enc.setTensor(o, 3);
+    try enc.setValue(QsMlxAttnParams, &params, 4);
+    try enc.launchThreadgroups(t, .{ nq, dims.HQ, dims.B }, .{ 32, wm, wn });
 }
 
 pub const FullSdpaNaxArg = enum(u8) {
@@ -408,15 +404,7 @@ fn dispatchFullSdpaNaxMetal(
         .SK = val.dims.SK,
         .D = val.dims.D,
     };
-    const prep = try prepareFullSdpaNax(dev, cache, dims, q, k, v, o, scale, is_causal, val.dims.ql_off);
-    const t = val.ticket();
-    try enc.bindPipeline(t, prep.pso);
-    try enc.setTensorReadOnly(q, 0);
-    try enc.setTensorReadOnly(k, 1);
-    try enc.setTensorReadOnly(v, 2);
-    try enc.setTensor(o, 3);
-    try enc.setValue(QsMlxAttnParams, &prep.params, 4);
-    try enc.launchThreadgroups(t, prep.grid, prep.tg);
+    return fullSdpaMlxNaxImpl(dev, cache, enc, val.ticket(), dims, q, k, v, o, scale, is_causal, val.dims.ql_off);
 }
 
 /// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64)
@@ -465,15 +453,8 @@ pub fn fullSdpaMlxNax(
     if (dims.B == 0 or dims.HQ == 0 or dims.SQ == 0 or dims.SK == 0) return;
     const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
     const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
-    const prep = try prepareFullSdpaNax(dev, cache, dims, q, k, v, o, scale, is_causal, sk_i32 - sq_i32);
     const t = op_contract.mintUnmigratedOpTicket();
-    try enc.bindPipeline(t, prep.pso);
-    try enc.setTensorReadOnly(q, 0);
-    try enc.setTensorReadOnly(k, 1);
-    try enc.setTensorReadOnly(v, 2);
-    try enc.setTensor(o, 3);
-    try enc.setValue(QsMlxAttnParams, &prep.params, 4);
-    try enc.launchThreadgroups(t, prep.grid, prep.tg);
+    return fullSdpaMlxNaxImpl(dev, cache, enc, t, dims, q, k, v, o, scale, is_causal, sk_i32 - sq_i32);
 }
 
 /// Split-KV NAX Attention (`attention_split_nax` + `sdpa_split_reduce` for D=64, D=128, D=256).
