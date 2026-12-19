@@ -4,6 +4,7 @@
 #   scripts/ci/fetch-pinned.sh <name> [out-path]
 #   scripts/ci/fetch-pinned.sh --sha256 <name>
 #   scripts/ci/fetch-pinned.sh --verify <name>
+#   scripts/ci/fetch-pinned.sh --verify-only <name>
 #   scripts/ci/fetch-pinned.sh --list
 # Always reads sibling scripts/ci/pins.tsv (no env-var override).
 set -euo pipefail
@@ -17,6 +18,7 @@ if [ "$#" -ge 1 ]; then
   case "$1" in
     --sha256) mode="sha256"; shift ;;
     --verify) mode="verify"; shift ;;
+    --verify-only) mode="verify-only"; shift ;;
     --list) mode="list"; shift ;;
   esac
 fi
@@ -37,9 +39,9 @@ case "$mode" in
     fi
     pin_name="$1"
     ;;
-  verify)
+  verify|verify-only)
     if [ "$#" -ne 1 ]; then
-      echo "usage: $0 --verify <name>" >&2
+      echo "usage: $0 --${mode} <name>" >&2
       exit 2
     fi
     pin_name="$1"
@@ -449,10 +451,22 @@ run_metal_toolchain_verify() {
   return $?
 }
 
-if [ "$mode" = "verify" ]; then
+if [ "$mode" = "verify" ] || [ "$mode" = "verify-only" ]; then
   if [ "$kind" != "xcode-metal-toolchain" ]; then
-    echo "fetch-pinned: --verify is only supported for xcode-metal-toolchain pins (got kind='${kind}' for '${pin_name}')" >&2
+    echo "fetch-pinned: --${mode} is only supported for xcode-metal-toolchain pins (got kind='${kind}' for '${pin_name}')" >&2
     exit 2
+  fi
+  if [ "$mode" = "verify-only" ]; then
+    # Never download or mutate GITHUB_ENV inside build steps (e.g. zig build / qs-aot).
+    if [ -n "${CI:-}" ]; then
+      if [ ! -d "$source_val" ]; then
+        echo "fetch-pinned: pinned Xcode developer dir missing in CI: '${source_val}' (Metal-compiling CI jobs must run on Darkbloom; refusing to fall back to default Xcode)" >&2
+        exit 1
+      fi
+      export DEVELOPER_DIR="$source_val"
+    fi
+    verify_metal_toolchain "$pin_val"
+    exit $?
   fi
   run_metal_toolchain_verify "$source_val" "$pin_val"
   exit $?

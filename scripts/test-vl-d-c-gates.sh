@@ -129,10 +129,10 @@ env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$
   --test-unit "good.metal:precise:metal3.2:$TMP/src/good.metal" \
   --test-unit "broken.metal:precise:metal3.2:$TMP/src/broken.metal" \
   >"$TMP/c06a.out" 2>"$TMP/c06a.err" || rc=$?
-if [ "$rc" -ne 0 ] && [ ! -e "$out_dir/precompiled_metallibs.zig" ]; then
-  pass "C06a broken shader fails closed with no partial output"
+if [ "$rc" -ne 0 ] && [ ! -e "$out_dir/precompiled_metallibs.zig" ] && [ ! -e "$out_dir/.qs_aot_tmp" ]; then
+  pass "C06a broken shader fails closed with no partial output or temp dir"
 else
-  fail "C06a broken shader fails closed" "rc=$rc zig=$(test -e "$out_dir/precompiled_metallibs.zig" && echo exists || echo gone)"
+  fail "C06a broken shader fails closed" "rc=$rc zig=$(test -e "$out_dir/precompiled_metallibs.zig" && echo exists || echo gone) tmp=$(test -e "$out_dir/.qs_aot_tmp" && echo exists || echo gone)"
 fi
 
 # B-T5 / X03: Missing Metal toolchain fails closed everywhere (no silent empty stub).
@@ -196,8 +196,10 @@ rc=0
 env -u CI -u QS_REQUIRE_METAL_AOT PATH="$mock_tools:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL_VER="32023.1" \
   "$QS_AOT" "$unadm_out" "$FETCH_PINNED" --test-unit "good.metal:precise:metal3.2:$TMP/src/good.metal" \
   >"$TMP/c06ak1.out" 2>"$TMP/c06ak1.err" || rc=$?
-if [ "$rc" -ne 0 ] && grep -Fq "not in admitted pins.tsv list" "$TMP/c06ak1.err" && [ ! -e "$unadm_out/precompiled_metallibs.zig" ]; then
-  pass "C06ak1 unadmitted Metal compiler version (32023.1) fails closed"
+if [ "$rc" -ne 0 ] && grep -Fq "not in admitted pins.tsv list" "$TMP/c06ak1.err" \
+   && grep -Fq -- "-Dprecompile-metal=false" "$TMP/c06ak1.err" \
+   && [ ! -e "$unadm_out/precompiled_metallibs.zig" ]; then
+  pass "C06ak1 unadmitted Metal compiler version (32023.1) fails closed and names opt-out"
 else
   fail "C06ak1 unadmitted Metal compiler version" "rc=$rc err=$(cat "$TMP/c06ak1.err" 2>/dev/null)"
 fi

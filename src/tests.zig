@@ -7264,6 +7264,26 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     const llm_tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_transcendental).source, llm_tr_b.msl_source.?);
 
+    // MathMode integer encoding must match qs.types.MathMode exactly (no silent drift).
+    comptime {
+        if (@intFromEnum(mu.MathMode.fast) != @intFromEnum(qs.types.MathMode.fast)) @compileError("fast mode mismatch");
+        if (@intFromEnum(mu.MathMode.precise) != @intFromEnum(qs.types.MathMode.precise)) @compileError("precise mode mismatch");
+        if (@intFromEnum(mu.MathMode.relaxed) != @intFromEnum(qs.types.MathMode.relaxed)) @compileError("relaxed mode mismatch");
+        if (@intFromEnum(mu.MathMode.mlx_safe) != @intFromEnum(qs.types.MathMode.mlx_safe)) @compileError("mlx_safe mode mismatch");
+    }
+
+    // B-T6 (X04): Metal 4 lang_ver matching accepts >= declared std (4.0 hits on 4.0 and 4.1, refuses 3.2).
+    if (comptime @import("builtin").os.tag == .macos) {
+        const mc = qs.backend.metal.c;
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00030002));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040001));
+        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00030002));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040001));
+        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040001, 0x00040000));
+    }
+
     // When precompilation is active (macOS default build), every precompiled unit embeds valid MTLB bytes.
     if (qs.backend.metal.precompiledMetallibBytes("qs_ops.metal") != null) {
         for (mu.units) |u| {

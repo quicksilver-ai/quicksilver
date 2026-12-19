@@ -6,8 +6,9 @@
 //! and compiler macros cannot drift apart.
 
 const std = @import("std");
-const common_header = @import("quickgroup_common_header");
 const kg_llm = @import("quickgroup_llm");
+const kg_formats_msl = @import("quickgroup_formats_msl");
+const kg_common_smoke_msl = @import("quickgroup_common_smoke_msl");
 
 /// Metal language standard declared per unit.
 pub const MetalStd = enum {
@@ -55,7 +56,9 @@ pub const AotPolicy = enum {
     jit_only,
 };
 
-/// Single owner of Metal AOT and JIT compile options (math mode + preprocessor macros + std).
+/// AOT Metal compile options (math mode + preprocessor macros + declared std).
+/// Macros and math modes mirror `src/c/qs_metal.m` JIT compilation; Slice 2 unifies
+/// JIT and AOT option generation through the C ABI.
 pub const CompileOptions = struct {
     std_flag: []const u8,
     min_os_flag: []const u8,
@@ -138,16 +141,6 @@ fn kgLlmMathMode(m: kg_llm.UnitMathMode) MathMode {
     };
 }
 
-const kg_formats_decode_msl = common_header.assembleStaticMsl(
-    common_header.QS_KERNEL_HEADER,
-    @embedFile("qs_formats_decode.qk.hpp"),
-);
-
-const kg_common_smoke_msl = common_header.assembleStaticMsl(
-    common_header.QS_KERNEL_HEADER,
-    @embedFile("qs_smoke_kernel.qk.hpp"),
-);
-
 /// Single authoritative table of all static Metal compilation units.
 /// Slice 1 covers today's 11 entries (7 legacy `src/metal` units + 4 kernel-group `.qk.hpp` units).
 pub const units = [_]Unit{
@@ -217,14 +210,14 @@ pub const units = [_]Unit{
     .{
         .id = .kg_formats_decode,
         .name = "qs_formats_decode.qk.hpp",
-        .source = kg_formats_decode_msl,
+        .source = kg_formats_msl.FORMATS_MSL,
         .modes = &.{.precise},
         .metal_std = .metal3_2,
     },
     .{
         .id = .kg_common_smoke,
         .name = "qs_smoke_kernel.qk.hpp",
-        .source = kg_common_smoke_msl,
+        .source = kg_common_smoke_msl.SMOKE_MSL,
         .modes = &.{.precise},
         .metal_std = .metal3_2,
     },

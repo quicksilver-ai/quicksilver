@@ -7,9 +7,11 @@
 
 const std = @import("std");
 const kg_common = @import("quickgroup_common");
+const formats_msl = @import("quickgroup_formats_msl");
 const qf = @import("quickformats");
 
-pub const FORMATS_DECODE_SOURCE = @embedFile("qs_formats_decode.qk.hpp");
+pub const FORMATS_DECODE_SOURCE = formats_msl.FORMATS_DECODE_SOURCE;
+pub const FORMATS_MSL = formats_msl.FORMATS_MSL;
 
 pub const DECODE_ENTRIES = [_][]const u8{
     "qs_fmt_decode_fp8_e5m2_bf16",
@@ -142,7 +144,7 @@ pub const FORMAT_SUPPORT_MATRIX = [_]SupportRow{
 };
 
 pub fn assembleFormatsMsl(allocator: std.mem.Allocator) ![]u8 {
-    return kg_common.assemblePortableMsl(allocator, kg_common.QS_KERNEL_HEADER, FORMATS_DECODE_SOURCE);
+    return allocator.dupe(u8, FORMATS_MSL);
 }
 
 test "quickgroup-formats: support matrix, exact Metal attrs, and launch geometry invariants" {

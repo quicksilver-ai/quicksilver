@@ -9620,7 +9620,30 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
         @intFromEnum(qs.metal_units.MathMode.precise),
     ));
 
-    // 4. Negative control: uncataloged inline MSL must report JIT (0), not precompiled (1).
+    // 4. Metal 4 NAX units (L03/L04, L08, L09, L10, B-T6: metal4.0 hits on >= 4.0 runtimes).
+    if (ctx.dev.info.supportsNax()) {
+        const nax_checks = [_]struct { src: []const u8, fn_z: [:0]const u8 }{
+            .{ .src = qs.ops.NAX_OPS_MSL, .fn_z = "qs_bf16_gemm_nt_nax" },
+            .{ .src = qs.mlx_nax_qmm.SOURCE, .fn_z = "qs_q4_g64_mlx_qmv_fast_bf16" },
+            .{ .src = qs.mlx_nax_sdpa.SOURCE, .fn_z = "qs_mlx_attn_split_nax_bf16_d256" },
+            .{ .src = qs.mlx_nax_gemm.THIN_SOURCE, .fn_z = "qs_mlx_gemm_thin_nax_nt_sn1_bf16" },
+        };
+        for (nax_checks) |chk| {
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+                .fn_name_z = chk.fn_z,
+                .msl_source = chk.src,
+                .math_mode = .precise,
+            });
+            try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
+                ctx.dev.raw,
+                chk.src.ptr,
+                chk.src.len,
+                @intFromEnum(qs.metal_units.MathMode.precise),
+            ));
+        }
+    }
+
+    // 5. Negative control: uncataloged inline MSL must report JIT (0), not precompiled (1).
     const inline_msl =
         \\#include <metal_stdlib>
         \\using namespace metal;

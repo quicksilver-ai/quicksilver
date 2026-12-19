@@ -73,6 +73,7 @@ const c_impl = struct {
         source_len: usize,
         math_mode: c_int,
     ) c_int;
+    pub extern "c" fn qs_precompiled_lang_ver_matches(entry_lang_ver: u32, runtime_lang_ver: u32) c_int;
 
     pub extern "c" fn qs_pipeline_compile(
         dev: ?*anyopaque,

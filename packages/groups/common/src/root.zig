@@ -4,13 +4,15 @@
 
 const std = @import("std");
 const common_header = @import("quickgroup_common_header");
+const smoke_msl = @import("quickgroup_common_smoke_msl");
 
 pub const validators = @import("validators.zig");
 
 pub const QS_KERNEL_HEADER = common_header.QS_KERNEL_HEADER;
 pub const assembleStaticMsl = common_header.assembleStaticMsl;
 pub const assemblePortableMsl = common_header.assemblePortableMsl;
-pub const QS_SMOKE_KERNEL_SRC: []const u8 = @embedFile("qs_smoke_kernel.qk.hpp");
+pub const QS_SMOKE_KERNEL_SRC: []const u8 = smoke_msl.QS_SMOKE_KERNEL_SRC;
+pub const SMOKE_MSL: []const u8 = smoke_msl.SMOKE_MSL;
 pub const QS_SMOKE_SM86_PTX: []const u8 = @embedFile("qs_smoke_sm86.ptx");
 
 pub const SmokeParams = extern struct {
@@ -88,7 +90,7 @@ pub fn assemblePortableUnits(
 }
 
 pub fn assembleSmokeMsl(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
-    return assemblePortableMsl(allocator, QS_KERNEL_HEADER, QS_SMOKE_KERNEL_SRC);
+    return allocator.dupe(u8, SMOKE_MSL);
 }
 
 test "quickgroup-common: assemblePortableUnits concatenates with #line and fails closed" {

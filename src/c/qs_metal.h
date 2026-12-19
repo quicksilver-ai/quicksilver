@@ -95,11 +95,13 @@ QS_HIDDEN int qs_library_register_precompiled(
     const void* metallib_bytes,
     size_t metallib_len);
 QS_HIDDEN int qs_library_precompiled_count(void);
+/* Read-only cache lookup used by precompile GPU tests and Release loud-miss telemetry (Slice 2). */
 QS_HIDDEN int qs_library_is_precompiled(
     void* dev,
     const char* source,
     size_t source_len,
     int math_mode);
+QS_HIDDEN int qs_precompiled_lang_ver_matches(uint32_t entry_lang_ver, uint32_t runtime_lang_ver);
 
 QS_HIDDEN void* qs_pipeline_compile(
     void* dev,
