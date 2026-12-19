@@ -10185,6 +10185,8 @@ pub fn mlx_gather_mm(
 ) callconv(.c) c_int {
     _ = s;
     _ = sorted_indices;
+    // Stock gathers only when an index array is given; otherwise it returns matmul(a, b).
+    if (optionalBox(lhs_indices) == null and optionalBox(rhs_indices) == null) return runMatmulImpl(res, a, b, null, 1.0, 0.0);
     const ab_raw = boxFromArr(a) orelse return -1;
     const bb_raw = boxFromArr(b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty or bb_raw.tensor.ndim != 3) return -1;
@@ -10202,7 +10204,7 @@ pub fn mlx_gather_mm(
     const K: u32 = @intCast(bb.tensor.shape[1]);
     const N: u32 = @intCast(bb.tensor.shape[2]);
     if (K == 0 or E == 0 or ab.tensor.ndim < 2 or ab.tensor.shape[ab.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
-    if (ab.tensor.shape[ab.tensor.ndim - 2] != 1) return failErr("mlx_gather_mm: requires a.shape[-2] == 1");
+    if (ab.tensor.shape[ab.tensor.ndim - 2] != 1) return failErr("mlx_gather_mm: indexed gather_mm requires a.shape[-2] == 1");
     const lhs_rows: u32 = @intCast(ab.tensor.elemCount() / K);
 
     const gi = gatherBroadcastIndices(optionalBox(lhs_indices), optionalBox(rhs_indices), ab.tensor.shape[0 .. ab.tensor.ndim - 2], bb.tensor.shape[0..1]) catch {
@@ -10268,7 +10270,7 @@ pub fn mlx_gather_qmm(
     mode: ?[*:0]const u8,
     global_scale: mlx_array,
     sorted_indices: bool,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_gather_qmm: global_scale is unsupported");
@@ -10309,7 +10311,14 @@ pub fn mlx_gather_qmm(
     const N: u32 = @intCast(wb.tensor.shape[1]);
     const K: u32 = @as(u32, @intCast(wb.tensor.shape[2])) * pack;
     if (K == 0 or E == 0 or xb.tensor.ndim < 2 or xb.tensor.shape[xb.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
-    if (xb.tensor.shape[xb.tensor.ndim - 2] != 1) return failErr("mlx_gather_qmm: requires x.shape[-2] == 1");
+    if (xb.tensor.shape[xb.tensor.ndim - 2] != 1) {
+        // Stock answers a call with no indices with quantized_matmul; for rows == 1 the gather
+        // kernel below gives the same result.
+        if (optionalBox(lhs_indices) == null and optionalBox(rhs_indices) == null) {
+            return mlx_quantized_matmul(res, x, w, scales, biases, transpose_w, group_size, bits, mode, s);
+        }
+        return failErr("mlx_gather_qmm: indexed gather_qmm requires x.shape[-2] == 1");
+    }
     const lhs_rows: u32 = @intCast(xb.tensor.elemCount() / K);
 
     const gi = gatherBroadcastIndices(optionalBox(lhs_indices), optionalBox(rhs_indices), xb.tensor.shape[0 .. xb.tensor.ndim - 2], wb.tensor.shape[0..1]) catch {
