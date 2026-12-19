@@ -4,7 +4,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs_metal_c = @import("qs_metal_c");
-const metal_units = @import("metal_units");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
 const precompiled_metallibs = @import("precompiled_metallibs");
