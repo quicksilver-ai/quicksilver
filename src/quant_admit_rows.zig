@@ -74,6 +74,8 @@ const rows = [_]Row{
     c("Q-mode mxfp4", .{ .op = .quantize, .mode = "mxfp4" }),
     c("Q-mode empty", .{ .op = .quantize, .mode = "" }),
     .{ .id = "Q-roundtrip 2/4/8 x gs 32/64/128", .func = quantizeRoundTrip },
+    .{ .id = "Q12 K * bits >= 2^32", .func = quantizeKBitsOverI32 },
+    .{ .id = "Q-stock f16, bf16 and f32 w against stock's bytes", .func = quantizeAgainstStock },
 
     // dequantize
     c("D1 mode mxfp4", .{ .op = .dequantize, .mode = "mxfp4" }),
@@ -99,6 +101,12 @@ const rows = [_]Row{
     c("D17 integer scales and biases", .{ .op = .dequantize, .s_dt = .int32, .b_dt = .int32 }),
     .{ .id = "D20 w.shape[-1] * 32 / bits overflows u32 to 64", .func = dequantizeOverflow },
     c("D21 flattened scales", .{ .op = .dequantize, .K = 128, .s_shape = &.{16}, .b_shape = &.{16} }),
+    .{ .id = "D22 K > maxInt(i32)", .func = dequantizeKOverI32 },
+    .{ .id = "D23 w.shape[-1] = 2^27 at 8 bits wraps the decode kernels", .func = dequantizeDecodeWrap },
+    c("D24 biases dtype differs from scales", .{ .op = .dequantize, .bits = 4, .b_dt = .float32 }),
+    .{ .id = "D-stock scales x out dtype against stock's bytes", .func = dequantizeAgainstStock },
+    .{ .id = "D-stock A6 f32 scales 1.005 to bf16", .func = dequantizeA6 },
+    .{ .id = "D-stock A9 f16 fused", .func = dequantizeA9 },
     c("D-ok b2", .{ .op = .dequantize, .bits = 2, .want = .bfloat16 }),
     c("D-ok b3", .{ .op = .dequantize, .bits = 3, .want = .bfloat16 }),
     c("D-ok b4", .{ .op = .dequantize, .bits = 4, .want = .bfloat16 }),
@@ -109,7 +117,6 @@ const rows = [_]Row{
     c("D-ok b6 gs128", .{ .op = .dequantize, .bits = 6, .gs = 128, .K = 128, .want = .bfloat16 }),
     c("D-ok dtype f32", .{ .op = .dequantize, .bits = 5, .dtype = .float32, .want = .float32 }),
     c("D-ok f16 scales", .{ .op = .dequantize, .bits = 8, .s_dt = .float16, .b_dt = .float16, .want = .float16 }),
-    c("D-ok bf16 scales, f32 biases give f32", .{ .op = .dequantize, .bits = 4, .b_dt = .float32, .want = .float32 }),
 
     // quantized_matmul, transpose
     c("M1 mode mxfp4", .{ .op = .qmm, .mode = "mxfp4" }),
@@ -136,11 +143,12 @@ const rows = [_]Row{
     c("M20 group_size > K", .{ .op = .qmm, .bits = 8, .gs = 128, .s_shape = &.{ 8, 1 }, .b_shape = &.{ 8, 1 } }),
     c("M24 3-D w", .{ .op = .qmm, .lead = &.{ 2, 8 } }),
     c("M25 1-D x", .{ .op = .qmm, .x_shape = &.{64} }),
-    c("M22 K 0",.{ .op = .qmm, .bits = 8, .gs = 32, .w_shape = &.{ 8, 0 }, .s_shape = &.{ 8, 0 }, .b_shape = &.{ 8, 0 }, .x_shape = &.{ 2, 0 } }),
+    c("M22 K 0", .{ .op = .qmm, .bits = 8, .gs = 32, .w_shape = &.{ 8, 0 }, .s_shape = &.{ 8, 0 }, .b_shape = &.{ 8, 0 }, .x_shape = &.{ 2, 0 } }),
     c("M27 f32 x, scales [1,1]", .{ .op = .qmm, .x_dt = .float32, .s_shape = &.{ 1, 1 }, .b_shape = &.{ 1, 1 } }),
     c("M28 int32 x with f32 scales gives f32", .{ .op = .qmm, .x_dt = .int32, .s_dt = .float32, .b_dt = .float32, .want = .float32 }),
     c("M29 f16 x with f32 scales gives f32", .{ .op = .qmm, .x_dt = .float16, .s_dt = .float32, .b_dt = .float32, .K = 32, .gs = 32, .want = .float32 }),
     c("M35 int8 scales and biases with f32 x", .{ .op = .qmm, .x_dt = .float32, .s_dt = .int8, .b_dt = .int8 }),
+    .{ .id = "M36 K > maxInt(i32)", .func = qmmKOverI32 },
     c("M-ok fast q4 gs64", .{ .op = .qmm, .K = 128, .want = .bfloat16 }),
     c("M-ok fast q2 gs64", .{ .op = .qmm, .bits = 2, .K = 128, .want = .bfloat16 }),
     c("M-ok generic b2 gs32", .{ .op = .qmm, .bits = 2, .gs = 32, .want = .bfloat16 }),
@@ -186,8 +194,8 @@ const rows = [_]Row{
     c("G12 scales batch short", .{ .op = .gather, .lead = &.{ 4, 8 }, .s_shape = &.{ 1, 8, 1 }, .b_shape = &.{ 1, 8, 1 }, .rhs = .{ .shape = &.{3}, .vals = &.{ 3, 1, 2 } }, .x_shape = &.{ 3, 1, 64 } }),
     c("G13 scales row dim short", .{ .op = .gather, .lead = &.{ 2, 8 }, .s_shape = &.{ 2, 1, 1 }, .b_shape = &.{ 2, 1, 1 } }),
     c("G14 2-D w", .{ .op = .gather, .lead = &.{8}, .rhs = .{ .shape = &.{2}, .vals = &.{ 0, 0 } } }),
-    c("G16 E 0 with indices",.{ .op = .gather, .lead = &.{ 0, 8 }, .s_shape = &.{ 0, 8, 1 }, .b_shape = &.{ 0, 8, 1 }, .rhs = .{ .shape = &.{2}, .vals = &.{ 0, 0 } } }),
-    c("G18 no indices, x rows > 1",.{ .op = .gather, .lead = &.{ 2, 8 }, .x_shape = &.{ 2, 3, 64 } }),
+    c("G16 E 0 with indices", .{ .op = .gather, .lead = &.{ 0, 8 }, .s_shape = &.{ 0, 8, 1 }, .b_shape = &.{ 0, 8, 1 }, .rhs = .{ .shape = &.{2}, .vals = &.{ 0, 0 } } }),
+    c("G18 no indices, x rows > 1", .{ .op = .gather, .lead = &.{ 2, 8 }, .x_shape = &.{ 2, 3, 64 } }),
     c("G27 indices with x rows > 1", .{ .op = .gather, .lead = &.{ 2, 8 }, .x_shape = &.{ 2, 3, 64 }, .rhs = .{ .shape = &.{2}, .vals = &.{ 0, 1 } } }),
     c("G23 f32 indices", .{ .op = .gather, .lead = &.{ 2, 8 }, .rhs = .{ .dt = .float32, .shape = &.{2}, .vals = &.{ 1, 0 } } }),
     c("G31 integer scales", .{ .op = .gather, .lead = &.{ 2, 8 }, .s_dt = .int32, .b_dt = .int32 }),
@@ -254,7 +262,7 @@ pub fn main(init: std.process.Init) !void {
             failed += 1;
             switch (term) {
                 .exited => |code| std.debug.print("[quant-admit] row '{s}' exited {d}\n", .{ r.id, code }),
-                .signal => |sig| std.debug.print("[quant-admit] row '{s}' crashed: signal {d}\n", .{ r.id, @intFromEnum(sig) }),
+                .signal => |sig| std.debug.print("[quant-admit] row '{s}' crashed: signal {d}\n", .{ r.id, @backingInt(sig) }),
                 else => std.debug.print("[quant-admit] row '{s}' stopped abnormally\n", .{r.id}),
             }
         }
@@ -643,6 +651,192 @@ fn quantizeRoundTrip(s: m.mlx_stream) !void {
             if (got[i] != vals[i]) return fail("b{d} gs{d} element {d}: {d}, want {d}", .{ b, g, i, got[i], vals[i] });
         }
     };
+}
+
+/// One value broadcast to `shape`: a huge argument that allocates nothing.
+fn broadcastView(dt: m.mlx_dtype, v: f64, shape: []const c_int, s: m.mlx_stream) !m.mlx_array {
+    var out = m.mlx_array_new();
+    if (m.mlx_broadcast_to(&out, newArray(dt, &.{ 1, 1 }, &.{v}), shape.ptr, shape.len, s) != 0) return fail("broadcast_to failed", .{});
+    return out;
+}
+
+fn expectRefused(id: []const u8, rc: c_int, out: m.mlx_array, before: @TypeOf(out.ctx), err_buf: []u8) !void {
+    if (rc == 0) return fail("'{s}': rc 0, want a refusal", .{id});
+    if (out.ctx != before) return fail("'{s}': refused but *res changed", .{id});
+    if (m.takeError(err_buf) == null) return fail("'{s}': refused with no diagnostic", .{id});
+}
+
+/// w [1, 2^29] uint32 at 8 bits unpacks to K = 2^31, which fits u32 but not the i32 of a shape.
+/// scales and biases have the matching shape [1, 2^25], so only the i32 range check can refuse.
+const k_over_i32_w = [_]c_int{ 1, 1 << 29 };
+const k_over_i32_sb = [_]c_int{ 1, 1 << 25 };
+
+fn dequantizeKOverI32(s: m.mlx_stream) !void {
+    const w = try broadcastView(.uint32, 0, &k_over_i32_w, s);
+    const sb = try broadcastView(.bfloat16, 1.0, &k_over_i32_sb, s);
+    var err_buf: [512]u8 = undefined;
+    _ = m.takeError(&err_buf);
+    var out = m.mlx_array_new();
+    const before = out.ctx;
+    const rc = m.mlx_dequantize(&out, w, sb, sb, m.mlx_optional_int.some(64), m.mlx_optional_int.some(8), "affine", m.mlx_array_new(), m.mlx_optional_dtype.none(), s);
+    try expectRefused("D22", rc, out, before, &err_buf);
+}
+
+fn qmmKOverI32(s: m.mlx_stream) !void {
+    const w = try broadcastView(.uint32, 0, &k_over_i32_w, s);
+    const sb = try broadcastView(.bfloat16, 1.0, &k_over_i32_sb, s);
+    const x = newArray(.bfloat16, &.{ 1, 64 }, &.{1.0});
+    var err_buf: [512]u8 = undefined;
+    _ = m.takeError(&err_buf);
+    var out = m.mlx_array_new();
+    const before = out.ctx;
+    const rc = m.mlx_quantized_matmul(&out, x, w, sb, sb, true, m.mlx_optional_int.some(64), m.mlx_optional_int.some(8), "affine", s);
+    try expectRefused("M36", rc, out, before, &err_buf);
+}
+
+/// quantize w [1, 2^29] at 8 bits: K * bits = 2^32 (u32 overflow on d8b66bf). The K * bits bound
+/// refuses it before w is made contiguous, so nothing is allocated.
+fn quantizeKBitsOverI32(s: m.mlx_stream) !void {
+    const w = try broadcastView(.float32, 0.5, &k_over_i32_w, s);
+    var err_buf: [512]u8 = undefined;
+    _ = m.takeError(&err_buf);
+    var vec = m.mlx_vector_array_new();
+    const before = vec.ctx;
+    const rc = m.mlx_quantize(&vec, w, m.mlx_optional_int.some(64), m.mlx_optional_int.some(8), "affine", m.mlx_array_new(), s);
+    if (rc == 0) return fail("'Q12': rc 0, want a refusal", .{});
+    if (vec.ctx != before) return fail("'Q12': refused but *res changed", .{});
+    if (m.takeError(&err_buf) == null) return fail("'Q12': refused with no diagnostic", .{});
+}
+
+/// w [1, 2^27] at 8 bits: K = 2^29 fits u32 and i32, but the decode kernels' (K * bits) >> 5 in
+/// u32 wraps to 0 and d8b66bf returns wrong rows with rc 0. The K * bits bound refuses it.
+fn dequantizeDecodeWrap(s: m.mlx_stream) !void {
+    const w = try broadcastView(.uint32, 0, &.{ 1, 1 << 27 }, s);
+    const sb = try broadcastView(.bfloat16, 1.0, &.{ 1, 1 << 23 }, s);
+    var err_buf: [512]u8 = undefined;
+    _ = m.takeError(&err_buf);
+    var out = m.mlx_array_new();
+    const before = out.ctx;
+    const rc = m.mlx_dequantize(&out, w, sb, sb, m.mlx_optional_int.some(64), m.mlx_optional_int.some(8), "affine", m.mlx_array_new(), m.mlx_optional_dtype.none(), s);
+    try expectRefused("D23", rc, out, before, &err_buf);
+}
+
+// ── Rows against stock mlx-c's bytes ────────────────────────────────────────
+//
+// Each hash below is the FNV-1a 64 of stock's output bytes for the same input, recorded by
+// running stock mlx-c (MLX 0.33.0, mlx-c 3a68346) on it. Scales, biases and w are non-dyadic, so
+// any rounding to a narrower dtype changes the bytes.
+
+fn fnv1a(a: m.mlx_array) u64 {
+    const p: [*]const u8 = @ptrCast(m.mlx_array_data_float32(a).?);
+    var h: u64 = 1469598103934665603;
+    for (p[0..m.mlx_array_nbytes(a)]) |b| h = (h ^ b) *% 1099511628211;
+    return h;
+}
+
+fn expectStock(id: []const u8, a: m.mlx_array, want_dt: m.mlx_dtype, want: u64) !void {
+    if (m.mlx_array_eval(a) != 0) return fail("'{s}': eval failed", .{id});
+    if (m.mlx_array_dtype(a) != want_dt) return fail("'{s}': dtype {t}, stock {t}", .{ id, m.mlx_array_dtype(a), want_dt });
+    const got = fnv1a(a);
+    if (got != want) return fail("'{s}': bytes differ from stock (fnv {x:0>16}, stock {x:0>16})", .{ id, got, want });
+}
+
+/// probe_dtype's dequantize problem: w [16, 8] at 4 bits (gs 32), scales and biases [16, 2].
+fn probeDequantize(s: m.mlx_stream, sdt: m.mlx_dtype, out_dt: ?m.mlx_dtype) !m.mlx_array {
+    var words: [16 * 8]f64 = undefined;
+    for (0..16) |r| for (0..8) |w| {
+        var word: u32 = 0;
+        for (0..8) |j| word |= @as(u32, @intCast((r * 7 + (w * 8 + j) * 5 + 3) & 15)) << @intCast(4 * j);
+        words[r * 8 + w] = @floatFromInt(word);
+    };
+    var sv: [32]f64 = undefined;
+    var bv: [32]f64 = undefined;
+    for (&sv, &bv, 0..) |*sc, *bi, i| {
+        sc.* = 0.0123456789 * (1.0 + @as(f64, @floatFromInt(i % 7)) / 13.0);
+        bi.* = -0.0987654321 * (1.0 + @as(f64, @floatFromInt(i % 5)) / 11.0);
+    }
+    var out = m.mlx_array_new();
+    const dt = if (out_dt) |d| m.mlx_optional_dtype.some(d) else m.mlx_optional_dtype.none();
+    const rc = m.mlx_dequantize(&out, newArray(.uint32, &.{ 16, 8 }, &words), newArray(sdt, &.{ 16, 2 }, &sv), newArray(sdt, &.{ 16, 2 }, &bv), m.mlx_optional_int.some(32), m.mlx_optional_int.some(4), "affine", m.mlx_array_new(), dt, s);
+    if (rc != 0) {
+        var err_buf: [512]u8 = undefined;
+        return fail("dequantize refused: {s}", .{m.takeError(&err_buf) orelse "(no diagnostic)"});
+    }
+    return out;
+}
+
+fn dequantizeAgainstStock(s: m.mlx_stream) !void {
+    const StockCase = struct { sdt: m.mlx_dtype, out: ?m.mlx_dtype, want_dt: m.mlx_dtype, fnv: u64 };
+    const cases = [_]StockCase{
+        .{ .sdt = .bfloat16, .out = null, .want_dt = .bfloat16, .fnv = 0xdcd6637e93b92da3 },
+        .{ .sdt = .bfloat16, .out = .bfloat16, .want_dt = .bfloat16, .fnv = 0xdcd6637e93b92da3 },
+        .{ .sdt = .bfloat16, .out = .float16, .want_dt = .float16, .fnv = 0xfe7d5707bdab9873 },
+        .{ .sdt = .bfloat16, .out = .float32, .want_dt = .float32, .fnv = 0xc8a073a4f3d9ac03 },
+        .{ .sdt = .float16, .out = null, .want_dt = .float16, .fnv = 0x774bd5707ba13c4b },
+        .{ .sdt = .float16, .out = .bfloat16, .want_dt = .bfloat16, .fnv = 0x136fe6bee90ced3b },
+        .{ .sdt = .float16, .out = .float16, .want_dt = .float16, .fnv = 0x774bd5707ba13c4b },
+        .{ .sdt = .float16, .out = .float32, .want_dt = .float32, .fnv = 0xc452065f9ac192a7 },
+        .{ .sdt = .float32, .out = null, .want_dt = .float32, .fnv = 0x28e7a223333cd993 },
+        .{ .sdt = .float32, .out = .bfloat16, .want_dt = .bfloat16, .fnv = 0x49a39c00fbd1ddfb },
+        .{ .sdt = .float32, .out = .float16, .want_dt = .float16, .fnv = 0xad8d6d74b2829253 },
+        .{ .sdt = .float32, .out = .float32, .want_dt = .float32, .fnv = 0x28e7a223333cd993 },
+    };
+    var failed: usize = 0;
+    for (cases) |cs| {
+        var buf: [64]u8 = undefined;
+        const id = std.fmt.bufPrint(&buf, "scales {t} to {t}", .{ cs.sdt, cs.want_dt }) catch "case";
+        const out = try probeDequantize(s, cs.sdt, cs.out);
+        expectStock(id, out, cs.want_dt, cs.fnv) catch {
+            failed += 1;
+        };
+    }
+    if (failed != 0) return fail("{d}/{d} dequantize cases differ from stock", .{ failed, cases.len });
+}
+
+/// probe_rev4's words8: w [4, 8] at 8 bits with every code q.
+fn words8(q: u32) m.mlx_array {
+    const word: f64 = @floatFromInt(q | q << 8 | q << 16 | q << 24);
+    return newArray(.uint32, &.{ 4, 8 }, &.{word});
+}
+
+/// Map A6: f32 scales 1.005 and q 15 to a bf16 result. Stock computes in f32 (15.075) and rounds
+/// once to 15.0625; rounding the scale to bf16 first gives 15.125.
+fn dequantizeA6(s: m.mlx_stream) !void {
+    var out = m.mlx_array_new();
+    if (m.mlx_dequantize(&out, words8(15), newArray(.float32, &.{ 4, 1 }, &.{1.005}), newArray(.float32, &.{ 4, 1 }, &.{0}), m.mlx_optional_int.some(32), m.mlx_optional_int.some(8), "affine", m.mlx_array_new(), m.mlx_optional_dtype.some(.bfloat16), s) != 0) return fail("A6 refused", .{});
+    try expectStock("A6", out, .bfloat16, 0x6d356bb78972f083);
+}
+
+/// Map A9: f16 scale 1.0009765625, bias -3, q 3. Stock gives 0.0029296875 (one rounding).
+fn dequantizeA9(s: m.mlx_stream) !void {
+    var out = m.mlx_array_new();
+    if (m.mlx_dequantize(&out, words8(3), newArray(.float16, &.{ 4, 1 }, &.{1.0009765625}), newArray(.float16, &.{ 4, 1 }, &.{-3}), m.mlx_optional_int.some(32), m.mlx_optional_int.some(8), "affine", m.mlx_array_new(), m.mlx_optional_dtype.none(), s) != 0) return fail("A9 refused", .{});
+    try expectStock("A9", out, .float16, 0xee57e6802d980f83);
+}
+
+/// Map A1/A2: quantize w [4, 64] (gs 64, 4 bits) of each float dtype. Stock computes in f32 and
+/// stores scales and biases in w.dtype; the codes are the same for every dtype.
+fn quantizeAgainstStock(s: m.mlx_stream) !void {
+    var wv: [256]f64 = undefined;
+    for (&wv, 0..) |*v, i| v.* = 0.7071067811865476 * @as(f64, @floatFromInt(@as(i64, @intCast(i * 37 % 23)) - 11)) / 7.0;
+    const StockCase = struct { dt: m.mlx_dtype, fnv: [3]u64 };
+    const cases = [_]StockCase{
+        .{ .dt = .float16, .fnv = .{ 0xf42fd51a9613781f, 0x73bfbe02bdba36c3, 0xa197680a579aee83 } },
+        .{ .dt = .bfloat16, .fnv = .{ 0xf42fd51a9613781f, 0x3f2ffd22c9e3c223, 0x770c22ac75bd22cb } },
+        .{ .dt = .float32, .fnv = .{ 0xf42fd51a9613781f, 0xfde6bb02947a9973, 0xd6c896e8ee244e8b } },
+    };
+    for (cases) |cs| {
+        var vec = m.mlx_vector_array_new();
+        if (m.mlx_quantize(&vec, newArray(cs.dt, &.{ 4, 64 }, &wv), m.mlx_optional_int.some(64), m.mlx_optional_int.some(4), "affine", m.mlx_array_new(), s) != 0) return fail("quantize {t} refused", .{cs.dt});
+        const parts = [3][]const u8{ "wq", "scales", "biases" };
+        for (parts, cs.fnv, 0..) |name, want, i| {
+            var part = m.mlx_array_new();
+            if (m.mlx_vector_array_get(&part, vec, i) != 0) return fail("quantize {t}: {s} missing", .{ cs.dt, name });
+            var buf: [64]u8 = undefined;
+            const id = std.fmt.bufPrint(&buf, "quantize {t} {s}", .{ cs.dt, name }) catch name;
+            try expectStock(id, part, if (i == 0) .uint32 else cs.dt, want);
+        }
+    }
 }
 
 /// w [1, 2^28 + 4] uint32 at 2 bits unpacks to 2^32 + 64 codes per row, which truncates to 64 in

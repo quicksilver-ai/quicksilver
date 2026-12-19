@@ -113,7 +113,6 @@ pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{
     "qs_bitonic_step_global",
     "qs_bitonic_local_block",
     "qs_bitonic_extract",
-    "qs_quantize_affine_bf16",
     "qs_quantize_affine_f32",
     "qs_dequantize_affine_bf16",
     "qs_dequantize_affine_f32",
