@@ -6187,20 +6187,18 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
     try std.testing.expectEqual(@as(u32, 131), out_u32[1]);
 }
 
-test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) shared residency refcount survives primary-first release and concurrent commits" {
+test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits" {
     var dev = try qs.Device.initBackend(.metal);
     defer dev.deinit();
 
-    const q_primary = try dev.createStream();
-    var q_secondary_raw = try qs.backend.metal.streamCreateSharingResidency(dev.raw, q_primary.raw);
-    const q_secondary: qs.Stream = .{ .vt = dev.vt, .raw = q_secondary_raw };
+    var q_primary = try dev.createStream();
 
     var b1 = try qs.Buffer.alloc(dev, 4096);
     defer b1.deinit();
     var b2 = try qs.Buffer.alloc(dev, 4096);
     defer b2.deinit();
 
-    // Concurrent make/evict/commit across primary & secondary queues sharing one QsResidencyState.
+    // Concurrent make/evict/commit on one queue's QsResidencyState.
     const WorkerCtx = struct {
         q: *anyopaque,
         buf: *anyopaque,
@@ -6217,23 +6215,18 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) shared residency refcount survives p
     }.run;
 
     const t1 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary.raw, .buf = b1.raw }});
-    const t2 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_secondary.raw, .buf = b2.raw }});
+    const t2 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary.raw, .buf = b2.raw }});
     t1.join();
     t2.join();
 
-    // Release primary BEFORE secondary: refcounted QsResidencyState stays alive for secondary.
     // B6: skip explicitly when residency set or Debug test probes are unavailable.
-    const st_both = qs.backend.metal.residencyStatsForTest(q_secondary.raw) orelse return error.SkipZigTest;
-    try std.testing.expectEqual(@as(u32, 2), st_both.refs);
-    var qp = q_primary;
-    qp.deinit();
-    const st_sec = qs.backend.metal.residencyStatsForTest(q_secondary.raw).?;
-    try std.testing.expectEqual(@as(u32, 1), st_sec.refs);
+    const st_init = qs.backend.metal.residencyStatsForTest(q_primary.raw) orelse return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u32, 1), st_init.refs);
 
     // Commit-path dirty residency flush + GPU drain test (B3 mutant killer):
     // Mark `b2` resident WITHOUT calling `commitResidency` manually, verify `refs` rises
     // to 2 when `cb` begins (CB holds its own ref), commit async (asserting `commits` bumps
-    // by +1 and `dirty` clears to false on CB commit), release `q_secondary` BEFORE `cb.wait()`,
+    // by +1 and `dirty` clears to false on CB commit), release `q_primary` BEFORE `cb.wait()`,
     // then wait and verify output.
     const msl =
         \\#include <metal_stdlib>
@@ -6248,13 +6241,13 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) shared residency refcount survives p
     const out_u32 = b2.sliceAs(u32, 4).?;
     out_u32[0] = 0;
 
-    qs.backend.metal.makeBufferResident(q_secondary.raw, b2.raw);
-    const st_dirty = qs.backend.metal.residencyStatsForTest(q_secondary.raw).?;
+    qs.backend.metal.makeBufferResident(q_primary.raw, b2.raw);
+    const st_dirty = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
     try std.testing.expect(st_dirty.dirty);
     const commits_before = st_dirty.commits;
 
-    var cb = try qs.CommandBuffer.begin(q_secondary, false);
-    const st_cb = qs.backend.metal.residencyStatsForTest(q_secondary.raw).?;
+    var cb = try qs.CommandBuffer.begin(q_primary, false);
+    const st_cb = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
     // Kills "release drops before drain": CB retains its own ref on QsResidencyState.
     try std.testing.expectEqual(@as(u32, 2), st_cb.refs);
     var enc = try cb.beginCompute();
@@ -6265,14 +6258,13 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) shared residency refcount survives p
     try cb.commitAsync();
 
     // Kills "CB commit skips dirty check": commitAsync synchronously flushed residency.
-    const st_after_commit = qs.backend.metal.residencyStatsForTest(q_secondary.raw).?;
+    const st_after_commit = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
     try std.testing.expectEqual(commits_before + 1, st_after_commit.commits);
     try std.testing.expect(!st_after_commit.dirty);
 
-    // Drop the last queue handle while `cb` is in flight: `QsResidencyState` stays alive
+    // Drop the queue handle while `cb` is in flight: `QsResidencyState` stays alive
     // until `cb.wait()` drains the GPU!
-    var qs_stream = q_secondary;
-    qs_stream.deinit();
+    q_primary.deinit();
 
     _ = try cb.wait();
     try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out_u32[0]);
@@ -6332,10 +6324,9 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) shared residency refcount survives p
         try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out_u32[0]);
         cb_b.release();
     }
-    _ = &q_secondary_raw;
 }
 
-test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary and secondary residency-sharing streams agree on QS_EAGER_V2" {
+test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
     const msl =
         \\#include <metal_stdlib>
         \\using namespace metal;
@@ -6354,121 +6345,34 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary and secondary residency-shar
     defer ctx.deinit();
     try std.testing.expectEqual(eager_v2, qs.device.isEagerV2Enabled());
 
-    // Build a secondary residency-sharing stream with the exact raw-literal pattern used by
-    // `mlx.zig:2396-2399` (permanent regression gate even after D2 deletes `QUICKSILVER_MULTI_STREAM`).
-    const q_sec_raw = try qs.backend.metal.streamCreateSharingResidency(ctx.dev.raw, ctx.queue.raw);
-    var q_secondary: qs.Stream = .{ .vt = ctx.dev.vt, .raw = q_sec_raw };
-    defer q_secondary.deinit();
-
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl, "imp_gate_k", .precise);
     var out_buf = try qs.Buffer.alloc(ctx.dev, 64);
     defer out_buf.deinit();
     const out_u32 = out_buf.sliceAs(u32, 4).?;
 
-    const queues = [_]qs.Stream{ ctx.queue, q_secondary };
-    for (queues, 0..) |q, qi| {
-        out_u32[0] = 0;
-        const addend: u32 = @intCast((if (eager_v2) @as(usize, 42) else @as(usize, 7)) + qi);
+    out_u32[0] = 0;
+    const addend: u32 = if (eager_v2) 42 else 7;
 
-        qs.encoder.resetVerifyLiveStatsForTest();
-        if (qs.backend.metal.eagerImpHitsForTest() != null) {
-            qs.backend.metal.resetEagerImpHitsForTest();
-        }
-
-        var cb = try qs.CommandBuffer.begin(q, false);
-        defer cb.release();
-        var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
-        enc.setPipeline(pso); // deduped when eager_v2=1, re-emitted when eager_v2=0
-        try enc.setBuffer(out_buf.raw, 0, 0);
-        try enc.setBytes(&addend, @sizeOf(u32), 1);
-        enc.memoryBarrierBuffers();
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        try std.testing.expectEqual(@as(u32, 0x100) + addend, out_u32[0]);
-
-        // Zig Encoder path proof (active in BOTH Debug and ReleaseFast test builds).
-        const vstats = qs.encoder.verifyLiveStatsForTest();
-        if (eager_v2) {
-            try std.testing.expect(vstats.fast_hits > 0);
-            try std.testing.expectEqual(@as(u64, 0), vstats.locked_hits);
-        } else {
-            try std.testing.expectEqual(@as(u64, 0), vstats.fast_hits);
-            try std.testing.expect(vstats.locked_hits > 0);
-        }
-
-        // Metal C eager IMP cache proof (Debug builds with QS_ENABLE_TEST_PROBES=1).
-        if (qs.backend.metal.eagerImpHitsForTest()) |hits| {
-            if (eager_v2) {
-                // setPipeline (1, 2nd deduped) + setBuffer + setBytes + barrier + dispatch = 5 eager IMP hits.
-                // A mutant dropping `isEagerV2Enabled()` in `Encoder.setPipeline` produces hits == 6 and fails.
-                try std.testing.expectEqual(@as(u64, 5), hits);
-            } else {
-                try std.testing.expectEqual(@as(u64, 0), hits);
-            }
-        }
-    }
-}
-
-test "gpu: T-P0-MLX-STREAM2 (#481 T-TOGGLE-4) MLX stream sid=2 uses single-owner eager encoder path" {
-    const m = qs.mlx;
-    const gpu_dev = m.mlx_device_new_type(.gpu, 0);
-    defer _ = m.mlx_device_free(gpu_dev);
-    const s0 = m.mlx_default_gpu_stream_new();
-    defer _ = m.mlx_stream_free(s0);
-
-    // Obtain MLX secondary streams sid=1 and sid=2 via `mlx_stream_new_device`.
-    // Skips cleanly when `QUICKSILVER_MULTI_STREAM` is unset (preserving default `zig build gpu-test`).
-    const s1 = m.mlx_stream_new_device(gpu_dev);
-    defer _ = m.mlx_stream_free(s1);
-    if (m.mlx_stream_equal(s1, s0)) return error.SkipZigTest;
-    const s2 = m.mlx_stream_new_device(gpu_dev);
-    defer _ = m.mlx_stream_free(s2);
-    try std.testing.expect(!m.mlx_stream_equal(s2, s0));
-    try std.testing.expect(!m.mlx_stream_equal(s2, s1));
-
-    const eager_v2 = (try qs.envConfig()).get(.eager_v2);
-
-    var a_vals: [64]f32 = @splat(1.0);
-    var b_vals: [64]f32 = @splat(2.0);
-    var c_vals: [64]f32 = @splat(3.0);
-    var d_vals: [64]f32 = @splat(4.0);
-    const shape = [_]c_int{64};
-    const a = m.mlx_array_new_data(&a_vals, &shape, 1, .float32);
-    defer _ = m.mlx_array_free(a);
-    const b = m.mlx_array_new_data(&b_vals, &shape, 1, .float32);
-    defer _ = m.mlx_array_free(b);
-    const c = m.mlx_array_new_data(&c_vals, &shape, 1, .float32);
-    defer _ = m.mlx_array_free(c);
-    const d = m.mlx_array_new_data(&d_vals, &shape, 1, .float32);
-    defer _ = m.mlx_array_free(d);
-
-    // Synchronize stream 0 and reset both probes immediately before dispatching on sid=2.
-    _ = m.mlx_synchronize(s0);
     qs.encoder.resetVerifyLiveStatsForTest();
-    const has_c_probe = qs.backend.metal.eagerImpHitsForTest() != null;
-    if (has_c_probe) qs.backend.metal.resetEagerImpHitsForTest();
+    if (qs.backend.metal.eagerImpHitsForTest() != null) {
+        qs.backend.metal.resetEagerImpHitsForTest();
+    }
 
-    var out1 = m.mlx_array_new();
-    defer _ = m.mlx_array_free(out1);
-    var out2 = m.mlx_array_new();
-    defer _ = m.mlx_array_free(out2);
+    var cb = try qs.CommandBuffer.begin(ctx.queue, false);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    enc.setPipeline(pso);
+    enc.setPipeline(pso); // deduped when eager_v2=1, re-emitted when eager_v2=0
+    try enc.setBuffer(out_buf.raw, 0, 0);
+    try enc.setBytes(&addend, @sizeOf(u32), 1);
+    enc.memoryBarrierBuffers();
+    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
 
-    // Dispatch two consecutive disjoint identical-PSO `mlx_add` ops on MLX stream sid=2.
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out1, a, b, s2));
-    const hits_after_1: u64 = if (has_c_probe) qs.backend.metal.eagerImpHitsForTest().? else 0;
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out2, c, d, s2));
-    const hits_after_2: u64 = if (has_c_probe) qs.backend.metal.eagerImpHitsForTest().? else 0;
+    try std.testing.expectEqual(@as(u32, 0x100) + addend, out_u32[0]);
 
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s2));
-    const p1 = m.mlx_array_data_float32(out1).?;
-    const p2 = m.mlx_array_data_float32(out2).?;
-    try std.testing.expectApproxEqAbs(@as(f32, 3.0), p1[0], 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 7.0), p2[0], 1e-5);
-
-    // Verify Zig Encoder path on sid=2 (kills `verifyLive` drop mutant).
+    // Zig Encoder path proof (active in BOTH Debug and ReleaseFast test builds).
     const vstats = qs.encoder.verifyLiveStatsForTest();
     if (eager_v2) {
         try std.testing.expect(vstats.fast_hits > 0);
@@ -6478,16 +6382,14 @@ test "gpu: T-P0-MLX-STREAM2 (#481 T-TOGGLE-4) MLX stream sid=2 uses single-owner
         try std.testing.expect(vstats.locked_hits > 0);
     }
 
-    // Verify Metal C eager IMP cache + exact PSO-dedup delta on sid=2 (kills `setPipeline` drop mutant).
-    if (has_c_probe) {
+    // Metal C eager IMP cache proof (Debug builds with QS_ENABLE_TEST_PROBES=1).
+    if (qs.backend.metal.eagerImpHitsForTest()) |hits| {
         if (eager_v2) {
-            try std.testing.expect(hits_after_1 >= 2);
-            const hits_second_op = hits_after_2 - hits_after_1;
-            // 2nd identical-PSO `mlx_add` in the same open encoder dedups `setPipeline` (-1 IMP hit).
-            try std.testing.expectEqual(hits_after_1 - 1, hits_second_op);
+            // setPipeline (1, 2nd deduped) + setBuffer + setBytes + barrier + dispatch = 5 eager IMP hits.
+            // A mutant dropping `isEagerV2Enabled()` in `Encoder.setPipeline` produces hits == 6 and fails.
+            try std.testing.expectEqual(@as(u64, 5), hits);
         } else {
-            try std.testing.expectEqual(@as(u64, 0), hits_after_1);
-            try std.testing.expectEqual(@as(u64, 0), hits_after_2);
+            try std.testing.expectEqual(@as(u64, 0), hits);
         }
     }
 }

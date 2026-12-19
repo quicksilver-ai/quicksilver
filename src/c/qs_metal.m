@@ -369,48 +369,6 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
     }
 }
 
-// Caller contract: `primary_queue` must remain live (not concurrently released) for the
-// duration of this call; after return, either queue may be released in any order.
-QS_HIDDEN void* qs_queue_create_sharing_residency(void* dev, void* primary_queue) {
-    if (dev == NULL) {
-        set_err("qs_queue_create_sharing_residency: null device");
-        return NULL;
-    }
-    @autoreleasepool {
-        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
-        id<MTLCommandQueue> q = [d newCommandQueueWithMaxCommandBufferCount:2048];
-        if (q == nil) q = [d newCommandQueue];
-        if (q == nil) {
-            set_err("newCommandQueue returned nil");
-            return NULL;
-        }
-        QsQueueState* st = (QsQueueState*)calloc(1, sizeof(QsQueueState));
-        if (st == NULL) {
-            set_err("qs_queue_create_sharing_residency: OOM");
-            return NULL;
-        }
-        st->queue = (void*)CFBridgingRetain(q);
-        st->rs = NULL;
-        if (primary_queue != NULL) {
-            if (@available(macOS 15, *)) {
-                QsQueueState* pst = (QsQueueState*)primary_queue;
-                if (pst->rs != NULL) {
-                    QsResidencyState* rs = pst->rs;
-                    pthread_mutex_lock(&rs->mu);
-                    if (rs->rset != NULL) {
-                        id<MTLResidencySet> r = (__bridge id<MTLResidencySet>)rs->rset;
-                        [q addResidencySet:r];
-                        atomic_fetch_add_explicit(&rs->refs, 1u, memory_order_acq_rel);
-                        st->rs = rs;
-                    }
-                    pthread_mutex_unlock(&rs->mu);
-                }
-            }
-        }
-        return (void*)st;
-    }
-}
-
 // Stores `dirty = 1` BEFORE `addAllocation:` under `rs->mu` so a concurrent lock-free
 // `dirty == 0` check in `qs_residency_commit_if_dirty` cannot miss an in-progress mutation.
 // Skips `@autoreleasepool` only when `QS_EAGER_V2=1` (matching `origin/main` when off).

@@ -22,7 +22,6 @@ pub const MIN_CLASS_BYTES: usize = @as(usize, 1) << MIN_CLASS_SHIFT;
 pub const MAX_POOLED_BYTES: usize = @as(usize, 1) << MAX_CLASS_SHIFT;
 pub const RESIDENCY_MAX_BYTES: usize = 768 * 1024 * 1024; // 768 MiB (keeps 18K prefill slabs resident)
 pub const HAZARD_FRESH_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap for barrier-avoidance fresh alloc
-pub const CROSS_STREAM_FRESH_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB cap for cross-stream fresh alloc; huge slabs reuse with GPU event fence
 pub const HAZARD_FRESH_MAX_BUCKET_LEN: usize = 8; // max pooled slabs/class before oldest-FIFO fallback
 pub const DEFAULT_MAX_POOL_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB (preserves 512K/1M prefill/decode slab reuse; evicted slabs purge immediately)
 pub const UNPOOLED_TRIM_FLOOR_BYTES: usize = 4 * 1024 * 1024 * 1024; // 4 GiB hot transient floor preserved when trimming for >1 GiB allocs
@@ -58,7 +57,7 @@ const DEFAULT_WARM_SPECS = [_]WarmSpecImpl{
     .{ .bytes = 32 * 1024 * 1024, .count = 2 },
     .{ .bytes = 64 * 1024 * 1024, .count = 2 },
 };
-pub const MAX_STREAMS: usize = 4;
+pub const MAX_STREAMS: usize = 1;
 pub const EpochVec = [MAX_STREAMS]u64;
 pub const ZERO_EPOCHS: EpochVec = @splat(0);
 
@@ -198,7 +197,6 @@ pub const SlabPool = struct {
     stream_submitted_epochs: [MAX_STREAMS]?*const std.atomic.Value(u64) = @splat(null),
     backpressure_wait_fn: ?BackpressureWaitFn = null,
     backpressure_wait_ctx: ?*anyopaque = null,
-    has_secondary_streams: bool = false,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     next_epoch: u64 = 0,
     cached_completed: EpochVec = ZERO_EPOCHS,
@@ -230,26 +228,6 @@ pub const SlabPool = struct {
             .max_pool_bytes = resolveDefaultMaxPoolBytes(),
             .pending_free = pending,
         };
-    }
-
-    /// Register a secondary stream's `Event` (non-owning) so cross-stream slab reuse and
-    /// deferred frees observe completion across all active GPU queues.
-    pub fn registerStreamEvent(self: *SlabPool, stream_id: u8, ev: device.Event) void {
-        if (stream_id == 0 or stream_id >= MAX_STREAMS) return;
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        self.stream_events[stream_id] = ev;
-        self.has_secondary_streams = true;
-    }
-
-    /// Unregister a secondary stream's `Event` after syncing and before releasing that `Event`.
-    pub fn unregisterStreamEvent(self: *SlabPool, stream_id: u8) void {
-        if (stream_id == 0 or stream_id >= MAX_STREAMS) return;
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        self.stream_events[stream_id] = null;
-        self.stream_submitted_epochs[stream_id] = null;
-        self.cached_completed[stream_id] = std.math.maxInt(u64);
     }
 
     /// Register an atomic submitted-epoch pointer for `stream_id` (`0..MAX_STREAMS-1`) so GPU
@@ -382,13 +360,6 @@ pub const SlabPool = struct {
         return true;
     }
 
-    inline fn otherStreamsCompleted(eps: EpochVec, completed: EpochVec, stream_id: u8) bool {
-        inline for (0..MAX_STREAMS) |k| {
-            if (k != stream_id and eps[k] > completed[k]) return false;
-        }
-        return true;
-    }
-
     inline fn uncompletedEpochs(eps: EpochVec, completed: EpochVec) EpochVec {
         var out = eps;
         inline for (0..MAX_STREAMS) |k| {
@@ -401,16 +372,6 @@ pub const SlabPool = struct {
         const hw0 = self.event.signaledValue();
         if (hw0 > self.cached_completed[0]) {
             self.cached_completed[0] = hw0;
-        }
-        if (self.has_secondary_streams) {
-            inline for (1..MAX_STREAMS) |k| {
-                if (self.stream_events[k]) |ev| {
-                    const hwk = ev.signaledValue();
-                    if (hwk > self.cached_completed[k]) {
-                        self.cached_completed[k] = hwk;
-                    }
-                }
-            }
         }
         return self.cached_completed;
     }
@@ -458,12 +419,12 @@ pub const SlabPool = struct {
             if (class_opt) |cidx| {
                 const bucket = &self.buckets[cidx];
                 if (same_serial_gpu_only) {
-                    // Barrier-aware FIFO reuse for GPU-only dispatches on `stream_id`.
+                    _ = stream_id;
+                    // Barrier-aware FIFO reuse for GPU-only dispatches on the primary stream.
                     if (bucket.items.len > 0) {
                         const has_avoid = (avoid_a.len > 0 or avoid_b.len > 0);
-                        const multi = self.has_secondary_streams;
 
-                        if (!has_avoid and !multi) {
+                        if (!has_avoid) {
                             const ent = bucket.orderedRemove(0);
                             self.live_pooled_bytes -= ent.capacity;
                             if (self.pending_free.items.len > 0) {
@@ -478,83 +439,32 @@ pub const SlabPool = struct {
                             };
                         }
 
-                        // Pass 1: find oldest (FIFO) non-avoided entry already completed on all other streams.
-                        var any_non_avoided_cross_busy = false;
+                        // Pass 1: find oldest (FIFO) non-avoided entry.
                         for (bucket.items, 0..) |ent, idx| {
-                            if (has_avoid and isAvoided(ent.buf.raw, avoid_a, avoid_b)) continue;
-                            if (!multi or otherStreamsCompleted(ent.retired_epochs, completed, stream_id)) {
-                                const picked = bucket.orderedRemove(idx);
-                                self.live_pooled_bytes -= picked.capacity;
-                                if (self.pending_free.items.len > 0) {
-                                    self.reapPendingLazyLocked(&refreshed, &completed, false);
-                                }
-                                return .{
-                                    .buf = picked.buf,
-                                    .class_idx = cidx,
-                                    .capacity = picked.capacity,
-                                    .from_pool = true,
-                                    .retired_epochs = uncompletedEpochs(picked.retired_epochs, completed),
-                                };
+                            if (isAvoided(ent.buf.raw, avoid_a, avoid_b)) continue;
+                            const picked = bucket.orderedRemove(idx);
+                            self.live_pooled_bytes -= picked.capacity;
+                            if (self.pending_free.items.len > 0) {
+                                self.reapPendingLazyLocked(&refreshed, &completed, false);
                             }
-                            any_non_avoided_cross_busy = true;
+                            return .{
+                                .buf = picked.buf,
+                                .class_idx = cidx,
+                                .capacity = picked.capacity,
+                                .from_pool = true,
+                                .retired_epochs = uncompletedEpochs(picked.retired_epochs, completed),
+                            };
                         }
 
-                        // Pass 2 (multi-stream only): refresh live events once before deciding to
-                        // allocate fresh or emit a cross-stream GPU wait fence.
-                        if (any_non_avoided_cross_busy and !refreshed) {
-                            completed = self.refreshCompletedLocked();
-                            refreshed = true;
-                            for (bucket.items, 0..) |ent, idx| {
-                                if (has_avoid and isAvoided(ent.buf.raw, avoid_a, avoid_b)) continue;
-                                if (otherStreamsCompleted(ent.retired_epochs, completed, stream_id)) {
-                                    const picked = bucket.orderedRemove(idx);
-                                    self.live_pooled_bytes -= picked.capacity;
-                                    if (self.pending_free.items.len > 0) {
-                                        self.reapCompletedLocked(completed);
-                                    }
-                                    return .{
-                                        .buf = picked.buf,
-                                        .class_idx = cidx,
-                                        .capacity = picked.capacity,
-                                        .from_pool = true,
-                                        .retired_epochs = uncompletedEpochs(picked.retired_epochs, completed),
-                                    };
-                                }
-                            }
-                        }
-
-                        // Pass 3: every ready entry is either avoided by the open concurrent encoder
-                        // or still in-flight on another stream.
+                        // Pass 2: every ready entry is avoided by the open concurrent encoder.
                         const class_bytes = CLASS_SIZES[cidx];
                         const has_headroom = self.live_pooled_bytes <= self.max_pool_bytes and
                             (self.max_pool_bytes - self.live_pooled_bytes) >= class_bytes;
-                        const fresh_cap = if (any_non_avoided_cross_busy)
-                            CROSS_STREAM_FRESH_MAX_BYTES
-                        else
-                            HAZARD_FRESH_MAX_BYTES;
-                        const alloc_fresh = class_bytes <= fresh_cap and
+                        const alloc_fresh = class_bytes <= HAZARD_FRESH_MAX_BYTES and
                             bucket.items.len < HAZARD_FRESH_MAX_BUCKET_LEN and
                             has_headroom;
                         if (!alloc_fresh) {
-                            // Prefer oldest non-avoided entry (carries exact cross-stream fence),
-                            // else oldest entry overall (preferring otherStreamsCompleted).
-                            var pick_idx: usize = 0;
-                            if (any_non_avoided_cross_busy) {
-                                for (bucket.items, 0..) |ent, idx| {
-                                    if (!has_avoid or !isAvoided(ent.buf.raw, avoid_a, avoid_b)) {
-                                        pick_idx = idx;
-                                        break;
-                                    }
-                                }
-                            } else if (multi) {
-                                for (bucket.items, 0..) |ent, idx| {
-                                    if (otherStreamsCompleted(ent.retired_epochs, completed, stream_id)) {
-                                        pick_idx = idx;
-                                        break;
-                                    }
-                                }
-                            }
-                            const fallback = bucket.orderedRemove(pick_idx);
+                            const fallback = bucket.orderedRemove(0);
                             self.live_pooled_bytes -= fallback.capacity;
                             if (self.pending_free.items.len > 0) {
                                 self.reapPendingLazyLocked(&refreshed, &completed, false);
@@ -710,20 +620,17 @@ pub const SlabPool = struct {
                                 }
                             } else {
                                 const has_avoid = (avoid_a.len > 0 or avoid_b.len > 0);
-                                const multi = self.has_secondary_streams;
                                 for (bucket.items, 0..) |ent, idx| {
                                     if (has_avoid and isAvoided(ent.buf.raw, avoid_a, avoid_b)) continue;
-                                    if (!multi or otherStreamsCompleted(ent.retired_epochs, completed, stream_id)) {
-                                        const picked = bucket.orderedRemove(idx);
-                                        self.live_pooled_bytes -= picked.capacity;
-                                        return .{
-                                            .buf = picked.buf,
-                                            .class_idx = cidx,
-                                            .capacity = picked.capacity,
-                                            .from_pool = true,
-                                            .retired_epochs = uncompletedEpochs(picked.retired_epochs, completed),
-                                        };
-                                    }
+                                    const picked = bucket.orderedRemove(idx);
+                                    self.live_pooled_bytes -= picked.capacity;
+                                    return .{
+                                        .buf = picked.buf,
+                                        .class_idx = cidx,
+                                        .capacity = picked.capacity,
+                                        .from_pool = true,
+                                        .retired_epochs = uncompletedEpochs(picked.retired_epochs, completed),
+                                    };
                                 }
                             }
                         }
