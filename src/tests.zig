@@ -6972,3 +6972,143 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
     widened.capabilities.dtypes.mask |= DTypeSet.only(.float16).mask;
     try std.testing.expectError(error.CapabilitiesExceedOpContract, Check.verifySpec(widened));
 }
+
+test "probeKernel selects dispatchable entries ahead of capability_only entries and falls back cleanly" {
+    const allocator = std.testing.allocator;
+    const kg_reg = qs.kernel_groups;
+
+    const metal_profile = testM5Profile();
+
+    const disp_caps: kg_reg.KernelCapabilities = .{
+        .dtypes = .{ .mask = (@as(u32, 1) << @intFromEnum(qs.DType.bfloat16)) | (@as(u32, 1) << @intFromEnum(qs.DType.float16)) },
+        .weight_formats_mask = 0x1,
+        .state_modes_mask = 0x1,
+        .math_orders_mask = 0x1,
+    };
+    const cap_only_caps: kg_reg.KernelCapabilities = .{
+        .dtypes = .{ .mask = (@as(u32, 1) << @intFromEnum(qs.DType.bfloat16)) },
+        .weight_formats_mask = 0x1,
+        .state_modes_mask = 0x1,
+        .math_orders_mask = 0x1,
+    };
+
+    const reg = try qs.ext.Registry.create(allocator);
+    defer {
+        reg.shutdown() catch {};
+        reg.deinit();
+    }
+
+    // Register a higher-priority, higher-tier capability_only entry (gpu_family=apple10, priority 500, v1.2)
+    // alongside a lower-priority, broader dispatchable entry (vendor=apple, priority 10, v1.0).
+    try reg.registerKernel(.{
+        .group_name = "plugin-llm-disp",
+        .op_id = "llm.rms_norm",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .entry = .{
+            .name = "dispatchable_low_prio",
+            .target = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+            },
+        },
+        .kind = .dispatchable,
+        .bundle = testMslBundle("qs_rms_norm_plugin", "kernel void qs_rms_norm_plugin() {}"),
+        .capabilities = disp_caps,
+    });
+    try reg.registerKernel(.{
+        .group_name = "builtin-llm-cap",
+        .op_id = "llm.rms_norm",
+        .contract_version = .{ .major = 1, .minor = 2 },
+        .backend = .metal,
+        .entry = .{
+            .name = "cap_only_high_prio",
+            .fallback = "dispatchable_low_prio",
+            .target = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+                .gpu_family = "apple10",
+            },
+        },
+        .kind = .capability_only,
+        .bundle = .{
+            .fn_name_z = "qs_rms_norm_bf16",
+            .math_mode = .precise,
+        },
+        .capabilities = cap_only_caps,
+    });
+
+    // Also register an op where the only dispatchable entry fails preflight (no Metal source/metallib)
+    // alongside an admissible capability_only entry.
+    try reg.registerKernel(.{
+        .group_name = "builtin-cast-cap",
+        .op_id = "llm.cast",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .entry = .{
+            .name = "cast_cap_only",
+            .target = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+            },
+        },
+        .kind = .capability_only,
+        .bundle = .{
+            .fn_name_z = "qs_cast_bf16",
+            .math_mode = .precise,
+        },
+        .capabilities = cap_only_caps,
+    });
+    try reg.registerKernel(.{
+        .group_name = "plugin-cast-bad-disp",
+        .op_id = "llm.cast",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .entry = .{
+            .name = "cast_bad_disp",
+            .fallback = "cast_cap_only",
+            .target = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+                .gpu_family = "apple10",
+            },
+        },
+        .kind = .dispatchable,
+        .bundle = .{
+            .fn_name_z = "qs_cast_cuda_only",
+            .cuda_source = "extern \"C\" __global__ void qs_cast_cuda_only() {}",
+            .math_mode = .precise,
+        },
+        .capabilities = disp_caps,
+    });
+    try reg.freeze();
+
+    // 1. When min_contract v1.0 admits both, probeKernel MUST pick the dispatchable entry
+    //    despite capability_only having higher target tier, higher priority, and higher minor version.
+    const res_disp = (try reg.probeKernel(&metal_profile, null, .{
+        .op_id = "llm.rms_norm",
+        .min_contract = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+    })) orelse return error.ExpectedDispatchableProbeHit;
+    try std.testing.expectEqual(@as(u16, 0), res_disp.contract_version.minor);
+    try std.testing.expectEqual(disp_caps.dtypes.mask, res_disp.capabilities.dtypes.mask);
+
+    // 2. When min_contract v1.2 excludes the dispatchable entry (v1.0 < v1.2),
+    //    probeKernel MUST fall back to the admissible capability_only entry.
+    const res_cap = (try reg.probeKernel(&metal_profile, null, .{
+        .op_id = "llm.rms_norm",
+        .min_contract = .{ .major = 1, .minor = 2 },
+        .backend = .metal,
+    })) orelse return error.ExpectedCapabilityFallbackHit;
+    try std.testing.expectEqual(@as(u16, 2), res_cap.contract_version.minor);
+    try std.testing.expectEqual(cap_only_caps.dtypes.mask, res_cap.capabilities.dtypes.mask);
+
+    // 3. When the dispatchable entry fails preflight for Metal, probeKernel MUST fall back
+    //    to the admissible capability_only entry.
+    const res_preflight_fb = (try reg.probeKernel(&metal_profile, null, .{
+        .op_id = "llm.cast",
+        .min_contract = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+    })) orelse return error.ExpectedPreflightFallbackHit;
+    try std.testing.expectEqual(cap_only_caps.dtypes.mask, res_preflight_fb.capabilities.dtypes.mask);
+}

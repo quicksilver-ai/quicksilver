@@ -613,9 +613,11 @@ const KernelState = struct {
             entries: []const OwnedKernelEntry,
             min_contract: kg_registry.ContractVersion,
             bk: backend.BackendKind,
+            want_kind: kg_registry.EntryKind,
 
             fn allowed(ctx: *@This(), idx: usize) bool {
                 const cand = &ctx.entries[idx];
+                if (cand.kind != ctx.want_kind) return false;
                 if (!cand.contract_version.isCompatibleWith(ctx.min_contract)) return false;
                 if (cand.kind == .dispatchable) {
                     cand.bundle.asBundle().preflight(ctx.bk) catch return false;
@@ -623,16 +625,29 @@ const KernelState = struct {
                 return true;
             }
         };
-        var fctx: FilterCtx = .{
+        var fctx_disp: FilterCtx = .{
             .entries = grp.entries.items,
             .min_contract = req.min_contract,
             .bk = req.backend,
+            .want_kind = .dispatchable,
+        };
+        var fctx_cap: FilterCtx = .{
+            .entries = grp.entries.items,
+            .min_contract = req.min_contract,
+            .bk = req.backend,
+            .want_kind = .capability_only,
         };
         const chosen_idx = dm.selectFiltered(
             sealed_set,
             dev_profile,
             explicit_endpoint,
-            &fctx,
+            &fctx_disp,
+            FilterCtx.allowed,
+        ) orelse dm.selectFiltered(
+            sealed_set,
+            dev_profile,
+            explicit_endpoint,
+            &fctx_cap,
             FilterCtx.allowed,
         ) orelse return null;
         const chosen = &grp.entries.items[chosen_idx];
