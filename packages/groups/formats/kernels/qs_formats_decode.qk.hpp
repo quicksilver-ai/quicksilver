@@ -20,10 +20,10 @@
 #define QS_FMT_LANE1_IDX() (qs_fmt_lane1)
 #else
 #define QS_FMT_GRID1_ATTRS
-#define QS_FMT_GRID1_IDX() ((qs_u32)(blockIdx.x * blockDim.x + threadIdx.x))
+#define QS_FMT_GRID1_IDX() (QS_BLOCK_IDX_X() * QS_BLOCK_DIM_X() + QS_THREAD_IDX_X())
 #define QS_FMT_TG1_LANE_ATTRS
-#define QS_FMT_TG1_IDX()   ((qs_u32)(blockIdx.x))
-#define QS_FMT_LANE1_IDX() ((qs_u32)(threadIdx.x & 31u))
+#define QS_FMT_TG1_IDX()   (QS_BLOCK_IDX_X())
+#define QS_FMT_LANE1_IDX() (QS_LANE_ID())
 #endif
 
 // Minimal ABI parameter blocks (zero dead fields).
