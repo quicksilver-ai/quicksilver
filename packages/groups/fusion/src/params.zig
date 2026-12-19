@@ -120,10 +120,13 @@ pub fn cppTypeForScalar(role: c.OperandRole) []const u8 {
     };
 }
 
-/// Derive the exact Zig host `extern struct` type from a `Root`'s declared scalar operands.
-pub fn HostParamsType(comptime root: tree.Root) type {
-    @setEvalBranchQuota(50_000);
-    const collected = comptime collectRootOperandsComptime(root);
+/// Derive the exact Zig host `extern struct` type from a `Root` or `CollectedOperands`.
+pub fn HostParamsType(comptime root_or_collected: anytype) type {
+    @setEvalBranchQuota(100_000);
+    const collected = comptime if (@TypeOf(root_or_collected) == CollectedOperands)
+        root_or_collected
+    else
+        collectRootOperandsComptime(root_or_collected);
     if (collected.scalar_count == 0) {
         return extern struct {
             qs__empty: u32,
@@ -165,14 +168,16 @@ pub fn deriveRootAbiLayout(comptime root: tree.Root, comptime backend: c.Backend
 }
 
 pub fn deriveRootAbiLayoutWithLimit(
-    comptime root: tree.Root,
+    comptime root_or_collected: anytype,
     comptime backend: c.BackendKind,
     comptime max_inline_bytes: usize,
 ) RootAbiLayout {
     comptime {
-        @setEvalBranchQuota(50_000);
-        const collected = collectRootOperandsComptime(root);
-        const P = HostParamsType(root);
+        @setEvalBranchQuota(100_000);
+        const is_collected = (@TypeOf(root_or_collected) == CollectedOperands);
+        const collected = if (is_collected) root_or_collected else collectRootOperandsComptime(root_or_collected);
+        const label = if (is_collected) "horizontal" else root_or_collected.id();
+        const P = HostParamsType(collected);
 
         if (@sizeOf(P) > max_inline_bytes) {
             @compileError("Root Params struct exceeds qs.types.MAX_INLINE_BYTES");
@@ -183,7 +188,7 @@ pub fn deriveRootAbiLayoutWithLimit(
         if (total_bindings > limit) {
             @compileError(std.fmt.comptimePrint(
                 "Root {s} requires {d} buffer bindings (including Params), exceeding {s} limit of {d}",
-                .{ root.id(), total_bindings, @tagName(backend), limit },
+                .{ label, total_bindings, @tagName(backend), limit },
             ));
         }
 
@@ -238,4 +243,66 @@ pub fn deriveRootAbiLayoutWithLimit(
             .has_scalars = collected.scalar_count > 0,
         };
     }
+}
+
+/// Collect deduplicated buffers (allowing shared read-only `buffer_ro` inputs across siblings)
+/// and shared/unique scalar operands across all branches of an X3 `Horizontal` composite.
+pub fn collectHorizontalOperandsComptime(comptime h: tree.Horizontal) CollectedOperands {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        var out: CollectedOperands = .{
+            .scalars = undefined,
+            .scalar_count = 0,
+            .buffers = undefined,
+            .buffer_count = 0,
+        };
+        for (h.branches) |br| {
+            const c_br = collectRootOperandsComptime(br.root);
+            for (c_br.scalars[0..c_br.scalar_count]) |op| {
+                var found = false;
+                for (out.scalars[0..out.scalar_count]) |prev| {
+                    if (std.mem.eql(u8, prev.name, op.name)) {
+                        if (prev.spec.role() != op.spec.role()) {
+                            @compileError("horizontal sibling scalar role mismatch: " ++ op.name);
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    if (out.scalar_count >= MAX_OPERANDS) @compileError("horizontal exceeded MAX_OPERANDS scalars");
+                    out.scalars[out.scalar_count] = op;
+                    out.scalar_count += 1;
+                }
+            }
+            for (c_br.buffers[0..c_br.buffer_count]) |op| {
+                var found = false;
+                for (out.buffers[0..out.buffer_count]) |prev| {
+                    if (std.mem.eql(u8, prev.name, op.name)) {
+                        if (prev.spec.role().isWritten() or op.spec.role().isWritten()) {
+                            @compileError("horizontal sibling branches cannot share writable buffer: " ++ op.name);
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    if (out.buffer_count >= MAX_OPERANDS) @compileError("horizontal exceeded MAX_OPERANDS buffers");
+                    out.buffers[out.buffer_count] = op;
+                    out.buffer_count += 1;
+                }
+            }
+        }
+        return out;
+    }
+}
+
+/// Derive the combined Zig host `extern struct` Params type for an X3 `Horizontal` composite.
+pub fn HorizontalHostParamsType(comptime h: tree.Horizontal) type {
+    return HostParamsType(comptime collectHorizontalOperandsComptime(h));
+}
+
+/// Compute exact combined Zig `Params` layout and deduplicated buffer bindings for an X3 `Horizontal` composite.
+pub fn deriveHorizontalAbiLayout(comptime h: tree.Horizontal, comptime backend: c.BackendKind) RootAbiLayout {
+    return deriveRootAbiLayoutWithLimit(comptime collectHorizontalOperandsComptime(h), backend, c.MAX_INLINE_BYTES);
 }

@@ -40,6 +40,18 @@ const ALL_DOMAINS: c.IndexDomainSet = .{
     .group = true,
     .tile = true,
     .flat_param = true,
+    .indexed_list = false,
+};
+
+const ALL_DOMAINS_WITH_INDEXED: c.IndexDomainSet = .{
+    .element = true,
+    .row = true,
+    .col = true,
+    .block = true,
+    .group = true,
+    .tile = true,
+    .flat_param = true,
+    .indexed_list = true,
 };
 
 const TILE_16x16x16 = [_]c.TileShape{.{ .m = 16, .n = 16, .k = 16 }};
@@ -3779,6 +3791,11 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_qwen4_moe02_router_topk_e256_k8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_att17_qsa_tail_commit_batch_d128_r4, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -3869,12 +3886,26 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_qwen4_moe02_router_topk_e256_k8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_att17_qsa_tail_commit_batch_d128_r4, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    // Class-B Fusion Extensions X1-X5 — portable across Metal, CUDA, HIP, RDNA4
+    .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x1_fwht256_quant_i8, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x2_gemv_row_prepass, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x2_gemv_row_prepass, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x3_tee_store, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x3_horizontal_sibling, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
 };
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
     return switch (graph) {
         .single => |r| r.id(),
         .two_stage => |ts| ts.id,
+        .horizontal => |h| h.id,
     };
 }
 
@@ -3991,3 +4022,607 @@ pub const Qwen4Moe15H4lS2Params = params.HostParamsType(graph_qwen4_moe15_h4l_s2
 pub const Qwen4Moe02RouterTopKParams = params.HostParamsType(graph_qwen4_moe02_router_topk_e256_k8.single);
 pub const Qwen4Moe02RouterTopKGateParams = params.HostParamsType(graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048.single);
 pub const Qwen4Att17QsaTailCommitBatchParams = params.HostParamsType(graph_qwen4_att17_qsa_tail_commit_batch_d128_r4.single);
+pub const X1Fwht256QuantI8Params = params.HostParamsType(graph_x1_fwht256_quant_i8.single);
+pub const X2GemvRowPrepassParams = params.HostParamsType(graph_x2_gemv_row_prepass.single);
+pub const X3TeeStoreParams = params.HostParamsType(graph_x3_tee_store.single);
+pub const X3HorizontalSiblingParams = params.HorizontalHostParamsType(graph_x3_horizontal_sibling.horizontal);
+pub const X4IndexedGatherScatterParams = params.HostParamsType(graph_x4_indexed_gather_scatter.single);
+pub const X5GroupedCombineParams = params.HostParamsType(graph_x5_grouped_combine.single);
+
+// ── Class-B Fusion Extensions X1-X5 Nodes & Graphs ───────────────
+
+const TILE_1x256x256 = [_]c.TileShape{.{ .m = 1, .n = 256, .k = 256 }};
+
+fn refX1Fwht256Block(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x1_fwht256_block_encoder");
+    if (ctx.values.len == 0 or (ctx.values.len % 256) != 0) return;
+    var blk_off: usize = 0;
+    while (blk_off < ctx.values.len) : (blk_off += 256) {
+        const slice = ctx.values[blk_off .. blk_off + 256];
+        var stride: usize = 1;
+        while (stride < 256) : (stride <<= 1) {
+            var i: usize = 0;
+            while (i < 256) : (i += stride * 2) {
+                var j: usize = 0;
+                while (j < stride) : (j += 1) {
+                    const a = slice[i + j];
+                    const b = slice[i + j + stride];
+                    slice[i + j] = a + b;
+                    slice[i + j + stride] = a - b;
+                }
+            }
+        }
+        for (slice) |*v| v.* *= 0.0625;
+    }
+}
+
+fn refX1QuantI8Store(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x1_quant_i8_block256_store");
+}
+
+fn refX2RmsInvPrepass(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x2_rms_inv_row_prepass");
+}
+
+fn refX3TeeStore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x3_bf16_tee_store");
+}
+
+fn refX4IndexedGather(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x4_indexed_gather_bf16");
+}
+
+fn refX4IndexedScatter(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x4_indexed_scatter_bf16");
+}
+
+fn refX5GroupedCombine(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("x5_grouped_weighted_combine_bf16");
+}
+
+pub const node_x1_bf16_block_loader: tree.KernelNode = tree.KernelNode.init(
+    "x1_bf16_block_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .block_1d,
+        .supported_tiles = &TILE_1x256x256,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Bf16ElemLoader",
+        .cpp_header = "fusion/smoke_bf16_hooks.qkh.hpp",
+    },
+    refBf16ElemLoader,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const node_x1_quant_i8_store: tree.KernelNode = tree.KernelNode.init(
+    "x1_quant_i8_block256_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .block_1d,
+        .supported_tiles = &TILE_1x256x256,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "block_scales", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+            .{ .name = "out_i8", .spec = .{ .buffer_rw = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .block } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 256,
+        .cpp_symbol = "QuantI8Block256Store",
+        .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+    },
+    refX1QuantI8Store,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const node_x1_fwht_scale: tree.KernelNode = tree.KernelNode.init(
+    "x1_fwht256_block_encoder",
+    .{
+        .role = .block_encoder,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .block_1d,
+        .supported_tiles = &TILE_1x256x256,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "fwht_scale", .spec = .scalar_f32, .required = true },
+        },
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 256,
+        .cpp_symbol = "Fwht256BlockEncoder",
+        .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+    },
+    refX1Fwht256Block,
+    ALL_BACKENDS,
+    null,
+    &node_x1_quant_i8_store,
+);
+
+/// X1: 256-element H256 FWHT block encoder + symmetric per-256-block int8 quantize store.
+pub const graph_x1_fwht256_quant_i8: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.init(
+            "x1_fwht256_quant_i8",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .block_1d,
+                .supported_tiles = &TILE_1x256x256,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "total_elems", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 256,
+                .cpp_symbol = "Block256MapCore",
+                .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            refMapCore,
+            ALL_BACKENDS,
+            .{
+                .in = &node_x1_bf16_block_loader,
+                .store = &node_x1_fwht_scale,
+            },
+            .{
+                .in = .{
+                    .accepted_granularity = .block_1d,
+                    .accepted_tiles = &TILE_1x256x256,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .block_1d,
+                    .accepted_tiles = &TILE_1x256x256,
+                    .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_I8 } },
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+pub const node_x2_rms_inv_prepass: tree.KernelNode = tree.KernelNode.init(
+    "x2_rms_inv_row_prepass",
+    .{
+        .role = .prepass_reduce,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "row_x", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "rms_eps", .spec = .scalar_f32, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = true,
+            .col_idx = false,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = true,
+            .warp_idx = true,
+            .row_len = true,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 16,
+        .cpp_symbol = "RmsInvRowPrepass",
+        .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+    },
+    refX2RmsInvPrepass,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+/// X2: GEMV with full-row `.act_prepass` RMSNorm inverse reduction slot.
+pub const graph_x2_gemv_row_prepass: tree.Graph = .{
+    .single = .{
+        .gemv = tree.GemvCore.init(
+            "x2_gemv_row_prepass",
+            GEMV_CORE_CONTRACT,
+            ROOT_OPERAND_CONSTRAINTS,
+            refGemv,
+            ALL_BACKENDS,
+            .{
+                .act_prepass = &node_x2_rms_inv_prepass,
+                .act = &node_rms_scale_prologue,
+                .weight = &node_bf16_weight_loader,
+                .k_fold = null,
+                .store = &node_store_bf16_elem,
+            },
+            GEMV_SLOT_CONTRACTS,
+        ),
+    },
+};
+
+pub const node_x3_bf16_tee_store: tree.KernelNode = tree.KernelNode.init(
+    "x3_bf16_tee_store",
+    .{
+        .role = .tee_store,
+        .in_arity = 1,
+        .out_arity = 2,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_primary", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "out_secondary", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Bf16TeeStore",
+        .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+    },
+    refX3TeeStore,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+const SMOKE_MAP_SLOT_CONTRACTS: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .element,
+        .accepted_tiles = &TILE_1x64x16,
+        .accepted_type_pairs = &.{ .{ .in = VT_BF16, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_F32 } },
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .element,
+        .accepted_tiles = &TILE_1x64x16,
+        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+        .supports_load_before_prologue = false,
+    },
+};
+
+/// X3 part 1: Multi-output TeeStore writing `out_primary` and `out_secondary` in 1 launch.
+pub const graph_x3_tee_store: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.init(
+            "x3_tee_store",
+            graph_smoke_map_identity.single.map.contract,
+            ROOT_OPERAND_CONSTRAINTS,
+            refMapCore,
+            ALL_BACKENDS,
+            .{
+                .in = &node_scale_f32_hook,
+                .store = &node_x3_bf16_tee_store,
+            },
+            SMOKE_MAP_SLOT_CONTRACTS,
+        ),
+    },
+};
+
+/// X3 part 2: Horizontal sibling fusion — TG 0 runs scaled map (`out_buf`), TG 1 runs
+/// dual-output TeeStore (`out_primary` + `out_secondary`), sharing read-only `x_in` in 1 launch.
+pub const graph_x3_horizontal_sibling: tree.Graph = .{
+    .horizontal = .{
+        .id = "x3_horizontal_sibling",
+        .branches = &.{
+            .{
+                .tg_offset = 0,
+                .tg_count = 1,
+                .root = .{
+                    .map = tree.MapCore.init(
+                        "x3_horiz_branch_scaled",
+                        graph_smoke_map_identity.single.map.contract,
+                        ROOT_OPERAND_CONSTRAINTS,
+                        refMapCore,
+                        ALL_BACKENDS,
+                        .{
+                            .in = &node_scale_f32_hook,
+                            .store = &node_store_bf16_elem,
+                        },
+                        SMOKE_MAP_SLOT_CONTRACTS,
+                    ),
+                },
+            },
+            .{
+                .tg_offset = 1,
+                .tg_count = 1,
+                .root = .{
+                    .map = tree.MapCore.init(
+                        "x3_horiz_branch_tee",
+                        graph_smoke_map_identity.single.map.contract,
+                        ROOT_OPERAND_CONSTRAINTS,
+                        refMapCore,
+                        ALL_BACKENDS,
+                        .{
+                            .in = &node_bf16_elem_loader,
+                            .store = &node_x3_bf16_tee_store,
+                        },
+                        SMOKE_MAP_SLOT_CONTRACTS,
+                    ),
+                },
+            },
+        },
+    },
+};
+
+pub const node_x4_indexed_gather: tree.KernelNode = tree.KernelNode.init(
+    "x4_indexed_gather_bf16",
+    .{
+        .role = .indexed_gather,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "src_table", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "gather_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "IndexedGatherBf16",
+        .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+    },
+    refX4IndexedGather,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+pub const node_x4_indexed_scatter: tree.KernelNode = tree.KernelNode.init(
+    "x4_indexed_scatter_bf16",
+    .{
+        .role = .indexed_scatter,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "scatter_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "dst_table", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "IndexedScatterBf16",
+        .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+    },
+    refX4IndexedScatter,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+/// X4: Indirect index-list gather loader + index-list scatter epilogue.
+pub const graph_x4_indexed_gather_scatter: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.init(
+            "x4_indexed_gather_scatter",
+            graph_smoke_map_identity.single.map.contract,
+            ROOT_OPERAND_CONSTRAINTS,
+            refMapCore,
+            ALL_BACKENDS,
+            .{
+                .in = &node_x4_indexed_gather,
+                .store = &node_x4_indexed_scatter,
+            },
+            .{
+                .in = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS_WITH_INDEXED, .max_buffers = 4 },
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS_WITH_INDEXED, .max_buffers = 4 },
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+pub const node_x5_grouped_combine: tree.KernelNode = tree.KernelNode.init(
+    "x5_grouped_weighted_combine_bf16",
+    .{
+        .role = .grouped_reduce,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "grouped_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "group_weights", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "out_combined", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "num_groups", .spec = .scalar_u32, .required = true },
+            .{ .name = "hidden_dim", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = true,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = true,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = true,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GroupedWeightedCombineBf16",
+        .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+    },
+    refX5GroupedCombine,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
+/// X5: Grouped-output weighted reduction epilogue (MoE top-k combine / 4-stream HC mean).
+pub const graph_x5_grouped_combine: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.init(
+            "x5_grouped_combine",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .element,
+                .supported_tiles = &TILE_1x64x16,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "total_elems", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "GroupedReduceMapCore",
+                .cpp_header = "fusion/x1_x5_extensions.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            refMapCore,
+            ALL_BACKENDS,
+            .{
+                .in = &node_bf16_elem_loader,
+                .store = &node_x5_grouped_combine,
+            },
+            .{
+                .in = SMOKE_MAP_SLOT_CONTRACTS.in,
+                .store = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};

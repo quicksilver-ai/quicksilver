@@ -172,6 +172,7 @@ test "fusion: core-to-slot TypePair compatibility checked independently for ever
         prepass_node.contract.cpp_symbol = "RmsPrepass";
         prepass_node.contract.role = .prepass_reduce;
         prepass_node.contract.granularity = .row_segment;
+        prepass_node.contract.needs_context.row_len = true;
         prepass_node.contract.operands = &.{};
         prepass_node.contract.type_pairs = &.{.{ .in = f16_vt, .out = f32_vt }};
         var g = graphs.graph_linear_rms_scale;
@@ -1233,7 +1234,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         }
     }
     try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
-    try std.testing.expectEqual(@as(usize, 3), dev_smoke);
+    try std.testing.expectEqual(@as(usize, 8), dev_smoke);
 
     var aot_qwen4: usize = 0;
     var aot_smoke: usize = 0;
@@ -1250,7 +1251,111 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         }
     }
     try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
-    try std.testing.expectEqual(@as(usize, 18), aot_smoke);
+    try std.testing.expectEqual(@as(usize, 30), aot_smoke);
+}
+
+test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizontal validation" {
+    // X1: block_encoder requires block_k == 256 and granularity == .block_1d.
+    var bad_x1 = graphs.node_x1_fwht_scale;
+    bad_x1.contract.block_k = 128;
+    const x1_store_slot = graphs.graph_x1_fwht256_quant_i8.single.map.slot_contracts.store;
+    const x1_err = tree.validateEdge("x1_test", .store, x1_store_slot, &bad_x1, .fast_lossless) orelse
+        return error.ExpectedX1Non256Refusal;
+    try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, x1_err.rule);
+
+    // X2: prepass_reduce requires needs_context.row_len == true.
+    var bad_x2 = graphs.node_x2_rms_inv_prepass;
+    bad_x2.contract.needs_context.row_len = false;
+    const x2_err = tree.validateEdge("x2_test", .act_prepass, graphs.GEMV_SLOT_CONTRACTS.act_prepass, &bad_x2, .fast_lossless) orelse
+        return error.ExpectedX2MissingRowLenRefusal;
+    try std.testing.expectEqual(tree.RuleId.rule4_context_availability, x2_err.rule);
+
+    // X3 TeeStore: out_arity == 1 or fewer than out_arity writable buffers must fail closed.
+    var bad_tee_arity = graphs.node_x3_bf16_tee_store;
+    bad_tee_arity.contract.out_arity = 1;
+    const tee_arity_err = tree.validateEdge("x3_test", .store, graphs.graph_x3_tee_store.single.map.slot_contracts.store, &bad_tee_arity, .fast_lossless) orelse
+        return error.ExpectedX3TeeArityRefusal;
+    try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, tee_arity_err.rule);
+
+    var bad_tee_bufs = graphs.node_x3_bf16_tee_store;
+    bad_tee_bufs.contract.out_arity = 3;
+    const tee_bufs_err = tree.validateEdge("x3_test", .store, graphs.graph_x3_tee_store.single.map.slot_contracts.store, &bad_tee_bufs, .fast_lossless) orelse
+        return error.ExpectedX3TeeBufferCountRefusal;
+    try std.testing.expectEqual(tree.RuleId.rule5_operands_and_bindings, tee_bufs_err.rule);
+
+    // X3 Horizontal: < 2 branches, overlapping TG partitions, duplicate branch IDs, and writable aliasing fail closed.
+    const single_br = [_]tree.HorizontalBranch{graphs.graph_x3_horizontal_sibling.horizontal.branches[0]};
+    const bad_h_len: tree.Graph = .{ .horizontal = .{ .id = "bad_h_len", .branches = &single_br } };
+    switch (tree.validateGraph(bad_h_len, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, f.rule),
+        .ok => return error.ExpectedHorizontalMinBranchRefusal,
+    }
+
+    var overlap_brs = [_]tree.HorizontalBranch{
+        graphs.graph_x3_horizontal_sibling.horizontal.branches[0],
+        graphs.graph_x3_horizontal_sibling.horizontal.branches[1],
+    };
+    overlap_brs[1].tg_offset = 0;
+    const bad_h_overlap: tree.Graph = .{ .horizontal = .{ .id = "bad_h_overlap", .branches = &overlap_brs } };
+    switch (tree.validateGraph(bad_h_overlap, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+        .ok => return error.ExpectedHorizontalOverlapRefusal,
+    }
+
+    var alias_brs = [_]tree.HorizontalBranch{
+        graphs.graph_x3_horizontal_sibling.horizontal.branches[0],
+        graphs.graph_x3_horizontal_sibling.horizontal.branches[0],
+    };
+    alias_brs[1].tg_offset = 1;
+    alias_brs[1].root.map.id = "x3_horiz_branch_alias";
+    const bad_h_alias: tree.Graph = .{ .horizontal = .{ .id = "bad_h_alias", .branches = &alias_brs } };
+    switch (tree.validateGraph(bad_h_alias, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule5_operands_and_bindings, f.rule),
+        .ok => return error.ExpectedHorizontalWritableAliasRefusal,
+    }
+
+    // X4: indexed_gather without .indexed_list operand fails closed; slot with indexed_list = false refuses it.
+    var bad_x4 = graphs.node_x4_indexed_gather;
+    bad_x4.contract.operands = graphs.node_x4_indexed_gather.contract.operands[0..1];
+    const x4_err = tree.validateEdge("x4_test", .map_in, graphs.graph_x4_indexed_gather_scatter.single.map.slot_contracts.in, &bad_x4, .fast_lossless) orelse
+        return error.ExpectedX4MissingIndexListRefusal;
+    try std.testing.expectEqual(tree.RuleId.rule5_operands_and_bindings, x4_err.rule);
+
+    const x4_slot_err = tree.validateEdge("x4_slot_deny", .map_in, graphs.graph_smoke_map_identity.single.map.slot_contracts.in, &graphs.node_x4_indexed_gather, .fast_lossless) orelse
+        return error.ExpectedX4DisallowedDomainRefusal;
+    try std.testing.expectEqual(tree.RuleId.rule5_operands_and_bindings, x4_slot_err.rule);
+
+    // X5: grouped_reduce without needs_context.group_idx or .group weight buffer fails closed.
+    var bad_x5_ctx = graphs.node_x5_grouped_combine;
+    bad_x5_ctx.contract.needs_context.group_idx = false;
+    const x5_ctx_err = tree.validateEdge("x5_test", .store, graphs.graph_x5_grouped_combine.single.map.slot_contracts.store, &bad_x5_ctx, .fast_lossless) orelse
+        return error.ExpectedX5MissingGroupIdxRefusal;
+    try std.testing.expectEqual(tree.RuleId.rule4_context_availability, x5_ctx_err.rule);
+
+    // X3 Horizontal deduplicates shared read-only `x_in` across siblings (4 buffers: x_in, out_buf, out_primary, out_secondary + 1 Params = 5).
+    const h_abi = comptime params.deriveHorizontalAbiLayout(graphs.graph_x3_horizontal_sibling.horizontal, .metal);
+    try std.testing.expectEqual(@as(usize, 4), h_abi.buffers.len);
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(graphs.X3HorizontalSiblingParams));
+
+    // X1 FWHT256 CPU reference is involutive (applying twice recovers original vector within FP32 tolerance).
+    var fwht_vals: [256]f32 = undefined;
+    for (0..256) |i| fwht_vals[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 128)) * 0.125;
+    const fwht_orig = fwht_vals;
+    var ctx: tree.CpuRefContext = .{
+        .trace = null,
+        .allocator = null,
+        .values = &fwht_vals,
+        .aux = &.{},
+        .weights = &.{},
+        .rows = 1,
+        .cols = 256,
+        .math_order = .fast_lossless,
+    };
+    try tree.runComposedCpuRef(graphs.graph_x1_fwht256_quant_i8, &ctx);
+    try tree.runComposedCpuRef(graphs.graph_x1_fwht256_quant_i8, &ctx);
+    for (0..256) |i| {
+        try std.testing.expectApproxEqAbs(fwht_orig[i], fwht_vals[i], 1e-4);
+    }
 }
 
 test "MapCore smem_bytes rejects unaligned or >32KiB threadgroup allocations" {

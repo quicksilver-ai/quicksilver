@@ -252,6 +252,12 @@ fn mathModeForGraphId(graph_id: []const u8) !fusion.contract.MathMode {
         switch (entry.graph) {
             .single => |r| if (std.mem.eql(u8, r.id(), graph_id)) return fusion.contract.pipelineMathMode(entry.math_order, entry.group),
             .two_stage => |ts| if (std.mem.eql(u8, ts.stage1.id(), graph_id) or std.mem.eql(u8, ts.stage2.id(), graph_id)) return fusion.contract.pipelineMathMode(entry.math_order, entry.group),
+            .horizontal => |h| {
+                if (std.mem.eql(u8, h.id, graph_id)) return fusion.contract.pipelineMathMode(entry.math_order, entry.group);
+                for (h.branches) |br| {
+                    if (std.mem.eql(u8, br.root.id(), graph_id)) return fusion.contract.pipelineMathMode(entry.math_order, entry.group);
+                }
+            },
         }
     }
     return error.UnknownDeviceSmokeGraph;
