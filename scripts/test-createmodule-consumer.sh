@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Verifies that an external Zig package consumer can depend on Quicksilver using
-# ONLY the files listed in build.zig.zon (.paths) and compile against both
-# `@import("quicksilver").createModule(...)` and `dep.module("quicksilver")`,
+# ONLY the files listed in build.zig.zon (.paths) and compile against
+# `dep.module("quicksilver")` (and that `createModule` has been removed),
 # reaching `devmatch` (which imports `qsyaml`), `quickgroup_llm`, and `qs_metal_c`.
 
 set -euo pipefail
@@ -72,22 +72,16 @@ const std = @import("std");
 const qs_build = @import("quicksilver");
 
 pub fn build(b: *std.Build) void {
+    comptime {
+        if (@hasDecl(qs_build, "createModule")) {
+            @compileError("createModule must be deleted; consumers use dep.module(\"quicksilver\")");
+        }
+    }
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const qs_dep = b.dependency("quicksilver", .{
         .target = target,
         .optimize = optimize,
-    });
-
-    const via_create = qs_build.createModule(b, qs_dep, target, optimize);
-    const exe_create = b.addExecutable(.{
-        .name = "consumer-create-module",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "quicksilver", .module = via_create }},
-        }),
     });
 
     const via_export = qs_dep.module("quicksilver");
@@ -101,8 +95,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    const step = b.step("check", "Compile both createModule and dep.module consumer targets");
-    step.dependOn(&exe_create.step);
+    const step = b.step("check", "Compile dep.module consumer target");
     step.dependOn(&exe_export.step);
     b.default_step = step;
 }
@@ -132,4 +125,4 @@ echo "=== Building consumer against .paths-filtered Quicksilver package ==="
     cd "$CONSUMER_DIR"
     zig build check --cache-dir "$TMP_DIR/zig-cache"
 )
-echo "PASS: createModule and dep.module(\"quicksilver\") both compile from build.zig.zon .paths"
+echo "PASS: dep.module(\"quicksilver\") compiles from build.zig.zon .paths (createModule absent)"
