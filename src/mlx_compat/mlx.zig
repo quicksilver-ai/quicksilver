@@ -10087,8 +10087,9 @@ pub fn mlx_addmm(res: *mlx_array, c: mlx_array, a: mlx_array, b: mlx_array, alph
 }
 
 /// Batch indices for gather_mm and gather_qmm, built as stock builds them (ops.cpp
-/// indices_or_default and the broadcast after it). `lhs` and `rhs` are contiguous u32 arrays
-/// of `count` elements in the row-major order of `shape`.
+/// indices_or_default and the broadcast after it). `lhs` and `rhs` are contiguous arrays of
+/// `count` elements in the row-major order of `shape`: int32 for signed input indices, so the
+/// kernel's qs_read_idx wraps negatives, and uint32 otherwise.
 const GatherIndices = struct {
     lhs: *ArrayBox,
     rhs: *ArrayBox,
@@ -10102,20 +10103,22 @@ const GatherIndices = struct {
     }
 };
 
-fn isIndexDType(dt: ext.DType) bool {
+fn gatherIndexDType(dt: ext.DType) ?ext.DType {
     return switch (dt) {
-        .uint8, .uint16, .uint32, .uint64, .int8, .int16, .int32, .int64 => true,
-        .bool_, .float16, .float32, .bfloat16 => false,
+        .uint8, .uint16, .uint32, .uint64 => .uint32,
+        .int8, .int16, .int32, .int64 => .int32,
+        .bool_, .float16, .float32, .bfloat16 => null,
     };
 }
 
-/// A given index array cast to u32, or arange(prod(batch)) reshaped to `batch` when absent.
+/// A given index array cast to int32 or uint32, or arange(prod(batch)) reshaped to `batch`
+/// when absent.
 fn gatherIndexOrDefault(given: ?*ArrayBox, batch: []const i32) ext.Error!*ArrayBox {
     if (given) |g| {
-        if (!isIndexDType(g.tensor.dtype)) return ext.Error.InvalidDType;
+        const dt = gatherIndexDType(g.tensor.dtype) orelse return ext.Error.InvalidDType;
         const gc = try ensureContiguousBox(g);
         defer gc.release();
-        return castBox(gc, .uint32);
+        return castBox(gc, dt);
     }
     var total: usize = 1;
     for (batch) |d| total = std.math.mul(usize, total, @intCast(d)) catch return ext.Error.InvalidShape;
@@ -10223,8 +10226,8 @@ pub fn mlx_gather_mm(
             .transpose_w = 0,
             .group_size = 0,
             .bits = 0,
-            .lhs_is_u32 = 1,
-            .rhs_is_u32 = 1,
+            .lhs_is_u32 = @intFromBool(gi.lhs.tensor.dtype == .uint32),
+            .rhs_is_u32 = @intFromBool(gi.rhs.tensor.dtype == .uint32),
         };
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, xt: ext.Tensor, wt: ext.Tensor, l_t: ext.Tensor, r_t: ext.Tensor, ot: ext.Tensor, p: QsGatherMmParams) ext.Error!void {
@@ -10330,8 +10333,8 @@ pub fn mlx_gather_qmm(
             .transpose_w = 1,
             .group_size = gs,
             .bits = b,
-            .lhs_is_u32 = 1,
-            .rhs_is_u32 = 1,
+            .lhs_is_u32 = @intFromBool(gi.lhs.tensor.dtype == .uint32),
+            .rhs_is_u32 = @intFromBool(gi.rhs.tensor.dtype == .uint32),
         };
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, l_t: ext.Tensor, r_t: ext.Tensor, ot: ext.Tensor, p: QsGatherMmParams) ext.Error!void {
