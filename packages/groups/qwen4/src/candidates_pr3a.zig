@@ -54,10 +54,10 @@ pub const FUS2_PR3A_OWNERSHIP = [_]Fus2Pr3aOwnershipEntry{
     .{ .row = "LIN-01", .shape_tag = "ple_kv_b256f_M16", .owner = .fused_dag },
     .{ .row = "LIN-01", .shape_tag = "mtp_fc_b256f_M1", .owner = .fused_dag },
     .{ .row = "LIN-01", .shape_tag = "mtp_fc_b256f_M2", .owner = .fused_dag },
-    // MOE-06: moeGemvStage1B256 (4 shapes: M1/M8/M32 + M16_wide >= 0.996x; M16_norm pending Block D)
+    // MOE-06: moeGemvStage1B256 (4 shapes: M1/M8/M32 .fused_dag >= 0.996x; M16 .bespoke per Block D, #601)
     .{ .row = "MOE-06", .shape_tag = "M1", .owner = .fused_dag },
     .{ .row = "MOE-06", .shape_tag = "M8", .owner = .fused_dag },
-    .{ .row = "MOE-06", .shape_tag = "M16", .owner = .fused_dag },
+    .{ .row = "MOE-06", .shape_tag = "M16", .owner = .bespoke },
     .{ .row = "MOE-06", .shape_tag = "M32", .owner = .fused_dag },
     // MOE-15: moeGroupedGemvHint4lB256 (4 shapes: s1 1.11-1.26x .fused_dag; s2 0.87-0.94x .bespoke tracked in #601)
     .{ .row = "MOE-15", .shape_tag = "s1_M4", .owner = .fused_dag },
