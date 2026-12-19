@@ -270,6 +270,15 @@ fn getGroupOpsLayoutPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const
     return cache.getOrCompileBundle(dev, bundle);
 }
 
+fn getGroupOpsNormReducePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const bundle: KernelBundle = .{
+        .fn_name_z = fn_name_z,
+        .msl_source = kg_ops.NORM_REDUCE_MSL,
+        .math_mode = .precise,
+    };
+    return cache.getOrCompileBundle(dev, bundle);
+}
+
 fn getFastOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
@@ -455,7 +464,7 @@ pub fn rmsNorm(
         .fn_name_z = fn_name,
         .cuda_source = CUDA_RMS_NORM,
         .math_mode = .precise,
-    }) else try getOpPso(dev, cache, fn_name);
+    }) else try getGroupOpsNormReducePso(dev, cache, fn_name);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(weight orelse x, 1);
@@ -2540,7 +2549,7 @@ pub fn rope(
         .float32 => "qs_rope_f32",
         else => return Error.InvalidDType,
     };
-    const pso = try getOpPso(dev, cache, fn_name);
+    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensor(out, 1);
@@ -2600,7 +2609,7 @@ pub fn ropeDynamic(
         .float32 => "qs_rope_dynamic_f32",
         else => return Error.InvalidDType,
     };
-    const pso = try getOpPso(dev, cache, fn_name);
+    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(offsets, 1);
@@ -2658,7 +2667,7 @@ pub fn reduceAxis(
     // `Sum<bfloat16_t>` + `multiply(sum, bf16(1/R))` for Mean) for 0-ULP parity on tapHidden/HC/etc.
     if (types.isMlxMathOrder() and src.dtype == .bfloat16 and dst.dtype == .bfloat16 and (op == .sum or op == .mean)) {
         if (inner > 1 or reduce_len <= 32) {
-            const pso = try getOpPso(dev, cache, "qs_reduce_axis_mlx_small_bf16");
+            const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_mlx_small_bf16");
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
@@ -2668,7 +2677,7 @@ pub fn reduceAxis(
             try enc.launchThreads(ticket, .{ inner, outer, 1 }, .{ tg_x, tg_y, 1 });
             return;
         }
-        const pso = try getOpPso(dev, cache, "qs_reduce_axis_mlx_row_bf16");
+        const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_mlx_row_bf16");
         try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(src, 0);
         try enc.setTensor(dst, 1);
@@ -2691,7 +2700,7 @@ pub fn reduceAxis(
     else
         return Error.InvalidDType;
 
-    const pso = try getOpPso(dev, cache, fn_name);
+    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
@@ -2744,7 +2753,7 @@ pub fn softmaxAxisPrecise(
         .op = 0,
     };
     if (types.isMlxMathOrder() and inner == 1 and src.dtype == dst.dtype and (src.dtype == .bfloat16 or src.dtype == .float32)) {
-        const pso_mlx = try getOpPso(
+        const pso_mlx = try getGroupOpsNormReducePso(
             dev,
             cache,
             if (src.dtype == .float32) "qs_softmax_mlx_precise_f32" else if (precise) "qs_softmax_mlx_precise_bf16" else "qs_softmax_mlx_bf16",
@@ -2772,7 +2781,7 @@ pub fn softmaxAxisPrecise(
     else
         return Error.InvalidDType;
 
-    const pso = try getOpPso(dev, cache, fn_name);
+    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);

@@ -5337,59 +5337,84 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
 
     // Compile strictly from raw prebuilt `.metallib` bytes (no `.msl_source`), dispatch, and check output.
     const bundle: qs.KernelBundle = .{
-        .fn_name_z = "qs_rms_norm_f32",
+        .fn_name_z = "qs_dense_sdpa_mlx_bf16",
         .metallib_binary = metallib,
         .math_mode = .fast,
     };
     var pipe = try ctx.dev.compileBundle(bundle);
     defer pipe.deinit();
 
-    const RmsNormParams = extern struct {
-        M: u32,
-        H: u32,
-        eps: f32,
-        has_weight: u32,
+    const SdpaParams = extern struct {
+        B: u32,
+        HQ: u32,
+        HKV: u32,
+        SQ: u32,
+        SK: u32,
+        D: u32,
+        causal_offset: u32,
+        is_causal: u32,
+        scale: f32,
+        n_splits: u32,
+        k_sb: u64,
+        k_sh: u64,
+        k_ss: u64,
+        v_sb: u64,
+        v_sh: u64,
+        v_ss: u64,
     };
     var arena = try ctx.createArena(1024 * 1024);
     defer arena.deinit();
 
-    const m_rows: usize = 2;
-    const h_cols: usize = 4;
-    const x = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(h_cols) }, .float32);
-    const w = try arena.allocTensor(&.{@intCast(h_cols)}, .float32);
-    const out = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(h_cols) }, .float32);
+    const q = try arena.allocTensor(&.{ 1, 1, 1, 4 }, .bfloat16);
+    const k = try arena.allocTensor(&.{ 1, 1, 1, 4 }, .bfloat16);
+    const v = try arena.allocTensor(&.{ 1, 1, 1, 4 }, .bfloat16);
+    const out = try arena.allocTensor(&.{ 1, 1, 1, 4 }, .bfloat16);
 
-    // Exact power-of-two RMS: row 0 = [2,2,2,2] (inv_rms = 0.5), row 1 = [-4,4,-4,4] (inv_rms = 0.25).
-    const x_s = x.hostSlice(f32).?;
-    @memcpy(x_s[0..4], &[_]f32{ 2.0, 2.0, 2.0, 2.0 });
-    @memcpy(x_s[4..8], &[_]f32{ -4.0, 4.0, -4.0, 4.0 });
-    const w_s = w.hostSlice(f32).?;
-    @memcpy(w_s[0..4], &[_]f32{ 2.0, 4.0, 0.5, -1.0 });
-    @memset(out.hostSlice(f32).?, -999.0);
+    // Single key (SK=1): softmax weight is exactly 1.0, so O == V bit-for-bit.
+    const q_s = q.hostSlice(u16).?;
+    const k_s = k.hostSlice(u16).?;
+    const v_s = v.hostSlice(u16).?;
+    const expected_bf16 = [_]u16{ 0x3f80, 0x4000, 0xc040, 0x3f00 }; // 1.0, 2.0, -3.0, 0.5
+    @memset(q_s, 0x3f80);
+    @memset(k_s, 0x3f80);
+    @memcpy(v_s, &expected_bf16);
+    @memset(out.hostSlice(u16).?, 0xdead);
 
-    const params: RmsNormParams = .{
-        .M = @intCast(m_rows),
-        .H = @intCast(h_cols),
-        .eps = 0.0,
-        .has_weight = 1,
+    const params: SdpaParams = .{
+        .B = 1,
+        .HQ = 1,
+        .HKV = 1,
+        .SQ = 1,
+        .SK = 1,
+        .D = 4,
+        .causal_offset = 0,
+        .is_causal = 0,
+        .scale = 1.0,
+        .n_splits = 1,
+        .k_sb = 4,
+        .k_sh = 4,
+        .k_ss = 4,
+        .v_sb = 4,
+        .v_sh = 4,
+        .v_ss = 4,
     };
 
     const tt = qs.op_contract.mintTestTicket();
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
     try enc.bindPipeline(tt, pipe);
-    try enc.setTensorReadOnly(x, 0);
-    try enc.setTensorReadOnly(w, 1);
-    try enc.setTensor(out, 2);
-    try enc.setValue(RmsNormParams, &params, 3);
-    try enc.launchThreadgroups(tt, .{ @intCast(m_rows), 1, 1 }, .{ 256, 1, 1 });
+    try enc.setTensorReadOnly(q, 0);
+    try enc.setTensorReadOnly(k, 1);
+    try enc.setTensorReadOnly(v, 2);
+    try enc.setTensor(out, 3);
+    try enc.setValue(SdpaParams, &params, 4);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
-    const expected = [_]f32{ 2.0, 4.0, 0.5, -1.0, -2.0, 4.0, -0.5, -1.0 };
-    const out_s = out.hostSlice(f32).?;
-    for (expected, 0..) |exp, i| {
-        try std.testing.expectEqual(@as(u32, @bitCast(exp)), @as(u32, @bitCast(out_s[i])));
+    const out_s = out.hostSlice(u16).?;
+    for (expected_bf16, 0..) |exp, i| {
+        try std.testing.expectEqual(exp, out_s[i]);
     }
 }
 
