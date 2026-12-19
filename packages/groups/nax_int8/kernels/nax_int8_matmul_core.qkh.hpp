@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// Portable Apple Metal 4.0 NAX MPP MatmulCore template for quickgroup-fusion.
-// Drives LIN-04 (gemmI8Block MODE 2 WROW=0/1, MODE2_PIPE double-buffered cooperative tensors,
-// SPLIT=1 & X7 TwoStage SPLIT>1) and MOE-11 (paired gate/up X10 + B256F X6 + SwiGLU/FWHT256/Quant X1)
-// from one single-source Zig `MatmulCore` graph with zero hand-written C++ traits.
+// Portable Apple Metal 4.0 NAX MPP INT8 MatmulCore template for quickgroup-nax-int8.
+// Drives LIN-02 (narrow M=1..32), LIN-03 (W8A16 bf16 x int8), LIN-04 (gemmI8Block MODE 2 WROW=0/1,
+// MODE2_PIPE double-buffered cooperative tensors, SPLIT=1 & X7 TwoStage SPLIT>1), and MOE-11
+// (paired gate/up X10 + B256F X6 + SwiGLU/FWHT256/Quant X1) via compile-time Binding slot policies
+// (`Binding::act_t`, `Binding::weight_t`, `Binding::k_fold_t`, `Binding::store_t`).
 // Requires `qs_kernel.h` to be concatenated/included before this unit.
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -68,8 +69,15 @@ struct NaxMatmulDispatch<false, false> {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace mpp::tensor_ops;
         typedef typename Binding::Tile T;
+        typedef typename Binding::act_t ActLoader;
+        typedef typename Binding::weight_t WeightLoader;
         typedef typename Binding::k_fold_t KFold;
         typedef typename qs_unwrap_store<typename Binding::store_t>::type Store;
+
+        QS_STATIC_ASSERT(ActLoader::is_direct_tensor && !ActLoader::uses_tgp_staging,
+                         "NaxMatmulDispatch<false, false> requires direct ActLoader");
+        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum >= 32u),
+                         "NaxMatmulDispatch<false, false> requires direct WeightLoader");
 
         constexpr qs_u32 BM = T::BM;
         constexpr qs_u32 BN = T::BN;
@@ -147,17 +155,10 @@ struct NaxMatmulDispatch<false, false> {
         const int NB = (CK > 0u) ? (int)((CK / SPLIT) / FG) : (int)((qs_u32)KL / FG);
         const int tid = (int)(QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID());
         const size_t kb0 = (SPLIT == 1u) ? 0ul : ((size_t)ks * (size_t)NB);
+        const size_t k_slice_off = (size_t)ks * (size_t)KL;
 
-        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
-            const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_x_q)) + (size_t)m0 * (size_t)K + (size_t)ks * (size_t)KL,
-            dextents<int32_t, 2>((int32_t)KL, (int32_t)rows),
-            array<int32_t, 2>({1, (int32_t)K})
-        );
-        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
-            const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_w_q)) + (size_t)n0 * (size_t)K + (size_t)ks * (size_t)KL,
-            dextents<int32_t, 2>((int32_t)KL, (int32_t)cols),
-            array<int32_t, 2>({1, (int32_t)K})
-        );
+        auto tA = ActLoader::make_tensor(b, m0, k_slice_off, rows, KL, K);
+        auto tB = WeightLoader::make_tensor(b, n0, k_slice_off, cols, KL, K);
 
         constexpr auto desc = matmul2d_descriptor((int)BM, (int)BN, (int)FG, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<desc, execution_simdgroups<(int)NSG>> op;
@@ -378,8 +379,15 @@ struct NaxMatmulDispatch<true, false> {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace mpp::tensor_ops;
         typedef typename Binding::Tile T;
+        typedef typename Binding::act_t ActLoader;
+        typedef typename Binding::weight_t WeightLoader;
         typedef typename Binding::k_fold_t KFold;
         typedef typename qs_unwrap_store<typename Binding::store_t>::type Store;
+
+        QS_STATIC_ASSERT(ActLoader::is_direct_tensor && !ActLoader::uses_tgp_staging,
+                         "NaxMatmulDispatch<true, false> requires direct ActLoader");
+        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum >= 32u),
+                         "NaxMatmulDispatch<true, false> requires direct WeightLoader");
 
         constexpr qs_u32 BM = T::BM;
         constexpr qs_u32 BN = T::BN;
@@ -410,21 +418,9 @@ struct NaxMatmulDispatch<true, false> {
         const int tile_rows = (M - m0 < (int)BM) ? (M - m0) : (int)BM;
         if (m0 >= M || n_base >= INTER || tile_rows <= 0) return;
 
-        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tX(
-            const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_x_q)) + (size_t)m0 * (size_t)K,
-            dextents<int32_t, 2>((int32_t)K, (int32_t)tile_rows),
-            array<int32_t, 2>({1, (int32_t)K})
-        );
-        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tWg(
-            const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_w_gu)) + (size_t)n_base * (size_t)K,
-            dextents<int32_t, 2>((int32_t)K, (int32_t)BN),
-            array<int32_t, 2>({1, (int32_t)K})
-        );
-        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tWu(
-            const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_w_gu)) + (size_t)(INTER + n_base) * (size_t)K,
-            dextents<int32_t, 2>((int32_t)K, (int32_t)BN),
-            array<int32_t, 2>({1, (int32_t)K})
-        );
+        auto tX = ActLoader::make_tensor(b, m0, (size_t)0, tile_rows, K, K);
+        auto tWg = WeightLoader::make_gate_tensor(b, n_base, (int)BN, K);
+        auto tWu = WeightLoader::make_up_tensor(b, INTER, n_base, (int)BN, K);
 
         constexpr auto desc_m = matmul2d_descriptor((int)BM, (int)BN, (int)FG, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<desc_m, execution_simdgroups<(int)NSG>> op_m;
@@ -529,14 +525,24 @@ struct NaxMatmulDispatch<false, true> {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace mpp::tensor_ops;
         typedef typename Binding::Tile T;
+        typedef typename Binding::act_t ActLoader;
+        typedef typename Binding::weight_t WeightLoader;
         typedef typename Binding::k_fold_t KFold;
+        typedef typename qs_unwrap_store<typename Binding::store_t>::type Store;
+
+        QS_STATIC_ASSERT(ActLoader::is_direct_tensor && !ActLoader::uses_tgp_staging,
+                         "NaxMatmulDispatch<false, true> requires direct ActLoader");
+        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum >= 32u),
+                         "NaxMatmulDispatch<false, true> requires direct WeightLoader");
 
         constexpr qs_u32 BN = T::BN;
         constexpr qs_u32 FG = T::FG;
+        constexpr qs_u32 STEPS = FG / 32u;
         constexpr qs_u32 NSG = T::NSG;
         constexpr qs_u32 CAP = (16u * BN) / 32u;
         constexpr qs_u32 TILE_ELEMS = 16u * BN;
-        QS_STATIC_ASSERT(T::BM == 16u && FG == 256u, "NaxMatmulDispatch<false, true> requires 16xBNx256");
+        QS_STATIC_ASSERT(T::BM == 16u && FG >= 32u && (FG % 32u) == 0u,
+                         "NaxMatmulDispatch<false, true> requires BM == 16 and FG a positive multiple of 32");
 
         const int M = (int)p.qs__op_m_dim;
         const int N = (int)p.qs__op_n_dim;
@@ -560,8 +566,7 @@ struct NaxMatmulDispatch<false, true> {
         const int xr1 = xr0 + 8;
         const bool live0 = xr0 < M;
         const bool live1 = xr1 < M;
-        const device int8_t* xq = reinterpret_cast<const device int8_t*>(b.qs__op_x_q);
-        const device int8_t* wq = reinterpret_cast<const device int8_t*>(b.qs__op_w_q);
+        const device int8_t* xq = ActLoader::data_ptr(b);
         const device int8_t* pa = xq + (size_t)(live0 ? xr0 : 0) * (size_t)K + fn;
         const device int8_t* pb = xq + (size_t)(live1 ? xr1 : 0) * (size_t)K + fn;
 
@@ -569,8 +574,7 @@ struct NaxMatmulDispatch<false, true> {
             16, (int)BN, 32, false, true, false,
             matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<mm_desc, metal::execution_simdgroup> mm;
-        using b_extents = extents<int, 32, (int)BN>;
-        using b_tensor = tensor<device int8_t, b_extents, tensor_inline>;
+        using b_tensor = decltype(WeightLoader::template make_fixed_tensor<32, (int)BN>(b, 0, (size_t)0, 1));
         auto ct_a = mm.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
         auto ct_c = mm.template get_destination_cooperative_tensor<
             metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, int>();
@@ -585,7 +589,7 @@ struct NaxMatmulDispatch<false, true> {
             if (((hm >> idx) & 1ul) != 0ul) ct_c[idx] = 0;
         }
 
-        const int nb = (int)((qs_u32)K >> 8u);
+        const int nb = (int)((qs_u32)K / FG);
         const int per = (int)(((qs_u32)nb + NSG - 1u) / NSG);
         const int g0 = (int)sg * per;
         const int g1 = (g0 + per < nb) ? (g0 + per) : nb;
@@ -595,8 +599,8 @@ struct NaxMatmulDispatch<false, true> {
         for (short idx = 0; idx < (short)CAP; ++idx) acc[idx] = 0.0f;
 
         for (int g = g0; g < g1; ++g) {
-            for (int st = 0; st < 8; ++st) {
-                const int k = g * 256 + st * 32;
+            for (int st = 0; st < (int)STEPS; ++st) {
+                const int k = g * (int)FG + st * 32;
                 const uint a_lo0 = live0 ? *reinterpret_cast<const device uint*>(pa + k) : 0u;
                 const uint a_hi0 = live0 ? *reinterpret_cast<const device uint*>(pa + k + 16) : 0u;
                 const uint a_lo1 = live1 ? *reinterpret_cast<const device uint*>(pb + k) : 0u;
@@ -612,7 +616,7 @@ struct NaxMatmulDispatch<false, true> {
                     ct_a[8 + c] = c_hi0[c];
                     ct_a[12 + c] = c_hi1[c];
                 }
-                b_tensor tB(const_cast<device int8_t*>(wq) + (size_t)n0 * (size_t)K + k, b_extents(), array<int, 2>{1, K});
+                auto tB = WeightLoader::template make_fixed_tensor<32, (int)BN>(b, n0, (size_t)k, K);
                 mm.run(ct_a, tB, ct_c);
             }
             if (all_held) {
@@ -659,36 +663,7 @@ struct NaxMatmulDispatch<false, true> {
             }
         }
 
-        const float qnan = as_type<float>(0x7fc00000u);
-        device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
-        if (over) {
-            for (short idx = 0; idx < short(ct_c.get_capacity()); ++idx) {
-                if (ct_c.is_valid_element(idx)) {
-                    const auto ids = ct_c.get_multidimensional_index(idx);
-                    if (m0 + (int)ids[1] < M && n0 + (int)ids[0] < N) {
-                        y_out[(size_t)(m0 + (int)ids[1]) * (size_t)N + (size_t)(n0 + (int)ids[0])] = bfloat(qnan);
-                    }
-                }
-            }
-        } else if (all_held) {
-#pragma clang loop unroll(full)
-            for (short idx = 0; idx < (short)CAP; ++idx) {
-                const auto ids = ct_c.get_multidimensional_index(idx);
-                if (m0 + (int)ids[1] < M && n0 + (int)ids[0] < N) {
-                    y_out[(size_t)(m0 + (int)ids[1]) * (size_t)N + (size_t)(n0 + (int)ids[0])] = bfloat(acc[idx]);
-                }
-            }
-        } else {
-#pragma clang loop unroll(full)
-            for (short idx = 0; idx < (short)CAP; ++idx) {
-                if (((hm >> idx) & 1ul) != 0ul) {
-                    const auto ids = ct_c.get_multidimensional_index(idx);
-                    if (m0 + (int)ids[1] < M && n0 + (int)ids[0] < N) {
-                        y_out[(size_t)(m0 + (int)ids[1]) * (size_t)N + (size_t)(n0 + (int)ids[0])] = bfloat(acc[idx]);
-                    }
-                }
-            }
-        }
+        Store::template store_tile<CAP>(ct_c, acc, hm, all_held, over, b, M, N, m0, n0);
 #else
         (void)b;
         (void)p;
@@ -731,7 +706,15 @@ struct NaxW8a16Core {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace mpp::tensor_ops;
         typedef typename Binding::Tile T;
+        typedef typename Binding::act_t ActLoader;
+        typedef typename Binding::weight_t WeightLoader;
         typedef typename Binding::k_fold_t KFold;
+        typedef typename qs_unwrap_store<typename Binding::store_t>::type Store;
+
+        QS_STATIC_ASSERT(ActLoader::is_direct_tensor && !ActLoader::uses_tgp_staging,
+                         "NaxW8a16Core requires direct ActLoader");
+        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum >= 32u),
+                         "NaxW8a16Core requires direct WeightLoader");
 
         constexpr qs_u32 BM_TILE = T::BM;
         constexpr qs_u32 CB_PER_TG = T::BN / 32u;
@@ -767,21 +750,14 @@ struct NaxW8a16Core {
         const int safe_col0 = (n_live > 0) ? col0 : 0;
         const int safe_n = (n_live > 0) ? n_live : 1;
 
-        const device bfloat* x_ptr = reinterpret_cast<const device bfloat*>(b.qs__op_x_rot);
-        tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA0(
-            const_cast<device bfloat*>(x_ptr) + (size_t)m0 * (size_t)K,
-            dextents<int32_t, 2>((int32_t)FG, (int32_t)m_tile),
-            array<int32_t, 2>({1, (int32_t)K})
-        );
-        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB0(
-            const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_w_q)) + (size_t)safe_col0 * (size_t)K,
-            dextents<int32_t, 2>((int32_t)FG, (int32_t)safe_n),
-            array<int32_t, 2>({1, (int32_t)K})
-        );
+        auto tA0 = ActLoader::make_tensor(b, m0, (size_t)0, m_tile, (int)FG, K);
+        auto tB0 = WeightLoader::make_tensor(b, safe_col0, (size_t)0, safe_n, (int)FG, K);
         auto ct_c = gemm_op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
 
         bool over = false;
         const ulong hm = qs_mpp_held_mask<(int)CAP>(ct_c, over);
+        const ulong full_mask = (CAP == 64u) ? ~0ul : ((1ul << CAP) - 1ul);
+        const bool all_held = (hm == full_mask);
 
         float acc[CAP];
 #pragma clang loop unroll(full)
@@ -794,17 +770,9 @@ struct NaxW8a16Core {
 
         if (n_live > 0) {
             for (int g = g0; g < g1; ++g) {
-                const int k_begin = g * (int)FG;
-                tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA(
-                    const_cast<device bfloat*>(x_ptr) + (size_t)m0 * (size_t)K + (size_t)k_begin,
-                    dextents<int32_t, 2>((int32_t)FG, (int32_t)m_tile),
-                    array<int32_t, 2>({1, (int32_t)K})
-                );
-                tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
-                    const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_w_q)) + (size_t)safe_col0 * (size_t)K + (size_t)k_begin,
-                    dextents<int32_t, 2>((int32_t)FG, (int32_t)safe_n),
-                    array<int32_t, 2>({1, (int32_t)K})
-                );
+                const size_t k_begin = (size_t)g * (size_t)FG;
+                auto tA = ActLoader::make_tensor(b, m0, k_begin, m_tile, (int)FG, K);
+                auto tB = WeightLoader::make_tensor(b, safe_col0, k_begin, safe_n, (int)FG, K);
                 gemm_op.run(tA, tB, ct_c);
 #pragma clang loop unroll(full)
                 for (short i = 0; i < (short)CAP; ++i) {
@@ -841,32 +809,7 @@ struct NaxW8a16Core {
             }
         }
 
-        device bfloat* y_ptr = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
-        if (over) {
-            const bfloat qnan = bfloat(as_type<float>(0x7fc00000u));
-            for (ushort i = 0, cap = ushort(ct_c.get_capacity()); i < cap; ++i) {
-                if (ct_c.is_valid_element(i)) {
-                    const auto ids = ct_c.get_multidimensional_index(i);
-                    const int r = (int)ids[1];
-                    const int c_col = (int)ids[0];
-                    if (r < m_tile && col0 + c_col < N) {
-                        y_ptr[(size_t)(m0 + r) * (size_t)N + (size_t)(col0 + c_col)] = qnan;
-                    }
-                }
-            }
-        } else {
-#pragma clang loop unroll(full)
-            for (short i = 0; i < (short)CAP; ++i) {
-                if (((hm >> i) & 1ul) != 0ul) {
-                    const auto ids = ct_c.get_multidimensional_index(i);
-                    const int r = (int)ids[1];
-                    const int c_col = (int)ids[0];
-                    if (r < m_tile && col0 + c_col < N) {
-                        y_ptr[(size_t)(m0 + r) * (size_t)N + (size_t)(col0 + c_col)] = bfloat(acc[i]);
-                    }
-                }
-            }
-        }
+        Store::template store_tile<CAP>(ct_c, acc, hm, all_held, over, b, M, N, m0, col0);
 #else
         (void)b;
         (void)p;
