@@ -98,9 +98,12 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
         }
     }
 
-    // 127 live kernels moved (2 dead softmax kernels deleted from legacy qs_elem_ops.metal).
-    try std.testing.expectEqual(@as(usize, 127), total_entries);
+    // 124 live kernels moved (5 dead/unreachable kernels deleted from legacy qs_elem_ops.metal).
+    try std.testing.expectEqual(@as(usize, 124), total_entries);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_i32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_nonexistent_elem_kernel") == null);
 }
