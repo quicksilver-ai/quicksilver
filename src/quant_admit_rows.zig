@@ -107,6 +107,7 @@ const rows = [_]Row{
     .{ .id = "D-stock scales x out dtype against stock's bytes", .func = dequantizeAgainstStock },
     .{ .id = "D-stock A6 f32 scales 1.005 to bf16", .func = dequantizeA6 },
     .{ .id = "D-stock A9 f16 fused", .func = dequantizeA9 },
+    .{ .id = "D-stock f16 rounds once (deepseek-38 cases 1 and 2)", .func = dequantizeF16RoundsOnce },
     c("D-ok b2", .{ .op = .dequantize, .bits = 2, .want = .bfloat16 }),
     c("D-ok b3", .{ .op = .dequantize, .bits = 3, .want = .bfloat16 }),
     c("D-ok b4", .{ .op = .dequantize, .bits = 4, .want = .bfloat16 }),
@@ -813,6 +814,28 @@ fn dequantizeA9(s: m.mlx_stream) !void {
     var out = m.mlx_array_new();
     if (m.mlx_dequantize(&out, words8(3), newArray(.float16, &.{ 4, 1 }, &.{1.0009765625}), newArray(.float16, &.{ 4, 1 }, &.{-3}), m.mlx_optional_int.some(32), m.mlx_optional_int.some(8), "affine", m.mlx_array_new(), m.mlx_optional_dtype.none(), s) != 0) return fail("A9 refused", .{});
     try expectStock("A9", out, .float16, 0xee57e6802d980f83);
+}
+
+/// f16 scales and biases compute in half and round once, as stock's affine_dequantize with
+/// T = half does. Computing in f32 and then rounding to f16 lands on a midpoint in both cases:
+/// case 1 (s 0x0421, q 31, b 0x3bff) gives 1.001953125 instead of 1.0009765625, and case 2
+/// (s 16.03125, q 40, b 2^-24) gives 641.0 instead of 641.5.
+fn dequantizeF16RoundsOnce(s: m.mlx_stream) !void {
+    const Dr = struct { q: u32, s: f64, b: f64, fnv_f16: u64, fnv_f32: u64 };
+    const cases = [_]Dr{
+        .{ .q = 31, .s = 1057.0 / 16777216.0, .b = 2047.0 / 2048.0, .fnv_f16 = 0x63e10c45bfa08783, .fnv_f32 = 0x6c15192ea22d9783 },
+        .{ .q = 40, .s = 16.03125, .b = 1.0 / 16777216.0, .fnv_f16 = 0xce769307d9d2fb83, .fnv_f32 = 0x2714936f01fbcb83 },
+    };
+    for (cases, 1..) |cs, n| {
+        for ([_]?m.mlx_dtype{ null, .float32 }) |out_dt| {
+            var out = m.mlx_array_new();
+            const dt = if (out_dt) |d| m.mlx_optional_dtype.some(d) else m.mlx_optional_dtype.none();
+            if (m.mlx_dequantize(&out, words8(cs.q), newArray(.float16, &.{ 4, 1 }, &.{cs.s}), newArray(.float16, &.{ 4, 1 }, &.{cs.b}), m.mlx_optional_int.some(32), m.mlx_optional_int.some(8), "affine", m.mlx_array_new(), dt, s) != 0) return fail("case {d} refused", .{n});
+            var buf: [48]u8 = undefined;
+            const id = std.fmt.bufPrint(&buf, "f16 case {d} to {t}", .{ n, out_dt orelse .float16 }) catch "case";
+            try expectStock(id, out, out_dt orelse .float16, if (out_dt == null) cs.fnv_f16 else cs.fnv_f32);
+        }
+    }
 }
 
 /// Map A1/A2: quantize w [4, 64] (gs 64, 4 bits) of each float dtype. Stock computes in f32 and

@@ -1328,6 +1328,26 @@ kernel void qs_dequantize_affine_f32(
     out[size_t(r) * size_t(p.K) + size_t(k)] = float(q) * scales[sb_off] + biases[sb_off];
 }
 
+// Stock's affine_dequantize with T = half: q * scale + bias, fused, rounded once to half.
+kernel void qs_dequantize_affine_f16(
+    const device uint* w_q     [[buffer(0)]],
+    const device half* scales  [[buffer(1)]],
+    const device half* biases  [[buffer(2)]],
+    device half* out           [[buffer(3)]],
+    constant QsQuantParams& p  [[buffer(4)]],
+    uint2 gid                  [[thread_position_in_grid]]) {
+    const uint k = gid.x;
+    const uint r = gid.y;
+    if (r >= p.rows || k >= p.K) return;
+    const uint words_per_row = (p.K * p.bits) >> 5;
+    const uint ng = p.K / p.group_size;
+    const uint g = k / p.group_size;
+    const uint mask = (1u << p.bits) - 1u;
+    const uint q = qs_unpack_affine_bits(w_q + size_t(r) * size_t(words_per_row), k, p.bits, mask);
+    const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
+    out[size_t(r) * size_t(p.K) + size_t(k)] = metal::fma(half(q), scales[sb_off], biases[sb_off]);
+}
+
 // ---------------------------------------------------------------------------
 // Threefry2x32-20. The two halves of a buffer share the same counter pair.
 constant uint qs_rotations[8]={13,15,26,6,17,29,16,24};
