@@ -2007,4 +2007,94 @@ test "OA-V1, OA-V1-W, OA-V2: validate* camel_prefix semantics and witness constr
         defer r_bad.deinit(a);
         try expectSingleFinding(&r_bad, "OA-V2", 1, 8, "badOp");
     }
+
+    // 4. Live OA-V1-TU row confines mintUnmigratedOpTicket to its per-decl allowlist,
+    //    enforces exact mint count, and reports ZC-STALE when an allowed decl stops minting.
+    {
+        var oa_tu: ?zc.Row = null;
+        for (zc.table.rows) |row| {
+            if (std.mem.eql(u8, row.id, "OA-V1-TU")) {
+                oa_tu = row;
+                break;
+            }
+        }
+        try std.testing.expect(oa_tu != null);
+        try std.testing.expectEqual(@as(usize, 1), oa_tu.?.owners.len);
+        try std.testing.expectEqualStrings("src/op_contract/root.zig", oa_tu.?.owners[0].path);
+        try std.testing.expect(!oa_tu.?.include_tests);
+
+        const tu_allow = [_]zc.Allow{.{
+            .site = .{ .path = "src/ops.zig", .decl = "rmsNorm" },
+            .name = "mintUnmigratedOpTicket",
+            .count = 1,
+            .reason = "test allow",
+            .remover = "op-args PR 5",
+        }};
+        var row_tu = oa_tu.?;
+        row_tu.allow = &tu_allow;
+        const single_tu = [_]zc.Row{row_tu};
+
+        // 4a. Allowed decl minting once passes cleanly.
+        {
+            const ok_src = "pub fn rmsNorm() void { _ = oc.mintUnmigratedOpTicket(); }\n";
+            var st = try zc.rules.RunState.init(a, &single_tu, NO_ALLOW);
+            defer st.deinit(a);
+            var r: zc.Report = .{};
+            defer r.deinit(a);
+            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tu, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "src/ops.zig", ok_src, &single_tu, NO_ALLOW, &st, &r);
+            try st.finalize(a, &single_tu, NO_ALLOW, &r);
+            try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+        }
+
+        // 4b. Mint in a decl NOT on the allowlist gives an OA-V1-TU finding.
+        {
+            const unlisted_src =
+                \\pub fn rmsNorm() void { _ = oc.mintUnmigratedOpTicket(); }
+                \\pub fn unlistedOp() void { _ = oc.mintUnmigratedOpTicket(); }
+                \\
+            ;
+            var st = try zc.rules.RunState.init(a, &single_tu, NO_ALLOW);
+            defer st.deinit(a);
+            var r: zc.Report = .{};
+            defer r.deinit(a);
+            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tu, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "src/ops.zig", unlisted_src, &single_tu, NO_ALLOW, &st, &r);
+            try st.finalize(a, &single_tu, NO_ALLOW, &r);
+            try expectSingleFinding(&r, "OA-V1-TU", 2, 35, "unlistedOp");
+        }
+
+        // 4c. Mint in an allowed decl used twice with count = 1 gives an OA-V1-TU finding.
+        {
+            const twice_src =
+                \\pub fn rmsNorm() void {
+                \\    _ = oc.mintUnmigratedOpTicket();
+                \\    _ = oc.mintUnmigratedOpTicket();
+                \\}
+                \\
+            ;
+            var st = try zc.rules.RunState.init(a, &single_tu, NO_ALLOW);
+            defer st.deinit(a);
+            var r: zc.Report = .{};
+            defer r.deinit(a);
+            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tu, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "src/ops.zig", twice_src, &single_tu, NO_ALLOW, &st, &r);
+            try st.finalize(a, &single_tu, NO_ALLOW, &r);
+            try expectSingleFinding(&r, "OA-V1-TU", 3, 12, "rmsNorm");
+        }
+
+        // 4d. Allow entry whose decl no longer mints gives ZC-STALE.
+        {
+            const stale_src = "pub fn rmsNorm() void {}\n";
+            var st = try zc.rules.RunState.init(a, &single_tu, NO_ALLOW);
+            defer st.deinit(a);
+            var r: zc.Report = .{};
+            defer r.deinit(a);
+            try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub const ok = 1;\n", &single_tu, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "src/ops.zig", stale_src, &single_tu, NO_ALLOW, &st, &r);
+            try st.finalize(a, &single_tu, NO_ALLOW, &r);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("ZC-STALE", r.findings.items[0].row_id);
+        }
+    }
 }

@@ -182,10 +182,16 @@ fn validateBf16AttnTensors(q: Tensor, k: Tensor, v: Tensor, o: Tensor) Error!Val
     };
 }
 
-fn fullSdpaMlxNaxImpl(
+const PreparedFullSdpaNax = struct {
+    pso: Pipeline,
+    params: QsMlxAttnParams,
+    grid: [3]u32,
+    tg: [3]u32,
+};
+
+fn prepareFullSdpaNax(
     dev: Device,
     cache: *PipelineCache,
-    enc: *Encoder,
     dims: ValidatedAttnDims,
     q: Tensor,
     k: Tensor,
@@ -194,7 +200,7 @@ fn fullSdpaMlxNaxImpl(
     scale: f32,
     is_causal: bool,
     ql_off: i32,
-) Error!void {
+) Error!PreparedFullSdpaNax {
     const bq: u32 = 64;
     const bk: u32 = 32;
     const nq: u32 = ceilDiv(dims.SQ, bq);
@@ -242,13 +248,12 @@ fn fullSdpaMlxNaxImpl(
     const wn: u32 = if (dims.D == 256) 2 else 1;
 
     const pso = try getPso(dev, cache, fn_name_z);
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(q, 0);
-    try enc.setTensorReadOnly(k, 1);
-    try enc.setTensorReadOnly(v, 2);
-    try enc.setTensor(o, 3);
-    try enc.setValue(QsMlxAttnParams, &params, 4);
-    try enc.dispatchThreadgroups(.{ nq, dims.HQ, dims.B }, .{ 32, wm, wn });
+    return .{
+        .pso = pso,
+        .params = params,
+        .grid = .{ nq, dims.HQ, dims.B },
+        .tg = .{ 32, wm, wn },
+    };
 }
 
 pub const FullSdpaNaxArg = enum(u8) {
@@ -403,7 +408,15 @@ fn dispatchFullSdpaNaxMetal(
         .SK = val.dims.SK,
         .D = val.dims.D,
     };
-    return fullSdpaMlxNaxImpl(dev, cache, enc, dims, q, k, v, o, scale, is_causal, val.dims.ql_off);
+    const prep = try prepareFullSdpaNax(dev, cache, dims, q, k, v, o, scale, is_causal, val.dims.ql_off);
+    const t = val.ticket();
+    try enc.bindPipeline(t, prep.pso);
+    try enc.setTensorReadOnly(q, 0);
+    try enc.setTensorReadOnly(k, 1);
+    try enc.setTensorReadOnly(v, 2);
+    try enc.setTensor(o, 3);
+    try enc.setValue(QsMlxAttnParams, &prep.params, 4);
+    try enc.launchThreadgroups(t, prep.grid, prep.tg);
 }
 
 /// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64)
@@ -452,7 +465,15 @@ pub fn fullSdpaMlxNax(
     if (dims.B == 0 or dims.HQ == 0 or dims.SQ == 0 or dims.SK == 0) return;
     const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
     const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
-    return fullSdpaMlxNaxImpl(dev, cache, enc, dims, q, k, v, o, scale, is_causal, sk_i32 - sq_i32);
+    const prep = try prepareFullSdpaNax(dev, cache, dims, q, k, v, o, scale, is_causal, sk_i32 - sq_i32);
+    const t = op_contract.mintUnmigratedOpTicket();
+    try enc.bindPipeline(t, prep.pso);
+    try enc.setTensorReadOnly(q, 0);
+    try enc.setTensorReadOnly(k, 1);
+    try enc.setTensorReadOnly(v, 2);
+    try enc.setTensor(o, 3);
+    try enc.setValue(QsMlxAttnParams, &prep.params, 4);
+    try enc.launchThreadgroups(t, prep.grid, prep.tg);
 }
 
 /// Split-KV NAX Attention (`attention_split_nax` + `sdpa_split_reduce` for D=64, D=128, D=256).
@@ -546,8 +567,9 @@ pub fn splitSdpaMlxNax(
     };
     const wn: u32 = if (dims.D == 256) 2 else 1;
 
+    const t = op_contract.mintUnmigratedOpTicket();
     const pso1 = try getPso(dev, cache, split_fn_z);
-    enc.setPipeline(pso1);
+    try enc.bindPipeline(t, pso1);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v, 2);
@@ -556,7 +578,7 @@ pub fn splitSdpaMlxNax(
     try enc.setTensor(maxs, 5);
     try enc.setValue(QsMlxAttnParams, &params, 6);
     const grid_x = std.math.mul(u32, sb.blocks, row_groups) catch return Error.InvalidShape;
-    try enc.dispatchThreadgroups(.{ grid_x, dims.HKV, dims.B }, .{ 32, wn, 1 });
+    try enc.launchThreadgroups(t, .{ grid_x, dims.HKV, dims.B }, .{ 32, wn, 1 });
 
     // During ReplayGraph capture (`enc.recorder != null`), `replay.zig` tracks buffer-level RAW
     // dependencies on `partials`, `sums`, and `maxs` (written by pass 1, read by pass 2) and
@@ -568,11 +590,11 @@ pub fn splitSdpaMlxNax(
         .out_strides = .{ o.strides[0], o.strides[1], o.strides[2] },
     };
     const pso2 = try getPso(dev, cache, reduce_fn_z);
-    enc.setPipeline(pso2);
+    try enc.bindPipeline(t, pso2);
     try enc.setTensorReadOnly(partials, 0);
     try enc.setTensorReadOnly(sums, 1);
     try enc.setTensorReadOnly(maxs, 2);
     try enc.setTensor(o, 3);
     try enc.setValue(QsMlxSplitReduceParams, &rparams, 4);
-    try enc.dispatchThreadgroups(.{ dims.SQ, dims.HQ, dims.B }, .{ 32, 1, 1 });
+    try enc.launchThreadgroups(t, .{ dims.SQ, dims.HQ, dims.B }, .{ 32, 1, 1 });
 }

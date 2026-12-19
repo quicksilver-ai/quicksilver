@@ -2,6 +2,7 @@
 //! Dispatches through `KernelBundle` (Apple Metal `qs_ops.metal` today; pluggable CUDA/HIP/RDNA 4).
 
 const std = @import("std");
+const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -280,6 +281,7 @@ pub fn embedTakeTile(
     out: Tensor,
     tile_copies: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (table.ndim != 2 or tile_copies == 0) return Error.InvalidShape;
     if (ids.dtype != .int32 or out.dtype != table.dtype) return Error.InvalidDType;
     const V: u32 = std.math.cast(u32, table.shape[0]) orelse return Error.InvalidShape;
@@ -300,22 +302,22 @@ pub fn embedTakeTile(
                 return takeAxisVec16Bf16(dev, cache, enc, table, ids, out);
             }
             const pso = try getOpPso(dev, cache, "qs_embed_take_bf16");
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(table, 0);
             try enc.setTensorReadOnly(ids, 1);
             try enc.setTensor(out, 2);
             try enc.setValue(QsEmbedParams, &params, 3);
             const h_vecs = ceilDiv(H, 8);
-            try enc.dispatchThreads(.{ h_vecs, M, 1 }, .{ @min(h_vecs, 256), 1, 1 });
+            try enc.launchThreads(ticket, .{ h_vecs, M, 1 }, .{ @min(h_vecs, 256), 1, 1 });
         },
         .float32 => {
             const pso = try getOpPso(dev, cache, "qs_embed_take_f32");
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(table, 0);
             try enc.setTensorReadOnly(ids, 1);
             try enc.setTensor(out, 2);
             try enc.setValue(QsEmbedParams, &params, 3);
-            try enc.dispatchThreads(.{ H, M, 1 }, .{ @min(H, 256), 1, 1 });
+            try enc.launchThreads(ticket, .{ H, M, 1 }, .{ @min(H, 256), 1, 1 });
         },
         else => return Error.InvalidDType,
     }
@@ -332,6 +334,7 @@ pub fn takeAxisVec16Bf16(
     ids: Tensor,
     out: Tensor,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (table.ndim < 2) return Error.InvalidShape;
     if (table.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
     if (ids.dtype != .int32 and ids.dtype != .uint32) return Error.InvalidDType;
@@ -358,14 +361,14 @@ pub fn takeAxisVec16Bf16(
         .idx_is_u32 = if (ids.dtype == .uint32) 1 else 0,
     };
     const pso = try getOpPso(dev, cache, "qs_take_axis_vec16_bf16");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(table, 0);
     try enc.setTensorReadOnly(ids, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsTakeAxisVec16Params, &params, 3);
     const tg_x = @min(inner_v16, 256);
     const tg_y = @min(M, 256 / tg_x);
-    try enc.dispatchThreads(.{ inner_v16, M, 1 }, .{ tg_x, tg_y, 1 });
+    try enc.launchThreads(ticket, .{ inner_v16, M, 1 }, .{ tg_x, tg_y, 1 });
 }
 
 pub fn embedTake(
@@ -389,6 +392,7 @@ pub fn rmsNorm(
     out: Tensor,
     eps: f32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (x.ndim == 0) return Error.InvalidShape;
     if (out.dtype != x.dtype) return Error.InvalidDType;
     const H: u32 = @intCast(x.shape[x.ndim - 1]);
@@ -433,7 +437,7 @@ pub fn rmsNorm(
         .cuda_source = CUDA_RMS_NORM,
         .math_mode = .precise,
     }) else try getOpPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(weight orelse x, 1);
     try enc.setTensor(out, 2);
@@ -443,7 +447,7 @@ pub fn rmsNorm(
         const simd_rounded = ceilDiv(needed, 32) * 32;
         break :blk @min(@max(simd_rounded, 32), 1024);
     } else 256;
-    try enc.dispatchThreadgroups(.{ M, 1, 1 }, .{ tg_x, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ M, 1, 1 }, .{ tg_x, 1, 1 });
 }
 
 /// Exact Stock MLX 0.33.0 BF16 dot product (`matmul.cpp:1146-1192`, `dot.h:14-68`)
@@ -457,17 +461,18 @@ pub fn bf16DotProductMlx(
     out: Tensor,
     K: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (a.dtype != .bfloat16 or b.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
     if (K == 0 or K > std.math.maxInt(i32)) return Error.InvalidShape;
     if (a.elemCount() < K or b.elemCount() < K or out.elemCount() < 1) return Error.InvalidShape;
     const pso = try getOpPso(dev, cache, "qs_bf16_mlx_dot_product_bf16");
     const params: QsMlxDotParams = .{ .K = @intCast(K) };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
     try enc.setTensorReadOnly(b, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsMlxDotParams, &params, 3);
-    try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 512, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 512, 1, 1 });
 }
 
 /// Exact Stock MLX `gemv_wide_config` (`matmul.cpp:1413-1468`) eligibility predicate for BF16 NT matmuls.
@@ -508,6 +513,7 @@ pub fn bf16GemvWideBatchedMlx(
     b_batch_stride: i64,
     out_batch_stride: i64,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (a.dtype != .bfloat16 or b.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
     if (batch == 0) return;
     if (!canUseBf16GemvWideMlx(M, N, K, a.byte_offset, b.byte_offset, a_ld, b_ld, a_batch_stride, b_batch_stride)) {
@@ -548,12 +554,12 @@ pub fn bf16GemvWideBatchedMlx(
         .mat_batch_stride = b_batch_stride,
         .out_batch_stride = out_batch_stride,
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(b, 0);
     try enc.setTensorReadOnly(a, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsMlxGemvWideParams, &params, 3);
-    try enc.dispatchThreadgroups(.{ grid_x, ceilDiv(N, 4), batch }, .{ 32, k_lanes / 8, 1 });
+    try enc.launchThreadgroups(ticket, .{ grid_x, ceilDiv(N, 4), batch }, .{ 32, k_lanes / 8, 1 });
 }
 
 /// Exact Stock MLX 0.33.0 BF16 `gemv` / `gemv_t` (`matmul.cpp:1218-1356`, `gemv.h:29-436`)
@@ -575,6 +581,7 @@ pub fn bf16GemvMlx(
     out_batch_stride: i64,
     transpose_mat: bool,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (mat.dtype != .bfloat16 or vec.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
     if (batch == 0 or out_vec_size == 0) return;
     if (in_vec_size == 0 or mat_ld == 0 or
@@ -669,12 +676,12 @@ pub fn bf16GemvMlx(
         .mat_batch_stride = mat_batch_stride,
         .out_batch_stride = out_batch_stride,
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(mat, 0);
     try enc.setTensorReadOnly(vec, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsMlxGemvParams, &params, 3);
-    try enc.dispatchThreadgroups(.{ ceilDiv(out_vec_size, n_out_per_tgp), 1, batch }, .{ 32, bn, bm });
+    try enc.launchThreadgroups(ticket, .{ ceilDiv(out_vec_size, n_out_per_tgp), 1, batch }, .{ 32, bn, bm });
 }
 
 /// Deterministic BF16 matmul `Y[M, N] = X[M, K] @ W[N, K]^T`.
@@ -686,6 +693,7 @@ pub fn bf16GemmNt(
     w_nk: Tensor,
     y: Tensor,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (x.dtype != .bfloat16 or w_nk.dtype != .bfloat16 or y.dtype != .bfloat16) return Error.InvalidDType;
     if (x.ndim < 2 or w_nk.ndim != 2) return Error.InvalidShape;
     const N: u32 = @intCast(w_nk.shape[0]);
@@ -722,12 +730,12 @@ pub fn bf16GemmNt(
             return mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_nk, y, null, true);
         }
         const pso_mlx_m1 = try getOpPso(dev, cache, "qs_bf16_mlx_gemv_nt_m1_bf16");
-        enc.setPipeline(pso_mlx_m1);
+        try enc.bindPipeline(ticket, pso_mlx_m1);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_nk, 1);
         try enc.setTensor(y, 2);
         try enc.setValue(QsGemmParams, &params, 3);
-        try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 4), 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 4), 1 }, .{ 128, 1, 1 });
         return;
     }
     // Under MathOrder.fast_lossless on NAX Metal GPUs, use the Wave 13-22 NAX BF16 GEMM
@@ -744,12 +752,12 @@ pub fn bf16GemmNt(
         if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax")) |nax_pso| {
             const tm = ceilDiv(M, 64);
             const tn = ceilDiv(N, 64);
-            enc.setPipeline(nax_pso);
+            try enc.bindPipeline(ticket, nax_pso);
             try enc.setTensorReadOnly(x, 0);
             try enc.setTensorReadOnly(w_nk, 1);
             try enc.setTensor(y, 2);
             try enc.setValue(QsGemmParams, &params, 3);
-            try enc.dispatchThreadgroups(.{ tm, tn, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ tm, tn, 1 }, .{ 128, 1, 1 });
             return;
         } else |_| {}
     }
@@ -758,12 +766,12 @@ pub fn bf16GemmNt(
     // saturates all 80 M5 Ultra cores at N=256 (MoE router -> 256 TGs = 3.2 TGs/core) when not in MLX math order.
     if (!types.isMlxMathOrder() and M >= 2 and M <= 15 and N <= 1024 and (K % 8) == 0) {
         const pso_sn = try getFastOpPso(dev, cache, "qs_bf16_gemm_nt_small_n_bm8");
-        enc.setPipeline(pso_sn);
+        try enc.bindPipeline(ticket, pso_sn);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_nk, 1);
         try enc.setTensor(y, 2);
         try enc.setValue(QsGemmParams, &params, 3);
-        try enc.dispatchThreadgroups(.{ ceilDiv(M, 8), N, 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 8), N, 1 }, .{ 32, 1, 1 });
         return;
     }
 
@@ -771,22 +779,22 @@ pub fn bf16GemmNt(
     // reads each BF16 weight vector ONCE per 8 rows with 0-ULP bit-for-bit parity to M=1 under MathOrder.mlx.
     if (M >= 2 and (K % 8) == 0) {
         const pso_bm8 = try getFastOpPso(dev, cache, "qs_bf16_gemm_nt_bm8");
-        enc.setPipeline(pso_bm8);
+        try enc.bindPipeline(ticket, pso_bm8);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_nk, 1);
         try enc.setTensor(y, 2);
         try enc.setValue(QsGemmParams, &params, 3);
-        try enc.dispatchThreadgroups(.{ ceilDiv(M, 8), ceilDiv(N, 8), 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 8), ceilDiv(N, 8), 1 }, .{ 128, 1, 1 });
         return;
     }
 
     const pso = try getFastOpPso(dev, cache, "qs_bf16_gemm_nt");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_nk, 1);
     try enc.setTensor(y, 2);
     try enc.setValue(QsGemmParams, &params, 3);
-    try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
 }
 
 /// Deterministic BF16 matmul `Y[M, N] = X[M, K] @ W[K, N]`.
@@ -798,6 +806,7 @@ pub fn bf16GemmNn(
     w_kn: Tensor,
     y: Tensor,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (x.dtype != .bfloat16 or w_kn.dtype != .bfloat16 or y.dtype != .bfloat16) return Error.InvalidDType;
     if (x.ndim < 2 or w_kn.ndim != 2) return Error.InvalidShape;
     const K: u32 = @intCast(w_kn.shape[0]);
@@ -829,22 +838,22 @@ pub fn bf16GemmNn(
             return mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_kn, y, null, false);
         }
         const pso_mlx_nn = try getOpPso(dev, cache, "qs_bf16_mlx_gemv_nn_bf16");
-        enc.setPipeline(pso_mlx_nn);
+        try enc.bindPipeline(ticket, pso_mlx_nn);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_kn, 1);
         try enc.setTensor(y, 2);
         try enc.setValue(QsGemmParams, &params, 3);
-        try enc.dispatchThreadgroups(.{ ceilDiv(M, 4), ceilDiv(N, 16), 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 4), ceilDiv(N, 16), 1 }, .{ 128, 1, 1 });
         return;
     }
     if (N == 1) {
         const pso_n1 = try getFastOpPso(dev, cache, "qs_bf16_gemv_n1");
-        enc.setPipeline(pso_n1);
+        try enc.bindPipeline(ticket, pso_n1);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_kn, 1);
         try enc.setTensor(y, 2);
         try enc.setValue(QsGemmParams, &params, 3);
-        try enc.dispatchThreadgroups(.{ M, 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ M, 1, 1 }, .{ 256, 1, 1 });
         return;
     }
     if (dev.vt.kind == .metal and dev.info.supportsNax() and M >= 16 and N > 1 and
@@ -859,24 +868,24 @@ pub fn bf16GemmNn(
         if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax")) |nax_pso| {
             const tm = ceilDiv(M, 64);
             const tn = ceilDiv(N, 64);
-            enc.setPipeline(nax_pso);
+            try enc.bindPipeline(ticket, nax_pso);
             try enc.setTensorReadOnly(x, 0);
             try enc.setTensorReadOnly(w_kn, 1);
             try enc.setTensor(y, 2);
             try enc.setValue(QsGemmParams, &params, 3);
-            try enc.dispatchThreadgroups(.{ tm, tn, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ tm, tn, 1 }, .{ 128, 1, 1 });
             return;
         } else |_| {}
     }
     // Portable tiled simdgroup_matrix fallback for non-NAX Apple7-Apple10 GPUs.
     if (!types.isMlxMathOrder() and M >= 16 and N >= 16 and K >= 32) {
         const pso_tiled = try getFastOpPso(dev, cache, "qs_bf16_gemm_nn_tiled");
-        enc.setPipeline(pso_tiled);
+        try enc.bindPipeline(ticket, pso_tiled);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_kn, 1);
         try enc.setTensor(y, 2);
         try enc.setValue(QsGemmParams, &params, 3);
-        try enc.dispatchThreadgroups(.{ ceilDiv(M, 32), ceilDiv(N, 32), 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 32), ceilDiv(N, 32), 1 }, .{ 128, 1, 1 });
         return;
     }
     // High-occupancy coalesced small-N BM=4 x BN=4 BF16 NN GEMM (TG=128 splitting K, uint2 weight loads, MathMode.fast):
@@ -884,33 +893,33 @@ pub fn bf16GemmNn(
     // and eliminates scalar strided weight reads when not in MLX math order.
     if (!types.isMlxMathOrder() and M >= 2 and M <= 15 and N <= 1024 and (N & 3) == 0 and K >= 128) {
         const pso_sn = try getFastOpPso(dev, cache, "qs_bf16_gemm_nn_small_n_bm8");
-        enc.setPipeline(pso_sn);
+        try enc.bindPipeline(ticket, pso_sn);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_kn, 1);
         try enc.setTensor(y, 2);
         try enc.setValue(QsGemmParams, &params, 3);
-        try enc.dispatchThreadgroups(.{ ceilDiv(M, 4), ceilDiv(N, 4), 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 4), ceilDiv(N, 4), 1 }, .{ 128, 1, 1 });
         return;
     }
     // Shape-optimized multi-row BM=8 BF16 NN GEMM for 2 <= M <= 15 (and small-N non-tiled M >= 2):
     // reads each `W[k, n]` weight ONCE per 8 rows with 0-ULP bit-for-bit parity to M=1.
     if (M >= 2 and (K % 8) == 0) {
         const pso_bm8 = try getFastOpPso(dev, cache, "qs_bf16_gemm_nn_bm8");
-        enc.setPipeline(pso_bm8);
+        try enc.bindPipeline(ticket, pso_bm8);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_kn, 1);
         try enc.setTensor(y, 2);
         try enc.setValue(QsGemmParams, &params, 3);
-        try enc.dispatchThreadgroups(.{ ceilDiv(M, 8), ceilDiv(N, 8), 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 8), ceilDiv(N, 8), 1 }, .{ 128, 1, 1 });
         return;
     }
     const pso = try getFastOpPso(dev, cache, "qs_bf16_gemm_nn");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_kn, 1);
     try enc.setTensor(y, 2);
     try enc.setValue(QsGemmParams, &params, 3);
-    try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
 }
 
 /// Alias for `bf16GemmNn` (`Y[M, N] = X[M, K] @ W[K, N]`, auto-dispatches NAX NN GEMM).
@@ -966,6 +975,7 @@ pub fn q4G64GemmWithScratch(
     y: Tensor,
     scratch_opt: ?Tensor,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (x.dtype != .bfloat16 or y.dtype != .bfloat16 or w_q.dtype != .uint32 or
         scales.dtype != .bfloat16 or biases.dtype != .bfloat16) return Error.InvalidDType;
     if (x.ndim < 2 or w_q.ndim != 2) return Error.InvalidShape;
@@ -1003,14 +1013,14 @@ pub fn q4G64GemmWithScratch(
         if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16")) |nax_pso| {
             const tm = ceilDiv(M, 64);
             const tn = ceilDiv(N, 64);
-            enc.setPipeline(nax_pso);
+            try enc.bindPipeline(ticket, nax_pso);
             try enc.setTensorReadOnly(x, 0);
             try enc.setTensorReadOnly(w_q, 1);
             try enc.setTensorReadOnly(scales, 2);
             try enc.setTensorReadOnly(biases, 3);
             try enc.setTensor(y, 4);
             try enc.setValue(QsGemmParams, &params, 5);
-            try enc.dispatchThreadgroups(.{ tm, tn, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ tm, tn, 1 }, .{ 128, 1, 1 });
             return;
         } else |_| {}
     }
@@ -1020,14 +1030,14 @@ pub fn q4G64GemmWithScratch(
     // for N < 8192 (2048..3072), 0-SRAM BN=4 bm8 launches 4x more TGs (512..768 TGs) and wins by 1.9-2.5x!
     if (dev.info.supportsNax() and !types.isMlxMathOrder() and M >= 2 and M <= 15 and N >= 8192 and K >= 64) {
         if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_smallm_bf16")) |nax_sm_pso| {
-            enc.setPipeline(nax_sm_pso);
+            try enc.bindPipeline(ticket, nax_sm_pso);
             try enc.setTensorReadOnly(x, 0);
             try enc.setTensorReadOnly(w_q, 1);
             try enc.setTensorReadOnly(scales, 2);
             try enc.setTensorReadOnly(biases, 3);
             try enc.setTensor(y, 4);
             try enc.setValue(QsGemmParams, &params, 5);
-            try enc.dispatchThreadgroups(.{ ceilDiv(M, 16), ceilDiv(N, 16), 1 }, .{ 32, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 16), ceilDiv(N, 16), 1 }, .{ 32, 1, 1 });
             return;
         } else |_| {}
     }
@@ -1036,39 +1046,39 @@ pub fn q4G64GemmWithScratch(
     // loads & unpacks each Q4 weight/scale/bias ONCE across all 8 rows with exact 0-ULP parity to M=1 under MathOrder.mlx.
     if (M >= 5) {
         const pso_bm8 = try getFastOpPso(dev, cache, "qs_q4_g64_gemm_bm8_bf16");
-        enc.setPipeline(pso_bm8);
+        try enc.bindPipeline(ticket, pso_bm8);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_q, 1);
         try enc.setTensorReadOnly(scales, 2);
         try enc.setTensorReadOnly(biases, 3);
         try enc.setTensor(y, 4);
         try enc.setValue(QsGemmParams, &params, 5);
-        try enc.dispatchThreadgroups(.{ ceilDiv(M, 8), ceilDiv(N, 4), 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 8), ceilDiv(N, 4), 1 }, .{ 32, 1, 1 });
         return;
     }
     // Shape-optimized single-dequant BM=4 Q4-G64 GEMM for 2 <= M <= 4:
     // TG = 32 (1 simdgroup, BN = 4 cols/TG), half accumulator registers, exact 0-ULP parity to M=1 under MathOrder.mlx.
     if (M >= 2) {
         const pso_bm4 = try getFastOpPso(dev, cache, "qs_q4_g64_gemm_bm4_bf16");
-        enc.setPipeline(pso_bm4);
+        try enc.bindPipeline(ticket, pso_bm4);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_q, 1);
         try enc.setTensorReadOnly(scales, 2);
         try enc.setTensorReadOnly(biases, 3);
         try enc.setTensor(y, 4);
         try enc.setValue(QsGemmParams, &params, 5);
-        try enc.dispatchThreadgroups(.{ ceilDiv(M, 4), ceilDiv(N, 4), 1 }, .{ 32, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 4), ceilDiv(N, 4), 1 }, .{ 32, 1, 1 });
         return;
     }
     const pso = try getFastOpPso(dev, cache, "qs_q4_g64_gemm_bf16");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_q, 1);
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(biases, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsGemmParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
 }
 
 /// Deterministic Row-Invariant Affine Q4-G64 GEMM (`group_size=64, bits=4, transpose=true`).
@@ -1099,6 +1109,7 @@ pub fn q2G64GemmWithScratch(
     y: Tensor,
     scratch_opt: ?Tensor,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (x.dtype != .bfloat16 or y.dtype != .bfloat16 or w_q.dtype != .uint32 or
         scales.dtype != .bfloat16 or biases.dtype != .bfloat16) return Error.InvalidDType;
     if (x.ndim < 2 or w_q.ndim != 2) return Error.InvalidShape;
@@ -1130,27 +1141,27 @@ pub fn q2G64GemmWithScratch(
     // For M = 1..4, dispatch BM=4, BN=32 (8 cols/sg x 4 lanes/col, zero idle lanes, 1..4x weight reuse).
     if (M <= 4) {
         const pso_bm4 = try getFastOpPso(dev, cache, "qs_q2_g64_gemm_bm4_bf16");
-        enc.setPipeline(pso_bm4);
+        try enc.bindPipeline(ticket, pso_bm4);
         try enc.setTensorReadOnly(x, 0);
         try enc.setTensorReadOnly(w_q, 1);
         try enc.setTensorReadOnly(scales, 2);
         try enc.setTensorReadOnly(biases, 3);
         try enc.setTensor(y, 4);
         try enc.setValue(QsGemmParams, &params, 5);
-        try enc.dispatchThreadgroups(.{ ceilDiv(M, 4), ceilDiv(N, 32), 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 4), ceilDiv(N, 32), 1 }, .{ 128, 1, 1 });
         return;
     }
     // For M >= 5, dispatch BM=8, BN=16 (4 cols/sg x 2 lockstep row-halves x 4 lanes/col, up to 8x weight reuse)
     // with exact 0-ULP bit-for-bit row invariance to BM=4 / M=1.
     const pso_bm8 = try getFastOpPso(dev, cache, "qs_q2_g64_gemm_bm8_bf16");
-    enc.setPipeline(pso_bm8);
+    try enc.bindPipeline(ticket, pso_bm8);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_q, 1);
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(biases, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsGemmParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ ceilDiv(M, 8), ceilDiv(N, 16), 1 }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 8), ceilDiv(N, 16), 1 }, .{ 128, 1, 1 });
 }
 
 /// Deterministic Row-Invariant Affine Q2-G64 GEMM (`group_size=64, bits=2, transpose=true`).
@@ -1181,6 +1192,7 @@ pub fn stridedSliceCopyBf16(
     E_d: u32,
     H: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (src.dtype != .bfloat16 or dst.dtype != .bfloat16) return Error.InvalidDType;
     if (q_start > Q or E_d > Q - q_start) return Error.InvalidShape;
     if (B == 0 or E_d == 0 or H == 0) return;
@@ -1190,12 +1202,12 @@ pub fn stridedSliceCopyBf16(
     if (src.elemCount() < need_src or dst.elemCount() < need_dst) return Error.InvalidShape;
     const params: QsSliceCopyParams = .{ .B = B, .Q = Q, .q_start = q_start, .E_d = E_d, .H = H };
     const pso = try getOpPso(dev, cache, "qs_strided_slice_copy_bf16");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsSliceCopyParams, &params, 2);
     const h_vecs = ceilDiv(H, 8);
-    try enc.dispatchThreads(.{ h_vecs, out_rows, 1 }, .{ @min(h_vecs, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ h_vecs, out_rows, 1 }, .{ @min(h_vecs, 256), 1, 1 });
 }
 
 /// Generic 2-input concatenation along any axis: `[outer, a_dim, inner]` + `[outer, b_dim, inner]`.
@@ -1213,6 +1225,7 @@ pub fn concatAxis2(
     b_dim: u32,
     inner: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (b.dtype != a.dtype or out.dtype != a.dtype) return Error.InvalidDType;
     if (!a.isRowContiguous() or !b.isRowContiguous() or !out.isRowContiguous()) return Error.InvalidShape;
     const sum_dim = std.math.add(u32, a_dim, b_dim) catch return Error.InvalidShape;
@@ -1232,14 +1245,14 @@ pub fn concatAxis2(
         const inner_v: u32 = @intCast(inner_bytes >> 4);
         const params_v: QsConcatParams = .{ .outer = outer, .a_dim = a_dim, .b_dim = b_dim, .inner = inner_v };
         const pso_v = try getOpPso(dev, cache, "qs_concat2_vec16");
-        enc.setPipeline(pso_v);
+        try enc.bindPipeline(ticket, pso_v);
         try enc.setTensorReadOnly(a, 0);
         try enc.setTensorReadOnly(b, 1);
         try enc.setTensor(out, 2);
         try enc.setValue(QsConcatParams, &params_v, 3);
         const tg_x = @min(inner_v, 256);
         const tg_y = @min(total_rows, 256 / tg_x);
-        try enc.dispatchThreads(.{ inner_v, total_rows, 1 }, .{ tg_x, tg_y, 1 });
+        try enc.launchThreads(ticket, .{ inner_v, total_rows, 1 }, .{ tg_x, tg_y, 1 });
         return;
     }
 
@@ -1251,12 +1264,12 @@ pub fn concatAxis2(
         else => return Error.InvalidDType,
     };
     const pso = try getOpPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
     try enc.setTensorReadOnly(b, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsConcatParams, &params, 3);
-    try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
 }
 
 /// N-way concatenation along arbitrary `axis` (`inputs.len >= 1`).
@@ -1270,6 +1283,7 @@ pub fn concatAxis(
     out: Tensor,
     axis: usize,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (inputs.len == 0) return Error.InvalidShape;
     const first = inputs[0];
     if (first.ndim == 0 or axis >= first.ndim) return Error.InvalidShape;
@@ -1344,13 +1358,13 @@ pub fn concatAxis(
                 .inner = inner_v,
             };
             const pso_v = try getOpPso(dev, cache, "qs_concat_place_vec16");
-            enc.setPipeline(pso_v);
+            try enc.bindPipeline(ticket, pso_v);
             try enc.setTensorReadOnly(inp, 0);
             try enc.setTensor(out, 1);
             try enc.setValue(QsConcatPlaceParams, &params_v, 2);
             const tg_x = @min(inner_v, 256);
             const tg_y = @min(rows, 256 / tg_x);
-            try enc.dispatchThreads(.{ inner_v, rows, 1 }, .{ tg_x, tg_y, 1 });
+            try enc.launchThreads(ticket, .{ inner_v, rows, 1 }, .{ tg_x, tg_y, 1 });
         } else {
             const params: QsConcatPlaceParams = .{
                 .outer = outer,
@@ -1360,13 +1374,13 @@ pub fn concatAxis(
                 .inner = inner,
             };
             const pso = try getOpPso(dev, cache, scalar_fn);
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(inp, 0);
             try enc.setTensor(out, 1);
             try enc.setValue(QsConcatPlaceParams, &params, 2);
             const tg_x = @min(inner, 256);
             const tg_y = @min(rows, 256 / tg_x);
-            try enc.dispatchThreads(.{ inner, rows, 1 }, .{ tg_x, tg_y, 1 });
+            try enc.launchThreads(ticket, .{ inner, rows, 1 }, .{ tg_x, tg_y, 1 });
         }
         dst_off += src_dim;
     }
@@ -1399,6 +1413,7 @@ pub fn elemwiseBf16(
     out: Tensor,
     op: enum(u32) { add = 0, mul = 1, silu_mul = 2 },
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (a.dtype != .bfloat16 or b.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
     if (!a.isRowContiguous() or !b.isRowContiguous() or !out.isRowContiguous()) return Error.InvalidShape;
     const count: u32 = std.math.cast(u32, a.elemCount()) orelse return Error.InvalidShape;
@@ -1408,21 +1423,21 @@ pub fn elemwiseBf16(
     if (count >= 8 and count <= 0xFFFF_FFF8 and (a.byte_offset & 7) == 0 and (b.byte_offset & 7) == 0 and (out.byte_offset & 7) == 0) {
         const pso_v8 = try getOpPso(dev, cache, "qs_elemwise_bf16_v8");
         const n_v8: u32 = (count + 7) >> 3;
-        enc.setPipeline(pso_v8);
+        try enc.bindPipeline(ticket, pso_v8);
         try enc.setTensorReadOnly(a, 0);
         try enc.setTensorReadOnly(b, 1);
         try enc.setTensor(out, 2);
         try enc.setValue(QsElemParams, &params, 3);
-        try enc.dispatchThreads(.{ n_v8, 1, 1 }, .{ @min(n_v8, 256), 1, 1 });
+        try enc.launchThreads(ticket, .{ n_v8, 1, 1 }, .{ @min(n_v8, 256), 1, 1 });
         return;
     }
     const pso = try getOpPso(dev, cache, "qs_elemwise_bf16");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
     try enc.setTensorReadOnly(b, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsElemParams, &params, 3);
-    try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
 }
 
 /// Broadcast-aware elementwise binary op (`bf16` or `f32`, supports add/mul/silu_mul/sub/div).
@@ -1435,6 +1450,7 @@ pub fn elemwiseBroadcast(
     out: Tensor,
     op: ElemOp,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (a.dtype != b.dtype or out.dtype != a.dtype) return Error.InvalidDType;
     if (out.ndim == 0 or out.ndim > 8) return Error.InvalidShape;
     if (a.ndim > out.ndim or b.ndim > out.ndim or !out.isRowContiguous()) return Error.InvalidShape;
@@ -1498,12 +1514,12 @@ pub fn elemwiseBroadcast(
         .b_strides = b_st,
     };
     const pso = try getOpPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
     try enc.setTensorReadOnly(b, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsBcastElemParams, &params, 3);
-    try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
 }
 
 pub fn fillBf16(
@@ -1513,6 +1529,7 @@ pub fn fillBf16(
     out: Tensor,
     value: f32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (out.dtype != .bfloat16) return Error.InvalidDType;
     if (!out.isRowContiguous()) return Error.InvalidShape;
     const count: u32 = std.math.cast(u32, out.elemCount()) orelse return Error.InvalidShape;
@@ -1521,17 +1538,17 @@ pub fn fillBf16(
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 8) {
         const n_vec = ceilDiv(count, 8);
         const pso = try getOpPso(dev, cache, "qs_fill_bf16_vec8");
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensor(out, 0);
         try enc.setValue(QsElemParams, &params, 1);
-        try enc.dispatchThreads(.{ n_vec, 1, 1 }, .{ @min(n_vec, 256), 1, 1 });
+        try enc.launchThreads(ticket, .{ n_vec, 1, 1 }, .{ @min(n_vec, 256), 1, 1 });
         return;
     }
     const pso = try getOpPso(dev, cache, "qs_fill_bf16");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensor(out, 0);
     try enc.setValue(QsElemParams, &params, 1);
-    try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
 }
 
 pub fn fillU32(
@@ -1541,6 +1558,7 @@ pub fn fillU32(
     out: Tensor,
     value: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (out.dtype != .uint32 and out.dtype != .int32) return Error.InvalidDType;
     if (!out.isRowContiguous()) return Error.InvalidShape;
     const count: u32 = std.math.cast(u32, out.elemCount()) orelse return Error.InvalidShape;
@@ -1549,26 +1567,26 @@ pub fn fillU32(
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 64) {
         const n_vec16 = ceilDiv(count, 16);
         const pso = try getOpPso(dev, cache, "qs_fill_u32_vec16");
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensor(out, 0);
         try enc.setValue(QsElemParams, &params, 1);
-        try enc.dispatchThreads(.{ n_vec16, 1, 1 }, .{ @min(n_vec16, 256), 1, 1 });
+        try enc.launchThreads(ticket, .{ n_vec16, 1, 1 }, .{ @min(n_vec16, 256), 1, 1 });
         return;
     }
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 4) {
         const n_vec = ceilDiv(count, 4);
         const pso = try getOpPso(dev, cache, "qs_fill_u32_vec4");
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensor(out, 0);
         try enc.setValue(QsElemParams, &params, 1);
-        try enc.dispatchThreads(.{ n_vec, 1, 1 }, .{ @min(n_vec, 256), 1, 1 });
+        try enc.launchThreads(ticket, .{ n_vec, 1, 1 }, .{ @min(n_vec, 256), 1, 1 });
         return;
     }
     const pso = try getOpPso(dev, cache, "qs_fill_u32");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensor(out, 0);
     try enc.setValue(QsElemParams, &params, 1);
-    try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
 }
 
 pub fn fillF32(
@@ -1578,6 +1596,7 @@ pub fn fillF32(
     out: Tensor,
     value: f32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (out.dtype != .float32) return Error.InvalidDType;
     if (!out.isRowContiguous()) return Error.InvalidShape;
     const count: u32 = std.math.cast(u32, out.elemCount()) orelse return Error.InvalidShape;
@@ -1586,26 +1605,26 @@ pub fn fillF32(
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 64) {
         const n_vec16 = ceilDiv(count, 16);
         const pso = try getOpPso(dev, cache, "qs_fill_u32_vec16");
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensor(out, 0);
         try enc.setValue(QsElemParams, &params, 1);
-        try enc.dispatchThreads(.{ n_vec16, 1, 1 }, .{ @min(n_vec16, 256), 1, 1 });
+        try enc.launchThreads(ticket, .{ n_vec16, 1, 1 }, .{ @min(n_vec16, 256), 1, 1 });
         return;
     }
     if (out.mtl_buf != null and (out.byte_offset & 15) == 0 and count >= 4) {
         const n_vec = ceilDiv(count, 4);
         const pso = try getOpPso(dev, cache, "qs_fill_f32_vec4");
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensor(out, 0);
         try enc.setValue(QsElemParams, &params, 1);
-        try enc.dispatchThreads(.{ n_vec, 1, 1 }, .{ @min(n_vec, 256), 1, 1 });
+        try enc.launchThreads(ticket, .{ n_vec, 1, 1 }, .{ @min(n_vec, 256), 1, 1 });
         return;
     }
     const pso = try getOpPso(dev, cache, "qs_fill_f32");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensor(out, 0);
     try enc.setValue(QsElemParams, &params, 1);
-    try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
 }
 
 pub fn fillAny(
@@ -1637,6 +1656,7 @@ pub fn cast(
     src: Tensor,
     dst: Tensor,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (!src.isRowContiguous() or !dst.isRowContiguous()) return Error.InvalidShape;
     const count: u32 = std.math.cast(u32, src.elemCount()) orelse return Error.InvalidShape;
     if (dst.elemCount() != count) return Error.InvalidShape;
@@ -1659,11 +1679,11 @@ pub fn cast(
         return Error.InvalidDType;
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = 0 };
     const pso = try getOpPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsElemParams, &params, 2);
-    try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
 }
 
 pub fn sigmoid(
@@ -1673,6 +1693,7 @@ pub fn sigmoid(
     src: Tensor,
     dst: Tensor,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (src.dtype != dst.dtype) return Error.InvalidDType;
     if (!src.isRowContiguous() or !dst.isRowContiguous()) return Error.InvalidShape;
     const count: u32 = std.math.cast(u32, src.elemCount()) orelse return Error.InvalidShape;
@@ -1685,11 +1706,11 @@ pub fn sigmoid(
     };
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = 0 };
     const pso = try getOpPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsElemParams, &params, 2);
-    try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
 }
 
 pub fn tileBf16(
@@ -1702,6 +1723,7 @@ pub fn tileBf16(
     inner: u32,
     reps: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (src.dtype != .bfloat16 or dst.dtype != .bfloat16) return Error.InvalidDType;
     if (!src.isRowContiguous() or !dst.isRowContiguous()) return Error.InvalidShape;
     const total = std.math.mul(u32, outer, std.math.mul(u32, reps, inner) catch return Error.InvalidShape) catch return Error.InvalidShape;
@@ -1710,11 +1732,11 @@ pub fn tileBf16(
     if (src.elemCount() < need_src or dst.elemCount() < total) return Error.InvalidShape;
     const params: QsTileParams = .{ .outer = outer, .inner = inner, .reps = reps };
     const pso = try getOpPso(dev, cache, "qs_tile_bf16");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsTileParams, &params, 2);
-    try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
 }
 
 pub fn copyStrided(
@@ -1724,6 +1746,7 @@ pub fn copyStrided(
     src: Tensor,
     dst: Tensor,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (src.dtype != dst.dtype) return Error.InvalidDType;
     if (src.ndim == 0 or src.ndim > 8 or !dst.isRowContiguous()) return Error.InvalidShape;
     const total: u32 = std.math.cast(u32, src.elemCount()) orelse return Error.InvalidShape;
@@ -1819,11 +1842,11 @@ pub fn copyStrided(
                                 .src_row_stride = row_stride_bytes,
                             };
                             const pso2d = try getOpPso(dev, cache, "qs_copy_strided_2d_vec16");
-                            enc.setPipeline(pso2d);
+                            try enc.bindPipeline(ticket, pso2d);
                             try enc.setTensorReadOnly(src, 0);
                             try enc.setTensor(dst, 1);
                             try enc.setValue(QsCopyStrided2dParams, &p2d, 2);
-                            try enc.dispatchThreads(.{ cols_v16, rows, 1 }, .{ tg_x, tg_y, 1 });
+                            try enc.launchThreads(ticket, .{ cols_v16, rows, 1 }, .{ tg_x, tg_y, 1 });
                             return;
                         } else |_| {}
                     } else {
@@ -1845,11 +1868,11 @@ pub fn copyStrided(
                                 .strides = byte_strides,
                             };
                             const psond = try getOpPso(dev, cache, "qs_copy_strided_nd_vec16");
-                            enc.setPipeline(psond);
+                            try enc.bindPipeline(ticket, psond);
                             try enc.setTensorReadOnly(src, 0);
                             try enc.setTensor(dst, 1);
                             try enc.setValue(QsStridedCopyParams, &pnd, 2);
-                            try enc.dispatchThreads(.{ cols_v16, rows, 1 }, .{ tg_x, tg_y, 1 });
+                            try enc.launchThreads(ticket, .{ cols_v16, rows, 1 }, .{ tg_x, tg_y, 1 });
                             return;
                         }
                     }
@@ -1905,11 +1928,11 @@ pub fn copyStrided(
                 .src_row_stride = row_stride,
             };
             const pso2d = try getOpPso(dev, cache, "qs_copy_strided_2d_bf16x4");
-            enc.setPipeline(pso2d);
+            try enc.bindPipeline(ticket, pso2d);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
             try enc.setValue(QsCopyStrided2dParams, &p2d, 2);
-            try enc.dispatchThreads(.{ cols_v4, rows, 1 }, .{ tg_x, tg_y, 1 });
+            try enc.launchThreads(ticket, .{ cols_v4, rows, 1 }, .{ tg_x, tg_y, 1 });
             return;
         }
 
@@ -1921,11 +1944,11 @@ pub fn copyStrided(
             .strides = c_strides,
         };
         const psond = try getOpPso(dev, cache, "qs_copy_strided_nd_bf16x4");
-        enc.setPipeline(psond);
+        try enc.bindPipeline(ticket, psond);
         try enc.setTensorReadOnly(src, 0);
         try enc.setTensor(dst, 1);
         try enc.setValue(QsStridedCopyParams, &pnd, 2);
-        try enc.dispatchThreads(.{ cols_v4, rows, 1 }, .{ tg_x, tg_y, 1 });
+        try enc.launchThreads(ticket, .{ cols_v4, rows, 1 }, .{ tg_x, tg_y, 1 });
         return;
     }
 
@@ -1944,11 +1967,11 @@ pub fn copyStrided(
                 .stride_c = c_strides[1],
             };
             const pso_t = try getOpPso(dev, cache, "qs_transpose_tiled_u16");
-            enc.setPipeline(pso_t);
+            try enc.bindPipeline(ticket, pso_t);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
             try enc.setValue(QsTransposeTiledU16Params, &pt, 2);
-            try enc.dispatchThreadgroups(.{ (r + 31) >> 5, (c_len + 31) >> 5, 1 }, .{ 32, 8, 1 });
+            try enc.launchThreadgroups(ticket, .{ (r + 31) >> 5, (c_len + 31) >> 5, 1 }, .{ 32, 8, 1 });
             return;
         }
         if (c_ndim == 3 and c_strides[1] == 1 and c_shape[1] >= 8 and c_shape[2] >= 8) {
@@ -1963,11 +1986,11 @@ pub fn copyStrided(
                 .stride_c = c_strides[2],
             };
             const pso_t = try getOpPso(dev, cache, "qs_transpose_tiled_u16");
-            enc.setPipeline(pso_t);
+            try enc.bindPipeline(ticket, pso_t);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
             try enc.setValue(QsTransposeTiledU16Params, &pt, 2);
-            try enc.dispatchThreadgroups(.{ (r + 31) >> 5, (c_len + 31) >> 5, b }, .{ 32, 8, 1 });
+            try enc.launchThreadgroups(ticket, .{ (r + 31) >> 5, (c_len + 31) >> 5, b }, .{ 32, 8, 1 });
             return;
         }
         if (c_ndim == 2) {
@@ -1982,11 +2005,11 @@ pub fn copyStrided(
             const pso2 = try getOpPso(dev, cache, "qs_copy_strided_2d_u16");
             const tg_x: u32 = @min(cols, 256);
             const tg_y: u32 = @min(rows, @max(@as(u32, 1), 256 / tg_x));
-            enc.setPipeline(pso2);
+            try enc.bindPipeline(ticket, pso2);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
             try enc.setValue(QsCopyStrided2dGenParams, &p2, 2);
-            try enc.dispatchThreads(.{ cols, rows, 1 }, .{ tg_x, tg_y, 1 });
+            try enc.launchThreads(ticket, .{ cols, rows, 1 }, .{ tg_x, tg_y, 1 });
             return;
         }
         if (c_ndim == 3) {
@@ -2004,11 +2027,11 @@ pub fn copyStrided(
             const pso3 = try getOpPso(dev, cache, "qs_copy_strided_3d_u16");
             const tg_x: u32 = @min(d2, 256);
             const tg_y: u32 = @min(d1, @max(@as(u32, 1), 256 / tg_x));
-            enc.setPipeline(pso3);
+            try enc.bindPipeline(ticket, pso3);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
             try enc.setValue(QsCopyStrided3dGenParams, &p3, 2);
-            try enc.dispatchThreads(.{ d2, d1, d0 }, .{ tg_x, tg_y, 1 });
+            try enc.launchThreads(ticket, .{ d2, d1, d0 }, .{ tg_x, tg_y, 1 });
             return;
         }
     }
@@ -2026,11 +2049,11 @@ pub fn copyStrided(
         .strides = c_strides,
     };
     const pso = try getOpPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsStridedCopyParams, &params, 2);
-    try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
 }
 
 /// Deterministic dense GQA SDPA (`Q [B, HQ, SQ, D]`, `K/V [B, HKV, SK, D]`, `D <= 256`).
@@ -2046,6 +2069,7 @@ pub fn denseSdpaBf16(
     is_causal: bool,
     causal_offset: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16) {
         return Error.InvalidDType;
     }
@@ -2092,13 +2116,13 @@ pub fn denseSdpaBf16(
     // Single owner for native `fast_lossless` and `MathOrder.mlx` dense GQA decode:
     // 32 simdgroups/TG (tg_x = 1024) striding along SK, 0-ULP identical to MLX order (#568).
     const pso = try getOpPso(dev, cache, "qs_dense_sdpa_mlx_bf16");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.dispatchThreadgroups(.{ SQ, HQ, B }, .{ 1024, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ SQ, HQ, B }, .{ 1024, 1, 1 });
 }
 
 /// Exact MathOrder.mlx 2-pass GQA SDPA (`qs_dense_sdpa_mlx_2pass_1_bf16` + `qs_dense_sdpa_mlx_2pass_2_bf16`),
@@ -2119,6 +2143,7 @@ pub fn denseSdpaMlx2PassBf16(
     causal_offset: u32,
     blocks: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (blocks == 0) return Error.InvalidShape;
     if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or
         out.dtype != .bfloat16 or partial_o.dtype != .bfloat16 or
@@ -2184,7 +2209,7 @@ pub fn denseSdpaMlx2PassBf16(
     const grid_y = std.math.mul(u32, B, SQ / tg_z) catch return Error.InvalidShape;
 
     const pso1 = try getOpPso(dev, cache, "qs_dense_sdpa_mlx_2pass_1_bf16");
-    enc.setPipeline(pso1);
+    try enc.bindPipeline(ticket, pso1);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v, 2);
@@ -2192,17 +2217,17 @@ pub fn denseSdpaMlx2PassBf16(
     try enc.setTensor(partial_m, 4);
     try enc.setTensor(partial_l, 5);
     try enc.setValue(QsSdpaParams, &params, 6);
-    try enc.dispatchThreadgroups(.{ grid_x, grid_y, blocks }, .{ 32, tg_y, tg_z });
+    try enc.launchThreadgroups(ticket, .{ grid_x, grid_y, blocks }, .{ 32, tg_y, tg_z });
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
     const pso2 = try getOpPso(dev, cache, "qs_dense_sdpa_mlx_2pass_2_bf16");
-    enc.setPipeline(pso2);
+    try enc.bindPipeline(ticket, pso2);
     try enc.setTensorReadOnly(partial_o, 0);
     try enc.setTensorReadOnly(partial_m, 1);
     try enc.setTensorReadOnly(partial_l, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.dispatchThreadgroups(.{ SQ, HQ, B }, .{ 1024, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ SQ, HQ, B }, .{ 1024, 1, 1 });
 }
 
 /// 2-stage deterministic Split-K GQA Flash SDPA (`qs_dense_sdpa_splitk_bf16` + `qs_dense_sdpa_merge_bf16`).
@@ -2224,6 +2249,7 @@ pub fn denseSdpaSplitKBf16(
     causal_offset: u32,
     n_splits: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (n_splits <= 1) {
         return denseSdpaBf16(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset);
     }
@@ -2267,7 +2293,7 @@ pub fn denseSdpaSplitKBf16(
     };
 
     const pso1 = try getOpPso(dev, cache, "qs_dense_sdpa_splitk_bf16");
-    enc.setPipeline(pso1);
+    try enc.bindPipeline(ticket, pso1);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v, 2);
@@ -2275,17 +2301,17 @@ pub fn denseSdpaSplitKBf16(
     try enc.setTensor(partial_l, 4);
     try enc.setTensor(partial_o, 5);
     try enc.setValue(QsSdpaParams, &params, 6);
-    try enc.dispatchThreadgroups(.{ n_splits, SQ, B * HQ }, .{ 32, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ n_splits, SQ, B * HQ }, .{ 32, 1, 1 });
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
     const pso2 = try getOpPso(dev, cache, "qs_dense_sdpa_merge_bf16");
-    enc.setPipeline(pso2);
+    try enc.bindPipeline(ticket, pso2);
     try enc.setTensorReadOnly(partial_m, 0);
     try enc.setTensorReadOnly(partial_l, 1);
     try enc.setTensorReadOnly(partial_o, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.dispatchThreadgroups(.{ SQ, HQ, B }, .{ 32, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ SQ, HQ, B }, .{ 32, 1, 1 });
 }
 
 /// Hardware-accelerated NAX Flash SDPA Prefill (routed through single-owner
@@ -2304,6 +2330,7 @@ pub fn flashSdpaPrefillBf16(
     is_causal: bool,
     causal_offset: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16) {
         return Error.InvalidDType;
     }
@@ -2353,13 +2380,13 @@ pub fn flashSdpaPrefillBf16(
     };
 
     const pso = try getOpPso(dev, cache, "qs_flash_sdpa_prefill_portable_bf16");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    try enc.dispatchThreadgroups(.{ ceilDiv(SQ, 4), HQ, B }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ ceilDiv(SQ, 4), HQ, B }, .{ 128, 1, 1 });
 }
 
 /// Unified deterministic GQA SDPA dispatcher:
@@ -2463,6 +2490,7 @@ pub fn rope(
     scale: f32,
     offset: i32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     const ly = try parseRopeLayout(x, out, dims, base);
     if (ly.B == 0 or ly.H == 0 or ly.S == 0 or ly.D == 0) return;
 
@@ -2493,7 +2521,7 @@ pub fn rope(
         else => return Error.InvalidDType,
     };
     const pso = try getOpPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensor(out, 1);
     try enc.setValue(QsRopeParams, &params, 2);
@@ -2502,7 +2530,7 @@ pub fn rope(
     const total_bh = std.math.mul(u32, ly.B, ly.H) catch return Error.InvalidShape;
     const tg_x: u32 = @min(n_quads, 64);
     const tg_y: u32 = @min(ly.S, 256 / tg_x);
-    try enc.dispatchThreads(.{ n_quads, ly.S, total_bh }, .{ tg_x, tg_y, 1 });
+    try enc.launchThreads(ticket, .{ n_quads, ly.S, total_bh }, .{ tg_x, tg_y, 1 });
 }
 
 /// Standalone deterministic RoPE with device `i32` offset buffer (`offsets` of length `1` or `B`).
@@ -2518,6 +2546,7 @@ pub fn ropeDynamic(
     base: f32,
     scale: f32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (offsets.dtype != .int32) return Error.InvalidDType;
     if (!offsets.isRowContiguous()) return Error.InvalidShape;
     const ly = try parseRopeLayout(x, out, dims, base);
@@ -2552,7 +2581,7 @@ pub fn ropeDynamic(
         else => return Error.InvalidDType,
     };
     const pso = try getOpPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(offsets, 1);
     try enc.setTensor(out, 2);
@@ -2562,7 +2591,7 @@ pub fn ropeDynamic(
     const total_bh = std.math.mul(u32, ly.B, ly.H) catch return Error.InvalidShape;
     const tg_x: u32 = @min(n_quads, 64);
     const tg_y: u32 = @min(ly.S, 256 / tg_x);
-    try enc.dispatchThreads(.{ n_quads, ly.S, total_bh }, .{ tg_x, tg_y, 1 });
+    try enc.launchThreads(ticket, .{ n_quads, ly.S, total_bh }, .{ tg_x, tg_y, 1 });
 }
 
 /// Deterministic reduction (`sum`, `mean`, `max`, `min`, `logsumexp`) along arbitrary `axis`.
@@ -2578,6 +2607,7 @@ pub fn reduceAxis(
     axis: usize,
     op: ReduceOp,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (src.ndim == 0 or axis >= src.ndim) return Error.InvalidShape;
     if (!src.isRowContiguous() or !dst.isRowContiguous()) return Error.InvalidShape;
 
@@ -2609,23 +2639,23 @@ pub fn reduceAxis(
     if (types.isMlxMathOrder() and src.dtype == .bfloat16 and dst.dtype == .bfloat16 and (op == .sum or op == .mean)) {
         if (inner > 1 or reduce_len <= 32) {
             const pso = try getOpPso(dev, cache, "qs_reduce_axis_mlx_small_bf16");
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
             try enc.setValue(QsReduceParams, &params, 2);
             const tg_x = @min(inner, 256);
             const tg_y = @min(outer, 256 / tg_x);
-            try enc.dispatchThreads(.{ inner, outer, 1 }, .{ tg_x, tg_y, 1 });
+            try enc.launchThreads(ticket, .{ inner, outer, 1 }, .{ tg_x, tg_y, 1 });
             return;
         }
         const pso = try getOpPso(dev, cache, "qs_reduce_axis_mlx_row_bf16");
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(src, 0);
         try enc.setTensor(dst, 1);
         try enc.setValue(QsReduceParams, &params, 2);
         const reads = ceilDiv(reduce_len, 4);
         const tg_x: u32 = @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
-        try enc.dispatchThreadgroups(.{ 1, outer, 1 }, .{ tg_x, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ 1, outer, 1 }, .{ tg_x, 1, 1 });
         return;
     }
 
@@ -2642,7 +2672,7 @@ pub fn reduceAxis(
         return Error.InvalidDType;
 
     const pso = try getOpPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsReduceParams, &params, 2);
@@ -2650,9 +2680,9 @@ pub fn reduceAxis(
     if (small) {
         const tg_x = @min(inner, 256);
         const tg_y = @min(outer, 256 / tg_x);
-        try enc.dispatchThreads(.{ inner, outer, 1 }, .{ tg_x, tg_y, 1 });
+        try enc.launchThreads(ticket, .{ inner, outer, 1 }, .{ tg_x, tg_y, 1 });
     } else {
-        try enc.dispatchThreadgroups(.{ inner, outer, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ inner, outer, 1 }, .{ 256, 1, 1 });
     }
 }
 
@@ -2668,6 +2698,7 @@ pub fn softmaxAxisPrecise(
     axis: usize,
     precise: bool,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (src.ndim == 0 or axis >= src.ndim) return Error.InvalidShape;
     if (!src.isRowContiguous() or !dst.isRowContiguous()) return Error.InvalidShape;
     if (dst.elemCount() != src.elemCount()) return Error.InvalidShape;
@@ -2698,7 +2729,7 @@ pub fn softmaxAxisPrecise(
             cache,
             if (src.dtype == .float32) "qs_softmax_mlx_precise_f32" else if (precise) "qs_softmax_mlx_precise_bf16" else "qs_softmax_mlx_bf16",
         );
-        enc.setPipeline(pso_mlx);
+        try enc.bindPipeline(ticket, pso_mlx);
         try enc.setTensorReadOnly(src, 0);
         try enc.setTensor(dst, 1);
         try enc.setValue(QsReduceParams, &params, 2);
@@ -2707,7 +2738,7 @@ pub fn softmaxAxisPrecise(
             const simd_rounded = ceilDiv(needed, 32) * 32;
             break :blk @min(@max(simd_rounded, 32), 1024);
         } else 1024;
-        try enc.dispatchThreadgroups(.{ outer, 1, 1 }, .{ tg_x, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ outer, 1, 1 }, .{ tg_x, 1, 1 });
         return;
     }
 
@@ -2722,7 +2753,7 @@ pub fn softmaxAxisPrecise(
         return Error.InvalidDType;
 
     const pso = try getOpPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsReduceParams, &params, 2);
@@ -2730,9 +2761,9 @@ pub fn softmaxAxisPrecise(
     if (small) {
         const tg_x = @min(inner, 256);
         const tg_y = @min(outer, 256 / tg_x);
-        try enc.dispatchThreads(.{ inner, outer, 1 }, .{ tg_x, tg_y, 1 });
+        try enc.launchThreads(ticket, .{ inner, outer, 1 }, .{ tg_x, tg_y, 1 });
     } else {
-        try enc.dispatchThreadgroups(.{ inner, outer, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ inner, outer, 1 }, .{ 256, 1, 1 });
     }
 }
 
@@ -2758,6 +2789,7 @@ pub fn sliceUpdate(
     update: Tensor,
     starts: []const i32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (dst.dtype != update.dtype) return Error.InvalidDType;
     if (dst.ndim == 0 or dst.ndim > 8 or update.ndim != dst.ndim or starts.len != dst.ndim) {
         return Error.InvalidShape;
@@ -2830,13 +2862,13 @@ pub fn sliceUpdate(
             .dst_strides = dst_st_v,
         };
         const pso_v = try getOpPso(dev, cache, "qs_slice_update_vec16");
-        enc.setPipeline(pso_v);
+        try enc.bindPipeline(ticket, pso_v);
         try enc.setTensorReadOnly(update, 0);
         try enc.setTensor(dst, 1);
         try enc.setValue(QsSliceUpdateParams, &params_v, 2);
         const tg_x = @min(inner_v, 256);
         const tg_y = @min(outer_rows, 256 / tg_x);
-        try enc.dispatchThreads(.{ inner_v, outer_rows, 1 }, .{ tg_x, tg_y, 1 });
+        try enc.launchThreads(ticket, .{ inner_v, outer_rows, 1 }, .{ tg_x, tg_y, 1 });
         return;
     }
 
@@ -2857,11 +2889,11 @@ pub fn sliceUpdate(
         .dst_strides = dst.strides,
     };
     const pso = try getOpPso(dev, cache, fn_name);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(update, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsSliceUpdateParams, &params, 2);
-    try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
 }
 
 /// Fast in-place slice update writing ONLY `update.elemCount()` elements into `dst` at `starts[0..ndim]`.
@@ -2898,6 +2930,7 @@ pub fn kvAppendBf16(
     dst: Tensor,
     step: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (src.dtype != .bfloat16 or dst.dtype != .bfloat16) return Error.InvalidDType;
     if (src.ndim != 4 or dst.ndim != 4) return Error.InvalidShape;
     const B: u32 = std.math.cast(u32, src.shape[0]) orelse return Error.InvalidShape;
@@ -2930,7 +2963,7 @@ pub fn kvAppendBf16(
         .dst_ss = @intCast(dst.strides[2]),
     };
     const pso = try getOpPso(dev, cache, "qs_kv_append_bf16");
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsKvAppendParams, &params, 2);
@@ -2938,7 +2971,7 @@ pub fn kvAppendBf16(
     const d_vecs = ceilDiv(D, 8);
     const tg_x = @min(d_vecs, 256);
     const tg_y = @min(S_new, 256 / tg_x);
-    try enc.dispatchThreads(.{ d_vecs, S_new, bh_total }, .{ tg_x, tg_y, 1 });
+    try enc.launchThreads(ticket, .{ d_vecs, S_new, bh_total }, .{ tg_x, tg_y, 1 });
 }
 
 /// Fused 1-launch in-place K+V append when K and V share identical shapes and strides.
@@ -2952,6 +2985,7 @@ pub fn kvAppendPairBf16(
     v_dst: Tensor,
     step: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     if (k_src.ndim == 4 and v_src.ndim == 4 and k_dst.ndim == 4 and v_dst.ndim == 4 and
         k_src.dtype == .bfloat16 and v_src.dtype == .bfloat16 and
         k_dst.dtype == .bfloat16 and v_dst.dtype == .bfloat16 and
@@ -2989,7 +3023,7 @@ pub fn kvAppendPairBf16(
             .dst_ss = @intCast(k_dst.strides[2]),
         };
         const pso = try getOpPso(dev, cache, "qs_kv_append_pair_bf16");
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(k_src, 0);
         try enc.setTensorReadOnly(v_src, 1);
         try enc.setTensor(k_dst, 2);
@@ -2999,7 +3033,7 @@ pub fn kvAppendPairBf16(
         const d_vecs = ceilDiv(D, 8);
         const tg_x = @min(d_vecs, 256);
         const tg_y = @min(total_rows, 256 / tg_x);
-        try enc.dispatchThreads(.{ d_vecs, total_rows, 1 }, .{ tg_x, tg_y, 1 });
+        try enc.launchThreads(ticket, .{ d_vecs, total_rows, 1 }, .{ tg_x, tg_y, 1 });
         return;
     }
     try kvAppendBf16(dev, cache, enc, k_src, k_dst, step);

@@ -12,6 +12,7 @@
 //! All pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`).
 
 const std = @import("std");
+const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -426,15 +427,16 @@ fn dispatchCopyXAligned(
     M: u32,
     K: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     const count = std.math.mul(usize, @as(usize, M), @as(usize, K)) catch return Error.InvalidShape;
     const count_u32 = std.math.cast(u32, count) orelse return Error.InvalidShape;
     const pso = try getPso(dev, cache, "qs_mlx_bf16_copy");
     const params: QsMlxCopyParams = .{ .count = count };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensor(dst_view, 1);
     try enc.setValue(QsMlxCopyParams, &params, 2);
-    try enc.dispatchThreads(.{ count_u32, 1, 1 }, .{ @min(count_u32, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ count_u32, 1, 1 }, .{ @min(count_u32, 256), 1, 1 });
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 }
 
@@ -466,6 +468,7 @@ fn dispatchSplitKAccum(
     N: u32,
     split_k: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     const accum_pso = try getPso(dev, cache, "qs_mlx_qmm_splitk_accum_bf16_f32");
     const accum_params: QsMlxQmmSplitKAccumParams = .{
         .k_partitions = @intCast(split_k),
@@ -474,11 +477,11 @@ fn dispatchSplitKAccum(
         .partition_stride = @as(i64, M) * @as(i64, N),
     };
     const tg = getBlockDims2d(N, M, accum_pso.max_tg_threads);
-    enc.setPipeline(accum_pso);
+    try enc.bindPipeline(ticket, accum_pso);
     try enc.setTensorReadOnly(inter_view, 0);
     try enc.setTensor(y, 1);
     try enc.setValue(QsMlxQmmSplitKAccumParams, &accum_params, 2);
-    try enc.dispatchThreads(.{ N, M, 1 }, tg);
+    try enc.launchThreads(ticket, .{ N, M, 1 }, tg);
 }
 
 fn dispatchQmvFast(
@@ -495,20 +498,21 @@ fn dispatchQmvFast(
     K: u32,
     comptime bits: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     const fn_name: [:0]const u8 = if (bits == 4)
         "qs_q4_g64_mlx_qmv_fast_bf16"
     else
         "qs_q2_g64_mlx_qmv_fast_bf16";
     const pso = try getPso(dev, cache, fn_name);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_q, 1);
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(biases, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMlxQmvParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
 }
 
 fn dispatchQmvGeneral(
@@ -525,20 +529,21 @@ fn dispatchQmvGeneral(
     K: u32,
     comptime bits: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     const fn_name: [:0]const u8 = if (bits == 4)
         "qs_q4_g64_mlx_qmv_general_bf16"
     else
         "qs_q2_g64_mlx_qmv_general_bf16";
     const pso = try getPso(dev, cache, fn_name);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_q, 1);
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(biases, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMlxQmvParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
 }
 
 fn dispatchQmvQuad(
@@ -555,20 +560,21 @@ fn dispatchQmvQuad(
     K: u32,
     comptime bits: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     const fn_name: [:0]const u8 = if (bits == 4)
         (if (K == 64) "qs_q4_g64_mlx_qmv_quad_d64_bf16" else "qs_q4_g64_mlx_qmv_quad_d128_bf16")
     else
         (if (K == 64) "qs_q2_g64_mlx_qmv_quad_d64_bf16" else "qs_q2_g64_mlx_qmv_quad_d128_bf16");
     const pso = try getPso(dev, cache, fn_name);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_q, 1);
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(biases, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMlxQmvParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 64), 1 }, .{ 32, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 64), 1 }, .{ 32, 1, 1 });
 }
 
 fn dispatchQ4QmvNax(
@@ -584,17 +590,18 @@ fn dispatchQ4QmvNax(
     N: u32,
     K: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     const fn_name: [:0]const u8 = if (M <= 8) "qs_q4_g64_mlx_qmv_nax_m8_bf16" else "qs_q4_g64_mlx_qmv_nax_bf16";
     const pso = try getNaxOpsPso(dev, cache, fn_name);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_q, 1);
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(biases, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMlxQmvParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ N / 32, 1, 1 }, .{ 32, 8, 1 });
+    try enc.launchThreadgroups(ticket, .{ N / 32, 1, 1 }, .{ 32, 8, 1 });
 }
 
 fn dispatchQmvWide(
@@ -611,6 +618,7 @@ fn dispatchQmvWide(
     K: u32,
     comptime bits: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     const aligned16 = (x.byte_offset & 15) == 0;
     const n_tiles = ceilDiv(M, 8);
     const vecs_per_tg: u32 = if (aligned16) ceilDiv(M, n_tiles) else 8;
@@ -639,14 +647,14 @@ fn dispatchQmvWide(
     };
     const pso = try getPso(dev, cache, fn_name);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K, .vecs_per_tg = vecs_per_tg };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_q, 1);
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(biases, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMlxQmvParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ ceilDiv(M, vecs_per_tg), ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ ceilDiv(M, vecs_per_tg), ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
 }
 
 fn dispatchQmmNaxStaged(
@@ -663,6 +671,7 @@ fn dispatchQmmNaxStaged(
     K: u32,
     comptime bits: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     const fn_name: [:0]const u8 = if (bits == 4)
         "qs_q4_g64_mlx_qmm_t_nax_staged_bf16"
     else
@@ -677,14 +686,14 @@ fn dispatchQmmNaxStaged(
         .swizzle_log = 0,
         .tiles_n = @intCast(tiles_n),
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(w_q, 0);
     try enc.setTensorReadOnly(scales, 1);
     try enc.setTensorReadOnly(biases, 2);
     try enc.setTensorReadOnly(x, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMlxQmmParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ tiles_n, tiles_m, 1 }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ tiles_n, tiles_m, 1 }, .{ 128, 1, 1 });
 }
 
 fn dispatchQmmNaxSplitK(
@@ -704,6 +713,7 @@ fn dispatchQmmNaxSplitK(
     split_k: u32,
     comptime bits: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     const mn = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
     const inter_elems = std.math.mul(usize, @as(usize, split_k), mn) catch return Error.InvalidShape;
     const inter_bytes = std.math.mul(usize, inter_elems, @sizeOf(f32)) catch return Error.InvalidShape;
@@ -725,14 +735,14 @@ fn dispatchQmmNaxSplitK(
         .swizzle_log = 0,
         .tiles_n = @intCast(tiles_n),
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(w_q, 0);
     try enc.setTensorReadOnly(scales, 1);
     try enc.setTensorReadOnly(biases, 2);
     try enc.setTensorReadOnly(x, 3);
     try enc.setTensor(inter_view, 4);
     try enc.setValue(QsMlxQmmParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ tiles_n, tiles_m, split_k }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ tiles_n, tiles_m, split_k }, .{ 128, 1, 1 });
 
     // During ReplayGraph capture (`enc.recorder != null`), `replay.zig` tracks RAW dependency
     // on `inter_view` (written here, read-only in `dispatchSplitKAccum`) without a global fence.
@@ -754,6 +764,7 @@ fn dispatchQmmNaxTgp(
     K: u32,
     comptime bits: u32,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     const bm: u32 = if (M <= 32) 32 else 64;
     const aligned_n = (N % 64) == 0;
     const fn_name: [:0]const u8 = if (bits == 4) (if (bm == 32)
@@ -774,14 +785,14 @@ fn dispatchQmmNaxTgp(
         .swizzle_log = 0,
         .tiles_n = @intCast(tiles_n),
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(w_q, 0);
     try enc.setTensorReadOnly(scales, 1);
     try enc.setTensorReadOnly(biases, 2);
     try enc.setTensorReadOnly(x, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMlxQmmParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ tiles_n, tiles_m, 1 }, .{ 32, 2, 2 });
+    try enc.launchThreadgroups(ticket, .{ tiles_n, tiles_m, 1 }, .{ 32, 2, 2 });
 }
 
 fn dispatchQ4IntNax(
@@ -800,6 +811,7 @@ fn dispatchQ4IntNax(
     split_k: u32,
     tile_mode: QmmTileMode,
 ) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
     const rows: usize = std.math.mul(usize, @as(usize, ceilDiv(M, 64)), 64) catch return Error.InvalidShape;
     const xq_raw = std.math.mul(usize, rows, @as(usize, K)) catch return Error.InvalidShape;
     const xq_bytes = types.alignUp(xq_raw, 256);
@@ -821,12 +833,12 @@ fn dispatchQ4IntNax(
     const q_pso = try getPso(dev, cache, "qs_q4_g64_mlx_quantize_rows_bf16");
     const q_params: QsMlxQuantizeRowsParams = .{ .K = @intCast(K), .M = @intCast(M) };
     const tx: u32 = ceilDiv(K / 8, 32) * 32;
-    enc.setPipeline(q_pso);
+    try enc.bindPipeline(ticket, q_pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensor(xq_view, 1);
     try enc.setTensor(xs_view, 2);
     try enc.setValue(QsMlxQuantizeRowsParams, &q_params, 3);
-    try enc.dispatchThreads(.{ tx, M, 1 }, .{ @min(tx, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ tx, M, 1 }, .{ @min(tx, 256), 1, 1 });
 
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
@@ -852,7 +864,7 @@ fn dispatchQ4IntNax(
             .swizzle_log = 0,
             .tiles_n = @intCast(tiles_n),
         };
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(w_q, 0);
         try enc.setTensorReadOnly(scales, 1);
         try enc.setTensorReadOnly(biases, 2);
@@ -860,7 +872,7 @@ fn dispatchQ4IntNax(
         try enc.setTensorReadOnly(xs_view, 4);
         try enc.setTensor(y, 5);
         try enc.setValue(QsMlxQmmParams, &params, 6);
-        try enc.dispatchThreadgroups(.{ tiles_n, tiles_m, 1 }, .{ if (use_bm128) 256 else 128, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ tiles_n, tiles_m, 1 }, .{ if (use_bm128) 256 else 128, 1, 1 });
         return;
     }
 
@@ -877,7 +889,7 @@ fn dispatchQ4IntNax(
         .swizzle_log = 0,
         .tiles_n = @intCast(tiles_n),
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(w_q, 0);
     try enc.setTensorReadOnly(scales, 1);
     try enc.setTensorReadOnly(biases, 2);
@@ -885,7 +897,7 @@ fn dispatchQ4IntNax(
     try enc.setTensorReadOnly(xs_view, 4);
     try enc.setTensor(inter_view, 5);
     try enc.setValue(QsMlxQmmParams, &params, 6);
-    try enc.dispatchThreadgroups(.{ tiles_n, tiles_m, split_k }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ tiles_n, tiles_m, split_k }, .{ 128, 1, 1 });
 
     if (enc.recorder == null) enc.memoryBarrierBuffers();
     try dispatchSplitKAccum(dev, cache, enc, inter_view, y, M, N, split_k);

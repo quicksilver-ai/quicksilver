@@ -157,3 +157,7 @@ pub const Context = struct {
         return self.dev.archName(out);
     }
 };
+
+test {
+    _ = mlx_nax_qmm;
+}
