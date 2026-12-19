@@ -8202,9 +8202,8 @@ fn runReduceAxis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, op:
     }
 
     const fn_name: [:0]const u8 = switch (work_dt) {
-        .float32 => "qs_elem_reduce_axis_f32",
-        .bfloat16 => "qs_elem_reduce_axis_bf16",
-        .int32 => "qs_elem_reduce_axis_i32",
+        // Every valid (work_dt, op) combination for f32/bf16/i32 takes the `ext.ops.reduceAxis` fast path above.
+        .float32, .bfloat16, .int32 => unreachable,
         .uint32 => "qs_reduce_axis_u32",
         .int64 => "qs_reduce_axis_i64",
         .uint64 => "qs_reduce_axis_u64",
