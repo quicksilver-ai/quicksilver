@@ -476,6 +476,44 @@ for rkey in ('QPK_ENDPOINT', 'QPK_DEVICE'):
     out = p.stdout + p.stderr
     assert p.returncode != 0 and 'ReservedOutputKey' in out and rkey in out and bad_rec in out, (rkey, p.returncode, out)
 
+# #532: second `quickdevice declare` on a profile with \b/\f stays byte-stable (no \\b drift),
+# and `quickdevice` + `qpk` decode \b, \f, and \uXXXX identically.
+esc_profile = os.path.join(rt_dir, 'esc-532.yaml')
+p = subprocess.run(
+    [qd_bin, 'declare', '--file', esc_profile, '--no-metal', '--name', 'a\x08b\x0cc'],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+with open(esc_profile, 'rb') as fh:
+    first_bytes = fh.read()
+assert b'name: "a\\bb\\fc"\n' in first_bytes, first_bytes
+
+p = subprocess.run(
+    [qd_bin, 'declare', '--file', esc_profile, '--no-metal', '--tag', 't9'],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+with open(esc_profile, 'rb') as fh:
+    second_bytes = fh.read()
+assert b'name: "a\\bb\\fc"\n' in second_bytes, second_bytes
+assert b'\\\\b' not in second_bytes and b'\\\\f' not in second_bytes, second_bytes
+
+p = subprocess.run(
+    [qpk, 'recipe', 'inspect', any_recipe, '--device', esc_profile],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+# #530: `quickdevice declare` refuses unrepresentable control bytes (0x01) with
+# UnrepresentableScalar and writes no file.
+unrep_profile = os.path.join(rt_dir, 'unrep-530.yaml')
+p = subprocess.run(
+    [qd_bin, 'declare', '--file', unrep_profile, '--no-metal', '--name', 'a\x01b'],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode != 0 and 'UnrepresentableScalar' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+assert not os.path.exists(unrep_profile), 'unrepresentable declare must not create output file'
+
 print('qpk/quickdevice parity checks passed')
 PY
 echo 'qpk device profile checks passed'

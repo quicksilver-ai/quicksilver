@@ -59,11 +59,21 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Single strict-subset YAML owner (`qsyaml`: std-only).
+    const qsyaml_dep = b.dependency("qsyaml", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const qsyaml_mod = qsyaml_dep.module("qsyaml");
+
     // Pure-Zig (std-only, zero libc/Metal) unified device matcher module.
     const devmatch_mod = b.addModule("devmatch", .{
         .root_source_file = b.path("src/devmatch.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+        },
     });
 
     // Leaf filesystem owner (`fsopen`: std + libc only).
@@ -72,13 +82,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const fsopen_mod = fsopen_dep.module("fsopen");
-
-    // Single strict-subset YAML owner (`qsyaml`: std-only).
-    const qsyaml_dep = b.dependency("qsyaml", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const qsyaml_mod = qsyaml_dep.module("qsyaml");
 
     const qd_mod = b.addModule("quickdevice", .{
         .root_source_file = b.path("src/root.zig"),

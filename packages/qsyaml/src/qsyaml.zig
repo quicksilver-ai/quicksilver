@@ -65,6 +65,7 @@ pub const Error = error{
     UnexpectedNull,
     TypeMismatch,
     IntegerOverflow,
+    UnrepresentableScalar,
     OutOfMemory,
 };
 
@@ -2074,7 +2075,11 @@ pub fn needsQuoting(s: []const u8) bool {
     if (s[0] == ' ' or s[0] == '\t' or s[s.len - 1] == ' ' or s[s.len - 1] == '\t') return true;
     if (s[s.len - 1] == ':') return true;
     if (isForbiddenPlainStart(s)) return true;
-    if (std.mem.eql(u8, s, "---") or std.mem.eql(u8, s, "...")) return true;
+    if ((std.mem.startsWith(u8, s, "---") or std.mem.startsWith(u8, s, "...")) and
+        (s.len == 3 or s[3] == ' ' or s[3] == '\t'))
+    {
+        return true;
+    }
     if (isTypedPlainScalar(s)) return true;
     for (s, 0..) |c, idx| {
         if (c < 0x20 or c == 0x7F) return true;
@@ -2103,8 +2108,36 @@ pub fn needsQuoting(s: []const u8) bool {
     return false;
 }
 
+/// Returns true if `s` can be emitted by `writeScalar`/`writeQuotedString` and
+/// decoded back identically by `parse` (valid UTF-8 with no forbidden code points).
+/// Shares `isForbiddenCodepoint` with the parser as the single owner of representability.
+pub fn isRepresentableScalar(s: []const u8) bool {
+    var i: usize = 0;
+    while (i < s.len) {
+        const b = s[i];
+        if (b < 0x80) {
+            if (isForbiddenCodepoint(b)) return false;
+            i += 1;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(b) catch return false;
+        if (i + n > s.len) return false;
+        const cp = std.unicode.utf8Decode(s[i .. i + n]) catch return false;
+        if (isForbiddenCodepoint(cp)) return false;
+        i += n;
+    }
+    return true;
+}
+
+fn validateScalarForWrite(s: []const u8) error{UnrepresentableScalar}!void {
+    if (!isRepresentableScalar(s)) return error.UnrepresentableScalar;
+}
+
 /// Always writes a double-quoted escaped string into `w` using the Section 2 escape table.
+/// Refuses unrepresentable scalars (forbidden C0/DEL/C1/LS/PS/surrogates/BOM or invalid UTF-8)
+/// with `Error.UnrepresentableScalar` before writing any bytes.
 pub fn writeQuotedString(w: anytype, s: []const u8) !void {
+    try validateScalarForWrite(s);
     try w.writeByte('"');
     for (s) |c| {
         switch (c) {
@@ -2115,20 +2148,16 @@ pub fn writeQuotedString(w: anytype, s: []const u8) !void {
             '\t' => try w.writeAll("\\t"),
             0x08 => try w.writeAll("\\b"),
             0x0C => try w.writeAll("\\f"),
-            else => {
-                if (c < 0x20 or c == 0x7F) {
-                    try w.print("\\u{x:0>4}", .{c});
-                } else {
-                    try w.writeByte(c);
-                }
-            },
+            else => try w.writeByte(c),
         }
     }
     try w.writeByte('"');
 }
 
 /// The single scalar/key quoting rule shared by every YAML writer in the repo.
+/// Refuses unrepresentable scalars with `Error.UnrepresentableScalar` before writing any bytes.
 pub fn writeScalar(w: anytype, s: []const u8) !void {
+    try validateScalarForWrite(s);
     if (needsQuoting(s)) {
         try writeQuotedString(w, s);
     } else {

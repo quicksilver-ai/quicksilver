@@ -110,13 +110,6 @@ pub const computed_allow = [_]Allow{
         .remover = "quickdevice Slice A",
     },
     .{
-        .site = .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "parseOverlayYaml" },
-        .name = "@field",
-        .count = 1,
-        .reason = "comptime field dispatch in overlay parser",
-        .remover = "overrides PR 1 (qsyaml)",
-    },
-    .{
         .site = .{ .path = "packages/quickdevice/src/yaml.zig", .decl = "mergeFrom" },
         .name = "@field",
         .count = 2,
