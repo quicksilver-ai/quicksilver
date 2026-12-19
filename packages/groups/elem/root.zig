@@ -90,8 +90,6 @@ pub const REDUCE_TILE_ENTRIES = [_][:0]const u8{
     "qs_argmax_axis_f32",
     "qs_argmax_axis_bf16",
     "qs_argmax_axis_i32",
-    "qs_elem_softmax_axis_f32",
-    "qs_elem_softmax_axis_bf16",
     "qs_cum_axis_f32",
     "qs_cum_axis_bf16",
     "qs_cum_axis_i32",
