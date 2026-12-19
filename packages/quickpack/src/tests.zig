@@ -6282,6 +6282,44 @@ test "#496: patcher.zig R9 rule id on TooLarge and CR before tab in parseHeaderP
     }
 }
 
+test "#419: generateNotices summary table shows 16 hex digits after sha256-tree-v2 prefix" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(io, "store/libs/demo");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/libs/demo/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    const store_path = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
+    defer alloc.free(store_path);
+
+    const full_sha = "sha256-tree-v2:7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b";
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    try lf.entries.append(alloc, .{
+        .name = try alloc.dupe(u8, "demo"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try alloc.dupe(u8, "path:../demo"),
+        .version = try alloc.dupe(u8, "1.0.0"),
+        .license = try alloc.dupe(u8, "MIT"),
+        .sha256 = try alloc.dupe(u8, full_sha),
+        .transitive = false,
+    });
+
+    var st = try store_mod.Store.openRoot(alloc, store_path);
+    defer st.close();
+    const notices = try lf.generateNotices(alloc, io, &st, "app", "0.1.0");
+    defer alloc.free(notices);
+
+    try std.testing.expect(std.mem.indexOf(u8, notices, "| `demo` | `1.0.0` | `MIT` | direct | `path:../demo` | `7a8b9c0d1e2f3a4b` |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notices, "- Content SHA-256: `" ++ full_sha ++ "`") != null);
+}
+
 test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from env map" {
     const alloc = std.testing.allocator;
     var env = std.process.Environ.Map.init(alloc);

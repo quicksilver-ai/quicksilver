@@ -1355,7 +1355,8 @@ pub fn generateNotices(
         };
         const ver = e.version orelse "-";
         const scope = if (e.transitive) "transitive" else "direct";
-        const short_sha = e.sha256[0..@min(e.sha256.len, 16)];
+        const display_hex = if (manifest.parseTreeDigest(e.sha256)) |td| td.hex else |_| e.sha256;
+        const short_sha = display_hex[0..@min(display_hex.len, 16)];
         try w.print("| `{s}` | `{s}` | `{s}` | {s} | `{s}` | `{s}` |\n", .{
             e.name, ver, spdx, scope, e.resolved, short_sha,
         });
