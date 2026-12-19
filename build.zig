@@ -1256,6 +1256,8 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3a_hint8_gemv_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3a_moe_stage1_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3a_hint4l_moe_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3b_moe_router_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3b_qsa_tail_commit_core.qkh.hpp"));
 
     const kg_fusion_generated_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),

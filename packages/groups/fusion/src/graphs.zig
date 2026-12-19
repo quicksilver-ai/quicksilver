@@ -3213,7 +3213,7 @@ const PR2_OPERAND_CONSTRAINTS: c.OperandConstraints = .{
     .allowed_value_types = PR2_VT,
     .allowed_addr_spaces = ALL_ADDR,
     .allowed_index_domains = ALL_DOMAINS,
-    .max_buffers = 16,
+    .max_buffers = 28,
 };
 const PR2_CTX: c.ContextMask = .{
     .row_idx = false,
@@ -3579,6 +3579,134 @@ pub const graph_qwen4_smp07_bf16_w1_m0 = makeSmp07Graph("qwen4_smp07_bf16_w1_m0"
 pub const graph_qwen4_smp07_bf16_w8_m1 = makeSmp07Graph("qwen4_smp07_bf16_w8_m1", &node_smp_bf16_w8_m1);
 pub const graph_qwen4_smp07_f32_w8_m1 = makeSmp07Graph("qwen4_smp07_f32_w8_m1", &node_smp_f32_w8_m1);
 
+// ── FUS-2 PR 3b: MOE-02 (moeRouterTopK) & ATT-17 (qsaTailCommitBatch) ────────
+
+const PR3B_NO_SCALARS = [_]c.OperandDecl{};
+
+// MOE-02: router softmax top-K (no gate, 1056 B SMEM; with gate, 1088 B SMEM)
+const MOE02_IN_OPS = [_]c.OperandDecl{
+    .{ .name = "logits", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+};
+const MOE02_GATE_IN_OPS = [_]c.OperandDecl{
+    .{ .name = "logits", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+    .{ .name = "gx", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+    .{ .name = "gw", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+};
+const MOE02_INDS_OPS = [_]c.OperandDecl{
+    .{ .name = "inds", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+};
+const MOE02_SCORES_OPS = [_]c.OperandDecl{
+    .{ .name = "scores", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+};
+const MOE02_GATE_SCORES_OPS = [_]c.OperandDecl{
+    .{ .name = "scores", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+    .{ .name = "glogit", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+};
+const node_moe02_loader = pr2HookNode("moe02_router_softmax_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &MOE02_IN_OPS, "MoeRouterSoftmaxLoader", "fusion/pr3b_moe_router_core.qkh.hpp", null);
+const node_moe02_store_inds = pr2HookNode("moe02_router_store_inds", .hook_epilogue, 1, .{ .in = VT_BF16, .out = VT_U32 }, &MOE02_INDS_OPS, "MoeRouterStoreInds", "fusion/pr3b_moe_router_core.qkh.hpp", null);
+const node_moe02_store = pr2HookNode("moe02_router_store", .hook_epilogue, 1, .{ .in = VT_BF16, .out = VT_BF16 }, &MOE02_SCORES_OPS, "MoeRouterStore", "fusion/pr3b_moe_router_core.qkh.hpp", &node_moe02_store_inds);
+const node_moe02_gate_loader = pr2HookNode("moe02_router_softmax_gate_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &MOE02_GATE_IN_OPS, "MoeRouterSoftmaxGateLoader", "fusion/pr3b_moe_router_core.qkh.hpp", null);
+const node_moe02_gate_store = pr2HookNode("moe02_router_gate_store", .hook_epilogue, 1, .{ .in = VT_BF16, .out = VT_BF16 }, &MOE02_GATE_SCORES_OPS, "MoeRouterGateStore", "fusion/pr3b_moe_router_core.qkh.hpp", &node_moe02_store_inds);
+
+fn makePr3bMapGraph(
+    comptime id: []const u8,
+    comptime core_sym: []const u8,
+    comptime core_hdr: []const u8,
+    comptime core_tp: c.TypePair,
+    comptime core_ops: []const c.OperandDecl,
+    comptime smem_bytes: u32,
+    comptime loader: *const tree.KernelNode,
+    comptime store: *const tree.KernelNode,
+    comptime in_pairs: []const c.TypePair,
+    comptime in_max_ops: u8,
+    comptime store_pairs: []const c.TypePair,
+    comptime store_max_ops: u8,
+) tree.Graph {
+    var g = makePr2MapGraph(id, core_sym, core_hdr, core_tp, core_ops, smem_bytes, loader, store, in_pairs, in_max_ops, store_pairs, store_max_ops);
+    g.single.map.minimal_metal_attrs = true;
+    return g;
+}
+
+pub const graph_qwen4_moe02_router_topk_e256_k8 = makePr3bMapGraph(
+    "qwen4_moe02_router_topk_e256_k8",
+    "MoeRouterTopKCore",
+    "fusion/pr3b_moe_router_core.qkh.hpp",
+    .{ .in = VT_BF16, .out = VT_BF16 },
+    &PR3B_NO_SCALARS,
+    1056,
+    &node_moe02_loader,
+    &node_moe02_store,
+    &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+    2,
+    &.{ .{ .in = VT_BF16, .out = VT_BF16 }, .{ .in = VT_BF16, .out = VT_U32 } },
+    4,
+);
+pub const graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048 = makePr3bMapGraph(
+    "qwen4_moe02_router_topk_gate_e256_k8_gk2048",
+    "MoeRouterTopKGateCore",
+    "fusion/pr3b_moe_router_core.qkh.hpp",
+    .{ .in = VT_BF16, .out = VT_BF16 },
+    &PR3B_NO_SCALARS,
+    1088,
+    &node_moe02_gate_loader,
+    &node_moe02_gate_store,
+    &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+    4,
+    &.{ .{ .in = VT_BF16, .out = VT_BF16 }, .{ .in = VT_BF16, .out = VT_U32 } },
+    4,
+);
+
+// ATT-17: qsaTailCommitBatch (26 RO buffers + 2 WO buffers = 28 <= 31, 0 B SMEM, 0 scalars)
+const ATT17_IN_OPS = [_]c.OperandDecl{
+    .{ .name = "raw_k_all", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "meta", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+    .{ .name = "tail0", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail1", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail2", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail3", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail4", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail5", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail6", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail7", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail8", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail9", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail10", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail11", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail12", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail13", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail14", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail15", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail16", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail17", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail18", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail19", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail20", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail21", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail22", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "tail23", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+};
+const ATT17_OUT_OPS = [_]c.OperandDecl{
+    .{ .name = "full_k_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+    .{ .name = "new_tails_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+};
+const node_att17_loader = pr2HookNode("att17_tail_commit_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &ATT17_IN_OPS, "TailCommitBatchLoader", "fusion/pr3b_qsa_tail_commit_core.qkh.hpp", null);
+const node_att17_store = pr2HookNode("att17_tail_commit_store", .hook_epilogue, 1, .{ .in = VT_BF16, .out = VT_BF16 }, &ATT17_OUT_OPS, "TailCommitBatchStore", "fusion/pr3b_qsa_tail_commit_core.qkh.hpp", null);
+
+pub const graph_qwen4_att17_qsa_tail_commit_batch_d128_r4 = makePr3bMapGraph(
+    "qwen4_att17_qsa_tail_commit_batch_d128_r4",
+    "TailCommitBatchCore",
+    "fusion/pr3b_qsa_tail_commit_core.qkh.hpp",
+    .{ .in = VT_BF16, .out = VT_BF16 },
+    &PR3B_NO_SCALARS,
+    0,
+    &node_att17_loader,
+    &node_att17_store,
+    &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+    26,
+    &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+    2,
+);
+
 /// Graphs with complete portable device core + hook `.qkh.hpp` implementations emitted by
 /// `qs-fusion-gen --device-msl` into the build-time generated `qs_fusion_generated` module.
 pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
@@ -3648,6 +3776,9 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe15_h4l_s1_n1024_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe15_h4l_s2_n2048_k512_r2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_moe02_router_topk_e256_k8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_att17_qsa_tail_commit_batch_d128_r4, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -3735,6 +3866,9 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe15_h4l_s1_n1024_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe15_h4l_s2_n2048_k512_r2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_moe02_router_topk_e256_k8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_att17_qsa_tail_commit_batch_d128_r4, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
 };
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
@@ -3854,3 +3988,6 @@ pub const Qwen4Lin01GemvMtpFcM2Params = params.HostParamsType(graph_qwen4_lin01_
 pub const Qwen4Moe06Stage1B256Params = params.HostParamsType(graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8.single);
 pub const Qwen4Moe15H4lS1Params = params.HostParamsType(graph_qwen4_moe15_h4l_s1_n1024_k2048.single);
 pub const Qwen4Moe15H4lS2Params = params.HostParamsType(graph_qwen4_moe15_h4l_s2_n2048_k512_r2.single);
+pub const Qwen4Moe02RouterTopKParams = params.HostParamsType(graph_qwen4_moe02_router_topk_e256_k8.single);
+pub const Qwen4Moe02RouterTopKGateParams = params.HostParamsType(graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048.single);
+pub const Qwen4Att17QsaTailCommitBatchParams = params.HostParamsType(graph_qwen4_att17_qsa_tail_commit_batch_d128_r4.single);
