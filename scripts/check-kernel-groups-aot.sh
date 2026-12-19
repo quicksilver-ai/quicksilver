@@ -100,28 +100,27 @@ validate_backends_list() {
 }
 
 validate_backends_tsv_row() {
-    local btsv="$1"
-    local rel_path="$2"
-    local backends="$3"
-    local math_mode="$4"
-    local extra="$5"
+    local rel_path="$1"
+    local backends="$2"
+    local math_mode="$3"
+    local extra="$4"
     if [ -n "${extra:-}" ] || [ -z "${backends:-}" ] || [ -z "${math_mode:-}" ]; then
-        echo "ERROR: malformed backends.tsv row in ${btsv} (expected 3 tab-separated columns <rel_path><TAB><backends><TAB><math_mode>): ${rel_path}" >&2
+        echo "ERROR: malformed backends.tsv row (expected 3 tab-separated columns <rel_path><TAB><backends><TAB><math_mode>): ${rel_path}" >&2
         return 1
     fi
     if ! validate_backends_list "$backends"; then
-        echo "ERROR: invalid backend token in ${btsv} for ${rel_path}: '${backends}'" >&2
+        echo "ERROR: invalid backend token for ${rel_path}: '${backends}'" >&2
         return 1
     fi
     case "$math_mode" in
         precise|mlx_safe) ;;
         *)
-            echo "ERROR: invalid math_mode in ${btsv} for ${rel_path}: '${math_mode}' (expected precise|mlx_safe)" >&2
+            echo "ERROR: invalid math_mode for ${rel_path}: '${math_mode}' (expected precise|mlx_safe)" >&2
             return 1
             ;;
     esac
     if [ "$math_mode" = "mlx_safe" ] && [ "$backends" != "metal" ]; then
-        echo "ERROR: math_mode=mlx_safe in ${btsv} for ${rel_path} is Metal-only (got backends='${backends}')" >&2
+        echo "ERROR: math_mode=mlx_safe for ${rel_path} is Metal-only (got backends='${backends}')" >&2
         return 1
     fi
     return 0
@@ -139,7 +138,8 @@ while IFS= read -r btsv; do
         case "$rel_path" in
             ""|\#*) continue ;;
         esac
-        if ! validate_backends_tsv_row "$btsv" "$rel_path" "${backends:-}" "${math_mode:-}" "${extra:-}"; then
+        if ! validate_backends_tsv_row "$rel_path" "${backends:-}" "${math_mode:-}" "${extra:-}"; then
+            echo "ERROR: failed to parse ${btsv}" >&2
             exit 1
         fi
         mm="$math_mode"
@@ -458,15 +458,15 @@ if check_no_source_fp_contract_define "$BAD_FP_CONTRACT_DEFINE" 2>/dev/null; the
 fi
 echo "[kg-aot] negative fixture PASS: forbidden #define QS_FP_CONTRACT_ON in kernel source rejected"
 
-if validate_backends_tsv_row "fixture.tsv" "kernels/a.qk.hpp" "metal" "" "" 2>/dev/null; then
+if validate_backends_tsv_row "kernels/a.qk.hpp" "metal" "" "" 2>/dev/null; then
     echo "[kg-aot] ERROR: negative fixture (2-column backends.tsv row) unexpectedly passed!" >&2
     exit 1
 fi
-if validate_backends_tsv_row "fixture.tsv" "kernels/a.qk.hpp" "metal" "fast" "" 2>/dev/null; then
+if validate_backends_tsv_row "kernels/a.qk.hpp" "metal" "fast" "" 2>/dev/null; then
     echo "[kg-aot] ERROR: negative fixture (invalid math_mode token) unexpectedly passed!" >&2
     exit 1
 fi
-if validate_backends_tsv_row "fixture.tsv" "kernels/a.qk.hpp" "metal,cuda" "mlx_safe" "" 2>/dev/null; then
+if validate_backends_tsv_row "kernels/a.qk.hpp" "metal,cuda" "mlx_safe" "" 2>/dev/null; then
     echo "[kg-aot] ERROR: negative fixture (non-Metal mlx_safe) unexpectedly passed!" >&2
     exit 1
 fi
