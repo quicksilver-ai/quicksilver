@@ -233,17 +233,24 @@ const Walker = struct {
         container_arg: ?Ast.Node.Index = null,
     };
 
-    const TypeAliasDecl = struct {
+    const ConstBinding = struct {
         name: []const u8,
         rhs: Ast.Node.Index,
+        type_node: Ast.Node.OptionalIndex,
+        name_tok: Ast.TokenIndex,
+        decl_path: []const u8,
+        is_pub: bool,
+        is_file_scope: bool,
+        in_test: bool,
     };
 
-    const PubFnDecl = struct {
+    const FnDeclInfo = struct {
         proto_node: Ast.Node.Index,
         body_node: ?Ast.Node.Index,
         name_tok: Ast.TokenIndex,
         fn_name: []const u8,
         decl_path: []const u8,
+        is_pub: bool,
         is_file_scope: bool,
         in_test: bool,
     };
@@ -270,8 +277,8 @@ const Walker = struct {
     tok_decl_id: []u32 = &.{},
     tok_in_test: []bool = &.{},
     // Collected for `fn_requires` when `has_fn_requires_rule == true`.
-    type_aliases: std.ArrayListUnmanaged(TypeAliasDecl) = .empty,
-    pub_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
+    const_bindings: std.ArrayListUnmanaged(ConstBinding) = .empty,
+    all_fns: std.ArrayListUnmanaged(FnDeclInfo) = .empty,
 
     fn initTokenTables(self: *Walker) !void {
         if (!self.has_name_rule) return;
@@ -286,8 +293,8 @@ const Walker = struct {
         self.decl_stack.deinit(self.scratch);
         self.frame_stack.deinit(self.scratch);
         self.decl_names.deinit(self.scratch);
-        self.type_aliases.deinit(self.scratch);
-        self.pub_fns.deinit(self.scratch);
+        self.const_bindings.deinit(self.scratch);
+        self.all_fns.deinit(self.scratch);
     }
 
     fn currentDeclAlloc(self: *const Walker) ![]u8 {
@@ -477,20 +484,33 @@ const Walker = struct {
                 else
                     false;
 
-                if (self.has_fn_requires_rule and container_scope and !self.in_test and
+                const is_file_scope = self.decl_stack.items.len == 0;
+                const is_pub_var = vd.visib_token != null and tree.tokenTag(vd.visib_token.?) == .keyword_pub;
+
+                if (container_scope or init_is_container) {
+                    try self.pushDecl(var_name, node);
+                    action.pop_decl = true;
+                }
+
+                if (self.has_fn_requires_rule and container_scope and
                     tree.tokenTag(vd.ast.mut_token) == .keyword_const)
                 {
                     if (vd.ast.init_node.unwrap()) |init_n| {
                         if (!init_is_container) {
                             const alias_copy = try self.scratch.dupe(u8, var_name);
-                            try self.type_aliases.append(self.scratch, .{ .name = alias_copy, .rhs = init_n });
+                            const decl_path = try std.mem.join(self.scratch, ".", self.decl_stack.items);
+                            try self.const_bindings.append(self.scratch, .{
+                                .name = alias_copy,
+                                .rhs = init_n,
+                                .type_node = vd.ast.type_node,
+                                .name_tok = name_tok,
+                                .decl_path = decl_path,
+                                .is_pub = is_pub_var,
+                                .is_file_scope = is_file_scope,
+                                .in_test = self.in_test,
+                            });
                         }
                     }
-                }
-
-                if (container_scope or init_is_container) {
-                    try self.pushDecl(var_name, node);
-                    action.pop_decl = true;
                 }
             },
             .fn_decl => {
@@ -504,16 +524,16 @@ const Walker = struct {
                     try self.pushDecl(fn_name, node);
                     action.pop_decl = true;
 
-                    if (self.has_fn_requires_rule and fp.visib_token != null and
-                        tree.tokenTag(fp.visib_token.?) == .keyword_pub)
-                    {
+                    if (self.has_fn_requires_rule) {
+                        const is_pub = fp.visib_token != null and tree.tokenTag(fp.visib_token.?) == .keyword_pub;
                         const decl_path = try std.mem.join(self.scratch, ".", self.decl_stack.items);
-                        try self.pub_fns.append(self.scratch, .{
+                        try self.all_fns.append(self.scratch, .{
                             .proto_node = pair[0],
                             .body_node = pair[1],
                             .name_tok = ntok,
                             .fn_name = try self.scratch.dupe(u8, fn_name),
                             .decl_path = decl_path,
+                            .is_pub = is_pub,
                             .is_file_scope = is_file_scope,
                             .in_test = self.in_test,
                         });
@@ -531,16 +551,16 @@ const Walker = struct {
                         try self.pushDecl(fn_name, node);
                         action.pop_decl = true;
 
-                        if (self.has_fn_requires_rule and fp.visib_token != null and
-                            tree.tokenTag(fp.visib_token.?) == .keyword_pub)
-                        {
+                        if (self.has_fn_requires_rule) {
+                            const is_pub = fp.visib_token != null and tree.tokenTag(fp.visib_token.?) == .keyword_pub;
                             const decl_path = try std.mem.join(self.scratch, ".", self.decl_stack.items);
-                            try self.pub_fns.append(self.scratch, .{
+                            try self.all_fns.append(self.scratch, .{
                                 .proto_node = node,
                                 .body_node = null,
                                 .name_tok = ntok,
                                 .fn_name = try self.scratch.dupe(u8, fn_name),
                                 .decl_path = decl_path,
+                                .is_pub = is_pub,
                                 .is_file_scope = is_file_scope,
                                 .in_test = self.in_test,
                             });
@@ -701,7 +721,7 @@ const Walker = struct {
             if (!pathInScope(self.rel_path, row.scope)) continue;
             if (!row.include_tests and self.is_test_file) continue;
 
-            // Fixed-point same-file alias closure starting from `spec.param_type`.
+            // Fixed-point same-file alias & type-function closure starting from `spec.param_type` (B4).
             var known_names: std.ArrayListUnmanaged([]const u8) = .empty;
             defer known_names.deinit(self.scratch);
             try known_names.append(self.scratch, spec.param_type);
@@ -709,134 +729,289 @@ const Walker = struct {
             var changed = true;
             while (changed) {
                 changed = false;
-                for (self.type_aliases.items) |ta| {
-                    if (listContains(known_names.items, ta.name)) continue;
-                    if (try subtreeMentionsAnyName(self.scratch, self.tree, ta.rhs, known_names.items)) {
-                        try known_names.append(self.scratch, ta.name);
+                for (self.const_bindings.items) |cb| {
+                    if (!row.include_tests and cb.in_test) continue;
+                    if (listContains(known_names.items, cb.name)) continue;
+                    const in_rhs = try subtreeMentionsAnyName(self.scratch, self.tree, cb.rhs, known_names.items);
+                    const in_type = if (cb.type_node.unwrap()) |tn|
+                        try subtreeMentionsAnyName(self.scratch, self.tree, tn, known_names.items)
+                    else
+                        false;
+                    if (in_rhs or in_type) {
+                        try known_names.append(self.scratch, cb.name);
                         changed = true;
                     }
                 }
+                for (self.all_fns.items) |f| {
+                    if (!row.include_tests and f.in_test) continue;
+                    if (listContains(known_names.items, f.fn_name)) continue;
+                    if (!try fnReturnsType(self.scratch, self.tree, f.proto_node)) continue;
+                    if (f.body_node) |bn| {
+                        if (try subtreeMentionsAnyName(self.scratch, self.tree, bn, known_names.items)) {
+                            try known_names.append(self.scratch, f.fn_name);
+                            changed = true;
+                        }
+                    }
+                }
             }
 
-            const outcomes = try self.scratch.alloc(FnOutcome, self.pub_fns.items.len);
+            // Phase 1: classify every function in `all_fns` (both pub and private, so `pub const`
+            // aliases to private functions are evaluated uniformly with `pub fn`s).
+            const outcomes = try self.scratch.alloc(FnOutcome, self.all_fns.items.len);
             defer self.scratch.free(outcomes);
             @memset(outcomes, .not_selected);
 
-            // Phase 1: parameter classification (fail-closed) and body form check.
-            for (self.pub_fns.items, 0..) |pfn, fi| {
-                if (!row.include_tests and pfn.in_test) continue;
-
-                var pbuf: [1]Ast.Node.Index = undefined;
-                const fp = self.tree.fullFnProto(&pbuf, pfn.proto_node).?;
-                var it = fp.iterate(self.tree);
-                var has_canonical = false;
-                var enc_param_name: ?[]const u8 = null;
-                var param_fail_msg: ?[]const u8 = null;
-
-                while (it.next()) |param| {
-                    if (param.anytype_ellipsis3) |at_tok| {
-                        if (self.tree.tokenTag(at_tok) == .keyword_anytype) {
-                            param_fail_msg = "pub fn parameter uses 'anytype' (fail-closed for fn_requires)";
-                            break;
-                        }
-                    }
-                    if (param.type_expr) |texpr| {
-                        if (try isCanonicalMutPtrTo(self.scratch, self.tree, texpr, spec.param_type)) {
-                            has_canonical = true;
-                            if (param.name_token) |pname_tok| {
-                                enc_param_name = try ast.decodeIdent(self.scratch, self.tree.tokenSlice(pname_tok));
-                            }
-                        } else if (try subtreeMentionsAnyName(self.scratch, self.tree, texpr, known_names.items)) {
-                            param_fail_msg = try std.fmt.allocPrint(
-                                self.scratch,
-                                "pub fn parameter uses non-canonical or aliased form of '*{s}'",
-                                .{spec.param_type},
-                            );
-                            break;
-                        }
-                    }
-                }
-
-                if (param_fail_msg) |msg| {
-                    outcomes[fi] = .{ .fail = msg };
-                    continue;
-                }
-                if (!has_canonical) continue;
-
-                const body_node = pfn.body_node orelse {
-                    outcomes[fi] = .{ .fail = "bodyless pub fn cannot run required validation call" };
-                    continue;
-                };
-                outcomes[fi] = try classifyFnRequiresBody(
-                    self.scratch,
-                    self.tree,
-                    body_node,
-                    enc_param_name,
-                    spec,
-                );
+            for (self.all_fns.items, 0..) |f, fi| {
+                if (!row.include_tests and f.in_test) continue;
+                outcomes[fi] = try classifyFnDecl(self.scratch, self.tree, f, spec, known_names.items);
             }
 
-            // Phase 2: resolve same-file forwards transitively with cycle detection and emit findings.
-            for (self.pub_fns.items, 0..) |pfn, fi| {
-                const final_fail: ?[]const u8 = switch (outcomes[fi]) {
-                    .not_selected, .valid_direct => null,
-                    .fail => |msg| msg,
-                    .forward_only, .valid_with_guard => |target_name| blk: {
-                        const visited = try self.scratch.alloc(bool, self.pub_fns.items.len);
-                        defer self.scratch.free(visited);
-                        @memset(visited, false);
-                        visited[fi] = true;
+            // Phase 2: resolve same-file forwards transitively with cycle check AND iteration bound
+            // equal to total `fn` declarations in the file (`all_fns.items.len`).
+            const resolved_fails = try self.scratch.alloc(?[]const u8, self.all_fns.items.len);
+            defer self.scratch.free(resolved_fails);
+            @memset(resolved_fails, null);
 
-                        var cur_target: []const u8 = target_name;
-                        while (true) {
-                            const target_idx = findFileScopePubFn(self.pub_fns.items, cur_target) orelse {
-                                break :blk try std.fmt.allocPrint(
-                                    self.scratch,
-                                    "forward target '{s}' is not a file-scope checked pub fn",
-                                    .{cur_target},
-                                );
-                            };
-                            if (visited[target_idx]) {
-                                break :blk try std.fmt.allocPrint(
-                                    self.scratch,
-                                    "cyclic forward chain involving '{s}'",
-                                    .{cur_target},
-                                );
-                            }
-                            visited[target_idx] = true;
-                            switch (outcomes[target_idx]) {
-                                .valid_direct => break :blk null,
-                                .not_selected => break :blk try std.fmt.allocPrint(
-                                    self.scratch,
-                                    "forward target '{s}' is not selected by fn_requires",
-                                    .{cur_target},
-                                ),
-                                .fail => break :blk try std.fmt.allocPrint(
-                                    self.scratch,
-                                    "forward target '{s}' fails fn_requires",
-                                    .{cur_target},
-                                ),
-                                .forward_only, .valid_with_guard => |next_target| {
-                                    cur_target = next_target;
-                                },
-                            }
-                        }
-                    },
-                };
+            for (self.all_fns.items, 0..) |_, fi| {
+                resolved_fails[fi] = try resolveFnOutcome(self.scratch, self.all_fns.items, outcomes, fi);
+            }
 
-                if (final_fail) |msg| {
-                    try self.emitRowHitAtDecl(ri, pfn.name_tok, pfn.decl_path, pfn.fn_name, msg);
+            // Emit findings for directly-declared `pub fn` entries.
+            for (self.all_fns.items, 0..) |f, fi| {
+                if (!f.is_pub) continue;
+                if (!row.include_tests and f.in_test) continue;
+                if (resolved_fails[fi]) |msg| {
+                    try self.emitRowHitAtDecl(ri, f.name_tok, f.decl_path, f.fn_name, msg);
+                }
+            }
+
+            // Emit findings for `pub const` bindings resolving to a selected function (B4).
+            var selected_fn_names: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer selected_fn_names.deinit(self.scratch);
+            for (self.all_fns.items, 0..) |f, fi| {
+                if (outcomes[fi] != .not_selected) {
+                    try selected_fn_names.append(self.scratch, f.fn_name);
+                }
+            }
+
+            for (self.const_bindings.items) |cb| {
+                if (!cb.is_pub) continue;
+                if (!row.include_tests and cb.in_test) continue;
+
+                if (try resolveConstToFn(self.scratch, self.tree, self.const_bindings.items, self.all_fns.items, cb.rhs)) |target_fi| {
+                    if (outcomes[target_fi] == .not_selected) continue;
+                    if (resolved_fails[target_fi]) |msg| {
+                        try self.emitRowHitAtDecl(ri, cb.name_tok, cb.decl_path, cb.name, msg);
+                    }
+                } else if (selected_fn_names.items.len > 0 and
+                    try subtreeMentionsAnyName(self.scratch, self.tree, cb.rhs, selected_fn_names.items))
+                {
+                    // Fail closed on computed `pub const` expressions referencing a selected function
+                    // (e.g. `pub const op = if (c) privA else privB;` or `@field(..., "privOp")`).
+                    try self.emitRowHitAtDecl(
+                        ri,
+                        cb.name_tok,
+                        cb.decl_path,
+                        cb.name,
+                        "pub const binding references a selected function via non-trivial expression (fail-closed for fn_requires)",
+                    );
                 }
             }
         }
     }
 };
 
-fn findFileScopePubFn(pub_fns: []const Walker.PubFnDecl, name: []const u8) ?usize {
-    for (pub_fns, 0..) |pfn, idx| {
-        if (pfn.is_file_scope and std.mem.eql(u8, pfn.fn_name, name)) return idx;
+fn findFileScopeFn(all_fns: []const Walker.FnDeclInfo, name: []const u8) ?usize {
+    for (all_fns, 0..) |f, idx| {
+        if (f.is_file_scope and std.mem.eql(u8, f.fn_name, name)) return idx;
     }
     return null;
+}
+
+fn findConstBinding(bindings: []const Walker.ConstBinding, name: []const u8) ?usize {
+    for (bindings, 0..) |cb, idx| {
+        if (cb.is_file_scope and std.mem.eql(u8, cb.name, name)) return idx;
+    }
+    return null;
+}
+
+/// Resolves a bare-identifier `const` chain (`pub const a = b; const b = privImpl;`) to an index
+/// in `all_fns`, bounded by `bindings.len` to prevent cycles.
+fn resolveConstToFn(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    bindings: []const Walker.ConstBinding,
+    all_fns: []const Walker.FnDeclInfo,
+    rhs: Ast.Node.Index,
+) !?usize {
+    var cur_expr = ast.unwrapParens(tree, rhs);
+    var steps: usize = 0;
+    const max_steps = bindings.len + 1;
+    while (steps < max_steps) : (steps += 1) {
+        if (tree.nodeTag(cur_expr) != .identifier) return null;
+        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(cur_expr)));
+        if (findFileScopeFn(all_fns, nm)) |fi| return fi;
+        if (findConstBinding(bindings, nm)) |bi| {
+            cur_expr = ast.unwrapParens(tree, bindings[bi].rhs);
+            continue;
+        }
+        return null;
+    }
+    return null;
+}
+
+fn fnReturnsType(scratch: std.mem.Allocator, tree: *const Ast, proto_node: Ast.Node.Index) !bool {
+    var pbuf: [1]Ast.Node.Index = undefined;
+    const fp = tree.fullFnProto(&pbuf, proto_node) orelse return false;
+    const ret_node = fp.ast.return_type.unwrap() orelse return false;
+    const ret = ast.unwrapParens(tree, ret_node);
+    if (tree.nodeTag(ret) != .identifier) return false;
+    const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(ret)));
+    return std.mem.eql(u8, nm, "type");
+}
+
+fn classifyFnDecl(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    f: Walker.FnDeclInfo,
+    spec: root.FnRequires,
+    known_names: []const []const u8,
+) !FnOutcome {
+    var pbuf: [1]Ast.Node.Index = undefined;
+    const fp = tree.fullFnProto(&pbuf, f.proto_node).?;
+
+    // Pass 1 over params: refuse `anytype`, collect `[comptime] T: type` generic type parameters (B4).
+    var generic_type_params: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer generic_type_params.deinit(scratch);
+
+    var it1 = fp.iterate(tree);
+    while (it1.next()) |param| {
+        if (param.anytype_ellipsis3) |at_tok| {
+            if (tree.tokenTag(at_tok) == .keyword_anytype) {
+                return .{ .fail = "function parameter uses 'anytype' (fail-closed for fn_requires)" };
+            }
+        }
+        if (param.type_expr) |texpr| {
+            const unwrapped = ast.unwrapParens(tree, texpr);
+            if (tree.nodeTag(unwrapped) == .identifier) {
+                const tnm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(unwrapped)));
+                if (std.mem.eql(u8, tnm, "type")) {
+                    if (param.name_token) |pname_tok| {
+                        const pnm = try ast.decodeIdent(scratch, tree.tokenSlice(pname_tok));
+                        try generic_type_params.append(scratch, pnm);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2 over params: detect canonical `*param_type`, non-canonical/aliased/type-fn forms,
+    // and generic `comptime T: type` parameter uses (B4).
+    var has_canonical = false;
+    var enc_param_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer enc_param_names.deinit(scratch);
+
+    var it2 = fp.iterate(tree);
+    while (it2.next()) |param| {
+        if (param.type_expr) |texpr| {
+            if (try isCanonicalMutPtrTo(scratch, tree, texpr, spec.param_type)) {
+                has_canonical = true;
+                if (param.name_token) |pname_tok| {
+                    const pnm = try ast.decodeIdent(scratch, tree.tokenSlice(pname_tok));
+                    try enc_param_names.append(scratch, pnm);
+                }
+            } else if (try subtreeMentionsAnyName(scratch, tree, texpr, known_names)) {
+                return .{ .fail = try std.fmt.allocPrint(
+                    scratch,
+                    "function parameter uses non-canonical or aliased form of '*{s}'",
+                    .{spec.param_type},
+                ) };
+            } else if (generic_type_params.items.len > 0 and
+                try subtreeMentionsAnyName(scratch, tree, texpr, generic_type_params.items))
+            {
+                return .{ .fail = "function parameter uses generic comptime type parameter (fail-closed for fn_requires)" };
+            }
+        }
+    }
+
+    if (!has_canonical) return .not_selected;
+
+    const body_node = f.body_node orelse {
+        return .{ .fail = "bodyless function cannot run required validation call" };
+    };
+    return try classifyFnRequiresBody(
+        scratch,
+        tree,
+        body_node,
+        enc_param_names.items,
+        spec,
+    );
+}
+
+fn resolveFnOutcome(
+    scratch: std.mem.Allocator,
+    all_fns: []const Walker.FnDeclInfo,
+    outcomes: []const FnOutcome,
+    fi: usize,
+) !?[]const u8 {
+    return switch (outcomes[fi]) {
+        .not_selected, .valid_direct => null,
+        .fail => |msg| msg,
+        .forward_only, .valid_with_guard => |target_name| blk: {
+            const visited = try scratch.alloc(bool, all_fns.len);
+            defer scratch.free(visited);
+            @memset(visited, false);
+            visited[fi] = true;
+
+            var cur_target: []const u8 = target_name;
+            // Bounded by total `fn` declarations in the file (including private functions) so even
+            // if cycle tracking were disrupted, the walk reports an error instead of hanging.
+            const max_steps = all_fns.len;
+            var steps: usize = 0;
+            while (true) {
+                if (steps >= max_steps) {
+                    break :blk try std.fmt.allocPrint(
+                        scratch,
+                        "forward chain exceeded function count bound ({d}) at '{s}'",
+                        .{ max_steps, cur_target },
+                    );
+                }
+                steps += 1;
+
+                const target_idx = findFileScopeFn(all_fns, cur_target) orelse {
+                    break :blk try std.fmt.allocPrint(
+                        scratch,
+                        "forward target '{s}' is not a file-scope fn",
+                        .{cur_target},
+                    );
+                };
+                if (visited[target_idx]) {
+                    break :blk try std.fmt.allocPrint(
+                        scratch,
+                        "cyclic forward chain involving '{s}'",
+                        .{cur_target},
+                    );
+                }
+                visited[target_idx] = true;
+                switch (outcomes[target_idx]) {
+                    .valid_direct => break :blk null,
+                    .not_selected => break :blk try std.fmt.allocPrint(
+                        scratch,
+                        "forward target '{s}' is not selected by fn_requires",
+                        .{cur_target},
+                    ),
+                    .fail => break :blk try std.fmt.allocPrint(
+                        scratch,
+                        "forward target '{s}' fails fn_requires",
+                        .{cur_target},
+                    ),
+                    .forward_only, .valid_with_guard => |next_target| {
+                        cur_target = next_target;
+                    },
+                }
+            }
+        },
+    };
 }
 
 /// Checks whether `texpr` is literally `*<param_type>` (mutable single-item pointer, no qualifiers,
@@ -909,8 +1084,13 @@ fn subtreeMentionsAnyName(
     return false;
 }
 
+const BareReturnCall = struct {
+    target_name: []const u8,
+    call_node: Ast.Node.Index,
+};
+
 /// Checks if `node` is `return f(...)` or `return try f(...)` where `f` is a bare `.identifier`.
-fn extractBareReturnCall(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) !?[]const u8 {
+fn extractBareReturnCall(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) !?BareReturnCall {
     if (tree.nodeTag(node) != .@"return") return null;
     const val_node = tree.nodeData(node).opt_node.unwrap() orelse return null;
     var expr = ast.unwrapParens(tree, val_node);
@@ -921,16 +1101,19 @@ fn extractBareReturnCall(scratch: std.mem.Allocator, tree: *const Ast, node: Ast
     const call = tree.fullCall(&cbuf, expr) orelse return null;
     const callee = ast.unwrapParens(tree, call.ast.fn_expr);
     if (tree.nodeTag(callee) != .identifier) return null;
-    return try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(callee)));
+    return .{
+        .target_name = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(callee))),
+        .call_node = expr,
+    };
 }
 
 /// Checks if `node` is `if (...) return [try] f(...);` or `if (...) { return [try] f(...); }`
 /// with no `else` branch and a bare `.identifier` callee `f`.
-fn extractLeadingGuardForward(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) !?[]const u8 {
+fn extractLeadingGuardForward(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) !?BareReturnCall {
     const full_if = tree.fullIf(node) orelse return null;
     if (full_if.ast.else_expr != .none) return null;
     const then_n = full_if.ast.then_expr;
-    if (try extractBareReturnCall(scratch, tree, then_n)) |target| return target;
+    if (try extractBareReturnCall(scratch, tree, then_n)) |rc| return rc;
     var bbuf: [2]Ast.Node.Index = undefined;
     if (tree.blockStatements(&bbuf, then_n)) |stmts| {
         if (stmts.len == 1) {
@@ -987,27 +1170,56 @@ fn unwrapCallStatement(scratch: std.mem.Allocator, tree: *const Ast, stmt: Ast.N
     return .{ .bound_var = bound_var, .call_node = expr };
 }
 
-/// True iff `stmt` is a pure local `const` binding allowed between a route call and `validate`
-/// (e.g. `const facts: op_contract.Facts(...) = .init(.{ ... });` or `const scalars = .{ ... };`).
-/// Rejects `var`, control-flow statements, arbitrary calls (only `.init` and `.facts` allowed),
-/// references to `enc_param_name`, forbidden route predicates, and `.vt.kind`.
-fn isPurePreValidateConst(
+fn isPreValidateAllowedCallee(scratch: std.mem.Allocator, tree: *const Ast, fn_expr: Ast.Node.Index) !bool {
+    const callee = ast.unwrapParens(tree, fn_expr);
+    return switch (tree.nodeTag(callee)) {
+        .enum_literal => blk: {
+            const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(callee)));
+            break :blk std.mem.eql(u8, nm, "init");
+        },
+        .field_access => blk: {
+            const pair = tree.nodeData(callee).node_and_token;
+            const field_nm = try ast.decodeIdent(scratch, tree.tokenSlice(pair[1]));
+            if (std.mem.eql(u8, field_nm, "init") or std.mem.eql(u8, field_nm, "facts")) break :blk true;
+            const base = ast.unwrapParens(tree, pair[0]);
+            if (tree.nodeTag(base) == .identifier) {
+                const base_nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(base)));
+                if (std.mem.eql(u8, base_nm, "op_contract")) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Fail-closed (deny-by-default) validator for any expression executed BEFORE `op_contract.validate`
+/// (guard conditions, forward arguments, route-call arguments, pre-validate `const` initializers,
+/// and `validate` arguments). Closes all of B3:
+/// - `enc` parameter may appear ONLY as a bare top-level argument of a forward call (`allow_bare_enc`);
+/// - every call MUST be on the init / facts / `op_contract.*` allowlist;
+/// - `@call`, blocks, loops, switches, `return`/`break`/`continue`, `defer`/`errdefer`, `asm`,
+///   and `.vt`/`.kind` reads are all refused.
+fn checkPreValidateExpr(
     scratch: std.mem.Allocator,
     tree: *const Ast,
-    stmt: Ast.Node.Index,
-    enc_param_name: ?[]const u8,
-    forbidden_after: []const []const u8,
-) !bool {
-    const vd = tree.fullVarDecl(stmt) orelse return false;
-    if (tree.tokenTag(vd.ast.mut_token) != .keyword_const) return false;
-    const init_n = vd.ast.init_node.unwrap() orelse return false;
+    expr_node: Ast.Node.Index,
+    enc_names: []const []const u8,
+    allow_bare_enc: bool,
+) !?[]const u8 {
+    if (allow_bare_enc) {
+        const unwrapped = ast.unwrapParens(tree, expr_node);
+        if (tree.nodeTag(unwrapped) == .identifier) {
+            const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(unwrapped)));
+            if (listContains(enc_names, nm)) return null;
+        }
+    }
 
     var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
     defer stack.deinit(scratch);
     var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
     defer child_buf.deinit(scratch);
 
-    try stack.append(scratch, init_n);
+    try stack.append(scratch, expr_node);
     while (stack.pop()) |n| {
         switch (tree.nodeTag(n)) {
             .@"return",
@@ -1024,37 +1236,55 @@ fn isPurePreValidateConst(
             .@"errdefer",
             .@"asm",
             .asm_simple,
-            => return false,
+            => return "disallowed control-flow or block expression before validate",
+            .block,
+            .block_two,
+            .block_semicolon,
+            .block_two_semicolon,
+            => {
+                var bbuf: [2]Ast.Node.Index = undefined;
+                const bstmts = tree.blockStatements(&bbuf, n) orelse &.{};
+                if (bstmts.len > 0) {
+                    return "disallowed control-flow or block expression before validate";
+                }
+            },
             .call, .call_comma, .call_one, .call_one_comma => {
                 var cbuf: [1]Ast.Node.Index = undefined;
                 const call = tree.fullCall(&cbuf, n).?;
-                const callee = ast.unwrapParens(tree, call.ast.fn_expr);
-                const allowed_call = switch (tree.nodeTag(callee)) {
-                    .enum_literal => blk: {
-                        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(callee)));
-                        break :blk std.mem.eql(u8, nm, "init");
-                    },
-                    .field_access => blk: {
-                        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeData(callee).node_and_token[1]));
-                        if (std.mem.eql(u8, nm, "init") or std.mem.eql(u8, nm, "facts")) break :blk true;
-                        break :blk try calleeMatchesDotted(scratch, tree, callee, "op_contract.Facts");
-                    },
-                    else => false,
-                };
-                if (!allowed_call) return false;
+                if (!try isPreValidateAllowedCallee(scratch, tree, call.ast.fn_expr)) {
+                    return "disallowed call before validate (must be init, facts, or op_contract helper)";
+                }
+            },
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                const bname = tree.tokenSlice(tree.nodeMainToken(n));
+                if (std.mem.eql(u8, bname, "@call")) {
+                    return "disallowed '@call' before validate";
+                }
+                if (std.mem.eql(u8, bname, "@field")) {
+                    var pbuf: [2]Ast.Node.Index = undefined;
+                    const params = tree.builtinCallParams(&pbuf, n) orelse &.{};
+                    if (params.len >= 2) {
+                        const inner = ast.unwrapNameExpr(tree, params[1]);
+                        if (try ast.decodeStringNode(scratch, tree, inner)) |decoded| {
+                            if (std.mem.eql(u8, decoded, "vt") or std.mem.eql(u8, decoded, "kind")) {
+                                return "disallowed '.vt' / '.kind' access via @field before validate";
+                            }
+                        }
+                    }
+                }
             },
             .identifier => {
                 const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(n)));
-                if (enc_param_name) |ep| {
-                    if (std.mem.eql(u8, nm, ep)) return false;
+                if (listContains(enc_names, nm)) {
+                    return "encoder parameter referenced before validate (only bare forward argument allowed)";
                 }
-                if (listContains(forbidden_after, nm)) return false;
             },
             .field_access => {
                 const ftok = tree.nodeData(n).node_and_token[1];
                 const nm = try ast.decodeIdent(scratch, tree.tokenSlice(ftok));
-                if (listContains(forbidden_after, nm)) return false;
-                if (try isVtAccess(scratch, tree, n)) return false;
+                if (std.mem.eql(u8, nm, "vt") or std.mem.eql(u8, nm, "kind")) {
+                    return "disallowed '.vt' / '.kind' access before validate";
+                }
             },
             else => {},
         }
@@ -1065,14 +1295,37 @@ fn isPurePreValidateConst(
             try stack.append(scratch, kids[i]);
         }
     }
-    return true;
+    return null;
 }
 
-fn isVtAccess(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) !bool {
-    if (tree.nodeTag(node) != .field_access) return false;
-    const field_tok = tree.nodeData(node).node_and_token[1];
-    const field_name = try ast.decodeIdent(scratch, tree.tokenSlice(field_tok));
-    return std.mem.eql(u8, field_name, "vt");
+/// Checks every argument of `call_node` with `checkPreValidateExpr`.
+fn checkPreValidateCallArgs(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    call_node: Ast.Node.Index,
+    enc_names: []const []const u8,
+    allow_bare_enc: bool,
+) !?[]const u8 {
+    var cbuf: [1]Ast.Node.Index = undefined;
+    const call = tree.fullCall(&cbuf, call_node) orelse return "expected function call";
+    for (call.ast.params) |arg| {
+        if (try checkPreValidateExpr(scratch, tree, arg, enc_names, allow_bare_enc)) |msg| {
+            return msg;
+        }
+    }
+    return null;
+}
+
+fn isPurePreValidateConst(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    stmt: Ast.Node.Index,
+    enc_names: []const []const u8,
+) !bool {
+    const vd = tree.fullVarDecl(stmt) orelse return false;
+    if (tree.tokenTag(vd.ast.mut_token) != .keyword_const) return false;
+    const init_n = vd.ast.init_node.unwrap() orelse return false;
+    return (try checkPreValidateExpr(scratch, tree, init_n, enc_names, false)) == null;
 }
 
 fn isSwitchOnVarRoute(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index, v_name: []const u8) !bool {
@@ -1087,55 +1340,160 @@ fn isSwitchOnVarRoute(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.No
     return std.mem.eql(u8, base_name, v_name) and std.mem.eql(u8, field_name, "route");
 }
 
-fn subtreeHasForbiddenPredicate(
-    scratch: std.mem.Allocator,
-    tree: *const Ast,
-    root_node: Ast.Node.Index,
-    forbidden: []const []const u8,
-    forbid_vt: bool,
-) !bool {
+fn checkSimpleCalleeExpr(scratch: std.mem.Allocator, tree: *const Ast, fn_expr: Ast.Node.Index) !?[]const u8 {
+    var cur = ast.unwrapParens(tree, fn_expr);
+    while (true) {
+        switch (tree.nodeTag(cur)) {
+            .identifier => return null,
+            .field_access => {
+                const pair = tree.nodeData(cur).node_and_token;
+                const fnm = try ast.decodeIdent(scratch, tree.tokenSlice(pair[1]));
+                if (std.mem.eql(u8, fnm, "vt") or std.mem.eql(u8, fnm, "kind")) {
+                    return "disallowed '.vt' / '.kind' read in switch (v.route) prong callee";
+                }
+                cur = ast.unwrapParens(tree, pair[0]);
+            },
+            else => return "switch (v.route) prong callee must be a direct function identifier or field path",
+        }
+    }
+}
+
+fn argPassesValidatedVar(scratch: std.mem.Allocator, tree: *const Ast, arg: Ast.Node.Index, v_name: []const u8) !bool {
+    var cur = ast.unwrapParens(tree, arg);
+    if (tree.nodeTag(cur) == .address_of) {
+        cur = ast.unwrapParens(tree, tree.nodeData(cur).node);
+    }
+    if (tree.nodeTag(cur) != .identifier) return false;
+    const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(cur)));
+    return std.mem.eql(u8, nm, v_name);
+}
+
+/// Fail-closed check for every argument passed to a post-validate switch-prong dispatch call:
+/// forbids nested calls, `@call`, control flow (`if`/`switch`/`while`/`for`/`orelse`/`catch`/block),
+/// and `.vt`/`.kind` reads.
+fn checkProngArgExpr(scratch: std.mem.Allocator, tree: *const Ast, arg: Ast.Node.Index) !?[]const u8 {
     var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
     defer stack.deinit(scratch);
     var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
     defer child_buf.deinit(scratch);
 
-    try stack.append(scratch, root_node);
+    try stack.append(scratch, arg);
     while (stack.pop()) |n| {
         switch (tree.nodeTag(n)) {
-            .identifier => {
-                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(n)));
-                if (listContains(forbidden, nm)) return true;
-            },
-            .field_access => {
-                const ftok = tree.nodeData(n).node_and_token[1];
-                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(ftok));
-                if (listContains(forbidden, nm)) return true;
-                if (forbid_vt and try isVtAccess(scratch, tree, n)) return true;
-            },
+            .call,
+            .call_comma,
+            .call_one,
+            .call_one_comma,
+            .@"if",
+            .if_simple,
+            .@"switch",
+            .switch_comma,
+            .@"while",
+            .while_simple,
+            .while_cont,
+            .@"for",
+            .for_simple,
+            .@"orelse",
+            .@"catch",
+            .block,
+            .block_two,
+            .block_semicolon,
+            .block_two_semicolon,
+            .@"return",
+            .@"break",
+            .@"continue",
+            .@"defer",
+            .@"errdefer",
+            .@"asm",
+            .asm_simple,
+            => return "switch (v.route) prong call arguments must not contain nested calls or control flow",
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                 const bname = tree.tokenSlice(tree.nodeMainToken(n));
+                if (std.mem.eql(u8, bname, "@call")) {
+                    return "disallowed '@call' inside switch (v.route) prong argument";
+                }
                 if (std.mem.eql(u8, bname, "@field")) {
                     var pbuf: [2]Ast.Node.Index = undefined;
                     const params = tree.builtinCallParams(&pbuf, n) orelse &.{};
                     if (params.len >= 2) {
                         const inner = ast.unwrapNameExpr(tree, params[1]);
                         if (try ast.decodeStringNode(scratch, tree, inner)) |decoded| {
-                            if (listContains(forbidden, decoded)) return true;
-                            if (forbid_vt and (std.mem.eql(u8, decoded, "vt") or std.mem.eql(u8, decoded, "kind"))) return true;
+                            if (std.mem.eql(u8, decoded, "vt") or std.mem.eql(u8, decoded, "kind")) {
+                                return "disallowed '.vt' / '.kind' read inside switch (v.route) prong";
+                            }
                         }
                     }
+                }
+            },
+            .field_access => {
+                const ftok = tree.nodeData(n).node_and_token[1];
+                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(ftok));
+                if (std.mem.eql(u8, nm, "vt") or std.mem.eql(u8, nm, "kind")) {
+                    return "disallowed '.vt' / '.kind' read inside switch (v.route) prong";
                 }
             },
             else => {},
         }
         const kids = try ast.children(tree, n, &child_buf, scratch);
-        var ci: usize = kids.len;
-        while (ci > 0) {
-            ci -= 1;
-            try stack.append(scratch, kids[ci]);
+        var i: usize = kids.len;
+        while (i > 0) {
+            i -= 1;
+            try stack.append(scratch, kids[i]);
         }
     }
-    return false;
+    return null;
+}
+
+/// Fail-closed check for a single `switch (v.route)` prong target: must be ONE direct call
+/// `[return] [try] callee(args...)` (optionally wrapped in a single-statement block) where `callee`
+/// is a simple identifier/field-access path, at least one direct argument is `v` (or `&v`), and
+/// no argument contains calls or control flow.
+fn checkSwitchProngTarget(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    target_node: Ast.Node.Index,
+    v_name: []const u8,
+) !?[]const u8 {
+    var expr = ast.unwrapParens(tree, target_node);
+    var bbuf: [2]Ast.Node.Index = undefined;
+    if (tree.blockStatements(&bbuf, expr)) |bstmts| {
+        if (bstmts.len != 1) {
+            return "each switch (v.route) prong must be a single call taking v";
+        }
+        expr = ast.unwrapParens(tree, bstmts[0]);
+    }
+    if (tree.nodeTag(expr) == .@"return") {
+        expr = ast.unwrapParens(tree, tree.nodeData(expr).opt_node.unwrap() orelse {
+            return "switch (v.route) prong cannot be bare return; must call a route dispatcher with v";
+        });
+    }
+    if (tree.nodeTag(expr) == .@"try") {
+        expr = ast.unwrapParens(tree, tree.nodeData(expr).node);
+    }
+
+    var cbuf: [1]Ast.Node.Index = undefined;
+    const call = tree.fullCall(&cbuf, expr) orelse {
+        return "each switch (v.route) prong must be a single direct call taking v";
+    };
+    if (try checkSimpleCalleeExpr(scratch, tree, call.ast.fn_expr)) |msg| {
+        return msg;
+    }
+
+    var passes_v = false;
+    for (call.ast.params) |arg| {
+        if (try argPassesValidatedVar(scratch, tree, arg, v_name)) {
+            passes_v = true;
+        }
+        if (try checkProngArgExpr(scratch, tree, arg)) |msg| return msg;
+    }
+    if (!passes_v) {
+        return try std.fmt.allocPrint(
+            scratch,
+            "switch ({s}.route) prong call must pass '{s}' directly",
+            .{ v_name, v_name },
+        );
+    }
+    return null;
 }
 
 const FnOutcome = union(enum) {
@@ -1150,33 +1508,41 @@ fn classifyFnRequiresBody(
     scratch: std.mem.Allocator,
     tree: *const Ast,
     body_node: Ast.Node.Index,
-    enc_param_name: ?[]const u8,
+    enc_names: []const []const u8,
     spec: root.FnRequires,
 ) !FnOutcome {
     var bbuf: [2]Ast.Node.Index = undefined;
     const stmts = tree.blockStatements(&bbuf, body_node) orelse return .{ .fail = "function body is not a block" };
     if (stmts.len == 0) return .{ .fail = "empty function body; missing required validation call" };
 
-    // Form 2: single-statement bare forward `return [try] f(...)`.
+    // Form 2: single-statement bare forward `return [try] f(args...)` where `enc` appears only as
+    // a bare direct argument and every other arg passes `checkPreValidateExpr`.
     if (stmts.len == 1) {
-        if (try extractBareReturnCall(scratch, tree, stmts[0])) |target| {
-            return .{ .forward_only = target };
+        if (try extractBareReturnCall(scratch, tree, stmts[0])) |rc| {
+            if (try checkPreValidateCallArgs(scratch, tree, rc.call_node, enc_names, true)) |msg| {
+                return .{ .fail = msg };
+            }
+            return .{ .forward_only = rc.target_name };
         }
     }
 
-    // Form 3: optional leading guarded forward `if (...) return [try] f(...);`.
+    // Form 3: optional leading guarded forward `if (cond) return [try] f(args...);`.
+    // Both `cond` and all forward arguments are validated fail-closed (B3).
     var idx: usize = 0;
     var guard_target: ?[]const u8 = null;
-    if (try extractLeadingGuardForward(scratch, tree, stmts[0])) |target| {
+    if (try extractLeadingGuardForward(scratch, tree, stmts[0])) |rc| {
         const full_if = tree.fullIf(stmts[0]).?;
-        if (try subtreeHasForbiddenPredicate(scratch, tree, full_if.ast.cond_expr, spec.forbidden_after, spec.forbid_vt_kind_after)) {
-            return .{ .fail = "leading guard condition uses forbidden route predicate or '.vt'" };
+        if (try checkPreValidateExpr(scratch, tree, full_if.ast.cond_expr, enc_names, false)) |msg| {
+            return .{ .fail = msg };
         }
-        guard_target = target;
+        if (try checkPreValidateCallArgs(scratch, tree, rc.call_node, enc_names, true)) |msg| {
+            return .{ .fail = msg };
+        }
+        guard_target = rc.target_name;
         idx = 1;
     }
 
-    // Form 1 step 1: optional leading route call from `spec.before`.
+    // Form 1 step 1: optional leading route call from `spec.before` (with fail-closed arg check).
     var route_var: ?[]const u8 = null;
     if (idx < stmts.len and spec.before.len > 0) {
         if (try unwrapCallStatement(scratch, tree, stmts[idx])) |cm| {
@@ -1186,6 +1552,12 @@ fn classifyFnRequiresBody(
             if (tree.nodeTag(callee) == .identifier) {
                 const cname = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(callee)));
                 if (listContains(spec.before, cname)) {
+                    if (cm.bound_var == null) {
+                        return .{ .fail = "route function call must bind a const variable for op_contract.validate" };
+                    }
+                    if (try checkPreValidateCallArgs(scratch, tree, cm.call_node, enc_names, false)) |msg| {
+                        return .{ .fail = msg };
+                    }
                     route_var = cm.bound_var;
                     idx += 1;
                 }
@@ -1200,14 +1572,14 @@ fn classifyFnRequiresBody(
             const call = tree.fullCall(&cbuf, cm.call_node).?;
             if (try calleeMatchesDotted(scratch, tree, call.ast.fn_expr, spec.first)) break;
         }
-        if (try isPurePreValidateConst(scratch, tree, stmts[idx], enc_param_name, spec.forbidden_after)) {
+        if (try isPurePreValidateConst(scratch, tree, stmts[idx], enc_names)) {
             idx += 1;
         } else {
             break;
         }
     }
 
-    // Form 1 step 3: required literal call `spec.first` (`op_contract.validate`).
+    // Form 1 step 3: required literal call `spec.first` (`op_contract.validate`) with fail-closed args.
     if (idx >= stmts.len) {
         return .{ .fail = try std.fmt.allocPrint(scratch, "missing required leading call '{s}'", .{spec.first}) };
     }
@@ -1218,6 +1590,9 @@ fn classifyFnRequiresBody(
     const first_call = tree.fullCall(&fcbuf, first_match.call_node).?;
     if (!try calleeMatchesDotted(scratch, tree, first_call.ast.fn_expr, spec.first)) {
         return .{ .fail = try std.fmt.allocPrint(scratch, "must start with required call '{s}' or a bare same-file forward", .{spec.first}) };
+    }
+    if (try checkPreValidateCallArgs(scratch, tree, first_match.call_node, enc_names, false)) |msg| {
+        return .{ .fail = msg };
     }
 
     // If a `before` route call bound a variable `r`, verify arg 1 of `validate` is literally `r`.
@@ -1240,83 +1615,45 @@ fn classifyFnRequiresBody(
     }
     idx += 1;
 
-    // Form 1 step 4: post-validate body checks (no forbidden predicates, no .vt.kind, single switch(v.route)).
-    var top_route_switches: usize = 0;
-    var total_route_switches: usize = 0;
-    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer stack.deinit(scratch);
-    var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer child_buf.deinit(scratch);
-
-    for (stmts[idx..]) |post_stmt| {
-        if (spec.require_route_switch) {
-            if (try isSwitchOnVarRoute(scratch, tree, post_stmt, first_match.bound_var.?)) {
-                top_route_switches += 1;
-            }
-        }
-        stack.clearRetainingCapacity();
-        try stack.append(scratch, post_stmt);
-        while (stack.pop()) |n| {
-            switch (tree.nodeTag(n)) {
-                .identifier => {
-                    const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(n)));
-                    if (listContains(spec.forbidden_after, nm)) {
-                        return .{ .fail = try std.fmt.allocPrint(scratch, "forbidden route predicate '{s}' after '{s}'", .{ nm, spec.first }) };
-                    }
-                },
-                .field_access => {
-                    const ftok = tree.nodeData(n).node_and_token[1];
-                    const nm = try ast.decodeIdent(scratch, tree.tokenSlice(ftok));
-                    if (listContains(spec.forbidden_after, nm)) {
-                        return .{ .fail = try std.fmt.allocPrint(scratch, "forbidden route predicate '{s}' after '{s}'", .{ nm, spec.first }) };
-                    }
-                    if (spec.forbid_vt_kind_after and try isVtAccess(scratch, tree, n)) {
-                        return .{ .fail = try std.fmt.allocPrint(scratch, "forbidden '.vt' / '.vt.kind' read after '{s}'", .{spec.first}) };
-                    }
-                },
-                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                    const bname = tree.tokenSlice(tree.nodeMainToken(n));
-                    if (std.mem.eql(u8, bname, "@field")) {
-                        var pbuf: [2]Ast.Node.Index = undefined;
-                        const params = tree.builtinCallParams(&pbuf, n) orelse &.{};
-                        if (params.len >= 2) {
-                            const inner = ast.unwrapNameExpr(tree, params[1]);
-                            if (try ast.decodeStringNode(scratch, tree, inner)) |decoded| {
-                                if (listContains(spec.forbidden_after, decoded)) {
-                                    return .{ .fail = try std.fmt.allocPrint(scratch, "forbidden route predicate '{s}' after '{s}'", .{ decoded, spec.first }) };
-                                }
-                                if (spec.forbid_vt_kind_after and (std.mem.eql(u8, decoded, "vt") or std.mem.eql(u8, decoded, "kind"))) {
-                                    return .{ .fail = try std.fmt.allocPrint(scratch, "forbidden '.vt.kind' read via @field after '{s}'", .{spec.first}) };
-                                }
-                            }
-                        }
-                    }
-                },
-                .@"switch", .switch_comma => {
-                    if (spec.require_route_switch) {
-                        if (try isSwitchOnVarRoute(scratch, tree, n, first_match.bound_var.?)) {
-                            total_route_switches += 1;
-                        }
-                    }
-                },
-                else => {},
-            }
-            const kids = try ast.children(tree, n, &child_buf, scratch);
-            var ci: usize = kids.len;
-            while (ci > 0) {
-                ci -= 1;
-                try stack.append(scratch, kids[ci]);
-            }
-        }
-    }
-
+    // Form 1 step 4 (fail-closed OA-V2b, closes all of B2):
+    // After `validate`, the ONLY statement allowed is one `switch (v.route)` (or `return [try] switch (v.route)`)
+    // whose prongs are each a single direct call taking `v` with pure non-call/non-branching arguments.
     if (spec.require_route_switch) {
-        if (total_route_switches != 1 or top_route_switches != 1) {
+        const v_name = first_match.bound_var.?;
+        if (stmts.len - idx != 1) {
             return .{ .fail = try std.fmt.allocPrint(
                 scratch,
-                "post-validate body must dispatch via exactly one top-level switch ({s}.route) (found {d} top-level, {d} total)",
-                .{ first_match.bound_var.?, top_route_switches, total_route_switches },
+                "post-validate body must contain only one switch ({s}.route) statement (found {d} statement(s))",
+                .{ v_name, stmts.len - idx },
             ) };
+        }
+        var post_expr = ast.unwrapParens(tree, stmts[idx]);
+        if (tree.nodeTag(post_expr) == .@"return") {
+            post_expr = ast.unwrapParens(tree, tree.nodeData(post_expr).opt_node.unwrap() orelse {
+                return .{ .fail = try std.fmt.allocPrint(scratch, "post-validate statement must be switch ({s}.route)", .{v_name}) };
+            });
+        }
+        if (tree.nodeTag(post_expr) == .@"try") {
+            post_expr = ast.unwrapParens(tree, tree.nodeData(post_expr).node);
+        }
+        if (!try isSwitchOnVarRoute(scratch, tree, post_expr, v_name)) {
+            return .{ .fail = try std.fmt.allocPrint(
+                scratch,
+                "post-validate statement must be switch ({s}.route)",
+                .{v_name},
+            ) };
+        }
+        const sw = tree.fullSwitch(post_expr).?;
+        if (sw.ast.cases.len == 0) {
+            return .{ .fail = try std.fmt.allocPrint(scratch, "switch ({s}.route) must have at least one prong", .{v_name}) };
+        }
+        for (sw.ast.cases) |case_node| {
+            const sc = tree.fullSwitchCase(case_node) orelse {
+                return .{ .fail = "malformed switch (v.route) prong" };
+            };
+            if (try checkSwitchProngTarget(scratch, tree, sc.ast.target_expr, v_name)) |msg| {
+                return .{ .fail = msg };
+            }
         }
     }
 

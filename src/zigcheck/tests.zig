@@ -1620,9 +1620,9 @@ test "no_binop_on_field: inverted position checks, exact line:col, passing contr
     }
 }
 
-// ── Test 14: `fn_requires` (change 4b + OA-V2 forms and fail-closed checks) ──
+// ── Test 14: `fn_requires` (fail-closed OA-V2b grammar + B2/B3/B4 bypass fixtures) ──
 
-test "fn_requires: valid forms pass; fail-closed on anytype, aliases, pointer forms, missing validate, post-validate predicates, and bad forwards" {
+test "fn_requires: valid forms pass; fail-closed on B2/B3/B4 bypasses, anytype, aliases, pointer forms, and cycles" {
     const a = std.testing.allocator;
     const rows = [_]zc.Row{.{
         .id = "FN-REQ",
@@ -1634,21 +1634,29 @@ test "fn_requires: valid forms pass; fail-closed on anytype, aliases, pointer fo
                 .before = &.{"pickRoute"},
                 .first = "op_contract.validate",
                 .require_route_switch = true,
-                .forbidden_after = &.{ "isRowContiguous", "isMlxMathOrder", "supportsNax", "getNaxOpPso" },
-                .forbid_vt_kind_after = true,
             },
         },
     }};
 
-    // 1. Passing forms: Form 1 (route + facts + validate + 1 switch(v.route)), Form 1 without `before`,
-    //    Form 2 (direct + transitive same-file forward), Form 3 (guarded forward inline & block),
-    //    plus unselected pub fn and `const Step = struct { enc: *Encoder };` (NOT a type alias).
+    // 1. Passing forms: Form 1 (route + facts + validate + 1 switch(v.route) of single calls taking v),
+    //    Form 1 with `return switch (v.route)`, Form 1 without `before`, Form 2 (direct + transitive
+    //    same-file forward with bare enc arg), Form 3 (guarded forward inline & block), `pub const`
+    //    alias to a VALID private fn, unselected pub fn, and `const Step = struct { enc: *Encoder };`.
     {
         const ok_src =
             \\const op_contract = @import("op_contract");
             \\const Encoder = @import("encoder.zig").Encoder;
             \\pub const Step = struct { enc: *Encoder };
             \\pub fn helperNoEnc(x: u32) u32 { return x + 1; }
+            \\fn okPrivImpl(dev: u32, enc: *Encoder, x: u32) !void {
+            \\    const r = try pickRoute(dev);
+            \\    const facts: op_contract.Facts(Arg) = .init(.{ .x = x.facts() });
+            \\    const v = try op_contract.validate(&c, r, &facts, {});
+            \\    switch (v.route) {
+            \\        .metal => try dispatchMetal(dev, enc, v),
+            \\    }
+            \\}
+            \\pub const validPubConstAlias = okPrivImpl;
             \\pub fn validDirect(dev: u32, enc: *Encoder, x: u32) !void {
             \\    const r = try pickRoute(dev);
             \\    const facts: op_contract.Facts(Arg) = .init(.{
@@ -1660,12 +1668,12 @@ test "fn_requires: valid forms pass; fail-closed on anytype, aliases, pointer fo
             \\        .metal => try dispatchMetal(dev, enc, v),
             \\    }
             \\}
-            \\pub fn validNoBefore(enc: *Encoder, x: u32) !void {
+            \\pub fn validReturnSwitch(enc: *Encoder, x: u32) !void {
             \\    const facts = op_contract.Facts(Arg).init(.{ .x = x.facts() });
             \\    const v = try op_contract.validate(&c, .metal, &facts, {});
-            \\    switch (v.route) {
-            \\        .metal => try dispatchMetal(enc, v),
-            \\    }
+            \\    return switch (v.route) {
+            \\        .metal => dispatchMetal(enc, v),
+            \\    };
             \\}
             \\pub fn validForward(dev: u32, enc: *Encoder, x: u32) !void {
             \\    return validDirect(dev, enc, x);
@@ -1690,6 +1698,15 @@ test "fn_requires: valid forms pass; fail-closed on anytype, aliases, pointer fo
             \\        .metal => try dispatchMetal(dev, enc, v),
             \\    }
             \\}
+            \\fn privForwardB(dev: u32, enc: *Encoder, x: u32) !void {
+            \\    return try validDirect(dev, enc, x);
+            \\}
+            \\fn privForwardA(dev: u32, enc: *Encoder, x: u32) !void {
+            \\    return try privForwardB(dev, enc, x);
+            \\}
+            \\pub fn validForwardViaPrivates(dev: u32, enc: *Encoder, x: u32) !void {
+            \\    return try privForwardA(dev, enc, x);
+            \\}
             \\
         ;
         try expectCleanParse(a, ok_src);
@@ -1698,93 +1715,121 @@ test "fn_requires: valid forms pass; fail-closed on anytype, aliases, pointer fo
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
 
-    // 2. Fail-closed parameter checks: anytype, aliases (direct/transitive/@field), and non-canonical pointers.
-    //    Every case has an otherwise valid validate+switch body and asserts the parameter-refusal diagnostic
-    //    so none can pass by tripping a body check instead.
+    // 2. Fail-closed selection & parameter checks (incl. B4: `pub const` alias to invalid private fn,
+    //    type-returning helper fn `EncT()`, and generic `comptime E: type, e: *E`). Every parameter case
+    //    has a valid validate+switch body and asserts the parameter-refusal diagnostic.
     const valid_body =
         " { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, v) } }\n";
-    const BadParamCase = struct { src: []const u8, msg_sub: []const u8 };
-    const bad_param_cases = [_]BadParamCase{
-        .{ .src = "pub fn badAnytype(x: anytype) !void { _ = x; }\n", .msg_sub = "anytype" },
-        .{ .src = "const E = Encoder;\npub fn badAlias(enc: *E) !void" ++ valid_body, .msg_sub = "alias" },
-        .{ .src = "const E = Encoder;\nconst E2 = *E;\npub fn badTransAlias(enc: E2) !void" ++ valid_body, .msg_sub = "alias" },
-        .{ .src = "const E = @field(enc_mod, \"Encoder\");\npub fn badFieldAlias(enc: *E) !void" ++ valid_body, .msg_sub = "alias" },
-        .{ .src = "const E = if (true) Encoder else void;\npub fn badIfAlias(enc: *E) !void" ++ valid_body, .msg_sub = "alias" },
-        .{ .src = "pub fn badConstPtr(enc: *const Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub fn badQualPtr(enc: *metal.Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub fn badOptPtr(enc: ?*Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub fn badManyPtr(enc: [*]Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub fn badSlice(enc: []Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub fn badByVal(enc: Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub fn badAlignPtr(enc: *align(8) Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub extern fn badExtern(enc: *Encoder) void;\n", .msg_sub = "body" },
+    const BadSelectCase = struct { src: []const u8, decl: []const u8, msg_sub: []const u8 };
+    const bad_select_cases = [_]BadSelectCase{
+        .{ .src = "pub fn badAnytype(x: anytype) !void { _ = x; }\n", .decl = "badAnytype", .msg_sub = "anytype" },
+        .{ .src = "const E = Encoder;\npub fn badAlias(enc: *E) !void" ++ valid_body, .decl = "badAlias", .msg_sub = "alias" },
+        .{ .src = "const E = Encoder;\nconst E2 = *E;\npub fn badTransAlias(enc: E2) !void" ++ valid_body, .decl = "badTransAlias", .msg_sub = "alias" },
+        .{ .src = "const E = @field(enc_mod, \"Encoder\");\npub fn badFieldAlias(enc: *E) !void" ++ valid_body, .decl = "badFieldAlias", .msg_sub = "alias" },
+        .{ .src = "const E = if (true) Encoder else void;\npub fn badIfAlias(enc: *E) !void" ++ valid_body, .decl = "badIfAlias", .msg_sub = "alias" },
+        .{ .src = "pub fn badConstPtr(enc: *const Encoder) !void" ++ valid_body, .decl = "badConstPtr", .msg_sub = "non-canonical" },
+        .{ .src = "pub fn badQualPtr(enc: *metal.Encoder) !void" ++ valid_body, .decl = "badQualPtr", .msg_sub = "non-canonical" },
+        .{ .src = "pub fn badOptPtr(enc: ?*Encoder) !void" ++ valid_body, .decl = "badOptPtr", .msg_sub = "non-canonical" },
+        .{ .src = "pub fn badManyPtr(enc: [*]Encoder) !void" ++ valid_body, .decl = "badManyPtr", .msg_sub = "non-canonical" },
+        .{ .src = "pub fn badSlice(enc: []Encoder) !void" ++ valid_body, .decl = "badSlice", .msg_sub = "non-canonical" },
+        .{ .src = "pub fn badByVal(enc: Encoder) !void" ++ valid_body, .decl = "badByVal", .msg_sub = "non-canonical" },
+        .{ .src = "pub fn badAlignPtr(enc: *align(8) Encoder) !void" ++ valid_body, .decl = "badAlignPtr", .msg_sub = "non-canonical" },
+        .{ .src = "pub extern fn badExtern(enc: *Encoder) void;\n", .decl = "badExtern", .msg_sub = "body" },
+        // B4: type-returning helper function `EncT() type { return Encoder; }` and `@TypeOf` on typed const
+        .{ .src = "fn EncT() type { return Encoder; }\npub fn badTypeFn(enc: *EncT()) !void" ++ valid_body, .decl = "badTypeFn", .msg_sub = "alias" },
+        .{ .src = "const dummy_enc: Encoder = undefined;\npub fn badTypeOf(enc: *@TypeOf(dummy_enc)) !void" ++ valid_body, .decl = "badTypeOf", .msg_sub = "alias" },
+        // B4: generic `[comptime] E: type, e: *E`
+        .{ .src = "pub fn badGeneric(comptime E: type, enc: *E) !void" ++ valid_body, .decl = "badGeneric", .msg_sub = "generic" },
+        .{ .src = "pub fn badImplicitComptimeType(E: type, enc: *E) !void" ++ valid_body, .decl = "badImplicitComptimeType", .msg_sub = "generic" },
+        // B4: `pub const` alias (direct & transitive & computed) exposing an invalid private fn
+        .{ .src = "fn privImpl(enc: *Encoder) void { _ = enc; }\npub const bf16Gemm2 = privImpl;\n", .decl = "bf16Gemm2", .msg_sub = "validate" },
+        .{ .src = "fn privImpl(enc: *Encoder) void { _ = enc; }\nconst mid = privImpl;\npub const pubOp = mid;\n", .decl = "pubOp", .msg_sub = "validate" },
+        .{ .src = "fn privImpl(enc: *Encoder) void { _ = enc; }\npub const pubComputed = if (true) privImpl else privImpl;\n", .decl = "pubComputed", .msg_sub = "non-trivial" },
     };
-    for (bad_param_cases) |tc| {
+    for (bad_select_cases) |tc| {
         try expectCleanParse(a, tc.src);
         var r = try zc.checkSource(a, "src/bad_p.zig", tc.src, &rows, NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
         try std.testing.expectEqualStrings("FN-REQ", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings(tc.decl, r.findings.items[0].decl);
         try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, tc.msg_sub) != null);
     }
 
-    // 3. Failing body checks: missing validate, aliased op_contract, mismatched route var, unlisted pre-validate
-    //    call/var, missing/duplicate/wrong switch, post-validate predicates, `.vt.kind`, and forbidden forwards.
+    // 3. Fail-closed body checks covering every B2 (post-validate) and B3 (pre-validate) bypass.
     const valid_helper =
-        "pub fn okTarget(enc: *Encoder) !void {\n" ++
+        "pub fn okTarget(enc: *Encoder, x: u32) !void {\n" ++
         "    const v = try op_contract.validate(&c, .metal, &facts, {});\n" ++
-        "    switch (v.route) { .metal => try run(enc, v) }\n" ++
+        "    switch (v.route) { .metal => try run(enc, x, v) }\n" ++
         "}\n";
 
-    const bad_body_cases = [_][]const u8{
-        // Missing validate
-        "pub fn bad(enc: *Encoder) void { _ = enc; }\n",
-        // Import alias for op_contract
-        "const oc = op_contract;\npub fn bad(enc: *Encoder) !void { const v = try oc.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => _ = enc } }\n",
-        // Route variable mismatch between route fn and validate (enum literal and different identifier)
-        "pub fn bad(dev: u32, enc: *Encoder) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => _ = enc } _ = r; }\n",
-        "pub fn bad(dev: u32, enc: *Encoder, other: u32) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, other, &facts, {}); switch (v.route) { .metal => _ = enc } _ = r; }\n",
-        // Unlisted call / `.vt` access / enc reference / mutable var before validate
-        "pub fn bad(enc: *Encoder) !void { sneaky(enc); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } }\n",
-        "pub fn bad(dev: u32, enc: *Encoder) !void { const vt = dev.vt; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => { _ = enc; _ = vt; } } }\n",
-        "pub fn bad(enc: *Encoder) !void { const x = enc; _ = x; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } }\n",
-        "pub fn bad(enc: *Encoder) !void { var x: u32 = 0; x = 1; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => _ = enc } }\n",
-        // Unbound validate (no `const v = ...`)
-        "pub fn bad(enc: *Encoder) !void { _ = try op_contract.validate(&c, .metal, &facts, {}); _ = enc; }\n",
-        // Zero switch(v.route)
-        "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); _ = enc; _ = v; }\n",
-        // Switch on unvalidated route `r` instead of `v.route`
-        "pub fn bad(dev: u32, enc: *Encoder) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, r, &facts, {}); switch (r) { .metal => _ = enc } _ = v; }\n",
-        // Two top-level switch(v.route) statements, and one top-level plus a nested second switch(v.route)
-        "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, flag: bool) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => { if (flag) { switch (v.route) { .metal => _ = enc } } } } }\n",
-        // Nested switch(v.route) inside if
-        "pub fn bad(enc: *Encoder, c: bool) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (c) { switch (v.route) { .metal => _ = enc } } }\n",
-        // Post-validate route predicates & dev.vt.kind
-        "pub fn bad(enc: *Encoder, x: anytype) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (x.isRowContiguous()) {} switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (isMlxMathOrder(dev)) {} switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (supportsNax(dev)) {} switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); _ = getNaxOpPso(dev); switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (dev.vt.kind == .metal) {} switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); const vt = dev.vt; if (vt.kind == .metal) {} switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); _ = @field(dev, \"vt\"); switch (v.route) { .metal => _ = enc } }\n",
-        // Guarded forward with forbidden predicate / .vt in condition
-        valid_helper ++ "pub fn bad(enc: *Encoder, dev: u32) !void { if (dev.vt.kind == .cuda) return okTarget(enc); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } }\n",
-        // Cross-file forward, method forward, private-helper forward, guarded forward with else
-        "pub fn bad(enc: *Encoder) !void { return other.okTarget(enc); }\n",
-        "pub fn bad(self: *S, enc: *Encoder) !void { return self.okTarget(enc); }\n",
-        "fn priv(enc: *Encoder) void { _ = enc; }\npub fn bad(enc: *Encoder) void { return priv(enc); }\n",
-        valid_helper ++ "pub fn bad(enc: *Encoder, c: bool) !void { if (c) return okTarget(enc) else return; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } }\n",
+    const BadBodyCase = struct { src: []const u8, msg_sub: []const u8 };
+    const bad_body_cases = [_]BadBodyCase{
+        // Missing validate / aliased op_contract
+        .{ .src = "pub fn bad(enc: *Encoder) void { _ = enc; }\n", .msg_sub = "op_contract.validate" },
+        .{ .src = "const oc = op_contract;\npub fn bad(enc: *Encoder) !void { const v = try oc.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, v) } }\n", .msg_sub = "op_contract.validate" },
+        // Route variable mismatch / unbound route call between route fn and validate
+        .{ .src = "pub fn bad(dev: u32, enc: *Encoder) !void { try pickRoute(dev); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, v) } }\n", .msg_sub = "bind a const variable" },
+        .{ .src = "pub fn bad(dev: u32, enc: *Encoder) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, r, v) } }\n", .msg_sub = "route variable" },
+        .{ .src = "pub fn bad(dev: u32, enc: *Encoder, other: u32) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, other, &facts, {}); switch (v.route) { .metal => try run(enc, r, v) } }\n", .msg_sub = "does not match route variable" },
+        // Pre-validate B3: unlisted call, `.vt`/`.kind` access, enc ref, mutable var, `@call`
+        .{ .src = "pub fn bad(enc: *Encoder) !void { sneaky(enc); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, v) } }\n", .msg_sub = "op_contract.validate" },
+        .{ .src = "pub fn bad(dev: u32, enc: *Encoder) !void { const vt = dev.vt; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, vt, v) } }\n", .msg_sub = "op_contract.validate" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { const x = enc; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(x, v) } }\n", .msg_sub = "op_contract.validate" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { var x: u32 = 0; x = 1; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, x, v) } }\n", .msg_sub = "op_contract.validate" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { const z = @call(.auto, helper, .{}); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, z, v) } }\n", .msg_sub = "op_contract.validate" },
+        // Pre-validate B3: guard condition, forward args (block + non-bare enc), route-call args, validate args
+        .{ .src = valid_helper ++ "pub fn bad(enc: *Encoder, x: u32) !void { if (try dispatchUncheckedReturnsBool(enc, x)) return okTarget(enc, x); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, x, v) } }\n", .msg_sub = "disallowed call before validate" },
+        .{ .src = valid_helper ++ "pub fn bad(enc: *Encoder, dev: u32, x: u32) !void { if (dev.vt.kind == .cuda) return okTarget(enc, x); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, x, v) } }\n", .msg_sub = "'.vt' / '.kind'" },
+        .{ .src = valid_helper ++ "pub fn bad(enc: *Encoder, x: u32) !void { if (enc != undefined) return okTarget(enc, x); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, x, v) } }\n", .msg_sub = "encoder parameter referenced" },
+        .{ .src = valid_helper ++ "pub fn bad(enc: *Encoder, x: u32, flag: bool) !void { if (flag) return okTarget(enc, rawDispatch(enc)); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, x, v) } }\n", .msg_sub = "disallowed call before validate" },
+        .{ .src = valid_helper ++ "pub fn bad(enc: *Encoder, x: u32) !void { return okTarget(enc, blk: { try rawDispatch(enc, x); break :blk x; }); }\n", .msg_sub = "control-flow or block" },
+        .{ .src = valid_helper ++ "pub fn bad(enc: *Encoder, x: u32, flag: bool) !void { return okTarget(if (flag) enc else enc, x); }\n", .msg_sub = "encoder parameter referenced" },
+        .{ .src = valid_helper ++ "pub fn bad(enc: *Encoder, x: u32) !void { return okTarget(wrapEnc(enc), x); }\n", .msg_sub = "disallowed call before validate" },
+        .{ .src = "pub fn bad(dev: u32, enc: *Encoder) !void { const r = try pickRoute(dev, rawDispatch(enc)); const v = try op_contract.validate(&c, r, &facts, {}); switch (v.route) { .metal => try run(enc, v) } }\n", .msg_sub = "disallowed call before validate" },
+        .{ .src = "pub fn bad(dev: u32, enc: *Encoder) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, r, rawDispatch(enc), {}); switch (v.route) { .metal => try run(enc, v) } }\n", .msg_sub = "disallowed call before validate" },
+        // Unbound validate / discarded validate / zero switch / wrong switch / nested switch / duplicate switch
+        .{ .src = "pub fn bad(enc: *Encoder) !void { try op_contract.validate(&c, .metal, &facts, {}); _ = enc; }\n", .msg_sub = "bound" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { _ = try op_contract.validate(&c, .metal, &facts, {}); _ = enc; }\n", .msg_sub = "op_contract.validate" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); _ = enc; _ = v; }\n", .msg_sub = "only one switch" },
+        .{ .src = "pub fn bad(dev: u32, enc: *Encoder) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, r, &facts, {}); switch (r) { .metal => try run(enc, v) } }\n", .msg_sub = "switch (v.route)" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, v) } switch (v.route) { .metal => try run(enc, v) } }\n", .msg_sub = "only one switch" },
+        .{ .src = "pub fn bad(enc: *Encoder, flag: bool) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => { if (flag) { switch (v.route) { .metal => try run(enc, v) } } } } }\n", .msg_sub = "single direct call" },
+        .{ .src = "pub fn bad(enc: *Encoder, flag: bool) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (flag) { switch (v.route) { .metal => try run(enc, v) } } }\n", .msg_sub = "switch (v.route)" },
+        // Post-validate B2: unlisted predicates, file-scope alias, `.kind`/`.vt` field, extra dispatches, catch/if/no-v/empty prongs
+        .{ .src = "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (getNaxOpPsoPrecise(dev)) {} switch (v.route) { .metal => try run(enc, v) } }\n", .msg_sub = "only one switch" },
+        .{ .src = "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); _ = detectDeviceClass(dev); switch (v.route) { .metal => try run(enc, v) } }\n", .msg_sub = "only one switch" },
+        .{ .src = "const mathIsMlx = types.isMlxMathOrder;\npub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (mathIsMlx(dev)) {} switch (v.route) { .metal => try run(enc, v) } }\n", .msg_sub = "only one switch" },
+        .{ .src = "pub fn bad(enc: *Encoder, devKind: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (devKind.kind == .cuda) {} switch (v.route) { .metal => try run(enc, v) } }\n", .msg_sub = "only one switch" },
+        .{ .src = "pub fn bad(enc: *Encoder, flag: bool) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, v) } if (flag) try otherDispatch(enc, v); }\n", .msg_sub = "only one switch" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); try earlyDispatch(enc, v); switch (v.route) { .metal => try run(enc, v) } }\n", .msg_sub = "only one switch" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); const p = getPso(v) catch try altDispatch(enc, v); switch (v.route) { .metal => try run(enc, p, v) } }\n", .msg_sub = "only one switch" },
+        .{ .src = "pub fn bad(enc: *Encoder, flag: bool) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => if (flag) try runA(enc, v) else try runB(enc, v) } }\n", .msg_sub = "single direct call" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try runWithoutV(enc) } }\n", .msg_sub = "must pass 'v'" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try runWithRouteOnly(enc, v.route) } }\n", .msg_sub = "must pass 'v'" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try @call(.auto, run, .{ enc, v }) } }\n", .msg_sub = "single direct call" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => { sneaky(); try run(enc, v); } } }\n", .msg_sub = "single call" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, v), else => {} } }\n", .msg_sub = "single call" },
+        .{ .src = "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, v, sneaky()) } }\n", .msg_sub = "nested calls" },
+        .{ .src = "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, v, dev.kind) } }\n", .msg_sub = "'.vt' / '.kind'" },
+        .{ .src = "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try dev.vt.dispatch(enc, v) } }\n", .msg_sub = "'.vt' / '.kind'" },
+        // Cross-file forward, method forward, invalid/unselected/missing forward, guarded forward with else
+        .{ .src = "pub fn bad(enc: *Encoder) !void { return other.okTarget(enc); }\n", .msg_sub = "op_contract.validate" },
+        .{ .src = "pub fn bad(self: *S, enc: *Encoder) !void { return self.okTarget(enc); }\n", .msg_sub = "op_contract.validate" },
+        .{ .src = "fn priv(enc: *Encoder) void { _ = enc; }\npub fn bad(enc: *Encoder) void { return priv(enc); }\n", .msg_sub = "fails fn_requires" },
+        .{ .src = "fn privNoEnc() void {}\npub fn bad(enc: *Encoder) void { return privNoEnc(); }\n", .msg_sub = "not selected" },
+        .{ .src = "pub fn bad(enc: *Encoder) void { return missingFn(enc); }\n", .msg_sub = "not a file-scope fn" },
+        .{ .src = valid_helper ++ "pub fn bad(enc: *Encoder, x: u32, flag: bool) !void { if (flag) return okTarget(enc, x) else return; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, x, v) } }\n", .msg_sub = "op_contract.validate" },
     };
 
-    for (bad_body_cases) |src| {
-        try expectCleanParse(a, src);
-        var r = try zc.checkSource(a, "src/bad_b.zig", src, &rows, NO_ALLOW);
+    for (bad_body_cases) |tc| {
+        try expectCleanParse(a, tc.src);
+        var r = try zc.checkSource(a, "src/bad_b.zig", tc.src, &rows, NO_ALLOW);
         defer r.deinit(a);
-        // Check that `bad` failed with `FN-REQ` (ignore any extra findings if none expected; exact 1 finding).
         try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
         try std.testing.expectEqualStrings("FN-REQ", r.findings.items[0].row_id);
         try std.testing.expectEqualStrings("bad", r.findings.items[0].decl);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, tc.msg_sub) != null);
     }
 
     // Cyclic forward chain `a -> b -> a` fails both functions (no infinite loop).
@@ -1800,6 +1845,29 @@ test "fn_requires: valid forms pass; fail-closed on anytype, aliases, pointer fo
         try std.testing.expectEqual(@as(usize, 2), r.findings.items.len);
         try std.testing.expectEqualStrings("FN-REQ", r.findings.items[0].row_id);
         try std.testing.expectEqualStrings("FN-REQ", r.findings.items[1].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "cyclic") != null);
+    }
+
+    // Legitimate private-helper forward chain longer than the file's `pub fn` count (1 pub fn, 4 private fns):
+    // proves Phase 2's step bound uses ALL fn decls in the file, not only `pub fn` decls.
+    {
+        const priv_chain_src =
+            \\fn pLeaf(enc: *Encoder) !void {
+            \\    const v = try op_contract.validate(&c, .metal, &facts, {});
+            \\    switch (v.route) {
+            \\        .metal => try run(enc, v),
+            \\    }
+            \\}
+            \\fn p3(enc: *Encoder) !void { return pLeaf(enc); }
+            \\fn p2(enc: *Encoder) !void { return p3(enc); }
+            \\fn p1(enc: *Encoder) !void { return p2(enc); }
+            \\pub fn entry(enc: *Encoder) !void { return p1(enc); }
+            \\
+        ;
+        try expectCleanParse(a, priv_chain_src);
+        var r = try zc.checkSource(a, "src/priv_chain.zig", priv_chain_src, &rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
 }
 
