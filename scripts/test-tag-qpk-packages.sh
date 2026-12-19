@@ -140,21 +140,14 @@ R_ROLL="$TMP/rollback"
 make_monorepo "$R_ROLL"
 REAL_GIT="$(command -v git)"
 ROLL_BIN="$TMP/roll-git-bin"
-ROLL_COUNT="$TMP/roll-count"
 mkdir -p "$ROLL_BIN"
-printf '0\n' > "$ROLL_COUNT"
 cat > "$ROLL_BIN/git" <<SH
 #!/bin/sh
 prev=""
 for a in "\$@"; do
-  if [ "\$prev" = "tag" ] && [ "\$a" = "-a" ]; then
-    c=\$(cat "$ROLL_COUNT")
-    c=\$((c + 1))
-    printf '%s\n' "\$c" > "$ROLL_COUNT"
-    if [ "\$c" -eq 2 ]; then
-      echo "simulated 2nd tag failure" >&2
-      exit 1
-    fi
+  if [ "\$prev" = "update-ref" ] && [ "\$a" = "--stdin" ]; then
+    echo "simulated update-ref failure" >&2
+    exit 1
   fi
   prev="\$a"
 done
@@ -163,8 +156,8 @@ SH
 chmod 755 "$ROLL_BIN/git"
 rc5=0
 out5="$(cd "$R_ROLL" && PATH="$ROLL_BIN:/usr/bin:/bin" "$QPK_BIN" publish --apply 2>&1)" || rc5=$?
-if [ "$rc5" -ne 0 ] && assert_zero_tags "T05 rollback" "$R_ROLL"; then
-  pass "T05 --apply rolls back 1st tag when 2nd tag create fails"
+if [ "$rc5" -ne 0 ] && assert_zero_tags "T05 atomic tx fail" "$R_ROLL"; then
+  pass "T05 --apply leaves zero tags when update-ref transaction fails"
 else
   fail "T05 rollback" "rc=$rc5 out=$out5"
 fi
@@ -177,16 +170,16 @@ mkdir -p "$MIS_BIN"
 cat > "$MIS_BIN/git" <<SH
 #!/bin/sh
 prev=""
-is_tag_a=0
+is_update_ref=0
 is_verify_tag=0
 for a in "\$@"; do
-  if [ "\$prev" = "tag" ] && [ "\$a" = "-a" ]; then is_tag_a=1; fi
+  if [ "\$prev" = "update-ref" ] && [ "\$a" = "--stdin" ]; then is_update_ref=1; fi
   case "\$a" in
     refs/tags/*^{commit}) is_verify_tag=1 ;;
   esac
   prev="\$a"
 done
-if [ "\$is_tag_a" -eq 1 ]; then
+if [ "\$is_update_ref" -eq 1 ]; then
   "$REAL_GIT" "\$@"
   rc=\$?
   if [ "\$rc" -eq 0 ]; then touch "$MIS_FLAG"; fi
@@ -381,7 +374,7 @@ package:
   license: Apache-2.0
 YAML
 git_f "$R_M8" add -A && git_f "$R_M8" commit -qm "dot-name"
-expect_validation_refused "T06k leading-dot package name (.bad) refused by git check-ref-format on --check and --apply with zero tags" "$R_M8" "invalid git tag '.bad@0.2.0' for package '.bad'"
+expect_validation_refused "T06k leading-dot package name (.bad) refused by update-ref on --check and --apply with zero tags" "$R_M8" ".bad@0.2.0"
 
 R_M9="$TMP/val-lock-tag"
 make_monorepo "$R_M9"
@@ -392,7 +385,53 @@ package:
   license: Apache-2.0
 YAML
 git_f "$R_M9" add -A && git_f "$R_M9" commit -qm "lock-tag"
-expect_validation_refused "T06l .lock tag suffix refused by git check-ref-format on --check and --apply with zero tags" "$R_M9" "invalid git tag 'pkg-a@0.1.0-rc.lock' for package 'pkg-a'"
+expect_validation_refused "T06l .lock tag suffix refused by update-ref on --check and --apply with zero tags" "$R_M9" "pkg-a@0.1.0-rc.lock"
+
+R_M10="$TMP/val-namemax"
+make_monorepo "$R_M10"
+LONG_NAME="$(python3 -c 'print("a" * 128)')"
+LONG_VER="$(python3 -c 'print("0.1.0-" + "b" * 140)')"
+cat > "$R_M10/packages/pkg-a/quickpack.yaml" <<YAML
+package:
+  name: ${LONG_NAME}
+  version: ${LONG_VER}
+  license: Apache-2.0
+YAML
+git_f "$R_M10" add -A && git_f "$R_M10" commit -qm "namemax-tag"
+expect_validation_refused "T06m tag over NAME_MAX refused by update-ref on --check and --apply with zero tags" "$R_M10" "${LONG_NAME}@${LONG_VER}"
+
+R_M11="$TMP/val-existing-tag"
+make_monorepo "$R_M11"
+OLD_H11="$(git -C "$R_M11" rev-parse HEAD)"
+git_f "$R_M11" tag -a pkg-a@0.1.0 -m "old release" "$OLD_H11"
+printf '# second\n' >> "$R_M11/packages/pkg-a/quickpack.yaml"
+git_f "$R_M11" add -A && git_f "$R_M11" commit -qm "second commit"
+rc6n_c=0; out6n_c="$(cd "$R_M11" && "$QPK_BIN" publish --check 2>&1)" || rc6n_c=$?
+rc6n_a=0; out6n_a="$(cd "$R_M11" && "$QPK_BIN" publish --apply 2>&1)" || rc6n_a=$?
+if [ "$rc6n_c" -ne 0 ] && grep -Fq "pkg-a@0.1.0" <<< "$out6n_c" \
+   && [ "$rc6n_a" -ne 0 ] && grep -Fq "pkg-a@0.1.0" <<< "$out6n_a" \
+   && [ "$(git -C "$R_M11" rev-parse 'refs/tags/pkg-a@0.1.0^{commit}')" = "$OLD_H11" ] \
+   && [ -z "$(git -C "$R_M11" tag -l 'pkg-b@0.2.0')" ]; then
+  pass "T06n existing tag at earlier commit refused by --check and --apply with zero new refs"
+else
+  fail "T06n existing tag conflict" "rc_c=$rc6n_c rc_a=$rc6n_a check=$out6n_c apply=$out6n_a"
+fi
+
+R_M12="$TMP/val-df-conflict"
+make_monorepo "$R_M12"
+H12="$(git -C "$R_M12" rev-parse HEAD)"
+git -C "$R_M12" update-ref refs/tags/pkg-a@0.1.0/sub "$H12"
+rc6o_c=0; out6o_c="$(cd "$R_M12" && "$QPK_BIN" publish --check 2>&1)" || rc6o_c=$?
+rc6o_a=0; out6o_a="$(cd "$R_M12" && "$QPK_BIN" publish --apply 2>&1)" || rc6o_a=$?
+if [ "$rc6o_c" -ne 0 ] && grep -Fq "pkg-a@0.1.0" <<< "$out6o_c" \
+   && [ "$rc6o_a" -ne 0 ] && grep -Fq "pkg-a@0.1.0" <<< "$out6o_a" \
+   && [ "$(git -C "$R_M12" rev-parse refs/tags/pkg-a@0.1.0/sub)" = "$H12" ] \
+   && [ -z "$(git -C "$R_M12" tag -l 'pkg-a@0.1.0')" ] \
+   && [ -z "$(git -C "$R_M12" tag -l 'pkg-b@0.2.0')" ]; then
+  pass "T06o D/F ref conflict refused by --check and --apply with zero new refs"
+else
+  fail "T06o D/F conflict" "rc_c=$rc6o_c rc_a=$rc6o_a check=$out6o_c apply=$out6o_a"
+fi
 
 R_ISO="$TMP/isolated"
 R_OTHER="$TMP/other-poison-repo"
