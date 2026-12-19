@@ -1355,11 +1355,8 @@ pub fn generateNotices(
         };
         const ver = e.version orelse "-";
         const scope = if (e.transitive) "transitive" else "direct";
-        const digest_body = if (std.mem.indexOfScalar(u8, e.sha256, ':')) |colon| blk_d: {
-            const after = e.sha256[colon + 1 ..];
-            break :blk_d if (after.len > 0) after else e.sha256;
-        } else e.sha256;
-        const short_sha = digest_body[0..@min(digest_body.len, 16)];
+        const display_hex = if (manifest.parseTreeDigest(e.sha256)) |td| td.hex else |_| e.sha256;
+        const short_sha = display_hex[0..@min(display_hex.len, 16)];
         try w.print("| `{s}` | `{s}` | `{s}` | {s} | `{s}` | `{s}` |\n", .{
             e.name, ver, spdx, scope, e.resolved, short_sha,
         });

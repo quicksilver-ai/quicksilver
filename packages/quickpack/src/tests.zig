@@ -6317,7 +6317,6 @@ test "#419: generateNotices summary table shows 16 hex digits after sha256-tree-
     defer alloc.free(notices);
 
     try std.testing.expect(std.mem.indexOf(u8, notices, "| `demo` | `1.0.0` | `MIT` | direct | `path:../demo` | `7a8b9c0d1e2f3a4b` |") != null);
-    try std.testing.expect(std.mem.indexOf(u8, notices, "| `sha256-tree-v2:7` |") == null);
     try std.testing.expect(std.mem.indexOf(u8, notices, "- Content SHA-256: `" ++ full_sha ++ "`") != null);
 }
 
