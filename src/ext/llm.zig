@@ -81,21 +81,6 @@ const QsRmsResParams = extern struct {
     has_weight: u32,
 };
 
-const QsRopeKvParams = extern struct {
-    M: u32,
-    HQ: u32,
-    HKV: u32,
-    D: u32,
-    rope_dims: u32,
-    traditional: u32,
-    has_qk_norm: u32,
-    total_slots: u32,
-    eps: f32,
-    log_theta: f32,
-    pos_scale: f32,
-    _pad: u32 = 0,
-};
-
 const QsPagedAttnParams = extern struct {
     B: u32,
     SQ: u32,
@@ -638,7 +623,7 @@ fn dispatchRopePagedKvMetal(
     v: op_contract.Validated(MetalOnlyRoute, RopePagedKvDims),
 ) Error!void {
     if (v.dims.M == 0) return;
-    const params: QsRopeKvParams = .{
+    const params: kg_llm.RopeKvParams = .{
         .M = v.dims.M,
         .HQ = cfg.hq,
         .HKV = cfg.hkv,
@@ -650,8 +635,9 @@ fn dispatchRopePagedKvMetal(
         .eps = cfg.eps,
         .log_theta = @floatCast(@log(cfg.rope_theta)),
         .pos_scale = cfg.pos_scale,
+        ._pad = 0,
     };
-    const pso = try getLlmPso(dev, cache, rope_paged_kv_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupLlmTranscendentalPso(dev, cache, rope_paged_kv_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensor(qkv, 0);
@@ -662,7 +648,7 @@ fn dispatchRopePagedKvMetal(
     try enc.setTensor(q_out, 5);
     try enc.setTensor(k_cache, 6);
     try enc.setTensor(v_cache, 7);
-    try enc.setValue(QsRopeKvParams, &params, 8);
+    try enc.setValue(kg_llm.RopeKvParams, &params, 8);
     try enc.launchThreadgroups(ticket, .{ v.dims.total_qk_heads, v.dims.M, 1 }, .{ 32, 1, 1 });
 }
 
@@ -1852,24 +1838,6 @@ pub const RopePositionsConfig = struct {
     layout: RopeLayoutKind = .bhsd,
 };
 
-const QsRopePositionsParams = extern struct {
-    B: u32,
-    H: u32,
-    S: u32,
-    D: u32,
-    dims: u32,
-    traditional: u32,
-    scale: f32,
-    inv_freq_scale: f32,
-    x_sb: u64,
-    x_sh: u64,
-    x_ss: u64,
-    o_sb: u64,
-    o_sh: u64,
-    o_ss: u64,
-    pos_sb: u64,
-};
-
 pub const RopePositionsArg = enum(u8) {
     x = 0,
     positions = 1,
@@ -2085,7 +2053,7 @@ fn dispatchRopePositionsMetal(
         @floatCast(-2.0 * std.math.log2(@as(f64, cfg.base)) / @as(f64, @floatFromInt(cfg.dims)))
     else
         0.0;
-    const params: QsRopePositionsParams = .{
+    const params: kg_llm.RopePositionsParams = .{
         .B = v.dims.B,
         .H = v.dims.H,
         .S = v.dims.S,
@@ -2102,13 +2070,13 @@ fn dispatchRopePositionsMetal(
         .o_ss = v.dims.o_ss,
         .pos_sb = v.dims.pos_sb,
     };
-    const pso = try getLlmPso(dev, cache, rope_positions_contract.kernels.get(v.route)[0]);
+    const pso = try getGroupLlmTranscendentalPso(dev, cache, rope_positions_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(positions, 1);
     try enc.setTensor(out, 2);
-    try enc.setValue(QsRopePositionsParams, &params, 3);
+    try enc.setValue(kg_llm.RopePositionsParams, &params, 3);
     const tg_x: u32 = @min(v.dims.total_work, 64);
     const tg_y: u32 = @min(v.dims.S, 256 / tg_x);
     try enc.launchThreads(ticket, .{ v.dims.total_work, v.dims.S, v.dims.total_bh }, .{ tg_x, tg_y, 1 });
