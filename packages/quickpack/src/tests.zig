@@ -5835,6 +5835,37 @@ test "quickpack.recipe (#561): reserved qpk run output keys QPK_ENDPOINT and QPK
         \\  QPK_DEVICE: forged-device
         \\
     , "bad-dev.yaml"));
+
+    // 5. Look-alike keys (prefix-sharing and lowercase) are allowed: exact-name match only.
+    {
+        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
+        defer probe.deinit(alloc);
+        try recipe.parseDeviceProfileYaml(alloc,
+            \\schema_version: 1
+            \\endpoints: [metal]
+            \\overrides:
+            \\  QPK_DEVICE_FILE: /tmp/custom.yaml
+            \\  qpk_endpoint: custom
+            \\
+        , &probe, true);
+        try std.testing.expectEqualStrings("/tmp/custom.yaml", probe.overrides.get("QPK_DEVICE_FILE").?);
+        try std.testing.expectEqualStrings("custom", probe.overrides.get("qpk_endpoint").?);
+    }
+    {
+        var r = try recipe.Recipe.parseFromYaml(alloc,
+            \\recipe:
+            \\  name: ok-lookalikes
+            \\target:
+            \\  endpoint: metal
+            \\env:
+            \\  QPK_ENDPOINT_FILE: /tmp/ep.yaml
+            \\  qpk_device: custom
+            \\
+        , "ok-lookalikes.yaml");
+        defer r.deinit();
+        try std.testing.expectEqualStrings("/tmp/ep.yaml", r.env.get("QPK_ENDPOINT_FILE").?);
+        try std.testing.expectEqualStrings("custom", r.env.get("qpk_device").?);
+    }
 }
 
 test {
