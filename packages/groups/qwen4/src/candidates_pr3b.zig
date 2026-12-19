@@ -35,9 +35,10 @@ pub const FUS2_PR3B_OWNERSHIP = [_]Fus2Pr3bOwnershipEntry{
     .{ .row = "MOE-02", .shape_tag = "topk_gate_M16", .owner = .fused_dag },
     .{ .row = "MOE-02", .shape_tag = "topk_M32", .owner = .bespoke },
     .{ .row = "MOE-02", .shape_tag = "topk_gate_M32", .owner = .fused_dag },
-    // ATT-17: qsaTailCommitBatch (2 shapes: K in {8, 24} — pending Block 2 after #537 merges)
-    .{ .row = "ATT-17", .shape_tag = "K8", .owner = .fused_dag },
-    .{ .row = "ATT-17", .shape_tag = "K24", .owner = .fused_dag },
+    // ATT-17: qsaTailCommitBatch (2 shapes: K in {8, 24} — 1.033x / 1.014x at ~9 us, under 15 us noise floor;
+    // kept .bespoke single-owner pending multi-dispatch timing harness, tracked in #603)
+    .{ .row = "ATT-17", .shape_tag = "K8", .owner = .bespoke },
+    .{ .row = "ATT-17", .shape_tag = "K24", .owner = .bespoke },
 };
 
 pub fn fus2Pr3bOwner(comptime row: []const u8, comptime shape_tag: []const u8) KernelOwner {
@@ -222,6 +223,8 @@ test "qwen4_fus_unit: FUS2_PR3B_OWNERSHIP partitions all 10 served shapes cleanl
         .{ .row = "MOE-02", .shape_tag = "topk_M1" },
         .{ .row = "MOE-02", .shape_tag = "topk_M8" },
         .{ .row = "MOE-02", .shape_tag = "topk_M32" },
+        .{ .row = "ATT-17", .shape_tag = "K8" },
+        .{ .row = "ATT-17", .shape_tag = "K24" },
     };
     var fused: usize = 0;
     var bespoke: usize = 0;
@@ -244,6 +247,6 @@ test "qwen4_fus_unit: FUS2_PR3B_OWNERSHIP partitions all 10 served shapes cleanl
             },
         }
     }
-    try std.testing.expectEqual(@as(usize, 7), fused);
-    try std.testing.expectEqual(@as(usize, 3), bespoke);
+    try std.testing.expectEqual(@as(usize, 5), fused);
+    try std.testing.expectEqual(@as(usize, 5), bespoke);
 }
