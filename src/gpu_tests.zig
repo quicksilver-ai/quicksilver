@@ -8612,64 +8612,84 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         }
         for (pos.hostSlice(i32).?, 0..) |*p, i| p.* = @intCast(i * 3 + 1);
 
-        const cfg_rp: qs.ext.llm.RopePositionsConfig = .{
-            .dims = 64,
-            .traditional = true,
-            .base = 10000.0,
-            .scale = 1.0,
-            .layout = .bhsd,
-        };
+        for ([_]bool{ true, false }) |traditional| {
+            const cfg_rp: qs.ext.llm.RopePositionsConfig = .{
+                .dims = 64,
+                .traditional = traditional,
+                .base = 10000.0,
+                .scale = 0.5,
+                .layout = .bhsd,
+            };
 
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_bf, pos, o_bf, cfg_rp);
-        try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_f32, pos, o_f32, cfg_rp);
-        enc.end();
-        _ = try cb.commitAndWait();
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_bf, pos, o_bf, cfg_rp);
+            try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc, x_f32, pos, o_f32, cfg_rp);
+            enc.end();
+            _ = try cb.commitAndWait();
 
-        // Check pass-through non-rotary dimensions [64..160) are bit-exact (catches edge-TG clipping bugs).
-        for (0..B * H * S) |row| {
-            for (64..D) |d| {
-                const idx = row * D + d;
-                try std.testing.expectEqual(x_bf.hostSlice(u16).?[idx], o_bf.hostSlice(u16).?[idx]);
-                try std.testing.expectEqual(
-                    @as(u32, @bitCast(x_f32.hostSlice(f32).?[idx])),
-                    @as(u32, @bitCast(o_f32.hostSlice(f32).?[idx])),
-                );
+            // Check pass-through non-rotary dimensions [64..160) are bit-exact (catches edge-TG clipping bugs).
+            for (0..B * H * S) |row| {
+                for (64..D) |d| {
+                    const idx = row * D + d;
+                    try std.testing.expectEqual(x_bf.hostSlice(u16).?[idx], o_bf.hostSlice(u16).?[idx]);
+                    try std.testing.expectEqual(
+                        @as(u32, @bitCast(x_f32.hostSlice(f32).?[idx])),
+                        @as(u32, @bitCast(o_f32.hostSlice(f32).?[idx])),
+                    );
+                }
             }
-        }
-        // Check rotary pairs preserve vector norm within FP32/BF16 precision.
-        for (0..B * H * S) |row| {
-            for (0..32) |i| {
-                const idx0 = row * D + 2 * i;
-                const idx1 = idx0 + 1;
-                const ix0 = x_f32.hostSlice(f32).?[idx0];
-                const ix1 = x_f32.hostSlice(f32).?[idx1];
-                const ox0 = o_f32.hostSlice(f32).?[idx0];
-                const ox1 = o_f32.hostSlice(f32).?[idx1];
-                try std.testing.expect(@abs((ix0 * ix0 + ix1 * ix1) - (ox0 * ox0 + ox1 * ox1)) <= 1e-4);
-                try std.testing.expect(@abs(qs.bf16ToF32(o_bf.hostSlice(u16).?[idx0]) - ox0) <= 5e-2);
-                try std.testing.expect(@abs(qs.bf16ToF32(o_bf.hostSlice(u16).?[idx1]) - ox1) <= 5e-2);
-            }
-        }
+            // Check rotating pairs against exact f64 host reference for both BF16 and F32.
+            const xb = x_bf.hostSlice(u16).?;
+            const ob = o_bf.hostSlice(u16).?;
+            const xf = x_f32.hostSlice(f32).?;
+            const of = o_f32.hostSlice(f32).?;
+            const pv = pos.hostSlice(i32).?;
+            for (0..B) |b| {
+                for (0..H) |h| {
+                    for (0..S) |s| {
+                        const p_scaled: f64 = @as(f64, @floatFromInt(pv[b * S + s])) * @as(f64, cfg_rp.scale);
+                        const base_off = ((b * H + h) * S + s) * D;
+                        for (0..32) |i| {
+                            const freq = std.math.pow(f64, @as(f64, cfg_rp.base), -2.0 * @as(f64, @floatFromInt(i)) / 64.0);
+                            const ang = p_scaled * freq;
+                            const c = @cos(ang);
+                            const sn = @sin(ang);
+                            const d0: usize = if (traditional) 2 * i else i;
+                            const d1: usize = if (traditional) 2 * i + 1 else i + 32;
 
-        // Repeat determinism.
-        const first_bf = try std.testing.allocator.dupe(u16, o_bf.hostSlice(u16).?);
-        defer std.testing.allocator.free(first_bf);
-        const first_f32_bits = try std.testing.allocator.alloc(u32, B * H * S * D);
-        defer std.testing.allocator.free(first_f32_bits);
-        for (o_f32.hostSlice(f32).?, first_f32_bits) |v, *dst| dst.* = @bitCast(v);
-        @memset(o_bf.hostSlice(u16).?, 0);
-        @memset(o_f32.hostSlice(f32).?, 0);
-        var cb2 = try ctx.beginCommandBuffer(true);
-        var enc2 = try cb2.beginCompute();
-        try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc2, x_bf, pos, o_bf, cfg_rp);
-        try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc2, x_f32, pos, o_f32, cfg_rp);
-        enc2.end();
-        _ = try cb2.commitAndWait();
-        try std.testing.expectEqualSlices(u16, first_bf, o_bf.hostSlice(u16).?);
-        for (o_f32.hostSlice(f32).?, first_f32_bits) |v, exp_bits| {
-            try std.testing.expectEqual(exp_bits, @as(u32, @bitCast(v)));
+                            const fx0: f64 = xf[base_off + d0];
+                            const fx1: f64 = xf[base_off + d1];
+                            try std.testing.expectApproxEqAbs(fx0 * c - fx1 * sn, @as(f64, of[base_off + d0]), 1e-4);
+                            try std.testing.expectApproxEqAbs(fx0 * sn + fx1 * c, @as(f64, of[base_off + d1]), 1e-4);
+
+                            const bx0: f64 = qs.bf16ToF32(xb[base_off + d0]);
+                            const bx1: f64 = qs.bf16ToF32(xb[base_off + d1]);
+                            try std.testing.expectApproxEqAbs(bx0 * c - bx1 * sn, @as(f64, qs.bf16ToF32(ob[base_off + d0])), 3e-2);
+                            try std.testing.expectApproxEqAbs(bx0 * sn + bx1 * c, @as(f64, qs.bf16ToF32(ob[base_off + d1])), 3e-2);
+                        }
+                    }
+                }
+            }
+
+            // Repeat determinism.
+            const first_bf = try std.testing.allocator.dupe(u16, ob);
+            defer std.testing.allocator.free(first_bf);
+            const first_f32_bits = try std.testing.allocator.alloc(u32, B * H * S * D);
+            defer std.testing.allocator.free(first_f32_bits);
+            for (of, first_f32_bits) |v, *dst| dst.* = @bitCast(v);
+            @memset(ob, 0);
+            @memset(of, 0);
+            var cb2 = try ctx.beginCommandBuffer(true);
+            var enc2 = try cb2.beginCompute();
+            try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc2, x_bf, pos, o_bf, cfg_rp);
+            try qs.ext.llm.ropePositions(ctx.dev, &ctx.pipelines, &enc2, x_f32, pos, o_f32, cfg_rp);
+            enc2.end();
+            _ = try cb2.commitAndWait();
+            try std.testing.expectEqualSlices(u16, first_bf, ob);
+            for (of, first_f32_bits) |v, exp_bits| {
+                try std.testing.expectEqual(exp_bits, @as(u32, @bitCast(v)));
+            }
         }
     }
 }
