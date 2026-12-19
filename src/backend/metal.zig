@@ -166,13 +166,9 @@ else
 var g_precompiled_registered: std.atomic.Value(u8) = .init(0);
 var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 
-// ── Temporary PG-V2b / #528 Legacy `pub` Allow-List (PG-V2a) ─────────────────────────────────────
+// ── Temporary #528 Legacy `pub` Allow-List ─────────────────────────────────────────────────────
 // No new `pub` free functions may be added here; new backend operations MUST be `hal.VTable` slots.
-// PG-V2a emptied `purgeBuffer`, `deviceArchName`, `registerPrecompiledLibraries`, and `latchEagerV2`.
-// ENV-D1 emptied `fenceCreate`, `fenceRelease`, `encoderWaitFence`, and `encoderUpdateFence`.
-// ENV-D1b emptied `streamCreateSharingResidency`.
-// Remaining items are emptied by their named follow-up PRs:
-//   - PG-V2b:   `makeBufferResident`, `evictBufferResident`, `commitResidency` (6 mlx.zig sites)
+// Remaining item is emptied by its named follow-up PR:
 //   - #528:     `notifySharedEvent`
 
 /// Register all build-time AOT precompiled `.metallib` archives with the Metal C runtime.
@@ -270,7 +266,7 @@ pub fn notifySharedEvent(ev_raw: *anyopaque, value: u64, fn_ptr: c_impl.QsEventN
     return false;
 }
 
-pub fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
+fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
     if (comptime is_macos) {
         c_impl.qs_queue_make_resident(stream_raw, buf_raw);
     }
@@ -282,13 +278,13 @@ fn purgeBuffer(buf_raw: *anyopaque) void {
     }
 }
 
-pub fn evictBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
+fn evictBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
     if (comptime is_macos) {
         c_impl.qs_queue_evict_resident(stream_raw, buf_raw);
     }
 }
 
-pub fn commitResidency(stream_raw: *anyopaque) void {
+fn commitResidency(stream_raw: *anyopaque) void {
     if (comptime is_macos) {
         c_impl.qs_queue_commit_residency(stream_raw);
     }
@@ -855,10 +851,6 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
 };
 
 const TEMP_MIGRATION_PUB_DECLS = [_][]const u8{
-    // PG-V2b
-    "makeBufferResident",
-    "evictBufferResident",
-    "commitResidency",
     // #528
     "notifySharedEvent",
 };

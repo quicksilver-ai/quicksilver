@@ -19,7 +19,7 @@ const CoreModulesOpts = struct {
     test_probes: bool = false,
     precompile: bool = false,
     /// When true, registers public named modules (`quicksilver`, `op_contract`, `qsenv`,
-    /// `quickformats`, `quickgroup_llm`, `metal_units`) via `b.addModule` for R0 and dependency consumers.
+    /// `quickformats`, `quickgroup_llm`, `quickgroup_ops`, `metal_units`) via `b.addModule` for R0 and dependency consumers.
     export_modules: bool = false,
 };
 
@@ -38,6 +38,7 @@ const CoreModules = struct {
     quickgroup_common_smoke_msl: *std.Build.Module,
     quickgroup_formats_msl: *std.Build.Module,
     quickgroup_llm: *std.Build.Module,
+    quickgroup_ops: *std.Build.Module,
     metal_units: *std.Build.Module,
     qs_aot_exe: ?*std.Build.Step.Compile,
     qs_metal_c: *std.Build.Module,
@@ -49,6 +50,7 @@ fn createMetalUnitsModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     kg_llm_mod: *std.Build.Module,
+    kg_ops_mod: *std.Build.Module,
     kg_common_smoke_msl: *std.Build.Module,
     kg_formats_msl: *std.Build.Module,
     export_module: bool,
@@ -59,6 +61,7 @@ fn createMetalUnitsModule(
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+            .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = kg_common_smoke_msl },
             .{ .name = "quickgroup_formats_msl", .module = kg_formats_msl },
         },
@@ -94,7 +97,12 @@ fn createQsAotExe(b: *std.Build) *std.Build.Step.Compile {
         .optimize = .ReleaseFast,
         .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
     });
-    const metal_units_host = createMetalUnitsModule(b, host, .ReleaseFast, kg_llm_host, kg_smoke_host, kg_formats_host, false);
+    const kg_ops_host = b.createModule(.{
+        .root_source_file = b.path("packages/groups/ops/root.zig"),
+        .target = host,
+        .optimize = .ReleaseFast,
+    });
+    const metal_units_host = createMetalUnitsModule(b, host, .ReleaseFast, kg_llm_host, kg_ops_host, kg_smoke_host, kg_formats_host, false);
     const aot_mod = b.createModule(.{
         .root_source_file = b.path("scripts/qs_aot.zig"),
         .target = host,
@@ -194,11 +202,22 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         b.createModule(kg_llm_create);
 
+    const kg_ops_create: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("packages/groups/ops/root.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    };
+    const kg_ops_mod = if (opts.export_modules)
+        b.addModule("quickgroup_ops", kg_ops_create)
+    else
+        b.createModule(kg_ops_create);
+
     const metal_units_mod = createMetalUnitsModule(
         b,
         opts.target,
         opts.optimize,
         kg_llm_mod,
+        kg_ops_mod,
         kg_common_smoke_msl_mod,
         kg_formats_msl_mod,
         opts.export_modules,
@@ -274,6 +293,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "devmatch", .module = devmatch_mod },
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+            .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "metal_units", .module = metal_units_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_mod },
             .{ .name = "precompiled_metallibs", .module = precompiled_mod },
@@ -315,6 +335,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_common_smoke_msl = kg_common_smoke_msl_mod,
         .quickgroup_formats_msl = kg_formats_msl_mod,
         .quickgroup_llm = kg_llm_mod,
+        .quickgroup_ops = kg_ops_mod,
         .metal_units = metal_units_mod,
         .qs_aot_exe = qs_aot_exe_opt,
         .qs_metal_c = qs_metal_c_mod,
@@ -807,6 +828,7 @@ pub fn build(b: *std.Build) void {
     const devmatch_mod = core.devmatch;
     const kg_common_hdr_mod = core.quickgroup_common_header;
     const kg_llm_mod = core.quickgroup_llm;
+    const kg_ops_mod = core.quickgroup_ops;
     const qs_mod = core.root;
 
     // Pure-Zig (std-only, zero libc) shared generational handle & SlotTable(T) module.
@@ -1766,6 +1788,26 @@ pub fn build(b: *std.Build) void {
     const kg_llm_step = b.step("quickgroup-llm-test", "Run quickgroup-llm portable .qk.hpp ABI and CPU reference tests");
     kg_llm_step.dependOn(&run_kg_llm.step);
     test_step.dependOn(kg_llm_step);
+
+    // Single-owner foundation ops kernel group conformance tests.
+    const kg_ops_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/ops/test/conformance_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops", .module = kg_ops_mod },
+        },
+    });
+    const kg_ops_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-ops-test",
+        .root_module = kg_ops_test_mod,
+    });
+    const run_kg_ops = b.addRunArtifact(kg_ops_tests);
+    const kg_ops_step = b.step("quickgroup-ops-test", "Run quickgroup-ops single-owner manifest and entry conformance tests");
+    kg_ops_step.dependOn(&run_kg_ops.step);
+    test_step.dependOn(kg_ops_step);
     // Portable .qk.hpp quickformats decode kernels (OCP FP8 E5M2, GGUF Q4_0, Q8_0, Q4_K).
     const kg_formats_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/formats/src/root.zig"),
@@ -1803,6 +1845,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+            .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_mod },

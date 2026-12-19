@@ -5322,7 +5322,7 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const metallib = qs.backend.metal.precompiledMetallibBytes("qs_ops.metal") orelse {
+    const metallib = qs.backend.metal.precompiledMetallibBytes("qs_mlx_nax_qmm.metal") orelse {
         return error.MissingPrecompiledMetallib;
     };
     try std.testing.expect(std.mem.startsWith(u8, metallib, "MTLB"));
@@ -5337,68 +5337,43 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
 
     // Compile strictly from raw prebuilt `.metallib` bytes (no `.msl_source`), dispatch, and check output.
     const bundle: qs.KernelBundle = .{
-        .fn_name_z = "qs_embed_take_f32",
+        .fn_name_z = "qs_mlx_bf16_copy",
         .metallib_binary = metallib,
         .math_mode = .fast,
     };
     var pipe = try ctx.dev.compileBundle(bundle);
     defer pipe.deinit();
 
-    const EmbedParams = extern struct {
-        M: u32,
-        H: u32,
-        V: u32,
-        tile_copies: u32,
+    const CopyParams = extern struct {
+        count: u64,
     };
     var arena = try ctx.createArena(1024 * 1024);
     defer arena.deinit();
 
-    const v_rows: usize = 4;
-    const h_cols: usize = 8;
-    const m_ids: usize = 3;
-    const table = try arena.allocTensor(&.{ @intCast(v_rows), @intCast(h_cols) }, .float32);
-    const ids = try arena.allocTensor(&.{@intCast(m_ids)}, .int32);
-    const out = try arena.allocTensor(&.{ @intCast(m_ids), @intCast(h_cols) }, .float32);
+    const n: usize = 8;
+    const src = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
+    const dst = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
 
-    const table_s = table.hostSlice(f32).?;
-    for (0..v_rows) |r| {
-        for (0..h_cols) |c| {
-            table_s[r * h_cols + c] = @as(f32, @floatFromInt(r)) * 10.0 + @as(f32, @floatFromInt(c)) + 0.5;
-        }
-    }
-    const ids_s = ids.hostSlice(i32).?;
-    ids_s[0] = 2;
-    ids_s[1] = -1; // wraps to V - 1 = 3
-    ids_s[2] = 0;
-    @memset(out.hostSlice(f32).?, -999.0);
+    const expected_bf16 = [_]u16{ 0x3f80, 0x4000, 0xc040, 0x3f00, 0x0000, 0x8000, 0x7f80, 0x4120 };
+    @memcpy(src.hostSlice(u16).?, &expected_bf16);
+    @memset(dst.hostSlice(u16).?, 0xdead);
 
-    const params: EmbedParams = .{
-        .M = @intCast(m_ids),
-        .H = @intCast(h_cols),
-        .V = @intCast(v_rows),
-        .tile_copies = 1,
-    };
+    const params: CopyParams = .{ .count = n };
 
     const tt = qs.op_contract.mintTestTicket();
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
     try enc.bindPipeline(tt, pipe);
-    try enc.setTensorReadOnly(table, 0);
-    try enc.setTensorReadOnly(ids, 1);
-    try enc.setTensor(out, 2);
-    try enc.setValue(EmbedParams, &params, 3);
-    try enc.launchThreads(tt, .{ @intCast(h_cols), @intCast(m_ids), 1 }, .{ @intCast(h_cols), @intCast(m_ids), 1 });
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(CopyParams, &params, 2);
+    try enc.launchThreads(tt, .{ @intCast(n), 1, 1 }, .{ @intCast(n), 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
-    const expected_rows = [_]usize{ 2, 3, 0 };
-    const out_s = out.hostSlice(f32).?;
-    for (expected_rows, 0..) |src_row, m| {
-        for (0..h_cols) |c| {
-            const expected = table_s[src_row * h_cols + c];
-            const got = out_s[m * h_cols + c];
-            try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(got)));
-        }
+    const dst_s = dst.hostSlice(u16).?;
+    for (expected_bf16, 0..) |exp, i| {
+        try std.testing.expectEqual(exp, dst_s[i]);
     }
 }
 
@@ -6280,22 +6255,22 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
 
     // Concurrent make/evict/commit on one queue's QsResidencyState.
     const WorkerCtx = struct {
-        q: *anyopaque,
+        q: qs.Stream,
         buf: *anyopaque,
     };
     const worker_fn = struct {
         fn run(wctx: WorkerCtx) void {
             for (0..64) |_| {
-                qs.backend.metal.makeBufferResident(wctx.q, wctx.buf);
-                qs.backend.metal.commitResidency(wctx.q);
-                qs.backend.metal.evictBufferResident(wctx.q, wctx.buf);
-                qs.backend.metal.commitResidency(wctx.q);
+                wctx.q.makeBufferResident(wctx.buf);
+                wctx.q.commitResidency();
+                wctx.q.evictBufferResident(wctx.buf);
+                wctx.q.commitResidency();
             }
         }
     }.run;
 
-    const t1 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary.raw, .buf = b1.raw }});
-    const t2 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary.raw, .buf = b2.raw }});
+    const t1 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary, .buf = b1.raw }});
+    const t2 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary, .buf = b2.raw }});
     t1.join();
     t2.join();
 
@@ -6321,7 +6296,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     const out_u32 = b2.sliceAs(u32, 4).?;
     out_u32[0] = 0;
 
-    qs.backend.metal.makeBufferResident(q_primary.raw, b2.raw);
+    q_primary.makeBufferResident(b2.raw);
     const st_dirty = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
     try std.testing.expect(st_dirty.dirty);
     const commits_before = st_dirty.commits;
@@ -6369,7 +6344,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
         };
 
         var q_two = try dev.createStream();
-        qs.backend.metal.makeBufferResident(q_two.raw, b2.raw);
+        q_two.makeBufferResident(b2.raw);
         var gate_ev = try dev.createSharedEvent();
         defer gate_ev.deinit();
         out_u32[0] = 0;
@@ -9526,6 +9501,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
     const allocator = std.testing.allocator;
     const kg_common = @import("quickgroup_common");
     const kg_formats = @import("quickgroup_formats");
+    const kg_ops = @import("quickgroup_ops");
     const precompiled_metallibs = @import("precompiled_metallibs");
 
     // Skip explicitly ONLY when built with -Dprecompile-metal=false; never silently pass on missing metallibs.
@@ -9534,42 +9510,40 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    // Every declared unit must have non-null embedded metallib bytes (including all 4 Metal 4 NAX units).
-    const required_embedded = [_][]const u8{
-        "qs_ops.metal",
-        "qs_elem_ops.metal",
-        "qs_llm.metal",
-        "qs_nax_ops.metal",
-        "qs_mlx_nax_qmm.metal",
-        "qs_mlx_nax_sdpa.metal",
-        "qs_mlx_nax_gemm_thin.metal",
-        "qs_llm_core.qk.hpp",
-        "qs_llm_transcendental.qk.hpp",
-        "qs_formats_decode.qk.hpp",
-        "qs_smoke_kernel.qk.hpp",
-    };
-    for (required_embedded) |unit_name| {
-        try std.testing.expect(qs.backend.metal.precompiledMetallibBytes(unit_name) != null);
+    // Every declared unit must have non-null embedded metallib bytes (single-owner table walk).
+    for (qs.metal_units.units) |u| {
+        if (u.aot != .precompiled) continue;
+        try std.testing.expect(qs.backend.metal.precompiledMetallibBytes(u.name) != null);
     }
 
     const has_is_precompiled = comptime qs.backend.metal.c.has_test_probes;
 
-    // 1. Legacy Metal 3.2 units (L01, L05, L07)
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_rms_norm_bf16",
-        .msl_source = qs.ops.OPS_MSL,
-        .math_mode = .precise,
-    });
+    // 1. quickgroup-ops units (6 units replacing deleted qs_ops.metal) + remaining Metal 3.2 legacy units.
+    const ops_checks = [_]struct { src: []const u8, fn_z: [:0]const u8 }{
+        .{ .src = kg_ops.COPY_MSL, .fn_z = "qs_embed_take_bf16" },
+        .{ .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16" },
+        .{ .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16" },
+        .{ .src = kg_ops.MATMUL_MLX_MSL, .fn_z = "qs_bf16_mlx_gemv_nt_m1_bf16" },
+        .{ .src = kg_ops.MATMUL_MSL, .fn_z = "qs_bf16_gemm_nt" },
+        .{ .src = kg_ops.SDPA_MSL, .fn_z = "qs_dense_sdpa_mlx_bf16" },
+    };
+    for (ops_checks) |chk| {
+        _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = chk.fn_z,
+            .msl_source = chk.src,
+            .math_mode = .precise,
+        });
+        if (has_is_precompiled) {
+            try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+                ctx.dev.raw,
+                chk.src.ptr,
+                chk.src.len,
+                @intFromEnum(qs.metal_units.MathMode.precise),
+            ));
+        }
+    }
     const reg_count = qs.backend.metal.c.qs_library_precompiled_count();
     try std.testing.expectEqual(@as(c_int, @intCast(qs.metal_units.expectedPrecompiledEntryCount())), reg_count);
-    if (has_is_precompiled) {
-        try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
-            ctx.dev.raw,
-            qs.ops.OPS_MSL.ptr,
-            qs.ops.OPS_MSL.len,
-            @intFromEnum(qs.metal_units.MathMode.precise),
-        ));
-    }
 
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = "qs_unary_bf16",

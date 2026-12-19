@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const kg_llm = @import("quickgroup_llm");
+const kg_ops = @import("quickgroup_ops");
 const kg_formats_msl = @import("quickgroup_formats_msl");
 const kg_common_smoke_msl = @import("quickgroup_common_smoke_msl");
 
@@ -111,13 +112,18 @@ pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
 }
 
 pub const UnitId = enum {
-    qs_ops,
     qs_elem_ops,
     qs_llm,
     qs_nax_ops,
     qs_mlx_nax_qmm,
     qs_mlx_nax_sdpa,
     qs_mlx_nax_gemm_thin,
+    kg_ops_copy,
+    kg_ops_layout,
+    kg_ops_norm_reduce,
+    kg_ops_matmul_mlx,
+    kg_ops_matmul,
+    kg_ops_sdpa,
     kg_llm_core,
     kg_llm_transcendental,
     kg_formats_decode,
@@ -142,15 +148,9 @@ fn kgLlmMathMode(m: kg_llm.UnitMathMode) MathMode {
 }
 
 /// Single authoritative table of all static Metal compilation units.
-/// Slice 1 covers today's 11 entries (7 legacy `src/metal` units + 4 kernel-group `.qk.hpp` units).
+/// Slice 1 covers all 16 static units on main (6 remaining legacy `src/metal` units +
+/// 6 `quickgroup-ops` units + 2 `quickgroup-llm` units + `quickgroup-formats` + `quickgroup-common` smoke).
 pub const units = [_]Unit{
-    .{
-        .id = .qs_ops,
-        .name = "qs_ops.metal",
-        .source = @embedFile("metal/qs_ops.metal"),
-        .modes = &.{.precise},
-        .metal_std = .metal3_2,
-    },
     .{
         .id = .qs_elem_ops,
         .name = "qs_elem_ops.metal",
@@ -192,6 +192,48 @@ pub const units = [_]Unit{
         .source = @embedFile("metal/qs_mlx_nax_gemm_thin.metal"),
         .modes = &.{.precise},
         .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_copy,
+        .name = "qs_ops_copy.qk.hpp",
+        .source = kg_ops.COPY_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_layout,
+        .name = "qs_ops_layout.qk.hpp",
+        .source = kg_ops.LAYOUT_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_norm_reduce,
+        .name = "qs_ops_norm_reduce.qk.hpp",
+        .source = kg_ops.NORM_REDUCE_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_matmul_mlx,
+        .name = "qs_ops_matmul_mlx.qk.hpp",
+        .source = kg_ops.MATMUL_MLX_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_matmul,
+        .name = "qs_ops_matmul.qk.hpp",
+        .source = kg_ops.MATMUL_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_sdpa,
+        .name = "qs_ops_sdpa.qk.hpp",
+        .source = kg_ops.SDPA_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
     },
     .{
         .id = .kg_llm_core,
