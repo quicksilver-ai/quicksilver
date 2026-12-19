@@ -5872,3 +5872,115 @@ test "kernel_groups: O(1) DispatchTable.get, out-of-bounds refusal, and 1-stage 
     try table.release();
     try reg.shutdown();
 }
+
+test "llm_fusion: contract matcher accepts valid Metal fast_lossless chains and refuses mismatches fail-closed" {
+    const lf = qs.llm.fusion;
+    var dummy_a: u64 = 1;
+    var dummy_b: u64 = 2;
+    var dummy_w: u64 = 3;
+
+    const x = try qs.Tensor.initContiguous(&dummy_a, 0, null, &.{ 8, 2048 }, .bfloat16);
+    const r = try qs.Tensor.initContiguous(&dummy_b, 0, null, &.{ 8, 2048 }, .bfloat16);
+    const w = try qs.Tensor.initContiguous(&dummy_w, 0, null, &.{2048}, .bfloat16);
+    const x_f32 = try qs.Tensor.initContiguous(&dummy_a, 0, null, &.{ 8, 2048 }, .float32);
+    const x_3d = try qs.Tensor.initContiguous(&dummy_a, 0, null, &.{ 1, 8, 2048 }, .bfloat16);
+    const w_bad = try qs.Tensor.initContiguous(&dummy_w, 0, null, &.{1024}, .bfloat16);
+    const w_alias = try qs.Tensor.initContiguous(&dummy_a, 0, null, &.{2048}, .bfloat16);
+
+    // 1. Valid Add + RMSNorm -> 1-launch rmsnorm_residual, exact bytes saved = x.nbytes().
+    switch (lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, w, 1e-6, .step_peephole)) {
+        .matched => |m| {
+            try std.testing.expectEqual(lf.FusionRuleId.add_rms_norm_residual, m.rule);
+            try std.testing.expectEqualStrings("qs_llm_rmsnorm_residual_bf16", m.kernel_id);
+            try std.testing.expectEqual(@as(u32, 2), m.launches_before);
+            try std.testing.expectEqual(@as(u32, 1), m.launches_after);
+            try std.testing.expectEqual(x.nbytes(), m.global_bytes_saved);
+        },
+        .refused => return error.TestUnexpectedResult,
+    }
+
+    // 2. Fail-closed refusals with exact slot & reason diagnostics.
+    try std.testing.expectEqual(
+        lf.FusionRefusalReason.unsupported_backend,
+        lf.matchAddRmsNormResidual(.cuda, .fast_lossless, x, r, w, 1e-6, .step_peephole).refused.reason,
+    );
+    try std.testing.expectEqual(
+        lf.FusionRefusalReason.unsupported_math_order,
+        lf.matchAddRmsNormResidual(.metal, .mlx, x, r, w, 1e-6, .step_peephole).refused.reason,
+    );
+    try std.testing.expectEqual(
+        lf.FusionRefusalReason.missing_weight,
+        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, null, 1e-6, .step_peephole).refused.reason,
+    );
+    try std.testing.expectEqual(
+        lf.FusionRefusalReason.unsupported_dtype,
+        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x_f32, r, w, 1e-6, .step_peephole).refused.reason,
+    );
+    try std.testing.expectEqual(
+        lf.FusionRefusalReason.unsupported_shape,
+        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x_3d, r, w, 1e-6, .step_peephole).refused.reason,
+    );
+    try std.testing.expectEqual(
+        lf.FusionRefusalReason.unsupported_shape,
+        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, w_bad, 1e-6, .step_peephole).refused.reason,
+    );
+    var x_strided = x;
+    x_strided.strides[0] = 4096;
+    try std.testing.expectEqual(
+        lf.FusionRefusalReason.unsupported_shape,
+        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x_strided, r, w, 1e-6, .step_peephole).refused.reason,
+    );
+    try std.testing.expectEqual(
+        lf.FusionRefusalReason.aliasing_tensors,
+        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, w_alias, 1e-6, .step_peephole).refused.reason,
+    );
+    try std.testing.expectEqual(
+        lf.FusionRefusalReason.invalid_parameter,
+        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, w, -1.0, .step_peephole).refused.reason,
+    );
+    try std.testing.expectEqual(
+        lf.FusionRefusalReason.invalid_parameter,
+        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, w, std.math.nan(f32), .step_peephole).refused.reason,
+    );
+    try std.testing.expectEqual(
+        lf.FusionRefusalReason.invalid_parameter,
+        lf.matchAddRmsNormResidual(.metal, .fast_lossless, x, r, w, std.math.inf(f32), .step_peephole).refused.reason,
+    );
+
+    // 3. Layer 1 map chain matcher.
+    const chain = [_]lf.MapOp{ .{ .add = r }, .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } } };
+    try std.testing.expectEqual(@as(u32, 1), lf.matchMapChain(.metal, .fast_lossless, x, &chain).matched.launches_after);
+    try std.testing.expectEqual(lf.FusionRefusalReason.empty_chain, lf.matchMapChain(.metal, .fast_lossless, x, &.{}).refused.reason);
+    const chain3 = [_]lf.MapOp{ .{ .add = r }, .{ .mul = r }, .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } } };
+    try std.testing.expectEqual(lf.FusionRefusalReason.no_prebuilt_kernel, lf.matchMapChain(.metal, .fast_lossless, x, &chain3).refused.reason);
+
+    // 4. Layer 1 linearFused fail-closed diagnostic names the hook slot.
+    const lin_w: qs.llm.Weight = .{ .format = .bf16_nt, .weight = x };
+    const pre_ref = lf.matchLinearFusion(.metal, .fast_lossless, x, lin_w, .{
+        .pre_op = .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } },
+        .post_op = .none,
+        .policy = .require_fused,
+    }).refused;
+    try std.testing.expectEqual(lf.FusionSlot.input_hook, pre_ref.slot);
+    try std.testing.expectEqual(lf.FusionRefusalReason.no_prebuilt_kernel, pre_ref.reason);
+
+    const post_ref = lf.matchLinearFusion(.metal, .fast_lossless, x, lin_w, .{
+        .pre_op = .none,
+        .post_op = .{ .residual_add = r },
+        .policy = .require_fused,
+    }).refused;
+    try std.testing.expectEqual(lf.FusionSlot.output_hook, post_ref.slot);
+    try std.testing.expectEqual(lf.FusionRefusalReason.no_prebuilt_kernel, post_ref.reason);
+
+    // 5. FusionStats accounting.
+    var st = lf.FusionStats.empty;
+    st.recordUnfused(1);
+    st.recordFused(2, 1, x.nbytes());
+    st.recordRefusal(pre_ref);
+    try std.testing.expectEqual(@as(u32, 3), st.launches_before);
+    try std.testing.expectEqual(@as(u32, 2), st.launches_after);
+    try std.testing.expectEqual(x.nbytes(), st.global_bytes_saved);
+    try std.testing.expectEqual(@as(u32, 1), st.fusions_applied);
+    try std.testing.expectEqual(@as(u32, 1), st.fusions_refused);
+    try std.testing.expectEqual(lf.FusionSlot.input_hook, st.last_refusal.?.slot);
+}
