@@ -210,7 +210,6 @@ pub fn precompiledMetallibBytes(name: []const u8) ?[]const u8 {
 fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
     const eager_v2 = try hal.backendConfigEagerV2(cfg);
 
-    registerPrecompiledLibraries();
     const raw = c_impl.qs_device_default() orelse return Error.NoMetalDevice;
     var raw_info: c_impl.QsDeviceInfo = undefined;
     if (c_impl.qs_device_info(raw, &raw_info) != 0) {

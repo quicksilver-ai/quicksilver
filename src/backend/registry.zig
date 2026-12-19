@@ -250,6 +250,16 @@ pub fn firstMissingMandatorySlot(c_vt: *const QsBackendVTable, kind: BackendKind
             return row.c_name;
         }
     }
+    // Residency hooks are all-or-none for every backend kind so callers never observe a
+    // partial residency set (e.g. add without remove/commit).
+    const has_any_residency = (c_vt.residency_add != null) or
+        (c_vt.residency_remove != null) or
+        (c_vt.residency_commit != null);
+    if (has_any_residency) {
+        if (c_vt.residency_add == null) return "residency_add";
+        if (c_vt.residency_remove == null) return "residency_remove";
+        if (c_vt.residency_commit == null) return "residency_commit";
+    }
     return null;
 }
 

@@ -181,15 +181,18 @@ pub const Stream = struct {
     }
 
     pub fn makeBufferResident(self: Stream, buf_raw: *anyopaque) void {
-        if (self.vt.residencyAdd) |f| f(self.raw, buf_raw);
+        if (!self.supportsResidency()) return;
+        self.vt.residencyAdd.?(self.raw, buf_raw);
     }
 
     pub fn evictBufferResident(self: Stream, buf_raw: *anyopaque) void {
-        if (self.vt.residencyRemove) |f| f(self.raw, buf_raw);
+        if (!self.supportsResidency()) return;
+        self.vt.residencyRemove.?(self.raw, buf_raw);
     }
 
     pub fn commitResidency(self: Stream) void {
-        if (self.vt.residencyCommit) |f| f(self.raw);
+        if (!self.supportsResidency()) return;
+        self.vt.residencyCommit.?(self.raw);
     }
 };
 

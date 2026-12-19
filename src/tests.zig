@@ -1755,28 +1755,57 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expectEqual(@as(usize, 0), Rec.res_commit_calls);
     try std.testing.expectEqual(@as(usize, 0), Rec.purge_calls);
 
-    // 4. Partial residency vtable (`residencyCommit = null`): `supportsResidency()` must be false
-    //    and Context.invalidateExternalRange must not invoke `residencyRemove`.
-    const partial_dev: qs.Device = .{
-        .vt = &Rec.partial_res_vt,
-        .raw = DEV_RAW,
-        .info = .{ .backend = .cuda, .has_unified_memory = true },
+    // 4. Every partial residency vtable (missing add, missing remove, or missing commit) must
+    //    report `supportsResidency() == false` and execute ZERO residency callbacks across
+    //    Stream/Context wrappers, `Context.invalidateExternalRange`, and `SlabPool`.
+    const partial_vts = [_]hal.VTable{
+        blk: {
+            var v = Rec.vt;
+            v.residencyAdd = null;
+            break :blk v;
+        },
+        blk: {
+            var v = Rec.vt;
+            v.residencyRemove = null;
+            break :blk v;
+        },
+        Rec.partial_res_vt,
     };
-    const partial_queue: qs.Stream = .{ .vt = &Rec.partial_res_vt, .raw = STREAM_RAW };
-    try std.testing.expect(!partial_queue.supportsResidency());
-    var partial_ctx: qs.Context = .{
-        .allocator = std.testing.allocator,
-        .dev = partial_dev,
-        .queue = partial_queue,
-        .pipelines = qs.PipelineCache.init(std.testing.allocator),
-        .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.partial_res_vt),
-    };
-    defer partial_ctx.deinit();
-    _ = try partial_ctx.wraps.wrapExternal(partial_dev, backing.ptr, backing.len);
-    partial_ctx.invalidateExternalRange(backing.ptr, backing.len);
-    try std.testing.expectEqual(@as(usize, 0), partial_ctx.wraps.count());
-    try std.testing.expectEqual(@as(usize, 0), Rec.res_rem_calls);
-    try std.testing.expectEqual(@as(usize, 0), Rec.res_commit_calls);
+    for (&partial_vts) |*pvt| {
+        Rec.reset();
+        const p_dev: qs.Device = .{
+            .vt = pvt,
+            .raw = DEV_RAW,
+            .info = .{ .backend = .cuda, .has_unified_memory = true },
+        };
+        const p_queue: qs.Stream = .{ .vt = pvt, .raw = STREAM_RAW };
+        try std.testing.expect(!p_queue.supportsResidency());
+
+        var p_ctx: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = p_dev,
+            .queue = p_queue,
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, pvt),
+        };
+        defer p_ctx.deinit();
+        p_ctx.makeBufferResident(ext_buf);
+        p_ctx.evictBufferResident(ext_buf);
+        p_ctx.commitResidency();
+        _ = try p_ctx.wraps.wrapExternal(p_dev, backing.ptr, backing.len);
+        p_ctx.invalidateExternalRange(backing.ptr, backing.len);
+        try std.testing.expectEqual(@as(usize, 0), p_ctx.wraps.count());
+
+        var p_pool = try qs.SlabPool.init(std.testing.allocator, p_dev, p_queue);
+        const p_pb = try p_pool.acquire(4096);
+        p_pool.release(p_pb, 5);
+        p_pool.clearCache();
+        p_pool.deinit();
+
+        try std.testing.expectEqual(@as(usize, 0), Rec.res_add_calls);
+        try std.testing.expectEqual(@as(usize, 0), Rec.res_rem_calls);
+        try std.testing.expectEqual(@as(usize, 0), Rec.res_commit_calls);
+    }
 }
 
 test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot when NULL per kind" {
@@ -1908,6 +1937,40 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
         } else {
             try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&mod, .cuda, null));
         }
+    }
+
+    // 3. All-or-none residency rule for non-Metal plugins: all 3 present passes, all 3 NULL
+    //    passes (covered above), and every one of the 6 partial residency subsets is refused
+    //    with `PluginAbiMismatch` naming the exact missing residency slot.
+    var cuda_all_res = full_cuda;
+    cuda_all_res.residency_add = full_metal.residency_add;
+    cuda_all_res.residency_remove = full_metal.residency_remove;
+    cuda_all_res.residency_commit = full_metal.residency_commit;
+    try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&cuda_all_res, .cuda, null));
+
+    const PartialCase = struct {
+        add: bool,
+        rem: bool,
+        commit: bool,
+        want_missing: []const u8,
+    };
+    const partial_cases = [_]PartialCase{
+        .{ .add = true, .rem = false, .commit = false, .want_missing = "residency_remove" },
+        .{ .add = false, .rem = true, .commit = false, .want_missing = "residency_add" },
+        .{ .add = false, .rem = false, .commit = true, .want_missing = "residency_add" },
+        .{ .add = true, .rem = true, .commit = false, .want_missing = "residency_commit" },
+        .{ .add = true, .rem = false, .commit = true, .want_missing = "residency_remove" },
+        .{ .add = false, .rem = true, .commit = true, .want_missing = "residency_add" },
+    };
+    for (partial_cases) |pc| {
+        var mod = full_cuda;
+        if (pc.add) mod.residency_add = full_metal.residency_add;
+        if (pc.rem) mod.residency_remove = full_metal.residency_remove;
+        if (pc.commit) mod.residency_commit = full_metal.residency_commit;
+        var diag_buf: [reg.MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&mod, .cuda, &diag_buf));
+        const diag = std.mem.sliceTo(&diag_buf, 0);
+        try std.testing.expect(std.mem.indexOf(u8, diag, pc.want_missing) != null);
     }
 }
 
