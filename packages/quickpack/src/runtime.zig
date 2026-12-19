@@ -311,7 +311,11 @@ pub fn installVersionWithToolEnv(
     }
 
     try fetcher.checkpoint("crash:runtime-fetched");
-    try fetcher.runParanoidScanProject(allocator, dest, version);
+    // Trust for `qpk runtime install` is established above by the 40-char commit pin plus
+    // `approval.runtimeDigest` (R26). Do not run the paranoid text scanner on Quicksilver's
+    // own repository: the scanner is a heuristic for third-party packages, and its own rule
+    // definitions and test fixtures always match its needles. Git hardening and the scrubbed
+    // `.build` environment remain enforced.
 
     // Build `libquicksilver` (`-Dexport-mlx-abi=true`) and `qpk` through `tools.zig` with the
     // scrubbed `.build` environment: scratch HOME/TMPDIR and qpk-owned `ZIG_GLOBAL_CACHE_DIR`.

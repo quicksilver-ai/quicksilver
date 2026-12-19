@@ -1458,3 +1458,114 @@ test "tools (TL-2): build_dep sets GIT_TERMINAL_PROMPT=0 and no non-test file ou
     }
     try std.testing.expect(audited >= 10);
 }
+
+test "runtime (#614): runtime install succeeds on repo content containing scanner.zig while third-party package is still refused" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    // Load this repository's real scanner.zig (contains the scanner's own HIGH rule needles).
+    const scanner_src_path: []const u8 = if (std.Io.Dir.cwd().statFile(io, "packages/quickpack/src/scanner.zig", .{})) |_|
+        "packages/quickpack/src/scanner.zig"
+    else |_|
+        "src/scanner.zig";
+    const scanner_src = try std.Io.Dir.cwd().readFileAlloc(io, scanner_src_path, alloc, .limited(2 * 1024 * 1024));
+    defer alloc.free(scanner_src);
+
+    // Build a real local git repository containing scanner.zig to exercise real git clone + checkout.
+    try tmp.dir.createDirPath(io, "mirror_repo/packages/quickpack/src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mirror_repo/packages/quickpack/src/scanner.zig",
+        .data = scanner_src,
+    });
+    const mirror_dir = try std.fmt.allocPrint(alloc, "{s}/mirror_repo", .{abs_root});
+    defer alloc.free(mirror_dir);
+
+    const init_cmd = try std.fmt.allocPrint(
+        alloc,
+        "git -C '{s}' init -q && git -C '{s}' add -A && git -C '{s}' -c user.name=test -c user.email=test@example.invalid commit -qm 'seed scanner.zig' && git -C '{s}' rev-parse HEAD > '{s}/head.sha'",
+        .{ mirror_dir, mirror_dir, mirror_dir, mirror_dir, abs_root },
+    );
+    defer alloc.free(init_cmd);
+    const sh_res = try std.process.run(alloc, io, .{
+        .argv = &.{ "/bin/sh", "-c", init_cmd },
+    });
+    defer {
+        alloc.free(sh_res.stdout);
+        alloc.free(sh_res.stderr);
+    }
+    try std.testing.expectEqual(@as(u8, 0), sh_res.term.exited);
+
+    const head_sha_raw = try tmp.dir.readFileAlloc(io, "head.sha", alloc, .limited(128));
+    defer alloc.free(head_sha_raw);
+    const head_sha = std.mem.trim(u8, head_sha_raw, " \t\r\n");
+    try std.testing.expect(manifest.isFullCommitSha(head_sha));
+
+    // Provide a fake zig (real git comes from /usr/bin:/bin) that verifies scanner.zig was cloned.
+    try tmp.dir.createDirPath(io, "fakebin");
+    try tmp.dir.createDirPath(io, "user_home");
+    try tmp.dir.createDirPath(io, "qp_home");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+    try writeExecScript(fakebin_dir, io, "zig",
+        \\#!/bin/sh
+        \\set -eu
+        \\test -f packages/quickpack/src/scanner.zig
+        \\mkdir -p zig-out/bin zig-out/lib
+        \\printf 'fake-qpk\n' > zig-out/bin/qpk
+        \\printf 'fake-lib\n' > zig-out/lib/libquicksilver.dylib
+        \\
+    );
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    const user_home = try std.fmt.allocPrint(alloc, "{s}/user_home", .{abs_root});
+    defer alloc.free(user_home);
+    const qp_home = try std.fmt.allocPrint(alloc, "{s}/qp_home", .{abs_root});
+    defer alloc.free(qp_home);
+    const instead_of_key = try std.fmt.allocPrint(alloc, "url.file://{s}.insteadOf", .{mirror_dir});
+    defer alloc.free(instead_of_key);
+    const repo_url = "https://github.com/quicksilver-ai/quicksilver.git";
+
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+    try env_map.put(alloc, "HOME", user_home);
+    try env_map.put(alloc, "QUICKPACK_HOME", qp_home);
+    try env_map.put(alloc, "GIT_ALLOW_PROTOCOL", "file");
+    try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
+    try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_of_key);
+    try env_map.put(alloc, "GIT_CONFIG_VALUE_0", repo_url);
+
+    // (a) Commit-pinned runtime install from the mirror containing scanner.zig MUST succeed.
+    const installed = try runtime_mod.installVersionWithToolEnv(
+        alloc,
+        io,
+        "latest",
+        repo_url,
+        head_sha,
+        tools.EnvLookup.fromMap(&env_map),
+    );
+    defer alloc.free(installed);
+
+    const marker = try tmp.dir.readFileAlloc(io, "qp_home/toolchains/quicksilver/latest/.qpk-runtime", alloc, .limited(4096));
+    defer alloc.free(marker);
+    try std.testing.expect(containsLine(marker, "lib_dir=lib"));
+
+    // (b) Negative test: a third-party package containing the exact same scanner.zig content
+    //     must still be refused with SecurityScanFailed.
+    try tmp.dir.createDirPath(io, "third_party_pkg/src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "third_party_pkg/src/scanner.zig",
+        .data = scanner_src,
+    });
+    const third_party_dir = try std.fmt.allocPrint(alloc, "{s}/third_party_pkg", .{abs_root});
+    defer alloc.free(third_party_dir);
+    try std.testing.expectError(
+        fetcher.FetchError.SecurityScanFailed,
+        fetcher.runParanoidScan(alloc, third_party_dir, "third_party_pkg"),
+    );
+}

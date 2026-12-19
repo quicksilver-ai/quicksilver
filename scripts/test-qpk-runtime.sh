@@ -255,3 +255,56 @@ test ! -e "$rt_hist/pending"
 test ! -e "$rt_hist/journal"
 test -f "$rt_hist/epoch"
 echo 'PASS runtime healthy exchanged recovery'
+
+# #614: `qpk runtime install` from a local file:// mirror of THIS repo at HEAD must succeed
+# (commit pin + approval is the trust decision), while a third-party path dep containing the
+# same scanner rule source is still refused with SecurityScanFailed.
+self_head=$(git -C "$repo_root" rev-parse HEAD)
+self_url=https://github.com/quicksilver-ai/quicksilver.git
+mkdir -p "$work/self-tools"
+cat > "$work/self-tools/zig" <<SH
+#!/bin/sh
+set -eu
+test -f packages/quickpack/src/scanner.zig
+mkdir -p zig-out/bin zig-out/lib
+printf 'self-qpk\n' > zig-out/bin/qpk
+printf 'self-lib\n' > "zig-out/lib/$lib_name"
+SH
+chmod +x "$work/self-tools/zig"
+env \
+  PATH="$work/self-tools:$PATH" \
+  QUICKPACK_HOME="$work/self-qpk-home" \
+  GIT_ALLOW_PROTOCOL=file \
+  GIT_CONFIG_COUNT=1 \
+  GIT_CONFIG_KEY_0="url.file://$repo_root.insteadOf" \
+  GIT_CONFIG_VALUE_0="$self_url" \
+  "$qpk" runtime install latest --repo "$self_url" --commit "$self_head" --allow-builds
+test "$(cat "$work/self-qpk-home/toolchains/quicksilver/latest/bin/qpk")" = "self-qpk"
+test "$(cat "$work/self-qpk-home/toolchains/quicksilver/latest/lib/$lib_name")" = "self-lib"
+
+# Negative control: third-party package containing this repo's scanner.zig is still refused.
+mkdir -p "$work/third-party-src/src" "$work/third-party-consumer"
+cp "$repo_root/packages/quickpack/src/scanner.zig" "$work/third-party-src/src/scanner.zig"
+cat > "$work/third-party-src/quickpack.yaml" <<'YAML'
+package:
+  name: flagged_third_party
+  version: 0.1.0
+  license: MIT
+YAML
+cat > "$work/third-party-consumer/quickpack.yaml" <<YAML
+package:
+  name: tp-consumer
+  version: 0.1.0
+  license: MIT
+libs:
+  flagged_third_party:
+    path: "$work/third-party-src"
+YAML
+if (cd "$work/third-party-consumer" && "$qpk" install) >"$work/tp.log" 2>&1; then
+  cat "$work/tp.log" >&2
+  echo "ERROR: third-party package with scanner needles was not refused!" >&2
+  exit 1
+fi
+grep -q "paranoid security scan blocked 'flagged_third_party'" "$work/tp.log"
+test ! -d "$work/third-party-consumer/.quickpack/libs/flagged_third_party"
+echo 'PASS #614 self-repo runtime install succeeds and third-party dep still refused'
