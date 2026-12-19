@@ -8800,7 +8800,19 @@ const QuantDims = struct {
     /// w.shape[0] for gather_qmm, 1 otherwise.
     E: u32,
     out_dtype: ext.DType,
+
+    /// The dims of `experts` gather_qmm experts taken out of w: experts * N rows to dequantize.
+    fn expertRows(qd: QuantDims, experts: u32) QuantDims {
+        var d = qd;
+        d.E = experts;
+        d.rows = experts * qd.N;
+        return d;
+    }
 };
+
+/// Rows QuantKernel.dequantize has dequantized in this process. Tests read it to see how many
+/// experts gather_qmm's non-bf16 path dequantized.
+pub var quant_dequantized_rows: std.atomic.Value(u64) = .init(0);
 
 fn quantRefuse(op: QuantOp, msg: []const u8) ?QuantDims {
     var buf: [256]u8 = undefined;
@@ -8944,6 +8956,7 @@ const QuantKernel = struct {
 
     fn dequantize(qd: QuantDims, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!*ArrayBox {
         if (qd.rows == 0) return allocOutputBox(spec.dims, spec.dt);
+        _ = quant_dequantized_rows.fetchAdd(qd.rows, .monotonic);
         const fn_name: [:0]const u8 = if (spec.dt == .bfloat16) "qs_dequantize_affine_bf16" else "qs_dequantize_affine_f32";
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, p: QsQuantParams, nm: [:0]const u8) ext.Error!void {
@@ -9021,6 +9034,31 @@ fn dequantizeAdmitted(qd: QuantDims, w: mlx_array, scales: mlx_array, biases: ml
     const out = try QuantKernel.dequantize(qd, wb, sb, bb, .{ .dims = out_dims[0..wb.tensor.ndim], .dt = work_dt });
     defer out.release();
     return castBox(out, qd.out_dtype);
+}
+
+/// The experts gather_qmm's non-bf16 path dequantizes: the selected ones when fewer than E are
+/// selected (decode), every expert once otherwise (prefill), so the peak is min(count, E) * N * K.
+/// `b_sel` gets the selected experts' weights, gi.shape + [K, N], in qd.out_dtype.
+fn gatherDequantizeSelected(qd: QuantDims, gi: GatherIndices, w: mlx_array, scales: mlx_array, biases: mlx_array, b_sel: *mlx_array, s: mlx_stream) c_int {
+    const rhs = arrFromBox(gi.rhs);
+    var wd_t = mlx_array_new();
+    defer _ = mlx_array_free(wd_t);
+    if (gi.count < qd.E) {
+        var parts = [3]mlx_array{ mlx_array_new(), mlx_array_new(), mlx_array_new() };
+        defer for (parts) |p| {
+            _ = mlx_array_free(p);
+        };
+        for ([3]mlx_array{ w, scales, biases }, &parts) |src, *dst| {
+            if (mlx_take_axis(dst, src, rhs, 0, s) != 0) return -1;
+        }
+        const wd = dequantizeAdmitted(qd.expertRows(gi.count), parts[0], parts[1], parts[2]) catch return -1;
+        defer wd.release();
+        return mlx_swapaxes(b_sel, arrFromBox(wd), -1, -2, s);
+    }
+    const wd = dequantizeAdmitted(qd, w, scales, biases) catch return -1;
+    defer wd.release();
+    if (mlx_swapaxes(&wd_t, arrFromBox(wd), -1, -2, s) != 0) return -1;
+    return mlx_take_axis(b_sel, wd_t, rhs, 0, s);
 }
 
 pub fn mlx_quantize(
@@ -9997,14 +10035,9 @@ pub fn mlx_gather_qmm(
     if (gi.count > 0 and qd.N > 0 and lhs_rows == 0) return failErr("mlx_gather_qmm: indices select rows of an empty x");
 
     if (!bf16KernelAdmits(qd.out_dtype) and gi.count > 0 and qd.N > 0) {
-        const wd = dequantizeAdmitted(qd, w, scales, biases) catch return -1;
-        defer wd.release();
-        var wd_t = mlx_array_new();
-        defer _ = mlx_array_free(wd_t);
-        if (mlx_swapaxes(&wd_t, arrFromBox(wd), -1, -2, s) != 0) return -1;
         var b_sel = mlx_array_new();
         defer _ = mlx_array_free(b_sel);
-        if (mlx_take_axis(&b_sel, wd_t, arrFromBox(gi.rhs), 0, s) != 0) return -1;
+        if (gatherDequantizeSelected(qd, gi, w, scales, biases, &b_sel, s) != 0) return -1;
         const rows_sh = [_]c_int{ @intCast(lhs_rows), 1, @intCast(qd.K) };
         var a_rows = mlx_array_new();
         defer _ = mlx_array_free(a_rows);
