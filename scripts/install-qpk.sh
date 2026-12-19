@@ -439,8 +439,34 @@ with tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest) as tmp:
             raise SystemExit('source install requires Zig ' + zig_version)
         source = stage/'source'
         unpack(archive, source)
-        subprocess.run([os.path.abspath(zig),'build', 'qpk','quickdevice','-Doptimize=ReleaseFast',
-                        '--prefix',stage], cwd=source, check=True)
+        top_entries = sorted(source.iterdir())
+        if (source/'packages'/'quickpack'/'build.zig').is_file():
+            build_root = source/'packages'/'quickpack'
+        elif (len(top_entries) == 1 and top_entries[0].is_dir() and
+              (top_entries[0]/'packages'/'quickpack'/'build.zig').is_file()):
+            build_root = top_entries[0]/'packages'/'quickpack'
+        else:
+            raise SystemExit(
+                'source archive predates the packages/quickpack build root; '
+                'install 0.6.0 from source using that release\'s own signed install-qpk.sh'
+            )
+        build_env = os.environ.copy()
+        build_env['ZIG_GLOBAL_CACHE_DIR'] = str(stage/'zig-global-cache')
+        subprocess.run(
+            [
+                os.path.abspath(zig),
+                'build',
+                '-Doptimize=ReleaseFast',
+                '--prefix', str(stage),
+                '--cache-dir', str(stage/'zig-cache'),
+            ],
+            cwd=build_root,
+            env=build_env,
+            check=True,
+        )
+        installed_bins = sorted(p.name for p in binaries.iterdir()) if binaries.is_dir() else []
+        if installed_bins != sorted(tools):
+            raise SystemExit('unexpected source-build install output: ' + ', '.join(installed_bins))
     else:
         unpack(archive, binaries)
     for tool in tools:

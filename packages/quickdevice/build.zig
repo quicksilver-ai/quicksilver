@@ -40,19 +40,18 @@ pub fn build(b: *std.Build) void {
     });
 
     // Leaf filesystem owner (`fsopen`: std + libc only).
-    const fsopen_mod = b.addModule("fsopen", .{
-        .root_source_file = b.path("../fsopen/src/fsopen.zig"),
+    const fsopen_dep = b.dependency("fsopen", .{
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
     });
+    const fsopen_mod = fsopen_dep.module("fsopen");
 
     // Single strict-subset YAML owner (`qsyaml`: std-only).
-    const qsyaml_mod = b.addModule("qsyaml", .{
-        .root_source_file = b.path("../qsyaml/src/qsyaml.zig"),
+    const qsyaml_dep = b.dependency("qsyaml", .{
         .target = target,
         .optimize = optimize,
     });
+    const qsyaml_mod = qsyaml_dep.module("qsyaml");
 
     const qd_mod = b.addModule("quickdevice", .{
         .root_source_file = b.path("src/root.zig"),
@@ -93,6 +92,13 @@ pub fn build(b: *std.Build) void {
         .root_module = cli_mod,
     });
 
+    // Export the CLI executable and shared library as named lazy paths so dependents
+    // (such as `packages/quickpack` and the repo root) do not collide across the three
+    // artifacts that share the name `quickdevice`.
+    b.addNamedLazyPath("quickdevice-cli", cli_exe.getEmittedBin());
+    b.addNamedLazyPath("quickdevice-shared", shared_lib.getEmittedBin());
+    b.addNamedLazyPath("quickdevice-header", b.path("include/quickdevice.h"));
+
     const install_shared = b.addInstallArtifact(shared_lib, .{});
     const install_static = b.addInstallArtifact(static_lib, .{});
     const install_cli = b.addInstallArtifact(cli_exe, .{});
@@ -120,7 +126,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
-    const suite_mod = b.createModule(.{
+    const suite_mod = b.addModule("quickdevice_tests", .{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
         .optimize = optimize,
@@ -148,7 +154,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_devmatch_tests = b.addRunArtifact(devmatch_tests);
 
-    const cabi_audit_mod = b.createModule(.{
+    const cabi_audit_mod = b.addModule("quickdevice_cabi_audit", .{
         .root_source_file = b.path("src/cabi_audit_tool.zig"),
         .target = target,
         .optimize = optimize,
@@ -162,6 +168,7 @@ pub fn build(b: *std.Build) void {
         .name = "quickdevice-cabi-audit",
         .root_module = cabi_audit_mod,
     });
+    b.addNamedLazyPath("quickdevice-cabi-audit", cabi_audit_exe.getEmittedBin());
     const run_cabi_audit = b.addRunArtifact(cabi_audit_exe);
     run_cabi_audit.addArtifactArg(shared_lib);
     run_cabi_audit.addFileArg(b.path("src/c_abi.zig"));

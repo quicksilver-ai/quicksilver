@@ -1,0 +1,18 @@
+.{
+    .name = .quickpack,
+    .version = "0.6.0",
+    .fingerprint = 0x2d57ef6d7072d3a7,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "skills",
+        "quickpack.yaml",
+    },
+    .dependencies = .{
+        .quickdevice = .{ .path = "../quickdevice" },
+        .qsyaml = .{ .path = "../qsyaml" },
+        .fsopen = .{ .path = "../fsopen" },
+    },
+}

@@ -371,3 +371,42 @@ test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated
     try testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
     try testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, @sizeOf(u32)));
 }
+
+fn expectManifestScript(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    manifest_rel: []const u8,
+    expected: []const struct { key: []const u8, cmd: []const u8 },
+) !void {
+    const cwd = std.Io.Dir.cwd();
+    const bytes = try cwd.readFileAlloc(io, manifest_rel, allocator, .limited(1024 * 1024));
+    defer allocator.free(bytes);
+
+    var doc = try qsyaml.parse(allocator, bytes, .{});
+    defer doc.deinit();
+
+    const root_map = try doc.asMap(null);
+    const scripts_map = (try root_map.getOptionalMap("scripts", null)) orelse return error.MissingScriptsSection;
+    for (expected) |entry| {
+        const got = (try scripts_map.getOptionalString(entry.key, null)) orelse return error.MissingScriptEntry;
+        try testing.expectEqualStrings(entry.cmd, got);
+    }
+}
+
+test "qpk run scripts in root and quickpack manifests match zig build steps" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    try expectManifestScript(allocator, io, "quickpack.yaml", &.{
+        .{ .key = "build", .cmd = "zig build lib -Doptimize=ReleaseFast" },
+        .{ .key = "qpk", .cmd = "zig build qpk -Doptimize=ReleaseFast" },
+        .{ .key = "quickdevice", .cmd = "zig build quickdevice -Doptimize=ReleaseFast" },
+        .{ .key = "test", .cmd = "zig build test" },
+    });
+    try expectManifestScript(allocator, io, "packages/quickpack/quickpack.yaml", &.{
+        .{ .key = "build", .cmd = "zig build -Doptimize=ReleaseFast" },
+        .{ .key = "qpk", .cmd = "zig build qpk -Doptimize=ReleaseFast" },
+        .{ .key = "quickdevice", .cmd = "zig build quickdevice -Doptimize=ReleaseFast" },
+        .{ .key = "test", .cmd = "zig build test" },
+    });
+}

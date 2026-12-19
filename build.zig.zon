@@ -10,9 +10,16 @@
         "packages/fsopen",
         "packages/qsenv",
         "packages/qsyaml",
+        "packages/quickdevice",
         "packages/quickformats",
+        "packages/quickpack",
         "docs",
         "README.md",
     },
-    .dependencies = .{},
+    .dependencies = .{
+        .fsopen = .{ .path = "packages/fsopen" },
+        .qsyaml = .{ .path = "packages/qsyaml" },
+        .quickdevice = .{ .path = "packages/quickdevice", .lazy = true },
+        .quickpack = .{ .path = "packages/quickpack", .lazy = true },
+    },
 }

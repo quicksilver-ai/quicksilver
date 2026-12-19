@@ -337,6 +337,12 @@ pub fn createModule(
     return mod;
 }
 
+fn hasLocalFile(b: *std.Build, rel_path: []const u8) bool {
+    const joined = b.root.join(b.allocator, rel_path) catch return false;
+    _ = joined.root_dir.handle.statFile(b.graph.io, joined.sub_path, .{}) catch return false;
+    return true;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -346,26 +352,53 @@ pub fn build(b: *std.Build) void {
         "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS when xcrun metal is available)",
     ) orelse (target.result.os.tag == .macos);
 
-    // Pure-Zig (std-only, zero libc/Metal) shared C-ABI last-error module (quickdevice + ext).
-    const cabi_error_mod = b.addModule("cabi_error", .{
-        .root_source_file = b.path("packages/quickdevice/src/cabi_error.zig"),
+    // Leaf packages own their module graphs (`packages/{fsopen,qsyaml,quickdevice,quickpack}`).
+    // `quickdevice` and `quickpack` are lazy path dependencies so partial root copies still build.
+    const fsopen_dep = b.dependency("fsopen", .{
         .target = target,
         .optimize = optimize,
     });
+    const fsopen_mod = fsopen_dep.module("fsopen");
+
+    const qsyaml_dep = b.dependency("qsyaml", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const qsyaml_mod = qsyaml_dep.module("qsyaml");
+
+    const has_quickdevice = hasLocalFile(b, "packages/quickdevice/build.zig.zon");
+    const has_quickpack = hasLocalFile(b, "packages/quickpack/build.zig.zon");
+    const qdev_dep_opt = if (has_quickdevice)
+        b.lazyDependency("quickdevice", .{
+            .target = target,
+            .optimize = optimize,
+        })
+    else
+        null;
+    const qpk_dep_opt = if (has_quickpack)
+        b.lazyDependency("quickpack", .{
+            .target = target,
+            .optimize = optimize,
+        })
+    else
+        null;
+    if ((has_quickdevice and qdev_dep_opt == null) or (has_quickpack and qpk_dep_opt == null)) return;
+
+    // Pure-Zig (std-only, zero libc/Metal) shared C-ABI last-error module (owned by `quickdevice`).
+    const cabi_error_mod = if (qdev_dep_opt) |qd_dep|
+        qd_dep.module("cabi_error")
+    else
+        b.addModule("cabi_error", .{
+            .root_source_file = b.path("packages/quickdevice/src/cabi_error.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
 
     // Pure-Zig (std-only, zero libc) shared generational handle & SlotTable(T) module.
     const lifecycle_handle_mod = b.addModule("lifecycle_handle", .{
         .root_source_file = b.path("src/lifecycle/handle.zig"),
         .target = target,
         .optimize = optimize,
-    });
-
-    // Leaf filesystem owner: `fsopen` (std + libc only; zero dependency on other packages).
-    const fsopen_mod = b.addModule("fsopen", .{
-        .root_source_file = b.path("packages/fsopen/src/fsopen.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
     });
 
     // Pure-Zig (std-only, zero libc) shared op argument contract & dtype vocabulary module.
@@ -454,40 +487,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    // Pure-Zig (std-only, zero libc/Metal) unified device matcher module shared across
-    // quickdevice, quickpack, and core runtime registries.
-    const qsyaml_mod = b.addModule("qsyaml", .{
-        .root_source_file = b.path("packages/qsyaml/src/qsyaml.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-
-    const devmatch_mod = b.addModule("devmatch", .{
-        .root_source_file = b.path("packages/quickdevice/src/devmatch.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-
-    const qdev_mod = b.addModule("quickdevice", .{
-        .root_source_file = b.path("packages/quickdevice/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "cabi_error", .module = cabi_error_mod },
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "qsyaml", .module = qsyaml_mod },
-        },
-    });
-    qdev_mod.addIncludePath(b.path("packages/quickdevice/src/c"));
-    if (target.result.os.tag == .macos) {
-        qdev_mod.addCSourceFile(.{
-            .file = b.path("packages/quickdevice/src/c/qd_metal.m"),
-            .flags = &.{ "-O2", "-fobjc-arc", "-Wall", "-Wextra" },
-        });
-        qdev_mod.linkFramework("Metal", .{});
-        qdev_mod.linkFramework("Foundation", .{});
-    }
+    const devmatch_mod = if (qdev_dep_opt) |qd_dep| qd_dep.module("devmatch") else null;
+    const qdev_mod = if (qdev_dep_opt) |qd_dep| qd_dep.module("quickdevice") else null;
 
     // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickformats + quickquant + quickpack + quickstream + quickengine + quickdevice.
     const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quickdraft, quickbatch, quickformats, quickquant, quickpack, quickstream, quickengine, and quickdevice");
@@ -946,24 +947,16 @@ pub fn build(b: *std.Build) void {
     qsyaml_oracle_step.dependOn(&run_qsyaml_oracle.step);
     test_step.dependOn(qsyaml_oracle_step);
 
-    const qpk_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickpack/src/tests.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "devmatch", .module = devmatch_mod },
-            .{ .name = "qsyaml", .module = qsyaml_mod },
-            .{ .name = "fsopen", .module = fsopen_mod },
-        },
-    });
-    const qpk_tests = b.addTest(.{
-        .name = "quickpack-test",
-        .root_module = qpk_test_mod,
-    });
-    const run_qpk = b.addRunArtifact(qpk_tests);
-    test_step.dependOn(&run_qpk.step);
-    b.step("quickpack-test", "Run Quickpack headless tests").dependOn(&run_qpk.step);
+    const qpk_test_step = b.step("quickpack-test", "Run Quickpack headless tests");
+    if (qpk_dep_opt) |qpk_dep| {
+        const qpk_tests = b.addTest(.{
+            .name = "quickpack-test",
+            .root_module = qpk_dep.module("quickpack_tests"),
+        });
+        const run_qpk = b.addRunArtifact(qpk_tests);
+        test_step.dependOn(&run_qpk.step);
+        qpk_test_step.dependOn(&run_qpk.step);
+    }
 
     const qst_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickstream/src/tests.zig"),
@@ -1032,33 +1025,25 @@ pub fn build(b: *std.Build) void {
     const qe_tsan_step = b.step("quickengine-tsan-test", "Run quickengine ModelRegistry lifecycle tests under ThreadSanitizer");
     qe_tsan_step.dependOn(&b.addRunArtifact(qe_tsan_tests).step);
 
-    const devmatch_unit_tests = b.addTest(.{
-        .name = "devmatch-unit-test",
-        .root_module = devmatch_mod,
-    });
-    const qdev_unit_tests = b.addTest(.{
-        .name = "quickdevice-unit-test",
-        .root_module = qdev_mod,
-    });
-    const qdev_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickdevice/src/tests.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "quickdevice", .module = qdev_mod },
-            .{ .name = "cabi_error", .module = cabi_error_mod },
-        },
-    });
-    const qdev_tests = b.addTest(.{
-        .name = "quickdevice-test",
-        .root_module = qdev_test_mod,
-    });
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
     qdev_test_step.dependOn(&b.addRunArtifact(cabi_error_unit_tests).step);
-    qdev_test_step.dependOn(&b.addRunArtifact(devmatch_unit_tests).step);
-    qdev_test_step.dependOn(&b.addRunArtifact(qdev_unit_tests).step);
-    qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
+    if (qdev_dep_opt) |qd_dep| {
+        const devmatch_unit_tests = b.addTest(.{
+            .name = "devmatch-unit-test",
+            .root_module = devmatch_mod.?,
+        });
+        const qdev_unit_tests = b.addTest(.{
+            .name = "quickdevice-unit-test",
+            .root_module = qdev_mod.?,
+        });
+        const qdev_tests = b.addTest(.{
+            .name = "quickdevice-test",
+            .root_module = qd_dep.module("quickdevice_tests"),
+        });
+        qdev_test_step.dependOn(&b.addRunArtifact(devmatch_unit_tests).step);
+        qdev_test_step.dependOn(&b.addRunArtifact(qdev_unit_tests).step);
+        qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
+    }
     test_step.dependOn(qdev_test_step);
 
     const qf_containers_test_mod = b.createModule(.{
@@ -1679,46 +1664,15 @@ pub fn build(b: *std.Build) void {
     run_ext_cabi_audit_neg.expectExitCode(1);
     test_step.dependOn(&run_ext_cabi_audit_neg.step);
 
-    // Quickpack (`qpk`) CLI binary (`zig build qpk` -> `zig-out/bin/qpk`).
-    const qpk_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickpack/src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "devmatch", .module = devmatch_mod },
-            .{ .name = "qsyaml", .module = qsyaml_mod },
-            .{ .name = "fsopen", .module = fsopen_mod },
-        },
-    });
-    qpk_mod.addAnonymousImport("quickpack_skill", .{
-        .root_source_file = b.path("packages/quickpack/skills/quickpack/SKILL.md"),
-    });
-    const qpk_exe = b.addExecutable(.{
-        .name = "qpk",
-        .root_module = qpk_mod,
-    });
+    // Quickpack (`qpk`) CLI binary (`zig build qpk` -> `zig-out/bin/qpk`), forwarded from `packages/quickpack`.
     const qpk_step = b.step("qpk", "Build the Quickpack (`qpk`) package manager & script runner CLI");
-    qpk_step.dependOn(&b.addInstallArtifact(qpk_exe, .{}).step);
-
-    // Differential-test probe for the patcher (`zig build qpk-patch-probe`, not shipped).
-    const qpk_patch_probe_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickpack/src/patch_probe.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "devmatch", .module = devmatch_mod },
-            .{ .name = "qsyaml", .module = qsyaml_mod },
-            .{ .name = "fsopen", .module = fsopen_mod },
-        },
-    });
-    const qpk_patch_probe = b.addExecutable(.{
-        .name = "qpk-patch-probe",
-        .root_module = qpk_patch_probe_mod,
-    });
     const qpk_patch_probe_step = b.step("qpk-patch-probe", "Build the non-shipped patcher differential-test probe");
-    qpk_patch_probe_step.dependOn(&b.addInstallArtifact(qpk_patch_probe, .{}).step);
+    if (qpk_dep_opt) |qpk_dep| {
+        const qpk_bin_name = b.fmt("qpk{s}", .{target.result.exeFileExt()});
+        qpk_step.dependOn(&b.addInstallBinFile(qpk_dep.namedLazyPath("qpk-cli"), qpk_bin_name).step);
+        const probe_bin_name = b.fmt("qpk-patch-probe{s}", .{target.result.exeFileExt()});
+        qpk_patch_probe_step.dependOn(&b.addInstallBinFile(qpk_dep.namedLazyPath("qpk-patch-probe"), probe_bin_name).step);
+    }
 
     // Quickquant (`qquant`) CLI binary (`zig build qquant` -> `zig-out/bin/qquant`).
     const qquant_mod = b.createModule(.{
@@ -1740,53 +1694,28 @@ pub fn build(b: *std.Build) void {
     const qquant_step = b.step("qquant", "Build the Quickquant (`qquant`) quantization & conversion CLI");
     qquant_step.dependOn(&b.addInstallArtifact(qquant_exe, .{}).step);
 
-    // Quickdevice (`quickdevice`) CLI binary (`zig build quickdevice` -> `zig-out/bin/quickdevice`).
-    const qdev_cli_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickdevice/src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "quickdevice", .module = qdev_mod },
-            .{ .name = "fsopen", .module = fsopen_mod },
-        },
-    });
-    const qdev_cli_exe = b.addExecutable(.{
-        .name = "quickdevice",
-        .root_module = qdev_cli_mod,
-    });
+    // Quickdevice (`quickdevice`) CLI, shared library, and C ABI audit forwarded from `packages/quickdevice`.
     const qdev_cli_step = b.step("quickdevice", "Build the Quickdevice (`quickdevice`) hardware capability probe & recipe matcher CLI");
-    qdev_cli_step.dependOn(&b.addInstallArtifact(qdev_cli_exe, .{}).step);
-
-    const qdev_lib = b.addLibrary(.{
-        .name = "quickdevice",
-        .linkage = .dynamic,
-        .root_module = qdev_mod,
-    });
     const qdev_lib_step = b.step("quickdevice-lib", "Build libquickdevice.{dylib,so} C11 ABI library and install include/quickdevice.h");
-    qdev_lib_step.dependOn(&b.addInstallArtifact(qdev_lib, .{}).step);
-    qdev_lib_step.dependOn(&b.addInstallFile(b.path("packages/quickdevice/include/quickdevice.h"), "include/quickdevice.h").step);
+    if (qdev_dep_opt) |qd_dep| {
+        const qd_bin_name = b.fmt("quickdevice{s}", .{target.result.exeFileExt()});
+        qdev_cli_step.dependOn(&b.addInstallBinFile(qd_dep.namedLazyPath("quickdevice-cli"), qd_bin_name).step);
 
-    const qdev_cabi_audit_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickdevice/src/cabi_audit_tool.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "quickdevice", .module = qdev_mod },
-            .{ .name = "cabi_error", .module = cabi_error_mod },
-        },
-    });
-    const qdev_cabi_audit_exe = b.addExecutable(.{
-        .name = "quickdevice-cabi-audit",
-        .root_module = qdev_cabi_audit_mod,
-    });
-    const run_qdev_cabi_audit = b.addRunArtifact(qdev_cabi_audit_exe);
-    run_qdev_cabi_audit.addArtifactArg(qdev_lib);
-    run_qdev_cabi_audit.addFileArg(b.path("packages/quickdevice/src/c_abi.zig"));
-    run_qdev_cabi_audit.addFileArg(b.path("packages/quickdevice/include/quickdevice.h"));
-    run_qdev_cabi_audit.addDirectoryArg(b.path("packages/quickdevice/src"));
-    qdev_test_step.dependOn(&run_qdev_cabi_audit.step);
+        const qd_lib_name = if (target.result.os.tag == .macos) "libquickdevice.dylib" else "libquickdevice.so";
+        qdev_lib_step.dependOn(&b.addInstallLibFile(qd_dep.namedLazyPath("quickdevice-shared"), qd_lib_name).step);
+        qdev_lib_step.dependOn(&b.addInstallFile(qd_dep.namedLazyPath("quickdevice-header"), "include/quickdevice.h").step);
+
+        const qdev_cabi_audit_exe = b.addExecutable(.{
+            .name = "quickdevice-cabi-audit",
+            .root_module = qd_dep.module("quickdevice_cabi_audit"),
+        });
+        const run_qdev_cabi_audit = b.addRunArtifact(qdev_cabi_audit_exe);
+        run_qdev_cabi_audit.addFileArg(qd_dep.namedLazyPath("quickdevice-shared"));
+        run_qdev_cabi_audit.addFileArg(qd_dep.path("src/c_abi.zig"));
+        run_qdev_cabi_audit.addFileArg(qd_dep.namedLazyPath("quickdevice-header"));
+        run_qdev_cabi_audit.addDirectoryArg(qd_dep.path("src"));
+        qdev_test_step.dependOn(&run_qdev_cabi_audit.step);
+    }
 
     // Modular Dynamic GPU Backend Extensions (`zig build backends` or `zig build quick<metal|cuda|rdna4|hip>`).
     // Each builds a standalone shared library (`libquick<name>.{dylib,so}`) installed by `qpk`

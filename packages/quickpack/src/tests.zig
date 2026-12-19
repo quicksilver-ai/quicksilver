@@ -4759,9 +4759,20 @@ test "qsyaml: lockfile golden key parity (v1 & v2) and N1 null/absent/value cont
     try std.testing.expectError(error.InvalidSubdir, manifest.Lockfile.parseFromYaml(alloc, v1_text ++ "    subdir: null\n"));
 }
 
+fn repoRootPrefix(io: std.Io) []const u8 {
+    if (std.Io.Dir.cwd().statFile(io, "bindings/python/pyproject.toml", .{})) |_| {
+        return "";
+    } else |_| {}
+    if (std.Io.Dir.cwd().statFile(io, "../../bindings/python/pyproject.toml", .{})) |_| {
+        return "../../";
+    } else |_| {}
+    return "";
+}
+
 test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    const root_prefix = repoRootPrefix(io);
 
     const shipped_manifests = [_][]const u8{
         "quickpack.yaml",
@@ -4778,7 +4789,9 @@ test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly
         "recipes/adapters/pinned-example.yaml",
     };
     for (shipped_manifests) |p| {
-        const txt = try std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(manifest.manifest_max_bytes));
+        const full = try std.fmt.allocPrint(alloc, "{s}{s}", .{ root_prefix, p });
+        defer alloc.free(full);
+        const txt = try std.Io.Dir.cwd().readFileAlloc(io, full, alloc, .limited(manifest.manifest_max_bytes));
         defer alloc.free(txt);
         var m = try manifest.Manifest.parseFromYaml(alloc, txt);
         defer m.deinit();
@@ -4792,15 +4805,19 @@ test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly
         "recipes/rtx-3090.yaml",
     };
     for (shipped_recipes) |p| {
-        const txt = try std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(recipe.recipe_max_bytes));
+        const full = try std.fmt.allocPrint(alloc, "{s}{s}", .{ root_prefix, p });
+        defer alloc.free(full);
+        const txt = try std.Io.Dir.cwd().readFileAlloc(io, full, alloc, .limited(recipe.recipe_max_bytes));
         defer alloc.free(txt);
-        var r = try recipe.Recipe.parseFromYaml(alloc, txt, p);
+        var r = try recipe.Recipe.parseFromYaml(alloc, txt, full);
         defer r.deinit();
         try std.testing.expectEqual(@as(u32, 1), r.version);
     }
 
     {
-        const txt = try std.Io.Dir.cwd().readFileAlloc(io, "recipes/adapters/mlx-serve-primitives.yaml", alloc, .limited(adapter.adapter_max_bytes));
+        const full = try std.fmt.allocPrint(alloc, "{s}recipes/adapters/mlx-serve-primitives.yaml", .{root_prefix});
+        defer alloc.free(full);
+        const txt = try std.Io.Dir.cwd().readFileAlloc(io, full, alloc, .limited(adapter.adapter_max_bytes));
         defer alloc.free(txt);
         var ov = try adapter.AdapterOverlay.parseFromYaml(alloc, txt);
         defer ov.deinit(alloc);
@@ -5161,7 +5178,9 @@ test "license (#453): Cargo.toml workspace inheritance, pyproject.toml, and malf
 
     // Shipped `bindings/python/pyproject.toml` parses cleanly through the single TOML owner.
     {
-        var h = try store_mod.Dir.openPath(alloc, "bindings/python");
+        const py_dir = try std.fmt.allocPrint(alloc, "{s}bindings/python", .{repoRootPrefix(io)});
+        defer alloc.free(py_dir);
+        var h = try store_mod.Dir.openPath(alloc, py_dir);
         defer h.close();
         var rep = try license.checkPackageLicense(alloc, io, &h, true, null);
         defer rep.deinit();

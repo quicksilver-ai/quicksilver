@@ -10,5 +10,7 @@ toolchain:
   repo: https://github.com/quicksilver-ai/quicksilver
 
 scripts:
-  build: zig build qpk -Doptimize=ReleaseFast
+  build: zig build -Doptimize=ReleaseFast
+  qpk: zig build qpk -Doptimize=ReleaseFast
+  quickdevice: zig build quickdevice -Doptimize=ReleaseFast
   test: zig build test

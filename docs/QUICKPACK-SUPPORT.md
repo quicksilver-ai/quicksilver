@@ -50,7 +50,7 @@ grep -E '  (install-qpk\.sh|release\.pem)$' SHA256SUMS | shasum -a 256 -c -
 QPK_RELEASE_KEY=./release.pem bash scripts/install-qpk.sh --version 0.6.0
 ```
 
-`scripts/install-qpk.sh` checks the SPKI DER SHA-256 of `QPK_RELEASE_KEY` (or `~/.config/qpk/release.pem`) against the pinned fingerprint before verifying `SHA256SUMS.sig`, and verifies `release.pem` in `SHA256SUMS` when present. `QPK_RELEASE_KEY_SHA256` overrides the pinned fingerprint only for offline `--release-dir` staging rehearsals. Use `QPK_INSTALL_DIR` to override the default `~/.local/bin`. Source builds require `--from-source` and Zig 0.17.1. The installer verifies the signature and digest before unpacking. It requires Python 3 and OpenSSL, plus curl for remote downloads.
+`scripts/install-qpk.sh` checks the SPKI DER SHA-256 of `QPK_RELEASE_KEY` (or `~/.config/qpk/release.pem`) against the pinned fingerprint before verifying `SHA256SUMS.sig`, and verifies `release.pem` in `SHA256SUMS` when present. `QPK_RELEASE_KEY_SHA256` overrides the pinned fingerprint only for offline `--release-dir` staging rehearsals. Use `QPK_INSTALL_DIR` to override the default `~/.local/bin`. Source builds require `--from-source` and Zig 0.17.1, and build from `packages/quickpack` inside the unpacked source archive. Always use the `install-qpk.sh` copy matching the target release tag: an older installer copy cannot build a new source archive, and installing `0.6.0` from source requires the `qpk-v0.6.0` release's own signed `install-qpk.sh`. The installer verifies the signature and digest before unpacking. It requires Python 3 and OpenSSL, plus curl for remote downloads.
 
 ## Upgrade and recover
 
