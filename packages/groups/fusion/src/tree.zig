@@ -787,18 +787,20 @@ fn corePairCompatibleWithSlot(core_tp: c.TypePair, slot_kind: c.SlotKind, child_
 }
 
 /// Check that every writable buffer (`buffer_rw` or `buffer_wo`) operand declared on a node
-/// matches the node's output `ValueType`.
+/// matches the node's `TypePair` (`.stencil_state` rolling state buffers match `pair.in`;
+/// all other writable output buffers match `pair.out`).
 fn checkWritableBuffersMatchOutputType(
     parent_id: []const u8,
     node_id: []const u8,
     slot_kind: c.SlotKind,
     operands: []const c.OperandDecl,
-    output_type: c.ValueType,
+    pair: c.TypePair,
 ) ?ValidationFailure {
     for (operands) |op| {
         if (op.spec.role().isWritten()) {
             const buf = op.spec.buffer() orelse unreachable;
-            if (!buf.value_type.eql(output_type)) {
+            const expected_vt = if (buf.index_domain == .stencil_state) pair.in else pair.out;
+            if (!buf.value_type.eql(expected_vt)) {
                 return .{
                     .parent = parent_id,
                     .child = node_id,
@@ -1030,19 +1032,19 @@ fn checkNodeSelf(
     }
     if (nc.role == .fixed_point_scatter) {
         var has_idx = false;
-        var has_u32_acc = false;
-        var has_scale = false;
+        var u32_rw_bufs: u8 = 0;
+        var has_table_len = false;
         for (nc.operands) |op| {
             if (op.spec == .buffer_ro and op.spec.buffer_ro.index_domain == .indexed_list and
                 op.spec.buffer_ro.value_type.eql(.{ .dtype = .int32 })) has_idx = true;
             if (op.spec.role().isWritten()) {
                 const buf = op.spec.buffer() orelse unreachable;
-                if (buf.value_type.eql(.{ .dtype = .uint32 })) has_u32_acc = true;
+                if (buf.value_type.eql(.{ .dtype = .uint32 })) u32_rw_bufs += 1;
             }
-            if (op.spec == .scalar_f32) has_scale = true;
+            if (op.spec == .scalar_u32) has_table_len = true;
         }
-        if (!has_idx or !has_u32_acc or !has_scale) {
-            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "fixed_point_scatter (X9) requires i32 indexed_list, writable u32 accumulator, and scalar_f32 scale" };
+        if (!has_idx or u32_rw_bufs < 3 or !has_table_len) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "fixed_point_scatter (X9) requires i32 indexed_list, 3 writable u32 buffers (lo/hi/ovf_flags), and scalar_u32 table_len" };
         }
     }
     if (nc.role == .mask_hook) {
@@ -1115,14 +1117,16 @@ fn checkNodeSelf(
     }
     if (nc.role == .int8_attn_quant) {
         var has_i8 = false;
-        var has_scale = false;
+        var f32_stat_bufs: u8 = 0;
+        var u32_scalars: u8 = 0;
         for (nc.operands) |op| {
+            if (op.spec == .scalar_u32) u32_scalars += 1;
             const buf = op.spec.buffer() orelse continue;
             if (buf.value_type.eql(.{ .dtype = .int8 })) has_i8 = true;
-            if (buf.value_type.eql(.{ .dtype = .float32 }) and (buf.index_domain == .col or buf.index_domain == .row)) has_scale = true;
+            if (buf.value_type.eql(.{ .dtype = .float32 }) and (buf.index_domain == .col or buf.index_domain == .row)) f32_stat_bufs += 1;
         }
-        if (!has_i8 or !has_scale) {
-            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "int8_attn_quant (X16) requires an int8 operand and a per-channel/row f32 scale buffer" };
+        if (!has_i8 or f32_stat_bufs < 2 or u32_scalars < 2) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "int8_attn_quant (X16) requires an int8 operand, per-head/channel f32 scale+mean buffers, and head_dim/num_heads scalars" };
         }
     }
     if (nc.role == .ring_kv_loader) {
@@ -1132,8 +1136,8 @@ fn checkNodeSelf(
             if (op.spec == .buffer_ro and op.spec.buffer_ro.index_domain == .ring_segment) has_ring = true;
             if (op.spec == .scalar_u32) u32_scalars += 1;
         }
-        if (!has_ring or u32_scalars < 2) {
-            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "ring_kv_loader (X17) requires a ring_segment buffer and ring_capacity/ring_head scalar_u32 operands" };
+        if (!has_ring or u32_scalars < 3) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "ring_kv_loader (X17) requires a ring_segment buffer and ring_capacity/ring_head/valid_len scalar_u32 operands" };
         }
     }
     if (nc.supported_tiles.len == 0) {
@@ -1209,7 +1213,7 @@ pub fn validateEdge(
             .reason = "no matching (in -> out) TypePair",
         };
     };
-    if (checkWritableBuffersMatchOutputType(parent_id, child.id, slot_kind, nc.operands, matched_tp.out)) |fail| return fail;
+    if (checkWritableBuffersMatchOutputType(parent_id, child.id, slot_kind, nc.operands, matched_tp)) |fail| return fail;
     if (!nc.width_ratio.eql(slot.accepted_width_ratio)) {
         return .{
             .parent = parent_id,
@@ -1517,7 +1521,7 @@ const ValidateVisitor = struct {
 
         self.pair_stack[info.depth] = matched_pair;
 
-        if (checkWritableBuffersMatchOutputType(info.parent_id, info.node.id, info.slot_kind, info.node.contract.operands, matched_pair.out)) |fail| {
+        if (checkWritableBuffersMatchOutputType(info.parent_id, info.node.id, info.slot_kind, info.node.contract.operands, matched_pair)) |fail| {
             self.failure = fail;
             return false;
         }
@@ -1609,7 +1613,7 @@ fn validateRoot(
     var any_core_pair_fits = false;
     var first_mismatch: ?ValidationFailure = null;
     for (core_contract.type_pairs) |core_tp| {
-        if (checkWritableBuffersMatchOutputType(root.id(), root.id(), .root_core, core_contract.operands, core_tp.out)) |buf_fail| {
+        if (checkWritableBuffersMatchOutputType(root.id(), root.id(), .root_core, core_contract.operands, core_tp)) |buf_fail| {
             if (first_mismatch == null) first_mismatch = buf_fail;
             continue;
         }

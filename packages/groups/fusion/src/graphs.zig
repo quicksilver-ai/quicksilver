@@ -4968,7 +4968,7 @@ const EXT_SLOT_CONSTRAINTS: c.OperandConstraints = .{
     .max_buffers = 6,
 };
 
-// X8: Route-sort schedule stage for grouped linear.
+// X8: O(N) per-expert route histogram (one coalesced load + atomic increment per route).
 pub const node_x8_route_sort_loader: tree.KernelNode = tree.KernelNode.init(
     "x8_route_sort_count_loader",
     .{
@@ -4982,7 +4982,6 @@ pub const node_x8_route_sort_loader: tree.KernelNode = tree.KernelNode.init(
         .output_transform = .none,
         .operands = &.{
             .{ .name = "route_ids", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
-            .{ .name = "num_routes", .spec = .scalar_u32, .required = true },
         },
         .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
         .load_schedule = .default,
@@ -5005,13 +5004,14 @@ pub const node_x8_route_sort_store: tree.KernelNode = tree.KernelNode.init(
         .out_arity = 1,
         .granularity = .element,
         .supported_tiles = &TILE_1x64x16,
-        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_U32 }},
         .width_ratio = RATIO_1_1,
         .output_transform = .none,
         .operands = &.{
-            .{ .name = "expert_counts", .spec = .{ .buffer_rw = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "expert_counts", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "num_experts", .spec = .scalar_u32, .required = true },
         },
-        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .needs_context = .{ .row_idx = false, .col_idx = false, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
         .load_schedule = .default,
         .block_m = 1,
         .block_k = 1,
@@ -5052,13 +5052,13 @@ pub const graph_x8_route_sort: tree.Graph = .{
             .{ .in = &node_x8_route_sort_loader, .store = &node_x8_route_sort_store },
             .{
                 .in = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
-                .store = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
+                .store = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_I32, .out = VT_U32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
             },
         ),
     },
 };
 
-// X9: Deterministic fixed-point atomic scatter epilogue.
+// X9: Served DET_I32 Q31.22 fixed-point atomic scatter epilogue (hi/lo split + NaN flag).
 pub const node_x9_fixed_point_scatter: tree.KernelNode = tree.KernelNode.init(
     "x9_fixed_point_scatter_u32",
     .{
@@ -5073,8 +5073,9 @@ pub const node_x9_fixed_point_scatter: tree.KernelNode = tree.KernelNode.init(
         .operands = &.{
             .{ .name = "scatter_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
             .{ .name = "dst_fp_acc", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "dst_fp_hi", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "dst_ovf_flags", .spec = .{ .buffer_rw = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
             .{ .name = "dst_table_len", .spec = .scalar_u32, .required = true },
-            .{ .name = "fp_scale", .spec = .scalar_f32, .required = true },
         },
         .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
         .load_schedule = .default,
@@ -5151,7 +5152,7 @@ pub const graph_x11_tree_window_mask: tree.Graph = .{
     },
 };
 
-// X12: Causal-conv stencil operand (k=4) with persistent FP32 state carry.
+// X12: Causal-conv stencil operand (k=4, channel-major [C, 4] weights + BF16 [C, 3] state carry).
 pub const node_x12_causal_conv_stencil: tree.KernelNode = tree.KernelNode.init(
     "x12_causal_conv_stencil",
     .{
@@ -5166,10 +5167,9 @@ pub const node_x12_causal_conv_stencil: tree.KernelNode = tree.KernelNode.init(
         .operands = &.{
             .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
             .{ .name = "conv_w", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
-            .{ .name = "conv_state", .spec = .{ .buffer_rw = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .stencil_state } }, .required = true },
-            .{ .name = "conv_channels", .spec = .scalar_u32, .required = true },
+            .{ .name = "conv_state", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .stencil_state } }, .required = true },
         },
-        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = true, .head_idx = false },
         .load_schedule = .default,
         .block_m = 1,
         .block_k = 1,
@@ -5323,7 +5323,7 @@ pub const graph_x14_row_argmax: tree.Graph = .{
             "x14_row_argmax",
             ROW_ARGMAX_CORE_CONTRACT,
             ROOT_OPERAND_CONSTRAINTS,
-            64,
+            2048,
             refMapCore,
             ALL_BACKENDS,
             .{ .in = &node_x2_rms_row_loader, .store = &node_x14_row_argmax },
@@ -5371,7 +5371,7 @@ pub const graph_x15_radix_topk_bounded: tree.Graph = .{
             "x15_radix_topk_bounded",
             ROW_TOPK_CORE_CONTRACT,
             ROOT_OPERAND_CONSTRAINTS,
-            0,
+            2048,
             refMapCore,
             ALL_BACKENDS,
             .{ .in = &node_x2_rms_row_loader, .store = &node_x15_radix_topk },
@@ -5383,7 +5383,7 @@ pub const graph_x15_radix_topk_bounded: tree.Graph = .{
     },
 };
 
-// X16: int8 attention operand with per-channel statistics.
+// X16: int8 attention operand with per-head per-channel scale and mean.
 pub const node_x16_int8_dequant: tree.KernelNode = tree.KernelNode.init(
     "x16_int8_per_channel_dequant",
     .{
@@ -5398,7 +5398,9 @@ pub const node_x16_int8_dequant: tree.KernelNode = tree.KernelNode.init(
         .operands = &.{
             .{ .name = "q_i8", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
             .{ .name = "ch_scales", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+            .{ .name = "ch_means", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .col } }, .required = true },
             .{ .name = "head_dim", .spec = .scalar_u32, .required = true },
+            .{ .name = "num_heads", .spec = .scalar_u32, .required = true },
         },
         .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
         .load_schedule = .default,
@@ -5430,7 +5432,7 @@ pub const graph_x16_int8_per_channel: tree.Graph = .{
     },
 };
 
-// X17: Ring / multi-segment KV loader with wraparound lane pointers.
+// X17: Ring / multi-segment KV loader with wraparound and valid_len zero-fill guard.
 pub const node_x17_ring_kv_loader: tree.KernelNode = tree.KernelNode.init(
     "x17_ring_kv_segment_loader",
     .{
@@ -5446,6 +5448,7 @@ pub const node_x17_ring_kv_loader: tree.KernelNode = tree.KernelNode.init(
             .{ .name = "kv_ring", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .ring_segment } }, .required = true },
             .{ .name = "ring_capacity", .spec = .scalar_u32, .required = true },
             .{ .name = "ring_head", .spec = .scalar_u32, .required = true },
+            .{ .name = "valid_len", .spec = .scalar_u32, .required = true },
         },
         .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
         .load_schedule = .default,

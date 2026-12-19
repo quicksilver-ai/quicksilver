@@ -1,45 +1,68 @@
 // SPDX-License-Identifier: Apache-2.0
 // Portable C++14 Class-B Fusion Extensions X8, X9, X11-X17 (Metal MSL, CUDA/NVPTX, AMD HIP, Host).
-// - X8: RouteSortCountLoader + RouteSortCountStore + IntMapCore (minimal Metal attrs)
-// - X9: FixedPointScatterU32 (bounds-checked deterministic fixed-point atomic scatter epilogue)
-// - X11: TreeWindowMaskHook (tree-ancestor / sliding-window / block-causal mask operand)
-// - X12: CausalConvStencilLoader (k=4 causal depthwise conv1d with persistent state carry)
+// - X8: RouteHistogramLoader + RouteHistogramStore + IntMapCore (O(N) single atomic pass per route)
+// - X9: FixedPointScatterU32 (served DET_I32 Q31.22 hi/lo split + NaN flag + OOB guard)
+// - X11: TreeWindowMaskHook (tree-ancestor / sliding-window / block-causal -inf mask)
+// - X12: CausalConvStencilLoader (k=4 channel-major [C, 4] weights + BF16 [C, 3] state carry)
 // - X13: DualStreamLoaderBf16 (two read-only weight/activation loaders in one grouped launch)
-// - X14: RowArgmaxMapCore + RowArgmaxStore (O(row_width) 256-thread 8x32 warp-tree lowest-index-wins argmax)
-// - X15: RowTopKMapCore + RadixTopKBoundedStore (per-row bounded descending top-k consuming eval_in)
-// - X16: Int8PerChannelDequantLoader (int8 attention operand with per-channel statistics)
-// - X17: RingKvSegmentLoaderBf16 (ring / multi-segment KV loader with wraparound lane pointers)
+// - X14: RowArgmaxMapCore + RowArgmaxStore (256-thread shared-memory tree matching qs_llm_greedy_argmax)
+// - X15: RowTopKMapCore + BoundedTopKStore (256-thread parallel IEEE order-key top-k with +/-inf/NaN/exhaustion)
+// - X16: Int8PerChannelDequantLoader (int8 attention operand with per-head per-channel scale & mean)
+// - X17: RingKvSegmentLoaderBf16 (ring KV loader with wraparound and valid_len zero-fill guard)
 // All new cores in this header use minimal Metal system attributes (`QS_METAL_MIN_ATTRS`).
 // Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
 
+namespace qs_ext {
+
+QS_FUNC QS_FORCEINLINE bool qs_ext_is_nan(float x) {
+    const qs_u32 b = qs_f32_to_bits(x);
+    return ((b & 0x7F800000u) == 0x7F800000u) && ((b & 0x007FFFFFu) != 0u);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_ext_neg_inf() {
+    return qs_bits_to_f32(0xFF800000u);
+}
+
+// IEEE-754 order-preserving float32 -> u32 key (same bijection as `pr2_sampling_cores.qkh.hpp`):
+// `-0.0f` normalizes to `+0.0f` so +/-0 tie-break strictly by lowest index; `-inf` -> 0x007FFFFF;
+// `+inf` -> 0xFF800000. Callers filter NaNs with `qs_ext_is_nan` before ordering.
+QS_FUNC QS_FORCEINLINE qs_u32 qs_ext_f32_to_ord(float x) {
+    const float xn = (x == 0.0f) ? 0.0f : x;
+    const qs_u32 b = qs_f32_to_bits(xn);
+    return ((b & 0x80000000u) != 0u) ? (~b) : (b ^ 0x80000000u);
+}
+
+} // namespace qs_ext
+
 namespace qs_hooks {
 
-// ── X8: Route-sort schedule stage (deterministic counting sort per expert) ──
+// ── X8: O(N) per-expert route histogram (one coalesced load + atomic increment per route) ──
 
 struct RouteSortCountLoader {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i32 apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 expert_id = ctx.col_idx;
-        const qs_u32 n_tokens = ctx.qs__op_num_routes;
-        qs_i32 cnt = 0;
-        for (qs_u32 t = 0u; t < n_tokens; ++t) {
-            if (ctx.qs__op_route_ids[t] == (qs_i32)expert_id) cnt += 1;
-        }
-        return cnt;
+        return ctx.qs__op_route_ids[ctx.col_idx];
     }
 };
 
 struct RouteSortCountStore {
     template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i32 apply(qs_i32 count, QS_CONST_REF(CtxT) ctx) {
-        ctx.qs__op_expert_counts[ctx.col_idx] = count;
-        return count;
+    static QS_DEVICE QS_FORCEINLINE qs_u32 apply(qs_i32 route_id, QS_CONST_REF(CtxT) ctx) {
+        if (route_id >= 0 && (qs_u32)route_id < ctx.qs__op_num_experts) {
+            (void)qs_atomic_add_u32(&ctx.qs__op_expert_counts[(qs_u32)route_id], 1u);
+            return 1u;
+        }
+        return 0u;
     }
 };
 
-// ── X9: Bounds-checked deterministic fixed-point atomic scatter epilogue ──
-// Out-of-range contract (zero silent aliasing of index 0):
-//   `raw_idx < 0 || raw_idx >= dst_table_len` skips the atomic add (no-op).
+// ── X9: Served DET_I32 Q31.22 fixed-point atomic scatter epilogue ──
+// Matches served `hint8_moe_fused.metal:830-845, 910-922`:
+//   - Out-of-range `raw_idx < 0 || raw_idx >= dst_table_len`: skipped (no-op).
+//   - NaN: sets bit `0x80000000u` in `dst_ovf_flags[0]` without silent integer wrap.
+//   - |v| < 32.0f: atomic_add `dst_fp_acc[idx]` by `(i32)rint(v * 2^22)`.
+//   - |v| >= 32.0f (incl. +/-inf): clamps to [-2^31, 2^31], splits into `hi = (i32)trunc(fc / 32)`
+//     and `lo = (i32)rint((fc - hi * 32) * 2^22)`, adds to `dst_fp_acc`/`dst_fp_hi`, sets bit `1u`.
 
 struct FixedPointScatterU32 {
     template <typename CtxT>
@@ -48,46 +71,67 @@ struct FixedPointScatterU32 {
         if (raw_idx < 0 || (qs_u32)raw_idx >= ctx.qs__op_dst_table_len) {
             return 0u;
         }
-        const float scaled = v * ctx.qs__op_fp_scale;
-        const qs_i32 q = (qs_i32)qs_rint_rne(scaled);
-        const qs_u32 q_bits = (qs_u32)q;
-        (void)qs_atomic_add_u32(&ctx.qs__op_dst_fp_acc[(qs_u32)raw_idx], q_bits);
-        return q_bits;
+        if (qs_ext::qs_ext_is_nan(v)) {
+            (void)qs_atomic_or_u32(&ctx.qs__op_dst_ovf_flags[0], 0x80000000u);
+            return 0u;
+        }
+        const qs_u32 idx = (qs_u32)raw_idx;
+        if (qs_fabs(v) < 32.0f) {
+            const qs_i32 q = (qs_i32)qs_rint_rne(v * 4194304.0f);
+            const qs_u32 q_bits = (qs_u32)q;
+            (void)qs_atomic_add_u32(&ctx.qs__op_dst_fp_acc[idx], q_bits);
+            return q_bits;
+        }
+        const float fc = (v > 2147483648.0f) ? 2147483648.0f : ((v < -2147483648.0f) ? -2147483648.0f : v);
+        const qs_i32 hi = (qs_i32)(fc * 0.03125f);
+        const qs_i32 lo = (qs_i32)qs_rint_rne((fc - (float)hi * 32.0f) * 4194304.0f);
+        (void)qs_atomic_add_u32(&ctx.qs__op_dst_fp_acc[idx], (qs_u32)lo);
+        (void)qs_atomic_add_u32(&ctx.qs__op_dst_fp_hi[idx], (qs_u32)hi);
+        (void)qs_atomic_or_u32(&ctx.qs__op_dst_ovf_flags[0], 1u);
+        return (qs_u32)lo;
     }
 };
 
-// ── X11: Mask operand (tree ancestor / sliding window / block-causal) ──
+// ── X11: Mask operand (tree ancestor / sliding window / block-causal, IEEE -inf fill) ──
 
 struct TreeWindowMaskHook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
         const qs_u64 mask_pos = (qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx;
         const qs_u8 allow = ctx.qs__op_attn_mask[mask_pos];
-        return (allow != 0u) ? v : -1.0e30f;
+        return (allow != 0u) ? v : qs_ext::qs_ext_neg_inf();
     }
 };
 
-// ── X12: Causal-conv stencil operand (k=4) with persistent state carry ──
+// ── X12: Causal-conv stencil operand (k=4, channel-major [C, 4] weights + BF16 [C, 3] state) ──
+// Matches production `qs_conv1d_bf16` channel-major weights `[C, K]` (`qs_elem_ops.metal:2950`)
+// and activation-dtype BF16 persistent state carry `[C, 3]`; single channel count `ctx.row_len`.
 
 struct CausalConvStencilLoader {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         const qs_u32 ch = ctx.col_idx;
-        const qs_u32 stride = ctx.qs__op_conv_channels;
-        if (stride == 0u || ch >= stride) return 0.0f;
-        const float x_cur = qs_bf16_to_f32(ctx.qs__op_x_in[ch]);
-        const float s0 = ctx.qs__op_conv_state[0u * stride + ch];
-        const float s1 = ctx.qs__op_conv_state[1u * stride + ch];
-        const float s2 = ctx.qs__op_conv_state[2u * stride + ch];
-        const float w0 = qs_bf16_to_f32(ctx.qs__op_conv_w[0u * stride + ch]);
-        const float w1 = qs_bf16_to_f32(ctx.qs__op_conv_w[1u * stride + ch]);
-        const float w2 = qs_bf16_to_f32(ctx.qs__op_conv_w[2u * stride + ch]);
-        const float w3 = qs_bf16_to_f32(ctx.qs__op_conv_w[3u * stride + ch]);
-        const float acc = s0 * w0 + s1 * w1 + s2 * w2 + x_cur * w3;
-        // Shift persistent FP32 causal state carry in place.
-        ctx.qs__op_conv_state[0u * stride + ch] = s1;
-        ctx.qs__op_conv_state[1u * stride + ch] = s2;
-        ctx.qs__op_conv_state[2u * stride + ch] = x_cur;
+        if (ch >= ctx.row_len) return 0.0f;
+        const qs_bf16 x_cur_bf = ctx.qs__op_x_in[ch];
+        const float x_cur = qs_bf16_to_f32(x_cur_bf);
+        const qs_u64 st_base = (qs_u64)ch * 3ull;
+        const qs_u64 w_base = (qs_u64)ch * 4ull;
+        const qs_bf16 s0_bf = ctx.qs__op_conv_state[st_base + 0u];
+        const qs_bf16 s1_bf = ctx.qs__op_conv_state[st_base + 1u];
+        const qs_bf16 s2_bf = ctx.qs__op_conv_state[st_base + 2u];
+        const float w0 = qs_bf16_to_f32(ctx.qs__op_conv_w[w_base + 0u]);
+        const float w1 = qs_bf16_to_f32(ctx.qs__op_conv_w[w_base + 1u]);
+        const float w2 = qs_bf16_to_f32(ctx.qs__op_conv_w[w_base + 2u]);
+        const float w3 = qs_bf16_to_f32(ctx.qs__op_conv_w[w_base + 3u]);
+        float acc = 0.0f;
+        acc = qs_bf16_to_f32(s0_bf) * w0 + acc;
+        acc = qs_bf16_to_f32(s1_bf) * w1 + acc;
+        acc = qs_bf16_to_f32(s2_bf) * w2 + acc;
+        acc = x_cur * w3 + acc;
+        // Shift activation-dtype BF16 causal state carry in place.
+        ctx.qs__op_conv_state[st_base + 0u] = s1_bf;
+        ctx.qs__op_conv_state[st_base + 1u] = s2_bf;
+        ctx.qs__op_conv_state[st_base + 2u] = x_cur_bf;
         return acc;
     }
 };
@@ -124,25 +168,31 @@ struct RadixTopKBoundedStore {
     }
 };
 
-// ── X16: int8 attention operand with per-channel statistics ──
+// ── X16: int8 attention operand with per-head per-channel scale and mean ──
 
 struct Int8PerChannelDequantLoader {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        if (ctx.qs__op_head_dim == 0u) return 0.0f;
+        const qs_u32 hd = ctx.qs__op_head_dim;
+        const qs_u32 nh = ctx.qs__op_num_heads;
+        if (hd == 0u || nh == 0u) return 0.0f;
         const qs_u32 idx = ctx.col_idx;
-        const qs_u32 ch = idx % ctx.qs__op_head_dim;
-        return (float)ctx.qs__op_q_i8[idx] * ctx.qs__op_ch_scales[ch];
+        const qs_u32 ch = idx % hd;
+        const qs_u32 head = (idx / hd) % nh;
+        const qs_u64 stat_idx = (qs_u64)head * (qs_u64)hd + (qs_u64)ch;
+        return (float)ctx.qs__op_q_i8[idx] * ctx.qs__op_ch_scales[stat_idx] + ctx.qs__op_ch_means[stat_idx];
     }
 };
 
-// ── X17: Ring / multi-segment KV loader with wraparound lane pointers ──
+// ── X17: Ring KV loader with wraparound and valid_len zero-fill guard ──
+// Matches served `RingCopyCore` export (`drf07_hooks.qkh.hpp:68-73`): elements at `col_idx >= valid_len`
+// return `0.0f` rather than stale ring slots.
 
 struct RingKvSegmentLoaderBf16 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         const qs_u32 cap = ctx.qs__op_ring_capacity;
-        if (cap == 0u) return 0.0f;
+        if (cap == 0u || ctx.col_idx >= ctx.qs__op_valid_len) return 0.0f;
         const qs_u32 phys = (ctx.qs__op_ring_head + ctx.col_idx) % cap;
         return qs_bf16_to_f32(ctx.qs__op_kv_ring[phys]);
     }
@@ -152,7 +202,7 @@ struct RingKvSegmentLoaderBf16 {
 
 namespace qs_cores {
 
-// ── Integer MapCore (X8 route-sort returning qs_i32; tg_x = 256, minimal Metal attrs) ──
+// ── Integer MapCore (X8 O(N) route histogram; tg_x = 256, minimal Metal attrs) ──
 struct IntMapCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
@@ -178,10 +228,9 @@ struct IntMapCore {
     }
 };
 
-// ── X14 RowArgmaxMapCore: O(row_width / 256) 8x32 warp-tree lowest-index-wins argmax ──
-// Launch with grid_x = num_rows, tg_x = 256 (8 logical 32-lane sub-groups), smem_bytes = 64.
-// Reads every element through `Binding::eval_in` so prologues compose, and passes `best_idx`
-// directly into `Binding::eval_store` on lane 0.
+// ── X14 RowArgmaxMapCore: 256-thread shared-memory halving tree matching `qs_llm_greedy_argmax` ──
+// Launch with grid_x = num_rows, tg_x = 256, smem_bytes = 2048 (`float[256] + u32[256]`).
+// Exact same tree and NaN / tie-breaking semantics as `packages/groups/llm/kernels/qs_llm_core.qk.hpp:61-95`.
 struct RowArgmaxMapCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
@@ -197,79 +246,77 @@ struct RowArgmaxMapCore {
 
         const qs_u32 tid = QS_HW_WARP_ID() * QS_HW_WARP_SIZE + QS_HW_LANE_ID();
         if (tid >= 256u) return;
-        const qs_u32 sg32 = tid >> 5u;
-        const qs_u32 lane32 = tid & 31u;
 
         typename Binding::Coord coord;
         coord.row_idx = row;
         coord.k_idx = 0u;
         coord.batch_idx = 0u;
         coord.group_idx = 0u;
-        coord.lane_idx = lane32;
-        coord.warp_idx = sg32;
+        coord.lane_idx = tid & 31u;
+        coord.warp_idx = tid >> 5u;
         coord.row_len = width;
         coord.head_idx = 0u;
 
-        float best_val = -3.4028234e38f;
-        qs_u32 best_idx = 0xFFFFFFFFu;
+        bool have = false;
+        float best_v = 0.0f;
+        qs_u32 best_i = 0u;
         for (qs_u32 col = tid; col < width; col += 256u) {
             coord.col_idx = col;
-            const float cur = Binding::eval_in(b, p, coord);
-            if (best_idx == 0xFFFFFFFFu || cur > best_val || (cur == best_val && col < best_idx)) {
-                best_val = cur;
-                best_idx = col;
+            const float fv = Binding::eval_in(b, p, coord);
+            if (!have || fv > best_v || (fv == best_v && col < best_i)) {
+                have = true;
+                best_v = fv;
+                best_i = col;
             }
         }
 
-        // 32-lane XOR-butterfly deterministic lowest-index-wins warp reduction.
-        for (qs_u32 mask = 16u; mask >= 1u; mask >>= 1u) {
-            const float ov = QS_SHFL_XOR_F32(best_val, mask);
-            const qs_u32 oi = QS_SHFL_XOR_U32(best_idx, mask);
-            if (oi != 0xFFFFFFFFu && (best_idx == 0xFFFFFFFFu || ov > best_val || (ov == best_val && oi < best_idx))) {
-                best_val = ov;
-                best_idx = oi;
-            }
-        }
-
-        QS_SHARED_PTR(float) sm_val = reinterpret_cast<QS_SHARED_PTR(float)>(smem);
-        QS_SHARED_PTR(qs_u32) sm_idx = reinterpret_cast<QS_SHARED_PTR(qs_u32)>(smem + 32u);
-        if (lane32 == 0u) {
-            sm_val[sg32] = best_val;
-            sm_idx[sg32] = best_idx;
-        }
+        QS_SHARED_PTR(float) tg_val = reinterpret_cast<QS_SHARED_PTR(float)>(smem);
+        QS_SHARED_PTR(qs_u32) tg_idx = reinterpret_cast<QS_SHARED_PTR(qs_u32)>(smem + 1024u);
+        tg_val[tid] = best_v;
+        tg_idx[tid] = have ? best_i : 0xFFFFFFFFu;
         QS_BARRIER_TG();
 
-        if (sg32 == 0u) {
-            float wv = (lane32 < 8u) ? sm_val[lane32] : -3.4028234e38f;
-            qs_u32 wi = (lane32 < 8u) ? sm_idx[lane32] : 0xFFFFFFFFu;
-            for (qs_u32 mask = 4u; mask >= 1u; mask >>= 1u) {
-                const float ov = QS_SHFL_XOR_F32(wv, mask);
-                const qs_u32 oi = QS_SHFL_XOR_U32(wi, mask);
-                if (oi != 0xFFFFFFFFu && (wi == 0xFFFFFFFFu || ov > wv || (ov == wv && oi < wi))) {
-                    wv = ov;
-                    wi = oi;
+        for (qs_u32 stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                const qs_u32 i_other = tg_idx[tid + stride];
+                if (i_other != 0xFFFFFFFFu) {
+                    const qs_u32 i_me = tg_idx[tid];
+                    const float v_other = tg_val[tid + stride];
+                    const float v_me = tg_val[tid];
+                    if (i_me == 0xFFFFFFFFu || v_other > v_me || (v_other == v_me && i_other < i_me)) {
+                        tg_val[tid] = v_other;
+                        tg_idx[tid] = i_other;
+                    }
                 }
             }
-            if (lane32 == 0u) {
-                coord.col_idx = wi;
-                (void)Binding::eval_store((qs_i32)wi, b, p, coord);
-            }
+            QS_BARRIER_TG();
+        }
+
+        if (tid == 0u) {
+            const qs_u32 win = tg_idx[0];
+            coord.col_idx = win;
+            (void)Binding::eval_store((qs_i32)win, b, p, coord);
         }
     }
 };
 
-// ── X15 RowTopKMapCore: Per-row bounded descending top-k consuming `eval_in` (minimal Metal attrs) ──
-// Launch with tg_x = 256, grid_x = ceil(num_rows / 256).
+// ── X15 RowTopKMapCore: 256-thread parallel IEEE order-key top-k per row (minimal Metal attrs) ──
+// Launch with grid_x = num_rows, tg_x = 256, smem_bytes = 2048 (`u32 ord[256] + u32 idx[256]`).
+// Coalesced O(k * width / 256) parallel reduction per row; selects +inf first, handles -inf,
+// skips NaNs, and stops emitting duplicates when valid items < bound (padding remaining slots with -1).
 struct RowTopKMapCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
-        QS_PARAM_REF(Params) p
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem
         QS_METAL_MIN_ATTRS
     ) {
-        const qs_u32 tid = QS_HW_WARP_ID() * QS_HW_WARP_SIZE + QS_HW_LANE_ID();
-        const qs_u32 row = QS_BLOCK_IDX_X() * 256u + tid;
+        const qs_u32 row = QS_BLOCK_IDX_X();
         if (row >= p.qs__op_num_rows) return;
+        const qs_u32 tid = QS_HW_WARP_ID() * QS_HW_WARP_SIZE + QS_HW_LANE_ID();
+        if (tid >= 256u) return;
+
         const qs_u32 width = p.qs__op_row_width;
         const qs_u32 max_k = p.qs__op_max_k;
         const qs_u32 req_k = b.qs__op_row_k_bounds[row];
@@ -281,36 +328,84 @@ struct RowTopKMapCore {
         coord.k_idx = 0u;
         coord.batch_idx = 0u;
         coord.group_idx = 0u;
-        coord.lane_idx = QS_HW_LANE_ID();
-        coord.warp_idx = QS_HW_WARP_ID();
+        coord.lane_idx = tid & 31u;
+        coord.warp_idx = tid >> 5u;
         coord.row_len = width;
         coord.head_idx = 0u;
 
-        float prev_max = 3.4028234e38f;
-        qs_i32 prev_idx = -1;
+        QS_SHARED_PTR(qs_u32) sm_ord = reinterpret_cast<QS_SHARED_PTR(qs_u32)>(smem);
+        QS_SHARED_PTR(qs_u32) sm_idx = reinterpret_cast<QS_SHARED_PTR(qs_u32)>(smem + 1024u);
+
+        bool have_prev = false;
+        qs_u32 prev_ord = 0u;
+        qs_u32 prev_idx = 0u;
+        bool exhausted = false;
+
         for (qs_u32 slot = 0u; slot < max_k; ++slot) {
             coord.k_idx = slot;
-            if (slot >= k) {
-                coord.col_idx = 0u;
-                (void)Binding::eval_store((qs_i32)(-1), b, p, coord);
+            if (slot >= k || exhausted) {
+                if (tid == 0u) {
+                    coord.col_idx = 0u;
+                    (void)Binding::eval_store((qs_i32)(-1), b, p, coord);
+                }
                 continue;
             }
-            qs_i32 best_idx = -1;
-            float best_val = -3.4028234e38f;
-            for (qs_u32 j = 0u; j < width; ++j) {
+
+            qs_u32 best_ord = 0u;
+            qs_u32 best_idx = 0xFFFFFFFFu;
+            for (qs_u32 j = tid; j < width; j += 256u) {
                 coord.col_idx = j;
                 const float cur = Binding::eval_in(b, p, coord);
-                const bool below_prev = (cur < prev_max) || (cur == prev_max && (qs_i32)j > prev_idx);
-                if (!below_prev) continue;
-                if (best_idx < 0 || cur > best_val) {
-                    best_val = cur;
-                    best_idx = (qs_i32)j;
+                if (qs_ext::qs_ext_is_nan(cur)) continue;
+                const qs_u32 ord = qs_ext::qs_ext_f32_to_ord(cur);
+                if (have_prev) {
+                    const bool below_prev = (ord < prev_ord) || (ord == prev_ord && j > prev_idx);
+                    if (!below_prev) continue;
+                }
+                if (best_idx == 0xFFFFFFFFu || ord > best_ord || (ord == best_ord && j < best_idx)) {
+                    best_ord = ord;
+                    best_idx = j;
                 }
             }
-            coord.col_idx = (best_idx >= 0) ? (qs_u32)best_idx : 0u;
-            (void)Binding::eval_store(best_idx, b, p, coord);
-            prev_max = best_val;
-            prev_idx = best_idx;
+
+            sm_ord[tid] = best_ord;
+            sm_idx[tid] = best_idx;
+            QS_BARRIER_TG();
+
+            for (qs_u32 stride = 128u; stride > 0u; stride >>= 1u) {
+                if (tid < stride) {
+                    const qs_u32 oi = sm_idx[tid + stride];
+                    if (oi != 0xFFFFFFFFu) {
+                        const qs_u32 mi = sm_idx[tid];
+                        const qs_u32 oo = sm_ord[tid + stride];
+                        const qs_u32 mo = sm_ord[tid];
+                        if (mi == 0xFFFFFFFFu || oo > mo || (oo == mo && oi < mi)) {
+                            sm_ord[tid] = oo;
+                            sm_idx[tid] = oi;
+                        }
+                    }
+                }
+                QS_BARRIER_TG();
+            }
+
+            const qs_u32 win_idx = sm_idx[0];
+            const qs_u32 win_ord = sm_ord[0];
+            if (win_idx == 0xFFFFFFFFu) {
+                exhausted = true;
+                if (tid == 0u) {
+                    coord.col_idx = 0u;
+                    (void)Binding::eval_store((qs_i32)(-1), b, p, coord);
+                }
+            } else {
+                have_prev = true;
+                prev_ord = win_ord;
+                prev_idx = win_idx;
+                if (tid == 0u) {
+                    coord.col_idx = win_idx;
+                    (void)Binding::eval_store((qs_i32)win_idx, b, p, coord);
+                }
+            }
+            QS_BARRIER_TG();
         }
     }
 };

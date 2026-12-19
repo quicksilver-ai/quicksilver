@@ -1436,7 +1436,7 @@ test "MapCore smem_bytes rejects unaligned or >32KiB threadgroup allocations" {
 test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" {
     // X8: route_sort without i32 indexed_list route_ids (missing or u32) fails closed.
     var bad_x8 = graphs.node_x8_route_sort_loader;
-    bad_x8.contract.operands = graphs.node_x8_route_sort_loader.contract.operands[1..];
+    bad_x8.contract.operands = &.{};
     try std.testing.expectEqual(
         tree.RuleId.rule5_operands_and_bindings,
         (tree.validateEdge("x8", .map_in, graphs.graph_x8_route_sort.single.map.slot_contracts.in, &bad_x8, .fast_lossless) orelse return error.ExpectedFailure).rule,
@@ -1447,7 +1447,6 @@ test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" 
             .spec = .{ .buffer_ro = .{ .value_type = .{ .dtype = .uint32 }, .addr_space = .device_global, .index_domain = .indexed_list } },
             .required = true,
         },
-        graphs.node_x8_route_sort_loader.contract.operands[1],
     };
     var bad_x8_u32 = graphs.node_x8_route_sort_loader;
     bad_x8_u32.contract.operands = &bad_x8_u32_ops;
@@ -1456,7 +1455,7 @@ test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" 
         (tree.validateEdge("x8_u32", .map_in, graphs.graph_x8_route_sort.single.map.slot_contracts.in, &bad_x8_u32, .fast_lossless) orelse return error.ExpectedFailure).rule,
     );
 
-    // X9: fixed_point_scatter without scalar_f32 scale, with u32 index, or with i32 accumulator fails closed.
+    // X9: fixed_point_scatter without hi/ovf_flags buffers, with u32 index, or with i32 accumulator fails closed.
     var bad_x9 = graphs.node_x9_fixed_point_scatter;
     bad_x9.contract.operands = graphs.node_x9_fixed_point_scatter.contract.operands[0..2];
     try std.testing.expectEqual(
@@ -1472,6 +1471,7 @@ test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" 
         graphs.node_x9_fixed_point_scatter.contract.operands[1],
         graphs.node_x9_fixed_point_scatter.contract.operands[2],
         graphs.node_x9_fixed_point_scatter.contract.operands[3],
+        graphs.node_x9_fixed_point_scatter.contract.operands[4],
     };
     var bad_x9_u32_idx = graphs.node_x9_fixed_point_scatter;
     bad_x9_u32_idx.contract.operands = &bad_x9_u32_idx_ops;
@@ -1488,6 +1488,7 @@ test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" 
         },
         graphs.node_x9_fixed_point_scatter.contract.operands[2],
         graphs.node_x9_fixed_point_scatter.contract.operands[3],
+        graphs.node_x9_fixed_point_scatter.contract.operands[4],
     };
     var bad_x9_i32_acc = graphs.node_x9_fixed_point_scatter;
     bad_x9_i32_acc.contract.operands = &bad_x9_i32_acc_ops;
@@ -1548,9 +1549,9 @@ test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" 
         (tree.validateEdge("x16", .map_in, graphs.graph_x16_int8_per_channel.single.map.slot_contracts.in, &bad_x16, .fast_lossless) orelse return error.ExpectedFailure).rule,
     );
 
-    // X17: ring_kv_loader without ring_capacity/ring_head scalars or .ring_segment domain fails closed.
+    // X17: ring_kv_loader without ring_capacity/ring_head/valid_len scalars or .ring_segment domain fails closed.
     var bad_x17 = graphs.node_x17_ring_kv_loader;
-    bad_x17.contract.operands = graphs.node_x17_ring_kv_loader.contract.operands[0..2];
+    bad_x17.contract.operands = graphs.node_x17_ring_kv_loader.contract.operands[0..3];
     try std.testing.expectEqual(
         tree.RuleId.rule5_operands_and_bindings,
         (tree.validateEdge("x17", .map_in, graphs.graph_x17_ring_kv_loader.single.map.slot_contracts.in, &bad_x17, .fast_lossless) orelse return error.ExpectedFailure).rule,
