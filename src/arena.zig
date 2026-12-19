@@ -5,6 +5,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const buffer = @import("buffer.zig");
+const mem_diag = @import("mem_diag.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const DType = types.DType;
@@ -25,10 +26,12 @@ pub const Arena = struct {
     pub fn init(dev: device.Device, capacity_bytes: usize) Error!Arena {
         const cap = types.alignUpChecked(@max(capacity_bytes, types.APPLE_PAGE_SIZE), types.APPLE_PAGE_SIZE) orelse return Error.InvalidShape;
         const buf = try buffer.Buffer.alloc(dev, cap);
+        mem_diag.noteArenaInit(buf.len);
         return .{ .buf = buf };
     }
 
     pub fn deinit(self: *Arena) void {
+        if (self.buf.len > 0) mem_diag.noteArenaFree(self.buf.len);
         self.buf.deinit();
         self.offset = 0;
     }
@@ -46,11 +49,13 @@ pub const Arena = struct {
     }
 
     pub fn restore(self: *Arena, m: ArenaMark) void {
+        mem_diag.noteArenaReset(false);
         std.debug.assert(m.offset <= self.offset);
         self.offset = m.offset;
     }
 
     pub fn reset(self: *Arena) void {
+        mem_diag.noteArenaReset(false);
         self.offset = 0;
     }
 

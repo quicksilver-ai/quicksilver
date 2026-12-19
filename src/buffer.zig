@@ -10,6 +10,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const hal = @import("backend/backend.zig");
+const mem_diag = @import("mem_diag.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const DType = types.DType;
@@ -29,6 +30,7 @@ pub const Buffer = struct {
 
     pub fn allocDomain(dev: device.Device, length: usize, domain: MemoryDomain) Error!Buffer {
         const rb = try dev.vt.bufferAlloc(dev.raw, length, domain);
+        mem_diag.noteBufferAlloc(rb.len);
         return .{
             .vt = dev.vt,
             .raw = rb.raw,
@@ -39,6 +41,7 @@ pub const Buffer = struct {
     }
 
     pub fn deinit(self: *Buffer) void {
+        if (self.len > 0) mem_diag.noteBufferFree(self.len);
         self.vt.bufferRelease(self.raw);
         self.len = 0;
         self.ptr = null;
@@ -131,9 +134,10 @@ pub const WrapCache = struct {
 
     pub fn deinit(self: *WrapCache) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
-        var it = self.map.valueIterator();
-        while (it.next()) |buf_ptr| {
-            self.vt.bufferRelease(buf_ptr.*);
+        var it = self.map.iterator();
+        while (it.next()) |ent| {
+            mem_diag.noteWrapRemove(ent.key_ptr.page_len);
+            self.vt.bufferRelease(ent.value_ptr.*);
         }
         self.map.deinit(self.allocator);
         _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -187,6 +191,7 @@ pub const WrapCache = struct {
             dev.vt.bufferRelease(wrapped);
             return Error.OutOfMemory;
         };
+        mem_diag.noteWrapInsert(bounds.len);
         return .{ .mtl_buf = wrapped, .byte_offset = bounds.off };
     }
 
@@ -259,6 +264,7 @@ pub const WrapCache = struct {
             if (n_rem == 0) break;
             for (to_remove[0..n_rem]) |k| {
                 if (self.map.fetchRemove(k)) |kv| {
+                    mem_diag.noteWrapRemove(k.page_len);
                     if (evict_fn) |ef| {
                         if (evict_ctx) |ec| ef(ec, kv.value);
                     }

@@ -35,6 +35,7 @@ pub const types = @import("types.zig");
 pub const device = @import("device.zig");
 pub const buffer = @import("buffer.zig");
 pub const pool = @import("pool.zig");
+pub const mem_diag = @import("mem_diag.zig");
 pub const arena = @import("arena.zig");
 pub const encoder = @import("encoder.zig");
 pub const lifecycle = struct {

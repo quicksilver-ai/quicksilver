@@ -393,6 +393,7 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
                 const idx = (start + probe) & (num_slots - 1);
                 if (!self.slot_in_use[idx] and slotReady(self.slot_retired_epochs[idx], completed_eps)) {
                     self.slot_in_use[idx] = true;
+                    root.mem_diag.noteConstRingAlloc(slot_bytes == MED_CONST_SLOT_BYTES);
                     self.cursor = (idx + 1) & (num_slots - 1);
                     const off = idx * slot_bytes;
                     return .{
@@ -406,6 +407,7 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
             // Advance cursor past a contiguous pinned/in-flight block so immediate retry and
             // subsequent allocations scan free regions instead of re-probing the same 64 busy slots.
             self.cursor = (start + TINY_CONST_PROBE_LIMIT) & (num_slots - 1);
+            root.mem_diag.noteConstRingFallback(slot_bytes == MED_CONST_SLOT_BYTES);
             return null;
         }
 
@@ -415,7 +417,10 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
             const idx: usize = slot_idx;
             if (idx < num_slots) {
                 self.slot_retired_epochs[idx] = last_use_eps;
-                self.slot_in_use[idx] = false;
+                if (self.slot_in_use[idx]) {
+                    self.slot_in_use[idx] = false;
+                    root.mem_diag.noteConstRingFree(slot_bytes == MED_CONST_SLOT_BYTES);
+                }
             }
         }
     };
@@ -1670,8 +1675,9 @@ const ActiveStream = struct {
         }
 
         // 4. Commit async and record in inflight ring.
+        var inflight_now: u64 = 1;
         if (has_handler) {
-            _ = self.pending_handlers.fetchAdd(1, .acq_rel);
+            inflight_now = self.pending_handlers.fetchAdd(1, .acq_rel) + 1;
         }
         cb.commitAsync() catch |e| {
             if (has_handler) {
@@ -1688,6 +1694,7 @@ const ActiveStream = struct {
             _ = self.submitted_epoch.fetchMax(ep, .release);
             return e;
         };
+        root.mem_diag.noteCbCommitted(inflight_now);
 
         self.inflight[slot_idx] = .{ .epoch = ep, .cb = cb, .has_handler = has_handler };
         _ = self.submitted_epoch.fetchMax(ep, .release);
@@ -1710,6 +1717,11 @@ const ActiveStream = struct {
                 const ep = h.epoch;
                 self.clearOpenSlotLocked();
                 const was_heavy = self.cb_has_heavy_op;
+                if (self.pending_dispatches >= self.currentCbLimit()) {
+                    root.mem_diag.noteCbFlush(0, .dispatches);
+                } else {
+                    root.mem_diag.noteCbFlush(0, .other);
+                }
                 self.pending_dispatches = 0;
                 self.cb_has_heavy_op = false;
                 self.cb_has_graph_replay = false;
@@ -2059,6 +2071,7 @@ const Runtime = struct {
     }
 
     fn deinitInPlace(self: *Runtime) void {
+        root.mem_diag.dumpOnce();
         self.pool.setBackpressureWaiter(null, null);
         self.pool.registerStreamSubmittedEpoch(0, null);
         // 1. Stop new deferred registrations under `deferred_mu` so no thread can increment
@@ -2484,6 +2497,7 @@ pub fn shutdown() void {
 fn noteAllocBytes(n: usize) void {
     const cur = g_active_bytes.fetchAdd(n, .monotonic) + n;
     _ = g_peak_bytes.fetchMax(cur, .monotonic);
+    root.mem_diag.noteMlxPeakBytes(cur);
 }
 
 fn noteFreeBytes(n: usize) void {

@@ -15,6 +15,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const buffer = @import("buffer.zig");
+const mem_diag = @import("mem_diag.zig");
 
 pub const MIN_CLASS_SHIFT: u6 = 12; // 4 KiB
 pub const MAX_CLASS_SHIFT: u6 = 30; // 1 GiB (covers S=18K..1M QSA/prefill slabs; >1 GiB exact unpooled)
@@ -198,6 +199,7 @@ pub const SlabPool = struct {
     pending_free: std.ArrayListUnmanaged(PendingFree) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, dev: device.Device, queue: device.Stream) types.Error!SlabPool {
+        mem_diag.registerExitDump();
         var ev = try dev.createEvent();
         errdefer ev.deinit();
 
@@ -397,6 +399,7 @@ pub const SlabPool = struct {
                             if (self.pending_free.items.len > 0) {
                                 self.reapPendingLazyLocked(&refreshed, &completed, false);
                             }
+                            mem_diag.notePoolHit(cidx, ent.capacity, true, self.live_pooled_bytes);
                             return .{
                                 .buf = ent.buf,
                                 .class_idx = cidx,
@@ -414,6 +417,7 @@ pub const SlabPool = struct {
                             if (self.pending_free.items.len > 0) {
                                 self.reapPendingLazyLocked(&refreshed, &completed, false);
                             }
+                            mem_diag.notePoolHit(cidx, picked.capacity, true, self.live_pooled_bytes);
                             return .{
                                 .buf = picked.buf,
                                 .class_idx = cidx,
@@ -436,6 +440,7 @@ pub const SlabPool = struct {
                             if (self.pending_free.items.len > 0) {
                                 self.reapPendingLazyLocked(&refreshed, &completed, false);
                             }
+                            mem_diag.notePoolHit(cidx, fallback.capacity, true, self.live_pooled_bytes);
                             return .{
                                 .buf = fallback.buf,
                                 .class_idx = cidx,
@@ -456,6 +461,7 @@ pub const SlabPool = struct {
                             if (self.pending_free.items.len > 0) {
                                 self.reapPendingLazyLocked(&refreshed, &completed, false);
                             }
+                            mem_diag.notePoolHit(cidx, ent.capacity, false, self.live_pooled_bytes);
                             return .{
                                 .buf = ent.buf,
                                 .class_idx = cidx,
@@ -478,6 +484,7 @@ pub const SlabPool = struct {
                                 if (self.pending_free.items.len > 0) {
                                     self.reapCompletedLocked(completed);
                                 }
+                                mem_diag.notePoolHit(cidx, ent.capacity, false, self.live_pooled_bytes);
                                 return .{
                                     .buf = ent.buf,
                                     .class_idx = cidx,
@@ -561,6 +568,7 @@ pub const SlabPool = struct {
                     const advanced = epochsAdvanced(prev_completed, completed);
                     if (advanced) {
                         self.backpressure_wait_count += 1;
+                        mem_diag.notePoolBackpressureWait();
                     }
                     if (self.pending_free.items.len > 0) {
                         self.reapCompletedLocked(completed);
@@ -577,6 +585,7 @@ pub const SlabPool = struct {
                                     if (allCompleted(bucket.items[j].retired_epochs, completed)) {
                                         const ent = bucket.swapRemove(j);
                                         self.live_pooled_bytes -= ent.capacity;
+                                        mem_diag.notePoolHit(cidx, ent.capacity, false, self.live_pooled_bytes);
                                         return .{
                                             .buf = ent.buf,
                                             .class_idx = cidx,
@@ -591,6 +600,7 @@ pub const SlabPool = struct {
                                     if (has_avoid and isAvoided(ent.buf.raw, avoid_a, avoid_b)) continue;
                                     const picked = bucket.orderedRemove(idx);
                                     self.live_pooled_bytes -= picked.capacity;
+                                    mem_diag.notePoolHit(cidx, picked.capacity, true, self.live_pooled_bytes);
                                     return .{
                                         .buf = picked.buf,
                                         .class_idx = cidx,
@@ -623,9 +633,11 @@ pub const SlabPool = struct {
             // MTLResidencySet once per command buffer instead of issuing an IOGPU ioctl per alloc!
             self.queue.makeBufferResident(buf.raw);
         }
+        const out_class = class_opt orelse UNPOOLED_CLASS;
+        mem_diag.notePoolMiss(out_class, buf.len, same_serial_gpu_only);
         return .{
             .buf = buf,
-            .class_idx = class_opt orelse UNPOOLED_CLASS,
+            .class_idx = out_class,
             .capacity = buf.len,
             .from_pool = false,
         };
@@ -650,7 +662,13 @@ pub const SlabPool = struct {
             local_pb.capacity <= self.max_pool_bytes;
 
         if (!is_poolable) {
+            const pf_before = self.pending_free_bytes;
             self.freeOrDeferLocked(&local_pb.buf, retired_epochs);
+            if (self.pending_free_bytes > pf_before) {
+                mem_diag.notePoolReleaseDeferred(local_pb.class_idx, local_pb.capacity, self.pending_free_bytes);
+            } else {
+                mem_diag.notePoolReleaseFreed(local_pb.class_idx, local_pb.capacity);
+            }
             return;
         }
 
@@ -670,7 +688,13 @@ pub const SlabPool = struct {
         if (self.live_pooled_bytes > target) {
             // Pool still at capacity with only in-flight slabs: free immediately if completed,
             // otherwise defer to `pending_free` so backpressure reclaims dead growth buffers cleanly.
+            const pf_before = self.pending_free_bytes;
             self.freeOrDeferLocked(&local_pb.buf, retired_epochs);
+            if (self.pending_free_bytes > pf_before) {
+                mem_diag.notePoolReleaseDeferred(local_pb.class_idx, local_pb.capacity, self.pending_free_bytes);
+            } else {
+                mem_diag.notePoolReleaseFreed(local_pb.class_idx, local_pb.capacity);
+            }
             return;
         }
 
@@ -682,10 +706,17 @@ pub const SlabPool = struct {
             .lru_seq = self.lru_counter,
         };
         self.buckets[local_pb.class_idx].append(self.allocator, entry) catch {
+            const pf_before = self.pending_free_bytes;
             self.freeOrDeferLocked(&local_pb.buf, retired_epochs);
+            if (self.pending_free_bytes > pf_before) {
+                mem_diag.notePoolReleaseDeferred(local_pb.class_idx, local_pb.capacity, self.pending_free_bytes);
+            } else {
+                mem_diag.notePoolReleaseFreed(local_pb.class_idx, local_pb.capacity);
+            }
             return;
         };
         self.live_pooled_bytes += local_pb.capacity;
+        mem_diag.notePoolReturnToBucket(local_pb.class_idx, local_pb.capacity, self.live_pooled_bytes);
     }
 
     /// Free all `pending_free` buffers whose GPU epochs have completed across all streams.
@@ -711,12 +742,13 @@ pub const SlabPool = struct {
         var purge_ok: [64]bool = undefined;
         var batch_len: usize = 0;
         var evicted_residency = false;
-        for (&self.buckets) |*bucket| {
+        for (&self.buckets, 0..) |*bucket, cidx| {
             var i: usize = 0;
             while (i < bucket.items.len) {
                 if (allCompleted(bucket.items[i].retired_epochs, completed)) {
                     const ent = bucket.swapRemove(i);
                     self.live_pooled_bytes -= ent.capacity;
+                    mem_diag.notePoolEvicted(@intCast(cidx), ent.capacity, self.live_pooled_bytes, false);
                     if (self.shouldRegisterResidency(ent.buf.len)) {
                         self.queue.evictBufferResident(ent.buf.raw);
                         evicted_residency = true;
@@ -737,6 +769,8 @@ pub const SlabPool = struct {
                         _ = bucket.swapRemove(i);
                         self.live_pooled_bytes -= ent.capacity;
                         self.pending_free_bytes += ent.buf.len;
+                        mem_diag.notePoolEvicted(@intCast(cidx), ent.capacity, self.live_pooled_bytes, true);
+                        mem_diag.notePoolPendingFreeBytes(self.pending_free_bytes);
                     } else |_| {
                         i += 1;
                     }
@@ -875,6 +909,7 @@ pub const SlabPool = struct {
                 });
 
                 self.live_pooled_bytes += actual_bytes;
+                mem_diag.notePoolWarm(@intCast(cidx), actual_bytes, self.live_pooled_bytes);
                 warmed += actual_bytes;
                 warmed_slabs += 1;
             }
@@ -1051,6 +1086,7 @@ pub const SlabPool = struct {
             if (allCompleted(self.pending_free.items[i].retired_epochs, completed)) {
                 const pf = self.pending_free.swapRemove(i);
                 self.pending_free_bytes -= pf.buf.len;
+                mem_diag.notePoolPendingFreeReaped(sizeClassFor(pf.buf.len) orelse UNPOOLED_CLASS, self.pending_free_bytes);
                 if (self.shouldRegisterResidency(pf.buf.len)) {
                     self.queue.evictBufferResident(pf.buf.raw);
                     evicted_residency = true;
@@ -1114,6 +1150,7 @@ pub const SlabPool = struct {
             const victim_idx = if (best_huge_class != null) best_huge_idx else best_any_idx;
             const ent = self.buckets[cidx].swapRemove(victim_idx);
             self.live_pooled_bytes -= ent.capacity;
+            mem_diag.notePoolEvicted(@intCast(cidx), ent.capacity, self.live_pooled_bytes, false);
             if (self.shouldRegisterResidency(ent.buf.len)) {
                 self.queue.evictBufferResident(ent.buf.raw);
                 evicted_residency = true;
