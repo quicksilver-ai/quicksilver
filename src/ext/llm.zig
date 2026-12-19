@@ -39,22 +39,38 @@ fn getLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!
     return cache.getOrCompileBundle(dev, bundle);
 }
 
-fn getGroupLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+fn resolveGroupMathMode(kind: device.BackendKind, declared: kg_llm.UnitMathMode) types.MathMode {
+    return switch (declared) {
+        .precise => .precise,
+        // `MathMode.mlx_safe` is Metal-only (`MTLMathModeSafe` + `QS_FP_CONTRACT_ON=1`); non-Metal uses `.precise`.
+        .mlx_safe => if (kind == .metal) .mlx_safe else .precise,
+    };
+}
+
+pub fn groupLlmCoreBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_llm.CORE_MSL,
-        .math_mode = .precise,
+        .math_mode = resolveGroupMathMode(kind, kg_llm.CORE_MATH_MODE),
     };
+}
+
+fn getGroupLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const bundle = groupLlmCoreBundle(dev.vt.kind, fn_name_z);
     return cache.getOrCompileBundle(dev, bundle);
 }
 
-fn getGroupLlmTranscendentalPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn groupLlmTranscendentalBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_llm.TRANSCENDENTAL_MSL,
         .cuda_source = if (std.mem.eql(u8, fn_name_z, gate_up_entry)) @embedFile("../cuda/fused_gate_up.cu") else null,
-        .math_mode = .precise,
+        .math_mode = resolveGroupMathMode(kind, kg_llm.TRANSCENDENTAL_MATH_MODE),
     };
+}
+
+fn getGroupLlmTranscendentalPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const bundle = groupLlmTranscendentalBundle(dev.vt.kind, fn_name_z);
     return cache.getOrCompileBundle(dev, bundle);
 }
 

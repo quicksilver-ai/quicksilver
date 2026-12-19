@@ -29,6 +29,9 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
 
     try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, "metal::") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, "metal::") == null);
+    // `KernelBundle.math_mode` and `backends.tsv` are the sole owners of `QS_FP_CONTRACT_ON`.
+    try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, "define QS_FP_CONTRACT_ON") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, "define QS_FP_CONTRACT_ON") == null);
     for (kg_llm.CORE_ENTRIES) |entry| {
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, entry) != null);
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_MSL, entry) != null);
@@ -38,7 +41,7 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_MSL, entry) != null);
     }
 
-    // Verify `backends.tsv` declares both units and its backend union matches `quickpack.yaml` endpoints.
+    // Verify `backends.tsv` declares both units with explicit math modes and its backend union matches `quickpack.yaml` endpoints.
     var seen_core = false;
     var seen_trans = false;
     var u_metal = false;
@@ -49,13 +52,20 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
-        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse return error.MalformedBackendsManifest;
-        const rel = line[0..tab];
-        const bes = line[tab + 1 ..];
-        if (std.mem.eql(u8, rel, "kernels/qs_llm_core.qk.hpp")) seen_core = true;
+        const tab1 = std.mem.indexOfScalar(u8, line, '\t') orelse return error.MalformedBackendsManifest;
+        const rel = line[0..tab1];
+        const rest = line[tab1 + 1 ..];
+        const tab2 = std.mem.indexOfScalar(u8, rest, '\t') orelse return error.MalformedBackendsManifest;
+        const bes = rest[0..tab2];
+        const mm = rest[tab2 + 1 ..];
+        if (std.mem.eql(u8, rel, "kernels/qs_llm_core.qk.hpp")) {
+            seen_core = true;
+            try std.testing.expectEqualStrings("precise", mm);
+        }
         if (std.mem.eql(u8, rel, "kernels/qs_llm_transcendental.qk.hpp")) {
             seen_trans = true;
             try std.testing.expectEqualStrings("metal", bes);
+            try std.testing.expectEqualStrings("mlx_safe", mm);
         }
         var toks = std.mem.splitScalar(u8, bes, ',');
         while (toks.next()) |tok| {
@@ -64,10 +74,23 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
     }
     try std.testing.expect(seen_core);
     try std.testing.expect(seen_trans);
+    try std.testing.expectEqual(kg_llm.UnitMathMode.precise, kg_llm.CORE_MATH_MODE);
+    try std.testing.expectEqual(kg_llm.UnitMathMode.mlx_safe, kg_llm.TRANSCENDENTAL_MATH_MODE);
     try std.testing.expectEqual(u_metal, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - metal\n") != null);
     try std.testing.expectEqual(u_cuda, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - cuda\n") != null);
     try std.testing.expectEqual(u_hip, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - hip\n") != null);
     try std.testing.expectEqual(u_rdna4, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - rdna4\n") != null);
+
+    // Negative manifest checks: parser fails closed on malformed, unknown, duplicate, missing, or non-Metal mlx_safe rows.
+    try std.testing.expectError(error.MalformedManifest, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\n", "kernels/a.qk.hpp"));
+    try std.testing.expectError(error.MalformedManifest, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\tprecise\textra\n", "kernels/a.qk.hpp"));
+    try std.testing.expectError(error.UnknownMathMode, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\tfast\n", "kernels/a.qk.hpp"));
+    try std.testing.expectError(error.NonMetalMlxSafe, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal,cuda\tmlx_safe\n", "kernels/a.qk.hpp"));
+    try std.testing.expectError(
+        error.DuplicateManifestEntry,
+        kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\tprecise\nkernels/a.qk.hpp\tmetal\tprecise\n", "kernels/a.qk.hpp"),
+    );
+    try std.testing.expectError(error.MissingManifestEntry, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\tprecise\n", "kernels/b.qk.hpp"));
 }
 
 test "quickgroup-llm: host CPU reference greedyArgmax (bf16 & f32, tie-breaking, negatives, multi-batch)" {

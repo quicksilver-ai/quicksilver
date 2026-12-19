@@ -99,25 +99,50 @@ validate_backends_list() {
     return 0
 }
 
-# Single-owner per-group `.qk.hpp` backend declarations (`packages/groups/<group>/backends.tsv`).
-# Fail closed: any `.qk.hpp` with no declaration compiles on ALL backends (`metal,cuda,hip,rdna4_hsa`).
+validate_backends_tsv_row() {
+    local rel_path="$1"
+    local backends="$2"
+    local math_mode="$3"
+    local extra="$4"
+    if [ -n "${extra:-}" ] || [ -z "${backends:-}" ] || [ -z "${math_mode:-}" ]; then
+        echo "ERROR: malformed backends.tsv row (expected 3 tab-separated columns <rel_path><TAB><backends><TAB><math_mode>): ${rel_path}" >&2
+        return 1
+    fi
+    if ! validate_backends_list "$backends"; then
+        echo "ERROR: invalid backend token for ${rel_path}: '${backends}'" >&2
+        return 1
+    fi
+    case "$math_mode" in
+        precise|mlx_safe) ;;
+        *)
+            echo "ERROR: invalid math_mode for ${rel_path}: '${math_mode}' (expected precise|mlx_safe)" >&2
+            return 1
+            ;;
+    esac
+    if [ "$math_mode" = "mlx_safe" ] && [ "$backends" != "metal" ]; then
+        echo "ERROR: math_mode=mlx_safe for ${rel_path} is Metal-only (got backends='${backends}')" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Single-owner per-group `.qk.hpp` backend & math-mode declarations (`packages/groups/<group>/backends.tsv`).
+# Fail closed: any `.qk.hpp` with no declaration compiles on ALL backends in `precise` mode.
 DECL_QK_PATHS=()
 DECL_QK_BACKENDS=()
+DECL_QK_MATH_MODES=()
 while IFS= read -r btsv; do
     [ -n "$btsv" ] || continue
     bdir="$(dirname "$btsv")"
-    while IFS=$'\t' read -r rel_path backends extra; do
+    while IFS=$'\t' read -r rel_path backends math_mode extra; do
         case "$rel_path" in
             ""|\#*) continue ;;
         esac
-        if [ -n "${extra:-}" ] || [ -z "$backends" ]; then
-            echo "ERROR: malformed backends.tsv row in ${btsv}: ${rel_path}" >&2
+        if ! validate_backends_tsv_row "$rel_path" "${backends:-}" "${math_mode:-}" "${extra:-}"; then
+            echo "ERROR: failed to parse ${btsv}" >&2
             exit 1
         fi
-        if ! validate_backends_list "$backends"; then
-            echo "ERROR: invalid backend token in ${btsv} for ${rel_path}: '${backends}'" >&2
-            exit 1
-        fi
+        mm="$math_mode"
         full_qk="${bdir}/${rel_path}"
         if [ ! -f "$full_qk" ]; then
             echo "ERROR: ${btsv} declares missing .qk.hpp file: ${full_qk}" >&2
@@ -131,6 +156,7 @@ while IFS= read -r btsv; do
         done
         DECL_QK_PATHS+=("$full_qk")
         DECL_QK_BACKENDS+=("$backends")
+        DECL_QK_MATH_MODES+=("$mm")
     done < "$btsv"
 done < <(find "${ROOT_DIR}/packages/groups" -type f -name 'backends.tsv' | sort)
 
@@ -147,10 +173,44 @@ lookup_qk_backends() {
     printf '%s\n' "metal,cuda,hip,rdna4_hsa"
 }
 
+lookup_qk_math_mode() {
+    local target="$1"
+    local i
+    for i in "${!DECL_QK_PATHS[@]}"; do
+        if [ "${DECL_QK_PATHS[$i]}" = "$target" ]; then
+            printf '%s\n' "${DECL_QK_MATH_MODES[$i]}"
+            return 0
+        fi
+    done
+    # Fail closed: undeclared `.qk.hpp` compiles in strict `precise` mode.
+    printf '%s\n' "precise"
+}
+
 KERNEL_BACKENDS=()
+KERNEL_MATH_MODES=()
 for KSRC in "${KERNEL_SRCS[@]}"; do
     KERNEL_BACKENDS+=("$(lookup_qk_backends "$KSRC")")
+    KERNEL_MATH_MODES+=("$(lookup_qk_math_mode "$KSRC")")
 done
+
+# Single-owner FP contraction policy: `KernelBundle.math_mode` and `backends.tsv` own
+# `QS_FP_CONTRACT_ON`; kernel sources must never `#define QS_FP_CONTRACT_ON`.
+check_no_source_fp_contract_define() {
+    local f="$1"
+    if grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+QS_FP_CONTRACT_ON([^A-Za-z0-9_]|$)' "$f"; then
+        echo "[kg-aot] ERROR: forbidden '#define QS_FP_CONTRACT_ON' in kernel source ${f} (owned exclusively by math_mode / AOT manifest)" >&2
+        return 1
+    fi
+    return 0
+}
+
+for KSRC in "${KERNEL_SRCS[@]}"; do
+    check_no_source_fp_contract_define "$KSRC"
+done
+while IFS= read -r qkh_all; do
+    [ -n "$qkh_all" ] || continue
+    check_no_source_fp_contract_define "$qkh_all"
+done < <(find "${ROOT_DIR}/packages/groups" -type f -name '*.qkh.hpp' | sort)
 
 QKH_PATHS=()
 QKH_BACKENDS=()
@@ -210,6 +270,7 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
                     echo "ERROR: manifest.tsv lists missing unit file: ${full_unit}" >&2
                     exit 1
                 fi
+                check_no_source_fp_contract_define "$full_unit"
                 UNIT_PATHS+=("$full_unit")
                 UNIT_BACKENDS+=("$backends_col")
                 UNIT_MSTDS+=("$metal_std_col")
@@ -220,6 +281,7 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
                     echo "ERROR: manifest.tsv lists missing header file: ${full_hdr}" >&2
                     exit 1
                 fi
+                check_no_source_fp_contract_define "$full_hdr"
                 QKH_PATHS+=("$full_hdr")
                 QKH_BACKENDS+=("$backends_col")
                 QKH_MSTDS+=("$metal_std_col")
@@ -385,6 +447,39 @@ FAST_PRECISE_ERR_RE="QS_FAST_MATH is forbidden when QS_REQUIRE_PRECISE is set"
 METAL_PORTABLE_ERR_RE="use of undeclared identifier 'metal'|'metal' is not a class, namespace, or enumeration"
 DELETED_EXP_ERR_RE="call to deleted function 'qs_exp_f32'"
 
+BAD_FP_CONTRACT_DEFINE="${TMP_DIR}/bad_fp_contract_define.qk.hpp"
+cat > "$BAD_FP_CONTRACT_DEFINE" <<'EOF'
+#define QS_FP_CONTRACT_ON 1
+#include "qs_kernel.h"
+EOF
+if check_no_source_fp_contract_define "$BAD_FP_CONTRACT_DEFINE" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (forbidden #define QS_FP_CONTRACT_ON in source) unexpectedly passed!" >&2
+    exit 1
+fi
+echo "[kg-aot] negative fixture PASS: forbidden #define QS_FP_CONTRACT_ON in kernel source rejected"
+
+if validate_backends_tsv_row "kernels/a.qk.hpp" "metal" "" "" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (2-column backends.tsv row) unexpectedly passed!" >&2
+    exit 1
+fi
+if validate_backends_tsv_row "kernels/a.qk.hpp" "metal" "fast" "" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (invalid math_mode token) unexpectedly passed!" >&2
+    exit 1
+fi
+if validate_backends_tsv_row "kernels/a.qk.hpp" "metal,cuda" "mlx_safe" "" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (non-Metal mlx_safe) unexpectedly passed!" >&2
+    exit 1
+fi
+echo "[kg-aot] negative fixture PASS: malformed 2-column / invalid math_mode / non-Metal mlx_safe backends.tsv rows rejected"
+
+metal_mm_flags_for_mode() {
+    local mode="$1"
+    METAL_MM_FLAGS=(-fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1)
+    if [ "$mode" = "mlx_safe" ]; then
+        METAL_MM_FLAGS+=(-DQS_FP_CONTRACT_ON=1)
+    fi
+}
+
 if [ "$MODE" = "metal" ]; then
     FETCH_PINNED="${ROOT_DIR}/scripts/ci/fetch-pinned.sh"
     VERIFY_OUT="$(bash "$FETCH_PINNED" --verify metal-toolchain)"
@@ -398,6 +493,7 @@ if [ "$MODE" = "metal" ]; then
     for i in "${!KERNEL_SRCS[@]}"; do
         KSRC="${KERNEL_SRCS[$i]}"
         KBE="${KERNEL_BACKENDS[$i]}"
+        KMM="${KERNEL_MATH_MODES[$i]}"
         KDIR="$(dirname "$KSRC")"
         KTAG="k$((i + 1))_$(basename "$KSRC" .qk.hpp)"
         if ! backends_has "$KBE" metal; then
@@ -408,12 +504,35 @@ if [ "$MODE" = "metal" ]; then
         AIR_FILE="${TMP_DIR}/${KTAG}.air"
         LIB_FILE="${TMP_DIR}/${KTAG}.metallib"
         cp "$KSRC" "$MSL_FILE"
-        "$METAL_BIN" -std=metal3.2 -O2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 \
+        metal_mm_flags_for_mode "$KMM"
+        "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
             -I"$INC_DIR" -I"$KDIR" -c "$MSL_FILE" -o "$AIR_FILE"
         "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
         test -s "$LIB_FILE"
+        # Prove the declared math_mode actually reached the Metal compile for this unit:
+        # `mlx_safe` must define `QS_FP_CONTRACT_ON == 1`; `precise` must leave it undefined.
+        MM_PROBE_FILE="${TMP_DIR}/${KTAG}_mm_probe.metal"
+        if [ "$KMM" = "mlx_safe" ]; then
+            cat > "$MM_PROBE_FILE" <<'EOF'
+#include "qs_kernel.h"
+#if !defined(QS_FP_CONTRACT_ON) || (QS_FP_CONTRACT_ON != 1)
+#error "mlx_safe AOT compile must pass -DQS_FP_CONTRACT_ON=1"
+#endif
+QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
+EOF
+        else
+            cat > "$MM_PROBE_FILE" <<'EOF'
+#include "qs_kernel.h"
+#if defined(QS_FP_CONTRACT_ON)
+#error "precise AOT compile must not define QS_FP_CONTRACT_ON"
+#endif
+QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
+EOF
+        fi
+        "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
+            -I"$INC_DIR" -I"$KDIR" -c "$MM_PROBE_FILE" -o "${TMP_DIR}/${KTAG}_mm_probe.air"
         METAL_QK_COUNT=$((METAL_QK_COUNT + 1))
-        echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=unknown"
+        echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=${KMM} (verified)"
     done
 
     METAL_QKH_COUNT=0
