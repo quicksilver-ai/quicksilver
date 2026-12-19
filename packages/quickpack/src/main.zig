@@ -49,7 +49,8 @@ const USAGE =
     \\      https://host/file.tar.gz[//subdir][#sha256=...]
     \\                                           Direct URL asset or archive subdir
     \\      ../local-pkg | /absolute/path | file:///path | path:../local-pkg[//subdir]          Local directory or monorepo subdir package
-    \\  qpk remove <name>                        Remove dependency from quickpack.yaml
+    \\  qpk remove <name> [--endpoint <ep>] [--device <dev>] [--recipe <file>...]
+    \\                                           Remove dependency from quickpack.yaml
     \\  qpk approve <name> [--endpoint <ep>] [--recipe <path>]   Grant a local permit for these exact build inputs
     \\  qpk lock [--endpoint <ep>] [--device <dev>] [--recipe <file>...]
     \\                                           Resolve manifest branches, tags & SemVer ranges once into immutable commit SHAs + digests in quickpack.lock
@@ -448,11 +449,49 @@ fn saveAndInstall(
 }
 
 fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !void {
-    if (args.len == 0) return error.InvalidArgs;
+    var target_name: ?[]const u8 = null;
+    var explicit_ep: ?[]const u8 = null;
+    var explicit_dev: ?[]const u8 = null;
+    var cli_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer cli_recipes.deinit(allocator);
+
+    var ai: usize = 0;
+    while (ai < args.len) : (ai += 1) {
+        const arg = args[ai];
+        if (std.mem.eql(u8, arg, "--recipe")) {
+            if (ai + 1 >= args.len) return error.InvalidArgs;
+            ai += 1;
+            try cli_recipes.append(allocator, args[ai]);
+        } else if (std.mem.startsWith(u8, arg, "--recipe=")) {
+            try cli_recipes.append(allocator, arg["--recipe=".len..]);
+        } else if (std.mem.eql(u8, arg, "--device")) {
+            if (ai + 1 >= args.len) return error.InvalidArgs;
+            ai += 1;
+            explicit_dev = args[ai];
+        } else if (std.mem.startsWith(u8, arg, "--device=")) {
+            explicit_dev = arg["--device=".len..];
+        } else if (std.mem.eql(u8, arg, "--endpoint")) {
+            if (ai + 1 >= args.len) return error.InvalidArgs;
+            ai += 1;
+            explicit_ep = args[ai];
+        } else if (std.mem.startsWith(u8, arg, "--endpoint=")) {
+            explicit_ep = arg["--endpoint=".len..];
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            std.debug.print("qpk remove: unknown option '{s}'\n", .{arg});
+            return error.InvalidArgs;
+        } else if (target_name == null) {
+            target_name = arg;
+        } else {
+            std.debug.print("qpk remove: unexpected extra argument '{s}'\n", .{arg});
+            return error.InvalidArgs;
+        }
+    }
+    const dep_name = target_name orelse return error.InvalidArgs;
+
     var m = try readManifest(allocator, io);
     defer m.deinit();
-    if (!m.removeDep(args[0])) {
-        std.debug.print("qpk: dependency '{s}' not found\n", .{args[0]});
+    if (!m.removeDep(dep_name)) {
+        std.debug.print("qpk: dependency '{s}' not found\n", .{dep_name});
         return error.NotFound;
     }
     const resolution = @import("resolution.zig");
@@ -464,18 +503,18 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.E
     defer allocator.free(before);
     try writeManifest(allocator, io, &m);
     errdefer cwd.writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = before }) catch {};
-    if (lock.findEntry(args[0]) != null) {
-        var rc = try collectAndApplyRecipes(allocator, io, env, &m, &.{}, null, null);
+    if (lock.findEntry(dep_name) != null) {
+        var rc = try collectAndApplyRecipes(allocator, io, env, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
-        const inputs = try resolution.prepare(&m, env.get("QPK_RECIPES") orelse "", &.{});
+        const inputs = try resolution.prepare(&m, env.get("QPK_RECIPES") orelse "", cli_recipes.items);
         _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
-            .remove_root = args[0],
+            .remove_root = dep_name,
             .device = rc.probe.device,
             .expected_epoch = observed_epoch,
             .recipe_digest = inputs,
         });
     }
-    std.debug.print("qpk: removed '{s}' from {s}\n", .{ args[0], manifest.MANIFEST_FILE });
+    std.debug.print("qpk: removed '{s}' from {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
 }
 
 const InstallMode = enum {

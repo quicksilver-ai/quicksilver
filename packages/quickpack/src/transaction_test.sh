@@ -263,3 +263,62 @@ mkdir -p "$init_dir"
     test -L quickpack.yaml
     test "$(cat external.yaml)" = keep-target
 )
+
+# qpk remove must parse --endpoint/--device/--recipe, refuse unknown flags and extra
+# positionals, and preserve a valid resolution fingerprint (#438).
+rm_dir="$work/remove-flags"
+mkdir -p "$rm_dir/pc" "$rm_dir/pd" "$rm_dir/profiles" "$rm_dir/recipes"
+(
+    cd "$rm_dir"
+    printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > pc/LICENSE
+    printf 'pc\n' > pc/data.txt
+    printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > pd/LICENSE
+    printf 'pd\n' > pd/data.txt
+    cat > profiles/dev-a.yaml <<'YAML'
+schema_version: 1
+device_id: dev-a
+vendor: apple
+endpoints: [cpu]
+YAML
+    cat > recipes/r1.yaml <<'YAML'
+schema: 1
+recipe:
+  name: r1
+  version: 1
+target:
+  endpoint: cpu
+env:
+  R1_FLAG: "1"
+YAML
+    cat > quickpack.yaml <<'YAML'
+package:
+  name: recapp
+  version: 0.1.0
+libs:
+  pc:
+    source: path
+    path: pc
+  pd:
+    source: path
+    path: pd
+YAML
+    "$qpk" install --no-build --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
+    grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock
+    cp quickpack.yaml before.yaml
+    cp quickpack.lock before.lock
+
+    if "$qpk" remove pd --bogus >rm.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' rm.log
+    cmp before.yaml quickpack.yaml
+    cmp before.lock quickpack.lock
+
+    if "$qpk" remove pd extra >rm.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' rm.log
+    cmp before.yaml quickpack.yaml
+    cmp before.lock quickpack.lock
+
+    "$qpk" remove pd --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
+    grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock
+    "$qpk" verify --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
+    "$qpk" install --frozen --no-build --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
+)
