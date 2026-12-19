@@ -1876,6 +1876,7 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/rope_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/drf04_hooks.qkh.hpp"));
@@ -1949,6 +1950,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_gemm_i8_b256f_bf16_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_bf16_gemm_nt_bf16_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_bf16_gemm_q4_g64_bf16_metal.metal"));
+    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_int8_gemm_hint4l_g16_bf16_metal.metal"));
     _ = run_kg_fusion_zo.addOutputFileArg("zero_overhead.ok");
 
     const kg_fusion_cpp_mod = b.createModule(.{
@@ -2226,6 +2228,9 @@ pub fn build(b: *std.Build) void {
     });
     kg_nax_int8_mod.addAnonymousImport("nax_int8_k_fold_hooks.qkh.hpp", .{
         .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"),
+    });
+    kg_nax_int8_mod.addAnonymousImport("nax_int8_hint_loaders.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp"),
     });
     kg_nax_int8_mod.addAnonymousImport("nax_int8_epilogues.qkh.hpp", .{
         .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp"),
