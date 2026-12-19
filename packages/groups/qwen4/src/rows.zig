@@ -983,16 +983,7 @@ pub fn Rows(comptime Runner: type) type {
                             }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            if (comptime owner == .fused_dag) {
-                                try h.submitOne(p.q, p, encB);
-                            } else {
-                                try h.candidateStubSubmit("MOE-19", p, struct {
-                                    fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                    const P = @TypeOf(p.*);
-                                }.go);
-                            }
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn check(p: *@This()) h.BitCmp { return h.compareTensorsBitExact(p.oa, p.ob); }
                     };
                     var c: Ctx = .{ .alloc = allocator, .q = &qctx, .w = w.tensor, .ms = ms.tensor, .oa = oa, .ob = ob, .e = sh.e, .n = sh.n, .k = sh.k };
@@ -1355,16 +1346,7 @@ pub fn Rows(comptime Runner: type) type {
                         }
                     }
                     fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                    fn runB(p: *@This()) anyerror!void {
-                        if (comptime q2_owner == .fused_dag) {
-                            try h.submitOne(p.q, p, encB);
-                        } else {
-                            try h.candidateStubSubmit("HEAD-04/q2", p, struct {
-                                fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                const P = @TypeOf(p.*);
-                            }.go);
-                        }
-                    }
+                    fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                     fn check(p: *@This()) h.BitCmp {
                         return h.mergeCmp(h.compareTensorsBitExact(p.qa, p.qb), h.mergeCmp(h.compareTensorsBitExact(p.sa, p.sb), h.compareTensorsBitExact(p.ba, p.bb)));
                     }
@@ -1409,16 +1391,7 @@ pub fn Rows(comptime Runner: type) type {
                         }
                     }
                     fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                    fn runB(p: *@This()) anyerror!void {
-                        if (comptime q4_owner == .fused_dag) {
-                            try h.submitOne(p.q, p, encB);
-                        } else {
-                            try h.candidateStubSubmit("HEAD-04/q4", p, struct {
-                                fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                const P = @TypeOf(p.*);
-                            }.go);
-                        }
-                    }
+                    fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                     fn check(p: *@This()) h.BitCmp {
                         return h.mergeCmp(h.compareTensorsBitExact(p.qa, p.qb), h.compareTensorsBitExact(p.sa, p.sb));
                     }
@@ -1523,16 +1496,7 @@ pub fn Rows(comptime Runner: type) type {
                             }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            if (comptime owner == .fused_dag) {
-                                try h.submitOne(p.q, p, encB);
-                            } else {
-                                try h.candidateStubSubmit("KIT-02", p, struct {
-                                    fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                    const P = @TypeOf(p.*);
-                                }.go);
-                            }
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn cmpView(a: h.OwnedTensor, b: h.OwnedTensor, valid_len: i32) h.BitCmp {
                             const ab = a.bytes();
                             const bb = b.bytes();
@@ -1636,16 +1600,7 @@ pub fn Rows(comptime Runner: type) type {
                             }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            if (comptime owner == .fused_dag) {
-                                try h.submitOne(p.q, p, encB);
-                            } else {
-                                try h.candidateStubSubmit("SMP-05", p, struct {
-                                    fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                    const P = @TypeOf(p.*);
-                                }.go);
-                            }
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn check(p: *@This()) h.BitCmp {
                             return h.mergeCmp(h.compareTensorsBitExact(p.va, p.vb), h.compareTensorsBitExact(p.ia, p.ib));
                         }
@@ -1770,16 +1725,7 @@ pub fn Rows(comptime Runner: type) type {
                             }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            if (comptime owner == .fused_dag) {
-                                try h.submitOne(p.q, p, encB);
-                            } else {
-                                try h.candidateStubSubmit("SMP-06", p, struct {
-                                    fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                    const P = @TypeOf(p.*);
-                                }.go);
-                            }
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn check(p: *@This()) h.BitCmp {
                             return h.mergeCmp(h.compareTensorsBitExact(p.ia, p.ib), h.mergeCmp(h.compareTensorsBitExact(p.pa, p.pb), h.compareTensorsBitExact(p.aa, p.ab)));
                         }
@@ -1867,16 +1813,7 @@ pub fn Rows(comptime Runner: type) type {
                             }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
-                        fn runB(p: *@This()) anyerror!void {
-                            if (comptime owner == .fused_dag) {
-                                try h.submitOne(p.q, p, encB);
-                            } else {
-                                try h.candidateStubSubmit("SMP-07", p, struct {
-                                    fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
-                                    const P = @TypeOf(p.*);
-                                }.go);
-                            }
-                        }
+                        fn runB(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encB); }
                         fn check(p: *@This()) h.BitCmp { return h.compareTensorsBitExact(p.oa, p.ob); }
                     };
                     var c: Ctx = .{

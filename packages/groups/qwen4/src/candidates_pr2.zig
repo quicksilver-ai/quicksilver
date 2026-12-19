@@ -36,8 +36,8 @@ pub const FUS2_PR2_OWNERSHIP = [_]Fus2Pr2OwnershipEntry{
     .{ .row = "KIT-02", .shape_tag = "T1", .owner = .fused_dag },
     .{ .row = "KIT-02", .shape_tag = "T8", .owner = .fused_dag },
     .{ .row = "KIT-02", .shape_tag = "T16", .owner = .fused_dag },
-    // SMP-05 (4 shapes)
-    .{ .row = "SMP-05", .shape_tag = "bf16_W1_M0", .owner = .fused_dag },
+    // SMP-05 (4 shapes; bf16_W1_M0 stays bespoke after 3-run A B B A median 0.9883 on wide)
+    .{ .row = "SMP-05", .shape_tag = "bf16_W1_M0", .owner = .bespoke },
     .{ .row = "SMP-05", .shape_tag = "bf16_W8_M1", .owner = .fused_dag },
     .{ .row = "SMP-05", .shape_tag = "f32_W1_M0", .owner = .fused_dag },
     .{ .row = "SMP-05", .shape_tag = "f32_W8_M1", .owner = .fused_dag },
@@ -429,5 +429,7 @@ test "qwen4_fus_unit: FUS2_PR2_OWNERSHIP partitions all 16 served shapes cleanly
             .bespoke => bespoke += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 16), fused + bespoke);
+    try std.testing.expectEqual(@as(usize, 15), fused);
+    try std.testing.expectEqual(@as(usize, 1), bespoke);
+    try std.testing.expectEqual(KernelOwner.bespoke, fus2Pr2Owner("SMP-05", "bf16_W1_M0"));
 }
