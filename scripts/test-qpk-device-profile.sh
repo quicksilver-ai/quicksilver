@@ -514,6 +514,68 @@ p = subprocess.run(
 assert p.returncode != 0 and 'UnrepresentableScalar' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
 assert not os.path.exists(unrep_profile), 'unrepresentable declare must not create output file'
 
+# #366: `quickdevice init` defaults to ~/.quickdevice/device.yaml (accepted by probeHost/check),
+# `--out ./quickdevice.yaml` writes a narrowing-only template accepted by probeHost (with a note
+# pointing to ~/.quickdevice), and `--out <other>` writes a standalone profile anywhere.
+init_dir = os.path.join(rt_dir, 'init-366')
+init_home = os.path.join(rt_dir, 'home-366')
+os.makedirs(init_dir, exist_ok=True)
+os.makedirs(init_home, exist_ok=True)
+init_env = dict(clean_env)
+init_env['HOME'] = init_home
+
+p = subprocess.run(
+    [qd_bin, 'init', '--no-metal'],
+    cwd=init_dir, env=init_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+default_user_file = os.path.join(init_home, '.quickdevice', 'device.yaml')
+assert os.path.isfile(default_user_file), f'expected default init at {default_user_file}'
+assert not os.path.exists(os.path.join(init_dir, 'quickdevice.yaml')), 'default init must not write ./quickdevice.yaml'
+
+p = subprocess.run(
+    [qd_bin, 'probe', '--no-metal', '--json'],
+    cwd=init_dir, env=init_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+probed_after_default = json.loads(p.stdout)
+assert probed_after_default['device_id'], probed_after_default
+
+# `--out ./quickdevice.yaml` writes a narrowing-only template accepted by probeHost/check
+# with a note pointing to ~/.quickdevice.
+p = subprocess.run(
+    [qd_bin, 'init', '--out', './quickdevice.yaml', '--no-metal'],
+    cwd=init_dir, env=init_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+proj_file = os.path.join(init_dir, 'quickdevice.yaml')
+assert os.path.isfile(proj_file), 'expected ./quickdevice.yaml'
+with open(proj_file, 'r') as fh:
+    proj_text = fh.read()
+assert '~/.quickdevice' in proj_text, proj_text
+
+p = subprocess.run(
+    [qd_bin, 'probe', '--no-metal', '--json'],
+    cwd=init_dir, env=init_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+# Explicit `--out <other>` still writes a full standalone profile anywhere.
+standalone_out = os.path.join(init_dir, 'standalone.yaml')
+p = subprocess.run(
+    [qd_bin, 'init', '--out', standalone_out, '--no-metal'],
+    cwd=init_dir, env=init_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+with open(standalone_out, 'r') as fh:
+    standalone_text = fh.read()
+assert 'device_id:' in standalone_text and 'vendor:' in standalone_text, standalone_text
+p = subprocess.run(
+    [qd_bin, 'show', '--file', standalone_out, '--json'],
+    cwd=init_dir, env=init_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
 print('qpk/quickdevice parity checks passed')
 PY
 echo 'qpk device profile checks passed'

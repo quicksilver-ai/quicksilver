@@ -28,6 +28,7 @@ pub const parseOverlayYaml = yaml.parseOverlayYaml;
 pub const mergeDeclared = yaml.mergeDeclared;
 pub const mergeDeclaredYaml = yaml.mergeDeclaredYaml;
 pub const serializeYaml = yaml.serializeYaml;
+pub const serializeProjectOverlayTemplate = yaml.serializeProjectOverlayTemplate;
 pub const toJson = yaml.toJson;
 
 pub const ProbeOptions = probe.ProbeOptions;

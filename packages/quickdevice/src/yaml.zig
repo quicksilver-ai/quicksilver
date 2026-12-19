@@ -529,6 +529,28 @@ pub fn serializeYaml(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     return aw.toOwnedSlice();
 }
 
+/// Narrowing-only `./quickdevice.yaml` project overlay template (accepted by `probeHost`
+/// under `.project` origin without tripping `UntrustedOverlayElevation`), with a one-line
+/// pointer to `~/.quickdevice/device.yaml` for full host declarations.
+pub fn serializeProjectOverlayTemplate(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+
+    try w.writeAll("# Project device overlay (narrowing only; for full host declarations use ~/.quickdevice/device.yaml)\n");
+    try w.print("schema_version: {d}\n", .{p.schema_version});
+    if (p.name.len > 0) {
+        try w.writeAll("name: ");
+        try qsyaml.writeScalar(w, p.name);
+        try w.writeByte('\n');
+    }
+    try w.writeAll("# remove_features: []\n");
+    try w.writeAll("# remove_endpoints: []\n");
+    try w.writeAll("overrides: {}\n");
+
+    return aw.toOwnedSlice();
+}
+
 // ── JSON Emitter ─────────────────────────────────────────────────────────────
 
 fn appendFmt(out: *std.ArrayListUnmanaged(u8), allocator: Allocator, comptime fmt: []const u8, args: anytype) !void {

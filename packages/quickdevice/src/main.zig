@@ -2,7 +2,7 @@
 //!
 //! Subcommands:
 //!   quickdevice probe   [--json|--yaml] [--no-overlay] [--no-metal]
-//!   quickdevice init    [--out quickdevice.yaml] [--force] [--no-metal]
+//!   quickdevice init    [--out <path>] [--force] [--no-metal]
 //!   quickdevice show    [--file <path>] [--json|--yaml] [--no-metal]
 //!   quickdevice check   --recipe <file>... [--file <device.yaml>] [--endpoint <ep>] [--json] [--no-metal]
 //!   quickdevice declare [--file quickdevice.yaml] [--tag <t>]... [--feature <f>]...
@@ -23,7 +23,7 @@ const USAGE =
     \\  quickdevice probe   [--json|--yaml] [--no-overlay] [--no-metal]
     \\                      Probe local hardware (with optional ~/.quickdevice/device.yaml & ./quickdevice.yaml overlays)
     \\  quickdevice init    [--out <path>] [--force] [--no-metal]
-    \\                      Probe hardware and write a quickdevice.yaml profile (default: quickdevice.yaml)
+    \\                      Probe hardware and write ~/.quickdevice/device.yaml (default), a narrowing ./quickdevice.yaml template, or a standalone profile at --out <path>
     \\  quickdevice show    [--file <path>] [--json|--yaml] [--no-metal]
     \\                      Display the active device profile (from --file or probed + declared overlays)
     \\  quickdevice check   --recipe <file>... [--file <device.yaml>] [--endpoint <ep>] [--json] [--no-metal]
@@ -94,10 +94,22 @@ fn cmdProbe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     try emitProfile(allocator, io, &prof, fmt);
 }
 
+fn isProjectOverlayOutPath(io: std.Io, out_path: []const u8) bool {
+    if (std.mem.eql(u8, out_path, "quickdevice.yaml") or std.mem.eql(u8, out_path, "./quickdevice.yaml")) {
+        return true;
+    }
+    const base = std.fs.path.basename(out_path);
+    if (!std.mem.eql(u8, base, "quickdevice.yaml")) return false;
+    const raw_dir = std.fs.path.dirname(out_path) orelse ".";
+    var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const cwd_len = std.Io.Dir.cwd().realPathFile(io, ".", &cwd_buf) catch return false;
+    var dir_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const dir_len = std.Io.Dir.cwd().realPathFile(io, raw_dir, &dir_buf) catch return false;
+    return std.mem.eql(u8, cwd_buf[0..cwd_len], dir_buf[0..dir_len]);
+}
+
 fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    _ = io;
-    var out_path: []const u8 = "quickdevice.yaml";
-    var out_explicit = false;
+    var out_opt: ?[]const u8 = null;
     var force = false;
     var query_metal = true;
 
@@ -106,8 +118,7 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--out") and i + 1 < args.len) {
             i += 1;
-            out_path = args[i];
-            out_explicit = true;
+            out_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--force") or std.mem.eql(u8, arg, "-f")) {
             force = true;
         } else if (std.mem.eql(u8, arg, "--no-metal")) {
@@ -118,11 +129,28 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         }
     }
 
+    const default_user_path: ?[]u8 = if (out_opt == null) blk_home: {
+        const home_c = std.c.getenv("HOME") orelse {
+            std.debug.print("quickdevice init: HOME is not set (pass --out <path>)\n", .{});
+            std.process.exit(1);
+        };
+        const home = std.mem.span(home_c);
+        if (home.len == 0) {
+            std.debug.print("quickdevice init: HOME is empty (pass --out <path>)\n", .{});
+            std.process.exit(1);
+        }
+        break :blk_home try std.fmt.allocPrint(allocator, "{s}/.quickdevice/device.yaml", .{home});
+    } else null;
+    defer if (default_user_path) |p| allocator.free(p);
+
+    const out_path: []const u8 = out_opt orelse default_user_path.?;
+    const is_project_overlay = out_opt != null and isProjectOverlayOutPath(io, out_path);
+
     if (!force) {
-        const exists_res = if (out_explicit)
-            fsopen.statFollow(allocator, fsopen.CWD, out_path)
+        const exists_res = if (is_project_overlay)
+            fsopen.statNoFollow(allocator, fsopen.CWD, out_path)
         else
-            fsopen.statNoFollow(allocator, fsopen.CWD, out_path);
+            fsopen.statFollow(allocator, fsopen.CWD, out_path);
         if (exists_res) |_| {
             std.debug.print("quickdevice init: '{s}' already exists (pass --force to overwrite)\n", .{out_path});
             std.process.exit(1);
@@ -141,13 +169,18 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     });
     defer prof.deinit(allocator);
 
-    const rendered = try qd.serializeYaml(allocator, &prof);
+    const rendered = if (is_project_overlay)
+        try qd.serializeProjectOverlayTemplate(allocator, &prof)
+    else
+        try qd.serializeYaml(allocator, &prof);
     defer allocator.free(rendered);
 
-    if (out_explicit) {
-        try fsopen.replaceFile(allocator, fsopen.CWD, out_path, rendered, .{ .source = .typed, .max_bytes = 0 });
-    } else {
+    if (out_opt == null) {
+        try fsopen.replaceFile(allocator, fsopen.CWD, out_path, rendered, .{ .source = .home_config, .max_bytes = 0 });
+    } else if (is_project_overlay) {
         try fsopen.replaceFile(allocator, fsopen.CWD, out_path, rendered, .{ .source = .project, .max_bytes = 0 });
+    } else {
+        try fsopen.replaceFile(allocator, fsopen.CWD, out_path, rendered, .{ .source = .typed, .max_bytes = 0 });
     }
     std.debug.print("quickdevice: wrote '{s}' ({s}, {s})\n", .{ out_path, prof.device_id, prof.chip });
 }

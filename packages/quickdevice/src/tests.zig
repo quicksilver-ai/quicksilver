@@ -3311,3 +3311,31 @@ test "YAML PR 2 (#617 F1): refuse device: wrapper with siblings and unread map/l
     try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "schema_version: 1\nextra_list: [a, b]\n"));
     try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "device:\n  device:\n    name: nested\n"));
 }
+
+test "quickdevice #366: full profile works as .user overlay, project template works as .project overlay" {
+    const a = testing.allocator;
+    var probed = try qd.probeHost(a, .{ .query_metal = false, .load_overlays = false });
+    defer probed.deinit(a);
+
+    // Full serialized profile is accepted as .user overlay (~/.quickdevice/device.yaml),
+    // and rejected as .project overlay (./quickdevice.yaml).
+    const full_yaml = try qd.serializeYaml(a, &probed);
+    defer a.free(full_yaml);
+    var full_ov = try qd.parseOverlayYaml(a, full_yaml);
+    defer full_ov.deinit(a);
+
+    var merged_user = try qd.yaml.mergeFrom(a, &probed, &full_ov, .user);
+    defer merged_user.deinit(a);
+    try testing.expectEqualStrings(probed.device_id, merged_user.device_id);
+    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &full_ov, .project));
+
+    // Narrowing project overlay template is accepted as .project overlay and points to ~/.quickdevice.
+    const proj_yaml = try qd.serializeProjectOverlayTemplate(a, &probed);
+    defer a.free(proj_yaml);
+    try testing.expect(std.mem.indexOf(u8, proj_yaml, "~/.quickdevice/device.yaml") != null);
+    var proj_ov = try qd.parseOverlayYaml(a, proj_yaml);
+    defer proj_ov.deinit(a);
+    var merged_proj = try qd.yaml.mergeFrom(a, &probed, &proj_ov, .project);
+    defer merged_proj.deinit(a);
+    try testing.expectEqualStrings(probed.device_id, merged_proj.device_id);
+}
