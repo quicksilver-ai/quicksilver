@@ -2443,6 +2443,7 @@ pub fn build(b: *std.Build) void {
             .desc = "Build the standalone AMD ROCm/HIP backend extension (libquickhip)",
         },
     };
+    var quickmetal_install_step: ?*std.Build.Step = null;
     for (backend_specs) |spec| {
         const bmod = b.createModule(.{
             .root_source_file = b.path(spec.src),
@@ -2460,5 +2461,34 @@ pub fn build(b: *std.Build) void {
         const bstep = b.step(spec.cli, spec.desc);
         bstep.dependOn(&binstall.step);
         backends_step.dependOn(&binstall.step);
+        if (std.mem.eql(u8, spec.cli, "quickmetal")) {
+            quickmetal_install_step = &binstall.step;
+        }
     }
+
+    // PG-V3 T8 (#531): isolated live Metal GPU test that discovers & loads the freshly-built
+    // `libquickmetal.dylib` via `QUICKSILVER_BACKEND_PATH`.
+    const metal_plugin_e2e_mod = b.createModule(.{
+        .root_source_file = b.path("src/metal_plugin_e2e_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
+    const metal_plugin_e2e_tests = b.addTest(.{
+        .name = "metal-plugin-e2e-test",
+        .root_module = metal_plugin_e2e_mod,
+    });
+    const run_metal_plugin_e2e = b.addRunArtifact(metal_plugin_e2e_tests);
+    run_metal_plugin_e2e.has_side_effects = true;
+    if (quickmetal_install_step) |qms| {
+        run_metal_plugin_e2e.step.dependOn(qms);
+    }
+    run_metal_plugin_e2e.setEnvironmentVariable("QUICKSILVER_BACKEND_PATH", "zig-out/lib");
+    b.step("metal-plugin-gpu-test", "Run live Metal GPU E2E test against dynamically loaded libquickmetal plugin (PG-V3 T8)").dependOn(&run_metal_plugin_e2e.step);
+    const metal_plugin_build = b.step("metal-plugin-gpu-test-build", "Build live Metal GPU E2E test and libquickmetal plugin without running (PG-V3 T8)");
+    if (quickmetal_install_step) |qms| {
+        metal_plugin_build.dependOn(qms);
+    }
+    metal_plugin_build.dependOn(&b.addInstallArtifact(metal_plugin_e2e_tests, .{}).step);
 }

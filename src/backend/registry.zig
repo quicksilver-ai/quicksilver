@@ -428,13 +428,13 @@ fn pluginIdentity(c_vt_opt: ?*const QsBackendVTable) struct {
 }
 
 /// Single owner of which backend kinds are refused from dynamic plugin loading and why.
-/// Lifting the refusal when the versioned backend plugin vtable lands is a one-line change here.
-pub fn isRefusedPluginKind(kind: BackendKind) bool {
-    return kind == .metal;
+/// Metal backend plugins are accepted under the versioned ABI-2 vtable (PG-V3).
+pub fn isRefusedPluginKind(_: BackendKind) bool {
+    return false;
 }
 
 pub const REFUSED_PLUGIN_REASON =
-    "Metal backend plugins are refused until the versioned vtable lands; remove the plugin to use the built-in Metal backend";
+    "backend plugin kind is refused by host policy; remove the plugin to use the built-in backend";
 
 fn formatRefusedPluginDiag(
     out: *[MAX_DISCOVERY_DIAG_BYTES]u8,
@@ -1173,11 +1173,8 @@ pub fn inferBackendKindFromPath(path: []const u8) ?BackendKind {
 /// Dynamically load a backend extension shared library (`.dylib` / `.so`) exporting
 /// `qs_backend_plugin_init` and register its `QsBackendVTable` into the active registry.
 ///
-/// A library with a Metal plugin filename (`libquickmetal.dylib` / `libquickmetal.so`)
-/// is refused with `Error.PluginRefused` before it is loaded; any other library that
-/// reports `.metal` kind is refused with `Error.PluginRefused` after
-/// `qs_backend_plugin_init` returns and is never registered. CUDA, HIP, and RDNA4
-/// plugins remain unaffected.
+/// Validates ABI version, `struct_size`, backend kind, and every mandatory `SLOT_MAP` entry
+/// for the plugin's kind (including all-or-none residency slots) before registering.
 pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     clearLastLoadDiag();
     fsopen.checkLoadable(std.heap.c_allocator, path_z, .{
@@ -1216,22 +1213,23 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     // the vtable pointer is non-null and `struct_size` covers the header's `kind` field.
     // Never `dlclose` after `qs_backend_plugin_init` has run (process-lifetime residency invariant).
     const kind_header_min_size: u32 = @offsetOf(QsBackendVTable, "kind") + @sizeOf(u8);
-    if (c_vt_opt) |c_vt| {
-        if (c_vt.struct_size >= kind_header_min_size) {
-            if (std.enums.fromInt(BackendKind, c_vt.kind)) |reported_kind| {
-                if (isRefusedPluginKind(reported_kind)) {
-                    const diag = formatRefusedPluginDiag(
-                        &tl_last_load_diag_buf,
-                        reported_kind,
-                        "after init",
-                        .{ .name = id.name, .version = id.version },
-                        path_z,
-                    );
-                    tl_last_load_diag_len = diag.len;
-                    tl_last_load_kind = reported_kind;
-                    return Error.PluginRefused;
-                }
-            }
+    const reported_kind: ?BackendKind = if (c_vt_opt) |c_vt|
+        (if (c_vt.struct_size >= kind_header_min_size) std.enums.fromInt(BackendKind, c_vt.kind) else null)
+    else
+        null;
+    const diag_kind = reported_kind orelse inferred_kind;
+    if (reported_kind) |rk| {
+        if (isRefusedPluginKind(rk)) {
+            const diag = formatRefusedPluginDiag(
+                &tl_last_load_diag_buf,
+                rk,
+                "after init",
+                .{ .name = id.name, .version = id.version },
+                path_z,
+            );
+            tl_last_load_diag_len = diag.len;
+            tl_last_load_kind = rk;
+            return Error.PluginRefused;
         }
     }
 
@@ -1242,8 +1240,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             "backend plugin init failed (PluginAbiMismatch, plugin={s} version={s} rc={d} plugin_abi={d} host_abi={d}; rebuild plugin or remove it): ",
             .{ id.name, id.version, init_rc, abi_ver, QS_BACKEND_ABI_VERSION },
         ) catch "backend plugin init failed (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
-        _ = std.c.dlclose(handle);
+        _ = setLastLoadDiag(diag_kind, prefix, path_z);
         return Error.PluginAbiMismatch;
     }
     if (abi_ver != QS_BACKEND_ABI_VERSION) {
@@ -1254,8 +1251,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             "backend plugin ABI mismatch (PluginAbiMismatch, plugin={s} version={s} plugin_abi={d} host_abi={d} plugin_size={d} host_size={d}; rebuild plugin or remove it): ",
             .{ id.name, id.version, abi_ver, QS_BACKEND_ABI_VERSION, plugin_size, host_size },
         ) catch "backend plugin ABI mismatch (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
-        _ = std.c.dlclose(handle);
+        _ = setLastLoadDiag(diag_kind, prefix, path_z);
         return Error.PluginAbiMismatch;
     }
     const c_vt = c_vt_opt orelse {
@@ -1265,8 +1261,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             "backend plugin returned null vtable (PluginAbiMismatch, plugin_abi={d} host_abi={d} host_size={d}; rebuild plugin or remove it): ",
             .{ abi_ver, QS_BACKEND_ABI_VERSION, host_size },
         ) catch "backend plugin returned null vtable (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
-        _ = std.c.dlclose(handle);
+        _ = setLastLoadDiag(diag_kind, prefix, path_z);
         return Error.PluginAbiMismatch;
     };
     var vdiag: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
@@ -1274,12 +1269,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         const vmsg = std.mem.sliceTo(&vdiag, 0);
         var pbuf: [MAX_DISCOVERY_DIAG_BYTES]u8 = undefined;
         const prefix = std.fmt.bufPrint(&pbuf, "{s}: ", .{vmsg}) catch "backend plugin validation failed (PluginAbiMismatch): ";
-        const diag_kind = if (c_vt.struct_size >= kind_header_min_size)
-            std.enums.fromInt(BackendKind, c_vt.kind) orelse inferred_kind
-        else
-            inferred_kind;
         _ = setLastLoadDiag(diag_kind, prefix, path_z);
-        // Never `dlclose` after `qs_backend_plugin_init` has run (process-lifetime residency invariant).
         return err;
     };
 

@@ -1306,7 +1306,7 @@ test "fsopen (C07, C08): loadBackendPlugin and scanBackendDir refuse bare/@ name
     try std.testing.expect(!wctx.rescued.load(.acquire));
 }
 
-test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/size mismatches carry rich diagnostics; getVTable fails loudly; CUDA unaffected" {
+test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI/bad-size Metal plugins fail loudly with PluginAbiMismatch; CUDA unaffected" {
     const allocator = std.testing.allocator;
     const reg = qs.BackendRegistry;
     reg.clearDiscoveryFailuresForTest();
@@ -1317,104 +1317,22 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer allocator.free(root);
 
-    // T0a + T0d: Metal plugin named `libquickmetal.{dylib,so}` with a C constructor that writes
-    // a marker file if dlopen ever executes. Both discovery and loadBackendPlugin MUST refuse it
-    // BEFORE dlopen so the constructor never runs, and getVTable / defaultVTable / Event.fromExternal
-    // MUST fail loudly (never returning a silent do-nothing vtable).
+    // Incomplete Metal plugin named `libquickmetal.{dylib,so}` (missing mandatory slots) MUST fail
+    // with `PluginAbiMismatch` naming the missing slot, and getVTable / defaultVTable /
+    // Event.fromExternal / WrapCache.init / plugin_registry MUST fail loudly (never silent fallback).
     {
-        try tmp.dir.createDirPath(std.testing.io, "pg0_metal_dir");
-        const scan_dir = try std.fmt.allocPrint(allocator, "{s}/pg0_metal_dir", .{root});
+        try tmp.dir.createDirPath(std.testing.io, "pg3_metal_dir");
+        const scan_dir = try std.fmt.allocPrint(allocator, "{s}/pg3_metal_dir", .{root});
         defer allocator.free(scan_dir);
-        const marker_path = try std.fmt.allocPrint(allocator, "{s}/pg0_metal_ctor_ran.flag", .{root});
-        defer allocator.free(marker_path);
 
-        const metal_ctor_src = try std.fmt.allocPrint(
-            allocator,
-            \\#include <stdio.h>
-            \\#include "quicksilver_backend.h"
-            \\__attribute__((constructor))
-            \\static void pg0_ctor(void) {{
-            \\    FILE* f = fopen("{s}", "wb");
-            \\    if (f) {{ fputs("RAN", f); fclose(f); }}
-            \\}}
-            \\static const char* dummy_err(void) {{ return ""; }}
-            \\static const QsBackendVTable g_vt = {{
-            \\    .struct_size = sizeof(QsBackendVTable),
-            \\    .kind = QS_BACKEND_METAL,
-            \\    .name = "quickmetal_pg0",
-            \\    .version = "0.1.0",
-            \\    .last_error = dummy_err,
-            \\}};
-            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {{
-            \\    *out_vt = &g_vt;
-            \\    *out_abi = QS_BACKEND_ABI_VERSION;
-            \\    return 0;
-            \\}}
-            \\
-        ,
-            .{marker_path},
-        );
-        defer allocator.free(metal_ctor_src);
-
-        const out_rel = try std.fmt.allocPrint(allocator, "pg0_metal_dir/libquickmetal{s}", .{dylibSuffix()});
-        defer allocator.free(out_rel);
-        const metal_path = try compileSharedCWithFilename(allocator, &tmp, root, "pg0_metal_ctor.c", out_rel, metal_ctor_src);
-        defer allocator.free(metal_path);
-
-        // Discovery refuses BEFORE dlopen with `PluginRefused` (distinct from `PluginAbiMismatch`).
-        try std.testing.expectEqual(@as(usize, 0), reg.scanBackendDirForTest(scan_dir));
-        try std.testing.expectEqual(@as(usize, 1), reg.discoveryFailureCount());
-        try std.testing.expect(reg.hasLoadFailure(.metal));
-        try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
-        const disc_diag = reg.lastDiscoveryError();
-        try std.testing.expect(std.mem.indexOf(u8, disc_diag, "before dlopen") != null);
-        try std.testing.expect(std.mem.indexOf(u8, disc_diag, "PluginRefused") != null);
-        try std.testing.expect(std.mem.indexOf(u8, disc_diag, "libquickmetal") != null);
-        try std.testing.expect(std.mem.indexOf(u8, disc_diag, "versioned vtable") != null);
-
-        // Explicit loadBackendPlugin also refuses BEFORE dlopen with `PluginRefused`.
-        try std.testing.expectError(qs.Error.PluginRefused, reg.loadBackendPlugin(metal_path));
-        try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "before dlopen") != null);
-        try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "libquickmetal") != null);
-
-        // Marker file must NOT exist — proves dlopen/constructor/init never ran.
-        const marker_exists = blk: {
-            const f = tmp.dir.openFile(std.testing.io, "pg0_metal_ctor_ran.flag", .{}) catch break :blk false;
-            f.close(std.testing.io);
-            break :blk true;
-        };
-        try std.testing.expect(!marker_exists);
-
-        // T0d: getVTable / defaultVTable / Event.fromExternal / WrapCache.init / plugin_registry fail loudly.
-        try std.testing.expectError(qs.Error.PluginRefused, qs.backend.getVTable(.metal));
-        try std.testing.expectError(qs.Error.PluginRefused, qs.backend.getVTableChecked(.metal));
-        if (@import("builtin").os.tag == .macos) {
-            try std.testing.expectError(qs.Error.PluginRefused, qs.backend.defaultVTable());
-            try std.testing.expectError(qs.Error.PluginRefused, qs.backend.defaultVTableChecked());
-            try std.testing.expectError(qs.Error.PluginRefused, qs.Event.fromExternal(0x1234));
-            try std.testing.expectError(qs.Error.PluginRefused, qs.buffer.WrapCache.init(allocator));
-            const pr = try ext.Registry.create(allocator);
-            defer {
-                pr.shutdown() catch {};
-                pr.deinit();
-            }
-            try std.testing.expectError(qs.Error.PluginRefused, pr.invokeTensors("pg0_probe_op", null, null, null, null, &.{}, &.{}, null));
-        }
-        reg.clearDiscoveryFailuresForTest();
-    }
-
-    // T0b: Metal plugin loaded via an arbitrary non-metal filename is refused with the SAME
-    // `PluginRefused` error (not `PluginAbiMismatch`), with diagnostic naming the plugin, its
-    // version, its path, and why Metal plugins are refused, and poisoning `.metal`.
-    {
-        const custom_metal_src =
+        const metal_incomplete_src =
             \\#include "quicksilver_backend.h"
             \\static const char* dummy_err(void) { return ""; }
             \\static const QsBackendVTable g_vt = {
             \\    .struct_size = sizeof(QsBackendVTable),
             \\    .kind = QS_BACKEND_METAL,
-            \\    .name = "custom_metal_pg0",
-            \\    .version = "0.9.9",
+            \\    .name = "quickmetal_incomplete",
+            \\    .version = "0.1.0",
             \\    .last_error = dummy_err,
             \\};
             \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
@@ -1423,22 +1341,44 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
             \\    return 0;
             \\}
         ;
-        const custom_path = try compileSharedC(allocator, &tmp, root, "custom_backend_opaque", custom_metal_src);
-        defer allocator.free(custom_path);
 
-        try std.testing.expectError(qs.Error.PluginRefused, reg.loadBackendPluginRecorded(custom_path));
+        const out_rel = try std.fmt.allocPrint(allocator, "pg3_metal_dir/libquickmetal{s}", .{dylibSuffix()});
+        defer allocator.free(out_rel);
+        const metal_path = try compileSharedCWithFilename(allocator, &tmp, root, "pg3_metal_incomplete.c", out_rel, metal_incomplete_src);
+        defer allocator.free(metal_path);
+
+        try std.testing.expectEqual(@as(usize, 0), reg.scanBackendDirForTest(scan_dir));
+        try std.testing.expectEqual(@as(usize, 1), reg.discoveryFailureCount());
         try std.testing.expect(reg.hasLoadFailure(.metal));
-        try std.testing.expectError(qs.Error.PluginRefused, qs.backend.getVTable(.metal));
-        const diag = reg.lastDiscoveryError();
-        try std.testing.expect(std.mem.indexOf(u8, diag, "PluginRefused") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "custom_metal_pg0") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "0.9.9") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "custom_backend_opaque") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "versioned vtable") != null);
-        reg.clearDiscoveryFailuresForTest();
+        try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.metal));
+        const disc_diag = reg.lastDiscoveryError();
+        try std.testing.expect(std.mem.indexOf(u8, disc_diag, "missing mandatory slot") != null);
+        try std.testing.expect(std.mem.indexOf(u8, disc_diag, "quickmetal_incomplete") != null);
 
-        // Metal-kind library at a non-Metal filename whose init_rc, ABI version, or struct_size
-        // is wrong MUST still return `PluginRefused` (never `PluginAbiMismatch`).
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(metal_path));
+        try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "missing mandatory slot") != null);
+
+        // Fail-closed check: getVTable / defaultVTable / Event.fromExternal / WrapCache.init / plugin_registry fail loudly.
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.backend.getVTable(.metal));
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.backend.getVTableChecked(.metal));
+        if (@import("builtin").os.tag == .macos) {
+            try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.backend.defaultVTable());
+            try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.backend.defaultVTableChecked());
+            try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.Event.fromExternal(0x1234));
+            try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.buffer.WrapCache.init(allocator));
+            const pr = try ext.Registry.create(allocator);
+            defer {
+                pr.shutdown() catch {};
+                pr.deinit();
+            }
+            try std.testing.expectError(qs.Error.PluginAbiMismatch, pr.invokeTensors("pg3_probe_op", null, null, null, null, &.{}, &.{}, null));
+        }
+        reg.clearDiscoveryFailuresForTest();
+    }
+
+    // Metal plugins with wrong ABI, wrong struct_size, or non-zero init_rc return `PluginAbiMismatch`
+    // with rich diagnostics naming the plugin, version, ABI, and sizes.
+    {
         const metal_bad_abi_src =
             \\#include "quicksilver_backend.h"
             \\static const char* dummy_err(void) { return ""; }
@@ -1457,8 +1397,8 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         ;
         const metal_bad_abi_path = try compileSharedC(allocator, &tmp, root, "opaque_metal_bad_abi", metal_bad_abi_src);
         defer allocator.free(metal_bad_abi_path);
-        try std.testing.expectError(qs.Error.PluginRefused, reg.loadBackendPluginRecorded(metal_bad_abi_path));
-        try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(metal_bad_abi_path));
+        try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.metal));
         reg.clearDiscoveryFailuresForTest();
 
         const metal_bad_size_src =
@@ -1479,8 +1419,8 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         ;
         const metal_bad_size_path = try compileSharedC(allocator, &tmp, root, "opaque_metal_bad_size", metal_bad_size_src);
         defer allocator.free(metal_bad_size_path);
-        try std.testing.expectError(qs.Error.PluginRefused, reg.loadBackendPluginRecorded(metal_bad_size_path));
-        try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(metal_bad_size_path));
+        try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.metal));
         reg.clearDiscoveryFailuresForTest();
 
         const metal_bad_rc_src =
@@ -1501,8 +1441,8 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         ;
         const metal_bad_rc_path = try compileSharedC(allocator, &tmp, root, "opaque_metal_bad_rc", metal_bad_rc_src);
         defer allocator.free(metal_bad_rc_path);
-        try std.testing.expectError(qs.Error.PluginRefused, reg.loadBackendPluginRecorded(metal_bad_rc_path));
-        try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(metal_bad_rc_path));
+        try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.metal));
         reg.clearDiscoveryFailuresForTest();
     }
 

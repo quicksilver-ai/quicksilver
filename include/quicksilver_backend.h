@@ -8,11 +8,10 @@
 //   int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi_version);
 // Returning 0 registers the backend's VTable into Quicksilver's BackendRegistry.
 //
-// Metal backend plugins remain refused with PluginRefused until host-direct
-// Metal call sites finish migrating onto the versioned vtable:
-// a library with a Metal plugin filename (libquickmetal.dylib / libquickmetal.so)
-// is refused before it is loaded; any other library that reports QS_BACKEND_METAL
-// is refused after qs_backend_plugin_init returns and is never registered.
+// All backend kinds (Metal, CUDA, RDNA4, HIP) load under QS_BACKEND_ABI_VERSION
+// when struct_size matches and every mandatory vtable slot for that kind is non-null.
+// Plugins built for an older ABI or missing mandatory slots fail closed with
+// PluginAbiMismatch and never fall back silently to a built-in backend.
 
 #ifndef QUICKSILVER_BACKEND_H
 #define QUICKSILVER_BACKEND_H

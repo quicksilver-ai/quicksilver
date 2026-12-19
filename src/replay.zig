@@ -6,7 +6,6 @@
 
 const std = @import("std");
 const op_contract = @import("op_contract");
-const qs_metal_c = @import("qs_metal_c");
 const types = @import("types.zig");
 const hal = @import("backend/backend.zig");
 const device = @import("device.zig");
@@ -280,11 +279,11 @@ pub const ReplayGraph = struct {
 
     pub const BarrierMode = enum(u8) {
         /// Emit `memoryBarrierBuffers()` only on scheduled wave transitions (`cmd.barrier_before`).
-        scheduled = @intCast(qs_metal_c.QS_METAL_BARRIER_SCHEDULED),
+        scheduled = @intCast(hal.registry.QS_BACKEND_BARRIER_SCHEDULED),
         /// Emit zero barriers (caller owns a serial compute encoder).
-        none = @intCast(qs_metal_c.QS_METAL_BARRIER_NONE),
+        none = @intCast(hal.registry.QS_BACKEND_BARRIER_NONE),
         /// Emit a barrier before every dispatch `ci > 0` (conservative fallback for unmodeled aliasing).
-        every_cmd = @intCast(qs_metal_c.QS_METAL_BARRIER_ALL),
+        every_cmd = @intCast(hal.registry.QS_BACKEND_BARRIER_ALL),
     };
 
     /// Replay every recorded dispatch onto `enc` with zero allocations.
