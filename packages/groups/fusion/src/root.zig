@@ -1357,6 +1357,11 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
     const h_abi = comptime params.deriveHorizontalAbiLayout(graphs.graph_x3_horizontal_sibling.horizontal, .metal);
     try std.testing.expectEqual(@as(usize, 4), h_abi.buffers.len);
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(graphs.X3HorizontalSiblingParams));
+    try std.testing.expectEqual(@as(u32, 0), graphs.x3HorizontalSiblingGridX(0, 64));
+    try std.testing.expectEqual(@as(u32, 0), graphs.x3HorizontalSiblingGridX(64, 0));
+    try std.testing.expectEqual(@as(u32, 2), graphs.x3HorizontalSiblingGridX(64, 64));
+    try std.testing.expectEqual(@as(u32, 4), graphs.x3HorizontalSiblingGridX(65, 64));
+    try std.testing.expectEqual(@as(u32, 4), graphs.x3HorizontalSiblingGridX(128, 64));
 
     // X1 SplitMix64 sign + FWHT256 CPU reference: applying FWHT256 twice on signed inputs recovers signed input.
     var fwht_vals: [256]f32 = undefined;

@@ -306,3 +306,22 @@ pub fn HorizontalHostParamsType(comptime h: tree.Horizontal) type {
 pub fn deriveHorizontalAbiLayout(comptime h: tree.Horizontal, comptime backend: c.BackendKind) RootAbiLayout {
     return deriveRootAbiLayoutWithLimit(comptime collectHorizontalOperandsComptime(h), backend, c.MAX_INLINE_BYTES);
 }
+
+/// Single-owner host launch grid-X helper derived from a `tree.Horizontal` graph's branch slices.
+/// Computes `max_i(br.tg_offset + br.tg_count) * ceil(total_elems / bdx)` matching
+/// `emitHorizontalDeviceKernelBody`'s runtime `[br.tg_offset * unit_tgs, (br.tg_offset + br.tg_count) * unit_tgs)`
+/// partition (for contiguous zero-based slices, `max_i(br.tg_offset + br.tg_count) == sum(br.tg_count)`).
+/// Returns 0 when `total_elems == 0` or `bdx == 0`.
+pub fn horizontalGridX(comptime h: tree.Horizontal, total_elems: u32, bdx: u32) u32 {
+    const total_unit_span: u32 = comptime blk: {
+        var span: u32 = 0;
+        for (h.branches) |br| {
+            const end = br.tg_offset + br.tg_count;
+            if (end > span) span = end;
+        }
+        break :blk span;
+    };
+    if (total_elems == 0 or bdx == 0) return 0;
+    const unit_tgs: u32 = (total_elems - 1) / bdx + 1;
+    return total_unit_span * unit_tgs;
+}

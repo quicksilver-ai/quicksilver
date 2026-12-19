@@ -4027,6 +4027,9 @@ pub const X1Fwht256QuantI8Params = params.HostParamsType(graph_x1_fwht256_quant_
 pub const X2RowPrepassRmsNormParams = params.HostParamsType(graph_x2_row_prepass_rmsnorm.single);
 pub const X3TeeStoreParams = params.HostParamsType(graph_x3_tee_store.single);
 pub const X3HorizontalSiblingParams = params.HorizontalHostParamsType(graph_x3_horizontal_sibling.horizontal);
+pub fn x3HorizontalSiblingGridX(total_elems: u32, bdx: u32) u32 {
+    return params.horizontalGridX(graph_x3_horizontal_sibling.horizontal, total_elems, bdx);
+}
 pub const X4IndexedGatherScatterParams = params.HostParamsType(graph_x4_indexed_gather_scatter.single);
 pub const X5GroupedCombineParams = params.HostParamsType(graph_x5_grouped_combine.single);
 

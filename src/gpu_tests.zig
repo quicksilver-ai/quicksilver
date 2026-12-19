@@ -8843,7 +8843,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
                 o_p2[i] = sentinel;
             }
             const p: g.X3HorizontalSiblingParams = .{ .total_elems = @intCast(n), .scale = 2.0 };
-            const unit_tgs: u32 = @intCast((n + 63) / 64);
+            const grid_x = g.x3HorizontalSiblingGridX(@intCast(n), 64);
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
@@ -8853,7 +8853,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
             try enc.setBuffer(b_p1.raw, 0, 2);
             try enc.setBuffer(b_p2.raw, 0, 3);
             try enc.setValue(g.X3HorizontalSiblingParams, &p, 4);
-            try enc.dispatchThreadgroups(.{ 2 * unit_tgs, 1, 1 }, .{ 64, 1, 1 });
+            try enc.dispatchThreadgroups(.{ grid_x, 1, 1 }, .{ 64, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
