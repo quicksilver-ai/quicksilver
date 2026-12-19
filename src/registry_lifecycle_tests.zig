@@ -1879,3 +1879,266 @@ test "P0a TSan: real Metal CBs + 1 ms residency timer + event_notify (skips with
     try std.testing.expectEqual(@as(u64, 8), after_cb.commits);
     try std.testing.expect(!after_cb.dirty);
 }
+
+test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown() cleanly" {
+    const alloc = std.testing.allocator;
+    const kg = qs.kernel_groups;
+    const reg = try ext.Registry.create(alloc);
+    defer reg.deinit();
+
+    try reg.registerKernel(.{
+        .op_id = "qwen4.tsan_op",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .group_name = "qwen4",
+        .entry = .{
+            .name = "apple-metal",
+            .target = .{ .vendor = .apple, .endpoint = "metal" },
+        },
+        .bundle = .{
+            .fn_name_z = "tsan_op_k",
+            .msl_source = "kernel void tsan_op_k() {}",
+            .math_mode = .fast,
+        },
+    });
+    try reg.freeze();
+
+    const Shared = struct {
+        reg: *ext.Registry,
+        stop: std.atomic.Value(bool) = .init(false),
+        ready_leases: std.atomic.Value(u32) = .init(0),
+        release_initial: std.atomic.Value(bool) = .init(false),
+        table_closed: std.atomic.Value(bool) = .init(false),
+        resolved_ok: std.atomic.Value(u64) = .init(0),
+        saw_closed: std.atomic.Value(u64) = .init(0),
+    };
+    var shared: Shared = .{ .reg = reg };
+
+    const Worker = struct {
+        fn run(s: *Shared) void {
+            const prof: kg.devmatch.MatchProfile = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+            };
+            const reqs = [_]kg.OpRequirement{
+                .{ .op_id = "qwen4.tsan_op", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+            };
+            // Barrier 1: hold one initial live lease across the shutdown() Busy check.
+            const init_table = s.reg.resolveDispatchTable(std.heap.c_allocator, .{
+                .device = &prof,
+                .explicit_endpoint = null,
+                .requirements = &reqs,
+                .recipe_pins = &.{},
+            }) catch @panic("initial resolveDispatchTable failed before shutdown");
+            _ = s.ready_leases.fetchAdd(1, .acq_rel);
+            while (!s.release_initial.load(.acquire)) {
+                std.Thread.yield() catch {};
+            }
+            const k0 = init_table.get(0) catch @panic("unexpected get failure on initial lease");
+            if (!std.mem.eql(u8, k0.bundle.fn_name_z, "tsan_op_k")) {
+                @panic("corrupted fn_name_z on initial lease");
+            }
+            init_table.release() catch @panic("unexpected release failure on initial lease");
+            init_table.deinit();
+            _ = s.resolved_ok.fetchAdd(1, .acq_rel);
+
+            // Race resolveDispatchTable/get/release concurrently against shutdown() under TSan.
+            var iter: usize = 0;
+            while (iter < 256 and !s.stop.load(.acquire)) : (iter += 1) {
+                const table = s.reg.resolveDispatchTable(std.heap.c_allocator, .{
+                    .device = &prof,
+                    .explicit_endpoint = null,
+                    .requirements = &reqs,
+                    .recipe_pins = &.{},
+                }) catch |err| {
+                    if (err == qs.Error.Closed) {
+                        _ = s.saw_closed.fetchAdd(1, .acq_rel);
+                        return;
+                    }
+                    @panic("unexpected error in TSan resolveDispatchTable worker");
+                };
+                const k = table.get(0) catch @panic("unexpected get failure on live table");
+                if (!std.mem.eql(u8, k.bundle.fn_name_z, "tsan_op_k")) {
+                    @panic("corrupted fn_name_z in TSan worker");
+                }
+                table.release() catch @panic("unexpected release failure");
+                table.deinit();
+                _ = s.resolved_ok.fetchAdd(1, .acq_rel);
+            }
+        }
+
+        fn runAfterClose(s: *Shared) void {
+            const prof: kg.devmatch.MatchProfile = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+            };
+            const reqs = [_]kg.OpRequirement{
+                .{ .op_id = "qwen4.tsan_op", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+            };
+            // Barrier 2: only attempt resolveDispatchTable() after shutdown() has closed the registry.
+            while (!s.table_closed.load(.acquire)) {
+                std.Thread.yield() catch {};
+            }
+            const res = s.reg.resolveDispatchTable(std.heap.c_allocator, .{
+                .device = &prof,
+                .explicit_endpoint = null,
+                .requirements = &reqs,
+                .recipe_pins = &.{},
+            });
+            if (res) |_| {
+                @panic("resolveDispatchTable succeeded after registry shutdown");
+            } else |err| {
+                if (err != qs.Error.Closed) {
+                    @panic("expected Closed after registry shutdown");
+                }
+                _ = s.saw_closed.fetchAdd(1, .acq_rel);
+            }
+        }
+    };
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{&shared});
+    }
+    const post_close_thread = try std.Thread.spawn(.{}, Worker.runAfterClose, .{&shared});
+
+    // Wait until all 4 workers hold live DispatchTable leases so Busy is deterministically hit.
+    while (shared.ready_leases.load(.acquire) < threads.len) {
+        std.Thread.yield() catch {};
+    }
+    var busy_hits: u64 = 0;
+    try std.testing.expectError(qs.Error.Busy, reg.shutdown());
+    busy_hits += 1;
+    shared.release_initial.store(true, .release);
+
+    // Concurrently attempt shutdown() while workers race resolve/get/release under TSan.
+    var shut_down = false;
+    var attempts: usize = 0;
+    while (!shut_down and attempts < 512) : (attempts += 1) {
+        reg.shutdown() catch |err| switch (err) {
+            qs.Error.Busy => {
+                busy_hits += 1;
+                std.Thread.yield() catch {};
+                continue;
+            },
+            else => return err,
+        };
+        shut_down = true;
+    }
+    if (!shut_down) {
+        shared.stop.store(true, .release);
+        for (&threads) |t| t.join();
+        try reg.shutdown();
+    } else {
+        for (&threads) |t| t.join();
+    }
+
+    // Signal the post-shutdown reader across Barrier 2 so Closed is deterministically observed.
+    shared.table_closed.store(true, .release);
+    post_close_thread.join();
+
+    try std.testing.expect(reg.isClosedForTest());
+    try std.testing.expect(busy_hits >= 1);
+    try std.testing.expect(shared.resolved_ok.load(.acquire) >= threads.len);
+    try std.testing.expect(shared.saw_closed.load(.acquire) >= 1);
+}
+
+test "kernel groups: checkAllAllocationFailures across registerKernel, freeze, and resolveDispatchTable" {
+    const kg = qs.kernel_groups;
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const reg = try qs.ext.Registry.create(alloc);
+            defer {
+                reg.shutdown() catch {};
+                reg.deinit();
+            }
+
+            // 1. Create first group (`op_a`) with baseline entry.
+            try reg.registerKernel(.{
+                .op_id = "oom.op_a",
+                .contract_version = .{ .major = 1, .minor = 0 },
+                .backend = .metal,
+                .group_name = "oom_group",
+                .entry = .{
+                    .name = "base_a",
+                    .fallback = null,
+                    .target = .{ .endpoint = "metal" },
+                },
+                .bundle = .{
+                    .fn_name_z = "oom_op_a_base",
+                    .msl_source = "kernel void oom_op_a_base() {}",
+                    .math_mode = .precise,
+                },
+            });
+
+            // 2. Append specialized entry into existing group (`op_a`) with fallback.
+            try reg.registerKernel(.{
+                .op_id = "oom.op_a",
+                .contract_version = .{ .major = 1, .minor = 1 },
+                .backend = .metal,
+                .group_name = "oom_group",
+                .entry = .{
+                    .name = "fast_a",
+                    .fallback = "base_a",
+                    .target = .{ .vendor = .apple, .endpoint = "metal" },
+                },
+                .bundle = .{
+                    .fn_name_z = "oom_op_a_fast",
+                    .msl_source = "kernel void oom_op_a_fast() {}",
+                    .math_mode = .fast,
+                },
+            });
+
+            // 3. Create second group (`op_b`) to exercise multi-group growth and sealing.
+            try reg.registerKernel(.{
+                .op_id = "oom.op_b",
+                .contract_version = .{ .major = 1, .minor = 0 },
+                .backend = .metal,
+                .group_name = "oom_group",
+                .entry = .{
+                    .name = "base_b",
+                    .fallback = null,
+                    .target = .{ .endpoint = "metal" },
+                },
+                .bundle = .{
+                    .fn_name_z = "oom_op_b_base",
+                    .msl_source = "kernel void oom_op_b_base() {}",
+                    .math_mode = .precise,
+                },
+            });
+
+            // 4. Freeze (seals all groups via devmatch.seal).
+            try reg.freeze();
+
+            // 5. Resolve DispatchTable and format startup log.
+            const prof: kg.devmatch.MatchProfile = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+            };
+            const reqs = [_]kg.OpRequirement{
+                .{ .op_id = "oom.op_a", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+                .{ .op_id = "oom.op_b", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+            };
+            const table = try reg.resolveDispatchTable(alloc, .{
+                .device = &prof,
+                .explicit_endpoint = null,
+                .requirements = &reqs,
+                .recipe_pins = &.{},
+            });
+            defer table.deinit();
+
+            const k0 = try table.get(0);
+            try std.testing.expectEqualStrings("fast_a", k0.entry_name);
+            const k1 = try table.get(1);
+            try std.testing.expectEqualStrings("base_b", k1.entry_name);
+
+            const log_str = try table.formatStartupLog(alloc);
+            defer alloc.free(log_str);
+            try std.testing.expect(std.mem.indexOf(u8, log_str, "oom.op_a") != null);
+
+            try table.release();
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
+}

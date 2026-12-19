@@ -37,6 +37,7 @@ const device = @import("../device.zig");
 const encoder = @import("../encoder.zig");
 const arena_mod = @import("../arena.zig");
 const replay_mod = @import("../replay.zig");
+const kg_registry = @import("../kernel_groups/registry.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = types.Error;
@@ -140,9 +141,416 @@ pub const Phase = enum(u8) {
     frozen = 1,
 };
 
-/// Private extension point for Step 2 kernel-group state owned by `Registry`.
-pub const KernelState = struct {
-    pub fn deinit(_: *KernelState, _: Allocator) void {}
+/// File-private kernel-group state embedded inside `Registry` (`kernel_state`).
+/// All methods are non-`pub` so external callers cannot bypass `Registry`'s `build_mu`,
+/// phase (`building -> frozen`), or reader-lease discipline.
+const OwnedKernelEntry = struct {
+    group_name: []u8,
+    contract_version: kg_registry.ContractVersion,
+    entry_name: []u8,
+    fallback: ?[]u8 = null,
+    target: kg_registry.devmatch.Target,
+    bundle: kg_registry.OwnedKernelBundle,
+
+    fn cloneFrom(allocator: Allocator, desc: kg_registry.KernelDescriptor) Allocator.Error!OwnedKernelEntry {
+        const group_name = try allocator.dupe(u8, desc.group_name);
+        errdefer allocator.free(group_name);
+
+        const entry_name = try allocator.dupe(u8, desc.entry.name);
+        errdefer allocator.free(entry_name);
+
+        const fallback = try kg_registry.dupOptSlice(allocator, desc.entry.fallback);
+        errdefer kg_registry.freeOptSlice(allocator, fallback);
+
+        var target = try desc.entry.target.clone(allocator);
+        errdefer target.deinit(allocator);
+
+        var bundle = try kg_registry.OwnedKernelBundle.cloneFrom(allocator, desc.bundle);
+        errdefer bundle.deinit(allocator);
+
+        return .{
+            .group_name = group_name,
+            .contract_version = desc.contract_version,
+            .entry_name = entry_name,
+            .fallback = fallback,
+            .target = target,
+            .bundle = bundle,
+        };
+    }
+
+    fn deinit(self: *OwnedKernelEntry, allocator: Allocator) void {
+        allocator.free(self.group_name);
+        allocator.free(self.entry_name);
+        kg_registry.freeOptSlice(allocator, self.fallback);
+        self.target.deinit(allocator);
+        self.bundle.deinit(allocator);
+        self.* = undefined;
+    }
+
+    fn toDevmatchEntry(self: *const OwnedKernelEntry) kg_registry.devmatch.Entry {
+        return .{
+            .name = self.entry_name,
+            .fallback = self.fallback,
+            .target = self.target,
+        };
+    }
+};
+
+const KernelGroup = struct {
+    op_id: []u8,
+    contract_major: u16,
+    backend: backend.BackendKind,
+    entries: std.ArrayListUnmanaged(OwnedKernelEntry) = .empty,
+    sealed_entries: []kg_registry.devmatch.Entry = &.{},
+    sealed_set: kg_registry.devmatch.SealedSet = .{ .entries = &.{} },
+
+    fn deinit(self: *KernelGroup, allocator: Allocator) void {
+        if (self.sealed_entries.len > 0) {
+            allocator.free(self.sealed_entries);
+            self.sealed_entries = &.{};
+        }
+        self.sealed_set = .{ .entries = &.{} };
+        for (self.entries.items) |*e| {
+            e.deinit(allocator);
+        }
+        self.entries.deinit(allocator);
+        allocator.free(self.op_id);
+        self.* = undefined;
+    }
+
+    fn matchesKey(self: *const KernelGroup, op_id: []const u8, contract_major: u16, bk: backend.BackendKind) bool {
+        return self.contract_major == contract_major and
+            self.backend == bk and
+            std.mem.eql(u8, self.op_id, op_id);
+    }
+};
+
+const AdmissibilityResult = union(enum) {
+    ok,
+    contract_mismatch,
+    preflight_failed: Error,
+};
+
+fn checkCandidateAdmissible(cand: *const OwnedKernelEntry, req: kg_registry.OpRequirement) AdmissibilityResult {
+    if (!cand.contract_version.isCompatibleWith(req.min_contract)) {
+        return .contract_mismatch;
+    }
+    cand.bundle.asBundle().preflight(req.backend) catch |err| {
+        return .{ .preflight_failed = err };
+    };
+    return .ok;
+}
+
+const KernelState = struct {
+    groups: std.ArrayListUnmanaged(KernelGroup) = .empty,
+
+    fn deinit(self: *KernelState, allocator: Allocator) void {
+        for (self.groups.items) |*g| {
+            g.deinit(allocator);
+        }
+        self.groups.deinit(allocator);
+        self.* = .{};
+    }
+
+    fn kernelCount(self: *const KernelState) usize {
+        var total: usize = 0;
+        for (self.groups.items) |*g| {
+            total += g.entries.items.len;
+        }
+        return total;
+    }
+
+    fn findGroupIndex(self: *const KernelState, op_id: []const u8, contract_major: u16, bk: backend.BackendKind) ?usize {
+        for (self.groups.items, 0..) |*g, idx| {
+            if (g.matchesKey(op_id, contract_major, bk)) return idx;
+        }
+        return null;
+    }
+
+    fn register(
+        self: *KernelState,
+        allocator: Allocator,
+        desc: kg_registry.KernelDescriptor,
+        comptime ErrSlot: type,
+    ) Error!void {
+        try kg_registry.checkDescriptor(desc, ErrSlot);
+
+        if (self.findGroupIndex(desc.op_id, desc.contract_version.major, desc.backend)) |gi| {
+            const grp = &self.groups.items[gi];
+            grp.entries.ensureUnusedCapacity(allocator, 1) catch return Error.OutOfMemory;
+            const owned = OwnedKernelEntry.cloneFrom(allocator, desc) catch return Error.OutOfMemory;
+            grp.entries.appendAssumeCapacity(owned);
+            return;
+        }
+
+        self.groups.ensureUnusedCapacity(allocator, 1) catch return Error.OutOfMemory;
+        const owned_op = allocator.dupe(u8, desc.op_id) catch return Error.OutOfMemory;
+        var grp: KernelGroup = .{
+            .op_id = owned_op,
+            .contract_major = desc.contract_version.major,
+            .backend = desc.backend,
+        };
+        errdefer grp.deinit(allocator);
+
+        grp.entries.ensureUnusedCapacity(allocator, 1) catch return Error.OutOfMemory;
+        const owned = OwnedKernelEntry.cloneFrom(allocator, desc) catch return Error.OutOfMemory;
+        grp.entries.appendAssumeCapacity(owned);
+        self.groups.appendAssumeCapacity(grp);
+    }
+
+    fn sealAll(
+        self: *KernelState,
+        allocator: Allocator,
+        comptime ErrSlot: type,
+    ) Error!void {
+        const dm = kg_registry.devmatch;
+        const n_groups = self.groups.items.len;
+        if (n_groups == 0) return;
+
+        const PendingSeal = struct {
+            entries: []dm.Entry,
+            set: dm.SealedSet,
+        };
+        const pending = allocator.alloc(PendingSeal, n_groups) catch return Error.OutOfMemory;
+        var built_count: usize = 0;
+        errdefer {
+            for (pending[0..built_count]) |item| {
+                if (item.entries.len > 0) allocator.free(item.entries);
+            }
+            allocator.free(pending);
+        }
+
+        for (self.groups.items, 0..) |*grp, gi| {
+            const slice = allocator.alloc(dm.Entry, grp.entries.items.len) catch return Error.OutOfMemory;
+            pending[gi] = .{ .entries = slice, .set = .{ .entries = &.{} } };
+            built_count = gi + 1;
+
+            for (grp.entries.items, 0..) |*ent, ei| {
+                slice[ei] = ent.toDevmatchEntry();
+            }
+
+            var conflict: dm.SealConflict = undefined;
+            const sealed_set = dm.seal(slice, &conflict) catch |err| {
+                const field_str: []const u8 = conflict.field orelse "";
+                if (conflict.second_name.len > 0 and field_str.len > 0) {
+                    ErrSlot.setFmt(
+                        "freeze: devmatch seal failed for op '{s}' ({s} v{d}): {s} between '{s}' and '{s}' (field '{s}')",
+                        .{
+                            grp.op_id,
+                            grp.backend.endpointName(),
+                            grp.contract_major,
+                            @errorName(err),
+                            conflict.first_name,
+                            conflict.second_name,
+                            field_str,
+                        },
+                    );
+                } else if (conflict.second_name.len > 0) {
+                    ErrSlot.setFmt(
+                        "freeze: devmatch seal failed for op '{s}' ({s} v{d}): {s} between '{s}' and '{s}'",
+                        .{
+                            grp.op_id,
+                            grp.backend.endpointName(),
+                            grp.contract_major,
+                            @errorName(err),
+                            conflict.first_name,
+                            conflict.second_name,
+                        },
+                    );
+                } else {
+                    ErrSlot.setFmt(
+                        "freeze: devmatch seal failed for op '{s}' ({s} v{d}): {s} on '{s}'",
+                        .{
+                            grp.op_id,
+                            grp.backend.endpointName(),
+                            grp.contract_major,
+                            @errorName(err),
+                            conflict.first_name,
+                        },
+                    );
+                }
+                return Error.InvalidShape;
+            };
+            pending[gi].set = sealed_set;
+        }
+
+        for (self.groups.items, 0..) |*grp, gi| {
+            if (grp.sealed_entries.len > 0) allocator.free(grp.sealed_entries);
+            grp.sealed_entries = pending[gi].entries;
+            grp.sealed_set = pending[gi].set;
+        }
+        allocator.free(pending);
+    }
+
+    fn resolve(
+        self: *const KernelState,
+        allocator: Allocator,
+        request: kg_registry.ResolveRequest,
+        lease_ctx: *anyopaque,
+        lease_release: kg_registry.LeaseReleaseFn,
+        comptime ErrSlot: type,
+    ) Error!*kg_registry.DispatchTable {
+        const dm = kg_registry.devmatch;
+        try kg_registry.checkResolveRequest(request, ErrSlot);
+
+        const n_reqs = request.requirements.len;
+        const resolved: []kg_registry.OwnedResolvedKernel = if (n_reqs > 0)
+            allocator.alloc(kg_registry.OwnedResolvedKernel, n_reqs) catch return Error.OutOfMemory
+        else
+            &.{};
+        var init_count: usize = 0;
+        errdefer {
+            for (resolved[0..init_count]) |*ent| {
+                ent.deinit(allocator);
+            }
+            if (resolved.len > 0) allocator.free(resolved);
+        }
+
+        for (request.requirements, 0..) |req, ri| {
+            const gi = self.findGroupIndex(req.op_id, req.min_contract.major, req.backend) orelse {
+                ErrSlot.setFmt(
+                    "resolveDispatchTable: no kernels registered for op '{s}' ({s} v{d})",
+                    .{ req.op_id, req.backend.endpointName(), req.min_contract.major },
+                );
+                return Error.FunctionNotFound;
+            };
+            const grp = &self.groups.items[gi];
+            const sealed_set = grp.sealed_set;
+
+            var pin_name: ?[]const u8 = null;
+            for (request.recipe_pins) |pin| {
+                if (std.mem.eql(u8, pin.op_id, req.op_id)) {
+                    pin_name = pin.entry_name;
+                    break;
+                }
+            }
+
+            var preflight_vetoes: u32 = 0;
+            const chosen_idx: usize = if (pin_name) |wanted| blk: {
+                const idx = sealed_set.findByName(wanted) orelse {
+                    ErrSlot.setFmt(
+                        "resolveDispatchTable: unknown recipe pin '{s}' for op '{s}' ({s} v{d})",
+                        .{ wanted, req.op_id, req.backend.endpointName(), req.min_contract.major },
+                    );
+                    return Error.FunctionNotFound;
+                };
+                const cand = &grp.entries.items[idx];
+                const outcome = dm.acceptsWithEndpoint(request.device, request.explicit_endpoint, &cand.target);
+                if (!outcome.matched) {
+                    ErrSlot.setFmt(
+                        "resolveDispatchTable: recipe pin '{s}' for op '{s}' does not match device ({s})",
+                        .{ wanted, req.op_id, outcome.mismatch_reason orelse "target mismatch" },
+                    );
+                    return Error.UnsupportedOperation;
+                }
+                switch (checkCandidateAdmissible(cand, req)) {
+                    .ok => break :blk idx,
+                    .contract_mismatch => {
+                        ErrSlot.setFmt(
+                            "resolveDispatchTable: recipe pin '{s}' for op '{s}' contract v{d}.{d} < required v{d}.{d}",
+                            .{
+                                wanted,
+                                req.op_id,
+                                cand.contract_version.major,
+                                cand.contract_version.minor,
+                                req.min_contract.major,
+                                req.min_contract.minor,
+                            },
+                        );
+                        return Error.UnsupportedOperation;
+                    },
+                    .preflight_failed => |err| {
+                        ErrSlot.setFmt(
+                            "resolveDispatchTable: recipe pin '{s}' for op '{s}' failed preflight ({s})",
+                            .{ wanted, req.op_id, @errorName(err) },
+                        );
+                        return err;
+                    },
+                }
+            } else blk: {
+                const FilterCtx = struct {
+                    entries: []const OwnedKernelEntry,
+                    req: kg_registry.OpRequirement,
+                    saw_contract_mismatch: bool = false,
+                    preflight_vetoes: u32 = 0,
+                    last_preflight_err: ?Error = null,
+
+                    fn allowed(ctx: *@This(), idx: usize) bool {
+                        return switch (checkCandidateAdmissible(&ctx.entries[idx], ctx.req)) {
+                            .ok => true,
+                            .contract_mismatch => {
+                                ctx.saw_contract_mismatch = true;
+                                return false;
+                            },
+                            .preflight_failed => |err| {
+                                ctx.preflight_vetoes += 1;
+                                if (ctx.last_preflight_err == null) ctx.last_preflight_err = err;
+                                return false;
+                            },
+                        };
+                    }
+                };
+                var fctx: FilterCtx = .{
+                    .entries = grp.entries.items,
+                    .req = req,
+                };
+                const idx = dm.selectFiltered(
+                    sealed_set,
+                    request.device,
+                    request.explicit_endpoint,
+                    &fctx,
+                    FilterCtx.allowed,
+                ) orelse {
+                    if (fctx.last_preflight_err) |pe| {
+                        ErrSlot.setFmt(
+                            "resolveDispatchTable: all matching candidates for op '{s}' ({s}) failed preflight ({s})",
+                            .{ req.op_id, req.backend.endpointName(), @errorName(pe) },
+                        );
+                        return pe;
+                    }
+                    if (fctx.saw_contract_mismatch) {
+                        ErrSlot.setFmt(
+                            "resolveDispatchTable: no matching candidate for op '{s}' satisfies contract >= v{d}.{d}",
+                            .{ req.op_id, req.min_contract.major, req.min_contract.minor },
+                        );
+                        return Error.UnsupportedOperation;
+                    }
+                    ErrSlot.setFmt(
+                        "resolveDispatchTable: no matching candidate for op '{s}' ({s} v{d}) on device",
+                        .{ req.op_id, req.backend.endpointName(), req.min_contract.major },
+                    );
+                    return Error.FunctionNotFound;
+                };
+                preflight_vetoes = fctx.preflight_vetoes;
+                break :blk idx;
+            };
+
+            const chosen = &grp.entries.items[chosen_idx];
+            resolved[ri] = kg_registry.OwnedResolvedKernel.initFromParts(
+                allocator,
+                req.op_id,
+                req.backend,
+                chosen.group_name,
+                chosen.entry_name,
+                chosen.contract_version,
+                chosen.bundle.asBundle(),
+                pin_name != null,
+                preflight_vetoes,
+            ) catch return Error.OutOfMemory;
+            init_count = ri + 1;
+        }
+
+        const table = allocator.create(kg_registry.DispatchTable) catch return Error.OutOfMemory;
+        table.* = .{
+            .allocator = allocator,
+            .lease_ctx = lease_ctx,
+            .lease_release = lease_release,
+            .entries = resolved,
+            .released = false,
+            .owner_thread = if (comptime std.debug.runtime_safety) std.Thread.getCurrentId() else {},
+        };
+        return table;
+    }
 };
 
 const OpEntry = struct {
@@ -575,8 +983,9 @@ pub const Registry = struct {
         }
     }
 
-    /// Commits build-phase registrations and transitions one-way to `.frozen`.
-    /// Idempotent if already `.frozen`.
+    /// Commits build-phase registrations (sealing all registered kernel-group `devmatch` sets)
+    /// and transitions one-way to `.frozen`. Fails closed on any `devmatch.seal` conflict,
+    /// keeping the registry in `.building`. Idempotent if already `.frozen`.
     pub fn freeze(self: *Registry) Error!void {
         clearLastRegistryError();
         try self.enterFallibleReader("freeze");
@@ -584,6 +993,8 @@ pub const Registry = struct {
 
         _ = std.c.pthread_mutex_lock(&self.build_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.build_mu);
+        if (self.phase_state.load(.acquire) == .frozen) return;
+        try self.kernel_state.sealAll(self.allocator, Err);
         self.phase_state.store(.frozen, .release);
     }
 
@@ -733,6 +1144,61 @@ pub const Registry = struct {
             .deinit_image_base = claims.deinit_claimed_base,
         };
         self.ops.putAssumeCapacity(name_z, entry);
+    }
+
+    /// Registers a deep-copied kernel-group implementation while the registry is `.building`.
+    /// Returns `Error.Frozen` after `freeze()` and `Error.Closed` after `shutdown()`.
+    pub fn registerKernel(self: *Registry, desc: kg_registry.KernelDescriptor) Error!void {
+        clearLastRegistryError();
+        try self.enterFallibleReader("registerKernel");
+        defer self.leaveReader();
+
+        _ = std.c.pthread_mutex_lock(&self.build_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.build_mu);
+
+        if (self.phase_state.load(.acquire) != .building) {
+            setLastRegistryErrorFmt("cannot register kernel after freeze()", .{});
+            return Error.Frozen;
+        }
+        try self.kernel_state.register(self.allocator, desc, Err);
+    }
+
+    /// Returns the total number of registered kernel-group entries.
+    pub fn kernelCount(self: *Registry) Error!usize {
+        clearLastRegistryError();
+        try self.enterFallibleReader("kernelCount");
+        defer self.leaveReader();
+
+        _ = std.c.pthread_mutex_lock(&self.build_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.build_mu);
+        return self.kernel_state.kernelCount();
+    }
+
+    fn releaseDispatchTableLease(ctx: *anyopaque) void {
+        const reg: *Registry = @ptrCast(@alignCast(ctx));
+        reg.leaveReader();
+    }
+
+    /// Resolves `request.requirements` from the frozen registry into a heap-allocated
+    /// `DispatchTable` holding an active reader lease on `self`.
+    /// Returns `Error.NotFrozen` while `.building`, `Error.Closed` after `shutdown()`.
+    /// While any returned `*DispatchTable` is unreleased, `self.shutdown()` returns `Error.Busy`.
+    pub fn resolveDispatchTable(
+        self: *Registry,
+        allocator: Allocator,
+        request: kg_registry.ResolveRequest,
+    ) Error!*kg_registry.DispatchTable {
+        clearLastRegistryError();
+        try self.enterFrozenReader("resolveDispatchTable");
+        errdefer self.leaveReader();
+
+        return try self.kernel_state.resolve(
+            allocator,
+            request,
+            @ptrCast(self),
+            releaseDispatchTableLease,
+            Err,
+        );
     }
 
     pub fn hasOp(self: *Registry, name: []const u8) Error!bool {

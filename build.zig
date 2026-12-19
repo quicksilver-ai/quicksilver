@@ -219,6 +219,7 @@ const CoreSharedId = enum {
     quickformats,
     cabi_error,
     op_contract,
+    devmatch,
 };
 
 const CoreSharedSpec = struct {
@@ -236,6 +237,7 @@ const CORE_SHARED_SPECS = [_]CoreSharedSpec{
     .{ .id = .quickformats, .name = "quickformats", .path = "packages/quickformats/src/root.zig" },
     .{ .id = .cabi_error, .name = "cabi_error", .path = "packages/quickdevice/src/cabi_error.zig" },
     .{ .id = .op_contract, .name = "op_contract", .path = "src/op_contract/root.zig" },
+    .{ .id = .devmatch, .name = "devmatch", .path = "packages/quickdevice/src/devmatch.zig" },
 };
 
 const CoreSharedModules = struct {
@@ -244,6 +246,7 @@ const CoreSharedModules = struct {
     quickformats: *std.Build.Module,
     cabi_error: *std.Build.Module,
     op_contract: *std.Build.Module,
+    devmatch: *std.Build.Module,
 
     fn get(self: CoreSharedModules, id: CoreSharedId) *std.Build.Module {
         return switch (id) {
@@ -252,6 +255,7 @@ const CoreSharedModules = struct {
             .quickformats => self.quickformats,
             .cabi_error => self.cabi_error,
             .op_contract => self.op_contract,
+            .devmatch => self.devmatch,
         };
     }
 };
@@ -313,6 +317,11 @@ pub fn createModule(
         .target = target,
         .optimize = optimize,
     });
+    const devmatch_mod = b.createModule(.{
+        .root_source_file = dep.path("packages/quickdevice/src/devmatch.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const mod = b.createModule(.{
         .root_source_file = dep.path("src/root.zig"),
         .target = target,
@@ -325,6 +334,7 @@ pub fn createModule(
         .quickformats = qf_mod,
         .cabi_error = cabi_error_mod,
         .op_contract = op_contract_mod,
+        .devmatch = devmatch_mod,
     });
     mod.addIncludePath(dep.path("src/c"));
     mod.addIncludePath(dep.path("packages/quickdevice/src/c"));
@@ -424,6 +434,9 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "fsopen", .module = fsopen_mod }},
     });
 
+    // Pure-Zig (std-only, zero libc/Metal) unified device matcher module owned by `quickdevice`.
+    const devmatch_mod = qdev_dep.module("devmatch");
+
     const qs_mod = b.addModule("quicksilver", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -436,6 +449,7 @@ pub fn build(b: *std.Build) void {
         .quickformats = qf_mod,
         .cabi_error = cabi_error_mod,
         .op_contract = op_contract_mod,
+        .devmatch = devmatch_mod,
     });
     const enable_test_probes = (optimize == .debug);
     attachMetalHeader(b, qs_mod, b.path("src/c/qs_metal.h"), target, optimize, enable_test_probes);
@@ -486,7 +500,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    const devmatch_mod = qdev_dep.module("devmatch");
     const qdev_mod = qdev_dep.module("quickdevice");
 
     // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickformats + quickquant + quickpack + quickstream + quickengine + quickdevice.
@@ -711,6 +724,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .sanitize_thread = true,
     });
+    const devmatch_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickdevice/src/devmatch.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
     const qsenv_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/qsenv/src/qsenv.zig"),
         .target = target,
@@ -739,6 +758,7 @@ pub fn build(b: *std.Build) void {
         .quickformats = qf_tsan_mod,
         .cabi_error = cabi_error_tsan_mod,
         .op_contract = op_contract_tsan_mod,
+        .devmatch = devmatch_tsan_mod,
     });
     attachMetalHeader(b, qs_tsan_mod, b.path("src/c/qs_metal.h"), target, optimize, enable_test_probes);
     attachMetal(b, qs_tsan_mod, target, enable_test_probes);
@@ -1227,6 +1247,11 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
+    const devmatch_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickdevice/src/devmatch.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
     const qs_host_types_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = b.graph.host,
@@ -1241,6 +1266,7 @@ pub fn build(b: *std.Build) void {
         .quickformats = qf_host_mod,
         .cabi_error = cabi_error_host_mod,
         .op_contract = op_contract_host_mod,
+        .devmatch = devmatch_host_mod,
     });
     const kg_common_host_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/common/src/root.zig"),
