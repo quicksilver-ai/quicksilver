@@ -215,6 +215,15 @@ SH
 expect_fail "T2i passing child done file cannot satisfy parent that exits 0 early" "exited 0 without reaching end of script" \
   /bin/bash "$RUN_TEST" "$TMP/t2i_parent_stops_after_child.sh"
 
+cat > "$TMP/t2j_no_sete.sh" <<SH
+#!/usr/bin/env bash
+source "$TEST_LIB"
+false
+echo "after-false"
+SH
+expect_fail "T2j body without set -e fails on false via runner -e" "run-test: FAIL" \
+  /bin/bash "$RUN_TEST" "$TMP/t2j_no_sete.sh"
+
 # T3: test-lib.sh unexported guard variable.
 expect_fail "T3a direct bash run fails test-lib.sh guard" "must be sourced by a test script run through scripts/ci/run-test" \
   /bin/bash "$TMP/t2_child_ok.sh"
