@@ -197,6 +197,20 @@ overrides:
     demo:
       adapter: adapters/sym.yaml
 YAML
+ln -s "$root/rec-rel/recipes/patches/fix.patch" "$root/rec-rel/recipes/patches/sym.patch"
+cat > "$root/rec-rel/recipes/r-sym-patch.yaml" <<'YAML'
+schema: 1
+recipe:
+  name: r-sym-patch
+  version: 1
+target:
+  endpoint: cpu
+overrides:
+  libs:
+    demo:
+      patches:
+        - patches/sym.patch
+YAML
 mkdir -p "$root/rec-rel/proj/local-recipes/patches" "$root/rec-rel/proj/local-recipes/adapters"
 cp "$root/rec-rel/recipes/patches/fix.patch" "$root/rec-rel/proj/local-recipes/patches/fix.patch"
 cp "$root/rec-rel/recipes/r-patch.yaml" "$root/rec-rel/proj/local-recipes/r-patch.yaml"
@@ -229,5 +243,12 @@ reject "$qpk" lock --endpoint cpu --recipe "$root/rec-rel/recipes/r-bad-adapter.
 grep -q InvalidAdapter unexpected.log
 reject "$qpk" install --endpoint cpu --recipe "$root/rec-rel/recipes/r-sym-adapter.yaml"
 grep -q InvalidAdapter unexpected.log
+rm -rf .quickpack .qpk-history quickpack.lock
+reject "$qpk" install --endpoint cpu --recipe ../recipes/r-sym-patch.yaml
+grep -q PathEscape unexpected.log
+test ! -e .quickpack/libs/demo/src/value.txt
+reject "$qpk" install --endpoint cpu --recipe "$root/rec-rel/recipes/r-sym-patch.yaml"
+grep -q PathEscape unexpected.log
+test ! -e .quickpack/libs/demo/src/value.txt
 
 echo "Dependency patch checks passed"
