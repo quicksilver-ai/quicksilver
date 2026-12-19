@@ -1432,6 +1432,7 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             var ds = m.NativeDirectSession.init();
             defer ds.deinit();
             try ds.beginWithOptions(null, concurrent_mode);
+            try std.testing.expectEqual(concurrent_mode, ds.isConcurrent());
 
             // 1. Four independent parallel dispatches (zero barriers between them in concurrent mode!).
             var br1 = m.mlx_array_new();
@@ -1538,7 +1539,9 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
     const ref_serial = try Runner.run(false, x_arr, y_arr, w_arr, upd1_arr, upd2_arr, s);
     const got_conc = try Runner.run(true, x_arr, y_arr, w_arr, upd1_arr, upd2_arr, s);
 
-    // Concurrent encoder must emit strictly fewer barriers than dispatches (parallel overlap!).
+    // Serial mode must emit zero concurrent-encoder barriers; concurrent mode must emit strictly
+    // fewer barriers than dispatches (parallel overlap!).
+    try std.testing.expectEqual(@as(u32, 0), ref_serial.barriers);
     try std.testing.expect(got_conc.dispatches >= 12);
     try std.testing.expect(got_conc.barriers > 0);
     try std.testing.expect(got_conc.barriers < got_conc.dispatches);
@@ -1681,6 +1684,7 @@ test "gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP
         var ds = m.NativeDirectSession.init();
         defer ds.deinit();
         try ds.beginWithOptions(null, false);
+        try std.testing.expect(!ds.isConcurrent());
 
         var nx = m.mlx_array_new();
         defer _ = m.mlx_array_free(nx);
@@ -1701,6 +1705,7 @@ test "gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&next_state_f32, nx, scaled_s, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&next_state, next_state_f32, .bfloat16, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y_out, next_state, bias, s));
+        try std.testing.expectEqual(@as(u32, 0), ds.barrierCount());
         _ = try ds.commitAndWait();
 
         // Assert Round 1, Round 2, AND Round 3 outputs are ALL uncorrupted & 0-ULP identical to PG=0!
@@ -3406,29 +3411,79 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
         for (scales.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.01, 0.25));
         for (biases.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
 
-        for ([_]u32{ 256, 133, 193 }) |M| {
+        var bm64_cache = qs.PipelineCache.init(std.testing.allocator);
+        defer bm64_cache.deinit();
+        var bm128_cache = qs.PipelineCache.init(std.testing.allocator);
+        defer bm128_cache.deinit();
+        var auto_hi_cache = qs.PipelineCache.init(std.testing.allocator);
+        defer auto_hi_cache.deinit();
+        var auto_lo_cache = qs.PipelineCache.init(std.testing.allocator);
+        defer auto_lo_cache.deinit();
+        var bm128_lo_cache = qs.PipelineCache.init(std.testing.allocator);
+        defer bm128_lo_cache.deinit();
+
+        const math_mode: qs.MathMode = if (qs.isMlxMathOrder()) .precise else .fast;
+        const bm64_key = qs.PipelineCache.hashStaticKey(
+            ctx.dev.vt.kind,
+            .msl,
+            qs.mlx_nax_qmm.SOURCE,
+            "qs_q4_g64_mlx_qmm_t_int_nax_bf16",
+            math_mode,
+        );
+        const bm128_key = qs.PipelineCache.hashStaticKey(
+            ctx.dev.vt.kind,
+            .msl,
+            qs.mlx_nax_qmm.SOURCE,
+            "qs_q4_g64_mlx_qmm_t_int_nax_bm128_bf16",
+            math_mode,
+        );
+
+        for ([_]u32{ 256, 133, 193, 64 }) |M| {
             const x = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
             const y64 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
             const y128 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+            const y_auto = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
             for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
             @memset(y64.hostSlice(u16).?, 0x1234);
             @memset(y128.hostSlice(u16).?, 0x5678);
+            @memset(y_auto.hostSlice(u16).?, 0x9abc);
             const sb = qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset);
             const scratch = try arena.allocTensor(&.{@intCast(@max(sb, 4096))}, .uint8);
 
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y64, M, N, K, scratch, .bm64);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &bm64_cache, &enc, x, w_q, scales, biases, y64, M, N, K, scratch, .bm64);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
+            try std.testing.expect(bm64_cache.map.contains(bm64_key));
+            try std.testing.expect(!bm64_cache.map.contains(bm128_key));
             {
+                const cache128 = if (M < 128) &bm128_lo_cache else &bm128_cache;
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y128, M, N, K, scratch, .bm128);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, cache128, &enc, x, w_q, scales, biases, y128, M, N, K, scratch, .bm128);
                 enc.end();
                 _ = try cb.commitAndWait();
+                try std.testing.expect(cache128.map.contains(bm128_key));
+                try std.testing.expect(!cache128.map.contains(bm64_key));
+            }
+            if (M == 256 or M == 64) {
+                const auto_cache = if (M >= 128) &auto_hi_cache else &auto_lo_cache;
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, auto_cache, &enc, x, w_q, scales, biases, y_auto, M, N, K, scratch, .auto);
+                enc.end();
+                _ = try cb.commitAndWait();
+                if (M >= 128) {
+                    try std.testing.expect(auto_cache.map.contains(bm128_key));
+                    try std.testing.expect(!auto_cache.map.contains(bm64_key));
+                } else {
+                    try std.testing.expect(auto_cache.map.contains(bm64_key));
+                    try std.testing.expect(!auto_cache.map.contains(bm128_key));
+                }
+                try std.testing.expectEqualSlices(u16, y64.hostSlice(u16).?, y_auto.hostSlice(u16).?);
             }
             try std.testing.expectEqualSlices(u16, y64.hostSlice(u16).?, y128.hostSlice(u16).?);
         }
@@ -6300,7 +6355,7 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary and secondary residency-shar
     try std.testing.expectEqual(eager_v2, qs.device.isEagerV2Enabled());
 
     // Build a secondary residency-sharing stream with the exact raw-literal pattern used by
-    // `mlx.zig:1861-1864` (permanent regression gate even after D2 deletes `QUICKSILVER_MULTI_STREAM`).
+    // `mlx.zig:2396-2399` (permanent regression gate even after D2 deletes `QUICKSILVER_MULTI_STREAM`).
     const q_sec_raw = try qs.backend.metal.streamCreateSharingResidency(ctx.dev.raw, ctx.queue.raw);
     var q_secondary: qs.Stream = .{ .vt = ctx.dev.vt, .raw = q_sec_raw };
     defer q_secondary.deinit();

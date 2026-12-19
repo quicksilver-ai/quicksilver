@@ -1066,6 +1066,15 @@ const ActiveStream = struct {
         };
     }
 
+    fn externalIsConcurrent(self: *ActiveStream, token: u64) bool {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return switch (self.open) {
+            .external => |e| e.token == token and e.h.use_concurrent and self.barrier_tracker.enabled,
+            .none, .eager => false,
+        };
+    }
+
     fn advanceCompletedEpoch(self: *ActiveStream, ep: u64) void {
         if (ep > EPOCH_NONE) {
             _ = self.completed_epoch.fetchMax(ep, .acq_rel);
@@ -3419,6 +3428,12 @@ pub const NativeDirectSession = struct {
         if (self.token == 0) return self.last_barriers;
         const st = self.stream orelse return self.last_barriers;
         return st.externalBarrierCount(self.token, self.last_barriers);
+    }
+
+    pub fn isConcurrent(self: *const NativeDirectSession) bool {
+        if (self.token == 0) return false;
+        const st = self.stream orelse return false;
+        return st.externalIsConcurrent(self.token);
     }
 
     /// End encoding, signal the timeline event, commit residency, submit asynchronously into
