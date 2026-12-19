@@ -8201,3 +8201,222 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
         try std.testing.expectEqualSlices(u16, ref_out, out.hostSlice(u16).?);
     }
 }
+
+test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bit-exact vs unfused add+rmsNorm" {
+    defer qs.types.setMathOrder(null);
+    qs.types.setMathOrder(.fast_lossless);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena_in = try ctx.createArena(32 * 1024 * 1024);
+    defer arena_in.deinit();
+    var arena_unfused = try ctx.createArena(32 * 1024 * 1024);
+    defer arena_unfused.deinit();
+    var arena_fused = try ctx.createArena(32 * 1024 * 1024);
+    defer arena_fused.deinit();
+    var arena_map = try ctx.createArena(32 * 1024 * 1024);
+    defer arena_map.deinit();
+
+    var rng: u64 = 0x51A7_C0DE_1234_5678;
+
+    // 1. Compare Layer 2 `beginFused` (`add -> rmsNorm`), Layer 1 `rmsNormResidual`, and Layer 1 `map`
+    //    directly against UNFUSED `Step.begin` (`add` + `rmsNorm`) — 0-ULP bit-for-bit across
+    //    H in {2048, 4096, 4095, 8}, both 16-byte aligned and 2-byte unaligned, weighted and unweighted.
+    const hidden_sizes = [_]i32{ 2048, 4096, 4095, 8 };
+    const m_rows: i32 = 4;
+    for (hidden_sizes) |h_dim| {
+        const elems: usize = @intCast(m_rows * h_dim);
+        const h_u: usize = @intCast(h_dim);
+        // Allocate with +8 bf16 padding so we can test both byte_offset aligned (0) and unaligned (+2 bytes).
+        const x_backing = try arena_in.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
+        const r_backing = try arena_in.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
+        const w_backing = try arena_in.allocTensor(&.{@intCast(h_u + 8)}, .bfloat16);
+        for (x_backing.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        for (r_backing.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        for (w_backing.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+
+        const ref_sum = try std.testing.allocator.alloc(u16, elems);
+        defer std.testing.allocator.free(ref_sum);
+        const ref_norm = try std.testing.allocator.alloc(u16, elems);
+        defer std.testing.allocator.free(ref_norm);
+
+        for ([_]usize{ 0, 2 }) |byte_off| {
+            const x = try qs.Tensor.initContiguous(
+                x_backing.mtl_buf,
+                x_backing.byte_offset + byte_off,
+                if (x_backing.host_ptr) |hp| hp + byte_off else null,
+                &.{ m_rows, h_dim },
+                .bfloat16,
+            );
+            const r = try qs.Tensor.initContiguous(
+                r_backing.mtl_buf,
+                r_backing.byte_offset + byte_off,
+                if (r_backing.host_ptr) |hp| hp + byte_off else null,
+                &.{ m_rows, h_dim },
+                .bfloat16,
+            );
+            const w = try qs.Tensor.initContiguous(
+                w_backing.mtl_buf,
+                w_backing.byte_offset + byte_off,
+                if (w_backing.host_ptr) |hp| hp + byte_off else null,
+                &.{h_dim},
+                .bfloat16,
+            );
+
+            for ([_]?qs.Tensor{ w, null }) |maybe_w| {
+                // Ground truth: UNFUSED `Step.begin` (`add`, then `rmsNorm`).
+                {
+                    var sa = try qs.llm.Step.begin(&ctx, &arena_unfused);
+                    defer sa.deinit();
+                    const s = try sa.add(x, r);
+                    const n = try sa.rmsNorm(s, maybe_w, 1e-6);
+                    try sa.submit();
+                    _ = try sa.wait();
+                    @memcpy(ref_sum, s.hostSlice(u16).?);
+                    @memcpy(ref_norm, n.hostSlice(u16).?);
+                    try std.testing.expectEqual(@as(u32, 0), sa.fusionStats().fusions_applied);
+                    try std.testing.expectEqual(@as(u32, 2), sa.fusionStats().launches_after);
+                }
+
+                // Layer 2 `beginFused` (`add -> rmsNorm` auto-fused): MUST match unfused 0-ULP bit-for-bit.
+                {
+                    var sb = try qs.llm.Step.beginFused(&ctx, &arena_fused);
+                    defer sb.deinit();
+                    const s = try sb.add(x, r);
+                    const n = try sb.rmsNorm(s, maybe_w, 1e-6);
+                    try sb.submit();
+                    _ = try sb.wait();
+                    const st = sb.fusionStats();
+                    try std.testing.expectEqual(@as(u32, 1), st.fusions_applied);
+                    try std.testing.expectEqual(@as(u32, 2), st.launches_before);
+                    try std.testing.expectEqual(@as(u32, 1), st.launches_after);
+                    try std.testing.expectEqualSlices(u16, ref_sum, s.hostSlice(u16).?);
+                    try std.testing.expectEqualSlices(u16, ref_norm, n.hostSlice(u16).?);
+                }
+
+                // Layer 1 explicit `Step.map([add, rms_norm])`: MUST match unfused 0-ULP bit-for-bit.
+                {
+                    var sm = try qs.llm.Step.begin(&ctx, &arena_map);
+                    defer sm.deinit();
+                    const n = try sm.map(x, &.{ .{ .add = r }, .{ .rms_norm = .{ .weight = maybe_w, .eps = 1e-6 } } });
+                    try sm.submit();
+                    _ = try sm.wait();
+                    try std.testing.expectEqual(@as(u32, 1), sm.fusionStats().fusions_applied);
+                    try std.testing.expectEqual(@as(u32, 1), sm.fusionStats().launches_after);
+                    try std.testing.expectEqualSlices(u16, ref_norm, n.hostSlice(u16).?);
+                }
+            }
+        }
+    }
+
+    // 2. Also verify unaligned output buffers (`xo` and `no` offset by +2 bytes) directly on
+    //    `qs.ext.llm.rmsNormResidual` vs unfused `ops.elemwiseBf16(.add)` + `ops.rmsNorm` at H=2048 & H=4096.
+    for ([_]i32{ 2048, 4096 }) |h_dim| {
+        const elems: usize = @intCast(m_rows * h_dim);
+        const x = try arena_in.allocTensor(&.{ m_rows, h_dim }, .bfloat16);
+        const r = try arena_in.allocTensor(&.{ m_rows, h_dim }, .bfloat16);
+        const w = try arena_in.allocTensor(&.{h_dim}, .bfloat16);
+        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        for (r.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+
+        const s_un_b = try arena_unfused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
+        const n_un_b = try arena_unfused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
+        const s_fu_b = try arena_fused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
+        const n_fu_b = try arena_fused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
+        const s_un = try qs.Tensor.initContiguous(s_un_b.mtl_buf, s_un_b.byte_offset + 2, s_un_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
+        const n_un = try qs.Tensor.initContiguous(n_un_b.mtl_buf, n_un_b.byte_offset + 2, n_un_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
+        const s_fu = try qs.Tensor.initContiguous(s_fu_b.mtl_buf, s_fu_b.byte_offset + 2, s_fu_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
+        const n_fu = try qs.Tensor.initContiguous(n_fu_b.mtl_buf, n_fu_b.byte_offset + 2, n_fu_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, r, s_un, .add);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, s_un, w, n_un, 1e-6);
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x, r, w, s_fu, n_fu, 1e-6);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, s_un.hostSlice(u16).?, s_fu.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, n_un.hostSlice(u16).?, n_fu.hostSlice(u16).?);
+    }
+
+    // 3. Discriminating reduction-tree parity fixtures at H=2048 and H=4096:
+    //    Concentrate large values in the leading elements and sub-half-ULP small values in the
+    //    tail so a strided per-thread reduction absorbs the tail while the `vec8` tree preserves
+    //    it, shifting `inv_rms` across BF16 half-ULP midpoints when `w` sweeps `[1.0, 2.0)`.
+    const DiscCase = struct {
+        h: i32,
+        n_big: usize,
+        big_bits: u16,
+        small_bits: u16,
+    };
+    const disc_cases = [_]DiscCase{
+        .{ .h = 2048, .n_big = 16, .big_bits = 0x428e, .small_bits = 0x3c73 },
+        .{ .h = 4096, .n_big = 8, .big_bits = 0x42c6, .small_bits = 0x3cac },
+    };
+    var total_disc_diff: usize = 0;
+    for (disc_cases) |dc| {
+        const h_u: usize = @intCast(dc.h);
+        const x = try arena_in.allocTensor(&.{ 1, dc.h }, .bfloat16);
+        const r = try arena_in.allocTensor(&.{ 1, dc.h }, .bfloat16);
+        const w = try arena_in.allocTensor(&.{dc.h}, .bfloat16);
+        const xs = x.hostSlice(u16).?;
+        const rs = r.hostSlice(u16).?;
+        const ws = w.hostSlice(u16).?;
+        for (0..h_u) |h| {
+            xs[h] = if (h < dc.n_big) dc.big_bits else dc.small_bits;
+            rs[h] = 0;
+            ws[h] = 0x3f80 + @as(u16, @intCast(h & 0x7f));
+        }
+
+        const ref_sum = try std.testing.allocator.alloc(u16, h_u);
+        defer std.testing.allocator.free(ref_sum);
+        const ref_norm = try std.testing.allocator.alloc(u16, h_u);
+        defer std.testing.allocator.free(ref_norm);
+
+        {
+            var sa = try qs.llm.Step.begin(&ctx, &arena_unfused);
+            defer sa.deinit();
+            const s = try sa.add(x, r);
+            const n = try sa.rmsNorm(s, w, 1e-6);
+            try sa.submit();
+            _ = try sa.wait();
+            @memcpy(ref_sum, s.hostSlice(u16).?);
+            @memcpy(ref_norm, n.hostSlice(u16).?);
+        }
+        {
+            var sb = try qs.llm.Step.beginFused(&ctx, &arena_fused);
+            defer sb.deinit();
+            const s = try sb.add(x, r);
+            const n = try sb.rmsNorm(s, w, 1e-6);
+            try sb.submit();
+            _ = try sb.wait();
+            try std.testing.expectEqual(@as(u32, 1), sb.fusionStats().fusions_applied);
+            try std.testing.expectEqualSlices(u16, ref_sum, s.hostSlice(u16).?);
+            var n_diff: usize = 0;
+            for (ref_norm, n.hostSlice(u16).?) |e, g| {
+                if (e != g) n_diff += 1;
+            }
+            if (n_diff != 0) {
+                std.debug.print("[llm-fusion] discriminating fixture H={d}: {d} elements differ\n", .{ dc.h, n_diff });
+                total_disc_diff += n_diff;
+            }
+        }
+        {
+            var sm = try qs.llm.Step.begin(&ctx, &arena_map);
+            defer sm.deinit();
+            const n = try sm.map(x, &.{ .{ .add = r }, .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } } });
+            try sm.submit();
+            _ = try sm.wait();
+            try std.testing.expectEqual(@as(u32, 1), sm.fusionStats().fusions_applied);
+            var m_diff: usize = 0;
+            for (ref_norm, n.hostSlice(u16).?) |e, g| {
+                if (e != g) m_diff += 1;
+            }
+            total_disc_diff += m_diff;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), total_disc_diff);
+}

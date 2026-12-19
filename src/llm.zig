@@ -8,6 +8,14 @@ const fused = qs.ext.llm;
 const Tensor = qs.Tensor;
 const Error = qs.Error;
 
+const fusion = @import("llm_fusion.zig");
+pub const FusionRuleId = fusion.FusionRuleId;
+pub const FusionSlot = fusion.FusionSlot;
+pub const FusionRefusalReason = fusion.FusionRefusalReason;
+pub const FusionDiagnostic = fusion.FusionDiagnostic;
+pub const FusionStats = fusion.FusionStats;
+pub const MapOp = fusion.MapOp;
+
 pub const Weight = fused.QuantWeight;
 pub const RopeLayout = fused.RopeLayoutKind;
 pub const RopePositions = fused.RopePositionsConfig;
@@ -199,28 +207,81 @@ pub fn outputWidth(w: Weight, k: i32) Error!i32 {
     }
 }
 
+const PendingOp = union(enum) {
+    none,
+    add: struct {
+        a: Tensor,
+        b: Tensor,
+        out: Tensor,
+    },
+};
+
+pub const RmsNormResidualOut = struct {
+    sum: Tensor,
+    normed: Tensor,
+};
+
 pub const Step = struct {
     ctx: *qs.Context,
     scratch: *qs.Arena,
     mark: ?qs.ArenaMark,
     cmd: qs.CommandBuffer,
     enc: qs.Encoder,
+    fusion_enabled: bool,
+    pending: PendingOp,
+    stats: FusionStats,
 
     pub fn begin(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
         if (ctx.dev.vt != scratch.buf.vt) return error.UnsupportedOperation;
         var cmd = try ctx.beginCommandBuffer(false);
         errdefer cmd.release();
-        return .{ .ctx = ctx, .scratch = scratch, .mark = scratch.mark(), .cmd = cmd, .enc = try cmd.beginCompute() };
+        return .{
+            .ctx = ctx,
+            .scratch = scratch,
+            .mark = scratch.mark(),
+            .cmd = cmd,
+            .enc = try cmd.beginCompute(),
+            .fusion_enabled = false,
+            .pending = .none,
+            .stats = FusionStats.empty,
+        };
+    }
+
+    /// Begin a step with Layer 2 automatic peephole fusion enabled at step recording.
+    /// Selects strictly from prebuilt / cached kernels with zero compilation on the token path.
+    pub fn beginFused(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
+        var s = try begin(ctx, scratch);
+        s.fusion_enabled = true;
+        return s;
+    }
+
+    pub fn fusionStats(self: *const Step) FusionStats {
+        return self.stats;
     }
 
     fn abortRecording(self: *Step) void {
+        self.pending = .none;
         self.enc.end();
         self.cmd.release();
+    }
+
+    /// Flush any deferred peephole op into the command encoder in exact program order.
+    pub fn flushPending(self: *Step) Error!void {
+        switch (self.pending) {
+            .none => {},
+            .add => |p| {
+                self.pending = .none;
+                errdefer self.abortRecording();
+                try ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, &self.enc, p.a, p.b, p.out, .add);
+                self.stats.recordUnfused(1);
+            },
+        }
     }
 
     /// Submit once. This step remains the owner of the completion handle.
     pub fn submit(self: *Step) Error!void {
         if (self.cmd.phase() != .encoding) return error.CommandBufferCommitFailed;
+        try self.flushPending();
         self.enc.end();
         try self.cmd.commitAsync();
     }
@@ -231,6 +292,7 @@ pub const Step = struct {
 
     /// Cancels unsubmitted work. A submitted step must drain before arena reuse.
     pub fn deinit(self: *Step) void {
+        self.pending = .none;
         if (self.cmd.phase() == .committed) _ = self.cmd.wait() catch {};
         self.enc.end();
         self.cmd.release();
@@ -249,12 +311,14 @@ pub const Step = struct {
     /// Zero-copy strided view of a tensor recorded in this step (no device work).
     pub fn view(self: *Step, t: Tensor, dims: []const i32) Error!Tensor {
         if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        try self.flushPending();
         return viewTensor(t, dims);
     }
 
     /// Zero-copy leading-dimension slice recorded in this step (no device work).
     pub fn slice(self: *Step, t: Tensor, start: usize, count: usize) Error!Tensor {
         if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        try self.flushPending();
         return sliceTensor(t, start, count);
     }
 
@@ -262,6 +326,31 @@ pub const Step = struct {
         var dims = x.shape;
         dims[x.ndim - 1] = width;
         return self.scratch.allocTensor(dims[0..x.ndim], x.dtype);
+    }
+
+    /// Layer 1 explicit single-launch Add-Residual + RMSNorm returning both updated residual (`sum`)
+    /// and normalized output (`normed`). Fails closed when the contract does not match.
+    pub fn rmsNormResidual(self: *Step, x: Tensor, residual: Tensor, weight: ?Tensor, eps: f32) Error!RmsNormResidualOut {
+        try self.flushPending();
+        try self.check(.rms_norm, x);
+        const sum_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
+        const normed_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
+        switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, qs.getMathOrder(), x, residual, weight, sum_out, normed_out, eps, .map_chain)) {
+            .matched => |m| {
+                errdefer self.abortRecording();
+                try fused.rmsNormResidual(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, residual, weight, sum_out, normed_out, eps);
+                self.stats.recordFused(m.launches_before, m.launches_after);
+                return .{ .sum = sum_out, .normed = normed_out };
+            },
+            .refused => |diag| {
+                self.stats.recordRefusal(diag);
+                return switch (diag.reason) {
+                    .unsupported_dtype => error.InvalidDType,
+                    .unsupported_shape, .aliasing_tensors, .invalid_parameter => error.InvalidShape,
+                    else => error.UnsupportedOperation,
+                };
+            },
+        }
     }
 
     pub fn rmsNorm(self: *Step, x: Tensor, weight: ?Tensor, eps: f32) Error!Tensor {
@@ -272,42 +361,116 @@ pub const Step = struct {
             if (w.ndim != 1 or w.shape[0] != x.shape[x.ndim - 1]) return error.InvalidShape;
             if (w.dtype != x.dtype) return error.InvalidDType;
         }
+        // Allocate output BEFORE inspecting/clearing `self.pending` so an arena OOM never drops
+        // a deferred `add` silently.
         const y = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
+
+        // Layer 2 peephole: `add(a, b) -> rmsNorm(sum, w, eps)` fuses into one
+        // `rmsNormResidual(a, b, w, sum, y, eps)` launch writing BOTH `sum` and `y`,
+        // bit-exact with unfused `add` + `rmsNorm`.
+        if (self.fusion_enabled and self.pending == .add and fusion.isSameView(self.pending.add.out, x)) {
+            const p = self.pending.add;
+            switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, qs.getMathOrder(), p.a, p.b, weight, p.out, y, eps, .step_peephole)) {
+                .matched => |m| {
+                    self.pending = .none;
+                    errdefer self.abortRecording();
+                    try fused.rmsNormResidual(self.ctx.dev, &self.ctx.pipelines, &self.enc, p.a, p.b, weight, p.out, y, eps);
+                    self.stats.recordFused(m.launches_before, m.launches_after);
+                    return y;
+                },
+                .refused => |diag| {
+                    self.stats.recordRefusal(diag);
+                },
+            }
+        }
+        try self.flushPending();
         errdefer self.abortRecording();
         try ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, weight, y, eps);
+        self.stats.recordUnfused(1);
         return y;
     }
 
     pub fn linear(self: *Step, x: Tensor, w: Weight) Error!Tensor {
+        try self.flushPending();
         try self.check(.linear, x);
         const width = try outputWidth(w, x.shape[x.ndim - 1]);
         const input = if (x.ndim == 1) try x.reshape(&.{ 1, x.shape[0] }) else x;
         const y = try self.resized(x, width);
         errdefer self.abortRecording();
         try fused.quantLinear(self.ctx.dev, &self.ctx.pipelines, &self.enc, input, w, y);
+        self.stats.recordUnfused(1);
+        return y;
+    }
+
+    /// Layer 1 explicit single-pass elementwise `map` chain.
+    /// Executes either a single op or a prebuilt fused pair (`add` + `rms_norm`) in one launch;
+    /// fails closed on empty or unmatched multi-op chains with zero runtime fallback.
+    pub fn map(self: *Step, x: Tensor, chain: []const MapOp) Error!Tensor {
+        try self.flushPending();
+        switch (fusion.planMapChain(chain)) {
+            .refused => |diag| {
+                self.stats.recordRefusal(diag);
+                return if (diag.reason == .empty_chain) error.InvalidShape else error.UnsupportedOperation;
+            },
+            .fused_add_rms_norm => |pair| {
+                const out = try self.rmsNormResidual(x, pair.residual, pair.weight, pair.eps);
+                return out.normed;
+            },
+            .single => |op| return switch (op) {
+                .add => |b| try self.add(x, b),
+                .mul => |b| try self.elemwiseBinary(x, b, .mul),
+                .silu_mul => |b| try self.elemwiseBinary(x, b, .silu_mul),
+                .rms_norm => |rn| try self.rmsNorm(x, rn.weight, rn.eps),
+                .gated => |act| try self.gated(x, act),
+            },
+        }
+    }
+
+    fn elemwiseBinary(self: *Step, a: Tensor, b: Tensor, op: enum { mul, silu_mul }) Error!Tensor {
+        try self.flushPending();
+        try self.check(.add, a);
+        if (a.dtype != b.dtype) return error.InvalidDType;
+        try self.check(.add, b);
+        if (a.ndim != b.ndim or !std.mem.eql(i32, a.shapeSlice(), b.shapeSlice())) return error.InvalidShape;
+        const y = try self.scratch.allocTensor(a.shapeSlice(), a.dtype);
+        errdefer self.abortRecording();
+        try ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, &self.enc, a, b, y, switch (op) {
+            .mul => .mul,
+            .silu_mul => .silu_mul,
+        });
+        self.stats.recordUnfused(1);
         return y;
     }
 
     pub fn gated(self: *Step, pair: Tensor, activation: Activation) Error!Tensor {
+        try self.flushPending();
         try self.check(.gated, pair);
         const width = pair.shape[pair.ndim - 1];
         if (@mod(width, 2) != 0) return error.InvalidShape;
         const y = try self.resized(pair, @divExact(width, 2));
         errdefer self.abortRecording();
         try fused.fusedGateUp(self.ctx.dev, &self.ctx.pipelines, &self.enc, pair, y, if (activation == .silu) .swiglu else .geglu);
+        self.stats.recordUnfused(1);
         return y;
     }
 
     pub fn add(self: *Step, a: Tensor, b: Tensor) Error!Tensor {
+        try self.flushPending();
         try self.check(.add, a);
         try same(a, b);
         const y = try self.scratch.allocTensor(a.shapeSlice(), a.dtype);
+        if (self.fusion_enabled and fusion.canDeferAdd(self.ctx.dev.vt.kind, qs.getMathOrder(), a, b)) {
+            self.pending = .{ .add = .{ .a = a, .b = b, .out = y } };
+            return y;
+        }
         errdefer self.abortRecording();
         try ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, &self.enc, a, b, y, .add);
+        self.stats.recordUnfused(1);
         return y;
     }
 
     pub fn gather(self: *Step, table: Tensor, ids: Tensor) Error!Tensor {
+        try self.flushPending();
         try self.check(.gather, table);
         try dense(ids);
         if (ids.dtype != .int32) return error.InvalidDType;
@@ -317,30 +480,36 @@ pub const Step = struct {
         const out = try self.scratch.allocTensor(dims[0 .. ids.ndim + 1], table.dtype);
         errdefer self.abortRecording();
         try ops.embedTake(self.ctx.dev, &self.ctx.pipelines, &self.enc, table, ids, out);
+        self.stats.recordUnfused(1);
         return out;
     }
 
     pub fn cast(self: *Step, x: Tensor, dtype: qs.DType) Error!Tensor {
+        try self.flushPending();
         try self.check(.cast, x);
         if (x.dtype == dtype) return x;
         if (dtype != .bfloat16 and dtype != .float32) return error.InvalidDType;
         const out = try self.scratch.allocTensor(x.shapeSlice(), dtype);
         errdefer self.abortRecording();
         try ops.cast(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, out);
+        self.stats.recordUnfused(1);
         return out;
     }
 
     pub fn rope(self: *Step, x: Tensor, config: Rope) Error!Tensor {
+        try self.flushPending();
         try self.check(.rope, x);
         if (!std.math.isFinite(config.base) or config.base <= 0 or !std.math.isFinite(config.scale)) return error.InvalidShape;
         const out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
         errdefer self.abortRecording();
         try ops.rope(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, out, config.dims, config.traditional, config.base, config.scale, config.offset);
+        self.stats.recordUnfused(1);
         return out;
     }
 
     /// Apply RoPE with explicit per-token `positions` (`[S]` or `[B, S]` int32).
     pub fn ropePositions(self: *Step, x: Tensor, positions: Tensor, config: RopePositions) Error!Tensor {
+        try self.flushPending();
         try self.check(.rope, x);
         try dense(positions);
         if (positions.dtype != .int32) return error.InvalidDType;
@@ -351,11 +520,13 @@ pub const Step = struct {
         const out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
         errdefer self.abortRecording();
         try fused.ropePositions(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, positions, out, config);
+        self.stats.recordUnfused(1);
         return out;
     }
 
     /// The caller publishes the returned length only after successful completion.
     pub fn appendKV(self: *Step, cache: KV, k: Tensor, v: Tensor) Error!KV {
+        try self.flushPending();
         try self.check(.append_kv, k);
         try same(k, v);
         try cache.validate();
@@ -367,6 +538,7 @@ pub const Step = struct {
         }
         errdefer self.abortRecording();
         try ops.kvAppendPairBf16(self.ctx.dev, &self.ctx.pipelines, &self.enc, k, v, cache.key, cache.value, cache.len);
+        self.stats.recordUnfused(1);
         var next = cache;
         next.len += count;
         return next;
@@ -376,6 +548,7 @@ pub const Step = struct {
     /// Supports causal masking, sliding window (`window_size > 0`; requires `causal` or `SQ == 1`),
     /// and logit softcap (`softcap > 0`).
     pub fn attention(self: *Step, q: Tensor, cache: KV, config: Attention) Error!Tensor {
+        try self.flushPending();
         try self.check(.attention, q);
         try cache.validate();
         if (q.ndim != 4 or cache.len == 0 or !std.math.isFinite(config.scale) or
@@ -404,12 +577,14 @@ pub const Step = struct {
                 .softcap = config.softcap,
             });
         }
+        self.stats.recordUnfused(1);
         return out;
     }
 
     /// [tokens, K] or [tokens, routes, K] times a bank of expert weights.
     /// ids are token-major expert indices returned by topK for that bank.
     pub fn groupedLinear(self: *Step, x: Tensor, bank: Weight, ids: Tensor) Error!Tensor {
+        try self.flushPending();
         try self.check(.grouped_linear, x);
         try dense(ids);
         if (ids.dtype != .int32) return error.InvalidDType;
@@ -430,10 +605,12 @@ pub const Step = struct {
         const out = try self.scratch.allocTensor(&.{ ids.shape[0], ids.shape[1], n }, .bfloat16);
         errdefer self.abortRecording();
         try fused.dispatchGrouped(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, bank, ids, out);
+        self.stats.recordUnfused(1);
         return out;
     }
 
     pub fn combine(self: *Step, x: Tensor, weights: Tensor) Error!Tensor {
+        try self.flushPending();
         try self.check(.combine, x);
         try dense(weights);
         if (weights.dtype != .float32) return error.InvalidDType;
@@ -441,10 +618,12 @@ pub const Step = struct {
         const out = try self.scratch.allocTensor(&.{ x.shape[0], x.shape[2] }, x.dtype);
         errdefer self.abortRecording();
         try fused.dispatchCombine(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, weights, out);
+        self.stats.recordUnfused(1);
         return out;
     }
 
     pub fn topK(self: *Step, logits: Tensor, bias: ?Tensor, config: fused.MoeRouteConfig) Error!Routes {
+        try self.flushPending();
         try self.check(.top_k, logits);
         if (logits.ndim != 2 or config.top_k == 0 or config.top_k > 16 or config.top_k > logits.shape[1]) return error.InvalidShape;
         const dims = [_]i32{ logits.shape[0], @intCast(config.top_k) };
@@ -452,11 +631,13 @@ pub const Step = struct {
         const weights = try self.scratch.allocTensor(&dims, .float32);
         errdefer self.abortRecording();
         try fused.moeRouteTopK(self.ctx.dev, &self.ctx.pipelines, &self.enc, logits, bias, ids, weights, config);
+        self.stats.recordUnfused(1);
         return .{ .ids = ids, .weights = weights };
     }
 
     /// Explicit in-place recurrent update. Discard the state on failed execution.
     pub fn recurrent(self: *Step, q: Tensor, k: Tensor, v: Tensor, decay: Tensor, beta: Tensor, state: Tensor) Error!Tensor {
+        try self.flushPending();
         try self.check(.recurrent, q);
         try same(q, k);
         for ([_]Tensor{ v, decay, beta, state }) |t| try dense(t);
@@ -465,6 +646,7 @@ pub const Step = struct {
         const out = try self.scratch.allocTensor(v.shapeSlice(), v.dtype);
         errdefer self.abortRecording();
         try fused.gdnStep(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, decay, beta, state, out);
+        self.stats.recordUnfused(1);
         return out;
     }
 };
