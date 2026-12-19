@@ -8855,43 +8855,48 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         }
     }
 
-    // 5. X4: Bounds-checked IndexedGather + IndexedScatter (in-bounds permutation + negative/positive OOB safety).
+    // 5. X4: Bounds-checked IndexedGather + IndexedScatter (in-bounds permutation + exact boundary == table_len + negative OOB safety).
     {
         const n: usize = 64;
         const sentinel: u16 = qs.f32ToBf16(99.0);
+        const guard_src_val: u16 = qs.f32ToBf16(77.0);
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.x4_indexed_gather_scatter_metal_fn,
             .msl_source = fusion_gen.x4_indexed_gather_scatter_metal_msl,
             .math_mode = fusion_gen.x4_indexed_gather_scatter_metal_math_mode,
         });
-        var b_src = try qs.Buffer.alloc(ctx.dev, n * 2);
+        // Allocate 1 extra guard element past `n` in both `b_src` and `b_dst` so an off-by-one `<=`
+        // boundary bug at index == table_len is caught deterministically without relying on unmapped memory.
+        var b_src = try qs.Buffer.alloc(ctx.dev, (n + 1) * 2);
         defer b_src.deinit();
         var b_gidx = try qs.Buffer.alloc(ctx.dev, n * 4);
         defer b_gidx.deinit();
         var b_sidx = try qs.Buffer.alloc(ctx.dev, n * 4);
         defer b_sidx.deinit();
-        var b_dst = try qs.Buffer.alloc(ctx.dev, n * 2);
+        var b_dst = try qs.Buffer.alloc(ctx.dev, (n + 1) * 2);
         defer b_dst.deinit();
 
-        const src_h = b_src.sliceAs(u16, n).?;
+        const src_h = b_src.sliceAs(u16, n + 1).?;
         const gidx_h = b_gidx.sliceAs(i32, n).?;
         const sidx_h = b_sidx.sliceAs(i32, n).?;
-        const dst_h = b_dst.sliceAs(u16, n).?;
+        const dst_h = b_dst.sliceAs(u16, n + 1).?;
         for (0..n) |i| {
             src_h[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i)) + 1.0);
             gidx_h[i] = @intCast((i * 7 + 3) % n);
             sidx_h[i] = @intCast(n - 1 - i);
             dst_h[i] = sentinel;
         }
-        // Inject OOB & negative cases:
+        src_h[n] = guard_src_val;
+        dst_h[n] = sentinel;
+        // Inject exact boundary (== table_len) & negative OOB cases:
         // - i = 63 normally scatters to dst[0]; make sidx[63] = -1 so dst[0] MUST remain `sentinel`!
         sidx_h[63] = -1;
-        // - i = 62 normally scatters to dst[1]; make sidx[62] = 64 (positive OOB) so dst[1] MUST remain `sentinel`!
+        // - i = 62 normally scatters to dst[1]; make sidx[62] = n (exact == dst_table_len) so dst[1] AND guard dst[n] MUST remain `sentinel`!
         sidx_h[62] = @intCast(n);
         // - i = 0 scatters to dst[63]; make gidx[0] = -5 (negative gather) -> dst[63] MUST be 0.0!
         gidx_h[0] = -5;
-        // - i = 1 scatters to dst[62]; make gidx[1] = 100 (positive OOB gather) -> dst[62] MUST be 0.0!
-        gidx_h[1] = 100;
+        // - i = 1 scatters to dst[62]; make gidx[1] = n (exact == src_table_len; guard src[n] = 77.0) -> dst[62] MUST be 0.0!
+        gidx_h[1] = @intCast(n);
 
         const p: g.X4IndexedGatherScatterParams = .{
             .total_elems = n,
@@ -8912,6 +8917,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
 
         try std.testing.expectEqual(sentinel, dst_h[0]);
         try std.testing.expectEqual(sentinel, dst_h[1]);
+        try std.testing.expectEqual(sentinel, dst_h[n]);
         try std.testing.expectEqual(qs.f32ToBf16(0.0), dst_h[63]);
         try std.testing.expectEqual(qs.f32ToBf16(0.0), dst_h[62]);
         for (2..62) |i| {
