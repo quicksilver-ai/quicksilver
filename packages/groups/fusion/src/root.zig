@@ -1234,7 +1234,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         }
     }
     try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
-    try std.testing.expectEqual(@as(usize, 18), dev_smoke);
+    try std.testing.expectEqual(@as(usize, 17), dev_smoke);
 
     var aot_qwen4: usize = 0;
     var aot_smoke: usize = 0;
@@ -1251,7 +1251,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         }
     }
     try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
-    try std.testing.expectEqual(@as(usize, 39), aot_smoke);
+    try std.testing.expectEqual(@as(usize, 38), aot_smoke);
 }
 
 test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizontal validation" {
@@ -1433,7 +1433,7 @@ test "MapCore smem_bytes rejects unaligned or >32KiB threadgroup allocations" {
     }
 }
 
-test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" {
+test "fusion Class-B extensions X8, X9, X11-X16: fail-closed contract refusals" {
     // X8: route_histogram without i32 indexed_list route_ids (missing or u32) fails closed.
     var bad_x8 = graphs.node_x8_route_histogram_loader;
     bad_x8.contract.operands = &.{};
@@ -1568,18 +1568,6 @@ test "fusion Class-B extensions X8, X9, X11-X17: fail-closed contract refusals" 
     try std.testing.expectEqual(
         tree.RuleId.rule5_operands_and_bindings,
         (tree.validateEdge("x16", .map_in, graphs.graph_x16_int8_per_channel.single.map.slot_contracts.in, &bad_x16, .fast_lossless) orelse return error.ExpectedFailure).rule,
-    );
-
-    // X17: ring_kv_loader without ring_capacity/ring_head/valid_len scalars or .ring_segment domain fails closed.
-    var bad_x17 = graphs.node_x17_ring_kv_loader;
-    bad_x17.contract.operands = graphs.node_x17_ring_kv_loader.contract.operands[0..3];
-    try std.testing.expectEqual(
-        tree.RuleId.rule5_operands_and_bindings,
-        (tree.validateEdge("x17", .map_in, graphs.graph_x17_ring_kv_loader.single.map.slot_contracts.in, &bad_x17, .fast_lossless) orelse return error.ExpectedFailure).rule,
-    );
-    try std.testing.expectEqual(
-        tree.RuleId.rule5_operands_and_bindings,
-        (tree.validateEdge("x17_deny", .map_in, graphs.graph_smoke_map_identity.single.map.slot_contracts.in, &graphs.node_x17_ring_kv_loader, .fast_lossless) orelse return error.ExpectedFailure).rule,
     );
 
     // Verify all new X8/X11/X14/X15 cores emit minimal Metal attributes (zero 6-arg QS_METAL_ATTRS).

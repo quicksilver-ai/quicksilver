@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Metal MSL (METAL_ONLY_BACKEND) Class-B Fusion Extensions X8, X9, X11-X17.
+// Metal MSL (METAL_ONLY_BACKEND) Class-B Fusion Extensions X8, X9, X11-X16.
 // - X8: RouteHistogramLoader + RouteHistogramStore + IntMapCore (O(N) single atomic pass per route)
 // - X9: FixedPointScatterU32 (served DET_I32_MODE == 2 Q31.22 hi/lo split + per-row ovf bitmask)
 // - X11: TreeWindowMaskHook + MaskedRowSoftmaxCore (dense u8 bool mask copy pending elem migration; 0 on fully masked row)
@@ -8,7 +8,6 @@
 // - X14: RowArgmaxMapCore + RowArgmaxStore (calls single-owner `QS_GREEDY_ARGMAX_REDUCE_TG256` from `qs_kernel.h`)
 // - X15: RowBoundedTopKMapCore + BoundedTopKStore (calls single-owner `qs_f32_to_ord`; capped `max_k <= 64`, skips NaN and -inf)
 // - X16: Int8PerChannelDequantLoader (int8 attention operand with per-head per-channel scale & mean)
-// - X17: RingKvSegmentLoaderBf16 (D=1 scalar ring slot loader; 64-bit wrap with `min(valid_len, ring_capacity)`)
 // All new cores in this header use minimal Metal system attributes (`QS_METAL_MIN_ATTRS`).
 // Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
 
@@ -21,26 +20,6 @@ QS_FUNC QS_FORCEINLINE bool qs_ext_is_nan(float x) {
 
 QS_FUNC QS_FORCEINLINE bool qs_ext_is_neg_inf(float x) {
     return qs_f32_to_bits(x) == 0xFF800000u;
-}
-
-// Local D=1 ring source slot wrap helper for X17 (64-bit safe, bounds-checked `[0, cap)`).
-struct QsExtRingSrcPos {
-    qs_i32 pos;
-    bool valid;
-};
-
-QS_FUNC QS_FORCEINLINE QsExtRingSrcPos qs_ext_ring_src_pos(qs_i32 src_head, qs_u32 m, qs_i32 cap) {
-    QsExtRingSrcPos out;
-    if (cap <= 0) {
-        out.pos = 0;
-        out.valid = false;
-        return out;
-    }
-    const qs_i64 sp = (qs_i64)src_head + (qs_i64)m;
-    const qs_i64 wrapped = (sp >= (qs_i64)cap) ? (sp - (qs_i64)cap) : sp;
-    out.pos = (qs_i32)wrapped;
-    out.valid = (wrapped >= 0 && wrapped < (qs_i64)cap);
-    return out;
 }
 
 } // namespace qs_ext
@@ -192,21 +171,6 @@ struct Int8PerChannelDequantLoader {
         const qs_u32 head = (idx / hd) % nh;
         const qs_u64 stat_idx = (qs_u64)head * (qs_u64)hd + (qs_u64)ch;
         return (float)ctx.qs__op_q_i8[idx] * ctx.qs__op_ch_scales[stat_idx] + ctx.qs__op_ch_means[stat_idx];
-    }
-};
-
-// ── X17: D=1 scalar ring KV loader with 64-bit wrap and bounded `valid_len` ──
-// Reads one scalar element per ring slot (`kv_ring[cap]`, D=1 only).
-
-struct RingKvSegmentLoaderBf16 {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 cap = ctx.qs__op_ring_capacity;
-        const qs_u32 eff_valid = (ctx.qs__op_valid_len < cap) ? ctx.qs__op_valid_len : cap;
-        if (cap == 0u || ctx.col_idx >= eff_valid) return 0.0f;
-        const qs_ext::QsExtRingSrcPos sp = qs_ext::qs_ext_ring_src_pos((qs_i32)ctx.qs__op_ring_head, ctx.col_idx, (qs_i32)cap);
-        if (!sp.valid) return 0.0f;
-        return qs_bf16_to_f32(ctx.qs__op_kv_ring[(qs_u32)sp.pos]);
     }
 };
 

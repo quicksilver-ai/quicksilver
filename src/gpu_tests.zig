@@ -9522,7 +9522,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
     }
 }
 
-test "fusion X8-X17: Metal GPU parity for RouteHistogram, FixedPointScatter, MaskedSoftmax, CausalConv, DualLoader, Argmax, BoundedTopK, Int8PerChannel, RingKV" {
+test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, MaskedSoftmax, CausalConv, DualLoader, Argmax, BoundedTopK, Int8PerChannel" {
     const kg_fusion = @import("quickgroup_fusion");
     const g = kg_fusion.graphs;
     const fusion_gen = @import("qs_fusion_generated");
@@ -10023,66 +10023,6 @@ test "fusion X8-X17: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
             const si = head * head_dim + ch;
             const want = qs.f32ToBf16(@as(f32, @floatFromInt(q_h[i])) * s_h[si] + m_h[si]);
             try std.testing.expectEqual(want, o_h[i]);
-        }
-    }
-
-    // X17: Ring KV segment loader calling single-owner `qs_ring_src_pos` (`valid_len < cap` and `valid_len > cap` clamp).
-    {
-        const cap: usize = 16;
-        const head: usize = 10;
-        const out_len: usize = 24;
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = fusion_gen.x17_ring_kv_loader_metal_fn,
-            .msl_source = fusion_gen.x17_ring_kv_loader_metal_msl,
-            .math_mode = fusion_gen.x17_ring_kv_loader_metal_math_mode,
-        });
-        var bring = try qs.Buffer.alloc(ctx.dev, cap * 2);
-        defer bring.deinit();
-        var bo = try qs.Buffer.alloc(ctx.dev, out_len * 2);
-        defer bo.deinit();
-
-        const r_h = bring.sliceAs(u16, cap).?;
-        for (0..cap) |i| r_h[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i + 1)) * 0.5);
-
-        // Case 1: valid_len = 9 < cap = 16.
-        {
-            const valid_len: usize = 9;
-            const p: g.X17RingKvLoaderParams = .{ .total_elems = cap, .ring_capacity = cap, .ring_head = head, .valid_len = valid_len };
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            enc.setPipeline(pso);
-            try enc.setBuffer(bring.raw, 0, 0);
-            try enc.setBuffer(bo.raw, 0, 1);
-            try enc.setValue(g.X17RingKvLoaderParams, &p, 2);
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
-            enc.end();
-            _ = try cb.commitAndWait();
-
-            const o_h = bo.sliceAs(u16, cap).?;
-            for (0..cap) |i| {
-                const want: u16 = if (i < valid_len) r_h[(head + i) % cap] else qs.f32ToBf16(0.0);
-                try std.testing.expectEqual(want, o_h[i]);
-            }
-        }
-
-        // Case 2: valid_len = 24 > cap = 16 -> clamps to eff_valid = cap (zero-fills indices 16..23).
-        {
-            const p: g.X17RingKvLoaderParams = .{ .total_elems = out_len, .ring_capacity = cap, .ring_head = head, .valid_len = out_len };
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            enc.setPipeline(pso);
-            try enc.setBuffer(bring.raw, 0, 0);
-            try enc.setBuffer(bo.raw, 0, 1);
-            try enc.setValue(g.X17RingKvLoaderParams, &p, 2);
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
-            enc.end();
-            _ = try cb.commitAndWait();
-
-            const o_h = bo.sliceAs(u16, out_len).?;
-            for (0..out_len) |i| {
-                const want: u16 = if (i < cap) r_h[(head + i) % cap] else qs.f32ToBf16(0.0);
-                try std.testing.expectEqual(want, o_h[i]);
-            }
         }
     }
 }

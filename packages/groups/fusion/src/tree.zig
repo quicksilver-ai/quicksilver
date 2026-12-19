@@ -663,8 +663,7 @@ fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind) bool {
             (role == .mask_hook and in_arity == 1) or
             (role == .stencil_conv and (in_arity == 0 or in_arity == 1)) or
             (role == .dual_loader and in_arity == 0) or
-            (role == .int8_attn_quant and (in_arity == 0 or in_arity == 1)) or
-            (role == .ring_kv_loader and in_arity == 0),
+            (role == .int8_attn_quant and (in_arity == 0 or in_arity == 1)),
         .act => (role == .hook_prologue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
             (role == .indexed_gather and in_arity == 1) or
@@ -692,8 +691,7 @@ fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind) bool {
             (role == .mask_hook and in_arity == 1) or
             (role == .stencil_conv and (in_arity == 0 or in_arity == 1)) or
             (role == .dual_loader and in_arity == 0) or
-            (role == .int8_attn_quant and (in_arity == 0 or in_arity == 1)) or
-            (role == .ring_kv_loader and in_arity == 0),
+            (role == .int8_attn_quant and (in_arity == 0 or in_arity == 1)),
         .epilogue_chain => (role == .hook_epilogue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
             (role == .prepass_reduce and in_arity == 1) or
@@ -1145,21 +1143,6 @@ fn checkNodeSelf(
         }
         if (!has_i8 or !has_scales or !has_means or !has_head_dim or !has_num_heads) {
             return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "int8_attn_quant (X16) requires q_i8, ch_scales, ch_means, head_dim, and num_heads operands" };
-        }
-    }
-    if (nc.role == .ring_kv_loader) {
-        var has_ring = false;
-        var has_cap = false;
-        var has_head = false;
-        var has_valid = false;
-        for (nc.operands) |op| {
-            if (std.mem.eql(u8, op.name, "kv_ring") and op.spec == .buffer_ro and op.spec.buffer_ro.index_domain == .ring_segment) has_ring = true;
-            if (std.mem.eql(u8, op.name, "ring_capacity") and op.spec == .scalar_u32) has_cap = true;
-            if (std.mem.eql(u8, op.name, "ring_head") and op.spec == .scalar_u32) has_head = true;
-            if (std.mem.eql(u8, op.name, "valid_len") and op.spec == .scalar_u32) has_valid = true;
-        }
-        if (!has_ring or !has_cap or !has_head or !has_valid) {
-            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "ring_kv_loader (X17) requires kv_ring (.ring_segment) and ring_capacity/ring_head/valid_len scalar_u32 operands" };
         }
     }
     if (nc.supported_tiles.len == 0) {

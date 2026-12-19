@@ -188,7 +188,6 @@ pub const NodeRole = enum(u8) {
     row_select_epilogue = 19,
     bounded_topk = 20,
     int8_attn_quant = 21,
-    ring_kv_loader = 22,
 
     pub fn fromInt(v: u8) ParseError!NodeRole {
         return std.enums.fromInt(NodeRole, v) orelse ParseError.UnknownEnumValue;
@@ -509,7 +508,6 @@ pub const IndexDomain = enum(u8) {
     indexed_list = 8,
     mask = 9,
     stencil_state = 10,
-    ring_segment = 11,
 
     pub fn fromInt(v: u8) ParseError!IndexDomain {
         return std.enums.fromInt(IndexDomain, v) orelse ParseError.UnknownEnumValue;
@@ -527,7 +525,6 @@ pub const IndexDomainSet = struct {
     indexed_list: bool,
     mask: bool,
     stencil_state: bool,
-    ring_segment: bool,
 
     pub fn contains(self: IndexDomainSet, d: IndexDomain) bool {
         return switch (d) {
@@ -541,7 +538,6 @@ pub const IndexDomainSet = struct {
             .indexed_list => self.indexed_list,
             .mask => self.mask,
             .stencil_state => self.stencil_state,
-            .ring_segment => self.ring_segment,
         };
     }
 };

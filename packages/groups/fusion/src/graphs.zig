@@ -43,7 +43,6 @@ const ALL_DOMAINS: c.IndexDomainSet = .{
     .indexed_list = false,
     .mask = false,
     .stencil_state = false,
-    .ring_segment = false,
 };
 
 const ALL_DOMAINS_WITH_INDEXED: c.IndexDomainSet = .{
@@ -57,7 +56,6 @@ const ALL_DOMAINS_WITH_INDEXED: c.IndexDomainSet = .{
     .indexed_list = true,
     .mask = false,
     .stencil_state = false,
-    .ring_segment = false,
 };
 
 const ALL_DOMAINS_EXT: c.IndexDomainSet = .{
@@ -71,7 +69,6 @@ const ALL_DOMAINS_EXT: c.IndexDomainSet = .{
     .indexed_list = true,
     .mask = true,
     .stencil_state = true,
-    .ring_segment = true,
 };
 
 const TILE_16x16x16 = [_]c.TileShape{.{ .m = 16, .n = 16, .k = 16 }};
@@ -3825,7 +3822,6 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_x14_row_argmax, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x15_bounded_topk, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x16_int8_per_channel, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x17_ring_kv_loader, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -3929,7 +3925,7 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_x4_indexed_gather_scatter, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
     .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x5_grouped_combine, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
-    // Class-B Fusion Extensions X8, X9, X11-X17 — Metal-only until non-Metal execution exists
+    // Class-B Fusion Extensions X8, X9, X11-X16 — Metal-only until non-Metal execution exists
     .{ .graph = graph_x8_route_histogram, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x9_fixed_point_scatter, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x11_tree_window_mask, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
@@ -3938,7 +3934,6 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_x14_row_argmax, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x15_bounded_topk, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x16_int8_per_channel, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
-    .{ .graph = graph_x17_ring_kv_loader, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
 };
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
@@ -4079,7 +4074,6 @@ pub const X13DualStreamLoaderParams = params.HostParamsType(graph_x13_dual_strea
 pub const X14RowArgmaxParams = params.HostParamsType(graph_x14_row_argmax.single);
 pub const X15BoundedTopKParams = params.HostParamsType(graph_x15_bounded_topk.single);
 pub const X16Int8PerChannelParams = params.HostParamsType(graph_x16_int8_per_channel.single);
-pub const X17RingKvLoaderParams = params.HostParamsType(graph_x17_ring_kv_loader.single);
 
 // ── Class-B Fusion Extensions X1-X5 Nodes & Graphs ───────────────
 
@@ -4902,7 +4896,7 @@ pub const graph_x5_grouped_combine: tree.Graph = .{
     },
 };
 
-// ── Class-B Fusion Extensions X8, X9, X11-X17 Nodes & Graphs ─────
+// ── Class-B Fusion Extensions X8, X9, X11-X16 Nodes & Graphs ─────
 
 fn refX8RouteHistogram(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("x8_route_histogram");
@@ -4934,10 +4928,6 @@ fn refX15BoundedTopK(ctx: *tree.CpuRefContext) anyerror!void {
 
 fn refX16Int8Dequant(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("x16_int8_per_channel_dequant");
-}
-
-fn refX17RingKvLoader(ctx: *tree.CpuRefContext) anyerror!void {
-    try ctx.record("x17_ring_kv_segment_loader");
 }
 
 const EXT_SLOT_CTX: c.ContextMask = .{
@@ -5444,54 +5434,6 @@ pub const graph_x16_int8_per_channel: tree.Graph = .{
             .{ .in = &node_x16_int8_dequant, .store = &node_store_bf16_elem },
             .{
                 .in = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_I8, .out = VT_F32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
-                .store = SMOKE_MAP_SLOT_CONTRACTS.store,
-            },
-        ),
-    },
-};
-
-// X17: D=1 scalar ring KV loader (`kv_ring[cap]`, 64-bit wrap, clamps `min(valid_len, ring_capacity)`).
-pub const node_x17_ring_kv_loader: tree.KernelNode = tree.KernelNode.init(
-    "x17_ring_kv_segment_loader",
-    .{
-        .role = .ring_kv_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .element,
-        .supported_tiles = &TILE_1x64x16,
-        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            .{ .name = "kv_ring", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .ring_segment } }, .required = true },
-            .{ .name = "ring_capacity", .spec = .scalar_u32, .required = true },
-            .{ .name = "ring_head", .spec = .scalar_u32, .required = true },
-            .{ .name = "valid_len", .spec = .scalar_u32, .required = true },
-        },
-        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = 1,
-        .cpp_symbol = "RingKvSegmentLoaderBf16",
-        .cpp_header = "fusion/x8_x17_extensions.qkh.hpp",
-    },
-    refX17RingKvLoader,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
-pub const graph_x17_ring_kv_loader: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.init(
-            "x17_ring_kv_loader",
-            graph_smoke_map_identity.single.map.contract,
-            ROOT_OPERAND_CONSTRAINTS,
-            refMapCore,
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_x17_ring_kv_loader, .store = &node_store_bf16_elem },
-            .{
-                .in = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
                 .store = SMOKE_MAP_SLOT_CONTRACTS.store,
             },
         ),
