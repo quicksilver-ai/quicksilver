@@ -7369,3 +7369,143 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
 }
+
+test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, not bf16" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const R = 2;
+    const E = 3;
+    const K = 32;
+    const N = 4;
+    const eps: f64 = 1.0 / 1024.0;
+    // Row r is (1 + p*eps), -1, (1 + q*eps), -1, then zeros. With p, q < 4 the eps terms vanish
+    // when x is rounded to bf16, so a bf16 answer is 0 where the true one is a multiple of eps,
+    // far more than 1 bf16 ULP away. Weights are 0 or 1, so every partial sum is exact in f16.
+    const pq = [R][2]f64{ .{ 1, 3 }, .{ 3, 1 } };
+    var x64: [R * K]f64 = @splat(0);
+    for (0..R) |r| {
+        x64[r * K + 0] = 1 + pq[r][0] * eps;
+        x64[r * K + 1] = -1;
+        x64[r * K + 2] = 1 + pq[r][1] * eps;
+        x64[r * K + 3] = -1;
+    }
+    const patterns = [4][4]u32{ .{ 1, 0, 0, 1 }, .{ 0, 0, 1, 1 }, .{ 1, 1, 1, 1 }, .{ 1, 0, 1, 0 } };
+    var w64: [E * K * N]f64 = undefined; // [e][k][n]
+    for (0..E) |e| for (0..K) |k| for (0..N) |n| {
+        w64[(e * K + k) * N + n] = if (k < 4) @floatFromInt(patterns[(n + e) % 4][k]) else 1;
+    };
+    // -1 wraps to expert E - 1, as the bf16 kernel's qs_read_idx wraps it.
+    const rhs_host = [_]i32{ -1, 0 };
+
+    var x_f32: [R * K]f32 = undefined;
+    var x_f16: [R * K]f16 = undefined;
+    var x_bf16: [R * K]u16 = undefined;
+    var x64_bf16: [R * K]f64 = undefined;
+    for (x64, &x_f32, &x_f16, &x_bf16, &x64_bf16) |v, *a, *b, *c, *d| {
+        a.* = @floatCast(v);
+        b.* = @floatCast(v);
+        c.* = qs.f32ToBf16(@floatCast(v));
+        d.* = qs.bf16ToF32(c.*);
+    }
+    var b_f32: [E * K * N]f32 = undefined;
+    var b_f16: [E * K * N]f16 = undefined;
+    var b_bf16: [E * K * N]u16 = undefined;
+    for (w64, &b_f32, &b_f16, &b_bf16) |v, *a, *b, *c| {
+        a.* = @floatCast(v);
+        b.* = @floatCast(v);
+        c.* = qs.f32ToBf16(@floatCast(v));
+    }
+    // Expert 0 as 4-bit affine with scale 1 and bias -1: code w + 1 dequantizes to w exactly.
+    var wq_host: [N * K / 8]u32 = @splat(0);
+    for (0..N) |n| for (0..K) |k| {
+        const code: u32 = @intFromFloat(w64[k * N + n] + 1);
+        const i = n * K + k;
+        wq_host[i / 8] |= code << @intCast((i % 8) * 4);
+    };
+    const sc_f32: [N]f32 = @splat(1);
+    const bi_f32: [N]f32 = @splat(-1);
+    const sc_bf16: [N]u16 = @splat(qs.f32ToBf16(1));
+    const bi_bf16: [N]u16 = @splat(qs.f32ToBf16(-1));
+
+    const x_sh = [_]c_int{ R, 1, K };
+    const b_sh = [_]c_int{ E, K, N };
+    const rhs_sh = [_]c_int{R};
+    const xa_f32 = m.mlx_array_new_data(@ptrCast(&x_f32), &x_sh, 3, .float32);
+    defer _ = m.mlx_array_free(xa_f32);
+    const xa_f16 = m.mlx_array_new_data(@ptrCast(&x_f16), &x_sh, 3, .float16);
+    defer _ = m.mlx_array_free(xa_f16);
+    const xa_bf16 = m.mlx_array_new_data(@ptrCast(&x_bf16), &x_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(xa_bf16);
+    const wq0_sh = [_]c_int{ N, K / 8 };
+    const sb0_sh = [_]c_int{ N, 1 };
+    const wq0 = m.mlx_array_new_data(@ptrCast(&wq_host), &wq0_sh, 2, .uint32);
+    defer _ = m.mlx_array_free(wq0);
+    const sc0_f32 = m.mlx_array_new_data(@ptrCast(&sc_f32), &sb0_sh, 2, .float32);
+    defer _ = m.mlx_array_free(sc0_f32);
+    const bi0_f32 = m.mlx_array_new_data(@ptrCast(&bi_f32), &sb0_sh, 2, .float32);
+    defer _ = m.mlx_array_free(bi0_f32);
+    const sc0_bf16 = m.mlx_array_new_data(@ptrCast(&sc_bf16), &sb0_sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(sc0_bf16);
+    const bi0_bf16 = m.mlx_array_new_data(@ptrCast(&bi_bf16), &sb0_sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(bi0_bf16);
+    const ba_f32 = m.mlx_array_new_data(@ptrCast(&b_f32), &b_sh, 3, .float32);
+    defer _ = m.mlx_array_free(ba_f32);
+    const ba_f16 = m.mlx_array_new_data(@ptrCast(&b_f16), &b_sh, 3, .float16);
+    defer _ = m.mlx_array_free(ba_f16);
+    const ba_bf16 = m.mlx_array_new_data(@ptrCast(&b_bf16), &b_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(ba_bf16);
+    const rhs = m.mlx_array_new_data(@ptrCast(&rhs_host), &rhs_sh, 1, .int32);
+    defer _ = m.mlx_array_free(rhs);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    const Op = enum { gather_mm, quantized_matmul };
+    const Case = struct { name: []const u8, op: Op, x: m.mlx_array, x_vals: []const f64, w: m.mlx_array, scales: [2]m.mlx_array, want_dt: m.mlx_dtype };
+    const cases = [_]Case{
+        .{ .name = "gather_mm f32 x f32", .op = .gather_mm, .x = xa_f32, .x_vals = &x64, .w = ba_f32, .scales = .{ none, none }, .want_dt = .float32 },
+        .{ .name = "gather_mm f16 x f16", .op = .gather_mm, .x = xa_f16, .x_vals = &x64, .w = ba_f16, .scales = .{ none, none }, .want_dt = .float16 },
+        .{ .name = "gather_mm f32 x bf16", .op = .gather_mm, .x = xa_f32, .x_vals = &x64, .w = ba_bf16, .scales = .{ none, none }, .want_dt = .float32 },
+        .{ .name = "quantized_matmul f32, f32 scales", .op = .quantized_matmul, .x = xa_f32, .x_vals = &x64, .w = wq0, .scales = .{ sc0_f32, bi0_f32 }, .want_dt = .float32 },
+        .{ .name = "quantized_matmul f16, bf16 scales", .op = .quantized_matmul, .x = xa_f16, .x_vals = &x64, .w = wq0, .scales = .{ sc0_bf16, bi0_bf16 }, .want_dt = .float32 },
+        .{ .name = "quantized_matmul bf16, f32 scales", .op = .quantized_matmul, .x = xa_bf16, .x_vals = &x64_bf16, .w = wq0, .scales = .{ sc0_f32, bi0_f32 }, .want_dt = .float32 },
+    };
+
+    var failed: usize = 0;
+    cases: for (cases) |c| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const gs = m.mlx_optional_int.some(K);
+        const bits = m.mlx_optional_int.some(4);
+        const rc = switch (c.op) {
+            .gather_mm => m.mlx_gather_mm(&out, c.x, c.w, none, rhs, false, s),
+            .quantized_matmul => m.mlx_quantized_matmul(&out, c.x, c.w, c.scales[0], c.scales[1], true, gs, bits, "affine", s),
+        };
+        if (rc != 0) {
+            std.debug.print("[quicksilver] '{s}': rc={d}\n", .{ c.name, rc });
+            failed += 1;
+            continue;
+        }
+        if (m.mlx_array_dtype(out) != c.want_dt) {
+            std.debug.print("[quicksilver] '{s}': dtype {t}, want {t}\n", .{ c.name, m.mlx_array_dtype(out), c.want_dt });
+            failed += 1;
+            continue;
+        }
+        for (0..R) |r| for (0..N) |n| {
+            const e: usize = if (c.op == .quantized_matmul) 0 else @intCast(@mod(rhs_host[r], E));
+            var want: f64 = 0;
+            for (0..K) |k| want += c.x_vals[r * K + k] * w64[(e * K + k) * N + n];
+            const got: f64 = switch (c.want_dt) {
+                .float16 => m.mlx_array_data_float16(out).?[r * N + n],
+                else => m.mlx_array_data_float32(out).?[r * N + n],
+            };
+            if (got != want) {
+                std.debug.print("[quicksilver] '{s}': row {d} col {d} got {d}, want {d}\n", .{ c.name, r, n, got, want });
+                failed += 1;
+                continue :cases;
+            }
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
