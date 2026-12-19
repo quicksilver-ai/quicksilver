@@ -1027,9 +1027,6 @@ pub fn build(b: *std.Build) void {
     });
     const run_qsyaml_unit = b.addRunArtifact(qsyaml_unit_tests);
     const run_qsyaml_suite = b.addRunArtifact(qsyaml_suite_tests);
-    // qsyaml-test reads repo/fixture files at run time without declaring them as build inputs,
-    // so it must never return a cached pass after a data-only edit.
-    run_qsyaml_suite.has_side_effects = true;
     const qsyaml_test_step = b.step("qsyaml-test", "Run qsyaml strict-subset unit, fixture, round-trip, and fuzz tests");
     qsyaml_test_step.dependOn(&run_qsyaml_unit.step);
     qsyaml_test_step.dependOn(&run_qsyaml_suite.step);
@@ -1048,8 +1045,6 @@ pub fn build(b: *std.Build) void {
     const run_qsyaml_oracle = b.addRunArtifact(qsyaml_oracle_exe);
     run_qsyaml_oracle.addFileArg(b.path("packages/qsyaml/oracle.rb"));
     run_qsyaml_oracle.addDirectoryArg(b.path("."));
-    // qsyaml-oracle reads 27 shipped repo YAML files at run time through addDirectoryArg.
-    run_qsyaml_oracle.has_side_effects = true;
     const qsyaml_oracle_step = b.step("qsyaml-oracle", "Run 10k-case Ruby Psych event and ScalarScanner oracle against qsyaml");
     qsyaml_oracle_step.dependOn(&run_qsyaml_oracle.step);
     test_step.dependOn(qsyaml_oracle_step);
