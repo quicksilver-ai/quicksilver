@@ -1301,7 +1301,7 @@ pub fn findMatchingRecord(
                 if (!rec.isRange()) continue;
                 if (dep.source == .github or dep.source == .git) {
                     const tag = rec.tag orelse continue;
-                    const parsed = semver.parseTagVersion(tag, scope_names) orelse continue;
+                    const parsed = semver.parseTagVersion(tag, scope_names, dep.subdir == null) orelse continue;
                     var parsed_range = semver.Range.parse(allocator, ver_range) catch continue;
                     defer parsed_range.deinit(allocator);
                     if (!parsed_range.matches(parsed.version)) continue;
@@ -1528,10 +1528,11 @@ pub fn bindEdge(
     const git_url = try depCloneUrlAlloc(allocator, dep);
     defer allocator.free(git_url);
     const ls_out = try git_listings.getOrFetch(allocator, io, git_url, tool_env);
+    const allow_unscoped = dep.subdir == null;
 
     // Tier (a): pinned commits of the group (snapshot rev/HEAD + restart-computed commits).
     if (tiers.tier_a.len > 0) {
-        var match_a = semver.selectTagForCommits(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_a, &.{}) catch |err| switch (err) {
+        var match_a = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_a, &.{}, allow_unscoped) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
             else => return FetchError.InvalidVersion,
         };
@@ -1569,7 +1570,7 @@ pub fn bindEdge(
 
     // Tier (b): commits of the group's snapshot slots (including v2 migration candidates).
     if (tiers.tier_b.len > 0) {
-        var match_b = semver.selectTagForCommits(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_b, &.{}) catch |err| switch (err) {
+        var match_b = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_b, &.{}, allow_unscoped) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
             else => return FetchError.InvalidVersion,
         };
@@ -1591,7 +1592,7 @@ pub fn bindEdge(
 
     // Tier (c): bindings made in this run only, without a matching record.
     if (tiers.tier_c.len > 0) {
-        var match_c = semver.selectTagForCommits(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_c, &.{}) catch |err| switch (err) {
+        var match_c = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_c, &.{}, allow_unscoped) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
             else => return FetchError.InvalidVersion,
         };
@@ -1612,7 +1613,7 @@ pub fn bindEdge(
     }
 
     // Fallback: peers (pending range edges of the group without a matching record), then highest version.
-    var match_fb = semver.selectTagForCommits(allocator, ls_out, &.{ver_range}, scope_names, null, tiers.peers) catch |err| switch (err) {
+    var match_fb = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, scope_names, null, tiers.peers, allow_unscoped) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         else => return FetchError.InvalidVersion,
     };
@@ -3978,7 +3979,7 @@ const GraphResolver = struct {
                 const ls_out = try self.gitListings().getOrFetch(a, self.io, url, self.options.tool_env);
                 var scope_buf: [2][]const u8 = undefined;
                 const scope_names = depScopeNames(le.dep_name, le.subdir, &scope_buf);
-                var m = semver.selectTagForCommits(a, ls_out, &.{ver_range}, scope_names, &.{commit}, &.{}) catch return false;
+                var m = semver.selectTagForCommitsScoped(a, ls_out, &.{ver_range}, scope_names, &.{commit}, &.{}, le.subdir == null) catch return false;
                 if (m) |*tm| {
                     tm.deinit(a);
                 } else {
@@ -4028,7 +4029,7 @@ const GraphResolver = struct {
         const scope_names = depScopeNames(dn, subdir, &scope_buf);
         const allowed: ?[]const []const u8 = if (pinned_commit) |pc| &.{pc} else null;
 
-        var m_opt = semver.selectTagForCommits(a, ls_out, ranges.items, scope_names, allowed, &.{}) catch |err| switch (err) {
+        var m_opt = semver.selectTagForCommitsScoped(a, ls_out, ranges.items, scope_names, allowed, &.{}, subdir == null) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
             else => return null,
         };

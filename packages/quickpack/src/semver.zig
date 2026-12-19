@@ -752,10 +752,10 @@ pub const ParsedTag = struct {
 };
 
 /// Parses a git tag name into a SemVer `Version`, supporting:
-/// - Root tags: `v1.2.3`, `1.2.3`
 /// - Monorepo package-scoped tags (matching any prefix in `scope_names`):
 ///   `<pkg>@1.2.3`, `<pkg>@v1.2.3`, `<pkg>-v1.2.3`, `<pkg>-1.2.3`, `<pkg>/v1.2.3`, `<pkg>/1.2.3`
-pub fn parseTagVersion(tag: []const u8, scope_names: []const []const u8) ?ParsedTag {
+/// - Root tags (`v1.2.3`, `1.2.3`) ONLY when `allow_unscoped` is true (repository-root dependencies).
+pub fn parseTagVersion(tag: []const u8, scope_names: []const []const u8, allow_unscoped: bool) ?ParsedTag {
     for (scope_names) |scope| {
         if (scope.len == 0) continue;
         if (tag.len > scope.len + 1 and std.mem.startsWith(u8, tag, scope)) {
@@ -768,9 +768,11 @@ pub fn parseTagVersion(tag: []const u8, scope_names: []const []const u8) ?Parsed
             }
         }
     }
-    if (Version.parse(tag)) |v| {
-        return .{ .version = v, .scoped = false };
-    } else |_| {}
+    if (allow_unscoped) {
+        if (Version.parse(tag)) |v| {
+            return .{ .version = v, .scoped = false };
+        } else |_| {}
+    }
     return null;
 }
 
@@ -828,7 +830,21 @@ pub fn selectSharedTag(
     scope_names: []const []const u8,
     peers: []const Range,
 ) SemverError!?TagMatch {
-    return selectTagForCommits(allocator, ls_remote_stdout, range_exprs, scope_names, null, peers);
+    return selectSharedTagScoped(allocator, ls_remote_stdout, range_exprs, scope_names, peers, true);
+}
+
+/// Like `selectSharedTag`, with explicit control over whether unscoped root tags (`v1.2.3`, `1.2.3`)
+/// are eligible. Monorepo `subdir` dependencies pass `allow_unscoped = false` so root tags cannot
+/// override or substitute for package-scoped tags (#390).
+pub fn selectSharedTagScoped(
+    allocator: Allocator,
+    ls_remote_stdout: []const u8,
+    range_exprs: []const []const u8,
+    scope_names: []const []const u8,
+    peers: []const Range,
+    allow_unscoped: bool,
+) SemverError!?TagMatch {
+    return selectTagForCommitsScoped(allocator, ls_remote_stdout, range_exprs, scope_names, null, peers, allow_unscoped);
 }
 
 /// Single-owner tag selector used by `bindEdge` tiers (a), (b), (c), fallback,
@@ -841,6 +857,21 @@ pub fn selectTagForCommits(
     scope_names: []const []const u8,
     allowed_commits: ?[]const []const u8,
     peers: []const Range,
+) SemverError!?TagMatch {
+    return selectTagForCommitsScoped(allocator, ls_remote_stdout, range_exprs, scope_names, allowed_commits, peers, true);
+}
+
+/// Like `selectTagForCommits`, with explicit control over whether unscoped root tags (`v1.2.3`, `1.2.3`)
+/// are eligible. Monorepo `subdir` dependencies pass `allow_unscoped = false` so root tags cannot
+/// override or substitute for package-scoped tags (#390).
+pub fn selectTagForCommitsScoped(
+    allocator: Allocator,
+    ls_remote_stdout: []const u8,
+    range_exprs: []const []const u8,
+    scope_names: []const []const u8,
+    allowed_commits: ?[]const []const u8,
+    peers: []const Range,
+    allow_unscoped: bool,
 ) SemverError!?TagMatch {
     if (range_exprs.len == 0) return SemverError.InvalidRange;
     if (allowed_commits) |ac| {
@@ -906,7 +937,7 @@ pub fn selectTagForCommits(
             }
             if (!commit_ok) continue;
         }
-        const parsed = parseTagVersion(tag, scope_names) orelse continue;
+        const parsed = parseTagVersion(tag, scope_names, allow_unscoped) orelse continue;
 
         var satisfies_all = true;
         for (ranges.items) |*r| {

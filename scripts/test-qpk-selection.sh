@@ -343,6 +343,53 @@ grep -Fq "commit: $other_150" quickpack.lock
 if grep -Fq "$root_120" quickpack.lock; then echo "root tag selected over scoped tag" >&2; exit 1; fi
 "$qpk" verify
 
+# #390: monorepo subdir SemVer range resolves only scoped tags; higher root tag v0.1.3 must not override alpha@0.1.0,
+# and a subdir without any scoped tag must fail VersionResolutionFailed rather than matching root v0.1.3.
+git -C "$tmp/mono" tag alpha@0.1.0
+alpha_scoped_sha=$(git -C "$tmp/mono" rev-parse 'alpha@0.1.0^{commit}')
+echo alpha-root-bump > "$tmp/mono/packages/alpha/data.txt"
+git -C "$tmp/mono" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qam "root release bump"
+git -C "$tmp/mono" tag v0.1.3
+root_013_sha=$(git -C "$tmp/mono" rev-parse 'v0.1.3^{commit}')
+mkdir "$tmp/subdir-scoped"
+cd "$tmp/subdir-scoped"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: subdir-scoped
+kernels:
+  alpha:
+    source: github
+    repo: fixture/mono
+    subdir: packages/alpha
+    version: "^0.1.0"
+YAML
+"$qpk" lock
+grep -Fq "resolved: git+https://github.com/fixture/mono.git" quickpack.lock
+grep -Fq "subdir: packages/alpha" quickpack.lock
+grep -Fq "tag: alpha@0.1.0" quickpack.lock
+grep -Fq "commit: $alpha_scoped_sha" quickpack.lock
+if grep -Fq "$root_013_sha" quickpack.lock; then echo "subdir resolved to root tag v0.1.3" >&2; exit 1; fi
+test "$(cat .quickpack/kernels/alpha/data.txt)" = alpha-v3
+"$qpk" verify
+
+mkdir "$tmp/subdir-unscoped-refuse"
+cd "$tmp/subdir-unscoped-refuse"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: subdir-unscoped-refuse
+kernels:
+  beta:
+    source: github
+    repo: fixture/mono
+    subdir: packages/beta
+    version: "^0.1.0"
+YAML
+if "$qpk" lock >subdir_unscoped.log 2>&1; then
+  echo "subdir dep with no scoped tag matched unscoped root tag" >&2
+  exit 1
+fi
+grep -q "VersionResolutionFailed" subdir_unscoped.log
+
 # backend:metal and backend:cuda shorthands require approval before a build,
 # and an approved build runs the declared command once into the store.
 mkdir -p "$tmp/fakebin"
