@@ -209,6 +209,26 @@ init_dir="$work/init-guard"
 mkdir -p "$init_dir"
 (
     cd "$init_dir"
+
+    # Unknown flags and extra positionals must fail with InvalidArgs even in an empty folder
+    # (and with --force), without creating quickpack.yaml or .quickpack.
+    if "$qpk" init --bogus >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' init.log
+    test ! -e quickpack.yaml
+    test ! -e .quickpack
+    if "$qpk" init one two >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' init.log
+    test ! -e quickpack.yaml
+    test ! -e .quickpack
+    if "$qpk" init --force --bogus >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' init.log
+    test ! -e quickpack.yaml
+    test ! -e .quickpack
+    if "$qpk" init --force one two >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' init.log
+    test ! -e quickpack.yaml
+    test ! -e .quickpack
+
     "$qpk" init myapp
     grep -q '^  name: myapp$' quickpack.yaml
     test -d .quickpack/backends
@@ -220,9 +240,11 @@ mkdir -p "$init_dir"
     grep -q -- '--force' init.log
     cmp saved.yaml quickpack.yaml
 
-    if "$qpk" init --bogus >init.log 2>&1; then exit 1; fi
+    if "$qpk" init --force --bogus >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' init.log
     cmp saved.yaml quickpack.yaml
-    if "$qpk" init one two >init.log 2>&1; then exit 1; fi
+    if "$qpk" init --force one two >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' init.log
     cmp saved.yaml quickpack.yaml
 
     "$qpk" init otherapp --force
