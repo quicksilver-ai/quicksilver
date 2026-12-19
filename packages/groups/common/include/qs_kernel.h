@@ -24,8 +24,10 @@
 #endif
 
 // Enforce precise FP semantics by default unless a fast-mode kernel explicitly defines QS_FAST_MATH.
-// Per-group Safe-with-contraction policy (matching Stock MLX `MTLMathModeSafe`) sets QS_FP_CONTRACT_ON
-// from the single-owner compile policy (`contract.pipelineCompilePolicy`) while keeping strict division/transcendentals.
+// Per-group Safe-with-contraction policy (matching Stock MLX `MTLMathModeSafe`) injects
+// `-DQS_FP_CONTRACT_ON=1` strictly from the host compile policy (`KernelBundle.math_mode = .mlx_safe` /
+// `contract.pipelineCompilePolicy`) and the AOT manifest (`backends.tsv` `mlx_safe`), keeping strict
+// division and transcendentals. Kernel sources must never `#define QS_FP_CONTRACT_ON`.
 #if !defined(QS_FAST_MATH) && !defined(QS_FP_CONTRACT_ON)
 #pragma STDC FP_CONTRACT OFF
 #if defined(__clang__) && !defined(__METAL_VERSION__)

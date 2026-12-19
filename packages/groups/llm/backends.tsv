@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Single-owner per-file backend declarations for `packages/groups/llm/`.
-# Format: <rel_path>\t<comma-separated backends: metal|cuda|hip|rdna4_hsa>
-# Any `.qk.hpp` without an entry here fails closed by compiling on ALL backends in CI.
-kernels/qs_llm_core.qk.hpp	metal,cuda,hip,rdna4_hsa
-kernels/qs_llm_transcendental.qk.hpp	metal
+# Single-owner per-file backend & math-mode declarations for `packages/groups/llm/`.
+# Format: <rel_path>\t<comma-separated backends: metal|cuda|hip|rdna4_hsa>\t<math_mode: precise|mlx_safe>
+# Any `.qk.hpp` without an entry here fails closed by compiling on ALL backends in `precise` mode.
+kernels/qs_llm_core.qk.hpp	metal,cuda,hip,rdna4_hsa	precise
+kernels/qs_llm_transcendental.qk.hpp	metal	mlx_safe

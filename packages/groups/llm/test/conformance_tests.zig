@@ -29,6 +29,9 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
 
     try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, "metal::") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, "metal::") == null);
+    // `KernelBundle.math_mode` and `backends.tsv` are the sole owners of `QS_FP_CONTRACT_ON`.
+    try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, "define QS_FP_CONTRACT_ON") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, "define QS_FP_CONTRACT_ON") == null);
     for (kg_llm.CORE_ENTRIES) |entry| {
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, entry) != null);
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_MSL, entry) != null);
@@ -38,7 +41,7 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_MSL, entry) != null);
     }
 
-    // Verify `backends.tsv` declares both units and its backend union matches `quickpack.yaml` endpoints.
+    // Verify `backends.tsv` declares both units with explicit math modes and its backend union matches `quickpack.yaml` endpoints.
     var seen_core = false;
     var seen_trans = false;
     var u_metal = false;
@@ -49,13 +52,20 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
-        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse return error.MalformedBackendsManifest;
-        const rel = line[0..tab];
-        const bes = line[tab + 1 ..];
-        if (std.mem.eql(u8, rel, "kernels/qs_llm_core.qk.hpp")) seen_core = true;
+        const tab1 = std.mem.indexOfScalar(u8, line, '\t') orelse return error.MalformedBackendsManifest;
+        const rel = line[0..tab1];
+        const rest = line[tab1 + 1 ..];
+        const tab2 = std.mem.indexOfScalar(u8, rest, '\t') orelse return error.MalformedBackendsManifest;
+        const bes = rest[0..tab2];
+        const mm = rest[tab2 + 1 ..];
+        if (std.mem.eql(u8, rel, "kernels/qs_llm_core.qk.hpp")) {
+            seen_core = true;
+            try std.testing.expectEqualStrings("precise", mm);
+        }
         if (std.mem.eql(u8, rel, "kernels/qs_llm_transcendental.qk.hpp")) {
             seen_trans = true;
             try std.testing.expectEqualStrings("metal", bes);
+            try std.testing.expectEqualStrings("mlx_safe", mm);
         }
         var toks = std.mem.splitScalar(u8, bes, ',');
         while (toks.next()) |tok| {

@@ -89,30 +89,30 @@ def git_show(repo_root: str, rev: str, rel_path: str) -> str:
     )
 
 
-def compile_to_air_ll(msl_src: str, tmpdir: str, tag: str, std: str = "metal3.2") -> str:
+def compile_to_air_ll(
+    msl_src: str,
+    tmpdir: str,
+    tag: str,
+    std: str = "metal3.2",
+    extra_defines: list[str] | None = None,
+) -> str:
     src_path = os.path.join(tmpdir, f"{tag}_{std}.metal")
     ll_path = os.path.join(tmpdir, f"{tag}_{std}.ll")
     with open(src_path, "w", encoding="utf-8") as f:
         f.write(msl_src)
-    res = subprocess.run(
-        [
-            "xcrun",
-            "-sdk",
-            "macosx",
-            "metal",
-            f"-std={std}",
-            "-fno-fast-math",
-            "-DQS_REQUIRE_PRECISE=1",
-            "-O2",
-            "-S",
-            "-emit-llvm",
-            src_path,
-            "-o",
-            ll_path,
-        ],
-        capture_output=True,
-        text=True,
-    )
+    cmd = [
+        "xcrun",
+        "-sdk",
+        "macosx",
+        "metal",
+        f"-std={std}",
+        "-fno-fast-math",
+        "-DQS_REQUIRE_PRECISE=1",
+    ]
+    if extra_defines:
+        cmd.extend(extra_defines)
+    cmd.extend(["-O2", "-S", "-emit-llvm", src_path, "-o", ll_path])
+    res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"metal compile ({std}) failed for {tag}:\n{res.stderr}")
     return read_text(ll_path)
@@ -296,7 +296,18 @@ def extract_compile_tuple(zig_src: str, metal_m_src: str, dispatch_fn: str) -> d
         helper_body = extract_zig_fn_body(zig_src, pm.group(1))
     else:
         helper_body = body
-    mm = re.search(r"\.math_mode\s*=\s*\.([a-zA-Z0-9_]+)", helper_body)
+    mm = re.search(
+        r"\.math_mode\s*=\s*(?:if\s*\([^)]*==\s*\.metal\)\s*)?\.([a-zA-Z0-9_]+)",
+        helper_body,
+    )
+    if not mm:
+        bm = re.search(r"(groupLlm[A-Za-z0-9_]*Bundle)\(", helper_body)
+        if bm:
+            helper_body = extract_zig_fn_body(zig_src, bm.group(1))
+            mm = re.search(
+                r"\.math_mode\s*=\s*(?:if\s*\([^)]*==\s*\.metal\)\s*)?\.([a-zA-Z0-9_]+)",
+                helper_body,
+            )
     if not mm:
         raise KeyError(f".math_mode not found for {dispatch_fn}")
     math_mode = mm.group(1)
@@ -305,26 +316,52 @@ def extract_compile_tuple(zig_src: str, metal_m_src: str, dispatch_fn: str) -> d
     preserve_inv = "YES" if "opts.preserveInvariance = YES" in metal_m_src else "default(NO)"
     pso_opts_m = re.search(r"newComputePipelineStateWithDescriptor:pdesc\s+options:([A-Za-z0-9_| ]+)", metal_m_src)
     pso_opts = re.sub(r"\s+", " ", pso_opts_m.group(1).strip()) if pso_opts_m else "unknown"
+    pso_helper = pm.group(1) if pm else "direct"
     if math_mode == "precise":
         mtl_math = "MTLMathModeSafe(fastMath=NO)"
         macros = "QS_REQUIRE_PRECISE=1"
+        # Raw `qs_llm.metal` (getLlmPso) has no qs_kernel.h `#pragma STDC FP_CONTRACT OFF`,
+        # so MTLMathModeSafe defaults to FP contraction ON; qs_kernel.h units default to OFF.
+        fp_contract = "default(ON)" if pso_helper == "getLlmPso" else "OFF"
     elif math_mode == "mlx_safe":
         mtl_math = "MTLMathModeSafe(fastMath=NO)"
         macros = "QS_REQUIRE_PRECISE=1,QS_FP_CONTRACT_ON=1"
+        fp_contract = "ON"
     elif math_mode == "relaxed":
         mtl_math = "MTLMathModeRelaxed(fastMath=NO)"
         macros = "none"
+        fp_contract = "ON"
     else:
         mtl_math = "MTLMathModeFast(fastMath=YES)"
         macros = "QS_FAST_MATH=1"
+        fp_contract = "ON"
     return {
         "math_mode": math_mode,
         "lang_ver": lang_ver,
         "mtl_math": mtl_math,
         "preserve_invariance": preserve_inv,
         "macros": macros,
+        "fp_contract": fp_contract,
         "pso_options": pso_opts,
     }
+
+
+def compile_tuples_equiv(base_c: dict, cand_c: dict) -> bool:
+    """Compare effective runtime compile options.
+
+    A raw `src/metal/qs_llm.metal` baseline (`getLlmPso`, `.precise` without `qs_kernel.h`)
+    compiles with `MTLMathModeSafe` + default FP contraction ON; a moved `qs_kernel.h` unit
+    compiles with identical effective options under `.mlx_safe` (`MTLMathModeSafe` +
+    `QS_REQUIRE_PRECISE=1` + `QS_FP_CONTRACT_ON=1`) or `.precise` (when AIR is identical).
+    """
+    for k in ("lang_ver", "mtl_math", "preserve_invariance", "pso_options"):
+        if base_c[k] != cand_c[k]:
+            return False
+    if base_c["math_mode"] == cand_c["math_mode"]:
+        return True
+    if base_c["math_mode"] == "precise" and base_c["fp_contract"] == "default(ON)" and cand_c["math_mode"] == "mlx_safe":
+        return True
+    return False
 
 
 def format_launch(t: dict) -> str:
@@ -500,13 +537,21 @@ def main() -> int:
             unit, fn_name = spec.split(":", 1)
             if unit not in unit_paths:
                 ap.error(f"unknown unit {unit!r}; expected one of {sorted(unit_paths)}")
+            cand_defines: list[str] = []
+            if fn_name in KERNEL_TO_HOST_DISPATCH:
+                dfn_pre, _ = KERNEL_TO_HOST_DISPATCH[fn_name]
+                if extract_compile_tuple(cand_host_zig, cand_metal_m, dfn_pre)["math_mode"] == "mlx_safe":
+                    cand_defines = ["-DQS_FP_CONTRACT_ON=1"]
+            unit_key = (unit, tuple(cand_defines))
             for std in ("metal3.2", "metal4.0"):
-                if (unit, std) not in compiled_units:
+                if (unit_key, std) not in compiled_units:
                     msl = assemble_portable(hdr_src, read_text(unit_paths[unit]))
-                    compiled_units[(unit, std)] = compile_to_air_ll(msl, tmp, unit, std=std)
+                    compiled_units[(unit_key, std)] = compile_to_air_ll(
+                        msl, tmp, f"{unit}_{len(cand_defines)}", std=std, extra_defines=cand_defines
+                    )
 
-            ok3, diff3, n_base, n_cand = compare_kernel(base_ll, compiled_units[(unit, "metal3.2")], fn_name)
-            ok4, diff4, _, _ = compare_kernel(base_ll4, compiled_units[(unit, "metal4.0")], fn_name)
+            ok3, diff3, n_base, n_cand = compare_kernel(base_ll, compiled_units[(unit_key, "metal3.2")], fn_name)
+            ok4, diff4, _, _ = compare_kernel(base_ll4, compiled_units[(unit_key, "metal4.0")], fn_name)
             ok = ok3 and ok4
             diff = diff3 if not ok3 else diff4
 
@@ -527,7 +572,7 @@ def main() -> int:
                     print(f"  baseline:  {format_launch(base_launch)}")
                     print(f"  candidate: {format_launch(cand_launch)}")
                     continue
-                if base_compile != cand_compile:
+                if not compile_tuples_equiv(base_compile, cand_compile):
                     all_ok = False
                     print(f"[FAIL] {unit}:{fn_name} runtime compile-option mismatch:")
                     print(f"  baseline:  {format_compile(base_compile)}")

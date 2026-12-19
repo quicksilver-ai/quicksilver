@@ -299,6 +299,14 @@ test "backend: HAL VTable selection and KernelBundle multi-target routing" {
     const ks_safe = qs.PipelineCache.hashStaticKey(.metal, .msl, "src", "fn", .mlx_safe);
     try std.testing.expect(ks_safe != ks_fast and ks_safe != ks_prec and ks_prec != ks_fast);
 
+    // `ext.llm` transcendental bundle selects Metal-only `.mlx_safe` on Metal and `.precise` on CUDA.
+    const trans_metal = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
+    try std.testing.expectEqual(qs.types.MathMode.mlx_safe, trans_metal.math_mode);
+    try trans_metal.preflight(.metal);
+    const trans_cuda = qs.ext.llm.groupLlmTranscendentalBundle(.cuda, "qs_llm_fused_gate_up_bf16");
+    try std.testing.expectEqual(qs.types.MathMode.precise, trans_cuda.math_mode);
+    try trans_cuda.preflight(.cuda);
+
     // HIP runtime source compilation is unsupported and refused at preflight (AOT HSACO only).
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.hip.preflightCompile(.hip_c));
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.hip.vtable.kernelCompile(@ptrFromInt(0x1), .hip_c, "", "k", .precise));

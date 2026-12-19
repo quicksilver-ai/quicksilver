@@ -2,9 +2,8 @@
 // Portable C++14 qs.llm transcendental kernel group (fused_gate_up, moe_route_topk).
 // Declared `metal`-only in `packages/groups/llm/backends.tsv` until freestanding CUDA/HIP
 // math libraries (libdevice/ocml) are linked and verified on physical hardware.
-// Match `src/metal/qs_llm.metal`'s `MTLMathModeSafe` default FP contraction while keeping
-// strict division and transcendentals (`QS_REQUIRE_PRECISE`).
-#define QS_FP_CONTRACT_ON 1
+// Compiled under `KernelBundle.math_mode = .mlx_safe` (AOT manifest `mlx_safe`), which supplies
+// `MTLMathModeSafe` + `-DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1` without source defines.
 #include "qs_kernel.h"
 
 // ---------------------------------------------------------------------------

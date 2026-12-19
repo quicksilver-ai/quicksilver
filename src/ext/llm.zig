@@ -48,13 +48,18 @@ fn getGroupLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) E
     return cache.getOrCompileBundle(dev, bundle);
 }
 
-fn getGroupLlmTranscendentalPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn groupLlmTranscendentalBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_llm.TRANSCENDENTAL_MSL,
         .cuda_source = if (std.mem.eql(u8, fn_name_z, gate_up_entry)) @embedFile("../cuda/fused_gate_up.cu") else null,
-        .math_mode = .precise,
+        // `MathMode.mlx_safe` is Metal-only (`MTLMathModeSafe` + `QS_FP_CONTRACT_ON=1`); CUDA uses `.precise`.
+        .math_mode = if (kind == .metal) .mlx_safe else .precise,
     };
+}
+
+fn getGroupLlmTranscendentalPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    const bundle = groupLlmTranscendentalBundle(dev.vt.kind, fn_name_z);
     return cache.getOrCompileBundle(dev, bundle);
 }
 
