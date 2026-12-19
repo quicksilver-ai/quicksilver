@@ -7231,6 +7231,11 @@ const GatherCase = struct {
     want_shape: []const c_int = &.{},
 };
 
+/// The bit pattern of the int32 index -v, for the u32 case tables.
+fn neg(comptime v: i32) u32 {
+    return @bitCast(-v);
+}
+
 fn gatherIndexArray(vals: ?[]const u32, shape: []const c_int, dt: qs.mlx.mlx_dtype) qs.mlx.mlx_array {
     const v = vals orelse return qs.mlx.mlx_array_new();
     var buf: [16]u32 = undefined;
@@ -7303,6 +7308,8 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
         .{ .name = "lhs [4,1] u32, rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ 2, 0, 3, 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .uint32, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 2, 2, 0, 0, 3, 3, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
         // lhs given, rhs absent: rhs defaults to arange(E), and the output shape is the broadcast's.
         .{ .name = "lhs [2,1], no rhs", .a_shape = &.{ T, 1, K }, .lhs = &.{ 3, 1 }, .lhs_shape = &.{ 2, 1 }, .want_lhs = &.{ 3, 3, 3, 1, 1, 1 }, .want_rhs = &.{ 0, 1, 2, 0, 1, 2 }, .want_shape = &.{ 2, E, 1, N } },
+        // Negative int32 indices wrap once, as qs_read_idx does on main: -1 is the last row or expert.
+        .{ .name = "negative i32 lhs [4,1], rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ neg(1), 0, neg(2), 1 }, .lhs_shape = &.{ T, 1 }, .rhs = &.{ neg(1), 0, 1, neg(1), 0, 0, 2, 1 }, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 3, 3, 0, 0, 2, 2, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
         .{ .name = "float lhs", .a_shape = &.{ T, 1, K }, .lhs = &.{ 0, 0 }, .lhs_shape = &.{2}, .lhs_dtype = .float32 },
         .{ .name = "a [2,2,K], no indices", .a_shape = &.{ 2, 2, K } },
     };
