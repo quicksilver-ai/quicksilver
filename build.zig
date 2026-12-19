@@ -1461,6 +1461,22 @@ pub fn build(b: *std.Build) void {
         .root_module = kg_fusion_cpp_mod,
     }));
 
+    const kg_fusion_rq_w64_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libcpp = true,
+    });
+    kg_fusion_rq_w64_mod.addIncludePath(b.path("packages/groups/common/include"));
+    kg_fusion_rq_w64_mod.addIncludePath(b.path("packages/groups/fusion/kernels"));
+    kg_fusion_rq_w64_mod.addCSourceFile(.{
+        .file = b.path("packages/groups/fusion/test/row_quant_wave64_harness.cpp"),
+        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror" },
+    });
+    const run_kg_fusion_rq_w64 = b.addRunArtifact(b.addExecutable(.{
+        .name = "qs-fusion-row-quant-wave64",
+        .root_module = kg_fusion_rq_w64_mod,
+    }));
+
     const kg_fusion_neg_exe = b.addExecutable(.{
         .name = "qs-fusion-neg-check",
         .root_module = b.createModule(.{
@@ -1492,6 +1508,7 @@ pub fn build(b: *std.Build) void {
     kg_fusion_step.dependOn(&run_kg_fusion_gen_unit.step);
     kg_fusion_step.dependOn(&run_kg_fusion_zo_unit.step);
     kg_fusion_step.dependOn(&run_kg_fusion_cpp.step);
+    kg_fusion_step.dependOn(&run_kg_fusion_rq_w64.step);
     kg_fusion_step.dependOn(&run_kg_fusion_neg.step);
     kg_fusion_step.dependOn(&run_kg_fusion_zo.step);
     test_step.dependOn(kg_fusion_step);
