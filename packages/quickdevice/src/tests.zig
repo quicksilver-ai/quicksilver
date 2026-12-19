@@ -3311,3 +3311,55 @@ test "YAML PR 2 (#617 F1): refuse device: wrapper with siblings and unread map/l
     try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "schema_version: 1\nextra_list: [a, b]\n"));
     try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "device:\n  device:\n    name: nested\n"));
 }
+
+test "quickdevice #415: serializeYaml omits missing os_version/driver_version/runtime_abi so provenance stays missing" {
+    const a = testing.allocator;
+    const raw =
+        \\schema_version: 1
+        \\name: Test Host
+        \\device_id: test-host
+        \\chip: Test Chip
+        \\vendor: apple
+        \\arch: arm64
+        \\os: macos
+        \\gpu_family: apple10
+        \\endpoints: [metal]
+        \\gpu_cores: 40
+        \\cpu_cores: 16
+        \\vram_gb: 128
+        \\unified_memory: true
+        \\memory_bandwidth_gbs: 546
+        \\shared_mem_kb: 32
+        \\max_threads_per_group: 1024
+        \\features: [metal4]
+        \\tags: []
+        \\overrides: {}
+        \\
+    ;
+    var p = try qd.parseProfileYaml(a, raw);
+    defer p.deinit(a);
+    try testing.expectEqual(qd.profile.Origin.missing, p.provenance.os_version);
+    try testing.expectEqual(qd.profile.Origin.missing, p.provenance.driver_version);
+    try testing.expectEqual(qd.profile.Origin.missing, p.provenance.runtime_abi);
+
+    const emitted = try qd.serializeYaml(a, &p);
+    defer a.free(emitted);
+    try testing.expect(std.mem.indexOf(u8, emitted, "os_version:") == null);
+    try testing.expect(std.mem.indexOf(u8, emitted, "driver_version:") == null);
+    try testing.expect(std.mem.indexOf(u8, emitted, "runtime_abi:") == null);
+
+    var p2 = try qd.parseProfileYaml(a, emitted);
+    defer p2.deinit(a);
+    try testing.expectEqual(qd.profile.Origin.missing, p2.provenance.os_version);
+    try testing.expectEqual(qd.profile.Origin.missing, p2.provenance.driver_version);
+    try testing.expectEqual(qd.profile.Origin.missing, p2.provenance.runtime_abi);
+
+    // Explicitly declared empty strings still preserve declared provenance on round-trip.
+    const raw_explicit = raw ++ "os_version: \"\"\n";
+    var p3 = try qd.parseProfileYaml(a, raw_explicit);
+    defer p3.deinit(a);
+    try testing.expectEqual(qd.profile.Origin.declared, p3.provenance.os_version);
+    const emitted3 = try qd.serializeYaml(a, &p3);
+    defer a.free(emitted3);
+    try testing.expect(std.mem.indexOf(u8, emitted3, "os_version: \"\"\n") != null);
+}

@@ -514,6 +514,52 @@ p = subprocess.run(
 assert p.returncode != 0 and 'UnrepresentableScalar' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
 assert not os.path.exists(unrep_profile), 'unrepresentable declare must not create output file'
 
+# #415: `quickdevice declare --file <existing>` on a profile omitting os_version
+# must not fabricate `os_version: ""` or flip provenance.os_version from missing to declared.
+prov_profile = os.path.join(rt_dir, 'prov-415.yaml')
+with open(prov_profile, 'w') as fh:
+    fh.write(
+        'schema_version: 1\n'
+        'name: Prov Test\n'
+        'device_id: prov-test\n'
+        'chip: Test Chip\n'
+        'vendor: apple\n'
+        'arch: arm64\n'
+        'os: macos\n'
+        'gpu_family: apple10\n'
+        'endpoints: [metal]\n'
+    )
+p = subprocess.run(
+    [qd_bin, 'show', '--file', prov_profile, '--json'],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stderr)
+before = json.loads(p.stdout)
+assert before['provenance']['os_version'] == 'missing', before['provenance']
+assert before['provenance']['driver_version'] == 'missing', before['provenance']
+assert before['provenance']['runtime_abi'] == 'missing', before['provenance']
+
+p = subprocess.run(
+    [qd_bin, 'declare', '--file', prov_profile, '--no-metal'],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+with open(prov_profile, 'r') as fh:
+    prov_yaml = fh.read()
+assert 'os_version:' not in prov_yaml, prov_yaml
+assert 'driver_version:' not in prov_yaml, prov_yaml
+assert 'runtime_abi:' not in prov_yaml, prov_yaml
+
+p = subprocess.run(
+    [qd_bin, 'show', '--file', prov_profile, '--json'],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stderr)
+after = json.loads(p.stdout)
+assert after['provenance']['os_version'] == 'missing', after['provenance']
+assert after['provenance']['driver_version'] == 'missing', after['provenance']
+assert after['provenance']['runtime_abi'] == 'missing', after['provenance']
+
 print('qpk/quickdevice parity checks passed')
 PY
 echo 'qpk device profile checks passed'

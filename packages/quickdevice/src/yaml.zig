@@ -499,16 +499,22 @@ pub fn serializeYaml(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     try w.print("shared_mem_kb: {d}\n", .{p.shared_mem_kb});
     try w.print("max_threads_per_group: {d}\n", .{p.max_threads_per_group});
 
-    try w.writeAll("runtime_abi: ");
-    try qsyaml.writeScalar(w, p.runtime_abi);
-    try w.writeByte('\n');
-    try w.writeAll("driver_version: ");
-    try qsyaml.writeScalar(w, p.driver_version);
-    try w.writeByte('\n');
+    if (p.runtime_abi.len > 0 or p.provenance.runtime_abi != .missing) {
+        try w.writeAll("runtime_abi: ");
+        try qsyaml.writeScalar(w, p.runtime_abi);
+        try w.writeByte('\n');
+    }
+    if (p.driver_version.len > 0 or p.provenance.driver_version != .missing) {
+        try w.writeAll("driver_version: ");
+        try qsyaml.writeScalar(w, p.driver_version);
+        try w.writeByte('\n');
+    }
 
-    try w.writeAll("os_version: ");
-    try qsyaml.writeScalar(w, p.os_version);
-    try w.writeByte('\n');
+    if (p.os_version.len > 0 or p.provenance.os_version != .missing) {
+        try w.writeAll("os_version: ");
+        try qsyaml.writeScalar(w, p.os_version);
+        try w.writeByte('\n');
+    }
 
     try writeYamlListField(w, "features", p.features);
     try writeYamlListField(w, "tags", p.tags);
