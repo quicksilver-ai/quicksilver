@@ -7560,7 +7560,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
 
     // expectsPrecompiled recognizes static .rodata slices and rejects uncataloged inline MSL.
-    try std.testing.expect(mu.expectsPrecompiled(qs.ops.OPS_MSL));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_copy).source));
     try std.testing.expect(mu.expectsPrecompiled(qs.mlx.ELEM_OPS_MSL));
     try std.testing.expect(mu.expectsPrecompiled(qs.ext.llm.LLM_MSL));
     try std.testing.expect(!mu.expectsPrecompiled("kernel void inline_only() {}"));
