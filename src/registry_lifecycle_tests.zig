@@ -1879,3 +1879,95 @@ test "P0a TSan: real Metal CBs + 1 ms residency timer + event_notify (skips with
     try std.testing.expectEqual(@as(u64, 8), after_cb.commits);
     try std.testing.expect(!after_cb.dirty);
 }
+
+test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown() cleanly" {
+    const alloc = std.testing.allocator;
+    const kg = qs.kernel_groups;
+    const reg = try ext.Registry.create(alloc);
+    defer reg.deinit();
+
+    try reg.registerKernel(.{
+        .op_id = "qwen4.tsan_op",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .group_name = "qwen4",
+        .entry = .{
+            .name = "apple-metal",
+            .target = .{ .vendor = .apple, .endpoint = "metal" },
+        },
+        .bundle = .{
+            .fn_name_z = "tsan_op_k",
+            .msl_source = "kernel void tsan_op_k() {}",
+            .math_mode = .fast,
+        },
+    });
+    try reg.freeze();
+
+    const Shared = struct {
+        reg: *ext.Registry,
+        stop: std.atomic.Value(bool) = .init(false),
+        resolved_ok: std.atomic.Value(u64) = .init(0),
+        saw_closed: std.atomic.Value(u64) = .init(0),
+    };
+    var shared: Shared = .{ .reg = reg };
+
+    const Worker = struct {
+        fn run(s: *Shared) void {
+            const prof: kg.devmatch.MatchProfile = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+            };
+            const reqs = [_]kg.OpRequirement{
+                .{ .op_id = "qwen4.tsan_op", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+            };
+            var iter: usize = 0;
+            while (iter < 200 and !s.stop.load(.acquire)) : (iter += 1) {
+                const table = s.reg.resolveDispatchTable(std.heap.c_allocator, .{
+                    .device = &prof,
+                    .requirements = &reqs,
+                }) catch |err| {
+                    if (err == qs.Error.Closed) {
+                        _ = s.saw_closed.fetchAdd(1, .acq_rel);
+                        return;
+                    }
+                    @panic("unexpected error in TSan resolveDispatchTable worker");
+                };
+                const k = table.get(0) catch @panic("unexpected get failure on live table");
+                if (!std.mem.eql(u8, k.bundle.fn_name_z, "tsan_op_k")) {
+                    @panic("corrupted fn_name_z in TSan worker");
+                }
+                table.release() catch @panic("unexpected release failure");
+                table.deinit();
+                _ = s.resolved_ok.fetchAdd(1, .acq_rel);
+            }
+        }
+    };
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{&shared});
+    }
+
+    var shut_down = false;
+    var attempts: usize = 0;
+    while (!shut_down and attempts < 2000) : (attempts += 1) {
+        reg.shutdown() catch |err| switch (err) {
+            qs.Error.Busy => {
+                std.Thread.yield() catch {};
+                continue;
+            },
+            else => return err,
+        };
+        shut_down = true;
+    }
+    if (!shut_down) {
+        shared.stop.store(true, .release);
+        for (&threads) |t| t.join();
+        try reg.shutdown();
+    } else {
+        for (&threads) |t| t.join();
+    }
+
+    try std.testing.expect(reg.isClosedForTest());
+    try std.testing.expect(shared.resolved_ok.load(.acquire) > 0 or shared.saw_closed.load(.acquire) > 0);
+}

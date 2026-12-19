@@ -37,6 +37,7 @@ const device = @import("../device.zig");
 const encoder = @import("../encoder.zig");
 const arena_mod = @import("../arena.zig");
 const replay_mod = @import("../replay.zig");
+const kg_registry = @import("../kernel_groups/registry.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = types.Error;
@@ -140,10 +141,8 @@ pub const Phase = enum(u8) {
     frozen = 1,
 };
 
-/// Private extension point for Step 2 kernel-group state owned by `Registry`.
-pub const KernelState = struct {
-    pub fn deinit(_: *KernelState, _: Allocator) void {}
-};
+/// Kernel-group state owned by `Registry` (torn down exclusively in `Registry.shutdown()`).
+pub const KernelState = kg_registry.KernelState;
 
 const OpEntry = struct {
     name_z: [:0]u8,
@@ -575,8 +574,9 @@ pub const Registry = struct {
         }
     }
 
-    /// Commits build-phase registrations and transitions one-way to `.frozen`.
-    /// Idempotent if already `.frozen`.
+    /// Commits build-phase registrations (sealing all registered kernel-group `devmatch` sets)
+    /// and transitions one-way to `.frozen`. Fails closed on any `devmatch.seal` conflict,
+    /// keeping the registry in `.building`. Idempotent if already `.frozen`.
     pub fn freeze(self: *Registry) Error!void {
         clearLastRegistryError();
         try self.enterFallibleReader("freeze");
@@ -584,6 +584,8 @@ pub const Registry = struct {
 
         _ = std.c.pthread_mutex_lock(&self.build_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.build_mu);
+        if (self.phase_state.load(.acquire) == .frozen) return;
+        try self.kernel_state.sealAll(self.allocator, Err);
         self.phase_state.store(.frozen, .release);
     }
 
@@ -733,6 +735,61 @@ pub const Registry = struct {
             .deinit_image_base = claims.deinit_claimed_base,
         };
         self.ops.putAssumeCapacity(name_z, entry);
+    }
+
+    /// Registers a deep-copied kernel-group implementation while the registry is `.building`.
+    /// Returns `Error.Frozen` after `freeze()` and `Error.Closed` after `shutdown()`.
+    pub fn registerKernel(self: *Registry, desc: kg_registry.KernelDescriptor) Error!void {
+        clearLastRegistryError();
+        try self.enterFallibleReader("registerKernel");
+        defer self.leaveReader();
+
+        _ = std.c.pthread_mutex_lock(&self.build_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.build_mu);
+
+        if (self.phase_state.load(.acquire) != .building) {
+            setLastRegistryErrorFmt("cannot register kernel after freeze()", .{});
+            return Error.Frozen;
+        }
+        try self.kernel_state.register(self.allocator, desc, Err);
+    }
+
+    /// Returns the total number of registered kernel-group entries.
+    pub fn kernelCount(self: *Registry) Error!usize {
+        clearLastRegistryError();
+        try self.enterFallibleReader("kernelCount");
+        defer self.leaveReader();
+
+        _ = std.c.pthread_mutex_lock(&self.build_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.build_mu);
+        return self.kernel_state.kernelCount();
+    }
+
+    fn releaseDispatchTableLease(ctx: *anyopaque) void {
+        const reg: *Registry = @ptrCast(@alignCast(ctx));
+        reg.leaveReader();
+    }
+
+    /// Resolves `request.requirements` from the frozen registry into a heap-allocated
+    /// `DispatchTable` holding an active reader lease on `self`.
+    /// Returns `Error.NotFrozen` while `.building`, `Error.Closed` after `shutdown()`.
+    /// While any returned `*DispatchTable` is unreleased, `self.shutdown()` returns `Error.Busy`.
+    pub fn resolveDispatchTable(
+        self: *Registry,
+        allocator: Allocator,
+        request: kg_registry.ResolveRequest,
+    ) Error!*kg_registry.DispatchTable {
+        clearLastRegistryError();
+        try self.enterFrozenReader("resolveDispatchTable");
+        errdefer self.leaveReader();
+
+        return try self.kernel_state.resolve(
+            allocator,
+            request,
+            @ptrCast(self),
+            releaseDispatchTableLease,
+            Err,
+        );
     }
 
     pub fn hasOp(self: *Registry, name: []const u8) Error!bool {

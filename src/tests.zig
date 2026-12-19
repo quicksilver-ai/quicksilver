@@ -5114,3 +5114,592 @@ test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EA
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"0\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"1\"") != null);
 }
+
+// ── Kernel Groups Core Registry & DispatchTable Tests (#231) ─────────────────
+
+fn testM5Profile() qs.kernel_groups.devmatch.MatchProfile {
+    return .{
+        .vendor = .apple,
+        .chip = "Apple M5 Max",
+        .gpu_family = "apple10",
+        .os = .macos,
+        .arch = .arm64,
+        .endpoint = "metal",
+        .memory_gb = 128,
+        .gpu_cores = 40,
+        .unified_memory = true,
+        .features = &.{ "metal4", "nax" },
+    };
+}
+
+fn testMslBundle(fn_name_z: [:0]const u8, src: []const u8) qs.KernelBundle {
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = src,
+        .math_mode = .fast,
+    };
+}
+
+test "kernel_groups T1: Registry phase guards (NotFrozen, Frozen, Closed)" {
+    const alloc = std.testing.allocator;
+    const kg = qs.kernel_groups;
+    const reg = try qs.ext.Registry.create(alloc);
+    defer reg.deinit();
+
+    const prof = testM5Profile();
+    const reqs = [_]kg.OpRequirement{
+        .{ .op_id = "qwen4.rmsnorm", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+    };
+
+    try reg.registerKernel(.{
+        .op_id = "qwen4.rmsnorm",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .group_name = "qwen4",
+        .entry = .{
+            .name = "apple-metal-base",
+            .target = .{ .vendor = .apple, .endpoint = "metal" },
+        },
+        .bundle = testMslBundle("rmsnorm_base", "kernel void rmsnorm_base() {}"),
+    });
+    try std.testing.expectEqual(@as(usize, 1), try reg.kernelCount());
+
+    // Resolve before freeze() must fail with NotFrozen and not leak a reader lease.
+    try std.testing.expectError(qs.Error.NotFrozen, reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .requirements = &reqs,
+    }));
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+
+    // Freeze transitions to .frozen; idempotent on repeat.
+    try reg.freeze();
+    try reg.freeze();
+
+    // Post-freeze registerKernel must fail with Frozen (kills M1).
+    try std.testing.expectError(qs.Error.Frozen, reg.registerKernel(.{
+        .op_id = "qwen4.rmsnorm",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .group_name = "qwen4",
+        .entry = .{
+            .name = "apple-m5-late",
+            .fallback = "apple-metal-base",
+            .target = .{ .vendor = .apple, .endpoint = "metal", .gpu_family = "apple10" },
+        },
+        .bundle = testMslBundle("rmsnorm_late", "kernel void rmsnorm_late() {}"),
+    }));
+
+    // After shutdown(), both registerKernel and resolveDispatchTable return Closed.
+    try reg.shutdown();
+    try std.testing.expectError(qs.Error.Closed, reg.registerKernel(.{
+        .op_id = "qwen4.rmsnorm",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .group_name = "qwen4",
+        .entry = .{
+            .name = "apple-closed",
+            .target = .{ .vendor = .apple, .endpoint = "metal" },
+        },
+        .bundle = testMslBundle("rmsnorm_closed", "kernel void rmsnorm_closed() {}"),
+    }));
+    try std.testing.expectError(qs.Error.Closed, reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .requirements = &reqs,
+    }));
+}
+
+test "kernel_groups T2: DispatchTable reader lease (Busy, AlreadyReleased, zero leaks)" {
+    const alloc = std.testing.allocator;
+    const kg = qs.kernel_groups;
+    const reg = try qs.ext.Registry.create(alloc);
+    defer reg.deinit();
+
+    try reg.registerKernel(.{
+        .op_id = "qwen4.silu_mul",
+        .contract_version = .{ .major = 1, .minor = 2 },
+        .backend = .metal,
+        .group_name = "qwen4",
+        .entry = .{
+            .name = "apple-metal-base",
+            .target = .{ .vendor = .apple, .endpoint = "metal" },
+        },
+        .bundle = testMslBundle("silu_mul_k", "kernel void silu_mul_k() {}"),
+    });
+    try reg.freeze();
+
+    const prof = testM5Profile();
+    const reqs = [_]kg.OpRequirement{
+        .{ .op_id = "qwen4.silu_mul", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+    };
+
+    const table = try reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .requirements = &reqs,
+    });
+    defer table.deinit();
+
+    // Live table pins an active reader lease -> shutdown() returns Busy (kills M2).
+    try std.testing.expectEqual(@as(u64, 1), reg.activeReaderCount());
+    try std.testing.expectError(qs.Error.Busy, reg.shutdown());
+    try std.testing.expect(!table.isReleased());
+
+    // Release drops the lease and marks table released.
+    try table.release();
+    try std.testing.expect(table.isReleased());
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+
+    // Second release and post-release access return AlreadyReleased without UAF (kills M3).
+    try std.testing.expectError(qs.Error.AlreadyReleased, table.release());
+    try std.testing.expectError(qs.Error.AlreadyReleased, table.get(0));
+    try std.testing.expectError(qs.Error.AlreadyReleased, table.len());
+    try std.testing.expectError(qs.Error.AlreadyReleased, table.mathOrder());
+    try std.testing.expectError(qs.Error.AlreadyReleased, table.formatStartupLog(alloc));
+
+    // Now shutdown() succeeds cleanly.
+    try reg.shutdown();
+}
+
+test "kernel_groups T3: deep copies isolate Registry and DispatchTable from caller stack buffers" {
+    const alloc = std.testing.allocator;
+    const kg = qs.kernel_groups;
+    const reg = try qs.ext.Registry.create(alloc);
+    defer reg.deinit();
+
+    var op_buf: [32]u8 = undefined;
+    var grp_buf: [32]u8 = undefined;
+    var ent_buf: [32]u8 = undefined;
+    var fam_buf: [32]u8 = undefined;
+    var fn_buf: [32:0]u8 = @splat(0);
+    var src_buf: [64]u8 = undefined;
+
+    @memcpy(op_buf[0..10], "qwen4.rope");
+    @memcpy(grp_buf[0..8], "fusion_a");
+    @memcpy(ent_buf[0..10], "m5-apple10");
+    @memcpy(fam_buf[0..7], "apple10");
+    @memcpy(fn_buf[0..11], "rope_kernel");
+    fn_buf[11] = 0;
+    @memcpy(src_buf[0..28], "kernel void rope_kernel() {}");
+
+    try reg.registerKernel(.{
+        .op_id = op_buf[0..10],
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .group_name = grp_buf[0..8],
+        .entry = .{
+            .name = ent_buf[0..10],
+            .target = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+                .gpu_family = fam_buf[0..7],
+            },
+        },
+        .bundle = testMslBundle(fn_buf[0..11 :0], src_buf[0..28]),
+    });
+
+    // Clobber every caller stack buffer immediately after registerKernel (kills M12).
+    @memset(&op_buf, 'X');
+    @memset(&grp_buf, 'Y');
+    @memset(&ent_buf, 'Z');
+    @memset(&fam_buf, 'W');
+    @memset(fn_buf[0..11], 'Q');
+    @memset(&src_buf, 'M');
+
+    try reg.freeze();
+
+    var req_op_buf: [32]u8 = undefined;
+    @memcpy(req_op_buf[0..10], "qwen4.rope");
+    const prof = testM5Profile();
+    const reqs = [_]kg.OpRequirement{
+        .{ .op_id = req_op_buf[0..10], .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+    };
+    const table = try reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .requirements = &reqs,
+    });
+    defer table.deinit();
+
+    // Clobber requirement string after resolveDispatchTable too.
+    @memset(&req_op_buf, 'R');
+
+    const k = try table.get(0);
+    try std.testing.expectEqualStrings("qwen4.rope", k.op_id);
+    try std.testing.expectEqualStrings("fusion_a", k.group_name);
+    try std.testing.expectEqualStrings("m5-apple10", k.entry_name);
+    try std.testing.expectEqualStrings("rope_kernel", k.bundle.fn_name_z);
+    try std.testing.expectEqualStrings("kernel void rope_kernel() {}", k.bundle.msl_source.?);
+
+    try table.release();
+    try reg.shutdown();
+}
+
+test "kernel_groups T4: devmatch.seal failures at freeze() keep registry .building" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        label: []const u8,
+        entries: []const qs.kernel_groups.devmatch.Entry,
+    };
+    const cases = [_]Case{
+        .{
+            .label = "missing_fallback",
+            .entries = &.{
+                .{
+                    .name = "m5-child",
+                    .fallback = "nonexistent-parent",
+                    .target = .{ .vendor = .apple, .gpu_family = "apple10" },
+                },
+            },
+        },
+        .{
+            .label = "fallback_cycle",
+            .entries = &.{
+                .{
+                    .name = "cyc-a",
+                    .fallback = "cyc-b",
+                    .target = .{ .vendor = .apple },
+                },
+                .{
+                    .name = "cyc-b",
+                    .fallback = "cyc-a",
+                    .target = .{ .vendor = .apple },
+                },
+            },
+        },
+        .{
+            .label = "child_violates_parent",
+            .entries = &.{
+                .{
+                    .name = "parent-apple",
+                    .target = .{ .vendor = .apple, .endpoint = "metal" },
+                },
+                .{
+                    .name = "child-drops-endpoint",
+                    .fallback = "parent-apple",
+                    .target = .{ .vendor = .apple, .gpu_family = "apple10" },
+                },
+            },
+        },
+        .{
+            .label = "ambiguous_off_chain",
+            .entries = &.{
+                .{
+                    .name = "branch-a",
+                    .target = .{ .vendor = .apple },
+                },
+                .{
+                    .name = "branch-b",
+                    .target = .{ .vendor = .apple, .gpu_family = "apple10" },
+                },
+            },
+        },
+    };
+
+    for (cases) |tc| {
+        const reg = try qs.ext.Registry.create(alloc);
+        defer reg.deinit();
+
+        for (tc.entries) |ent| {
+            try reg.registerKernel(.{
+                .op_id = "qwen4.gemv",
+                .contract_version = .{ .major = 1, .minor = 0 },
+                .backend = .metal,
+                .group_name = "qwen4",
+                .entry = ent,
+                .bundle = testMslBundle("gemv_k", "kernel void gemv_k() {}"),
+            });
+        }
+
+        // freeze() must fail closed via devmatch.seal and leave registry .building (kills M4).
+        try std.testing.expectError(qs.Error.InvalidShape, reg.freeze());
+        try std.testing.expectEqual(qs.ext.RegistryPhase.building, reg.phase());
+        try std.testing.expect(qs.ext.lastRegistryError().len > 0);
+        try reg.shutdown();
+    }
+}
+
+test "kernel_groups T5: devmatch.selectFiltered deepest match, permutation invariance, fallback veto, and recipe pins" {
+    const alloc = std.testing.allocator;
+    const kg = qs.kernel_groups;
+    const prof = testM5Profile();
+
+    const base_desc: kg.KernelDescriptor = .{
+        .op_id = "qwen4.moe_gate",
+        .contract_version = .{ .major = 1, .minor = 1 },
+        .backend = .metal,
+        .group_name = "qwen4-base",
+        .entry = .{
+            .name = "apple-metal",
+            .target = .{ .vendor = .apple, .endpoint = "metal" },
+        },
+        .bundle = testMslBundle("moe_base", "kernel void moe_base() {}"),
+    };
+    const m5_desc: kg.KernelDescriptor = .{
+        .op_id = "qwen4.moe_gate",
+        .contract_version = .{ .major = 1, .minor = 1 },
+        .backend = .metal,
+        .group_name = "qwen4-m5",
+        .entry = .{
+            .name = "apple-m5-nax",
+            .fallback = "apple-metal",
+            .target = .{
+                .vendor = .apple,
+                .endpoint = "metal",
+                .gpu_family = "apple10",
+                .features = &.{"nax"},
+            },
+        },
+        .bundle = testMslBundle("moe_m5_nax", "kernel void moe_m5_nax() {}"),
+    };
+    const cuda_desc: kg.KernelDescriptor = .{
+        .op_id = "qwen4.moe_gate",
+        .contract_version = .{ .major = 1, .minor = 1 },
+        .backend = .metal,
+        .group_name = "other-vendor",
+        .entry = .{
+            .name = "nvidia-only",
+            .target = .{ .vendor = .nvidia, .endpoint = "metal" },
+        },
+        .bundle = testMslBundle("moe_nv", "kernel void moe_nv() {}"),
+    };
+
+    // Registration-order invariance: both [base, m5, cuda] and [cuda, m5, base] pick apple-m5-nax.
+    const perms = [_][3]kg.KernelDescriptor{
+        .{ base_desc, m5_desc, cuda_desc },
+        .{ cuda_desc, m5_desc, base_desc },
+    };
+    const reqs = [_]kg.OpRequirement{
+        .{ .op_id = "qwen4.moe_gate", .min_contract = .{ .major = 1, .minor = 1 }, .backend = .metal },
+    };
+
+    for (perms) |order| {
+        const reg = try qs.ext.Registry.create(alloc);
+        defer reg.deinit();
+        for (order) |d| try reg.registerKernel(d);
+        try reg.freeze();
+
+        const table = try reg.resolveDispatchTable(alloc, .{
+            .device = &prof,
+            .requirements = &reqs,
+        });
+        defer table.deinit();
+
+        const k = try table.get(0);
+        try std.testing.expectEqualStrings("apple-m5-nax", k.entry_name);
+        try std.testing.expectEqualStrings("moe_m5_nax", k.bundle.fn_name_z);
+        try std.testing.expect(!k.pinned);
+
+        try table.release();
+        try reg.shutdown();
+    }
+
+    // Fallback walk on veto + explicit recipe pin + unknown/non-matching pin refusal.
+    const reg = try qs.ext.Registry.create(alloc);
+    defer reg.deinit();
+
+    // Child has older minor contract (1.0) so min_contract 1.2 vetoes child and walks up to base (1.2).
+    var base_v12 = base_desc;
+    base_v12.contract_version = .{ .major = 1, .minor = 2 };
+    var child_v10 = m5_desc;
+    child_v10.contract_version = .{ .major = 1, .minor = 0 };
+    try reg.registerKernel(base_v12);
+    try reg.registerKernel(child_v10);
+    try reg.registerKernel(cuda_desc);
+    try reg.freeze();
+
+    const req_v12 = [_]kg.OpRequirement{
+        .{ .op_id = "qwen4.moe_gate", .min_contract = .{ .major = 1, .minor = 2 }, .backend = .metal },
+    };
+    const fb_table = try reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .requirements = &req_v12,
+    });
+    defer fb_table.deinit();
+    try std.testing.expectEqualStrings("apple-metal", (try fb_table.get(0)).entry_name);
+    try fb_table.release();
+
+    // Explicit valid pin to ancestor works and marks pinned=true.
+    const req_v10 = [_]kg.OpRequirement{
+        .{ .op_id = "qwen4.moe_gate", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+    };
+    const pin_ok = try reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .requirements = &req_v10,
+        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "apple-metal" }},
+    });
+    defer pin_ok.deinit();
+    const pinned_k = try pin_ok.get(0);
+    try std.testing.expectEqualStrings("apple-metal", pinned_k.entry_name);
+    try std.testing.expect(pinned_k.pinned);
+    try pin_ok.release();
+
+    // Unknown recipe pin fails closed (FunctionNotFound) and leaks zero reader leases.
+    try std.testing.expectError(qs.Error.FunctionNotFound, reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .requirements = &req_v10,
+        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "does-not-exist" }},
+    }));
+    // Non-matching device recipe pin fails closed (UnsupportedOperation).
+    try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .requirements = &req_v10,
+        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "nvidia-only" }},
+    }));
+    // Pin targeting unrequested op fails closed (FunctionNotFound).
+    try std.testing.expectError(qs.Error.FunctionNotFound, reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .requirements = &req_v10,
+        .recipe_pins = &.{.{ .op_id = "qwen4.other", .entry_name = "apple-metal" }},
+    }));
+    try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+    try reg.shutdown();
+}
+
+test "kernel_groups T10: KernelBundle.preflight vetoes empty/missing/invalid-prebuilt artifacts" {
+    const alloc = std.testing.allocator;
+    const kg = qs.kernel_groups;
+    const prof = testM5Profile();
+
+    // 1. Only candidate has empty msl_source -> fails closed with PipelineCompileFailed (kills M11).
+    {
+        const reg = try qs.ext.Registry.create(alloc);
+        defer reg.deinit();
+        try reg.registerKernel(.{
+            .op_id = "qwen4.empty_src",
+            .contract_version = .{ .major = 1, .minor = 0 },
+            .backend = .metal,
+            .group_name = "qwen4",
+            .entry = .{ .name = "apple-empty", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+            .bundle = testMslBundle("empty_k", ""),
+        });
+        try reg.freeze();
+        const reqs = [_]kg.OpRequirement{
+            .{ .op_id = "qwen4.empty_src", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+        };
+        try std.testing.expectError(qs.Error.PipelineCompileFailed, reg.resolveDispatchTable(alloc, .{
+            .device = &prof,
+            .requirements = &reqs,
+        }));
+        try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
+        try reg.shutdown();
+    }
+
+    // 2. Only candidate has no source for target backend -> fails closed with UnsupportedOperation.
+    {
+        const reg = try qs.ext.Registry.create(alloc);
+        defer reg.deinit();
+        try reg.registerKernel(.{
+            .op_id = "qwen4.missing_msl",
+            .contract_version = .{ .major = 1, .minor = 0 },
+            .backend = .metal,
+            .group_name = "qwen4",
+            .entry = .{ .name = "apple-no-msl", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+            .bundle = .{ .fn_name_z = "cuda_only_k", .cuda_source = "__global__ void cuda_only_k() {}" },
+        });
+        try reg.freeze();
+        const reqs = [_]kg.OpRequirement{
+            .{ .op_id = "qwen4.missing_msl", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+        };
+        try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
+            .device = &prof,
+            .requirements = &reqs,
+        }));
+        try reg.shutdown();
+    }
+
+    // 3. Deeper child fails preflight (prebuilt metallib + .precise) -> selectFiltered falls back to valid parent.
+    {
+        const reg = try qs.ext.Registry.create(alloc);
+        defer reg.deinit();
+        try reg.registerKernel(.{
+            .op_id = "qwen4.norm",
+            .contract_version = .{ .major = 1, .minor = 0 },
+            .backend = .metal,
+            .group_name = "qwen4",
+            .entry = .{ .name = "apple-base", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+            .bundle = testMslBundle("norm_base", "kernel void norm_base() {}"),
+        });
+        try reg.registerKernel(.{
+            .op_id = "qwen4.norm",
+            .contract_version = .{ .major = 1, .minor = 0 },
+            .backend = .metal,
+            .group_name = "qwen4",
+            .entry = .{
+                .name = "apple-m5-bad-prebuilt",
+                .fallback = "apple-base",
+                .target = .{ .vendor = .apple, .endpoint = "metal", .gpu_family = "apple10" },
+            },
+            .bundle = .{
+                .fn_name_z = "norm_m5",
+                .metallib_binary = "MTLB-fake",
+                .math_mode = .precise,
+            },
+        });
+        try reg.freeze();
+        const reqs = [_]kg.OpRequirement{
+            .{ .op_id = "qwen4.norm", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+        };
+        const table = try reg.resolveDispatchTable(alloc, .{
+            .device = &prof,
+            .requirements = &reqs,
+        });
+        defer table.deinit();
+        try std.testing.expectEqualStrings("apple-base", (try table.get(0)).entry_name);
+        try table.release();
+        try reg.shutdown();
+    }
+}
+
+test "kernel_groups T13: O(1) DispatchTable.get, out-of-bounds refusal, and 1-stage formatStartupLog" {
+    const alloc = std.testing.allocator;
+    const kg = qs.kernel_groups;
+    const reg = try qs.ext.Registry.create(alloc);
+    defer reg.deinit();
+
+    try reg.registerKernel(.{
+        .op_id = "qwen4.op0",
+        .contract_version = .{ .major = 1, .minor = 0 },
+        .backend = .metal,
+        .group_name = "qwen4",
+        .entry = .{ .name = "apple-m5", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+        .bundle = testMslBundle("fn_op0", "kernel void fn_op0() {}"),
+    });
+    try reg.registerKernel(.{
+        .op_id = "qwen4.op1",
+        .contract_version = .{ .major = 2, .minor = 3 },
+        .backend = .metal,
+        .group_name = "qwen4-fus",
+        .entry = .{ .name = "apple-m5", .target = .{ .vendor = .apple, .endpoint = "metal" } },
+        .bundle = testMslBundle("fn_op1", "kernel void fn_op1() {}"),
+    });
+    try reg.freeze();
+
+    const prof = testM5Profile();
+    const reqs = [_]kg.OpRequirement{
+        .{ .op_id = "qwen4.op0", .min_contract = .{ .major = 1, .minor = 0 }, .backend = .metal },
+        .{ .op_id = "qwen4.op1", .min_contract = .{ .major = 2, .minor = 1 }, .backend = .metal },
+    };
+    const table = try reg.resolveDispatchTable(alloc, .{
+        .device = &prof,
+        .requirements = &reqs,
+        .math_order = .mlx,
+    });
+    defer table.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), try table.len());
+    try std.testing.expectEqual(qs.MathOrder.mlx, try table.mathOrder());
+    try std.testing.expectEqualStrings("fn_op0", (try table.get(0)).bundle.fn_name_z);
+    try std.testing.expectEqualStrings("fn_op1", (try table.get(1)).bundle.fn_name_z);
+    try std.testing.expectError(qs.Error.InvalidShape, table.get(2));
+    try std.testing.expectError(qs.Error.InvalidShape, table.get(999));
+
+    const log = try table.formatStartupLog(alloc);
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.indexOf(u8, log, "[kernel-groups] math_order=mlx ops=2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "[0] op=qwen4.op0 group=qwen4 entry=apple-m5 contract=1.0 backend=metal fn=fn_op0 lang=msl pinned=false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "[1] op=qwen4.op1 group=qwen4-fus entry=apple-m5 contract=2.3 backend=metal fn=fn_op1 lang=msl pinned=false") != null);
+    // Zero cut/declared diagnostic markers in startup log.
+    try std.testing.expect(std.mem.indexOf(u8, log, "math_mode=unknown") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "rounding=declared") == null);
+
+    try table.release();
+    try reg.shutdown();
+}
