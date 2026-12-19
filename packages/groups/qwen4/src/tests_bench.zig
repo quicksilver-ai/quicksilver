@@ -36,14 +36,48 @@ const BenchRunner = struct {
         comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
         comptime check_last: fn (@TypeOf(ctx)) h.BitCmp,
     ) !void {
+        return runPairArm(key, dtype, "candidate_stub", false, ctx, run_ctrl, run_cand, check_last);
+    }
+
+    pub fn runCandidatePair(
+        key: []const u8,
+        dtype: []const u8,
+        ctx: anytype,
+        comptime run_ctrl: fn (@TypeOf(ctx)) anyerror!void,
+        comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
+        comptime check_last: fn (@TypeOf(ctx)) h.BitCmp,
+    ) !void {
+        return runPairArm(key, dtype, "candidate", true, ctx, run_ctrl, run_cand, check_last);
+    }
+
+    fn runPairArm(
+        key: []const u8,
+        dtype: []const u8,
+        arm_label: []const u8,
+        capture_cand_pipes: bool,
+        ctx: anytype,
+        comptime run_ctrl: fn (@TypeOf(ctx)) anyerror!void,
+        comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
+        comptime check_last: fn (@TypeOf(ctx)) h.BitCmp,
+    ) !void {
         try h.recordRowKey(key);
         var pipes_buf: [mb.pipeinfo.max_pipes]mb.pipeinfo.Pipe = undefined;
         const pipes = try mb.pipeinfo.captureSubmit(ctx, run_ctrl, &pipes_buf);
         for (pipes, 0..) |p, pi| {
             std.debug.print(
-                "PIPEINFO key={s} idx={d} max_threads={d} simd_width={d} tg_mem={d}\n",
+                "PIPEINFO key={s} arm=control idx={d} max_threads={d} simd_width={d} tg_mem={d}\n",
                 .{ key, pi, p.max_threads, p.simd_width, p.tg_mem },
             );
+        }
+        if (capture_cand_pipes) {
+            var cand_pipes_buf: [mb.pipeinfo.max_pipes]mb.pipeinfo.Pipe = undefined;
+            const cand_pipes = try mb.pipeinfo.captureSubmit(ctx, run_cand, &cand_pipes_buf);
+            for (cand_pipes, 0..) |p, pi| {
+                std.debug.print(
+                    "PIPEINFO key={s} arm=candidate idx={d} max_threads={d} simd_width={d} tg_mem={d}\n",
+                    .{ key, pi, p.max_threads, p.simd_width, p.tg_mem },
+                );
+            }
         }
 
         const Wrapper = struct {
@@ -74,7 +108,7 @@ const BenchRunner = struct {
         });
         mb.row(.{
             .shape = key,
-            .arm = "candidate_stub",
+            .arm = arm_label,
             .format = dtype,
             .status = .timed,
             .t = t[1],
@@ -99,8 +133,16 @@ test "qwen4_fus: LIN-01 rotateH8X+gemvH8PreRotated" {
     try R.runLin01(std.testing.allocator);
 }
 
+test "qwen4_fus: LIN-02 gemmI8NarrowB256F" {
+    try R.runLin02(std.testing.allocator);
+}
+
 test "qwen4_fus: LIN-03 gemvW8a16B256PreRotated" {
     try R.runLin03(std.testing.allocator);
+}
+
+test "qwen4_fus: LIN-04 gemmI8Block (B256F, B/R, Split-K=2)" {
+    try R.runLin04(std.testing.allocator);
 }
 
 test "qwen4_fus: MOE-02 moeRouterTopK" {
@@ -109,6 +151,10 @@ test "qwen4_fus: MOE-02 moeRouterTopK" {
 
 test "qwen4_fus: MOE-06 moeGemvStage1B256" {
     try R.runMoe06(std.testing.allocator);
+}
+
+test "qwen4_fus: MOE-11 gemmI8SwigluFwhtQuant" {
+    try R.runMoe11(std.testing.allocator);
 }
 
 test "qwen4_fus: MOE-15 moeGroupedGemvHint4lB256" {

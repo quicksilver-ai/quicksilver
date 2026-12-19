@@ -243,8 +243,9 @@ fn checkPairAndMutant(
 
 fn mathModeForGraphId(graph_id: []const u8) !fusion.contract.MathMode {
     inline for (fusion.graphs.DEVICE_SMOKE_GRAPHS) |entry| {
-        if (std.mem.eql(u8, entry.graph.single.id(), graph_id)) {
-            return fusion.contract.pipelineMathMode(entry.math_order, entry.group);
+        switch (entry.graph) {
+            .single => |r| if (std.mem.eql(u8, r.id(), graph_id)) return fusion.contract.pipelineMathMode(entry.math_order, entry.group),
+            .two_stage => |ts| if (std.mem.eql(u8, ts.stage1.id(), graph_id) or std.mem.eql(u8, ts.stage2.id(), graph_id)) return fusion.contract.pipelineMathMode(entry.math_order, entry.group),
         }
     }
     return error.UnknownDeviceSmokeGraph;

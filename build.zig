@@ -1259,6 +1259,9 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/map_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/rope_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/nax_k_fold_hooks.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/nax_gemm_epilogues.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/nax_matmul_core.qkh.hpp"));
 
     const kg_fusion_generated_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
@@ -1411,6 +1414,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_mod },
         },
     });
     qwen4_parity_mod.addOptions("qwen4_build_opts", qwen4_build_opts);
@@ -1484,6 +1489,8 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "quicksilver", .module = qs_mod },
                     .{ .name = "microbench_core", .module = mb_core_mod },
+                    .{ .name = "quickgroup_fusion", .module = kg_fusion_mod },
+                    .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_mod },
                 },
             });
             qwen4_bench_mod.addOptions("qwen4_build_opts", qwen4_build_opts);

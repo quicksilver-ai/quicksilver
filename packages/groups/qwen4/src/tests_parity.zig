@@ -19,6 +19,30 @@ test "qwen4_fus: PROVENANCE.tsv SHA-256 matches every copied reference blob" {
     try h.verifyProvenance(&ctl.REF_BLOBS, ctl.PROVENANCE_TSV);
 }
 
+test "qwen4_fus: NAX host dispatch wrappers refuse K == 0 and K % 256 != 0" {
+    var dummy_cache: qs.PipelineCache = undefined;
+    var dummy_enc: qs.Encoder = undefined;
+    const dummy_dev: qs.Device = undefined;
+    const dummy_t: qs.Tensor = undefined;
+
+    for ([_]u32{ 0, 1, 128, 255, 257, 2049 }) |bad_k| {
+        try std.testing.expectError(error.InvalidNaxKDim, ctl.validateNaxKDim(bad_k));
+        try std.testing.expectError(error.InvalidNaxKDim, ctl.launchDagLin02(dummy_dev, &dummy_cache, &dummy_enc, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, 16, 64, bad_k, false));
+        try std.testing.expectError(error.InvalidNaxKDim, ctl.launchDagLin02(dummy_dev, &dummy_cache, &dummy_enc, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, 16, 64, bad_k, true));
+        try std.testing.expectError(error.InvalidNaxKDim, ctl.launchDagLin03(dummy_dev, &dummy_cache, &dummy_enc, dummy_t, dummy_t, dummy_t, dummy_t, 16, 2048, bad_k));
+        try std.testing.expectError(error.InvalidNaxKDim, ctl.launchDagLin04(dummy_dev, &dummy_cache, &dummy_enc, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, 64, 256, bad_k, .b256f_128x64_swz3));
+        try std.testing.expectError(error.InvalidNaxKDim, ctl.launchDagLin04(dummy_dev, &dummy_cache, &dummy_enc, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, 64, 256, bad_k, .b256f_64x128_swz2));
+        try std.testing.expectError(error.InvalidNaxKDim, ctl.launchDagLin04(dummy_dev, &dummy_cache, &dummy_enc, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, 64, 256, bad_k, .br_64x128_swz2));
+        try std.testing.expectError(error.InvalidNaxKDim, ctl.launchDagLin04SplitK2(dummy_dev, &dummy_cache, &dummy_enc, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, 64, 256, bad_k));
+        try std.testing.expectError(error.InvalidNaxKDim, ctl.launchDagMoe11(dummy_dev, &dummy_cache, &dummy_enc, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, 64, 1024, bad_k));
+    }
+    for ([_]u32{ 0, 1, 128, 255, 257 }) |bad_inter| {
+        try std.testing.expectError(error.InvalidNaxNDim, ctl.launchDagMoe11(dummy_dev, &dummy_cache, &dummy_enc, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, dummy_t, 64, bad_inter, 2048));
+    }
+    try ctl.validateNaxKDim(256);
+    try ctl.validateNaxKDim(2048);
+}
+
 test "qwen4_fus: makeBf16 and makeF32 buffers match golden Rng values" {
     var qctx = try qs.Context.init(std.testing.allocator);
     defer qctx.deinit();
@@ -52,8 +76,16 @@ test "qwen4_fus: LIN-01 rotateH8X+gemvH8PreRotated" {
     try R.runLin01(std.testing.allocator);
 }
 
+test "qwen4_fus: LIN-02 gemmI8NarrowB256F" {
+    try R.runLin02(std.testing.allocator);
+}
+
 test "qwen4_fus: LIN-03 gemvW8a16B256PreRotated" {
     try R.runLin03(std.testing.allocator);
+}
+
+test "qwen4_fus: LIN-04 gemmI8Block (B256F, B/R, Split-K=2)" {
+    try R.runLin04(std.testing.allocator);
 }
 
 test "qwen4_fus: MOE-02 moeRouterTopK" {
@@ -62,6 +94,10 @@ test "qwen4_fus: MOE-02 moeRouterTopK" {
 
 test "qwen4_fus: MOE-06 moeGemvStage1B256" {
     try R.runMoe06(std.testing.allocator);
+}
+
+test "qwen4_fus: MOE-11 gemmI8SwigluFwhtQuant" {
+    try R.runMoe11(std.testing.allocator);
 }
 
 test "qwen4_fus: MOE-15 moeGroupedGemvHint4lB256" {

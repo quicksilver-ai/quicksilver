@@ -82,32 +82,32 @@ pub fn maxBufferBindings(backend: BackendKind) u8 {
 
 const RESERVED_CPP_IDENTIFIERS = std.StaticStringMap(void).initComptime(.{
     // C++14 keywords
-    .{ "alignas", {} },          .{ "alignof", {} },          .{ "and", {} },              .{ "and_eq", {} },
-    .{ "asm", {} },              .{ "auto", {} },             .{ "bitand", {} },           .{ "bitor", {} },
-    .{ "bool", {} },             .{ "break", {} },            .{ "case", {} },             .{ "catch", {} },
-    .{ "char", {} },             .{ "char16_t", {} },         .{ "char32_t", {} },         .{ "class", {} },
-    .{ "compl", {} },            .{ "const", {} },            .{ "constexpr", {} },        .{ "const_cast", {} },
-    .{ "continue", {} },         .{ "decltype", {} },         .{ "default", {} },          .{ "delete", {} },
-    .{ "do", {} },               .{ "double", {} },           .{ "dynamic_cast", {} },     .{ "else", {} },
-    .{ "enum", {} },             .{ "explicit", {} },         .{ "export", {} },           .{ "extern", {} },
-    .{ "false", {} },            .{ "float", {} },            .{ "for", {} },              .{ "friend", {} },
-    .{ "goto", {} },             .{ "if", {} },               .{ "inline", {} },           .{ "int", {} },
-    .{ "long", {} },             .{ "mutable", {} },          .{ "namespace", {} },        .{ "new", {} },
-    .{ "noexcept", {} },         .{ "not", {} },              .{ "not_eq", {} },           .{ "nullptr", {} },
-    .{ "operator", {} },         .{ "or", {} },               .{ "or_eq", {} },            .{ "private", {} },
-    .{ "protected", {} },        .{ "public", {} },           .{ "register", {} },         .{ "reinterpret_cast", {} },
-    .{ "return", {} },           .{ "short", {} },            .{ "signed", {} },           .{ "sizeof", {} },
-    .{ "static", {} },           .{ "static_assert", {} },    .{ "static_cast", {} },      .{ "struct", {} },
-    .{ "switch", {} },           .{ "template", {} },         .{ "this", {} },             .{ "thread_local", {} },
-    .{ "throw", {} },            .{ "true", {} },             .{ "try", {} },              .{ "typedef", {} },
-    .{ "typeid", {} },           .{ "typename", {} },         .{ "union", {} },            .{ "unsigned", {} },
-    .{ "using", {} },            .{ "virtual", {} },          .{ "void", {} },             .{ "volatile", {} },
-    .{ "wchar_t", {} },          .{ "while", {} },            .{ "xor", {} },              .{ "xor_eq", {} },
+    .{ "alignas", {} },   .{ "alignof", {} },       .{ "and", {} },          .{ "and_eq", {} },
+    .{ "asm", {} },       .{ "auto", {} },          .{ "bitand", {} },       .{ "bitor", {} },
+    .{ "bool", {} },      .{ "break", {} },         .{ "case", {} },         .{ "catch", {} },
+    .{ "char", {} },      .{ "char16_t", {} },      .{ "char32_t", {} },     .{ "class", {} },
+    .{ "compl", {} },     .{ "const", {} },         .{ "constexpr", {} },    .{ "const_cast", {} },
+    .{ "continue", {} },  .{ "decltype", {} },      .{ "default", {} },      .{ "delete", {} },
+    .{ "do", {} },        .{ "double", {} },        .{ "dynamic_cast", {} }, .{ "else", {} },
+    .{ "enum", {} },      .{ "explicit", {} },      .{ "export", {} },       .{ "extern", {} },
+    .{ "false", {} },     .{ "float", {} },         .{ "for", {} },          .{ "friend", {} },
+    .{ "goto", {} },      .{ "if", {} },            .{ "inline", {} },       .{ "int", {} },
+    .{ "long", {} },      .{ "mutable", {} },       .{ "namespace", {} },    .{ "new", {} },
+    .{ "noexcept", {} },  .{ "not", {} },           .{ "not_eq", {} },       .{ "nullptr", {} },
+    .{ "operator", {} },  .{ "or", {} },            .{ "or_eq", {} },        .{ "private", {} },
+    .{ "protected", {} }, .{ "public", {} },        .{ "register", {} },     .{ "reinterpret_cast", {} },
+    .{ "return", {} },    .{ "short", {} },         .{ "signed", {} },       .{ "sizeof", {} },
+    .{ "static", {} },    .{ "static_assert", {} }, .{ "static_cast", {} },  .{ "struct", {} },
+    .{ "switch", {} },    .{ "template", {} },      .{ "this", {} },         .{ "thread_local", {} },
+    .{ "throw", {} },     .{ "true", {} },          .{ "try", {} },          .{ "typedef", {} },
+    .{ "typeid", {} },    .{ "typename", {} },      .{ "union", {} },        .{ "unsigned", {} },
+    .{ "using", {} },     .{ "virtual", {} },       .{ "void", {} },         .{ "volatile", {} },
+    .{ "wchar_t", {} },   .{ "while", {} },         .{ "xor", {} },          .{ "xor_eq", {} },
     // Metal/CUDA/HIP language keywords and built-in scalar types (non-language collisions
     // with qs_kernel.h and generated symbols are prevented structurally by the `qs_`/`Qs`/`QS_`
     // prefix and `__` separator rules below).
-    .{ "device", {} },           .{ "constant", {} },         .{ "threadgroup", {} },      .{ "kernel", {} },
-    .{ "half", {} },             .{ "bfloat", {} },           .{ "uint", {} },
+    .{ "device", {} },    .{ "constant", {} },      .{ "threadgroup", {} },  .{ "kernel", {} },
+    .{ "half", {} },      .{ "bfloat", {} },        .{ "uint", {} },
 });
 
 /// Returns true iff `name` is a valid, unreserved C++14/Metal/CUDA user identifier:
@@ -174,9 +174,45 @@ pub const NodeRole = enum(u8) {
     hook_epilogue = 5,
     prepass_reduce = 6,
     k_fold = 7,
+    core_matmul = 8,
 
     pub fn fromInt(v: u8) ParseError!NodeRole {
         return std.enums.fromInt(NodeRole, v) orelse ParseError.UnknownEnumValue;
+    }
+};
+
+/// Single-source comptime tile & dispatch configuration for `MatmulCore` (zero defaults).
+/// Emitted directly into generated `Binding::Tile` constants — zero hand-written C++ traits.
+pub const MatmulTileConfig = struct {
+    bm: u16,
+    bn: u16,
+    fg: u16,
+    nsg: u16,
+    sg_b: u16,
+    mode2_pipe: bool,
+    paired_n: bool,
+    split_k: u16,
+    swz: u8,
+    /// Compile-time N (or INTER for paired gate/up) specialization (0 = runtime `p.qs__op_n_dim`).
+    comptime_n: u32,
+    /// Compile-time K specialization (0 = runtime `p.qs__op_k_dim`).
+    comptime_k: u32,
+
+    pub fn isValid(self: MatmulTileConfig) bool {
+        if (self.bm == 0 or self.bn == 0 or self.fg == 0) return false;
+        if (self.nsg == 0 or self.sg_b == 0 or self.split_k == 0 or self.swz > 4) return false;
+        if (self.comptime_k != 0) {
+            const k_unit: u32 = @as(u32, self.fg) * @as(u32, self.split_k);
+            if ((self.comptime_k % k_unit) != 0) return false;
+        }
+        if (self.paired_n and self.comptime_n != 0) {
+            if (self.comptime_n < 256 or (self.comptime_n % 256) != 0) return false;
+        }
+        const threads: u32 = @as(u32, self.nsg) * 32;
+        const elems: u32 = @as(u32, self.bm) * @as(u32, self.bn);
+        if ((elems % threads) != 0) return false;
+        const cap: u32 = elems / threads;
+        return cap >= 1 and cap <= 64;
     }
 };
 
@@ -630,6 +666,29 @@ pub const BackendImpls = struct {
         };
     }
 };
+
+/// Host-side dimension guard for 256-wide block-quantized NAX MatmulCore dispatches.
+/// Device kernels iterate `K / 256` full 256-element blocks, so `K == 0` or `K % 256 != 0`
+/// would silently drop tail columns unless refused by the host dispatch wrapper.
+pub fn validateNaxBlock256K(k: u32) error{InvalidNaxKDim}!void {
+    if (k == 0 or (k % 256) != 0) return error.InvalidNaxKDim;
+}
+
+/// Host-side dimension guard for 256-wide FWHT output blocks (`MOE-11` SwiGLU+FWHT256+Quant).
+pub fn validateNaxBlock256Inter(inter: u32) error{InvalidNaxNDim}!void {
+    if (inter == 0 or (inter % 256) != 0) return error.InvalidNaxNDim;
+}
+
+test "contract: NAX block-256 host guards refuse zero and non-multiples of 256" {
+    for ([_]u32{ 0, 1, 64, 128, 255, 257, 511, 2049 }) |bad| {
+        try std.testing.expectError(error.InvalidNaxKDim, validateNaxBlock256K(bad));
+        try std.testing.expectError(error.InvalidNaxNDim, validateNaxBlock256Inter(bad));
+    }
+    for ([_]u32{ 256, 512, 768, 1024, 1536, 2048, 4096 }) |good| {
+        try validateNaxBlock256K(good);
+        try validateNaxBlock256Inter(good);
+    }
+}
 
 test "contract: unknown enum integers fail closed" {
     try std.testing.expectError(ParseError.UnknownEnumValue, mathOrderFromInt(99));

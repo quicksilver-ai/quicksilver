@@ -55,6 +55,9 @@ Apache-2.0 files (original TurboNAX sources):
   - reference/turbonax/hint4l_moe.metal
   - reference/turbonax/hint8_decode.metal
   - reference/turbonax/qsa.metal
+  - reference/turbonax/gemm.metal
+  - reference/turbonax/reduce.metal
+  - reference/turbonax/hint8_decode_narrow.metal
 
 Licensed under the Apache License, Version 2.0.
 You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
@@ -80,6 +83,11 @@ Applicable attribution notices reproduced from davidtai/turbonax NOTICE
     https://github.com/ddalcu/mlx-serve
     Copyright (c) 2026 David Dalcu
     Licensed under the MIT License.
+
+    The library GEMM's int8 output formula (one f32 scale an x row and a w row,
+    applied after the int32 sum in the order float(sum) * xs[m] * ws[n]) and its
+    edge-tile store (element by element; full tiles through the destination
+    tensor) follow mlx-serve's W8A8 GEMM, so that the two give the same bits.
 
     Moved from mlx-serve (MIT), unchanged but for their imports:
       * src/dit/int8_attn.zig (and src/dit/int8_attn_quant.metal): the media DiTs'

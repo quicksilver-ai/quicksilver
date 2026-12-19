@@ -81,6 +81,13 @@ typedef long               qs_i64;
     , uint  qs_lane   [[thread_index_in_simdgroup]] \
     , uint  qs_sgi    [[simdgroup_index_in_threadgroup]]
 #define QS_METAL_PASS_ATTRS , qs_tgid3, qs_tid3, qs_tflat, qs_lsize3, qs_lane, qs_sgi
+// Minimal Metal system attributes for NAX MatmulCore kernels (avoids reserving unused tid3/tflat/lsize3
+// registers in the AGX backend, keeping register pressure and binary size minimal).
+#define QS_METAL_NAX_ATTRS \
+    , uint3 qs_tgid3  [[threadgroup_position_in_grid]] \
+    , uint  qs_lane   [[thread_index_in_simdgroup]] \
+    , uint  qs_sgi    [[simdgroup_index_in_threadgroup]]
+#define QS_METAL_NAX_PASS_ATTRS , qs_tgid3, qs_lane, qs_sgi
 
 #define QS_HW_WARP_SIZE       32u
 #define QS_BLOCK_IDX_X()      (qs_tgid3.x)
@@ -144,6 +151,8 @@ typedef long long          qs_i64;
 #define QS_STATIC_CONSTEXPR    static constexpr
 #define QS_METAL_ATTRS
 #define QS_METAL_PASS_ATTRS
+#define QS_METAL_NAX_ATTRS
+#define QS_METAL_NAX_PASS_ATTRS
 #define QS_GLOBAL_PTR(T)       T*
 #define QS_GLOBAL_CONST_PTR(T) const T*
 #define QS_CONST_PTR(T)        const T*

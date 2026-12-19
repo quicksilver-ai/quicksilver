@@ -11,12 +11,14 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const ck = qs.custom_kernel;
+const kg_fusion = @import("quickgroup_fusion");
+const fusion_gen = @import("qs_fusion_generated");
 const harness = @import("harness.zig");
 const sign_lut = @import("../reference/turbonax/sign_lut.zig");
 
 pub const PROVENANCE_TSV: []const u8 = @embedFile("../reference/PROVENANCE.tsv");
 
-// ── Verbatim embedded upstream blobs (29 files, SHA-256 checked vs PROVENANCE.tsv) ──
+// ── Verbatim embedded upstream blobs (32 files, SHA-256 checked vs PROVENANCE.tsv) ──
 
 pub const SRC_SAMPLE_TOPK_SHARD: []const u8 = @embedFile("../reference/plugins/sample_tree_topk_shard.metal");
 pub const SRC_SAMPLE_TOPK_MERGE: []const u8 = @embedFile("../reference/plugins/sample_tree_topk_merge.metal");
@@ -44,6 +46,9 @@ pub const SRC_TNX_HINT4L_MOE: []const u8 = @embedFile("../reference/turbonax/hin
 pub const SRC_TNX_HINT8_DECODE: []const u8 = @embedFile("../reference/turbonax/hint8_decode.metal");
 pub const SRC_TNX_QSA: []const u8 = @embedFile("../reference/turbonax/qsa.metal");
 pub const SRC_TNX_INT8_ATTN_QUANT: []const u8 = @embedFile("../reference/turbonax/int8_attn_quant.metal");
+pub const SRC_TNX_GEMM: []const u8 = @embedFile("../reference/turbonax/gemm.metal");
+pub const SRC_TNX_REDUCE: []const u8 = @embedFile("../reference/turbonax/reduce.metal");
+pub const SRC_TNX_DECODE_NARROW: []const u8 = @embedFile("../reference/turbonax/hint8_decode_narrow.metal");
 
 pub const SRC_KIT_ROUTER_FMT: []const u8 = @embedFile("../reference/kit/router.fmt.metal");
 pub const SRC_KIT_ROUTER_SOFTMAX_SUM: []const u8 = @embedFile("../reference/kit/router_softmax_sum.metal");
@@ -76,6 +81,9 @@ pub const REF_BLOBS = [_]harness.RefBlob{
     .{ .local_path = "reference/turbonax/hint8_decode.metal", .bytes = SRC_TNX_HINT8_DECODE },
     .{ .local_path = "reference/turbonax/qsa.metal", .bytes = SRC_TNX_QSA },
     .{ .local_path = "reference/turbonax/int8_attn_quant.metal", .bytes = SRC_TNX_INT8_ATTN_QUANT },
+    .{ .local_path = "reference/turbonax/gemm.metal", .bytes = SRC_TNX_GEMM },
+    .{ .local_path = "reference/turbonax/reduce.metal", .bytes = SRC_TNX_REDUCE },
+    .{ .local_path = "reference/turbonax/hint8_decode_narrow.metal", .bytes = SRC_TNX_DECODE_NARROW },
     .{ .local_path = "reference/kit/router.fmt.metal", .bytes = SRC_KIT_ROUTER_FMT },
     .{ .local_path = "reference/kit/router_softmax_sum.metal", .bytes = SRC_KIT_ROUTER_SOFTMAX_SUM },
     .{ .local_path = "reference/kit/router_gate_dot.metal", .bytes = SRC_KIT_ROUTER_GATE_DOT },
@@ -1354,4 +1362,789 @@ pub fn launchDflash2PoolExportRow(
         .{ @intCast(hd), @intCast(2 * hkv), @intCast(ring_cap) },
         .{ @intCast(hd), 1, 1 },
     );
+}
+
+// ── FUS-4 NAX Fused GEMM Bespoke Controls & Generated DAG Candidates ─────────
+
+fn fusionBufSlot(comptime root: kg_fusion.tree.Root, comptime name: []const u8) u32 {
+    return comptime blk: {
+        const abi = kg_fusion.params.deriveRootAbiLayout(root, .metal);
+        for (abi.buffers) |b| {
+            if (std.mem.eql(u8, b.name, name)) break :blk b.index;
+        }
+        @compileError("missing fusion buffer operand: " ++ name);
+    };
+}
+
+fn fusionParamsSlot(comptime root: kg_fusion.tree.Root) u32 {
+    return comptime blk: {
+        const abi = kg_fusion.params.deriveRootAbiLayout(root, .metal);
+        break :blk abi.params_buffer_index;
+    };
+}
+
+pub const Lin04Variant = enum {
+    b256f_128x64_swz3,
+    b256f_64x128_swz2,
+    br_64x128_swz2,
+};
+
+// ── FUS-4 LIN-04: gemmI8Block (MODE 2, MODE2_PIPE=1, WROW=0/1, SPLIT=1) ──────
+// Served call sites (davidtai/plugins@14cc232):
+//   - plugins/qwen4_hint8/src/model.zig:L3380 (linear projections)
+//   - plugins/qwen4_hint8/src/gdn.zig:L238,L367,L2004,L2737,L2782,L3370,L3779 (GDN qkvz / out_proj)
+//   - plugins/qwen4_hint8/src/mtp.zig:L14094,L14621,L20581,L21204 (Attn o_proj / MTP)
+//   - plugins/qwen4_hint8/src/dflash2.zig:L5829,L6363 (DFlash2 MLP down_proj)
+//   - plugins/qwen4_hint8/src/hc.zig:L1235 (HC down_proj)
+// Host wrapper & tile selector (davidtai/turbonax@9392872):
+//   - src/root.zig:L535-L720 (`gemmI8Block`, `gemmI8BlockImpl`, `refusalBlock`)
+//   - src/tune.zig:L367-L378 (`128x64 SWZ=3` primary Qwen4 tile; `64x128 SWZ=2`; `WROW=0` B256F `xs[K/256,M] f32, ws[K/256,N] f32`; `WROW=1` B/R `xs[K/256,M] f32, ws[N] f32`)
+//   - src/kernels/gemm.metal:L99-L510 (`MODE=2, MODE2_PIPE=1, ORDER2D=1, NO_DEAD_TG=1, FB=256, NSG=8`)
+// Grid: (ceil(M/BM) * ceil(N/BN) * 256, 1, 1), TG: (256, 1, 1).
+pub fn launchGemmI8Block(
+    allocator: std.mem.Allocator,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x: qs.Tensor,
+    w: qs.Tensor,
+    xs: qs.Tensor,
+    ws: qs.Tensor,
+    y: qs.Tensor,
+    m: i32,
+    n: i32,
+    k: i32,
+    variant: Lin04Variant,
+) !void {
+    const bm: i32 = if (variant == .b256f_128x64_swz3) 128 else 64;
+    const bn: i32 = if (variant == .b256f_128x64_swz3) 64 else 128;
+    const ntgs: i32 = @divTrunc(m + bm - 1, bm) * @divTrunc(n + bn - 1, bn);
+    const hdr: []const u8 = switch (variant) {
+        .b256f_128x64_swz3 => SRC_TNX_MPP ++
+            "\n#define TX int8_t\n#define TACC int32_t\n#define INT8 1\n#define MODE 2\n#define MODE2_PIPE 1\n" ++
+            "#define BM 128\n#define BN 64\n#define NSG 8\n#define FB 256\n#define WROW 0\n" ++
+            "#define SWZ 3\n#define ORDER2D 1\n#define NO_DEAD_TG 1\n#define SPLIT 1\n",
+        .b256f_64x128_swz2 => SRC_TNX_MPP ++
+            "\n#define TX int8_t\n#define TACC int32_t\n#define INT8 1\n#define MODE 2\n#define MODE2_PIPE 1\n" ++
+            "#define BM 64\n#define BN 128\n#define NSG 8\n#define FB 256\n#define WROW 0\n" ++
+            "#define SWZ 2\n#define ORDER2D 1\n#define NO_DEAD_TG 1\n#define SPLIT 1\n",
+        .br_64x128_swz2 => SRC_TNX_MPP ++
+            "\n#define TX int8_t\n#define TACC int32_t\n#define INT8 1\n#define MODE 2\n#define MODE2_PIPE 1\n" ++
+            "#define BM 64\n#define BN 128\n#define NSG 8\n#define FB 256\n#define WROW 1\n" ++
+            "#define SWZ 2\n#define ORDER2D 1\n#define NO_DEAD_TG 1\n#define SPLIT 1\n",
+    };
+    const kname: []const u8 = switch (variant) {
+        .b256f_128x64_swz3 => "tnx_gemm_i8_b256f_128x64_swz3",
+        .b256f_64x128_swz2 => "tnx_gemm_i8_b256f_64x128_swz2",
+        .br_64x128_swz2 => "tnx_gemm_i8_br_64x128_swz2",
+    };
+    const desc: ck.KernelDesc = .{
+        .name = kname,
+        .input_names = &.{ "x", "w", "xs", "ws" },
+        .output_names = &.{"y"},
+        .source = SRC_TNX_GEMM,
+        .header = hdr,
+    };
+    const targs = [_]ck.TemplateBinding{
+        .{ .name = "T", .value = .{ .dtype = y.dtype } },
+        .{ .name = "N", .value = .{ .int = n } },
+        .{ .name = "K", .value = .{ .int = k } },
+    };
+    try ck.dispatch(
+        allocator,
+        dev,
+        cache,
+        enc,
+        desc,
+        &.{ x, w, xs, ws },
+        &.{y},
+        &targs,
+        .{ @intCast(ntgs * 256), 1, 1 },
+        .{ 256, 1, 1 },
+    );
+}
+
+// ── FUS-4 LIN-04 X7 Split-K=2: gemm.metal (SPLIT=2) + reduce.metal (S=2) ─────
+// Served call sites (davidtai/plugins@14cc232):
+//   - plugins/qwen4_hint8/src/mtp.zig:L31870 (`gemmI8BlockSplitPartials`)
+//   - plugins/qwen4_hint8/src/gdn.zig:L367-L390 (`gemmI8Block` with `cfg.split > 1`)
+// Host wrapper (davidtai/turbonax@9392872):
+//   - src/root.zig:L556-L644 (`gemmI8BlockSplitPartials`, `gemmI8BlockImpl` -> `reduce`),
+//     `part [SPLIT*M, N] f32`, `xs [K/256, M] f32`, `ws [K/256, N] f32`, `y [M, N] bf16`
+//   - src/kernels/gemm.metal:L99-L510 (`SPLIT=2, TACC=float`), src/kernels/reduce.metal:L1-L21 (`S=2, INT8=0, WROW=0`)
+pub fn launchGemmI8BlockSplitK2(
+    allocator: std.mem.Allocator,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x: qs.Tensor,
+    w: qs.Tensor,
+    xs: qs.Tensor,
+    ws: qs.Tensor,
+    part: qs.Tensor,
+    y: qs.Tensor,
+    m: i32,
+    n: i32,
+    k: i32,
+) !void {
+    const ntgs: i32 = @divTrunc(m + 63, 64) * @divTrunc(n + 127, 128) * 2;
+    const desc_s1: ck.KernelDesc = .{
+        .name = "tnx_gemm_i8_b256f_splitk2_s1",
+        .input_names = &.{ "x", "w", "xs", "ws" },
+        .output_names = &.{"y"},
+        .source = SRC_TNX_GEMM,
+        .header = SRC_TNX_MPP ++
+            "\n#define TX int8_t\n#define TACC float\n#define INT8 1\n#define MODE 2\n#define MODE2_PIPE 1\n" ++
+            "#define BM 64\n#define BN 128\n#define NSG 8\n#define FB 256\n#define WROW 0\n" ++
+            "#define SWZ 2\n#define ORDER2D 1\n#define NO_DEAD_TG 1\n#define SPLIT 2\n",
+    };
+    const targs_s1 = [_]ck.TemplateBinding{
+        .{ .name = "T", .value = .{ .dtype = y.dtype } },
+        .{ .name = "N", .value = .{ .int = n } },
+        .{ .name = "K", .value = .{ .int = k } },
+    };
+    try ck.dispatch(
+        allocator,
+        dev,
+        cache,
+        enc,
+        desc_s1,
+        &.{ x, w, xs, ws },
+        &.{part},
+        &targs_s1,
+        .{ @intCast(ntgs * 256), 1, 1 },
+        .{ 256, 1, 1 },
+    );
+
+    const desc_s2: ck.KernelDesc = .{
+        .name = "tnx_gemm_i8_b256f_splitk2_s2",
+        .input_names = &.{"part"},
+        .output_names = &.{"y"},
+        .source = SRC_TNX_REDUCE,
+        .header = "#define TACC float\n#define INT8 0\n#define WROW 0\n",
+    };
+    const targs_s2 = [_]ck.TemplateBinding{
+        .{ .name = "T", .value = .{ .dtype = y.dtype } },
+        .{ .name = "N", .value = .{ .int = n } },
+        .{ .name = "S", .value = .{ .int = 2 } },
+    };
+    try ck.dispatch(
+        allocator,
+        dev,
+        cache,
+        enc,
+        desc_s2,
+        &.{part},
+        &.{y},
+        &targs_s2,
+        .{ @intCast(m * n), 1, 1 },
+        .{ 256, 1, 1 },
+    );
+}
+
+// ── FUS-4 LIN-02: gemmI8NarrowB256F / gemmI8NarrowB256FBlkMajorXs (NARROW_OP=1, IS_BLOCK=1, WS_BLK_MAJOR=1, 16xBN, NSG=4) ──
+// Served call sites (davidtai/plugins@14cc232):
+//   - plugins/qwen4_hint8/src/hint8_linear.zig:L594-L618 (`bn_n = if (n <= 2048) 32 else 64`, `nsg = 4`;
+//     L605 `gemmI8NarrowB256FBlkMajorXs` `XS_BLK_MAJOR=1`, L617 `gemmI8NarrowB256F` `XS_BLK_MAJOR=0`)
+//   - plugins/qwen4_hint8/src/hint8_linear.zig:L1332-L1337 (`gemmI8NarrowB256F`, `bn = 64, nsg = 4`)
+//   - plugins/qwen4_hint8/src/attn.zig:L1780-L1781 (`gemmI8NarrowB256F`, `bn = bn_o, nsg = 4`)
+// Host wrapper (davidtai/turbonax@9392872):
+//   - src/w8a8/hint8_decode.zig:L98-L105 (`SRC_NARROW_BLK_MAJ_*`), L2645-L2662 (`gemmI8NarrowB256F`, `gemmI8NarrowB256FBlkMajorXs`)
+//   - src/w8a8/hint8_decode_narrow.metal:L75-L243 (`NARROW_OP=1, IS_BLOCK=1, WS_BLK_MAJOR=1, XS_BLK_MAJOR=0|1, BN=32|64, NSG=4`)
+//   - Scales: `xs [M, K/256] f32` (row-major) or `[K/256, M] f32` (`XS_BLK_MAJOR=1`), `ws [K/256, N] f32` (block-major).
+// Grid: (ceil(M/16) * (N/BN) * 128, 1, 1), TG: (128, 1, 1), TG mem: 12288 B (BN=64) / 6144 B (BN=32).
+pub fn launchGemmI8NarrowB256F(
+    allocator: std.mem.Allocator,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    xq: qs.Tensor,
+    wq: qs.Tensor,
+    xs: qs.Tensor,
+    ws: qs.Tensor,
+    y: qs.Tensor,
+    m: i32,
+    n: i32,
+    xs_blk_major: bool,
+) !void {
+    const bn: i32 = if (n <= 2048) 32 else 64;
+    const tm: i32 = @divTrunc(m + 15, 16);
+    const tn: i32 = @divExact(n, bn);
+    const hdr: []const u8 = if (xs_blk_major)
+        (if (bn == 32)
+            SRC_TNX_MPP ++ "\n#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define XS_BLK_MAJOR 1\n#define BN 32\n#define NSG 4\n"
+        else
+            SRC_TNX_MPP ++ "\n#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define XS_BLK_MAJOR 1\n#define BN 64\n#define NSG 4\n")
+    else
+        (if (bn == 32)
+            SRC_TNX_MPP ++ "\n#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define BN 32\n#define NSG 4\n"
+        else
+            SRC_TNX_MPP ++ "\n#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define BN 64\n#define NSG 4\n");
+    const kname: []const u8 = if (xs_blk_major)
+        (if (bn == 32) "tnx_gemm_i8_narrow_b256f_xsbm_bn32" else "tnx_gemm_i8_narrow_b256f_xsbm_bn64")
+    else
+        (if (bn == 32) "tnx_gemm_i8_narrow_b256f_bn32" else "tnx_gemm_i8_narrow_b256f_bn64");
+    const desc: ck.KernelDesc = .{
+        .name = kname,
+        .input_names = &.{ "xq", "wq", "xs", "ws" },
+        .output_names = &.{"y"},
+        .source = SRC_TNX_DECODE_NARROW,
+        .header = hdr,
+    };
+    const targs = [_]ck.TemplateBinding{
+        .{ .name = "T", .value = .{ .dtype = y.dtype } },
+    };
+    try ck.dispatch(
+        allocator,
+        dev,
+        cache,
+        enc,
+        desc,
+        &.{ xq, wq, xs, ws },
+        &.{y},
+        &targs,
+        .{ @intCast(tm * tn * 128), 1, 1 },
+        .{ 128, 1, 1 },
+    );
+}
+
+// ── FUS-4 MOE-11: gemmI8BlockSwigluQuant (FUSED_MOE_MODE=18, BM_T=32, BN_T=256, NSG_T=8, SGB_T=4) ──
+// Served call sites (davidtai/plugins@14cc232):
+//   - plugins/qwen4_hint8/src/mtp.zig:L31857-L31864 (shared expert MLP `M=512`, `INTER=1024`, `K=2048`)
+//   - plugins/qwen4_hint8/src/dflash2.zig:L5827,L6361 (DFlash2 dense MLP gate/up + SwiGLU + FWHT256 + quant)
+// Host wrapper (davidtai/turbonax@9392872):
+//   - src/w8a8/hint8_moe_fused.zig:L1920,L8017-L8175 (`gemmI8BlockSwigluQuant`, default non-env path `FUSED_MOE_MODE=18`,
+//     `BM_T=32` for `M>=32`, `BN_T=256`, `NSG_T=8`, `SGB_T=4`)
+//   - src/w8a8/hint8_moe_fused.metal:L3819-L4040 (`XQ[M,K] i8`, `W_GU[2*INTER,K] i8`, `XS[K/256,M] f32`, `WS_GU[K/256,2*INTER] f32` -> `ACT_Q[M,INTER] i8`, `ACT_S[INTER/256,M] f32`)
+// Grid: (ceil(M/32) * (INTER/256) * 256, 1, 1), TG: (256, 1, 1), TG mem: 8704 B.
+pub fn launchGemmI8BlockSwigluQuant(
+    allocator: std.mem.Allocator,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    xq: qs.Tensor,
+    w_gu: qs.Tensor,
+    xs: qs.Tensor,
+    ws_gu: qs.Tensor,
+    act_q: qs.Tensor,
+    act_s: qs.Tensor,
+    m: i32,
+    inter: i32,
+    k: i32,
+) !void {
+    const ntgs: i32 = @divTrunc(m + 31, 32) * @divExact(inter, 256);
+    const desc: ck.KernelDesc = .{
+        .name = "tnx_gemm_i8_swiglu_fwht_quant",
+        .input_names = &.{ "XQ", "W_GU", "XS", "WS_GU" },
+        .output_names = &.{ "ACT_Q", "ACT_S" },
+        .source = SRC_TNX_MOE_FUSED,
+        .header = SRC_TNX_MPP ++ "\n" ++ sign_lut.SIGN_LUT_HEADER ++
+            "\n#define FUSED_MOE_MODE 18\n#define BM_T 32\n#define BN_T 256\n#define NSG_T 8\n#define SGB_T 4\n",
+    };
+    const targs = [_]ck.TemplateBinding{
+        .{ .name = "K", .value = .{ .int = k } },
+        .{ .name = "INTER", .value = .{ .int = inter } },
+    };
+    try ck.dispatch(
+        allocator,
+        dev,
+        cache,
+        enc,
+        desc,
+        &.{ xq, w_gu, xs, ws_gu },
+        &.{ act_q, act_s },
+        &targs,
+        .{ @intCast(ntgs * 256), 1, 1 },
+        .{ 256, 1, 1 },
+    );
+}
+
+// ── FUS-4 Single-Owner Comptime Dispatch Table (30 MatmulCore / 18 Bespoke) ──
+// Decided on the 3-run median of `daf4c17` (M5 Ultra, 96/96 `bits=same` every run):
+//   - `matmul_core`: single owner for every shape with 3-run median >= 0.99 (15 shapes / 30 rows).
+//   - `bespoke`: single owner for every shape with 3-run median < 0.99 (9 shapes / 18 rows;
+//     tracked in the `#536` follow-up issue). Zero runtime fallback between owners.
+pub const KernelOwner = enum {
+    matmul_core,
+    bespoke,
+};
+
+pub const Fus4OwnershipEntry = struct {
+    row: []const u8,
+    shape_tag: []const u8,
+    owner: KernelOwner,
+};
+
+pub const FUS4_OWNERSHIP = [_]Fus4OwnershipEntry{
+    // LIN-02 (6 MatmulCore / 4 Bespoke)
+    .{ .row = "LIN-02", .shape_tag = "gdn_qkvz", .owner = .matmul_core },
+    .{ .row = "LIN-02", .shape_tag = "q_proj", .owner = .bespoke },
+    .{ .row = "LIN-02", .shape_tag = "o_proj", .owner = .bespoke },
+    .{ .row = "LIN-02", .shape_tag = "narrow_m24_xsbm", .owner = .matmul_core },
+    .{ .row = "LIN-02", .shape_tag = "o_proj_m19_xsbm", .owner = .matmul_core },
+    // LIN-03 (8 MatmulCore / 4 Bespoke)
+    .{ .row = "LIN-03", .shape_tag = "qkvi_M16", .owner = .bespoke },
+    .{ .row = "LIN-03", .shape_tag = "qkvi_M32", .owner = .matmul_core },
+    .{ .row = "LIN-03", .shape_tag = "qkvz_M16", .owner = .bespoke },
+    .{ .row = "LIN-03", .shape_tag = "qkvz_M32", .owner = .matmul_core },
+    .{ .row = "LIN-03", .shape_tag = "oproj_M16", .owner = .matmul_core },
+    .{ .row = "LIN-03", .shape_tag = "oproj_M32", .owner = .matmul_core },
+    // LIN-04 (12 MatmulCore / 8 Bespoke)
+    .{ .row = "LIN-04", .shape_tag = "gdn_qkvz_128x64", .owner = .bespoke },
+    .{ .row = "LIN-04", .shape_tag = "q_proj_128x64", .owner = .matmul_core },
+    .{ .row = "LIN-04", .shape_tag = "o_proj_128x64", .owner = .matmul_core },
+    .{ .row = "LIN-04", .shape_tag = "tail_128x64", .owner = .matmul_core },
+    .{ .row = "LIN-04", .shape_tag = "gdn_qkvz_64x128", .owner = .matmul_core },
+    .{ .row = "LIN-04", .shape_tag = "tail_64x128", .owner = .matmul_core },
+    .{ .row = "LIN-04", .shape_tag = "o_proj_br", .owner = .matmul_core },
+    .{ .row = "LIN-04", .shape_tag = "tail_br", .owner = .bespoke },
+    .{ .row = "LIN-04", .shape_tag = "o_proj_splitk2", .owner = .bespoke },
+    .{ .row = "LIN-04", .shape_tag = "tail_splitk2", .owner = .bespoke },
+    // MOE-11 (4 MatmulCore / 2 Bespoke)
+    .{ .row = "MOE-11", .shape_tag = "shared_mlp", .owner = .bespoke },
+    .{ .row = "MOE-11", .shape_tag = "dense_m64", .owner = .matmul_core },
+    .{ .row = "MOE-11", .shape_tag = "tail_m77", .owner = .matmul_core },
+};
+
+pub fn fus4Owner(comptime row: []const u8, comptime shape_tag: []const u8) KernelOwner {
+    return comptime blk: {
+        for (FUS4_OWNERSHIP) |e| {
+            if (std.mem.eql(u8, e.row, row) and std.mem.eql(u8, e.shape_tag, shape_tag)) {
+                break :blk e.owner;
+            }
+        }
+        @compileError("missing FUS-4 ownership entry for " ++ row ++ "/" ++ shape_tag);
+    };
+}
+
+comptime {
+    var mc: usize = 0;
+    var bp: usize = 0;
+    for (FUS4_OWNERSHIP) |e| {
+        switch (e.owner) {
+            .matmul_core => mc += 1,
+            .bespoke => bp += 1,
+        }
+    }
+    if (mc != 15 or bp != 9) @compileError("FUS4_OWNERSHIP must partition 24 shapes (48 rows) into 15 MatmulCore (30 rows) + 9 Bespoke (18 rows)");
+}
+
+// ── Generated DAG Fusion Candidates (`qs_fusion_generated`) ──────────────────
+
+// Comptime proof (R1): every generated DAG candidate consumed by `packages/groups/qwen4`
+// MUST resolve to `KernelGroup.qwen4` (and therefore `.mlx_safe` via `contract.groupMathMode`).
+comptime {
+    const qwen4_candidate_ids = [_][]const u8{
+        "nax_gemm_i8_narrow_m16_bn32_xsbm_bf16",
+        "nax_gemm_i8_narrow_m16_bn64_xsbm_bf16",
+        "nax_gemm_i8_narrow_m16_bn32_bf16",
+        "nax_gemm_i8_narrow_m16_bn64_bf16",
+        "nax_w8a16_b256f_bn32_ks4_bf16",
+        "nax_w8a16_b256f_bf16",
+        "nax_gemm_i8_b256f_128x64_bf16",
+        "nax_gemm_i8_b256f_128x64_n9856_k2048_bf16",
+        "nax_gemm_i8_b256f_bf16",
+        "nax_gemm_i8_b256f_64x128_n12288_k2048_bf16",
+        "nax_gemm_i8_br_bf16",
+        "nax_gemm_i8_br_n2048_k4096_bf16",
+        "nax_gemm_i8_b256f_splitk2",
+        "nax_gemm_i8_swiglu_fwht_quant",
+        "nax_gemm_i8_swiglu_fwht_quant_i1024_k2048",
+    };
+    for (qwen4_candidate_ids) |rid| {
+        if (kg_fusion.graphs.graphGroup(rid) != .qwen4) {
+            @compileError("qwen4 candidate graph must have KernelGroup.qwen4: " ++ rid);
+        }
+    }
+    const gen_groups = [_]kg_fusion.contract.KernelGroup{
+        fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_group,
+        fusion_gen.nax_gemm_i8_narrow_m16_bn64_xsbm_bf16_metal_group,
+        fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_group,
+        fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_group,
+        fusion_gen.nax_w8a16_b256f_bn32_ks4_bf16_metal_group,
+        fusion_gen.nax_w8a16_b256f_bf16_metal_group,
+        fusion_gen.nax_gemm_i8_b256f_128x64_bf16_metal_group,
+        fusion_gen.nax_gemm_i8_b256f_128x64_n9856_k2048_bf16_metal_group,
+        fusion_gen.nax_gemm_i8_b256f_bf16_metal_group,
+        fusion_gen.nax_gemm_i8_b256f_64x128_n12288_k2048_bf16_metal_group,
+        fusion_gen.nax_gemm_i8_br_bf16_metal_group,
+        fusion_gen.nax_gemm_i8_br_n2048_k4096_bf16_metal_group,
+        fusion_gen.nax_gemm_i8_b256f_splitk2_s1_metal_group,
+        fusion_gen.nax_gemm_i8_b256f_splitk2_s2_metal_group,
+        fusion_gen.nax_gemm_i8_swiglu_fwht_quant_metal_group,
+        fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_group,
+    };
+    for (gen_groups) |grp| {
+        if (grp != .qwen4) @compileError("generated qwen4 candidate must emit KernelGroup.qwen4");
+    }
+    const gen_modes = [_]qs.MathMode{
+        fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_math_mode,
+        fusion_gen.nax_gemm_i8_narrow_m16_bn64_xsbm_bf16_metal_math_mode,
+        fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_math_mode,
+        fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_math_mode,
+        fusion_gen.nax_w8a16_b256f_bn32_ks4_bf16_metal_math_mode,
+        fusion_gen.nax_w8a16_b256f_bf16_metal_math_mode,
+        fusion_gen.nax_gemm_i8_b256f_128x64_bf16_metal_math_mode,
+        fusion_gen.nax_gemm_i8_b256f_128x64_n9856_k2048_bf16_metal_math_mode,
+        fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode,
+        fusion_gen.nax_gemm_i8_b256f_64x128_n12288_k2048_bf16_metal_math_mode,
+        fusion_gen.nax_gemm_i8_br_bf16_metal_math_mode,
+        fusion_gen.nax_gemm_i8_br_n2048_k4096_bf16_metal_math_mode,
+        fusion_gen.nax_gemm_i8_b256f_splitk2_s1_metal_math_mode,
+        fusion_gen.nax_gemm_i8_b256f_splitk2_s2_metal_math_mode,
+        fusion_gen.nax_gemm_i8_swiglu_fwht_quant_metal_math_mode,
+        fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_math_mode,
+    };
+    for (gen_modes) |mm| {
+        if (mm != .mlx_safe) @compileError("generated qwen4 candidate must resolve to MathMode.mlx_safe");
+    }
+}
+
+pub fn validateNaxKDim(k: u32) error{InvalidNaxKDim}!void {
+    return kg_fusion.contract.validateNaxBlock256K(k);
+}
+
+pub fn launchDagLin02(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    xq: qs.Tensor,
+    wq: qs.Tensor,
+    xs: qs.Tensor,
+    ws: qs.Tensor,
+    y: qs.Tensor,
+    m: u32,
+    n: u32,
+    k: u32,
+    xs_blk_major: bool,
+) !void {
+    try validateNaxKDim(k);
+    const g = kg_fusion.graphs;
+    const bn: u32 = if (n <= 2048) 32 else 64;
+    const ntgs: u32 = ((m + 15) / 16) * (n / bn);
+    if (xs_blk_major) {
+        if (bn == 32) {
+            const pso = try cache.getOrCompileBundle(dev, .{
+                .fn_name_z = fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_fn,
+                .msl_source = fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_msl,
+                .math_mode = fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_math_mode,
+            });
+            const params: g.NaxGemmI8NarrowM16Bn32XsbmBf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+            enc.setPipeline(pso);
+            try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "x_q"));
+            try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "w_q"));
+            try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "x_s"));
+            try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "w_s"));
+            try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "y_out"));
+            try enc.setValue(g.NaxGemmI8NarrowM16Bn32XsbmBf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single));
+            try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 128, 1, 1 });
+        } else {
+            const pso = try cache.getOrCompileBundle(dev, .{
+                .fn_name_z = fusion_gen.nax_gemm_i8_narrow_m16_bn64_xsbm_bf16_metal_fn,
+                .msl_source = fusion_gen.nax_gemm_i8_narrow_m16_bn64_xsbm_bf16_metal_msl,
+                .math_mode = fusion_gen.nax_gemm_i8_narrow_m16_bn64_xsbm_bf16_metal_math_mode,
+            });
+            const params: g.NaxGemmI8NarrowM16Bn64XsbmBf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+            enc.setPipeline(pso);
+            try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "x_q"));
+            try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "w_q"));
+            try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "x_s"));
+            try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "w_s"));
+            try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "y_out"));
+            try enc.setValue(g.NaxGemmI8NarrowM16Bn64XsbmBf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single));
+            try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 128, 1, 1 });
+        }
+    } else if (bn == 32) {
+        const pso = try cache.getOrCompileBundle(dev, .{
+            .fn_name_z = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_math_mode,
+        });
+        const params: g.NaxGemmI8NarrowM16Bn32Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "w_s"));
+        try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "y_out"));
+        try enc.setValue(g.NaxGemmI8NarrowM16Bn32Bf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single));
+        try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 128, 1, 1 });
+    } else {
+        const pso = try cache.getOrCompileBundle(dev, .{
+            .fn_name_z = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_math_mode,
+        });
+        const params: g.NaxGemmI8NarrowM16Bn64Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "w_s"));
+        try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "y_out"));
+        try enc.setValue(g.NaxGemmI8NarrowM16Bn64Bf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single));
+        try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 128, 1, 1 });
+    }
+}
+
+pub fn launchDagLin03(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x_rot: qs.Tensor,
+    wq: qs.Tensor,
+    ws: qs.Tensor,
+    y: qs.Tensor,
+    m: u32,
+    n: u32,
+    k: u32,
+) !void {
+    try validateNaxKDim(k);
+    const g = kg_fusion.graphs;
+    if (n <= 4096) {
+        const pso = try cache.getOrCompileBundle(dev, .{
+            .fn_name_z = fusion_gen.nax_w8a16_b256f_bn32_ks4_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_w8a16_b256f_bn32_ks4_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_w8a16_b256f_bn32_ks4_bf16_metal_math_mode,
+        });
+        const params: g.NaxW8a16B256fBn32Ks4Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(x_rot, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "x_rot"));
+        try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "w_s"));
+        try enc.setTensor(y, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "y_out"));
+        try enc.setValue(g.NaxW8a16B256fBn32Ks4Bf16Params, &params, fusionParamsSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single));
+        try enc.dispatchThreadgroups(.{ (n + 31) / 32, (m + 15) / 16, 1 }, .{ 128, 1, 1 });
+    } else {
+        const pso = try cache.getOrCompileBundle(dev, .{
+            .fn_name_z = fusion_gen.nax_w8a16_b256f_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_w8a16_b256f_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_w8a16_b256f_bf16_metal_math_mode,
+        });
+        const params: g.NaxW8a16B256fBf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(x_rot, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "x_rot"));
+        try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "w_s"));
+        try enc.setTensor(y, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "y_out"));
+        try enc.setValue(g.NaxW8a16B256fBf16Params, &params, fusionParamsSlot(g.graph_nax_w8a16_b256f_bf16.single));
+        try enc.dispatchThreadgroups(.{ (n + 63) / 64, (m + 15) / 16, 1 }, .{ 128, 1, 1 });
+    }
+}
+
+pub fn launchDagLin04(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    xq: qs.Tensor,
+    wq: qs.Tensor,
+    xs: qs.Tensor,
+    ws: qs.Tensor,
+    y: qs.Tensor,
+    m: u32,
+    n: u32,
+    k: u32,
+    variant: Lin04Variant,
+) !void {
+    try validateNaxKDim(k);
+    const g = kg_fusion.graphs;
+    switch (variant) {
+        .b256f_128x64_swz3 => {
+            if (n == 9856 and k == 2048) {
+                const pso = try cache.getOrCompileBundle(dev, .{
+                    .fn_name_z = fusion_gen.nax_gemm_i8_b256f_128x64_n9856_k2048_bf16_metal_fn,
+                    .msl_source = fusion_gen.nax_gemm_i8_b256f_128x64_n9856_k2048_bf16_metal_msl,
+                    .math_mode = fusion_gen.nax_gemm_i8_b256f_128x64_n9856_k2048_bf16_metal_math_mode,
+                });
+                const params: g.NaxGemmI8B256f128x64N9856K2048Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "x_q"));
+                try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "w_q"));
+                try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "x_s"));
+                try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "w_s"));
+                try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "y_out"));
+                try enc.setValue(g.NaxGemmI8B256f128x64N9856K2048Bf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single));
+                try enc.dispatchThreadgroups(.{ ((m + 127) / 128) * ((n + 63) / 64), 1, 1 }, .{ 256, 1, 1 });
+            } else {
+                const pso = try cache.getOrCompileBundle(dev, .{
+                    .fn_name_z = fusion_gen.nax_gemm_i8_b256f_128x64_bf16_metal_fn,
+                    .msl_source = fusion_gen.nax_gemm_i8_b256f_128x64_bf16_metal_msl,
+                    .math_mode = fusion_gen.nax_gemm_i8_b256f_128x64_bf16_metal_math_mode,
+                });
+                const params: g.NaxGemmI8B256f128x64Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "x_q"));
+                try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "w_q"));
+                try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "x_s"));
+                try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "w_s"));
+                try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "y_out"));
+                try enc.setValue(g.NaxGemmI8B256f128x64Bf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single));
+                try enc.dispatchThreadgroups(.{ ((m + 127) / 128) * ((n + 63) / 64), 1, 1 }, .{ 256, 1, 1 });
+            }
+        },
+        .b256f_64x128_swz2 => {
+            if (n == 12288 and k == 2048) {
+                const pso = try cache.getOrCompileBundle(dev, .{
+                    .fn_name_z = fusion_gen.nax_gemm_i8_b256f_64x128_n12288_k2048_bf16_metal_fn,
+                    .msl_source = fusion_gen.nax_gemm_i8_b256f_64x128_n12288_k2048_bf16_metal_msl,
+                    .math_mode = fusion_gen.nax_gemm_i8_b256f_64x128_n12288_k2048_bf16_metal_math_mode,
+                });
+                const params: g.NaxGemmI8B256f64x128N12288K2048Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "x_q"));
+                try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "w_q"));
+                try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "x_s"));
+                try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "w_s"));
+                try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "y_out"));
+                try enc.setValue(g.NaxGemmI8B256f64x128N12288K2048Bf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single));
+                try enc.dispatchThreadgroups(.{ ((m + 63) / 64) * ((n + 127) / 128), 1, 1 }, .{ 256, 1, 1 });
+            } else {
+                const pso = try cache.getOrCompileBundle(dev, .{
+                    .fn_name_z = fusion_gen.nax_gemm_i8_b256f_bf16_metal_fn,
+                    .msl_source = fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl,
+                    .math_mode = fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode,
+                });
+                const params: g.NaxGemmI8B256fBf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "x_q"));
+                try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "w_q"));
+                try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "x_s"));
+                try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "w_s"));
+                try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "y_out"));
+                try enc.setValue(g.NaxGemmI8B256fBf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_bf16.single));
+                try enc.dispatchThreadgroups(.{ ((m + 63) / 64) * ((n + 127) / 128), 1, 1 }, .{ 256, 1, 1 });
+            }
+        },
+        .br_64x128_swz2 => {
+            if (n == 2048 and k == 4096) {
+                const pso = try cache.getOrCompileBundle(dev, .{
+                    .fn_name_z = fusion_gen.nax_gemm_i8_br_n2048_k4096_bf16_metal_fn,
+                    .msl_source = fusion_gen.nax_gemm_i8_br_n2048_k4096_bf16_metal_msl,
+                    .math_mode = fusion_gen.nax_gemm_i8_br_n2048_k4096_bf16_metal_math_mode,
+                });
+                const params: g.NaxGemmI8BrN2048K4096Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "x_q"));
+                try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "w_q"));
+                try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "x_s"));
+                try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "w_s"));
+                try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "y_out"));
+                try enc.setValue(g.NaxGemmI8BrN2048K4096Bf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single));
+                try enc.dispatchThreadgroups(.{ ((m + 63) / 64) * ((n + 127) / 128), 1, 1 }, .{ 256, 1, 1 });
+            } else {
+                const pso = try cache.getOrCompileBundle(dev, .{
+                    .fn_name_z = fusion_gen.nax_gemm_i8_br_bf16_metal_fn,
+                    .msl_source = fusion_gen.nax_gemm_i8_br_bf16_metal_msl,
+                    .math_mode = fusion_gen.nax_gemm_i8_br_bf16_metal_math_mode,
+                });
+                const params: g.NaxGemmI8BrBf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "x_q"));
+                try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "w_q"));
+                try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "x_s"));
+                try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "w_s"));
+                try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "y_out"));
+                try enc.setValue(g.NaxGemmI8BrBf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_br_bf16.single));
+                try enc.dispatchThreadgroups(.{ ((m + 63) / 64) * ((n + 127) / 128), 1, 1 }, .{ 256, 1, 1 });
+            }
+        },
+    }
+}
+
+pub fn launchDagLin04SplitK2(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    xq: qs.Tensor,
+    wq: qs.Tensor,
+    xs: qs.Tensor,
+    ws: qs.Tensor,
+    part: qs.Tensor,
+    y: qs.Tensor,
+    m: u32,
+    n: u32,
+    k: u32,
+) !void {
+    try validateNaxKDim(k);
+    const g = kg_fusion.graphs;
+    const s1 = g.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage1;
+    const s2 = g.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage2;
+    const pso1 = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_b256f_splitk2_s1_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_b256f_splitk2_s1_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_b256f_splitk2_s1_metal_math_mode,
+    });
+    const pso2 = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.nax_gemm_i8_b256f_splitk2_s2_metal_fn,
+        .msl_source = fusion_gen.nax_gemm_i8_b256f_splitk2_s2_metal_msl,
+        .math_mode = fusion_gen.nax_gemm_i8_b256f_splitk2_s2_metal_math_mode,
+    });
+    const p1: g.NaxGemmI8B256fSplitK2S1Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
+    const p2: g.NaxGemmI8B256fSplitK2S2Params = .{ .total_elems = m * n, .split_k = 2 };
+    enc.setPipeline(pso1);
+    try enc.setTensorReadOnly(xq, fusionBufSlot(s1, "x_q"));
+    try enc.setTensorReadOnly(wq, fusionBufSlot(s1, "w_q"));
+    try enc.setTensorReadOnly(xs, fusionBufSlot(s1, "x_s"));
+    try enc.setTensorReadOnly(ws, fusionBufSlot(s1, "w_s"));
+    try enc.setTensor(part, fusionBufSlot(s1, "y_part"));
+    try enc.setValue(g.NaxGemmI8B256fSplitK2S1Params, &p1, fusionParamsSlot(s1));
+    try enc.dispatchThreadgroups(.{ ((m + 63) / 64) * ((n + 127) / 128) * 2, 1, 1 }, .{ 256, 1, 1 });
+
+    enc.setPipeline(pso2);
+    try enc.setTensorReadOnly(part, fusionBufSlot(s2, "part_in"));
+    try enc.setTensor(y, fusionBufSlot(s2, "out_buf"));
+    try enc.setValue(g.NaxGemmI8B256fSplitK2S2Params, &p2, fusionParamsSlot(s2));
+    try enc.dispatchThreadgroups(.{ (m * n + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+}
+
+pub fn launchDagMoe11(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    xq: qs.Tensor,
+    w_gu: qs.Tensor,
+    xs: qs.Tensor,
+    ws_gu: qs.Tensor,
+    act_q: qs.Tensor,
+    act_s: qs.Tensor,
+    m: u32,
+    inter: u32,
+    k: u32,
+) !void {
+    try validateNaxKDim(k);
+    try kg_fusion.contract.validateNaxBlock256Inter(inter);
+    const g = kg_fusion.graphs;
+    if (inter == 1024 and k == 2048) {
+        const pso = try cache.getOrCompileBundle(dev, .{
+            .fn_name_z = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_fn,
+            .msl_source = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_msl,
+            .math_mode = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_math_mode,
+        });
+        const params: g.NaxGemmI8SwigluFwhtQuantI1024K2048Params = .{ .m_dim = m, .n_dim = inter, .k_dim = k, .floor_s = 1e-20 };
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "x_q"));
+        try enc.setTensorReadOnly(w_gu, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "w_gu"));
+        try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "x_s"));
+        try enc.setTensorReadOnly(ws_gu, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "ws_gu"));
+        try enc.setTensor(act_s, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "act_s"));
+        try enc.setTensor(act_q, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "act_q"));
+        try enc.setValue(g.NaxGemmI8SwigluFwhtQuantI1024K2048Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single));
+        try enc.dispatchThreadgroups(.{ ((m + 31) / 32) * (inter / 256), 1, 1 }, .{ 256, 1, 1 });
+    } else {
+        const pso = try cache.getOrCompileBundle(dev, .{
+            .fn_name_z = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_metal_fn,
+            .msl_source = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_metal_msl,
+            .math_mode = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_metal_math_mode,
+        });
+        const params: g.NaxGemmI8SwigluFwhtQuantParams = .{ .m_dim = m, .n_dim = inter, .k_dim = k, .floor_s = 1e-20 };
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "x_q"));
+        try enc.setTensorReadOnly(w_gu, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "w_gu"));
+        try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "x_s"));
+        try enc.setTensorReadOnly(ws_gu, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "ws_gu"));
+        try enc.setTensor(act_s, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "act_s"));
+        try enc.setTensor(act_q, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "act_q"));
+        try enc.setValue(g.NaxGemmI8SwigluFwhtQuantParams, &params, fusionParamsSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single));
+        try enc.dispatchThreadgroups(.{ ((m + 31) / 32) * (inter / 256), 1, 1 }, .{ 256, 1, 1 });
+    }
 }
