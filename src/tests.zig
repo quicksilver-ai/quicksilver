@@ -6237,3 +6237,265 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         try std.testing.expectEqualStrings("qs_llm_rmsnorm_residual_bf16", Mock.dispatched[0]);
     }
 }
+
+test "llm preflight: frozen KernelRegistry and DeviceProfile drive Metal, CUDA, and RDNA4" {
+    const alloc = std.testing.allocator;
+    const llm = qs.llm;
+    const kg = qs.kernel_groups;
+    const devmatch = kg.devmatch;
+
+    const metal_endpoints = [_][]const u8{"metal"};
+    const metal_features = [_][]const u8{"nax"};
+    const metal_profile: devmatch.DeviceProfile = .{
+        .vendor = .apple,
+        .arch = .arm64,
+        .os = .macos,
+        .chip = "Apple M5 Max",
+        .gpu_family = "apple10",
+        .endpoints = &metal_endpoints,
+        .features = &metal_features,
+        .vram_gb = 128,
+        .unified_memory = true,
+    };
+
+    const cuda_endpoints = [_][]const u8{"cuda"};
+    const cuda_profile: devmatch.DeviceProfile = .{
+        .vendor = .nvidia,
+        .arch = .arm64,
+        .os = .linux,
+        .chip = "NVIDIA GB10",
+        .gpu_family = "sm_121",
+        .endpoints = &cuda_endpoints,
+        .vram_gb = 128,
+        .unified_memory = true,
+    };
+
+    const rdna_endpoints = [_][]const u8{"rdna4"};
+    const rdna_gfx1201: devmatch.DeviceProfile = .{
+        .vendor = .amd,
+        .arch = .x86_64,
+        .os = .linux,
+        .chip = "AMD Radeon RX 9070 XT",
+        .gpu_family = "gfx1201",
+        .endpoints = &rdna_endpoints,
+        .vram_gb = 16,
+    };
+    const rdna_gfx1200: devmatch.DeviceProfile = .{
+        .vendor = .amd,
+        .arch = .x86_64,
+        .os = .linux,
+        .chip = "AMD Radeon RX 9070",
+        .gpu_family = "gfx1200",
+        .endpoints = &rdna_endpoints,
+        .vram_gb = 16,
+    };
+
+    // 1. Built-in registry lifecycle: NotFrozen before freeze, Closed after shutdown.
+    const reg = try qs.ext.Registry.create(alloc);
+    defer reg.deinit();
+    try llm.registerBuiltinKernels(reg);
+    try std.testing.expectError(
+        qs.Error.NotFrozen,
+        llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{}),
+    );
+    try reg.freeze();
+
+    // 2. Metal fake profile: all built-in ops + capabilities match.
+    const ok_shape = try llm.Shape.from(&.{ 4, 64 });
+    try std.testing.expectEqual(
+        @as(?llm.PreflightError, null),
+        try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .mlx, &.{
+            .{ .layer = 0, .op = .gather, .dtype = .float32 },
+            .{ .layer = 0, .op = .rms_norm, .dtype = .bfloat16 },
+            .{ .layer = 1, .op = .linear, .weight_format = .q4_g64_affine, .max_shape = ok_shape },
+            .{ .layer = 1, .op = .attention, .state_mode = .paged_kv },
+            .{ .layer = 2, .op = .recurrent, .state_mode = .recurrent },
+            .{ .layer = 2, .op = .grouped_linear, .weight_format = .bf16_nt },
+        }),
+    );
+    const metal_dt = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
+        .{ .layer = 4, .op = .linear, .dtype = .float16 },
+    })).?;
+    try std.testing.expectEqual(@as(u32, 4), metal_dt.layer);
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_dtype, metal_dt.reason);
+
+    const metal_wf = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
+        .{ .layer = 5, .op = .add, .weight_format = .q4_g64_affine },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_weight_format, metal_wf.reason);
+
+    const metal_sm = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
+        .{ .layer = 6, .op = .linear, .state_mode = .recurrent },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, metal_sm.reason);
+
+    const too_big = try llm.Shape.from(&.{ 65536, 65536 });
+    const metal_sh = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
+        .{ .layer = 7, .op = .linear, .max_shape = too_big },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.shape_exceeds_limit, metal_sh.reason);
+
+    // 3. CUDA fake profile: rms_norm + gated pass on fast_lossless; missing ops/orders/dtypes fail accurately.
+    try std.testing.expectEqual(
+        @as(?llm.PreflightError, null),
+        try llm.preflightWithDeviceProfile(reg, &cuda_profile, .cuda, .fast_lossless, &.{
+            .{ .layer = 0, .op = .rms_norm, .dtype = .float32 },
+            .{ .layer = 0, .op = .gated, .dtype = .bfloat16 },
+        }),
+    );
+    const cuda_op = (try llm.preflightWithDeviceProfile(reg, &cuda_profile, .cuda, .fast_lossless, &.{
+        .{ .layer = 3, .op = .linear, .weight_format = .bf16_nt },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_op, cuda_op.reason);
+    try std.testing.expectEqual(qs.BackendKind.cuda, cuda_op.backend);
+
+    const cuda_mo = (try llm.preflightWithDeviceProfile(reg, &cuda_profile, .cuda, .mlx, &.{
+        .{ .layer = 0, .op = .rms_norm },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_math_order, cuda_mo.reason);
+
+    const cuda_dt = (try llm.preflightWithDeviceProfile(reg, &cuda_profile, .cuda, .fast_lossless, &.{
+        .{ .layer = 1, .op = .gated, .dtype = .float32 },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_dtype, cuda_dt.reason);
+
+    const cuda_wf = (try llm.preflightWithDeviceProfile(reg, &cuda_profile, .cuda, .fast_lossless, &.{
+        .{ .layer = 1, .op = .rms_norm, .weight_format = .bf16_nt },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_weight_format, cuda_wf.reason);
+
+    const cuda_sm = (try llm.preflightWithDeviceProfile(reg, &cuda_profile, .cuda, .fast_lossless, &.{
+        .{ .layer = 1, .op = .rms_norm, .state_mode = .recurrent },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, cuda_sm.reason);
+
+    // 4. RDNA4 fake profile against built-in registry: no RDNA4 kernels registered -> unsupported_backend.
+    const rdna_none = (try llm.preflightWithDeviceProfile(reg, &rdna_gfx1201, .rdna4_hsa, .fast_lossless, &.{
+        .{ .layer = 0, .op = .rms_norm },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_backend, rdna_none.reason);
+    try std.testing.expectEqual(qs.BackendKind.rdna4_hsa, rdna_none.backend);
+
+    // Cross-profile mismatch: CUDA profile queried for Metal returns unsupported_backend via devmatch.
+    const wrong_ep = (try llm.preflightWithDeviceProfile(reg, &cuda_profile, .metal, .fast_lossless, &.{
+        .{ .layer = 0, .op = .rms_norm },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_backend, wrong_ep.reason);
+
+    try reg.shutdown();
+    try std.testing.expectError(
+        qs.Error.Closed,
+        llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{}),
+    );
+
+    // 5. Dynamic registry proof: registering an RDNA4 gfx1201 kernel unlocks preflight with zero hardcoded switches.
+    const custom_reg = try qs.ext.Registry.create(alloc);
+    defer custom_reg.deinit();
+    try llm.registerBuiltinKernels(custom_reg);
+    try custom_reg.registerKernel(.{
+        .op_id = llm.opId(.rms_norm),
+        .contract_version = llm.LLM_CONTRACT_VERSION,
+        .backend = .rdna4_hsa,
+        .group_name = "rdna4-experimental",
+        .entry = .{
+            .name = "rdna4-gfx1201-rmsnorm",
+            .target = .{
+                .vendor = .amd,
+                .gpu_family = "gfx1201",
+                .endpoint = "rdna4",
+            },
+        },
+        .bundle = .{
+            .fn_name_z = "qs_rdna4_rms_norm",
+            .hsaco_binary = "HSACO_STUB",
+            .math_mode = .fast,
+        },
+        .capabilities = .{
+            .dtypes_mask = llm.dtypeBit(.bfloat16) | llm.dtypeBit(.float32),
+            .math_orders_mask = llm.mathOrderBit(.fast_lossless),
+            .weight_formats_mask = 0,
+            .state_modes_mask = llm.stateModeBit(.none),
+        },
+    });
+    // Also add a device-specialized Metal linear variant requiring chip + feature ("nax") with fallback.
+    const nax_feats = [_][]const u8{"nax"};
+    try custom_reg.registerKernel(.{
+        .op_id = llm.opId(.linear),
+        .contract_version = llm.LLM_CONTRACT_VERSION,
+        .backend = .metal,
+        .group_name = "metal-nax",
+        .entry = .{
+            .name = "metal.llm.linear.m5nax",
+            .fallback = "metal.llm.linear",
+            .target = .{
+                .vendor = .apple,
+                .chip = "Apple M5 Max",
+                .endpoint = "metal",
+                .features = &nax_feats,
+            },
+        },
+        .bundle = .{
+            .fn_name_z = "qs_metal_nax_linear",
+            .msl_source = "kernel void qs_metal_nax_linear() {}",
+            .math_mode = .fast,
+        },
+        .capabilities = .{
+            .dtypes_mask = llm.dtypeBit(.bfloat16) | llm.dtypeBit(.float16),
+            .math_orders_mask = llm.mathOrderBit(.fast_lossless) | llm.mathOrderBit(.mlx),
+            .weight_formats_mask = llm.weightFormatBit(.q4_g64_affine),
+            .state_modes_mask = llm.stateModeBit(.none),
+        },
+    });
+    try custom_reg.freeze();
+
+    // gfx1201 matches the registered RDNA4 kernel -> rms_norm passes, linear reports unsupported_op (not unsupported_backend!).
+    try std.testing.expectEqual(
+        @as(?llm.PreflightError, null),
+        try llm.preflightWithDeviceProfile(custom_reg, &rdna_gfx1201, .rdna4_hsa, .fast_lossless, &.{
+            .{ .layer = 0, .op = .rms_norm, .dtype = .bfloat16 },
+            .{ .layer = 1, .op = .rms_norm, .dtype = .float32 },
+        }),
+    );
+    const rdna_unimpl = (try llm.preflightWithDeviceProfile(custom_reg, &rdna_gfx1201, .rdna4_hsa, .fast_lossless, &.{
+        .{ .layer = 2, .op = .linear },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_op, rdna_unimpl.reason);
+
+    const rdna_mo = (try llm.preflightWithDeviceProfile(custom_reg, &rdna_gfx1201, .rdna4_hsa, .mlx, &.{
+        .{ .layer = 0, .op = .rms_norm },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_math_order, rdna_mo.reason);
+
+    const rdna_dt = (try llm.preflightWithDeviceProfile(custom_reg, &rdna_gfx1201, .rdna4_hsa, .fast_lossless, &.{
+        .{ .layer = 0, .op = .rms_norm, .dtype = .float16 },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_dtype, rdna_dt.reason);
+
+    // Non-matching gfx1200 profile does NOT match the gfx1201-only entry -> unsupported_backend.
+    const rdna_mismatch = (try llm.preflightWithDeviceProfile(custom_reg, &rdna_gfx1200, .rdna4_hsa, .fast_lossless, &.{
+        .{ .layer = 0, .op = .rms_norm },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_backend, rdna_mismatch.reason);
+
+    // Specialized Metal M5 Max NAX variant unlocks float16 on M5 Max profile, while generic M4 profile falls back to bf16-only.
+    try std.testing.expectEqual(
+        @as(?llm.PreflightError, null),
+        try llm.preflightWithDeviceProfile(custom_reg, &metal_profile, .metal, .fast_lossless, &.{
+            .{ .layer = 0, .op = .linear, .dtype = .float16, .weight_format = .q4_g64_affine },
+        }),
+    );
+    const m4_profile: devmatch.DeviceProfile = .{
+        .vendor = .apple,
+        .arch = .arm64,
+        .os = .macos,
+        .chip = "Apple M4 Max",
+        .gpu_family = "apple9",
+        .endpoints = &metal_endpoints,
+    };
+    const m4_dt = (try llm.preflightWithDeviceProfile(custom_reg, &m4_profile, .metal, .fast_lossless, &.{
+        .{ .layer = 0, .op = .linear, .dtype = .float16, .weight_format = .q4_g64_affine },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_dtype, m4_dt.reason);
+
+    try custom_reg.shutdown();
+}

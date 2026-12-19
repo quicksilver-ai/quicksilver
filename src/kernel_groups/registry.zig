@@ -42,6 +42,33 @@ pub const ContractVersion = struct {
     }
 };
 
+/// Pure-value capability bitmasks attached to a registered kernel implementation (zero defaults).
+/// Use `KernelCapabilities.UNCONSTRAINED` for kernels that impose no activation/math-order restriction:
+/// - `dtypes_mask == 0`: accepts any activation `DType`
+/// - `math_orders_mask == 0`: accepts any `MathOrder`
+/// - `weight_formats_mask == 0`: accepts no weight format (`weight_format == null` only)
+/// - `state_modes_mask == 0`: accepts only state mode 0 (`.none`)
+pub const KernelCapabilities = struct {
+    dtypes_mask: u32,
+    math_orders_mask: u8,
+    weight_formats_mask: u16,
+    state_modes_mask: u8,
+
+    pub const UNCONSTRAINED: KernelCapabilities = .{
+        .dtypes_mask = 0,
+        .math_orders_mask = 0,
+        .weight_formats_mask = 0,
+        .state_modes_mask = 0,
+    };
+};
+
+/// Value-only result returned by zero-allocation `ext.Registry.probeKernel`.
+/// Holds no pointers into registry storage and is safe to inspect after dropping the reader lease.
+pub const ProbeResult = struct {
+    contract_version: ContractVersion,
+    capabilities: KernelCapabilities,
+};
+
 /// Borrowed descriptor passed to `ext.Registry.registerKernel` while `.building`.
 /// All strings, targets, and `KernelBundle` byte slices are deep-copied on registration.
 pub const KernelDescriptor = struct {
@@ -51,6 +78,7 @@ pub const KernelDescriptor = struct {
     group_name: []const u8,
     entry: devmatch.Entry,
     bundle: KernelBundle,
+    capabilities: KernelCapabilities = KernelCapabilities.UNCONSTRAINED,
 };
 
 /// Single op requested during load-time `DispatchTable` resolution.
@@ -88,6 +116,7 @@ pub const ResolvedKernel = struct {
     contract_version: ContractVersion,
     backend: BackendKind,
     bundle: KernelBundle,
+    capabilities: KernelCapabilities,
     pinned: bool,
     preflight_vetoes: u32,
 };
@@ -102,6 +131,10 @@ pub fn validateIdent(raw: []const u8) Error!void {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len != raw.len) return Error.InvalidShape;
     if (std.mem.indexOfScalar(u8, raw, 0) != null) return Error.InvalidShape;
+}
+
+pub fn checkOpId(raw: []const u8) Error!void {
+    return validateIdent(raw);
 }
 
 pub fn checkDescriptor(desc: KernelDescriptor, comptime ErrSlot: type) Error!void {
@@ -254,6 +287,7 @@ pub const OwnedResolvedKernel = struct {
         entry_name: []const u8,
         contract_version: ContractVersion,
         bundle: KernelBundle,
+        capabilities: KernelCapabilities,
         pinned: bool,
         preflight_vetoes: u32,
     ) Allocator.Error!OwnedResolvedKernel {
@@ -281,6 +315,7 @@ pub const OwnedResolvedKernel = struct {
                 .contract_version = contract_version,
                 .backend = backend,
                 .bundle = owned_bundle.asBundle(),
+                .capabilities = capabilities,
                 .pinned = pinned,
                 .preflight_vetoes = preflight_vetoes,
             },
