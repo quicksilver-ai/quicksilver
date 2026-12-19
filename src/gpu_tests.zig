@@ -7225,6 +7225,7 @@ const GatherCase = struct {
     lhs_dtype: qs.mlx.mlx_dtype = .int32,
     rhs: ?[]const u32 = null,
     rhs_shape: []const c_int = &.{},
+    rhs_dtype: qs.mlx.mlx_dtype = .int32,
     // Flattened broadcast indices and output shape stock produces; null when stock refuses the call.
     want_lhs: ?[]const u32 = null,
     want_rhs: []const u32 = &.{},
@@ -7238,10 +7239,24 @@ fn neg(comptime v: i32) u32 {
     return @bitCast(-v);
 }
 
+/// An index array of dtype `dt` holding `vals`: each entry is a u32 bit pattern, read as i32
+/// for signed dtypes (sign-extended to 64 bits) and as u32 otherwise.
 fn gatherIndexArray(vals: ?[]const u32, shape: []const c_int, dt: qs.mlx.mlx_dtype) qs.mlx.mlx_array {
     const v = vals orelse return qs.mlx.mlx_array_new();
-    var buf: [16]u32 = undefined;
-    @memcpy(buf[0..v.len], v);
+    var buf: [16 * 8]u8 align(8) = undefined;
+    for (v, 0..) |bits, i| {
+        const sv: i32 = @bitCast(bits);
+        switch (dt) {
+            .int8 => std.mem.writeInt(i8, buf[i..][0..1], @intCast(sv), .little),
+            .uint8 => std.mem.writeInt(u8, buf[i..][0..1], @intCast(bits), .little),
+            .int16 => std.mem.writeInt(i16, buf[i * 2 ..][0..2], @intCast(sv), .little),
+            .uint16 => std.mem.writeInt(u16, buf[i * 2 ..][0..2], @intCast(bits), .little),
+            .int64 => std.mem.writeInt(i64, buf[i * 8 ..][0..8], sv, .little),
+            .uint64 => std.mem.writeInt(u64, buf[i * 8 ..][0..8], bits, .little),
+            .float32 => std.mem.writeInt(u32, buf[i * 4 ..][0..4], @bitCast(@as(f32, @floatFromInt(sv))), .little),
+            else => std.mem.writeInt(u32, buf[i * 4 ..][0..4], bits, .little),
+        }
+    }
     return qs.mlx.mlx_array_new_data(@ptrCast(&buf), shape.ptr, @intCast(shape.len), dt);
 }
 
@@ -7313,6 +7328,11 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
         .{ .name = "lhs [2,1], no rhs", .a_shape = &.{ T, 1, K }, .lhs = &.{ 3, 1 }, .lhs_shape = &.{ 2, 1 }, .want_lhs = &.{ 3, 3, 3, 1, 1, 1 }, .want_rhs = &.{ 0, 1, 2, 0, 1, 2 }, .want_shape = &.{ 2, E, 1, N } },
         // Negative int32 indices wrap once, as qs_read_idx does on main: -1 is the last row or expert.
         .{ .name = "negative i32 lhs [4,1], rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ neg(1), 0, neg(2), 1 }, .lhs_shape = &.{ T, 1 }, .rhs = &.{ neg(1), 0, 1, neg(1), 0, 0, 2, 1 }, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 3, 3, 0, 0, 2, 2, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        // 1-, 2- and 8-byte integer indices are converted to 32 bits before the kernel reads them.
+        .{ .name = "int8 lhs [4,1], int64 rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ neg(1), 0, neg(2), 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .int8, .rhs = &.{ neg(1), 0, 1, neg(1), 0, 0, 2, 1 }, .rhs_shape = &.{ T, 2 }, .rhs_dtype = .int64, .want_lhs = &.{ 3, 3, 0, 0, 2, 2, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        .{ .name = "uint16 lhs [4,1], uint64 rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ 2, 0, 3, 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .uint16, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .rhs_dtype = .uint64, .want_lhs = &.{ 2, 2, 0, 0, 3, 3, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        .{ .name = "int16 lhs [4,1], uint8 rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ 2, neg(4), 3, 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .int16, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .rhs_dtype = .uint8, .want_lhs = &.{ 2, 2, 0, 0, 3, 3, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        .{ .name = "bool lhs", .a_shape = &.{ T, 1, K }, .lhs = &.{ 0, 1 }, .lhs_shape = &.{2}, .lhs_dtype = .bool_ },
         .{ .name = "float lhs", .a_shape = &.{ T, 1, K }, .lhs = &.{ 0, 0 }, .lhs_shape = &.{2}, .lhs_dtype = .float32 },
         // No indices: stock returns matmul / quantized_matmul instead of gathering.
         .{ .name = "a [3,1,K], no indices", .a_shape = &.{ E, 1, K }, .want_lhs = &.{ 0, 1, 2 }, .want_rhs = &.{ 0, 1, 2 }, .want_shape = &.{ E, 1, N } },
@@ -7327,7 +7347,7 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
             defer _ = m.mlx_array_free(a_arr);
             const lhs = gatherIndexArray(c.lhs, c.lhs_shape, c.lhs_dtype);
             defer _ = m.mlx_array_free(lhs);
-            const rhs = gatherIndexArray(c.rhs, c.rhs_shape, .int32);
+            const rhs = gatherIndexArray(c.rhs, c.rhs_shape, c.rhs_dtype);
             defer _ = m.mlx_array_free(rhs);
             var out = m.mlx_array_new();
             defer _ = m.mlx_array_free(out);
