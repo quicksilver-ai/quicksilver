@@ -2,6 +2,7 @@
 // Portable C++14 FUS-2 PR 3a HINT8 decode rotate + pre-rotated GEMV cores (LIN-01).
 // Implements `rotateH8X` (SplitMix64 + radix-2 FWHT256) and `gemvH8PreRotated` (served FAST=4:
 // paired 2-block lookahead for M=1 K>=2048 and standard B256F/RF decode GEMV for M=1..16).
+// All served shapes carry comptime (N, K) specialization (zero scalar params, minimal Metal attrs).
 // Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
 
 namespace qs_hooks {
@@ -28,25 +29,41 @@ struct Hint8RotateStore {
     }
 };
 
-#define QS_PR3A_DEFINE_GEMV_LOADER(Name_, Bm_, BBlk_, IsRow_, UsePair_)               \
-    struct Name_ {                                                                    \
-        QS_STATIC_CONSTEXPR int kBm = (Bm_);                                          \
-        QS_STATIC_CONSTEXPR int kBBlk = (BBlk_);                                      \
-        QS_STATIC_CONSTEXPR bool kIsRowMode = (IsRow_);                               \
-        QS_STATIC_CONSTEXPR bool kUsePair = (UsePair_);                               \
-        template <typename CtxT>                                                      \
-        static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {       \
-            return ctx.qs__op_x_rot[ctx.col_idx];                                     \
-        }                                                                             \
+#define QS_PR3A_DEFINE_GEMV_LOADER(Name_, Bm_, StaticN_, StaticK_, BBlk_, IsRow_, UsePair_) \
+    struct Name_ {                                                                          \
+        QS_STATIC_CONSTEXPR int kBm = (Bm_);                                                \
+        QS_STATIC_CONSTEXPR int kN = (StaticN_);                                            \
+        QS_STATIC_CONSTEXPR int kK = (StaticK_);                                            \
+        QS_STATIC_CONSTEXPR int kBBlk = (BBlk_);                                            \
+        QS_STATIC_CONSTEXPR bool kIsRowMode = (IsRow_);                                     \
+        QS_STATIC_CONSTEXPR bool kUsePair = (UsePair_);                                     \
+        template <typename CtxT>                                                            \
+        static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {             \
+            return ctx.qs__op_x_rot[ctx.col_idx];                                           \
+        }                                                                                   \
     }
 
-QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvB256fM1PairLoader, 1, 256, false, true);
-QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvB256fM1BaseLoader, 1, 256, false, false);
-QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvB256fM2BaseLoader, 2, 256, false, false);
-QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvB256fM8BaseLoader, 8, 256, false, false);
-QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvB256fM16BaseLoader, 16, 256, false, false);
-QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvRfM1PairLoader, 1, 256, true, true);
-QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvRfM8B128BaseLoader, 8, 128, true, false);
+// qkvi (N=9856, K=2048, b256f)
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvQkviM1PairLoader, 1, 9856, 2048, 256, false, true);
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvQkviM8BaseLoader, 8, 9856, 2048, 256, false, false);
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvQkviM16BaseLoader, 16, 9856, 2048, 256, false, false);
+// qkvz (N=12288, K=2048, b256f)
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvQkvzM1PairLoader, 1, 12288, 2048, 256, false, true);
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvQkvzM8BaseLoader, 8, 12288, 2048, 256, false, false);
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvQkvzM16BaseLoader, 16, 12288, 2048, 256, false, false);
+// oproj (N=2048, K=4096, b256f + rf)
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvOprojM1PairLoader, 1, 2048, 4096, 256, false, true);
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvOprojM8BaseLoader, 8, 2048, 4096, 256, false, false);
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvOprojM16BaseLoader, 16, 2048, 4096, 256, false, false);
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvOprojRfM1PairLoader, 1, 2048, 4096, 256, true, true);
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvOprojRfM8B128Loader, 8, 2048, 4096, 128, true, false);
+// ple_kv (N=10240, K=1024, b256f)
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvPleKvM1BaseLoader, 1, 10240, 1024, 256, false, false);
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvPleKvM8BaseLoader, 8, 10240, 1024, 256, false, false);
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvPleKvM16BaseLoader, 16, 10240, 1024, 256, false, false);
+// mtp_fc (N=2048, K=2048, b256f)
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvMtpFcM1PairLoader, 1, 2048, 2048, 256, false, true);
+QS_PR3A_DEFINE_GEMV_LOADER(Hint8GemvMtpFcM2BaseLoader, 2, 2048, 2048, 256, false, false);
 #undef QS_PR3A_DEFINE_GEMV_LOADER
 
 struct Hint8GemvStore {
@@ -63,18 +80,16 @@ namespace qs_cores {
 
 #if defined(__METAL_VERSION__)
 
-template <int Bm, int BBlk, bool IsRowMode, bool UsePair>
+template <int Bm, int StaticN, int StaticK, int BBlk, bool IsRowMode, bool UsePair>
 struct Hint8GemvImpl;
 
-template <int Bm, int BBlk, bool IsRowMode>
-struct Hint8GemvImpl<Bm, BBlk, IsRowMode, true> {
+template <int Bm, int StaticN, int StaticK, int BBlk, bool IsRowMode>
+struct Hint8GemvImpl<Bm, StaticN, StaticK, BBlk, IsRowMode, true> {
     static QS_DEVICE QS_FORCEINLINE void run(
         const device bfloat* x_rot,
         const device int8_t* wq,
         const device float* ws,
         device bfloat* y,
-        int N,
-        int K,
         uint tg_x,
         uint sgi,
         uint lane
@@ -83,17 +98,18 @@ struct Hint8GemvImpl<Bm, BBlk, IsRowMode, true> {
         constexpr int LPR = BBlk / 16;
         constexpr int BASE_ROWS_SG = 32 / LPR;
         constexpr int BN = NSG * BASE_ROWS_SG;
+        constexpr int N = StaticN;
+        constexpr int K = StaticK;
+        constexpr int nb = K / BBlk;
 
         const int row_in_sg = int(lane) / LPR;
         const int lk = int(lane) & (LPR - 1);
         const int n_tg = int(tg_x) * BN;
-        const int nb = K / BBlk;
 
         const int n_row = n_tg + int(sgi) * BASE_ROWS_SG + row_in_sg;
         const bool live_n = n_row < N;
         const int n_safe = metal::min(n_row, N - 1);
         const device int8_t* w_row = wq + size_t(n_safe) * size_t(K);
-        const device float* ws_col = ws + size_t(n_safe);
 
         float acc[Bm];
 #pragma clang loop unroll(full)
@@ -101,12 +117,12 @@ struct Hint8GemvImpl<Bm, BBlk, IsRowMode, true> {
 
         if (nb > 0) {
             uint4 w4_c0 = *(const device uint4*)(w_row + lk * 16);
-            float ws_c0 = IsRowMode ? 0.0f : ws_col[0];
+            float ws_c0 = IsRowMode ? 0.0f : ws[size_t(n_safe)];
             uint4 w4_c1 = uint4(0);
             float ws_c1 = 0.0f;
             if (1 < nb) {
                 w4_c1 = *(const device uint4*)(w_row + BBlk + lk * 16);
-                if (!IsRowMode) ws_c1 = ws_col[size_t(N)];
+                if (!IsRowMode) ws_c1 = ws[size_t(N) + size_t(n_safe)];
             }
             for (int b = 0; b < nb; b += 2) {
                 uint4 w4_n0 = uint4(0);
@@ -116,12 +132,12 @@ struct Hint8GemvImpl<Bm, BBlk, IsRowMode, true> {
                 if (b + 2 < nb) {
                     const int k_n0 = (b + 2) * BBlk + lk * 16;
                     w4_n0 = *(const device uint4*)(w_row + k_n0);
-                    if (!IsRowMode) ws_n0 = ws_col[size_t(b + 2) * size_t(N)];
+                    if (!IsRowMode) ws_n0 = ws[size_t(b + 2) * size_t(N) + size_t(n_safe)];
                 }
                 if (b + 3 < nb) {
                     const int k_n1 = (b + 3) * BBlk + lk * 16;
                     w4_n1 = *(const device uint4*)(w_row + k_n1);
-                    if (!IsRowMode) ws_n1 = ws_col[size_t(b + 3) * size_t(N)];
+                    if (!IsRowMode) ws_n1 = ws[size_t(b + 3) * size_t(N) + size_t(n_safe)];
                 }
                 {
                     const int k = b * BBlk + lk * 16;
@@ -202,15 +218,13 @@ struct Hint8GemvImpl<Bm, BBlk, IsRowMode, true> {
     }
 };
 
-template <int Bm, int BBlk, bool IsRowMode>
-struct Hint8GemvImpl<Bm, BBlk, IsRowMode, false> {
+template <int Bm, int StaticN, int StaticK, int BBlk, bool IsRowMode>
+struct Hint8GemvImpl<Bm, StaticN, StaticK, BBlk, IsRowMode, false> {
     static QS_DEVICE QS_FORCEINLINE void run(
         const device bfloat* x_rot,
         const device int8_t* wq,
         const device float* ws,
         device bfloat* y,
-        int N,
-        int K,
         uint tg_x,
         uint sgi,
         uint lane
@@ -219,6 +233,9 @@ struct Hint8GemvImpl<Bm, BBlk, IsRowMode, false> {
         constexpr int LPR = BBlk / 16;
         constexpr int ROWS_SG = 32 / LPR;
         constexpr int BN = NSG * ROWS_SG;
+        constexpr int N = StaticN;
+        constexpr int K = StaticK;
+        constexpr int nb = K / BBlk;
 
         const int row_in_sg = int(lane) / LPR;
         const int lk = int(lane) & (LPR - 1);
@@ -228,13 +245,11 @@ struct Hint8GemvImpl<Bm, BBlk, IsRowMode, false> {
         const bool live_n = n_row < N;
         const int n_safe = metal::min(n_row, N - 1);
         const device int8_t* w_row = wq + size_t(n_safe) * size_t(K);
-        const device float* ws_col = ws + size_t(n_safe);
 
         float acc[Bm];
 #pragma clang loop unroll(full)
         for (int m = 0; m < Bm; ++m) acc[m] = 0.0f;
 
-        const int nb = K / BBlk;
         for (int b = 0; b < nb; ++b) {
             const int k = b * BBlk + lk * 16;
             const uint4 w4 = *(const device uint4*)(w_row + k);
@@ -242,7 +257,7 @@ struct Hint8GemvImpl<Bm, BBlk, IsRowMode, false> {
             const float4 w1 = float4(as_type<char4>(w4.y));
             const float4 w2 = float4(as_type<char4>(w4.z));
             const float4 w3 = float4(as_type<char4>(w4.w));
-            const float w_scale = IsRowMode ? 0.0f : ws_col[size_t(b) * size_t(N)];
+            const float w_scale = IsRowMode ? 0.0f : ws[size_t(b) * size_t(N) + size_t(n_safe)];
 #pragma clang loop unroll(full)
             for (int m = 0; m < Bm; ++m) {
                 const device uint4* xu = (const device uint4*)(x_rot + size_t(m) * size_t(K) + k);
@@ -287,13 +302,13 @@ struct Hint8GemvImpl<Bm, BBlk, IsRowMode, false> {
 #endif // __METAL_VERSION__
 
 /// LIN-01 Part A: SplitMix64 sign flip + radix-2 FWHT-256 activation rotation (bf16 -> bf16).
-/// Grid: `(K / 1024, M, 1)` threadgroups, TG: `(128, 1, 1)`, 0 B SMEM.
+/// Grid: `(K / 1024, M, 1)` threadgroups, TG: `(128, 1, 1)`, 0 B SMEM, minimal Metal attrs.
 struct Hint8RotateCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_ATTRS
+        QS_METAL_NAX_ATTRS
     ) {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::in_t Loader;
@@ -364,28 +379,27 @@ struct Hint8RotateCore {
     }
 };
 
-/// LIN-01 Part B: HINT8 pre-rotated decode GEMV (B256F / RF, FAST=4).
-/// Grid: `(ceil(N / BN), 1, 1)` threadgroups, TG: `(128, 1, 1)`, 0 B SMEM.
+/// LIN-01 Part B: HINT8 pre-rotated decode GEMV (B256F / RF, FAST=4, comptime N/K, zero scalars).
+/// Grid: `(ceil(N / BN), 1, 1)` threadgroups, TG: `(128, 1, 1)`, 0 B SMEM, minimal Metal attrs.
 struct Hint8GemvCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_ATTRS
+        QS_METAL_NAX_ATTRS
     ) {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::in_t Loader;
-        Hint8GemvImpl<Loader::kBm, Loader::kBBlk, Loader::kIsRowMode, Loader::kUsePair>::run(
+        Hint8GemvImpl<Loader::kBm, Loader::kN, Loader::kK, Loader::kBBlk, Loader::kIsRowMode, Loader::kUsePair>::run(
             reinterpret_cast<const device bfloat*>(b.qs__op_x_rot),
             reinterpret_cast<const device int8_t*>(b.qs__op_wq),
             reinterpret_cast<const device float*>(b.qs__op_ws),
             reinterpret_cast<device bfloat*>(b.qs__op_y),
-            int(p.qs__op_n_dim),
-            int(p.qs__op_k_dim),
             QS_BLOCK_IDX_X(),
             QS_HW_WARP_ID(),
             QS_HW_LANE_ID()
         );
+        (void)p;
 #else
         (void)b;
         (void)p;

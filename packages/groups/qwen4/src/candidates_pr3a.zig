@@ -4,7 +4,8 @@
 //!
 //! Every candidate graph resolves to `KernelGroup.qwen4` -> `MathMode.mlx_safe` via the
 //! single-owner `contract.pipelineMathMode` table (zero per-kernel pragmas, zero runtime
-//! fallback between owners).
+//! fallback between owners). All 22 PR 3a graphs are comptime served-shape specialized with
+//! zero scalar params (`_metal_has_params == false`) and minimal Metal stage-in attributes.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -89,19 +90,30 @@ comptime {
     }
 }
 
-// Comptime proof (R1): every PR 3a generated candidate MUST resolve to `KernelGroup.qwen4` / `.mlx_safe`.
+// Comptime proof (R1): every PR 3a generated candidate MUST resolve to `KernelGroup.qwen4` / `.mlx_safe`
+// and elide scalar `Params` (`_metal_has_params == false`).
 comptime {
+    @setEvalBranchQuota(50_000);
     const ids = [_][]const u8{
         "qwen4_lin01_rotate_k1024",
         "qwen4_lin01_rotate_k2048",
         "qwen4_lin01_rotate_k4096",
-        "qwen4_lin01_gemv_b256f_m1_pair",
-        "qwen4_lin01_gemv_b256f_m1_base",
-        "qwen4_lin01_gemv_b256f_m2_base",
-        "qwen4_lin01_gemv_b256f_m8_base",
-        "qwen4_lin01_gemv_b256f_m16_base",
-        "qwen4_lin01_gemv_rf_m1_pair",
-        "qwen4_lin01_gemv_rf_m8_b128_base",
+        "qwen4_lin01_gemv_qkvi_m1",
+        "qwen4_lin01_gemv_qkvi_m8",
+        "qwen4_lin01_gemv_qkvi_m16",
+        "qwen4_lin01_gemv_qkvz_m1",
+        "qwen4_lin01_gemv_qkvz_m8",
+        "qwen4_lin01_gemv_qkvz_m16",
+        "qwen4_lin01_gemv_oproj_m1",
+        "qwen4_lin01_gemv_oproj_m8",
+        "qwen4_lin01_gemv_oproj_m16",
+        "qwen4_lin01_gemv_oproj_rf_m1",
+        "qwen4_lin01_gemv_oproj_rf_m8",
+        "qwen4_lin01_gemv_ple_kv_m1",
+        "qwen4_lin01_gemv_ple_kv_m8",
+        "qwen4_lin01_gemv_ple_kv_m16",
+        "qwen4_lin01_gemv_mtp_fc_m1",
+        "qwen4_lin01_gemv_mtp_fc_m2",
         "qwen4_moe06_stage1_b256_n1024_k2048_tk8",
         "qwen4_moe15_h4l_s1_n1024_k2048",
         "qwen4_moe15_h4l_s2_n2048_k512_r2",
@@ -115,13 +127,22 @@ comptime {
         fusion_gen.qwen4_lin01_rotate_k1024_metal_group,
         fusion_gen.qwen4_lin01_rotate_k2048_metal_group,
         fusion_gen.qwen4_lin01_rotate_k4096_metal_group,
-        fusion_gen.qwen4_lin01_gemv_b256f_m1_pair_metal_group,
-        fusion_gen.qwen4_lin01_gemv_b256f_m1_base_metal_group,
-        fusion_gen.qwen4_lin01_gemv_b256f_m2_base_metal_group,
-        fusion_gen.qwen4_lin01_gemv_b256f_m8_base_metal_group,
-        fusion_gen.qwen4_lin01_gemv_b256f_m16_base_metal_group,
-        fusion_gen.qwen4_lin01_gemv_rf_m1_pair_metal_group,
-        fusion_gen.qwen4_lin01_gemv_rf_m8_b128_base_metal_group,
+        fusion_gen.qwen4_lin01_gemv_qkvi_m1_metal_group,
+        fusion_gen.qwen4_lin01_gemv_qkvi_m8_metal_group,
+        fusion_gen.qwen4_lin01_gemv_qkvi_m16_metal_group,
+        fusion_gen.qwen4_lin01_gemv_qkvz_m1_metal_group,
+        fusion_gen.qwen4_lin01_gemv_qkvz_m8_metal_group,
+        fusion_gen.qwen4_lin01_gemv_qkvz_m16_metal_group,
+        fusion_gen.qwen4_lin01_gemv_oproj_m1_metal_group,
+        fusion_gen.qwen4_lin01_gemv_oproj_m8_metal_group,
+        fusion_gen.qwen4_lin01_gemv_oproj_m16_metal_group,
+        fusion_gen.qwen4_lin01_gemv_oproj_rf_m1_metal_group,
+        fusion_gen.qwen4_lin01_gemv_oproj_rf_m8_metal_group,
+        fusion_gen.qwen4_lin01_gemv_ple_kv_m1_metal_group,
+        fusion_gen.qwen4_lin01_gemv_ple_kv_m8_metal_group,
+        fusion_gen.qwen4_lin01_gemv_ple_kv_m16_metal_group,
+        fusion_gen.qwen4_lin01_gemv_mtp_fc_m1_metal_group,
+        fusion_gen.qwen4_lin01_gemv_mtp_fc_m2_metal_group,
         fusion_gen.qwen4_moe06_stage1_b256_n1024_k2048_tk8_metal_group,
         fusion_gen.qwen4_moe15_h4l_s1_n1024_k2048_metal_group,
         fusion_gen.qwen4_moe15_h4l_s2_n2048_k512_r2_metal_group,
@@ -133,19 +154,55 @@ comptime {
         fusion_gen.qwen4_lin01_rotate_k1024_metal_math_mode,
         fusion_gen.qwen4_lin01_rotate_k2048_metal_math_mode,
         fusion_gen.qwen4_lin01_rotate_k4096_metal_math_mode,
-        fusion_gen.qwen4_lin01_gemv_b256f_m1_pair_metal_math_mode,
-        fusion_gen.qwen4_lin01_gemv_b256f_m1_base_metal_math_mode,
-        fusion_gen.qwen4_lin01_gemv_b256f_m2_base_metal_math_mode,
-        fusion_gen.qwen4_lin01_gemv_b256f_m8_base_metal_math_mode,
-        fusion_gen.qwen4_lin01_gemv_b256f_m16_base_metal_math_mode,
-        fusion_gen.qwen4_lin01_gemv_rf_m1_pair_metal_math_mode,
-        fusion_gen.qwen4_lin01_gemv_rf_m8_b128_base_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_qkvi_m1_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_qkvi_m8_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_qkvi_m16_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_qkvz_m1_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_qkvz_m8_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_qkvz_m16_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_oproj_m1_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_oproj_m8_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_oproj_m16_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_oproj_rf_m1_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_oproj_rf_m8_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_ple_kv_m1_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_ple_kv_m8_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_ple_kv_m16_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_mtp_fc_m1_metal_math_mode,
+        fusion_gen.qwen4_lin01_gemv_mtp_fc_m2_metal_math_mode,
         fusion_gen.qwen4_moe06_stage1_b256_n1024_k2048_tk8_metal_math_mode,
         fusion_gen.qwen4_moe15_h4l_s1_n1024_k2048_metal_math_mode,
         fusion_gen.qwen4_moe15_h4l_s2_n2048_k512_r2_metal_math_mode,
     };
     for (modes) |mm| {
         if (mm != .mlx_safe) @compileError("PR 3a generated candidate must resolve to MathMode.mlx_safe");
+    }
+    const has_params_flags = [_]bool{
+        fusion_gen.qwen4_lin01_rotate_k1024_metal_has_params,
+        fusion_gen.qwen4_lin01_rotate_k2048_metal_has_params,
+        fusion_gen.qwen4_lin01_rotate_k4096_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_qkvi_m1_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_qkvi_m8_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_qkvi_m16_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_qkvz_m1_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_qkvz_m8_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_qkvz_m16_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_oproj_m1_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_oproj_m8_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_oproj_m16_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_oproj_rf_m1_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_oproj_rf_m8_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_ple_kv_m1_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_ple_kv_m8_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_ple_kv_m16_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_mtp_fc_m1_metal_has_params,
+        fusion_gen.qwen4_lin01_gemv_mtp_fc_m2_metal_has_params,
+        fusion_gen.qwen4_moe06_stage1_b256_n1024_k2048_tk8_metal_has_params,
+        fusion_gen.qwen4_moe15_h4l_s1_n1024_k2048_metal_has_params,
+        fusion_gen.qwen4_moe15_h4l_s2_n2048_k512_r2_metal_has_params,
+    };
+    for (has_params_flags) |hp| {
+        if (hp) @compileError("PR 3a served-shape candidate must elide Params (zero scalars)");
     }
 }
 
@@ -162,6 +219,18 @@ fn fusionBufSlot(comptime root: kg_fusion.tree.Root, comptime name: []const u8) 
 fn fusionParamsSlot(comptime root: kg_fusion.tree.Root) u32 {
     const abi = comptime kg_fusion.params.deriveRootAbiLayout(root, .metal);
     return abi.params_buffer_index;
+}
+
+fn bindParamsIfRequired(
+    comptime root: kg_fusion.tree.Root,
+    comptime has_params: bool,
+    comptime ParamsT: type,
+    enc: *qs.Encoder,
+    params_val: ParamsT,
+) !void {
+    if (comptime has_params) {
+        try enc.setValue(ParamsT, &params_val, fusionParamsSlot(root));
+    }
 }
 
 pub fn launchDagLin01Rotate(
@@ -181,6 +250,7 @@ pub fn launchDagLin01Rotate(
             .fn_name = fusion_gen.qwen4_lin01_rotate_k1024_metal_fn,
             .msl = fusion_gen.qwen4_lin01_rotate_k1024_metal_msl,
             .mode = fusion_gen.qwen4_lin01_rotate_k1024_metal_math_mode,
+            .has_params = fusion_gen.qwen4_lin01_rotate_k1024_metal_has_params,
         },
         2048 => .{
             .root = g.graph_qwen4_lin01_rotate_k2048.single,
@@ -188,6 +258,7 @@ pub fn launchDagLin01Rotate(
             .fn_name = fusion_gen.qwen4_lin01_rotate_k2048_metal_fn,
             .msl = fusion_gen.qwen4_lin01_rotate_k2048_metal_msl,
             .mode = fusion_gen.qwen4_lin01_rotate_k2048_metal_math_mode,
+            .has_params = fusion_gen.qwen4_lin01_rotate_k2048_metal_has_params,
         },
         4096 => .{
             .root = g.graph_qwen4_lin01_rotate_k4096.single,
@@ -195,6 +266,7 @@ pub fn launchDagLin01Rotate(
             .fn_name = fusion_gen.qwen4_lin01_rotate_k4096_metal_fn,
             .msl = fusion_gen.qwen4_lin01_rotate_k4096_metal_msl,
             .mode = fusion_gen.qwen4_lin01_rotate_k4096_metal_math_mode,
+            .has_params = fusion_gen.qwen4_lin01_rotate_k4096_metal_has_params,
         },
         else => @compileError("unsupported LIN-01 rotate K"),
     };
@@ -207,11 +279,13 @@ pub fn launchDagLin01Rotate(
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(x, fusionBufSlot(spec.root, "x"));
     try enc.setTensor(x_rot, fusionBufSlot(spec.root, "x_rot"));
+    try bindParamsIfRequired(spec.root, spec.has_params, spec.Params, enc, .{ .qs__empty = 0 });
     try enc.dispatchThreadgroups(.{ tgs_x, m_rows, 1 }, .{ 128, 1, 1 });
 }
 
 pub fn launchDagLin01Gemv(
     comptime bm: u32,
+    comptime n_dim: u32,
     comptime k_dim: u32,
     comptime row_scale: bool,
     dev: qs.Device,
@@ -221,55 +295,123 @@ pub fn launchDagLin01Gemv(
     wq: qs.Tensor,
     ws: qs.Tensor,
     y: qs.Tensor,
-    n_dim: u32,
 ) !void {
     const g = kg_fusion.graphs;
-    const use_pair = (bm == 1 and k_dim >= 2048);
     const b_blk: u32 = if (row_scale and bm >= 4 and (k_dim % 128 == 0)) 128 else 256;
-    const spec = comptime if (!row_scale and bm == 1 and use_pair) .{
-        .root = g.graph_qwen4_lin01_gemv_b256f_m1_pair.single,
-        .Params = g.Qwen4Lin01GemvB256fM1PairParams,
-        .fn_name = fusion_gen.qwen4_lin01_gemv_b256f_m1_pair_metal_fn,
-        .msl = fusion_gen.qwen4_lin01_gemv_b256f_m1_pair_metal_msl,
-        .mode = fusion_gen.qwen4_lin01_gemv_b256f_m1_pair_metal_math_mode,
-    } else if (!row_scale and bm == 1 and !use_pair) .{
-        .root = g.graph_qwen4_lin01_gemv_b256f_m1_base.single,
-        .Params = g.Qwen4Lin01GemvB256fM1BaseParams,
-        .fn_name = fusion_gen.qwen4_lin01_gemv_b256f_m1_base_metal_fn,
-        .msl = fusion_gen.qwen4_lin01_gemv_b256f_m1_base_metal_msl,
-        .mode = fusion_gen.qwen4_lin01_gemv_b256f_m1_base_metal_math_mode,
-    } else if (!row_scale and bm == 2) .{
-        .root = g.graph_qwen4_lin01_gemv_b256f_m2_base.single,
-        .Params = g.Qwen4Lin01GemvB256fM2BaseParams,
-        .fn_name = fusion_gen.qwen4_lin01_gemv_b256f_m2_base_metal_fn,
-        .msl = fusion_gen.qwen4_lin01_gemv_b256f_m2_base_metal_msl,
-        .mode = fusion_gen.qwen4_lin01_gemv_b256f_m2_base_metal_math_mode,
-    } else if (!row_scale and bm == 8) .{
-        .root = g.graph_qwen4_lin01_gemv_b256f_m8_base.single,
-        .Params = g.Qwen4Lin01GemvB256fM8BaseParams,
-        .fn_name = fusion_gen.qwen4_lin01_gemv_b256f_m8_base_metal_fn,
-        .msl = fusion_gen.qwen4_lin01_gemv_b256f_m8_base_metal_msl,
-        .mode = fusion_gen.qwen4_lin01_gemv_b256f_m8_base_metal_math_mode,
-    } else if (!row_scale and bm == 16) .{
-        .root = g.graph_qwen4_lin01_gemv_b256f_m16_base.single,
-        .Params = g.Qwen4Lin01GemvB256fM16BaseParams,
-        .fn_name = fusion_gen.qwen4_lin01_gemv_b256f_m16_base_metal_fn,
-        .msl = fusion_gen.qwen4_lin01_gemv_b256f_m16_base_metal_msl,
-        .mode = fusion_gen.qwen4_lin01_gemv_b256f_m16_base_metal_math_mode,
-    } else if (row_scale and bm == 1 and use_pair) .{
-        .root = g.graph_qwen4_lin01_gemv_rf_m1_pair.single,
-        .Params = g.Qwen4Lin01GemvRfM1PairParams,
-        .fn_name = fusion_gen.qwen4_lin01_gemv_rf_m1_pair_metal_fn,
-        .msl = fusion_gen.qwen4_lin01_gemv_rf_m1_pair_metal_msl,
-        .mode = fusion_gen.qwen4_lin01_gemv_rf_m1_pair_metal_math_mode,
-    } else if (row_scale and bm == 8 and b_blk == 128) .{
-        .root = g.graph_qwen4_lin01_gemv_rf_m8_b128_base.single,
-        .Params = g.Qwen4Lin01GemvRfM8B128BaseParams,
-        .fn_name = fusion_gen.qwen4_lin01_gemv_rf_m8_b128_base_metal_fn,
-        .msl = fusion_gen.qwen4_lin01_gemv_rf_m8_b128_base_metal_msl,
-        .mode = fusion_gen.qwen4_lin01_gemv_rf_m8_b128_base_metal_math_mode,
+    const spec = comptime if (!row_scale and n_dim == 9856 and k_dim == 2048 and bm == 1) .{
+        .root = g.graph_qwen4_lin01_gemv_qkvi_m1.single,
+        .Params = g.Qwen4Lin01GemvQkviM1Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_qkvi_m1_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_qkvi_m1_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_qkvi_m1_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_qkvi_m1_metal_has_params,
+    } else if (!row_scale and n_dim == 9856 and k_dim == 2048 and bm == 8) .{
+        .root = g.graph_qwen4_lin01_gemv_qkvi_m8.single,
+        .Params = g.Qwen4Lin01GemvQkviM8Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_qkvi_m8_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_qkvi_m8_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_qkvi_m8_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_qkvi_m8_metal_has_params,
+    } else if (!row_scale and n_dim == 9856 and k_dim == 2048 and bm == 16) .{
+        .root = g.graph_qwen4_lin01_gemv_qkvi_m16.single,
+        .Params = g.Qwen4Lin01GemvQkviM16Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_qkvi_m16_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_qkvi_m16_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_qkvi_m16_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_qkvi_m16_metal_has_params,
+    } else if (!row_scale and n_dim == 12288 and k_dim == 2048 and bm == 1) .{
+        .root = g.graph_qwen4_lin01_gemv_qkvz_m1.single,
+        .Params = g.Qwen4Lin01GemvQkvzM1Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_qkvz_m1_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_qkvz_m1_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_qkvz_m1_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_qkvz_m1_metal_has_params,
+    } else if (!row_scale and n_dim == 12288 and k_dim == 2048 and bm == 8) .{
+        .root = g.graph_qwen4_lin01_gemv_qkvz_m8.single,
+        .Params = g.Qwen4Lin01GemvQkvzM8Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_qkvz_m8_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_qkvz_m8_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_qkvz_m8_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_qkvz_m8_metal_has_params,
+    } else if (!row_scale and n_dim == 12288 and k_dim == 2048 and bm == 16) .{
+        .root = g.graph_qwen4_lin01_gemv_qkvz_m16.single,
+        .Params = g.Qwen4Lin01GemvQkvzM16Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_qkvz_m16_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_qkvz_m16_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_qkvz_m16_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_qkvz_m16_metal_has_params,
+    } else if (!row_scale and n_dim == 2048 and k_dim == 4096 and bm == 1) .{
+        .root = g.graph_qwen4_lin01_gemv_oproj_m1.single,
+        .Params = g.Qwen4Lin01GemvOprojM1Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_oproj_m1_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_oproj_m1_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_oproj_m1_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_oproj_m1_metal_has_params,
+    } else if (!row_scale and n_dim == 2048 and k_dim == 4096 and bm == 8) .{
+        .root = g.graph_qwen4_lin01_gemv_oproj_m8.single,
+        .Params = g.Qwen4Lin01GemvOprojM8Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_oproj_m8_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_oproj_m8_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_oproj_m8_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_oproj_m8_metal_has_params,
+    } else if (!row_scale and n_dim == 2048 and k_dim == 4096 and bm == 16) .{
+        .root = g.graph_qwen4_lin01_gemv_oproj_m16.single,
+        .Params = g.Qwen4Lin01GemvOprojM16Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_oproj_m16_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_oproj_m16_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_oproj_m16_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_oproj_m16_metal_has_params,
+    } else if (row_scale and n_dim == 2048 and k_dim == 4096 and bm == 1) .{
+        .root = g.graph_qwen4_lin01_gemv_oproj_rf_m1.single,
+        .Params = g.Qwen4Lin01GemvOprojRfM1Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_oproj_rf_m1_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_oproj_rf_m1_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_oproj_rf_m1_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_oproj_rf_m1_metal_has_params,
+    } else if (row_scale and n_dim == 2048 and k_dim == 4096 and bm == 8) .{
+        .root = g.graph_qwen4_lin01_gemv_oproj_rf_m8.single,
+        .Params = g.Qwen4Lin01GemvOprojRfM8Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_oproj_rf_m8_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_oproj_rf_m8_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_oproj_rf_m8_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_oproj_rf_m8_metal_has_params,
+    } else if (!row_scale and n_dim == 10240 and k_dim == 1024 and bm == 1) .{
+        .root = g.graph_qwen4_lin01_gemv_ple_kv_m1.single,
+        .Params = g.Qwen4Lin01GemvPleKvM1Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_ple_kv_m1_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_ple_kv_m1_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_ple_kv_m1_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_ple_kv_m1_metal_has_params,
+    } else if (!row_scale and n_dim == 10240 and k_dim == 1024 and bm == 8) .{
+        .root = g.graph_qwen4_lin01_gemv_ple_kv_m8.single,
+        .Params = g.Qwen4Lin01GemvPleKvM8Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_ple_kv_m8_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_ple_kv_m8_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_ple_kv_m8_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_ple_kv_m8_metal_has_params,
+    } else if (!row_scale and n_dim == 10240 and k_dim == 1024 and bm == 16) .{
+        .root = g.graph_qwen4_lin01_gemv_ple_kv_m16.single,
+        .Params = g.Qwen4Lin01GemvPleKvM16Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_ple_kv_m16_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_ple_kv_m16_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_ple_kv_m16_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_ple_kv_m16_metal_has_params,
+    } else if (!row_scale and n_dim == 2048 and k_dim == 2048 and bm == 1) .{
+        .root = g.graph_qwen4_lin01_gemv_mtp_fc_m1.single,
+        .Params = g.Qwen4Lin01GemvMtpFcM1Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_mtp_fc_m1_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_mtp_fc_m1_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_mtp_fc_m1_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_mtp_fc_m1_metal_has_params,
+    } else if (!row_scale and n_dim == 2048 and k_dim == 2048 and bm == 2) .{
+        .root = g.graph_qwen4_lin01_gemv_mtp_fc_m2.single,
+        .Params = g.Qwen4Lin01GemvMtpFcM2Params,
+        .fn_name = fusion_gen.qwen4_lin01_gemv_mtp_fc_m2_metal_fn,
+        .msl = fusion_gen.qwen4_lin01_gemv_mtp_fc_m2_metal_msl,
+        .mode = fusion_gen.qwen4_lin01_gemv_mtp_fc_m2_metal_math_mode,
+        .has_params = fusion_gen.qwen4_lin01_gemv_mtp_fc_m2_metal_has_params,
     } else {
-        @compileError("unsupported LIN-01 GEMV served variant");
+        @compileError("unsupported LIN-01 GEMV served shape");
     };
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = spec.fn_name,
@@ -277,14 +419,13 @@ pub fn launchDagLin01Gemv(
         .math_mode = spec.mode,
     });
     const bn: u32 = comptime 4 * @divExact(32, @divExact(b_blk, 16));
-    const tgs_x: u32 = (n_dim + bn - 1) / bn;
-    const params: spec.Params = .{ .n_dim = n_dim, .k_dim = k_dim };
+    const tgs_x: u32 = comptime (n_dim + bn - 1) / bn;
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(x_rot, fusionBufSlot(spec.root, "x_rot"));
     try enc.setTensorReadOnly(wq, fusionBufSlot(spec.root, "wq"));
     try enc.setTensorReadOnly(ws, fusionBufSlot(spec.root, "ws"));
     try enc.setTensor(y, fusionBufSlot(spec.root, "y"));
-    try enc.setValue(spec.Params, &params, fusionParamsSlot(spec.root));
+    try bindParamsIfRequired(spec.root, spec.has_params, spec.Params, enc, .{ .qs__empty = 0 });
     try enc.dispatchThreadgroups(.{ tgs_x, 1, 1 }, .{ 128, 1, 1 });
 }
 
@@ -312,6 +453,7 @@ pub fn launchDagMoe06(
     try enc.setTensorReadOnly(ws_gu, fusionBufSlot(root, "ws_gu"));
     try enc.setTensorReadOnly(inds, fusionBufSlot(root, "inds"));
     try enc.setTensor(y1, fusionBufSlot(root, "y1"));
+    try bindParamsIfRequired(root, fusion_gen.qwen4_moe06_stage1_b256_n1024_k2048_tk8_metal_has_params, g.Qwen4Moe06Stage1B256Params, enc, .{ .qs__empty = 0 });
     try enc.dispatchThreadgroups(.{ 128, total_pairs, 1 }, .{ 256, 1, 1 });
 }
 
@@ -350,6 +492,7 @@ pub fn launchDagMoe15(
         try enc.setTensorReadOnly(num_active, fusionBufSlot(root, "num_active"));
         try enc.setTensorReadOnly(sorted_pair, fusionBufSlot(root, "sorted_pair"));
         try enc.setTensor(y, fusionBufSlot(root, "y"));
+        try bindParamsIfRequired(root, fusion_gen.qwen4_moe15_h4l_s1_n1024_k2048_metal_has_params, g.Qwen4Moe15H4lS1Params, enc, .{ .qs__empty = 0 });
         try enc.dispatchThreadgroups(.{ 1, 64, max_u }, .{ 32, 8, 1 });
     } else {
         const root = g.graph_qwen4_moe15_h4l_s2_n2048_k512_r2.single;
@@ -369,6 +512,7 @@ pub fn launchDagMoe15(
         try enc.setTensorReadOnly(sorted_pair, fusionBufSlot(root, "sorted_pair"));
         try enc.setTensorReadOnly(scores, fusionBufSlot(root, "scores"));
         try enc.setTensor(y, fusionBufSlot(root, "y"));
+        try bindParamsIfRequired(root, fusion_gen.qwen4_moe15_h4l_s2_n2048_k512_r2_metal_has_params, g.Qwen4Moe15H4lS2Params, enc, .{ .qs__empty = 0 });
         try enc.dispatchThreadgroups(.{ 1, 64, max_u }, .{ 32, 8, 1 });
     }
 }

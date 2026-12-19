@@ -116,15 +116,26 @@ pub fn Rows(comptime Runner: type) type {
         }
 
         // ── 2. LIN-01: rotateH8X + gemvH8PreRotated (served FAST=4) ──────────
+        pub const Lin01Part = enum { all, rotate, gemv };
+
         pub fn runLin01(allocator: std.mem.Allocator) !void {
-            try Runner.beginRow("LIN-01");
+            try runLin01Part(allocator, .all);
+        }
+
+        pub fn runLin01Part(allocator: std.mem.Allocator, comptime part: Lin01Part) !void {
+            if (comptime part == .all) {
+                try Runner.beginRow("LIN-01");
+            } else {
+                try Runner.beginRowSlice(if (part == .rotate) "LIN-01-rot" else "LIN-01-gemv");
+            }
             var qctx = try qs.Context.init(allocator);
             defer qctx.deinit();
 
             var seed_idx: u64 = 0;
 
             // Part A: rotateH8X at served K in {1024, 2048, 4096}, M in {1, 8, 16}
-            inline for (.{
+            if (comptime part != .gemv) {
+                inline for (.{
                 .{ .k = @as(i32, 1024), .m = @as(i32, 1), .otag = "rotate_M1_K1024" },
                 .{ .k = @as(i32, 1024), .m = @as(i32, 8), .otag = "rotate_M8_K1024" },
                 .{ .k = @as(i32, 1024), .m = @as(i32, 16), .otag = "rotate_M16_K1024" },
@@ -179,9 +190,11 @@ pub fn Rows(comptime Runner: type) type {
                     }
                 }
             }
+            }
 
             // Part B: gemvH8PreRotated at all served Qwen4 shapes under FAST=4
-            inline for (.{
+            if (comptime part != .rotate) {
+                inline for (.{
                 .{ .tag = "qkvi_b256f", .otag = "qkvi_b256f_M1", .m = @as(i32, 1), .n = @as(i32, 9856), .k = @as(i32, 2048), .row_scale = false },
                 .{ .tag = "qkvi_b256f", .otag = "qkvi_b256f_M8", .m = @as(i32, 8), .n = @as(i32, 9856), .k = @as(i32, 2048), .row_scale = false },
                 .{ .tag = "qkvi_b256f", .otag = "qkvi_b256f_M16", .m = @as(i32, 16), .n = @as(i32, 9856), .k = @as(i32, 2048), .row_scale = false },
@@ -235,7 +248,7 @@ pub fn Rows(comptime Runner: type) type {
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
                             if (comptime owner == .fused_dag) {
-                                try pr3a.launchDagLin01Gemv(@intCast(gs.m), @intCast(gs.k), gs.row_scale, p.q.dev, &p.q.pipelines, e, p.xr, p.wq, p.ws, p.ob.tensor, @intCast(p.n));
+                                try pr3a.launchDagLin01Gemv(@intCast(gs.m), @intCast(gs.n), @intCast(gs.k), gs.row_scale, p.q.dev, &p.q.pipelines, e, p.xr, p.wq, p.ws, p.ob.tensor);
                             } else {
                                 try ctl.launchGemvH8PreRotatedServed(p.alloc, p.q.dev, &p.q.pipelines, e, p.xr, p.wq, p.ws, p.ob.tensor, p.m, p.n, p.k, p.nsg, p.row_scale);
                             }
@@ -254,7 +267,12 @@ pub fn Rows(comptime Runner: type) type {
                     }
                 }
             }
-            try Runner.endRow("LIN-01");
+            }
+            if (comptime part == .all) {
+                try Runner.endRow("LIN-01");
+            } else {
+                try Runner.endRowSlice();
+            }
         }
 
         // ── 3. LIN-03: gemvW8a16B256PreRotated (NAX MPP) ─────────────────────

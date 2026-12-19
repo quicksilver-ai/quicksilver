@@ -759,6 +759,7 @@ pub const graph_map_hint8_to_bf16: tree.Graph = .{
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
+            .minimal_metal_attrs = false,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -901,6 +902,7 @@ pub const graph_smoke_map_identity: tree.Graph = .{
             },
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
+            .minimal_metal_attrs = false,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -942,6 +944,7 @@ pub const graph_smoke_map_scaled: tree.Graph = .{
             .contract = graph_smoke_map_identity.single.map.contract,
             .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
             .smem_bytes = 0,
+            .minimal_metal_attrs = false,
             .cpu_ref = refMapCore,
             .impls = ALL_BACKENDS,
             .slots = .{
@@ -1736,6 +1739,7 @@ pub const graph_nax_gemm_i8_b256f_splitk2: tree.Graph = .{
                 .contract = graph_smoke_map_identity.single.map.contract,
                 .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
                 .smem_bytes = 0,
+                .minimal_metal_attrs = false,
                 .cpu_ref = refMapCore,
                 .impls = ALL_BACKENDS,
                 .slots = .{
@@ -2166,6 +2170,7 @@ fn makePr3aMapGraph(
                 },
                 .operand_constraints = PR3A_OP_CONSTRAINTS,
                 .smem_bytes = 0,
+                .minimal_metal_attrs = true,
                 .cpu_ref = refMapCore,
                 .impls = METAL_ONLY_BACKEND,
                 .slots = .{ .in = loader, .store = store },
@@ -2179,10 +2184,6 @@ fn makePr3aMapGraph(
 }
 
 const PR3A_NO_SCALARS = [_]c.OperandDecl{};
-const PR3A_NK_SCALARS = [_]c.OperandDecl{
-    .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
-    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
-};
 
 // LIN-01 Part A: rotateH8X (K in {1024, 2048, 4096})
 const LIN01_ROT_IN_OPS = [_]c.OperandDecl{
@@ -2200,7 +2201,7 @@ pub const graph_qwen4_lin01_rotate_k1024 = makePr3aMapGraph("qwen4_lin01_rotate_
 pub const graph_qwen4_lin01_rotate_k2048 = makePr3aMapGraph("qwen4_lin01_rotate_k2048", "Hint8RotateCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NO_SCALARS, &node_lin01_rot_k2048_loader, &node_lin01_rot_store, 2, 2);
 pub const graph_qwen4_lin01_rotate_k4096 = makePr3aMapGraph("qwen4_lin01_rotate_k4096", "Hint8RotateCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NO_SCALARS, &node_lin01_rot_k4096_loader, &node_lin01_rot_store, 2, 2);
 
-// LIN-01 Part B: gemvH8PreRotated served FAST=4 variants
+// LIN-01 Part B: gemvH8PreRotated served FAST=4 variants (comptime N/K, zero scalars)
 const LIN01_GEMV_IN_OPS = [_]c.OperandDecl{
     .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
     .{ .name = "wq", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .element } }, .required = true },
@@ -2209,22 +2210,29 @@ const LIN01_GEMV_IN_OPS = [_]c.OperandDecl{
 const LIN01_GEMV_OUT_OPS = [_]c.OperandDecl{
     .{ .name = "y", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
 };
-const node_lin01_b256f_m1_pair_loader = pr3aHookNode("lin01_b256f_m1_pair_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvB256fM1PairLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
-const node_lin01_b256f_m1_base_loader = pr3aHookNode("lin01_b256f_m1_base_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvB256fM1BaseLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
-const node_lin01_b256f_m2_base_loader = pr3aHookNode("lin01_b256f_m2_base_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvB256fM2BaseLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
-const node_lin01_b256f_m8_base_loader = pr3aHookNode("lin01_b256f_m8_base_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvB256fM8BaseLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
-const node_lin01_b256f_m16_base_loader = pr3aHookNode("lin01_b256f_m16_base_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvB256fM16BaseLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
-const node_lin01_rf_m1_pair_loader = pr3aHookNode("lin01_rf_m1_pair_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvRfM1PairLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
-const node_lin01_rf_m8_b128_base_loader = pr3aHookNode("lin01_rf_m8_b128_base_loader", .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, "Hint8GemvRfM8B128BaseLoader", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
 const node_lin01_gemv_store = pr3aHookNode("lin01_gemv_store", .hook_epilogue, 1, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_OUT_OPS, "Hint8GemvStore", "fusion/pr3a_hint8_gemv_core.qkh.hpp");
 
-pub const graph_qwen4_lin01_gemv_b256f_m1_pair = makePr3aMapGraph("qwen4_lin01_gemv_b256f_m1_pair", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_b256f_m1_pair_loader, &node_lin01_gemv_store, 4, 2);
-pub const graph_qwen4_lin01_gemv_b256f_m1_base = makePr3aMapGraph("qwen4_lin01_gemv_b256f_m1_base", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_b256f_m1_base_loader, &node_lin01_gemv_store, 4, 2);
-pub const graph_qwen4_lin01_gemv_b256f_m2_base = makePr3aMapGraph("qwen4_lin01_gemv_b256f_m2_base", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_b256f_m2_base_loader, &node_lin01_gemv_store, 4, 2);
-pub const graph_qwen4_lin01_gemv_b256f_m8_base = makePr3aMapGraph("qwen4_lin01_gemv_b256f_m8_base", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_b256f_m8_base_loader, &node_lin01_gemv_store, 4, 2);
-pub const graph_qwen4_lin01_gemv_b256f_m16_base = makePr3aMapGraph("qwen4_lin01_gemv_b256f_m16_base", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_b256f_m16_base_loader, &node_lin01_gemv_store, 4, 2);
-pub const graph_qwen4_lin01_gemv_rf_m1_pair = makePr3aMapGraph("qwen4_lin01_gemv_rf_m1_pair", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_rf_m1_pair_loader, &node_lin01_gemv_store, 4, 2);
-pub const graph_qwen4_lin01_gemv_rf_m8_b128_base = makePr3aMapGraph("qwen4_lin01_gemv_rf_m8_b128_base", "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NK_SCALARS, &node_lin01_rf_m8_b128_base_loader, &node_lin01_gemv_store, 4, 2);
+fn makeLin01GemvGraph(comptime id: []const u8, comptime loader_id: []const u8, comptime loader_sym: []const u8) tree.Graph {
+    const loader = pr3aHookNode(loader_id, .source_loader, 0, .{ .in = VT_BF16, .out = VT_BF16 }, &LIN01_GEMV_IN_OPS, loader_sym, "fusion/pr3a_hint8_gemv_core.qkh.hpp");
+    return makePr3aMapGraph(id, "Hint8GemvCore", "fusion/pr3a_hint8_gemv_core.qkh.hpp", &PR3A_NO_SCALARS, &loader, &node_lin01_gemv_store, 4, 2);
+}
+
+pub const graph_qwen4_lin01_gemv_qkvi_m1 = makeLin01GemvGraph("qwen4_lin01_gemv_qkvi_m1", "lin01_qkvi_m1_loader", "Hint8GemvQkviM1PairLoader");
+pub const graph_qwen4_lin01_gemv_qkvi_m8 = makeLin01GemvGraph("qwen4_lin01_gemv_qkvi_m8", "lin01_qkvi_m8_loader", "Hint8GemvQkviM8BaseLoader");
+pub const graph_qwen4_lin01_gemv_qkvi_m16 = makeLin01GemvGraph("qwen4_lin01_gemv_qkvi_m16", "lin01_qkvi_m16_loader", "Hint8GemvQkviM16BaseLoader");
+pub const graph_qwen4_lin01_gemv_qkvz_m1 = makeLin01GemvGraph("qwen4_lin01_gemv_qkvz_m1", "lin01_qkvz_m1_loader", "Hint8GemvQkvzM1PairLoader");
+pub const graph_qwen4_lin01_gemv_qkvz_m8 = makeLin01GemvGraph("qwen4_lin01_gemv_qkvz_m8", "lin01_qkvz_m8_loader", "Hint8GemvQkvzM8BaseLoader");
+pub const graph_qwen4_lin01_gemv_qkvz_m16 = makeLin01GemvGraph("qwen4_lin01_gemv_qkvz_m16", "lin01_qkvz_m16_loader", "Hint8GemvQkvzM16BaseLoader");
+pub const graph_qwen4_lin01_gemv_oproj_m1 = makeLin01GemvGraph("qwen4_lin01_gemv_oproj_m1", "lin01_oproj_m1_loader", "Hint8GemvOprojM1PairLoader");
+pub const graph_qwen4_lin01_gemv_oproj_m8 = makeLin01GemvGraph("qwen4_lin01_gemv_oproj_m8", "lin01_oproj_m8_loader", "Hint8GemvOprojM8BaseLoader");
+pub const graph_qwen4_lin01_gemv_oproj_m16 = makeLin01GemvGraph("qwen4_lin01_gemv_oproj_m16", "lin01_oproj_m16_loader", "Hint8GemvOprojM16BaseLoader");
+pub const graph_qwen4_lin01_gemv_oproj_rf_m1 = makeLin01GemvGraph("qwen4_lin01_gemv_oproj_rf_m1", "lin01_oproj_rf_m1_loader", "Hint8GemvOprojRfM1PairLoader");
+pub const graph_qwen4_lin01_gemv_oproj_rf_m8 = makeLin01GemvGraph("qwen4_lin01_gemv_oproj_rf_m8", "lin01_oproj_rf_m8_loader", "Hint8GemvOprojRfM8B128Loader");
+pub const graph_qwen4_lin01_gemv_ple_kv_m1 = makeLin01GemvGraph("qwen4_lin01_gemv_ple_kv_m1", "lin01_ple_kv_m1_loader", "Hint8GemvPleKvM1BaseLoader");
+pub const graph_qwen4_lin01_gemv_ple_kv_m8 = makeLin01GemvGraph("qwen4_lin01_gemv_ple_kv_m8", "lin01_ple_kv_m8_loader", "Hint8GemvPleKvM8BaseLoader");
+pub const graph_qwen4_lin01_gemv_ple_kv_m16 = makeLin01GemvGraph("qwen4_lin01_gemv_ple_kv_m16", "lin01_ple_kv_m16_loader", "Hint8GemvPleKvM16BaseLoader");
+pub const graph_qwen4_lin01_gemv_mtp_fc_m1 = makeLin01GemvGraph("qwen4_lin01_gemv_mtp_fc_m1", "lin01_mtp_fc_m1_loader", "Hint8GemvMtpFcM1PairLoader");
+pub const graph_qwen4_lin01_gemv_mtp_fc_m2 = makeLin01GemvGraph("qwen4_lin01_gemv_mtp_fc_m2", "lin01_mtp_fc_m2_loader", "Hint8GemvMtpFcM2BaseLoader");
 
 // MOE-06: moeGemvStage1B256 (NSG=8, ROWS_SG=1, N=1024, K=2048, TOPK=8)
 const MOE06_IN_OPS = [_]c.OperandDecl{
@@ -3304,6 +3312,7 @@ fn makePr2MapGraph(
                 .contract = pr2MapCoreContract(core_sym, core_hdr, core_tp, core_ops),
                 .operand_constraints = PR2_OPERAND_CONSTRAINTS,
                 .smem_bytes = smem_bytes,
+                .minimal_metal_attrs = false,
                 .cpu_ref = refMapCore,
                 .impls = METAL_ONLY_BACKEND,
                 .slots = .{ .in = loader, .store = store },
@@ -3608,13 +3617,22 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_qwen4_lin01_rotate_k1024, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_lin01_rotate_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_lin01_rotate_k4096, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_b256f_m1_pair, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_b256f_m1_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_b256f_m2_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_b256f_m8_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_b256f_m16_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_rf_m1_pair, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_rf_m8_b128_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_qkvi_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_qkvi_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_qkvi_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_qkvz_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_qkvz_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_qkvz_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_oproj_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_oproj_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_oproj_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_oproj_rf_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_oproj_rf_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_ple_kv_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_ple_kv_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_ple_kv_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_mtp_fc_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_mtp_fc_m2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe15_h4l_s1_n1024_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe15_h4l_s2_n2048_k512_r2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
@@ -3686,13 +3704,22 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_qwen4_lin01_rotate_k1024, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_lin01_rotate_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_lin01_rotate_k4096, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_b256f_m1_pair, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_b256f_m1_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_b256f_m2_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_b256f_m8_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_b256f_m16_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_rf_m1_pair, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    .{ .graph = graph_qwen4_lin01_gemv_rf_m8_b128_base, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_qkvi_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_qkvi_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_qkvi_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_qkvz_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_qkvz_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_qkvz_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_oproj_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_oproj_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_oproj_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_oproj_rf_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_oproj_rf_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_ple_kv_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_ple_kv_m8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_ple_kv_m16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_mtp_fc_m1, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_qwen4_lin01_gemv_mtp_fc_m2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe15_h4l_s1_n1024_k2048, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_qwen4_moe15_h4l_s2_n2048_k512_r2, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
@@ -3796,13 +3823,22 @@ pub const Qwen4Smp07F32W8M1Params = params.HostParamsType(graph_qwen4_smp07_f32_
 pub const Qwen4Lin01RotateK1024Params = params.HostParamsType(graph_qwen4_lin01_rotate_k1024.single);
 pub const Qwen4Lin01RotateK2048Params = params.HostParamsType(graph_qwen4_lin01_rotate_k2048.single);
 pub const Qwen4Lin01RotateK4096Params = params.HostParamsType(graph_qwen4_lin01_rotate_k4096.single);
-pub const Qwen4Lin01GemvB256fM1PairParams = params.HostParamsType(graph_qwen4_lin01_gemv_b256f_m1_pair.single);
-pub const Qwen4Lin01GemvB256fM1BaseParams = params.HostParamsType(graph_qwen4_lin01_gemv_b256f_m1_base.single);
-pub const Qwen4Lin01GemvB256fM2BaseParams = params.HostParamsType(graph_qwen4_lin01_gemv_b256f_m2_base.single);
-pub const Qwen4Lin01GemvB256fM8BaseParams = params.HostParamsType(graph_qwen4_lin01_gemv_b256f_m8_base.single);
-pub const Qwen4Lin01GemvB256fM16BaseParams = params.HostParamsType(graph_qwen4_lin01_gemv_b256f_m16_base.single);
-pub const Qwen4Lin01GemvRfM1PairParams = params.HostParamsType(graph_qwen4_lin01_gemv_rf_m1_pair.single);
-pub const Qwen4Lin01GemvRfM8B128BaseParams = params.HostParamsType(graph_qwen4_lin01_gemv_rf_m8_b128_base.single);
+pub const Qwen4Lin01GemvQkviM1Params = params.HostParamsType(graph_qwen4_lin01_gemv_qkvi_m1.single);
+pub const Qwen4Lin01GemvQkviM8Params = params.HostParamsType(graph_qwen4_lin01_gemv_qkvi_m8.single);
+pub const Qwen4Lin01GemvQkviM16Params = params.HostParamsType(graph_qwen4_lin01_gemv_qkvi_m16.single);
+pub const Qwen4Lin01GemvQkvzM1Params = params.HostParamsType(graph_qwen4_lin01_gemv_qkvz_m1.single);
+pub const Qwen4Lin01GemvQkvzM8Params = params.HostParamsType(graph_qwen4_lin01_gemv_qkvz_m8.single);
+pub const Qwen4Lin01GemvQkvzM16Params = params.HostParamsType(graph_qwen4_lin01_gemv_qkvz_m16.single);
+pub const Qwen4Lin01GemvOprojM1Params = params.HostParamsType(graph_qwen4_lin01_gemv_oproj_m1.single);
+pub const Qwen4Lin01GemvOprojM8Params = params.HostParamsType(graph_qwen4_lin01_gemv_oproj_m8.single);
+pub const Qwen4Lin01GemvOprojM16Params = params.HostParamsType(graph_qwen4_lin01_gemv_oproj_m16.single);
+pub const Qwen4Lin01GemvOprojRfM1Params = params.HostParamsType(graph_qwen4_lin01_gemv_oproj_rf_m1.single);
+pub const Qwen4Lin01GemvOprojRfM8Params = params.HostParamsType(graph_qwen4_lin01_gemv_oproj_rf_m8.single);
+pub const Qwen4Lin01GemvPleKvM1Params = params.HostParamsType(graph_qwen4_lin01_gemv_ple_kv_m1.single);
+pub const Qwen4Lin01GemvPleKvM8Params = params.HostParamsType(graph_qwen4_lin01_gemv_ple_kv_m8.single);
+pub const Qwen4Lin01GemvPleKvM16Params = params.HostParamsType(graph_qwen4_lin01_gemv_ple_kv_m16.single);
+pub const Qwen4Lin01GemvMtpFcM1Params = params.HostParamsType(graph_qwen4_lin01_gemv_mtp_fc_m1.single);
+pub const Qwen4Lin01GemvMtpFcM2Params = params.HostParamsType(graph_qwen4_lin01_gemv_mtp_fc_m2.single);
 pub const Qwen4Moe06Stage1B256Params = params.HostParamsType(graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8.single);
 pub const Qwen4Moe15H4lS1Params = params.HostParamsType(graph_qwen4_moe15_h4l_s1_n1024_k2048.single);
 pub const Qwen4Moe15H4lS2Params = params.HostParamsType(graph_qwen4_moe15_h4l_s2_n2048_k512_r2.single);

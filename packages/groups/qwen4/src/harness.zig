@@ -232,6 +232,10 @@ fn verifyRowKeysWithLog(id: []const u8, ran_keys: []const []const u8, norm_only:
 
 var global_row_keys: RowKeyTracker = .{};
 
+pub fn isRowKeyTrackingActive() bool {
+    return global_row_keys.active_row != null;
+}
+
 pub fn beginRowKeys(id: []const u8) void {
     global_row_keys.begin(id);
 }

@@ -147,7 +147,7 @@ struct Hint4lMoeS1Core {
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_ATTRS
+        QS_METAL_NAX_ATTRS
     ) {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::in_t Loader;
@@ -164,7 +164,7 @@ struct Hint4lMoeS1Core {
         const uint p_lo = b.qs__op_exp_off[u];
         const uint p_hi = b.qs__op_exp_off[u + 1u];
 
-        const int n0 = int(QS_BLOCK_IDX_Y() * 8u + QS_THREAD_IDX_Y()) * 2;
+        const int n0 = int(QS_BLOCK_IDX_Y() * 8u + QS_HW_WARP_ID()) * 2;
         if (n0 >= N) return;
 
         const device bfloat* X_ROT = reinterpret_cast<const device bfloat*>(b.qs__op_x_rot);
@@ -468,7 +468,7 @@ struct Hint4lMoeS2Reuse2Core {
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
-        QS_METAL_ATTRS
+        QS_METAL_NAX_ATTRS
     ) {
 #if defined(__METAL_VERSION__)
         typedef typename Binding::in_t Loader;
@@ -484,7 +484,7 @@ struct Hint4lMoeS2Reuse2Core {
         const uint p_lo = b.qs__op_exp_off[u];
         const uint p_hi = b.qs__op_exp_off[u + 1u];
 
-        const int n0_base = int(QS_BLOCK_IDX_Y() * 8u + QS_THREAD_IDX_Y()) * (2 * S2_ITERS);
+        const int n0_base = int(QS_BLOCK_IDX_Y() * 8u + QS_HW_WARP_ID()) * (2 * S2_ITERS);
         if (n0_base >= N) return;
 
         const device bfloat* X_ROT = reinterpret_cast<const device bfloat*>(b.qs__op_x_rot);

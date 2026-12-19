@@ -30,6 +30,17 @@ const BenchRunner = struct {
         try mb.done();
     }
 
+    pub fn beginRowSlice(label: []const u8) !void {
+        try ctl.ensureProvenanceVerifiedOnce();
+        if (!mb.init()) return error.SkipZigTest;
+        h.printPinsOnce("bench");
+        std.debug.print("qwen4_fus_bench {s}: start ({s})\n", .{ label, mb.method });
+    }
+
+    pub fn endRowSlice() !void {
+        try mb.done();
+    }
+
     pub fn runPair(
         key: []const u8,
         dtype: []const u8,
@@ -62,7 +73,7 @@ const BenchRunner = struct {
         comptime run_cand: fn (@TypeOf(ctx)) anyerror!void,
         comptime check_last: fn (@TypeOf(ctx)) h.BitCmp,
     ) !void {
-        try h.recordRowKey(key);
+        if (h.isRowKeyTrackingActive()) try h.recordRowKey(key);
         var pipes_buf: [mb.pipeinfo.max_pipes]mb.pipeinfo.Pipe = undefined;
         const pipes = try mb.pipeinfo.captureSubmit(ctx, run_ctrl, &pipes_buf);
         for (pipes, 0..) |p, pi| {
@@ -133,6 +144,14 @@ test "qwen4_fus: EPI-01 attnGateMulRot" {
 
 test "qwen4_fus: LIN-01 rotateH8X+gemvH8PreRotated" {
     try R.runLin01(std.testing.allocator);
+}
+
+test "qwen4_fus: LIN-01-rot rotateH8X" {
+    try R.runLin01Part(std.testing.allocator, .rotate);
+}
+
+test "qwen4_fus: LIN-01-gemv gemvH8PreRotated" {
+    try R.runLin01Part(std.testing.allocator, .gemv);
 }
 
 test "qwen4_fus: LIN-02 gemmI8NarrowB256F" {

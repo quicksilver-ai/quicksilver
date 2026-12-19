@@ -88,6 +88,7 @@ pub const MapCore = struct {
     contract: c.NodeContract,
     operand_constraints: c.OperandConstraints,
     smem_bytes: u32,
+    minimal_metal_attrs: bool,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
     slots: MapSlots,
