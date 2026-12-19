@@ -7216,3 +7216,464 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         }
     }
 }
+
+fn packAffineBitsHost(allocator: std.mem.Allocator, qvals: []const u32, rows: usize, k_dim: usize, bits: u32) ![]u32 {
+    const words_per_row = (k_dim * @as(usize, bits)) / 32;
+    const out = try allocator.alloc(u32, rows * words_per_row);
+    @memset(out, 0);
+    const mask: u32 = (@as(u32, 1) << @intCast(bits)) - 1;
+    for (0..rows) |r| {
+        const row_out = out[r * words_per_row ..][0..words_per_row];
+        for (0..k_dim) |k| {
+            const q = qvals[r * k_dim + k] & mask;
+            const bit_pos = k * @as(usize, bits);
+            const word_idx = bit_pos >> 5;
+            const bit_off: u5 = @intCast(bit_pos & 31);
+            row_out[word_idx] |= (q << bit_off);
+            if (@as(u32, bit_off) + bits > 32) {
+                const hi_shift: u5 = @intCast(32 - @as(u32, bit_off));
+                row_out[word_idx + 1] |= (q >> hi_shift);
+            }
+        }
+    }
+    return out;
+}
+
+test "gpu: issue579 bug1 mlx_gather_mm & mlx_gather_qmm broadcast lhs rows for M>1 topk>1" {
+    const m_api = qs.mlx;
+    const s = m_api.mlx_default_gpu_stream_new();
+    const T: usize = 4;
+    const TOPK: usize = 4;
+    const E: usize = 6;
+    const K: usize = 64;
+    const N: usize = 16;
+
+    var x_bf: [T * K]u16 = undefined;
+    for (0..T) |t| {
+        for (0..K) |k| {
+            const v: f32 = @as(f32, @floatFromInt(t + 1)) * 0.5 + @as(f32, @floatFromInt(k % 8)) * 0.05;
+            x_bf[t * K + k] = qs.f32ToBf16(v);
+        }
+    }
+    var w_bf: [E * K * N]u16 = undefined;
+    for (0..E) |e| {
+        for (0..K) |k| {
+            for (0..N) |n| {
+                const v: f32 = @as(f32, @floatFromInt(e + 1)) * 0.1 - @as(f32, @floatFromInt((k + n) % 5)) * 0.03;
+                w_bf[(e * K + k) * N + n] = qs.f32ToBf16(v);
+            }
+        }
+    }
+    var rhs_ids: [T * TOPK]u32 = undefined;
+    for (0..T) |t| {
+        for (0..TOPK) |j| {
+            rhs_ids[t * TOPK + j] = @intCast((t * 3 + j) % E);
+        }
+    }
+
+    const x_sh = [_]c_int{ T, 1, 1, K };
+    const w_sh = [_]c_int{ E, K, N };
+    const r_sh = [_]c_int{ T, TOPK };
+    const ax = m_api.mlx_array_new_data(@ptrCast(&x_bf), &x_sh, 4, .bfloat16);
+    defer _ = m_api.mlx_array_free(ax);
+    const aw = m_api.mlx_array_new_data(@ptrCast(&w_bf), &w_sh, 3, .bfloat16);
+    defer _ = m_api.mlx_array_free(aw);
+    const arhs = m_api.mlx_array_new_data(@ptrCast(&rhs_ids), &r_sh, 2, .uint32);
+    defer _ = m_api.mlx_array_free(arhs);
+    const empty = m_api.mlx_array_new();
+    defer _ = m_api.mlx_array_free(empty);
+
+    var aout = m_api.mlx_array_new();
+    defer _ = m_api.mlx_array_free(aout);
+    try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_gather_mm(&aout, ax, aw, empty, arhs, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_array_eval(aout));
+    const got_mm = m_api.mlx_array_data_bfloat16(aout).?[0 .. T * TOPK * N];
+
+    for (0..T) |t| {
+        for (0..TOPK) |j| {
+            const e = rhs_ids[t * TOPK + j];
+            for (0..N) |n| {
+                var acc: f32 = 0;
+                for (0..K) |k| {
+                    acc += qs.bf16ToF32(x_bf[t * K + k]) * qs.bf16ToF32(w_bf[(e * K + k) * N + n]);
+                }
+                const got = qs.bf16ToF32(got_mm[(t * TOPK + j) * N + n]);
+                const tol = @max(@as(f32, 0.05), @abs(acc) * 0.02);
+                try std.testing.expect(@abs(got - acc) <= tol);
+            }
+        }
+    }
+
+    // Same check on mlx_gather_qmm (4-bit G64 affine)
+    var qvals: [E * N * K]u32 = undefined;
+    var sc_bf: [E * N]u16 = undefined;
+    var bi_bf: [E * N]u16 = undefined;
+    for (0..E) |e| {
+        for (0..N) |n| {
+            sc_bf[e * N + n] = qs.f32ToBf16(0.05 + @as(f32, @floatFromInt(e)) * 0.01);
+            bi_bf[e * N + n] = qs.f32ToBf16(-0.2 + @as(f32, @floatFromInt(n % 4)) * 0.05);
+            for (0..K) |k| qvals[(e * N + n) * K + k] = @intCast((e * 5 + n * 3 + k) & 15);
+        }
+    }
+    const wq = try packAffineBitsHost(std.testing.allocator, &qvals, E * N, K, 4);
+    defer std.testing.allocator.free(wq);
+    const wq_sh = [_]c_int{ E, N, K / 8 };
+    const sb_sh = [_]c_int{ E, N, 1 };
+    const awq = m_api.mlx_array_new_data(@ptrCast(wq.ptr), &wq_sh, 3, .uint32);
+    defer _ = m_api.mlx_array_free(awq);
+    const asc = m_api.mlx_array_new_data(@ptrCast(&sc_bf), &sb_sh, 3, .bfloat16);
+    defer _ = m_api.mlx_array_free(asc);
+    const abi = m_api.mlx_array_new_data(@ptrCast(&bi_bf), &sb_sh, 3, .bfloat16);
+    defer _ = m_api.mlx_array_free(abi);
+    var qout = m_api.mlx_array_new();
+    defer _ = m_api.mlx_array_free(qout);
+    try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_gather_qmm(
+        &qout,
+        ax,
+        awq,
+        asc,
+        abi,
+        empty,
+        arhs,
+        true,
+        m_api.mlx_optional_int.some(64),
+        m_api.mlx_optional_int.some(4),
+        "affine",
+        empty,
+        false,
+        s,
+    ));
+    try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_array_eval(qout));
+    const got_qmm = m_api.mlx_array_data_bfloat16(qout).?[0 .. T * TOPK * N];
+    for (0..T) |t| {
+        for (0..TOPK) |j| {
+            const e = rhs_ids[t * TOPK + j];
+            for (0..N) |n| {
+                var acc: f32 = 0;
+                const sc_v = qs.bf16ToF32(sc_bf[e * N + n]);
+                const bi_v = qs.bf16ToF32(bi_bf[e * N + n]);
+                for (0..K) |k| {
+                    const wv = @as(f32, @floatFromInt(qvals[(e * N + n) * K + k])) * sc_v + bi_v;
+                    acc += qs.bf16ToF32(x_bf[t * K + k]) * wv;
+                }
+                const got = qs.bf16ToF32(got_qmm[(t * TOPK + j) * N + n]);
+                const tol = @max(@as(f32, 0.05), @abs(acc) * 0.02);
+                try std.testing.expect(@abs(got - acc) <= tol);
+            }
+        }
+    }
+}
+
+test "gpu: issue579 bug2 3/5/6-bit affine QMM, dequantize, gather_qmm & K-mismatch refusal" {
+    const m_api = qs.mlx;
+    const s = m_api.mlx_default_gpu_stream_new();
+    const M: usize = 3;
+    const N: usize = 16;
+    const K: usize = 64;
+    const GS: c_int = 64;
+
+    var x_bf: [M * K]u16 = undefined;
+    for (0..M) |m| {
+        for (0..K) |k| {
+            x_bf[m * K + k] = qs.f32ToBf16(@as(f32, @floatFromInt(m + 1)) * 0.25 - @as(f32, @floatFromInt(k % 7)) * 0.06);
+        }
+    }
+    const x_sh = [_]c_int{ M, K };
+    const ax = m_api.mlx_array_new_data(@ptrCast(&x_bf), &x_sh, 2, .bfloat16);
+    defer _ = m_api.mlx_array_free(ax);
+
+    const x_bad_sh = [_]c_int{ M, 32 };
+    const ax_bad = m_api.mlx_array_new_data(@ptrCast(&x_bf), &x_bad_sh, 2, .bfloat16);
+    defer _ = m_api.mlx_array_free(ax_bad);
+
+    const empty = m_api.mlx_array_new();
+    defer _ = m_api.mlx_array_free(empty);
+
+    for ([_]u32{ 3, 5, 6 }) |bits| {
+        const mask: u32 = (@as(u32, 1) << @intCast(bits)) - 1;
+        var qvals: [N * K]u32 = undefined;
+        var sc_bf: [N]u16 = undefined;
+        var bi_bf: [N]u16 = undefined;
+        for (0..N) |n| {
+            sc_bf[n] = qs.f32ToBf16(0.03 + @as(f32, @floatFromInt(n % 5)) * 0.01);
+            bi_bf[n] = qs.f32ToBf16(-0.15 + @as(f32, @floatFromInt(n % 3)) * 0.07);
+            for (0..K) |k| qvals[n * K + k] = @intCast((n * 7 + k * 5 + 3) & mask);
+        }
+        const wq = try packAffineBitsHost(std.testing.allocator, &qvals, N, K, bits);
+        defer std.testing.allocator.free(wq);
+        const w_cols: c_int = @intCast((K * @as(usize, bits)) / 32);
+        const w_sh = [_]c_int{ N, w_cols };
+        const sb_sh = [_]c_int{ N, 1 };
+        const aw = m_api.mlx_array_new_data(@ptrCast(wq.ptr), &w_sh, 2, .uint32);
+        defer _ = m_api.mlx_array_free(aw);
+        const asc = m_api.mlx_array_new_data(@ptrCast(&sc_bf), &sb_sh, 2, .bfloat16);
+        defer _ = m_api.mlx_array_free(asc);
+        const abi = m_api.mlx_array_new_data(@ptrCast(&bi_bf), &sb_sh, 2, .bfloat16);
+        defer _ = m_api.mlx_array_free(abi);
+
+        // 1. K-mismatch must fail closed (-1), never silently read OOB.
+        var bad_out = m_api.mlx_array_new();
+        defer _ = m_api.mlx_array_free(bad_out);
+        try std.testing.expect(m_api.mlx_quantized_matmul(
+            &bad_out,
+            ax_bad,
+            aw,
+            asc,
+            abi,
+            true,
+            m_api.mlx_optional_int.some(GS),
+            m_api.mlx_optional_int.some(@intCast(bits)),
+            "affine",
+            s,
+        ) != 0);
+
+        // 2. mlx_dequantize parity
+        var deq = m_api.mlx_array_new();
+        defer _ = m_api.mlx_array_free(deq);
+        try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_dequantize(
+            &deq,
+            aw,
+            asc,
+            abi,
+            m_api.mlx_optional_int.some(GS),
+            m_api.mlx_optional_int.some(@intCast(bits)),
+            "affine",
+            empty,
+            m_api.mlx_optional_dtype.some(.float32),
+            s,
+        ));
+        try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_array_eval(deq));
+        const got_deq = m_api.mlx_array_data_float32(deq).?[0 .. N * K];
+        for (0..N) |n| {
+            const sv = qs.bf16ToF32(sc_bf[n]);
+            const bv = qs.bf16ToF32(bi_bf[n]);
+            for (0..K) |k| {
+                const ref_w = @as(f32, @floatFromInt(qvals[n * K + k])) * sv + bv;
+                try std.testing.expect(@abs(got_deq[n * K + k] - ref_w) <= 1e-4);
+            }
+        }
+
+        // 3. mlx_quantized_matmul parity
+        var out = m_api.mlx_array_new();
+        defer _ = m_api.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_quantized_matmul(
+            &out,
+            ax,
+            aw,
+            asc,
+            abi,
+            true,
+            m_api.mlx_optional_int.some(GS),
+            m_api.mlx_optional_int.some(@intCast(bits)),
+            "affine",
+            s,
+        ));
+        try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_array_eval(out));
+        const got_qmm = m_api.mlx_array_data_bfloat16(out).?[0 .. M * N];
+        for (0..M) |m| {
+            for (0..N) |n| {
+                var acc: f32 = 0;
+                const sv = qs.bf16ToF32(sc_bf[n]);
+                const bv = qs.bf16ToF32(bi_bf[n]);
+                for (0..K) |k| {
+                    const wv = @as(f32, @floatFromInt(qvals[n * K + k])) * sv + bv;
+                    acc += qs.bf16ToF32(x_bf[m * K + k]) * wv;
+                }
+                const got = qs.bf16ToF32(got_qmm[m * N + n]);
+                const tol = @max(@as(f32, 0.05), @abs(acc) * 0.02);
+                try std.testing.expect(@abs(got - acc) <= tol);
+            }
+        }
+
+        // 4. mlx_gather_qmm parity for 3/5/6-bit
+        const w3_sh = [_]c_int{ 1, N, w_cols };
+        const sb3_sh = [_]c_int{ 1, N, 1 };
+        const aw3 = m_api.mlx_array_new_data(@ptrCast(wq.ptr), &w3_sh, 3, .uint32);
+        defer _ = m_api.mlx_array_free(aw3);
+        const asc3 = m_api.mlx_array_new_data(@ptrCast(&sc_bf), &sb3_sh, 3, .bfloat16);
+        defer _ = m_api.mlx_array_free(asc3);
+        const abi3 = m_api.mlx_array_new_data(@ptrCast(&bi_bf), &sb3_sh, 3, .bfloat16);
+        defer _ = m_api.mlx_array_free(abi3);
+        const x3_sh = [_]c_int{ M, 1, 1, K };
+        const ax3 = m_api.mlx_array_new_data(@ptrCast(&x_bf), &x3_sh, 4, .bfloat16);
+        defer _ = m_api.mlx_array_free(ax3);
+        const r_ids = [_]u32{ 0, 0, 0 };
+        const r_sh = [_]c_int{ M, 1 };
+        const arhs = m_api.mlx_array_new_data(@ptrCast(&r_ids), &r_sh, 2, .uint32);
+        defer _ = m_api.mlx_array_free(arhs);
+        var gout = m_api.mlx_array_new();
+        defer _ = m_api.mlx_array_free(gout);
+        try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_gather_qmm(
+            &gout,
+            ax3,
+            aw3,
+            asc3,
+            abi3,
+            empty,
+            arhs,
+            true,
+            m_api.mlx_optional_int.some(GS),
+            m_api.mlx_optional_int.some(@intCast(bits)),
+            "affine",
+            empty,
+            false,
+            s,
+        ));
+        try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_array_eval(gout));
+        const got_gq = m_api.mlx_array_data_bfloat16(gout).?[0 .. M * N];
+        for (0..M * N) |idx| {
+            try std.testing.expectEqual(got_qmm[idx], got_gq[idx]);
+        }
+    }
+}
+
+test "gpu: issue579 bug3 mlx_gather_mm & mlx_gather_qmm preserve f32 and f16 precision" {
+    const m_api = qs.mlx;
+    const s = m_api.mlx_default_gpu_stream_new();
+    const T: usize = 2;
+    const TOPK: usize = 2;
+    const E: usize = 3;
+    const K: usize = 64;
+    const N: usize = 8;
+
+    // Cancellation probe: 1.0 + 0.0003*(k+1) has 1.0 cancel out against +1/-1 weights, leaving
+    // only the low-mantissa residual. Downcasting to bf16 rounds 1.0+0.0003*k to 1.0 -> ~0 output!
+    var x_f32: [T * K]f32 = undefined;
+    for (0..T) |t| {
+        for (0..K) |k| {
+            x_f32[t * K + k] = 1.0 + @as(f32, @floatFromInt(t + 1)) * 0.0003 * @as(f32, @floatFromInt(k + 1));
+        }
+    }
+    var w_f32: [E * K * N]f32 = undefined;
+    for (0..E) |e| {
+        for (0..K) |k| {
+            const sgn: f32 = if (k < K / 2) 1.0 else -1.0;
+            for (0..N) |n| {
+                w_f32[(e * K + k) * N + n] = sgn * (1.0 + 0.0005 * @as(f32, @floatFromInt(e + n)));
+            }
+        }
+    }
+    const rhs_ids = [_]u32{ 0, 1, 2, 0 };
+    const x_sh = [_]c_int{ T, 1, 1, K };
+    const w_sh = [_]c_int{ E, K, N };
+    const r_sh = [_]c_int{ T, TOPK };
+    const ax32 = m_api.mlx_array_new_data(@ptrCast(&x_f32), &x_sh, 4, .float32);
+    defer _ = m_api.mlx_array_free(ax32);
+    const aw32 = m_api.mlx_array_new_data(@ptrCast(&w_f32), &w_sh, 3, .float32);
+    defer _ = m_api.mlx_array_free(aw32);
+    const arhs = m_api.mlx_array_new_data(@ptrCast(&rhs_ids), &r_sh, 2, .uint32);
+    defer _ = m_api.mlx_array_free(arhs);
+    const empty = m_api.mlx_array_new();
+    defer _ = m_api.mlx_array_free(empty);
+
+    var out32 = m_api.mlx_array_new();
+    defer _ = m_api.mlx_array_free(out32);
+    try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_gather_mm(&out32, ax32, aw32, empty, arhs, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_array_eval(out32));
+    const got32 = m_api.mlx_array_data_float32(out32).?[0 .. T * TOPK * N];
+    for (0..T) |t| {
+        for (0..TOPK) |j| {
+            const e = rhs_ids[t * TOPK + j];
+            for (0..N) |n| {
+                var acc: f64 = 0;
+                for (0..K) |k| acc += @as(f64, x_f32[t * K + k]) * @as(f64, w_f32[(e * K + k) * N + n]);
+                const got = got32[(t * TOPK + j) * N + n];
+                try std.testing.expect(@abs(@as(f64, got) - acc) <= 5e-4);
+            }
+        }
+    }
+
+    // Same f32 precision check on mlx_gather_qmm (4-bit G64, +1/-1 weights via q=2 vs q=0, scale=1, bias=-1)
+    var qvals: [E * N * K]u32 = undefined;
+    var sc32: [E * N]f32 = undefined;
+    var bi32: [E * N]f32 = undefined;
+    for (0..E) |e| {
+        for (0..N) |n| {
+            sc32[e * N + n] = 1.0 + 0.0007 * @as(f32, @floatFromInt(e + n));
+            bi32[e * N + n] = -sc32[e * N + n];
+            for (0..K) |k| qvals[(e * N + n) * K + k] = if (k < K / 2) 2 else 0;
+        }
+    }
+    const wq = try packAffineBitsHost(std.testing.allocator, &qvals, E * N, K, 4);
+    defer std.testing.allocator.free(wq);
+    const wq_sh = [_]c_int{ E, N, K / 8 };
+    const sb_sh = [_]c_int{ E, N, 1 };
+    const awq = m_api.mlx_array_new_data(@ptrCast(wq.ptr), &wq_sh, 3, .uint32);
+    defer _ = m_api.mlx_array_free(awq);
+    const asc32 = m_api.mlx_array_new_data(@ptrCast(&sc32), &sb_sh, 3, .float32);
+    defer _ = m_api.mlx_array_free(asc32);
+    const abi32 = m_api.mlx_array_new_data(@ptrCast(&bi32), &sb_sh, 3, .float32);
+    defer _ = m_api.mlx_array_free(abi32);
+
+    var qout32 = m_api.mlx_array_new();
+    defer _ = m_api.mlx_array_free(qout32);
+    try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_gather_qmm(
+        &qout32,
+        ax32,
+        awq,
+        asc32,
+        abi32,
+        empty,
+        arhs,
+        true,
+        m_api.mlx_optional_int.some(64),
+        m_api.mlx_optional_int.some(4),
+        "affine",
+        empty,
+        false,
+        s,
+    ));
+    try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_array_eval(qout32));
+    const got_q32 = m_api.mlx_array_data_float32(qout32).?[0 .. T * TOPK * N];
+    for (0..T) |t| {
+        for (0..TOPK) |j| {
+            const e = rhs_ids[t * TOPK + j];
+            for (0..N) |n| {
+                var acc: f64 = 0;
+                const sv: f64 = sc32[e * N + n];
+                const bv: f64 = bi32[e * N + n];
+                for (0..K) |k| {
+                    const wv = @as(f64, @floatFromInt(qvals[(e * N + n) * K + k])) * sv + bv;
+                    acc += @as(f64, x_f32[t * K + k]) * wv;
+                }
+                const got = got_q32[(t * TOPK + j) * N + n];
+                try std.testing.expect(@abs(@as(f64, got) - acc) <= 5e-4);
+            }
+        }
+    }
+
+    // f16 precision check on mlx_gather_mm (1.0 + 0.002*(k%8): f16 resolves ~0.00098, bf16 rounds to 1.0)
+    var x_f16: [T * K]f16 = undefined;
+    var w_f16: [E * K * N]f16 = undefined;
+    for (0..T) |t| {
+        for (0..K) |k| {
+            x_f16[t * K + k] = @floatCast(1.0 + @as(f32, @floatFromInt(t + 1)) * 0.002 * @as(f32, @floatFromInt((k % 8) + 1)));
+        }
+    }
+    for (0..E) |e| {
+        for (0..K) |k| {
+            const sgn: f32 = if (k < K / 2) 1.0 else -1.0;
+            for (0..N) |n| w_f16[(e * K + k) * N + n] = @floatCast(sgn);
+        }
+    }
+    const ax16 = m_api.mlx_array_new_data(@ptrCast(&x_f16), &x_sh, 4, .float16);
+    defer _ = m_api.mlx_array_free(ax16);
+    const aw16 = m_api.mlx_array_new_data(@ptrCast(&w_f16), &w_sh, 3, .float16);
+    defer _ = m_api.mlx_array_free(aw16);
+    var out16 = m_api.mlx_array_new();
+    defer _ = m_api.mlx_array_free(out16);
+    try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_gather_mm(&out16, ax16, aw16, empty, arhs, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m_api.mlx_array_eval(out16));
+    const got16 = m_api.mlx_array_data_float16(out16).?[0 .. T * TOPK * N];
+    for (0..T) |t| {
+        for (0..TOPK) |j| {
+            const e = rhs_ids[t * TOPK + j];
+            for (0..N) |n| {
+                var acc: f64 = 0;
+                for (0..K) |k| acc += @as(f64, @floatCast(x_f16[t * K + k])) * @as(f64, @floatCast(w_f16[(e * K + k) * N + n]));
+                const got: f64 = @floatCast(@as(f16, @bitCast(got16[(t * TOPK + j) * N + n])));
+                try std.testing.expect(@abs(got - acc) <= 5e-3);
+            }
+        }
+    }
+}

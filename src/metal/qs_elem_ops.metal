@@ -2585,6 +2585,18 @@ kernel void qs_quantize_affine_f32(
     }
 }
 
+// Contiguous LSB-first affine bitstream extractor (matches MLX packing for all bits in {2, 3, 4, 5, 6, 8}).
+inline uint qs_unpack_affine_bits(const device uint* w_row, uint k, uint bits, uint mask) {
+    const uint bit_pos = k * bits;
+    const uint word_idx = bit_pos >> 5;
+    const uint bit_off = bit_pos & 31u;
+    uint q = (w_row[word_idx] >> bit_off) & mask;
+    if (bit_off + bits > 32u) {
+        q |= (w_row[word_idx + 1u] << (32u - bit_off)) & mask;
+    }
+    return q;
+}
+
 kernel void qs_dequantize_affine_bf16(
     const device uint* w_q          [[buffer(0)]],
     const device bfloat16_t* scales [[buffer(1)]],
@@ -2595,13 +2607,11 @@ kernel void qs_dequantize_affine_bf16(
     const uint k = gid.x;
     const uint r = gid.y;
     if (r >= p.rows || k >= p.K) return;
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) >> 5;
     const uint ng = p.K / p.group_size;
     const uint g = k / p.group_size;
-    const uint word = w_q[size_t(r) * size_t(words_per_row) + size_t(k / pack)];
-    const uint shift = (k % pack) * p.bits;
-    const uint q = (word >> shift) & ((1u << p.bits) - 1u);
+    const uint mask = (1u << p.bits) - 1u;
+    const uint q = qs_unpack_affine_bits(w_q + size_t(r) * size_t(words_per_row), k, p.bits, mask);
     const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
     out[size_t(r) * size_t(p.K) + size_t(k)] = scales[sb_off] * bfloat16_t(q) + biases[sb_off];
 }
@@ -2616,13 +2626,11 @@ kernel void qs_dequantize_affine_f32(
     const uint k = gid.x;
     const uint r = gid.y;
     if (r >= p.rows || k >= p.K) return;
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) >> 5;
     const uint ng = p.K / p.group_size;
     const uint g = k / p.group_size;
-    const uint word = w_q[size_t(r) * size_t(words_per_row) + size_t(k / pack)];
-    const uint shift = (k % pack) * p.bits;
-    const uint q = (word >> shift) & ((1u << p.bits) - 1u);
+    const uint mask = (1u << p.bits) - 1u;
+    const uint q = qs_unpack_affine_bits(w_q + size_t(r) * size_t(words_per_row), k, p.bits, mask);
     const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
     out[size_t(r) * size_t(p.K) + size_t(k)] = float(q) * scales[sb_off] + biases[sb_off];
 }
@@ -3120,16 +3128,17 @@ struct QsGatherMmParams {
     uint rhs_is_u32;
 };
 
-kernel void qs_gather_mm_bf16(
-    const device bfloat16_t* x  [[buffer(0)]],
-    const device bfloat16_t* w  [[buffer(1)]], // [E, K, N]
-    const device uint* lhs_idx  [[buffer(2)]],
-    const device uint* rhs_idx  [[buffer(3)]],
-    device bfloat16_t* out      [[buffer(4)]], // [M, N]
-    constant QsGatherMmParams& p [[buffer(5)]],
-    uint2 tgid                  [[threadgroup_position_in_grid]],
-    uint sgi                    [[simdgroup_index_in_threadgroup]],
-    uint lane                   [[thread_index_in_simdgroup]]) {
+template <typename T>
+inline void qs_gather_mm_impl(
+    const device T* x,
+    const device T* w,
+    const device uint* lhs_idx,
+    const device uint* rhs_idx,
+    device T* out,
+    constant QsGatherMmParams& p,
+    uint2 tgid,
+    uint sgi,
+    uint lane) {
     const uint m = tgid.x;
     const uint n = tgid.y * 8u + sgi * 4u + (lane >> 3);
     const uint lk = lane & 7u;
@@ -3142,12 +3151,12 @@ kernel void qs_gather_mm_bf16(
         ? qs_read_idx(rhs_idx, m, p.E, p.rhs_is_u32)
         : (m % p.E);
 
-    const device bfloat16_t* x_row = x + size_t(xr) * size_t(p.K);
-    const device bfloat16_t* w_e = w + size_t(e) * size_t(p.K) * size_t(p.N);
+    const device T* x_row = x + size_t(xr) * size_t(p.K);
+    const device T* w_e = w + size_t(e) * size_t(p.K) * size_t(p.N);
 
     float acc = 0.0f;
     if (p.transpose_w != 0u) {
-        const device bfloat16_t* w_row = w_e + size_t(n) * size_t(p.K);
+        const device T* w_row = w_e + size_t(n) * size_t(p.K);
         for (uint k = lk; k < p.K; k += 8u) {
             acc = float(x_row[k]) * float(w_row[k]) + acc;
         }
@@ -3159,21 +3168,44 @@ kernel void qs_gather_mm_bf16(
     acc += simd_shuffle_xor(acc, 4);
     acc += simd_shuffle_xor(acc, 2);
     acc += simd_shuffle_xor(acc, 1);
-    if (lk == 0u) out[size_t(m) * size_t(p.N) + size_t(n)] = bfloat16_t(acc);
+    if (lk == 0u) out[size_t(m) * size_t(p.N) + size_t(n)] = T(acc);
 }
 
-kernel void qs_gather_qmm_affine_bf16(
-    const device bfloat16_t* x      [[buffer(0)]],
-    const device uint* w_q          [[buffer(1)]],
-    const device bfloat16_t* scales [[buffer(2)]],
-    const device bfloat16_t* biases [[buffer(3)]],
-    const device uint* lhs_idx      [[buffer(4)]],
-    const device uint* rhs_idx      [[buffer(5)]],
-    device bfloat16_t* out          [[buffer(6)]],
-    constant QsGatherMmParams& p    [[buffer(7)]],
-    uint2 tgid                      [[threadgroup_position_in_grid]],
-    uint sgi                        [[simdgroup_index_in_threadgroup]],
-    uint lane                       [[thread_index_in_simdgroup]]) {
+kernel void qs_gather_mm_bf16(
+    const device bfloat16_t* x [[buffer(0)]], const device bfloat16_t* w [[buffer(1)]],
+    const device uint* lhs_idx [[buffer(2)]], const device uint* rhs_idx [[buffer(3)]],
+    device bfloat16_t* out [[buffer(4)]], constant QsGatherMmParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qs_gather_mm_impl<bfloat16_t>(x, w, lhs_idx, rhs_idx, out, p, tgid, sgi, lane);
+}
+kernel void qs_gather_mm_f16(
+    const device half* x [[buffer(0)]], const device half* w [[buffer(1)]],
+    const device uint* lhs_idx [[buffer(2)]], const device uint* rhs_idx [[buffer(3)]],
+    device half* out [[buffer(4)]], constant QsGatherMmParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qs_gather_mm_impl<half>(x, w, lhs_idx, rhs_idx, out, p, tgid, sgi, lane);
+}
+kernel void qs_gather_mm_f32(
+    const device float* x [[buffer(0)]], const device float* w [[buffer(1)]],
+    const device uint* lhs_idx [[buffer(2)]], const device uint* rhs_idx [[buffer(3)]],
+    device float* out [[buffer(4)]], constant QsGatherMmParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qs_gather_mm_impl<float>(x, w, lhs_idx, rhs_idx, out, p, tgid, sgi, lane);
+}
+
+template <typename T>
+inline void qs_gather_qmm_affine_impl(
+    const device T* x,
+    const device uint* w_q,
+    const device T* scales,
+    const device T* biases,
+    const device uint* lhs_idx,
+    const device uint* rhs_idx,
+    device T* out,
+    constant QsGatherMmParams& p,
+    uint2 tgid,
+    uint sgi,
+    uint lane) {
     const uint m = tgid.x;
     const uint n = tgid.y * 8u + sgi * 4u + (lane >> 3);
     const uint lk = lane & 7u;
@@ -3186,69 +3218,113 @@ kernel void qs_gather_qmm_affine_bf16(
         ? qs_read_idx(rhs_idx, m, p.E, p.rhs_is_u32)
         : (m % p.E);
 
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) >> 5;
     const uint ng = p.K / p.group_size;
     const uint mask = (1u << p.bits) - 1u;
 
-    const device bfloat16_t* x_row = x + size_t(xr) * size_t(p.K);
+    const device T* x_row = x + size_t(xr) * size_t(p.K);
     const size_t en = size_t(e) * size_t(p.N) + size_t(n);
     const device uint* w_row = w_q + en * size_t(words_per_row);
-    const device bfloat16_t* s_row = scales + en * size_t(ng);
-    const device bfloat16_t* b_row = biases + en * size_t(ng);
+    const device T* s_row = scales + en * size_t(ng);
+    const device T* b_row = biases + en * size_t(ng);
 
     float acc = 0.0f;
     for (uint k = lk; k < p.K; k += 8u) {
         const uint g = k / p.group_size;
-        const uint word = w_row[k / pack];
-        const uint q = (word >> ((k % pack) * p.bits)) & mask;
+        const uint q = qs_unpack_affine_bits(w_row, k, p.bits, mask);
         const float wv = float(q) * float(s_row[g]) + float(b_row[g]);
         acc = float(x_row[k]) * wv + acc;
     }
     acc += simd_shuffle_xor(acc, 4);
     acc += simd_shuffle_xor(acc, 2);
     acc += simd_shuffle_xor(acc, 1);
-    if (lk == 0u) out[size_t(m) * size_t(p.N) + size_t(n)] = bfloat16_t(acc);
+    if (lk == 0u) out[size_t(m) * size_t(p.N) + size_t(n)] = T(acc);
 }
 
-// General affine quantized matmul (transpose_w=true, any group_size in {32,64,128}, bits in {2,4,8})
-kernel void qs_qmm_affine_gen_bf16(
-    const device bfloat16_t* x      [[buffer(0)]],
-    const device uint* w_q          [[buffer(1)]],
-    const device bfloat16_t* scales [[buffer(2)]],
-    const device bfloat16_t* biases [[buffer(3)]],
-    device bfloat16_t* out          [[buffer(4)]],
-    constant QsGatherMmParams& p    [[buffer(5)]],
-    uint2 tgid                      [[threadgroup_position_in_grid]],
-    uint sgi                        [[simdgroup_index_in_threadgroup]],
-    uint lane                       [[thread_index_in_simdgroup]]) {
+kernel void qs_gather_qmm_affine_bf16(
+    const device bfloat16_t* x [[buffer(0)]], const device uint* w_q [[buffer(1)]],
+    const device bfloat16_t* scales [[buffer(2)]], const device bfloat16_t* biases [[buffer(3)]],
+    const device uint* lhs_idx [[buffer(4)]], const device uint* rhs_idx [[buffer(5)]],
+    device bfloat16_t* out [[buffer(6)]], constant QsGatherMmParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qs_gather_qmm_affine_impl<bfloat16_t>(x, w_q, scales, biases, lhs_idx, rhs_idx, out, p, tgid, sgi, lane);
+}
+kernel void qs_gather_qmm_affine_f16(
+    const device half* x [[buffer(0)]], const device uint* w_q [[buffer(1)]],
+    const device half* scales [[buffer(2)]], const device half* biases [[buffer(3)]],
+    const device uint* lhs_idx [[buffer(4)]], const device uint* rhs_idx [[buffer(5)]],
+    device half* out [[buffer(6)]], constant QsGatherMmParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qs_gather_qmm_affine_impl<half>(x, w_q, scales, biases, lhs_idx, rhs_idx, out, p, tgid, sgi, lane);
+}
+kernel void qs_gather_qmm_affine_f32(
+    const device float* x [[buffer(0)]], const device uint* w_q [[buffer(1)]],
+    const device float* scales [[buffer(2)]], const device float* biases [[buffer(3)]],
+    const device uint* lhs_idx [[buffer(4)]], const device uint* rhs_idx [[buffer(5)]],
+    device float* out [[buffer(6)]], constant QsGatherMmParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qs_gather_qmm_affine_impl<float>(x, w_q, scales, biases, lhs_idx, rhs_idx, out, p, tgid, sgi, lane);
+}
+
+// General affine quantized matmul (transpose_w=true, bits in {2,3,4,5,6,8}, bf16/f16/f32)
+template <typename T>
+inline void qs_qmm_affine_gen_impl(
+    const device T* x,
+    const device uint* w_q,
+    const device T* scales,
+    const device T* biases,
+    device T* out,
+    constant QsGatherMmParams& p,
+    uint2 tgid,
+    uint sgi,
+    uint lane) {
     const uint m = tgid.x;
     const uint n = tgid.y * 8u + sgi * 4u + (lane >> 3);
     const uint lk = lane & 7u;
     if (m >= p.M || n >= p.N) return;
 
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) >> 5;
     const uint ng = p.K / p.group_size;
     const uint mask = (1u << p.bits) - 1u;
 
-    const device bfloat16_t* x_row = x + size_t(m) * size_t(p.K);
+    const device T* x_row = x + size_t(m) * size_t(p.K);
     const device uint* w_row = w_q + size_t(n) * size_t(words_per_row);
-    const device bfloat16_t* s_row = scales + size_t(n) * size_t(ng);
-    const device bfloat16_t* b_row = biases + size_t(n) * size_t(ng);
+    const device T* s_row = scales + size_t(n) * size_t(ng);
+    const device T* b_row = biases + size_t(n) * size_t(ng);
 
     float acc = 0.0f;
     for (uint k = lk; k < p.K; k += 8u) {
         const uint g = k / p.group_size;
-        const uint word = w_row[k / pack];
-        const uint q = (word >> ((k % pack) * p.bits)) & mask;
+        const uint q = qs_unpack_affine_bits(w_row, k, p.bits, mask);
         const float wv = float(q) * float(s_row[g]) + float(b_row[g]);
         acc = float(x_row[k]) * wv + acc;
     }
     acc += simd_shuffle_xor(acc, 4);
     acc += simd_shuffle_xor(acc, 2);
     acc += simd_shuffle_xor(acc, 1);
-    if (lk == 0u) out[size_t(m) * size_t(p.N) + size_t(n)] = bfloat16_t(acc);
+    if (lk == 0u) out[size_t(m) * size_t(p.N) + size_t(n)] = T(acc);
+}
+
+kernel void qs_qmm_affine_gen_bf16(
+    const device bfloat16_t* x [[buffer(0)]], const device uint* w_q [[buffer(1)]],
+    const device bfloat16_t* scales [[buffer(2)]], const device bfloat16_t* biases [[buffer(3)]],
+    device bfloat16_t* out [[buffer(4)]], constant QsGatherMmParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qs_qmm_affine_gen_impl<bfloat16_t>(x, w_q, scales, biases, out, p, tgid, sgi, lane);
+}
+kernel void qs_qmm_affine_gen_f16(
+    const device half* x [[buffer(0)]], const device uint* w_q [[buffer(1)]],
+    const device half* scales [[buffer(2)]], const device half* biases [[buffer(3)]],
+    device half* out [[buffer(4)]], constant QsGatherMmParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qs_qmm_affine_gen_impl<half>(x, w_q, scales, biases, out, p, tgid, sgi, lane);
+}
+kernel void qs_qmm_affine_gen_f32(
+    const device float* x [[buffer(0)]], const device uint* w_q [[buffer(1)]],
+    const device float* scales [[buffer(2)]], const device float* biases [[buffer(3)]],
+    device float* out [[buffer(4)]], constant QsGatherMmParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    qs_qmm_affine_gen_impl<float>(x, w_q, scales, biases, out, p, tgid, sgi, lane);
 }
 
 kernel void qs_reduce_axis_u32(

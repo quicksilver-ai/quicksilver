@@ -9853,6 +9853,21 @@ pub fn mlx_quantize(
     return 0;
 }
 
+fn isValidAffineBits(b: u32) bool {
+    return b == 2 or b == 3 or b == 4 or b == 5 or b == 6 or b == 8;
+}
+
+/// Unpacked logical K from packed `uint32` column count `w_packed_cols` and affine bit-width `bits`.
+/// Returns null if `w_packed_cols <= 0`, `bits` is unsupported, or the packed bit count is not exact.
+fn affinePackedK(w_packed_cols: i32, bits: u32) ?u32 {
+    if (w_packed_cols <= 0 or !isValidAffineBits(bits)) return null;
+    const total_bits: u64 = @as(u64, @intCast(w_packed_cols)) * 32;
+    if (total_bits % bits != 0) return null;
+    const k: u64 = total_bits / bits;
+    if (k == 0 or k > std.math.maxInt(u32)) return null;
+    return @intCast(k);
+}
+
 pub fn mlx_dequantize(
     res: *mlx_array,
     w: mlx_array,
@@ -9871,9 +9886,12 @@ pub fn mlx_dequantize(
     if (mode) |m| {
         if (!std.mem.eql(u8, std.mem.span(m), "affine")) return -1;
     }
-    const gs: u32 = @intCast(if (group_size.has_value) group_size.value else 64);
-    const b: u32 = @intCast(if (bits.has_value) bits.value else 4);
-    if ((b != 2 and b != 4 and b != 8) or gs == 0) return -1;
+    const gs_i: c_int = if (group_size.has_value) group_size.value else 64;
+    const b_i: c_int = if (bits.has_value) bits.value else 4;
+    if (gs_i <= 0 or b_i <= 0) return -1;
+    const gs: u32 = @intCast(gs_i);
+    const b: u32 = @intCast(b_i);
+    if (!isValidAffineBits(b)) return -1;
 
     const wb_raw = boxFromArr(w) orelse return -1;
     const sb_raw = boxFromArr(scales) orelse return -1;
@@ -9895,8 +9913,10 @@ pub fn mlx_dequantize(
 
     const nd = wb.tensor.ndim;
     if (nd == 0) return -1;
-    const pack: u32 = 32 / b;
-    const K: u32 = @as(u32, @intCast(wb.tensor.shape[nd - 1])) * pack;
+    const K: u32 = affinePackedK(wb.tensor.shape[nd - 1], b) orelse return -1;
+    if (K % gs != 0) return -1;
+    const ng_i: i32 = @intCast(K / gs);
+    if (sb_c.tensor.ndim != nd or bb_c.tensor.ndim != nd or sb_c.tensor.shape[nd - 1] != ng_i or bb_c.tensor.shape[nd - 1] != ng_i) return -1;
     const rows: u32 = @intCast(wb.tensor.elemCount() / @max(@as(u32, @intCast(wb.tensor.shape[nd - 1])), 1));
     var out_dims = wb.tensor.shape;
     out_dims[nd - 1] = @intCast(K);
@@ -9949,6 +9969,9 @@ pub fn mlx_quantized_matmul(
     }
     const gs: c_int = if (group_size.has_value) group_size.value else 64;
     const b: c_int = if (bits.has_value) bits.value else 4;
+    if (gs <= 0 or b <= 0 or !isValidAffineBits(@intCast(b))) return -1;
+    const gs_u: u32 = @intCast(gs);
+    const b_u: u32 = @intCast(b);
     if (!transpose) {
         var wd = mlx_array_new();
         defer _ = mlx_array_free(wd);
@@ -9962,6 +9985,13 @@ pub fn mlx_quantized_matmul(
     const bb_raw = boxFromArr(biases) orelse return -1;
     if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty or bb_raw.storage == .empty) return -1;
     if (xb_raw.tensor.ndim < 2 or wb_raw.tensor.ndim != 2) return -1;
+    const K_chk: u32 = affinePackedK(wb_raw.tensor.shape[1], b_u) orelse return -1;
+    if (K_chk % gs_u != 0) return -1;
+    if (xb_raw.tensor.shape[xb_raw.tensor.ndim - 1] != @as(i32, @intCast(K_chk))) return -1;
+    const ng_chk: i32 = @intCast(K_chk / gs_u);
+    if (sb_raw.tensor.ndim != 2 or bb_raw.tensor.ndim != 2 or
+        sb_raw.tensor.shape[0] != wb_raw.tensor.shape[0] or bb_raw.tensor.shape[0] != wb_raw.tensor.shape[0] or
+        sb_raw.tensor.shape[1] != ng_chk or bb_raw.tensor.shape[1] != ng_chk) return -1;
 
     // Avoid silent precision-loss downcast of f32/f16 inputs to bf16: only use BF16 QMM fast paths
     // when x, scales, and biases are all BF16; otherwise dequantize in x's dtype and matmul.
@@ -9999,10 +10029,9 @@ pub fn mlx_quantized_matmul(
     defer out.release();
 
     if (gs == 64 and (b == 4 or b == 2)) {
-        const bits_u: u32 = @intCast(b);
-        const pack_u: u32 = 32 / bits_u;
+        const bits_u: u32 = b_u;
         const N_u: u32 = @intCast(wb.tensor.shape[0]);
-        const K_u: u32 = @as(u32, @intCast(wb.tensor.shape[1])) * pack_u;
+        const K_u: u32 = K_chk;
         const M_u: u32 = if (K_u > 0) @intCast(x_bf.tensor.elemCount() / K_u) else 0;
         const ctx_q = getContext() catch return -1;
         const scratch_bytes = root.mlx_nax_qmm.scratchBytesNeeded(
@@ -10046,9 +10075,8 @@ pub fn mlx_quantized_matmul(
             }
         }
     } else {
-        const pack: u32 = 32 / @as(u32, @intCast(b));
         const N: u32 = @intCast(wb.tensor.shape[0]);
-        const K: u32 = @as(u32, @intCast(wb.tensor.shape[1])) * pack;
+        const K: u32 = K_chk;
         const M: u32 = @intCast(x_bf.tensor.elemCount() / K);
         if (M > 0 and N > 0) {
             const params: QsGatherMmParams = .{
@@ -10685,13 +10713,24 @@ pub fn mlx_gather_mm(
     const bb_raw = boxFromArr(b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty or bb_raw.tensor.ndim != 3) return -1;
 
+    const work_dt: ext.DType = switch (ab_raw.tensor.dtype) {
+        .bfloat16, .float16, .float32 => ab_raw.tensor.dtype,
+        else => return failErr("mlx_gather_mm: unsupported input dtype"),
+    };
+    const fn_name: [:0]const u8 = switch (work_dt) {
+        .bfloat16 => "qs_gather_mm_bf16",
+        .float16 => "qs_gather_mm_f16",
+        .float32 => "qs_gather_mm_f32",
+        else => unreachable,
+    };
+
     const ab_c = ensureContiguousBox(ab_raw) catch return -1;
     defer ab_c.release();
     const bb_c = ensureContiguousBox(bb_raw) catch return -1;
     defer bb_c.release();
-    const ab = castBox(ab_c, .bfloat16) catch return -1;
+    const ab = castBox(ab_c, work_dt) catch return -1;
     defer ab.release();
-    const bb = castBox(bb_c, .bfloat16) catch return -1;
+    const bb = castBox(bb_c, work_dt) catch return -1;
     defer bb.release();
 
     const E: u32 = @intCast(bb.tensor.shape[0]);
@@ -10732,7 +10771,7 @@ pub fn mlx_gather_mm(
         out_nd = ab.tensor.ndim;
     }
 
-    const out = allocOutputBox(out_dims[0..out_nd], .bfloat16) catch return -1;
+    const out = allocOutputBox(out_dims[0..out_nd], work_dt) catch return -1;
     defer out.release();
     if (M > 0 and N > 0) {
         if (lhs_rows == 0) return -1;
@@ -10742,7 +10781,11 @@ pub fn mlx_gather_mm(
             .K = K,
             .E = E,
             .lhs_rows = lhs_rows,
-            .has_lhs_idx = if (has_lhs) 1 else 0,
+            .has_lhs_idx = ext.llm.gatherRowMode(
+                ab.tensor.shapeSlice(),
+                if (lhs_c) |lc| lc.tensor.shapeSlice() else null,
+                if (rhs_c) |rc| rc.tensor.shapeSlice() else null,
+            ),
             .has_rhs_idx = if (has_rhs) 1 else 0,
             .transpose_w = 0,
             .group_size = 0,
@@ -10753,8 +10796,8 @@ pub fn mlx_gather_mm(
         const lt = if (lhs_c) |lc| lc.tensor else ab.tensor;
         const rt_t = if (rhs_c) |rc| rc.tensor else ab.tensor;
         const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, xt: ext.Tensor, wt: ext.Tensor, l_t: ext.Tensor, r_t: ext.Tensor, ot: ext.Tensor, p: QsGatherMmParams) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_gather_mm_bf16");
+            fn run(ctx: *root.Context, enc: *ext.Encoder, xt: ext.Tensor, wt: ext.Tensor, l_t: ext.Tensor, r_t: ext.Tensor, ot: ext.Tensor, p: QsGatherMmParams, nm: [:0]const u8) ext.Error!void {
+                const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
                 enc.setPipeline(pso);
                 try enc.setTensorReadOnly(xt, 0);
                 try enc.setTensorReadOnly(wt, 1);
@@ -10771,14 +10814,9 @@ pub fn mlx_gather_mm(
         ins_buf[n_ins] = bb; n_ins += 1;
         if (lhs_c) |lc| { ins_buf[n_ins] = lc; n_ins += 1; }
         if (rhs_c) |rc| { ins_buf[n_ins] = rc; n_ins += 1; }
-        encodeOp(ins_buf[0..n_ins], &.{out}, Runner.run, .{ ab.tensor, bb.tensor, lt, rt_t, out.tensor, params }) catch return -1;
+        encodeOp(ins_buf[0..n_ins], &.{out}, Runner.run, .{ ab.tensor, bb.tensor, lt, rt_t, out.tensor, params, fn_name }) catch return -1;
     }
 
-    if (ab_raw.tensor.dtype != .bfloat16) {
-        const casted = castBox(out, ab_raw.tensor.dtype) catch return -1;
-        assignResult(res, casted);
-        return 0;
-    }
     assignRetained(res, out);
     return 0;
 }
@@ -10807,9 +10845,12 @@ pub fn mlx_gather_qmm(
     if (mode) |m| {
         if (!std.mem.eql(u8, std.mem.span(m), "affine")) return -1;
     }
-    const gs: u32 = @intCast(if (group_size.has_value) group_size.value else 64);
-    const b: u32 = @intCast(if (bits.has_value) bits.value else 4);
-    if (b != 2 and b != 4 and b != 8) return -1;
+    const gs_i: c_int = if (group_size.has_value) group_size.value else 64;
+    const b_i: c_int = if (bits.has_value) bits.value else 4;
+    if (gs_i <= 0 or b_i <= 0) return -1;
+    const gs: u32 = @intCast(gs_i);
+    const b: u32 = @intCast(b_i);
+    if (!isValidAffineBits(b)) return -1;
 
     const xb_raw = boxFromArr(x) orelse return -1;
     const wb_raw = boxFromArr(w) orelse return -1;
@@ -10818,26 +10859,40 @@ pub fn mlx_gather_qmm(
     if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty or bb_raw.storage == .empty) return -1;
     if (wb_raw.tensor.ndim != 3) return -1;
 
+    const work_dt: ext.DType = switch (xb_raw.tensor.dtype) {
+        .bfloat16, .float16, .float32 => xb_raw.tensor.dtype,
+        else => return failErr("mlx_gather_qmm: unsupported input dtype"),
+    };
+    const fn_name: [:0]const u8 = switch (work_dt) {
+        .bfloat16 => "qs_gather_qmm_affine_bf16",
+        .float16 => "qs_gather_qmm_affine_f16",
+        .float32 => "qs_gather_qmm_affine_f32",
+        else => unreachable,
+    };
+
     const xb_c = ensureContiguousBox(xb_raw) catch return -1;
     defer xb_c.release();
-    const xb = castBox(xb_c, .bfloat16) catch return -1;
+    const xb = castBox(xb_c, work_dt) catch return -1;
     defer xb.release();
     const wb = ensureContiguousBox(wb_raw) catch return -1;
     defer wb.release();
     const sb_c = ensureContiguousBox(sb_raw) catch return -1;
     defer sb_c.release();
-    const sb = castBox(sb_c, .bfloat16) catch return -1;
+    const sb = castBox(sb_c, work_dt) catch return -1;
     defer sb.release();
     const bb_c = ensureContiguousBox(bb_raw) catch return -1;
     defer bb_c.release();
-    const bb = castBox(bb_c, .bfloat16) catch return -1;
+    const bb = castBox(bb_c, work_dt) catch return -1;
     defer bb.release();
 
-    const pack: u32 = 32 / b;
     const E: u32 = @intCast(wb.tensor.shape[0]);
     const N: u32 = @intCast(wb.tensor.shape[1]);
-    const K: u32 = @as(u32, @intCast(wb.tensor.shape[2])) * pack;
-    if (K == 0 or E == 0 or xb.tensor.ndim < 2 or xb.tensor.shape[xb.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
+    const K: u32 = affinePackedK(wb.tensor.shape[2], b) orelse return -1;
+    if (K == 0 or E == 0 or K % gs != 0 or xb.tensor.ndim < 2 or xb.tensor.shape[xb.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
+    const ng_i: i32 = @intCast(K / gs);
+    if (sb.tensor.ndim != 3 or bb.tensor.ndim != 3 or
+        sb.tensor.shape[0] != wb.tensor.shape[0] or sb.tensor.shape[1] != wb.tensor.shape[1] or sb.tensor.shape[2] != ng_i or
+        bb.tensor.shape[0] != wb.tensor.shape[0] or bb.tensor.shape[1] != wb.tensor.shape[1] or bb.tensor.shape[2] != ng_i) return -1;
     const lhs_rows: u32 = @intCast(xb.tensor.elemCount() / K);
 
     const lhs_b_raw = boxFromArr(lhs_indices);
@@ -10872,7 +10927,7 @@ pub fn mlx_gather_qmm(
         out_nd = xb.tensor.ndim;
     }
 
-    const out = allocOutputBox(out_dims[0..out_nd], .bfloat16) catch return -1;
+    const out = allocOutputBox(out_dims[0..out_nd], work_dt) catch return -1;
     defer out.release();
     if (M > 0 and N > 0) {
         if (lhs_rows == 0) return -1;
@@ -10882,7 +10937,11 @@ pub fn mlx_gather_qmm(
             .K = K,
             .E = E,
             .lhs_rows = lhs_rows,
-            .has_lhs_idx = if (has_lhs) 1 else 0,
+            .has_lhs_idx = ext.llm.gatherRowMode(
+                xb.tensor.shapeSlice(),
+                if (lhs_c) |lc| lc.tensor.shapeSlice() else null,
+                if (rhs_c) |rc| rc.tensor.shapeSlice() else null,
+            ),
             .has_rhs_idx = if (has_rhs) 1 else 0,
             .transpose_w = 1,
             .group_size = gs,
@@ -10893,8 +10952,8 @@ pub fn mlx_gather_qmm(
         const lt = if (lhs_c) |lc| lc.tensor else xb.tensor;
         const rt_t = if (rhs_c) |rc| rc.tensor else xb.tensor;
         const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, l_t: ext.Tensor, r_t: ext.Tensor, ot: ext.Tensor, p: QsGatherMmParams) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_gather_qmm_affine_bf16");
+            fn run(ctx: *root.Context, enc: *ext.Encoder, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, l_t: ext.Tensor, r_t: ext.Tensor, ot: ext.Tensor, p: QsGatherMmParams, nm: [:0]const u8) ext.Error!void {
+                const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
                 enc.setPipeline(pso);
                 try enc.setTensorReadOnly(xt, 0);
                 try enc.setTensorReadOnly(wt, 1);
@@ -10915,14 +10974,9 @@ pub fn mlx_gather_qmm(
         ins_buf[n_ins] = bb; n_ins += 1;
         if (lhs_c) |lc| { ins_buf[n_ins] = lc; n_ins += 1; }
         if (rhs_c) |rc| { ins_buf[n_ins] = rc; n_ins += 1; }
-        encodeOp(ins_buf[0..n_ins], &.{out}, Runner.run, .{ xb.tensor, wb.tensor, sb.tensor, bb.tensor, lt, rt_t, out.tensor, params }) catch return -1;
+        encodeOp(ins_buf[0..n_ins], &.{out}, Runner.run, .{ xb.tensor, wb.tensor, sb.tensor, bb.tensor, lt, rt_t, out.tensor, params, fn_name }) catch return -1;
     }
 
-    if (xb_raw.tensor.dtype != .bfloat16) {
-        const casted = castBox(out, xb_raw.tensor.dtype) catch return -1;
-        assignResult(res, casted);
-        return 0;
-    }
     assignRetained(res, out);
     return 0;
 }
