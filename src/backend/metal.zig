@@ -39,6 +39,12 @@ const c_impl = struct {
             out_timer_fires: ?*u64,
             out_dirty: ?*c_int,
         ) c_int;
+        pub extern "c" fn qs_library_is_precompiled(
+            dev: ?*anyopaque,
+            source: [*]const u8,
+            source_len: usize,
+            math_mode: c_int,
+        ) c_int;
     } else struct {};
 
     pub extern "c" fn qs_device_default() ?*anyopaque;
@@ -68,12 +74,6 @@ const c_impl = struct {
         metallib_len: usize,
     ) c_int;
     pub extern "c" fn qs_library_precompiled_count() c_int;
-    pub extern "c" fn qs_library_is_precompiled(
-        dev: ?*anyopaque,
-        source: [*]const u8,
-        source_len: usize,
-        math_mode: c_int,
-    ) c_int;
     pub extern "c" fn qs_precompiled_lang_ver_matches(entry_lang_ver: u32, runtime_lang_ver: u32) c_int;
     pub extern "c" fn qs_library_record_precompiled_miss() u64;
     pub extern "c" fn qs_library_precompiled_miss_count() u64;
