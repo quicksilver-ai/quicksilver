@@ -334,7 +334,15 @@ def extract_compile_tuple(
             cname = rm.group(1)
             if not manifest_modes or cname not in manifest_modes:
                 raise KeyError(f"manifest math mode {cname} not found in backends.tsv")
-            return manifest_modes[cname]
+            declared = manifest_modes[cname]
+            rbody = extract_zig_fn_body(zig_src, "resolveGroupMathMode")
+            arm_m = re.search(
+                rf"\.{re.escape(declared)}\s*=>\s*(?:if\s*\([^)]*==\s*\.metal\)\s*)?\.([a-zA-Z0-9_]+)",
+                rbody,
+            )
+            if not arm_m:
+                raise KeyError(f"resolveGroupMathMode arm for .{declared} not found")
+            return arm_m.group(1)
         return None
 
     math_mode = parse_mode(helper_body)

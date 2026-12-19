@@ -489,27 +489,6 @@ if [ "$MODE" = "metal" ]; then
         exit 1
     fi
     echo "[kg-aot] Metal toolchain verified: ${METAL_FULL_VER} (${METAL_BIN})"
-    PROBE_MM_SAFE="${TMP_DIR}/probe_mm_mlx_safe.metal"
-    cat > "$PROBE_MM_SAFE" <<'EOF'
-#include "qs_kernel.h"
-#if !defined(QS_FP_CONTRACT_ON)
-#error "mlx_safe AOT compile must pass -DQS_FP_CONTRACT_ON=1"
-#endif
-QS_KERNEL probe_mm_mlx_safe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
-EOF
-    PROBE_MM_PREC="${TMP_DIR}/probe_mm_precise.metal"
-    cat > "$PROBE_MM_PREC" <<'EOF'
-#include "qs_kernel.h"
-#if defined(QS_FP_CONTRACT_ON)
-#error "precise AOT compile must not define QS_FP_CONTRACT_ON"
-#endif
-QS_KERNEL probe_mm_precise(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
-EOF
-    metal_mm_flags_for_mode "mlx_safe"
-    "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" -I"$INC_DIR" -c "$PROBE_MM_SAFE" -o "${TMP_DIR}/probe_mm_mlx_safe.air"
-    metal_mm_flags_for_mode "precise"
-    "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" -I"$INC_DIR" -c "$PROBE_MM_PREC" -o "${TMP_DIR}/probe_mm_precise.air"
-    echo "[kg-aot] math_mode probe PASS: mlx_safe defines QS_FP_CONTRACT_ON and precise omits it"
     METAL_QK_COUNT=0
     for i in "${!KERNEL_SRCS[@]}"; do
         KSRC="${KERNEL_SRCS[$i]}"
@@ -530,8 +509,30 @@ EOF
             -I"$INC_DIR" -I"$KDIR" -c "$MSL_FILE" -o "$AIR_FILE"
         "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
         test -s "$LIB_FILE"
+        # Prove the declared math_mode actually reached the Metal compile for this unit:
+        # `mlx_safe` must define `QS_FP_CONTRACT_ON == 1`; `precise` must leave it undefined.
+        MM_PROBE_FILE="${TMP_DIR}/${KTAG}_mm_probe.metal"
+        if [ "$KMM" = "mlx_safe" ]; then
+            cat > "$MM_PROBE_FILE" <<'EOF'
+#include "qs_kernel.h"
+#if !defined(QS_FP_CONTRACT_ON) || (QS_FP_CONTRACT_ON != 1)
+#error "mlx_safe AOT compile must pass -DQS_FP_CONTRACT_ON=1"
+#endif
+QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
+EOF
+        else
+            cat > "$MM_PROBE_FILE" <<'EOF'
+#include "qs_kernel.h"
+#if defined(QS_FP_CONTRACT_ON)
+#error "precise AOT compile must not define QS_FP_CONTRACT_ON"
+#endif
+QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
+EOF
+        fi
+        "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
+            -I"$INC_DIR" -I"$KDIR" -c "$MM_PROBE_FILE" -o "${TMP_DIR}/${KTAG}_mm_probe.air"
         METAL_QK_COUNT=$((METAL_QK_COUNT + 1))
-        echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=${KMM}"
+        echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=${KMM} (verified)"
     done
 
     METAL_QKH_COUNT=0
