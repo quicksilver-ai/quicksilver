@@ -463,6 +463,7 @@ pub const RopePagedKvArg = enum(u8) {
 
 pub const RopePagedKvDims = struct {
     M: u32,
+    total_qk_heads: u32,
     total_slots: u32,
     has_norm: bool,
 };
@@ -478,6 +479,7 @@ fn ropePagedKvDims(
     {
         return error.InvalidShape;
     }
+    const total_qk_heads = std.math.add(u32, cfg.hq, cfg.hkv) catch return error.InvalidShape;
     const qnw = facts.get(.q_norm_w);
     const knw = facts.get(.k_norm_w);
     if ((qnw == null) != (knw == null)) return error.InvalidShape;
@@ -504,6 +506,7 @@ fn ropePagedKvDims(
     return .{
         .dims = .{
             .M = @intCast(M_u64),
+            .total_qk_heads = total_qk_heads,
             .total_slots = @intCast(total_slots_u64),
             .has_norm = has_norm,
         },
@@ -655,7 +658,7 @@ fn dispatchRopePagedKvMetal(
     try enc.setTensor(k_cache, 6);
     try enc.setTensor(v_cache, 7);
     try enc.setValue(QsRopeKvParams, &params, 8);
-    try enc.launchThreadgroups(ticket, .{ cfg.hq + cfg.hkv, v.dims.M, 1 }, .{ 32, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ v.dims.total_qk_heads, v.dims.M, 1 }, .{ 32, 1, 1 });
 }
 
 /// Fused QK-RMSNorm + RoPE + in-place Paged KV Cache append (`qkv [M, (HQ+2*HKV)*D]` -> `q_out [M, HQ, D]`, updates `k_cache`, `v_cache`).
@@ -738,8 +741,9 @@ fn pagedGqaAttnDims(
     const HKV = try op_contract.checkedPosDimU32(kcf.shape[2]);
     const max_pages = try op_contract.checkedDimU32(btf.shape[1]);
 
+    const page_size_i32 = std.math.cast(i32, cfg.page_size) orelse return error.InvalidShape;
     if (D > 256 or (HQ % HKV) != 0) return error.InvalidShape;
-    if (kcf.shape[1] != @as(i32, @intCast(cfg.page_size)) or kcf.shape[3] != qf.shape[3]) return error.InvalidShape;
+    if (kcf.shape[1] != page_size_i32 or kcf.shape[3] != qf.shape[3]) return error.InvalidShape;
     if (!std.mem.eql(i32, kcf.shape[0..4], vcf.shape[0..4])) return error.InvalidShape;
     if (!std.mem.eql(i32, qf.shape[0..4], of.shape[0..4])) return error.InvalidShape;
     if (btf.shape[0] < qf.shape[0]) return error.InvalidShape;
@@ -2032,14 +2036,14 @@ pub const rope_positions_contract: op_contract.OpContract(
             .in_place_with = null,
         },
         .out = .{
-            .role = .buffer_wo,
+            .role = .buffer_rw,
             .required = true,
             .rank = op_contract.Rank.range(2, 4),
             .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
             .dtype_as = @intFromEnum(RopePositionsArg.x),
             .layout = .init(.{ .metal_bf16 = .row_contiguous, .metal_f32 = .row_contiguous }),
             .extent = .exact,
-            .in_place_with = null,
+            .in_place_with = @intFromEnum(RopePositionsArg.x),
         },
     }),
     .kernels = .init(.{

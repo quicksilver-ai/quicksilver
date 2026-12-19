@@ -43,7 +43,7 @@ pub const CUSTOM_KERNEL_PREFIX: []const u8 = "qs_ck_";
 
 /// Family-level kernel identifier authorized by `custom_kernel_contract`.
 /// Every pipeline compiled from a `"qs_ck_<name>..."` entry point carries `kernelId(CUSTOM_KERNEL_FAMILY_NAME)`.
-pub const CUSTOM_KERNEL_FAMILY_NAME: [:0]const u8 = "qs_ck_*";
+pub const CUSTOM_KERNEL_FAMILY_NAME: [:0]const u8 = CUSTOM_KERNEL_PREFIX ++ "*";
 
 /// Deterministic non-zero `u64` identifier for a kernel entry-point name.
 /// Returns `0` only for an empty name so default-initialized synthetic pipelines (`kernel_id = 0`)

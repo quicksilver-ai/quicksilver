@@ -137,7 +137,7 @@ pub fn generateSource(
     var name_aw: std.Io.Writer.Allocating = .init(allocator);
     defer name_aw.deinit();
     const nw = &name_aw.writer;
-    nw.print("qs_ck_{s}", .{desc.name}) catch return Error.OutOfMemory;
+    nw.print("{s}{s}", .{ op_contract.CUSTOM_KERNEL_PREFIX, desc.name }) catch return Error.OutOfMemory;
     for (template_args) |ta| {
         switch (ta.value) {
             .int => |v| {
@@ -1790,6 +1790,11 @@ test "isConstantInput boundary agrees between generated variant name and MSL add
     var gen = try generateSource(a, desc, &.{ scalar_t, small_t, exact_t }, &.{out_t}, &.{});
     defer gen.deinit(a);
 
+    try std.testing.expect(std.mem.startsWith(u8, gen.fn_name_z, op_contract.CUSTOM_KERNEL_PREFIX));
+    try std.testing.expectEqual(
+        op_contract.kernelId(op_contract.CUSTOM_KERNEL_FAMILY_NAME),
+        op_contract.pipelineKernelId(gen.fn_name_z),
+    );
     try std.testing.expectEqualStrings("qs_ck_const_thresh_floats_floatc_float_float", gen.fn_name_z);
     try std.testing.expect(std.mem.indexOf(u8, gen.source, "const constant float& sc [[buffer(0)]]") != null);
     try std.testing.expect(std.mem.indexOf(u8, gen.source, "const constant float* sm [[buffer(1)]]") != null);
