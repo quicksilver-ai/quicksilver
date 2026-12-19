@@ -335,7 +335,11 @@ fn builtinRegistry() Error!*qs.ext.Registry {
     if (g_builtin_reg.load(.acquire)) |reg| return reg;
 
     const reg = qs.ext.Registry.create(std.heap.c_allocator) catch return Error.OutOfMemory;
-    errdefer reg.deinit();
+    errdefer {
+        if (reg.shutdown()) |_| {
+            reg.deinit();
+        } else |_| {}
+    }
     try registerBuiltinKernels(reg);
     try reg.freeze();
     g_builtin_reg.store(reg, .release);

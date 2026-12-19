@@ -6630,7 +6630,7 @@ test "llm preflight: capability_only built-ins never resolve as dispatchable ker
     try table.release();
     try reg_mixed.shutdown();
 
-    // 3. Fail-closed zero capabilities: empty DTypeSet / 0 math_orders / 0 state_modes refuse everything.
+    // 3. Fail-closed zero capabilities: empty math_orders, empty DTypeSet, and empty state_modes_mask each refuse on their own.
     const reg_zero = try qs.ext.Registry.create(alloc);
     defer reg_zero.deinit();
     try reg_zero.registerKernel(.{
@@ -6648,11 +6648,49 @@ test "llm preflight: capability_only built-ins never resolve as dispatchable ker
             .state_modes_mask = 0,
         },
     });
+    try reg_zero.registerKernel(.{
+        .op_id = llm.opId(.cast),
+        .contract_version = llm.LLM_CONTRACT_VERSION,
+        .backend = .metal,
+        .group_name = "zero-caps",
+        .entry = .{ .name = "zero.caps.cast.empty_dtypes", .target = .{ .endpoint = "metal" } },
+        .kind = .capability_only,
+        .bundle = .{ .fn_name_z = "zero.caps.cast.empty_dtypes", .math_mode = .fast },
+        .capabilities = .{
+            .dtypes = .{ .mask = 0 },
+            .math_orders_mask = llm.mathOrderBit(.fast_lossless),
+            .weight_formats_mask = llm.weightFormatBit(.bf16_nt),
+            .state_modes_mask = llm.stateModeBit(.none),
+        },
+    });
+    try reg_zero.registerKernel(.{
+        .op_id = llm.opId(.combine),
+        .contract_version = llm.LLM_CONTRACT_VERSION,
+        .backend = .metal,
+        .group_name = "zero-caps",
+        .entry = .{ .name = "zero.caps.combine.empty_state", .target = .{ .endpoint = "metal" } },
+        .kind = .capability_only,
+        .bundle = .{ .fn_name_z = "zero.caps.combine.empty_state", .math_mode = .fast },
+        .capabilities = .{
+            .dtypes = qs.op_contract.DTypeSet.only(.bfloat16),
+            .math_orders_mask = llm.mathOrderBit(.fast_lossless),
+            .weight_formats_mask = llm.weightFormatBit(.bf16_nt),
+            .state_modes_mask = 0,
+        },
+    });
     try reg_zero.freeze();
-    const zero_err = (try llm.preflightWithRegistry(reg_zero, &metal_prof, .metal, .fast_lossless, &.{
+    const zero_mo_err = (try llm.preflightWithRegistry(reg_zero, &metal_prof, .metal, .fast_lossless, &.{
         .{ .layer = 0, .op = .add, .dtype = .bfloat16 },
     })).?;
-    try std.testing.expectEqual(llm.PreflightReason.unsupported_math_order, zero_err.reason);
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_math_order, zero_mo_err.reason);
+    const zero_dt_err = (try llm.preflightWithRegistry(reg_zero, &metal_prof, .metal, .fast_lossless, &.{
+        .{ .layer = 0, .op = .cast, .dtype = .bfloat16, .weight_format = .bf16_nt, .state_mode = .none },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_dtype, zero_dt_err.reason);
+    const zero_sm_err = (try llm.preflightWithRegistry(reg_zero, &metal_prof, .metal, .fast_lossless, &.{
+        .{ .layer = 0, .op = .combine, .dtype = .bfloat16, .weight_format = .bf16_nt, .state_mode = .none },
+    })).?;
+    try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, zero_sm_err.reason);
     try reg_zero.shutdown();
 }
 
