@@ -228,13 +228,14 @@ fn parseListFieldNode(
     node: *const qsyaml.Node,
     field: *[]const []const u8,
     replace: bool,
+    allow_plain_null: bool,
     diag: ?*ProfileDiagnostic,
 ) YamlError!void {
     if (replace) {
         prof.freeStrList(allocator, field.*);
         field.* = &.{};
     }
-    if (node.isNull()) return;
+    if (allow_plain_null and node.isNull()) return;
     switch (node.*) {
         .null_ => {},
         .scalar => {
@@ -295,7 +296,7 @@ fn parseOverlayYamlWithMode(
             setDiag(diag, "<document>", "empty device profile is not allowed");
             return YamlError.InvalidYaml;
         }
-        setDiag(diag, ydiag.key orelse "<yaml>", if (ydiag.detail.len > 0) ydiag.detail else "invalid YAML");
+        setDiag(diag, ydiag.keyName() orelse "<yaml>", if (ydiag.detail.len > 0) ydiag.detail else "invalid YAML");
         return mapQsyamlError(err);
     };
     defer doc.deinit();
@@ -312,14 +313,13 @@ fn parseOverlayYamlWithMode(
                 setDiag(diag, "device", "device wrapper cannot have sibling root keys");
                 return YamlError.InvalidYaml;
             }
-            if (dev_node.isNull()) {
-                if (mode == .overlay) return ov;
+            if (mode == .complete and dev_node.isNull()) {
                 setDiag(diag, "device", "empty device wrapper is not allowed");
                 return YamlError.InvalidYaml;
             }
             switch (dev_node.*) {
                 .map => |*m| break :blk m,
-                .null_ => unreachable,
+                .null_ => return ov,
                 .list => {
                     setDiag(diag, "device", "device wrapper must be a mapping, not a list");
                     return YamlError.InvalidYaml;
@@ -457,53 +457,53 @@ fn parseOverlayYamlWithMode(
             try setOptionalStr(allocator, &ov.os_version, s);
         } else if (std.mem.eql(u8, key, "endpoints")) {
             ov.endpoints_set = true;
-            try parseListFieldNode(allocator, key, val, &ov.endpoints, true, diag);
+            try parseListFieldNode(allocator, key, val, &ov.endpoints, true, mode == .complete, diag);
         } else if (std.mem.eql(u8, key, "add_endpoints")) {
             if (mode == .complete) {
                 setDiag(diag, key, "overlay key is not allowed in a complete device profile");
                 return YamlError.InvalidValue;
             }
-            try parseListFieldNode(allocator, key, val, &ov.add_endpoints, false, diag);
+            try parseListFieldNode(allocator, key, val, &ov.add_endpoints, false, false, diag);
         } else if (std.mem.eql(u8, key, "remove_endpoints")) {
             if (mode == .complete) {
                 setDiag(diag, key, "overlay key is not allowed in a complete device profile");
                 return YamlError.InvalidValue;
             }
-            try parseListFieldNode(allocator, key, val, &ov.remove_endpoints, false, diag);
+            try parseListFieldNode(allocator, key, val, &ov.remove_endpoints, false, false, diag);
         } else if (std.mem.eql(u8, key, "features")) {
             ov.features_set = true;
-            try parseListFieldNode(allocator, key, val, &ov.features, true, diag);
+            try parseListFieldNode(allocator, key, val, &ov.features, true, mode == .complete, diag);
         } else if (std.mem.eql(u8, key, "add_features")) {
             if (mode == .complete) {
                 setDiag(diag, key, "overlay key is not allowed in a complete device profile");
                 return YamlError.InvalidValue;
             }
-            try parseListFieldNode(allocator, key, val, &ov.add_features, false, diag);
+            try parseListFieldNode(allocator, key, val, &ov.add_features, false, false, diag);
         } else if (std.mem.eql(u8, key, "remove_features")) {
             if (mode == .complete) {
                 setDiag(diag, key, "overlay key is not allowed in a complete device profile");
                 return YamlError.InvalidValue;
             }
-            try parseListFieldNode(allocator, key, val, &ov.remove_features, false, diag);
+            try parseListFieldNode(allocator, key, val, &ov.remove_features, false, false, diag);
         } else if (std.mem.eql(u8, key, "tags")) {
             ov.tags_set = true;
-            try parseListFieldNode(allocator, key, val, &ov.tags, true, diag);
+            try parseListFieldNode(allocator, key, val, &ov.tags, true, mode == .complete, diag);
         } else if (std.mem.eql(u8, key, "add_tags")) {
             if (mode == .complete) {
                 setDiag(diag, key, "overlay key is not allowed in a complete device profile");
                 return YamlError.InvalidValue;
             }
-            try parseListFieldNode(allocator, key, val, &ov.add_tags, false, diag);
+            try parseListFieldNode(allocator, key, val, &ov.add_tags, false, false, diag);
         } else if (std.mem.eql(u8, key, "remove_tags")) {
             if (mode == .complete) {
                 setDiag(diag, key, "overlay key is not allowed in a complete device profile");
                 return YamlError.InvalidValue;
             }
-            try parseListFieldNode(allocator, key, val, &ov.remove_tags, false, diag);
+            try parseListFieldNode(allocator, key, val, &ov.remove_tags, false, false, diag);
         } else if (std.mem.eql(u8, key, "overrides")) {
             ov.overrides_set = true;
-            if (val.isNull()) {
-                // empty / null overrides map
+            if (val.* == .null_ or (mode == .complete and val.isNull())) {
+                // empty overrides map (plain `null`/`~` permitted in complete profile mode only)
             } else switch (val.*) {
                 .null_ => unreachable,
                 .map => |*om| {

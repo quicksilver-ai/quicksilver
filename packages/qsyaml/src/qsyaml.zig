@@ -43,8 +43,17 @@ pub const Span = struct {
 pub const Diagnostic = struct {
     line: usize = 0,
     col: usize = 0,
-    key: ?[]const u8 = null,
+    key_buf: [128]u8 = undefined,
+    key_len: usize = 0,
+    has_key: bool = false,
     detail: []const u8 = "",
+
+    /// Returns the diagnostic key copied into inline storage so it outlives the parse
+    /// and never dangles when an error path frees a parsed key string.
+    pub fn keyName(self: *const Diagnostic) ?[]const u8 {
+        if (!self.has_key) return null;
+        return self.key_buf[0..self.key_len];
+    }
 };
 
 pub const Error = error{
@@ -438,7 +447,18 @@ pub const Document = struct {
 
 fn setDiag(diag: ?*Diagnostic, line: usize, col: usize, key: ?[]const u8, detail: []const u8) void {
     if (diag) |d| {
-        d.* = .{ .line = line, .col = col, .key = key, .detail = detail };
+        d.line = line;
+        d.col = col;
+        d.detail = detail;
+        if (key) |k| {
+            const n = @min(k.len, d.key_buf.len);
+            @memcpy(d.key_buf[0..n], k[0..n]);
+            d.key_len = n;
+            d.has_key = true;
+        } else {
+            d.key_len = 0;
+            d.has_key = false;
+        }
     }
 }
 
