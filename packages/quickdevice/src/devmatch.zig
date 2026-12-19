@@ -81,7 +81,7 @@ pub fn bytesToMemoryGb(bytes: u64) u32 {
 // ── Scalar Validation & Comparison Helpers ───────────────────────────────────
 
 pub fn isKnown(value: []const u8) bool {
-    return value.len != 0 and !std.ascii.eqlIgnoreCase(value, "unknown");
+    return !profile.isUnsetString(value);
 }
 
 fn validateEnumToken(raw: []const u8) ValidateError!void {
@@ -171,21 +171,21 @@ pub const MatchProfile = struct {
     pub fn fromDeviceProfile(p: *const DeviceProfile) MatchProfile {
         return .{
             .schema_version = p.schema_version,
-            .device_id = p.device_id,
-            .chip = p.chip,
-            .gpu_family = p.gpu_family,
+            .device_id = if (profile.isUnsetString(p.device_id)) "" else p.device_id,
+            .chip = if (profile.isUnsetString(p.chip)) "" else p.chip,
+            .gpu_family = if (profile.isUnsetString(p.gpu_family)) "" else p.gpu_family,
             .vendor = p.vendor,
             .arch = p.arch,
             .os = p.os,
             .endpoint = "",
             .endpoints = p.endpoints,
-            .memory_gb = if (p.vram_gb == 0) null else p.vram_gb,
-            .gpu_cores = if (p.gpu_cores == 0) null else p.gpu_cores,
-            .cpu_cores = if (p.cpu_cores == 0) null else p.cpu_cores,
-            .shared_mem_kb = if (p.shared_mem_kb == 0) null else p.shared_mem_kb,
-            .unified_memory = if (!p.unified_memory and p.provenance.unified_memory == .missing) null else p.unified_memory,
-            .runtime_abi = p.runtime_abi,
-            .driver_version = p.driver_version,
+            .memory_gb = if (profile.isUnset(.vram_gb, p.vram_gb)) null else p.vram_gb,
+            .gpu_cores = if (profile.isUnset(.gpu_cores, p.gpu_cores)) null else p.gpu_cores,
+            .cpu_cores = if (profile.isUnset(.cpu_cores, p.cpu_cores)) null else p.cpu_cores,
+            .shared_mem_kb = if (profile.isUnset(.shared_mem_kb, p.shared_mem_kb)) null else p.shared_mem_kb,
+            .unified_memory = if (!p.unified_memory and !p.present(.unified_memory)) null else p.unified_memory,
+            .runtime_abi = if (profile.isUnsetString(p.runtime_abi)) "" else p.runtime_abi,
+            .driver_version = if (profile.isUnsetString(p.driver_version)) "" else p.driver_version,
             .features = p.features,
             .tags = p.tags,
         };
