@@ -1567,14 +1567,14 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&b.addRunArtifact(gpu_tests).step);
 
     // Qwen4 class-A kernel-group acceptance tests (26 rows: 21 Metal controls + 5 MLX-oracle-gated).
-    // Single pinned davidtai/llm-test-infra import closure providing MLX-free microbench/core.zig (#18).
+    // Single pinned davidtai/llm-test-infra import closure providing MLX-free microbench/core.zig (#18, #21).
     // The commit SHA is documentation only; every compiled file is verified by SHA-256 and copied
     // into a content-addressed WriteFiles directory before compilation.
     const qwen4_microbench_pin = struct {
-        const commit = "d2b52a2fb675a1cc707ad5584f52e7485fb70ede";
+        const commit = "80bdd4f099f0fcec52feee0c02a1d2147fa2a621";
         const File = struct { rel_path: []const u8, sha256: *const [64]u8 };
         const files = [_]File{
-            .{ .rel_path = "microbench/core.zig", .sha256 = "8f2bf0ece75f5284f66b61d1c856b86817842d6a9a761e7adaedd7c0b95ca584" },
+            .{ .rel_path = "microbench/core.zig", .sha256 = "88a5898889f799dd59d506a42f1b3cda9e75b01cacff1bed6255b177fc28a904" },
             .{ .rel_path = "microbench/gputime.zig", .sha256 = "edaf835f25bd6c9dc485a2759d23431cc9691246327e35a89ffd07097ccba40d" },
             .{ .rel_path = "microbench/pipeinfo_core.zig", .sha256 = "cf28ceba0fe85e816f71294ee949c8c4593b6f889a8b2278c67b4bba39760c11" },
         };
@@ -1615,8 +1615,8 @@ pub fn build(b: *std.Build) void {
     const run_qwen4_prov = b.addRunArtifact(qwen4_prov_tests);
     test_step.dependOn(&run_qwen4_prov.step);
 
-    // `qwen4-fus-bench`: interleaved A B B A timing + PIPEINFO + bit-exact via pinned MLX-free
-    // `microbench/core.zig` (`-Dmicrobench=<path to llm-test-infra @ d2b52a2>`).
+    // `qwen4-fus-bench`: balanced paired timing + PIPEINFO + bit-exact via pinned MLX-free
+    // `microbench/core.zig` (`-Dmicrobench=<path to llm-test-infra @ 80bdd4f>`).
     const microbench_dir = b.option([]const u8, "microbench", "Path to pinned llm-test-infra checkout providing microbench/core.zig");
     const qwen4_bench_step = b.step("qwen4-fus-bench", "Run Qwen4 26-row interleaved A/B timing + PIPEINFO suite (requires -Dmicrobench)");
     const qwen4_bench_build_step = b.step("qwen4-fus-bench-build", "Build the qwen4-fus-bench test binary (requires -Dmicrobench)");
