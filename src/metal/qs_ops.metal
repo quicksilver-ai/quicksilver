@@ -3540,7 +3540,7 @@ kernel void qs_elemwise_bcast_f32(
 }
 
 // ---------------------------------------------------------------------------
-// 8. Deterministic Dense GQA SDPA (`qs_dense_sdpa_bf16` + Split-K `bfloat4`)
+// 8. Deterministic Dense GQA SDPA (`qs_dense_sdpa_mlx_bf16` + Split-K `bfloat4`)
 //    Supports Q [B, HQ, SQ, D], strided K/V [B, HKV, SK, D] (D <= 256, stride_d == 1).
 // ---------------------------------------------------------------------------
 struct QsSdpaParams {
@@ -3562,114 +3562,7 @@ struct QsSdpaParams {
     ulong v_ss;
 };
 
-kernel void qs_dense_sdpa_bf16(
-    const device bfloat16_t* Q [[buffer(0)]],
-    const device bfloat16_t* K [[buffer(1)]],
-    const device bfloat16_t* V [[buffer(2)]],
-    device bfloat16_t* O       [[buffer(3)]],
-    constant QsSdpaParams& p   [[buffer(4)]],
-    uint3 tgid                 [[threadgroup_position_in_grid]],
-    uint lane                  [[thread_index_in_simdgroup]]) {
-    const uint sq = tgid.x;
-    const uint hq = tgid.y;
-    const uint b = tgid.z;
-    if (sq >= p.SQ || hq >= p.HQ || b >= p.B) return;
-
-    const uint gqa = p.HQ / p.HKV;
-    const uint hkv = hq / gqa;
-    const uint D = p.D;
-    const uint max_k = (p.is_causal != 0u)
-        ? uint(min(ulong(p.SK), ulong(p.causal_offset) + ulong(sq) + 1ul))
-        : p.SK;
-
-    const device bfloat16_t* q_ptr = Q + (((size_t(b) * p.HQ + hq) * p.SQ + sq) * D);
-    const device bfloat16_t* k_base = K + (size_t(b) * size_t(p.k_sb) + size_t(hkv) * size_t(p.k_sh));
-    const device bfloat16_t* v_base = V + (size_t(b) * size_t(p.v_sb) + size_t(hkv) * size_t(p.v_sh));
-    device bfloat16_t* o_ptr = O + (((size_t(b) * p.HQ + hq) * p.SQ + sq) * D);
-
-    const float scale_log2 = p.scale * 1.4426950408889634f;
-    float m_max = -INFINITY;
-    float l_sum = 0.0f;
-
-    if (D == 256u) {
-        // Fast vectorized bfloat4 path: 32 lanes x 2 bfloat4 = 256 dims in 2x 8-byte loads!
-        const device bfloat4* q4 = (const device bfloat4*)q_ptr;
-        float4 q0 = float4(q4[lane]);
-        float4 q1 = float4(q4[lane + 32u]);
-        float4 acc0 = float4(0.0f);
-        float4 acc1 = float4(0.0f);
-        const size_t k_ss4 = size_t(p.k_ss) >> 2;
-        const size_t v_ss4 = size_t(p.v_ss) >> 2;
-        const device bfloat4* k4_base = (const device bfloat4*)k_base;
-        const device bfloat4* v4_base = (const device bfloat4*)v_base;
-
-        for (uint k = 0; k < max_k; ++k) {
-            const device bfloat4* k4 = k4_base + size_t(k) * k_ss4;
-            const device bfloat4* v4 = v4_base + size_t(k) * v_ss4;
-            float4 kv0 = float4(k4[lane]);
-            float4 kv1 = float4(k4[lane + 32u]);
-            float4 vv0 = float4(v4[lane]);
-            float4 vv1 = float4(v4[lane + 32u]);
-            float dot = metal::dot(q0, kv0) + metal::dot(q1, kv1);
-            dot = simd_sum(dot) * scale_log2;
-
-            const float m_new = metal::max(m_max, dot);
-            const float alpha = (k == 0u) ? 0.0f : metal::exp2(m_max - m_new);
-            const float w_k = metal::exp2(dot - m_new);
-            l_sum = l_sum * alpha + w_k;
-            acc0 = metal::fma(float4(w_k), vv0, acc0 * alpha);
-            acc1 = metal::fma(float4(w_k), vv1, acc1 * alpha);
-            m_max = m_new;
-        }
-        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        device bfloat4* o4 = (device bfloat4*)o_ptr;
-        o4[lane] = bfloat4(acc0 * inv_l);
-        o4[lane + 32u] = bfloat4(acc1 * inv_l);
-        return;
-    }
-
-    float q_reg[8];
-    float acc[8];
-    const uint n_elem = (D + 31u) >> 5;
-    for (uint i = 0; i < n_elem; ++i) {
-        const uint d = i * 32u + lane;
-        q_reg[i] = (d < D) ? float(q_ptr[d]) : 0.0f;
-        acc[i] = 0.0f;
-    }
-
-    for (uint k = 0; k < max_k; ++k) {
-        const device bfloat16_t* k_ptr = k_base + size_t(k) * size_t(p.k_ss);
-        const device bfloat16_t* v_ptr = v_base + size_t(k) * size_t(p.v_ss);
-        float dot = 0.0f;
-        for (uint i = 0; i < n_elem; ++i) {
-            const uint d = i * 32u + lane;
-            const float kv = (d < D) ? float(k_ptr[d]) : 0.0f;
-            dot = metal::fma(q_reg[i], kv, dot);
-        }
-        dot = simd_sum(dot) * scale_log2;
-
-        const float m_new = metal::max(m_max, dot);
-        const float alpha = (k == 0u) ? 0.0f : metal::exp2(m_max - m_new);
-        const float w_k = metal::exp2(dot - m_new);
-        l_sum = l_sum * alpha + w_k;
-        for (uint i = 0; i < n_elem; ++i) {
-            const uint d = i * 32u + lane;
-            const float vv = (d < D) ? float(v_ptr[d]) : 0.0f;
-            acc[i] = metal::fma(w_k, vv, acc[i] * alpha);
-        }
-        m_max = m_new;
-    }
-
-    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    for (uint i = 0; i < n_elem; ++i) {
-        const uint d = i * 32u + lane;
-        if (d < D) {
-            o_ptr[d] = bfloat16_t(acc[i] * inv_l);
-        }
-    }
-}
-
-// Exact MathOrder.mlx Dense GQA SDPA (`qs_dense_sdpa_mlx_bf16`):
+// Single-owner Dense GQA SDPA (`qs_dense_sdpa_mlx_bf16`, shared by `fast_lossless` and `mlx`):
 // Matches Stock MLX `sdpa_vector` (`sdpa_vector.h:25-211`) line-for-line for D <= 256:
 // - TG = (1024, 1, 1) (BN = 32 simdgroups, BD = 32 lanes), Grid = (SQ, HQ, B).
 // - Contiguous qk_per_thread = ceil(D / 32) elements per lane (d = lane * qk_per_thread + i).

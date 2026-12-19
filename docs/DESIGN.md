@@ -175,7 +175,7 @@ Auditing `qwen4_hint8` (`opt-wave23-stacked`) and `turbonax` (`opt-gdn-inplace`)
 
 - DFlash2 drafter (`B=1` and `B=2..64`, 5 layers): 5 stock MLX compute ops remain (`mlx_take_axis`, `mlx_fast_rms_norm`, `mlx_matmul` BF16 for conv and selector projections, `mlx_quantized_matmul` Q4-G64, and one 3D strided slice copy). All 9 custom `msv_q4dflash2_*` and TurboNAX stages (`dyn_conv_v2`, `dyn_conv_finish_rmsnorm_v2`, `qkv_norm_rope`, `attn_pool`, `swiglu`, Q2+HINT8 LM head, `greedy_select_fork_batch`, `gather_taps5`, `ring_write_batch`) already run as custom Metal kernels.
 - Batched 40-layer trunk decode (`B=2..64` with `MLX_SERVE_QWEN4_GROUP_KV_POOL=1`, `MLX_SERVE_QWEN4_BPG_INPLACE_GDN=1`, `TNX_GDN_EPI11_INPLACE=1`, `MLX_SERVE_QWEN4_QSA_SCORE_POOLED=1`, `MLX_SERVE_QWEN4_PLE_GPU_GATHER=1`, `MLX_SERVE_QWEN4_MOE_H4L_REGDIRECT=1`, and `MLX_SERVE_QWEN4_HC_SMALLM_NAX=1`): only 2 stock MLX compute ops remain across all 40 layers (`mlx_take_axis` plus `mlx_tile` at Segment 0), which fuse into 1 `qs_embed_take_bf16` (`tile_copies=4`, `ops.embedTakeTile`) dispatch. All Hyper-Connection (HC), Per-Layer Embedding (PLE), Gated DeltaNet (GDN), MoE, Query-Sparse Attention (QSA), and LM head ops are already custom Metal.
-- Solo 40-layer trunk decode (`B=1`): 3 stock MLX compute ops remain: Segment 0 `embedTakeTile`, PLE `conv_cat` (`qs_concat2_bf16`), and short-context `< 2048` dense QSA fallback (`qs_dense_sdpa_bf16`).
+- Solo 40-layer trunk decode (`B=1`): 3 stock MLX compute ops remain: Segment 0 `embedTakeTile`, PLE `conv_cat` (`qs_concat2_bf16`), and short-context `< 2048` dense QSA fallback (`qs_dense_sdpa_mlx_bf16`).
 
 </details>
 

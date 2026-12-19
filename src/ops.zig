@@ -7,6 +7,7 @@ const device = @import("device.zig");
 const encoder = @import("encoder.zig");
 const mlx_nax_qmm = @import("mlx_nax_qmm.zig");
 const mlx_nax_gemm = @import("mlx_nax_gemm.zig");
+const mlx_nax_sdpa = @import("mlx_nax_sdpa.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const Device = device.Device;
@@ -285,15 +286,6 @@ fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Erro
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_MSL,
         .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
-    };
-    return cache.getOrCompileBundle(dev, bundle);
-}
-
-fn getNaxOpPsoPrecise(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
-        .fn_name_z = fn_name_z,
-        .msl_source = NAX_OPS_MSL,
-        .math_mode = .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -2115,10 +2107,6 @@ pub fn denseSdpaBf16(
     if (k.strides[3] != 1 or v.strides[3] != 1) return Error.InvalidShape;
     if (k.strides[0] < 0 or k.strides[1] < 0 or k.strides[2] < 0) return Error.InvalidShape;
     if (v.strides[0] < 0 or v.strides[1] < 0 or v.strides[2] < 0) return Error.InvalidShape;
-    const mlx_order = types.isMlxMathOrder();
-    if (!mlx_order and D == 256 and (((k.strides[0] | k.strides[1] | k.strides[2] | v.strides[0] | v.strides[1] | v.strides[2]) & 3) != 0)) {
-        return Error.InvalidShape;
-    }
 
     const params: QsSdpaParams = .{
         .B = B,
@@ -2138,15 +2126,16 @@ pub fn denseSdpaBf16(
         .v_sh = @intCast(v.strides[1]),
         .v_ss = @intCast(v.strides[2]),
     };
-    const pso = try getOpPso(dev, cache, if (mlx_order) "qs_dense_sdpa_mlx_bf16" else "qs_dense_sdpa_bf16");
+    // Single owner for native `fast_lossless` and `MathOrder.mlx` dense GQA decode:
+    // 32 simdgroups/TG (tg_x = 1024) striding along SK, 0-ULP identical to MLX order (#568).
+    const pso = try getOpPso(dev, cache, "qs_dense_sdpa_mlx_bf16");
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
     try enc.setTensorReadOnly(v, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsSdpaParams, &params, 4);
-    const tg_x: u32 = if (mlx_order) 1024 else 32;
-    try enc.dispatchThreadgroups(.{ SQ, HQ, B }, .{ tg_x, 1, 1 });
+    try enc.dispatchThreadgroups(.{ SQ, HQ, B }, .{ 1024, 1, 1 });
 }
 
 /// Exact MathOrder.mlx 2-pass GQA SDPA (`qs_dense_sdpa_mlx_2pass_1_bf16` + `qs_dense_sdpa_mlx_2pass_2_bf16`),
@@ -2336,8 +2325,9 @@ pub fn denseSdpaSplitKBf16(
     try enc.dispatchThreadgroups(.{ SQ, HQ, B }, .{ 32, 1, 1 });
 }
 
-/// Hardware-accelerated NAX Flash SDPA Prefill (`qs_flash_sdpa_prefill_bf16`, BQ=64, BK=32, D <= 256)
-/// with portable tiled Apple7-Apple10 fallback (`qs_flash_sdpa_prefill_portable_bf16`).
+/// Hardware-accelerated NAX Flash SDPA Prefill (routed through single-owner
+/// `mlx_nax_sdpa.fullSdpaMlxNaxWithOffset` for NAX devices with `D in {64, 128, 256}`)
+/// with portable tiled fallback (`qs_flash_sdpa_prefill_portable_bf16`) for non-NAX or other `D`.
 /// Causal & non-causal, GQA `HQ / HKV`, strided K/V (`stride[3] == 1`), online softmax in f32, 100% deterministic.
 pub fn flashSdpaPrefillBf16(
     dev: Device,
@@ -2376,6 +2366,10 @@ pub fn flashSdpaPrefillBf16(
     if (k.strides[0] < 0 or k.strides[1] < 0 or k.strides[2] < 0) return Error.InvalidShape;
     if (v.strides[0] < 0 or v.strides[1] < 0 or v.strides[2] < 0) return Error.InvalidShape;
 
+    if (dev.info.supportsNax() and mlx_nax_sdpa.supportsFullNax(D)) {
+        return mlx_nax_sdpa.fullSdpaMlxNaxWithOffset(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset);
+    }
+
     const params: QsSdpaParams = .{
         .B = B,
         .HQ = HQ,
@@ -2394,19 +2388,6 @@ pub fn flashSdpaPrefillBf16(
         .v_sh = @intCast(v.strides[1]),
         .v_ss = @intCast(v.strides[2]),
     };
-
-    if (dev.info.supportsNax()) {
-        if (getNaxOpPsoPrecise(dev, cache, "qs_flash_sdpa_prefill_bf16")) |nax_pso| {
-            enc.setPipeline(nax_pso);
-            try enc.setTensorReadOnly(q, 0);
-            try enc.setTensorReadOnly(k, 1);
-            try enc.setTensorReadOnly(v, 2);
-            try enc.setTensor(out, 3);
-            try enc.setValue(QsSdpaParams, &params, 4);
-            try enc.dispatchThreadgroups(.{ ceilDiv(SQ, 64), HQ, B }, .{ 128, 1, 1 });
-            return;
-        } else |_| {}
-    }
 
     const pso = try getOpPso(dev, cache, "qs_flash_sdpa_prefill_portable_bf16");
     enc.setPipeline(pso);

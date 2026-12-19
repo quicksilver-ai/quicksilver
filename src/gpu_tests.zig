@@ -7216,3 +7216,133 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         }
     }
 }
+
+test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.mlx" {
+    defer qs.types.setMathOrder(null);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    var rng: u64 = 0x0568_5D9A_1234_ABCD;
+
+    // 1. Decode (SQ=1, SK=512, HQ=16, HKV=2, D=256): non-causal and causal (offset=511).
+    {
+        const scale: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+        const q = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, 2, 512, 256 }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, 2, 512, 256 }, .bfloat16);
+        const o_fast = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
+        const o_mlx = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
+        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+
+        for ([_]struct { causal: bool, off: u32 }{
+            .{ .causal = false, .off = 0 },
+            .{ .causal = true, .off = 511 },
+        }) |cs| {
+            qs.types.setMathOrder(.fast_lossless);
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q, k, v, o_fast, scale, cs.causal, cs.off);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            qs.types.setMathOrder(.mlx);
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q, k, v, o_mlx, scale, cs.causal, cs.off);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try std.testing.expectEqualSlices(u16, o_mlx.hostSlice(u16).?, o_fast.hostSlice(u16).?);
+        }
+    }
+
+    // 2. Prefill (D=256 SQ=512 SK=512 causal; D=128/64 SQ=32 SK=64 causal offset=32):
+    //    native `ops.sdpa` routes through `mlx_nax_sdpa.fullSdpaMlxNaxWithOffset` with the
+    //    caller's `MathOrder` math mode and matches `mlx_nax_sdpa.fullSdpaMlxNax` bit-for-bit
+    //    under the same `MathOrder` (`.fast_lossless` -> `.fast`; `.mlx` -> `.precise`).
+    if (ctx.dev.info.supportsNax()) {
+        for ([_]struct { sq: i32, sk: i32, d: i32, off: u32 }{
+            .{ .sq = 512, .sk = 512, .d = 256, .off = 0 },
+            .{ .sq = 64, .sk = 128, .d = 256, .off = 64 },
+            .{ .sq = 32, .sk = 64, .d = 128, .off = 32 },
+            .{ .sq = 32, .sk = 64, .d = 64, .off = 32 },
+        }) |cs| {
+            arena.reset();
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cs.d)));
+            const q = try arena.allocTensor(&.{ 1, 16, cs.sq, cs.d }, .bfloat16);
+            const k = try arena.allocTensor(&.{ 1, 2, cs.sk, cs.d }, .bfloat16);
+            const v = try arena.allocTensor(&.{ 1, 2, cs.sk, cs.d }, .bfloat16);
+            const o_native = try arena.allocTensor(&.{ 1, 16, cs.sq, cs.d }, .bfloat16);
+            const o_ref = try arena.allocTensor(&.{ 1, 16, cs.sq, cs.d }, .bfloat16);
+            for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+            for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+            for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+
+            for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+                qs.types.setMathOrder(ord);
+                {
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, o_native, scale, true, cs.off);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                {
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q, k, v, o_ref, scale, true);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                try std.testing.expectEqualSlices(u16, o_ref.hostSlice(u16).?, o_native.hostSlice(u16).?);
+            }
+
+            // Also verify `ops.sdpa` routes `SQ >= 16` under `.fast_lossless` identically to `fullSdpaMlxNax`.
+            qs.types.setMathOrder(.fast_lossless);
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q, k, v, o_native, scale, true, cs.off);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            {
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q, k, v, o_ref, scale, true);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try std.testing.expectEqualSlices(u16, o_ref.hostSlice(u16).?, o_native.hostSlice(u16).?);
+        }
+    }
+
+    // 3. Portable fallback for non-{64,128,256} D=96 prefill (SQ=32, SK=32 causal).
+    {
+        arena.reset();
+        const scale: f32 = 1.0 / @sqrt(@as(f32, 96.0));
+        const q = try arena.allocTensor(&.{ 1, 4, 32, 96 }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, 2, 32, 96 }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, 2, 32, 96 }, .bfloat16);
+        const o = try arena.allocTensor(&.{ 1, 4, 32, 96 }, .bfloat16);
+        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        qs.types.setMathOrder(.fast_lossless);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q, k, v, o, scale, true, 0);
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (o.hostSlice(u16).?) |bits| {
+            try std.testing.expect(std.math.isFinite(qs.bf16ToF32(bits)));
+        }
+    }
+}

@@ -181,24 +181,19 @@ fn validateBf16AttnTensors(q: Tensor, k: Tensor, v: Tensor, o: Tensor) Error!Val
     };
 }
 
-/// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64).
-/// Supports arbitrary strided Q/K/V/O with `stride[3] == 1` (including contiguous `[B, H, qL, D]`
-/// output and strided KV cache views). Compiles with `.precise` (`MTLMathModeSafe`).
-pub fn fullSdpaMlxNax(
+fn fullSdpaMlxNaxImpl(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
+    dims: ValidatedAttnDims,
     q: Tensor,
     k: Tensor,
     v: Tensor,
     o: Tensor,
     scale: f32,
     is_causal: bool,
+    ql_off: i32,
 ) Error!void {
-    if (!dev.info.supportsNax()) return Error.UnsupportedOperation;
-    const dims = try validateBf16AttnTensors(q, k, v, o);
-    if (dims.B == 0 or dims.HQ == 0 or dims.SQ == 0 or dims.SK == 0) return;
-
     const bq: u32 = 64;
     const bk: u32 = 32;
     const nq: u32 = ceilDiv(dims.SQ, bq);
@@ -210,7 +205,6 @@ pub fn fullSdpaMlxNax(
 
     const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
     const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
-    const ql_off: i32 = sk_i32 - sq_i32;
 
     const params: QsMlxAttnParams = .{
         .B = std.math.cast(i32, dims.B) orelse return Error.InvalidShape,
@@ -254,6 +248,50 @@ pub fn fullSdpaMlxNax(
     try enc.setTensor(o, 3);
     try enc.setValue(QsMlxAttnParams, &params, 4);
     try enc.dispatchThreadgroups(.{ nq, dims.HQ, dims.B }, .{ 32, wm, wn });
+}
+
+/// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64)
+/// with explicit `causal_offset` (`qL_off`, allowing key `k <= causal_offset + q`).
+/// Single owner shared by `ops.flashSdpaPrefillBf16` (native `fast_lossless`) and `fullSdpaMlxNax`.
+pub fn fullSdpaMlxNaxWithOffset(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+    causal_offset: u32,
+) Error!void {
+    if (!dev.info.supportsNax()) return Error.UnsupportedOperation;
+    const dims = try validateBf16AttnTensors(q, k, v, o);
+    if (dims.B == 0 or dims.HQ == 0 or dims.SQ == 0 or dims.SK == 0) return;
+    const ql_off = std.math.cast(i32, causal_offset) orelse return Error.InvalidShape;
+    return fullSdpaMlxNaxImpl(dev, cache, enc, dims, q, k, v, o, scale, is_causal, ql_off);
+}
+
+/// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64).
+/// Supports arbitrary strided Q/K/V/O with `stride[3] == 1` (including contiguous `[B, H, qL, D]`
+/// output and strided KV cache views), using right-aligned causal offset `SK - SQ`.
+pub fn fullSdpaMlxNax(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+) Error!void {
+    if (!dev.info.supportsNax()) return Error.UnsupportedOperation;
+    const dims = try validateBf16AttnTensors(q, k, v, o);
+    if (dims.B == 0 or dims.HQ == 0 or dims.SQ == 0 or dims.SK == 0) return;
+    const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
+    const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
+    return fullSdpaMlxNaxImpl(dev, cache, enc, dims, q, k, v, o, scale, is_causal, sk_i32 - sq_i32);
 }
 
 /// Split-KV NAX Attention (`attention_split_nax` + `sdpa_split_reduce` for D=64, D=128, D=256).
