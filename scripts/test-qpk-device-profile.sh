@@ -25,8 +25,21 @@ else
   quickdevice_bin=$work/qd-out/bin/quickdevice
 fi
 [[ -x $quickdevice_bin ]] || { echo "Missing executable $quickdevice_bin" >&2; exit 1; }
+if [[ -n ${QPK_FAULT_CLI:-} ]]; then
+  fault_cli_bin=$QPK_FAULT_CLI
+elif [[ -x $repo/zig-out/bin/qpk-fault-cli ]]; then
+  fault_cli_bin=$repo/zig-out/bin/qpk-fault-cli
+elif [[ -x $repo/packages/quickpack/zig-out/bin/qpk-fault-cli ]]; then
+  fault_cli_bin=$repo/packages/quickpack/zig-out/bin/qpk-fault-cli
+else
+  (cd "$repo/packages/quickpack" && zig build fault-cli --prefix "$work/fault-out")
+  fault_cli_bin=$work/fault-out/bin/qpk-fault-cli
+fi
+[[ -x $fault_cli_bin ]] || { echo "Missing executable $fault_cli_bin" >&2; exit 1; }
 cd "$work"
-mkdir home
+mkdir home shipped-bin fault-bin
+ln -sf "$qpk" "$work/shipped-bin/qpk"
+ln -sf "$fault_cli_bin" "$work/fault-bin/qpk"
 run_qpk() {
   env -i HOME="$work/home" PATH="$PATH" "$qpk" "$@"
 }
@@ -176,13 +189,232 @@ package:
   name: nax-consumer
   version: 1.0.0
 scripts:
-  show: 'echo "$QPK_SETTING_NAX" > nax.out'
+  show: 'echo "${QPK_SETTING_NAX-unset}" > nax.out'
+  serve: 'qpk run engine'
+  engine: 'echo "${QPK_SETTING_NAX-unset}" > nax.out'
 YAML
+
+# Probe live host facts once so Tests 1, 2, 4, 5 know the host's live vendor and NAX status.
+probe_facts=$(env -i HOME="$work/home" PATH="$PATH" "$quickdevice_bin" probe --no-overlay --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+vendor = d.get("vendor", "")
+prov = d.get("provenance", {})
+feats = d.get("features", [])
+fprov = prov.get("features", [])
+def has_obs(name):
+    for idx, feat in enumerate(feats):
+        if feat.lower() == name.lower():
+            return idx < len(fprov) and fprov[idx] in ("metal", "host")
+    return False
+has_nax = (
+    prov.get("gpu_family") == "metal"
+    and str(d.get("gpu_family", "")).lower() == "apple10"
+    and has_obs("metal4")
+    and has_obs("nax_int8")
+    and has_obs("nax_bf16")
+)
+print(f"{vendor} {1 if has_nax else 0}")
+')
+read -r live_vendor live_has_nax <<< "$probe_facts"
+case "$(uname -s)" in
+  Darwin) default_ep=metal ;;
+  *) default_ep=cpu ;;
+esac
+
+# Proof Test 1 (R02/R03/R04): live host facts never choose recipes without a declared device.
+if [[ "$live_vendor" != "apple" ]]; then
+  echo "skipped: live probe vendor is not apple"
+else
+  mkdir -p obs-t1/dep-orig obs-t1/dep-override
+  echo "orig" > obs-t1/dep-orig/file.txt
+  echo "override" > obs-t1/dep-override/file.txt
+  cat > obs-t1/quickpack.yaml <<'YAML'
+package:
+  name: obs-t1-app
+  version: 0.1.0
+licenses:
+  check: false
+libs:
+  demo:
+    source: path
+    path: dep-orig
+YAML
+  cat > obs-t1/apple-override.yaml <<'YAML'
+recipe:
+  name: apple-override
+target:
+  vendor: apple
+overrides:
+  libs:
+    demo:
+      path: dep-override
+YAML
+  (cd obs-t1 && env -i HOME="$work/home" PATH="$PATH" \
+    QPK_RECIPES="$work/obs-t1/apple-override.yaml" \
+    "$qpk" lock >t1-lock.log 2>&1) || { cat obs-t1/t1-lock.log >&2; exit 1; }
+  test -f obs-t1/quickpack.lock
+  if grep -Fq "recipe:" obs-t1/quickpack.lock; then
+    echo "Test 1 failed: observed vendor matched a recipe in quickpack.lock" >&2
+    cat obs-t1/quickpack.lock >&2
+    exit 1
+  fi
+  grep -Fq "resolved: path:dep-orig" obs-t1/quickpack.lock || { cat obs-t1/quickpack.lock >&2; exit 1; }
+  if grep -Fq "dep-override" obs-t1/quickpack.lock; then
+    echo "Test 1 failed: lock dep path was overridden without a declared device" >&2
+    cat obs-t1/quickpack.lock >&2
+    exit 1
+  fi
+fi
+
+# Proof Test 2 (R05/R09/R12): no declared device -> QPK_DEVICE is unset and QPK_ENDPOINT is build default.
+mkdir -p obs-t2
+cat > obs-t2/quickpack.yaml <<'YAML'
+package:
+  name: obs-t2-app
+  version: 0.1.0
+scripts:
+  envcheck: 'printf "%s %s\n" "${QPK_DEVICE-unset}" "$QPK_ENDPOINT" > out.txt'
+YAML
+(cd obs-t2 && env -i HOME="$work/home" PATH="$PATH" "$qpk" run envcheck >t2.log 2>&1) || { cat obs-t2/t2.log >&2; exit 1; }
+test "$(cat obs-t2/out.txt)" = "unset $default_ep" || {
+  echo "Test 2 failed: expected 'unset $default_ep', got '$(cat obs-t2/out.txt)'" >&2
+  exit 1
+}
+
+# Proof Test 3 (R09/R11/R13): top-level `qpk lock`, then `qpk run ci` running nested `qpk install --frozen` passes.
+mkdir -p obs-t3/dep
+echo "payload" > obs-t3/dep/data.txt
+cat > obs-t3/quickpack.yaml <<'YAML'
+package:
+  name: obs-t3-app
+  version: 0.1.0
+licenses:
+  check: false
+libs:
+  demo:
+    source: path
+    path: dep
+scripts:
+  ci: 'qpk install --frozen'
+YAML
+(cd obs-t3 && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" "$qpk" lock >t3-lock.log 2>&1) || { cat obs-t3/t3-lock.log >&2; exit 1; }
+(cd obs-t3 && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" "$qpk" run ci >t3-ci.log 2>&1) || { cat obs-t3/t3-ci.log >&2; exit 1; }
+
+# Proof Test 4 (#340 gate + Invariant 3 + D2(a)):
 for order in "$qd/recipes/apple-nax.yaml,$qd/recipes/apple-metal.yaml" "$qd/recipes/apple-metal.yaml,$qd/recipes/apple-nax.yaml"; do
   rm -f nax/nax.out
-  (cd nax && env -i HOME="$work/home" PATH="$PATH" QPK_RECIPES="$order" "$qpk" run --device "$fixtures/apple10.yaml" show)
+  # Planning/selection (`qpk list`) still accepts declared `--device apple10.yaml`.
+  (cd nax && env -i HOME="$work/home" PATH="$PATH" QPK_RECIPES="$order" "$qpk" list --device "$fixtures/apple10.yaml" >nax-list.log 2>&1)
+  grep -Fq "applied recipe 'apple-metal'" nax/nax-list.log
+  grep -Fq "applied recipe 'apple-nax'" nax/nax-list.log
+  # Runtime export (`qpk run`) refuses QPK_SETTING_NAX=1 when live NAX observer returns false.
+  if (cd nax && env -i HOME="$work/home" PATH="$work/fault-bin:$PATH" \
+      QPK_TEST_OBSERVE_NAX=0 QPK_RECIPES="$order" \
+      "$fault_cli_bin" run --device "$fixtures/apple10.yaml" show >nax-run-false.log 2>&1); then
+    echo "expected qpk run to refuse NAX export when observer returns false" >&2
+    cat nax/nax-run-false.log >&2
+    exit 1
+  fi
+  grep -Fq "UnobservedHardwareFeature" nax/nax-run-false.log
+  grep -Fq "QPK_SETTING_NAX" nax/nax-run-false.log
+  test ! -e nax/nax.out
+  # D2(a): when declared file selects apple-nax AND observer returns true, QPK_SETTING_NAX=1 is exported.
+  (cd nax && env -i HOME="$work/home" PATH="$work/fault-bin:$PATH" \
+    QPK_TEST_OBSERVE_NAX=1 QPK_RECIPES="$order" \
+    "$fault_cli_bin" run --device "$fixtures/apple10.yaml" show >nax-run-true.log 2>&1) || { cat nax/nax-run-true.log >&2; exit 1; }
   test "$(cat nax/nax.out)" = "1"
 done
+# #340 negative control: spoofing env vars (QPK_FEATURES, QPK_GPU_FAMILY, QPK_VENDOR, QPK_SETTING_NAX)
+# on a non-Apple10 / non-Metal-4 profile must never select apple-nax or export QPK_SETTING_NAX=1.
+rm -f nax/nax.out
+(cd nax && env -i HOME="$work/home" PATH="$PATH" \
+  QPK_VENDOR=apple QPK_GPU_FAMILY=apple10 QPK_ENDPOINT=metal \
+  QPK_FEATURES="metal4,nax_int8,nax_bf16,simdgroup_matrix" \
+  QPK_SETTING_NAX=1 \
+  QPK_RECIPES="$qd/recipes/apple-metal.yaml,$qd/recipes/apple-nax.yaml" \
+  "$qpk" run --device "$fixtures/apple9.yaml" show >nax-spoof.log 2>&1)
+if grep -Fq "applied recipe 'apple-nax'" nax/nax-spoof.log; then
+  echo "env spoof unexpectedly selected apple-nax" >&2
+  cat nax/nax-spoof.log >&2
+  exit 1
+fi
+test "$(cat nax/nax.out)" = "0"
+# Invariant 3: inherited QPK_SETTING_NAX=1 with no NAX recipe is unconditionally stripped from child env
+# (both with a declared device and without one, and even when the NAX observer returns true).
+rm -f nax/nax.out
+(cd nax && env -i HOME="$work/home" PATH="$PATH" \
+  QPK_SETTING_NAX=1 \
+  "$qpk" run --device "$fixtures/apple9.yaml" show >nax-strip-dev.log 2>&1)
+test "$(cat nax/nax.out)" = "unset"
+rm -f nax/nax.out
+(cd nax && env -i HOME="$work/home" PATH="$work/fault-bin:$PATH" \
+  QPK_TEST_OBSERVE_NAX=1 QPK_SETTING_NAX=1 \
+  "$fault_cli_bin" run show >nax-strip-nodev.log 2>&1)
+test "$(cat nax/nax.out)" = "unset"
+
+# Proof Test 5 (nested NAX with QPK_DEVICE_FILE + shipped qpk ignores stub env var):
+rm -f nax/nax.out
+(cd nax && env -i HOME="$work/home" PATH="$work/fault-bin:$PATH" \
+  QPK_DEVICE_FILE="$fixtures/apple10.yaml" \
+  QPK_RECIPES="$qd/recipes/apple-metal.yaml:$qd/recipes/apple-nax.yaml" \
+  QPK_TEST_OBSERVE_NAX=1 \
+  "$work/fault-bin/qpk" run serve >nax-nested-true.log 2>&1) || { cat nax/nax-nested-true.log >&2; exit 1; }
+test "$(cat nax/nax.out)" = "1"
+
+rm -f nax/nax.out
+if (cd nax && env -i HOME="$work/home" PATH="$work/fault-bin:$PATH" \
+    QPK_DEVICE_FILE="$fixtures/apple10.yaml" \
+    QPK_RECIPES="$qd/recipes/apple-metal.yaml:$qd/recipes/apple-nax.yaml" \
+    QPK_TEST_OBSERVE_NAX=0 \
+    "$work/fault-bin/qpk" run serve >nax-nested-false.log 2>&1); then
+  echo "Test 5 failed: nested NAX run should be refused when observer is false" >&2
+  cat nax/nax-nested-false.log >&2
+  exit 1
+fi
+grep -Fq "UnobservedHardwareFeature" nax/nax-nested-false.log
+test ! -e nax/nax.out
+
+# Shipped `qpk` binary must completely ignore `QPK_TEST_OBSERVE_NAX` (no env-var stub compiled in).
+rm -f nax/nax.out
+if [[ "$live_has_nax" = "1" ]]; then
+  (cd nax && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" \
+    QPK_DEVICE_FILE="$fixtures/apple10.yaml" \
+    QPK_RECIPES="$qd/recipes/apple-metal.yaml:$qd/recipes/apple-nax.yaml" \
+    QPK_TEST_OBSERVE_NAX=0 \
+    "$work/shipped-bin/qpk" run serve >nax-shipped-ignore.log 2>&1) || { cat nax/nax-shipped-ignore.log >&2; exit 1; }
+  test "$(cat nax/nax.out)" = "1"
+  rm -f nax/nax.out
+  (cd nax && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" \
+    QPK_DEVICE_FILE="$fixtures/apple10.yaml" \
+    QPK_RECIPES="$qd/recipes/apple-metal.yaml:$qd/recipes/apple-nax.yaml" \
+    QPK_TEST_OBSERVE_NAX=invalid \
+    "$work/shipped-bin/qpk" run serve >nax-shipped-invalid.log 2>&1) || { cat nax/nax-shipped-invalid.log >&2; exit 1; }
+  test "$(cat nax/nax.out)" = "1"
+else
+  if (cd nax && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" \
+      QPK_DEVICE_FILE="$fixtures/apple10.yaml" \
+      QPK_RECIPES="$qd/recipes/apple-metal.yaml:$qd/recipes/apple-nax.yaml" \
+      QPK_TEST_OBSERVE_NAX=1 \
+      "$work/shipped-bin/qpk" run serve >nax-shipped-ignore.log 2>&1); then
+    echo "shipped qpk unexpectedly honored QPK_TEST_OBSERVE_NAX=1" >&2
+    cat nax/nax-shipped-ignore.log >&2
+    exit 1
+  fi
+  grep -Fq "UnobservedHardwareFeature" nax/nax-shipped-ignore.log
+  test ! -e nax/nax.out
+  if (cd nax && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" \
+      QPK_DEVICE_FILE="$fixtures/apple10.yaml" \
+      QPK_RECIPES="$qd/recipes/apple-metal.yaml:$qd/recipes/apple-nax.yaml" \
+      QPK_TEST_OBSERVE_NAX=invalid \
+      "$work/shipped-bin/qpk" run serve >nax-shipped-invalid.log 2>&1); then
+    echo "shipped qpk unexpectedly succeeded with QPK_TEST_OBSERVE_NAX=invalid" >&2
+    cat nax/nax-shipped-invalid.log >&2
+    exit 1
+  fi
+  grep -Fq "UnobservedHardwareFeature" nax/nax-shipped-invalid.log
+  test ! -e nax/nax.out
+fi
 # Parity: qpk and quickdevice check must agree on the same profile + recipe set.
 python3 - "$qpk" "$quickdevice_bin" "$work" "$qd" "$repo" <<'PY'
 import json, os, subprocess, sys
@@ -218,12 +450,11 @@ def run_quickdevice(profile, endpoint, recipes):
 
 
 def run_qpk(profile, endpoint, recipes):
-    args = [qpk, 'run', '--device', profile]
+    args = [qpk, 'list', '--device', profile]
     if endpoint:
         args += ['--endpoint', endpoint]
     for r in recipes:
         args += ['--recipe', r]
-    args += ['report']
     p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=work, env=env)
     err = p.stderr.decode()
     applied = []

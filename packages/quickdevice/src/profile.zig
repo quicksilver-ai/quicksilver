@@ -294,6 +294,29 @@ pub const DeviceProfile = struct {
         return false;
     }
 
+    /// Returns true iff `feature` is present AND was directly observed from hardware
+    /// (`.metal` or `.host`), never solely from catalog, derived, declared, or overlay sources.
+    pub fn hasObservedFeature(self: *const DeviceProfile, feature: []const u8) bool {
+        if (feature.len == 0) return false;
+        for (self.features, 0..) |feat, idx| {
+            if (!std.ascii.eqlIgnoreCase(feat, feature)) continue;
+            if (idx >= self.features_origins.items.len) return false;
+            const origin = self.features_origins.items[idx];
+            return origin == .metal or origin == .host;
+        }
+        return false;
+    }
+
+    /// Returns true iff this profile carries live hardware-observed Apple10 + Metal 4 + NAX
+    /// provenance from `probeHost` (never from declared YAML or environment variables).
+    pub fn hasObservedNaxProvenance(self: *const DeviceProfile) bool {
+        return self.provenance.gpu_family == .metal and
+            std.ascii.eqlIgnoreCase(self.gpu_family, "apple10") and
+            self.hasObservedFeature("metal4") and
+            self.hasObservedFeature("nax_int8") and
+            self.hasObservedFeature("nax_bf16");
+    }
+
     pub fn hasTag(self: *const DeviceProfile, tag: []const u8) bool {
         if (tag.len == 0) return false;
         for (self.tags) |t| {
