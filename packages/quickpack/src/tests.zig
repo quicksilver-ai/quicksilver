@@ -2658,7 +2658,6 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
             \\vendor: apple
             \\arch: arm64
             \\os: macos
-            \\endpoint: metal
             \\endpoints: [metal, metal4]
             \\gpu_family: apple10
             \\vram_gb: 512

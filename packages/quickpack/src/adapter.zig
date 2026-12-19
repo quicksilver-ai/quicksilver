@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const devmatch = @import("devmatch");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
@@ -99,12 +100,7 @@ fn isSafeLanguageName(s: []const u8) bool {
     return true;
 }
 
-fn isSafeEnvValue(s: []const u8) bool {
-    for (s) |c| {
-        if (c == 0 or c == '\n' or c == '\r') return false;
-    }
-    return true;
-}
+const isSafeEnvValue = devmatch.isSafeEnvVal;
 
 fn lstatFileTypeZ(path_z: [*:0]const u8) ?u32 {
     if (builtin.os.tag == .linux) {

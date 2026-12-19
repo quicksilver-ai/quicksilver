@@ -173,13 +173,6 @@ pub const computed_allow = [_]Allow{
         .remover = "quickengine refactor",
     },
     .{
-        .site = .{ .path = "packages/quickpack/src/recipe.zig", .decl = "ingestDeviceMap" },
-        .name = "@field",
-        .count = 2,
-        .reason = "comptime target field ingestion",
-        .remover = "overrides PR 2",
-    },
-    .{
         .site = .{ .path = "packages/quickpack/src/recipe.zig", .decl = "AppliedRecipes.deinit" },
         .name = "@field",
         .count = 1,
