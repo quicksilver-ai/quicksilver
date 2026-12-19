@@ -7,6 +7,7 @@ pub const UNARY_BINARY_MSL: []const u8 = @embedFile("kernels/qs_elem_unary_binar
 pub const MOVEMENT_MSL: []const u8 = @embedFile("kernels/qs_elem_movement.qk.hpp");
 pub const REDUCE_TILE_MSL: []const u8 = @embedFile("kernels/qs_elem_reduce_tile.qk.hpp");
 pub const INDEX_SORT_QUANT_MSL: []const u8 = @embedFile("kernels/qs_elem_index_sort_quant.qk.hpp");
+pub const NN_SDPA_MSL: []const u8 = @embedFile("kernels/qs_elem_nn_sdpa.qk.hpp");
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 
@@ -128,8 +129,34 @@ pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{
     "qs_qmm_affine_gen_bf16",
 };
 
-/// Returns the single-owner MSL translation unit for a moved elementwise kernel,
-/// or `null` if the kernel still resides in `src/metal/qs_elem_ops.metal`.
+pub const NN_SDPA_ENTRIES = [_][:0]const u8{
+    "qs_elem_rope_bf16",
+    "qs_elem_rope_f32",
+    "qs_conv1d_bf16",
+    "qs_conv1d_f32",
+    "qs_matmul_gen_bf16",
+    "qs_matmul_gen_f32",
+    "qs_matmul_gen_f16",
+    "qs_sdpa_masked_bf16",
+    "qs_sdpa_masked_f32",
+    "qs_sdpa_masked_mlx_bf16",
+    "qs_sdpa_masked_mlx_f32",
+    "qs_sdpa_masked_mlx_2pass_1_bf16",
+    "qs_sdpa_masked_mlx_2pass_2_bf16",
+    "qs_encode_fp8",
+    "qs_decode_fp8",
+    "qs_gated_delta",
+    "qs_ln_f32",
+    "qs_ln_f16",
+    "qs_ln_bf16",
+    "qs_interval_mm",
+    "qs_mask_mm",
+    "qs_qq_groups",
+    "qs_qq_dot",
+};
+
+/// Returns the single-owner MSL translation unit for an elementwise kernel,
+/// or `null` if `fn_name` is not registered in `quickgroup-elem`.
 pub fn sourceFor(fn_name: []const u8) ?[]const u8 {
     for (UNARY_BINARY_ENTRIES) |name| {
         if (std.mem.eql(u8, fn_name, name)) return UNARY_BINARY_MSL;
@@ -142,6 +169,9 @@ pub fn sourceFor(fn_name: []const u8) ?[]const u8 {
     }
     for (INDEX_SORT_QUANT_ENTRIES) |name| {
         if (std.mem.eql(u8, fn_name, name)) return INDEX_SORT_QUANT_MSL;
+    }
+    for (NN_SDPA_ENTRIES) |name| {
+        if (std.mem.eql(u8, fn_name, name)) return NN_SDPA_MSL;
     }
     return null;
 }
