@@ -4,7 +4,7 @@
 //!
 //! Supports:
 //! - Hugging Face repos (`hf://org/repo[//subdir]@rev` via HF tree API + `/resolve/<rev>/<file>`, honors `HF_TOKEN`)
-//! - GitHub repos, tags & monorepo subpaths (`github:owner/repo[//subdir][@ref|^range]`, honors `GITHUB_TOKEN`)
+//! - GitHub repos, tags & monorepo subpaths (`github:owner/repo[//subdir][@ref|^range]`)
 //! - Custom Git servers (`git+https://...`, `git:https://...`, `git+ssh://...` with `//subdir` & SemVer ranges)
 //! - Direct URL assets & archives (`https://...` and `https://.../pkg.tar.gz//subdir` with SHA-256 verification)
 //! - Local paths (`path:../foo[//subdir]` validated, scanned, and copied cleanly into `.quickpack/`)
@@ -21,6 +21,7 @@ const approval = @import("approval.zig");
 const patcher = @import("patcher.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
+const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -48,6 +49,14 @@ pub const FetchError = error{
     LicenseCheckFailed,
     PatchFailed,
     CommandFailed,
+    ToolNotFound,
+    Exited,
+    Signaled,
+    OutputTooLarge,
+    TimedOut,
+    InsecureUrl,
+    InvalidSecret,
+    ReservedEnvKey,
     HashMismatch,
     UnpinnedDependency,
     UnpinnedLockEntry,
@@ -96,10 +105,23 @@ pub const InstallOptions = struct {
     license_policy: ?*const license.LicensePolicy = null,
     /// Optional extra environment variables from active external device recipes (`--recipe`).
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8) = null,
+    /// Parent-environment lookup forwarded to `tools.zig` (defaults to process env; tests inject maps).
+    tool_env: tools.EnvLookup = .{},
 };
 
-fn downloadVerified(a: Allocator, io: std.Io, url: []const u8, path: []const u8, expected: []const u8) FetchError!void {
-    try runCmd(io, &.{ "curl", "-q", "-fL", "--proto", "=http,https", "--retry", "3", "-o", path, "--", url }, .inherit);
+fn parentDirOf(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| {
+        return if (slash == 0) "/" else path[0..slash];
+    }
+    return ".";
+}
+
+fn downloadVerified(a: Allocator, io: std.Io, url: []const u8, path: []const u8, expected: []const u8, tool_env: tools.EnvLookup) FetchError!void {
+    try tools.runVoid(a, io, .url_download, .{
+        .url = url,
+        .out_path = path,
+        .env_lookup = tool_env,
+    });
     const digest = try sha256File(a, path);
     if (!std.ascii.eqlIgnoreCase(expected, &digest)) {
         std.debug.print("qpk: SHA-256 mismatch for download: expected {s}, got {s}\n", .{ expected, digest });
@@ -678,7 +700,11 @@ pub fn extractSubdirClean(
         cwd.createDirPath(io, install_rel[0..slash]) catch return FetchError.IoFailed;
     }
     cwd.deleteTree(io, install_rel) catch {};
-    try runCmd(io, &.{ "cp", "-R", "-P", "--", src_sub, install_rel }, .inherit);
+    try tools.runVoid(allocator, io, .copy_fs, .{
+        .copy_mode = .recursive_no_deref,
+        .copy_src = src_sub,
+        .copy_dst = install_rel,
+    });
 
     // Never leave any nested `.git` directory inside an extracted subdir install.
     if (pathExists(allocator, install_rel, ".git")) {
@@ -772,54 +798,14 @@ pub fn extractArchiveSubdirInStagingWithLimits(
     defer cwd.deleteTree(io, stage_dir) catch {};
 
     switch (kind) {
-        .tar_gz => try runCmd(io, &.{ "tar", "-xzf", archive_path, "-C", stage_dir }, .inherit),
-        .tar_xz => try runCmd(io, &.{ "tar", "-xJf", archive_path, "-C", stage_dir }, .inherit),
-        .tar_bz2 => try runCmd(io, &.{ "tar", "-xjf", archive_path, "-C", stage_dir }, .inherit),
-        .tar => try runCmd(io, &.{ "tar", "-xf", archive_path, "-C", stage_dir }, .inherit),
-        .zip => try runCmd(io, &.{ "unzip", "-q", "-o", archive_path, "-d", stage_dir }, .inherit),
+        .tar_gz => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_gz }),
+        .tar_xz => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_xz }),
+        .tar_bz2 => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar_bz2 }),
+        .tar => try tools.runVoid(allocator, io, .tar_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir, .tar_extract_kind = .tar }),
+        .zip => try tools.runVoid(allocator, io, .zip_extract, .{ .archive_path = archive_path, .extract_dir = stage_dir }),
     }
 
     return try extractSubdirClean(allocator, io, stage_dir, subdir, install_rel, dep_name);
-}
-
-fn runCmd(io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd) FetchError!void {
-    return runWithEnvironment(io, argv, cwd, null);
-}
-
-fn runWithEnvironment(io: std.Io, argv: []const []const u8, cwd: std.process.Child.Cwd, env: ?*const std.process.Environ.Map) FetchError!void {
-    var child = std.process.spawn(io, .{
-        .argv = argv,
-        .environ_map = env,
-        .cwd = cwd,
-        .stdin = .ignore,
-        .stdout = .inherit,
-        .stderr = .inherit,
-    }) catch return FetchError.CommandFailed;
-    const term = child.wait(io) catch return FetchError.CommandFailed;
-    switch (term) {
-        .exited => |code| if (code != 0) return FetchError.CommandFailed,
-        else => return FetchError.CommandFailed,
-    }
-}
-
-fn runCmdCapture(allocator: Allocator, io: std.Io, argv: []const []const u8) FetchError![]u8 {
-    const res = std.process.run(allocator, io, .{
-        .argv = argv,
-        .stdout_limit = .limited(16 * 1024 * 1024),
-        .stderr_limit = .limited(2 * 1024 * 1024),
-    }) catch return FetchError.CommandFailed;
-    defer allocator.free(res.stderr);
-    switch (res.term) {
-        .exited => |code| if (code != 0) {
-            allocator.free(res.stdout);
-            return FetchError.CommandFailed;
-        },
-        else => {
-            allocator.free(res.stdout);
-            return FetchError.CommandFailed;
-        },
-    }
-    return res.stdout;
 }
 
 fn matchesAnyPattern(patterns: []const []u8, path: []const u8) bool {
@@ -951,6 +937,7 @@ fn cloneAndCheckoutGitInStaging(
     install_rel: []const u8,
     dep_name: []const u8,
     staging_parent: []const u8,
+    tool_env: tools.EnvLookup,
 ) FetchError!struct { commit_sha: []u8, pre_digest: ?[64]u8 } {
     const cwd = std.Io.Dir.cwd();
     if (subdir_opt) |subdir| {
@@ -958,25 +945,26 @@ fn cloneAndCheckoutGitInStaging(
         const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "git", dep_name);
         defer allocator.free(stage_dir);
         defer cwd.deleteTree(io, stage_dir) catch {};
+        const stage_ceil = parentDirOf(stage_dir);
 
         // Prefer blobless sparse-checkout (`--filter=blob:none --no-checkout` + cone mode)
         // for fast monorepo installs; fall back to standard shallow clone if unsupported.
         var sparse_ok = false;
-        if (runCmd(io, &.{ "git", "clone", "--depth", "1", "--filter=blob:none", "--no-checkout", "--", git_url, stage_dir }, .inherit)) {
-            if (runCmd(io, &.{ "git", "-C", stage_dir, "sparse-checkout", "init", "--cone" }, .inherit)) {
-                if (runCmd(io, &.{ "git", "-C", stage_dir, "sparse-checkout", "set", "--", subdir }, .inherit)) {
+        if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--filter=blob:none", "--no-checkout", "--", git_url, stage_dir }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
+            if (tools.runVoid(allocator, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "sparse-checkout", "init", "--cone" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
+                if (tools.runVoid(allocator, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "sparse-checkout", "set", "--", subdir }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                     if (std.mem.eql(u8, target_ref, "HEAD")) {
-                        if (runCmd(io, &.{ "git", "-C", stage_dir, "checkout" }, .inherit)) {
+                        if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{"checkout"}, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                             sparse_ok = true;
                         } else |_| {}
                     } else {
-                        if (runCmd(io, &.{ "git", "-C", stage_dir, "fetch", "--depth", "1", "--filter=blob:none", "origin", "--", target_ref }, .inherit)) {
-                            if (runCmd(io, &.{ "git", "-C", stage_dir, "checkout", "--detach", "FETCH_HEAD" }, .inherit)) {
+                        if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--depth", "1", "--filter=blob:none", "origin", "--", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
+                            if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                 sparse_ok = true;
                             } else |_| {}
                         } else |_| {
-                            if (runCmd(io, &.{ "git", "-C", stage_dir, "fetch", "--unshallow", "origin" }, .inherit)) {
-                                if (runCmd(io, &.{ "git", "-C", stage_dir, "checkout", "--detach", target_ref }, .inherit)) {
+                            if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--unshallow", "origin" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
+                                if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                     sparse_ok = true;
                                 } else |_| {}
                             } else |_| {}
@@ -988,20 +976,20 @@ fn cloneAndCheckoutGitInStaging(
 
         if (!sparse_ok) {
             cwd.deleteTree(io, stage_dir) catch {};
-            try runCmd(io, &.{ "git", "clone", "--depth", "1", "--", git_url, stage_dir }, .inherit);
+            try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", git_url, stage_dir }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
             if (!std.mem.eql(u8, target_ref, "HEAD")) {
-                if (runCmd(io, &.{ "git", "-C", stage_dir, "fetch", "--depth", "1", "origin", "--", target_ref }, .inherit)) {
-                    try runCmd(io, &.{ "git", "-C", stage_dir, "checkout", "--detach", "FETCH_HEAD" }, .inherit);
+                if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--depth", "1", "origin", "--", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
+                    try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
                 } else |_| {
-                    try runCmd(io, &.{ "git", "-C", stage_dir, "fetch", "--unshallow", "origin" }, .inherit);
-                    try runCmd(io, &.{ "git", "-C", stage_dir, "checkout", "--detach", target_ref }, .inherit);
+                    try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--unshallow", "origin" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
+                    try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
                 }
             }
         }
 
-        const rev_out = try runCmdCapture(allocator, io, &.{ "git", "-C", stage_dir, "rev-parse", "HEAD" });
-        defer allocator.free(rev_out);
-        const sha_trim = std.mem.trim(u8, rev_out, " \t\r\n");
+        var rev_res = try tools.run(allocator, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "rev-parse", "HEAD" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
+        defer rev_res.deinit(allocator);
+        const sha_trim = std.mem.trim(u8, rev_res.stdout, " \t\r\n");
         const commit_dup = try allocator.dupe(u8, sha_trim);
         errdefer allocator.free(commit_dup);
 
@@ -1010,19 +998,20 @@ fn cloneAndCheckoutGitInStaging(
     }
 
     // Full repository checkout (no `subdir`).
+    const install_ceil = parentDirOf(install_rel);
     cwd.deleteTree(io, install_rel) catch {};
-    try runCmd(io, &.{ "git", "clone", "--depth", "1", "--", git_url, install_rel }, .inherit);
+    try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", git_url, install_rel }, .ceiling_dir = install_ceil, .env_lookup = tool_env });
     if (!std.mem.eql(u8, target_ref, "HEAD")) {
-        if (runCmd(io, &.{ "git", "-C", install_rel, "fetch", "--depth", "1", "origin", "--", target_ref }, .inherit)) {
-            try runCmd(io, &.{ "git", "-C", install_rel, "checkout", "--detach", "FETCH_HEAD" }, .inherit);
+        if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = install_rel, .git_args = &.{ "fetch", "--depth", "1", "origin", "--", target_ref }, .ceiling_dir = install_ceil, .env_lookup = tool_env })) {
+            try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = install_rel, .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" }, .ceiling_dir = install_ceil, .env_lookup = tool_env });
         } else |_| {
-            try runCmd(io, &.{ "git", "-C", install_rel, "fetch", "--unshallow", "origin" }, .inherit);
-            try runCmd(io, &.{ "git", "-C", install_rel, "checkout", "--detach", target_ref }, .inherit);
+            try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = install_rel, .git_args = &.{ "fetch", "--unshallow", "origin" }, .ceiling_dir = install_ceil, .env_lookup = tool_env });
+            try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = install_rel, .git_args = &.{ "checkout", "--detach", target_ref }, .ceiling_dir = install_ceil, .env_lookup = tool_env });
         }
     }
-    const rev_out = try runCmdCapture(allocator, io, &.{ "git", "-C", install_rel, "rev-parse", "HEAD" });
-    defer allocator.free(rev_out);
-    const sha_trim = std.mem.trim(u8, rev_out, " \t\r\n");
+    var rev_res = try tools.run(allocator, io, .git_untrusted_meta, .{ .git_dir = install_rel, .git_args = &.{ "rev-parse", "HEAD" }, .ceiling_dir = install_ceil, .env_lookup = tool_env });
+    defer rev_res.deinit(allocator);
+    const sha_trim = std.mem.trim(u8, rev_res.stdout, " \t\r\n");
     const commit_dup = try allocator.dupe(u8, sha_trim);
     errdefer allocator.free(commit_dup);
 
@@ -1054,32 +1043,37 @@ fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, pat
         defer a.free(to);
         const parent = to[0..std.mem.lastIndexOfScalar(u8, to, '/').?];
         cwd.createDirPath(io, parent) catch return FetchError.IoFailed;
-        try runCmd(io, &.{ "cp", "-R", "-P", "--", from, to }, .inherit);
+        try tools.runVoid(a, io, .copy_fs, .{
+            .copy_mode = .recursive_no_deref,
+            .copy_src = from,
+            .copy_dst = to,
+        });
     }
     license.preserveMonorepoAttribution(a, io, src, dst) catch return FetchError.IoFailed;
 }
 
-fn checkoutSelection(a: Allocator, io: std.Io, url: []const u8, ref: []const u8, dep: *const manifest.DepSpec, staging: []const u8, dst: []const u8) FetchError![]u8 {
+fn checkoutSelection(a: Allocator, io: std.Io, url: []const u8, ref: []const u8, dep: *const manifest.DepSpec, staging: []const u8, dst: []const u8, tool_env: tools.EnvLookup) FetchError![]u8 {
     const dir = try makeUniqueStagingDirIn(a, io, staging, "selected", dep.name);
     defer a.free(dir);
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
-    try runCmd(io, &.{ "git", "init", "-q", dir }, .inherit);
-    try runCmd(io, &.{ "git", "-C", dir, "fetch", "--depth=1", "--", url, ref }, .inherit);
-    const rev = try runCmdCapture(a, io, &.{ "git", "-C", dir, "rev-parse", "FETCH_HEAD^{commit}" });
-    defer a.free(rev);
-    const names = try runCmdCapture(a, io, &.{ "git", "-C", dir, "ls-tree", "-z", "--name-only", "FETCH_HEAD" });
-    defer a.free(names);
+    const ceil = parentDirOf(dir);
+    try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", dir }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = dir, .git_args = &.{ "fetch", "--depth=1", "--", url, ref }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    var rev_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = dir, .git_args = &.{ "rev-parse", "FETCH_HEAD^{commit}" }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    defer rev_res.deinit(a);
+    var names_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "FETCH_HEAD" }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    defer names_res.deinit(a);
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(a);
-    try args.appendSlice(a, &.{ "git", "-C", dir, "--literal-pathspecs", "checkout", "FETCH_HEAD", "--" });
+    try args.appendSlice(a, &.{ "--literal-pathspecs", "checkout", "FETCH_HEAD", "--" });
     for (dep.files.items) |rel| try args.append(a, rel);
-    var it = std.mem.tokenizeScalar(u8, names, 0);
+    var it = std.mem.tokenizeScalar(u8, names_res.stdout, 0);
     while (it.next()) |name| {
         if (license.isLicenseFileName(name) or license.isNoticeFileName(name)) try args.append(a, name);
     }
-    try runCmd(io, args.items, .inherit);
+    try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = dir, .git_args = args.items, .ceiling_dir = ceil, .env_lookup = tool_env });
     try copySelection(a, io, dir, dst, dep.files.items);
-    return a.dupe(u8, std.mem.trim(u8, rev, " \t\r\n"));
+    return a.dupe(u8, std.mem.trim(u8, rev_res.stdout, " \t\r\n"));
 }
 
 /// Installs one dependency into `.quickpack/<kind>/<name>` and returns its `LockEntry`.
@@ -1353,10 +1347,18 @@ pub fn installDepWithOptions(
                     cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
                     const dest = try childPath(allocator, install_rel, std.fs.path.basename(src_p));
                     defer allocator.free(dest);
-                    try runCmd(io, &.{ "cp", "-P", "--", src_p, dest }, .inherit);
+                    try tools.runVoid(allocator, io, .copy_fs, .{
+                        .copy_mode = .no_deref,
+                        .copy_src = src_p,
+                        .copy_dst = dest,
+                    });
                     url_dest_file = try allocator.dupe(u8, dest);
                 } else if (kind == std.c.S.IFDIR) {
-                    try runCmd(io, &.{ "cp", "-R", "-P", "--", src_p, install_rel }, .inherit);
+                    try tools.runVoid(allocator, io, .copy_fs, .{
+                        .copy_mode = .recursive_no_deref,
+                        .copy_src = src_p,
+                        .copy_dst = install_rel,
+                    });
                 } else return FetchError.PathEscape;
                 try runParanoidScan(allocator, install_rel, dep.name);
                 resolved = try std.fmt.allocPrint(allocator, "path:{s}", .{src_p});
@@ -1365,9 +1367,13 @@ pub fn installDepWithOptions(
         .url => {
             const expected = dep.sha256.?;
             const url = dep.url orelse return FetchError.MissingSourceField;
-            if (!(std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://")) or !manifest.isSafeGitUrl(url)) {
+            if (!manifest.isSafeGitUrl(url)) {
                 return FetchError.MissingSourceField;
             }
+            _ = tools.classifyCurlUrl(url) catch |err| {
+                std.debug.print("qpk: refusing non-HTTPS url dependency '{s}': {s} (only https:// URLs are allowed)\n", .{ dep.name, url });
+                return err;
+            };
             const url_no_q = if (std.mem.indexOfAny(u8, url, "?#")) |q| url[0..q] else url;
             const raw_base = if (std.mem.lastIndexOfScalar(u8, url_no_q, '/')) |i| url_no_q[i + 1 ..] else "asset.bin";
             const base_name = if (manifest.isSafeName(raw_base)) raw_base else "asset.bin";
@@ -1380,7 +1386,7 @@ pub fn installDepWithOptions(
 
                 const archive_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dl_stage, base_name });
                 defer allocator.free(archive_file);
-                try downloadVerified(allocator, io, url, archive_file, expected);
+                try downloadVerified(allocator, io, url, archive_file, expected, options.tool_env);
                 computed_pre_digest = try extractArchiveSubdirInStagingWithLimits(allocator, io, archive_file, subdir, install_rel, dep.name, staging_parent, archiveLimitsFor(dep));
                 resolved = try std.fmt.allocPrint(allocator, "{s}//{s}", .{ url, subdir });
             } else {
@@ -1388,7 +1394,7 @@ pub fn installDepWithOptions(
                 cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
                 const dest_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, base_name });
                 url_dest_file = dest_file;
-                try downloadVerified(allocator, io, url, dest_file, expected);
+                try downloadVerified(allocator, io, url, dest_file, expected, options.tool_env);
                 resolved = try allocator.dupe(u8, url);
             }
         },
@@ -1439,8 +1445,13 @@ pub fn installDepWithOptions(
                         try all_ranges.append(allocator, er);
                     }
 
-                    const ls_out = try runCmdCapture(allocator, io, &.{ "git", "ls-remote", "--tags", "--", git_url });
-                    defer allocator.free(ls_out);
+                    var ls_res = try tools.run(allocator, io, .git_untrusted_meta, .{
+                        .git_args = &.{ "ls-remote", "--tags", "--", git_url },
+                        .ceiling_dir = ".",
+                        .env_lookup = options.tool_env,
+                    });
+                    defer ls_res.deinit(allocator);
+                    const ls_out = ls_res.stdout;
 
                     var match_opt = semver.selectSharedTag(
                         allocator,
@@ -1488,7 +1499,7 @@ pub fn installDepWithOptions(
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
 
             if (dep.files.items.len > 0) {
-                resolved_commit = try checkoutSelection(allocator, io, git_url, target_ref, dep, staging_parent, install_rel);
+                resolved_commit = try checkoutSelection(allocator, io, git_url, target_ref, dep, staging_parent, install_rel, options.tool_env);
             } else {
                 const git_res = try cloneAndCheckoutGitInStaging(
                     allocator,
@@ -1499,6 +1510,7 @@ pub fn installDepWithOptions(
                     install_rel,
                     dep.name,
                     staging_parent,
+                    options.tool_env,
                 );
                 resolved_commit = git_res.commit_sha;
                 computed_pre_digest = git_res.pre_digest;
@@ -1533,27 +1545,16 @@ pub fn installDepWithOptions(
                 try requireContentPin(dep);
             }
 
-            var auth_hdr: ?[]u8 = null;
-            defer if (auth_hdr) |h| allocator.free(h);
-            if (std.c.getenv("HF_TOKEN")) |tok| {
-                auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{std.mem.span(tok)});
-            }
-
-            const is_loopback_hf = std.mem.startsWith(u8, hf_base, "http://127.0.0.1:");
-
             // In resolution mode (`qpk lock`), resolve a moving ref once to its 40-hex commit SHA.
             if (!manifest.isFullCommitSha(rev)) {
                 const rev_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/revision/{s}", .{ hf_base, repo, rev });
                 defer allocator.free(rev_url);
-                var rev_args: std.ArrayListUnmanaged([]const u8) = .empty;
-                defer rev_args.deinit(allocator);
-                try rev_args.appendSlice(allocator, &.{ "curl", "-fsSL", "--retry", "3" });
-                if (is_loopback_hf) try rev_args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
-                if (auth_hdr) |ah| try rev_args.appendSlice(allocator, &.{ "-H", ah });
-                try rev_args.appendSlice(allocator, &.{ "--", rev_url });
-                const rev_json = try runCmdCapture(allocator, io, rev_args.items);
-                defer allocator.free(rev_json);
-                var rev_parsed = std.json.parseFromSlice(std.json.Value, allocator, rev_json, .{}) catch return FetchError.IoFailed;
+                var rev_res = try tools.run(allocator, io, .hf_api, .{
+                    .url = rev_url,
+                    .env_lookup = options.tool_env,
+                });
+                defer rev_res.deinit(allocator);
+                var rev_parsed = std.json.parseFromSlice(std.json.Value, allocator, rev_res.stdout, .{}) catch return FetchError.IoFailed;
                 defer rev_parsed.deinit();
                 if (rev_parsed.value != .object) return FetchError.UnpinnedDependency;
                 const sha_val = rev_parsed.value.object.get("sha") orelse return FetchError.UnpinnedDependency;
@@ -1569,17 +1570,13 @@ pub fn installDepWithOptions(
             const api_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/tree/{s}?recursive=true", .{ hf_base, repo, rev });
             defer allocator.free(api_url);
 
-            var curl_args: std.ArrayListUnmanaged([]const u8) = .empty;
-            defer curl_args.deinit(allocator);
-            try curl_args.appendSlice(allocator, &.{ "curl", "-fsSL", "--retry", "3" });
-            if (is_loopback_hf) try curl_args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
-            if (auth_hdr) |ah| try curl_args.appendSlice(allocator, &.{ "-H", ah });
-            try curl_args.appendSlice(allocator, &.{ "--", api_url });
+            var tree_res = try tools.run(allocator, io, .hf_api, .{
+                .url = api_url,
+                .env_lookup = options.tool_env,
+            });
+            defer tree_res.deinit(allocator);
 
-            const tree_json = try runCmdCapture(allocator, io, curl_args.items);
-            defer allocator.free(tree_json);
-
-            var parsed = std.json.parseFromSlice(std.json.Value, allocator, tree_json, .{}) catch return FetchError.IoFailed;
+            var parsed = std.json.parseFromSlice(std.json.Value, allocator, tree_res.stdout, .{}) catch return FetchError.IoFailed;
             defer parsed.deinit();
             if (parsed.value != .array) return FetchError.IoFailed;
 
@@ -1609,6 +1606,20 @@ pub fn installDepWithOptions(
                 if (!matchesAnyPattern(dep.files.items, rel_dest)) continue;
                 matched_files += 1;
 
+                const max_filesize: ?u64 = blk_sz: {
+                    if (item.object.get("size")) |sz| {
+                        if (sz == .integer and sz.integer >= 0) break :blk_sz @intCast(sz.integer);
+                    }
+                    if (item.object.get("lfs")) |lv| {
+                        if (lv == .object) {
+                            if (lv.object.get("size")) |lsz| {
+                                if (lsz == .integer and lsz.integer >= 0) break :blk_sz @intCast(lsz.integer);
+                            }
+                        }
+                    }
+                    break :blk_sz null;
+                };
+
                 const dl_url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/{s}/{s}", .{ hf_base, repo, rev, fpath });
                 defer allocator.free(dl_url);
                 const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel_dest });
@@ -1616,13 +1627,12 @@ pub fn installDepWithOptions(
                 if (std.mem.lastIndexOfScalar(u8, out_path, '/')) |slash| {
                     cwd.createDirPath(io, out_path[0..slash]) catch return FetchError.IoFailed;
                 }
-                var dl_args: std.ArrayListUnmanaged([]const u8) = .empty;
-                defer dl_args.deinit(allocator);
-                try dl_args.appendSlice(allocator, &.{ "curl", "-fL", "--retry", "3", "-o", out_path });
-                if (is_loopback_hf) try dl_args.appendSlice(allocator, &.{ "--noproxy", "127.0.0.1" });
-                if (auth_hdr) |ah| try dl_args.appendSlice(allocator, &.{ "-H", ah });
-                try dl_args.appendSlice(allocator, &.{ "--", dl_url });
-                try runCmd(io, dl_args.items, .inherit);
+                try tools.runVoid(allocator, io, .hf_download, .{
+                    .url = dl_url,
+                    .out_path = out_path,
+                    .max_filesize = max_filesize,
+                    .env_lookup = options.tool_env,
+                });
 
                 if (item.object.get("lfs")) |lfs_val| {
                     if (lfs_val != .null) {
@@ -1756,7 +1766,11 @@ pub fn installDepWithOptions(
         cwd.createDirPath(io, shim_dir) catch return FetchError.IoFailed;
         const shim_dst = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ shim_dir, shim_base });
         defer allocator.free(shim_dst);
-        try runCmd(io, &.{ "cp", "-f", "--", shim_src, shim_dst }, .inherit);
+        try tools.runVoid(allocator, io, .copy_fs, .{
+            .copy_mode = .force,
+            .copy_src = shim_src,
+            .copy_dst = shim_dst,
+        });
         wrote_adapter_files = true;
     }
 
@@ -1848,20 +1862,24 @@ pub fn installDepWithOptions(
             defer cwd.deleteTree(io, scratch) catch {};
             const home = try realpathAlloc(allocator, scratch);
             defer allocator.free(home);
-            var env = std.process.Environ.Map.init(allocator);
-            defer env.deinit();
-            try env.put("PATH", approval.buildPath());
+            var extra_env: std.ArrayListUnmanaged(tools.ExtraEnvPair) = .empty;
+            defer extra_env.deinit(allocator);
             if (overlay_ptr) |ov| {
                 var it = ov.env.iterator();
-                while (it.next()) |kv| try env.put(kv.key_ptr.*, kv.value_ptr.*);
+                while (it.next()) |kv| try extra_env.append(allocator, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
             }
             if (options.recipe_env) |recipe| {
                 var it = recipe.iterator();
-                while (it.next()) |kv| try env.put(kv.key_ptr.*, kv.value_ptr.*);
+                while (it.next()) |kv| try extra_env.append(allocator, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
             }
-            try env.put("HOME", home);
-            try env.put("TMPDIR", home);
-            try runWithEnvironment(io, &.{ "/bin/sh", "-c", bcmd }, .{ .path = install_rel }, &env);
+            try tools.runVoid(allocator, io, .build_dep, .{
+                .cwd = .{ .path = install_rel },
+                .build_cmd = bcmd,
+                .build_home = home,
+                .ceiling_dir = parentDirOf(install_rel),
+                .extra_env = extra_env.items,
+                .env_lookup = options.tool_env,
+            });
         }
     }
 
@@ -2459,7 +2477,11 @@ fn wireSharedLibsIn(
         defer allocator.free(src);
         const dst = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ store_root, target_subdir, base });
         defer allocator.free(dst);
-        try runCmd(io, &.{ "cp", "-f", "--", src, dst }, .inherit);
+        try tools.runVoid(allocator, io, .copy_fs, .{
+            .copy_mode = .force,
+            .copy_src = src,
+            .copy_dst = dst,
+        });
     }
 }
 
@@ -2485,12 +2507,27 @@ pub fn archiveLimitsFor(dep: *const manifest.DepSpec) ArchiveLimits {
 }
 
 pub fn validateArchiveWithLimits(a: Allocator, io: std.Io, path: []const u8, zip: bool, limits: ArchiveLimits) FetchError!void {
+    return validateArchiveWithLimitsAndEnv(a, io, path, zip, limits, .{});
+}
+
+pub fn validateArchiveWithLimitsAndEnv(a: Allocator, io: std.Io, path: []const u8, zip: bool, limits: ArchiveLimits, tool_env: tools.EnvLookup) FetchError!void {
     if (path.len == 0 or path[0] == '-') return error.PathEscape;
-    const names = try runCmdCapture(a, io, if (zip) &.{ "unzip", "-Z1", path } else &.{ "tar", "-tf", path });
-    defer a.free(names);
-    const listing = try runCmdCapture(a, io, if (zip) &.{ "unzip", "-Z", "-l", path } else &.{ "tar", "-tvf", path });
-    defer a.free(listing);
-    try validateMembersWithLimits(a, names, listing, zip, limits);
+    const purpose: tools.Purpose = if (zip) .zip_list else .tar_list;
+    var names_res = try tools.run(a, io, purpose, .{
+        .archive_path = path,
+        .archive_verbose = false,
+        .max_entries = limits.max_entries,
+        .env_lookup = tool_env,
+    });
+    defer names_res.deinit(a);
+    var listing_res = try tools.run(a, io, purpose, .{
+        .archive_path = path,
+        .archive_verbose = true,
+        .max_entries = limits.max_entries,
+        .env_lookup = tool_env,
+    });
+    defer listing_res.deinit(a);
+    try validateMembersWithLimits(a, names_res.stdout, listing_res.stdout, zip, limits);
 }
 
 fn validateMembers(a: Allocator, names: []const u8, listing: []const u8, zip: bool) FetchError!void {
@@ -3139,7 +3176,11 @@ pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manif
                 defer a.free(src_z);
                 if (lstatFileTypeZ(src_z.ptr) != std.c.S.IFREG) return error.HashMismatch;
                 if (lstatFileTypeZ(dst_z.ptr) != null) return error.RuntimeLibraryConflict;
-                try runCmd(io, &.{ "cp", "--", src_path, dst }, .inherit);
+                try tools.runVoid(a, io, .copy_fs, .{
+                    .copy_mode = .plain,
+                    .copy_src = src_path,
+                    .copy_dst = dst,
+                });
             } else {
                 const flat_dir = &flat_dir_opt.?;
                 var dst_f = fsopen.openFile(a, flat_dir.fd, name, .{
@@ -3262,14 +3303,22 @@ pub fn installTransactional(
     const live_runtime = try std.fmt.allocPrint(a, "{s}/runtime", .{live});
     defer a.free(live_runtime);
     if (filter.len != 0 or options.remove_root != null) {
-        try runCmd(io, &.{ "cp", "-R", "-P", "--", live, stage }, .inherit);
+        try tools.runVoid(a, io, .copy_fs, .{
+            .copy_mode = .recursive_no_deref,
+            .copy_src = live,
+            .copy_dst = stage,
+        });
     } else {
         lf.clearRequesters();
         try cwd.createDirPath(io, stage);
         const live_runtime_z = try std.fmt.allocPrintSentinel(a, "{s}", .{live_runtime}, 0);
         defer a.free(live_runtime_z);
         if (lstatFileTypeZ(live_runtime_z.ptr) == std.c.S.IFLNK)
-            try runCmd(io, &.{ "cp", "-P", "--", live_runtime, stage }, .inherit);
+            try tools.runVoid(a, io, .copy_fs, .{
+                .copy_mode = .no_deref,
+                .copy_src = live_runtime,
+                .copy_dst = stage,
+            });
     }
     var opts = options;
     opts.store_root = stage;

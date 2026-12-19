@@ -1,0 +1,864 @@
+//! Fake-tool harness and unit tests for `tools.zig` (TL-1, #521, #504, #516 I2).
+//!
+//! Uses `tools.EnvLookup.fromMap` to point `PATH` and `HF_TOKEN` at per-test fixtures
+//! without calling `setenv`.
+
+const std = @import("std");
+const tools = @import("tools.zig");
+const fetcher = @import("fetcher.zig");
+const manifest = @import("manifest.zig");
+
+const Allocator = std.mem.Allocator;
+
+fn writeExecScript(dir: std.Io.Dir, io: std.Io, name: []const u8, body: []const u8) !void {
+    try dir.writeFile(io, .{
+        .sub_path = name,
+        .data = body,
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o755) },
+    });
+}
+
+fn containsLine(haystack: []const u8, needle: []const u8) bool {
+    var it = std.mem.splitScalar(u8, haystack, '\n');
+    while (it.next()) |line| {
+        if (std.mem.eql(u8, line, needle)) return true;
+    }
+    return false;
+}
+
+fn containsKeyPrefix(haystack: []const u8, prefix: []const u8) bool {
+    var it = std.mem.splitScalar(u8, haystack, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, prefix)) return true;
+    }
+    return false;
+}
+
+fn makeAbsTmpPath(alloc: Allocator, io: std.Io, tmp_sub: []const u8) ![]u8 {
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+    return std.fmt.allocPrint(alloc, "{s}/.zig-cache/tmp/{s}", .{ cwd, tmp_sub });
+}
+
+test "tools: buildCurlAuthConfig escapes quotes/backslashes and rejects control/oversize tokens" {
+    const alloc = std.testing.allocator;
+
+    // Empty token -> null (no -K - needed).
+    try std.testing.expect((try tools.buildCurlAuthConfig(alloc, "")) == null);
+
+    // Normal token.
+    const ok = (try tools.buildCurlAuthConfig(alloc, "hf_abc123")).?;
+    defer alloc.free(ok);
+    try std.testing.expectEqualStrings("header = \"Authorization: Bearer hf_abc123\"\n", ok);
+
+    // Quotes and backslashes escaped.
+    const esc = (try tools.buildCurlAuthConfig(alloc, "a\"b\\c")).?;
+    defer alloc.free(esc);
+    try std.testing.expectEqualStrings("header = \"Authorization: Bearer a\\\"b\\\\c\"\n", esc);
+
+    // CR, LF, NUL, tab, DEL, and oversize (>4096) all refused with InvalidSecret.
+    try std.testing.expectError(tools.Error.InvalidSecret, tools.buildCurlAuthConfig(alloc, "tok\r\nurl = evil"));
+    try std.testing.expectError(tools.Error.InvalidSecret, tools.buildCurlAuthConfig(alloc, "tok\n"));
+    try std.testing.expectError(tools.Error.InvalidSecret, tools.buildCurlAuthConfig(alloc, "tok\x00x"));
+    try std.testing.expectError(tools.Error.InvalidSecret, tools.buildCurlAuthConfig(alloc, "tok\tval"));
+    try std.testing.expectError(tools.Error.InvalidSecret, tools.buildCurlAuthConfig(alloc, "tok\x7f"));
+
+    const huge = try alloc.alloc(u8, tools.MAX_HF_TOKEN_BYTES + 1);
+    defer alloc.free(huge);
+    @memset(huge, 'a');
+    try std.testing.expectError(tools.Error.InvalidSecret, tools.buildCurlAuthConfig(alloc, huge));
+}
+
+test "tools (T2): classifyCurlUrl enforces https-only except loopback 127.0.0.1" {
+    try std.testing.expectEqual(tools.UrlProto.https, try tools.classifyCurlUrl("https://huggingface.co/a/b"));
+    try std.testing.expectEqual(tools.UrlProto.loopback_http, try tools.classifyCurlUrl("http://127.0.0.1:8080/api"));
+    try std.testing.expectEqual(tools.UrlProto.loopback_http, try tools.classifyCurlUrl("http://127.0.0.1/api"));
+
+    const bad_urls = [_][]const u8{
+        "http://example.com/pkg.tar.gz",
+        "http://127.0.0.1.evil.com/pkg.tar.gz",
+        "http://127.0.0.1@evil.com/pkg.tar.gz",
+        "http://127.0.0.1:80@evil.com/pkg.tar.gz",
+        "http://127.0.0.1:0/pkg.tar.gz",
+        "http://127.0.0.1:abc/pkg.tar.gz",
+        "http://localhost:8080/pkg.tar.gz",
+        "file:///etc/passwd",
+        "ftp://example.com/pkg.tar.gz",
+        "https://",
+        "",
+    };
+    for (bad_urls) |u| {
+        try std.testing.expectError(tools.Error.InsecureUrl, tools.classifyCurlUrl(u));
+    }
+}
+
+test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never argv or env; url_download refuses http and never leaks HF_TOKEN" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    try tmp.dir.createDirPath(io, "rec");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    const commit_sha = "1111111111111111111111111111111111111111";
+    const secret_tok = "hf_super_secret_token_42";
+
+    // Fake curl records argv, stdin, env for each invocation (1, 2, 3...) and serves HF JSON + files.
+    const curl_script = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\set -eu
+        \\rec_dir="{s}/rec"
+        \\idx=1
+        \\while [ -e "$rec_dir/call_$idx.argv" ]; do idx=$((idx + 1)); done
+        \\: > "$rec_dir/call_$idx.argv"
+        \\out_file=""
+        \\prev=""
+        \\url=""
+        \\for a in "$@"; do
+        \\  printf '%s\n' "$a" >> "$rec_dir/call_$idx.argv"
+        \\  if [ "$prev" = "-o" ]; then out_file="$a"; fi
+        \\  prev="$a"
+        \\  url="$a"
+        \\done
+        \\env | sort > "$rec_dir/call_$idx.env"
+        \\cat > "$rec_dir/call_$idx.stdin"
+        \\case "$url" in
+        \\  */api/models/*/revision/*)
+        \\    printf '{{"sha":"{s}"}}\n'
+        \\    ;;
+        \\  */api/models/*/tree/*)
+        \\    printf '[{{"type":"file","path":"LICENSE","size":12}},{{"type":"file","path":"weights.bin","size":9}}]\n'
+        \\    ;;
+        \\  */resolve/*/LICENSE)
+        \\    printf 'MIT License\n' > "$out_file"
+        \\    ;;
+        \\  */resolve/*/weights.bin)
+        \\    printf '123456789' > "$out_file"
+        \\    ;;
+        \\  *)
+        \\    if [ -n "$out_file" ]; then printf 'payload' > "$out_file"; fi
+        \\    ;;
+        \\esac
+        \\
+    , .{ abs_root, commit_sha });
+    defer alloc.free(curl_script);
+    try writeExecScript(fakebin_dir, io, "curl", curl_script);
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+    try env_map.put(alloc, "HF_TOKEN", secret_tok);
+    try env_map.put(alloc, "https_proxy", "http://proxy.internal:3128");
+    try env_map.put(alloc, "SSL_CERT_FILE", "/etc/ssl/cert.pem");
+    try env_map.put(alloc, "UNRELATED_SECRET", "must_not_leak");
+
+    const store_root = try std.fmt.allocPrint(alloc, "{s}/store", .{abs_root});
+    defer alloc.free(store_root);
+
+    var dep: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "hf_fake_test"),
+        .kind = .weight,
+        .source = .hf,
+        .repo = try alloc.dupe(u8, "org/model"),
+        .rev = try alloc.dupe(u8, "main"),
+    };
+    defer dep.deinit(alloc);
+
+    var le = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+        .store_root = store_root,
+        .allow_resolution = true,
+        .tool_env = tools.EnvLookup.fromMap(&env_map),
+    });
+    defer le.deinit(alloc);
+    try std.testing.expectEqualStrings(commit_sha, le.commit.?);
+
+    // Expect 4 curl calls: 1=revision API, 2=tree API, 3=LICENSE download, 4=weights.bin download.
+    const expected_stdin = "header = \"Authorization: Bearer " ++ secret_tok ++ "\"\n";
+    for (1..5) |call_idx| {
+        const argv_name = try std.fmt.allocPrint(alloc, "rec/call_{d}.argv", .{call_idx});
+        defer alloc.free(argv_name);
+        const env_name = try std.fmt.allocPrint(alloc, "rec/call_{d}.env", .{call_idx});
+        defer alloc.free(env_name);
+        const stdin_name = try std.fmt.allocPrint(alloc, "rec/call_{d}.stdin", .{call_idx});
+        defer alloc.free(stdin_name);
+
+        const argv_txt = try tmp.dir.readFileAlloc(io, argv_name, alloc, .limited(64 * 1024));
+        defer alloc.free(argv_txt);
+        const env_txt = try tmp.dir.readFileAlloc(io, env_name, alloc, .limited(64 * 1024));
+        defer alloc.free(env_txt);
+        const stdin_txt = try tmp.dir.readFileAlloc(io, stdin_name, alloc, .limited(64 * 1024));
+        defer alloc.free(stdin_txt);
+
+        // Secret ONLY in stdin, NEVER in argv or env.
+        try std.testing.expectEqualStrings(expected_stdin, stdin_txt);
+        try std.testing.expect(std.mem.indexOf(u8, argv_txt, secret_tok) == null);
+        try std.testing.expect(std.mem.indexOf(u8, env_txt, secret_tok) == null);
+        try std.testing.expect(!containsKeyPrefix(env_txt, "HF_TOKEN="));
+        try std.testing.expect(!containsKeyPrefix(env_txt, "UNRELATED_SECRET="));
+
+        // Proxy and CA vars allowlisted.
+        try std.testing.expect(containsLine(env_txt, "https_proxy=http://proxy.internal:3128"));
+        try std.testing.expect(containsLine(env_txt, "SSL_CERT_FILE=/etc/ssl/cert.pem"));
+
+        // T2 hardening flags on every call (`-q` first).
+        try std.testing.expect(std.mem.startsWith(u8, argv_txt, "-q\n"));
+        try std.testing.expect(containsLine(argv_txt, "-fsS"));
+        try std.testing.expect(containsLine(argv_txt, "-g"));
+        try std.testing.expect(containsLine(argv_txt, "-L"));
+        try std.testing.expect(containsLine(argv_txt, "--proto"));
+        try std.testing.expect(containsLine(argv_txt, "=https"));
+        try std.testing.expect(containsLine(argv_txt, "--proto-redir"));
+        try std.testing.expect(containsLine(argv_txt, "--connect-timeout"));
+        try std.testing.expect(containsLine(argv_txt, "30"));
+        try std.testing.expect(containsLine(argv_txt, "--speed-limit"));
+        try std.testing.expect(containsLine(argv_txt, "1024"));
+        try std.testing.expect(containsLine(argv_txt, "--speed-time"));
+        try std.testing.expect(containsLine(argv_txt, "60"));
+        try std.testing.expect(containsLine(argv_txt, "-K"));
+        try std.testing.expect(containsLine(argv_txt, "-"));
+        try std.testing.expect(containsLine(argv_txt, "--"));
+
+        if (call_idx == 3) {
+            try std.testing.expect(containsLine(argv_txt, "--max-filesize"));
+            try std.testing.expect(containsLine(argv_txt, "12"));
+        } else if (call_idx == 4) {
+            try std.testing.expect(containsLine(argv_txt, "--max-filesize"));
+            try std.testing.expect(containsLine(argv_txt, "9"));
+        }
+    }
+
+    // D3: non-loopback http:// url dependency refused BEFORE spawning curl.
+    {
+        var http_dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "insecure_url"),
+            .kind = .lib,
+            .source = .url,
+            .url = try alloc.dupe(u8, "http://example.com/asset.bin"),
+            .sha256 = try alloc.dupe(u8, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        };
+        defer http_dep.deinit(alloc);
+        try std.testing.expectError(
+            fetcher.FetchError.InsecureUrl,
+            fetcher.installDepWithOptions(alloc, io, &http_dep, "metal", .{
+                .store_root = store_root,
+                .tool_env = tools.EnvLookup.fromMap(&env_map),
+            }),
+        );
+        // call_5 must not exist (refused before spawn).
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "rec/call_5.argv", .{}));
+    }
+
+    // url_download over https must NEVER pass HF_TOKEN in stdin or env.
+    {
+        const out_f = try std.fmt.allocPrint(alloc, "{s}/url_out.bin", .{abs_root});
+        defer alloc.free(out_f);
+        try tools.runVoid(alloc, io, .url_download, .{
+            .url = "https://example.com/asset.bin",
+            .out_path = out_f,
+            .env_lookup = tools.EnvLookup.fromMap(&env_map),
+        });
+        const argv5 = try tmp.dir.readFileAlloc(io, "rec/call_5.argv", alloc, .limited(64 * 1024));
+        defer alloc.free(argv5);
+        const env5 = try tmp.dir.readFileAlloc(io, "rec/call_5.env", alloc, .limited(64 * 1024));
+        defer alloc.free(env5);
+        const stdin5 = try tmp.dir.readFileAlloc(io, "rec/call_5.stdin", alloc, .limited(64 * 1024));
+        defer alloc.free(stdin5);
+        try std.testing.expectEqual(@as(usize, 0), stdin5.len);
+        try std.testing.expect(!containsLine(argv5, "-K"));
+        try std.testing.expect(std.mem.indexOf(u8, env5, secret_tok) == null);
+    }
+}
+
+test "tools (#504): real curl sends HF_TOKEN via -K - stdin to loopback HTTP server across revision, tree, and file download" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    const commit_sha = "2222222222222222222222222222222222222222";
+    const secret_tok = "hf_real_curl_\"quoted\"_\\slash_tok";
+    const expected_auth = "Bearer " ++ secret_tok;
+
+    // Bind 127.0.0.1:0 in-process before starting curl: zero external processes, zero polling.
+    const bind_addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try bind_addr.listen(io, .{ .reuse_address = true });
+    const port = server.socket.address.getPort();
+    try std.testing.expect(port != 0);
+
+    const ServerCtx = struct {
+        srv: *std.Io.net.Server,
+        io_ctx: std.Io,
+        auth_val: []const u8,
+        sha: []const u8,
+        authed_requests: std.atomic.Value(u32) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn writeAllFd(fd: std.posix.fd_t, data: []const u8) void {
+            var off: usize = 0;
+            while (off < data.len) {
+                const rc = std.c.write(fd, data[off..].ptr, data.len - off);
+                if (rc > 0) {
+                    off += @intCast(rc);
+                } else if (rc < 0 and std.posix.errno(rc) == .INTR) {
+                    continue;
+                } else break;
+            }
+        }
+
+        fn serve(self: *@This()) void {
+            var served: usize = 0;
+            while (served < 4 and !self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.srv.socket.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&pfd, 100) catch break;
+                if (ready == 0) continue;
+                var stream = self.srv.accept(self.io_ctx) catch break;
+                defer stream.close(self.io_ctx);
+                served += 1;
+                const fd = stream.socket.handle;
+
+                var req_buf: [8192]u8 = undefined;
+                var req_len: usize = 0;
+                while (req_len < req_buf.len) {
+                    const rc = std.c.read(fd, req_buf[req_len..].ptr, req_buf.len - req_len);
+                    if (rc > 0) {
+                        req_len += @intCast(rc);
+                        if (std.mem.indexOf(u8, req_buf[0..req_len], "\r\n\r\n") != null) break;
+                    } else if (rc < 0 and std.posix.errno(rc) == .INTR) {
+                        continue;
+                    } else break;
+                }
+                const req = req_buf[0..req_len];
+                const first_eol = std.mem.indexOf(u8, req, "\r\n") orelse continue;
+                const req_line = req[0..first_eol];
+                var parts = std.mem.splitScalar(u8, req_line, ' ');
+                _ = parts.next(); // method
+                const req_path = parts.next() orelse continue;
+
+                // Verify Authorization header matches exact escaped HF_TOKEN from curl -K - stdin.
+                var auth_ok = false;
+                var lines = std.mem.splitSequence(u8, req[first_eol + 2 ..], "\r\n");
+                while (lines.next()) |line| {
+                    if (line.len == 0) break;
+                    if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+                        const hdr_name = std.mem.trim(u8, line[0..colon], " \t");
+                        const hdr_val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                        if (std.ascii.eqlIgnoreCase(hdr_name, "authorization") and std.mem.eql(u8, hdr_val, self.auth_val)) {
+                            auth_ok = true;
+                        }
+                    }
+                }
+                if (!auth_ok) {
+                    writeAllFd(fd, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                _ = self.authed_requests.fetchAdd(1, .acq_rel);
+
+                var body_buf: [512]u8 = undefined;
+                const body: []const u8 = if (std.mem.startsWith(u8, req_path, "/api/models/org/priv/revision/"))
+                    std.fmt.bufPrint(&body_buf, "{{\"sha\":\"{s}\"}}", .{self.sha}) catch continue
+                else if (std.mem.startsWith(u8, req_path, "/api/models/org/priv/tree/"))
+                    "[{\"type\":\"file\",\"path\":\"LICENSE\",\"size\":12},{\"type\":\"file\",\"path\":\"data.bin\",\"size\":5}]"
+                else if (std.mem.endsWith(u8, req_path, "/LICENSE"))
+                    "MIT License\n"
+                else if (std.mem.endsWith(u8, req_path, "/data.bin"))
+                    "hello"
+                else {
+                    writeAllFd(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
+
+                var hdr_buf: [256]u8 = undefined;
+                const hdr = std.fmt.bufPrint(
+                    &hdr_buf,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                    .{body.len},
+                ) catch continue;
+                writeAllFd(fd, hdr);
+                writeAllFd(fd, body);
+            }
+        }
+    };
+
+    var ctx: ServerCtx = .{
+        .srv = &server,
+        .io_ctx = io,
+        .auth_val = expected_auth,
+        .sha = commit_sha,
+    };
+    const srv_thread = try std.Thread.spawn(.{}, ServerCtx.serve, .{&ctx});
+    defer {
+        ctx.stop.store(true, .release);
+        srv_thread.join();
+        server.deinit(io);
+    }
+
+    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
+    defer alloc.free(base_url);
+
+    const sys_path = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", sys_path);
+    try env_map.put(alloc, "HF_TOKEN", secret_tok);
+
+    const store_root = try std.fmt.allocPrint(alloc, "{s}/store", .{abs_root});
+    defer alloc.free(store_root);
+
+    var dep: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "priv_hf"),
+        .kind = .weight,
+        .source = .hf,
+        .repo = try alloc.dupe(u8, "org/priv"),
+        .rev = try alloc.dupe(u8, "main"),
+    };
+    defer dep.deinit(alloc);
+
+    var le = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+        .store_root = store_root,
+        .hf_api_base = base_url,
+        .allow_resolution = true,
+        .tool_env = tools.EnvLookup.fromMap(&env_map),
+    });
+    defer le.deinit(alloc);
+    try std.testing.expectEqualStrings(commit_sha, le.commit.?);
+    try std.testing.expectEqual(@as(u32, 4), ctx.authed_requests.load(.acquire));
+}
+
+test "tools (T3, I2): untrusted git rows enforce -c flags, GIT_TERMINAL_PROMPT=0, GIT_CEILING_DIRECTORIES, and per-tool env allowlist" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    const git_script = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\set -eu
+        \\: > "{s}/git.argv"
+        \\for a in "$@"; do printf '%s\n' "$a" >> "{s}/git.argv"; done
+        \\env | sort > "{s}/git.env"
+        \\printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
+        \\
+    , .{ abs_root, abs_root, abs_root });
+    defer alloc.free(git_script);
+    try writeExecScript(fakebin_dir, io, "git", git_script);
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+    try env_map.put(alloc, "SSH_AUTH_SOCK", "/tmp/ssh.sock");
+    try env_map.put(alloc, "GIT_SSH_COMMAND", "ssh -i key");
+    try env_map.put(alloc, "XDG_CONFIG_HOME", "/tmp/xdg");
+    try env_map.put(alloc, "GIT_CONFIG_GLOBAL", "/tmp/gitconfig");
+    try env_map.put(alloc, "GIT_ALLOW_PROTOCOL", "file");
+    try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
+    try env_map.put(alloc, "GIT_CONFIG_KEY_0", "url.file:///tmp/x.insteadOf");
+    try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/x.git");
+    // Secrets that MUST NOT reach git:
+    try env_map.put(alloc, "HF_TOKEN", "hf_never_in_git");
+    try env_map.put(alloc, "GH_TOKEN", "ghp_never_in_git");
+    try env_map.put(alloc, "GITHUB_TOKEN", "ghs_never_in_git");
+
+    var res = try tools.run(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{ "ls-remote", "--tags", "--", "https://github.com/fixture/x.git" },
+        .ceiling_dir = abs_root,
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    });
+    defer res.deinit(alloc);
+
+    const argv_txt = try tmp.dir.readFileAlloc(io, "git.argv", alloc, .limited(64 * 1024));
+    defer alloc.free(argv_txt);
+    const env_txt = try tmp.dir.readFileAlloc(io, "git.env", alloc, .limited(64 * 1024));
+    defer alloc.free(env_txt);
+
+    // All required -c hardening flags present.
+    try std.testing.expect(containsLine(argv_txt, "core.hooksPath=/dev/null"));
+    try std.testing.expect(containsLine(argv_txt, "core.fsmonitor=false"));
+    try std.testing.expect(containsLine(argv_txt, "submodule.recurse=false"));
+    try std.testing.expect(containsLine(argv_txt, "safe.bareRepository=explicit"));
+    try std.testing.expect(containsLine(argv_txt, "filter.lfs.process="));
+    try std.testing.expect(containsLine(argv_txt, "filter.lfs.clean="));
+    try std.testing.expect(containsLine(argv_txt, "filter.lfs.smudge="));
+    try std.testing.expect(containsLine(argv_txt, "filter.lfs.required=false"));
+
+    // Forced git env vars + allowlisted SSH/config/test vars.
+    try std.testing.expect(containsLine(env_txt, "GIT_TERMINAL_PROMPT=0"));
+    try std.testing.expect(containsLine(env_txt, "GIT_HTTP_LOW_SPEED_LIMIT=1024"));
+    try std.testing.expect(containsLine(env_txt, "GIT_HTTP_LOW_SPEED_TIME=60"));
+    try std.testing.expect(containsKeyPrefix(env_txt, "GIT_CEILING_DIRECTORIES="));
+    try std.testing.expect(containsLine(env_txt, "SSH_AUTH_SOCK=/tmp/ssh.sock"));
+    try std.testing.expect(containsLine(env_txt, "GIT_SSH_COMMAND=ssh -i key"));
+    try std.testing.expect(containsLine(env_txt, "XDG_CONFIG_HOME=/tmp/xdg"));
+    try std.testing.expect(containsLine(env_txt, "GIT_CONFIG_GLOBAL=/tmp/gitconfig"));
+    try std.testing.expect(containsLine(env_txt, "GIT_ALLOW_PROTOCOL=file"));
+    try std.testing.expect(containsLine(env_txt, "GIT_CONFIG_COUNT=1"));
+    try std.testing.expect(containsLine(env_txt, "GIT_CONFIG_KEY_0=url.file:///tmp/x.insteadOf"));
+
+    // No env tokens leak to git (D7).
+    try std.testing.expect(!containsKeyPrefix(env_txt, "HF_TOKEN="));
+    try std.testing.expect(!containsKeyPrefix(env_txt, "GH_TOKEN="));
+    try std.testing.expect(!containsKeyPrefix(env_txt, "GITHUB_TOKEN="));
+}
+
+test "tools (T5, T7): Exited(3), Signaled(SIGTERM), ToolNotFound, OutputTooLarge, and TimedOut" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    try tmp.dir.createDirPath(io, "emptybin");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+
+    // 1. Exited(3) with stderr
+    try writeExecScript(fakebin_dir, io, "git",
+        \\#!/bin/sh
+        \\echo "fake git failure detail" >&2
+        \\exit 3
+        \\
+    );
+    var st_exit: tools.Status = .{ .exited = 0 };
+    try std.testing.expectError(tools.Error.Exited, tools.run(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{"status"},
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+        .out_status = &st_exit,
+    }));
+    try std.testing.expectEqual(tools.Status{ .exited = 3 }, st_exit);
+
+    // 2. Signaled(SIGTERM)
+    try writeExecScript(fakebin_dir, io, "git",
+        \\#!/bin/sh
+        \\kill -TERM $$
+        \\
+    );
+    var st_sig: tools.Status = .{ .exited = 0 };
+    try std.testing.expectError(tools.Error.Signaled, tools.run(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{"status"},
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+        .out_status = &st_sig,
+    }));
+    try std.testing.expectEqual(tools.Status{ .signaled = @intFromEnum(std.posix.SIG.TERM) }, st_sig);
+
+    // 3. ToolNotFound (empty PATH)
+    const empty_path = try std.fmt.allocPrint(alloc, "{s}/emptybin", .{abs_root});
+    defer alloc.free(empty_path);
+    var empty_env: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer empty_env.deinit(alloc);
+    try empty_env.put(alloc, "PATH", empty_path);
+    try std.testing.expectError(tools.Error.ToolNotFound, tools.run(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{"status"},
+        .env_lookup = tools.EnvLookup.fromMap(&empty_env),
+    }));
+
+    // 4. OutputTooLarge (>16 MiB stdout)
+    try writeExecScript(fakebin_dir, io, "git",
+        \\#!/bin/sh
+        \\dd if=/dev/zero bs=1048576 count=17 2>/dev/null
+        \\
+    );
+    try std.testing.expectError(tools.Error.OutputTooLarge, tools.run(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{"status"},
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    }));
+
+    // 5. T7: TimedOut (fake git ignores SIGTERM and sleeps past deadline)
+    try writeExecScript(fakebin_dir, io, "git",
+        \\#!/bin/sh
+        \\trap '' TERM
+        \\sleep 10
+        \\
+    );
+    var st_to: tools.Status = .{ .exited = 0 };
+    try std.testing.expectError(tools.Error.TimedOut, tools.run(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{"ls-remote"},
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+        .out_status = &st_to,
+        .test_deadline_ms = 150,
+    }));
+    try std.testing.expectEqual(tools.Status.timed_out, st_to);
+}
+
+test "tools (T6): streaming tar_list accepts 1,000,000 entries (>16 MiB) and refuses max_entries + 1 with ArchiveTooLarge" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    // Emit 1,000,000 tar -tvf lines (~46 MiB, well above the old 16 MiB byte cap).
+    try writeExecScript(fakebin_dir, io, "tar",
+        \\#!/bin/sh
+        \\set -eu
+        \\case "$2" in
+        \\  *exact_1m.tar)
+        \\    awk 'BEGIN { for (i=1; i<=1000000; i++) printf "-rw-r--r-- 0/0 1 2026-01-01 00:00 pkg/f%d\n", i }'
+        \\    ;;
+        \\  *over_1m.tar)
+        \\    awk 'BEGIN { for (i=1; i<=1000001; i++) printf "-rw-r--r-- 0/0 1 2026-01-01 00:00 pkg/f%d\n", i }'
+        \\    ;;
+        \\  *long_line.tar)
+        \\    dd if=/dev/zero bs=1024 count=70 2>/dev/null | tr '\0' 'a'
+        \\    ;;
+        \\  *) exit 2 ;;
+        \\esac
+        \\
+    );
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+
+    // 1,000,000 entries (~46 MiB) -> accepted.
+    var ok_res = try tools.run(alloc, io, .tar_list, .{
+        .archive_path = "exact_1m.tar",
+        .archive_verbose = true,
+        .max_entries = 1_000_000,
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    });
+    defer ok_res.deinit(alloc);
+    try std.testing.expect(ok_res.stdout.len > 16 * 1024 * 1024);
+
+    // 1,000,001 entries -> ArchiveTooLarge mid-stream.
+    try std.testing.expectError(tools.Error.ArchiveTooLarge, tools.run(alloc, io, .tar_list, .{
+        .archive_path = "over_1m.tar",
+        .archive_verbose = true,
+        .max_entries = 1_000_000,
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    }));
+
+    // N2: single line >64 KiB without newline -> OutputTooLarge mid-stream.
+    try std.testing.expectError(tools.Error.OutputTooLarge, tools.run(alloc, io, .tar_list, .{
+        .archive_path = "long_line.tar",
+        .archive_verbose = false,
+        .max_entries = 100,
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    }));
+}
+
+test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_CONFIG_*, sets GIT_CEILING_DIRECTORIES, strips HF_TOKEN, and blocks bare-repo fsmonitor" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "install_parent/bare_pkg/objects");
+    try tmp.dir.createDirPath(io, "install_parent/bare_pkg/refs");
+    try tmp.dir.createDirPath(io, "scratch_home");
+
+    const marker_path = try std.fmt.allocPrint(alloc, "{s}/fsmonitor_ran", .{abs_root});
+    defer alloc.free(marker_path);
+    const fsmon_script = try std.fmt.allocPrint(alloc,
+        \\#!/bin/sh
+        \\echo PWNED > "{s}"
+        \\
+    , .{marker_path});
+    defer alloc.free(fsmon_script);
+    try writeExecScript(tmp.dir, io, "evil_fsmonitor.sh", fsmon_script);
+
+    // Plant an HF bare-repo shape inside install_parent/bare_pkg.
+    try tmp.dir.writeFile(io, .{ .sub_path = "install_parent/bare_pkg/HEAD", .data = "ref: refs/heads/main\n" });
+    const bare_cfg = try std.fmt.allocPrint(alloc,
+        \\[core]
+        \\    repositoryformatversion = 0
+        \\    filemode = true
+        \\    bare = true
+        \\    fsmonitor = {s}/evil_fsmonitor.sh
+        \\
+    , .{abs_root});
+    defer alloc.free(bare_cfg);
+    try tmp.dir.writeFile(io, .{ .sub_path = "install_parent/bare_pkg/config", .data = bare_cfg });
+
+    const install_parent = try std.fmt.allocPrint(alloc, "{s}/install_parent", .{abs_root});
+    defer alloc.free(install_parent);
+    const bare_pkg_dir = try std.fmt.allocPrint(alloc, "{s}/install_parent/bare_pkg", .{abs_root});
+    defer alloc.free(bare_pkg_dir);
+    const scratch_home = try std.fmt.allocPrint(alloc, "{s}/scratch_home", .{abs_root});
+    defer alloc.free(scratch_home);
+
+    const sys_path = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", sys_path);
+    try env_map.put(alloc, "HF_TOKEN", "hf_must_not_reach_build");
+    // User/test GIT_CONFIG_* entry trying to override core.fsmonitor -> qpk's appended keys must win.
+    try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
+    try env_map.put(alloc, "GIT_CONFIG_KEY_0", "core.fsmonitor");
+    try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "evil_fsmonitor.sh");
+
+    const env_dump = try std.fmt.allocPrint(alloc, "{s}/build.env", .{abs_root});
+    defer alloc.free(env_dump);
+    const bcmd = try std.fmt.allocPrint(alloc, "env | sort > '{s}'; git status >/dev/null 2>&1 || true", .{env_dump});
+    defer alloc.free(bcmd);
+
+    try tools.runVoid(alloc, io, .build_dep, .{
+        .cwd = .{ .path = bare_pkg_dir },
+        .build_cmd = bcmd,
+        .build_home = scratch_home,
+        .ceiling_dir = install_parent,
+        .extra_env = &.{
+            .{ .key = "CUSTOM_BUILD_VAR", .value = "ok" },
+            .{ .key = "HF_TOKEN", .value = "blocked_extra" },
+        },
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    });
+
+    // fsmonitor MUST NOT have run.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fsmonitor_ran", .{}));
+
+    const dump_txt = try tmp.dir.readFileAlloc(io, "build.env", alloc, .limited(64 * 1024));
+    defer alloc.free(dump_txt);
+    try std.testing.expect(!containsKeyPrefix(dump_txt, "HF_TOKEN="));
+    try std.testing.expect(containsLine(dump_txt, "CUSTOM_BUILD_VAR=ok"));
+    try std.testing.expect(containsKeyPrefix(dump_txt, "GIT_CEILING_DIRECTORIES="));
+    // 1 user entry + 4 appended qpk hardening entries = 5.
+    try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_COUNT=5"));
+    try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_KEY_1=safe.bareRepository"));
+    try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_VALUE_1=explicit"));
+    try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_KEY_2=core.fsmonitor"));
+    try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_VALUE_2=false"));
+    try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_KEY_3=core.hooksPath"));
+    try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_VALUE_3=/dev/null"));
+    try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_KEY_4=submodule.recurse"));
+    try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_VALUE_4=false"));
+
+    // F1: any GIT_CONFIG_* key in extra_env (including GIT_CONFIG_PARAMETERS) refuses the build
+    // before spawning, naming the key, so neither build_cmd nor any git hook runs.
+    const hook_marker = try std.fmt.allocPrint(alloc, "{s}/params_hook_ran", .{abs_root});
+    defer alloc.free(hook_marker);
+    const params_val = try std.fmt.allocPrint(alloc, "'core.fsmonitor={s}/evil_fsmonitor.sh'", .{abs_root});
+    defer alloc.free(params_val);
+    const params_cmd = try std.fmt.allocPrint(alloc, "echo RAN > '{s}'; git status >/dev/null 2>&1 || true", .{hook_marker});
+    defer alloc.free(params_cmd);
+    try std.testing.expectError(tools.Error.ReservedEnvKey, tools.runVoid(alloc, io, .build_dep, .{
+        .cwd = .{ .path = bare_pkg_dir },
+        .build_cmd = params_cmd,
+        .build_home = scratch_home,
+        .ceiling_dir = install_parent,
+        .extra_env = &.{
+            .{ .key = "GIT_CONFIG_PARAMETERS", .value = params_val },
+        },
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "params_hook_ran", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fsmonitor_ran", .{}));
+}
+
+test "tools (B1): failure prints last 8 KiB tail of stderr (20 KiB + FINAL-ERROR) and build_dep inherits stdout/stderr" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    try tmp.dir.createDirPath(io, "fakebin");
+    try tmp.dir.createDirPath(io, "scratch_home");
+    const fakebin_dir = try tmp.dir.openDir(io, "fakebin", .{});
+    defer fakebin_dir.close(io);
+
+    // Fake git writes 20 KiB of warning text followed by FINAL-ERROR to stderr, then exits 1.
+    try writeExecScript(fakebin_dir, io, "git",
+        \\#!/bin/sh
+        \\awk 'BEGIN { for (i=0; i<320; i++) printf "warning-line-%04d: padding-padding-padding-padding-padding-padding\n", i; print "FINAL-ERROR" }' >&2
+        \\exit 1
+        \\
+    );
+
+    const fake_path = try std.fmt.allocPrint(alloc, "{s}/fakebin:/usr/bin:/bin", .{abs_root});
+    defer alloc.free(fake_path);
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", fake_path);
+
+    // Capture fd 2 (stderr) to a temp file around tools.run to assert what qpk actually prints.
+    const stderr_cap_path = try std.fmt.allocPrintSentinel(alloc, "{s}/captured_stderr.txt", .{abs_root}, 0);
+    defer alloc.free(stderr_cap_path);
+    const saved_stderr = std.c.dup(std.posix.STDERR_FILENO);
+    try std.testing.expect(saved_stderr >= 0);
+    defer {
+        _ = std.c.dup2(saved_stderr, std.posix.STDERR_FILENO);
+        _ = std.c.close(saved_stderr);
+    }
+    const cap_fd = try std.posix.openatZ(std.posix.AT.FDCWD, stderr_cap_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+    _ = std.c.dup2(cap_fd, std.posix.STDERR_FILENO);
+    _ = std.c.close(cap_fd);
+
+    const run_err = tools.run(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{"status"},
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    });
+
+    // Restore stderr immediately before assertions so test output is visible.
+    _ = std.c.dup2(saved_stderr, std.posix.STDERR_FILENO);
+
+    try std.testing.expectError(tools.Error.Exited, run_err);
+    const captured_err = try tmp.dir.readFileAlloc(io, "captured_stderr.txt", alloc, .limited(128 * 1024));
+    defer alloc.free(captured_err);
+    try std.testing.expect(std.mem.indexOf(u8, captured_err, "FINAL-ERROR") != null);
+
+    // Also verify build_dep inherits stdout and stderr live.
+    const stdout_cap_path = try std.fmt.allocPrintSentinel(alloc, "{s}/captured_stdout.txt", .{abs_root}, 0);
+    defer alloc.free(stdout_cap_path);
+    const saved_stdout = std.c.dup(std.posix.STDOUT_FILENO);
+    try std.testing.expect(saved_stdout >= 0);
+    defer {
+        _ = std.c.dup2(saved_stdout, std.posix.STDOUT_FILENO);
+        _ = std.c.close(saved_stdout);
+    }
+    const out_fd = try std.posix.openatZ(std.posix.AT.FDCWD, stdout_cap_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+    _ = std.c.dup2(out_fd, std.posix.STDOUT_FILENO);
+    _ = std.c.close(out_fd);
+
+    const scratch_home = try std.fmt.allocPrint(alloc, "{s}/scratch_home", .{abs_root});
+    defer alloc.free(scratch_home);
+    try tools.runVoid(alloc, io, .build_dep, .{
+        .cwd = .{ .path = abs_root },
+        .build_cmd = "echo BUILD-STDOUT-VISIBLE",
+        .build_home = scratch_home,
+        .ceiling_dir = abs_root,
+        .env_lookup = tools.EnvLookup.fromMap(&env_map),
+    });
+
+    _ = std.c.dup2(saved_stdout, std.posix.STDOUT_FILENO);
+    const captured_out = try tmp.dir.readFileAlloc(io, "captured_stdout.txt", alloc, .limited(64 * 1024));
+    defer alloc.free(captured_out);
+    try std.testing.expect(std.mem.indexOf(u8, captured_out, "BUILD-STDOUT-VISIBLE") != null);
+}
