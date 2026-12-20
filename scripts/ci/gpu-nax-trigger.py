@@ -109,7 +109,7 @@ def find_triggering_paths(changed_files: list[str], exclude_patterns: list[str])
         norm = normalize_rel_path(raw)
         if not norm:
             continue
-        if norm in ALWAYS_QUEUE_PATHS or match_path(norm, exclude_patterns) is None:
+        if match_path(norm, exclude_patterns) is None:
             triggering.append(norm)
     return triggering
 
