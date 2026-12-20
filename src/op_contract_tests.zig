@@ -1989,3 +1989,224 @@ test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validat
     try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     try testing.expectEqualStrings("qs_q4_g64_gemm_bm8_bf16", CountingMock.dispatchedPipelines()[0]);
 }
+
+test "op_contract checkStridedAccess: exact span boundary accepted and +1 element past end refused" {
+    defer qs.types.setMathOrder(null);
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    // Direct unit checks at exact span.byte_hi and one element past span.byte_hi.
+    const f_zero = makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16).facts();
+    try op_contract.checkStridedAccess(f_zero, 2, 1, 64, 64, 64);
+    try testing.expectError(Error.InvalidShape, op_contract.checkStridedAccess(f_zero, 2, 1, 64, 64, 65));
+    try op_contract.checkStridedAccess(f_zero, 1, 2, 64, 64, 0);
+    try testing.expectError(Error.InvalidShape, op_contract.checkStridedAccess(f_zero, 1, 2, 64, 65, 0));
+
+    const f_off = makeBufTensor(0x10000, 16, &.{128}, .bfloat16).facts();
+    try op_contract.checkStridedAccess(f_off, 2, 1, 64, 64, 64);
+    try testing.expectError(Error.InvalidShape, op_contract.checkStridedAccess(f_off, 2, 1, 64, 64, 65));
+
+    // End-to-end checks via bf16GemvMlx and matmulFusedBatched at exact boundary vs +1 element past end.
+    const vt = CountingMock.makeVTable(.metal);
+    const dev_non_nax = makeNamedNaxDev(&vt, "Apple M3", false);
+    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    const mat = makeBufTensor(0x10000, 0, &.{ 2, 8, 64 }, .bfloat16);
+    const vec = makeBufTensor(0x20000, 0, &.{ 2, 64 }, .bfloat16);
+    const out = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
+
+    CountingMock.resetCounts();
+    try qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 512, 8, false);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    CountingMock.resetCounts();
+    try testing.expectError(
+        Error.InvalidShape,
+        qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 65, 512, 8, false),
+    );
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    const lhs = makeBufTensor(0x10000, 0, &.{ 2, 4, 64 }, .bfloat16);
+    const rhs = makeBufTensor(0x20000, 0, &.{ 2, 64, 8 }, .bfloat16);
+    const dst = makeBufTensor(0x30000, 0, &.{ 2, 4, 8 }, .bfloat16);
+
+    CountingMock.resetCounts();
+    try qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 512, 32, false);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    CountingMock.resetCounts();
+    try testing.expectError(
+        Error.InvalidShape,
+        qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 257, 512, 32, false),
+    );
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+}
+
+test "op_contract mlx_nax_qmm: q4G64Mlx and q2G64Mlx refuse non-row-contiguous layout on each operand" {
+    defer qs.types.setMathOrder(null);
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    const vt = CountingMock.makeVTable(.metal);
+    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    qs.types.setMathOrder(.mlx);
+
+    const x = makeBufTensor(0x10000, 0, &.{ 2, 128 }, .bfloat16);
+    const w_q4 = makeBufTensor(0x20000, 0, &.{ 64, 16 }, .uint32);
+    const w_q2 = makeBufTensor(0x21000, 0, &.{ 64, 8 }, .uint32);
+    const scales = makeBufTensor(0x30000, 0, &.{ 64, 2 }, .bfloat16);
+    const biases = makeBufTensor(0x40000, 0, &.{ 64, 2 }, .bfloat16);
+    const y = makeBufTensor(0x50000, 0, &.{ 2, 64 }, .bfloat16);
+
+    const x_nrc = makeStridedTensor(0x10000, 0, &.{ 2, 128 }, &.{ 256, 1 }, .bfloat16);
+    const w_q4_nrc = makeStridedTensor(0x20000, 0, &.{ 64, 16 }, &.{ 32, 1 }, .uint32);
+    const w_q2_nrc = makeStridedTensor(0x21000, 0, &.{ 64, 8 }, &.{ 16, 1 }, .uint32);
+    const scales_nrc = makeStridedTensor(0x30000, 0, &.{ 64, 2 }, &.{ 4, 1 }, .bfloat16);
+    const biases_nrc = makeStridedTensor(0x40000, 0, &.{ 64, 2 }, &.{ 4, 1 }, .bfloat16);
+    const y_nrc = makeStridedTensor(0x50000, 0, &.{ 2, 64 }, &.{ 128, 1 }, .bfloat16);
+
+    // Contiguous baselines succeed.
+    CountingMock.resetCounts();
+    try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales, biases, y, 2, 64, 128, null, .bf16);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    CountingMock.resetCounts();
+    try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales, biases, y, 2, 64, 128, null);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    // q4G64Mlx: each of the 5 operands made non-row-contiguous one at a time.
+    CountingMock.resetCounts();
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x_nrc, w_q4, scales, biases, y, 2, 64, 128, null, .bf16));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4_nrc, scales, biases, y, 2, 64, 128, null, .bf16));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales_nrc, biases, y, 2, 64, 128, null, .bf16));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales, biases_nrc, y, 2, 64, 128, null, .bf16));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales, biases, y_nrc, 2, 64, 128, null, .bf16));
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    // q2G64Mlx: each of the 5 operands made non-row-contiguous one at a time.
+    CountingMock.resetCounts();
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x_nrc, w_q2, scales, biases, y, 2, 64, 128, null));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2_nrc, scales, biases, y, 2, 64, 128, null));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales_nrc, biases, y, 2, 64, 128, null));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales, biases_nrc, y, 2, 64, 128, null));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales, biases, y_nrc, 2, 64, 128, null));
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    // Optional scratch operand non-row-contiguous refused on split-K route for both Q4 and Q2.
+    const x_sk = makeBufTensor(0x10000, 0, &.{ 64, 2048 }, .bfloat16);
+    const w_q4_sk = makeBufTensor(0x20000, 0, &.{ 2048, 256 }, .uint32);
+    const w_q2_sk = makeBufTensor(0x21000, 0, &.{ 2048, 128 }, .uint32);
+    const sb_sk = makeBufTensor(0x30000, 0, &.{ 2048, 32 }, .bfloat16);
+    const b_sk = makeBufTensor(0x40000, 0, &.{ 2048, 32 }, .bfloat16);
+    const y_sk = makeBufTensor(0x50000, 0, &.{ 64, 2048 }, .bfloat16);
+    const sc_ok = makeBufTensor(0x60000, 0, &.{ 64 * 1024, 1024 }, .uint8);
+    const sc_nrc = makeStridedTensor(0x60000, 0, &.{ 64 * 1024, 1024 }, &.{ 128 * 1024, 1 }, .uint8);
+
+    CountingMock.resetCounts();
+    try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x_sk, w_q4_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_ok, .bf16);
+    try testing.expect(CountingMock.dispatch_calls > 0);
+
+    CountingMock.resetCounts();
+    try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x_sk, w_q2_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_ok);
+    try testing.expect(CountingMock.dispatch_calls > 0);
+
+    CountingMock.resetCounts();
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x_sk, w_q4_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_nrc, .bf16));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x_sk, w_q2_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_nrc));
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+}
+
+test "op_contract GEMM/GEMV strided access: isolated per-argument OOB checks refuse with zero dispatches" {
+    defer qs.types.setMathOrder(null);
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    const vt = CountingMock.makeVTable(.metal);
+    const dev_non_nax = makeNamedNaxDev(&vt, "Apple M3", false);
+    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. bf16GemvMlx: isolate mat, vec, and out OOB one at a time.
+    {
+        const mat = makeBufTensor(0x10000, 0, &.{ 2, 8, 64 }, .bfloat16);
+        const vec = makeBufTensor(0x20000, 0, &.{ 2, 64 }, .bfloat16);
+        const out = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 512, 8, false);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+        CountingMock.resetCounts();
+        // mat OOB only (mat_batch_stride = 513 -> 1025 > 1024).
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 513, 8, false));
+        // vec OOB only (vec_batch_stride = 65 -> 129 > 128).
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 65, 512, 8, false));
+        // out OOB only (out_batch_stride = 9 -> 17 > 16).
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 512, 9, false));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // 2. bf16GemvWideBatchedMlx: isolate a, b, and out OOB one at a time.
+    {
+        const a = makeBufTensor(0x10000, 0, &.{ 2, 2, 64 }, .bfloat16);
+        const b = makeBufTensor(0x20000, 0, &.{ 2, 8, 64 }, .bfloat16);
+        const out = makeBufTensor(0x30000, 0, &.{ 2, 2, 8 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 16);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+        CountingMock.resetCounts();
+        // a OOB only (a_batch_stride = 132 -> 260 > 256; remains 4-aligned for eligibility).
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 132, 512, 16));
+        // b OOB only (b_batch_stride = 516 -> 1028 > 1024; remains 4-aligned for eligibility).
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 516, 16));
+        // out OOB only (out_batch_stride = 17 -> 33 > 32).
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 17));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // 3. matmulFusedBatched: isolate a, b, and out OOB one at a time.
+    {
+        const lhs = makeBufTensor(0x10000, 0, &.{ 2, 4, 64 }, .bfloat16);
+        const rhs = makeBufTensor(0x20000, 0, &.{ 2, 64, 8 }, .bfloat16);
+        const dst = makeBufTensor(0x30000, 0, &.{ 2, 4, 8 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 512, 32, false);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+        CountingMock.resetCounts();
+        // a OOB only (a_batch_stride = 257 -> 513 > 512).
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 257, 512, 32, false));
+        // b OOB only (b_batch_stride = 513 -> 1025 > 1024).
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 513, 32, false));
+        // out OOB only (d_batch_stride = 33 -> 65 > 64).
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 512, 33, false));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+}
