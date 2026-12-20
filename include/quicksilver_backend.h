@@ -23,6 +23,7 @@
 extern "C" {
 #endif
 
+// Bump QS_BACKEND_ABI_VERSION in the same PR for any change to the invocation contract or layout.
 #define QS_BACKEND_ABI_VERSION 2u
 
 // Configuration flags passed to `device_init_default`.

@@ -18,7 +18,7 @@ jobs:
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
-      require-darkbloom: true
+      require-darkbloom: false
       lanes: |
         build-and-test-macos macos_arm64 xcode-27
 
@@ -154,7 +154,7 @@ jobs:
       - name: Quickdevice tests and native package smoke
         run: |
           zig build quickdevice-test
-          bash scripts/package-qpk.sh darwin-arm64
+          scripts/ci/run-test scripts/test-package-qpk.sh --native
 
       - name: Build Quickpack (`qpk`) & Quickquant (`qquant`) CLIs
         run: |

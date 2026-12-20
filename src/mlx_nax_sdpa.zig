@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const op_contract = @import("op_contract");
+const kg_nax = @import("quickgroup_nax");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -18,7 +19,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 
-pub const SOURCE: []const u8 = @embedFile("metal/qs_mlx_nax_sdpa.metal");
+pub const SOURCE: []const u8 = kg_nax.SDPA_MSL;
 
 pub const SplitNaxBlocks = struct {
     blocks: u32,
@@ -326,7 +327,7 @@ const full_sdpa_nax_kernels: std.enums.EnumArray(FullSdpaNaxRoute, []const [:0]c
     },
 });
 
-/// Argument contract for `fullSdpaMlxNaxWithOffset` (`src/metal/qs_mlx_nax_sdpa.metal`):
+/// Argument contract for `fullSdpaMlxNaxWithOffset` (`packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal`):
 /// all four 4D BF16 tensors require `inner_unit` (`stride[3] == 1`, non-negative strides),
 /// `o` is `buffer_wo` (store-only; aliasing `o` with `q`/`k`/`v` is refused).
 pub const full_sdpa_nax_contract: op_contract.OpContract(

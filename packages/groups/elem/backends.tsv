@@ -4,3 +4,4 @@
 # Any `.qk.hpp` without an entry here fails closed by compiling on ALL backends in `precise` mode.
 kernels/qs_elem_unary_binary.qk.hpp	metal	precise
 kernels/qs_elem_movement.qk.hpp	metal	precise
+kernels/qs_elem_reduce_tile.qk.hpp	metal	precise

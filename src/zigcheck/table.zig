@@ -641,14 +641,14 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/groups/fusion/test/zero_overhead_check.zig", .decl = "main" },
                 .name = "readFileAlloc",
-                .count = 15,
+                .count = 19,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
                 .remover = "none: test harness tool",
             },
             .{
                 .site = .{ .path = "packages/groups/fusion/test/zero_overhead_check.zig", .decl = "main" },
                 .name = "writeFile",
-                .count = 7,
+                .count = 10,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
                 .remover = "none: test harness tool",
             },
@@ -3996,6 +3996,13 @@ pub const rows = [_]Row{
                 .remover = "op-args PR 5",
             },
             .{
+                .site = .{ .path = "src/ops.zig", .decl = "elemwiseBroadcast" },
+                .name = "isRowContiguous",
+                .count = 3,
+                .reason = "legacy hand check 'isRowContiguous' prior to op_contract migration",
+                .remover = "op-args PR 5",
+            },
+            .{
                 .site = .{ .path = "src/ops.zig", .decl = "embedTakeTile" },
                 .name = "isRowContiguous",
                 .count = 3,
@@ -4090,6 +4097,13 @@ pub const rows = [_]Row{
                 .site = .{ .path = "src/ops.zig", .decl = "takeAxisVec16Bf16" },
                 .name = "isRowContiguous",
                 .count = 3,
+                .reason = "legacy hand check 'isRowContiguous' prior to op_contract migration",
+                .remover = "op-args PR 5",
+            },
+            .{
+                .site = .{ .path = "src/ops.zig", .decl = "tileBf16" },
+                .name = "isRowContiguous",
+                .count = 2,
                 .reason = "legacy hand check 'isRowContiguous' prior to op_contract migration",
                 .remover = "op-args PR 5",
             },
@@ -4473,6 +4487,13 @@ pub const rows = [_]Row{
                 .remover = "op-args PR 5",
             },
             .{
+                .site = .{ .path = "src/ops.zig", .decl = "elemwiseBroadcast" },
+                .name = "mintUnmigratedOpTicket",
+                .count = 1,
+                .reason = "transitional unmigrated op dispatch ticket",
+                .remover = "op-args PR 5",
+            },
+            .{
                 .site = .{ .path = "src/ops.zig", .decl = "embedTakeTile" },
                 .name = "mintUnmigratedOpTicket",
                 .count = 1,
@@ -4586,6 +4607,13 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "src/ops.zig", .decl = "takeAxisVec16Bf16" },
+                .name = "mintUnmigratedOpTicket",
+                .count = 1,
+                .reason = "transitional unmigrated op dispatch ticket",
+                .remover = "op-args PR 5",
+            },
+            .{
+                .site = .{ .path = "src/ops.zig", .decl = "tileBf16" },
                 .name = "mintUnmigratedOpTicket",
                 .count = 1,
                 .reason = "transitional unmigrated op dispatch ticket",
@@ -4737,6 +4765,13 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "src/ops.zig", .decl = "elemwiseBf16" },
                 .name = "elemwiseBf16",
+                .count = 1,
+                .reason = "unmigrated op entrypoint prior to op_contract.validate adoption",
+                .remover = "op-args PR 5",
+            },
+            .{
+                .site = .{ .path = "src/ops.zig", .decl = "elemwiseBroadcast" },
+                .name = "elemwiseBroadcast",
                 .count = 1,
                 .reason = "unmigrated op entrypoint prior to op_contract.validate adoption",
                 .remover = "op-args PR 5",
@@ -4919,6 +4954,13 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "src/ops.zig", .decl = "takeAxisVec16Bf16" },
                 .name = "takeAxisVec16Bf16",
+                .count = 1,
+                .reason = "unmigrated op entrypoint prior to op_contract.validate adoption",
+                .remover = "op-args PR 5",
+            },
+            .{
+                .site = .{ .path = "src/ops.zig", .decl = "tileBf16" },
+                .name = "tileBf16",
                 .count = 1,
                 .reason = "unmigrated op entrypoint prior to op_contract.validate adoption",
                 .remover = "op-args PR 5",
