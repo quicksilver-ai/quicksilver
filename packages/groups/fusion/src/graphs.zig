@@ -4877,6 +4877,20 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_gemm_q4_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_q8_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_fp8_b128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_nt_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_q4_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_q4_g64_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_fp8_b128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_nt_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_q4_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_q4_g64_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_fp8_b128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_mxfp4_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -5026,6 +5040,20 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_gemm_q4_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_q8_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_fp8_b128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_nt_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_q4_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_q4_g64_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_fp8_b128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_nt_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_q4_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_q4_g64_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_fp8_b128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_mxfp4_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
 };
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
@@ -5053,7 +5081,7 @@ pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
 // Comptime proof that every Phase 1 AOT matrix entry satisfies all Phase 1 rules & backend
 // availability, and that every DEVICE_SMOKE_GRAPHS entry agrees on `.group` with PHASE1_AOT_MATRIX.
 comptime {
-    @setEvalBranchQuota(1_000_000);
+    @setEvalBranchQuota(1_500_000);
     for (PHASE1_AOT_MATRIX) |entry| {
         _ = tree.assertValidGraph(entry.graph, entry.math_order, entry.backend);
     }
@@ -5176,6 +5204,7 @@ pub const X14RowArgmaxParams = params.HostParamsType(graph_x14_row_argmax.single
 pub const X15BoundedTopKParams = params.HostParamsType(graph_x15_bounded_topk.single);
 pub const X16Int8PerChannelParams = params.HostParamsType(graph_x16_int8_per_channel.single);
 pub const NaxBf16GemmParams = params.HostParamsType(graph_nax_bf16_gemm_nt_bf16.single);
+pub const NaxBf16MoeParams = params.HostParamsType(graph_nax_bf16_moe_nt_bf16.single);
 
 // ── Class-B Fusion Extensions X1-X5 Nodes & Graphs ───────────────
 
@@ -6555,6 +6584,7 @@ const TILE_NAX_BF16 = [_]c.TileShape{
     .{ .m = 64, .n = 128, .k = 32 },
     .{ .m = 128, .n = 64, .k = 32 },
     .{ .m = 32, .n = 64, .k = 32 },
+    .{ .m = 16, .n = 64, .k = 32 },
     .{ .m = 16, .n = 32, .k = 32 },
     .{ .m = 16, .n = 16, .k = 16 },
 };
@@ -7156,6 +7186,7 @@ const TILE_NAX_BF16_K32 = [_]c.TileShape{
     .{ .m = 64, .n = 128, .k = 32 },
     .{ .m = 128, .n = 64, .k = 32 },
     .{ .m = 32, .n = 64, .k = 32 },
+    .{ .m = 16, .n = 64, .k = 32 },
     .{ .m = 16, .n = 32, .k = 32 },
 };
 
@@ -7351,4 +7382,367 @@ pub const graph_nax_bf16_gemm_q8_0_bf16: tree.Graph = makeNaxBf16QuantGraph(
 pub const graph_nax_bf16_gemm_mxfp4_bf16: tree.Graph = makeNaxBf16QuantGraph(
     "nax_bf16_gemm_mxfp4_bf16",
     &node_mxfp4_weight_loader,
+);
+
+// ── 2D 128x128 Block-Scale FP8 E4M3 Weight Loader, Narrow Decode Core & MoE Core ──
+
+fn refFp8Block128Bf16Loader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("fp8_block128_bf16_loader");
+}
+
+fn refNaxBf16NarrowDecodeCore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_bf16_narrow_decode_core");
+}
+
+fn refNaxBf16MoeCore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_bf16_moe_core");
+}
+
+fn refNaxBf16MoeWeightedScatterStore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_bf16_moe_weighted_scatter_store");
+}
+
+pub const node_fp8_block128_bf16_loader: tree.KernelNode = tree.KernelNode.init(
+    "fp8_block128_bf16_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_BF16_K32,
+        .type_pairs = &.{.{ .in = VT_FP8_E4M3, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_fp8", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "w_scales", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = true,
+            .batch_idx = false,
+            .group_idx = true,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 16,
+        .block_k = 32,
+        .cpp_symbol = "Fp8Block128Bf16Loader",
+        .cpp_header = "nax_bf16/nax_bf16_fp8_block128_loader.qkh.hpp",
+    },
+    refFp8Block128Bf16Loader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+/// Composable Metal 4.0 NAX BF16 GEMM with swappable 2D 128x128 block-scale FP8 E4M3 loader (`k_fold = null`).
+pub const graph_nax_bf16_gemm_fp8_b128_bf16: tree.Graph = makeNaxBf16QuantGraph(
+    "nax_bf16_gemm_fp8_b128_bf16",
+    &node_fp8_block128_bf16_loader,
+);
+
+const NAX_BF16_NARROW_CORE_CONTRACT: c.NodeContract = .{
+    .role = .core_matmul,
+    .in_arity = 2,
+    .out_arity = 1,
+    .granularity = .tile_2d,
+    .supported_tiles = &TILE_NAX_BF16,
+    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+    .width_ratio = RATIO_1_1,
+    .output_transform = .none,
+    .operands = &.{
+        .{ .name = "m_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+    },
+    .needs_context = c.ContextMask.empty,
+    .load_schedule = .default,
+    .block_m = 16,
+    .block_k = 32,
+    .cpp_symbol = "NaxBf16NarrowDecodeCore",
+    .cpp_header = "nax_bf16/nax_bf16_narrow_core.qkh.hpp",
+};
+
+const NAX_BF16_NARROW_TILE_CONFIG: c.MatmulTileConfig = .{
+    .bm = 16,
+    .bn = 64,
+    .fg = 32,
+    .nsg = 4,
+    .sg_b = 1,
+    .mode2_pipe = false,
+    .paired_n = false,
+    .split_k = 2,
+    .swz = 0,
+    .comptime_n = 0,
+    .comptime_k = 0,
+    .bf16_layout = .{
+        .transpose_b = true,
+        .align_m = false,
+        .align_n = false,
+        .align_k = false,
+        .wm = 1,
+        .wn = 2,
+    },
+};
+
+fn makeNaxBf16NarrowGraph(
+    comptime id: []const u8,
+    comptime weight_loader: *const tree.KernelNode,
+    comptime store_hook: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .matmul = tree.MatmulCore.init(
+                id,
+                NAX_BF16_NARROW_CORE_CONTRACT,
+                ROOT_OPERAND_CONSTRAINTS,
+                NAX_BF16_NARROW_TILE_CONFIG,
+                null,
+                refNaxBf16NarrowDecodeCore,
+                METAL_ONLY_BACKEND,
+                .{
+                    .act_prepass = null,
+                    .act = &node_nax_bf16_act_loader,
+                    .weight = weight_loader,
+                    .k_fold = null,
+                    .store = store_hook,
+                },
+                NAX_BF16_MATMUL_SLOT_CONTRACTS,
+            ),
+        },
+    };
+}
+
+/// Composable Metal 4.0 NAX BF16 narrow small-M / Split-K decode GEMM (dense BF16 NT).
+pub const graph_nax_bf16_narrow_nt_bf16: tree.Graph = makeNaxBf16NarrowGraph(
+    "nax_bf16_narrow_nt_bf16",
+    &node_bf16_dense_weight_loader,
+    &node_nax_bf16_store_bf16,
+);
+
+/// Composable Metal 4.0 NAX BF16 narrow small-M / Split-K decode GEMM (dense BF16 NT + residual add).
+pub const graph_nax_bf16_narrow_nt_residual_bf16: tree.Graph = makeNaxBf16NarrowGraph(
+    "nax_bf16_narrow_nt_residual_bf16",
+    &node_bf16_dense_weight_loader,
+    &node_nax_bf16_residual_add_store,
+);
+
+/// Composable Metal 4.0 NAX BF16 narrow small-M / Split-K decode GEMM (MLX affine Q4_G64).
+pub const graph_nax_bf16_narrow_q4_g64_bf16: tree.Graph = makeNaxBf16NarrowGraph(
+    "nax_bf16_narrow_q4_g64_bf16",
+    &node_mlx_affine_q4_g64_weight_loader,
+    &node_nax_bf16_store_bf16,
+);
+
+/// Composable Metal 4.0 NAX BF16 narrow small-M / Split-K decode GEMM (MLX affine Q4_G64 + SiLU).
+pub const graph_nax_bf16_narrow_q4_g64_silu_bf16: tree.Graph = makeNaxBf16NarrowGraph(
+    "nax_bf16_narrow_q4_g64_silu_bf16",
+    &node_mlx_affine_q4_g64_weight_loader,
+    &node_nax_bf16_silu_store,
+);
+
+/// Composable Metal 4.0 NAX BF16 narrow small-M / Split-K decode GEMM (2D 128x128 FP8 E4M3).
+pub const graph_nax_bf16_narrow_fp8_b128_bf16: tree.Graph = makeNaxBf16NarrowGraph(
+    "nax_bf16_narrow_fp8_b128_bf16",
+    &node_fp8_block128_bf16_loader,
+    &node_nax_bf16_store_bf16,
+);
+
+/// Composable Metal 4.0 NAX BF16 narrow small-M / Split-K decode GEMM (OCP MXFP4).
+pub const graph_nax_bf16_narrow_mxfp4_bf16: tree.Graph = makeNaxBf16NarrowGraph(
+    "nax_bf16_narrow_mxfp4_bf16",
+    &node_mxfp4_weight_loader,
+    &node_nax_bf16_store_bf16,
+);
+
+pub const node_nax_bf16_moe_weighted_scatter_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_bf16_moe_weighted_scatter_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_BF16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "scatter_indices", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "route_weights", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "y_out", .spec = .{ .buffer_rw = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = true,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 16,
+        .block_k = 16,
+        .cpp_symbol = "NaxBf16MoeWeightedScatterStore",
+        .cpp_header = "nax_bf16/nax_bf16_moe_core.qkh.hpp",
+    },
+    refNaxBf16MoeWeightedScatterStore,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const NAX_BF16_MOE_OPERAND_CONSTRAINTS: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS_WITH_INDEXED,
+    .max_buffers = 8,
+};
+
+pub const NAX_BF16_MOE_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
+    .act_prepass = NAX_BF16_MATMUL_SLOT_CONTRACTS.act_prepass,
+    .act = NAX_BF16_MATMUL_SLOT_CONTRACTS.act,
+    .weight = NAX_BF16_MATMUL_SLOT_CONTRACTS.weight,
+    .k_fold = NAX_BF16_MATMUL_SLOT_CONTRACTS.k_fold,
+    .store = .{
+        .accepted_granularity = .tile_2d,
+        .accepted_tiles = &TILE_NAX_BF16,
+        .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_BF16 }, .{ .in = VT_F32, .out = VT_F32 } },
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = NAX_BF16_MATMUL_SLOT_CONTRACTS.store.available_context,
+        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS_WITH_INDEXED, .max_buffers = 4 },
+        .supports_load_before_prologue = false,
+    },
+};
+
+const NAX_BF16_MOE_CORE_CONTRACT: c.NodeContract = .{
+    .role = .core_matmul,
+    .in_arity = 2,
+    .out_arity = 1,
+    .granularity = .tile_2d,
+    .supported_tiles = &TILE_NAX_BF16,
+    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+    .width_ratio = RATIO_1_1,
+    .output_transform = .none,
+    .operands = &.{
+        .{ .name = "expert_offsets", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        .{ .name = "token_indices", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        .{ .name = "num_experts", .spec = .scalar_u32, .required = true },
+        .{ .name = "total_assignments", .spec = .scalar_u32, .required = true },
+        .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+    },
+    .needs_context = c.ContextMask.empty,
+    .load_schedule = .default,
+    .block_m = 32,
+    .block_k = 32,
+    .cpp_symbol = "NaxBf16MoeCore",
+    .cpp_header = "nax_bf16/nax_bf16_moe_core.qkh.hpp",
+};
+
+const NAX_BF16_MOE_TILE_CONFIG: c.MatmulTileConfig = .{
+    .bm = 32,
+    .bn = 64,
+    .fg = 32,
+    .nsg = 4,
+    .sg_b = 1,
+    .mode2_pipe = false,
+    .paired_n = false,
+    .split_k = 1,
+    .swz = 0,
+    .comptime_n = 0,
+    .comptime_k = 0,
+    .bf16_layout = .{
+        .transpose_b = true,
+        .align_m = false,
+        .align_n = false,
+        .align_k = false,
+        .wm = 2,
+        .wn = 2,
+    },
+};
+
+fn makeNaxBf16MoeGraph(
+    comptime id: []const u8,
+    comptime weight_loader: *const tree.KernelNode,
+    comptime store_hook: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .matmul = tree.MatmulCore.init(
+                id,
+                NAX_BF16_MOE_CORE_CONTRACT,
+                NAX_BF16_MOE_OPERAND_CONSTRAINTS,
+                NAX_BF16_MOE_TILE_CONFIG,
+                null,
+                refNaxBf16MoeCore,
+                METAL_ONLY_BACKEND,
+                .{
+                    .act_prepass = null,
+                    .act = &node_nax_bf16_act_loader,
+                    .weight = weight_loader,
+                    .k_fold = null,
+                    .store = store_hook,
+                },
+                NAX_BF16_MOE_SLOT_CONTRACTS,
+            ),
+        },
+    };
+}
+
+/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (direct BF16 NT, grouped BF16 output).
+pub const graph_nax_bf16_moe_nt_bf16: tree.Graph = makeNaxBf16MoeGraph(
+    "nax_bf16_moe_nt_bf16",
+    &node_bf16_dense_weight_loader,
+    &node_nax_bf16_store_bf16,
+);
+
+/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (direct BF16 NT, weighted f32 scatter-add).
+pub const graph_nax_bf16_moe_nt_scatter_f32: tree.Graph = makeNaxBf16MoeGraph(
+    "nax_bf16_moe_nt_scatter_f32",
+    &node_bf16_dense_weight_loader,
+    &node_nax_bf16_moe_weighted_scatter_store,
+);
+
+/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (swappable MLX affine Q4_G64, grouped BF16 output).
+pub const graph_nax_bf16_moe_q4_g64_bf16: tree.Graph = makeNaxBf16MoeGraph(
+    "nax_bf16_moe_q4_g64_bf16",
+    &node_mlx_affine_q4_g64_weight_loader,
+    &node_nax_bf16_store_bf16,
+);
+
+/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (swappable MLX affine Q4_G64, weighted f32 scatter-add).
+pub const graph_nax_bf16_moe_q4_g64_scatter_f32: tree.Graph = makeNaxBf16MoeGraph(
+    "nax_bf16_moe_q4_g64_scatter_f32",
+    &node_mlx_affine_q4_g64_weight_loader,
+    &node_nax_bf16_moe_weighted_scatter_store,
+);
+
+/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (swappable 2D 128x128 FP8 E4M3, grouped BF16 output).
+pub const graph_nax_bf16_moe_fp8_b128_bf16: tree.Graph = makeNaxBf16MoeGraph(
+    "nax_bf16_moe_fp8_b128_bf16",
+    &node_fp8_block128_bf16_loader,
+    &node_nax_bf16_store_bf16,
+);
+
+/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (swappable OCP MXFP4, grouped BF16 output).
+pub const graph_nax_bf16_moe_mxfp4_bf16: tree.Graph = makeNaxBf16MoeGraph(
+    "nax_bf16_moe_mxfp4_bf16",
+    &node_mxfp4_weight_loader,
+    &node_nax_bf16_store_bf16,
+);
+
+/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (swappable OCP MXFP4, weighted f32 scatter-add).
+pub const graph_nax_bf16_moe_mxfp4_scatter_f32: tree.Graph = makeNaxBf16MoeGraph(
+    "nax_bf16_moe_mxfp4_scatter_f32",
+    &node_mxfp4_weight_loader,
+    &node_nax_bf16_moe_weighted_scatter_store,
 );

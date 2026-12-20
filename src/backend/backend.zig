@@ -151,6 +151,10 @@ pub const CompiledKernel = struct {
     raw: *anyopaque,
     max_threads_per_block: u32,
     warp_size: u32,
+    /// Static threadgroup/shared memory length in bytes reported by the backend,
+    /// or `null` when unavailable (e.g., ABI v2 plugins or non-Metal backends).
+    /// Callers enforcing an SRAM ceiling MUST treat `null` as fail-closed.
+    static_tg_memory_bytes: ?u32 = null,
 };
 
 pub const RawBuffer = struct {

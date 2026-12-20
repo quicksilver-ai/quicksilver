@@ -43,6 +43,8 @@ const CoreModules = struct {
     quickformats: *std.Build.Module,
     cabi_error: *std.Build.Module,
     backend_catalog: *std.Build.Module,
+    qd_observe: *std.Build.Module,
+    capability: *std.Build.Module,
     op_contract: *std.Build.Module,
     lifecycle_handle: *std.Build.Module,
     qsyaml: *std.Build.Module,
@@ -85,6 +87,8 @@ const CoreModules = struct {
             self.quickformats,
             self.cabi_error,
             self.backend_catalog,
+            self.qd_observe,
+            self.capability,
             self.op_contract,
             self.lifecycle_handle,
             self.qsyaml,
@@ -135,6 +139,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     });
     const cabi_error_mod = qdev_dep.module("cabi_error");
     const backend_catalog_mod = qdev_dep.module("backend_catalog");
+    const qd_observe_mod = qdev_dep.module("qd_observe");
+    const capability_mod = qdev_dep.module("capability");
     const devmatch_mod = qdev_dep.module("devmatch");
     const qdev_mod = qdev_dep.module("quickdevice");
 
@@ -421,6 +427,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "backend_catalog", .module = backend_catalog_mod },
+            .{ .name = "qd_observe", .module = qd_observe_mod },
+            .{ .name = "capability", .module = capability_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
             .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
             .{ .name = "devmatch", .module = devmatch_mod },
@@ -479,6 +487,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickformats", .module = qf_mod },
                 .{ .name = "cabi_error", .module = cabi_error_mod },
                 .{ .name = "backend_catalog", .module = backend_catalog_mod },
+                .{ .name = "qd_observe", .module = qd_observe_mod },
+                .{ .name = "capability", .module = capability_mod },
                 .{ .name = "op_contract", .module = op_contract_mod },
                 .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
                 .{ .name = "devmatch", .module = devmatch_mod },
@@ -514,6 +524,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickformats = qf_mod,
         .cabi_error = cabi_error_mod,
         .backend_catalog = backend_catalog_mod,
+        .qd_observe = qd_observe_mod,
+        .capability = capability_mod,
         .op_contract = op_contract_mod,
         .lifecycle_handle = lifecycle_handle_mod,
         .qsyaml = qsyaml_mod,
@@ -1245,6 +1257,19 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
     });
+    const mem_diag_probe_exe = b.addExecutable(.{
+        .name = "qs-mem-diag-exit-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mem_diag_exit_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        }),
+    });
+    const mem_diag_probe_opts = b.addOptions();
+    mem_diag_probe_opts.addOptionPath("probe_exe_path", mem_diag_probe_exe.getEmittedBin());
+    cpu_test_mod.addOptions("mem_diag_probe_opts", mem_diag_probe_opts);
     cpu_test_mod.addAnonymousImport("quicksilver_backend.h", .{ .root_source_file = b.path("include/quicksilver_backend.h") });
     cpu_test_mod.addAnonymousImport("quicksilver_ext.h", .{ .root_source_file = b.path("include/quicksilver_ext.h") });
     cpu_test_mod.addAnonymousImport("env_docs.md", .{ .root_source_file = b.path("docs/ENVIRONMENT.md") });
@@ -1332,6 +1357,29 @@ pub fn build(b: *std.Build) void {
             core_host.qs_metal_objc_flags);
         test_step.dependOn(&run_objc_no_env.step);
         objc_no_env_step.dependOn(&run_objc_no_env.step);
+    }
+
+    // Host-independent Objective-C source guard complementing qs_no_observe.h (N3):
+    // catches string-based ObjC dispatch and @available(macOS 26+) in any .m outside qd_observe.m.
+    {
+        const grep_mod = b.createModule(.{
+            .root_source_file = b.path("src/c/objc_observe_grep_check.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core_host.fsopen },
+            },
+        });
+        const grep_tests = b.addTest(.{
+            .name = "objc-observe-grep-check",
+            .root_module = grep_mod,
+        });
+        const run_grep = b.addRunArtifact(grep_tests);
+        run_grep.setCwd(b.path("."));
+        run_grep.has_side_effects = true;
+        test_step.dependOn(&run_grep.step);
+        objc_no_env_step.dependOn(&run_grep.step);
     }
 
     const zc_handles = addZigCheckHandles(b, test_step, optimize);
@@ -1713,6 +1761,12 @@ pub fn build(b: *std.Build) void {
     const update_env_docs_step = b.step("update-env-docs", "Regenerate docs/ENVIRONMENT.md from packages/qsenv/src/qsenv.zig");
     update_env_docs_step.dependOn(&run_gen_env_docs.step);
 
+    // Compile and execute `qsenv-gen-docs` into a scratch build output during `qsenv-test` (and
+    // `zig build test`) so `update-env-docs` cannot silently rot without mutating the source tree.
+    const run_gen_env_docs_smoke = b.addRunArtifact(qsenv_gen_docs_exe);
+    _ = run_gen_env_docs_smoke.addOutputFileArg("ENVIRONMENT.md");
+    qsenv_test_step.dependOn(&run_gen_env_docs_smoke.step);
+
     const qsyaml_unit_tests = b.addTest(.{
         .name = "qsyaml-unit-test",
         .root_module = qsyaml_mod,
@@ -1920,12 +1974,106 @@ pub fn build(b: *std.Build) void {
     });
     b.step("quickserve-tsan-test", "Run quickserve concurrency tests under ThreadSanitizer").dependOn(&b.addRunArtifact(qs_serve_tsan_tests).step);
 
+    const quicktok_lib_opt = b.option([]const u8, "quicktok-lib", "Path to built libquicktok.{dylib,so} (required for quicktok-dylib-test / quicktok-dylib-tsan-test)");
+
+    const quicktok_mod = b.addModule("quicktok", .{
+        .root_source_file = b.path("packages/quicktok/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
+    });
+    const quicktok_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quicktok/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicktok", .module = quicktok_mod },
+        },
+    });
+    const quicktok_tests = b.addTest(.{
+        .name = "quicktok-test",
+        .root_module = quicktok_test_mod,
+    });
+    const quicktok_test_step = b.step("quicktok-test", "Run pure-Zig quicktok unit tests (no dylib required)");
+    quicktok_test_step.dependOn(&b.addRunArtifact(quicktok_tests).step);
+    test_step.dependOn(quicktok_test_step);
+
+    const quicktok_dylib_step = b.step("quicktok-dylib-test", "Run real libquicktok C-ABI FFI tests (requires -Dquicktok-lib)");
+    const quicktok_dylib_tsan_step = b.step("quicktok-dylib-tsan-test", "Run real libquicktok C-ABI FFI tests under Zig-side ThreadSanitizer (requires -Dquicktok-lib)");
+    if (quicktok_lib_opt) |lib_path| {
+        const quicktok_dylib_opts = b.addOptions();
+        quicktok_dylib_opts.addOption([]const u8, "quicktok_lib_path", lib_path);
+        const quicktok_dylib_opts_mod = quicktok_dylib_opts.createModule();
+
+        const quicktok_dylib_test_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quicktok/src/dylib_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quicktok", .module = quicktok_mod },
+                .{ .name = "quicktok_dylib_opts", .module = quicktok_dylib_opts_mod },
+            },
+        });
+        const quicktok_dylib_tests = b.addTest(.{
+            .name = "quicktok-dylib-test",
+            .root_module = quicktok_dylib_test_mod,
+        });
+        const run_quicktok_dylib = b.addRunArtifact(quicktok_dylib_tests);
+        run_quicktok_dylib.has_side_effects = true;
+        quicktok_dylib_step.dependOn(&run_quicktok_dylib.step);
+
+        const quicktok_tsan_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quicktok/src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core_tsan.fsopen },
+            },
+        });
+        const quicktok_dylib_tsan_test_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quicktok/src/dylib_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "quicktok", .module = quicktok_tsan_mod },
+                .{ .name = "quicktok_dylib_opts", .module = quicktok_dylib_opts_mod },
+            },
+        });
+        const quicktok_dylib_tsan_tests = b.addTest(.{
+            .name = "quicktok-dylib-tsan-test",
+            .root_module = quicktok_dylib_tsan_test_mod,
+        });
+        const run_quicktok_dylib_tsan = b.addRunArtifact(quicktok_dylib_tsan_tests);
+        run_quicktok_dylib_tsan.has_side_effects = true;
+        quicktok_dylib_tsan_step.dependOn(&run_quicktok_dylib_tsan.step);
+    } else {
+        quicktok_dylib_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-dylib-test").step);
+        quicktok_dylib_tsan_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-dylib-tsan-test").step);
+    }
+
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
     qdev_test_step.dependOn(&b.addRunArtifact(cabi_error_unit_tests).step);
     {
         const devmatch_unit_tests = b.addTest(.{
             .name = "devmatch-unit-test",
             .root_module = devmatch_mod,
+        });
+        const qd_observe_unit_tests = b.addTest(.{
+            .name = "qd-observe-unit-test",
+            .root_module = core.qd_observe,
+        });
+        const capability_unit_tests = b.addTest(.{
+            .name = "capability-unit-test",
+            .root_module = core.capability,
         });
         const qdev_unit_tests = b.addTest(.{
             .name = "quickdevice-unit-test",
@@ -1936,6 +2084,8 @@ pub fn build(b: *std.Build) void {
             .root_module = qdev_dep.module("quickdevice_tests"),
         });
         qdev_test_step.dependOn(&b.addRunArtifact(devmatch_unit_tests).step);
+        qdev_test_step.dependOn(&b.addRunArtifact(qd_observe_unit_tests).step);
+        qdev_test_step.dependOn(&b.addRunArtifact(capability_unit_tests).step);
         qdev_test_step.dependOn(&b.addRunArtifact(qdev_unit_tests).step);
         qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
     }
@@ -2057,7 +2207,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(kg_common_step);
 
     // Zero-Overhead Fusion (#223 / FUS-1): comptime KernelNode tree, 6-rule validator, host Params & C++14 codegen.
-    _ = b.addModule("quickgroup_fusion", .{
+    const kg_fusion_pkg_mod = b.addModule("quickgroup_fusion", .{
         .root_source_file = b.path("packages/groups/fusion/src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -2153,6 +2303,14 @@ pub fn build(b: *std.Build) void {
         run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/" ++ unit));
     }
 
+    const kg_fusion_generated_pkg_mod = b.createModule(.{
+        .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
+        },
+    });
     const kg_fusion_generated_test_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
         .target = target,
@@ -2488,27 +2646,43 @@ pub fn build(b: *std.Build) void {
         precompile_metallibs_step.dependOn(ps);
     }
 
-    // Composable Apple Metal 4.0 NAX INT8 MatmulCore, loaders, scale folds, and epilogues.
-    const kg_nax_int8_mod = b.createModule(.{
+    // Composable Apple Metal 4.0 NAX INT8 MatmulCore, MoE, GEMV, loaders, scale folds, and epilogues.
+    const kg_nax_int8_mod = b.addModule("quickgroup_nax_int8", .{
         .root_source_file = b.path("packages/groups/nax_int8/src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .imports = &.{
-            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_pkg_mod },
         },
     });
-    inline for (nax_int8_units.KERNEL_UNITS) |unit| {
-        kg_nax_int8_mod.addAnonymousImport(unit, .{
-            .root_source_file = b.path("packages/groups/nax_int8/kernels/" ++ unit),
+    const kg_nax_int8_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_int8/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
+        },
+    });
+    for ([_]*std.Build.Module{ kg_nax_int8_mod, kg_nax_int8_test_mod }) |m| {
+        inline for (nax_int8_units.KERNEL_UNITS) |unit| {
+            m.addAnonymousImport(unit, .{
+                .root_source_file = b.path("packages/groups/nax_int8/kernels/" ++ unit),
+            });
+        }
+        m.addAnonymousImport("backends.tsv", .{
+            .root_source_file = b.path("packages/groups/nax_int8/backends.tsv"),
         });
     }
-    kg_nax_int8_mod.addAnonymousImport("backends.tsv", .{
-        .root_source_file = b.path("packages/groups/nax_int8/backends.tsv"),
-    });
     const kg_nax_int8_tests = b.addTest(.{
         .filters = filters,
         .name = "quickgroup-nax-int8-test",
-        .root_module = kg_nax_int8_mod,
+        .root_module = kg_nax_int8_test_mod,
     });
     const run_kg_nax_int8 = b.addRunArtifact(kg_nax_int8_tests);
     const kg_nax_int8_step = b.step("quickgroup-nax-int8-test", "Run quickgroup-nax-int8 composable NAX INT8 contract and header tests");
@@ -2579,6 +2753,27 @@ pub fn build(b: *std.Build) void {
     kg_attn_step.dependOn(&run_kg_attn.step);
     test_step.dependOn(kg_attn_step);
 
+    // Test-only single owner for GPU kernel test operands, SplitMix seeding, layouts, and checks.
+    // Wired ONLY into test artifacts (never imported by `src/root.zig` or served builds).
+    const qs_test_operands_mod = b.createModule(.{
+        .root_source_file = b.path("src/test_operands.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "op_contract", .module = op_contract_mod },
+        },
+    });
+    const qs_test_operands_tests = b.addTest(.{
+        .filters = filters,
+        .name = "test-operands-test",
+        .root_module = qs_test_operands_mod,
+    });
+    const run_qs_test_operands = b.addRunArtifact(qs_test_operands_tests);
+    const qs_test_operands_step = b.step("test-operands-test", "Run qs_test_operands headless CPU self-tests (PD1/PD2/PD3)");
+    qs_test_operands_step.dependOn(&run_qs_test_operands.step);
+    test_step.dependOn(qs_test_operands_step);
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),
@@ -2587,6 +2782,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
@@ -2595,6 +2791,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_attn", .module = kg_attn_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
             .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_mod },
+            .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
             .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },
@@ -2656,6 +2853,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
@@ -2730,6 +2928,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
                 .imports = &.{
                     .{ .name = "quicksilver", .module = qs_test_mod },
+                    .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
                     .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
                     .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
                     .{ .name = "microbench_core", .module = mb_core_mod },

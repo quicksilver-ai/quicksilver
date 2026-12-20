@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "quicktok"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "C-ABI runtime dylib binding pinned HuggingFace tokenizers (onig) and minijinja chat templates for Quicksilver"
+
+[lib]
+name = "quicktok"
+crate-type = ["cdylib"]
+
+[features]
+default = ["onig"]
+onig = ["tokenizers/onig"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+minijinja = { version = "=2.24.0", default-features = false, features = ["adjacent_loop_items", "builtins", "macros", "loop_controls", "json", "preserve_order", "serde", "std_collections", "unicode"] }
+minijinja-contrib = { version = "=2.24.0", default-features = false, features = ["pycompat"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tokenizers = { version = "=0.22.1", default-features = false, features = ["onig"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "unwind"

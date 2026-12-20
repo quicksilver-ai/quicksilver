@@ -150,6 +150,7 @@ pub const Device = struct {
             .raw = ck.raw,
             .max_tg_threads = ck.max_threads_per_block,
             .simd_width = ck.warp_size,
+            .static_tg_memory_bytes = ck.static_tg_memory_bytes,
             .math_mode = math_mode,
             .kernel_id = op_contract.pipelineKernelId(fn_name_z),
         };
@@ -246,8 +247,22 @@ pub const Pipeline = struct {
     raw: *anyopaque,
     max_tg_threads: u32,
     simd_width: u32,
+    /// Static threadgroup memory length reported by the backend, or `null` when unavailable.
+    static_tg_memory_bytes: ?u32 = null,
     math_mode: MathMode,
     kernel_id: u64 = 0,
+
+    pub fn maxTotalThreadsPerThreadgroup(self: Pipeline) u32 {
+        return self.max_tg_threads;
+    }
+
+    pub fn threadExecutionWidth(self: Pipeline) u32 {
+        return self.simd_width;
+    }
+
+    pub fn staticThreadgroupMemoryLength(self: Pipeline) ?u32 {
+        return self.static_tg_memory_bytes;
+    }
 
     pub fn deinit(self: *Pipeline) void {
         self.vt.kernelRelease(self.raw);

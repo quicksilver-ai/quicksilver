@@ -71,7 +71,7 @@ mlx_closure_apply	stock comparison, Metal checks	closure.depends
 mlx_closure_free	stock comparison, Metal checks	closure.depends
 mlx_closure_new_func_payload	stock comparison, Metal checks	closure.depends
 mlx_compile	stock comparison, Metal checks	closure.depends
-mlx_concatenate_axis	stock comparison	split.concat
+mlx_concatenate_axis	stock comparison	split.concat,promote.int64.uint64,promote.uint8.int8,promote.uint16.int8,promote.uint16.int16,promote.uint32.int8,promote.uint32.int16
 mlx_contiguous	stock comparison	mlx_contiguous,transpose.contiguous
 mlx_conv1d	stock comparison	mlx_conv1d
 mlx_copy	stock comparison	mlx_copy
@@ -244,10 +244,10 @@ mlx_topk_axis	stock comparison	mlx_topk_axis
 mlx_transpose	stock comparison	mlx_transpose,transpose.add,transpose.contiguous,mlx_segmented_mm,mlx_block_masked_mm,gemv.f32,gemv.bf16,matmul_mlx.bf16.wide_nv2_kl32,matmul_mlx.bf16.wide_nv3_kl32,matmul_mlx.bf16.wide_nv5_kl32,matmul_mlx.bf16.wide_nv3_kl16,matmul_mlx.bf16.wide_nv5_kl16,matmul_mlx.bf16.gemv_s_tm1,matmul_mlx.bf16.gemv_s_tm4,matmul_mlx.bf16.gemv_bn8_tm1,matmul_mlx.bf16.gemv_bn8_tm4,matmul_mlx.bf16.gemv_bm8,matmul_mlx.bf16.gemv_bm4
 mlx_transpose_axes	stock comparison	mlx_transpose_axes
 mlx_vector_array_append_value	stock comparison, ABI smoke	-
-mlx_vector_array_free	stock comparison, ABI smoke, Metal checks	closure.depends,custom.add,split.concat,split.stack,gated.output,gated.state,quantize.packed,quantize.scales,quantize.bias,qmm.bf16,mlx_gather_qmm,dequant.bf16
+mlx_vector_array_free	stock comparison, ABI smoke, Metal checks	closure.depends,custom.add,split.concat,promote.int64.uint64,promote.uint8.int8,promote.uint16.int8,promote.uint16.int16,promote.uint32.int8,promote.uint32.int16,split.stack,gated.output,gated.state,quantize.packed,quantize.scales,quantize.bias,qmm.bf16,mlx_gather_qmm,dequant.bf16
 mlx_vector_array_get	stock comparison, Metal checks	closure.depends,custom.add,gated.output,gated.state,quantize.packed,quantize.scales,quantize.bias,qmm.bf16,mlx_gather_qmm,dequant.bf16
 mlx_vector_array_new	stock comparison, Metal checks	closure.depends,custom.add,split.concat,split.stack,gated.output,gated.state,quantize.packed,quantize.scales,quantize.bias,qmm.bf16,mlx_gather_qmm,dequant.bf16
-mlx_vector_array_new_data	stock comparison, ABI smoke	-
+mlx_vector_array_new_data	stock comparison, ABI smoke	promote.int64.uint64,promote.uint8.int8,promote.uint16.int8,promote.uint16.int16,promote.uint32.int8,promote.uint32.int16
 mlx_vector_array_new_value	stock comparison, ABI smoke, Metal checks	closure.depends,custom.add
 mlx_vector_array_size	stock comparison, ABI smoke, Metal checks	closure.depends
 mlx_vector_string_free	stock comparison, ABI smoke, Metal checks	custom.add

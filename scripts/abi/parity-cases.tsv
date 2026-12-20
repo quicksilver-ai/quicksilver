@@ -99,6 +99,12 @@ mlx_fast_layer_norm	mlx_fast_layer_norm	layer_norm	-	float32	2x17	23
 mlx_topk	mlx_topk	topk	-	float32	2x17	23
 mlx_topk_axis	mlx_topk_axis	topk_axis	-	float32	2x17	23
 split.concat	mlx_vector_array_new+mlx_split+mlx_concatenate_axis+mlx_vector_array_free	split_concat	-	float32	2x17	23
+promote.int64.uint64	mlx_vector_array_new_data+mlx_concatenate_axis+mlx_vector_array_free	concat_mixed	uint64	int64	17	23,13
+promote.uint8.int8	mlx_vector_array_new_data+mlx_concatenate_axis+mlx_vector_array_free	concat_mixed	int8	uint8	17	23,13
+promote.uint16.int8	mlx_vector_array_new_data+mlx_concatenate_axis+mlx_vector_array_free	concat_mixed	int8	uint16	17	23,13
+promote.uint16.int16	mlx_vector_array_new_data+mlx_concatenate_axis+mlx_vector_array_free	concat_mixed	int16	uint16	17	23,13
+promote.uint32.int8	mlx_vector_array_new_data+mlx_concatenate_axis+mlx_vector_array_free	concat_mixed	int8	uint32	17	23,13
+promote.uint32.int16	mlx_vector_array_new_data+mlx_concatenate_axis+mlx_vector_array_free	concat_mixed	int16	uint32	17	23,13
 split.stack	mlx_vector_array_new+mlx_split+mlx_stack_axis+mlx_vector_array_free	split_stack	-	float32	2x17	23
 mlx_view	mlx_view	view	-	float32	2x17	23
 mlx_pad	mlx_array_new_float+mlx_pad	pad	-	float32	2x17	23

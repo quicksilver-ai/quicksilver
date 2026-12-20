@@ -414,6 +414,63 @@ pub fn resolveSpecificEntrypointFromMap(map: *const EntrypointMap, endpoint: []c
     return null;
 }
 
+pub const ResolvedDepEntrypoint = struct {
+    spec: EntrypointSpec,
+    source: Source,
+
+    pub const Source = enum {
+        consumer_specific,
+        package_specific,
+        consumer_default,
+        package_default,
+    };
+};
+
+/// Canonical dependency entrypoint selector on `endpoint`:
+/// 1. Consumer endpoint-specific (`dep.entrypoints`, exact or `'-'`-prefix match)
+/// 2. Package endpoint-specific (`pkg.entrypoints`, exact or `'-'`-prefix match)
+/// 3. Consumer `default` (`dep.entrypoints["default"]`)
+/// 4. Package `default` (`pkg.entrypoints["default"]`)
+///
+/// Endpoint-specific matches always outrank `default` so a consumer's fallback
+/// `default` never shadows a package's endpoint-specific entrypoint.
+pub fn resolveDepEntrypointWithSource(
+    dep_opt: ?*const DepSpec,
+    pkg_opt: ?*const Manifest,
+    endpoint: []const u8,
+) ?ResolvedDepEntrypoint {
+    if (dep_opt) |dep| {
+        if (resolveSpecificEntrypointFromMap(&dep.entrypoints, endpoint)) |spec| {
+            return .{ .spec = spec, .source = .consumer_specific };
+        }
+    }
+    if (pkg_opt) |pkg| {
+        if (resolveSpecificEntrypointFromMap(&pkg.entrypoints, endpoint)) |spec| {
+            return .{ .spec = spec, .source = .package_specific };
+        }
+    }
+    if (dep_opt) |dep| {
+        if (dep.entrypoints.get("default")) |spec| {
+            return .{ .spec = spec, .source = .consumer_default };
+        }
+    }
+    if (pkg_opt) |pkg| {
+        if (pkg.entrypoints.get("default")) |spec| {
+            return .{ .spec = spec, .source = .package_default };
+        }
+    }
+    return null;
+}
+
+/// Pure wrapper over `resolveDepEntrypointWithSource` returning the selected `EntrypointSpec`.
+pub fn resolveDepEntrypoint(
+    dep_opt: ?*const DepSpec,
+    pkg_opt: ?*const Manifest,
+    endpoint: []const u8,
+) ?EntrypointSpec {
+    return if (resolveDepEntrypointWithSource(dep_opt, pkg_opt, endpoint)) |r| r.spec else null;
+}
+
 pub fn defaultHostEndpoint() []const u8 {
     return if (builtin.os.tag == .macos) "metal" else "cpu";
 }
