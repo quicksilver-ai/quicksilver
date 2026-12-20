@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const op_contract = @import("op_contract");
+const lifecycle_handle = @import("lifecycle_handle");
 const qsenv = @import("qsenv");
 const quickformats = @import("quickformats");
 const quickgroup_elem = @import("quickgroup_elem");
@@ -16,8 +17,8 @@ const quickgroup_ops = @import("quickgroup_ops");
 const metal_units = @import("metal_units");
 
 export fn consumerSurfaceCheck() usize {
-    // Core types, env, op_contract (both via `quicksilver` and direct exported named modules)
-    const dt_sz = @sizeOf(qs.DType);
+    // Core types, env, op_contract, lifecycle_handle (via `quicksilver` and direct exported modules)
+    const dt_sz = @sizeOf(qs.DType) + @sizeOf(lifecycle_handle.Handle);
     const env_sz = @sizeOf(qs.EnvConfig) + @sizeOf(qsenv.Config);
     _ = &qs.op_contract.validate;
     _ = &op_contract.validate;

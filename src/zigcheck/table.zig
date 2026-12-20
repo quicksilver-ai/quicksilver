@@ -1730,25 +1730,6 @@ pub const rows = [_]Row{
         } },
     },
     .{
-        .id = "MG-1",
-        .added_by = "plugin-modgraph",
-        .scope = &.{ "build.zig", "packages/" },
-        .owners = &.{
-            .{ .path = "build.zig", .decl = "quicksilverModules" },
-            .{ .path = "packages/quickdevice/build.zig", .decl = "objcFlagsForDep" },
-            .{ .path = "packages/quickdevice/build.zig", .decl = "attachMetal" },
-        },
-        .allow = &.{},
-        .include_tests = false,
-        .rule = .{
-            .strings_only_in_owners = .{
-                .derive_suffixes = &.{ ".zig", ".m", ".h" },
-                .derive_dep_modules = true,
-                .forbid_alias_roots_from = "src/root.zig",
-            },
-        },
-    },
-    .{
         .id = "MP-1",
         .added_by = "residency-rev3.0",
         .scope = &.{""},
