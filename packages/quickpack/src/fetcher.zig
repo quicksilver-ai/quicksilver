@@ -3981,15 +3981,32 @@ pub fn installTransactional(
         const root = m.findDepConst(entry.name) orelse break false;
         if (!root.matchesEndpoint(endpoint)) break false;
     } else true;
-    const complete = no_extra_roots and for (m.deps.items) |*d| {
-        if (!d.matchesEndpoint(endpoint)) continue;
-        const e = lf.findEntry(d.name) orelse break false;
-        const request = e.request_sha256 orelse break false;
-        if (!std.mem.eql(u8, &request, &try requestDigest(a, d, endpoint, options))) break false;
-        if (!e.hasRequester(m.name) or e.kind != d.kind or e.source != d.source) break false;
-    } else true;
+    var resolved_builds = options.run_builds;
+    const complete = blk: {
+        if (!no_extra_roots) break :blk false;
+        const try_modes: []const bool = if (options.remove_root != null and !options.run_builds)
+            &.{ false, true }
+        else
+            &.{options.run_builds};
+        for (try_modes) |rb| {
+            var probe_opts = options;
+            probe_opts.run_builds = rb;
+            const ok_mode = for (m.deps.items) |*d| {
+                if (!d.matchesEndpoint(endpoint)) continue;
+                const e = lf.findEntry(d.name) orelse break false;
+                const request = e.request_sha256 orelse break false;
+                if (!std.mem.eql(u8, &request, &try requestDigest(a, d, endpoint, probe_opts))) break false;
+                if (!e.hasRequester(m.name) or e.kind != d.kind or e.source != d.source) break false;
+            } else true;
+            if (ok_mode) {
+                resolved_builds = rb;
+                break :blk true;
+            }
+        }
+        break :blk false;
+    };
     lf.resolution = if (complete)
-        try lf.fingerprintOrder(m, endpoint, options.device, options.run_builds, options.recipe_digest, options.sort_lists)
+        try lf.fingerprintOrder(m, endpoint, options.device, resolved_builds, options.recipe_digest, options.sort_lists)
     else
         null;
     if (options.expected_fingerprint) |expected| {
