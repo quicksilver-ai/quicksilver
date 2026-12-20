@@ -172,6 +172,42 @@ test "ext_cabi: 14 qs_ext_arena_reset clears stale error" {
     try expectCleared();
 }
 
+test "ext_cabi: 14b qs_ext_arena_reset reports execution failure after context fault (not Busy)" {
+    const FakeVt = struct {
+        fn bufAlloc(_: *anyopaque, len: usize, domain: ext.MemoryDomain) ext.Error!qs.backend.RawBuffer {
+            return .{ .raw = @ptrFromInt(0x1234), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufRelease(_: *anyopaque) void {}
+    };
+    var vt: qs.backend.VTable = undefined;
+    vt.kind = .metal;
+    vt.bufferAlloc = FakeVt.bufAlloc;
+    vt.bufferRelease = FakeVt.bufRelease;
+    const hc = try ext.HoldContext.create();
+    defer hc.destroy();
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal, .has_unified_memory = true },
+    };
+    var arena = try ext.Arena.initWithHoldContext(dev, 4096, hc);
+    defer arena.deinit();
+    _ = try arena.allocTensor(&.{8}, .float32);
+
+    // Simulate a failed-wait GPU hold that stayed elevated when `hc` faulted.
+    const h = arena.ownerHold().?;
+    h.acquireOpen();
+    h.promoteOpenToGpu();
+    hc.markFaulted();
+    seedStale();
+    c_abi.qs_ext_arena_reset(@ptrCast(&arena));
+    const msg = lastErrSlice();
+    try std.testing.expect(std.mem.indexOf(u8, msg, "command buffer execution failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "uncommitted command buffer") == null);
+    // Drop the synthetic GPU hold so `arena.deinit()` + `hc.destroy()` clean up without leaking.
+    _ = h.releaseGpu();
+}
+
 test "ext_cabi: 15 qs_ext_arena_used sets fresh error on null handle" {
     seedStale();
     try std.testing.expectEqual(@as(usize, 0), c_abi.qs_ext_arena_used(null));
@@ -620,6 +656,7 @@ test "ext_cabi: mixed discovery dir loads CUDA plugin and refuses Metal plugin w
         \\static void s_enc_by(void* e, const void* p, size_t l, uint32_t sl) { (void)e; (void)p; (void)l; (void)sl; }
         \\static void s_enc_sm(void* e, size_t l, uint32_t sl) { (void)e; (void)l; (void)sl; }
         \\static void s_enc_l(void* e, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz) { (void)e; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; }
+        \\static int s_cmd_add_handler(void* c, QsBackendCmdCompletedFn f, void* ctx) { (void)c; (void)f; (void)ctx; return -1; }
         \\static int s_cmd_commit(void* c) { (void)c; return -1; }
         \\static int s_cmd_wait(void* c, QsBackendTiming* t) { (void)c; (void)t; return -1; }
         \\static const char* dummy_err(void) { return ""; }
@@ -656,6 +693,7 @@ test "ext_cabi: mixed discovery dir loads CUDA plugin and refuses Metal plugin w
         \\    .enc_launch_blocks = s_enc_l,
         \\    .enc_launch_threads = s_enc_l,
         \\    .enc_end = s_rel,
+        \\    .cmd_add_completed_handler = s_cmd_add_handler,
         \\    .cmd_commit_async = s_cmd_commit,
         \\    .cmd_wait = s_cmd_wait,
         \\    .cmd_commit_and_wait = s_cmd_wait,

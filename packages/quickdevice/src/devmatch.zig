@@ -34,6 +34,9 @@ pub const DeviceProfile = profile.DeviceProfile;
 pub const Vendor = profile.Vendor;
 pub const Arch = profile.Arch;
 pub const Os = profile.Os;
+pub const isSafeEndpointName = profile.isSafeEndpointName;
+pub const isSafeCIdent = profile.isSafeCIdent;
+pub const isSafeEnvVal = profile.isSafeEnvVal;
 
 // ── Errors ───────────────────────────────────────────────────────────────────
 

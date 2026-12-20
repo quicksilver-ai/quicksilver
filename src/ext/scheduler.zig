@@ -23,11 +23,13 @@ const types = @import("../types.zig");
 const device = @import("../device.zig");
 const arena_mod = @import("../arena.zig");
 const encoder_mod = @import("../encoder.zig");
+const hold_mod = @import("../lifecycle/hold.zig");
 const Error = types.Error;
 const Arena = arena_mod.Arena;
 const Event = device.Event;
 const CommandBuffer = encoder_mod.CommandBuffer;
 const GpuTiming = encoder_mod.GpuTiming;
+const HoldContext = hold_mod.HoldContext;
 
 pub const DoubleBufferedScheduler = struct {
     arenas: [2]Arena,
@@ -77,9 +79,17 @@ pub const DoubleBufferedScheduler = struct {
     }
 
     pub fn init(dev: device.Device, arena_capacity_bytes: usize) Error!DoubleBufferedScheduler {
-        var a0 = try Arena.init(dev, arena_capacity_bytes);
+        return initWithHoldContext(dev, arena_capacity_bytes, hold_mod.fallbackContext());
+    }
+
+    pub fn initWithHoldContext(
+        dev: device.Device,
+        arena_capacity_bytes: usize,
+        hold_ctx: *HoldContext,
+    ) Error!DoubleBufferedScheduler {
+        var a0 = try Arena.initWithHoldContext(dev, arena_capacity_bytes, hold_ctx);
         errdefer a0.deinit();
-        var a1 = try Arena.init(dev, arena_capacity_bytes);
+        var a1 = try Arena.initWithHoldContext(dev, arena_capacity_bytes, hold_ctx);
         errdefer a1.deinit();
         const ev = try dev.createEvent();
         return .{
@@ -119,7 +129,7 @@ pub const DoubleBufferedScheduler = struct {
         if (self.poisoned) return Error.UnsupportedOperation;
         if (self.committed_timeline == std.math.maxInt(u64)) return Error.UnsupportedOperation;
         if (self.active_gen[s] == std.math.maxInt(u64)) return Error.UnsupportedOperation;
-        self.arenas[s].reset();
+        try self.arenas[s].reset();
         self.next_slot ^= 1;
         self.active_gen[s] += 1;
         const wait_v = self.committed_timeline;

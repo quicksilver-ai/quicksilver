@@ -34,6 +34,75 @@ pub const UntrustedOverlayElevation = error{UntrustedOverlayElevation};
 
 pub const OverlayError = YamlError || UntrustedOverlayElevation;
 
+/// Size limit for complete device profile files (`parseCompleteProfile`, `quickdevice show/check --file`,
+/// `qpk --device <file>`, `qs_device_load_file`).
+pub const COMPLETE_PROFILE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Structured diagnostic returned by `parseCompleteProfile` and `validateCompleteProfile`
+/// naming the offending key and reason (including the canonical key for retired aliases).
+pub const ProfileDiagnostic = struct {
+    key_buf: [128]u8 = undefined,
+    key_len: usize = 0,
+    reason_buf: [256]u8 = undefined,
+    reason_len: usize = 0,
+
+    pub fn key(self: *const ProfileDiagnostic) []const u8 {
+        return self.key_buf[0..self.key_len];
+    }
+
+    pub fn reason(self: *const ProfileDiagnostic) []const u8 {
+        return self.reason_buf[0..self.reason_len];
+    }
+
+    pub fn hasMessage(self: *const ProfileDiagnostic) bool {
+        return self.reason_len > 0;
+    }
+
+    pub fn set(self: *ProfileDiagnostic, k: []const u8, r: []const u8) void {
+        const kn = @min(k.len, self.key_buf.len);
+        @memcpy(self.key_buf[0..kn], k[0..kn]);
+        self.key_len = kn;
+        const rn = @min(r.len, self.reason_buf.len);
+        @memcpy(self.reason_buf[0..rn], r[0..rn]);
+        self.reason_len = rn;
+    }
+};
+
+fn setDiag(diag: ?*ProfileDiagnostic, k: []const u8, r: []const u8) void {
+    if (diag) |d| d.set(k, r);
+}
+
+const RetiredAlias = struct {
+    alias: []const u8,
+    guidance: []const u8,
+};
+
+const RETIRED_ALIASES = [_]RetiredAlias{
+    .{ .alias = "id", .guidance = "retired alias 'id' is not allowed; use device_id" },
+    .{ .alias = "model", .guidance = "retired alias 'model' is not allowed; use chip" },
+    .{ .alias = "family", .guidance = "retired alias 'family' is not allowed; use gpu_family" },
+    .{ .alias = "cores", .guidance = "retired alias 'cores' is not allowed; use gpu_cores" },
+    .{ .alias = "memory_gb", .guidance = "retired alias 'memory_gb' is not allowed; use vram_gb" },
+    .{ .alias = "vram_gib", .guidance = "retired alias 'vram_gib' is not allowed; use vram_gb" },
+    .{ .alias = "memory_gib", .guidance = "retired alias 'memory_gib' is not allowed; use vram_gb" },
+    .{ .alias = "total_gb", .guidance = "retired alias 'total_gb' is not allowed; use vram_gb" },
+    .{ .alias = "supported_endpoints", .guidance = "retired alias 'supported_endpoints' is not allowed; use endpoints" },
+    .{ .alias = "endpoint", .guidance = "retired alias 'endpoint' is not allowed; list the preferred endpoint first in endpoints" },
+    .{ .alias = "default_endpoint", .guidance = "retired alias 'default_endpoint' is not allowed; list the preferred endpoint first in endpoints" },
+};
+
+fn retiredAliasGuidance(k: []const u8) ?[]const u8 {
+    for (RETIRED_ALIASES) |entry| {
+        if (std.mem.eql(u8, k, entry.alias)) return entry.guidance;
+    }
+    return null;
+}
+
+const ParseMode = enum {
+    overlay,
+    complete,
+};
+
 /// Explicit overlay parsed from a user-declared `quickdevice.yaml` / `~/.quickdevice/device.yaml`.
 /// Every field tracks whether it was explicitly declared so `mergeDeclared` knows whether to
 /// override the probed baseline (including explicit `false` or `0` or empty lists).
@@ -70,6 +139,7 @@ pub const ProfileOverlay = struct {
     tags_set: bool = false,
     tags: []const []const u8 = &.{},
     add_tags: []const []const u8 = &.{},
+    remove_tags: []const []const u8 = &.{},
 
     overrides_set: bool = false,
     overrides: []const KeyValue = &.{},
@@ -90,6 +160,7 @@ pub const ProfileOverlay = struct {
         prof.freeStrList(allocator, self.remove_features);
         prof.freeStrList(allocator, self.tags);
         prof.freeStrList(allocator, self.add_tags);
+        prof.freeStrList(allocator, self.remove_tags);
         prof.freeKvList(allocator, self.overrides);
         self.* = .{};
     }
@@ -153,27 +224,40 @@ fn setOptionalStr(allocator: Allocator, slot: *?[]const u8, val: []const u8) !vo
 
 fn parseListFieldNode(
     allocator: Allocator,
+    key: []const u8,
     node: *const qsyaml.Node,
     field: *[]const []const u8,
     replace: bool,
+    allow_plain_null: bool,
+    diag: ?*ProfileDiagnostic,
 ) YamlError!void {
     if (replace) {
         prof.freeStrList(allocator, field.*);
         field.* = &.{};
     }
+    if (allow_plain_null and node.isNull()) return;
     switch (node.*) {
         .null_ => {},
         .scalar => {
-            const s = node.asString(null, null) catch |e| return mapQsyamlError(e);
+            const s = node.asString(key, null) catch |e| {
+                setDiag(diag, key, "expected a string or list of strings");
+                return mapQsyamlError(e);
+            };
             try appendToListField(allocator, field, s);
         },
         .list => |*l| {
             for (l.items.items) |*item| {
-                const s = item.asString(null, null) catch |e| return mapQsyamlError(e);
+                const s = item.asString(key, null) catch |e| {
+                    setDiag(diag, key, "list items must be strings");
+                    return mapQsyamlError(e);
+                };
                 try appendToListField(allocator, field, s);
             }
         },
-        .map => return YamlError.InvalidYaml,
+        .map => {
+            setDiag(diag, key, "must be a list of strings, not a map");
+            return YamlError.InvalidYaml;
+        },
     }
 }
 
@@ -188,26 +272,65 @@ fn overrideValueToStringAlloc(allocator: Allocator, node: *const qsyaml.Node) Ya
 /// Parses a `quickdevice.yaml` document into a `ProfileOverlay` (preserving explicit-vs-omitted fields)
 /// using the single strict-subset YAML owner (`qsyaml.parse`).
 pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!ProfileOverlay {
+    return parseOverlayYamlWithMode(allocator, text, .overlay, null);
+}
+
+fn parseOverlayYamlWithMode(
+    allocator: Allocator,
+    text: []const u8,
+    mode: ParseMode,
+    diag: ?*ProfileDiagnostic,
+) YamlError!ProfileOverlay {
     var ov: ProfileOverlay = .{};
     errdefer ov.deinit(allocator);
 
-    var doc = qsyaml.parse(allocator, text, .{}) catch |err| {
-        if (err == qsyaml.Error.EmptyDocument) return ov;
+    const parse_limits: qsyaml.Limits = if (mode == .complete)
+        .{ .max_bytes = COMPLETE_PROFILE_MAX_BYTES }
+    else
+        .{};
+
+    var ydiag: qsyaml.Diagnostic = .{};
+    var doc = qsyaml.parseWithDiag(allocator, text, parse_limits, &ydiag) catch |err| {
+        if (err == qsyaml.Error.EmptyDocument) {
+            if (mode == .overlay) return ov;
+            setDiag(diag, "<document>", "empty device profile is not allowed");
+            return YamlError.InvalidYaml;
+        }
+        setDiag(diag, ydiag.keyName() orelse "<yaml>", if (ydiag.detail.len > 0) ydiag.detail else "invalid YAML");
         return mapQsyamlError(err);
     };
     defer doc.deinit();
 
-    const root_map = doc.asMap(null) catch |err| return mapQsyamlError(err);
+    const root_map = doc.asMap(null) catch |err| {
+        setDiag(diag, "<root>", "device profile root must be a YAML mapping");
+        return mapQsyamlError(err);
+    };
     const map: *const qsyaml.Map = blk: {
         if (root_map.get("device")) |dev_node| {
             // A `device:` wrapper with sibling root keys is refused rather than silently
             // dropping either the wrapped map or its siblings.
-            if (root_map.entries.count() > 1) return YamlError.InvalidYaml;
+            if (root_map.entries.count() > 1) {
+                setDiag(diag, "device", "device wrapper cannot have sibling root keys");
+                return YamlError.InvalidYaml;
+            }
+            if (mode == .complete and dev_node.isNull()) {
+                setDiag(diag, "device", "empty device wrapper is not allowed");
+                return YamlError.InvalidYaml;
+            }
             switch (dev_node.*) {
                 .map => |*m| break :blk m,
                 .null_ => return ov,
-                .list => return YamlError.InvalidYaml,
-                .scalar => break :blk root_map,
+                .list => {
+                    setDiag(diag, "device", "device wrapper must be a mapping, not a list");
+                    return YamlError.InvalidYaml;
+                },
+                .scalar => {
+                    if (mode == .complete) {
+                        setDiag(diag, "device", "scalar 'device' is not allowed; use device_id");
+                        return YamlError.InvalidYaml;
+                    }
+                    break :blk root_map;
+                },
             }
         }
         break :blk root_map;
@@ -219,95 +342,199 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
         const val = kv.value_ptr;
 
         if (std.mem.eql(u8, key, "schema_version")) {
-            const v = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
-            if (v != prof.CURRENT_SCHEMA_VERSION) return YamlError.InvalidValue;
+            const v = val.asInt(u32, key, null) catch |e| {
+                setDiag(diag, key, "schema_version must be a plain integer");
+                return mapQsyamlError(e);
+            };
+            if (v != prof.CURRENT_SCHEMA_VERSION) {
+                setDiag(diag, key, "unsupported schema_version; expected 1");
+                return YamlError.InvalidValue;
+            }
             ov.schema_version = v;
         } else if (std.mem.eql(u8, key, "name")) {
-            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            const s = val.asString(key, null) catch |e| {
+                setDiag(diag, key, "must be a string");
+                return mapQsyamlError(e);
+            };
             try setOptionalStr(allocator, &ov.name, s);
         } else if (std.mem.eql(u8, key, "device_id")) {
-            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            const s = val.asString(key, null) catch |e| {
+                setDiag(diag, key, "must be a string");
+                return mapQsyamlError(e);
+            };
             try setOptionalStr(allocator, &ov.device_id, s);
         } else if (std.mem.eql(u8, key, "chip")) {
-            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            const s = val.asString(key, null) catch |e| {
+                setDiag(diag, key, "must be a string");
+                return mapQsyamlError(e);
+            };
             try setOptionalStr(allocator, &ov.chip, s);
         } else if (std.mem.eql(u8, key, "vendor")) {
-            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
-            ov.vendor = Vendor.parse(s) orelse return YamlError.InvalidValue;
+            const s = val.asString(key, null) catch |e| {
+                setDiag(diag, key, "must be a string");
+                return mapQsyamlError(e);
+            };
+            ov.vendor = Vendor.parse(s) orelse {
+                setDiag(diag, key, "invalid vendor (expected apple, amd, nvidia, intel, or unknown)");
+                return YamlError.InvalidValue;
+            };
         } else if (std.mem.eql(u8, key, "arch")) {
-            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
-            ov.arch = Arch.parse(s) orelse return YamlError.InvalidValue;
+            const s = val.asString(key, null) catch |e| {
+                setDiag(diag, key, "must be a string");
+                return mapQsyamlError(e);
+            };
+            ov.arch = Arch.parse(s) orelse {
+                setDiag(diag, key, "invalid arch (expected arm64, x86_64, or unknown)");
+                return YamlError.InvalidValue;
+            };
         } else if (std.mem.eql(u8, key, "os")) {
-            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
-            ov.os = Os.parse(s) orelse return YamlError.InvalidValue;
+            const s = val.asString(key, null) catch |e| {
+                setDiag(diag, key, "must be a string");
+                return mapQsyamlError(e);
+            };
+            ov.os = Os.parse(s) orelse {
+                setDiag(diag, key, "invalid os (expected macos, linux, windows, or unknown)");
+                return YamlError.InvalidValue;
+            };
         } else if (std.mem.eql(u8, key, "gpu_family")) {
-            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            const s = val.asString(key, null) catch |e| {
+                setDiag(diag, key, "must be a string");
+                return mapQsyamlError(e);
+            };
             try setOptionalStr(allocator, &ov.gpu_family, s);
         } else if (std.mem.eql(u8, key, "gpu_cores")) {
-            ov.gpu_cores = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
+            ov.gpu_cores = val.asInt(u32, key, null) catch |e| {
+                setDiag(diag, key, "must be a plain non-negative integer");
+                return mapQsyamlError(e);
+            };
         } else if (std.mem.eql(u8, key, "cpu_cores")) {
-            ov.cpu_cores = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
+            ov.cpu_cores = val.asInt(u32, key, null) catch |e| {
+                setDiag(diag, key, "must be a plain non-negative integer");
+                return mapQsyamlError(e);
+            };
         } else if (std.mem.eql(u8, key, "vram_gb")) {
-            ov.vram_gb = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
+            ov.vram_gb = val.asInt(u32, key, null) catch |e| {
+                setDiag(diag, key, "must be a plain non-negative integer");
+                return mapQsyamlError(e);
+            };
         } else if (std.mem.eql(u8, key, "unified_memory")) {
-            ov.unified_memory = val.asBool(key, null) catch |e| return mapQsyamlError(e);
+            ov.unified_memory = val.asBool(key, null) catch |e| {
+                setDiag(diag, key, "must be a boolean");
+                return mapQsyamlError(e);
+            };
         } else if (std.mem.eql(u8, key, "memory_bandwidth_gbs")) {
-            ov.memory_bandwidth_gbs = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
+            ov.memory_bandwidth_gbs = val.asInt(u32, key, null) catch |e| {
+                setDiag(diag, key, "must be a plain non-negative integer");
+                return mapQsyamlError(e);
+            };
         } else if (std.mem.eql(u8, key, "shared_mem_kb")) {
-            ov.shared_mem_kb = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
+            ov.shared_mem_kb = val.asInt(u32, key, null) catch |e| {
+                setDiag(diag, key, "must be a plain non-negative integer");
+                return mapQsyamlError(e);
+            };
         } else if (std.mem.eql(u8, key, "max_threads_per_group")) {
-            ov.max_threads_per_group = val.asInt(u32, key, null) catch |e| return mapQsyamlError(e);
+            ov.max_threads_per_group = val.asInt(u32, key, null) catch |e| {
+                setDiag(diag, key, "must be a plain non-negative integer");
+                return mapQsyamlError(e);
+            };
         } else if (std.mem.eql(u8, key, "runtime_abi")) {
-            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            const s = val.asString(key, null) catch |e| {
+                setDiag(diag, key, "must be a string");
+                return mapQsyamlError(e);
+            };
             try setOptionalStr(allocator, &ov.runtime_abi, s);
         } else if (std.mem.eql(u8, key, "driver_version")) {
-            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            const s = val.asString(key, null) catch |e| {
+                setDiag(diag, key, "must be a string");
+                return mapQsyamlError(e);
+            };
             try setOptionalStr(allocator, &ov.driver_version, s);
         } else if (std.mem.eql(u8, key, "os_version")) {
-            const s = val.asString(key, null) catch |e| return mapQsyamlError(e);
+            const s = val.asString(key, null) catch |e| {
+                setDiag(diag, key, "must be a string");
+                return mapQsyamlError(e);
+            };
             try setOptionalStr(allocator, &ov.os_version, s);
         } else if (std.mem.eql(u8, key, "endpoints")) {
             ov.endpoints_set = true;
-            try parseListFieldNode(allocator, val, &ov.endpoints, true);
+            try parseListFieldNode(allocator, key, val, &ov.endpoints, true, mode == .complete, diag);
         } else if (std.mem.eql(u8, key, "add_endpoints")) {
-            try parseListFieldNode(allocator, val, &ov.add_endpoints, false);
+            if (mode == .complete) {
+                setDiag(diag, key, "overlay key is not allowed in a complete device profile");
+                return YamlError.InvalidValue;
+            }
+            try parseListFieldNode(allocator, key, val, &ov.add_endpoints, false, false, diag);
         } else if (std.mem.eql(u8, key, "remove_endpoints")) {
-            try parseListFieldNode(allocator, val, &ov.remove_endpoints, false);
+            if (mode == .complete) {
+                setDiag(diag, key, "overlay key is not allowed in a complete device profile");
+                return YamlError.InvalidValue;
+            }
+            try parseListFieldNode(allocator, key, val, &ov.remove_endpoints, false, false, diag);
         } else if (std.mem.eql(u8, key, "features")) {
             ov.features_set = true;
-            try parseListFieldNode(allocator, val, &ov.features, true);
+            try parseListFieldNode(allocator, key, val, &ov.features, true, mode == .complete, diag);
         } else if (std.mem.eql(u8, key, "add_features")) {
-            try parseListFieldNode(allocator, val, &ov.add_features, false);
+            if (mode == .complete) {
+                setDiag(diag, key, "overlay key is not allowed in a complete device profile");
+                return YamlError.InvalidValue;
+            }
+            try parseListFieldNode(allocator, key, val, &ov.add_features, false, false, diag);
         } else if (std.mem.eql(u8, key, "remove_features")) {
-            try parseListFieldNode(allocator, val, &ov.remove_features, false);
+            if (mode == .complete) {
+                setDiag(diag, key, "overlay key is not allowed in a complete device profile");
+                return YamlError.InvalidValue;
+            }
+            try parseListFieldNode(allocator, key, val, &ov.remove_features, false, false, diag);
         } else if (std.mem.eql(u8, key, "tags")) {
             ov.tags_set = true;
-            try parseListFieldNode(allocator, val, &ov.tags, true);
+            try parseListFieldNode(allocator, key, val, &ov.tags, true, mode == .complete, diag);
         } else if (std.mem.eql(u8, key, "add_tags")) {
-            try parseListFieldNode(allocator, val, &ov.add_tags, false);
+            if (mode == .complete) {
+                setDiag(diag, key, "overlay key is not allowed in a complete device profile");
+                return YamlError.InvalidValue;
+            }
+            try parseListFieldNode(allocator, key, val, &ov.add_tags, false, false, diag);
+        } else if (std.mem.eql(u8, key, "remove_tags")) {
+            if (mode == .complete) {
+                setDiag(diag, key, "overlay key is not allowed in a complete device profile");
+                return YamlError.InvalidValue;
+            }
+            try parseListFieldNode(allocator, key, val, &ov.remove_tags, false, false, diag);
         } else if (std.mem.eql(u8, key, "overrides")) {
             ov.overrides_set = true;
-            switch (val.*) {
-                .null_ => {},
+            if (val.* == .null_ or (mode == .complete and val.isNull())) {
+                // empty overrides map (plain `null`/`~` permitted in complete profile mode only)
+            } else switch (val.*) {
+                .null_ => unreachable,
                 .map => |*om| {
                     var oit = om.entries.iterator();
                     while (oit.next()) |okv| {
-                        const v_str = try overrideValueToStringAlloc(allocator, okv.value_ptr);
+                        const v_str = overrideValueToStringAlloc(allocator, okv.value_ptr) catch |e| {
+                            setDiag(diag, okv.key_ptr.*, "override value must be a string, integer, or boolean scalar");
+                            return e;
+                        };
                         defer allocator.free(v_str);
                         try appendKvField(allocator, &ov.overrides, okv.key_ptr.*, v_str);
                     }
                 },
-                else => return YamlError.InvalidYaml,
+                else => {
+                    setDiag(diag, key, "overrides must be a mapping or null");
+                    return YamlError.InvalidYaml;
+                },
             }
         } else if (std.mem.eql(u8, key, "capabilities")) {
-            // `capabilities:` is not a profile key: features are declared with `features:`.
-            // Both tools share `qsyaml` syntax here; unifying the remaining device-profile
-            // schema differences between `quickdevice` and `qpk` is tracked in #620.
+            setDiag(diag, key, "capabilities is not a profile key; use features");
+            return YamlError.InvalidValue;
+        } else if (mode == .complete and retiredAliasGuidance(key) != null) {
+            setDiag(diag, key, retiredAliasGuidance(key).?);
             return YamlError.InvalidValue;
         } else switch (val.*) {
-            // Refuse unread map/list sections (e.g. `gpu:`, `memory:`, `host:`, or non-profile
-            // files) instead of silently dropping their fields (#620 tracks schema unification).
-            .map, .list => return YamlError.InvalidYaml,
+            // Refuse unread map/list sections (e.g. `gpu:`, `memory:`, `host:`, `hardware:`)
+            // instead of silently dropping their fields.
+            .map, .list => {
+                setDiag(diag, key, "unsupported map or list section; use flat top-level fields");
+                return YamlError.InvalidYaml;
+            },
             .scalar, .null_ => {},
         }
     }
@@ -315,7 +542,54 @@ pub fn parseOverlayYaml(allocator: Allocator, text: []const u8) YamlError!Profil
     return ov;
 }
 
-/// Parses a standalone `quickdevice.yaml` document directly into a `DeviceProfile`.
+/// Validates a complete `DeviceProfile` under S1 rules (#620):
+/// - `schema_version` must equal `CURRENT_SCHEMA_VERSION`
+/// - every endpoint must satisfy `profile.isSafeEndpointName` and must not be `default` or `unknown`
+/// - every override key must satisfy `profile.isSafeCIdent` and value `profile.isSafeEnvVal`
+pub fn validateCompleteProfile(p: *const DeviceProfile, diag: ?*ProfileDiagnostic) YamlError!void {
+    if (p.schema_version != prof.CURRENT_SCHEMA_VERSION) {
+        setDiag(diag, "schema_version", "unsupported schema_version; expected 1");
+        return YamlError.InvalidValue;
+    }
+    for (p.endpoints) |ep| {
+        if (!prof.isSafeEndpointName(ep) or
+            std.ascii.eqlIgnoreCase(ep, "default") or
+            std.ascii.eqlIgnoreCase(ep, "unknown"))
+        {
+            setDiag(diag, "endpoints", "invalid endpoint name (must be lowercase [a-z0-9_-], no leading '-', and not 'default' or 'unknown')");
+            return YamlError.InvalidValue;
+        }
+    }
+    for (p.overrides) |kv| {
+        if (!prof.isSafeCIdent(kv.key)) {
+            setDiag(diag, kv.key, "invalid override key (must be a C identifier [A-Za-z_][A-Za-z0-9_]*)");
+            return YamlError.InvalidValue;
+        }
+        if (!prof.isSafeEnvVal(kv.value)) {
+            setDiag(diag, kv.key, "invalid override value (contains NUL, CR, or LF)");
+            return YamlError.InvalidValue;
+        }
+    }
+}
+
+/// Single owner for reading complete device profiles (#620, S1).
+/// Called by `quickdevice show/check --file` and `qpk --device <file>`.
+pub fn parseCompleteProfile(
+    allocator: Allocator,
+    text: []const u8,
+    diag: ?*ProfileDiagnostic,
+) OverlayError!DeviceProfile {
+    var ov = try parseOverlayYamlWithMode(allocator, text, .complete, diag);
+    defer ov.deinit(allocator);
+    const empty_base: DeviceProfile = .{};
+    var p = try mergeDeclared(allocator, &empty_base, &ov);
+    errdefer p.deinit(allocator);
+    try validateCompleteProfile(&p, diag);
+    return p;
+}
+
+/// Parses a standalone `quickdevice.yaml` document directly into a `DeviceProfile`
+/// using overlay-mode rules (used by C ABI loaders and `quickdevice declare` reads).
 pub fn parseProfileYaml(allocator: Allocator, text: []const u8) OverlayError!DeviceProfile {
     var ov = try parseOverlayYaml(allocator, text);
     defer ov.deinit(allocator);
@@ -413,6 +687,7 @@ pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *
         for (declared.tags) |t| try merged.addTag(allocator, t);
     }
     for (declared.add_tags) |t| try merged.addTag(allocator, t);
+    for (declared.remove_tags) |t| try merged.removeTag(allocator, t);
 
     for (declared.overrides) |kv| {
         try merged.setOverride(allocator, kv.key, kv.value);
@@ -753,4 +1028,199 @@ test "serializeYaml: quotes typed scalars, indicator starts, and control bytes v
     var u_prof = try parseProfileYaml(alloc, "schema_version: 1\nname: \"caf\\u00e9\\b\\f\"\n");
     defer u_prof.deinit(alloc);
     try std.testing.expectEqualStrings("caf\xc3\xa9\x08\x0c", u_prof.name);
+}
+
+test "#620 (Test 1): serializeYaml -> parseCompleteProfile round-trip preserves every field" {
+    const alloc = std.testing.allocator;
+    const cases = [_]DeviceProfile{
+        .{
+            .schema_version = 1,
+            .name = "Apple M5 Ultra (80c)",
+            .device_id = "apple-m5-ultra-80c",
+            .chip = "Apple M5 Ultra",
+            .vendor = .apple,
+            .arch = .arm64,
+            .os = .macos,
+            .gpu_family = "apple10",
+            .endpoints = &.{ "metal", "cpu" },
+            .gpu_cores = 80,
+            .cpu_cores = 32,
+            .vram_gb = 512,
+            .unified_memory = true,
+            .memory_bandwidth_gbs = 819,
+            .shared_mem_kb = 32,
+            .max_threads_per_group = 1024,
+            .runtime_abi = "qs-1",
+            .driver_version = "Metal 4.0",
+            .os_version = "26.2",
+            .features = &.{ "metal4", "nax_int8", "nax_bf16" },
+            .tags = &.{ "qualification-host", "m5-ultra" },
+            .overrides = &.{
+                .{ .key = "TILE_SIZE", .value = "128" },
+                .{ .key = "QS_MODE", .value = "strict" },
+            },
+        },
+        .{
+            .schema_version = 1,
+            .name = "unknown",
+            .device_id = "unknown",
+            .chip = "unknown",
+            .vendor = .unknown,
+            .arch = .unknown,
+            .os = .unknown,
+            .gpu_family = "unknown",
+            .endpoints = &.{},
+            .gpu_cores = 0,
+            .cpu_cores = 0,
+            .vram_gb = 0,
+            .unified_memory = false,
+            .memory_bandwidth_gbs = 0,
+            .shared_mem_kb = 0,
+            .max_threads_per_group = 0,
+            .runtime_abi = "",
+            .driver_version = "",
+            .os_version = "",
+            .features = &.{},
+            .tags = &.{},
+            .overrides = &.{},
+        },
+        .{
+            .schema_version = 1,
+            .name = "AMD Strix Halo",
+            .device_id = "amd-strix-halo",
+            .chip = "Radeon 8060S",
+            .vendor = .amd,
+            .arch = .x86_64,
+            .os = .linux,
+            .gpu_family = "gfx1151",
+            .endpoints = &.{ "rdna4-gfx1201", "hip", "cpu" },
+            .gpu_cores = 40,
+            .cpu_cores = 16,
+            .vram_gb = 128,
+            .unified_memory = true,
+            .memory_bandwidth_gbs = 256,
+            .shared_mem_kb = 64,
+            .max_threads_per_group = 1024,
+            .runtime_abi = "qs-1",
+            .driver_version = "ROCm 6.10",
+            .os_version = "6.14",
+            .features = &.{ "wmma", "bf16" },
+            .tags = &.{"halo"},
+            .overrides = &.{
+                .{ .key = "ROCM_PATH", .value = "/opt/rocm" },
+            },
+        },
+    };
+
+    for (cases) |orig| {
+        const yaml_out = try serializeYaml(alloc, &orig);
+        defer alloc.free(yaml_out);
+        var diag: ProfileDiagnostic = .{};
+        var parsed = try parseCompleteProfile(alloc, yaml_out, &diag);
+        defer parsed.deinit(alloc);
+
+        try std.testing.expectEqual(orig.schema_version, parsed.schema_version);
+        try std.testing.expectEqualStrings(orig.name, parsed.name);
+        try std.testing.expectEqualStrings(orig.device_id, parsed.device_id);
+        try std.testing.expectEqualStrings(orig.chip, parsed.chip);
+        try std.testing.expectEqual(orig.vendor, parsed.vendor);
+        try std.testing.expectEqual(orig.arch, parsed.arch);
+        try std.testing.expectEqual(orig.os, parsed.os);
+        try std.testing.expectEqualStrings(orig.gpu_family, parsed.gpu_family);
+        try std.testing.expectEqual(orig.gpu_cores, parsed.gpu_cores);
+        try std.testing.expectEqual(orig.cpu_cores, parsed.cpu_cores);
+        try std.testing.expectEqual(orig.vram_gb, parsed.vram_gb);
+        try std.testing.expectEqual(orig.unified_memory, parsed.unified_memory);
+        try std.testing.expectEqual(orig.memory_bandwidth_gbs, parsed.memory_bandwidth_gbs);
+        try std.testing.expectEqual(orig.shared_mem_kb, parsed.shared_mem_kb);
+        try std.testing.expectEqual(orig.max_threads_per_group, parsed.max_threads_per_group);
+        try std.testing.expectEqualStrings(orig.runtime_abi, parsed.runtime_abi);
+        try std.testing.expectEqualStrings(orig.driver_version, parsed.driver_version);
+        try std.testing.expectEqualStrings(orig.os_version, parsed.os_version);
+        try std.testing.expectEqual(orig.endpoints.len, parsed.endpoints.len);
+        for (orig.endpoints, parsed.endpoints) |e1, e2| try std.testing.expectEqualStrings(e1, e2);
+        try std.testing.expectEqual(orig.features.len, parsed.features.len);
+        for (orig.features, parsed.features) |f1, f2| try std.testing.expectEqualStrings(f1, f2);
+        try std.testing.expectEqual(orig.tags.len, parsed.tags.len);
+        for (orig.tags, parsed.tags) |t1, t2| try std.testing.expectEqualStrings(t1, t2);
+        try std.testing.expectEqual(orig.overrides.len, parsed.overrides.len);
+        for (orig.overrides, parsed.overrides) |o1, o2| {
+            try std.testing.expectEqualStrings(o1.key, o2.key);
+            try std.testing.expectEqualStrings(o1.value, o2.value);
+        }
+    }
+}
+
+test "#620 (Test 3 & Test 4): overlay remove_tags works and complete mode refuses overlays, aliases, and invalid shapes with diagnostics" {
+    const alloc = std.testing.allocator;
+
+    // Test 4a: overlay mode applies add_* and remove_* including remove_tags.
+    var base: DeviceProfile = .{};
+    defer base.deinit(alloc);
+    try base.addEndpoint(alloc, "metal");
+    try base.addEndpoint(alloc, "cpu");
+    try base.addFeature(alloc, "metal4");
+    try base.addTag(alloc, "keep");
+    try base.addTag(alloc, "drop_me");
+
+    var merged = try mergeDeclaredYaml(alloc, &base,
+        \\add_endpoints: [cuda]
+        \\remove_endpoints: [cpu]
+        \\add_features: [nax_int8]
+        \\remove_features: [metal4]
+        \\add_tags: [added]
+        \\remove_tags: [drop_me]
+        \\
+    );
+    defer merged.deinit(alloc);
+    try std.testing.expect(merged.hasEndpoint("metal"));
+    try std.testing.expect(merged.hasEndpoint("cuda"));
+    try std.testing.expect(!merged.hasEndpoint("cpu"));
+    try std.testing.expect(merged.hasFeature("nax_int8"));
+    try std.testing.expect(!merged.hasFeature("metal4"));
+    try std.testing.expect(merged.hasTag("keep"));
+    try std.testing.expect(merged.hasTag("added"));
+    try std.testing.expect(!merged.hasTag("drop_me"));
+
+    // Test 4b: complete mode refuses every overlay key and names it in diag.
+    for ([_][]const u8{
+        "add_endpoints: [metal]\n",
+        "remove_endpoints: [metal]\n",
+        "add_features: [metal4]\n",
+        "remove_features: [metal4]\n",
+        "add_tags: [t1]\n",
+        "remove_tags: [t1]\n",
+    }) |doc_txt| {
+        var diag: ProfileDiagnostic = .{};
+        try std.testing.expectError(YamlError.InvalidValue, parseCompleteProfile(alloc, doc_txt, &diag));
+        try std.testing.expect(diag.key().len > 0);
+        try std.testing.expect(std.mem.startsWith(u8, doc_txt, diag.key()));
+    }
+
+    // Test 3: retired aliases name both the alias and the canonical key.
+    for (RETIRED_ALIASES) |entry| {
+        const doc_txt = try std.fmt.allocPrint(alloc, "{s}: 1\n", .{entry.alias});
+        defer alloc.free(doc_txt);
+        var diag: ProfileDiagnostic = .{};
+        try std.testing.expectError(YamlError.InvalidValue, parseCompleteProfile(alloc, doc_txt, &diag));
+        try std.testing.expectEqualStrings(entry.alias, diag.key());
+        try std.testing.expectEqualStrings(entry.guidance, diag.reason());
+    }
+
+    // Empty file, scalar device, and invalid endpoint/override refused with diagnostics.
+    {
+        var diag: ProfileDiagnostic = .{};
+        try std.testing.expectError(YamlError.InvalidYaml, parseCompleteProfile(alloc, "# empty\n", &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag.reason(), "empty") != null);
+    }
+    {
+        var diag: ProfileDiagnostic = .{};
+        try std.testing.expectError(YamlError.InvalidValue, parseCompleteProfile(alloc, "endpoints: [default]\n", &diag));
+        try std.testing.expectEqualStrings("endpoints", diag.key());
+    }
+    {
+        var diag: ProfileDiagnostic = .{};
+        try std.testing.expectError(YamlError.InvalidValue, parseCompleteProfile(alloc, "endpoints: [metal]\noverrides:\n  BAD-KEY: \"1\"\n", &diag));
+        try std.testing.expectEqualStrings("BAD-KEY", diag.key());
+    }
 }

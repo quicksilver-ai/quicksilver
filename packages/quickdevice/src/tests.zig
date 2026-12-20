@@ -3310,6 +3310,29 @@ test "YAML PR 2 (#617 F1): refuse device: wrapper with siblings and unread map/l
     // Unread root list key and nested `device:` inside `device:` must also fail closed.
     try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "schema_version: 1\nextra_list: [a, b]\n"));
     try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "device:\n  device:\n    name: nested\n"));
+
+    // #620 r3: overlay mode keeps strict plain-null refusal while complete profile mode accepts
+    // `overrides: null` and `features: null`; DuplicateKey reports the exact duplicated key without UAF.
+    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "overrides: null\n"));
+    try testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "features: null\n"));
+    var complete_null = try qd.parseCompleteProfile(a, "device_id: ok\nendpoints: [metal]\nfeatures: null\noverrides: null\n", null);
+    defer complete_null.deinit(a);
+    try testing.expectEqual(@as(usize, 0), complete_null.features.len);
+    try testing.expectEqual(@as(usize, 0), complete_null.overrides.len);
+
+    var dup_diag: qd.ProfileDiagnostic = .{};
+    try testing.expectError(
+        error.InvalidValue,
+        qd.parseCompleteProfile(a, "device_id: a\nchip: m5\nchip: m5\n", &dup_diag),
+    );
+    try testing.expectEqualStrings("chip", dup_diag.key());
+
+    var dup_flow_diag: qd.ProfileDiagnostic = .{};
+    try testing.expectError(
+        error.InvalidValue,
+        qd.parseCompleteProfile(a, "device_id: a\noverrides: {k1: v1, k1: v2}\n", &dup_flow_diag),
+    );
+    try testing.expectEqualStrings("k1", dup_flow_diag.key());
 }
 
 test "quickdevice #340: hasObservedFeature and hasObservedNaxProvenance require live Metal observation" {
