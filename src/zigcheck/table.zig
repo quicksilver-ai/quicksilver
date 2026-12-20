@@ -3086,6 +3086,36 @@ pub const rows = [_]Row{
         },
     },
     .{
+        .id = "QPK-2",
+        .added_by = "qpk-observed-vs-declared",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "probeHost" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "QPK-3",
+        .added_by = "qpk-observed-vs-declared",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/runner.zig", .decl = "defaultNaxObserver" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "observeHostNax" },
+                },
+            },
+        },
+    },
+    .{
         .id = "TL-1",
         .added_by = "TL-Z",
         .scope = &.{ "packages/", "src/" },

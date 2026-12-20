@@ -104,6 +104,7 @@ Environment variables automatically injected by `qpk run`:
 - `QPK_ENTRY_<UPPER_NAME>_SYMBOL=<resolved_symbol>` (when resolvable)
 - `QPK_DEVICE=<active_device>` (when set via `--device` or `QPK_DEVICE`)
 - Recipe `env:` variables and `QPK_SETTING_<UPPER_KEY>=<val>` from matched external device recipes
+- `QPK_SETTING_NAX` is owned by `qpk`: inherited values are always stripped, and a truthy recipe `settings.nax` or `env.QPK_SETTING_NAX` is exported only when the live host probe (`quickdevice.observeHostNax`) observes Apple10/Metal 4/NAX hardware (refused with `UnobservedHardwareFeature` otherwise)
 
 ### External Device Recipes & Safe Dependency Patching
 

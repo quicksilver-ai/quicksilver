@@ -15,7 +15,8 @@ const toml = @import("toml.zig");
 const patcher = @import("patcher.zig");
 const recipe = @import("recipe.zig");
 const activation = @import("activation.zig");
-const devmatch = @import("devmatch");
+const quickdevice = @import("quickdevice");
+const devmatch = quickdevice.devmatch;
 const store_mod = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const golden_tests = @import("golden_tests.zig");
@@ -6848,6 +6849,252 @@ test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with R
         });
         defer entry.deinit(alloc);
         try std.testing.expectEqualStrings(commit_oid, entry.commit.?);
+    }
+}
+
+test "#340: declared-only resolution ignores spoofed env vars and runtime NAX gate enforces observer" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const runner = @import("runner.zig");
+
+    // 1. Declared-only builder ignores spoofed env vars (`QPK_VENDOR`, `QPK_GPU_FAMILY`,
+    //    `QPK_FEATURES`, `QPK_SETTING_NAX`) and never populates `device` / `device_id`.
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("QPK_VENDOR", "apple");
+    try env.put("QPK_GPU_FAMILY", "apple10");
+    try env.put("QPK_ENDPOINT", "metal");
+    try env.put("QPK_FEATURES", "metal4,nax_int8,nax_bf16,simdgroup_matrix");
+    try env.put("QPK_SETTING_NAX", "1");
+
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, io, null, null, &env);
+    defer probe.deinit(alloc);
+    try std.testing.expectEqual(@as(?[]const u8, null), probe.device);
+    try std.testing.expectEqual(@as(?[]const u8, null), probe.device_id);
+    try std.testing.expectEqual(@as(?[]const u8, null), probe.vendor);
+    try std.testing.expectEqual(@as(?[]const u8, null), probe.gpu_family);
+
+    const nax_recipe_yaml =
+        \\recipe:
+        \\  name: apple-nax
+        \\  version: 1
+        \\target:
+        \\  vendor: apple
+        \\  gpu_family: apple10
+        \\  endpoint: metal
+        \\  required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
+        \\settings:
+        \\  nax: "1"
+        \\
+    ;
+    var r_nax = try recipe.Recipe.parseFromYaml(alloc, nax_recipe_yaml, null);
+    defer r_nax.deinit();
+    try std.testing.expect(!recipe.targetMatches(&r_nax.target, probe.asProbe()));
+
+    // 2. recipeRequestsNax + validateRuntimeNaxExport: refuses truthy settings.nax / env.QPK_SETTING_NAX
+    //    when unobserved, allows falsy values (nax=0), and allows truthy values when observed=true.
+    var settings_on: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+    defer settings_on.deinit(alloc);
+    try settings_on.put(alloc, @constCast("nax"), @constCast("1"));
+    try std.testing.expect(runner.recipeRequestsNax(null, &settings_on));
+    try std.testing.expectError(error.UnobservedHardwareFeature, runner.validateRuntimeNaxExport(false, null, &settings_on));
+    try runner.validateRuntimeNaxExport(true, null, &settings_on);
+
+    var settings_off: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+    defer settings_off.deinit(alloc);
+    try settings_off.put(alloc, @constCast("nax"), @constCast("0"));
+    try std.testing.expect(!runner.recipeRequestsNax(null, &settings_off));
+    try runner.validateRuntimeNaxExport(false, null, &settings_off);
+
+    var env_on: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+    defer env_on.deinit(alloc);
+    try env_on.put(alloc, @constCast("QPK_SETTING_NAX"), @constCast("1"));
+    try std.testing.expect(runner.recipeRequestsNax(&env_on, null));
+    try std.testing.expectError(error.UnobservedHardwareFeature, runner.validateRuntimeNaxExport(false, &env_on, null));
+    try runner.validateRuntimeNaxExport(true, &env_on, null);
+
+    try std.testing.expect(!runner.recipeRequestsNax(null, null));
+}
+
+test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer only when recipe requests NAX" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const runner = @import("runner.zig");
+
+    const Observers = struct {
+        fn mustNotBeCalled(_: std.mem.Allocator) anyerror!bool {
+            return error.UnexpectedObserverCall;
+        }
+        fn alwaysFalse(_: std.mem.Allocator) anyerror!bool {
+            return false;
+        }
+        fn alwaysTrue(_: std.mem.Allocator) anyerror!bool {
+            return true;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+
+    const prev_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(prev_cwd);
+    const prev_cwd_z = try alloc.dupeSentinel(u8, prev_cwd, 0);
+    defer alloc.free(prev_cwd_z);
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(prev_cwd_z.ptr);
+
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: nax-gate-runner-test
+        \\  version: 0.1.0
+        \\scripts:
+        \\  dump: 'printf "NAX=%s DEV=%s\n" "${QPK_SETTING_NAX-unset}" "${QPK_DEVICE-unset}" > out.txt'
+        \\
+    );
+    defer m.deinit();
+
+    var base_env = std.process.Environ.Map.init(alloc);
+    defer base_env.deinit();
+    try base_env.put("HOME", root);
+    try base_env.put("QPK_SETTING_NAX", "1");
+
+    // 1. Invariant 3 + lazy observer: inherited QPK_SETTING_NAX=1 with no NAX recipe is stripped
+    //    unconditionally and the observer is NEVER called. QPK_DEVICE is unset without declared device.
+    {
+        const rc = try runner.runScriptWithOverridesAndObserver(
+            alloc,
+            io,
+            &base_env,
+            &m,
+            "dump",
+            &.{},
+            null,
+            null,
+            null,
+            null,
+            Observers.mustNotBeCalled,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("NAX=unset DEV=unset\n", out);
+    }
+
+    // 2. Recipe setting nax: "0" does NOT invoke observer and exports QPK_SETTING_NAX=0.
+    {
+        var settings_off: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+        defer settings_off.deinit(alloc);
+        try settings_off.put(alloc, @constCast("nax"), @constCast("0"));
+        const rc = try runner.runScriptWithOverridesAndObserver(
+            alloc,
+            io,
+            &base_env,
+            &m,
+            "dump",
+            &.{},
+            null,
+            null,
+            null,
+            &settings_off,
+            Observers.mustNotBeCalled,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("NAX=0 DEV=unset\n", out);
+    }
+
+    // 3. Recipe setting nax: "1" with observer returning false fails closed with UnobservedHardwareFeature
+    //    and never runs the script.
+    {
+        std.Io.Dir.cwd().deleteFile(io, "out.txt") catch {};
+        var settings_on: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+        defer settings_on.deinit(alloc);
+        try settings_on.put(alloc, @constCast("nax"), @constCast("1"));
+        try std.testing.expectError(
+            error.UnobservedHardwareFeature,
+            runner.runScriptWithOverridesAndObserver(
+                alloc,
+                io,
+                &base_env,
+                &m,
+                "dump",
+                &.{},
+                null,
+                null,
+                null,
+                &settings_on,
+                Observers.alwaysFalse,
+            ),
+        );
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "out.txt", .{}));
+
+        // 4. Same recipe with observer returning true exports QPK_SETTING_NAX=1 (D2(a)).
+        const rc = try runner.runScriptWithOverridesAndObserver(
+            alloc,
+            io,
+            &base_env,
+            &m,
+            "dump",
+            &.{},
+            null,
+            null,
+            null,
+            &settings_on,
+            Observers.alwaysTrue,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("NAX=1 DEV=unset\n", out);
+    }
+
+    // 5. Recipe env.QPK_SETTING_NAX="1" obeys the exact same observer gate.
+    {
+        std.Io.Dir.cwd().deleteFile(io, "out.txt") catch {};
+        var env_on: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+        defer env_on.deinit(alloc);
+        try env_on.put(alloc, @constCast("QPK_SETTING_NAX"), @constCast("1"));
+        try std.testing.expectError(
+            error.UnobservedHardwareFeature,
+            runner.runScriptWithOverridesAndObserver(
+                alloc,
+                io,
+                &base_env,
+                &m,
+                "dump",
+                &.{},
+                null,
+                null,
+                &env_on,
+                null,
+                Observers.alwaysFalse,
+            ),
+        );
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "out.txt", .{}));
+
+        const rc = try runner.runScriptWithOverridesAndObserver(
+            alloc,
+            io,
+            &base_env,
+            &m,
+            "dump",
+            &.{},
+            null,
+            null,
+            &env_on,
+            null,
+            Observers.alwaysTrue,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("NAX=1 DEV=unset\n", out);
     }
 }
 
