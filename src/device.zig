@@ -56,7 +56,7 @@ pub fn lastError() []const u8 {
     const env_err = config.lastEnvError();
     if (env_err.len > 0) return env_err;
     if (hal.defaultVTableChecked()) |vt| return vt.lastError() else |_| {}
-    return hal.registry.lastDiscoveryError();
+    return hal.registry.lastDiscoveryErrorFor(hal.defaultBackendKind());
 }
 
 pub fn lastErrorFor(vt: *const hal.VTable) []const u8 {

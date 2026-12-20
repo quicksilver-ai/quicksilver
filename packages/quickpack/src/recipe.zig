@@ -17,7 +17,6 @@ const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
 const adapter = @import("adapter.zig");
 const patchsrc = @import("patchsrc.zig");
-const semver = @import("semver.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -588,6 +587,7 @@ fn parseDepOverride(
         .kind = kind,
     };
     errdefer ov.deinit(a);
+    var ov_ref_from_default = false;
 
     if (tbl.getOptionalString("source", null) catch return error.InvalidSource) |ss| {
         if (manifest.SourceKind.fromString(ss)) |sk| {
@@ -596,6 +596,7 @@ fn parseDepOverride(
             var ds = try manifest.parseShorthandSpec(a, ss, name, kind);
             defer ds.deinit(a);
             ov.source = ds.source;
+            ov_ref_from_default = ds.ref_from_default;
             if (ds.repo) |r| try setOptDup(a, &ov.repo, r);
             if (ds.url) |u| try setOptDup(a, &ov.url, u);
             if (ds.path) |p| try setOptDup(a, &ov.path, p);
@@ -626,31 +627,10 @@ fn parseDepOverride(
         if (!manifest.isSafeSubdir(s)) return error.InvalidSubdir;
         try setOptDup(a, &ov.subdir, s);
     }
-    if (tbl.getOptionalString("version", null) catch return error.InvalidVersion) |v| {
-        var pr = semver.Range.parse(a, v) catch return error.InvalidVersion;
-        pr.deinit(a);
-        try setOptDup(a, &ov.version, v);
-        if (tbl.get("rev") == null) {
-            if (ov.rev) |old_r| {
-                a.free(old_r);
-                ov.rev = null;
-            }
-        }
-    }
-    if (try manifest.exactTag(a, tbl)) |tag| {
-        if (ov.rev) |prev| a.free(prev);
-        if (ov.version) |prev| a.free(prev);
-        ov.version = null;
-        ov.rev = tag;
-    } else if (tbl.getOptionalString("rev", null) catch return error.InvalidVersion) |s| {
-        try setOptDup(a, &ov.rev, s);
-        if (tbl.get("version") == null) {
-            if (ov.version) |old_v| {
-                a.free(old_v);
-                ov.version = null;
-            }
-        }
-    }
+    const explicit_version = tbl.getOptionalString("version", null) catch return error.InvalidVersion;
+    const explicit_tag = tbl.getOptionalString("tag", null) catch return error.InvalidVersion;
+    const explicit_rev = tbl.getOptionalString("rev", null) catch return error.InvalidVersion;
+    try manifest.applyExplicitSelectors(a, &ov.version, &ov.rev, &ov_ref_from_default, explicit_version, explicit_tag, explicit_rev);
     if (tbl.getOptionalString("sha256", null) catch return error.InvalidRecipe) |s| try setOptDup(a, &ov.sha256, s);
     if (tbl.getOptionalString("build", null) catch return error.InvalidRecipe) |s| try setOptDup(a, &ov.build_cmd, s);
 

@@ -60,6 +60,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .version_module = .{ .label = "quickrdna4", .version = quickrdna4_version.VERSION } },
     },
     .{
+        .manifest_rel = "packages/groups/attn/quickpack.yaml",
+        .source = .{ .exempt = "generic composable attention kernel group package; no Zig/C package semver constant" },
+    },
+    .{
         .manifest_rel = "packages/groups/common/quickpack.yaml",
         .source = .{ .exempt = "header-only kernel group primitives; no Zig/C package semver constant" },
     },
@@ -78,6 +82,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
     .{
         .manifest_rel = "packages/groups/llm/quickpack.yaml",
         .source = .{ .exempt = "portable qs.llm kernel group package; no Zig/C package semver constant" },
+    },
+    .{
+        .manifest_rel = "packages/groups/nax_bf16/quickpack.yaml",
+        .source = .{ .exempt = "composable Apple10 BF16 NAX kernel group package; no Zig/C package semver constant" },
     },
     .{
         .manifest_rel = "packages/groups/nax_int8/quickpack.yaml",
@@ -343,6 +351,80 @@ test "KernelLanguage matches translated include/quicksilver_backend.h QsKernelLa
     try testing.expectEqual(zig_names.len, c_lang_count);
 }
 
+fn comptimeAssertCompatibleCAbiType(comptime Z: type, comptime C: type, comptime context: []const u8) void {
+    const zi = @typeInfo(Z);
+    const ci = @typeInfo(C);
+    if (zi == .void and ci == .void) return;
+    if (zi == .int and ci == .int) {
+        if (zi.int.bits != ci.int.bits or zi.int.signedness != ci.int.signedness) {
+            @compileError("C ABI int mismatch at " ++ context ++ ": " ++ @typeName(Z) ++ " vs " ++ @typeName(C));
+        }
+        return;
+    }
+    if (zi == .float and ci == .float) {
+        if (zi.float.bits != ci.float.bits) {
+            @compileError("C ABI float mismatch at " ++ context ++ ": " ++ @typeName(Z) ++ " vs " ++ @typeName(C));
+        }
+        return;
+    }
+    // Unwrap optional pointer vs C pointer (`[*c]` / `?*T` / `*T`).
+    const zp = switch (zi) {
+        .pointer => |p| p,
+        .optional => |o| switch (@typeInfo(o.child)) {
+            .pointer => |p| p,
+            else => @compileError("C ABI unexpected optional at " ++ context ++ ": " ++ @typeName(Z)),
+        },
+        else => @compileError("C ABI type class mismatch at " ++ context ++ ": " ++ @typeName(Z) ++ " vs " ++ @typeName(C)),
+    };
+    const cp = switch (ci) {
+        .pointer => |p| p,
+        .optional => |o| switch (@typeInfo(o.child)) {
+            .pointer => |p| p,
+            else => @compileError("C ABI unexpected optional at " ++ context ++ ": " ++ @typeName(C)),
+        },
+        else => @compileError("C ABI pointer class mismatch at " ++ context ++ ": " ++ @typeName(Z) ++ " vs " ++ @typeName(C)),
+    };
+    // Both are pointers: verify function-pointer or struct pointees when non-opaque.
+    const zci = @typeInfo(zp.child);
+    const cci = @typeInfo(cp.child);
+    if (zci == .@"fn" and cci == .@"fn") {
+        comptimeAssertSameCFnSig(zp.child, cp.child, context);
+        return;
+    }
+    if (zci == .@"struct" and cci == .@"struct") {
+        qs.backend.metal.comptimeAssertSameLayout(zp.child, cp.child);
+        return;
+    }
+}
+
+fn comptimeAssertSameCFnSig(comptime ZFn: type, comptime CFn: type, comptime context: []const u8) void {
+    const zf = @typeInfo(ZFn).@"fn";
+    const cf = @typeInfo(CFn).@"fn";
+    if (!std.meta.eql(zf.attrs.@"callconv", cf.attrs.@"callconv")) {
+        @compileError("C ABI calling convention mismatch at " ++ context);
+    }
+    if (zf.attrs.varargs != cf.attrs.varargs) {
+        @compileError("C ABI varargs mismatch at " ++ context);
+    }
+    if (zf.param_types.len != cf.param_types.len) {
+        @compileError("C ABI param count mismatch at " ++ context);
+    }
+    comptimeAssertCompatibleCAbiType(zf.return_type.?, cf.return_type.?, context ++ " return");
+    inline for (zf.param_types, cf.param_types) |zp, cp| {
+        comptimeAssertCompatibleCAbiType(zp.?, cp.?, context ++ " param");
+    }
+}
+
+fn comptimeAssertSameVTableSignatures(comptime ZVt: type, comptime CVt: type) void {
+    const z_info = @typeInfo(ZVt).@"struct";
+    const c_info = @typeInfo(CVt).@"struct";
+    if (z_info.field_names.len != c_info.field_names.len) @compileError("QsBackendVTable field count mismatch");
+    inline for (z_info.field_names, z_info.field_types, c_info.field_names, c_info.field_types) |zf_name, zf_type, cf_name, cf_type| {
+        if (!std.mem.eql(u8, zf_name, cf_name)) @compileError("QsBackendVTable field name mismatch: " ++ zf_name);
+        comptimeAssertCompatibleCAbiType(zf_type, cf_type, "QsBackendVTable." ++ zf_name);
+    }
+}
+
 test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated include/quicksilver_backend.h" {
     const reg = qs.BackendRegistry;
     const hal = qs.backend;
@@ -360,6 +442,8 @@ test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated
         assertSameLayout(hal.ReplayBind, c_backend.QsBackendReplayBind);
         assertSameLayout(hal.ReplayPatchTensor, c_backend.QsBackendReplayPatchTensor);
         assertSameLayout(reg.QsBackendVTable, c_backend.QsBackendVTable);
+        // Function-pointer signature parity (calling convention, return type, and every param type).
+        comptimeAssertSameVTableSignatures(reg.QsBackendVTable, c_backend.QsBackendVTable);
 
         // ABI version, config flag, init return codes, replay return codes, and barrier modes.
         if (reg.QS_BACKEND_ABI_VERSION != c_backend.QS_BACKEND_ABI_VERSION) {

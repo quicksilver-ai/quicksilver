@@ -42,6 +42,7 @@ const CoreModules = struct {
     quickgroup_common_header: *std.Build.Module,
     quickgroup_common_smoke_msl: *std.Build.Module,
     quickgroup_formats_msl: *std.Build.Module,
+    quickgroup_attn_msl: *std.Build.Module,
     quickgroup_elem: *std.Build.Module,
     quickgroup_llm: *std.Build.Module,
     quickgroup_ops: *std.Build.Module,
@@ -79,9 +80,11 @@ const CoreModules = struct {
             self.quickgroup_common_header,
             self.quickgroup_common_smoke_msl,
             self.quickgroup_formats_msl,
+            self.quickgroup_attn_msl,
             self.quickgroup_elem,
             self.quickgroup_llm,
             self.quickgroup_ops,
+            self.quickgroup_nax,
             self.metal_units,
             self.qs_metal_c,
             self.precompiled_metallibs,
@@ -173,6 +176,11 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .optimize = opts.optimize,
         .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
     });
+    const kg_attn_msl_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/attn/msl.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    });
 
     const kg_elem_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("packages/groups/elem/root.zig"),
@@ -226,6 +234,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = kg_common_smoke_msl_mod },
             .{ .name = "quickgroup_formats_msl", .module = kg_formats_msl_mod },
+            .{ .name = "quickgroup_attn_msl", .module = kg_attn_msl_mod },
         },
     };
     const metal_units_mod = if (opts.export_modules)
@@ -280,6 +289,11 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .target = host,
             .optimize = .ReleaseFast,
         });
+        const kg_attn_msl_host = b.createModule(.{
+            .root_source_file = b.path("packages/groups/attn/msl.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+        });
         const metal_units_host = b.createModule(.{
             .root_source_file = b.path("src/metal_units.zig"),
             .target = host,
@@ -291,6 +305,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickgroup_nax", .module = kg_nax_host },
                 .{ .name = "quickgroup_common_smoke_msl", .module = kg_smoke_host },
                 .{ .name = "quickgroup_formats_msl", .module = kg_formats_host },
+                .{ .name = "quickgroup_attn_msl", .module = kg_attn_msl_host },
             },
         });
         const aot_mod = b.createModule(.{
@@ -306,6 +321,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             kg_elem_host,
             kg_llm_host,
             kg_ops_host,
+            kg_nax_host,
+            kg_attn_msl_host,
             metal_units_host,
             aot_mod,
         }) catch @panic("OOM");
@@ -483,6 +500,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_common_header = kg_common_hdr_mod,
         .quickgroup_common_smoke_msl = kg_common_smoke_msl_mod,
         .quickgroup_formats_msl = kg_formats_msl_mod,
+        .quickgroup_attn_msl = kg_attn_msl_mod,
         .quickgroup_elem = kg_elem_mod,
         .quickgroup_llm = kg_llm_mod,
         .quickgroup_ops = kg_ops_mod,
@@ -1884,6 +1902,7 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3b_qsa_tail_commit_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x1_x5_extensions.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x8_x17_extensions.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp"));
 
     const kg_fusion_generated_test_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
@@ -1935,6 +1954,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_scaled_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_rope_empty_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_gemm_i8_b256f_bf16_metal.metal"));
+    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_bf16_gemm_nt_bf16_metal.metal"));
     _ = run_kg_fusion_zo.addOutputFileArg("zero_overhead.ok");
 
     const kg_fusion_cpp_mod = b.createModule(.{
@@ -2229,6 +2249,68 @@ pub fn build(b: *std.Build) void {
     kg_nax_int8_step.dependOn(&run_kg_nax_int8.step);
     test_step.dependOn(kg_nax_int8_step);
 
+    // Composable Apple Metal 4.0 NAX BF16 MatmulCore kernel group.
+    const kg_nax_bf16_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_bf16/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+        },
+    });
+    kg_nax_bf16_mod.addAnonymousImport("nax_bf16_matmul_core.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp"),
+    });
+    kg_nax_bf16_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = b.path("packages/groups/nax_bf16/backends.tsv"),
+    });
+    const kg_nax_bf16_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-nax-bf16-test",
+        .root_module = kg_nax_bf16_mod,
+    });
+    const run_kg_nax_bf16 = b.addRunArtifact(kg_nax_bf16_tests);
+    const kg_nax_bf16_step = b.step("quickgroup-nax-bf16-test", "Run quickgroup-nax-bf16 composable NAX BF16 MatmulCore contract and ABI tests");
+    kg_nax_bf16_step.dependOn(&run_kg_nax_bf16.step);
+    test_step.dependOn(kg_nax_bf16_step);
+
+    // Generic composable attention kernel group (`packages/groups/attn/` — shared / bf16 / int8).
+    const kg_attn_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/attn/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickgroup_attn_msl", .module = core.quickgroup_attn_msl },
+        },
+    });
+    kg_attn_mod.addAnonymousImport("quickpack.yaml", .{
+        .root_source_file = b.path("packages/groups/attn/quickpack.yaml"),
+    });
+    kg_attn_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = b.path("packages/groups/attn/backends.tsv"),
+    });
+    kg_attn_mod.addAnonymousImport("NOTICE", .{
+        .root_source_file = b.path("packages/groups/attn/NOTICE"),
+    });
+    const kg_attn_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-attn-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/groups/attn/test/conformance_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quickgroup_attn", .module = kg_attn_mod },
+            },
+        }),
+    });
+    const run_kg_attn = b.addRunArtifact(kg_attn_tests);
+    const kg_attn_step = b.step("quickgroup-attn-test", "Run quickgroup-attn headless conformance, MSL SRAM/buffer audit, and validation tests");
+    kg_attn_step.dependOn(&run_kg_attn.step);
+    test_step.dependOn(kg_attn_step);
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),
@@ -2243,7 +2325,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
+            .{ .name = "quickgroup_attn", .module = kg_attn_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
+            .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
             .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },

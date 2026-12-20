@@ -1404,7 +1404,10 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
             \\    return 0;
             \\}
         ;
-        const metal_bad_abi_path = try compileSharedC(allocator, &tmp, root, "opaque_metal_bad_abi", metal_bad_abi_src);
+        try tmp.dir.createDirPath(std.testing.io, "pg3_bad_abi_dir");
+        const bad_abi_out = try std.fmt.allocPrint(allocator, "pg3_bad_abi_dir/libquickmetal{s}", .{dylibSuffix()});
+        defer allocator.free(bad_abi_out);
+        const metal_bad_abi_path = try compileSharedCWithFilename(allocator, &tmp, root, "opaque_metal_bad_abi.c", bad_abi_out, metal_bad_abi_src);
         defer allocator.free(metal_bad_abi_path);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(metal_bad_abi_path));
         try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.metal));
@@ -1450,7 +1453,10 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
             \\    return -1;
             \\}
         ;
-        const metal_bad_rc_path = try compileSharedC(allocator, &tmp, root, "opaque_metal_bad_rc", metal_bad_rc_src);
+        try tmp.dir.createDirPath(std.testing.io, "pg3_bad_rc_dir");
+        const bad_rc_out = try std.fmt.allocPrint(allocator, "pg3_bad_rc_dir/libquickmetal{s}", .{dylibSuffix()});
+        defer allocator.free(bad_rc_out);
+        const metal_bad_rc_path = try compileSharedCWithFilename(allocator, &tmp, root, "opaque_metal_bad_rc.c", bad_rc_out, metal_bad_rc_src);
         defer allocator.free(metal_bad_rc_path);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(metal_bad_rc_path));
         try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.metal));
@@ -1483,11 +1489,11 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
         const cuda_loaded_before = reg.isDynamicallyLoaded(.cuda);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(bad_abi_path));
         const diag = reg.lastDiscoveryError();
-        try std.testing.expect(std.mem.indexOf(u8, diag, "wrong_abi_plugin") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "1.2.3") != null);
+        // Pre-ABI mismatch must NOT dereference untrusted `c_vt.*` (#776) and must NOT fabricate
+        // a `plugin_size=0` value; diagnostic names reported ABI, host ABI, host_size, and path.
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_abi=99") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=2") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_size=") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_size=") == null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "host_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "pg0_bad_abi") != null);
         try std.testing.expectEqual(cuda_loaded_before, reg.isDynamicallyLoaded(.cuda));
@@ -1516,8 +1522,6 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
 
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(abi1_path));
         const abi1_diag = reg.lastDiscoveryError();
-        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "legacy_abi1_plugin") != null);
-        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "1.0.0") != null);
         try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "plugin_abi=1") != null);
         try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "host_abi=2") != null);
         try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "pg_v1_legacy_abi1") != null);
@@ -2248,4 +2252,379 @@ test "kernel groups: checkAllAllocationFailures across registerKernel, freeze, a
     };
 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
+}
+
+test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, Arena & AlignedWeightArena HoldContext" {
+    const alloc = std.testing.allocator;
+    const StubHooks = struct {
+        const Event = enum {
+            residency_add,
+            residency_remove,
+            residency_commit,
+            buffer_release,
+            stream_release,
+            dev_release,
+        };
+        const FakeBuf = struct {
+            bytes: []align(qs.types.APPLE_PAGE_SIZE) u8,
+            owned: bool,
+        };
+        var fake_alloc: std.mem.Allocator = undefined;
+        var add_calls: usize = 0;
+        var remove_calls: usize = 0;
+        var commit_calls: usize = 0;
+        var release_calls: usize = 0;
+        var stream_release_calls: usize = 0;
+        var dev_release_calls: usize = 0;
+        var events: [32]Event = undefined;
+        var event_len: usize = 0;
+
+        fn reset(a: std.mem.Allocator) void {
+            fake_alloc = a;
+            add_calls = 0;
+            remove_calls = 0;
+            commit_calls = 0;
+            release_calls = 0;
+            stream_release_calls = 0;
+            dev_release_calls = 0;
+            event_len = 0;
+        }
+        fn record(ev: Event) void {
+            if (event_len < events.len) {
+                events[event_len] = ev;
+                event_len += 1;
+            }
+        }
+        fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            const fb = fake_alloc.create(FakeBuf) catch return qs.Error.OutOfMemory;
+            errdefer fake_alloc.destroy(fb);
+            const aligned_len = qs.types.alignUpChecked(@max(len, qs.types.APPLE_PAGE_SIZE), qs.types.APPLE_PAGE_SIZE) orelse return qs.Error.InvalidShape;
+            const mem = fake_alloc.alignedAlloc(u8, .fromByteUnits(qs.types.APPLE_PAGE_SIZE), aligned_len) catch return qs.Error.OutOfMemory;
+            @memset(mem, 0);
+            fb.* = .{ .bytes = mem, .owned = true };
+            return .{ .raw = @ptrCast(fb), .host_ptr = mem.ptr, .len = aligned_len, .domain = domain };
+        }
+        fn bufferWrapHostNoCopy(_: *anyopaque, page_ptr: *anyopaque, page_len: usize) qs.Error!*anyopaque {
+            const fb = fake_alloc.create(FakeBuf) catch return qs.Error.OutOfMemory;
+            const ptr: [*]align(qs.types.APPLE_PAGE_SIZE) u8 = @ptrCast(@alignCast(page_ptr));
+            fb.* = .{ .bytes = ptr[0..page_len], .owned = false };
+            return @ptrCast(fb);
+        }
+        fn bufferRelease(raw: *anyopaque) void {
+            release_calls += 1;
+            record(.buffer_release);
+            const fb: *FakeBuf = @ptrCast(@alignCast(raw));
+            if (fb.owned) fake_alloc.free(fb.bytes);
+            fake_alloc.destroy(fb);
+        }
+        fn residencyAdd(_: *anyopaque, _: *anyopaque) void {
+            add_calls += 1;
+            record(.residency_add);
+        }
+        fn residencyRemove(_: *anyopaque, _: *anyopaque) void {
+            remove_calls += 1;
+            record(.residency_remove);
+        }
+        fn residencyCommit(_: *anyopaque) void {
+            commit_calls += 1;
+            record(.residency_commit);
+        }
+        fn streamRelease(_: *anyopaque) void {
+            stream_release_calls += 1;
+            record(.stream_release);
+        }
+        fn devRelease(_: *anyopaque) void {
+            dev_release_calls += 1;
+            record(.dev_release);
+        }
+        fn assertTeardownOrder(expected_adds: usize, expected_removes: usize, expected_releases: usize) !void {
+            try std.testing.expectEqual(expected_adds, add_calls);
+            try std.testing.expectEqual(expected_removes, remove_calls);
+            try std.testing.expectEqual(expected_releases, release_calls);
+            try std.testing.expectEqual(@as(usize, 1), stream_release_calls);
+            try std.testing.expectEqual(@as(usize, 1), dev_release_calls);
+            var stream_idx: ?usize = null;
+            var dev_idx: ?usize = null;
+            var last_remove_idx: ?usize = null;
+            var last_buf_release_idx: ?usize = null;
+            for (events[0..event_len], 0..) |ev, i| {
+                switch (ev) {
+                    .residency_remove => last_remove_idx = i,
+                    .buffer_release => last_buf_release_idx = i,
+                    .stream_release => stream_idx = i,
+                    .dev_release => dev_idx = i,
+                    else => {},
+                }
+            }
+            const s_idx = stream_idx orelse return error.TestUnexpectedResult;
+            const d_idx = dev_idx orelse return error.TestUnexpectedResult;
+            // #528 S1/T01 teardown order: residency eviction and buffer releases precede streamRelease,
+            // which precedes devRelease.
+            try std.testing.expect(s_idx < d_idx);
+            if (last_remove_idx) |r_idx| try std.testing.expect(r_idx < s_idx);
+            if (last_buf_release_idx) |b_idx| try std.testing.expect(b_idx < s_idx);
+        }
+    };
+
+    var page_backing: [qs.types.APPLE_PAGE_SIZE]u8 align(qs.types.APPLE_PAGE_SIZE) = @splat(0);
+
+    // 1. stubVTable with residency hooks enabled -> Context.initWithVTable + Arena + AlignedWeightArena
+    //    must bind to ctx.holdContext() (never fallbackContext) and tear down in #528 S1/T01 order.
+    StubHooks.reset(alloc);
+    var vt_res = qs.backend.stubVTable(.metal);
+    vt_res.bufferAlloc = &StubHooks.bufferAlloc;
+    vt_res.bufferWrapHostNoCopy = &StubHooks.bufferWrapHostNoCopy;
+    vt_res.bufferRelease = &StubHooks.bufferRelease;
+    vt_res.residencyAdd = &StubHooks.residencyAdd;
+    vt_res.residencyRemove = &StubHooks.residencyRemove;
+    vt_res.residencyCommit = &StubHooks.residencyCommit;
+    vt_res.streamRelease = &StubHooks.streamRelease;
+    vt_res.deviceRelease = &StubHooks.devRelease;
+
+    {
+        var ctx = try qs.Context.initWithVTable(alloc, &vt_res);
+        try std.testing.expect(ctx.hold_ctx != null);
+        try std.testing.expect(ctx.queue.supportsResidency());
+
+        // Wrap a host buffer in ctx.wraps and mark resident so ctx.deinit() drives wraps teardown.
+        const wrapped = try ctx.wraps.wrapTensor(ctx.dev, &page_backing, &.{16}, .float32);
+        ctx.makeBufferResident(wrapped.mtl_buf.?);
+        ctx.commitResidency();
+        try std.testing.expectEqual(@as(usize, 1), StubHooks.add_calls);
+        try std.testing.expectEqual(@as(usize, 1), StubHooks.commit_calls);
+
+        // #776 / #635: Arena backing Buffer must bind to ctx.holdContext(), not fallbackContext().
+        var arena = try ctx.createArena(4096);
+        try std.testing.expect(arena.ownerHold().?.ctx == ctx.holdContext());
+        try std.testing.expect(arena.buf.ownerHold().?.ctx == ctx.holdContext());
+        try std.testing.expect(arena.buf.ownerHold().?.ctx != qs.lifecycle.hold.fallbackContext());
+
+        // #776 / #635: AlignedWeightArena slab Buffer must bind to ctx.holdContext(), not fallbackContext().
+        var warena = ctx.createAlignedWeightArena(alloc);
+        const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+        const wt = try warena.copyAligned(ctx.dev, std.mem.sliceAsBytes(&vals), &.{ 2, 2 }, .float32, null, null);
+        try std.testing.expect(wt.owner != null);
+        try std.testing.expect(wt.owner.?.ctx == ctx.holdContext());
+        try std.testing.expect(wt.owner.?.ctx != qs.lifecycle.hold.fallbackContext());
+
+        // Explicitly tear down arenas and context, then verify counts & strict #528 teardown order.
+        warena.deinit();
+        arena.deinit();
+        ctx.evictBufferResident(wrapped.mtl_buf.?);
+        ctx.deinit();
+        try StubHooks.assertTeardownOrder(1, 1, 3);
+    }
+
+    // 2. Context.initFromDeviceAndStream preserves the exact same #528 S1/T01 teardown order.
+    StubHooks.reset(alloc);
+    {
+        const dev_ds = try qs.Device.initWithVTable(&vt_res);
+        const stream_ds = try dev_ds.createStream();
+        var ctx_ds = try qs.Context.initFromDeviceAndStream(alloc, dev_ds, stream_ds);
+        const wrapped_ds = try ctx_ds.wraps.wrapTensor(ctx_ds.dev, &page_backing, &.{16}, .float32);
+        ctx_ds.makeBufferResident(wrapped_ds.mtl_buf.?);
+        ctx_ds.evictBufferResident(wrapped_ds.mtl_buf.?);
+        ctx_ds.deinit();
+        try StubHooks.assertTeardownOrder(1, 1, 1);
+    }
+
+    // 3. stubVTable without residency hooks -> supportsResidency() is false.
+    var vt_nores = qs.backend.stubVTable(.metal);
+    var ctx2 = try qs.Context.initWithVTable(alloc, &vt_nores);
+    defer ctx2.deinit();
+    try std.testing.expect(!ctx2.queue.supportsResidency());
+
+    // 4. initFromDeviceAndStream rejects mismatched dev.vt != stream.vt.
+    var dev_a = try qs.Device.initWithVTable(&vt_res);
+    defer dev_a.deinit();
+    var dev_b = try qs.Device.initWithVTable(&vt_nores);
+    defer dev_b.deinit();
+    var stream_b = try dev_b.createStream();
+    defer stream_b.deinit();
+    try std.testing.expectError(
+        qs.Error.UnsupportedOperation,
+        qs.Context.initFromDeviceAndStream(alloc, dev_a, stream_b),
+    );
+}
+
+test "#776: dynamic C bridge handles NULL last_error, 1024B error buffer, and NULL C-ABI args cleanly" {
+    const reg = qs.BackendRegistry;
+    const hal = qs.backend;
+
+    const NullErrBridge = struct {
+        fn lastErrNull() callconv(.c) ?[*:0]const u8 {
+            return null;
+        }
+    };
+    var c_vt_null_err = reg.exportZigVTable(&hal.cuda.vtable, "null_err_probe", "0.1.0");
+    c_vt_null_err.last_error = &NullErrBridge.lastErrNull;
+    reg.registerCBridgeForTest(.cuda, &c_vt_null_err);
+    defer reg.registerCBridgeForTest(.cuda, null);
+    const dyn_cuda = try hal.getVTableChecked(.cuda);
+    try std.testing.expectEqualStrings("", dyn_cuda.lastError());
+
+    const LongErrStub = struct {
+        const long_msg: [600]u8 = @splat('E');
+        fn lastErr() []const u8 {
+            return &long_msg;
+        }
+        fn cmdTiming(_: *anyopaque) qs.Error!hal.Timing {
+            return .{ .start_s = 1.0, .end_s = 2.0 };
+        }
+        const vt: hal.VTable = blk: {
+            var v = hal.stubVTable(.cuda);
+            v.lastError = &lastErr;
+            v.cmdWait = &cmdTiming;
+            v.cmdCommitAndWait = &cmdTiming;
+            break :blk v;
+        };
+    };
+    const exp_vt = reg.exportZigVTable(&LongErrStub.vt, "long_err_probe", "0.1.0");
+    const got_err_z = exp_vt.last_error.?() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 600), std.mem.span(got_err_z).len);
+    var dummy_h: u8 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), exp_vt.cmd_wait.?(@ptrCast(&dummy_h), null));
+    try std.testing.expectEqual(@as(c_int, 0), exp_vt.copy_h2d.?(@ptrCast(&dummy_h), @ptrCast(&dummy_h), 0, null, 0));
+    try std.testing.expectEqual(@as(c_int, 0), exp_vt.copy_d2h.?(@ptrCast(&dummy_h), null, 0, @ptrCast(&dummy_h), 0));
+    try std.testing.expectEqual(@as(c_int, -1), exp_vt.cmd_add_completed_handler.?(@ptrCast(&dummy_h), null, null));
+    try std.testing.expectEqual(@as(c_int, reg.QS_BACKEND_INIT_ERR_CONFIG), exp_vt.device_init_default.?(null, null, null));
+}
+
+test "#776: loadBackendPlugin never derefs c_vt before abi_ver check, scanBackendDir enforces expected_kind, and qs.loadBackendPlugin records failures" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+    const hal = qs.backend;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "poison_dir");
+    try tmp.dir.createDirPath(std.testing.io, "cuda_fail_dir");
+    try tmp.dir.createDirPath(std.testing.io, "spoof_dir");
+
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    // 1. ABI-1 plugin returning an unmapped pointer in *out_vt must NOT crash (never dereferenced pre-ABI check),
+    //    and public `qs.loadBackendPlugin` must record the failure on `.metal` (fail-closed, no built-in fallback).
+    const poison_abi1_src =
+        \\#include "quicksilver_backend.h"
+        \\#include <stdint.h>
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = (const QsBackendVTable*)(uintptr_t)0x1000u;
+        \\    *out_abi = 1u;
+        \\    return 0;
+        \\}
+    ;
+    const poison_out = try std.fmt.allocPrint(allocator, "poison_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(poison_out);
+    const poison_path = try compileSharedCWithFilename(allocator, &tmp, root, "poison_abi1.c", poison_out, poison_abi1_src);
+    defer allocator.free(poison_path);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(poison_path));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, hal.getVTableChecked(.metal));
+
+    // 2. Subsequent `.cuda` failure must NOT clobber `qs.lastError()` for default `.metal` on macOS.
+    const cuda_out = try std.fmt.allocPrint(allocator, "cuda_fail_dir/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(cuda_out);
+    const cuda_path = try compileSharedCWithFilename(allocator, &tmp, root, "cuda_fail_abi1.c", cuda_out, poison_abi1_src);
+    defer allocator.free(cuda_path);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(cuda_path));
+    if (comptime @import("builtin").os.tag == .macos) {
+        try std.testing.expect(std.mem.indexOf(u8, qs.lastError(), "libquickmetal") != null);
+    }
+
+    // 3. scanBackendDir rejects a valid ABI-2 `libquickmetal` whose c_vt.kind == QS_BACKEND_CUDA,
+    //    poisoning `.metal` without registering `.cuda`.
+    reg.clearDiscoveryFailuresForTest();
+    reg.registerCBridgeForTest(.cuda, null);
+    const spoof_src =
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "spoof_cuda_as_metal",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const spoof_out = try std.fmt.allocPrint(allocator, "spoof_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(spoof_out);
+    const spoof_path = try compileSharedCWithFilename(allocator, &tmp, root, "spoof_cuda.c", spoof_out, spoof_src);
+    defer allocator.free(spoof_path);
+    const spoof_dir = std.fs.path.dirname(spoof_path).?;
+
+    try std.testing.expectEqual(@as(usize, 0), reg.scanBackendDirForTest(spoof_dir));
+    try std.testing.expect(!reg.isDynamicallyLoaded(.cuda));
+    try std.testing.expect(!reg.isDynamicallyLoaded(.metal));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expect(!reg.hasLoadFailure(.cuda));
+}
+
+test "#816: loadBackendPlugin rejects misaligned and page-zero *out_vt pointers with PluginAbiMismatch" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "misalign_dir");
+    try tmp.dir.createDirPath(std.testing.io, "pagezero_dir");
+
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    // 1. Readable but unaligned pointer ((const char*)&g_vt + 1) must be rejected before deref.
+    const misalign_src =
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\static _Alignas(QsBackendVTable) const unsigned char g_buf[sizeof(QsBackendVTable) + 16] = {0};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = (const QsBackendVTable*)(const void*)(g_buf + 1);
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const misalign_out = try std.fmt.allocPrint(allocator, "misalign_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(misalign_out);
+    const misalign_path = try compileSharedCWithFilename(allocator, &tmp, root, "misalign_vt.c", misalign_out, misalign_src);
+    defer allocator.free(misalign_path);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(misalign_path));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "misaligned") != null);
+
+    // 2. Page-zero aligned pointer (0x10) must be rejected before deref (no SIGSEGV).
+    reg.clearDiscoveryFailuresForTest();
+    const pagezero_src =
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = (const QsBackendVTable*)(uintptr_t)0x10u;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const pagezero_out = try std.fmt.allocPrint(allocator, "pagezero_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(pagezero_out);
+    const pagezero_path = try compileSharedCWithFilename(allocator, &tmp, root, "pagezero_vt.c", pagezero_out, pagezero_src);
+    defer allocator.free(pagezero_path);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(pagezero_path));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "0x10") != null);
 }

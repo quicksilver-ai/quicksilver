@@ -213,6 +213,30 @@ pub const MatmulCore = struct {
     impls: c.BackendImpls,
     slots: GemvSlots,
     slot_contracts: GemvSlotContracts,
+
+    pub fn init(
+        id: []const u8,
+        contract: c.NodeContract,
+        operand_constraints: c.OperandConstraints,
+        tile_config: c.MatmulTileConfig,
+        weight_value_type: ?c.ValueType,
+        cpu_ref: CpuRefFn,
+        impls: c.BackendImpls,
+        matmul_slots: GemvSlots,
+        matmul_slot_contracts: GemvSlotContracts,
+    ) MatmulCore {
+        return .{
+            .id = id,
+            .contract = contract,
+            .operand_constraints = operand_constraints,
+            .tile_config = tile_config,
+            .weight_value_type = weight_value_type,
+            .cpu_ref = cpu_ref,
+            .impls = impls,
+            .slots = matmul_slots,
+            .slot_contracts = matmul_slot_contracts,
+        };
+    }
 };
 
 pub const Root = union(enum) {

@@ -66,7 +66,7 @@ pub const AlignedWeightArena = weights.AlignedWeightArena;
 
 pub const BackendKind = backend.BackendKind;
 pub const BackendRegistry = backend.registry;
-pub const loadBackendPlugin = backend.registry.loadBackendPlugin;
+pub const loadBackendPlugin = backend.registry.loadBackendPluginRecorded;
 pub const discoverBackends = backend.registry.discoverBackends;
 pub const discoverBackendsChecked = backend.registry.discoverBackendsChecked;
 pub const discoveryFailureCount = backend.registry.discoveryFailureCount;
@@ -122,15 +122,34 @@ pub const Context = struct {
     hold_ctx: ?*HoldContext = null,
 
     pub fn init(allocator: std.mem.Allocator) Error!Context {
-        const vt = try backend.defaultVTableChecked();
-        return initBackend(allocator, vt.kind);
+        return initWithVTable(allocator, try backend.defaultVTableChecked());
     }
 
     pub fn initBackend(allocator: std.mem.Allocator, kind: BackendKind) Error!Context {
-        var dev = try Device.initBackend(kind);
+        return initWithVTable(allocator, try backend.getVTableChecked(kind));
+    }
+
+    /// Initialize a `Context` against a caller-supplied `backend.VTable` (e.g. a custom/wrapped
+    /// plugin vtable or headless `backend.stubVTable`), owning a queue-bound `HoldContext`,
+    /// `PipelineCache`, and `WrapCache` that tear down in `#528` S1/T01 order in `deinit()`.
+    pub fn initWithVTable(allocator: std.mem.Allocator, vt: *const backend.VTable) Error!Context {
+        var dev = try Device.initWithVTable(vt);
         errdefer dev.deinit();
         var stream = try dev.createStream();
         errdefer stream.deinit();
+        return initFromDeviceAndStream(allocator, dev, stream);
+    }
+
+    /// Adopt an already-constructed `(dev, stream)` pair sharing the same `VTable` into a
+    /// `Context` owning a fresh queue-bound `HoldContext`, `PipelineCache`, and `WrapCache`.
+    /// On error (`dev.vt != stream.vt` or `OutOfMemory`), ownership of `dev` and `stream`
+    /// remains with the caller; on success, `deinit()` releases both in `#528` S1/T01 order.
+    pub fn initFromDeviceAndStream(
+        allocator: std.mem.Allocator,
+        dev: Device,
+        stream: Stream,
+    ) Error!Context {
+        if (dev.vt != stream.vt) return Error.UnsupportedOperation;
         const hold_ctx = try HoldContext.createForQueue(
             stream.raw,
             stream.vt.residencyAdd,
@@ -179,6 +198,11 @@ pub const Context = struct {
 
     pub fn createArena(self: *Context, capacity_bytes: usize) Error!Arena {
         return Arena.initWithHoldContext(self.dev, capacity_bytes, self.holdContext());
+    }
+
+    /// Create an `AlignedWeightArena` bound to this `Context`'s `HoldContext` (#635).
+    pub fn createAlignedWeightArena(self: *const Context, allocator: std.mem.Allocator) AlignedWeightArena {
+        return AlignedWeightArena.initWithHoldContext(allocator, self.holdContext());
     }
 
     /// Create a refcounted heap MemPool (`SlabPool`) bound exclusively to this `Context`'s

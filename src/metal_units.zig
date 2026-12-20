@@ -12,6 +12,7 @@ const kg_ops = @import("quickgroup_ops");
 const kg_nax = @import("quickgroup_nax");
 const kg_formats_msl = @import("quickgroup_formats_msl");
 const kg_common_smoke_msl = @import("quickgroup_common_smoke_msl");
+const kg_attn_msl = @import("quickgroup_attn_msl");
 
 /// Metal language standard declared per unit.
 pub const MetalStd = enum {
@@ -153,6 +154,10 @@ pub const UnitId = enum {
     kg_llm_transcendental,
     kg_formats_decode,
     kg_common_smoke,
+    kg_attn_merge,
+    kg_attn_dense_nax_bf16,
+    kg_attn_lane_bf16,
+    kg_attn_qkv_packed_bf16,
 };
 
 pub const Unit = struct {
@@ -309,6 +314,34 @@ pub const units = [_]Unit{
         .source = kg_common_smoke_msl.SMOKE_MSL,
         .modes = &.{.precise},
         .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_attn_merge,
+        .name = "attn_merge.qk.hpp",
+        .source = kg_attn_msl.MERGE_UNIT_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_attn_dense_nax_bf16,
+        .name = "attn_dense_nax_bf16.metal",
+        .source = kg_attn_msl.DENSE_NAX_UNIT_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_attn_lane_bf16,
+        .name = "attn_lane_bf16.metal",
+        .source = kg_attn_msl.LANE_UNIT_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_attn_qkv_packed_bf16,
+        .name = "attn_qkv_packed_bf16.metal",
+        .source = kg_attn_msl.QKV_PACKED_UNIT_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal4_0,
     },
 };
 

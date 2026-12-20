@@ -1406,7 +1406,7 @@ test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and re
     }
 }
 
-fn expectAllInKernelList(dispatched: []const []const u8, allowed: []const [:0]const u8) !void {
+fn expectDispatchedInList(dispatched: []const []const u8, allowed: []const [:0]const u8) !void {
     try testing.expect(dispatched.len > 0);
     for (dispatched) |name| {
         var found = false;
@@ -1417,6 +1417,803 @@ fn expectAllInKernelList(dispatched: []const []const u8, allowed: []const [:0]co
             }
         }
         try testing.expect(found);
+    }
+}
+
+
+const expectAllInKernelList = expectDispatchedInList;
+
+fn makeNamedNaxDev(vt: *const hal.VTable, dev_name: []const u8, supports_nax: bool) qs.Device {
+    var info: hal.DeviceInfo = .{
+        .backend = .metal,
+        .matrix_accel = if (supports_nax) .apple_nax else .none,
+    };
+    const n = @min(dev_name.len, info.name_buf.len);
+    @memcpy(info.name_buf[0..n], dev_name[0..n]);
+    info.name_len = @intCast(n);
+    return .{ .vt = vt, .raw = @ptrFromInt(0x1000), .info = info };
+}
+
+test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least extents, raw-stride OOB, and zero dispatches" {
+    defer qs.types.setMathOrder(null);
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    const vt = CountingMock.makeVTable(.metal);
+    const dev_non_nax = makeNamedNaxDev(&vt, "Apple M3", false);
+    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const cuda_vt = CountingMock.makeVTable(.cuda);
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. bf16DotProductMlx: dtype, strided, K bounds, at_least extents, alias, backend.
+    {
+        const a = makeBufTensor(0x10000, 0, &.{64}, .bfloat16);
+        const b = makeBufTensor(0x20000, 0, &.{64}, .bfloat16);
+        const out = makeBufTensor(0x30000, 0, &.{1}, .bfloat16);
+        const a_strided = makeStridedTensor(0x10000, 0, &.{64}, &.{2}, .bfloat16);
+        const b_strided = makeStridedTensor(0x20000, 0, &.{64}, &.{2}, .bfloat16);
+        const a_short = makeBufTensor(0x10000, 0, &.{63}, .bfloat16);
+        const a_large = makeBufTensor(0x10000, 0, &.{96}, .bfloat16);
+        const out_large = makeBufTensor(0x30000, 0, &.{4}, .bfloat16);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidDType, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{64}, .float32), b, out, 64));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a_strided, b, out, 64));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a, b_strided, out, 64));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a, b, out, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a_short, b, out, 64));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a, b, makeBufTensor(0x10000, 0, &.{1}, .bfloat16), 64));
+        try testing.expectError(Error.UnsupportedOperation, qs.ops.bf16DotProductMlx(cuda_dev, &cache, &enc, a, b, out, 64));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // Larger at_least buffers accepted.
+        CountingMock.resetCounts();
+        try qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a_large, b, out_large, 64);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_dot_product_mlx_contract.kernels.get(.metal));
+    }
+
+    // 2. bf16GemvWideBatchedMlx: dtype, canUse checks, ld < K, raw-stride OOB, alias, batch==0.
+    {
+        const a = makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16);
+        const b = makeBufTensor(0x20000, 0, &.{ 8, 64 }, .bfloat16);
+        const out = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
+        const a_unaligned = makeBufTensor(0x10000, 2, &.{ 2, 64 }, .bfloat16);
+        const a_bad_inner = makeStridedTensor(0x10000, 0, &.{ 2, 64 }, &.{ 128, 2 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidDType, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float16), b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_unaligned, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 1, 2, 8, 64, 60, 64, 0, 0, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 1024, 0, 16));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_bad_inner, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemvWideBatchedMlx(cuda_dev, &cache, &enc, a, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        // batch == 0 returns cleanly with 0 dispatches.
+        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 0, 2, 8, 64, 64, 64, 0, 0, 0);
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // Valid broadcast batch_stride == 0 and strided transposed b succeed.
+        const b_trans = makeStridedTensor(0x20000, 0, &.{ 64, 8 }, &.{ 1, 64 }, .bfloat16);
+        const out_b2 = makeBufTensor(0x30000, 0, &.{ 2, 2, 8 }, .bfloat16);
+        CountingMock.resetCounts();
+        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b_trans, out_b2, 2, 2, 8, 64, 64, 64, 0, 0, 16);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_gemv_wide_batched_mlx_contract.kernels.get(.metal));
+    }
+
+    // 3. bf16GemvMlx: dtype, ld < cols, OOB mat_ld / batch_stride, non-unit vec inner stride, alias.
+    {
+        const mat = makeBufTensor(0x10000, 0, &.{ 8, 64 }, .bfloat16);
+        const vec = makeBufTensor(0x20000, 0, &.{ 1, 64 }, .bfloat16);
+        const out = makeBufTensor(0x30000, 0, &.{ 1, 8 }, .bfloat16);
+        const vec_bad_inner = makeStridedTensor(0x20000, 0, &.{ 1, 64 }, &.{ 128, 2 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidDType, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, makeBufTensor(0x20000, 0, &.{ 1, 64 }, .float32), out, 1, 64, 8, 64, 0, 0, 0, false));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 1, 64, 8, 32, 0, 0, 0, false));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 1, 64, 8, 256, 0, 0, 0, false));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 512, 0, 8, false));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec_bad_inner, out, 1, 64, 8, 64, 0, 0, 0, false));
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, makeBufTensor(0x20000, 0, &.{ 1, 8 }, .bfloat16), 1, 64, 8, 64, 0, 0, 0, false));
+        try testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemvMlx(cuda_dev, &cache, &enc, mat, vec, out, 1, 64, 8, 64, 0, 0, 0, false));
+        try qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 0, 64, 8, 64, 0, 0, 0, false);
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // Both routes dispatch kernels listed in contract.
+        const mat_t = makeBufTensor(0x10000, 0, &.{ 64, 8 }, .bfloat16);
+        CountingMock.resetCounts();
+        try qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 1, 64, 8, 64, 0, 0, 0, false);
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_gemv_mlx_contract.kernels.get(.metal_no_trans));
+        CountingMock.resetCounts();
+        try qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat_t, vec, out, 1, 64, 8, 8, 0, 0, 0, true);
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_gemv_mlx_contract.kernels.get(.metal_trans));
+    }
+
+    // 4. bf16GemmNt & bf16GemmNn (+ matmul wrappers): single-clause failures + strided on both math orders + at_least extents.
+    {
+        const x = makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16);
+        const w_nt = makeBufTensor(0x20000, 0, &.{ 8, 64 }, .bfloat16);
+        const w_nn = makeBufTensor(0x20000, 0, &.{ 64, 8 }, .bfloat16);
+        const y = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
+        const y_short = makeBufTensor(0x30000, 0, &.{15}, .bfloat16);
+        const y_large = makeBufTensor(0x30000, 0, &.{32}, .bfloat16);
+        const x_strided = makeStridedTensor(0x10000, 0, &.{ 2, 64 }, &.{ 128, 1 }, .bfloat16);
+        const w_nt_strided = makeStridedTensor(0x20000, 0, &.{ 8, 64 }, &.{ 128, 1 }, .bfloat16);
+        const w_nn_strided = makeStridedTensor(0x20000, 0, &.{ 64, 8 }, &.{ 16, 1 }, .bfloat16);
+        const y_strided = makeStridedTensor(0x30000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16);
+
+        for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+            qs.types.setMathOrder(ord);
+            CountingMock.resetCounts();
+            try testing.expectError(Error.InvalidDType, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float32), w_nt, y));
+            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x_strided, w_nt, y));
+            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x, w_nt_strided, y));
+            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x, w_nt, y_strided));
+            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x, w_nt, y_short));
+            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x, w_nt, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16)));
+            try testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemmNt(cuda_dev, &cache, &enc, x, w_nt, y));
+
+            try testing.expectError(Error.InvalidDType, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{ 64, 8 }, .float32), y));
+            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x_strided, w_nn, y));
+            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, w_nn_strided, y));
+            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, w_nn, y_strided));
+            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, w_nn, y_short));
+            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, w_nn, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16)));
+            try testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemmNn(cuda_dev, &cache, &enc, x, w_nn, y));
+
+            try testing.expectError(Error.InvalidShape, qs.ops.matmul(dev_non_nax, &cache, &enc, x_strided, w_nt, y, true));
+            try testing.expectError(Error.InvalidShape, qs.ops.matmul(dev_non_nax, &cache, &enc, x_strided, w_nn, y, false));
+            try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+            // Larger at_least output accepted.
+            CountingMock.resetCounts();
+            try qs.ops.matmulBf16NT(dev_non_nax, &cache, &enc, x, w_nt, y_large);
+            try qs.ops.matmulBf16NN(dev_non_nax, &cache, &enc, x, w_nn, y_large);
+            try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        }
+    }
+
+    // 5. q4G64GemmWithScratch & q2G64GemmWithScratch + ext.llm.quantLinear: single-clause failures + at_least extents.
+    {
+        const x = makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16);
+        const w_q4 = makeBufTensor(0x20000, 0, &.{ 8, 8 }, .uint32);
+        const w_q2 = makeBufTensor(0x21000, 0, &.{ 8, 4 }, .uint32);
+        const scales = makeBufTensor(0x30000, 0, &.{ 8, 1 }, .bfloat16);
+        const biases = makeBufTensor(0x40000, 0, &.{ 8, 1 }, .bfloat16);
+        const y = makeBufTensor(0x50000, 0, &.{ 2, 8 }, .bfloat16);
+        const x_strided = makeStridedTensor(0x10000, 0, &.{ 2, 64 }, &.{ 128, 1 }, .bfloat16);
+        const s_short = makeBufTensor(0x30000, 0, &.{7}, .bfloat16);
+        const s_large = makeBufTensor(0x30000, 0, &.{16}, .bfloat16);
+        const y_short = makeBufTensor(0x50000, 0, &.{15}, .bfloat16);
+
+        for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+            qs.types.setMathOrder(ord);
+            CountingMock.resetCounts();
+            try testing.expectError(Error.InvalidDType, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{ 8, 8 }, .bfloat16), scales, biases, y));
+            try testing.expectError(Error.InvalidShape, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x_strided, w_q4, scales, biases, y));
+            try testing.expectError(Error.InvalidShape, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, w_q4, s_short, biases, y));
+            try testing.expectError(Error.InvalidShape, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, w_q4, scales, biases, y_short));
+            try testing.expectError(Error.InvalidShape, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, w_q4, scales, biases, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16)));
+            try testing.expectError(Error.UnsupportedOperation, qs.ops.q4G64Gemm(cuda_dev, &cache, &enc, x, w_q4, scales, biases, y));
+
+            try testing.expectError(Error.InvalidDType, qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x, makeBufTensor(0x21000, 0, &.{ 8, 4 }, .int32), scales, biases, y));
+            try testing.expectError(Error.InvalidShape, qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x_strided, w_q2, scales, biases, y));
+            try testing.expectError(Error.InvalidShape, qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x, w_q2, s_short, biases, y));
+            try testing.expectError(Error.InvalidShape, qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x, w_q2, scales, biases, y_short));
+            try testing.expectError(Error.UnsupportedOperation, qs.ops.q2G64Gemm(cuda_dev, &cache, &enc, x, w_q2, scales, biases, y));
+
+            // ext.llm.quantLinear single-clause checks.
+            try testing.expectError(Error.InvalidShape, qs.ext.llm.quantLinear(dev_non_nax, &cache, &enc, x_strided, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = scales, .biases = biases }, y));
+            try testing.expectError(Error.InvalidShape, qs.ext.llm.quantLinear(dev_non_nax, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = null, .biases = biases }, y));
+            try testing.expectError(Error.InvalidDType, qs.ext.llm.quantLinear(dev_non_nax, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_q4 }, y));
+            try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.quantLinear(cuda_dev, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = scales, .biases = biases }, y));
+            try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+            // Larger at_least scales/biases accepted.
+            CountingMock.resetCounts();
+            try qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, w_q4, s_large, s_large, y);
+            try qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x, w_q2, s_large, s_large, y);
+            try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        }
+    }
+
+    // 6. mlx_nax_gemm.bf16GemmMlxNax & matmulFusedBatched: NAX gate, split-K scratch at_least, raw-stride OOB.
+    {
+        qs.types.setMathOrder(.mlx);
+        const x = makeBufTensor(0x10000, 0, &.{ 16, 2048 }, .bfloat16);
+        const w = makeBufTensor(0x20000, 0, &.{ 2048, 256 }, .bfloat16);
+        const y = makeBufTensor(0x30000, 0, &.{ 16, 256 }, .bfloat16);
+        const need_sc = qs.mlx_nax_gemm.splitKScratchElemsFor(16, 256, 2048, false);
+        const sc_short = makeBufTensor(0x40000, 0, &.{@as(i32, @intCast(need_sc - 1))}, .float32);
+        const sc_ok = makeBufTensor(0x40000, 0, &.{@as(i32, @intCast(need_sc + 16))}, .float32);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_non_nax, &cache, &enc, x, w, y, sc_ok, false));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, x, w, y, null, false));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, x, w, y, sc_short, false));
+        try testing.expectError(Error.InvalidDType, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, x, w, y, makeBufTensor(0x40000, 0, &.{@as(i32, @intCast(need_sc))}, .bfloat16), false));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 16, 2048 }, &.{ 4096, 1 }, .bfloat16), w, y, sc_ok, false));
+        // matmulFusedBatched raw-stride OOB and lda < K.
+        const lhs = makeBufTensor(0x10000, 0, &.{ 4, 64 }, .bfloat16);
+        const rhs = makeBufTensor(0x20000, 0, &.{ 64, 8 }, .bfloat16);
+        const dst = makeBufTensor(0x30000, 0, &.{ 4, 8 }, .bfloat16);
+        try testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_gemm.matmulFusedBatched(dev_non_nax, &cache, &enc, lhs, rhs, dst, 1, 4, 8, 64, 64, 8, 8, 0, 0, 0, false));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 1, 4, 8, 64, 32, 8, 8, 0, 0, 0, false));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 1024, 0, 32, false));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), 1, 4, 8, 64, 64, 8, 8, 0, 0, 0, false));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // Valid split-K with larger scratch dispatches 2 kernels (splitk + accum).
+        CountingMock.resetCounts();
+        try qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, x, w, y, sc_ok, false);
+        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.mlx_nax_gemm.bf16_gemm_mlx_nax_contract.kernels.get(.splitk));
+    }
+}
+
+test "op_contract GEMM/QMM route-to-kernel table: every route binds only kernels listed for that route" {
+    defer qs.types.setMathOrder(null);
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    const vt = CountingMock.makeVTable(.metal);
+    const dev_non_nax = makeNamedNaxDev(&vt, "Apple M3", false);
+    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. Bf16GemmNtRoute: all 11 routes.
+    for (std.enums.values(qs.ops.Bf16GemmNtRoute)) |route| {
+        CountingMock.resetCounts();
+        switch (route) {
+            .mlx_dot => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 1, 1 }, .bfloat16));
+            },
+            .mlx_gemv_wide => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 16, 64 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 4, 16 }, .bfloat16));
+            },
+            .mlx_gemv_n1 => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 4, 1 }, .bfloat16));
+            },
+            .mlx_gemv_m1 => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 16, 64 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 1, 16 }, .bfloat16));
+            },
+            .mlx_nax => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.bf16GemmNt(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 32, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 32, 64 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 32, 32 }, .bfloat16));
+            },
+            .mlx_fallback => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 32, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 32, 64 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 32, 32 }, .bfloat16));
+            },
+            .fast_nax_mlx => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.bf16GemmNt(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 32, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 32, 64 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 32, 32 }, .bfloat16));
+            },
+            .fast_nax => {
+                qs.types.setMathOrder(.fast_lossless);
+                // M=128, N=128, K=512 selects splitk (> 0 scratch), so skips fast_nax_mlx and hits fast_nax.
+                try qs.ops.bf16GemmNt(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 128, 512 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 128, 512 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 128, 128 }, .bfloat16));
+            },
+            .fast_small_n_bm8 => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 16, 64 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 4, 16 }, .bfloat16));
+            },
+            .fast_bm8 => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 16, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 16, 64 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 16, 16 }, .bfloat16));
+            },
+            .fast_base => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 16, 64 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 1, 16 }, .bfloat16));
+            },
+        }
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_gemm_nt_contract.kernels.get(route));
+    }
+
+    // 2. Bf16GemmNnRoute: all 12 routes.
+    for (std.enums.values(qs.ops.Bf16GemmNnRoute)) |route| {
+        CountingMock.resetCounts();
+        switch (route) {
+            .mlx_dot => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 1 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 1, 1 }, .bfloat16));
+            },
+            .mlx_gemv_n1 => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 1 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 4, 1 }, .bfloat16));
+            },
+            .mlx_gemv_m1 => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 16 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 1, 16 }, .bfloat16));
+            },
+            .mlx_nax => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.bf16GemmNn(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 32, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 32 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 32, 32 }, .bfloat16));
+            },
+            .mlx_fallback => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 32, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 32 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 32, 32 }, .bfloat16));
+            },
+            .fast_n1 => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 1 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 4, 1 }, .bfloat16));
+            },
+            .fast_nax_mlx => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.bf16GemmNn(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 32, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 32 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 32, 32 }, .bfloat16));
+            },
+            .fast_nax => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.bf16GemmNn(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 128, 512 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 512, 128 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 128, 128 }, .bfloat16));
+            },
+            .fast_tiled => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 32, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 32 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 32, 32 }, .bfloat16));
+            },
+            .fast_small_n_bm8 => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 128 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 128, 16 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 4, 16 }, .bfloat16));
+            },
+            .fast_bm8 => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 16 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 4, 16 }, .bfloat16));
+            },
+            .fast_base => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 16 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 1, 16 }, .bfloat16));
+            },
+        }
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_gemm_nn_contract.kernels.get(route));
+    }
+
+    // 3. Q4G64GemmRoute: all 6 routes.
+    for (std.enums.values(qs.ops.Q4G64GemmRoute)) |route| {
+        CountingMock.resetCounts();
+        switch (route) {
+            .mlx_qmm => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 8, 8 }, .uint32), makeBufTensor(0x30000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 1, 8 }, .bfloat16));
+            },
+            .fast_nax => {
+                qs.types.setMathOrder(.fast_lossless);
+                // M=32, N=2048, K=2048 needs split-K scratch in q4G64Mlx, so scratch_opt=null falls through to fast_nax.
+                try qs.ops.q4G64Gemm(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 32, 2048 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2048, 256 }, .uint32), makeBufTensor(0x30000, 0, &.{ 2048, 32 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 2048, 32 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 32, 2048 }, .bfloat16));
+            },
+            .fast_nax_smallm => {
+                qs.types.setMathOrder(.fast_lossless);
+                // M=4, N=8192, K=64 (K < 1024 skips mlx_qmm) hits fast_nax_smallm.
+                try qs.ops.q4G64Gemm(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 8192, 8 }, .uint32), makeBufTensor(0x30000, 0, &.{ 8192, 1 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 8192, 1 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 4, 8192 }, .bfloat16));
+            },
+            .fast_bm8 => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 6, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 8, 8 }, .uint32), makeBufTensor(0x30000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 6, 8 }, .bfloat16));
+            },
+            .fast_bm4 => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 3, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 8, 8 }, .uint32), makeBufTensor(0x30000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 3, 8 }, .bfloat16));
+            },
+            .fast_base => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 8, 8 }, .uint32), makeBufTensor(0x30000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 1, 8 }, .bfloat16));
+            },
+        }
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.q4_g64_gemm_contract.kernels.get(route));
+    }
+
+    // 4. Q2G64GemmRoute: all 3 routes.
+    for (std.enums.values(qs.ops.Q2G64GemmRoute)) |route| {
+        CountingMock.resetCounts();
+        switch (route) {
+            .mlx_qmm => {
+                qs.types.setMathOrder(.mlx);
+                try qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 8, 4 }, .uint32), makeBufTensor(0x30000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 1, 8 }, .bfloat16));
+            },
+            .fast_bm4 => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 8, 4 }, .uint32), makeBufTensor(0x30000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 2, 8 }, .bfloat16));
+            },
+            .fast_bm8 => {
+                qs.types.setMathOrder(.fast_lossless);
+                try qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 6, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 8, 4 }, .uint32), makeBufTensor(0x30000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 6, 8 }, .bfloat16));
+            },
+        }
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.q2_g64_gemm_contract.kernels.get(route));
+    }
+
+    // 5. Bf16GemmMlxNaxRoute (all 3 routes) + MatmulFusedBatchedRoute + QuantLinearRoute (all 3 routes).
+    qs.types.setMathOrder(.mlx);
+    for (std.enums.values(qs.mlx_nax_gemm.Bf16GemmMlxNaxRoute)) |route| {
+        CountingMock.resetCounts();
+        switch (route) {
+            .thin => {
+                try qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 16, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 32 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 16, 32 }, .bfloat16), null, false);
+            },
+            .splitk => {
+                const need_sc = qs.mlx_nax_gemm.splitKScratchElemsFor(16, 256, 2048, false);
+                try qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 16, 2048 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2048, 256 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 16, 256 }, .bfloat16), makeBufTensor(0x40000, 0, &.{@as(i32, @intCast(need_sc))}, .float32), false);
+            },
+            .fused => {
+                try qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 256, 256 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 256, 256 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 256, 256 }, .bfloat16), null, false);
+            },
+        }
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.mlx_nax_gemm.bf16_gemm_mlx_nax_contract.kernels.get(route));
+    }
+    CountingMock.resetCounts();
+    try qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 16, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 64, 32 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 2, 16, 32 }, .bfloat16), 2, 16, 32, 64, 64, 32, 32, 1024, 2048, 512, false);
+    try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.mlx_nax_gemm.matmul_fused_batched_contract.kernels.get(.metal_nax));
+
+    qs.types.setMathOrder(.fast_lossless);
+    for (std.enums.values(qs.ext.llm.QuantLinearRoute)) |route| {
+        CountingMock.resetCounts();
+        const x = makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16);
+        const y = makeBufTensor(0x50000, 0, &.{ 2, 8 }, .bfloat16);
+        switch (route) {
+            .bf16_nt => try qs.ext.llm.quantLinear(dev_non_nax, &cache, &enc, x, .{ .format = .bf16_nt, .weight = makeBufTensor(0x20000, 0, &.{ 8, 64 }, .bfloat16) }, y),
+            .bf16_nn => try qs.ext.llm.quantLinear(dev_non_nax, &cache, &enc, x, .{ .format = .bf16_nn, .weight = makeBufTensor(0x20000, 0, &.{ 64, 8 }, .bfloat16) }, y),
+            .q4_g64_affine => try qs.ext.llm.quantLinear(dev_non_nax, &cache, &enc, x, .{
+                .format = .q4_g64_affine,
+                .weight = makeBufTensor(0x20000, 0, &.{ 8, 8 }, .uint32),
+                .scales = makeBufTensor(0x30000, 0, &.{ 8, 1 }, .bfloat16),
+                .biases = makeBufTensor(0x40000, 0, &.{ 8, 1 }, .bfloat16),
+            }, y),
+        }
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ext.llm.quant_linear_contract.kernels.get(route));
+    }
+
+    // 6. Q4G64MlxRoute (all 9 routes) and Q2G64MlxRoute (all 7 routes).
+    qs.types.setMathOrder(.mlx);
+    for (std.enums.values(qs.mlx_nax_qmm.Q4G64MlxRoute)) |route| {
+        CountingMock.resetCounts();
+        const sc_big = makeBufTensor(0x60000, 0, &.{64 * 1024 * 1024}, .uint8);
+        switch (route) {
+            .qmv_quad => try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 8 }, .uint32), makeBufTensor(0x30000, 0, &.{ 64, 1 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 64, 1 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 1, 64 }, .bfloat16), 1, 64, 64, null, .bf16),
+            .qmv_general => try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 256 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 32 }, .uint32), makeBufTensor(0x30000, 0, &.{ 64, 4 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 64, 4 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 1, 64 }, .bfloat16), 1, 64, 256, null, .bf16),
+            .qmv_fast => try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 512 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 64 }, .uint32), makeBufTensor(0x30000, 0, &.{ 64, 8 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 64, 8 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 1, 64 }, .bfloat16), 1, 64, 512, null, .bf16),
+            .qmv_wide => try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 512 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 64 }, .uint32), makeBufTensor(0x30000, 0, &.{ 64, 8 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 64, 8 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 2, 64 }, .bfloat16), 2, 64, 512, null, .bf16),
+            .qmv_nax => try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 1024 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 512, 128 }, .uint32), makeBufTensor(0x30000, 0, &.{ 512, 16 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 512, 16 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 4, 512 }, .bfloat16), 4, 512, 1024, null, .bf16),
+            .qmm_int_nax => try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 256, 2048 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2048, 256 }, .uint32), makeBufTensor(0x30000, 0, &.{ 2048, 32 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 2048, 32 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 256, 2048 }, .bfloat16), 256, 2048, 2048, sc_big, .int8_auto),
+            .qmm_splitk_nax => try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 64, 2048 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2048, 256 }, .uint32), makeBufTensor(0x30000, 0, &.{ 2048, 32 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 2048, 32 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 64, 2048 }, .bfloat16), 64, 2048, 2048, sc_big, .bf16),
+            .qmm_nax_staged => try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 512, 512 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2048, 64 }, .uint32), makeBufTensor(0x30000, 0, &.{ 2048, 8 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 2048, 8 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 512, 2048 }, .bfloat16), 512, 2048, 512, null, .bf16),
+            .qmm_nax_tgp => try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 64, 512 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 96, 64 }, .uint32), makeBufTensor(0x30000, 0, &.{ 96, 8 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 96, 8 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 64, 96 }, .bfloat16), 64, 96, 512, null, .bf16),
+        }
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.mlx_nax_qmm.q4_g64_mlx_contract.kernels.get(route));
+    }
+
+    for (std.enums.values(qs.mlx_nax_qmm.Q2G64MlxRoute)) |route| {
+        CountingMock.resetCounts();
+        const sc_big = makeBufTensor(0x60000, 0, &.{64 * 1024 * 1024}, .uint8);
+        switch (route) {
+            .qmv_quad => try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 4 }, .uint32), makeBufTensor(0x30000, 0, &.{ 64, 1 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 64, 1 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 1, 64 }, .bfloat16), 1, 64, 64, null),
+            .qmv_general => try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 256 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 16 }, .uint32), makeBufTensor(0x30000, 0, &.{ 64, 4 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 64, 4 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 1, 64 }, .bfloat16), 1, 64, 256, null),
+            .qmv_fast => try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 512 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 32 }, .uint32), makeBufTensor(0x30000, 0, &.{ 64, 8 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 64, 8 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 1, 64 }, .bfloat16), 1, 64, 512, null),
+            .qmv_wide => try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 512 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 64, 32 }, .uint32), makeBufTensor(0x30000, 0, &.{ 64, 8 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 64, 8 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 2, 64 }, .bfloat16), 2, 64, 512, null),
+            .qmm_splitk_nax => try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 64, 2048 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2048, 128 }, .uint32), makeBufTensor(0x30000, 0, &.{ 2048, 32 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 2048, 32 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 64, 2048 }, .bfloat16), 64, 2048, 2048, sc_big),
+            .qmm_nax_staged => try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 512, 512 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2048, 32 }, .uint32), makeBufTensor(0x30000, 0, &.{ 2048, 8 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 2048, 8 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 512, 2048 }, .bfloat16), 512, 2048, 512, null),
+            .qmm_nax_tgp => try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 64, 512 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 96, 32 }, .uint32), makeBufTensor(0x30000, 0, &.{ 96, 8 }, .bfloat16), makeBufTensor(0x40000, 0, &.{ 96, 8 }, .bfloat16), makeBufTensor(0x50000, 0, &.{ 64, 96 }, .bfloat16), 64, 96, 512, null),
+        }
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.mlx_nax_qmm.q2_g64_mlx_contract.kernels.get(route));
+    }
+}
+
+test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validate without UnvalidatedDispatch" {
+    defer qs.types.setMathOrder(null);
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    const FailNaxCompile = struct {
+        fn compile(
+            raw: *anyopaque,
+            lang: hal.KernelLanguage,
+            src: []const u8,
+            fn_name_z: [:0]const u8,
+            mm: qs.types.MathMode,
+        ) Error!hal.CompiledKernel {
+            if (std.mem.eql(u8, fn_name_z, "qs_bf16_gemm_nt_nax") or
+                std.mem.eql(u8, fn_name_z, "qs_bf16_gemm_nn_nax") or
+                std.mem.eql(u8, fn_name_z, "qs_q4_g64_gemm_nax_bf16"))
+            {
+                return Error.UnsupportedOperation;
+            }
+            return CountingMock.kernelCompile(raw, lang, src, fn_name_z, mm);
+        }
+    };
+
+    var vt = CountingMock.makeVTable(.metal);
+    vt.kernelCompile = FailNaxCompile.compile;
+    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    qs.types.setMathOrder(.fast_lossless);
+
+    // bf16GemmNt: NAX compile fails -> route resolves to fast_bm8 before validate and dispatches qs_bf16_gemm_nt_bm8.
+    CountingMock.resetCounts();
+    try qs.ops.bf16GemmNt(
+        dev_nax,
+        &cache,
+        &enc,
+        makeBufTensor(0x10000, 0, &.{ 128, 512 }, .bfloat16),
+        makeBufTensor(0x20000, 0, &.{ 128, 512 }, .bfloat16),
+        makeBufTensor(0x30000, 0, &.{ 128, 128 }, .bfloat16),
+    );
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try testing.expectEqualStrings("qs_bf16_gemm_nt_bm8", CountingMock.dispatchedPipelines()[0]);
+
+    // bf16GemmNn: NAX compile fails -> route resolves to fast_tiled before validate and dispatches qs_bf16_gemm_nn_tiled.
+    CountingMock.resetCounts();
+    try qs.ops.bf16GemmNn(
+        dev_nax,
+        &cache,
+        &enc,
+        makeBufTensor(0x10000, 0, &.{ 128, 512 }, .bfloat16),
+        makeBufTensor(0x20000, 0, &.{ 512, 128 }, .bfloat16),
+        makeBufTensor(0x30000, 0, &.{ 128, 128 }, .bfloat16),
+    );
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try testing.expectEqualStrings("qs_bf16_gemm_nn_tiled", CountingMock.dispatchedPipelines()[0]);
+
+    // q4G64Gemm: NAX compile fails -> route resolves to fast_bm8 before validate and dispatches qs_q4_g64_gemm_bm8_bf16.
+    CountingMock.resetCounts();
+    try qs.ops.q4G64Gemm(
+        dev_nax,
+        &cache,
+        &enc,
+        makeBufTensor(0x10000, 0, &.{ 32, 2048 }, .bfloat16),
+        makeBufTensor(0x20000, 0, &.{ 2048, 256 }, .uint32),
+        makeBufTensor(0x30000, 0, &.{ 2048, 32 }, .bfloat16),
+        makeBufTensor(0x40000, 0, &.{ 2048, 32 }, .bfloat16),
+        makeBufTensor(0x50000, 0, &.{ 32, 2048 }, .bfloat16),
+    );
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try testing.expectEqualStrings("qs_q4_g64_gemm_bm8_bf16", CountingMock.dispatchedPipelines()[0]);
+}
+
+test "op_contract checkStridedAccess: exact span boundary accepted and +1 element past end refused" {
+    defer qs.types.setMathOrder(null);
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    // Direct unit checks at exact span.byte_hi and one element past span.byte_hi.
+    const f_zero = makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16).facts();
+    try op_contract.checkStridedAccess(f_zero, 2, 1, 64, 64, 64);
+    try testing.expectError(Error.InvalidShape, op_contract.checkStridedAccess(f_zero, 2, 1, 64, 64, 65));
+    try op_contract.checkStridedAccess(f_zero, 1, 2, 64, 64, 0);
+    try testing.expectError(Error.InvalidShape, op_contract.checkStridedAccess(f_zero, 1, 2, 64, 65, 0));
+
+    const f_off = makeBufTensor(0x10000, 16, &.{128}, .bfloat16).facts();
+    try op_contract.checkStridedAccess(f_off, 2, 1, 64, 64, 64);
+    try testing.expectError(Error.InvalidShape, op_contract.checkStridedAccess(f_off, 2, 1, 64, 64, 65));
+
+    // End-to-end checks via bf16GemvMlx and matmulFusedBatched at exact boundary vs +1 element past end.
+    const vt = CountingMock.makeVTable(.metal);
+    const dev_non_nax = makeNamedNaxDev(&vt, "Apple M3", false);
+    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    const mat = makeBufTensor(0x10000, 0, &.{ 2, 8, 64 }, .bfloat16);
+    const vec = makeBufTensor(0x20000, 0, &.{ 2, 64 }, .bfloat16);
+    const out = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
+
+    CountingMock.resetCounts();
+    try qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 512, 8, false);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    CountingMock.resetCounts();
+    try testing.expectError(
+        Error.InvalidShape,
+        qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 65, 512, 8, false),
+    );
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    const lhs = makeBufTensor(0x10000, 0, &.{ 2, 4, 64 }, .bfloat16);
+    const rhs = makeBufTensor(0x20000, 0, &.{ 2, 64, 8 }, .bfloat16);
+    const dst = makeBufTensor(0x30000, 0, &.{ 2, 4, 8 }, .bfloat16);
+
+    CountingMock.resetCounts();
+    try qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 512, 32, false);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    CountingMock.resetCounts();
+    try testing.expectError(
+        Error.InvalidShape,
+        qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 257, 512, 32, false),
+    );
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+}
+
+test "op_contract mlx_nax_qmm: q4G64Mlx and q2G64Mlx refuse non-row-contiguous layout on each operand" {
+    defer qs.types.setMathOrder(null);
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    const vt = CountingMock.makeVTable(.metal);
+    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    qs.types.setMathOrder(.mlx);
+
+    const x = makeBufTensor(0x10000, 0, &.{ 2, 128 }, .bfloat16);
+    const w_q4 = makeBufTensor(0x20000, 0, &.{ 64, 16 }, .uint32);
+    const w_q2 = makeBufTensor(0x21000, 0, &.{ 64, 8 }, .uint32);
+    const scales = makeBufTensor(0x30000, 0, &.{ 64, 2 }, .bfloat16);
+    const biases = makeBufTensor(0x40000, 0, &.{ 64, 2 }, .bfloat16);
+    const y = makeBufTensor(0x50000, 0, &.{ 2, 64 }, .bfloat16);
+
+    const x_nrc = makeStridedTensor(0x10000, 0, &.{ 2, 128 }, &.{ 256, 1 }, .bfloat16);
+    const w_q4_nrc = makeStridedTensor(0x20000, 0, &.{ 64, 16 }, &.{ 32, 1 }, .uint32);
+    const w_q2_nrc = makeStridedTensor(0x21000, 0, &.{ 64, 8 }, &.{ 16, 1 }, .uint32);
+    const scales_nrc = makeStridedTensor(0x30000, 0, &.{ 64, 2 }, &.{ 4, 1 }, .bfloat16);
+    const biases_nrc = makeStridedTensor(0x40000, 0, &.{ 64, 2 }, &.{ 4, 1 }, .bfloat16);
+    const y_nrc = makeStridedTensor(0x50000, 0, &.{ 2, 64 }, &.{ 128, 1 }, .bfloat16);
+
+    // Contiguous baselines succeed.
+    CountingMock.resetCounts();
+    try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales, biases, y, 2, 64, 128, null, .bf16);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    CountingMock.resetCounts();
+    try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales, biases, y, 2, 64, 128, null);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    // q4G64Mlx: each of the 5 operands made non-row-contiguous one at a time.
+    CountingMock.resetCounts();
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x_nrc, w_q4, scales, biases, y, 2, 64, 128, null, .bf16));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4_nrc, scales, biases, y, 2, 64, 128, null, .bf16));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales_nrc, biases, y, 2, 64, 128, null, .bf16));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales, biases_nrc, y, 2, 64, 128, null, .bf16));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales, biases, y_nrc, 2, 64, 128, null, .bf16));
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    // q2G64Mlx: each of the 5 operands made non-row-contiguous one at a time.
+    CountingMock.resetCounts();
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x_nrc, w_q2, scales, biases, y, 2, 64, 128, null));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2_nrc, scales, biases, y, 2, 64, 128, null));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales_nrc, biases, y, 2, 64, 128, null));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales, biases_nrc, y, 2, 64, 128, null));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales, biases, y_nrc, 2, 64, 128, null));
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    // Optional scratch operand non-row-contiguous refused on split-K route for both Q4 and Q2.
+    const x_sk = makeBufTensor(0x10000, 0, &.{ 64, 2048 }, .bfloat16);
+    const w_q4_sk = makeBufTensor(0x20000, 0, &.{ 2048, 256 }, .uint32);
+    const w_q2_sk = makeBufTensor(0x21000, 0, &.{ 2048, 128 }, .uint32);
+    const sb_sk = makeBufTensor(0x30000, 0, &.{ 2048, 32 }, .bfloat16);
+    const b_sk = makeBufTensor(0x40000, 0, &.{ 2048, 32 }, .bfloat16);
+    const y_sk = makeBufTensor(0x50000, 0, &.{ 64, 2048 }, .bfloat16);
+    const sc_ok = makeBufTensor(0x60000, 0, &.{ 64 * 1024, 1024 }, .uint8);
+    const sc_nrc = makeStridedTensor(0x60000, 0, &.{ 64 * 1024, 1024 }, &.{ 128 * 1024, 1 }, .uint8);
+
+    CountingMock.resetCounts();
+    try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x_sk, w_q4_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_ok, .bf16);
+    try testing.expect(CountingMock.dispatch_calls > 0);
+
+    CountingMock.resetCounts();
+    try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x_sk, w_q2_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_ok);
+    try testing.expect(CountingMock.dispatch_calls > 0);
+
+    CountingMock.resetCounts();
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x_sk, w_q4_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_nrc, .bf16));
+    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x_sk, w_q2_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_nrc));
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+}
+
+test "op_contract GEMM/GEMV strided access: isolated per-argument OOB checks refuse with zero dispatches" {
+    defer qs.types.setMathOrder(null);
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    const vt = CountingMock.makeVTable(.metal);
+    const dev_non_nax = makeNamedNaxDev(&vt, "Apple M3", false);
+    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. bf16GemvMlx: isolate mat, vec, and out OOB one at a time.
+    {
+        const mat = makeBufTensor(0x10000, 0, &.{ 2, 8, 64 }, .bfloat16);
+        const vec = makeBufTensor(0x20000, 0, &.{ 2, 64 }, .bfloat16);
+        const out = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 512, 8, false);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+        CountingMock.resetCounts();
+        // mat OOB only (mat_batch_stride = 513 -> 1025 > 1024).
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 513, 8, false));
+        // vec OOB only (vec_batch_stride = 65 -> 129 > 128).
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 65, 512, 8, false));
+        // out OOB only (out_batch_stride = 9 -> 17 > 16).
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 512, 9, false));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // 2. bf16GemvWideBatchedMlx: isolate a, b, and out OOB one at a time.
+    {
+        const a = makeBufTensor(0x10000, 0, &.{ 2, 2, 64 }, .bfloat16);
+        const b = makeBufTensor(0x20000, 0, &.{ 2, 8, 64 }, .bfloat16);
+        const out = makeBufTensor(0x30000, 0, &.{ 2, 2, 8 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 16);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+        CountingMock.resetCounts();
+        // a OOB only (a_batch_stride = 132 -> 260 > 256; remains 4-aligned for eligibility).
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 132, 512, 16));
+        // b OOB only (b_batch_stride = 516 -> 1028 > 1024; remains 4-aligned for eligibility).
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 516, 16));
+        // out OOB only (out_batch_stride = 17 -> 33 > 32).
+        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 17));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // 3. matmulFusedBatched: isolate a, b, and out OOB one at a time.
+    {
+        const lhs = makeBufTensor(0x10000, 0, &.{ 2, 4, 64 }, .bfloat16);
+        const rhs = makeBufTensor(0x20000, 0, &.{ 2, 64, 8 }, .bfloat16);
+        const dst = makeBufTensor(0x30000, 0, &.{ 2, 4, 8 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 512, 32, false);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+        CountingMock.resetCounts();
+        // a OOB only (a_batch_stride = 257 -> 513 > 512).
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 257, 512, 32, false));
+        // b OOB only (b_batch_stride = 513 -> 1025 > 1024).
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 513, 32, false));
+        // out OOB only (d_batch_stride = 33 -> 65 > 64).
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 512, 33, false));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 }
 
