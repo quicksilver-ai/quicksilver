@@ -81,6 +81,11 @@ static mlx_array in(const row *r,int k) {
     note_input(r,r->dt);
     return make(r->dt,r->dims,r->rank,r->seeds[k]);
 }
+// A table input of mixed-sign values instead of the ramp.
+static mlx_array signed_in(const row *r,int k) {
+    note_input(r,r->dt);
+    return make_with(r->dt,r->dims,r->rank,r->seeds[k],signed_value);
+}
 static void release(mlx_array a) { OK(mlx_array_free(a)); }
 
 // Each output is a line "<row id> <dtype>,<dims...> <byte count>" followed by its raw bytes.
@@ -985,29 +990,175 @@ static mlx_array make_bf16_hashed(const int *dims,int rank,int seed) {
     free(data);
     return x;
 }
+// Affine quantization of w at bits and group size into part[] (packed, scales, biases). Returns
+// false, with the row refused, when the provider refuses it.
+static bool quantize_affine(const row *r,mlx_array w,int bits,int group,mlx_array part[3]) {
+    mlx_vector_array parts=mlx_vector_array_new();
+    for(int i=0;i<3;i++) part[i]=mlx_array_new();
+    bool done=!mlx_quantize(&parts,w,(mlx_optional_int){group,true},(mlx_optional_int){bits,true},"affine",none,s);
+    if(done) for(int i=0;i<3;i++) OK(mlx_vector_array_get(&part[i],parts,i));
+    else refuse(r->id,"mlx_quantize");
+    OK(mlx_vector_array_free(parts));
+    return done;
+}
+static void release_parts(mlx_array part[3]) { for(int i=0;i<3;i++) release(part[i]); }
 // Affine quantized_matmul at a served layout: x (M,K) is the row (seeds[1]); w (param=N,K) seeds[0]
 // is quantized at the form's bits and group size, then used transposed.
 static void qmm_affine(const row *r,int bits,int group) {
     note_input(r,r->dt);
-    mlx_array x=make_bf16_mixed(r->dims,2,r->seeds[1]);
+    mlx_array x=make_bf16_mixed(r->dims,2,r->seeds[1]),part[3];
     mlx_array w=make_bf16_hashed((int[]){r->param,r->dims[1]},2,r->seeds[0]);
-    const mlx_optional_int g={group,true},b={bits,true};
-    mlx_vector_array parts=mlx_vector_array_new();
-    mlx_array packed=mlx_array_new(),scales=mlx_array_new(),biases=mlx_array_new();
-    if(mlx_quantize(&parts,w,g,b,"affine",none,s)) refuse(r->id,"mlx_quantize");
-    else {
-        OK(mlx_vector_array_get(&packed,parts,0));
-        OK(mlx_vector_array_get(&scales,parts,1));
-        OK(mlx_vector_array_get(&biases,parts,2));
-        RUN(mlx_quantized_matmul(&y,x,packed,scales,biases,true,g,b,"affine",s));
-    }
-    OK(mlx_vector_array_free(parts));
-    release(w); release(x); release(packed); release(scales); release(biases);
+    if(quantize_affine(r,w,bits,group,part))
+        RUN(mlx_quantized_matmul(&y,x,part[0],part[1],part[2],true,(mlx_optional_int){group,true},
+                                 (mlx_optional_int){bits,true},"affine",s));
+    release(w); release(x); release_parts(part);
 }
 static void f_qmm_b8g64(const row *r) { qmm_affine(r,8,64); }
 static void f_qmm_b8g128(const row *r) { qmm_affine(r,8,128); }
 static void f_qmm_b6g64(const row *r) { qmm_affine(r,6,64); }
 static void f_qmm_b3g128(const row *r) { qmm_affine(r,3,128); }
+// Embedding and coarse-head layouts: w is the row (seeds[0]). dequantize takes no dtype, as the
+// Python call passes none.
+static void dequantize_affine(const row *r,int bits,int group) {
+    note_input(r,r->dt);
+    mlx_array w=make_bf16_hashed(r->dims,2,r->seeds[0]),part[3];
+    if(quantize_affine(r,w,bits,group,part))
+        RUN(mlx_dequantize(&y,part[0],part[1],part[2],(mlx_optional_int){group,true},
+                           (mlx_optional_int){bits,true},"affine",none,(mlx_optional_dtype){0},s));
+    release(w); release_parts(part);
+}
+static void f_dequantize_b8g64(const row *r) { dequantize_affine(r,8,64); }
+static void f_dequantize_b4g32(const row *r) { dequantize_affine(r,4,32); }
+static void f_dequantize_b6g64(const row *r) { dequantize_affine(r,6,64); }
+// param: the output compared (0 packed, 1 scales, 2 biases).
+static void f_quantize_b3g128(const row *r) {
+    note_input(r,r->dt);
+    mlx_array w=make_bf16_hashed(r->dims,2,r->seeds[0]),part[3];
+    if(quantize_affine(r,w,3,128,part)) emit(r->id,part[r->param]);
+    release(w); release_parts(part);
+}
+// Sorted gather_qmm over E experts of (param=N,K), 4-bit group 64 (seeds[0]); x (B,1,K) is the row
+// (seeds[1]); ids are B uint32 expert ids in ascending order.
+static void gather_qmm_sorted(const row *r,int experts,const uint32_t *ids) {
+    note_input(r,r->dt);
+    int b=r->dims[0],k=r->dims[2];
+    mlx_array x=make_with(r->dt,r->dims,r->rank,r->seeds[1],signed_value),part[3];
+    mlx_array w=make_bf16_hashed((int[]){experts,r->param,k},3,r->seeds[0]);
+    mlx_array idx=mlx_array_new_data(ids,&b,1,MLX_UINT32);
+    if(quantize_affine(r,w,4,64,part))
+        RUN(mlx_gather_qmm(&y,x,part[0],part[1],part[2],none,idx,true,group64,bits4,"affine",none,true,s));
+    release(x); release(w); release(idx); release_parts(part);
+}
+// m5_gather_qmm_nax.py:1720 _CANARY_COUNTS: rows per expert, an empty expert among them.
+static void f_gather_qmm_canary(const row *r) {
+    static const int counts[]={70,0,5,33,64,17,140,11};
+    uint32_t ids[340];
+    int n=0;
+    for(int e=0;e<8;e++) for(int i=0;i<counts[e];i++) ids[n++]=(uint32_t)e;
+    assert(n==r->dims[0]);
+    gather_qmm_sorted(r,8,ids);
+}
+// B/8 tokens routed to 8 distinct experts each, sorted as moe_routes.sort_routes leaves them. The
+// model has 256 experts; 64 keep B/E below 4, so MLX takes the same gather_qmv route
+// (quantized.cpp:2754 takes gather_qmm_rhs only at B/E >= 4), with a quarter of the weight memory.
+static int ascending(const void *a,const void *b) {
+    uint32_t x=*(const uint32_t*)a,y=*(const uint32_t*)b;
+    return (x>y)-(x<y);
+}
+static void f_gather_qmm_routes(const row *r) {
+    int b=r->dims[0];
+    assert(b<4*64);
+    uint32_t *ids=malloc((size_t)b*sizeof(uint32_t));
+    for(int i=0;i<b;i++) ids[i]=(uint32_t)((i/8)*37+(i%8)*29)%64u;
+    qsort(ids,(size_t)b,sizeof(uint32_t),ascending);
+    gather_qmm_sorted(r,64,ids);
+    free(ids);
+}
+// Grouped-query attention, 8 query heads per kv head: k, v are the row (B,Hkv,Lk,D) (seeds[0],
+// seeds[2]); q is (B,8*Hkv,param=Lq,D) (seeds[1]); scale D^-0.5; causal when Lq > 1, else no mask.
+static void f_sdpa_gqa8_causal(const row *r) {
+    const int *d=r->dims;
+    mlx_array k=signed_in(r,0),v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],8*d[1],r->param,d[3]},4,r->seeds[1],signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    const char *mask=r->param>1 ? "causal" : "";
+#ifdef OLD_SDPA
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,mask,none,none,false,s));
+#else
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,-1,mask,none,none,false,s));
+#endif
+    release(q); release(k); release(v);
+}
+// Depthwise conv1d, kernel 4, stride 1, no padding, dilation param: x (1,L,C) is the row (seeds[0]);
+// w (C,4,1) seeds[1].
+static void f_conv1d_dw_k4(const row *r) {
+    int c=r->dims[2];
+    mlx_array x=signed_in(r,0),w=make_with(r->dt,(int[]){c,4,1},3,r->seeds[1],signed_value);
+    RUN(mlx_conv1d(&y,x,w,1,0,r->param,c,s));
+    release(x); release(w);
+}
+// argpartition on the last axis with kth = -param (the top param entries end the row).
+static void f_argpartition_last(const row *r) {
+    mlx_array x=signed_in(r,0);
+    RUN(mlx_argpartition_axis(&y,x,-r->param,-1,s));
+    release(x);
+}
+// moe_routes.py:26-31: put_along_axis(zeros, order, arange, axis=0) inverts the permutation order,
+// the row (n a power of two; order[i] = (i*seed+7) mod n with seed odd). zeros and arange are host data.
+static void f_put_along_axis_perm(const row *r) {
+    note_input(r,r->dt);
+    int n=r->dims[0];
+    assert(r->dt==MLX_UINT32 && !(n&(n-1)) && (r->seeds[0]&1));
+    uint32_t *order=malloc((size_t)n*4),*count=malloc((size_t)n*4),*zero=calloc((size_t)n,4);
+    for(int i=0;i<n;i++) {
+        order[i]=(uint32_t)(((int64_t)i*r->seeds[0]+7)&(n-1));
+        count[i]=(uint32_t)i;
+    }
+    mlx_array o=mlx_array_new_data(order,&n,1,MLX_UINT32),a=mlx_array_new_data(count,&n,1,MLX_UINT32);
+    mlx_array z=mlx_array_new_data(zero,&n,1,MLX_UINT32);
+    free(order); free(count); free(zero);
+    RUN(mlx_put_along_axis(&y,z,o,a,0,s));
+    release(o); release(a); release(z);
+}
+// Router top-8 gather: x (T,C) is the row (seeds[0]); indices (T,8) uint32 < C from seeds[1].
+static void f_take_along_axis_k8(const row *r) {
+    int t=r->dims[0],c=r->dims[1];
+    mlx_array x=signed_in(r,0);
+    uint32_t *ids=malloc((size_t)t*8*4);
+    for(int i=0;i<t*8;i++) ids[i]=(uint32_t)(((int64_t)(i/8)*r->seeds[1]+(i%8)*29)%c);
+    mlx_array idx=mlx_array_new_data(ids,(int[]){t,8},2,MLX_UINT32);
+    free(ids);
+    RUN(mlx_take_along_axis(&y,x,idx,-1,s));
+    release(x); release(idx);
+}
+// Embedding lookup weight[ids] (quantized.py:151-160): the table (R,C) is the row; ids (1,param)
+// int32 < R from seeds[1]. Integer tables hold a hash of the index, so every row differs.
+static float index_hash(size_t i,int seed) { return (float)((uint32_t)(i*2654435761u+(uint32_t)seed)>>8); }
+static void f_take_rows(const row *r) {
+    note_input(r,r->dt);
+    int rows=r->dims[0];
+    mlx_array table=make_with(r->dt,r->dims,r->rank,r->seeds[0],r->dt==MLX_UINT32 ? index_hash : signed_value);
+    int32_t *ids=malloc((size_t)r->param*4);
+    for(int i=0;i<r->param;i++) ids[i]=(int32_t)(((int64_t)i*r->seeds[1]+3)%rows);
+    mlx_array idx=mlx_array_new_data(ids,(int[]){1,r->param},2,MLX_INT32);
+    free(ids);
+    RUN(mlx_take_axis(&y,table,idx,0,s));
+    release(table); release(idx);
+}
+// Log-probs: x (rows,V) is the row (seeds[0]) minus a (rows,1) column (seeds[1]).
+static void f_subtract_rows(const row *r) {
+    mlx_array x=in(r,0),col=RAMP(r->dt,r->seeds[1],r->dims[0],1);
+    RUN(mlx_subtract(&y,x,col,s));
+    release(x); release(col);
+}
+// mx.tile(x, (1,...,1,param)).
+static void f_tile_reps(const row *r) {
+    int reps[6]={1,1,1,1,1,1};
+    reps[r->rank-1]=r->param;
+    mlx_array x=in(r,0);
+    RUN(mlx_tile(&y,x,reps,(size_t)r->rank,s));
+    release(x);
+}
 // The (N,K) weight split into 2 experts; a: (2,1,K) seeds[1].
 static void f_gather_qmm(const row *r) {
     int n=r->dims[0]/2,k=r->dims[1];
@@ -1903,11 +2054,7 @@ static void run_compiled(const row *r,int (*fn)(mlx_vector_array*,const mlx_vect
     OK(mlx_closure_free(compiled));
     for(int k=0;k<count;k++) release(args[k]);
 }
-// Mixed-sign table inputs of the row's shape (seeds[k]), and per-head vectors of its last dim.
-static mlx_array signed_in(const row *r,int k) {
-    note_input(r,r->dt);
-    return make_with(r->dt,r->dims,r->rank,r->seeds[k],signed_value);
-}
+// Per-head vectors of the row's last dim (seeds[k]).
 static mlx_array signed_heads(const row *r,int k) {
     return make_with(r->dt,&r->dims[r->rank-1],1,r->seeds[k],signed_value);
 }
