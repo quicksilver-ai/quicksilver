@@ -6,7 +6,7 @@ zig=${ZIG:-zig}
 target=${1:?expected darwin-arm64, linux-arm64 or linux-x86_64}
 case "$target" in
   darwin-arm64) [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 ]] || exit 2
-    triple=native ;;
+    triple=aarch64-macos.15.0 ;;
   linux-arm64) triple=aarch64-linux-gnu ;;
   linux-x86_64) triple=x86_64-linux-gnu ;;
   *) echo "Unsupported target $target" >&2; exit 2 ;;
@@ -20,8 +20,7 @@ out="$PWD/zig-out/packages"
 mkdir -p "$out"
 stage=$(mktemp -d "$out/build.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
-args=(qpk quickdevice -Doptimize=ReleaseFast --prefix "$stage")
-if [[ "$triple" != native ]]; then args+=("-Dtarget=$triple"); fi
+args=(qpk quickdevice -Doptimize=ReleaseFast "-Dtarget=$triple" --prefix "$stage")
 "$zig" build "${args[@]}"
 archive="qpk-$version-$target.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$stage/$archive" -C "$stage/bin" qpk quickdevice
@@ -68,6 +67,16 @@ done
 if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 && "$target" == darwin-arm64 ]] ||
    [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 && "$target" == linux-x86_64 ]] ||
    [[ "$(uname -s)-$(uname -m)" == Linux-aarch64 && "$target" == linux-arm64 ]]; then
+  if [[ "$target" == darwin-arm64 ]]; then
+    for cli in qpk quickdevice; do
+      minos=$(otool -l "$stage/extracted/$cli" | awk '/cmd LC_BUILD_VERSION/,/ntools/ { if ($1 == "minos") { print $2; exit } }')
+      if [[ "$minos" != "15.0" ]]; then
+        echo "package-qpk: $cli minos is '${minos:-missing}', expected '15.0'" >&2
+        exit 1
+      fi
+      echo "$cli: minos $minos"
+    done
+  fi
   qpk_ver=$("$stage/extracted/qpk" --version 2>&1)
   echo "$qpk_ver"
   [[ "$qpk_ver" == "qpk $version "* ]] || {
