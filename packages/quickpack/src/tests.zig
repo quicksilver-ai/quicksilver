@@ -6806,7 +6806,7 @@ test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with R
 
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
-    const host_path: []const u8 = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
+    const host_path: []const u8 = (@import("tools.zig").EnvLookup{}).get("PATH") orelse "/usr/bin:/bin";
     try env_map.put(alloc, "PATH", host_path);
     try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
     try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_key);
@@ -7096,6 +7096,27 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
         defer alloc.free(out);
         try std.testing.expectEqualStrings("NAX=1 DEV=unset\n", out);
     }
+}
+
+test "ENV-O V3: empty QUICKPACK_HOME falls back to $HOME/.quickpack (never /toolchains/quicksilver)" {
+    const alloc = std.testing.allocator;
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "HOME", "/tmp/qs-v3-home");
+    try env_map.put(alloc, "QUICKPACK_HOME", "");
+
+    const lookup = @import("tools.zig").EnvLookup.fromMap(&env_map);
+    const home = try @import("runtime.zig").quickpackHomeWithLookup(alloc, lookup);
+    defer alloc.free(home);
+    try std.testing.expectEqualStrings("/tmp/qs-v3-home/.quickpack", home);
+
+    const tc_root = try @import("runtime.zig").toolchainsRootWithLookup(alloc, lookup);
+    defer alloc.free(tc_root);
+    try std.testing.expectEqualStrings("/tmp/qs-v3-home/.quickpack/toolchains/quicksilver", tc_root);
+
+    // Empty HOME with empty QUICKPACK_HOME must fail closed with HomeNotSet.
+    try env_map.put(alloc, "HOME", "");
+    try std.testing.expectError(error.HomeNotSet, @import("runtime.zig").quickpackHomeWithLookup(alloc, lookup));
 }
 
 test {

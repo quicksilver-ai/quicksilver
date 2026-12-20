@@ -30,6 +30,10 @@ pub const ProbeOptions = struct {
     query_metal: bool = true,
     /// Whether to apply declared overlays (`~/.quickdevice/device.yaml`, `./quickdevice.yaml`, `QUICKDEVICE_FILE`).
     load_overlays: bool = true,
+    /// Optional home directory resolved once by the caller (`qsenv` `.home`) for `~/.quickdevice/device.yaml`.
+    home: ?[]const u8 = null,
+    /// Optional environment overlay path resolved once by the caller (`qsenv` `.quickdevice_file`).
+    overlay_path: ?[]const u8 = null,
     /// Optional explicit declared YAML path overlaid last (highest priority).
     explicit_overlay_path: ?[]const u8 = null,
 };
@@ -1171,8 +1175,7 @@ pub fn probeHost(allocator: Allocator, options: ProbeOptions) !DeviceProfile {
             @field(profile.provenance, field) = .host;
     }
     if (options.load_overlays) {
-        if (std.c.getenv("HOME")) |home_c| {
-            const home = std.mem.span(home_c);
+        if (options.home) |home| {
             if (home.len > 0) {
                 const user_path = try std.fmt.allocPrint(allocator, "{s}/.quickdevice/device.yaml", .{home});
                 defer allocator.free(user_path);
@@ -1181,8 +1184,7 @@ pub fn probeHost(allocator: Allocator, options: ProbeOptions) !DeviceProfile {
         }
         try applyOverlayPathIfExists(allocator, &profile, "quickdevice.yaml", .project);
 
-        if (std.c.getenv("QUICKDEVICE_FILE")) |env_path_c| {
-            const env_path = std.mem.trim(u8, std.mem.span(env_path_c), " \t\r\n");
+        if (options.overlay_path) |env_path| {
             if (env_path.len > 0) {
                 try applyOverlayPathIfExists(allocator, &profile, env_path, .environment);
             }

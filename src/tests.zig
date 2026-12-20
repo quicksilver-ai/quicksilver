@@ -2387,39 +2387,100 @@ test "Tensor.tryReshapeView zero-copy strided views and copy fallbacks" {
     try std.testing.expectEqualSlices(i32, &.{ 0, 2, 2 }, e2.shapeSlice());
 }
 
-test "pool: parseWarmPoolEnv handles null, zero, valid MB, whitespace, invalid, and overflow" {
-    const def = qs.pool.DEFAULT_WARM_POOL_BYTES;
-    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), def);
+test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, strict grammar, chip-independent CUDA formula, sticky error" {
+    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), qs.pool.DEFAULT_WARM_POOL_BYTES);
     try std.testing.expectEqual(@as(usize, 16 * 1024), qs.pool.WARM_PAGE_STRIDE);
     try std.testing.expectEqual(qs.pool.WarmSpec, qs.SlabPool.WarmSpec);
     try std.testing.expectEqual(qs.pool.WarmSpec, qs.WarmSpec);
+    try std.testing.expect(qs.pool.maxPoolBytesOverride() == null);
 
-    // Default fallback on null or blank
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv(null));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv(""));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("   \t\r\n "));
+    const CountingEnv = struct {
+        counts: [qs.qsenv.TABLE.len]usize = @splat(0),
+        values: [qs.qsenv.TABLE.len]?[]const u8 = @splat(null),
 
-    // Explicit disable via "0"
-    try std.testing.expectEqual(@as(usize, 0), qs.pool.parseWarmPoolEnv("0"));
-    try std.testing.expectEqual(@as(usize, 0), qs.pool.parseWarmPoolEnv("  0\t\n"));
+        fn set(self: *@This(), comptime id: qs.qsenv.VarId, v: ?[]const u8) void {
+            self.values[@backingInt(id)] = v;
+        }
 
-    // Valid MiB values (with and without surrounding whitespace)
-    try std.testing.expectEqual(@as(usize, 1024 * 1024), qs.pool.parseWarmPoolEnv("1"));
-    try std.testing.expectEqual(@as(usize, 128 * 1024 * 1024), qs.pool.parseWarmPoolEnv("128"));
-    try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024), qs.pool.parseWarmPoolEnv(" \t256\r\n "));
+        fn lookup(self: *@This(), name: [:0]const u8) ?[]const u8 {
+            inline for (qs.qsenv.TABLE, 0..) |row, i| {
+                if (std.mem.eql(u8, name, row.name)) {
+                    self.counts[i] += 1;
+                    return self.values[i];
+                }
+            }
+            return null;
+        }
+    };
 
-    // Invalid strings fall back to default 64 MiB
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("-1"));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("-64"));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("abc"));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("128mb"));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("12.5"));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("999999999999999999999999999999abc"));
+    // V4: counting lookup over library Memo called twice — each libquicksilver row looked up
+    // exactly once on the first call, zero lookups on the second call, non-library rows untouched.
+    {
+        var memo: qs.config.Memo = .{};
+        var env: CountingEnv = .{};
+        env.set(.math_order, "mlx");
+        env.set(.warm_pool_mb, "128");
+        env.set(.trace_cuda, "1");
+        env.set(.cuda_rms_threads, "128:64,max:256");
 
-    // Saturating overflow on MiB multiply and > maxInt(usize) digit strings
-    try std.testing.expectEqual(std.math.maxInt(usize), qs.pool.parseWarmPoolEnv("17592186044416"));
-    try std.testing.expectEqual(std.math.maxInt(usize), qs.pool.parseWarmPoolEnv("18446744073709551615"));
-    try std.testing.expectEqual(std.math.maxInt(usize), qs.pool.parseWarmPoolEnv("999999999999999999999999999999"));
+        const cfg1 = try memo.loadFromLookup(&env, CountingEnv.lookup);
+        try std.testing.expectEqual(qs.qsenv.MathOrder.mlx, cfg1.get(.math_order));
+        try std.testing.expectEqual(@as(u64, 128), cfg1.get(.warm_pool_mb));
+        try std.testing.expectEqual(true, cfg1.get(.trace_cuda));
+        try std.testing.expectEqual(@as(u32, 64), memo.rms_formula.select("NVIDIA GeForce RTX 3090", 100));
+        try std.testing.expectEqual(@as(u32, 256), memo.rms_formula.select("Apple M5 Max", 100));
+
+        const cfg2 = try memo.loadFromLookup(&env, CountingEnv.lookup);
+        try std.testing.expectEqual(cfg1.get(.math_order), cfg2.get(.math_order));
+        try std.testing.expectEqual(cfg1.get(.warm_pool_mb), cfg2.get(.warm_pool_mb));
+
+        inline for (qs.qsenv.TABLE, 0..) |row, i| {
+            const expected: usize = if (row.images.libquicksilver) 1 else 0;
+            try std.testing.expectEqual(expected, env.counts[i]);
+        }
+    }
+
+    // V1 + V5: QUICKSILVER_MATH_ORDER=precise fails closed naming the variable, and stays sticky without retry.
+    {
+        var memo: qs.config.Memo = .{};
+        var env: CountingEnv = .{};
+        env.set(.math_order, "precise");
+
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QUICKSILVER_MATH_ORDER") != null);
+        const total_after_first = env.counts[@backingInt(qs.qsenv.VarId.math_order)];
+        try std.testing.expectEqual(@as(usize, 1), total_after_first);
+
+        // V5: second entry point gets the same sticky error and performs zero retries.
+        env.set(.math_order, "mlx");
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
+        try std.testing.expectEqual(total_after_first, env.counts[@backingInt(qs.qsenv.VarId.math_order)]);
+    }
+
+    // V1: bad QPK_SETTING_CUDA_RMS_THREADS fails at Memo load on every chip (including Apple Silicon).
+    {
+        var memo: qs.config.Memo = .{};
+        var env: CountingEnv = .{};
+        env.set(.cuda_rms_threads, "max:33");
+
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QPK_SETTING_CUDA_RMS_THREADS") != null);
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
+    }
+
+    // V2: strict QUICKSILVER_WARM_POOL_MB rejects whitespace, suffixes, negative, and overflow (no clamp/fallback).
+    for ([_][]const u8{ " 64", "250ms", "-1", "12.5", "4294967296", "99999999999999999999" }) |bad| {
+        var memo: qs.config.Memo = .{};
+        var env: CountingEnv = .{};
+        env.set(.warm_pool_mb, bad);
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QUICKSILVER_WARM_POOL_MB") != null);
+    }
+
+    // §5.3: committed docs/ENVIRONMENT.md must match qsenv.formatDocs() byte for byte.
+    const generated_docs = try qs.qsenv.formatDocs(std.testing.allocator);
+    defer std.testing.allocator.free(generated_docs);
+    try std.testing.expectEqualStrings(generated_docs, @embedFile("env_docs.md"));
 }
 
 test "pool: half-step sizeClassFor (4 KiB..1 GiB) & unpooled >1 GiB exactness" {

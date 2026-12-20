@@ -253,8 +253,16 @@ pub fn statusToExitCode(status: Status) u8 {
     };
 }
 
-/// Parent-environment lookup used solely inside `tools.zig`. Defaults to process
-/// `getenv` in production; tests inject an explicit map without mutating process env.
+var g_default_env_map: ?*const std.process.Environ.Map = null;
+
+/// Bind `tools.EnvLookup` default parent-environment reads to the single `init.environ_map`
+/// captured once at CLI startup (`packages/quickpack/src/main.zig`), avoiding direct `getenv`.
+pub fn setDefaultEnvironMap(map: *const std.process.Environ.Map) void {
+    g_default_env_map = map;
+}
+
+/// Parent-environment lookup used solely inside `tools.zig`. Uses the CLI's bound
+/// `init.environ_map` in production; tests inject an explicit map without mutating process env.
 pub const EnvLookup = struct {
     ctx: ?*const anyopaque = null,
     getFn: *const fn (ctx: ?*const anyopaque, key: [:0]const u8) ?[]const u8 = defaultGetEnv,
@@ -277,8 +285,8 @@ pub const EnvLookup = struct {
         };
     }
 
-    // TODO(ENV-O): route parent environment reads through packages/qsenv Config once ENV-O lands (#518).
     fn defaultGetEnv(_: ?*const anyopaque, key: [:0]const u8) ?[]const u8 {
+        if (g_default_env_map) |m| return m.get(key);
         const ptr = std.c.getenv(key.ptr) orelse return null;
         return std.mem.span(ptr);
     }

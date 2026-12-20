@@ -58,8 +58,14 @@ pub const AlignedWeightArena = weights.AlignedWeightArena;
 pub const BackendKind = backend.BackendKind;
 pub const BackendRegistry = backend.registry;
 pub const loadBackendPlugin = backend.registry.loadBackendPlugin;
-pub const discoverBackends = backend.registry.discoverBackends;
-pub const discoverBackendsChecked = backend.registry.discoverBackendsChecked;
+pub fn discoverBackends() usize {
+    _ = config.envConfig() catch {};
+    return backend.registry.discoverBackends();
+}
+pub fn discoverBackendsChecked() Error!usize {
+    _ = try config.envConfig();
+    return backend.registry.discoverBackendsChecked();
+}
 pub const discoveryFailureCount = backend.registry.discoveryFailureCount;
 pub const lastDiscoveryError = backend.registry.lastDiscoveryError;
 pub const MatrixAccel = backend.MatrixAccel;

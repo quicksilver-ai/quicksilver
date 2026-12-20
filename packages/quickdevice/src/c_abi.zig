@@ -11,6 +11,7 @@
 const std = @import("std");
 const cabi_error = @import("cabi_error");
 const fsopen = @import("fsopen");
+const qsenv = @import("qsenv");
 const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
 const probe = @import("probe.zig");
@@ -131,11 +132,47 @@ fn implAbiVersion() u32 {
     return ABI_VERSION;
 }
 
+var g_qd_env_state: enum { unloaded, loaded, failed } = .unloaded;
+var g_qd_env_cfg: qsenv.Config = qsenv.Config.defaults;
+var g_qd_env_err_buf: [256]u8 = undefined;
+var g_qd_env_err_len: usize = 0;
+
+fn loadQuickdeviceEnv() AbiError!qsenv.Config {
+    switch (g_qd_env_state) {
+        .loaded => return g_qd_env_cfg,
+        .failed => {
+            Err.set(g_qd_env_err_buf[0..g_qd_env_err_len]);
+            return error.ProbeErr;
+        },
+        .unloaded => {},
+    }
+    var diag: qsenv.ParseDiagnostic = .{};
+    if (qsenv.Config.initForImageFromEnv(.quickdevice, &diag)) |cfg| {
+        g_qd_env_cfg = cfg;
+        g_qd_env_state = .loaded;
+        return cfg;
+    } else |_| {
+        const msg = std.fmt.bufPrint(
+            &g_qd_env_err_buf,
+            "qs_device_probe: invalid environment variable {s}='{s}'",
+            .{ diag.var_name, diag.raw_value },
+        ) catch "qs_device_probe: invalid environment variable";
+        g_qd_env_err_len = msg.len;
+        g_qd_env_state = .failed;
+        Err.set(msg);
+        return error.ProbeErr;
+    }
+}
+
 fn implProbe(flags: u32) AbiError!*QsDeviceHandle {
     const alloc = std.heap.c_allocator;
+    const load_overlays = (flags & PROBE_NO_OVERLAY) == 0;
+    const env_cfg = if (load_overlays) try loadQuickdeviceEnv() else qsenv.Config.defaults;
     const opts: probe.ProbeOptions = .{
         .query_metal = (flags & PROBE_NO_METAL) == 0,
-        .load_overlays = (flags & PROBE_NO_OVERLAY) == 0,
+        .load_overlays = load_overlays,
+        .home = if (load_overlays) env_cfg.get(.home) else null,
+        .overlay_path = if (load_overlays) env_cfg.get(.quickdevice_file) else null,
     };
     const p = probe.probeHost(alloc, opts) catch |err| {
         Err.setFmt("qs_device_probe: {s}", .{@errorName(err)});

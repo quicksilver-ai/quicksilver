@@ -426,22 +426,10 @@ const InflightCb = struct {
     has_handler: bool = false,
 };
 
-var g_unretained_cb_env: std.atomic.Value(i8) = .init(-1);
-
 const WEIGHT_RESIDENCY_MAX_BYTES: usize = 8 * 1024 * 1024 * 1024; // 8 GiB cap (wires GPU weights/shards, never 38 GiB CPU tables)
 
 fn isUnretainedCbEnabled() bool {
-    const cached = g_unretained_cb_env.load(.acquire);
-    if (cached >= 0) return cached != 0;
-    var enabled: bool = false;
-    if (std.c.getenv("QUICKSILVER_UNRETAINED_CB")) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "on")) {
-            enabled = true;
-        }
-    }
-    g_unretained_cb_env.store(if (enabled) 1 else 0, .release);
-    return enabled;
+    return root.config.isUnretainedCbEnabled();
 }
 
 /// Returns true iff input slot `idx` is writable under `write_in_mask`.
@@ -2028,8 +2016,7 @@ const Runtime = struct {
         self.memory_limit = .init(memory_default);
         self.wired_limit = .init(0);
         // MLX's default cache limit is its memory limit (max_pool_size_ = block_limit_).
-        // QUICKSILVER_POOL_MAX_MB still overrides it.
-        if (root.pool.maxPoolBytesOverride() == null) _ = self.pool.setCacheLimit(memory_default);
+        _ = self.pool.setCacheLimit(memory_default);
         self.streams[0].initInPlace(
             self.ctx.queue,
             self.ctx.queue,

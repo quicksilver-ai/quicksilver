@@ -15,6 +15,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const buffer = @import("buffer.zig");
+const config = @import("config.zig");
 
 pub const MIN_CLASS_SHIFT: u6 = 12; // 4 KiB
 pub const MAX_CLASS_SHIFT: u6 = 30; // 1 GiB (covers S=18K..1M QSA/prefill slabs; >1 GiB exact unpooled)
@@ -123,42 +124,19 @@ const PendingFree = struct {
     retired_epochs: EpochVec,
 };
 
-/// The pool cap from `QUICKSILVER_POOL_MAX_MB`, if set and valid.
+/// Returns null: pool cache limits are configured via `SlabPool.setCacheLimit` / `qs_mlx_set_cache_limit`.
 pub fn maxPoolBytesOverride() ?usize {
-    const env_p = std.c.getenv("QUICKSILVER_POOL_MAX_MB") orelse return null;
-    const span = std.mem.trim(u8, std.mem.span(env_p), " \t\r\n");
-    const mb = std.fmt.parseInt(usize, span, 10) catch return null;
-    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
+    return null;
 }
 
 fn resolveDefaultMaxPoolBytes() usize {
-    return maxPoolBytesOverride() orelse DEFAULT_MAX_POOL_BYTES;
+    return DEFAULT_MAX_POOL_BYTES;
 }
 
-/// Pure testable parser for `QUICKSILVER_WARM_POOL_MB`.
-/// - `null`, empty, or invalid string -> `DEFAULT_WARM_POOL_BYTES` (64 MiB).
-/// - `"0"` -> `0` (disables automatic startup warmbuffer).
-/// - Valid non-negative integer MiB -> saturating `mb * 1 MiB`.
-pub fn parseWarmPoolEnv(raw_opt: ?[]const u8) usize {
-    const raw = raw_opt orelse return DEFAULT_WARM_POOL_BYTES;
-    const span = std.mem.trim(u8, raw, " \t\r\n");
-    if (span.len == 0) return DEFAULT_WARM_POOL_BYTES;
-    const mb = std.fmt.parseInt(usize, span, 10) catch |err| switch (err) {
-        error.Overflow => {
-            for (span) |c| {
-                if (c < '0' or c > '9') return DEFAULT_WARM_POOL_BYTES;
-            }
-            return std.math.maxInt(usize);
-        },
-        else => return DEFAULT_WARM_POOL_BYTES,
-    };
-    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
-}
-
-/// Read `QUICKSILVER_WARM_POOL_MB` from the environment and return the warmbuffer byte budget.
+/// Returns the startup warmbuffer byte budget resolved once via `config.envConfig()`
+/// (`QUICKSILVER_WARM_POOL_MB`, default 64 MiB).
 pub fn resolveDefaultWarmPoolBytes() usize {
-    const env_p = std.c.getenv("QUICKSILVER_WARM_POOL_MB") orelse return DEFAULT_WARM_POOL_BYTES;
-    return parseWarmPoolEnv(std.mem.span(env_p));
+    return config.warmPoolBytes();
 }
 
 /// Fault every 16 KiB VM page of a host-visible unified-memory buffer so request #1 hits zero

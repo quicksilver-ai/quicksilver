@@ -411,7 +411,7 @@ test "tools (#504): real curl sends HF_TOKEN via -K - stdin to loopback HTTP ser
     const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
     defer alloc.free(base_url);
 
-    const sys_path = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
+    const sys_path = (tools.EnvLookup{}).get("PATH") orelse "/usr/bin:/bin";
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
     try env_map.put(alloc, "PATH", sys_path);
@@ -716,7 +716,7 @@ test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_
     const scratch_home = try std.fmt.allocPrint(alloc, "{s}/scratch_home", .{abs_root});
     defer alloc.free(scratch_home);
 
-    const sys_path = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
+    const sys_path = (tools.EnvLookup{}).get("PATH") orelse "/usr/bin:/bin";
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
     try env_map.put(alloc, "PATH", sys_path);

@@ -23,9 +23,10 @@ pub const STATE_MARKER = ".qpk-runtime";
 
 pub fn quickpackHomeWithLookup(allocator: Allocator, lookup: tools.EnvLookup) ![]u8 {
     if (lookup.get("QUICKPACK_HOME")) |h| {
-        return allocator.dupe(u8, h);
+        if (h.len > 0) return allocator.dupe(u8, h);
     }
     const home = lookup.get("HOME") orelse return error.HomeNotSet;
+    if (home.len == 0) return error.HomeNotSet;
     return std.fmt.allocPrint(allocator, "{s}/.quickpack", .{home});
 }
 

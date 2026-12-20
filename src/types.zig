@@ -4,6 +4,7 @@ const std = @import("std");
 const qs_metal_c = @import("qs_metal_c");
 const qf = @import("quickformats");
 const op_contract = @import("op_contract");
+const config = @import("config.zig");
 
 pub const MAX_DIMS: usize = op_contract.MAX_DIMS;
 pub const MAX_METAL_BUFFERS: u32 = @intCast(qs_metal_c.QS_METAL_MAX_BUFFERS);
@@ -68,7 +69,6 @@ pub const MathOrder = enum(u8) {
 };
 
 var g_math_order_override: std.atomic.Value(i8) = .init(-1);
-var g_math_order_env: std.atomic.Value(i8) = .init(-1);
 
 /// Runtime override for `MathOrder` (`null` restores the `QUICKSILVER_MATH_ORDER` env default).
 pub fn setMathOrder(opt: ?MathOrder) void {
@@ -76,24 +76,12 @@ pub fn setMathOrder(opt: ?MathOrder) void {
     g_math_order_override.store(v, .release);
 }
 
-/// Returns the active `MathOrder`: runtime override if set, else lazily cached `QUICKSILVER_MATH_ORDER`
-/// (`"mlx"` -> `.mlx`; `"fast_lossless"`, `"fast"`, or unset -> `.fast_lossless`).
+/// Returns the active `MathOrder`: runtime override if set, else the single-owner
+/// `QUICKSILVER_MATH_ORDER` resolved once by `config.envConfig()` (`"mlx"` or `"fast_lossless"`).
 pub fn getMathOrder() MathOrder {
     const ov = g_math_order_override.load(.acquire);
     if (ov >= 0) return if (ov == @intFromEnum(MathOrder.mlx)) .mlx else .fast_lossless;
-    const cached = g_math_order_env.load(.acquire);
-    if (cached >= 0) return if (cached == @intFromEnum(MathOrder.mlx)) .mlx else .fast_lossless;
-    var order: MathOrder = .fast_lossless;
-    if (std.c.getenv("QUICKSILVER_MATH_ORDER")) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.ascii.eqlIgnoreCase(s, "mlx")) {
-            order = .mlx;
-        } else if (std.ascii.eqlIgnoreCase(s, "fast_lossless") or std.ascii.eqlIgnoreCase(s, "fast")) {
-            order = .fast_lossless;
-        }
-    }
-    g_math_order_env.store(@intCast(@intFromEnum(order)), .release);
-    return order;
+    return config.defaultMathOrder();
 }
 
 /// Convenience predicate: true when `getMathOrder() == .mlx`.

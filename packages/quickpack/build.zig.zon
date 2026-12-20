@@ -14,5 +14,6 @@
         .quickdevice = .{ .path = "../quickdevice" },
         .qsyaml = .{ .path = "../qsyaml" },
         .fsopen = .{ .path = "../fsopen" },
+        .qsenv = .{ .path = "../qsenv" },
     },
 }

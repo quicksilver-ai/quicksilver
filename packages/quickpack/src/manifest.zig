@@ -404,11 +404,6 @@ pub fn detectActiveEndpointAlloc(
         if (em.get("QUICKSILVER_ENDPOINT")) |ep| {
             if (ep.len > 0) return normalizeEndpointAlloc(allocator, ep);
         }
-    } else {
-        if (std.c.getenv("QUICKSILVER_ENDPOINT")) |ep_c| {
-            const ep = std.mem.span(ep_c);
-            if (ep.len > 0) return normalizeEndpointAlloc(allocator, ep);
-        }
     }
     return allocator.dupe(u8, defaultHostEndpoint());
 }

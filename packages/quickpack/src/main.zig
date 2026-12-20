@@ -5,6 +5,8 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
+const qsenv = @import("qsenv");
+const approval = @import("approval.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runner = @import("runner.zig");
@@ -2824,6 +2826,17 @@ fn cmdScan(gpa: std.mem.Allocator, io: std.Io, rest: []const []const u8) !void {
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
+    var env_diag: qsenv.ParseDiagnostic = .{};
+    const env_cfg = qsenv.Config.initForImageFromMap(.qpk, init.environ_map, &env_diag) catch {
+        std.debug.print("qpk: invalid environment variable {s}=\"{s}\" (expected {s})\n", .{
+            env_diag.var_name,
+            env_diag.raw_value,
+            env_diag.expected,
+        });
+        std.process.exit(2);
+    };
+    tools.setDefaultEnvironMap(init.environ_map);
+    approval.setBuildPath(env_cfg.get(.path));
 
     var arg_list: std.ArrayListUnmanaged([]const u8) = .empty;
     defer arg_list.deinit(gpa);
@@ -2968,9 +2981,7 @@ pub fn main(init: std.process.Init) !void {
             const dst_dir = if (local)
                 try gpa.dupe(u8, ".agents/skills/quickpack")
             else blk_h: {
-                const home_c = std.c.getenv("HOME") orelse return error.MissingHome;
-                const home = std.mem.span(home_c);
-                if (home.len == 0) return error.MissingHome;
+                const home = env_cfg.get(.home) orelse return error.MissingHome;
                 break :blk_h try std.fmt.allocPrint(gpa, "{s}/.agents/skills/quickpack", .{home});
             };
             defer gpa.free(dst_dir);

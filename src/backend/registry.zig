@@ -1296,7 +1296,17 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     return kind;
 }
 
-/// Discover and load backend extensions from `QUICKSILVER_BACKEND_PATH` (colon-separated dirs)
+var g_backend_search_path: ?[]const u8 = null;
+
+/// Sets the colon-separated plugin search path resolved by `src/config.zig` (`QUICKSILVER_BACKEND_PATH`).
+/// Keeps `src/backend/` completely decoupled from `qsenv` and `std.c.getenv` (ENV-1 / ENV-2).
+pub fn setBackendSearchPath(path: ?[]const u8) void {
+    _ = std.c.pthread_mutex_lock(&g_discover_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
+    g_backend_search_path = path;
+}
+
+/// Discover and load backend extensions from the configured search path (colon-separated dirs)
 /// and `.quickpack/backends/` (installed by `qpk`). Returns count of newly loaded backends.
 pub fn discoverBackends() usize {
     _ = std.c.pthread_mutex_lock(&g_discover_mu);
@@ -1322,8 +1332,7 @@ fn discoverLocked() usize {
     if (g_discovered) return 0;
 
     var loaded: usize = 0;
-    if (std.c.getenv("QUICKSILVER_BACKEND_PATH")) |env_p| {
-        const span = std.mem.span(env_p);
+    if (g_backend_search_path) |span| {
         var it = std.mem.splitScalar(u8, span, ':');
         while (it.next()) |dir| {
             if (dir.len > 0) loaded += scanBackendDir(dir, false);

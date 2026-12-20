@@ -989,6 +989,7 @@ pub fn build(b: *std.Build) void {
     });
     cpu_test_mod.addAnonymousImport("quicksilver_backend.h", .{ .root_source_file = b.path("include/quicksilver_backend.h") });
     cpu_test_mod.addAnonymousImport("quicksilver_ext.h", .{ .root_source_file = b.path("include/quicksilver_ext.h") });
+    cpu_test_mod.addAnonymousImport("env_docs.md", .{ .root_source_file = b.path("docs/ENVIRONMENT.md") });
     const filters: []const []const u8 = b.option([]const []const u8, "qs-filter", "Filter Quicksilver CPU or GPU tests (repeatable)") orelse &.{};
     const cpu_tests = b.addTest(.{
         .filters = filters,
@@ -1366,6 +1367,22 @@ pub fn build(b: *std.Build) void {
     const qsenv_test_step = b.step("qsenv-test", "Run qsenv leaf environment owner unit tests");
     qsenv_test_step.dependOn(&run_qsenv.step);
     test_step.dependOn(qsenv_test_step);
+
+    const qsenv_gen_docs_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qsenv/src/gen_docs.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .imports = &.{.{ .name = "qsenv", .module = qsenv_mod }},
+    });
+    const qsenv_gen_docs_exe = b.addExecutable(.{
+        .name = "qsenv-gen-docs",
+        .root_module = qsenv_gen_docs_mod,
+    });
+    const run_gen_env_docs = b.addRunArtifact(qsenv_gen_docs_exe);
+    run_gen_env_docs.addFileArg(b.path("docs/ENVIRONMENT.md"));
+    const update_env_docs_step = b.step("update-env-docs", "Regenerate docs/ENVIRONMENT.md from packages/qsenv/src/qsenv.zig");
+    update_env_docs_step.dependOn(&run_gen_env_docs.step);
 
     const qsyaml_unit_tests = b.addTest(.{
         .name = "qsyaml-unit-test",

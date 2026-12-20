@@ -99,7 +99,7 @@ fn implBackendLoad(path_z: ?[*:0]const u8) AbiError!c_int {
 }
 
 fn implBackendDiscover() c_int {
-    return qs.BackendRegistry.cBackendDiscover();
+    return @intCast(qs.discoverBackends());
 }
 
 fn implBackendIsLoaded(kind_u: u8) AbiError!c_int {

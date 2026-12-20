@@ -261,11 +261,6 @@ fn getEnvOpt(env_map: ?*const std.process.Environ.Map, key: [:0]const u8) ?[]con
         if (em.get(key)) |v| {
             if (v.len > 0) return v;
         }
-        return null;
-    }
-    if (std.c.getenv(key.ptr)) |cv| {
-        const s = std.mem.span(cv);
-        if (s.len > 0) return s;
     }
     return null;
 }

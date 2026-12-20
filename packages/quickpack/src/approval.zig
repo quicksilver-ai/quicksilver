@@ -4,6 +4,7 @@ const std = @import("std");
 const Sha = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 const manifest = @import("manifest.zig");
+const tools = @import("tools.zig");
 
 pub const Request = struct {
     name: []const u8,
@@ -12,8 +13,18 @@ pub const Request = struct {
 
 const field = manifest.hashField;
 
+var g_build_path: ?[]const u8 = null;
+
+pub fn setBuildPath(path: ?[]const u8) void {
+    g_build_path = if (path) |p| (if (p.len > 0) p else null) else null;
+}
+
 pub fn buildPath() []const u8 {
-    return if (std.c.getenv("PATH")) |path| std.mem.span(path) else "/usr/bin:/bin";
+    if (g_build_path) |p| return p;
+    if ((tools.EnvLookup{}).get("PATH")) |p| {
+        if (p.len > 0) return p;
+    }
+    return "/usr/bin:/bin";
 }
 
 pub fn digest(project: []const u8, name: []const u8, command: []const u8, source: []const u8, prepared: []const u8, identity: []const u8, endpoint: []const u8, device: ?[]const u8, recipes: []const u8, overlay: anytype, recipe_env: anytype, patches: anytype) [64]u8 {

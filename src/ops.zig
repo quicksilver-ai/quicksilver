@@ -5,6 +5,7 @@ const std = @import("std");
 const op_contract = @import("op_contract");
 const kg_ops = @import("quickgroup_ops");
 const types = @import("types.zig");
+const config = @import("config.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
 const mlx_nax_qmm = @import("mlx_nax_qmm.zig");
@@ -455,10 +456,9 @@ pub fn rmsNorm(
             if (t.mtl_buf == null or !t.isRowContiguous()) return Error.UnsupportedOperation;
             if (t.byte_offset % t.dtype.byteSize() != 0) return Error.InvalidShape;
         }
-        const formula = if (std.c.getenv("QPK_SETTING_CUDA_RMS_THREADS")) |p| std.mem.span(p) else null;
-        break :blk try @import("cuda/tuning.zig").threads(dev.info.name(), H, formula);
+        break :blk config.cudaRmsFormula().select(dev.info.name(), H);
     } else 0;
-    if (cuda and std.c.getenv("QS_TRACE_CUDA") != null) {
+    if (cuda and config.isCudaTraceEnabled()) {
         std.debug.print("CUDA {s} {s} width={d} threads={d}\n", .{ dev.info.name(), fn_name, H, cuda_threads });
     }
     const pso = if (cuda) try cache.getOrCompileBundle(dev, .{
