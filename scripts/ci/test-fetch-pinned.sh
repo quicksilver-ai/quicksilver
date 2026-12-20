@@ -816,7 +816,6 @@ exit 1
 SH
   chmod 755 "$DISC_BIN/xcrun" "$DISC_BIN/xcodebuild"
 
-  # P1: discovery picks Xcode_X.app whose (compiler, SDK) forms an admitted pair and exports DEVELOPER_DIR.
   P1_APPS="$TMP/p1-apps"
   mkdir -p "$P1_APPS"
   make_fake_xcode "$P1_APPS" "Xcode_16.app" "32023.864" "27.2"
@@ -837,7 +836,6 @@ SH
     fail "P1 discovery picks admitted pair" "rc=$p1_rc out=$p1_out exp=$p1_exp env=$(cat "$P1_GH_ENV") err=$(cat "$TMP/p1.err" 2>/dev/null)"
   fi
 
-  # P2: discovery refuses unadmitted compiler AND admitted compiler on unadmitted SDK, listing BOTH found pairs.
   P2_APPS="$TMP/p2-apps"
   mkdir -p "$P2_APPS"
   make_fake_xcode "$P2_APPS" "Xcode_BadComp.app" "32023.864" "27.2"
@@ -854,41 +852,79 @@ SH
     fail "P2 discovery refuses unadmitted pairs and lists all found" "rc=$p2_rc sentinel=$(test -e "$XB_SENTINEL" && echo yes || echo no) out=$p2_out"
   fi
 
-  # P3: discovery order + symlink dedupe + --verify-only parity (bytewise-first real path wins).
+  P2B_APPS="$TMP/p2b-apps"
+  mkdir -p "$P2B_APPS/Xcode_AbsentBadSdk.app/Contents/Developer"
+  printf '26.0\n' > "$P2B_APPS/Xcode_AbsentBadSdk.app/Contents/Developer/mock_sdk_ver"
+  FX_P2B="$(make_pins_fixture p2b-disc)"
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
+    "$HOST_KEY" "$P2B_APPS" > "$FX_P2B/pins.tsv"
+  rm -f "$XB_SENTINEL"
+  p2b_rc=0
+  p2b_out="$(env -u DEVELOPER_DIR CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P2B/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || p2b_rc=$?
+  if [ "$p2b_rc" -eq 1 ] && grep -Fq "absent@26.0" <<< "$p2b_out" && [ ! -e "$XB_SENTINEL" ]; then
+    pass "P2b absent Metal toolchain on unadmitted SDK 26.0 is refused without calling xcodebuild"
+  else
+    fail "P2b absent toolchain on unadmitted SDK must not download" "rc=$p2b_rc sentinel=$(test -e "$XB_SENTINEL" && echo yes || echo no) out=$p2b_out"
+  fi
+
+  P2C_APPS="$TMP/p2c-apps"
+  mkdir -p "$P2C_APPS"
+  make_fake_xcode "$P2C_APPS" "Xcode_BrokenSib.app" "32023.921" "27.2"
+  rm -f "$P2C_APPS/Xcode_BrokenSib.app/Contents/Developer/mock-tools/metal-objcopy"
+  FX_P2C="$(make_pins_fixture p2c-disc)"
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
+    "$HOST_KEY" "$P2C_APPS" > "$FX_P2C/pins.tsv"
+  p2c_rc=0
+  p2c_out="$(DEVELOPER_DIR="$P2_APPS/Xcode_BadSdk.app/Contents/Developer" CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P2C/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || p2c_rc=$?
+  if [ "$p2c_rc" -eq 1 ] && grep -Fq "missing required sibling metal-objcopy" <<< "$p2c_out" \
+     && grep -Fq "exported DEVELOPER_DIR" <<< "$p2c_out" && grep -Fq "32023.921@26.0" <<< "$p2c_out"; then
+    pass "P2c refusal preserves sibling failure reason and lists rejected exported DEVELOPER_DIR"
+  else
+    fail "P2c refusal diagnostics" "rc=$p2c_rc out=$p2c_out"
+  fi
+
   P3_APPS="$TMP/p3-apps"
   mkdir -p "$P3_APPS"
-  make_fake_xcode "$P3_APPS" "Xcode_B.app" "32023.921" "27.2"
-  make_fake_xcode "$P3_APPS" "Xcode_Z.app" "32023.922" "27.2"
-  # Symlink named Xcode_A.app points to Xcode_Z.app: realpath is Xcode_Z.app, so Xcode_B.app must win bytewise.
-  ln -s "$P3_APPS/Xcode_Z.app" "$P3_APPS/Xcode_A.app"
-  P3_B_REAL="$(cd "$P3_APPS/Xcode_B.app/Contents/Developer" && pwd -P)"
+  make_fake_xcode "$P3_APPS" "Xcode-beta.app" "32023.921" "27.2"
+  make_fake_xcode "$P3_APPS" "Xcode_27.2.app" "32023.922" "27.2"
+  ln -s "$P3_APPS/Xcode_27.2.app" "$P3_APPS/Xcode-a.app"
+  P3_WIN_REAL="$(cd "$P3_APPS/Xcode-beta.app/Contents/Developer" && pwd -P)"
   FX_P3="$(make_pins_fixture p3-disc)"
   printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
     "$HOST_KEY" "$P3_APPS" > "$FX_P3/pins.tsv"
   P3_GH_ENV="$TMP/p3-gh-env"
+  P3_VO_GH_ENV="$TMP/p3-vo-gh-env"
   : > "$P3_GH_ENV"
-  p3_v_out="$(env -u DEVELOPER_DIR CI=true GITHUB_ENV="$P3_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify metal-toolchain 2>"$TMP/p3v.err")" || true
-  p3_vo_out="$(env -u DEVELOPER_DIR CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3vo.err")" || true
+  : > "$P3_VO_GH_ENV"
+  p3_v_out="$(env -u DEVELOPER_DIR LC_ALL=en_US.UTF-8 CI=true GITHUB_ENV="$P3_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify metal-toolchain 2>"$TMP/p3v.err")" || true
+  p3_vo_out="$(env -u DEVELOPER_DIR LC_ALL=en_US.UTF-8 CI=true GITHUB_ENV="$P3_VO_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3vo.err")" || true
   p3_v_f6="$(printf '%s' "$p3_v_out" | awk -F'\t' '{print $6}')"
   p3_vo_f6="$(printf '%s' "$p3_vo_out" | awk -F'\t' '{print $6}')"
-  if [ "$p3_v_f6" = "$P3_B_REAL" ] && [ "$p3_vo_f6" = "$p3_v_f6" ] && [ "$p3_vo_out" = "$p3_v_out" ] && grep -Fqx "DEVELOPER_DIR=$P3_B_REAL" "$P3_GH_ENV"; then
-    pass "P3 discovery deduplicates symlinks, picks bytewise-first real path, and --verify-only matches --verify 6th field"
+  if [ "$p3_v_f6" = "$P3_WIN_REAL" ] && [ "$p3_vo_f6" = "$p3_v_f6" ] && [ "$p3_vo_out" = "$p3_v_out" ] \
+     && grep -Fqx "DEVELOPER_DIR=$P3_WIN_REAL" "$P3_GH_ENV" && [ ! -s "$P3_VO_GH_ENV" ]; then
+    pass "P3 discovery deduplicates symlinks, sorts bytewise under LC_ALL=C, and --verify-only matches --verify without writing GITHUB_ENV"
   else
-    fail "P3 discovery order and --verify-only parity" "v_f6=$p3_v_f6 vo_f6=$p3_vo_f6 want=$P3_B_REAL v_err=$(cat "$TMP/p3v.err" 2>/dev/null) vo_err=$(cat "$TMP/p3vo.err" 2>/dev/null)"
+    fail "P3 discovery order and --verify-only parity" "v_f6=$p3_v_f6 vo_f6=$p3_vo_f6 want=$P3_WIN_REAL vo_env=$(cat "$P3_VO_GH_ENV") v_err=$(cat "$TMP/p3v.err" 2>/dev/null) vo_err=$(cat "$TMP/p3vo.err" 2>/dev/null)"
   fi
 
-  # P3d: CI=true --verify-only keeps an already-exported admitted DEVELOPER_DIR (e.g. Xcode_Z.app),
-  # and falls back to discovery when DEVELOPER_DIR is unadmitted.
-  P3_Z_REAL="$(cd "$P3_APPS/Xcode_Z.app/Contents/Developer" && pwd -P)"
-  p3d_keep_out="$(DEVELOPER_DIR="$P3_Z_REAL" CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3dk.err")" || true
+  # P3d (S3c): CI=true --verify-only keeps admitted DEVELOPER_DIR (Xcode_27.2.app) without writing GITHUB_ENV,
+  # and falls back to discovery when DEVELOPER_DIR has unadmitted compiler OR unadmitted SDK.
+  P3_ALT_REAL="$(cd "$P3_APPS/Xcode_27.2.app/Contents/Developer" && pwd -P)"
+  P3D_VO_GH_ENV="$TMP/p3d-vo-gh-env"
+  : > "$P3D_VO_GH_ENV"
+  p3d_keep_out="$(DEVELOPER_DIR="$P3_ALT_REAL" CI=true GITHUB_ENV="$P3D_VO_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3dk.err")" || true
   p3d_keep_f6="$(printf '%s' "$p3d_keep_out" | awk -F'\t' '{print $6}')"
-  p3d_bad_dev="$P2_APPS/Xcode_BadComp.app/Contents/Developer"
-  p3d_fall_out="$(DEVELOPER_DIR="$p3d_bad_dev" CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3df.err")" || true
+  p3d_bad_comp="$P2_APPS/Xcode_BadComp.app/Contents/Developer"
+  p3d_fall_out="$(DEVELOPER_DIR="$p3d_bad_comp" CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3df.err")" || true
   p3d_fall_f6="$(printf '%s' "$p3d_fall_out" | awk -F'\t' '{print $6}')"
-  if [ "$p3d_keep_f6" = "$P3_Z_REAL" ] && [ "$p3d_fall_f6" = "$P3_B_REAL" ]; then
-    pass "P3d CI=true --verify-only keeps admitted DEVELOPER_DIR and runs discovery when DEVELOPER_DIR is unadmitted"
+  p3d_bad_sdk="$P2_APPS/Xcode_BadSdk.app/Contents/Developer"
+  p3d_sdk_out="$(DEVELOPER_DIR="$p3d_bad_sdk" CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3ds.err")" || true
+  p3d_sdk_f6="$(printf '%s' "$p3d_sdk_out" | awk -F'\t' '{print $6}')"
+  if [ "$p3d_keep_f6" = "$P3_ALT_REAL" ] && [ ! -s "$P3D_VO_GH_ENV" ] && [ "$p3d_fall_f6" = "$P3_WIN_REAL" ] && [ "$p3d_sdk_f6" = "$P3_WIN_REAL" ] \
+     && grep -Fq "ignoring exported DEVELOPER_DIR" "$TMP/p3ds.err"; then
+    pass "P3d CI=true --verify-only keeps admitted DEVELOPER_DIR without writing GITHUB_ENV and discovers when compiler or SDK is unadmitted"
   else
-    fail "P3d CI=true --verify-only DEVELOPER_DIR reuse" "keep=$p3d_keep_f6 (want $P3_Z_REAL) fall=$p3d_fall_f6 (want $P3_B_REAL)"
+    fail "P3d CI=true --verify-only DEVELOPER_DIR reuse" "keep=$p3d_keep_f6 (want $P3_ALT_REAL) vo_env=$(cat "$P3D_VO_GH_ENV") fall=$p3d_fall_f6 sdk=$p3d_sdk_f6 (want $P3_WIN_REAL) err=$(cat "$TMP/p3ds.err" 2>/dev/null)"
   fi
 
   # Present discovered Xcode with absent toolchain (rc 3) downloads MetalToolchain (stderr only), exports DEVELOPER_DIR to GITHUB_ENV, and prints 6-field TSV.

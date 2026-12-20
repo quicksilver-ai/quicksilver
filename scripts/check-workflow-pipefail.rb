@@ -63,23 +63,77 @@ def static_job_host(runs_on, pins)
   nil
 end
 
+# Enforce fail-closed lane syntax matching darkbloom-route.yml and macOS runner-label
+# admission (runner-label rows in pins.tsv are scoped to macOS runners; Linux lanes
+# are syntax-checked here and not subject to macOS runner-label admission).
 def check_darkbloom_route_lanes(file, key_path, job, pins, errs)
   return unless job["uses"] == "#{LOCAL_WORKFLOW_PREFIX}darkbloom-route.yml"
   with_map = job["with"]
-  return unless with_map.is_a?(Hash)
+  unless with_map.is_a?(Hash)
+    errs << "#{file}: #{key_path}.with: darkbloom-route.yml caller must provide a mapping with lanes"
+    return
+  end
   lanes = with_map["lanes"]
-  return unless lanes.is_a?(String)
+  unless lanes.is_a?(String) && !lanes.strip.empty?
+    errs << "#{file}: #{key_path}.with.lanes: must be a non-empty string"
+    return
+  end
+  if lanes.include?("${{")
+    errs << "#{file}: #{key_path}.with.lanes: expressions (${{ ... }}) are forbidden in darkbloom-route lanes"
+    return
+  end
   admitted = admitted_macos_runner_labels(pins)
-  lanes.each_line do |raw_line|
+  seen_lanes = {}
+  lane_count = 0
+  lanes.each_line.with_index(1) do |raw_line, line_no|
     line = raw_line.strip
-    next if line.empty? || line.start_with?("#")
-    parts = line.split(/\s+/)
-    lane = parts[0]
-    profile = parts[1]
-    fallback = parts[2]
-    next unless profile && profile.start_with?("macos_")
-    next if fallback && admitted.include?(fallback)
-    errs << "#{file}: #{key_path}.with.lanes[#{lane}]: fallback label #{fallback.inspect} is not an admitted macOS runner-label in scripts/ci/pins.tsv (admitted: #{admitted.join(', ')})"
+    next if line.empty?
+    parts = line.split(/[ \t]+/)
+    if parts.length < 3 || parts.length > 6
+      errs << "#{file}: #{key_path}.with.lanes[line #{line_no}]: expected 3 to 6 fields (got #{parts.length}: #{line.inspect})"
+      next
+    end
+    lane, profile, fallback, count, placement, shape = parts
+    unless lane.match?(/\A[a-z0-9][a-z0-9-]{0,62}\z/)
+      errs << "#{file}: #{key_path}.with.lanes[line #{line_no}]: invalid lane name #{lane.inspect}"
+      next
+    end
+    if seen_lanes[lane]
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: duplicate lane name"
+      next
+    end
+    seen_lanes[lane] = true
+    lane_count += 1
+    if lane_count > 32
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: more than 32 lanes configured"
+      next
+    end
+    unless profile == "macos_arm64" || profile == "linux_arm64"
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: unknown profile #{profile.inspect} (expected macos_arm64 or linux_arm64)"
+      next
+    end
+    unless fallback.match?(/\A[A-Za-z0-9._-]+\z/)
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: invalid fallback label #{fallback.inspect}"
+      next
+    end
+    if count && !count.match?(/\A([0-9]|1[0-6])\z/)
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: invalid count #{count.inspect} (expected 0 to 16)"
+      next
+    end
+    if placement && !(placement == "balanced" || placement == "cheapest")
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: invalid placement #{placement.inspect} (expected balanced or cheapest)"
+      next
+    end
+    if shape
+      m = shape.match(/\A([1-9][0-9]{0,2})x([1-9][0-9]{0,3})\z/)
+      unless m && m[1].to_i <= 256 && m[2].to_i <= 1024
+        errs << "#{file}: #{key_path}.with.lanes[#{lane}]: invalid shape #{shape.inspect}"
+        next
+      end
+    end
+    if profile == "macos_arm64" && !admitted.include?(fallback)
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: fallback label #{fallback.inspect} is not an admitted macOS runner-label in scripts/ci/pins.tsv (admitted: #{admitted.join(', ')})"
+    end
   end
 end
 
