@@ -1,5 +1,6 @@
-//! Stock MLX's dtype promotion. The table is dtype_rules.tsv, generated from the parity oracle by
-//! scripts/abi/dtype-rules.py; mlx_compat decides promoted dtypes only through this file.
+//! Stock MLX's dtype promotion. The table is the promote section of dtype_rules.tsv, generated from
+//! the parity oracle by scripts/abi/dtype-rules.py; mlx_compat decides promoted dtypes only through
+//! this file.
 const std = @import("std");
 const ext = @import("../ext/root.zig");
 const mlx = @import("mlx.zig");
@@ -22,8 +23,10 @@ fn parse(comptime text: []const u8) [count][count]mlx_dtype {
     var seen_header = false;
     while (lines.next()) |line| {
         if (line[0] == '#') continue;
+        if (row == count) break; // the sections after promote are for the Python binding
         var cells = std.mem.splitScalar(u8, line, '\t');
         const head = cells.next().?;
+        if (!seen_header and !std.mem.eql(u8, head, "promote")) @compileError("dtype_rules.tsv: the first section must be promote");
         var col: usize = 0;
         while (cells.next()) |cell| : (col += 1) {
             if (col == count) @compileError("dtype_rules.tsv: too many columns");
