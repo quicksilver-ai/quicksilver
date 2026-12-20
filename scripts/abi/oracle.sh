@@ -68,7 +68,11 @@ commit=$(sed -n 's/^commit //p' <<<"$plan")
 mkdir -p "$stage/lib" "$stage/wheel"
 stage=$(cd "$stage" && pwd -P)
 wheel_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 mlx-metal)
-bash scripts/ci/fetch-pinned.sh mlx-metal "$stage/mlx_metal.whl"
+if [ -n "${CI:-}" ]; then
+  bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$stage/mlx_metal.whl"
+else
+  bash scripts/ci/fetch-pinned.sh mlx-metal "$stage/mlx_metal.whl"
+fi
 python3 -I -m zipfile -e "$stage/mlx_metal.whl" "$stage/wheel"
 for f in libmlx.dylib libjaccl.dylib mlx.metallib; do
   cp "$stage/wheel/mlx/lib/$f" "$stage/lib/$f"

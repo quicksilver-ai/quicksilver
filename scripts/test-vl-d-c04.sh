@@ -237,9 +237,27 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       - run: echo ok
 YAML
 expect_pass "C04p job-level reusable workflow and allowlisted actions pass" "$TMP/good-reusable"
+
+mkdir -p "$TMP/bad-cache-tag/workflows"
+cat > "$TMP/bad-cache-tag/workflows/w.yml" <<'YAML'
+name: BadCacheTag
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/cache@v6
+      - run: echo ok
+YAML
+expect_fail_msg "C04p2 unpinned actions/cache@v6 tag rejected" "$TMP/bad-cache-tag" \
+  "$TMP/bad-cache-tag/workflows/w.yml: jobs.build.steps[index 0].uses: not an allowlisted uses"
 
 mkdir -p "$TMP/t-expr-defaults/workflows"
 cat > "$TMP/t-expr-defaults/workflows/w.yml" <<'YAML'
