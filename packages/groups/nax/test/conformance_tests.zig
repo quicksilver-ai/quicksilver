@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Headless conformance tests for `quickgroup-nax`:
+//! - Every declared static NAX entry exists uniquely in its single-owner Metal 4.0 unit.
+//! - Shared GEMM primitives and split-K/fused templates define their expected implementation symbols.
+//! - Host modules (`qs.ops`, `qs.mlx_nax_gemm`) point directly at the single-owner `quickgroup-nax` bytes.
+//! - `backends.tsv` declares every moved unit as Metal-only `.precise`.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const kg_nax = @import("quickgroup_nax");
+
+fn hasKernelDef(msl: []const u8, entry: []const u8, buf: []u8) !bool {
+    const sig = try std.fmt.bufPrint(buf, "kernel void {s}(", .{entry});
+    if (std.mem.indexOf(u8, msl, sig) != null) return true;
+    const inst = try std.fmt.bufPrint(buf, "QS_INSTANTIATE_KERNEL(\"{s}\",", .{entry});
+    return std.mem.indexOf(u8, msl, inst) != null;
+}
+
+test "quickgroup-nax: Slice 1 units, manifests, templates, and host bindings are single-owner" {
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.PACKAGE_MANIFEST, "name: quickgroup-nax") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_nax_ops.metal\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm.metal\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm_thin.metal\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm_splitk.metal\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm_fused.metal\tmetal\tprecise") != null);
+
+    // Host modules embed the exact single-owner bytes from quickgroup-nax.
+    try std.testing.expectEqualStrings(kg_nax.NAX_OPS_MSL, qs.ops.NAX_OPS_MSL);
+    try std.testing.expectEqualStrings(kg_nax.GEMM_COMMON_MSL, qs.mlx_nax_gemm.SOURCE);
+    try std.testing.expectEqualStrings(kg_nax.GEMM_THIN_MSL, qs.mlx_nax_gemm.THIN_SOURCE);
+
+    // Template files contain their shared primitives and entry templates.
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_MSL, "#define QS_INSTANTIATE_KERNEL") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_SPLITK_MSL, "qs_mlx_gemm_splitk_nax_impl") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_FUSED_MSL, "qs_mlx_gemm_fused_nax_impl") != null);
+
+    const Unit = struct {
+        msl: []const u8,
+        entries: []const [:0]const u8,
+    };
+    const units = [_]Unit{
+        .{ .msl = kg_nax.NAX_OPS_MSL, .entries = &kg_nax.NAX_OPS_ENTRIES },
+        .{ .msl = kg_nax.GEMM_THIN_MSL, .entries = &kg_nax.GEMM_THIN_ENTRIES },
+    };
+
+    var seen = std.StringHashMap(void).init(std.testing.allocator);
+    defer seen.deinit();
+    var buf: [160]u8 = undefined;
+    for (units) |u| {
+        for (u.entries) |entry| {
+            const gop = try seen.getOrPut(entry);
+            try std.testing.expect(!gop.found_existing);
+            try std.testing.expect(try hasKernelDef(u.msl, entry, &buf));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 14), seen.count());
+}
