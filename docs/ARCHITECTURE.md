@@ -159,7 +159,7 @@ This command builds `zig-out/lib/libquicksilver.dylib` on macOS or `zig-out/lib/
 
 ### Exported Symbols
 
-1. **Always-Exported Quicksilver C ABI (28 symbols: 25 `qs_*` + 3 `qs_mlx_*`, `include/quicksilver.h`):**
+1. **Always-Exported Quicksilver C ABI (`include/quicksilver.h`, owned by `exported_symbols` and `mlx_helper_symbols` in `src/mlx_compat/c_abi.zig`, audited by `ext-cabi-audit` and `src/abi_facts_tests.zig`):**
    - Version metadata: `qs_abi_version`, `qs_version_string` (`QUICKSILVER_ABI_VERSION = 2`).
    - Backend loader (`include/quicksilver_backend.h`): `qs_backend_load`, `qs_backend_discover`, `qs_backend_is_loaded`, `qs_backend_name`.
    - Runtime and extensions (`include/quicksilver_ext.h`): `qs_ext_init_backend`, `qs_ext_shutdown` (closes the global registry first and shuts down the active backend only on success; returns 0, or -1 while readers are live leaving the runtime untouched, or if already closed), `qs_ext_last_error`, `qs_ext_set_math_order`, `qs_ext_get_math_order`, `qs_ext_arena_*`, `qs_ext_graph_*`, `qs_ext_register_op`, `qs_ext_freeze`, `qs_ext_has_op`, `qs_ext_invoke_op`, `qs_ext_list_ops` (returns 0/-1 and copies names into a caller buffer), `qs_ext_op_count`. Ops cannot be unregistered, overridden, or unloaded; dynamic `qs_plugin_init` plugin loading is removed; only `Registry.shutdown` / `qs_ext_shutdown` tears down registry contents (leaving both heap and global registries permanently `Closed`) and infallible `Registry.deinit` frees a heap registry struct after threads join.
@@ -167,12 +167,12 @@ This command builds `zig-out/lib/libquicksilver.dylib` on macOS or `zig-out/lib/
 
 2. **Partial `mlx-c` C ABI (`-Dexport-mlx-abi=true`):**
    - The flag defaults to `false` so plugins loaded into a `libmlxc` host avoid duplicate symbol collisions.
-   - When `true`, `src/mlx_compat/c_abi.zig` exports **257 `mlx_*` C symbols**:
+   - When `true`, `src/mlx_compat/c_abi.zig` exports the `mlx_*` C ABI set owned by `src/mlx_compat/exports.zig` plus the local extensions (`mlx_slice_update_inplace`, `mlx_empty`), enforced by `scripts/check-mlx-abi.sh`:
      - Streams and sync: `mlx_default_gpu_stream_new`, `mlx_stream_free`, `mlx_synchronize`, `mlx_eval`, `mlx_array_eval`.
      - Arrays and metadata: `mlx_array_new`, `mlx_array_free`, `mlx_array_set`, `mlx_array_new_data`, `mlx_array_new_float`, `mlx_array_new_data_managed_payload`, `mlx_array_dtype`, `mlx_array_ndim`, `mlx_array_size`, `mlx_array_itemsize`, `mlx_array_nbytes`, `mlx_array_shape`, `mlx_array_strides`, `mlx_array_data_*`.
      - Vectors: `mlx_vector_array_*`, `mlx_vector_string_*`.
      - Core ops: `mlx_reshape`, `mlx_slice_update_inplace`, `mlx_take_axis`, `mlx_fast_rms_norm`, `mlx_matmul`, `mlx_quantized_matmul`, `mlx_add`, `mlx_multiply`, `mlx_zeros`, `mlx_astype`, `mlx_sigmoid`.
-     - Custom Metal kernels: all 12 `mlx_fast_metal_kernel_*` configuration and apply functions.
+     - Custom Metal kernels: the `mlx_fast_metal_kernel_*` configuration and apply functions.
 
 3. **Zig Source-Level Drop-In (`quicksilver.mlx`, `src/mlx_compat/mlx.zig`):**
    - Provides MLX-style operations for Zig consumers. The SDK and C signature variants are distinct.
