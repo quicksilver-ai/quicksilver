@@ -250,7 +250,7 @@ pub fn applyDeclareFlags(
     }
     for (flags.overrides) |kv_raw| {
         if (std.mem.indexOfScalar(u8, kv_raw, '=') == null) {
-            if (bad_flag_out) |out| out.* = "--override";
+            if (bad_flag_out) |out| out.* = kv_raw;
             return error.InvalidOverride;
         }
     }

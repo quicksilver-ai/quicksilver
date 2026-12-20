@@ -289,7 +289,8 @@ test "quickdevice.probe: Linux /proc + AMD KFD RDNA4 parsers, catalog lookup, an
     defer host.deinit(alloc);
     try testing.expectEqual(@as(u32, 1), host.schema_version);
     try testing.expect(host.hasEndpoint("cpu"));
-    try testing.expect(host.device_id.len > 0);
+    try host.checkPresence();
+    try testing.expectEqual(host.present(.device_id), host.device_id.len > 0);
 }
 
 test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback chain selection" {

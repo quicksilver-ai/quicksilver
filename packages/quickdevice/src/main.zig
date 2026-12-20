@@ -508,12 +508,11 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
             std.process.exit(1);
         },
         error.InvalidOverride => {
-            std.debug.print("quickdevice declare: --override expects KEY=VALUE\n", .{});
+            std.debug.print("quickdevice declare: --override expects KEY=VALUE, got '{s}'\n", .{bad_flag});
             std.process.exit(1);
         },
         else => return err,
     };
-    try prof.checkPresence();
 
     var diag: qd.ProfileDiagnostic = .{};
     qd.validateCompleteProfile(&prof, &diag) catch |err| {
