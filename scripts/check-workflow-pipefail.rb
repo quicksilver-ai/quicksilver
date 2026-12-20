@@ -48,11 +48,39 @@ def list_pins(pins_path, errs)
   pins
 end
 
-def static_job_host(runs_on)
+def admitted_macos_runner_labels(pins)
+  pins.select { |_, rows| rows.any? { |h, k| h == "Darwin-arm64" && k == "runner-label" } }.keys.sort
+end
+
+def static_job_host(runs_on, pins)
   return nil unless runs_on.is_a?(String)
+  if pins.key?(runs_on)
+    hosts = pins[runs_on].select { |_, k| k == "runner-label" }.map(&:first).uniq
+    return hosts[0] if hosts.length == 1
+  end
   return "Linux-x86_64" if runs_on.start_with?("ubuntu-")
   return "Darwin-arm64" if runs_on.start_with?("macos-")
   nil
+end
+
+def check_darkbloom_route_lanes(file, key_path, job, pins, errs)
+  return unless job["uses"] == "#{LOCAL_WORKFLOW_PREFIX}darkbloom-route.yml"
+  with_map = job["with"]
+  return unless with_map.is_a?(Hash)
+  lanes = with_map["lanes"]
+  return unless lanes.is_a?(String)
+  admitted = admitted_macos_runner_labels(pins)
+  lanes.each_line do |raw_line|
+    line = raw_line.strip
+    next if line.empty? || line.start_with?("#")
+    parts = line.split(/\s+/)
+    lane = parts[0]
+    profile = parts[1]
+    fallback = parts[2]
+    next unless profile && profile.start_with?("macos_")
+    next if fallback && admitted.include?(fallback)
+    errs << "#{file}: #{key_path}.with.lanes[#{lane}]: fallback label #{fallback.inspect} is not an admitted macOS runner-label in scripts/ci/pins.tsv (admitted: #{admitted.join(', ')})"
+  end
 end
 
 def check_env_map(file, key_path, env_obj, errs)
@@ -299,9 +327,10 @@ def check_workflow(file, doc, names, pins, errs)
     end
     check_env_map(file, jp, job["env"], errs) if job.key?("env")
     job_run = job.key?("defaults") ? run_mapping(file, "#{jp}.defaults", job["defaults"], errs) : nil
-    job_host = static_job_host(job["runs-on"])
+    job_host = static_job_host(job["runs-on"], pins)
     if job.key?("uses")
       check_uses(file, jp, job["uses"], :job, names, errs)
+      check_darkbloom_route_lanes(file, jp, job, pins, errs)
     end
     if job.key?("steps")
       steps = job["steps"]

@@ -67,7 +67,7 @@ jobs:
     with:
       require-darkbloom: true
       lanes: |
-        aot-metal-msl macos_arm64 macos-15
+        aot-metal-msl macos_arm64 xcode-27
 
   aot-metal-msl:
     needs: route

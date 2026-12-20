@@ -1068,5 +1068,50 @@ else
   fail "C04h new snippet on 100-line stdout" "failed or wrong line count"
 fi
 
+# P5: Darkbloom route lanes with an unadmitted macOS fallback label (e.g. macos-15) must be refused;
+# an admitted runner-label (xcode-27) passes.
+mkdir -p "$TMP/p5-unadmitted/workflows"
+cat > "$TMP/p5-unadmitted/workflows/darkbloom-route.yml" <<'YAML'
+name: Route
+on:
+  workflow_call:
+    inputs:
+      lanes:
+        type: string
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
+YAML
+cat > "$TMP/p5-unadmitted/workflows/w.yml" <<'YAML'
+name: UnadmittedFallback
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  route:
+    uses: ./.github/workflows/darkbloom-route.yml
+    with:
+      lanes: |
+        build-and-test-macos macos_arm64 macos-15
+  build:
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)['build-and-test-macos'] }}
+    steps:
+      - run: echo ok
+YAML
+expect_fail_msg "P5a unadmitted macOS fallback label macos-15 refused by workflow checker" "$TMP/p5-unadmitted" \
+  "$TMP/p5-unadmitted/workflows/w.yml: jobs.route.with.lanes[build-and-test-macos]: fallback label \"macos-15\" is not an admitted macOS runner-label"
+
+mkdir -p "$TMP/p5-admitted/workflows"
+cp "$TMP/p5-unadmitted/workflows/darkbloom-route.yml" "$TMP/p5-admitted/workflows/darkbloom-route.yml"
+sed 's/macos-15/xcode-27/' "$TMP/p5-unadmitted/workflows/w.yml" > "$TMP/p5-admitted/workflows/w.yml"
+expect_pass "P5b admitted macOS fallback label xcode-27 passes workflow checker" "$TMP/p5-admitted"
+
 echo "VL-D C04 checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

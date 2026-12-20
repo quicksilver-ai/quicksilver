@@ -70,7 +70,7 @@ if [ ! -f "$pins_file" ] || [ ! -r "$pins_file" ]; then
   exit 2
 fi
 
-validate_metal_version_list() {
+validate_metal_pair_list() {
   local raw="$1" seen="," item rest="$1"
   if [ -z "$raw" ] || [[ "$raw" == ,* ]] || [[ "$raw" == *, ]] || [[ "$raw" == *,,* ]]; then
     return 1
@@ -83,7 +83,7 @@ validate_metal_version_list() {
       item="$rest"
       rest=""
     fi
-    if [[ ! "$item" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    if [[ ! "$item" =~ ^[0-9]+\.[0-9]+@[0-9]+\.[0-9]+$ ]]; then
       return 1
     fi
     case "$seen" in
@@ -195,12 +195,12 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
       fi
       ;;
     xcode-metal-toolchain)
-      if [[ "$c4" != /* ]] || [ "$c4" = "/" ] || [[ "$c4" == *#* ]]; then
-        echo "fetch-pinned: ${pins_file}:${line_no}: xcode-metal-toolchain source must be a plain absolute developer dir (got: '$c4')" >&2
+      if [[ "$c4" != /* ]] || [ "$c4" = "/" ] || [[ "$c4" == *#* ]] || [[ "$c4" == *.app ]] || [[ "$c4" == *.app/* ]]; then
+        echo "fetch-pinned: ${pins_file}:${line_no}: xcode-metal-toolchain source must be a plain absolute search dir (got: '$c4')" >&2
         exit 2
       fi
-      if ! validate_metal_version_list "$c5"; then
-        echo "fetch-pinned: ${pins_file}:${line_no}: xcode-metal-toolchain pin must be unique comma-separated exact N.M versions (got: '$c5')" >&2
+      if ! validate_metal_pair_list "$c5"; then
+        echo "fetch-pinned: ${pins_file}:${line_no}: xcode-metal-toolchain pin must be unique comma-separated exact N.M@S.T pairs (got: '$c5')" >&2
         exit 2
       fi
       ;;
@@ -211,6 +211,16 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
       fi
       if ! validate_probe_rejects_list "$c5"; then
         echo "fetch-pinned: ${pins_file}:${line_no}: metal-probe-rejects pin must be unique comma-separated rc:class entries (got: '$c5')" >&2
+        exit 2
+      fi
+      ;;
+    runner-label)
+      if [ "$c4" != "$c1" ]; then
+        echo "fetch-pinned: ${pins_file}:${line_no}: runner-label source must equal name (got name='$c1', source='$c4')" >&2
+        exit 2
+      fi
+      if [[ ! "$c5" =~ ^[0-9]+:[A-Za-z0-9._/@-]+$ ]]; then
+        echo "fetch-pinned: ${pins_file}:${line_no}: runner-label pin must be <run-id>:<image-version> (got: '$c5')" >&2
         exit 2
       fi
       ;;
@@ -430,10 +440,18 @@ verify_metal_toolchain() {
     return 1
   fi
 
+  local sdk_ver=""
+  sdk_ver="$("$xcrun_bin" -sdk macosx --show-sdk-version 2>/dev/null | tr -d '\r' || true)"
+  if [[ ! "$sdk_ver" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    echo "fetch-pinned: cannot resolve macOS SDK version via ${xcrun_bin} -sdk macosx --show-sdk-version (got '${sdk_ver}')" >&2
+    return 1
+  fi
+
+  local pair="${metal_ver}@${sdk_ver}"
   case ",${admitted}," in
-    *",${metal_ver},"*) ;;
+    *",${pair},"*) ;;
     *)
-      echo "fetch-pinned: Metal compiler version '${metal_ver}' (${metal_bin}) is not in admitted pins.tsv list (${admitted})" >&2
+      echo "fetch-pinned: Metal toolchain pair '${pair}' (${metal_bin}) is not in admitted pins.tsv list (${admitted})" >&2
       return 1
       ;;
   esac
@@ -522,36 +540,148 @@ verify_metal_toolchain() {
   return 0
 }
 
-# Single owner of Metal toolchain developer-dir selection and CI setup.
-# In CI: DEVELOPER_DIR is only the pinned source_val from pins.tsv (must exist, else rc 1);
-# downloads MetalToolchain only on rc 3 (absent) and exports DEVELOPER_DIR to GITHUB_ENV
-# only after verification succeeds. Outside CI: verifies the active toolchain as-is.
-run_metal_toolchain_verify() {
-  local pinned_dev_dir="$1" admitted="$2"
-  local v_rc=0 verify_out=""
-  if [ -n "${CI:-}" ]; then
-    if [ ! -d "$pinned_dev_dir" ]; then
-      echo "fetch-pinned: pinned Xcode developer dir missing in CI: '${pinned_dev_dir}' (Metal-compiling CI jobs must run on Darkbloom; refusing to fall back to default Xcode)" >&2
-      return 1
-    fi
-    export DEVELOPER_DIR="$pinned_dev_dir"
-    verify_out="$(verify_metal_toolchain "$admitted")" || v_rc=$?
-    if [ "$v_rc" -eq 3 ]; then
-      xcodebuild -downloadComponent MetalToolchain >&2
-      v_rc=0
-      verify_out="$(verify_metal_toolchain "$admitted")" || v_rc=$?
-    fi
-    if [ "$v_rc" -ne 0 ]; then
-      return "$v_rc"
-    fi
-    if [ -n "${GITHUB_ENV:-}" ]; then
-      printf 'DEVELOPER_DIR=%s\n' "$pinned_dev_dir" >> "$GITHUB_ENV"
-    fi
-    printf '%s\n' "$verify_out"
+# Enumerate candidate Xcode developer dirs under search_dir, canonicalize to real paths,
+# deduplicate symlinks, and sort bytewise (LC_ALL=C).
+list_xcode_candidates() {
+  local search_dir="${1%/}" d real_d
+  [ -d "$search_dir" ] || return 0
+  (
+    shopt -s nullglob
+    for d in "${search_dir}"/Xcode*.app/Contents/Developer; do
+      [ -d "$d" ] || continue
+      if real_d="$(cd "$d" 2>/dev/null && pwd -P)"; then
+        printf '%s\n' "$real_d"
+      fi
+    done
+  ) | LC_ALL=C sort -u
+}
+
+# Report a candidate developer dir's (compiler@sdk) pair for diagnostics and absent-SDK matching.
+probe_candidate_pair() {
+  local cand="$1" xcrun_bin="" sdk_ver="" metal_bin="" ver_out="" ver_rc=0 metal_ver=""
+  if [ -x "${cand}/usr/bin/xcrun" ]; then
+    xcrun_bin="${cand}/usr/bin/xcrun"
+  elif command -v xcrun >/dev/null 2>&1; then
+    xcrun_bin="$(command -v xcrun)"
+  else
+    printf 'absent@unknown'
     return 0
   fi
-  verify_metal_toolchain "$admitted"
-  return $?
+  sdk_ver="$(DEVELOPER_DIR="$cand" "$xcrun_bin" -sdk macosx --show-sdk-version 2>/dev/null | tr -d '\r' || true)"
+  if [[ ! "$sdk_ver" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    sdk_ver="unknown"
+  fi
+  if ! metal_bin="$(DEVELOPER_DIR="$cand" "$xcrun_bin" -sdk macosx --find metal 2>/dev/null)" || [ -z "$metal_bin" ] || [ ! -x "$metal_bin" ]; then
+    printf 'absent@%s' "$sdk_ver"
+    return 0
+  fi
+  ver_out="$(DEVELOPER_DIR="$cand" "$metal_bin" --version 2>&1)" || ver_rc=$?
+  if ! metal_ver="$(parse_metal_compiler_version "$ver_out")"; then
+    if [ "$ver_rc" -ne 0 ]; then
+      metal_ver="absent"
+    else
+      metal_ver="unknown"
+    fi
+  fi
+  printf '%s@%s' "$metal_ver" "$sdk_ver"
+}
+
+# Single owner of Metal toolchain developer-dir selection and CI setup (serves both --verify and --verify-only).
+# In CI: keeps an already-exported DEVELOPER_DIR if its (compiler@sdk) pair is admitted; otherwise
+# discovers candidate /Applications/Xcode*.app/Contents/Developer dirs sorted bytewise by real path,
+# picks the first satisfying an admitted pair, downloads MetalToolchain only when allow_download=1
+# and an admitted-SDK candidate is absent (rc 3), and exports DEVELOPER_DIR to GITHUB_ENV only when
+# export_env=1 after verification succeeds. Outside CI: verifies the active toolchain as-is.
+select_and_verify_metal_toolchain() {
+  local search_dir="$1" admitted="$2" allow_download="$3" export_env="$4"
+  local v_rc=0 verify_out=""
+  if [ -z "${CI:-}" ]; then
+    verify_metal_toolchain "$admitted"
+    return $?
+  fi
+
+  if [ -n "${DEVELOPER_DIR:-}" ] && [ -d "$DEVELOPER_DIR" ]; then
+    local current_dev=""
+    if current_dev="$(cd "$DEVELOPER_DIR" 2>/dev/null && pwd -P)"; then
+      v_rc=0
+      verify_out="$(DEVELOPER_DIR="$current_dev" verify_metal_toolchain "$admitted" 2>/dev/null)" || v_rc=$?
+      if [ "$v_rc" -eq 0 ]; then
+        if [ "$export_env" -eq 1 ] && [ -n "${GITHUB_ENV:-}" ]; then
+          printf 'DEVELOPER_DIR=%s\n' "$current_dev" >> "$GITHUB_ENV"
+        fi
+        printf '%s\n' "$verify_out"
+        return 0
+      fi
+    fi
+  fi
+
+  local candidates="" cand="" found_pairs="" first_absent_cand="" cand_pair="" cand_sdk=""
+  candidates="$(list_xcode_candidates "$search_dir")"
+  if [ -z "$candidates" ]; then
+    echo "fetch-pinned: no Xcode bundles found under '${search_dir}' for admitted (compiler@sdk) pairs (${admitted})" >&2
+    return 1
+  fi
+
+  while IFS= read -r cand; do
+    [ -n "$cand" ] || continue
+    v_rc=0
+    verify_out="$(DEVELOPER_DIR="$cand" verify_metal_toolchain "$admitted" 2>/dev/null)" || v_rc=$?
+    if [ "$v_rc" -eq 0 ]; then
+      if [ "$export_env" -eq 1 ] && [ -n "${GITHUB_ENV:-}" ]; then
+        printf 'DEVELOPER_DIR=%s\n' "$cand" >> "$GITHUB_ENV"
+      fi
+      printf '%s\n' "$verify_out"
+      return 0
+    fi
+    cand_pair="$(probe_candidate_pair "$cand")"
+    cand_sdk="${cand_pair#*@}"
+    if [ "$v_rc" -eq 3 ]; then
+      if [ -z "$first_absent_cand" ]; then
+        case ",${admitted}," in
+          *"@${cand_sdk},"*) first_absent_cand="$cand" ;;
+        esac
+      fi
+    else
+      case ",${admitted}," in
+        *",${cand_pair},"*) cand_pair="${cand_pair} (verification failed)" ;;
+      esac
+    fi
+    found_pairs="${found_pairs}  ${cand}: ${cand_pair}"$'\n'
+  done <<< "$candidates"
+
+  if [ "$allow_download" -eq 1 ] && [ -n "$first_absent_cand" ]; then
+    local xb_bin=""
+    if [ -x "${first_absent_cand}/usr/bin/xcodebuild" ]; then
+      xb_bin="${first_absent_cand}/usr/bin/xcodebuild"
+    elif command -v xcodebuild >/dev/null 2>&1; then
+      xb_bin="$(command -v xcodebuild)"
+    else
+      echo "fetch-pinned: xcodebuild not found to download MetalToolchain" >&2
+      return 1
+    fi
+    if ! DEVELOPER_DIR="$first_absent_cand" "$xb_bin" -downloadComponent MetalToolchain >&2; then
+      echo "fetch-pinned: xcodebuild -downloadComponent MetalToolchain failed for '${first_absent_cand}'" >&2
+      return 1
+    fi
+    v_rc=0
+    verify_out="$(DEVELOPER_DIR="$first_absent_cand" verify_metal_toolchain "$admitted")" || v_rc=$?
+    if [ "$v_rc" -eq 0 ]; then
+      if [ "$export_env" -eq 1 ] && [ -n "${GITHUB_ENV:-}" ]; then
+        printf 'DEVELOPER_DIR=%s\n' "$first_absent_cand" >> "$GITHUB_ENV"
+      fi
+      printf '%s\n' "$verify_out"
+      return 0
+    fi
+    return "$v_rc"
+  fi
+
+  if [ "$allow_download" -eq 0 ] && [ -n "$first_absent_cand" ]; then
+    printf 'fetch-pinned: Metal toolchain absent under '\''%s'\'' for admitted (compiler@sdk) pairs (%s); found:\n%s' "$search_dir" "$admitted" "$found_pairs" >&2
+    return 3
+  fi
+
+  printf 'fetch-pinned: no Xcode under '\''%s'\'' satisfies admitted (compiler@sdk) pairs (%s); found:\n%s' "$search_dir" "$admitted" "$found_pairs" >&2
+  return 1
 }
 
 if [ "$mode" = "verify" ] || [ "$mode" = "verify-only" ]; then
@@ -561,17 +691,10 @@ if [ "$mode" = "verify" ] || [ "$mode" = "verify-only" ]; then
   fi
   if [ "$mode" = "verify-only" ]; then
     # Never download or mutate GITHUB_ENV inside build steps (e.g. zig build / qs-aot).
-    if [ -n "${CI:-}" ]; then
-      if [ ! -d "$source_val" ]; then
-        echo "fetch-pinned: pinned Xcode developer dir missing in CI: '${source_val}' (Metal-compiling CI jobs must run on Darkbloom; refusing to fall back to default Xcode)" >&2
-        exit 1
-      fi
-      export DEVELOPER_DIR="$source_val"
-    fi
-    verify_metal_toolchain "$pin_val"
+    select_and_verify_metal_toolchain "$source_val" "$pin_val" 0 0
     exit $?
   fi
-  run_metal_toolchain_verify "$source_val" "$pin_val"
+  select_and_verify_metal_toolchain "$source_val" "$pin_val" 1 1
   exit $?
 fi
 
@@ -600,6 +723,11 @@ fi
 
 if [ "$kind" = "metal-probe-rejects" ]; then
   echo "fetch-pinned: metal-probe-rejects pin '${pin_name}' requires --probe-rejects" >&2
+  exit 2
+fi
+
+if [ "$kind" = "runner-label" ]; then
+  echo "fetch-pinned: runner-label pin '${pin_name}' is only queryable via --list" >&2
   exit 2
 fi
 

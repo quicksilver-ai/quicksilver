@@ -381,10 +381,14 @@ fi
 # K6: CI=1 without DEVELOPER_DIR resolves pinned SDK and passes -isysroot to compile.
 # ---------------------------------------------------------------------------
 k6_ci="$TMP/k6-ci"
-mkdir -p "$k6_ci/scripts/ci"
+k6_apps="$k6_ci/apps"
+mkdir -p "$k6_ci/scripts/ci" "$k6_apps/Xcode_Test.app/Contents"
+ln -s "$fake_dev" "$k6_apps/Xcode_Test.app/Contents/Developer"
+fake_dev_real="$(cd "$fake_dev" && pwd -P)"
 cp "$FETCH_PINNED" "$k6_ci/scripts/ci/fetch-pinned.sh"
 chmod 755 "$k6_ci/scripts/ci/fetch-pinned.sh"
-sed "s|/Applications/Xcode[^[:space:]]*Contents/Developer|$fake_dev|g" "$ROOT/scripts/ci/pins.tsv" > "$k6_ci/scripts/ci/pins.tsv"
+awk -F'\t' -v OFS='\t' -v d="$k6_apps" '$3 == "xcode-metal-toolchain" { $4 = d } { print }' \
+  "$ROOT/scripts/ci/pins.tsv" > "$k6_ci/scripts/ci/pins.tsv"
 cat > "$TMP/k6_sample.metal" <<'MSL'
 #include <metal_stdlib>
 using namespace metal;
@@ -399,10 +403,10 @@ env -u DEVELOPER_DIR -u QS_REQUIRE_METAL_AOT CI=1 \
   "$QS_AOT" "$k6_ci/work" "$k6_ci/scripts/ci/fetch-pinned.sh" "$TMP/k6_sample.metal" \
   >"$TMP/k6.out" 2>"$TMP/k6.err" || k6_rc=$?
 if [ "$k6_rc" -eq 0 ] \
-   && grep -Fq "developer_dir=$fake_dev" "$k6_ci/work/id.txt" \
+   && grep -Fq "developer_dir=$fake_dev_real" "$k6_ci/work/id.txt" \
    && grep -Fq "sdk_path=$fake_sdk" "$k6_ci/work/id.txt" \
    && grep -Fq -- "-isysroot $fake_sdk" "$state/compile_argv.log"; then
-  pass "K6 CI=1 without DEVELOPER_DIR resolves pinned SDK and passes -isysroot to compile"
+  pass "K6 CI=1 without DEVELOPER_DIR resolves discovered SDK and passes -isysroot to compile"
 else
   fail "K6 CI without DEVELOPER_DIR" "rc=$k6_rc err=$(cat "$TMP/k6.err") id=$(cat "$k6_ci/work/id.txt" 2>/dev/null)"
 fi
