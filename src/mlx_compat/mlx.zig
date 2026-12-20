@@ -4159,12 +4159,11 @@ pub fn maxRecommendedWorkingSet() usize {
     return std.math.cast(usize, ctx.dev.info.recommended_working_set_bytes) orelse std.math.maxInt(usize);
 }
 
-/// Epoch-aware async flush: commits each stream's open command buffer with ZERO host wait
-/// ONLY if at least one array in `vec` was written in that stream's currently open CB.
-pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
-    if (tls_session != null) return 0;
-    const rt = g_rt orelse return 0;
-    const vb: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return 0));
+/// The highest pending write epoch per stream over the arrays in `vec`, or null when no array in
+/// `vec` has a GPU write (empty arrays and host-only arrays have none). One owner for `mlx_eval` and
+/// `mlx_async_eval`, which differ only in whether the host waits.
+fn vecWriteEpochs(vec: mlx_vector_array) ?EpochVec {
+    const vb: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return null));
     var max_we: EpochVec = ZERO_EPOCHS;
     var any: bool = false;
     for (vb.items.items) |a| {
@@ -4179,37 +4178,31 @@ pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
             }
         }
     }
-    if (!any) return 0;
-    rt.flushEpochs(max_we) catch |e| {
+    return if (any) max_we else null;
+}
+
+/// Stock MLX `eval`: returns only after every array in `vec` is computed. It commits the command
+/// buffers that write those arrays, then blocks until their epochs succeeded, and returns -1 if one
+/// failed or was aborted. `mlx_async_eval` is the non-blocking form.
+pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
+    if (tls_session != null) return 0;
+    const rt = g_rt orelse return 0;
+    const eps = vecWriteEpochs(vec) orelse return 0;
+    rt.waitForEpochs(eps) catch |e| {
         recordError(@errorName(e));
         return -1;
     };
     return 0;
 }
 
-/// Epoch-aware async flush: commits ONLY the stream(s) whose open command buffer wrote an array
-/// in `vec` (e.g. flushing Stream 1 after `kickAttentionSplit2` without disturbing Stream 0's
-/// concurrent `attn`/`gdn` encoding, and preserving `draft_overlap.dispatch` CB boundaries).
+/// Stock MLX `async_eval`: commits ONLY the stream(s) whose open command buffer wrote an array in
+/// `vec`, with no host wait (e.g. flushing Stream 1 after `kickAttentionSplit2` without disturbing
+/// Stream 0's concurrent `attn`/`gdn` encoding, and preserving `draft_overlap.dispatch` CB boundaries).
 pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
     if (tls_session != null) return 0;
     const rt = g_rt orelse return 0;
-    const vb: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return 0));
-    var max_we: EpochVec = ZERO_EPOCHS;
-    var any: bool = false;
-    for (vb.items.items) |a| {
-        const box = boxFromArr(a) orelse continue;
-        if (box.storage == .empty) continue;
-        const rb = box.rootBox();
-        inline for (0..MAX_GPU_STREAMS) |k| {
-            const we = rb.write_epochs[k].load(.acquire);
-            if (we > max_we[k]) {
-                max_we[k] = we;
-                any = true;
-            }
-        }
-    }
-    if (!any) return 0;
-    rt.flushEpochs(max_we) catch |e| {
+    const eps = vecWriteEpochs(vec) orelse return 0;
+    rt.flushEpochs(eps) catch |e| {
         recordError(@errorName(e));
         return -1;
     };
@@ -12688,6 +12681,18 @@ pub fn streamSubmittedEpochForTest() u64 {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const rt = g_rt orelse return 0;
     return rt.streams[0].submitted_epoch.load(.acquire);
+}
+
+/// Test-only helper: true when every GPU write to `arr` (its root box) is terminal on stream 0,
+/// read without waiting and without flushing.
+pub fn arrayWritesTerminalForTest(arr: mlx_array) bool {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const rt = g_rt orelse return true;
+    const box = boxFromArr(arr) orelse return true;
+    if (box.storage == .empty) return true;
+    const wes = box.rootBox().snapshotWriteEpochs();
+    if (wes[0] == EPOCH_NONE) return true;
+    return rt.streams[0].isEpochTerminal(wes[0]);
 }
 
 /// Test-only helper: returns the backing `Tensor` (with `mtl_buf` and `owner` hold) of `arr`.

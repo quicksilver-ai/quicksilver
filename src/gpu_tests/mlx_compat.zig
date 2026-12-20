@@ -257,6 +257,34 @@ test "gpu: mlx_async_eval coalescing preserves exact host readback flush semanti
     }
 }
 
+test "gpu: mlx_eval returns after its arrays are computed, as stock MLX eval does" {
+    // Stock MLX `eval` blocks until its outputs are computed; `async_eval` does not. Before this
+    // test, `mlx_eval` only committed the command buffer and returned, the same as `mlx_async_eval`.
+    // The chain below is large enough that it cannot finish between the commit and the return.
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const sh = [_]c_int{ 4096, 4096 };
+    var a = m.mlx_array_new();
+    defer _ = m.mlx_array_free(a);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh, 2, .bfloat16, s));
+    var cur = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&cur, a, a, s));
+    for (0..16) |_| {
+        var next = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&next, cur, a, s));
+        _ = m.mlx_array_free(cur);
+        cur = next;
+    }
+    defer _ = m.mlx_array_free(cur);
+    const v = m.mlx_vector_array_new_value(cur);
+    defer _ = m.mlx_vector_array_free(v);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_eval(v));
+    // Read the epoch state directly: a data access would wait by itself and hide the defect.
+    try std.testing.expect(m.arrayWritesTerminalForTest(cur));
+    try std.testing.expectEqual(qs.f32ToBf16(2.0), m.mlx_array_data_bfloat16(cur).?[0]);
+}
+
 test "gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vectorized fill + strided concat + full-overwrite slice_update" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
