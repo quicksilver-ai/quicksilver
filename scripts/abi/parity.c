@@ -88,6 +88,7 @@ static void emit(const char *name,mlx_array out){
     switch(mlx_array_dtype(dense)){
         DATA(FLOAT32,float32); DATA(FLOAT16,float16); DATA(BFLOAT16,bfloat16);
         DATA(INT32,int32); DATA(UINT32,uint32); DATA(UINT16,uint16); DATA(UINT8,uint8);
+        DATA(INT64,int64); DATA(UINT64,uint64); DATA(INT16,int16); DATA(INT8,int8);
         DATA(BOOL,bool);
         default: exit(3);
     }
@@ -213,6 +214,14 @@ static void split_form(const row *r,bool stack) {
     release(x);
 }
 static void f_split_concat(const row *r) { split_form(r,false); }
+// x in the row's dtype and b in the param dtype: the output dtype is promote_types of the two.
+static void f_concat_mixed(const row *r) {
+    mlx_array parts_data[2]={in(r,0),make((mlx_dtype)r->param,r->dims,r->rank,r->seeds[1])};
+    mlx_vector_array parts=mlx_vector_array_new_data(parts_data,2);
+    RUN(mlx_concatenate_axis(&y,parts,0,s));
+    OK(mlx_vector_array_free(parts));
+    release(parts_data[0]); release(parts_data[1]);
+}
 static void f_split_stack(const row *r) { split_form(r,true); }
 static void f_pad(const row *r) {
     mlx_array x=in(r,0),low=mlx_array_new_float(.25f);
