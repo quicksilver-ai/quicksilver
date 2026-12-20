@@ -8579,6 +8579,99 @@ test "manifest: isValidHostMetalBackendRev single owner accepts main and full SH
     try std.testing.expect(manifest.isValidHostMetalBackendRev(manifest.defaultMetalBackendRev()));
 }
 
+test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lock" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const runner = @import("runner.zig");
+    const resolution = @import("resolution.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+
+    const prev_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(prev_cwd);
+    const prev_cwd_z = try alloc.dupeSentinel(u8, prev_cwd, 0);
+    defer alloc.free(prev_cwd_z);
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(prev_cwd_z.ptr);
+
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: empty-legacy-lock-test
+        \\  version: 0.1.0
+        \\scripts:
+        \\  touch_out: 'printf ran > ran.txt'
+        \\
+    );
+    defer m.deinit();
+
+    var base_env = std.process.Environ.Map.init(alloc);
+    defer base_env.deinit();
+    try base_env.put("HOME", root);
+
+    var decl = try declaration.classify(alloc, .{ .endpoint = "cpu" }, &base_env, root);
+    defer decl.deinit(alloc);
+    var target = try recipe.resolveDeclarationWithIoAlloc(alloc, io, &decl);
+    defer target.deinit(alloc);
+
+    // 1. Empty legacy v1 lockfile -> fails closed with LegacyLockfile without running script.
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = manifest.LOCK_FILE,
+        .data = "version: 1\npackages: {}\n",
+    });
+    try std.testing.expectError(
+        error.LegacyLockfile,
+        runner.runScriptWithDeclaration(alloc, io, &base_env, &m, "touch_out", &.{}, &decl, &target, &.{}, null, null),
+    );
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
+
+    // 2. Empty legacy v2 lockfile with resolution: null -> fails closed with LegacyLockfile without running script.
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = manifest.LOCK_FILE,
+        .data = "version: 2\nresolution: null\npackages: {}\n",
+    });
+    try std.testing.expectError(
+        error.LegacyLockfile,
+        runner.runScriptWithDeclaration(alloc, io, &base_env, &m, "touch_out", &.{}, &decl, &target, &.{}, null, null),
+    );
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
+
+    // 3. Green control: valid empty v3 lockfile with matching resolution fingerprint runs cleanly.
+    var empty_v3 = manifest.Lockfile.init(alloc);
+    defer empty_v3.deinit();
+    const inputs = try resolution.prepareWithRecipeDigests(&m, &.{}, &.{});
+    empty_v3.resolution = try empty_v3.fingerprint(&m, "cpu", null, false, inputs);
+    const v3_yaml = try empty_v3.serialize(alloc);
+    defer alloc.free(v3_yaml);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.LOCK_FILE, .data = v3_yaml });
+    {
+        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, &m, "touch_out", &.{}, &decl, &target, &.{}, null, null);
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "ran.txt", alloc, .limited(64));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("ran", out);
+    }
+
+    // 4. Green control: valid empty v3 lockfile with resolution: null runs cleanly.
+    std.Io.Dir.cwd().deleteFile(io, "ran.txt") catch {};
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = manifest.LOCK_FILE,
+        .data = "version: 3\nresolution: null\npackages: {}\n",
+    });
+    {
+        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, &m, "touch_out", &.{}, &decl, &target, &.{}, null, null);
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "ran.txt", alloc, .limited(64));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("ran", out);
+    }
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
