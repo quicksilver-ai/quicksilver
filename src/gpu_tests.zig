@@ -1031,6 +1031,261 @@ test "gpu: denseSdpaSplitKBf16 parity vs denseSdpaBf16 + strided KV + 0-ULP repe
     }
 }
 
+test "gpu: denseSdpaSplitKBf16 contract rejects single-clause k/v/out mismatches" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try qs.Arena.init(ctx.dev, 16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const B: i32 = 1;
+    const HQ: i32 = 4;
+    const HKV: i32 = 2;
+    const SQ: i32 = 2;
+    const SK: i32 = 64;
+    const D: i32 = 64;
+    const n_splits: u32 = 4;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    const q = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const k = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
+    const v = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
+    const out = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const pm = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
+    const pl = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
+    const po = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits), D }, .float32);
+    const po_bf16 = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits), D }, .bfloat16);
+
+    // Ten single-clause k/v/out shape mismatches on denseSdpaSplitKBf16.
+    const k_bad_b = try arena.allocTensor(&.{ B + 1, HKV, SK, D }, .bfloat16);
+    const k_bad_d = try arena.allocTensor(&.{ B, HKV, SK, D / 2 }, .bfloat16);
+    const v_bad_b = try arena.allocTensor(&.{ B + 1, HKV, SK, D }, .bfloat16);
+    const v_bad_hkv = try arena.allocTensor(&.{ B, HKV + 2, SK, D }, .bfloat16);
+    const v_bad_sk = try arena.allocTensor(&.{ B, HKV, SK / 2, D }, .bfloat16);
+    const v_bad_d = try arena.allocTensor(&.{ B, HKV, SK, D / 2 }, .bfloat16);
+    const o_bad_b = try arena.allocTensor(&.{ B + 1, HQ, SQ, D }, .bfloat16);
+    const o_bad_hq = try arena.allocTensor(&.{ B, HQ / 2, SQ, D }, .bfloat16);
+    const o_bad_sq = try arena.allocTensor(&.{ B, HQ, SQ + 2, D }, .bfloat16);
+    const o_bad_d = try arena.allocTensor(&.{ B, HQ, SQ, D / 2 }, .bfloat16);
+
+    const shape_cases = [_]struct { kt: qs.Tensor, vt: qs.Tensor, ot: qs.Tensor }{
+        .{ .kt = k_bad_b, .vt = v, .ot = out },
+        .{ .kt = k_bad_d, .vt = v, .ot = out },
+        .{ .kt = k, .vt = v_bad_b, .ot = out },
+        .{ .kt = k, .vt = v_bad_hkv, .ot = out },
+        .{ .kt = k, .vt = v_bad_sk, .ot = out },
+        .{ .kt = k, .vt = v_bad_d, .ot = out },
+        .{ .kt = k, .vt = v, .ot = o_bad_b },
+        .{ .kt = k, .vt = v, .ot = o_bad_hq },
+        .{ .kt = k, .vt = v, .ot = o_bad_sq },
+        .{ .kt = k, .vt = v, .ot = o_bad_d },
+    };
+
+    for (shape_cases) |sc| {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, sc.kt, sc.vt, pm, pl, po, sc.ot, scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectError(qs.Error.InvalidShape, res);
+    }
+
+    // Sibling SDPA entry points must refuse single-clause k/v/out mismatches as well.
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const r_dense = qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v_bad_sk, out, scale, false, 0);
+        const r_2pass = qs.ops.denseSdpaMlx2PassBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, po_bf16, pm, pl, o_bad_sq, scale, false, 0, n_splits);
+        const r_prefill = qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q, k_bad_d, v, out, scale, false, 0);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectError(qs.Error.InvalidShape, r_dense);
+        try std.testing.expectError(qs.Error.InvalidShape, r_2pass);
+        try std.testing.expectError(qs.Error.InvalidShape, r_prefill);
+    }
+
+    // Single-clause dtype and layout mismatches on k/v/out.
+    const k_f32 = try arena.allocTensor(&.{ B, HKV, SK, D }, .float32);
+    const v_f32 = try arena.allocTensor(&.{ B, HKV, SK, D }, .float32);
+    const o_f32 = try arena.allocTensor(&.{ B, HQ, SQ, D }, .float32);
+    var k_bad_stride = try arena.allocTensor(&.{ B, HKV, SK, D * 2 }, .bfloat16);
+    k_bad_stride.shape[3] = D;
+    k_bad_stride.strides[3] = 2;
+    var o_strided = try arena.allocTensor(&.{ B, HQ, SQ * 2, D }, .bfloat16);
+    o_strided.shape[2] = SQ;
+    o_strided.strides[2] = D * 2;
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const r_kd = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k_f32, v, pm, pl, po, out, scale, false, 0, n_splits);
+        const r_vd = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v_f32, pm, pl, po, out, scale, false, 0, n_splits);
+        const r_od = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm, pl, po, o_f32, scale, false, 0, n_splits);
+        const r_ks = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k_bad_stride, v, pm, pl, po, out, scale, false, 0, n_splits);
+        const r_os = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm, pl, po, o_strided, scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectError(qs.Error.InvalidDType, r_kd);
+        try std.testing.expectError(qs.Error.InvalidDType, r_vd);
+        try std.testing.expectError(qs.Error.InvalidDType, r_od);
+        try std.testing.expectError(qs.Error.InvalidShape, r_ks);
+        try std.testing.expectError(qs.Error.InvalidShape, r_os);
+    }
+
+    // Valid control succeeds cleanly.
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm, pl, po, out, scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+}
+
+test "gpu: denseSdpaSplitKBf16 contract rejects undersized/wrong-dtype/strided partials without sentinel overwrite" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try qs.Arena.init(ctx.dev, 16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const B: i32 = 1;
+    const HQ: i32 = 4;
+    const HKV: i32 = 2;
+    const SQ: i32 = 2;
+    const SK: i32 = 64;
+    const D: i32 = 64;
+    const n_splits: u32 = 4;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    const SENTINEL: u32 = 0xDEADBEEF;
+
+    const q = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const k = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
+    const v = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
+    const out = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(0.5);
+    for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(0.5);
+    for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(0.25);
+
+    const ml_full_elems: usize = @intCast(B * HQ * SQ * @as(i32, @intCast(n_splits)));
+    const po_full_elems: usize = ml_full_elems * @as(usize, @intCast(D));
+    const po_short_elems: usize = @intCast(B * HQ * SQ * @as(i32, @intCast(n_splits - 1)) * D);
+    const guard_elems: usize = @intCast(B * HQ * SQ * D);
+
+    const pm_valid = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
+    const pl_valid = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
+    const po_backing = try arena.allocTensor(&.{@intCast(po_full_elems + guard_elems)}, .float32);
+    const po_words = po_backing.hostSlice(u32).?;
+    @memset(po_words, SENTINEL);
+
+    // 1. partial_o one split short: must be refused and leave the trailing sentinel guard untouched.
+    {
+        const po_short = try qs.Tensor.initContiguous(
+            po_backing.mtl_buf,
+            po_backing.byte_offset,
+            po_backing.host_ptr,
+            &.{ B, HQ, SQ, @intCast(n_splits - 1), D },
+            .float32,
+        );
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, pl_valid, po_short, out, scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectError(qs.Error.InvalidShape, res);
+        for (po_words[po_short_elems .. po_short_elems + guard_elems]) |w| {
+            try std.testing.expectEqual(SENTINEL, w);
+        }
+    }
+
+    // 2. partial_m and partial_l undersized by one element: refused, trailing sentinel untouched.
+    const ml_backing = try arena.allocTensor(&.{@intCast(ml_full_elems + 64)}, .float32);
+    const ml_words = ml_backing.hostSlice(u32).?;
+    @memset(ml_words, SENTINEL);
+    const ml_short = try qs.Tensor.initContiguous(
+        ml_backing.mtl_buf,
+        ml_backing.byte_offset,
+        ml_backing.host_ptr,
+        &.{@intCast(ml_full_elems - 1)},
+        .float32,
+    );
+    const po_valid = try qs.Tensor.initContiguous(
+        po_backing.mtl_buf,
+        po_backing.byte_offset,
+        po_backing.host_ptr,
+        &.{ B, HQ, SQ, @intCast(n_splits), D },
+        .float32,
+    );
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const r_pm = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, ml_short, pl_valid, po_valid, out, scale, false, 0, n_splits);
+        const r_pl = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, ml_short, po_valid, out, scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectError(qs.Error.InvalidShape, r_pm);
+        try std.testing.expectError(qs.Error.InvalidShape, r_pl);
+        for (ml_words[ml_full_elems - 1 .. ml_full_elems + 64]) |w| {
+            try std.testing.expectEqual(SENTINEL, w);
+        }
+        for (po_words) |w| {
+            try std.testing.expectEqual(SENTINEL, w);
+        }
+    }
+
+    // 3. Wrong dtype on partial_o / partial_m / partial_l -> InvalidDType, sentinel untouched.
+    const po_bf16 = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits), D }, .bfloat16);
+    const pm_bf16 = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .bfloat16);
+    const pl_bf16 = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .bfloat16);
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const r_po = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, pl_valid, po_bf16, out, scale, false, 0, n_splits);
+        const r_pm = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_bf16, pl_valid, po_valid, out, scale, false, 0, n_splits);
+        const r_pl = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, pl_bf16, po_valid, out, scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectError(qs.Error.InvalidDType, r_po);
+        try std.testing.expectError(qs.Error.InvalidDType, r_pm);
+        try std.testing.expectError(qs.Error.InvalidDType, r_pl);
+        for (po_words) |w| {
+            try std.testing.expectEqual(SENTINEL, w);
+        }
+    }
+
+    // 4. Non-contiguous partial_o / partial_m / partial_l -> InvalidShape, sentinel untouched.
+    var po_strided = po_valid;
+    po_strided.strides[3] = D * 2;
+    var pm_strided = pm_valid;
+    pm_strided.strides[3] = 2;
+    var pl_strided = pl_valid;
+    pl_strided.strides[3] = 2;
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const r_po = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, pl_valid, po_strided, out, scale, false, 0, n_splits);
+        const r_pm = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_strided, pl_valid, po_valid, out, scale, false, 0, n_splits);
+        const r_pl = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, pl_strided, po_valid, out, scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectError(qs.Error.InvalidShape, r_po);
+        try std.testing.expectError(qs.Error.InvalidShape, r_pm);
+        try std.testing.expectError(qs.Error.InvalidShape, r_pl);
+        for (po_words) |w| {
+            try std.testing.expectEqual(SENTINEL, w);
+        }
+    }
+
+    // 5. Valid control: full-sized partial_o writes only within [0, po_full_elems) and leaves trailing sentinel intact.
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, pl_valid, po_valid, out, scale, false, 0, n_splits);
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (po_words[po_full_elems .. po_full_elems + guard_elems]) |w| {
+            try std.testing.expectEqual(SENTINEL, w);
+        }
+    }
+}
+
 test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_slice_update_inplace, TinyConstRing, takeAxisVec16Bf16)" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
