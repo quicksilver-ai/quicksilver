@@ -21,7 +21,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | Command | Purpose |
 | --- | --- |
 | `qpk init [name] [--force]` | Initialize `quickpack.yaml` (refuses to overwrite an existing manifest unless `--force`) and `.quickpack/{backends,plugins,bin}/` |
-| `qpk add backend:<metal\|cuda>[@ref\|^range]` | Add a modular Quicksilver GPU backend extension (`quickmetal` follows the host library's revision; `quickcuda` tracks `main`; generic `backend:rdna` is rejected) |
+| `qpk add backend:<metal\|cuda>[@ref\|^range]` | Add a modular Quicksilver GPU backend extension (`quickmetal` defaults to the revision `qpk` was built from, see `packages/backends/quickmetal/README.md`; `quickcuda` defaults to `main`; generic `backend:rdna` is rejected) |
 | `qpk add hf://<org>/<repo>[//subdir][@rev][#sha256=<hex>]` | Add Hugging Face model weights (prefer Safetensors / GGUF ONLY) |
 | `qpk add github:<owner>/<repo>[//subdir][@ref\|^range] [--subdir <p>] [--version <r>]` | Add a GitHub kernel plugin, backend, or monorepo subdir (supports SemVer ranges & sparse-checkout) |
 | `qpk add git:https://<host>/<repo>.git[//subdir][@ref\|^range]` | Add a custom Git server package (also accepts `git+https://` / `git+ssh://`) |
@@ -44,11 +44,11 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 `qpk` supports first-class monorepo package extraction and npm-style SemVer 2.0 version ranges across `qpk add`, `qpk install`, `qpk update`, `qpk list`/`qpk status`, `quickpack.yaml`, and `quickpack.lock`:
 
 - **Monorepo `//` shorthand & `--subdir` / `subdir:`**:
-  - `qpk add github:quicksilver-ai/quicksilver//packages/backends/quickmetal@^0.2.0`
   - `qpk add github:davidtai/plugins//plugins/qwen4_hint8@feat/quicksilver-metal`
   - `qpk add git:https://host/org/repo.git//sub/pkg@v1.0`
   - `qpk add https://releases.example/monorepo.tar.gz//packages/pkg#sha256=<hex>`
   - Or pass explicit `--subdir <path>` and `--version <range>` flags to `qpk add`.
+  - Install QuickMetal with `qpk add backend:metal`, never by its subdir: `packages/backends/quickmetal` alone lacks the root build that compiles it.
   - Strict traversal guard rejects `..`, leading `/`, `\`, NUL/control bytes, `:`, `.` escapes, and `.git` paths.
   - Git sources use blobless cone sparse-checkout (`--filter=blob:none --no-checkout` + `git sparse-checkout`, falling back to shallow clone), verify `realpath` containment with zero escaping symlinks, run the **paranoid security scanner** on `<staging>/<subdir>`, compute deterministic SHA-256 over `<staging>/<subdir>`, and install ONLY that subdir into `.quickpack/<kind>/<name>/`.
 - **npm-like SemVer 2.0 Ranges**:
@@ -83,7 +83,7 @@ entrypoints:
   metal:
     library: zig-out/lib/libquickmetal.dylib
     symbol: qs_backend_plugin_init
-    build: zig build -Doptimize=ReleaseFast
+    build: zig build quickmetal -Doptimize=ReleaseFast
   cuda:
     library: zig-out/lib/libquickcuda.so
     symbol: qs_backend_plugin_init
@@ -165,6 +165,7 @@ Before running ANY `build` command, loading ANY `.dylib`/`.so`, or invoking `qpk
 ### Gate 5 — Check Backend & Entrypoint ABI Boundaries
 - Verify `qpk resolve <dep> --endpoint <ep>` resolves ONLY a safe store-relative `library` path and expected C `symbol` / `shutdown_symbol` identifiers.
 - For Quicksilver GPU backends (`kind: backend`): verify `qs_backend_plugin_init` matches `QS_BACKEND_ABI_VERSION == 2` and only links sanctioned system GPU APIs (`Metal.framework`, `libcuda`).
+- For a built `libquickmetal.dylib`, run `zig build metal-plugin-abi-guard` in the Quicksilver checkout, then `zig-out/bin/metal-plugin-abi-guard <plugin-path>`. It loads the plugin into the current host with zero GPU calls, and exits non-zero if the host refuses it (for example with `PluginAbiMismatch`).
 
 ### Gate 6 — Lockfile & Hash Integrity
 - After building audited packages, verify YAML `quickpack.lock` records exact 64-char SHA-256 hashes for every installed dependency, and run `qpk verify` before every production or benchmark run.

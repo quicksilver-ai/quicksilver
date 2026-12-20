@@ -85,19 +85,4 @@ Use your repository and a published tag. Choose one selector. `tag` resolves an 
 
 ## QuickMetal installation
 
-On Apple Silicon with Zig 0.17.1 and Xcode available, start in an empty directory with `qpk` on `PATH`.
-
-```sh
-qpk init consumer
-qpk add backend:metal
-qpk resolve quickmetal --endpoint metal
-# Review the selected source and build command before granting permission.
-qpk approve quickmetal --endpoint metal
-qpk install --endpoint metal --allow-builds
-qpk verify
-qpk install --endpoint metal --allow-builds --offline
-```
-
-`backend:metal` derives its default revision from the host checkout it was built with (with no separate hand-maintained pin) and stages the minimal root Zig build, Metal shader precompiler, runtime, leaf packages, headers, MLX notices, and QuickMetal package. An explicit `@<rev>` must provide this layout and license metadata. The loader copy at `.quickpack/backends/libquickmetal.dylib` is checked against the locked package during verification, offline replay, and rollback.
-
-Run `scripts/ci/run-test scripts/test-qpk-metal.sh` from the checkout after building `qpk` and `metal-plugin-abi-guard` to exercise offline installation, plugin build, headless ABI verification, and removal.
+`qpk add backend:metal` installs the Metal backend plugin `libquickmetal.dylib`. The [QuickMetal README](../packages/backends/quickmetal/README.md) gives the commands, how qpk selects the revision, which files it stages, and the tests.

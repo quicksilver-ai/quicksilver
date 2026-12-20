@@ -2,7 +2,9 @@
 
 **Proposal.** This refines the decode flow in [DESIGN.md](DESIGN.md) for Apple Silicon. Keep direct Zig encoding, flat CPU replay and the existing MLX boundary. Put lifetime and validation decisions in one submission layer shared by eager execution and replay. The types below describe proposed internal contracts.
 
-See [NEON’s Qwen4 port](QWEN4-PORT.md) for the implementation map and Metal-only fallback policy.
+See the [Qwen4 port](QWEN4-PORT.md) for the implementation map and Metal-only fallback policy.
+
+Today [CommandBuffer and Encoder](../src/encoder.zig) call the backend only through the vtable of the stream that created them. A submission layer built on them serves both the built-in Metal backend and the `libquickmetal.dylib` plugin. [ARCHITECTURE.md](ARCHITECTURE.md#backend-plugins) describes the vtable and the plugin rules.
 
 ## Submission and ownership
 
