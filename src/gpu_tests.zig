@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const kg_elem = @import("quickgroup_elem");
 
 const RequireNaxMode = enum { optional, required };
 
@@ -1302,7 +1303,7 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     };
     const gen_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = "qs_qmm_affine_gen_bf16",
-        .msl_source = qs.mlx.ELEM_OPS_MSL,
+        .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
         .math_mode = .precise,
     });
 
