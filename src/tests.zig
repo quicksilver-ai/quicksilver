@@ -4671,7 +4671,7 @@ test "#858 single observer: metal.zig derives DeviceInfo from qd_observe.QdObser
         obs.setName(row.name);
         obs.setArchName(row.arch_name);
 
-        const rt_info = qs.backend.metal.deviceInfoFromObservationForTest(obs);
+        const rt_info = qs.backend.metal.deviceInfoFromObservation(obs);
         try std.testing.expectEqual(row.expected_nax, rt_info.supportsNax());
         try std.testing.expectEqual(qs.capability.naxEligible(obs), rt_info.supportsNax());
         try std.testing.expectEqual(row.expected_api, rt_info.api_version);

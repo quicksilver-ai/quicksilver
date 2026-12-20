@@ -11,6 +11,8 @@ const fsopen = @import("fsopen");
 const config = @import("../config.zig");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
+const qd_observe = @import("qd_observe");
+const capability = @import("capability");
 
 const Error = types.Error;
 const MathMode = types.MathMode;
@@ -49,19 +51,37 @@ pub const QS_BACKEND_BARRIER_ALL: u8 = 2;
 
 pub const QsBackendConfig = extern struct {
     flags: u32 = 0,
+    metal_language_version: u32 = 0,
 };
 
 pub const QsBackendDeviceInfo = extern struct {
     backend: u8 = 0,
     name: [128]u8 = @splat(0),
+    arch_name: [64]u8 = @splat(0),
     max_buffer_bytes: u64 = 0,
     recommended_working_set_bytes: u64 = 0,
+    memory_size_bytes: u64 = 0,
     shared_mem_per_block_bytes: u32 = 0,
     max_threads_per_block: u32 = 0,
     warp_size: u32 = 0,
     api_version: u32 = 0,
+    iogpu_resource_limit: u32 = 0,
+    gpu_core_count: u32 = 0,
+    os_major: u32 = 0,
+    os_minor: u32 = 0,
+    os_patch: u32 = 0,
     has_unified_memory: u8 = 0,
     matrix_accel: u8 = 0,
+    supports_apple7: u8 = 0,
+    supports_apple8: u8 = 0,
+    supports_apple9: u8 = 0,
+    supports_apple10: u8 = 0,
+    supports_metal3: u8 = 0,
+    supports_residency_sets: u8 = 0,
+    os_at_least_macos_15: u8 = 0,
+    os_at_least_macos_26: u8 = 0,
+    os_at_least_macos_26_2: u8 = 0,
+    os_at_least_macos_27: u8 = 0,
 };
 
 pub const QsBackendRawBuffer = extern struct {
@@ -613,24 +633,74 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
         fn callDeviceInitDefault(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
             const c = try requireC();
             const f = slotFn(c) orelse return missing_err;
-            const c_cfg: QsBackendConfig = .{ .flags = cfg.flags };
+            const lang_ver: u32 = if (cfg.metal_language_version != 0)
+                cfg.metal_language_version
+            else if (kind == .metal)
+                if (qd_observe.observeDefault()) |host_obs| capability.metalLanguageVersion(host_obs) else 0
+            else
+                0;
+            const c_cfg: QsBackendConfig = .{
+                .flags = cfg.flags,
+                .metal_language_version = lang_ver,
+            };
             var ci: QsBackendDeviceInfo = .{};
             var raw: ?*anyopaque = null;
             const rc = f(&c_cfg, &ci, &raw);
             if (rc != QS_BACKEND_INIT_OK) return mapInitRc(rc);
-            out_info.* = .{
-                .backend = kind,
-                .name_buf = ci.name,
-                .name_len = std.mem.indexOfScalar(u8, &ci.name, 0) orelse ci.name.len,
-                .max_buffer_bytes = ci.max_buffer_bytes,
-                .recommended_working_set_bytes = ci.recommended_working_set_bytes,
-                .shared_mem_per_block_bytes = ci.shared_mem_per_block_bytes,
-                .max_threads_per_block = ci.max_threads_per_block,
-                .warp_size = ci.warp_size,
-                .api_version = ci.api_version,
-                .has_unified_memory = ci.has_unified_memory != 0,
-                .matrix_accel = std.enums.fromInt(hal.MatrixAccel, ci.matrix_accel) orelse .none,
-            };
+            if (kind == .metal) {
+                // NAX-eligibility D6 / N5: Metal plugins report raw hardware/OS observation facts;
+                // the host derives `api_version`, `matrix_accel`, and `resource_limit` via
+                // `capability.zig`, ignoring plugin-side derived answers.
+                var obs: qd_observe.QdObservation = .{
+                    .name = ci.name,
+                    .arch_name = ci.arch_name,
+                    .max_buffer_length = ci.max_buffer_bytes,
+                    .recommended_working_set_size = ci.recommended_working_set_bytes,
+                    .memory_size_bytes = ci.memory_size_bytes,
+                    .max_threadgroup_memory_length = ci.shared_mem_per_block_bytes,
+                    .max_threads_per_threadgroup = ci.max_threads_per_block,
+                    .iogpu_resource_limit = ci.iogpu_resource_limit,
+                    .gpu_cores = ci.gpu_core_count,
+                    .os_major = ci.os_major,
+                    .os_minor = ci.os_minor,
+                    .os_patch = ci.os_patch,
+                    .has_unified_memory = ci.has_unified_memory,
+                    .supports_apple7 = ci.supports_apple7,
+                    .supports_apple8 = ci.supports_apple8,
+                    .supports_apple9 = ci.supports_apple9,
+                    .supports_apple10 = ci.supports_apple10,
+                    .supports_metal3 = ci.supports_metal3,
+                    .supports_residency_sets = ci.supports_residency_sets,
+                    .os_at_least_macos_15 = ci.os_at_least_macos_15,
+                    .os_at_least_macos_26 = ci.os_at_least_macos_26,
+                    .os_at_least_macos_26_2 = ci.os_at_least_macos_26_2,
+                    .os_at_least_macos_27 = ci.os_at_least_macos_27,
+                };
+                obs.name[obs.name.len - 1] = 0;
+                obs.arch_name[obs.arch_name.len - 1] = 0;
+                var info = DeviceInfo.fromMetalObservation(obs);
+                if (ci.warp_size != 0) info.warp_size = ci.warp_size;
+                out_info.* = info;
+            } else {
+                out_info.* = .{
+                    .backend = kind,
+                    .name_buf = ci.name,
+                    .name_len = std.mem.indexOfScalar(u8, &ci.name, 0) orelse ci.name.len,
+                    .arch_name_buf = ci.arch_name,
+                    .arch_name_len = std.mem.indexOfScalar(u8, &ci.arch_name, 0) orelse ci.arch_name.len,
+                    .max_buffer_bytes = ci.max_buffer_bytes,
+                    .recommended_working_set_bytes = ci.recommended_working_set_bytes,
+                    .memory_size_bytes = ci.memory_size_bytes,
+                    .shared_mem_per_block_bytes = ci.shared_mem_per_block_bytes,
+                    .max_threads_per_block = ci.max_threads_per_block,
+                    .warp_size = ci.warp_size,
+                    .api_version = ci.api_version,
+                    .resource_limit = ci.iogpu_resource_limit,
+                    .gpu_core_count = ci.gpu_core_count,
+                    .has_unified_memory = ci.has_unified_memory != 0,
+                    .matrix_accel = std.enums.fromInt(hal.MatrixAccel, ci.matrix_accel) orelse .none,
+                };
+            }
             return raw orelse Error.NoMetalDevice;
         }
         fn callVoid1(a: *anyopaque) void {
@@ -861,20 +931,43 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             const out_info = out_info_opt orelse return QS_BACKEND_INIT_ERR_DEVICE_INFO;
             const out_dev = out_dev_opt orelse return QS_BACKEND_INIT_ERR_NO_DEVICE;
             var di: DeviceInfo = .{};
-            const raw = hal_fn(.{ .flags = c_cfg.flags }, &di) catch |err| return mapInitErr(err);
+            const raw = hal_fn(.{
+                .flags = c_cfg.flags,
+                .metal_language_version = c_cfg.metal_language_version,
+            }, &di) catch |err| return mapInitErr(err);
             var safe_name = di.name_buf;
             safe_name[safe_name.len - 1] = 0;
+            var safe_arch = di.arch_name_buf;
+            safe_arch[safe_arch.len - 1] = 0;
+            const obs = di.observation;
             out_info.* = .{
                 .backend = @backingInt(vt.kind),
                 .name = safe_name,
+                .arch_name = safe_arch,
                 .max_buffer_bytes = di.max_buffer_bytes,
                 .recommended_working_set_bytes = di.recommended_working_set_bytes,
+                .memory_size_bytes = di.memory_size_bytes,
                 .shared_mem_per_block_bytes = di.shared_mem_per_block_bytes,
                 .max_threads_per_block = di.max_threads_per_block,
                 .warp_size = di.warp_size,
                 .api_version = di.api_version,
+                .iogpu_resource_limit = if (vt.kind == .metal) obs.iogpu_resource_limit else di.resource_limit,
+                .gpu_core_count = di.gpu_core_count,
+                .os_major = obs.os_major,
+                .os_minor = obs.os_minor,
+                .os_patch = obs.os_patch,
                 .has_unified_memory = if (di.has_unified_memory) 1 else 0,
                 .matrix_accel = @backingInt(di.matrix_accel),
+                .supports_apple7 = obs.supports_apple7,
+                .supports_apple8 = obs.supports_apple8,
+                .supports_apple9 = obs.supports_apple9,
+                .supports_apple10 = obs.supports_apple10,
+                .supports_metal3 = obs.supports_metal3,
+                .supports_residency_sets = obs.supports_residency_sets,
+                .os_at_least_macos_15 = obs.os_at_least_macos_15,
+                .os_at_least_macos_26 = obs.os_at_least_macos_26,
+                .os_at_least_macos_26_2 = obs.os_at_least_macos_26_2,
+                .os_at_least_macos_27 = obs.os_at_least_macos_27,
             };
             out_dev.* = raw;
             return QS_BACKEND_INIT_OK;

@@ -2887,3 +2887,265 @@ test "#826 S1 (REPEAT): runtime backend resolution diagnoses exact resolved kind
         try std.testing.expectEqual(@as(?hal.BackendKind, .rdna4_hsa), hal.lastResolvedKindForTest());
     }
 }
+
+test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts, passes metal_language_version, leaves CUDA untouched" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "nax_pr2_metal_dir");
+    try tmp.dir.createDirPath(std.testing.io, "nax_pr2_cuda_dir");
+
+    // Fake Metal plugin:
+    // - Call 1: reports M5 Max on macOS 26.2 raw facts, but deliberately sets matrix_accel=QS_ACCEL_NONE
+    //   and api_version=0x00010001 and iogpu_resource_limit=0 (must derive apple_nax, 4.0, 499000).
+    // - Call 2: reports M5 Max on macOS 26.1 raw facts, but deliberately spoofs matrix_accel=QS_ACCEL_APPLE_NAX
+    //   and iogpu_resource_limit=777000 (must derive apple_simdgroup, 4.0, 777000).
+    // - Stores received cfg->metal_language_version in out_info->warp_size so the host test can assert
+    //   propagation without adding a test-only slot.
+    const metal_src =
+        \\#include <string.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static int g_call = 0;
+        \\static int g_dummy_dev = 1;
+        \\static int m_dev_init(const QsBackendConfig* c, QsBackendDeviceInfo* i, void** d) {
+        \\    if (!c || !i || !d) return QS_BACKEND_INIT_ERR_CONFIG;
+        \\    memset(i, 0, sizeof(*i));
+        \\    i->backend = QS_BACKEND_METAL;
+        \\    strcpy(i->name, "Apple M5 Max");
+        \\    strcpy(i->arch_name, "applegpu_g17s");
+        \\    i->max_buffer_bytes = 64ULL << 30;
+        \\    i->recommended_working_set_bytes = 96ULL << 30;
+        \\    i->memory_size_bytes = 128ULL << 30;
+        \\    i->shared_mem_per_block_bytes = 32768u;
+        \\    i->max_threads_per_block = 1024u;
+        \\    /* Echo cfg->metal_language_version through warp_size so the caller can verify it. */
+        \\    i->warp_size = c->metal_language_version;
+        \\    i->gpu_core_count = 40u;
+        \\    i->has_unified_memory = 1u;
+        \\    i->supports_apple7 = 1u;
+        \\    i->supports_apple8 = 1u;
+        \\    i->supports_apple9 = 1u;
+        \\    i->supports_apple10 = 1u;
+        \\    i->supports_metal3 = 1u;
+        \\    i->os_major = 26u;
+        \\    i->os_at_least_macos_15 = 1u;
+        \\    i->os_at_least_macos_26 = 1u;
+        \\    if (g_call++ == 0) {
+        \\        i->os_minor = 2u;
+        \\        i->os_at_least_macos_26_2 = 1u;
+        \\        i->iogpu_resource_limit = 0u;
+        \\        /* Plugin-side bogus answers that host MUST ignore for Metal: */
+        \\        i->matrix_accel = QS_ACCEL_NONE;
+        \\        i->api_version = 0x00010001u;
+        \\    } else {
+        \\        i->os_minor = 1u;
+        \\        i->os_at_least_macos_26_2 = 0u;
+        \\        i->iogpu_resource_limit = 777000u;
+        \\        /* Plugin-side spoofed NAX answer that host MUST ignore for Metal: */
+        \\        i->matrix_accel = QS_ACCEL_APPLE_NAX;
+        \\        i->api_version = 0x00090009u;
+        \\    }
+        \\    *d = &g_dummy_dev;
+        \\    return QS_BACKEND_INIT_OK;
+        \\}
+        \\static int m_arch_name(void* d, char* out, size_t cap) {
+        \\    (void)d;
+        \\    if (!out || cap < 14) return -1;
+        \\    strcpy(out, "applegpu_g17s");
+        \\    return 13;
+        \\}
+        \\static void m_res(void* s, void* b) { (void)s; (void)b; }
+        \\static int m_set_bufs(void* e, void* const* b, const size_t* o, uint32_t s, uint32_t n) { (void)e; (void)b; (void)o; (void)s; (void)n; return 0; }
+        \\static int m_replay(void* e, const QsBackendReplayCmd* c, uint32_t nc, const QsBackendReplayBind* b, uint32_t nb, const uint8_t* bp, size_t bpl, const QsBackendReplayPatchTensor* p, uint32_t np, uint8_t bm) { (void)e;(void)c;(void)nc;(void)b;(void)nb;(void)bp;(void)bpl;(void)p;(void)np;(void)bm; return 0; }
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_METAL,
+        \\    .name = "fake_metal_raw_facts",
+        \\    .version = "0.1.0",
+        \\    .device_init_default = m_dev_init,
+        \\    .device_release = s_rel,
+        \\    .device_arch_name = m_arch_name,
+        \\    .stream_create = s_out1,
+        \\    .stream_release = s_rel,
+        \\    .residency_add = m_res,
+        \\    .residency_remove = m_res,
+        \\    .residency_commit = s_rel,
+        \\    .buffer_alloc = s_buf_alloc,
+        \\    .buffer_wrap_host_nocopy = s_buf_wrap,
+        \\    .buffer_retain = s_buf_ret,
+        \\    .buffer_purge = s_rel,
+        \\    .buffer_release = s_rel,
+        \\    .copy_h2d = s_h2d,
+        \\    .copy_d2h = s_d2h,
+        \\    .kernel_compile = s_kcomp,
+        \\    .kernel_release = s_rel,
+        \\    .event_create = s_out1,
+        \\    .event_release = s_rel,
+        \\    .event_value = s_ev_val,
+        \\    .event_signal_cpu = s_ev_sig,
+        \\    .cmd_begin = s_cmd_begin,
+        \\    .cmd_wait_event = s_cmd_ev,
+        \\    .cmd_signal_event = s_cmd_ev,
+        \\    .cmd_begin_compute = s_out1,
+        \\    .cmd_begin_compute_concurrent = s_out1,
+        \\    .enc_set_kernel = s_enc_k,
+        \\    .enc_set_buffer = s_enc_b,
+        \\    .enc_set_buffers = m_set_bufs,
+        \\    .enc_replay_batch = m_replay,
+        \\    .enc_set_bytes = s_enc_by,
+        \\    .enc_set_shared_mem = s_enc_sm,
+        \\    .enc_barrier = s_rel,
+        \\    .enc_launch_blocks = s_enc_l,
+        \\    .enc_launch_threads = s_enc_l,
+        \\    .enc_end = s_rel,
+        \\    .cmd_add_completed_handler = s_cmd_add_handler,
+        \\    .cmd_commit_async = s_cmd_commit,
+        \\    .cmd_wait = s_cmd_wait,
+        \\    .cmd_commit_and_wait = s_cmd_wait,
+        \\    .cmd_release = s_rel,
+        \\    .last_error = dummy_err,
+        \\};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const metal_out = try std.fmt.allocPrint(allocator, "nax_pr2_metal_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(metal_out);
+    const metal_path = try compileSharedCWithFilename(allocator, &tmp, root, "nax_pr2_metal.c", metal_out, metal_src);
+    defer allocator.free(metal_path);
+
+    // Fake CUDA plugin: host MUST keep CUDA's matrix_accel and api_version untouched (N5).
+    const cuda_src =
+        \\#include <string.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static int g_cuda_dev = 1;
+        \\static int c_dev_init(const QsBackendConfig* c, QsBackendDeviceInfo* i, void** d) {
+        \\    if (!c || !i || !d) return QS_BACKEND_INIT_ERR_CONFIG;
+        \\    memset(i, 0, sizeof(*i));
+        \\    i->backend = QS_BACKEND_CUDA;
+        \\    strcpy(i->name, "NVIDIA H100");
+        \\    strcpy(i->arch_name, "sm_90");
+        \\    i->api_version = (12u << 16) | 6u;
+        \\    i->matrix_accel = QS_ACCEL_NVIDIA_WMMA;
+        \\    i->warp_size = 32u;
+        \\    i->gpu_core_count = 132u;
+        \\    /* Non-Metal backend receives metal_language_version == 0 when caller passes 0. */
+        \\    if (c->metal_language_version != 0u) return QS_BACKEND_INIT_ERR_CONFIG;
+        \\    *d = &g_cuda_dev;
+        \\    return QS_BACKEND_INIT_OK;
+        \\}
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "fake_cuda_preserve",
+        \\    .version = "0.1.0",
+        \\    .device_init_default = c_dev_init,
+        \\    .device_release = s_rel,
+        \\    .stream_create = s_out1,
+        \\    .stream_release = s_rel,
+        \\    .buffer_alloc = s_buf_alloc,
+        \\    .buffer_wrap_host_nocopy = s_buf_wrap,
+        \\    .buffer_retain = s_buf_ret,
+        \\    .buffer_release = s_rel,
+        \\    .copy_h2d = s_h2d,
+        \\    .copy_d2h = s_d2h,
+        \\    .kernel_compile = s_kcomp,
+        \\    .kernel_release = s_rel,
+        \\    .event_create = s_out1,
+        \\    .event_release = s_rel,
+        \\    .event_value = s_ev_val,
+        \\    .event_signal_cpu = s_ev_sig,
+        \\    .cmd_begin = s_cmd_begin,
+        \\    .cmd_wait_event = s_cmd_ev,
+        \\    .cmd_signal_event = s_cmd_ev,
+        \\    .cmd_begin_compute = s_out1,
+        \\    .enc_set_kernel = s_enc_k,
+        \\    .enc_set_buffer = s_enc_b,
+        \\    .enc_set_bytes = s_enc_by,
+        \\    .enc_set_shared_mem = s_enc_sm,
+        \\    .enc_barrier = s_rel,
+        \\    .enc_launch_blocks = s_enc_l,
+        \\    .enc_launch_threads = s_enc_l,
+        \\    .enc_end = s_rel,
+        \\    .cmd_add_completed_handler = s_cmd_add_handler,
+        \\    .cmd_commit_async = s_cmd_commit,
+        \\    .cmd_wait = s_cmd_wait,
+        \\    .cmd_commit_and_wait = s_cmd_wait,
+        \\    .cmd_release = s_rel,
+        \\    .last_error = dummy_err,
+        \\};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const cuda_out = try std.fmt.allocPrint(allocator, "nax_pr2_cuda_dir/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(cuda_out);
+    const cuda_path = try compileSharedCWithFilename(allocator, &tmp, root, "nax_pr2_cuda.c", cuda_out, cuda_src);
+    defer allocator.free(cuda_path);
+
+    // Run inside a forked child so the write-once metal/cuda plugin slots stay clean for sibling tests.
+    const pid = fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        const Run = struct {
+            fn go(m_path: [:0]const u8, c_path: [:0]const u8) !void {
+                reg.clearDiscoveryFailuresForTest();
+                _ = try reg.loadBackendPlugin(m_path);
+                const mvt = (try reg.lookupRegistered(.metal)) orelse return error.MissingMetalVTable;
+
+                var info1: qs.backend.DeviceInfo = .{};
+                const d1 = try mvt.deviceInitDefault(.{ .flags = 0, .metal_language_version = (4 << 16) | 1 }, &info1);
+                mvt.deviceRelease(d1);
+                // Plugin reported QS_ACCEL_NONE & api_version=1.1, but raw obs is M5 Max macOS 26.2 -> apple_nax & 4.0!
+                if (info1.matrix_accel != .apple_nax) return error.WrongMetalAccel1;
+                if (info1.api_version != (4 << 16)) return error.WrongMetalApi1;
+                if (info1.resource_limit != 499_000) return error.WrongResourceLimitFallback;
+                if (info1.memory_size_bytes != (@as(u64, 128) << 30)) return error.WrongMemorySize;
+                if (info1.gpu_core_count != 40) return error.WrongCoreCount;
+                if (!std.mem.eql(u8, info1.archName(), "applegpu_g17s")) return error.WrongArchName;
+                // Plugin echoed cfg->metal_language_version through warp_size.
+                if (info1.warp_size != ((4 << 16) | 1)) return error.LangVerNotPropagated;
+
+                var info2: qs.backend.DeviceInfo = .{};
+                const d2 = try mvt.deviceInitDefault(.{ .flags = 0, .metal_language_version = (3 << 16) | 2 }, &info2);
+                mvt.deviceRelease(d2);
+                // Plugin spoofed QS_ACCEL_APPLE_NAX, but raw obs is macOS 26.1 -> apple_simdgroup!
+                if (info2.matrix_accel != .apple_simdgroup) return error.WrongMetalAccel2;
+                if (info2.api_version != (4 << 16)) return error.WrongMetalApi2;
+                if (info2.resource_limit != 777_000) return error.WrongResourceLimitPassthrough;
+                if (info2.warp_size != ((3 << 16) | 2)) return error.LangVerNotPropagated2;
+
+                // CUDA plugin keeps its own matrix_accel and api_version untouched (N5).
+                _ = try reg.loadBackendPlugin(c_path);
+                const cvt = (try reg.lookupRegistered(.cuda)) orelse return error.MissingCudaVTable;
+                var cinfo: qs.backend.DeviceInfo = .{};
+                const cd = try cvt.deviceInitDefault(.{ .flags = 0, .metal_language_version = 0 }, &cinfo);
+                cvt.deviceRelease(cd);
+                if (cinfo.matrix_accel != .nvidia_wmma) return error.WrongCudaAccel;
+                if (cinfo.api_version != ((12 << 16) | 6)) return error.WrongCudaApi;
+                if (cinfo.gpu_core_count != 132) return error.WrongCudaCores;
+                if (!std.mem.eql(u8, cinfo.archName(), "sm_90")) return error.WrongCudaArch;
+            }
+        };
+        Run.go(metal_path, cuda_path) catch |err| {
+            std.debug.print("NAX PR2 child failed: {s}\n", .{@errorName(err)});
+            _exit(2);
+        };
+        _exit(0);
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    try std.testing.expect(childExitedCleanly(status));
+}

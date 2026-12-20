@@ -488,7 +488,7 @@ test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated
 
     try std.testing.expectEqual(@as(u32, 2), reg.QS_BACKEND_ABI_VERSION);
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
-    try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, @sizeOf(u32)));
+    try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, 2 * @sizeOf(u32)));
 }
 
 fn expectManifestScript(

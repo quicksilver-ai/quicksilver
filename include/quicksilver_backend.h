@@ -32,6 +32,10 @@ extern "C" {
 
 typedef struct QsBackendConfig {
     uint32_t flags;
+    // Metal language version computed by the host from `capability.metalLanguageVersion(obs)`
+    // (encoded as `(major << 16) | minor`; 0 lets the backend observe/compute its default).
+    // Non-Metal backends ignore this field (0).
+    uint32_t metal_language_version;
 } QsBackendConfig;
 
 // Typed return codes for `device_init_default`.
@@ -95,14 +99,31 @@ typedef enum QsKernelLang {
 typedef struct QsBackendDeviceInfo {
     uint8_t backend;
     char name[128];
+    char arch_name[64];
     uint64_t max_buffer_bytes;
     uint64_t recommended_working_set_bytes;
+    uint64_t memory_size_bytes;
     uint32_t shared_mem_per_block_bytes;
     uint32_t max_threads_per_block;
     uint32_t warp_size;
     uint32_t api_version;
+    uint32_t iogpu_resource_limit;
+    uint32_t gpu_core_count;
+    uint32_t os_major;
+    uint32_t os_minor;
+    uint32_t os_patch;
     uint8_t has_unified_memory;
     uint8_t matrix_accel;
+    uint8_t supports_apple7;
+    uint8_t supports_apple8;
+    uint8_t supports_apple9;
+    uint8_t supports_apple10;
+    uint8_t supports_metal3;
+    uint8_t supports_residency_sets;
+    uint8_t os_at_least_macos_15;
+    uint8_t os_at_least_macos_26;
+    uint8_t os_at_least_macos_26_2;
+    uint8_t os_at_least_macos_27;
 } QsBackendDeviceInfo;
 
 typedef struct QsBackendRawBuffer {

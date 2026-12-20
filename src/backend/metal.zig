@@ -226,23 +226,9 @@ pub fn precompiledMetallibBytes(name: []const u8) ?[]const u8 {
 }
 
 /// Pure derivation of Metal `DeviceInfo` from a single `qd_observe.QdObservation` via `capability.zig`.
-fn deviceInfoFromObservation(obs: qd_observe.QdObservation) hal.DeviceInfo {
-    var info: hal.DeviceInfo = .{
-        .backend = .metal,
-        .max_buffer_bytes = obs.max_buffer_length,
-        .recommended_working_set_bytes = obs.recommended_working_set_size,
-        .shared_mem_per_block_bytes = obs.max_threadgroup_memory_length,
-        .max_threads_per_block = obs.max_threads_per_threadgroup,
-        .warp_size = 32,
-        .api_version = capability.metalLanguageVersion(obs),
-        .has_unified_memory = obs.has_unified_memory != 0,
-        .matrix_accel = if (capability.naxEligible(obs)) .apple_nax else .apple_simdgroup,
-    };
-    const span = obs.nameSlice();
-    const n = @min(span.len, info.name_buf.len);
-    @memcpy(info.name_buf[0..n], span[0..n]);
-    info.name_len = n;
-    return info;
+/// Delegates to `hal.DeviceInfo.fromMetalObservation` (single owner shared with `registry.zig`).
+pub fn deviceInfoFromObservation(obs: qd_observe.QdObservation) hal.DeviceInfo {
+    return hal.DeviceInfo.fromMetalObservation(obs);
 }
 
 fn resolveMetalLangVer(dev: *anyopaque) Error!u32 {
@@ -252,14 +238,6 @@ fn resolveMetalLangVer(dev: *anyopaque) Error!u32 {
     const lang_ver = capability.metalLanguageVersion(obs);
     g_metal_lang_ver.store(lang_ver, .release);
     return lang_ver;
-}
-
-/// Test-only access to pure Metal `DeviceInfo` derivation from `QdObservation` (single-observer parity test).
-pub fn deviceInfoFromObservationForTest(obs: qd_observe.QdObservation) hal.DeviceInfo {
-    comptime {
-        if (!builtin.is_test) @compileError("deviceInfoFromObservationForTest is test-only");
-    }
-    return deviceInfoFromObservation(obs);
 }
 
 fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
@@ -277,7 +255,8 @@ fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*a
         return Error.InvalidEnvValue;
     }
     const info = deviceInfoFromObservation(obs);
-    g_metal_lang_ver.store(info.api_version, .release);
+    const effective_lang_ver = if (cfg.metal_language_version != 0) cfg.metal_language_version else info.api_version;
+    g_metal_lang_ver.store(effective_lang_ver, .release);
     out_info.* = info;
     return raw;
 }
@@ -996,7 +975,7 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "comptimeAssertSameLayout",
     "c",
     "precompiledMetallibBytes",
-    "deviceInfoFromObservationForTest",
+    "deviceInfoFromObservation",
     "latchEagerV2ForTest",
     "ResidencyStats",
     "setResidencyRefreshMsOverrideForTest",
@@ -1046,8 +1025,11 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
     var obs_m5_261: qd_observe.QdObservation = .{
         .max_buffer_length = 64 * 1024 * 1024 * 1024,
         .recommended_working_set_size = 96 * 1024 * 1024 * 1024,
+        .memory_size_bytes = 128 * 1024 * 1024 * 1024,
         .max_threadgroup_memory_length = 32768,
         .max_threads_per_threadgroup = 1024,
+        .iogpu_resource_limit = 0,
+        .gpu_cores = 40,
         .os_major = 26,
         .os_minor = 1,
         .os_patch = 0,
@@ -1068,6 +1050,10 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
     const info_261 = deviceInfoFromObservation(obs_m5_261);
     try std.testing.expectEqual(hal.BackendKind.metal, info_261.backend);
     try std.testing.expectEqualStrings("Apple M5 Max", info_261.name());
+    try std.testing.expectEqualStrings("applegpu_g17s", info_261.archName());
+    try std.testing.expectEqual(@as(u64, 128 * 1024 * 1024 * 1024), info_261.memory_size_bytes);
+    try std.testing.expectEqual(@as(u32, 499_000), info_261.resource_limit);
+    try std.testing.expectEqual(@as(u32, 40), info_261.gpu_core_count);
     try std.testing.expectEqual(@as(u32, 4 << 16), info_261.api_version);
     try std.testing.expectEqual(hal.MatrixAccel.apple_simdgroup, info_261.matrix_accel);
     try std.testing.expect(!info_261.supportsNax());
@@ -1075,8 +1061,10 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
     var obs_m5_262 = obs_m5_261;
     obs_m5_262.os_minor = 2;
     obs_m5_262.os_at_least_macos_26_2 = 1;
+    obs_m5_262.iogpu_resource_limit = 888_000;
     const info_262 = deviceInfoFromObservation(obs_m5_262);
     try std.testing.expectEqual(@as(u32, 4 << 16), info_262.api_version);
+    try std.testing.expectEqual(@as(u32, 888_000), info_262.resource_limit);
     try std.testing.expectEqual(hal.MatrixAccel.apple_nax, info_262.matrix_accel);
     try std.testing.expect(info_262.supportsNax());
 
@@ -1087,4 +1075,63 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
     const info_m4 = deviceInfoFromObservation(obs_m4_262);
     try std.testing.expectEqual(hal.MatrixAccel.apple_simdgroup, info_m4.matrix_accel);
     try std.testing.expect(!info_m4.supportsNax());
+}
+
+test "metal.compileMslWith: forwards latched metal language version to C compile entry point" {
+    const Spy = struct {
+        var captured_lang_ver: u32 = 0;
+        var captured_math_mode: c_int = -1;
+        var dummy_pso: u8 = 0;
+
+        fn compile(
+            _: ?*anyopaque,
+            _: [*]const u8,
+            _: usize,
+            _: [*:0]const u8,
+            lang_ver: u32,
+            math_mode: c_int,
+            out_max_tg: ?*u32,
+            out_simd_w: ?*u32,
+        ) ?*anyopaque {
+            captured_lang_ver = lang_ver;
+            captured_math_mode = math_mode;
+            if (out_max_tg) |p| p.* = 1024;
+            if (out_simd_w) |p| p.* = 32;
+            return @ptrCast(&dummy_pso);
+        }
+    };
+
+    const prev_lang_ver = g_metal_lang_ver.swap((4 << 16) | 1, .acq_rel);
+    defer g_metal_lang_ver.store(prev_lang_ver, .release);
+
+    var dummy_dev: u8 = 0;
+    var max_tg: u32 = 0;
+    var simd_w: u32 = 0;
+    const pso = try compileMslWith(
+        Spy.compile,
+        @ptrCast(&dummy_dev),
+        "kernel void noop() {}",
+        "noop",
+        .precise,
+        &max_tg,
+        &simd_w,
+    );
+    try std.testing.expect(pso != null);
+    try std.testing.expectEqual(@as(u32, (4 << 16) | 1), Spy.captured_lang_ver);
+    try std.testing.expectEqual(@as(c_int, @intFromEnum(MathMode.precise)), Spy.captured_math_mode);
+    try std.testing.expectEqual(@as(u32, 1024), max_tg);
+    try std.testing.expectEqual(@as(u32, 32), simd_w);
+
+    // Also verify a distinct non-4.0 version (Metal 3.2) propagates identically.
+    g_metal_lang_ver.store((3 << 16) | 2, .release);
+    _ = try compileMslWith(
+        Spy.compile,
+        @ptrCast(&dummy_dev),
+        "kernel void noop() {}",
+        "noop",
+        .fast,
+        &max_tg,
+        &simd_w,
+    );
+    try std.testing.expectEqual(@as(u32, (3 << 16) | 2), Spy.captured_lang_ver);
 }

@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 pub const catalog = @import("backend_catalog");
 pub const quickdevice = @import("quickdevice");
 const qs_config = @import("../config.zig");
+const capability = @import("capability");
 const types = @import("../types.zig");
 const Error = types.Error;
 const MathMode = types.MathMode;
@@ -124,17 +125,57 @@ pub const DeviceInfo = struct {
     backend: BackendKind = .metal,
     name_buf: [128]u8 = @splat(0),
     name_len: usize = 0,
+    arch_name_buf: [64]u8 = @splat(0),
+    arch_name_len: usize = 0,
     max_buffer_bytes: u64 = 0,
     recommended_working_set_bytes: u64 = 0,
+    memory_size_bytes: u64 = 0,
     shared_mem_per_block_bytes: u32 = 0,
     max_threads_per_block: u32 = 0,
     warp_size: u32 = 0,
     api_version: u32 = 0,
+    resource_limit: u32 = 0,
+    gpu_core_count: u32 = 0,
     has_unified_memory: bool = false,
     matrix_accel: MatrixAccel = .none,
+    /// Raw Metal hardware and host OS observation (populated for Metal backends; zeroed for non-Metal).
+    observation: capability.QdObservation = .{},
+
+    /// Single-owner pure derivation of Metal `DeviceInfo` from a `QdObservation` via `capability.zig`.
+    /// Shared by both the built-in Metal backend (`metal.zig`) and host-side Metal plugin derivation (`registry.zig`).
+    pub fn fromMetalObservation(obs: capability.QdObservation) DeviceInfo {
+        var info: DeviceInfo = .{
+            .backend = .metal,
+            .max_buffer_bytes = obs.max_buffer_length,
+            .recommended_working_set_bytes = obs.recommended_working_set_size,
+            .memory_size_bytes = obs.memory_size_bytes,
+            .shared_mem_per_block_bytes = obs.max_threadgroup_memory_length,
+            .max_threads_per_block = obs.max_threads_per_threadgroup,
+            .warp_size = 32,
+            .api_version = capability.metalLanguageVersion(obs),
+            .resource_limit = capability.resourceLimit(obs),
+            .gpu_core_count = obs.gpu_cores,
+            .has_unified_memory = obs.has_unified_memory != 0,
+            .matrix_accel = if (capability.naxEligible(obs)) .apple_nax else .apple_simdgroup,
+            .observation = obs,
+        };
+        const span = obs.nameSlice();
+        const n = @min(span.len, info.name_buf.len);
+        @memcpy(info.name_buf[0..n], span[0..n]);
+        info.name_len = n;
+        const arch_span = obs.archNameSlice();
+        const an = @min(arch_span.len, info.arch_name_buf.len);
+        @memcpy(info.arch_name_buf[0..an], arch_span[0..an]);
+        info.arch_name_len = an;
+        return info;
+    }
 
     pub fn name(self: *const DeviceInfo) []const u8 {
         return self.name_buf[0..self.name_len];
+    }
+
+    pub fn archName(self: *const DeviceInfo) []const u8 {
+        return self.arch_name_buf[0..self.arch_name_len];
     }
 
     pub fn apiMajor(self: DeviceInfo) u16 {
@@ -193,6 +234,7 @@ pub const BACKEND_CONFIG_FLAG_EAGER_V2: u32 = 1 << 0;
 
 pub const BackendConfig = extern struct {
     flags: u32 = 0,
+    metal_language_version: u32 = 0,
 };
 
 /// Single validator for `BackendConfig.flags` across all built-in backends.
