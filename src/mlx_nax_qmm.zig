@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const op_contract = @import("op_contract");
+const kg_nax = @import("quickgroup_nax");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -26,7 +27,7 @@ const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 
 pub const SOURCE: []const u8 = @embedFile("metal/qs_mlx_nax_qmm.metal");
-const NAX_OPS_SOURCE: []const u8 = @embedFile("metal/qs_nax_ops.metal");
+const NAX_OPS_SOURCE: []const u8 = kg_nax.NAX_OPS_MSL;
 
 pub const DeviceClass = enum {
     ultra,

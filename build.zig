@@ -22,7 +22,7 @@ const CoreModulesOpts = struct {
     build_qs_aot: bool = false,
     precompile: bool = false,
     /// When true, registers public named modules (`quicksilver`, `op_contract`, `qsenv`,
-    /// `quickformats`, `quickgroup_elem`, `quickgroup_llm`, `quickgroup_ops`, `metal_units`) via `b.addModule` for R0 and dependency consumers.
+    /// `quickformats`, `quickgroup_elem`, `quickgroup_llm`, `quickgroup_ops`, `quickgroup_nax`, `metal_units`) via `b.addModule` for R0 and dependency consumers.
     export_modules: bool = false,
 };
 
@@ -45,6 +45,7 @@ const CoreModules = struct {
     quickgroup_elem: *std.Build.Module,
     quickgroup_llm: *std.Build.Module,
     quickgroup_ops: *std.Build.Module,
+    quickgroup_nax: *std.Build.Module,
     metal_units: *std.Build.Module,
     qs_aot_exe: ?*std.Build.Step.Compile,
     qs_aot_modules: []const *std.Build.Module,
@@ -204,6 +205,16 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         b.createModule(kg_ops_create);
 
+    const kg_nax_create: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("packages/groups/nax/root.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    };
+    const kg_nax_mod = if (opts.export_modules)
+        b.addModule("quickgroup_nax", kg_nax_create)
+    else
+        b.createModule(kg_nax_create);
+
     const metal_units_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/metal_units.zig"),
         .target = opts.target,
@@ -211,6 +222,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .imports = &.{
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
+            .{ .name = "quickgroup_nax", .module = kg_nax_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = kg_common_smoke_msl_mod },
             .{ .name = "quickgroup_formats_msl", .module = kg_formats_msl_mod },
         },
@@ -257,6 +269,11 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .target = host,
             .optimize = .ReleaseFast,
         });
+        const kg_nax_host = b.createModule(.{
+            .root_source_file = b.path("packages/groups/nax/root.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+        });
         const metal_units_host = b.createModule(.{
             .root_source_file = b.path("src/metal_units.zig"),
             .target = host,
@@ -264,6 +281,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .imports = &.{
                 .{ .name = "quickgroup_llm", .module = kg_llm_host },
                 .{ .name = "quickgroup_ops", .module = kg_ops_host },
+                .{ .name = "quickgroup_nax", .module = kg_nax_host },
                 .{ .name = "quickgroup_common_smoke_msl", .module = kg_smoke_host },
                 .{ .name = "quickgroup_formats_msl", .module = kg_formats_host },
             },
@@ -366,6 +384,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
+            .{ .name = "quickgroup_nax", .module = kg_nax_mod },
             .{ .name = "metal_units", .module = metal_units_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_mod },
             .{ .name = "precompiled_metallibs", .module = precompiled_mod },
@@ -421,6 +440,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickgroup_elem", .module = kg_elem_mod },
                 .{ .name = "quickgroup_llm", .module = kg_llm_mod },
                 .{ .name = "quickgroup_ops", .module = kg_ops_mod },
+                .{ .name = "quickgroup_nax", .module = kg_nax_mod },
                 .{ .name = "metal_units", .module = metal_units_mod },
                 .{ .name = "qs_metal_c", .module = qs_metal_c_test },
                 .{ .name = "precompiled_metallibs", .module = precompiled_mod },
@@ -458,6 +478,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_elem = kg_elem_mod,
         .quickgroup_llm = kg_llm_mod,
         .quickgroup_ops = kg_ops_mod,
+        .quickgroup_nax = kg_nax_mod,
         .metal_units = metal_units_mod,
         .qs_aot_exe = qs_aot_exe_opt,
         .qs_aot_modules = qs_aot_modules,
@@ -933,12 +954,20 @@ pub fn build(b: *std.Build) void {
         "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS; fails closed if pinned Metal toolchain is absent)",
     ) orelse (target.result.os.tag == .macos);
 
+    const host_rev_opt = b.option([]const u8, "host-rev", "Override default git revision for qpk backend:metal shorthand");
     const has_quickpack = hasLocalFile(b, "packages/quickpack/build.zig.zon");
     const qpk_dep_opt = if (has_quickpack)
-        b.lazyDependency("quickpack", .{
-            .target = target,
-            .optimize = optimize,
-        })
+        (if (host_rev_opt) |hr|
+            b.lazyDependency("quickpack", .{
+                .target = target,
+                .optimize = optimize,
+                .@"host-rev" = hr,
+            })
+        else
+            b.lazyDependency("quickpack", .{
+                .target = target,
+                .optimize = optimize,
+            }))
     else
         null;
     if (has_quickpack and qpk_dep_opt == null) return;
@@ -975,6 +1004,7 @@ pub fn build(b: *std.Build) void {
     const kg_common_hdr_mod = core.quickgroup_common_header;
     const kg_llm_mod = core.quickgroup_llm;
     const kg_ops_mod = core.quickgroup_ops;
+    const kg_nax_mod = core.quickgroup_nax;
     const qs_mod = core.root;
     const lifecycle_handle_mod = core.lifecycle_handle;
 
@@ -2070,6 +2100,25 @@ pub fn build(b: *std.Build) void {
     const kg_ops_step = b.step("quickgroup-ops-test", "Run quickgroup-ops single-owner manifest and entry conformance tests");
     kg_ops_step.dependOn(&run_kg_ops.step);
     test_step.dependOn(kg_ops_step);
+    // Single-owner Metal 4.0 NAX kernel group conformance tests.
+    const kg_nax_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax/test/conformance_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickgroup_nax", .module = kg_nax_mod },
+        },
+    });
+    const kg_nax_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-nax-test",
+        .root_module = kg_nax_test_mod,
+    });
+    const run_kg_nax = b.addRunArtifact(kg_nax_tests);
+    const kg_nax_step = b.step("quickgroup-nax-test", "Run quickgroup-nax single-owner manifest and entry conformance tests");
+    kg_nax_step.dependOn(&run_kg_nax.step);
+    test_step.dependOn(kg_nax_step);
     // Portable .qk.hpp quickformats decode kernels (OCP FP8 E5M2, GGUF Q4_0, Q8_0, Q4_K).
     const kg_formats_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/formats/src/root.zig"),
@@ -2451,6 +2500,25 @@ pub fn build(b: *std.Build) void {
         qpk_step.dependOn(&missing_qpk.step);
         qpk_patch_probe_step.dependOn(&missing_qpk.step);
     }
+
+    // Headless Metal backend plugin ABI guard (`zig build metal-plugin-abi-guard` -> `zig-out/bin/metal-plugin-abi-guard`).
+    // Loads a built `libquickmetal.dylib` through the HEAD host's `loadBackendPlugin` with zero GPU calls.
+    const metal_plugin_abi_guard_mod = b.createModule(.{
+        .root_source_file = b.path("src/metal_plugin_abi_guard.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
+    const metal_plugin_abi_guard_exe = b.addExecutable(.{
+        .name = "metal-plugin-abi-guard",
+        .root_module = metal_plugin_abi_guard_mod,
+    });
+    const metal_plugin_abi_guard_step = b.step(
+        "metal-plugin-abi-guard",
+        "Build headless Metal backend plugin ABI guard CLI (zero GPU calls)",
+    );
+    metal_plugin_abi_guard_step.dependOn(&b.addInstallArtifact(metal_plugin_abi_guard_exe, .{}).step);
 
     // Quickquant (`qquant`) CLI binary (`zig build qquant` -> `zig-out/bin/qquant`).
     const qquant_mod = b.createModule(.{
