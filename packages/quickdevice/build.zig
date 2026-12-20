@@ -128,7 +128,17 @@ pub fn buildExportControlledSharedLib(
         else
             b.fmt("{s}-apple-macos{d}.{d}", .{ arch_arg, min_os.major, min_os.minor });
 
-        const link_cmd = b.addSystemCommand(&.{ "/usr/bin/clang", "-dynamiclib", "-target", clang_target });
+        const dylib_version = "1.0.0";
+        const link_cmd = b.addSystemCommand(&.{
+            "/usr/bin/clang",
+            "-dynamiclib",
+            "-target",
+            clang_target,
+            "-current_version",
+            dylib_version,
+            "-compatibility_version",
+            dylib_version,
+        });
         link_cmd.addPrefixedArtifactArg("-Wl,-force_load,", archive);
         link_cmd.addPrefixedFileArg("-Wl,-exported_symbols_list,", exp_file);
         link_cmd.addArgs(&.{ "-install_name", b.fmt("@rpath/lib{s}.dylib", .{name}) });

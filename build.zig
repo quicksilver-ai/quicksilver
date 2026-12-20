@@ -3410,6 +3410,8 @@ pub fn build(b: *std.Build) void {
         const otool_cmd = b.addSystemCommand(&.{ "/usr/bin/otool", "-l" });
         otool_cmd.addFileArg(minos15_lib);
         otool_cmd.expectStdOutMatch("minos 15.0");
+        otool_cmd.expectStdOutMatch("current version 1.0.0");
+        otool_cmd.expectStdOutMatch("compatibility version 1.0.0");
         cabi_audit_step.dependOn(&otool_cmd.step);
         test_step.dependOn(&otool_cmd.step);
     }
