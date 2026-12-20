@@ -34,6 +34,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_dep.module("quicksilver") },
             .{ .name = "op_contract", .module = qs_dep.module("op_contract") },
+            .{ .name = "lifecycle_handle", .module = qs_dep.module("lifecycle_handle") },
             .{ .name = "qsenv", .module = qs_dep.module("qsenv") },
             .{ .name = "quickformats", .module = qs_dep.module("quickformats") },
             .{ .name = "quickgroup_elem", .module = qs_dep.module("quickgroup_elem") },

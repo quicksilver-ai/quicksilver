@@ -208,7 +208,7 @@ else
   fail "C06f declared metal4.0 without Metal 4 SDK fails closed" "rc=$rc err=$(cat "$TMP/c06f.err" 2>/dev/null)"
 fi
 
-# B-T8: compileOptions passes exact JIT-matching macros & flags + -isysroot + -mmacosx-version-min for precise, mlx_safe, fast.
+# B-T8: compileOptions passes exact JIT-matching macros & flags + -isysroot without -mmacosx-version-min downgrade when base probes succeed.
 reset_mock_state
 touch "$mock_state/allow_metal4"
 argv_log="$TMP/c06m.argv"
@@ -221,10 +221,11 @@ env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
 rm -f "$mock_state/argv_log_path"
 if [ "$rc" -eq 0 ] \
    && [ -s "$TMP/c06m/out/precompiled_metallibs.zig" ] \
-   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -mmacosx-version-min=15.0 -O2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -c" "$argv_log" \
-   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -mmacosx-version-min=15.0 -O2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1 -c" "$argv_log" \
-   && grep -Fq -- "-isysroot $mock_sdk -std=metal4.0 -mmacosx-version-min=26.0 -O2 -fmetal-math-mode=fast -DQS_FAST_MATH=1 -c" "$argv_log"; then
-  pass "B-T8 qs-aot passes exact compileOptions flags, -isysroot, -mmacosx-version-min, and JIT-matching macros"
+   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -O2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -c" "$argv_log" \
+   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -O2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1 -c" "$argv_log" \
+   && grep -Fq -- "-isysroot $mock_sdk -std=metal4.0 -O2 -fmetal-math-mode=fast -DQS_FAST_MATH=1 -c" "$argv_log" \
+   && ! grep -Fq -- "-mmacosx-version-min=" "$argv_log"; then
+  pass "B-T8 qs-aot passes exact compileOptions flags, -isysroot, JIT-matching macros, and omits -mmacosx-version-min downgrade"
 else
   fail "B-T8 compileOptions flags/macros" "rc=$rc argv=$(cat "$argv_log" 2>/dev/null) err=$(cat "$TMP/c06m.err" 2>/dev/null)"
 fi

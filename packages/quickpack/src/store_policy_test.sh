@@ -490,6 +490,212 @@ reject perl -e 'alarm 5; exec @ARGV' "$qpk" recipe inspect recipe.fifo
 grep -q NotRegular log
 reject perl -e 'alarm 5; exec @ARGV' "$qpk" list --device ./prof.fifo
 grep -q NotRegular log
+rm recipe.fifo prof.fifo
+
+# ── fsopen PR 2 (#451 + #348): full quickpack FAIL-row & parent-link regression suite ──
+reject_fast() {
+    rc=0
+    perl -e 'alarm 5; exec @ARGV' "$@" >log 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 142 ]; then
+        echo "expected fast refusal (got rc=$rc): $*" >&2
+        cat log >&2
+        exit 1
+    fi
+}
+
+# QP04: FIFO quickpack.yaml fails `qpk resolve` fast (never swallowed as absent).
+mkdir -p "$work/fs2-resolve"
+cd "$work/fs2-resolve"
+mkfifo quickpack.yaml
+reject_fast "$qpk" resolve foo
+grep -q NotRegular log
+rm quickpack.yaml
+
+# QP12: `qpk init` refuses symlinked quickpack.yaml (with or without --force) and symlinked `.quickpack` (no write-through).
+mkdir -p "$work/fs2-init" "$work/fs2-outside"
+printf 'keep-victim\n' > "$work/fs2-outside/victim.txt"
+cd "$work/fs2-init"
+ln -s "$work/fs2-outside/victim.txt" quickpack.yaml
+reject_fast "$qpk" init demo
+grep -Fxq keep-victim "$work/fs2-outside/victim.txt"
+reject_fast "$qpk" init --force demo
+grep -q IsSymlink log
+grep -Fxq keep-victim "$work/fs2-outside/victim.txt"
+unlink quickpack.yaml
+ln -s "$work/fs2-outside" .quickpack
+reject_fast "$qpk" init demo
+grep -q IsSymlink log
+test ! -d "$work/fs2-outside/backends"
+unlink .quickpack
+
+# QP09/QP10/QP11: `qpk remove` / `qpk add` refuse symlinked quickpack.yaml (no write-through).
+mkdir -p "$work/fs2-write"
+cd "$work/fs2-write"
+cat > "$work/fs2-outside/manifest.yaml" <<'YAML'
+package:
+  name: extapp
+  version: 0.1.0
+libs:
+  a:
+    source: path
+    path: up
+YAML
+ln -s "$work/fs2-outside/manifest.yaml" quickpack.yaml
+reject_fast "$qpk" remove a
+grep -q IsSymlink log
+grep -Fq "name: extapp" "$work/fs2-outside/manifest.yaml"
+
+# QP13: Symlinked `quickpack.yaml` committed in a git worktree fails `qpk publish --check` with IsSymlink.
+mkdir -p "$work/fs2-pub"
+cd "$work/fs2-pub"
+ln -s "$work/fs2-outside/manifest.yaml" quickpack.yaml
+git init -q -b main
+git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add quickpack.yaml
+git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
+reject_fast "$qpk" publish --check
+grep -q IsSymlink log
+unlink quickpack.yaml
+
+# QP16: `qpk adapt <symlink-to-dir>` walks the target through the open handle and blocks GPL source.
+mkdir -p "$work/fs2-adapt/up/src"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/fs2-adapt/up/LICENSE"
+cat > "$work/fs2-adapt/up/Cargo.toml" <<'TOML'
+[package]
+name = "demo"
+version = "0.1.0"
+license = "MIT"
+TOML
+printf '// SPDX-License-Identifier: GPL-3.0-only\n' > "$work/fs2-adapt/up/src/lib.rs"
+cd "$work/fs2-adapt"
+ln -s up linkup
+reject_fast "$qpk" adapt linkup
+grep -Fq "GPL-3.0-only" log
+
+# QP41: `qpk adapt <dir> --write` refuses symlinked `<dir>/quickpack.yaml` (no write-through).
+mkdir -p "$work/fs2-adapt-w/up"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/fs2-adapt-w/up/LICENSE"
+printf 'keep-adapt-victim\n' > "$work/fs2-outside/adapt-victim.txt"
+ln -s "$work/fs2-outside/adapt-victim.txt" "$work/fs2-adapt-w/up/quickpack.yaml"
+cd "$work/fs2-adapt-w"
+reject_fast "$qpk" adapt up --write
+grep -qE "(IsSymlink|could not be read as a regular file)" log
+grep -Fxq keep-adapt-victim "$work/fs2-outside/adapt-victim.txt"
+
+# QP26/QP27/QP68: FIFO quickpack.lock fails `qpk tree` and `qpk patch edit` fast;
+# FIFO or directory fails `qpk patch add` fast.
+mkdir -p "$work/fs2-lock/up" "$work/fs2-lock/patches/adir"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/fs2-lock/up/LICENSE"
+printf 'v1\n' > "$work/fs2-lock/up/a.txt"
+cd "$work/fs2-lock"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: lockfifo
+  version: 0.1.0
+libs:
+  dep:
+    source: path
+    path: up
+YAML
+mkfifo quickpack.lock
+reject_fast "$qpk" tree
+grep -q NotRegular log
+reject_fast "$qpk" patch edit dep a.txt
+rm quickpack.lock
+mkfifo patches/trap.fifo
+reject_fast "$qpk" patch add dep patches/trap.fifo
+grep -q NotRegular log
+rm patches/trap.fifo
+reject_fast "$qpk" patch add dep patches/adir
+grep -q NotRegular log
+
+# QP31/QP32/QP33 (#348): FIFO recipe, process-substitution recipe (`<(cat ...)`), and FIFO
+# manifest `adapter:` recipe all fail fast with NotRegular (no hang, no sha256("") drift).
+mkdir -p "$work/fs2-348/up"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/fs2-348/up/LICENSE"
+printf 'ok\n' > "$work/fs2-348/up/data.txt"
+cd "$work/fs2-348"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: app348
+  version: 0.1.0
+libs:
+  dep:
+    source: path
+    path: up
+YAML
+cat > r.yaml <<'YAML'
+version: 1
+name: r348
+target:
+  endpoint: cpu
+YAML
+reject_fast bash -c 'exec "$1" lock --endpoint cpu --recipe <(cat r.yaml)' _ "$qpk"
+grep -q NotRegular log
+mkfifo adapter.fifo
+cat > quickpack.yaml <<'YAML'
+package:
+  name: app348
+  version: 0.1.0
+libs:
+  dep:
+    source: path
+    path: up
+    adapter: adapter.fifo
+YAML
+reject_fast "$qpk" lock --endpoint cpu
+grep -q NotRegular log
+rm adapter.fifo
+
+# QP55/QP58/QP59/QP60: FIFO `.qpk-history/pending`, `.qpk-history/epoch`, `.quickpack/.qpk-previous`
+# fail fast; symlinked `.qpk-history/epoch` does not write through to victim.
+mkdir -p "$work/fs2-act/up" "$work/fs2-act/.qpk-history" "$work/fs2-act/.quickpack"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/fs2-act/up/LICENSE"
+cd "$work/fs2-act"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: actapp
+  version: 0.1.0
+libs:
+  dep:
+    source: path
+    path: up
+YAML
+mkfifo .qpk-history/pending
+reject_fast "$qpk" tree
+grep -q NotRegular log
+rm .qpk-history/pending
+
+mkfifo .qpk-history/epoch
+reject_fast "$qpk" install --endpoint cpu
+grep -q NotRegular log
+rm .qpk-history/epoch
+
+printf 'keep-epoch-victim\n' > "$work/fs2-outside/epoch-victim.txt"
+ln -s "$work/fs2-outside/epoch-victim.txt" .qpk-history/epoch
+reject_fast "$qpk" install --endpoint cpu
+grep -q IsSymlink log
+grep -Fxq keep-epoch-victim "$work/fs2-outside/epoch-victim.txt"
+unlink .qpk-history/epoch
+
+mkfifo .quickpack/.qpk-previous
+reject_fast "$qpk" rollback
+grep -q NotRegular log
+rm .quickpack/.qpk-previous
+
+# QP66: `qpk skill install --local` refuses symlinked `.agents` and symlinked `SKILL.md`.
+mkdir -p "$work/fs2-skill"
+cd "$work/fs2-skill"
+ln -s "$work/fs2-outside" .agents
+reject_fast "$qpk" skill install --local
+grep -q IsSymlink log
+test ! -e "$work/fs2-outside/skills/quickpack/SKILL.md"
+unlink .agents
+mkdir -p .agents/skills/quickpack
+printf 'keep-skill-victim\n' > "$work/fs2-outside/skill-victim.txt"
+ln -s "$work/fs2-outside/skill-victim.txt" .agents/skills/quickpack/SKILL.md
+reject_fast "$qpk" skill install --local
+grep -q IsSymlink log
+grep -Fxq keep-skill-victim "$work/fs2-outside/skill-victim.txt"
 
 # ── #589: qpk scan real-path mode/lease/license & verified-store native trust ──
 # Build one tiny real Mach-O / ELF payload for native-binary checks.

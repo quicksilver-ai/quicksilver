@@ -2787,413 +2787,977 @@ test "live rows QPK-2 and QPK-3: forbid probeHost in quickpack and confine obser
     }
 }
 
-// ── Test 16: `strings_only_in_owners` rule kind and MG-1 owner-pin tests ──
+// ── Test 16: `resolved_graph` multi-seed relative-`@import` alias-root closure (MG-1) ──
 
-test "MG-1: strings_only_in_owners derives forbidden literals from owner, catches multiline/traversal/alias roots, allows non-graph roots" {
+test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, direct/transitive/test-block aliases, and fails closed" {
     const a = std.testing.allocator;
+    const io = std.testing.io;
 
-    // 1. Pin MG-1 row invariants in table.zig (kills owner-widening or scope-narrowing mutants).
-    var mg1_opt: ?zc.Row = null;
-    for (zc.table.rows) |row| {
-        if (std.mem.eql(u8, row.id, "MG-1")) {
-            mg1_opt = row;
-            break;
-        }
-    }
-    try std.testing.expect(mg1_opt != null);
-    const mg1 = mg1_opt.?;
-    try std.testing.expectEqual(@as(usize, 3), mg1.owners.len);
-    try std.testing.expectEqualStrings("build.zig", mg1.owners[0].path);
-    try std.testing.expect(mg1.owners[0].decl != null);
-    try std.testing.expectEqualStrings("quicksilverModules", mg1.owners[0].decl.?);
-    try std.testing.expectEqualStrings("packages/quickdevice/build.zig", mg1.owners[1].path);
-    try std.testing.expectEqualStrings("objcFlagsForDep", mg1.owners[1].decl.?);
-    try std.testing.expectEqualStrings("packages/quickdevice/build.zig", mg1.owners[2].path);
-    try std.testing.expectEqualStrings("attachMetal", mg1.owners[2].decl.?);
-    try std.testing.expectEqual(@as(usize, 2), mg1.scope.len);
-    try std.testing.expectEqualStrings("build.zig", mg1.scope[0]);
-    try std.testing.expectEqualStrings("packages/", mg1.scope[1]);
-    try std.testing.expectEqual(@as(usize, 0), mg1.allow.len);
-    try std.testing.expect(mg1.rule == .strings_only_in_owners);
-    const mg1_spec = mg1.rule.strings_only_in_owners;
-    try std.testing.expect(mg1_spec.derive_dep_modules);
-    try std.testing.expect(mg1_spec.forbid_alias_roots_from != null);
-    try std.testing.expectEqualStrings("src/root.zig", mg1_spec.forbid_alias_roots_from.?);
-    try std.testing.expectEqual(@as(usize, 3), mg1_spec.derive_suffixes.len);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
 
-    const test_row = [_]zc.Row{.{
-        .id = "MG-1",
-        .added_by = "plugin-modgraph",
-        .scope = &.{ "build.zig", "packages/" },
-        .owners = &.{.{ .path = "build.zig", .decl = "quicksilverModules" }},
-        .include_tests = false,
-        .rule = .{
-            .strings_only_in_owners = .{
-                .derive_suffixes = &.{ ".zig", ".m", ".h" },
-                .extra = &.{"extra/forbidden.txt"},
-                .forbid_alias_roots_from = "src/root.zig",
-            },
-        },
-    }};
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "packages/groups/llm");
+    try tmp.dir.createDirPath(io, "packages/quickdraft/src");
 
-    const core_root_src =
-        \\pub const types = @import("types.zig");
-        \\pub const backend = @import("backend/metal.zig");
-        \\
-    ;
-    const owner_build =
-        \\fn quicksilverModules() void {
-        \\    _ = "src/root.zig";
-        \\    _ = "src/op_contract/root.zig";
-        \\    _ = "packages/quickformats/src/root.zig";
-        \\    _ = "packages/groups/llm/root.zig";
-        \\    _ = "src/c/qs_metal.m";
-        \\    _ = "src/c/qs_metal.h";
-        \\    _ = "non_derived.txt";
-        \\}
-        \\pub fn build() void {
-        \\    _ = "packages/quickdraft/src/root.zig";
-        \\    _ = "packages/quickbatch/src/root.zig";
-        \\    _ = "packages/qsenv/src/tests.zig";
-        \\    _ = "src/gpu_tests.zig";
-        \\    _ = "non_derived.txt";
-        \\}
-        \\
-    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/root.zig", .data = "pub const types = @import(\"types.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/types.zig", .data = "pub const DType = u8;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/groups/llm/root.zig", .data = "pub const llm_id = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/quickdraft/src/root.zig", .data = "pub const qd = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/rms_reference.zig", .data = "pub const ref = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/gpu_tests.zig", .data = "const r = @import(\"rms_reference.zig\");\n" });
+    // Alias roots to catch:
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/alias_root3.zig", .data = "const llm = @import(\"../packages/groups/llm/root.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/alias_direct.zig", .data = "const t = @import(\"types.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/mid.zig", .data = "pub const t = @import(\"types.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/alias_trans.zig", .data = "const m = @import(\"mid.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/alias_test_only.zig", .data = "test \"sneaky\" { _ = @import(\"types.zig\"); }\n" });
 
-    // 2. Clean graph + legitimate non-graph roots + subpackage local `src/root.zig` pass cleanly.
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+
+    const p_root = try std.fs.path.join(a, &.{ root_abs, "src/root.zig" });
+    defer a.free(p_root);
+    const p_types = try std.fs.path.join(a, &.{ root_abs, "src/types.zig" });
+    defer a.free(p_types);
+    const p_llm = try std.fs.path.join(a, &.{ root_abs, "packages/groups/llm/root.zig" });
+    defer a.free(p_llm);
+    const p_qd = try std.fs.path.join(a, &.{ root_abs, "packages/quickdraft/src/root.zig" });
+    defer a.free(p_qd);
+    const p_gpu = try std.fs.path.join(a, &.{ root_abs, "src/gpu_tests.zig" });
+    defer a.free(p_gpu);
+    const p_alias3 = try std.fs.path.join(a, &.{ root_abs, "src/alias_root3.zig" });
+    defer a.free(p_alias3);
+    const p_direct = try std.fs.path.join(a, &.{ root_abs, "src/alias_direct.zig" });
+    defer a.free(p_direct);
+    const p_trans = try std.fs.path.join(a, &.{ root_abs, "src/alias_trans.zig" });
+    defer a.free(p_trans);
+    const p_test_only = try std.fs.path.join(a, &.{ root_abs, "src/alias_test_only.zig" });
+    defer a.free(p_test_only);
+
+    // 1. Clean graph passes with 0 findings.
     {
-        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
-        defer st.deinit(a);
-        var r: zc.Report = .{};
+        const m = try std.fmt.allocPrint(
+            a,
+            "CORE_ROOT\t{s}\nCORE_ROOT\t{s}\nNON_CORE_ROOT\t{s}\nNON_CORE_ROOT\t{s}\n",
+            .{ p_root, p_llm, p_qd, p_gpu },
+        );
+        defer a.free(m);
+        var r = try zc.resolved_graph.checkManifestBytes(a, io, "clean.tsv", m);
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "build.zig", owner_build, &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/root.zig", core_root_src, &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/types.zig", "pub const DType = u8;\n", &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/rms_reference.zig", "pub const ref = 1;\n", &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/gpu_tests.zig", "const ref = @import(\"rms_reference.zig\");\n", &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "packages/sub/src/root.zig", "pub const x = 1;\n", &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "packages/sub/build.zig", "pub fn build() void { _ = \"src/root.zig\"; }\n", &test_row, NO_ALLOW, &st, &r);
-        try st.finalize(a, &test_row, NO_ALLOW, &r);
         try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
 
-    // 3. Derived literal (`src/root.zig`, `src/c/qs_metal.m`, `packages/groups/llm/root.zig`, multiline) outside owner fails.
+    // 2. alias_root3 (`@import("../packages/groups/llm/root.zig")`) fails MG-1.
     {
-        const bad_build =
-            \\fn quicksilverModules() void {
-            \\    _ = "src/root.zig";
-            \\    _ = "src/c/qs_metal.m";
-            \\    _ = "packages/groups/llm/root.zig";
-            \\}
-            \\pub fn rogueGraph() void {
-            \\    _ = "src/root.zig";
-            \\    _ = "src/c/qs_metal.m";
-            \\    _ = "packages/groups/llm/root.zig";
-            \\    _ =
-            \\        \\src/root.zig
-            \\    ;
-            \\}
-            \\
-        ;
-        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
-        defer st.deinit(a);
-        var r: zc.Report = .{};
+        const m = try std.fmt.allocPrint(
+            a,
+            "CORE_ROOT\t{s}\nCORE_ROOT\t{s}\nNON_CORE_ROOT\t{s}\n",
+            .{ p_root, p_llm, p_alias3 },
+        );
+        defer a.free(m);
+        var r = try zc.resolved_graph.checkManifestBytes(a, io, "alias3.tsv", m);
         defer r.deinit(a);
-        try zc.rules.checkBytes(a, "build.zig", bad_build, &test_row, NO_ALLOW, &st, &r);
-        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("MG-1", r.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "packages/groups/llm/root.zig") != null);
+    }
+
+    // 3. Direct, transitive, test-block, and core-internal roots all fail MG-1.
+    {
+        const m = try std.fmt.allocPrint(
+            a,
+            "CORE_ROOT\t{s}\nNON_CORE_ROOT\t{s}\nNON_CORE_ROOT\t{s}\nNON_CORE_ROOT\t{s}\nNON_CORE_ROOT\t{s}\n",
+            .{ p_root, p_direct, p_trans, p_test_only, p_types },
+        );
+        defer a.free(m);
+        var r = try zc.resolved_graph.checkManifestBytes(a, io, "aliases.tsv", m);
+        defer r.deinit(a);
         try std.testing.expectEqual(@as(usize, 4), r.findings.items.len);
         for (r.findings.items) |f| {
             try std.testing.expectEqualStrings("MG-1", f.row_id);
-            try std.testing.expectEqualStrings("rogueGraph", f.decl);
         }
     }
 
-    // 4. Relative traversal `../../src/root.zig` from subpackage fails.
+    // 4. Fail closed: empty CORE_ROOT -> ZC-SCOPE; missing file -> ZC-READ; malformed line -> ZC-PARSE.
     {
-        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
-        defer st.deinit(a);
-        var r: zc.Report = .{};
-        defer r.deinit(a);
-        try zc.rules.checkBytes(a, "build.zig", owner_build, &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "packages/sub/build.zig", "pub fn build() void { _ = \"../../src/root.zig\"; }\n", &test_row, NO_ALLOW, &st, &r);
-        try st.finalize(a, &test_row, NO_ALLOW, &r);
-        try expectSingleFinding(&r, "MG-1", 1, 27, "build");
+        var r_empty = try zc.resolved_graph.checkManifestBytes(a, io, "empty.tsv", "");
+        defer r_empty.deinit(a);
+        try std.testing.expect(hasFindingId(&r_empty, "ZC-SCOPE"));
+
+        const m_missing = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/src/nonexistent.zig\n", .{root_abs});
+        defer a.free(m_missing);
+        var r_missing = try zc.resolved_graph.checkManifestBytes(a, io, "missing.tsv", m_missing);
+        defer r_missing.deinit(a);
+        try std.testing.expect(hasFindingId(&r_missing, "ZC-READ"));
+
+        var r_bad = try zc.resolved_graph.checkManifestBytes(a, io, "bad.tsv", "BOGUS_LINE\n");
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "ZC-PARSE"));
     }
+}
 
-    // 5. Alias root (`src/cuda_ops_test.zig` relatively importing `types.zig`) wired in build.zig fails.
-    {
-        const alias_build =
-            \\fn quicksilverModules() void {
-            \\    _ = "src/root.zig";
-            \\}
-            \\pub fn build() void {
-            \\    _ = "src/cuda_ops_test.zig";
-            \\}
-            \\
-        ;
-        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
-        defer st.deinit(a);
-        var r: zc.Report = .{};
-        defer r.deinit(a);
-        try zc.rules.checkBytes(a, "build.zig", alias_build, &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/root.zig", core_root_src, &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/types.zig", "pub const DType = u8;\n", &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/cuda_ops_test.zig", "const types = @import(\"types.zig\");\n", &test_row, NO_ALLOW, &st, &r);
-        try st.finalize(a, &test_row, NO_ALLOW, &r);
-        try expectSingleFinding(&r, "MG-1", 5, 9, "build");
-        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "src/cuda_ops_test.zig") != null);
-        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "src/types.zig") != null);
+// ── Test 16: PG-V3 (#531) T7 — PLG-DLOPEN & PLG-METAL-C negative fixtures ─────
+
+test "PG-V3 T7 (#531): PLG-DLOPEN and PLG-METAL-C refuse non-owner dlopen/dlsym/dlvsym/dlclose/DynLib and qs_metal_c/metal.zig" {
+    const a = std.testing.allocator;
+
+    var plg_dlopen: ?zc.Row = null;
+    var plg_metal_c: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "PLG-DLOPEN")) plg_dlopen = row;
+        if (std.mem.eql(u8, row.id, "PLG-METAL-C")) plg_metal_c = row;
     }
+    const dl_row = plg_dlopen orelse return error.MissingPlgDlopenRow;
+    const mc_row = plg_metal_c orelse return error.MissingPlgMetalCRow;
 
-    // 6. Owner with zero matching literals fails closed with ZC-SCOPE.
+    // Pin exact scope and owners so widening either is caught red-first.
+    try std.testing.expectEqual(@as(usize, 1), dl_row.scope.len);
+    try std.testing.expectEqualStrings("", dl_row.scope[0]);
+    try std.testing.expectEqual(@as(usize, 3), dl_row.owners.len);
+    try std.testing.expectEqualStrings("src/backend/cuda_api.zig", dl_row.owners[0].path);
+    try std.testing.expectEqualStrings("src/backend/registry.zig", dl_row.owners[1].path);
+    try std.testing.expectEqualStrings("src/ext/plugin_registry.zig", dl_row.owners[2].path);
+
+    try std.testing.expectEqual(@as(usize, 2), mc_row.scope.len);
+    try std.testing.expectEqualStrings("src/", mc_row.scope[0]);
+    try std.testing.expectEqualStrings("packages/", mc_row.scope[1]);
+    try std.testing.expectEqual(@as(usize, 3), mc_row.owners.len);
+    try std.testing.expectEqualStrings("packages/backends/quickmetal/src/plugin.zig", mc_row.owners[0].path);
+    try std.testing.expectEqualStrings("src/backend/backend.zig", mc_row.owners[1].path);
+    try std.testing.expectEqualStrings("src/backend/metal.zig", mc_row.owners[2].path);
+
+    // 1. PLG-DLOPEN refuses dlopen, dlsym, dlvsym, dlclose, and std.DynLib outside the 3 loader owners.
     {
-        const empty_owner_build =
-            \\fn quicksilverModules() void {}
-            \\pub fn build() void {}
-            \\
-        ;
-        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
-        defer st.deinit(a);
-        var r: zc.Report = .{};
-        defer r.deinit(a);
-        try zc.rules.checkBytes(a, "build.zig", empty_owner_build, &test_row, NO_ALLOW, &st, &r);
-        try st.finalize(a, &test_row, NO_ALLOW, &r);
-        try std.testing.expect(hasFindingId(&r, "ZC-SCOPE"));
-    }
+        var row_no_allow = dl_row;
+        row_no_allow.allow = &.{};
+        const single = [_]zc.Row{row_no_allow};
 
-    // 7. Stale allow entry in `strings_only_in_owners` fails closed with ZC-STALE.
-    {
-        const allow_arr = [_]zc.Allow{.{
-            .site = .{ .path = "build.zig", .decl = "build" },
-            .name = "src/c/qs_metal.h",
-            .count = 1,
-            .reason = "test allow",
-            .remover = "PR X",
-        }};
-        var row_with_allow = test_row[0];
-        row_with_allow.allow = &allow_arr;
-        const single = [_]zc.Row{row_with_allow};
-        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
-        defer st.deinit(a);
-        var r: zc.Report = .{};
-        defer r.deinit(a);
-        try zc.rules.checkBytes(a, "build.zig", owner_build, &single, NO_ALLOW, &st, &r);
-        try st.finalize(a, &single, NO_ALLOW, &r);
-        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
-        try std.testing.expectEqualStrings("ZC-STALE", r.findings.items[0].row_id);
-    }
+        const bad_dlopen = "const std = @import(\"std\");\npub fn load() ?*anyopaque { return std.c.dlopen(null, .{}); }\n";
+        var st1 = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st1.deinit(a);
+        var r1: zc.Report = .{};
+        defer r1.deinit(a);
+        try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
+        try zc.rules.checkBytes(a, "src/backend/registry.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
+        try zc.rules.checkBytes(a, "src/ext/plugin_registry.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
+        try zc.rules.checkBytes(a, "src/device.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
+        try st1.finalize(a, &single, NO_ALLOW, &r1);
+        try expectSingleFinding(&r1, "PLG-DLOPEN", 2, 42, "load");
 
-    // 8. Explicit `extra` literal outside owner fails with MG-1.
-    {
-        const extra_build =
-            \\fn quicksilverModules() void {
-            \\    _ = "src/root.zig";
-            \\}
-            \\pub fn build() void {
-            \\    _ = "extra/forbidden.txt";
-            \\}
-            \\
-        ;
-        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
-        defer st.deinit(a);
-        var r: zc.Report = .{};
-        defer r.deinit(a);
-        try zc.rules.checkBytes(a, "build.zig", extra_build, &test_row, NO_ALLOW, &st, &r);
-        try st.finalize(a, &test_row, NO_ALLOW, &r);
-        try expectSingleFinding(&r, "MG-1", 5, 9, "build");
-    }
-
-    // 9. Transitive alias root (`src/alias_trans.zig` -> `src/mid.zig` -> `src/types.zig`) fails.
-    {
-        const trans_build =
-            \\fn quicksilverModules() void {
-            \\    _ = "src/root.zig";
-            \\}
-            \\pub fn build() void {
-            \\    _ = "src/alias_trans.zig";
-            \\}
-            \\
-        ;
-        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
-        defer st.deinit(a);
-        var r: zc.Report = .{};
-        defer r.deinit(a);
-        try zc.rules.checkBytes(a, "build.zig", trans_build, &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/root.zig", core_root_src, &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/types.zig", "pub const DType = u8;\n", &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/mid.zig", "pub const types = @import(\"types.zig\");\n", &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/alias_trans.zig", "const mid = @import(\"mid.zig\");\n", &test_row, NO_ALLOW, &st, &r);
-        try st.finalize(a, &test_row, NO_ALLOW, &r);
-        try expectSingleFinding(&r, "MG-1", 5, 9, "build");
-    }
-
-    // 10. Alias root whose relative core import sits ONLY inside a `test {}` block fails.
-    {
-        const test_alias_build =
-            \\fn quicksilverModules() void {
-            \\    _ = "src/root.zig";
-            \\}
-            \\pub fn build() void {
-            \\    _ = "src/test_only_alias.zig";
-            \\}
-            \\
-        ;
-        const test_only_alias_src =
-            \\test "sneaky core import" {
-            \\    _ = @import("types.zig");
-            \\}
-            \\
-        ;
-        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
-        defer st.deinit(a);
-        var r: zc.Report = .{};
-        defer r.deinit(a);
-        try zc.rules.checkBytes(a, "build.zig", test_alias_build, &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/root.zig", core_root_src, &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/types.zig", "pub const DType = u8;\n", &test_row, NO_ALLOW, &st, &r);
-        try zc.rules.checkBytes(a, "src/test_only_alias.zig", test_only_alias_src, &test_row, NO_ALLOW, &st, &r);
-        try st.finalize(a, &test_row, NO_ALLOW, &r);
-        try expectSingleFinding(&r, "MG-1", 5, 9, "build");
-    }
-
-    // 11. Package-owned leaves (`derive_dep_modules`) and co-owner headers (`qs_no_env.h`):
-    // clean package ownership passes; hand-declaring qsenv, quickgroup_common_header, devmatch,
-    // or qs_no_env.h outside its owner fails MG-1; missing addModule provider fails ZC-SCOPE.
-    {
-        const dep_row = [_]zc.Row{.{
-            .id = "MG-1",
-            .added_by = "plugin-modgraph",
-            .scope = &.{ "build.zig", "packages/" },
-            .owners = &.{
-                .{ .path = "build.zig", .decl = "quicksilverModules" },
-                .{ .path = "packages/quickdevice/build.zig", .decl = "objcFlagsForDep" },
-            },
-            .include_tests = false,
-            .rule = .{
-                .strings_only_in_owners = .{
-                    .derive_suffixes = &.{ ".zig", ".m", ".h" },
-                    .derive_dep_modules = true,
-                    .forbid_alias_roots_from = "src/root.zig",
-                },
-            },
-        }};
-        const qsenv_pkg_build =
-            \\pub fn build(b: anytype) void {
-            \\    _ = b.addModule("qsenv", .{ .root_source_file = b.path("src/qsenv.zig") });
-            \\    _ = b.createModule(.{ .root_source_file = b.path("src/tests.zig") });
-            \\}
-            \\
-        ;
-        const common_pkg_build =
-            \\pub fn build(b: anytype) void {
-            \\    _ = b.addModule("quickgroup_common_header", .{ .root_source_file = b.path("header.zig") });
-            \\}
-            \\
-        ;
-        const qdev_pkg_build_clean =
-            \\pub fn objcFlagsForDep() void {
-            \\    _ = "src/c/qs_no_env.h";
-            \\}
-            \\pub fn build(b: anytype) void {
-            \\    _ = b.addModule("devmatch", .{ .root_source_file = b.path("src/devmatch.zig") });
-            \\}
-            \\
-        ;
-        const root_clean =
-            \\fn quicksilverModules(b: anytype) void {
-            \\    _ = "src/root.zig";
-            \\    _ = b.dependency("qsenv", .{}).module("qsenv");
-            \\    _ = b.dependency("quickgroup_common", .{}).module("quickgroup_common_header");
-            \\    _ = b.dependency("quickdevice", .{}).module("devmatch");
-            \\}
-            \\pub fn build() void {
-            \\    _ = "packages/qsenv/src/tests.zig";
-            \\}
-            \\
-        ;
-
-        // 11a. Clean package ownership passes with 0 findings.
-        {
-            var st = try zc.rules.RunState.init(a, &dep_row, NO_ALLOW);
-            defer st.deinit(a);
-            var r: zc.Report = .{};
-            defer r.deinit(a);
-            try zc.rules.checkBytes(a, "build.zig", root_clean, &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/qsenv/build.zig", qsenv_pkg_build, &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/qsenv/src/qsenv.zig", "pub const x = 1;\n", &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/groups/common/build.zig", common_pkg_build, &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/groups/common/header.zig", "pub const h = 1;\n", &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/quickdevice/build.zig", qdev_pkg_build_clean, &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/quickdevice/src/devmatch.zig", "pub const d = 1;\n", &dep_row, NO_ALLOW, &st, &r);
-            try st.finalize(a, &dep_row, NO_ALLOW, &r);
-            try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+        const bad_cases = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "packages/quickpack/src/runner.zig", .src = "extern \"c\" fn dlsym(?*anyopaque, [*:0]const u8) ?*anyopaque;\npub fn sym() ?*anyopaque { return dlsym(null, \"x\"); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlvsym(?*anyopaque, [*:0]const u8, [*:0]const u8) ?*anyopaque;\npub fn vsym() ?*anyopaque { return dlvsym(null, \"x\", \"v\"); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlclose(?*anyopaque) c_int;\npub fn closeLib() c_int { return dlclose(null); }\n" },
+            .{ .path = "src/pool.zig", .src = "const std = @import(\"std\");\npub fn openLib() !std.DynLib { return std.DynLib.open(\"x\"); }\n" },
+        };
+        for (bad_cases) |bc| {
+            var rep = try zc.checkSource(a, bc.path, bc.src, &single, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "PLG-DLOPEN"));
         }
 
-        // 11b. Hand-declaring qsenv, header, devmatch, or qs_no_env.h outside its owner fails MG-1.
-        {
-            const root_bad =
-                \\fn quicksilverModules(b: anytype) void {
-                \\    _ = "src/root.zig";
-                \\    _ = b.dependency("qsenv", .{}).module("qsenv");
-                \\    _ = b.dependency("quickgroup_common", .{}).module("quickgroup_common_header");
-                \\    _ = b.dependency("quickdevice", .{}).module("devmatch");
-                \\}
-                \\pub fn build() void {
-                \\    _ = "packages/qsenv/src/qsenv.zig";
-                \\    _ = "packages/groups/common/header.zig";
-                \\    _ = "packages/quickdevice/src/devmatch.zig";
-                \\    _ = "packages/quickdevice/src/c/qs_no_env.h";
-                \\}
-                \\
-            ;
-            const qdev_bad =
-                \\pub fn objcFlagsForDep() void {
-                \\    _ = "src/c/qs_no_env.h";
-                \\}
-                \\pub fn build(b: anytype) void {
-                \\    _ = b.addModule("devmatch", .{ .root_source_file = b.path("src/devmatch.zig") });
-                \\    _ = "../qsenv/src/qsenv.zig";
-                \\    _ = "src/c/qs_no_env.h";
-                \\}
-                \\
-            ;
-            var st = try zc.rules.RunState.init(a, &dep_row, NO_ALLOW);
-            defer st.deinit(a);
-            var r: zc.Report = .{};
-            defer r.deinit(a);
-            try zc.rules.checkBytes(a, "build.zig", root_bad, &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/qsenv/build.zig", qsenv_pkg_build, &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/qsenv/src/qsenv.zig", "pub const x = 1;\n", &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/groups/common/build.zig", common_pkg_build, &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/groups/common/header.zig", "pub const h = 1;\n", &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/quickdevice/build.zig", qdev_bad, &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/quickdevice/src/devmatch.zig", "pub const d = 1;\n", &dep_row, NO_ALLOW, &st, &r);
-            try st.finalize(a, &dep_row, NO_ALLOW, &r);
-            try std.testing.expectEqual(@as(usize, 6), r.findings.items.len);
-            for (r.findings.items) |f| {
-                try std.testing.expectEqualStrings("MG-1", f.row_id);
+        // Owner file produces zero PLG-DLOPEN findings (all 3 owners already verified together above).
+        var r_ok = try zc.checkSource(a, "src/backend/registry.zig", bad_dlopen, &single, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "PLG-DLOPEN"));
+    }
+
+    // 2. PLG-METAL-C refuses @import("qs_metal_c") and @import("backend/metal.zig") outside the 3 owners.
+    {
+        var row_no_allow = mc_row;
+        row_no_allow.allow = &.{};
+        const single = [_]zc.Row{row_no_allow};
+
+        const bad_c = "const c = @import(\"qs_metal_c\");\npub fn f() usize { return @sizeOf(@TypeOf(c)); }\n";
+        var st1 = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st1.deinit(a);
+        var r1: zc.Report = .{};
+        defer r1.deinit(a);
+        try zc.rules.checkBytes(a, "packages/backends/quickmetal/src/plugin.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
+        try zc.rules.checkBytes(a, "src/backend/backend.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
+        try zc.rules.checkBytes(a, "src/backend/metal.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
+        try zc.rules.checkBytes(a, "src/pool.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
+        try st1.finalize(a, &single, NO_ALLOW, &r1);
+        try expectSingleFinding(&r1, "PLG-METAL-C", 1, 19, "c");
+
+        const bad_metal = "const m = @import(\"backend/metal.zig\");\npub fn f() void { _ = m; }\n";
+        var r2 = try zc.checkSource(a, "src/root.zig", bad_metal, &single, NO_ALLOW);
+        defer r2.deinit(a);
+        try std.testing.expect(hasFindingId(&r2, "PLG-METAL-C"));
+
+        // Owner file produces zero PLG-METAL-C findings (all 3 owners already verified together above).
+        var r_ok = try zc.checkSource(a, "src/backend/metal.zig", bad_c, &single, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "PLG-METAL-C"));
+    }
+}
+
+// ── Test 17: Live table invariants & `FS-1` raw filesystem primitive fixtures ──
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn findLiveRow(id: []const u8) ?zc.Row {
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, id)) return row;
+    }
+    return null;
+}
+
+fn runFsRowFixture(
+    a: std.mem.Allocator,
+    row: zc.Row,
+    target_path: []const u8,
+    src: []const u8,
+) !zc.Report {
+    const single = [_]zc.Row{row};
+    var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st.deinit(a);
+    var rep: zc.Report = .{};
+    errdefer rep.deinit(a);
+    if (!std.mem.eql(u8, target_path, "packages/fsopen/src/fsopen.zig")) {
+        try zc.rules.checkBytes(a, "packages/fsopen/src/fsopen.zig", "pub const CWD = 0;\n", &single, NO_ALLOW, &st, &rep);
+    }
+    try zc.rules.checkBytes(a, target_path, src, &single, NO_ALLOW, &st, &rep);
+    try st.finalize(a, &single, NO_ALLOW, &rep);
+    return rep;
+}
+
+test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
+    const a = std.testing.allocator;
+
+    // 1. Live table row-id uniqueness across all rows, FS-* placement between C1 and FUS-1,
+    //    and FS-1 / FS-2 / FS-D owner/scope/allowlist hygiene invariants.
+    var idx_c1: ?usize = null;
+    var idx_fs1: ?usize = null;
+    var idx_fs2: ?usize = null;
+    var idx_fsd: ?usize = null;
+    var idx_fus1: ?usize = null;
+    for (zc.table.rows, 0..) |row, i| {
+        for (zc.table.rows[i + 1 ..]) |other| {
+            try std.testing.expect(!std.mem.eql(u8, row.id, other.id));
+        }
+        if (std.mem.eql(u8, row.id, "C1")) idx_c1 = i;
+        if (std.mem.eql(u8, row.id, "FS-1")) idx_fs1 = i;
+        if (std.mem.eql(u8, row.id, "FS-2")) idx_fs2 = i;
+        if (std.mem.eql(u8, row.id, "FS-D")) idx_fsd = i;
+        if (std.mem.eql(u8, row.id, "FUS-1")) idx_fus1 = i;
+    }
+    try std.testing.expect(idx_c1.? < idx_fs1.?);
+    try std.testing.expect(idx_fs1.? < idx_fs2.?);
+    try std.testing.expect(idx_fs2.? < idx_fsd.?);
+    try std.testing.expect(idx_fsd.? < idx_fus1.?);
+
+    const fs1_live = findLiveRow("FS-1") orelse return error.MissingFs1Row;
+    const fs2_live = findLiveRow("FS-2") orelse return error.MissingFs2Row;
+    const fsd_live = findLiveRow("FS-D") orelse return error.MissingFsDRow;
+
+    var temp_follow_up_count: usize = 0;
+    for ([_]zc.Row{ fs1_live, fs2_live, fsd_live }) |row| {
+        try std.testing.expectEqual(@as(usize, 1), row.owners.len);
+        try std.testing.expectEqualStrings("packages/fsopen/src/fsopen.zig", row.owners[0].path);
+        try std.testing.expect(row.owners[0].decl == null);
+        try std.testing.expect(!row.include_tests);
+        try std.testing.expectEqual(@as(usize, 2), row.scope.len);
+        try std.testing.expectEqualStrings("src/", row.scope[0]);
+        try std.testing.expectEqualStrings("packages/", row.scope[1]);
+        for (row.allow) |al| {
+            try std.testing.expect(al.name != null and al.name.?.len > 0);
+            try std.testing.expect(al.count >= 1);
+            // Temporary PR 1 migration reason must never appear in FS-* rows.
+            try std.testing.expect(!containsIgnoreCase(al.reason, "routed in pr 2"));
+            try std.testing.expect(!containsIgnoreCase(al.remover, "routed in pr 2"));
+            if (std.mem.eql(u8, al.reason, "routed in a follow-up")) {
+                temp_follow_up_count += 1;
+                // Every temporary follow-up entry must name its tracking issue (`#NNN`).
+                try std.testing.expect(std.mem.indexOfScalar(u8, al.remover, '#') != null);
+            } else {
+                // Non-temporary entries must be permanent (`none: ...`) and cannot smuggle follow-ups.
+                try std.testing.expect(std.mem.startsWith(u8, al.remover, "none:"));
+                try std.testing.expect(!containsIgnoreCase(al.reason, "follow-up"));
+                try std.testing.expect(!containsIgnoreCase(al.remover, "follow-up"));
             }
         }
+    }
+    // Shrink-only exact pin on temporary `"routed in a follow-up"` entries across FS-1/FS-2/FS-D:
+    // 6 OUT-W writer entries (#369) + 5 quickpack helper entries (#752 / #682).
+    try std.testing.expectEqual(@as(usize, 11), temp_follow_up_count);
 
-        // 11c. Requesting a dependency module with no matching addModule provider fails closed (ZC-SCOPE).
+    // store.zig and license.zig must carry zero raw FS-1 / FS-2 allow entries.
+    for ([_]zc.Row{ fs1_live, fs2_live }) |row| {
+        for (row.allow) |al| {
+            try std.testing.expect(!std.mem.eql(u8, al.site.path, "packages/quickpack/src/store.zig"));
+            try std.testing.expect(!std.mem.eql(u8, al.site.path, "packages/quickpack/src/license.zig"));
+        }
+    }
+
+    // 2. FS-1 red fixtures: raw FS primitives caught in both `src/` and `packages/`.
+    var fs1 = fs1_live;
+    fs1.allow = &.{};
+
+    const bad_fs1_cases = [_][]const u8{
+        "pub fn f(d: anytype) void { _ = d.openat(0, \"a\", 0); }\n",
+        "pub fn f(d: anytype) void { _ = d.openatZ(0, \"a\", 0, 0); }\n",
+        "pub fn f(d: anytype) void { _ = d.openZ(\"a\", 0, 0); }\n",
+        "pub fn f(d: anytype) void { _ = d.fopen(\"a\", \"r\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.openFileAbsolute(\"/tmp/a\", .{}); }\n",
+        "pub fn f(d: anytype) void { _ = d.openDirAbsolute(\"/tmp\", .{}); }\n",
+        "pub fn f(d: anytype) void { _ = d.readFile(\"a\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.readFileAlloc(\"a\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.readFileAllocOptions(\"a\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.statFile(\"a\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.writeFile(\"a\", \"b\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.createFile(\"a\", .{}); }\n",
+        "pub fn f(d: anytype) void { _ = d.createFileAbsolute(\"/tmp/a\", .{}); }\n",
+        "pub fn f(d: anytype) void { _ = d.createDirPath(\"a/b\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.createDirPathOpen(\"a/b\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.makePath(\"a/b\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.deleteTree(\"a\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.createDir(\"a\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.deleteFile(\"a\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.deleteDir(\"a\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.dlopen(\"a.so\", 0); }\n",
+        "pub fn f(d: anytype) void { _ = d.mmap(null, 4096, 1, 1, 0, 0); }\n",
+        "pub fn f(d: anytype) void { _ = d.opendir(\"a\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.fdopendir(0); }\n",
+        "pub fn f(d: anytype) void { _ = d.readdir(d); }\n",
+        "pub fn f(d: anytype) void { _ = d.mkdirat(0, \"a\", 0o755); }\n",
+        "pub fn f(d: anytype) void { _ = d.unlinkat(0, \"a\", 0); }\n",
+        "pub fn f(d: anytype) void { _ = d.fstatat(0, \"a\", null, 0); }\n",
+        "pub fn f(d: anytype) void { _ = d.lstat(\"a\", null); }\n",
+        "pub fn f(d: anytype) void { _ = d.statx(0, \"a\", 0, 0, null); }\n",
+        "pub fn f(d: anytype) void { _ = d.access(\"a\", 0); }\n",
+        "pub fn f(d: anytype) void { _ = d.faccessat(0, \"a\", 0, 0); }\n",
+        "pub fn f(d: anytype) void { _ = d.readlink(\"a\", null, 0); }\n",
+        "pub fn f(d: anytype) void { _ = d.readlinkat(0, \"a\", null, 0); }\n",
+        "pub fn f(d: anytype) void { _ = d.realpath(\"a\", null); }\n",
+        "pub fn f(d: anytype) void { _ = d.realpathAlloc(\"a\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.realPath(\"a\", null); }\n",
+        "pub fn f(d: anytype) void { _ = d.realPathFile(\"a\", null); }\n",
+        "pub fn f(d: anytype) void { _ = d.realPathFileAlloc(\"a\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.rename(\"a\", \"b\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.renameat(0, \"a\", 0, \"b\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.renameat2(0, \"a\", 0, \"b\", 0); }\n",
+        "pub fn f(d: anytype) void { _ = @field(d, \"openatZ\"); }\n",
+        "pub fn f(d: anytype) void { _ = d.@\"openat\"; }\n",
+    };
+
+    for ([_][]const u8{ "src/rogue.zig", "packages/quickpack/src/rogue.zig" }) |tpath| {
+        for (bad_fs1_cases) |src| {
+            try expectCleanParse(a, src);
+            var r = try runFsRowFixture(a, fs1, tpath, src);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("FS-1", r.findings.items[0].row_id);
+        }
+    }
+
+    // 3. FS-1 green fixtures: sole owner, test blocks, and safe colliding APIs pass with 0 findings.
+    {
+        for (bad_fs1_cases) |src| {
+            var r_own = try runFsRowFixture(a, fs1, "packages/fsopen/src/fsopen.zig", src);
+            defer r_own.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r_own.findings.items.len);
+        }
+
+        const safe_src =
+            \\const fsopen = @import("fsopen");
+            \\pub fn ok(store_dir: anytype, GgufFile: anytype, ast: anytype, ent: anytype) void {
+            \\    _ = fsopen.openFile(a, fsopen.CWD, "x", .{ .source = .project, .max_bytes = 10 });
+            \\    _ = fsopen.openDir(a, fsopen.CWD, "d", .{ .source = .walk, .max_bytes = 0 });
+            \\    _ = fsopen.iterate(a, 0);
+            \\    _ = store_dir.iterate();
+            \\    _ = GgufFile.open(a, "m.gguf");
+            \\    _ = ast.walk(a, null, null, void);
+            \\    _ = ent.stat.mode;
+            \\}
+            \\test "in test skipped" {
+            \\    _ = std.posix.openatZ(0, "a", .{}, 0);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, safe_src);
+        var r_safe = try runFsRowFixture(a, fs1, "src/safe.zig", safe_src);
+        defer r_safe.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_safe.findings.items.len);
+    }
+}
+
+// ── Test 18: `receiver_aware_calls` (`FS-2`) red/green fixtures ──
+
+test "FS-2 receiver_aware_calls: catches colliding raw calls, qualified refs, and syscalls; allows safe APIs" {
+    const a = std.testing.allocator;
+    var fs2 = findLiveRow("FS-2") orelse return error.MissingFs2Row;
+    fs2.allow = &.{};
+
+    const Case = struct {
+        src: []const u8,
+        line: u32,
+        col: u32,
+        decl: []const u8,
+    };
+
+    const bad_cases = [_]Case{
+        // Non-fsopen .openFile / .openDir calls and non-call function values
+        .{ .src = "pub fn f(dir: anytype) void {\n    _ = dir.openFile(\"a\", .{});\n}\n", .line = 2, .col = 13, .decl = "f" },
+        .{ .src = "pub fn f(dir: anytype) void {\n    _ = dir.openDir(\"a\", .{});\n}\n", .line = 2, .col = 13, .decl = "f" },
+        .{ .src = "pub fn f(dir: anytype) void {\n    const g = dir.openFile;\n    _ = g;\n}\n", .line = 2, .col = 19, .decl = "f" },
+        .{ .src = "pub fn f(dir: anytype) void {\n    _ = @field(dir, \"openFile\")(\"a\", .{});\n}\n", .line = 2, .col = 21, .decl = "f" },
+        // Bare openFile / openDir calls
+        .{ .src = "pub fn f() void {\n    _ = openFile(\"a\");\n}\n", .line = 2, .col = 9, .decl = "f" },
+        .{ .src = "pub fn f() void {\n    _ = openDir(\"a\");\n}\n", .line = 2, .col = 9, .decl = "f" },
+        // Shadowed @import("fsopen") alias fails closed
+        .{
+            .src =
+            \\const fsopen = @import("fsopen");
+            \\pub fn f(fsopen: anytype) void {
+            \\    _ = fsopen.openFile("a", .{});
+            \\}
+            \\
+            ,
+            .line = 3,
+            .col = 16,
+            .decl = "f",
+        },
+        // Qualified raw FS references
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.open;\n}\n", .line = 3, .col = 19, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.c.open;\n}\n", .line = 3, .col = 15, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.open;\n}\n", .line = 3, .col = 22, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.system.open(\"a\", .{}, 0);\n}\n", .line = 3, .col = 26, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.stat;\n}\n", .line = 3, .col = 19, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.c.stat;\n}\n", .line = 3, .col = 15, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.stat;\n}\n", .line = 3, .col = 22, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.system.stat(\"a\", null);\n}\n", .line = 3, .col = 26, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.system.creat(\"a\", 0);\n}\n", .line = 3, .col = 26, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.Io.Dir;\n}\n", .line = 3, .col = 16, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.fs.cwd;\n}\n", .line = 3, .col = 16, .decl = "f" },
+        // Same-file std namespace alias bypasses (single-hop and multi-hop)
+        .{
+            .src =
+            \\const std = @import("std");
+            \\const p = std.posix;
+            \\pub fn f() void {
+            \\    _ = p.open;
+            \\}
+            \\
+            ,
+            .line = 4,
+            .col = 11,
+            .decl = "f",
+        },
+        .{
+            .src =
+            \\const std = @import("std");
+            \\const sys = std.posix.system;
+            \\pub fn f() void {
+            \\    _ = sys.stat("a", null);
+            \\}
+            \\
+            ,
+            .line = 4,
+            .col = 13,
+            .decl = "f",
+        },
+        .{
+            .src =
+            \\const std = @import("std");
+            \\const sys = std.posix.system;
+            \\pub fn f() void {
+            \\    _ = sys.open("a", .{}, 0);
+            \\}
+            \\
+            ,
+            .line = 4,
+            .col = 13,
+            .decl = "f",
+        },
+        .{
+            .src =
+            \\const std = @import("std");
+            \\const os = std.os;
+            \\const l = os.linux;
+            \\pub fn f() void {
+            \\    _ = l.stat;
+            \\}
+            \\
+            ,
+            .line = 5,
+            .col = 11,
+            .decl = "f",
+        },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = @field(std.posix, \"open\");\n}\n", .line = 3, .col = 27, .decl = "f" },
+        // Local extern fn / extern var declarations and literal @extern bypasses
+        .{
+            .src =
+            \\extern "c" fn open(p: [*:0]const u8, flags: c_int) c_int;
+            \\pub fn f() void {
+            \\    _ = open("a", 0);
+            \\}
+            \\
+            ,
+            .line = 1,
+            .col = 15,
+            .decl = "open",
+        },
+        .{
+            .src =
+            \\extern "c" fn stat(p: [*:0]const u8, b: *anyopaque) c_int;
+            \\pub fn f(b: *anyopaque) void {
+            \\    _ = stat("a", b);
+            \\}
+            \\
+            ,
+            .line = 1,
+            .col = 15,
+            .decl = "stat",
+        },
+        .{
+            .src =
+            \\const sys = struct {
+            \\    extern "c" fn open(p: [*:0]const u8, flags: c_int) c_int;
+            \\};
+            \\pub fn f() void {
+            \\    _ = sys.open("a", 0);
+            \\}
+            \\
+            ,
+            .line = 2,
+            .col = 19,
+            .decl = "sys.open",
+        },
+        .{
+            .src =
+            \\extern "c" const open: *const fn ([*:0]const u8, c_int) callconv(.c) c_int;
+            \\pub fn f() void {
+            \\    _ = open("a", 0);
+            \\}
+            \\
+            ,
+            .line = 1,
+            .col = 18,
+            .decl = "open",
+        },
+        .{
+            .src =
+            \\pub fn f() void {
+            \\    const op = @extern(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, .{ .name = "open" });
+            \\    _ = op("a", 0);
+            \\}
+            \\
+            ,
+            .line = 2,
+            .col = 88,
+            .decl = "f",
+        },
+        // Syscall* with forbidden FS syscall names (enum literal, SYS.name, @intFromEnum, non-literal fail-closed, @call)
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall3(.openat, 0, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall2(.creat, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall3(.getdents, 0, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall3(.getdents64, 0, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall5(.renameat2, 0, 0, 0, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall2(std.os.linux.SYS.stat, 0, 0);\n}\n", .line = 3, .col = 48, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.c.syscall(@intFromEnum(std.os.linux.SYS.mmap), 0);\n}\n", .line = 3, .col = 53, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall3(257, 0, 0, 0);\n}\n", .line = 3, .col = 31, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f(nr: usize) void {\n    _ = std.os.linux.syscall3(nr, 0, 0, 0);\n}\n", .line = 3, .col = 31, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = @call(.auto, std.os.linux.syscall3, .{ .openat, 0, 0, 0 });\n}\n", .line = 3, .col = 9, .decl = "f" },
+    };
+
+    for (bad_cases) |c| {
+        try expectCleanParse(a, c.src);
+        var r = try runFsRowFixture(a, fs2, "src/bad_fs2.zig", c.src);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "FS-2", c.line, c.col, c.decl);
+    }
+
+    // Non-literal `@extern` `.name` fails closed under FS-2 (even if ZC-COMPUTED were allowlisted).
+    {
+        const dyn_extern_src =
+            \\pub fn f(comptime sym: []const u8) void {
+            \\    const op = @extern(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, .{ .name = sym });
+            \\    _ = op("a", 0);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, dyn_extern_src);
+        // Without computed allowlist: both ZC-COMPUTED and FS-2 report it.
         {
-            const root_missing =
-                \\fn quicksilverModules(b: anytype) void {
-                \\    _ = "src/root.zig";
-                \\    _ = b.dependency("ghost", .{}).module("ghost_mod");
-                \\}
-                \\pub fn build() void {}
-                \\
-            ;
-            var st = try zc.rules.RunState.init(a, &dep_row, NO_ALLOW);
+            var r = try runFsRowFixture(a, fs2, "src/bad_fs2.zig", dyn_extern_src);
+            defer r.deinit(a);
+            try std.testing.expect(hasFindingId(&r, "ZC-COMPUTED"));
+            try std.testing.expect(hasFindingId(&r, "FS-2"));
+        }
+        // Even with ZC-COMPUTED allowlisted, FS-2 still fails closed at `sym`.
+        {
+            const comp_allow = [_]zc.Allow{.{
+                .site = .{ .path = "src/bad_fs2.zig", .decl = "f" },
+                .name = "@extern",
+                .count = 1,
+                .reason = "test computed allow",
+                .remover = "none: test",
+            }};
+            const single = [_]zc.Row{fs2};
+            var st = try zc.rules.RunState.init(a, &single, &comp_allow);
             defer st.deinit(a);
             var r: zc.Report = .{};
             defer r.deinit(a);
-            try zc.rules.checkBytes(a, "build.zig", root_missing, &dep_row, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(a, "packages/quickdevice/build.zig", qdev_pkg_build_clean, &dep_row, NO_ALLOW, &st, &r);
-            try st.finalize(a, &dep_row, NO_ALLOW, &r);
-            try std.testing.expect(hasFindingId(&r, "ZC-SCOPE"));
+            try zc.rules.checkBytes(a, "packages/fsopen/src/fsopen.zig", "pub const CWD = 0;\n", &single, &comp_allow, &st, &r);
+            try zc.rules.checkBytes(a, "src/bad_fs2.zig", dyn_extern_src, &single, &comp_allow, &st, &r);
+            try st.finalize(a, &single, &comp_allow, &r);
+            try expectSingleFinding(&r, "FS-2", 2, 88, "f");
+        }
+    }
+
+    // Green controls: fsopen + aliased fsopen + direct import + safe colliding APIs + non-FS syscall/extern + test block + owner.
+    const clean_src =
+        \\const std = @import("std");
+        \\const fsopen = @import("fsopen");
+        \\const fs = @import("fsopen");
+        \\extern "c" fn getpid() c_int;
+        \\pub fn ok(a: anytype, store_dir: anytype, GgufFile: anytype, ast: anytype, ent: anytype) void {
+        \\    _ = fsopen.openFile(a, fsopen.CWD, "x", .{ .source = .project, .max_bytes = 10 });
+        \\    _ = fsopen.openDir(a, fsopen.CWD, "d", .{ .source = .walk, .max_bytes = 0 });
+        \\    _ = fsopen.iterate(a, 0);
+        \\    _ = fs.openFile(a, fs.CWD, "y", .{ .source = .field, .max_bytes = 10 });
+        \\    _ = fs.openDir(a, fs.CWD, "e", .{ .source = .project, .max_bytes = 0 });
+        \\    _ = @import("fsopen").openFile(a, 0, "z", .{ .source = .project, .max_bytes = 10 });
+        \\    _ = store_dir.iterate();
+        \\    _ = GgufFile.open(a, "model.gguf");
+        \\    _ = ast.walk(a, null, null, void);
+        \\    _ = ent.stat.mode;
+        \\    _ = .{ .source = .walk };
+        \\    _ = std.os.linux.syscall1(.getpid, 0);
+        \\    _ = getpid();
+        \\    _ = @extern(*const fn () callconv(.c) c_int, .{ .name = "getpid" });
+        \\}
+        \\test "raw calls inside test skipped" {
+        \\    _ = std.Io.Dir.cwd().openFile(std.testing.io, "a", .{});
+        \\    _ = std.posix.open;
+        \\    _ = std.posix.system.open("a", .{}, 0);
+        \\    _ = std.os.linux.syscall3(.openat, 0, 0, 0);
+        \\    const s = struct { extern "c" fn open(p: [*:0]const u8, f: c_int) c_int; };
+        \\    _ = s.open("a", 0);
+        \\}
+        \\
+    ;
+    try expectCleanParse(a, clean_src);
+    var r_ok = try runFsRowFixture(a, fs2, "src/clean_fs2.zig", clean_src);
+    defer r_ok.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+
+    // Sole owner packages/fsopen/src/fsopen.zig passes even with raw calls.
+    for (bad_cases) |c| {
+        var r_own = try runFsRowFixture(a, fs2, "packages/fsopen/src/fsopen.zig", c.src);
+        defer r_own.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_own.findings.items.len);
+    }
+}
+
+// ── Test 19: `literal_arg` (`FS-D`) red/green fixtures, bypasses, and audited tag counts ──
+
+test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field, audits typed/entry/home_config with ZC-STALE" {
+    const a = std.testing.allocator;
+    const fsd_live = findLiveRow("FS-D") orelse return error.MissingFsDRow;
+
+    // Verify all 8 Policy-taking callees and audited link-following callees on the live FS-D row.
+    const live_spec = switch (fsd_live.rule) {
+        .literal_arg => |s| s,
+        else => return error.UnexpectedRuleKind,
+    };
+    try std.testing.expectEqual(@as(usize, 8), live_spec.callees.len);
+    try std.testing.expectEqual(@as(usize, 1), live_spec.audited_callees.len);
+    try std.testing.expectEqualStrings("statFollow", live_spec.audited_callees[0]);
+
+    var fsd = fsd_live;
+    fsd.allow = &.{};
+
+    // 1. Green: all 8 callees with .project/.field/.walk, expression .max_bytes, both `.{ ... }`
+    //    and `fsopen.Policy{ ... }`, aliased `@import("fsopen")`, direct `@import("fsopen").openFile`,
+    //    and non-policy fsopen members (`CWD`, `Error`, `iterate`, `isSafePathComponent`).
+    {
+        const ok_src =
+            \\const fsopen = @import("fsopen");
+            \\const fs = @import("fsopen");
+            \\pub const isSafe = fsopen.isSafePathComponent;
+            \\pub fn okAll(a: anytype, d: fsopen.Fd, cap: usize) !void {
+            \\    _ = try fsopen.openDir(a, d, "a", .{ .source = .project, .max_bytes = 0 });
+            \\    _ = try fsopen.makeDirBeneath(a, d, "a/b", .{ .source = .field, .max_bytes = cap });
+            \\    _ = try fsopen.openFile(a, d, "f", .{ .source = .walk, .max_bytes = cap * 2 });
+            \\    _ = try fsopen.readAlloc(a, d, "f", fsopen.Policy{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+            \\    _ = try fsopen.mapReadOnly(a, d, "m", .{ .source = .field, .max_bytes = std.math.maxInt(usize) });
+            \\    try fsopen.checkLoadable(a, "x/lib.so", .{ .source = .walk, .max_bytes = cap });
+            \\    try fsopen.checkLoadableInDir(a, d, "lib.so", .{ .source = .walk, .max_bytes = cap });
+            \\    try fsopen.replaceFile(a, d, "out", "bytes", fsopen.Policy{ .source = .project, .max_bytes = 0 });
+            \\    _ = try fs.openFile(a, fs.CWD, "q", fs.Policy{ .source = .field, .max_bytes = cap });
+            \\    _ = try @import("fsopen").openFile(a, d, "r", .{ .source = .walk, .max_bytes = cap });
+            \\    _ = fsopen.iterate(a, d);
+            \\    _ = try fsopen.statNoFollow(a, d, "f");
+            \\    _ = fsopen.Error.NotFound;
+            \\}
+            \\test "test block skipped" {
+            \\    const p: fsopen.Policy = .{ .source = .typed, .max_bytes = 0 };
+            \\    _ = try fsopen.openFile(a, 0, "x", p);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, ok_src);
+        var r = try runFsRowFixture(a, fsd, "src/ok_fsd.zig", ok_src);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 2. Red structural violations (non-literal policy, non-literal .source, missing/duplicate .source,
+    //    function-value bypass, @field bypass, escaped @import("fsopen"), aliased re-bind, shadowed alias,
+    //    unknown tag, too few args). Also verify a `.typed` allow entry in the same decl NEVER swallows them!
+    const bad_structural = [_][]const u8{
+        // Non-literal policy variable
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype, pol: fsopen.Policy) void {\n    _ = fsopen.openFile(a, d, \"x\", pol);\n}\n",
+        // Conditional policy expression (not a struct literal)
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype, c: bool) void {\n    _ = fsopen.openFile(a, d, \"x\", if (c) .{ .source = .project, .max_bytes = 0 } else .{ .source = .walk, .max_bytes = 0 });\n}\n",
+        // Non-literal .source (variable)
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype, src: fsopen.Source) void {\n    _ = fsopen.readAlloc(a, d, \"x\", .{ .source = src, .max_bytes = 10 });\n}\n",
+        // Non-literal .source whose identifier name matches an allowed_tags entry (`project`) — tests
+        // the `.enum_literal` check independently of the `allowed_tags` fallback (kills M2 mutant).
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype) void {\n    const project = fsopen.Source.typed;\n    _ = fsopen.readAlloc(a, d, \"x\", .{ .source = project, .max_bytes = 10 });\n}\n",
+        // Non-literal .source (qualified enum rather than .enum_literal)
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype) void {\n    _ = fsopen.readAlloc(a, d, \"x\", .{ .source = fsopen.Source.project, .max_bytes = 10 });\n}\n",
+        // Non-literal .source (conditional)
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype, c: bool) void {\n    _ = fsopen.openDir(a, d, \"x\", .{ .source = if (c) .project else .walk, .max_bytes = 0 });\n}\n",
+        // Missing .source field
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype) void {\n    _ = fsopen.openFile(a, d, \"x\", .{ .max_bytes = 10 });\n}\n",
+        // Duplicate .source field
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype) void {\n    _ = fsopen.openFile(a, d, \"x\", .{ .source = .project, .source = .walk, .max_bytes = 10 });\n}\n",
+        // Function-value alias bypass (const binding)
+        "const fsopen = @import(\"fsopen\");\npub fn bad() void {\n    const f = fsopen.openFile;\n    _ = f;\n}\n",
+        // Function-value alias bypass (passed to helper)
+        "const fsopen = @import(\"fsopen\");\npub fn bad(pass: anytype) void {\n    pass(fsopen.readAlloc);\n}\n",
+        // Function-value alias bypass (@call)
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype) void {\n    _ = @call(.auto, fsopen.openFile, .{ a, d, \"x\", .{ .source = .project, .max_bytes = 0 } });\n}\n",
+        // Function-value bypass on direct @import("fsopen")
+        "pub fn bad() void {\n    const f = @import(\"fsopen\").openDir;\n    _ = f;\n}\n",
+        // @field bypass on fsopen alias
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype) void {\n    _ = @field(fsopen, \"openFile\")(a, d, \"x\", .{ .source = .project, .max_bytes = 0 });\n}\n",
+        // @import("fsopen") re-exported via `pub const`
+        "pub const bad = @import(\"fsopen\");\n",
+        // @import("fsopen") bound to `var`
+        "pub fn bad() void {\n    var fs = @import(\"fsopen\");\n    _ = &fs;\n}\n",
+        // @import("fsopen") passed directly to a helper
+        "pub fn bad(helper: anytype) void {\n    helper(@import(\"fsopen\"));\n}\n",
+        // Tracked alias re-bound to another const
+        "const fs = @import(\"fsopen\");\npub fn bad() void {\n    const fs2 = fs;\n    _ = fs2;\n}\n",
+        // Aliased @import("fsopen") passing non-literal policy to replaceFile (arg 4)
+        "const fso = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype, pol: fso.Policy) void {\n    _ = fso.replaceFile(a, d, \"x\", \"data\", pol);\n}\n",
+        // checkLoadable (arg 2) with non-literal policy
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, pol: fsopen.Policy) void {\n    _ = fsopen.checkLoadable(a, \"/tmp/a.so\", pol);\n}\n",
+        // Missing policy arg (too few params)
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype) void {\n    _ = fsopen.openFile(a, d, \"x\");\n}\n",
+        // Unrecognized source tag
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype) void {\n    _ = fsopen.openFile(a, d, \"x\", .{ .source = .unknown_tag, .max_bytes = 0 });\n}\n",
+        // Shadowed @import("fsopen") alias fails closed
+        "const fs = @import(\"fsopen\");\npub fn bad(fs: u32) u32 {\n    return fs;\n}\n",
+    };
+
+    for (bad_structural) |src| {
+        try expectCleanParse(a, src);
+        var r = try runFsRowFixture(a, fsd, "src/bad_fsd.zig", src);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("FS-D", r.findings.items[0].row_id);
+    }
+
+    // Structural violation in a decl with a `"typed"` allowlist entry is NOT swallowed by that entry.
+    {
+        var fsd_with_typed_allow = fsd_live;
+        const allow_typed = [_]zc.Allow{.{
+            .site = .{ .path = "src/mix.zig", .decl = "mix" },
+            .name = "typed",
+            .count = 1,
+            .reason = "test allow",
+            .remover = "none: test",
+        }};
+        fsd_with_typed_allow.allow = &allow_typed;
+        const mix_src =
+            \\const fsopen = @import("fsopen");
+            \\pub fn mix(a: anytype, d: anytype, pol: fsopen.Policy) void {
+            \\    _ = fsopen.openFile(a, d, "a", .{ .source = .typed, .max_bytes = 10 });
+            \\    _ = fsopen.openFile(a, d, "b", pol);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, mix_src);
+        var r = try runFsRowFixture(a, fsd_with_typed_allow, "src/mix.zig", mix_src);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "FS-D", 4, 36, "mix");
+    }
+
+    // 3. Audited tags (.typed, .entry, .home_config): unlisted fails, exact count passes,
+    //    excess count reports 2nd hit, 0 hits triggers ZC-STALE, aliased import + quoted tag caught.
+    for ([_][]const u8{ "typed", "entry", "home_config" }) |tag| {
+        const allow_one = [_]zc.Allow{.{
+            .site = .{ .path = "src/aud.zig", .decl = "load" },
+            .name = tag,
+            .count = 1,
+            .reason = "audited source test",
+            .remover = "none: test",
+        }};
+        var fsd_allow = fsd_live;
+        fsd_allow.allow = &allow_one;
+
+        const one_src = try std.fmt.allocPrint(
+            a,
+            "const fs = @import(\"fsopen\");\npub fn load(a: anytype, d: anytype, cap: usize) void {{\n    _ = fs.readAlloc(a, d, \"x\", .{{ .source = .{s}, .max_bytes = cap }});\n}}\n",
+            .{tag},
+        );
+        defer a.free(one_src);
+        try expectCleanParse(a, one_src);
+
+        // Unlisted -> 1 FS-D finding.
+        {
+            var r_unlisted = try runFsRowFixture(a, fsd, "src/aud.zig", one_src);
+            defer r_unlisted.deinit(a);
+            try expectSingleFinding(&r_unlisted, "FS-D", 3, 47, "load");
+        }
+        // Quoted enum literal `.@"typed"` also caught without allowlist.
+        {
+            const q_src = try std.fmt.allocPrint(
+                a,
+                "const fs = @import(\"fsopen\");\npub fn load(a: anytype, d: anytype) void {{\n    _ = fs.readAlloc(a, d, \"x\", .{{ .source = .@\"{s}\", .max_bytes = 10 }});\n}}\n",
+                .{tag},
+            );
+            defer a.free(q_src);
+            try expectCleanParse(a, q_src);
+            var r_q = try runFsRowFixture(a, fsd, "src/aud.zig", q_src);
+            defer r_q.deinit(a);
+            try expectSingleFinding(&r_q, "FS-D", 3, 47, "load");
+        }
+        // Exact count = 1 -> 0 findings.
+        {
+            var r_ok = try runFsRowFixture(a, fsd_allow, "src/aud.zig", one_src);
+            defer r_ok.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+        }
+        // 2 hits with count = 1 -> 2nd hit reported as FS-D.
+        {
+            const two_src = try std.fmt.allocPrint(
+                a,
+                "const fs = @import(\"fsopen\");\npub fn load(a: anytype, d: anytype) void {{\n    _ = fs.readAlloc(a, d, \"x\", .{{ .source = .{s}, .max_bytes = 10 }});\n    _ = fs.openDir(a, d, \"y\", .{{ .source = .{s}, .max_bytes = 0 }});\n}}\n",
+                .{ tag, tag },
+            );
+            defer a.free(two_src);
+            try expectCleanParse(a, two_src);
+            var r_over = try runFsRowFixture(a, fsd_allow, "src/aud.zig", two_src);
+            defer r_over.deinit(a);
+            try expectSingleFinding(&r_over, "FS-D", 4, 45, "load");
+        }
+        // 0 hits with count = 1 -> ZC-STALE.
+        {
+            const zero_src = "const fs = @import(\"fsopen\");\npub fn load(a: anytype, d: anytype) void {\n    _ = fs.readAlloc(a, d, \"x\", .{ .source = .project, .max_bytes = 10 });\n}\n";
+            var r_stale = try runFsRowFixture(a, fsd_allow, "src/aud.zig", zero_src);
+            defer r_stale.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r_stale.findings.items.len);
+            try std.testing.expectEqualStrings("ZC-STALE", r_stale.findings.items[0].row_id);
+        }
+    }
+
+    // 4. Audited no-Policy link-following callee (`fsopen.statFollow`): unlisted fails, function-value
+    //    and @field bypasses fail closed (not swallowed by allowlist), exact count passes, over-count
+    //    fails, and 0 hits triggers ZC-STALE.
+    {
+        const allow_sf = [_]zc.Allow{.{
+            .site = .{ .path = "src/sf.zig", .decl = "probe" },
+            .name = "statFollow",
+            .count = 1,
+            .reason = "audited statFollow test",
+            .remover = "none: test",
+        }};
+        var fsd_sf = fsd_live;
+        fsd_sf.allow = &allow_sf;
+
+        const sf_one =
+            \\const fs = @import("fsopen");
+            \\pub fn probe(a: anytype, d: anytype) void {
+            \\    _ = fs.statFollow(a, d, "x");
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, sf_one);
+
+        // Unlisted -> 1 FS-D finding.
+        {
+            var r_unlisted = try runFsRowFixture(a, fsd, "src/sf.zig", sf_one);
+            defer r_unlisted.deinit(a);
+            try expectSingleFinding(&r_unlisted, "FS-D", 3, 12, "probe");
+        }
+        // Direct @import("fsopen").statFollow -> 1 FS-D finding.
+        {
+            const sf_direct =
+                \\pub fn probe(a: anytype, d: anytype) void {
+                \\    _ = @import("fsopen").statFollow(a, d, "x");
+                \\}
+                \\
+            ;
+            try expectCleanParse(a, sf_direct);
+            var r_dir = try runFsRowFixture(a, fsd, "src/sf.zig", sf_direct);
+            defer r_dir.deinit(a);
+            try expectSingleFinding(&r_dir, "FS-D", 2, 27, "probe");
+        }
+        // Exact count = 1 -> 0 findings.
+        {
+            var r_ok = try runFsRowFixture(a, fsd_sf, "src/sf.zig", sf_one);
+            defer r_ok.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+        }
+        // Function-value bypass is NOT swallowed by the `"statFollow"` allowlist entry.
+        {
+            const sf_fnval =
+                \\const fs = @import("fsopen");
+                \\pub fn probe(a: anytype, d: anytype) void {
+                \\    _ = fs.statFollow(a, d, "x");
+                \\    const g = fs.statFollow;
+                \\    _ = g;
+                \\}
+                \\
+            ;
+            try expectCleanParse(a, sf_fnval);
+            var r_fnval = try runFsRowFixture(a, fsd_sf, "src/sf.zig", sf_fnval);
+            defer r_fnval.deinit(a);
+            try expectSingleFinding(&r_fnval, "FS-D", 4, 18, "probe");
+        }
+        // 2 hits with count = 1 -> 2nd hit reported as FS-D.
+        {
+            const sf_two =
+                \\const fs = @import("fsopen");
+                \\pub fn probe(a: anytype, d: anytype) void {
+                \\    _ = fs.statFollow(a, d, "x");
+                \\    _ = fs.statFollow(a, d, "y");
+                \\}
+                \\
+            ;
+            try expectCleanParse(a, sf_two);
+            var r_over = try runFsRowFixture(a, fsd_sf, "src/sf.zig", sf_two);
+            defer r_over.deinit(a);
+            try expectSingleFinding(&r_over, "FS-D", 4, 12, "probe");
+        }
+        // 0 hits with count = 1 -> ZC-STALE.
+        {
+            const sf_zero =
+                \\const fs = @import("fsopen");
+                \\pub fn probe(a: anytype, d: anytype) void {
+                \\    _ = fs.statNoFollow(a, d, "x");
+                \\}
+                \\
+            ;
+            var r_stale = try runFsRowFixture(a, fsd_sf, "src/sf.zig", sf_zero);
+            defer r_stale.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r_stale.findings.items.len);
+            try std.testing.expectEqualStrings("ZC-STALE", r_stale.findings.items[0].row_id);
         }
     }
 }

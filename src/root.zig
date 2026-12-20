@@ -41,7 +41,7 @@ pub const encoder = @import("encoder.zig");
 pub const flush_policy = @import("flush_policy.zig");
 pub const FlushPolicy = flush_policy.FlushPolicy;
 pub const lifecycle = struct {
-    pub const handle = @import("lifecycle/handle.zig");
+    pub const handle = @import("lifecycle_handle");
     pub const hold = @import("lifecycle/hold.zig");
 };
 pub const Hold = lifecycle.hold.Hold;

@@ -1,15 +1,15 @@
 //! Core types for Quicksilver: DType, Tensor descriptors, zero-copy views, and BF16 helpers.
 
 const std = @import("std");
-const qs_metal_c = @import("qs_metal_c");
 const qf = @import("quickformats");
 const op_contract = @import("op_contract");
 const hold_mod = @import("lifecycle/hold.zig");
 pub const Hold = hold_mod.Hold;
 
 pub const MAX_DIMS: usize = op_contract.MAX_DIMS;
-pub const MAX_METAL_BUFFERS: u32 = @intCast(qs_metal_c.QS_METAL_MAX_BUFFERS);
-pub const MIN_METAL_BUFFER_LEN: usize = @intCast(qs_metal_c.QS_METAL_MIN_BUFFER_LEN);
+// Values pinned against `qs_metal_c.QS_METAL_{MAX_BUFFERS,MIN_BUFFER_LEN}` by comptime assert in `src/backend/metal.zig`.
+pub const MAX_METAL_BUFFERS: u32 = 31;
+pub const MIN_METAL_BUFFER_LEN: usize = 16;
 pub const DEFAULT_MAX_THREADGROUP_THREADS: u32 = 1024;
 pub const MAX_INLINE_BYTES: usize = 4096;
 pub const APPLE_PAGE_SIZE: usize = 16384;
@@ -40,7 +40,6 @@ pub const Error = error{
     FunctionNotFound,
     PluginLoadFailed,
     PluginAbiMismatch,
-    PluginRefused,
     PluginOpFailed,
     Frozen,
     NotFrozen,

@@ -6330,12 +6330,17 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer alloc.free(root);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "a.yaml", .data = "recipe:\n  name: a\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "b.yaml", .data = "recipe:\n  name: b\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.yaml", .data = "recipe:\n  name: a\ntarget:\n  endpoint: cpu\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.yaml", .data = "recipe:\n  name: b\ntarget:\n  endpoint: cpu\n" });
     const path_a = try std.fmt.allocPrint(alloc, "{s}/a.yaml", .{root});
     defer alloc.free(path_a);
     const path_b = try std.fmt.allocPrint(alloc, "{s}/b.yaml", .{root});
     defer alloc.free(path_b);
+
+    var la = try recipe.Recipe.loadFromFileWithDigest(alloc, io, path_a);
+    defer la.recipe.deinit();
+    var lb = try recipe.Recipe.loadFromFileWithDigest(alloc, io, path_b);
+    defer lb.recipe.deinit();
 
     var m = try manifest.Manifest.parseFromYaml(alloc,
         \\package:
@@ -6348,38 +6353,34 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
 
-    // Canonical prepare() is order-independent across CLI/env splits.
-    const d_ab = try resolution.prepare(&m, "", &.{ path_a, path_b });
-    const d_ba = try resolution.prepare(&m, "", &.{ path_b, path_a });
+    // Canonical prepareWithRecipeDigests() is order-independent across recipe orderings.
+    const d_ab = try resolution.prepareWithRecipeDigests(&m, &.{ la.sha256, lb.sha256 });
+    const d_ba = try resolution.prepareWithRecipeDigests(&m, &.{ lb.sha256, la.sha256 });
     try std.testing.expectEqualSlices(u8, &d_ab, &d_ba);
-    const env_ba = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ path_b, path_a });
-    defer alloc.free(env_ba);
-    const d_env = try resolution.prepare(&m, env_ba, &.{});
-    try std.testing.expectEqualSlices(u8, &d_ab, &d_env);
 
-    // Canonical lock matches any recipe order via checkFingerprint, and rejects drift.
+    // Canonical lock matches any recipe order via checkFingerprintWithRecipeDigests, and rejects drift.
     lf.resolution = try lf.fingerprint(&m, "cpu", "dev-a", false, d_ab);
-    const hit_ba = try resolution.checkFingerprint(&lf, &m, "cpu", "dev-a", null, "", &.{ path_b, path_a }, "qpk verify");
+    const hit_ba = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", null, &.{ lb.sha256, la.sha256 }, "qpk verify");
     try std.testing.expect(hit_ba.sort_recipes);
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprint(&lf, &m, "cpu", "dev-b", null, "", &.{ path_a, path_b }, "qpk verify"),
+        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-b", null, &.{ la.sha256, lb.sha256 }, "qpk verify"),
     );
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprint(&lf, &m, "cpu", "dev-a", true, "", &.{ path_a, path_b }, "qpk"),
+        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", true, &.{ la.sha256, lb.sha256 }, "qpk"),
     );
 
     // Legacy input-order lock (written before canonical recipe sorting) still matches unchanged inputs.
-    const legacy_ab = try resolution.prepareOrder(&m, "", &.{ path_a, path_b }, false);
-    const non_canonical_order: [2][]const u8 = if (!std.mem.eql(u8, &legacy_ab, &d_ab))
-        .{ path_a, path_b }
+    const legacy_ab = try resolution.prepareWithRecipeDigestsOrder(&m, &.{ la.sha256, lb.sha256 }, false);
+    const non_canonical_order: [2][64]u8 = if (!std.mem.eql(u8, &legacy_ab, &d_ab))
+        .{ la.sha256, lb.sha256 }
     else
-        .{ path_b, path_a };
-    const non_canonical_inputs = try resolution.prepareOrder(&m, "", &non_canonical_order, false);
+        .{ lb.sha256, la.sha256 };
+    const non_canonical_inputs = try resolution.prepareWithRecipeDigestsOrder(&m, &non_canonical_order, false);
     try std.testing.expect(!std.mem.eql(u8, &non_canonical_inputs, &d_ab));
     lf.resolution = try lf.fingerprint(&m, "cpu", "dev-a", false, non_canonical_inputs);
-    const hit_legacy = try resolution.checkFingerprint(&lf, &m, "cpu", "dev-a", false, "", &non_canonical_order, "qpk");
+    const hit_legacy = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", false, &non_canonical_order, "qpk");
     try std.testing.expect(!hit_legacy.sort_recipes);
 
     // Env target/recipe detection for verify (#412).
@@ -7287,6 +7288,49 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
         defer alloc.free(out);
         try std.testing.expectEqualStrings("NAX=1 DEV=unset\n", out);
     }
+}
+
+test "#348: loadFromFileWithDigest hashes exact parsed bytes and prepareWithRecipeDigests never reopens recipe" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const resolution = @import("resolution.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const text =
+        \\recipe:
+        \\  name: single-open
+        \\target:
+        \\  endpoint: cpu
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "r.yaml", .data = text });
+    const r_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/r.yaml", .{&tmp.sub_path});
+    defer alloc.free(r_path);
+
+    var loaded = try recipe.Recipe.loadFromFileWithDigest(alloc, io, r_path);
+    defer loaded.recipe.deinit();
+    const expected_hex = fsopen.sha256BytesHex(text);
+    try std.testing.expectEqualSlices(u8, &expected_hex, &loaded.sha256);
+
+    // Delete the recipe file on disk; resolution.prepareWithRecipeDigests must still succeed
+    // using the exact parsed bytes' digest with zero second open (#348).
+    try tmp.dir.deleteFile(io, "r.yaml");
+
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: single-open-app
+        \\  version: 0.1.0
+        \\
+    );
+    defer m.deinit();
+
+    const got = try resolution.prepareWithRecipeDigests(&m, &.{loaded.sha256});
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(&expected_hex);
+    var expected_digest: [32]u8 = undefined;
+    h.final(&expected_digest);
+    try std.testing.expectEqualSlices(u8, &expected_digest, &got);
 }
 
 test {

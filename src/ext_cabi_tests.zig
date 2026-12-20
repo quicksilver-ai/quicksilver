@@ -561,7 +561,7 @@ test "ext_cabi (#428): qs_backend_load long path keeps non-empty diagnostic with
     try std.testing.expect(std.mem.endsWith(u8, disc_msg, lib_name));
 }
 
-test "ext_cabi: qs_backend_load refuses Metal plugin with path and refusal detail in qs_ext_last_error" {
+test "ext_cabi: qs_backend_load fails closed on invalid Metal plugin file with path and PluginLoadFailed in qs_ext_last_error" {
     const reg = qs.BackendRegistry;
     reg.clearDiscoveryFailuresForTest();
     defer reg.clearDiscoveryFailuresForTest();
@@ -573,23 +573,21 @@ test "ext_cabi: qs_backend_load refuses Metal plugin with path and refusal detai
     const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
     const lib_name = try std.fmt.allocPrint(a, "libquickmetal{s}", .{suffix});
     defer a.free(lib_name);
-    // Write a real regular file so fsopen.checkLoadable passes and the filename refusal path runs.
+    // Write a non-dylib regular file so fsopen.checkLoadable passes and dlopen fails closed with PluginLoadFailed.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = lib_name, .data = "not a real dylib" });
 
     const path_z = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, lib_name }, 0);
     defer a.free(path_z);
 
     try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_backend_load(path_z.ptr));
-    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginLoadFailed), reg.loadFailureError(.metal));
 
     const err_msg = lastErrSlice();
-    try std.testing.expect(std.mem.indexOf(u8, err_msg, "PluginRefused") != null);
-    try std.testing.expect(std.mem.indexOf(u8, err_msg, "before dlopen") != null);
-    try std.testing.expect(std.mem.indexOf(u8, err_msg, "versioned vtable") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_msg, "PluginLoadFailed") != null);
     try std.testing.expect(std.mem.indexOf(u8, err_msg, path_z) != null);
 }
 
-test "ext_cabi: mixed discovery dir loads CUDA plugin and refuses Metal plugin without failing discovery" {
+test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incomplete Metal plugin" {
     const reg = qs.BackendRegistry;
     reg.clearDiscoveryFailuresForTest();
     defer reg.clearDiscoveryFailuresForTest();
@@ -603,38 +601,25 @@ test "ext_cabi: mixed discovery dir loads CUDA plugin and refuses Metal plugin w
     defer a.free(root);
     const mixed_dir = try std.fmt.allocPrint(a, "{s}/mixed_backends", .{root});
     defer a.free(mixed_dir);
-    const marker_path = try std.fmt.allocPrint(a, "{s}/mixed_metal_ctor.flag", .{root});
-    defer a.free(marker_path);
 
     const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
 
-    const metal_src = try std.fmt.allocPrint(
-        a,
-        \\#include <stdio.h>
+    const metal_src =
         \\#include "quicksilver_backend.h"
-        \\__attribute__((constructor))
-        \\static void mixed_metal_ctor(void) {{
-        \\    FILE* f = fopen("{s}", "wb");
-        \\    if (f) {{ fputs("RAN", f); fclose(f); }}
-        \\}}
-        \\static const char* dummy_err(void) {{ return ""; }}
-        \\static const QsBackendVTable g_vt = {{
+        \\static const char* dummy_err(void) { return ""; }
+        \\static const QsBackendVTable g_vt = {
         \\    .struct_size = sizeof(QsBackendVTable),
         \\    .kind = QS_BACKEND_METAL,
         \\    .name = "fake_metal_mixed",
         \\    .version = "0.1.0",
         \\    .last_error = dummy_err,
-        \\}};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {{
+        \\};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
         \\    *out_vt = &g_vt;
         \\    *out_abi = QS_BACKEND_ABI_VERSION;
         \\    return 0;
-        \\}}
-        \\
-    ,
-        .{marker_path},
-    );
-    defer a.free(metal_src);
+        \\}
+    ;
 
     const cuda_src =
         \\#include "quicksilver_backend.h"
@@ -741,13 +726,6 @@ test "ext_cabi: mixed discovery dir loads CUDA plugin and refuses Metal plugin w
 
     try std.testing.expect(!reg.isDynamicallyLoaded(.metal));
     try std.testing.expect(reg.hasLoadFailure(.metal));
-    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
-
-    // Metal plugin constructor must never have run.
-    const marker_exists = blk: {
-        const f = tmp.dir.openFile(std.testing.io, "mixed_metal_ctor.flag", .{}) catch break :blk false;
-        f.close(std.testing.io);
-        break :blk true;
-    };
-    try std.testing.expect(!marker_exists);
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.metal));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), "missing mandatory slot") != null);
 }

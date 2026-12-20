@@ -440,6 +440,26 @@ QS_HIDDEN void qs_queue_commit_residency(void* queue) {
 }
 
 #ifdef QS_ENABLE_TEST_PROBES
+// Probes `MTLDevice` directly (independent of `qs_queue_create`) so tests skip
+// on OSes or GPUs that lack Metal 3 `MTLResidencySet` support (e.g. macOS < 15
+// or Apple Paravirtual Apple5 GPUs) while still failing hard if `qs_queue_create`
+// leaves `QsQueueState.rs == NULL` on supported Metal 3 hardware.
+QS_HIDDEN int qs_device_supports_residency_sets(void* dev) {
+    if (dev == NULL) return -1;
+    if (@available(macOS 15, *)) {
+        @autoreleasepool {
+            id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
+            if (![d supportsFamily:MTLGPUFamilyMetal3]) return 0;
+            MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+            rdesc.initialCapacity = 16;
+            NSError* rerr = nil;
+            id<MTLResidencySet> rset = [d newResidencySetWithDescriptor:rdesc error:&rerr];
+            return (rset != nil) ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
 QS_HIDDEN int qs_queue_residency_stats(
     void* queue,
     uint32_t* out_refs,

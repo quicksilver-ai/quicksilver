@@ -903,7 +903,14 @@ pub const Recipe = struct {
         return r;
     }
 
-    pub fn loadFromFile(allocator: Allocator, io: std.Io, file_path: []const u8) !Recipe {
+    pub const LoadedRecipe = struct {
+        recipe: Recipe,
+        sha256: [64]u8,
+    };
+
+    /// Opens and reads `file_path` once through `fsopen`, computing the SHA-256 of the
+    /// exact parsed bytes so callers never reopen the recipe file for fingerprinting (#348).
+    pub fn loadFromFileWithDigest(allocator: Allocator, io: std.Io, file_path: []const u8) !LoadedRecipe {
         const text = fsopen.readAlloc(allocator, fsopen.CWD, file_path, .{
             .source = .typed,
             .max_bytes = recipe_max_bytes,
@@ -912,7 +919,14 @@ pub const Recipe = struct {
             else => return err,
         };
         defer allocator.free(text);
-        return parseFromYamlWithIo(allocator, io, text, file_path);
+        const sha = fsopen.sha256BytesHex(text);
+        const r = try parseFromYamlWithIo(allocator, io, text, file_path);
+        return .{ .recipe = r, .sha256 = sha };
+    }
+
+    pub fn loadFromFile(allocator: Allocator, io: std.Io, file_path: []const u8) !Recipe {
+        const loaded = try loadFromFileWithDigest(allocator, io, file_path);
+        return loaded.recipe;
     }
 };
 
@@ -1137,14 +1151,11 @@ pub fn applyRecipeChain(
     }
     var conflict: devmatch.SealConflict = undefined;
     const sealed = devmatch.seal(entries, &conflict) catch |err| {
-        if (conflict.second_name.len > 0) {
-            std.debug.print("qpk: recipe set refused ({s}): '{s}' conflicts with '{s}'", .{
-                @errorName(err), conflict.first_name, conflict.second_name,
-            });
-            if (conflict.field) |f| std.debug.print(" on field {s}", .{f});
-            std.debug.print("\n", .{});
-        } else {
-            std.debug.print("qpk: recipe set refused ({s}): '{s}'\n", .{ @errorName(err), conflict.first_name });
+        if (devmatch.describeSealConflict(allocator, conflict)) |detail| {
+            defer allocator.free(detail);
+            std.debug.print("qpk: recipe set refused ({s}): {s}\n", .{ @errorName(err), detail });
+        } else |_| {
+            std.debug.print("qpk: recipe set refused ({s}): {s}\n", .{ @errorName(err), conflict.first_name });
         }
         return err;
     };

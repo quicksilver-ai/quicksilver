@@ -102,53 +102,39 @@ fn isSafeLanguageName(s: []const u8) bool {
 
 const isSafeEnvValue = devmatch.isSafeEnvVal;
 
-fn lstatFileTypeZ(path_z: [*:0]const u8) ?u32 {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(
-            std.posix.AT.FDCWD,
-            path_z,
-            std.os.linux.AT.SYMLINK_NOFOLLOW,
-            .{ .TYPE = true },
-            &stx,
-        );
-        if (std.os.linux.errno(rc) != .SUCCESS) return null;
-        return stx.mode & std.c.S.IFMT;
-    } else {
-        var st: std.c.Stat = undefined;
-        const rc = std.c.fstatat(std.posix.AT.FDCWD, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW);
-        if (std.posix.errno(rc) != .SUCCESS) return null;
-        return @as(u32, @intCast(st.mode)) & std.c.S.IFMT;
-    }
-}
-
-fn isRegularFileNoFollow(allocator: Allocator, path: []const u8) bool {
-    const pz = allocator.dupeSentinel(u8, path, 0) catch return false;
-    defer allocator.free(pz);
-    const ftype = lstatFileTypeZ(pz.ptr) orelse return false;
-    return ftype == std.c.S.IFREG;
-}
-
 fn fileInDirIsReg(allocator: Allocator, dir: []const u8, filename: []const u8) bool {
-    const full = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, filename }) catch return false;
-    defer allocator.free(full);
-    return isRegularFileNoFollow(allocator, full);
+    var d = fsopen.openDir(allocator, fsopen.CWD, dir, .{ .source = .typed, .max_bytes = 0 }) catch return false;
+    defer d.close();
+    const st = fsopen.statNoFollow(allocator, d.fd, filename) catch return false;
+    return st.kind == .file;
 }
 
 fn readRegularFileAlloc(allocator: Allocator, io: std.Io, path: []const u8) ?[]u8 {
-    if (!isRegularFileNoFollow(allocator, path)) return null;
-    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024)) catch null;
+    _ = io;
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+    if (slash) |idx| {
+        const parent = if (idx == 0) "/" else path[0..idx];
+        const leaf = path[idx + 1 ..];
+        var d = fsopen.openDir(allocator, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 }) catch return null;
+        defer d.close();
+        return fsopen.readAlloc(allocator, d.fd, leaf, .{
+            .source = .walk,
+            .max_bytes = 2 * 1024 * 1024,
+        }) catch null;
+    }
+    return fsopen.readAlloc(allocator, fsopen.CWD, path, .{
+        .source = .walk,
+        .max_bytes = 2 * 1024 * 1024,
+    }) catch null;
 }
 
 fn dirHasWeightFile(allocator: Allocator, dir_path: []const u8) bool {
-    const dir_z = allocator.dupeSentinel(u8, dir_path, 0) catch return false;
-    defer allocator.free(dir_z);
-    const dir = std.c.opendir(dir_z.ptr) orelse return false;
-    defer _ = std.c.closedir(dir);
-
-    while (std.c.readdir(dir)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
-        if (std.ascii.endsWithIgnoreCase(name, ".safetensors") or std.ascii.endsWithIgnoreCase(name, ".gguf")) {
+    var d = fsopen.openDir(allocator, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 }) catch return false;
+    defer d.close();
+    var it = fsopen.iterate(allocator, d.fd) catch return false;
+    defer it.deinit();
+    while (it.next() catch null) |ent| {
+        if (std.ascii.endsWithIgnoreCase(ent.name, ".safetensors") or std.ascii.endsWithIgnoreCase(ent.name, ".gguf")) {
             return true;
         }
     }
@@ -562,9 +548,12 @@ pub const AdapterOverlay = struct {
     }
 
     pub fn loadRecipeFile(a: Allocator, io: std.Io, recipe_path: []const u8) !AdapterOverlay {
+        _ = io;
         if (!manifest.isSafeRelPath(recipe_path)) return error.InvalidAdapter;
-        if (!isRegularFileNoFollow(a, recipe_path)) return error.InvalidAdapter;
-        const text = std.Io.Dir.cwd().readFileAlloc(io, recipe_path, a, .limited(adapter_max_bytes)) catch return error.InvalidAdapter;
+        const text = fsopen.readAlloc(a, fsopen.CWD, recipe_path, .{
+            .source = .field,
+            .max_bytes = adapter_max_bytes,
+        }) catch return error.InvalidAdapter;
         defer a.free(text);
         return parseFromYaml(a, text);
     }
@@ -1222,20 +1211,28 @@ pub fn detectAndSynthesize(
 
 /// Persists `adapted.synthesized_yaml` to `<pkg_dir>/.quickpack-adapted.yaml`.
 pub fn writeAdaptedManifest(allocator: Allocator, io: std.Io, pkg_dir: []const u8, adapted: *const AdaptedPackage) !void {
+    _ = io;
     const data = adapted.synthesized_yaml orelse return;
     const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
-    const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, ADAPTED_MANIFEST_FILE });
-    defer allocator.free(out_path);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = data });
+    var d = try fsopen.openDir(allocator, fsopen.CWD, clean_dir, .{ .source = .typed, .max_bytes = 0 });
+    defer d.close();
+    try fsopen.replaceFile(allocator, d.fd, ADAPTED_MANIFEST_FILE, data, .{
+        .source = .project,
+        .max_bytes = 0,
+    });
 }
 
 /// Persists `adapted.synthesized_yaml` to `<pkg_dir>/quickpack.yaml` (used by `qpk adapt <dir> --write`).
 pub fn writeStandaloneManifest(allocator: Allocator, io: std.Io, pkg_dir: []const u8, adapted: *const AdaptedPackage) !void {
+    _ = io;
     const data = adapted.synthesized_yaml orelse return;
     const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
-    const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dir, manifest.MANIFEST_FILE });
-    defer allocator.free(out_path);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = data });
+    var d = try fsopen.openDir(allocator, fsopen.CWD, clean_dir, .{ .source = .typed, .max_bytes = 0 });
+    defer d.close();
+    try fsopen.replaceFile(allocator, d.fd, manifest.MANIFEST_FILE, data, .{
+        .source = .project,
+        .max_bytes = 0,
+    });
 }
 
 test "external adapter rejects device recipes and malformed wrappers" {
