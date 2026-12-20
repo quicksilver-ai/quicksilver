@@ -8626,6 +8626,31 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     }
 }
 
+test "#390: subdir SemVer resolution accepts only package-scoped tags and ignores root tags" {
+    const alloc = std.testing.allocator;
+    const ls_mixed =
+        "1111111111111111111111111111111111111111\trefs/tags/quickbatch@0.1.0\n" ++
+        "2222222222222222222222222222222222222222\trefs/tags/v0.1.3\n";
+
+    // Subdir dependency (`allow_unscoped = false`): scoped tag `quickbatch@0.1.0` wins over higher root tag `v0.1.3`.
+    var sub_m = (try semver.selectSharedTagScoped(alloc, ls_mixed, &.{"^0.1.0"}, &.{"quickbatch"}, &.{}, false)).?;
+    defer sub_m.deinit(alloc);
+    try std.testing.expectEqualStrings("quickbatch@0.1.0", sub_m.tag);
+    try std.testing.expectEqualStrings("0.1.0", sub_m.version);
+    try std.testing.expectEqualStrings("1111111111111111111111111111111111111111", sub_m.commit_sha);
+
+    // Subdir dependency with only an unscoped root tag returns null (never falls back to root tag).
+    const ls_root_only = "2222222222222222222222222222222222222222\trefs/tags/v0.1.3\n";
+    const sub_none = try semver.selectSharedTagScoped(alloc, ls_root_only, &.{"^0.1.0"}, &.{"quickbatch"}, &.{}, false);
+    try std.testing.expect(sub_none == null);
+
+    // Repo-root dependency (`allow_unscoped = true`) still matches unscoped root tag `v0.1.3`.
+    var root_m = (try semver.selectSharedTagScoped(alloc, ls_root_only, &.{"^0.1.0"}, &.{"quickbatch"}, &.{}, true)).?;
+    defer root_m.deinit(alloc);
+    try std.testing.expectEqualStrings("v0.1.3", root_m.tag);
+    try std.testing.expectEqualStrings("0.1.3", root_m.version);
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);

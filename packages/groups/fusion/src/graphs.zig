@@ -4357,6 +4357,10 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_gemm_nt_bias_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_q4_g64_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_q4_g64_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_fp8_e4m3_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q4_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q8_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -4485,6 +4489,10 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_gemm_nt_bias_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_q4_g64_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_q4_g64_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_fp8_e4m3_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q4_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q8_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
 };
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
@@ -4512,7 +4520,7 @@ pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
 // Comptime proof that every Phase 1 AOT matrix entry satisfies all Phase 1 rules & backend
 // availability, and that every DEVICE_SMOKE_GRAPHS entry agrees on `.group` with PHASE1_AOT_MATRIX.
 comptime {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(500_000);
     for (PHASE1_AOT_MATRIX) |entry| {
         _ = tree.assertValidGraph(entry.graph, entry.math_order, entry.backend);
     }
@@ -6161,6 +6169,10 @@ pub const NAX_BF16_MATMUL_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
             .{ .in = .{ .quant = .mlx_q4_g64 }, .out = VT_BF16 },
             .{ .in = .{ .quant = .mlx_q8_g64 }, .out = VT_BF16 },
             .{ .in = .{ .quant = .mlx_q2_g64 }, .out = VT_BF16 },
+            .{ .in = .{ .quant = .fp8_e4m3 }, .out = VT_BF16 },
+            .{ .in = .{ .quant = .gguf_q4_0 }, .out = VT_BF16 },
+            .{ .in = .{ .quant = .gguf_q8_0 }, .out = VT_BF16 },
+            .{ .in = .{ .quant = .mxfp4 }, .out = VT_BF16 },
         },
         .accepted_width_ratio = RATIO_1_1,
         .accepted_transforms = c.TransformSet.only_none,
@@ -6599,4 +6611,207 @@ pub const graph_nax_bf16_gemm_q4_g64_silu_bf16: tree.Graph = makeNaxBf16Composed
     "nax_bf16_gemm_q4_g64_silu_bf16",
     &node_mlx_affine_q4_g64_weight_loader,
     &node_nax_bf16_silu_store,
+);
+
+const TILE_NAX_BF16_K32 = [_]c.TileShape{
+    .{ .m = 64, .n = 64, .k = 32 },
+    .{ .m = 64, .n = 64, .k = 64 },
+    .{ .m = 64, .n = 128, .k = 32 },
+    .{ .m = 128, .n = 64, .k = 32 },
+    .{ .m = 32, .n = 64, .k = 32 },
+    .{ .m = 16, .n = 32, .k = 32 },
+};
+
+const VT_FP8_E4M3: c.ValueType = .{ .quant = .fp8_e4m3 };
+const VT_GGUF_Q4_0: c.ValueType = .{ .quant = .gguf_q4_0 };
+const VT_GGUF_Q8_0: c.ValueType = .{ .quant = .gguf_q8_0 };
+const VT_MXFP4: c.ValueType = .{ .quant = .mxfp4 };
+
+fn refFp8E4m3WeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("fp8_e4m3_weight_loader");
+}
+
+fn refGgufQ40WeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("gguf_q4_0_weight_loader");
+}
+
+fn refGgufQ80WeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("gguf_q8_0_weight_loader");
+}
+
+fn refMxfp4WeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("mxfp4_weight_loader");
+}
+
+pub const node_fp8_e4m3_weight_loader: tree.KernelNode = tree.KernelNode.init(
+    "fp8_e4m3_weight_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_BF16_K32,
+        .type_pairs = &.{.{ .in = VT_FP8_E4M3, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_fp8", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "w_scales", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = true,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 16,
+        .block_k = 32,
+        .cpp_symbol = "Fp8E4m3WeightLoader",
+        .cpp_header = "nax_bf16/nax_bf16_formats_loaders.qkh.hpp",
+    },
+    refFp8E4m3WeightLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_gguf_q4_0_weight_loader: tree.KernelNode = tree.KernelNode.init(
+    "gguf_q4_0_weight_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_BF16_K32,
+        .type_pairs = &.{.{ .in = VT_GGUF_Q4_0, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_blocks", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = true,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 16,
+        .block_k = 32,
+        .cpp_symbol = "GgufQ40WeightLoader",
+        .cpp_header = "nax_bf16/nax_bf16_formats_loaders.qkh.hpp",
+    },
+    refGgufQ40WeightLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_gguf_q8_0_weight_loader: tree.KernelNode = tree.KernelNode.init(
+    "gguf_q8_0_weight_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_BF16_K32,
+        .type_pairs = &.{.{ .in = VT_GGUF_Q8_0, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_blocks", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = true,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 16,
+        .block_k = 32,
+        .cpp_symbol = "GgufQ80WeightLoader",
+        .cpp_header = "nax_bf16/nax_bf16_formats_loaders.qkh.hpp",
+    },
+    refGgufQ80WeightLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_mxfp4_weight_loader: tree.KernelNode = tree.KernelNode.init(
+    "mxfp4_weight_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_BF16_K32,
+        .type_pairs = &.{.{ .in = VT_MXFP4, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_blocks", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = true,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 16,
+        .block_k = 32,
+        .cpp_symbol = "Mxfp4WeightLoader",
+        .cpp_header = "nax_bf16/nax_bf16_formats_loaders.qkh.hpp",
+    },
+    refMxfp4WeightLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+/// Composable Metal 4.0 NAX BF16 GEMM with swappable FP8 E4M3 weight loader (`k_fold = null`).
+pub const graph_nax_bf16_gemm_fp8_e4m3_bf16: tree.Graph = makeNaxBf16QuantGraph(
+    "nax_bf16_gemm_fp8_e4m3_bf16",
+    &node_fp8_e4m3_weight_loader,
+);
+
+/// Composable Metal 4.0 NAX BF16 GEMM with swappable GGUF Q4_0 weight loader (`k_fold = null`).
+pub const graph_nax_bf16_gemm_q4_0_bf16: tree.Graph = makeNaxBf16QuantGraph(
+    "nax_bf16_gemm_q4_0_bf16",
+    &node_gguf_q4_0_weight_loader,
+);
+
+/// Composable Metal 4.0 NAX BF16 GEMM with swappable GGUF Q8_0 weight loader (`k_fold = null`).
+pub const graph_nax_bf16_gemm_q8_0_bf16: tree.Graph = makeNaxBf16QuantGraph(
+    "nax_bf16_gemm_q8_0_bf16",
+    &node_gguf_q8_0_weight_loader,
+);
+
+/// Composable Metal 4.0 NAX BF16 GEMM with swappable OCP MXFP4 weight loader (`k_fold = null`).
+pub const graph_nax_bf16_gemm_mxfp4_bf16: tree.Graph = makeNaxBf16QuantGraph(
+    "nax_bf16_gemm_mxfp4_bf16",
+    &node_mxfp4_weight_loader,
 );

@@ -145,6 +145,12 @@ test "quickgroup-formats: support matrix, exact Metal attrs, and launch geometry
     try std.testing.expectEqual(DECODE_ENTRIES.len, FORMAT_SUPPORT_MATRIX.len);
     // Zero unused 6-arg QS_METAL_ATTRS in format decode kernels.
     try std.testing.expect(std.mem.indexOf(u8, FORMATS_DECODE_SOURCE, "QS_METAL_ATTRS") == null);
+    // Single-owner GGUF Q4_0 / Q8_0 decode helpers live in qs_kernel.h (zero local redefinition).
+    try std.testing.expect(std.mem.indexOf(u8, kg_common.QS_KERNEL_HEADER, "qs_gguf_q4_0_decode_pair(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_common.QS_KERNEL_HEADER, "qs_gguf_q8_0_decode_val(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_DECODE_SOURCE, "qs_gguf_q4_0_decode_pair(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_DECODE_SOURCE, "qs_gguf_q8_0_decode_val(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_DECODE_SOURCE, "qs_u16 qs_fmt_read_u16_le(") == null);
     for (FORMAT_SUPPORT_MATRIX) |row| {
         try std.testing.expectEqual(BackendStatus.pending_hardware, row.cuda_ptx);
         try std.testing.expectEqual(BackendStatus.pending_hardware, row.rdna_hsaco);

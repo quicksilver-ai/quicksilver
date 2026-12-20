@@ -41,10 +41,6 @@ struct QsGgufDecodeParams {
 QS_STATIC_ASSERT(sizeof(QsGgufDecodeParams) == 4, "QsGgufDecodeParams size");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsGgufDecodeParams, num_elems) == 0, "QsGgufDecodeParams.num_elems offset");
 
-QS_FUNC QS_FORCEINLINE qs_u16 qs_fmt_read_u16_le(QS_GLOBAL_CONST_PTR(qs_u8) p) {
-    return (qs_u16)((qs_u32)p[0] | ((qs_u32)p[1] << 8u));
-}
-
 QS_FUNC QS_FORCEINLINE qs_u32 qs_fmt_pack_bf16x2(qs_bf16 lo, qs_bf16 hi) {
     return ((qs_u32)lo.bits) | (((qs_u32)hi.bits) << 16u);
 }
@@ -141,14 +137,10 @@ QS_KERNEL qs_fmt_decode_gguf_q4_0_bf16(
     if (base >= p.num_elems) return;
 
     const qs_u64 boff = (qs_u64)blk * 18u;
-    qs_f16 d_f16;
-    d_f16.bits = qs_fmt_read_u16_le(&blocks[boff]);
-    const float d = qs_f16_to_f32(d_f16);
-    const qs_u8 byte = blocks[boff + 2u + t];
-    const qs_i32 q_lo = (qs_i32)(byte & 0x0Fu) - 8;
-    const qs_i32 q_hi = (qs_i32)((byte >> 4u) & 0x0Fu) - 8;
-    out[base + t] = qs_f32_to_bf16_rne((float)q_lo * d);
-    out[base + t + 16u] = qs_f32_to_bf16_rne((float)q_hi * d);
+    const float d = qs_gguf_q4_0_read_scale(&blocks[boff]);
+    const QsGgufQ40Pair pair = qs_gguf_q4_0_decode_pair(blocks[boff + 2u + t], d);
+    out[base + t] = qs_f32_to_bf16_rne(pair.lo);
+    out[base + t + 16u] = qs_f32_to_bf16_rne(pair.hi);
 }
 
 // ── 3. GGUF Q8_0 (34-byte blocks: f16 d + 32B i8) -> BF16 ──
@@ -167,9 +159,7 @@ QS_KERNEL qs_fmt_decode_gguf_q8_0_bf16(
     if (base >= p.num_elems) return;
 
     const qs_u64 boff = (qs_u64)blk * 34u;
-    qs_f16 d_f16;
-    d_f16.bits = qs_fmt_read_u16_le(&blocks[boff]);
-    const float d = qs_f16_to_f32(d_f16);
+    const float d = qs_gguf_q8_0_read_scale(&blocks[boff]);
 
     const qs_u64 qoff = boff + 2u + (qs_u64)(t << 2u);
     const qs_u16 p01 = qs_fmt_read_u16_le(&blocks[qoff]);
@@ -179,10 +169,10 @@ QS_KERNEL qs_fmt_decode_gguf_q8_0_bf16(
     const qs_i8 q2 = (qs_i8)(p23 & 0xFFu);
     const qs_i8 q3 = (qs_i8)(p23 >> 8u);
 
-    const qs_bf16 b0 = qs_f32_to_bf16_rne((float)q0 * d);
-    const qs_bf16 b1 = qs_f32_to_bf16_rne((float)q1 * d);
-    const qs_bf16 b2 = qs_f32_to_bf16_rne((float)q2 * d);
-    const qs_bf16 b3 = qs_f32_to_bf16_rne((float)q3 * d);
+    const qs_bf16 b0 = qs_f32_to_bf16_rne(qs_gguf_q8_0_decode_val(q0, d));
+    const qs_bf16 b1 = qs_f32_to_bf16_rne(qs_gguf_q8_0_decode_val(q1, d));
+    const qs_bf16 b2 = qs_f32_to_bf16_rne(qs_gguf_q8_0_decode_val(q2, d));
+    const qs_bf16 b3 = qs_f32_to_bf16_rne(qs_gguf_q8_0_decode_val(q3, d));
 
     QS_GLOBAL_PTR(qs_u32) out2 = (QS_GLOBAL_PTR(qs_u32))out;
     const qs_u32 out_pair = (base + (t << 2u)) >> 1u;

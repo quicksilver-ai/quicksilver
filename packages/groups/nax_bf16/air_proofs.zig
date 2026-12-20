@@ -122,4 +122,41 @@ pub const AIR_PROOFS = [_]Metal4AirProofSpec{
         .ll_dir = "zo_nax_bf16_q4_res_dir_air.ll",
         .ll_mut = "zo_nax_bf16_q4_res_mut_air.ll",
     },
+    .{
+        .label = "metal4-air-nax-bf16-q4-0",
+        .graph_id = "nax_bf16_gemm_q4_0_bf16",
+        .generated_filename = "nax_bf16_gemm_q4_0_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_gemm_q4_0_bf16(",
+        .gen_fn = "qs_fus__nax_bf16_gemm_q4_0_bf16",
+        .dir_fn = "qs_direct__nax_bf16_gemm_q4_0_bf16",
+        .direct_tail =
+        \\struct QsDirectNaxBf16Q40Binding {
+        \\    typedef ::qs_gen__nax_bf16_gemm_q4_0_bf16__metal::Binding::Tile Tile;
+        \\    typedef ::qs_hooks::NaxBf16ActLoader act_t;
+        \\    typedef ::qs_hooks::GgufQ40WeightLoader weight_t;
+        \\    typedef ::QsIdentityHook k_fold_t;
+        \\    typedef ::qs_hooks::NaxBf16StoreBf16 store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_gemm_q4_0_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 0),
+        \\    QS_BUF_IN(qs_u8, qs__op_w_blocks, 1),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 2),
+        \\    QS_PARAM(::qs_gen__nax_bf16_gemm_q4_0_bf16__metal::Params, qs__params, 3)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_gemm_q4_0_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_blocks, qs__op_y_out };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::NaxBf16MatmulCore::template smem_bytes<QsDirectNaxBf16Q40Binding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MatmulCore::template run<QsDirectNaxBf16Q40Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "dst_lo[j] = bfloat(pair.lo);",
+        .mut_replacement = "dst_lo[j] = bfloat(pair.lo + 1.0f);",
+        .file_gen = "zo_nax_bf16_q4_0_gen.metal",
+        .file_dir = "zo_nax_bf16_q4_0_dir.metal",
+        .file_mut = "zo_nax_bf16_q4_0_mut.metal",
+        .ll_gen = "zo_nax_bf16_q4_0_gen_air.ll",
+        .ll_dir = "zo_nax_bf16_q4_0_dir_air.ll",
+        .ll_mut = "zo_nax_bf16_q4_0_mut_air.ll",
+    },
 };

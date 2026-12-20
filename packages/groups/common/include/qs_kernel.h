@@ -1059,6 +1059,68 @@ static constexpr qs_i8 qs_hint4_lut_g16[256] = {
     -117,  -88,  -73,  -56,  -42,  -29,  -17,   -6,    6,   17,   29,   42,   56,   73,   88,  117,
     -127,  -91,  -75,  -58,  -44,  -31,  -18,   -6,    6,   18,   31,   44,   58,   75,   91,  127
 };
+
+// Single-owner portable format decode primitives shared by `quickgroup-formats`
+// (`qs_formats_decode.qk.hpp`) and `quickgroup-nax-bf16` (`nax_bf16_formats_loaders.qkh.hpp`).
+QS_FUNC QS_FORCEINLINE qs_u16 qs_fmt_read_u16_le(QS_GLOBAL_CONST_PTR(qs_u8) p) {
+    return (qs_u16)((qs_u32)p[0] | ((qs_u32)p[1] << 8u));
+}
+
+QS_FUNC QS_FORCEINLINE float qs_fmt_f16_bits_to_f32(qs_u16 bits) {
+#if defined(__METAL_VERSION__)
+    return float(as_type<half>(bits));
+#else
+    qs_f16 h;
+    h.bits = bits;
+    return qs_f16_to_f32(h);
+#endif
+}
+
+// Single-owner GGUF Q4_0 (18-byte block: f16 d + 16B split-half nibbles) decode primitives.
+struct QsGgufQ40Pair {
+    float lo;
+    float hi;
+};
+
+QS_FUNC QS_FORCEINLINE float qs_gguf_q4_0_read_scale(QS_GLOBAL_CONST_PTR(qs_u8) blk_ptr) {
+    return qs_fmt_f16_bits_to_f32(qs_fmt_read_u16_le(blk_ptr));
+}
+
+QS_FUNC QS_FORCEINLINE QsGgufQ40Pair qs_gguf_q4_0_decode_pair(qs_u8 packed, float d) {
+    const qs_i32 q_lo = (qs_i32)(packed & 0x0Fu) - 8;
+    const qs_i32 q_hi = (qs_i32)((packed >> 4u) & 0x0Fu) - 8;
+    QsGgufQ40Pair out;
+    out.lo = (float)q_lo * d;
+    out.hi = (float)q_hi * d;
+    return out;
+}
+
+QS_FUNC QS_FORCEINLINE float qs_gguf_q4_0_decode_elem(
+    QS_GLOBAL_CONST_PTR(qs_u8) blk_ptr,
+    qs_u32 elem_in_blk
+) {
+    const float d = qs_gguf_q4_0_read_scale(blk_ptr);
+    const QsGgufQ40Pair pair = qs_gguf_q4_0_decode_pair(blk_ptr[2u + (elem_in_blk & 15u)], d);
+    return (elem_in_blk < 16u) ? pair.lo : pair.hi;
+}
+
+// Single-owner GGUF Q8_0 (34-byte block: f16 d + 32B signed i8) decode primitives.
+QS_FUNC QS_FORCEINLINE float qs_gguf_q8_0_read_scale(QS_GLOBAL_CONST_PTR(qs_u8) blk_ptr) {
+    return qs_fmt_f16_bits_to_f32(qs_fmt_read_u16_le(blk_ptr));
+}
+
+QS_FUNC QS_FORCEINLINE float qs_gguf_q8_0_decode_val(qs_i8 q, float d) {
+    return (float)q * d;
+}
+
+QS_FUNC QS_FORCEINLINE float qs_gguf_q8_0_decode_elem(
+    QS_GLOBAL_CONST_PTR(qs_u8) blk_ptr,
+    qs_u32 elem_in_blk
+) {
+    const float d = qs_gguf_q8_0_read_scale(blk_ptr);
+    return qs_gguf_q8_0_decode_val((qs_i8)blk_ptr[2u + elem_in_blk], d);
+}
+
 // Locked #181/#111/#223 5-slot StorageRefs loader parameter block with per-slot expert/row strides.
 struct QsLoaderParams {
     QS_GLOBAL_CONST_PTR(qs_u8) data;

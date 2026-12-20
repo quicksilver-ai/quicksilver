@@ -4,3 +4,4 @@
 #include "nax_bf16_matmul_core.qkh.hpp"
 #include "nax_bf16_mlx_affine_loaders.qkh.hpp"
 #include "nax_bf16_epilogues.qkh.hpp"
+#include "nax_bf16_formats_loaders.qkh.hpp"
