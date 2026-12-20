@@ -6940,6 +6940,74 @@ test "qpk-tag-verify: resolveGitRefFromListing follows git rule order and enforc
     }
 }
 
+test "qpk-tag-verify: HEAD is exact-only and never falls back to refs/tags/HEAD or refs/heads/HEAD" {
+    const alloc = std.testing.allocator;
+    const head_sha = "1111111111111111111111111111111111111111";
+    const tag_head_obj = "2222222222222222222222222222222222222222";
+    const tag_head_peeled = "3333333333333333333333333333333333333333";
+    const branch_head_sha = "4444444444444444444444444444444444444444";
+
+    // Listing with refs/tags/HEAD and refs/heads/HEAD but NO HEAD line (unborn/missing remote HEAD).
+    const unborn_both =
+        branch_head_sha ++ "\trefs/heads/HEAD\n" ++
+        tag_head_obj ++ "\trefs/tags/HEAD\n" ++
+        tag_head_peeled ++ "\trefs/tags/HEAD^{}\n";
+
+    // Listing with ONLY refs/tags/HEAD (no HEAD line).
+    const unborn_tag_only =
+        tag_head_peeled ++ "\trefs/tags/HEAD\n";
+
+    // Listing with ONLY refs/heads/HEAD (no HEAD line).
+    const unborn_branch_only =
+        branch_head_sha ++ "\trefs/heads/HEAD\n";
+
+    // 1. Missing HEAD line MUST be refused even when refs/tags/HEAD and/or refs/heads/HEAD exist.
+    for ([_][]const u8{ unborn_both, unborn_tag_only, unborn_branch_only }) |listing| {
+        try std.testing.expectError(
+            fetcher.FetchError.VersionResolutionFailed,
+            fetcher.resolveGitRefFromListing(alloc, listing, "HEAD", "pkg", "https://example.invalid/r.git"),
+        );
+    }
+
+    // 2. Explicit refs naming HEAD as a tag or branch still resolve normally.
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, unborn_both, "refs/tags/HEAD", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/tags/HEAD", r.ref);
+        try std.testing.expectEqualStrings(tag_head_peeled, r.expected.slice());
+    }
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, unborn_both, "tags/HEAD", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/tags/HEAD", r.ref);
+        try std.testing.expectEqualStrings(tag_head_peeled, r.expected.slice());
+    }
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, unborn_both, "refs/heads/HEAD", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/HEAD", r.ref);
+        try std.testing.expectEqualStrings(branch_head_sha, r.expected.slice());
+    }
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, unborn_both, "heads/HEAD", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/HEAD", r.ref);
+        try std.testing.expectEqualStrings(branch_head_sha, r.expected.slice());
+    }
+
+    // 3. When a real HEAD line is present alongside refs/tags/HEAD and refs/heads/HEAD, HEAD resolves to HEAD.
+    const with_head =
+        head_sha ++ "\tHEAD\n" ++
+        branch_head_sha ++ "\trefs/heads/HEAD\n" ++
+        tag_head_peeled ++ "\trefs/tags/HEAD\n";
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, with_head, "HEAD", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("HEAD", r.ref);
+        try std.testing.expectEqualStrings(head_sha, r.expected.slice());
+    }
+}
+
 test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with RevNotCommit" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

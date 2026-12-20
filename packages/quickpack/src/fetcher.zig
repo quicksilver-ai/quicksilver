@@ -184,6 +184,8 @@ fn isShortHexSha(s: []const u8) bool {
 
 /// Resolves a symbolic `rev:` or `"HEAD"` against `git ls-remote` output in git's rule order:
 /// exact `<name>`, then `refs/<name>`, then `refs/tags/<name>`, then `refs/heads/<name>`.
+/// `"HEAD"` is matched exact-only (an unborn/missing remote `HEAD` never falls back to
+/// `refs/tags/HEAD` or `refs/heads/HEAD`; use an explicit ref like `refs/tags/HEAD` instead).
 /// Only `HEAD`, `refs/heads/*`, and `refs/tags/*` are eligible; tags take their peeled (`^{}`)
 /// commit SHA. Short SHAs and refs outside `refs/heads/*` and `refs/tags/*` are refused loudly.
 pub fn resolveGitRefFromListing(
@@ -231,15 +233,17 @@ pub fn resolveGitRefFromListing(
         return .{ .ref = try allocator.dupe(u8, requested_ref), .expected = expected };
     }
 
-    const prefixes = [_][]const u8{ "refs/", "refs/tags/", "refs/heads/" };
-    for (prefixes) |prefix| {
-        const cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, requested_ref });
-        errdefer allocator.free(cand);
-        if (refs.get(cand)) |sha| {
-            const expected = try Expected.parse(sha);
-            return .{ .ref = cand, .expected = expected };
+    if (!std.mem.eql(u8, requested_ref, "HEAD")) {
+        const prefixes = [_][]const u8{ "refs/", "refs/tags/", "refs/heads/" };
+        for (prefixes) |prefix| {
+            const cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, requested_ref });
+            errdefer allocator.free(cand);
+            if (refs.get(cand)) |sha| {
+                const expected = try Expected.parse(sha);
+                return .{ .ref = cand, .expected = expected };
+            }
+            allocator.free(cand);
         }
-        allocator.free(cand);
     }
 
     if (std.mem.startsWith(u8, requested_ref, "refs/") and
