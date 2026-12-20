@@ -5322,7 +5322,7 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const metallib = qs.backend.metal.precompiledMetallibBytes("qs_ops.metal") orelse {
+    const metallib = qs.backend.metal.precompiledMetallibBytes("qs_mlx_nax_qmm.metal") orelse {
         return error.MissingPrecompiledMetallib;
     };
     try std.testing.expect(std.mem.startsWith(u8, metallib, "MTLB"));
@@ -5337,59 +5337,43 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
 
     // Compile strictly from raw prebuilt `.metallib` bytes (no `.msl_source`), dispatch, and check output.
     const bundle: qs.KernelBundle = .{
-        .fn_name_z = "qs_rms_norm_f32",
+        .fn_name_z = "qs_mlx_bf16_copy",
         .metallib_binary = metallib,
         .math_mode = .fast,
     };
     var pipe = try ctx.dev.compileBundle(bundle);
     defer pipe.deinit();
 
-    const RmsNormParams = extern struct {
-        M: u32,
-        H: u32,
-        eps: f32,
-        has_weight: u32,
+    const CopyParams = extern struct {
+        count: u64,
     };
     var arena = try ctx.createArena(1024 * 1024);
     defer arena.deinit();
 
-    const m_rows: usize = 2;
-    const h_cols: usize = 4;
-    const x = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(h_cols) }, .float32);
-    const w = try arena.allocTensor(&.{@intCast(h_cols)}, .float32);
-    const out = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(h_cols) }, .float32);
+    const n: usize = 8;
+    const src = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
+    const dst = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
 
-    // Exact power-of-two RMS: row 0 = [2,2,2,2] (inv_rms = 0.5), row 1 = [-4,4,-4,4] (inv_rms = 0.25).
-    const x_s = x.hostSlice(f32).?;
-    @memcpy(x_s[0..4], &[_]f32{ 2.0, 2.0, 2.0, 2.0 });
-    @memcpy(x_s[4..8], &[_]f32{ -4.0, 4.0, -4.0, 4.0 });
-    const w_s = w.hostSlice(f32).?;
-    @memcpy(w_s[0..4], &[_]f32{ 2.0, 4.0, 0.5, -1.0 });
-    @memset(out.hostSlice(f32).?, -999.0);
+    const expected_bf16 = [_]u16{ 0x3f80, 0x4000, 0xc040, 0x3f00, 0x0000, 0x8000, 0x7f80, 0x4120 };
+    @memcpy(src.hostSlice(u16).?, &expected_bf16);
+    @memset(dst.hostSlice(u16).?, 0xdead);
 
-    const params: RmsNormParams = .{
-        .M = @intCast(m_rows),
-        .H = @intCast(h_cols),
-        .eps = 0.0,
-        .has_weight = 1,
-    };
+    const params: CopyParams = .{ .count = n };
 
     const tt = qs.op_contract.mintTestTicket();
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
     try enc.bindPipeline(tt, pipe);
-    try enc.setTensorReadOnly(x, 0);
-    try enc.setTensorReadOnly(w, 1);
-    try enc.setTensor(out, 2);
-    try enc.setValue(RmsNormParams, &params, 3);
-    try enc.launchThreadgroups(tt, .{ @intCast(m_rows), 1, 1 }, .{ 256, 1, 1 });
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(CopyParams, &params, 2);
+    try enc.launchThreads(tt, .{ @intCast(n), 1, 1 }, .{ @intCast(n), 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
-    const expected = [_]f32{ 2.0, 4.0, 0.5, -1.0, -2.0, 4.0, -0.5, -1.0 };
-    const out_s = out.hostSlice(f32).?;
-    for (expected, 0..) |exp, i| {
-        try std.testing.expectEqual(@as(u32, @bitCast(exp)), @as(u32, @bitCast(out_s[i])));
+    const dst_s = dst.hostSlice(u16).?;
+    for (expected_bf16, 0..) |exp, i| {
+        try std.testing.expectEqual(exp, dst_s[i]);
     }
 }
 
@@ -8681,6 +8665,436 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
             for (of, first_f32_bits) |v, exp_bits| {
                 try std.testing.expectEqual(exp_bits, @as(u32, @bitCast(v)));
             }
+        }
+    }
+}
+
+test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqaAttention, denseGqaAttention)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+
+    var arena = try qs.Arena.init(ctx.dev, 128 * 1024 * 1024);
+    defer arena.deinit();
+    var rng: u64 = 0x5153_0004;
+
+    // 9. rmsNormResidual covering all 3 paths: vec8 H<=2048 (weighted + in-place), vec8 H>2048 (weighted + unweighted),
+    //    and scalar H%8!=0 (weighted + unweighted), compared against `qs.llm_ref.rmsNormResidual`.
+    inline for (.{
+        .{ .M = 4, .H = 1024, .has_w = true, .in_place = false },
+        .{ .M = 4, .H = 1024, .has_w = true, .in_place = true },
+        .{ .M = 2, .H = 2560, .has_w = true, .in_place = false },
+        .{ .M = 2, .H = 2560, .has_w = false, .in_place = false },
+        .{ .M = 3, .H = 300, .has_w = true, .in_place = false },
+        .{ .M = 3, .H = 300, .has_w = false, .in_place = false },
+    }) |cfg| {
+        arena.reset();
+        const M: usize = cfg.M;
+        const H: usize = cfg.H;
+        const eps: f32 = 1e-5;
+        const x = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const residual = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const weight: ?qs.Tensor = if (cfg.has_w) try arena.allocTensor(&.{H}, .bfloat16) else null;
+        const x_out = if (cfg.in_place) x else try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const normed = try arena.allocTensor(&.{ M, H }, .bfloat16);
+
+        const x_orig = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(x_orig);
+        for (x.hostSlice(u16).?, x_orig) |*v, *orig| {
+            const bf = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+            v.* = bf;
+            orig.* = bf;
+        }
+        for (residual.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+        if (weight) |w_t| {
+            for (w_t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+        }
+
+        const ref_xout = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(ref_xout);
+        const ref_normed = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(ref_normed);
+        try qs.llm_ref.rmsNormResidual(
+            x_orig,
+            residual.hostSlice(u16).?,
+            if (weight) |w_t| w_t.hostSlice(u16).? else null,
+            ref_xout,
+            ref_normed,
+            M,
+            H,
+            eps,
+        );
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x, residual, weight, x_out, normed, eps);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // Residual sum is exact BF16 addition.
+        try std.testing.expectEqualSlices(u16, ref_xout, x_out.hostSlice(u16).?);
+        for (ref_normed, normed.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 2e-2);
+        }
+
+        // Repeat determinism.
+        const first_normed = try std.testing.allocator.dupe(u16, normed.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_normed);
+        if (cfg.in_place) @memcpy(x.hostSlice(u16).?, x_orig);
+        @memset(normed.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc2, x, residual, weight, x_out, normed, eps);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        try std.testing.expectEqualSlices(u16, first_normed, normed.hostSlice(u16).?);
+    }
+
+    // 10. pagedGqaAttention (B=2, SQ=3, HQ=4, HKV=2, D=64, causal + sliding window + active softcap + seq_len=0): parity + repeat determinism.
+    {
+        arena.reset();
+        const B: usize = 2;
+        const SQ: usize = 3;
+        const HQ: usize = 4;
+        const HKV: usize = 2;
+        const D: usize = 64;
+        const page_size: usize = 4;
+        const num_pages: usize = 6;
+        const max_pages: usize = 4;
+
+        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
+        const kc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
+        const vc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
+        const bt = try arena.allocTensor(&.{ @intCast(B), @intCast(max_pages) }, .int32);
+        const sl = try arena.allocTensor(&.{@intCast(B)}, .int32);
+        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
+
+        for (q.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.5, 2.5));
+        for (kc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.5, 2.5));
+        for (vc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        @memcpy(bt.hostSlice(i32).?, &[_]i32{ 3, 1, 5, 0, 2, 4, -1, -1 });
+        @memcpy(sl.hostSlice(i32).?, &[_]i32{ 10, 0 });
+
+        const ref_out = try std.testing.allocator.alloc(u16, B * SQ * HQ * D);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.pagedGqaAttention(
+            q.hostSlice(u16).?,
+            kc.hostSlice(u16).?,
+            vc.hostSlice(u16).?,
+            bt.hostSlice(i32).?,
+            sl.hostSlice(i32).?,
+            ref_out,
+            B,
+            SQ,
+            HQ,
+            HKV,
+            D,
+            num_pages,
+            max_pages,
+            .{ .page_size = page_size, .scale = 0.5, .is_causal = true, .window_size = 5, .softcap = 1.5 },
+        );
+
+        const cfg_pa: qs.ext.llm.PagedAttnConfig = .{
+            .page_size = page_size,
+            .scale = 0.5,
+            .is_causal = true,
+            .window_size = 5,
+            .softcap = 1.5,
+        };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, kc, vc, bt, sl, out, cfg_pa);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        for (ref_out, out.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
+        }
+        // Batch 1 (seq_len == 0) must be exact 0.0.
+        for (out.hostSlice(u16).?[SQ * HQ * D ..]) |g| try std.testing.expectEqual(qs.f32ToBf16(0.0), g);
+
+        const first_pa = try std.testing.allocator.dupe(u16, out.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_pa);
+        @memset(out.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc2, q, kc, vc, bt, sl, out, cfg_pa);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        try std.testing.expectEqualSlices(u16, first_pa, out.hostSlice(u16).?);
+    }
+
+    // 11. denseGqaAttention (B=2, HQ=4, HKV=2, SQ=3, SK=9, D=64, causal_offset=4, sliding window=4, active softcap=1.5): parity + repeat determinism.
+    {
+        arena.reset();
+        const B: usize = 2;
+        const HQ: usize = 4;
+        const HKV: usize = 2;
+        const SQ: usize = 3;
+        const SK: usize = 9;
+        const D: usize = 64;
+
+        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(SK), @intCast(D) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(SK), @intCast(D) }, .bfloat16);
+        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+
+        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -2.5, 2.5));
+        for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -2.5, 2.5));
+        for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+
+        const ref_out = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.attention(
+            q.hostSlice(u16).?,
+            k.hostSlice(u16).?,
+            v.hostSlice(u16).?,
+            ref_out,
+            B,
+            HQ,
+            HKV,
+            SQ,
+            SK,
+            D,
+            .{ .scale = 0.5, .causal = true, .causal_offset = 4, .window_size = 4, .softcap = 1.5 },
+        );
+
+        const cfg_da: qs.ext.llm.DenseAttnConfig = .{
+            .scale = 0.5,
+            .is_causal = true,
+            .causal_offset = 4,
+            .window_size = 4,
+            .softcap = 1.5,
+        };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, k, v, out, cfg_da);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        for (ref_out, out.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
+        }
+
+        const first_da = try std.testing.allocator.dupe(u16, out.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_da);
+        @memset(out.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc2, q, k, v, out, cfg_da);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        try std.testing.expectEqualSlices(u16, first_da, out.hostSlice(u16).?);
+    }
+
+    // 12. rmsNormResidual misaligned input branch (`vec8 == true`, `inputs_aligned16 == false`):
+    //     offset x/residual by 2 bytes so `(xr & 15) != 0` while outputs/w stay 16-byte aligned;
+    //     must be 0-ULP bit-identical to aligned rmsNormResidual.
+    {
+        arena.reset();
+        const M: usize = 3;
+        const H: usize = 64;
+        const x_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const r_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const w = try arena.allocTensor(&.{@intCast(H)}, .bfloat16);
+        const xout_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const norm_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const xout_mis = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const norm_mis = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+
+        var bx_pad = try qs.Buffer.alloc(ctx.dev, (M * H + 8) * 2);
+        defer bx_pad.deinit();
+        var br_pad = try qs.Buffer.alloc(ctx.dev, (M * H + 8) * 2);
+        defer br_pad.deinit();
+
+        const x_al_s = x_al.hostSlice(u16).?;
+        const r_al_s = r_al.hostSlice(u16).?;
+        const bx_s = bx_pad.sliceAs(u16, M * H + 8).?;
+        const br_s = br_pad.sliceAs(u16, M * H + 8).?;
+        for (0..M * H) |i| {
+            const xv = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+            const rv = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+            x_al_s[i] = xv;
+            r_al_s[i] = rv;
+            bx_s[i + 1] = xv; // +2 byte offset -> misaligned for uint4
+            br_s[i + 1] = rv;
+        }
+        for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+
+        var x_mis = try bx_pad.asTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        x_mis.byte_offset = 2;
+        var r_mis = try br_pad.asTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        r_mis.byte_offset = 2;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_al, r_al, w, xout_al, norm_al, 1e-6);
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_mis, r_mis, w, xout_mis, norm_mis, 1e-6);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, xout_al.hostSlice(u16).?, xout_mis.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, norm_al.hostSlice(u16).?, norm_mis.hostSlice(u16).?);
+    }
+
+    // 13. pagedGqaAttention at served head dim D=128 with multi-batch distinct block_tables + OOB page_idx guard.
+    {
+        arena.reset();
+        const B: usize = 3;
+        const SQ: usize = 2;
+        const HQ: usize = 4;
+        const HKV: usize = 2;
+        const D: usize = 128;
+        const page_size: usize = 4;
+        const num_pages: usize = 5;
+        const max_pages: usize = 3;
+
+        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
+        const kc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
+        const vc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
+        const bt = try arena.allocTensor(&.{ @intCast(B), @intCast(max_pages) }, .int32);
+        const sl = try arena.allocTensor(&.{@intCast(B)}, .int32);
+        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
+
+        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        for (kc.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        // Give each physical page a distinct V offset so reading another batch's block table is immediately caught.
+        const vc_s = vc.hostSlice(u16).?;
+        const page_elems = page_size * HKV * D;
+        for (0..num_pages) |pg| {
+            const bias: f32 = (@as(f32, @floatFromInt(pg)) - 2.0) * 1.5;
+            for (0..page_elems) |k| {
+                vc_s[pg * page_elems + k] = qs.f32ToBf16(bias + randUniform(&rng, -0.3, 0.3));
+            }
+        }
+        // Batch 0: valid non-monotonic pages {4, 1, 3} with seq_len=10 (spans 3 pages).
+        // Batch 1: valid distinct pages {0, 2, 1} with seq_len=7 (spans 2 pages) -> pins block_tables batch axis.
+        // Batch 2: invalid/OOB mid-sequence page entry {2, -1, 99} with seq_len=9 -> kernel must skip OOB pages safely.
+        @memcpy(bt.hostSlice(i32).?, &[_]i32{ 4, 1, 3, 0, 2, 1, 2, -1, 99 });
+        @memcpy(sl.hostSlice(i32).?, &[_]i32{ 10, 7, 9 });
+
+        const ref_out = try std.testing.allocator.alloc(u16, B * SQ * HQ * D);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.pagedGqaAttention(
+            q.hostSlice(u16).?,
+            kc.hostSlice(u16).?,
+            vc.hostSlice(u16).?,
+            bt.hostSlice(i32).?,
+            sl.hostSlice(i32).?,
+            ref_out,
+            B,
+            SQ,
+            HQ,
+            HKV,
+            D,
+            num_pages,
+            max_pages,
+            .{ .page_size = page_size, .scale = 0.08838835, .is_causal = true, .window_size = 0, .softcap = 0.0 },
+        );
+
+        const cfg_pa: qs.ext.llm.PagedAttnConfig = .{
+            .page_size = page_size,
+            .scale = 0.08838835,
+            .is_causal = true,
+            .window_size = 0,
+            .softcap = 0.0,
+        };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, kc, vc, bt, sl, out, cfg_pa);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const b01_elems = 2 * SQ * HQ * D;
+        for (ref_out[0..b01_elems], out.hostSlice(u16).?[0..b01_elems]) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
+        }
+        // Batch 2 (with mid-sequence invalid pages) must produce finite outputs without faulting.
+        for (out.hostSlice(u16).?[b01_elems..]) |g| {
+            try std.testing.expect(std.math.isFinite(qs.bf16ToF32(g)));
+        }
+    }
+
+    // 14. denseGqaAttention at served head dim D=128 with strided K/V (`SK_alloc=16`, logical `SK=9`).
+    {
+        arena.reset();
+        const B: usize = 2;
+        const HQ: usize = 4;
+        const HKV: usize = 2;
+        const SQ: usize = 3;
+        const SK: usize = 9;
+        const SK_ALLOC: usize = 16;
+        const D: usize = 128;
+
+        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+        const k_full = try arena.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(SK_ALLOC), @intCast(D) }, .bfloat16);
+        const v_full = try arena.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(SK_ALLOC), @intCast(D) }, .bfloat16);
+        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+
+        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        // Poison unused tail slots [SK..SK_ALLOC) with large values so any stride bug immediately explodes output.
+        for (k_full.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(100.0);
+        for (v_full.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(100.0);
+
+        const k_packed = try std.testing.allocator.alloc(u16, B * HKV * SK * D);
+        defer std.testing.allocator.free(k_packed);
+        const v_packed = try std.testing.allocator.alloc(u16, B * HKV * SK * D);
+        defer std.testing.allocator.free(v_packed);
+        const kf_s = k_full.hostSlice(u16).?;
+        const vf_s = v_full.hostSlice(u16).?;
+        for (0..B) |bi| {
+            for (0..HKV) |hi| {
+                for (0..SK) |ki| {
+                    for (0..D) |di| {
+                        const kv = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+                        const vv = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+                        kf_s[(((bi * HKV + hi) * SK_ALLOC + ki) * D + di)] = kv;
+                        vf_s[(((bi * HKV + hi) * SK_ALLOC + ki) * D + di)] = vv;
+                        k_packed[(((bi * HKV + hi) * SK + ki) * D + di)] = kv;
+                        v_packed[(((bi * HKV + hi) * SK + ki) * D + di)] = vv;
+                    }
+                }
+            }
+        }
+
+        // Strided view over [B, HKV, SK, D] keeping SK_ALLOC stride on axis 1 (head) and axis 0 (batch).
+        var k_strided = k_full;
+        k_strided.shape[2] = @intCast(SK);
+        var v_strided = v_full;
+        v_strided.shape[2] = @intCast(SK);
+
+        const ref_out = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.attention(
+            q.hostSlice(u16).?,
+            k_packed,
+            v_packed,
+            ref_out,
+            B,
+            HQ,
+            HKV,
+            SQ,
+            SK,
+            D,
+            .{ .scale = 0.08838835, .causal = true, .causal_offset = 4, .window_size = 0, .softcap = 0.0 },
+        );
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, k_strided, v_strided, out, .{
+            .scale = 0.08838835,
+            .is_causal = true,
+            .causal_offset = 4,
+            .window_size = 0,
+            .softcap = 0.0,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        for (ref_out, out.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
         }
     }
 }

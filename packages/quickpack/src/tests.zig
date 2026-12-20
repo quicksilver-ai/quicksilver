@@ -6320,6 +6320,78 @@ test "#419: generateNotices summary table shows 16 hex digits after sha256-tree-
     try std.testing.expect(std.mem.indexOf(u8, notices, "- Content SHA-256: `" ++ full_sha ++ "`") != null);
 }
 
+test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, legacy input order, and drift" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const resolution = @import("resolution.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.yaml", .data = "recipe:\n  name: a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.yaml", .data = "recipe:\n  name: b\n" });
+    const path_a = try std.fmt.allocPrint(alloc, "{s}/a.yaml", .{root});
+    defer alloc.free(path_a);
+    const path_b = try std.fmt.allocPrint(alloc, "{s}/b.yaml", .{root});
+    defer alloc.free(path_b);
+
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: fp-unit
+        \\  version: 0.1.0
+        \\
+    );
+    defer m.deinit();
+
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+
+    // Canonical prepare() is order-independent across CLI/env splits.
+    const d_ab = try resolution.prepare(&m, "", &.{ path_a, path_b });
+    const d_ba = try resolution.prepare(&m, "", &.{ path_b, path_a });
+    try std.testing.expectEqualSlices(u8, &d_ab, &d_ba);
+    const env_ba = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ path_b, path_a });
+    defer alloc.free(env_ba);
+    const d_env = try resolution.prepare(&m, env_ba, &.{});
+    try std.testing.expectEqualSlices(u8, &d_ab, &d_env);
+
+    // Canonical lock matches any recipe order via checkFingerprint, and rejects drift.
+    lf.resolution = try lf.fingerprint(&m, "cpu", "dev-a", false, d_ab);
+    const hit_ba = try resolution.checkFingerprint(&lf, &m, "cpu", "dev-a", null, "", &.{ path_b, path_a }, "qpk verify");
+    try std.testing.expect(hit_ba.sort_recipes);
+    try std.testing.expectError(
+        error.ResolutionDrift,
+        resolution.checkFingerprint(&lf, &m, "cpu", "dev-b", null, "", &.{ path_a, path_b }, "qpk verify"),
+    );
+    try std.testing.expectError(
+        error.ResolutionDrift,
+        resolution.checkFingerprint(&lf, &m, "cpu", "dev-a", true, "", &.{ path_a, path_b }, "qpk"),
+    );
+
+    // Legacy input-order lock (written before canonical recipe sorting) still matches unchanged inputs.
+    const legacy_ab = try resolution.prepareOrder(&m, "", &.{ path_a, path_b }, false);
+    const non_canonical_order: [2][]const u8 = if (!std.mem.eql(u8, &legacy_ab, &d_ab))
+        .{ path_a, path_b }
+    else
+        .{ path_b, path_a };
+    const non_canonical_inputs = try resolution.prepareOrder(&m, "", &non_canonical_order, false);
+    try std.testing.expect(!std.mem.eql(u8, &non_canonical_inputs, &d_ab));
+    lf.resolution = try lf.fingerprint(&m, "cpu", "dev-a", false, non_canonical_inputs);
+    const hit_legacy = try resolution.checkFingerprint(&lf, &m, "cpu", "dev-a", false, "", &non_canonical_order, "qpk");
+    try std.testing.expect(!hit_legacy.sort_recipes);
+
+    // Env target/recipe detection for verify (#412).
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try std.testing.expect(!resolution.hasEnvTargetOrRecipes(&env));
+    try env.put("QPK_RECIPES", " : , ");
+    try std.testing.expect(!resolution.hasEnvTargetOrRecipes(&env));
+    try env.put("QPK_RECIPES", "recipes/a.yaml");
+    try std.testing.expect(resolution.hasEnvTargetOrRecipes(&env));
+}
+
 test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from env map" {
     const alloc = std.testing.allocator;
     var env = std.process.Environ.Map.init(alloc);

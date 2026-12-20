@@ -327,3 +327,50 @@ test "quickgroup-llm: host CPU reference ropePagedKvAppend (partial RoPE, QK-nor
     try std.testing.expectEqual(qs.f32ToBf16(9.0), k_cache[0]);
     try std.testing.expectEqual(qs.f32ToBf16(9.0), v_cache[3 * D]);
 }
+
+test "quickgroup-llm: host CPU reference pagedGqaAttention sanity (seq_len=0 zeroing and value range)" {
+    const B: usize = 2;
+    const SQ: usize = 2;
+    const HQ: usize = 2;
+    const HKV: usize = 1;
+    const D: usize = 4;
+    const page_size: usize = 2;
+    const num_pages: usize = 3;
+    const max_pages: usize = 2;
+
+    var q: [B * SQ * HQ * D]u16 = undefined;
+    for (&q, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((i % 3) + 1)) * 0.25);
+    var kc: [num_pages * page_size * HKV * D]u16 = undefined;
+    var vc: [num_pages * page_size * HKV * D]u16 = undefined;
+    for (&kc, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((i % 5) + 1)) * 0.2);
+    for (&vc, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((i % 4) + 1)) * 0.5);
+    const bt = [_]i32{ 2, 0, 1, -1 };
+    const seq_lens = [_]i32{ 3, 0 }; // batch 1 has seq_len=0 -> zeroed output
+    var out: [B * SQ * HQ * D]u16 = @splat(qs.f32ToBf16(9.0));
+
+    try qs.llm_ref.pagedGqaAttention(
+        &q,
+        &kc,
+        &vc,
+        &bt,
+        &seq_lens,
+        &out,
+        B,
+        SQ,
+        HQ,
+        HKV,
+        D,
+        num_pages,
+        max_pages,
+        .{ .page_size = page_size, .scale = 0.5, .is_causal = true, .window_size = 2, .softcap = 30.0 },
+    );
+
+    // Batch 1 (seq_len == 0) must be zeroed.
+    const b1_off = SQ * HQ * D;
+    for (out[b1_off..]) |v| try std.testing.expectEqual(qs.f32ToBf16(0.0), v);
+    // Batch 0 outputs must be finite and within V range [0.5, 2.0].
+    for (out[0..b1_off]) |v| {
+        const fv = qs.bf16ToF32(v);
+        try std.testing.expect(fv >= 0.45 and fv <= 2.05);
+    }
+}
