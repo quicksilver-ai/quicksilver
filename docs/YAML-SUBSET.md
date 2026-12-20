@@ -2,25 +2,27 @@
 
 `packages/qsyaml` is the single YAML parser for all Quicksilver product code and repository tooling. It parses a strict, documented subset of YAML 1.1/1.2 with zero C dependencies (`std`-only) and refuses everything outside the subset. Every accepted input produces identical parse events and scalar values under the libyaml and Psych of every admitted CI runner (checked continuously by the CI oracle).
 
+The table below is kept byte-identical to the module doc comment in `packages/qsyaml/src/qsyaml.zig` (enforced by `qsyaml-doc-parity-test`).
+
 ## Normative Subset Table
 
 | Topic | Accept | Refuse |
 |---|---|---|
 | Bytes | Valid UTF-8. A UTF-8 BOM (`EF BB BF`) only at byte 0. LF (`\n`), or CRLF (`\r\n`); line numbers count LF. | Invalid UTF-8, NUL (`\x00`), other C0 controls, DEL (`\x7F`), C1 controls (including NEL `U+0085`), `U+2028`, `U+2029` (raw or escaped). A lone CR (`\r`). A BOM after byte 0. |
-| Tabs | Only inside single- or double-quoted scalars. | A tab anywhere else: indentation, after `key:`, before `#`, inside a plain scalar, or inside block scalar indentation. |
+| Tabs | Only inside single- or double-quoted scalars. | A tab anywhere else: indentation, after `key:`, before `#`, inside comments, plain scalars, or block scalars. |
 | Documents | One document. Leading comments or blank lines, then an optional `---` alone on its line (with optional trailing comment). | `...`, a second `---`, non-comment content after `---`, `%` directives. |
-| Empty input | None. | An empty, blank-only, comment-only, or `---`-only file, in every file type. |
+| Empty input | None. | Empty, blank-only, comment-only, or `---`-only input. |
 | Block maps | `key: value`, or `key:` followed by a deeper block. All sibling keys of one map sit at the same column. | A sibling at another column. A line deeper than a scalar entry. |
 | Block lists | `- item` deeper than its key, or at the key's column (indentless). `- - x`. `- k: v`. | An item at another column than its siblings. |
-| Keys | Single-line plain or quoted scalars. A plain key follows the string scalar rule below. | Empty keys, flow collection keys, `?` explicit keys, `<<` merge keys. Duplicate keys after unquoting, in block and flow maps. |
-| Empty value | `key:` with no deeper block produces `Null`. | (Typed getters decide whether `Null` is permitted.) |
+| Keys | Single-line plain or quoted scalars; plain keys follow the string scalar rule. | Empty keys, flow collection keys, `?` explicit keys, `<<` merge keys. Duplicate keys after unquoting, in block and flow maps. |
+| Empty value | `key:` with no deeper block produces `Null`. | Typed getters decide where `Null` is permitted. |
 | Flow | `[a, b]` and `{k: v}` on one line, nested. Quoted flow keys allow `"k":v`; plain flow keys require space/`,`/`}` after `:`. | Any line break inside, empty items (`[a,,b]`, `[,a]`), trailing commas (`[a,]`, `{a: 1,}`), implicit maps in sequences (`[k: v]`), colons inside plain flow scalars, and anything other than a `#` comment after the close. |
 | Double quotes | `\" \\ \/ \b \f \n \r \t \uXXXX`. | Any other escape (`\0`, `\x`, `\a`, `\v`, `\e`, `\N`, `\_`, `\L`, `\P`, `\U`, etc.), `\u0000`, surrogates `D800–DFFF` (including pairs), forbidden control/separator escapes, line breaks, missing or escaped closing quote, non-comment text after closing quote. |
 | Single quotes | `''` literal single-quote escape. | Line breaks, missing closing quote, non-comment text after closing quote. |
-| Plain scalars | One line, ended by ` #` or end of line, trailing spaces trimmed. | First character from `- ? : , [ ] { } # & * ! \| > ' " % @ \`` (`-` followed by non-space is allowed). `: ` inside a plain scalar. Multi-line plain scalars. |
-| Block scalars | `\|` and `>` with optional chomping indicator (`-`, `+`), always decoded as string scalars. | Explicit indentation digits (`\|2`), non-comment trailing text on header line, tabs in indentation, or non-string decode. |
+| Plain scalars | One line, ended by ` #` or end of line, trailing spaces trimmed. | First character from `` - ? : , [ ] { } # & * ! \| > ' " % @ ` `` (`-` followed by non-space is allowed). `: ` inside or trailing `:` in a plain scalar. Multi-line plain scalars. |
+| Block scalars | `\|` and `>` with optional chomping indicator (`-`, `+`), always decoded as string scalars. | Explicit indentation digits (`\|2`), non-comment trailing text on header line, tabs anywhere in the block scalar, or non-string decode. |
 | Other YAML | None. | Anchors (`&`), aliases (`*`), tags (`!`). |
-| Limits | Nesting depth up to 32 (block and flow levels counted together). Input size up to the file type's cap (`Limits.max_bytes`). | Anything over either limit. |
+| Limits | Nesting depth up to `Limits.max_depth` (default 32; block and flow levels counted together). Input size up to `Limits.max_bytes` (default 4 MiB). | Anything over either limit. |
 
 Errors report 1-based line number (counting LF) and 1-based byte column (counted after an optional leading BOM), plus the key name for schema errors.
 

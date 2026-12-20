@@ -14,6 +14,7 @@ const quickformats = @import("quickformats");
 const quickgroup_elem = @import("quickgroup_elem");
 const quickgroup_llm = @import("quickgroup_llm");
 const quickgroup_ops = @import("quickgroup_ops");
+const quickgroup_nax = @import("quickgroup_nax");
 const metal_units = @import("metal_units");
 
 export fn consumerSurfaceCheck() usize {
@@ -26,6 +27,7 @@ export fn consumerSurfaceCheck() usize {
     _ = quickgroup_elem.UNARY_BINARY_MSL.len;
     _ = &quickgroup_llm.lookupManifestMathMode;
     _ = quickgroup_ops.COPY_MSL.len;
+    _ = quickgroup_nax.NAX_OPS_MSL.len;
     _ = &metal_units.expectedPrecompiledEntryCount;
 
     // devmatch -> qsyaml (nested leaf import)

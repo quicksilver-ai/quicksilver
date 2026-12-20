@@ -2,11 +2,12 @@
 
 Quicksilver is a standalone GPU compute runtime and large language model (LLM) serving ecosystem written in Zig. It replaces MLX with direct native GPU backends and eliminates lazy graph-tracking overhead.
 
-This document covers four areas:
-1. Runtime layers and high-level LLM abstractions.
+This document covers five areas:
+1. Runtime layers, high-level LLM abstractions, and backend plugins.
 2. MLX-compatible Application Binary Interface (ABI) in `quicksilver.mlx` and `libquicksilver`.
 3. Math parity and determinism rules.
 4. The `quick*` package ecosystem (`quickpack`, `quickdevice`, `quickengine`, and companions).
+5. How another Zig package depends on Quicksilver.
 
 ---
 
@@ -23,7 +24,7 @@ flowchart TD
     OPS["High-Level Compute Ops\nsrc/ops.zig (36 ops) | src/ext/llm.zig (8 fused LLM ops)"]
     RT["Zero-Overhead Execution Runtime\nContext | SlabPool | Arena | Encoder | ReplayGraph | WrapCache"]
     HAL["Backend HAL (src/backend/backend.zig)\nQsBackendVTable (QS_BACKEND_ABI_VERSION = 2)"]
-    B1["quickmetal (live)\nApple Metal 3.2 / 4.x NAX"]
+    B1["quickmetal (live, built in or libquickmetal.dylib)\nApple Metal 3.2 / 4.x NAX"]
     B2["quickcuda (VTable stub)\nNVIDIA CUDA / NVRTC"]
     B3["quickrdna4 (VTable stub)\nAMD GFX12 HSA-AQL"]
     B4["quickhip (VTable stub)\nAMD ROCm / HIP"]
@@ -40,15 +41,63 @@ flowchart TD
 
 ### Layer 1: Multi-Backend Hardware Abstraction Layer (`src/backend/`)
 
-`src/backend/backend.zig` defines a single `VTable` contract for GPU backends. The contract covers device setup, stream creation, buffer allocation, zero-copy host wrapping, kernel compilation, events, command encoding, and optional native graph replay.
+`src/backend/backend.zig` defines a single `VTable` contract for GPU backends. The contract covers device setup, stream creation, buffer allocation, residency, zero-copy host wrapping, kernel compilation, events, command encoding, and batch replay.
 
 Four backend kinds exist (`BackendKind`):
-- `metal` (`quickmetal`): Live production backend built into `libquicksilver` for Apple Metal 3.2 and Metal 4.x, including Apple10 Neural Accelerator (NAX) Metal Performance Primitives (MPP). Metal backend plugins (`libquickmetal.dylib`) also load dynamically under ABI 2 through `QsBackendVTable`.
+- `metal` (`quickmetal`): Live production backend for Apple Metal 3.2 and Metal 4.x, including Apple10 Neural Accelerator (NAX) Metal Performance Primitives (MPP). It is built into `libquicksilver`, and it also builds as the plugin `libquickmetal.dylib` ([packages/backends/quickmetal](../packages/backends/quickmetal/README.md)).
 - `cuda` (`quickcuda`): Portable VTable contract stub for NVIDIA CUDA and NVIDIA Runtime Compilation (NVRTC). Currently returns `Error.UnsupportedOperation`.
 - `rdna4_hsa` (`quickrdna4`): Portable VTable contract stub for direct AMD RDNA 4 (`gfx1200`/`gfx1201`) `/dev/kfd` HSA-AQL queues and HSACO binaries. Currently returns `Error.UnsupportedOperation`.
 - `hip` (`quickhip`): Portable VTable contract stub for AMD ROCm/HIP and hipRTC. Currently returns `Error.UnsupportedOperation`.
 
-Backends can compile as independent shared libraries (`libquickmetal.dylib`, `libquickcuda.so`, `libquickrdna4.so`, `libquickhip.so`). The core runtime discovers backend plugins from `.quickpack/backends/` or `QUICKSILVER_BACKEND_PATH` through `qs_backend_plugin_init` (`include/quicksilver_backend.h`). Metal plugins load under ABI 2 through `QsBackendVTable`; a wrong ABI version, wrong `struct_size`, or missing mandatory slot fails with `PluginAbiMismatch`, and a failed load poisons the backend kind with no silent fallback.
+#### Backend plugins
+
+A backend plugin is a shared library (`libquickmetal.dylib`, `libquickcuda.so`, `libquickrdna4.so`, `libquickhip.so`) that exports `qs_backend_plugin_init`. The function returns a `QsBackendVTable` and the ABI version that the plugin was built for. [`include/quicksilver_backend.h`](../include/quicksilver_backend.h) is the contract. It defines every slot, which slots are mandatory, the return codes, and the call rules, such as the exactly-once completion handler.
+
+**ABI version rule.** `QS_BACKEND_ABI_VERSION` is `2`. Any change to the invocation contract in `include/quicksilver_backend.h` must bump `QS_BACKEND_ABI_VERSION` in the same PR. The invocation contract includes the call rules, such as who frees what and how often a callback runs, not only the struct layout. The `abi-facts-test` build step checks only that the Zig and C layouts and constants agree. Reviewers enforce the bump for call-rule changes.
+
+**Discovery.** The runtime looks for plugins once per process, the first time it resolves a backend. It scans each directory in `QUICKSILVER_BACKEND_PATH` (colon-separated) and then `.quickpack/backends/` in the working directory. It loads only the known file names for each kind, in name order. For Metal these are `libquickmetal`, `quickmetal`, and `libquicksilver_backend_metal`, with `.dylib`. The other kinds use the same three patterns. The first plugin that loads for a kind wins. A later plugin for the same kind is skipped with `AlreadyLoaded`.
+
+**Load checks.** If `dlopen` fails or the library does not export `qs_backend_plugin_init`, the load fails with `PluginLoadFailed`. The loader refuses a plugin with `PluginAbiMismatch` when any of these is true:
+- `qs_backend_plugin_init` returns non-zero, or returns a null vtable.
+- The reported ABI version is not `QS_BACKEND_ABI_VERSION`.
+- `struct_size` is not the host's `sizeof(QsBackendVTable)`.
+- The kind is unknown, or a mandatory slot is null. A Metal plugin must fill every slot. For every kind, the three residency slots are all-or-none.
+
+The loader never calls `dlclose` on a plugin after `qs_backend_plugin_init` has run, even when it refuses the plugin.
+
+**Selection.** For each kind, the runtime uses the loaded plugin if there is one. Otherwise it uses the built-in vtable for that kind. If a plugin for a kind failed to load and no other plugin of that kind loaded, the kind is poisoned. `getVTable` and `defaultVTable` then return the recorded error. The runtime never falls back to the built-in backend in that case. To recover, rebuild the plugin or remove it. `qs_backend_load`, `qs_backend_discover`, `qs_backend_is_loaded`, and `qs_backend_name` expose the same loader to C callers.
+
+**Device configuration.** `Device.initWithVTable` (`src/device.zig`) passes a `BackendConfig` to the backend's `deviceInitDefault`. A plugin receives it as the C `QsBackendConfig` in `device_init_default`. The only flag is `QS_BACKEND_CONFIG_FLAG_EAGER_V2`, which comes from `QS_EAGER_V2`. The backend refuses unknown flags. It records the flag for the process only after the device exists, so a failed device creation leaves no setting behind.
+
+#### One image, one set of C globals
+
+An image is one loaded binary, such as the host program that links `libquicksilver`, or `libquickmetal.dylib`. Each image keeps its own copy of the Metal backend's C globals. Code in one image does not know the handles that another image created. So each image must run its backend C code only on handles that it created. Every operation on a backend handle must go through the vtable of the backend that created it. A native object, such as an external `MTLSharedEvent`, may cross images only when a caller passes it explicitly.
+
+The native API and the MLX-compatible API both follow this rule. Each runtime object that wraps a backend handle (`Device`, `Stream`, `Event`, `Pipeline`, `Buffer`, `Encoder`) stores the vtable (`vt`) that created it, and calls only that vtable:
+- In the native API, `Context` and `SlabPool` make buffers resident, evict them, and commit residency through `Stream` methods. `Buffer` purges through its own `vt`. `Encoder` and `ReplayGraph` encode and replay batches through the encoder's `vt`.
+- In the MLX-compatible API, `src/mlx_compat/mlx.zig` calls the same `Stream` residency methods on the queue of its `Context`. The `mlx_*` C exports use this API.
+
+`zigcheck` is the repository's source rule checker. Two of its rows in `src/zigcheck/table.zig` keep this rule in place. Run them with `zig build zigcheck`:
+
+| Row | Why | Rule | Owners |
+| --- | --- | --- | --- |
+| `PLG-DLOPEN` | Only the loaders open libraries, so no plugin skips the load checks. | Only the owners may name `dlopen`, `dlsym`, `dlvsym`, `dlclose`, or `DynLib`. The check covers all non-test Zig sources in the repository. `src/registry_lifecycle_tests.zig` has listed exceptions. | `src/backend/registry.zig`, `src/backend/cuda_api.zig`, `src/ext/plugin_registry.zig` |
+| `PLG-METAL-C` | Only three files reach the Metal C code directly, so all other code goes through a vtable. | Only the owners may name `qs_metal_c` or a path that ends in `metal.zig`. The check covers non-test Zig sources in `src/` and `packages/`. The row has no exceptions. | `src/backend/backend.zig`, `src/backend/metal.zig`, `packages/backends/quickmetal/src/plugin.zig` |
+
+Extension op plugins get opaque handles. `include/quicksilver_ext.h` states that `encoder_raw`, `arena_raw`, and `replay_graph_raw` are private to the host image. Another image must not cast or dereference them.
+
+#### Metal kernels are build outputs
+
+On macOS, the build precompiles the Metal kernels that ship with Quicksilver ahead of time (AOT). `-Dprecompile-metal` defaults to `true` on macOS and `false` on other targets. `src/metal_units.zig` is the one list of kernel units, Metal language versions, and math modes. Both the precompiler and the runtime read it.
+
+The precompiler `qs-aot` (`scripts/qs_aot.zig`) runs in three build steps:
+1. It verifies the pinned Metal toolchain from `scripts/ci/pins.tsv` through `scripts/ci/fetch-pinned.sh`, on every build, and writes an identity record.
+2. It probes the compiler flags.
+3. It compiles each unit and math mode that the list marks as precompiled to a `.metallib`.
+
+The build fails if the pinned toolchain is absent. The pinned toolchain is an Xcode install under `/Applications` whose Metal compiler version matches the `metal-toolchain` row of `scripts/ci/pins.tsv`. Check it with `scripts/ci/fetch-pinned.sh --verify metal-toolchain`. `zig build precompile-metallibs` runs the three steps alone.
+
+The build embeds the `.metallib` files in the binary. The Metal backend registers them before it compiles its first kernel. When it compiles a kernel, it loads the precompiled library whose source hash, language version, and math mode match. If no library matches, or the library lacks the requested function, it compiles the Metal source at run time. With `-Dprecompile-metal=false` every kernel compiles from source at first use.
 
 ### Layer 2: Core Execution Primitives (`src/*.zig`)
 
@@ -160,7 +209,7 @@ Quicksilver treats numerical accuracy and repeatability as hard gates before spe
 ### Verification Suites
 
 - **Headless CPU tests**: `zig build test` runs unit tests for the core runtime and all 7 companion packages without touching GPU APIs.
-- **Live GPU tests**: `zig build gpu-test` runs `src/gpu_tests.zig` on Apple Silicon Metal / NAX hardware to verify ops, quantized GEMMs, `ReplayGraph`, and determinism.
+- **Live GPU tests**: `zig build gpu-test` runs `src/gpu_tests.zig` on Apple Silicon Metal / NAX hardware to verify ops, quantized GEMMs, `ReplayGraph`, and determinism. The root imports one file per area from `src/gpu_tests/`; new tests go in the matching `src/gpu_tests/<area>.zig` file.
 
 ---
 
@@ -170,7 +219,7 @@ Quicksilver organizes companion packages under `packages/`. Monorepo packages re
 
 | Package | Path | Role |
 | :--- | :--- | :--- |
-| **`quickpack` (`qpk`)** | `packages/quickpack/` | YAML package manager (`quickpack.yaml`, `quickpack.lock`) with monorepo `subdir:` support, SemVer tag resolution, per-endpoint `entrypoints:`, script runner, scanner (`qpk scan`), and agent skill (`qpk skill install`). |
+| **`quickpack` (`qpk`)** | `packages/quickpack/` | YAML package manager (`quickpack.yaml`, `quickpack.lock`) with monorepo `subdir:` support, SemVer tag resolution, per-endpoint `entrypoints:`, script runner, scanner (`qpk scan`), agent skill (`qpk skill install`), and GPU backend installer (`qpk add backend:metal`, see the [QuickMetal README](../packages/backends/quickmetal/README.md)). |
 | **`quickdevice`** | `packages/quickdevice/` | Probes hardware (macOS Metal + `sysctl`, Linux DRM/KFD and NVIDIA PCI), writes `quickdevice.yaml`, matches recipes deterministically, and exposes a C11 ABI (`packages/quickdevice/include/quickdevice.h`). |
 | **`quickengine`** | `packages/quickengine/` | Standalone `mlx_serve_engine_v1` and `qs_engine_v1` C-ABI engine (`Threading.own_thread`, zero `libmlx` or `mlx-serve-kit` dependency) with `QsModelVtable` and deterministic sampling. |
 | **`quickdraft`** | `packages/quickdraft/` | Speculative and tree drafting (`SpecTree`, up to 512 nodes via `[8]u64` ancestor bitsets, RoPE and attention masks, greedy and speculative verify). |
@@ -189,7 +238,41 @@ Quicksilver organizes companion packages under `packages/`. Monorepo packages re
 
 ---
 
-## 5. Build Targets Reference
+## 5. Use Quicksilver from Another Zig Package
+
+A Zig package, such as a model plugin, depends on Quicksilver through its `build.zig.zon`. It uses the modules that the Quicksilver build exports. It must not copy the Quicksilver module graph, the shader list, or the precompile step into its own `build.zig`. `quicksilverModules` in the root `build.zig` is the one owner of that graph.
+
+Add the dependency as a lazy package pinned to a commit archive. `zig fetch --save=quicksilver <archive-url>` writes the URL and hash. Then add `.lazy = true` by hand.
+
+```zig
+.quicksilver = .{
+    .url = "https://github.com/quicksilver-ai/quicksilver/archive/<commit>.tar.gz",
+    .hash = "<hash from zig fetch>",
+    .lazy = true,
+},
+```
+
+Then import the module in `build.zig`:
+
+```zig
+const qs_dep = b.lazyDependency("quicksilver", .{
+    .target = target,
+    .optimize = optimize,
+}) orelse return;
+mod.addImport("quicksilver", qs_dep.module("quicksilver"));
+```
+
+These rules apply to a dependent package:
+- The package receives only the paths listed in `.paths` of the root `build.zig.zon`.
+- Besides `quicksilver`, `quicksilverModules` exports `op_contract`, `lifecycle_handle`, `qsenv`, `quickformats`, `quickgroup_elem`, `quickgroup_llm`, `quickgroup_ops`, `quickgroup_nax`, and `metal_units`.
+- Forward `-Dprecompile-metal` only when the user sets it, so that the Quicksilver default stays in force. `tests/consumer/build.zig` shows the pattern. On macOS the default precompiles the Metal kernels, which needs the pinned Metal toolchain. A CI runner without that toolchain must pass `-Dprecompile-metal=false`.
+- To build against a local checkout without a network fetch, use Zig's `--fork=<path>` option. Zig resolves the path from the current directory and matches the package by the fingerprint and hash in `build.zig.zon`.
+
+The `qwen4_hint8` plugin uses this pattern, behind its `-Dquicksilver=true` option. `tests/consumer/` is a small dependent package. `scripts/test-consumer-fixture.sh` builds it from a local path and from a `.paths`-filtered archive, and CI runs that script.
+
+---
+
+## 6. Build Targets Reference
 
 Run all build and GPU test commands on the target GPU host:
 
@@ -197,8 +280,11 @@ Run all build and GPU test commands on the target GPU host:
 zig build test                                   # Headless CPU tests for core + all 7 quick* packages
 zig build gpu-test -Doptimize=ReleaseFast        # Live Apple Silicon Metal + NAX GPU suite
 zig build lib -Doptimize=ReleaseFast \
-    -Dexport-mlx-abi=true                        # Build libquicksilver (33 qs_* + 257 mlx_* C symbols)
+    -Dexport-mlx-abi=true                        # Build libquicksilver (C ABI symbols: see section 2)
 zig build backends -Doptimize=ReleaseFast        # Build quickmetal, quickcuda, quickrdna4, quickhip
+zig build quickmetal -Doptimize=ReleaseFast      # Build libquickmetal.dylib only
+zig build metal-plugin-gpu-test                  # Live GPU test through a loaded libquickmetal.dylib
+zig build zigcheck                               # Source owner rules, including PLG-DLOPEN and PLG-METAL-C
 zig build qpk -Doptimize=ReleaseFast             # Build Quickpack CLI
 zig build qquant -Doptimize=ReleaseFast          # Build Quickquant CLI
 zig build quickdevice -Doptimize=ReleaseFast     # Build Quickdevice CLI

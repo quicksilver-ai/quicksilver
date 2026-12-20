@@ -551,6 +551,102 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
     try std.testing.expectEqual(@as(usize, 1), st.deinit_calls);
 }
 
+test "ext.Registry: op arity caps (31 inputs, 16 outputs) enforced at registerOp and invokeOp (#785)" {
+    const ext = qs.ext;
+    try std.testing.expectEqual(@as(u32, 31), ext.MAX_OP_INPUTS);
+    try std.testing.expectEqual(@as(u32, 16), ext.MAX_OP_OUTPUTS);
+    try std.testing.expectEqual(ext.MAX_OP_INPUTS, (ext.QsOpDesc{}).max_inputs);
+
+    const reg = try ext.Registry.create(std.testing.allocator);
+    defer {
+        _ = reg.shutdown() catch {};
+        reg.deinit();
+    }
+
+    const noopOp = struct {
+        fn run(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+    };
+
+    // 1. Over-cap max_inputs (32 > MAX_OP_INPUTS) and num_outputs (17 > MAX_OP_OUTPUTS) are refused at registerOp.
+    try std.testing.expectError(qs.Error.InvalidShape, reg.registerOp(.{
+        .name = "acme.too_many_inputs",
+        .min_inputs = 0,
+        .max_inputs = ext.MAX_OP_INPUTS + 1,
+        .num_outputs = 1,
+        .invoke = &noopOp.run,
+    }));
+    try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "MAX_OP_INPUTS") != null);
+    try std.testing.expect(!try reg.hasOp("acme.too_many_inputs"));
+
+    try std.testing.expectError(qs.Error.InvalidShape, reg.registerOp(.{
+        .name = "acme.too_many_outputs",
+        .min_inputs = 0,
+        .max_inputs = 1,
+        .num_outputs = ext.MAX_OP_OUTPUTS + 1,
+        .invoke = &noopOp.run,
+    }));
+    try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "MAX_OP_OUTPUTS") != null);
+    try std.testing.expect(!try reg.hasOp("acme.too_many_outputs"));
+
+    // 2. Exact boundary caps (31 inputs, 16 outputs) and variadic outputs (num_outputs = 0) succeed.
+    try reg.registerOp(.{
+        .name = "acme.at_cap",
+        .min_inputs = ext.MAX_OP_INPUTS,
+        .max_inputs = ext.MAX_OP_INPUTS,
+        .num_outputs = ext.MAX_OP_OUTPUTS,
+        .invoke = &noopOp.run,
+    });
+    try reg.registerOp(.{
+        .name = "acme.var_out",
+        .min_inputs = 0,
+        .max_inputs = ext.MAX_OP_INPUTS,
+        .num_outputs = 0,
+        .invoke = &noopOp.run,
+    });
+    try reg.freeze();
+
+    // 3. Exact boundary (31 inputs, 16 outputs) succeeds on BOTH invokeOp and invokeTensors.
+    var in_views: [ext.MAX_OP_INPUTS + 1]ext.QsTensorView = @splat(.{});
+    var out_views: [ext.MAX_OP_OUTPUTS + 1]ext.QsTensorView = @splat(.{});
+    var cap_ctx: ext.QsOpContext = .{
+        .backend_kind = @intFromEnum(ext.BackendKind.metal),
+        .inputs = &in_views,
+        .num_inputs = ext.MAX_OP_INPUTS,
+        .outputs = &out_views,
+        .num_outputs = ext.MAX_OP_OUTPUTS,
+    };
+    try reg.invokeOp("acme.at_cap", &cap_ctx);
+
+    const sample_t = try qs.Tensor.initContiguous(@ptrFromInt(0x4000), 64, null, &.{ 2, 8 }, .bfloat16);
+    const in_ts: [ext.MAX_OP_INPUTS]qs.Tensor = @splat(sample_t);
+    var out_ts: [ext.MAX_OP_OUTPUTS]qs.Tensor = @splat(sample_t);
+    try reg.invokeTensors("acme.at_cap", null, null, null, null, &in_ts, &out_ts, null);
+
+    // 4. Variadic-output op (num_outputs = 0): 16 outputs succeeds on both paths; 17 outputs is
+    //    refused on BOTH invokeOp and invokeTensors so the two paths never disagree.
+    var var_ok_ctx: ext.QsOpContext = .{
+        .backend_kind = @intFromEnum(ext.BackendKind.metal),
+        .outputs = &out_views,
+        .num_outputs = ext.MAX_OP_OUTPUTS,
+    };
+    try reg.invokeOp("acme.var_out", &var_ok_ctx);
+
+    var var_over_ctx: ext.QsOpContext = .{
+        .backend_kind = @intFromEnum(ext.BackendKind.metal),
+        .outputs = &out_views,
+        .num_outputs = ext.MAX_OP_OUTPUTS + 1,
+    };
+    try std.testing.expectError(qs.Error.InvalidShape, reg.invokeOp("acme.var_out", &var_over_ctx));
+    try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "MAX_OP_OUTPUTS") != null);
+
+    var out_ts_over: [ext.MAX_OP_OUTPUTS + 1]qs.Tensor = @splat(sample_t);
+    try std.testing.expectError(qs.Error.InvalidShape, reg.invokeTensors("acme.var_out", null, null, null, null, &.{}, &out_ts_over, null));
+
+    try reg.shutdown();
+}
+
 test "mlx_compat: exact mlx-c enum values and optional struct ABI layout" {
     try std.testing.expectEqual(@as(c_int, 11), @intFromEnum(qs.mlx.mlx_dtype.float64));
     try std.testing.expectEqual(@as(c_int, 12), @intFromEnum(qs.mlx.mlx_dtype.bfloat16));
