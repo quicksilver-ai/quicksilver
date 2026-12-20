@@ -1,4 +1,4 @@
-//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 2`).
+//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 3`).
 //!
 //! Enables every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 //! `quickhip`) to be packaged, distributed, and installed independently via `quickpack`
@@ -31,7 +31,7 @@ const ReplayPatchTensor = hal.ReplayPatchTensor;
 const CmdCompletedFn = hal.CmdCompletedFn;
 const VTable = hal.VTable;
 
-pub const QS_BACKEND_ABI_VERSION: u32 = 2;
+pub const QS_BACKEND_ABI_VERSION: u32 = 3;
 
 pub const QS_BACKEND_CONFIG_FLAG_EAGER_V2: u32 = hal.BACKEND_CONFIG_FLAG_EAGER_V2;
 

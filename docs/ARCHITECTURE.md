@@ -23,7 +23,7 @@ flowchart TD
     ABI["Compatibility and Extension APIs\nquicksilver.mlx | quicksilver.ext | libquicksilver C ABI"]
     OPS["High-Level Compute Ops\nsrc/ops.zig (36 ops) | src/ext/llm.zig (8 fused LLM ops)"]
     RT["Zero-Overhead Execution Runtime\nContext | SlabPool | Arena | Encoder | ReplayGraph | WrapCache"]
-    HAL["Backend HAL (src/backend/backend.zig)\nQsBackendVTable (QS_BACKEND_ABI_VERSION = 2)"]
+    HAL["Backend HAL (src/backend/backend.zig)\nQsBackendVTable (QS_BACKEND_ABI_VERSION = 3)"]
     B1["quickmetal (live, built in or libquickmetal.dylib)\nApple Metal 3.2 / 4.x NAX"]
     B2["quickcuda (VTable stub)\nNVIDIA CUDA / NVRTC"]
     B3["quickrdna4 (VTable stub)\nAMD GFX12 HSA-AQL"]
@@ -53,7 +53,7 @@ Four backend kinds exist (`BackendKind`):
 
 A backend plugin is a shared library (`libquickmetal.dylib`, `libquickcuda.so`, `libquickrdna4.so`, `libquickhip.so`) that exports `qs_backend_plugin_init`. The function returns a `QsBackendVTable` and the ABI version that the plugin was built for. [`include/quicksilver_backend.h`](../include/quicksilver_backend.h) is the contract. It defines every slot, which slots are mandatory, the return codes, and the call rules, such as the exactly-once completion handler.
 
-**ABI version rule.** `QS_BACKEND_ABI_VERSION` is `2`. Any change to the invocation contract in `include/quicksilver_backend.h` must bump `QS_BACKEND_ABI_VERSION` in the same PR. The invocation contract includes the call rules, such as who frees what and how often a callback runs, not only the struct layout. The `abi-facts-test` build step checks only that the Zig and C layouts and constants agree. Reviewers enforce the bump for call-rule changes.
+**ABI version rule.** `QS_BACKEND_ABI_VERSION` is `3`. Any change to the invocation contract in `include/quicksilver_backend.h` must bump `QS_BACKEND_ABI_VERSION` in the same PR. The invocation contract includes the call rules, such as who frees what and how often a callback runs, not only the struct layout. The `abi-facts-test` build step checks only that the Zig and C layouts and constants agree. Reviewers enforce the bump for call-rule changes.
 
 **Discovery.** The runtime looks for plugins once per process, the first time it resolves a backend. It scans each directory in `QUICKSILVER_BACKEND_PATH` (colon-separated) and then `.quickpack/backends/` in the working directory. It loads only the known file names for each kind, in name order. For Metal these are `libquickmetal`, `quickmetal`, and `libquicksilver_backend_metal`, with `.dylib`. The other kinds use the same three patterns. The first plugin that loads for a kind wins. A later plugin for the same kind is skipped with `AlreadyLoaded`.
 

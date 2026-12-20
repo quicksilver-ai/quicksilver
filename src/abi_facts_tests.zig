@@ -512,7 +512,7 @@ fn expectEnumCDeclSweep(
     // Direction 1 (Zig -> C): every Zig variant matches its literal `c_backend.*` ordinal.
     inline for (enum_info.field_values) |fval| {
         const variant: E = @fromBackingInt(@intCast(fval));
-        try testing.expectEqual(@as(i64, @intCast(fval)), cOrdinal(variant));
+        try std.testing.expectEqual(@as(i64, @intCast(fval)), cOrdinal(variant));
     }
 
     // Direction 2 (C -> Zig): every C declaration under `prefix` (outside excluded sub-prefixes)
@@ -534,10 +534,10 @@ fn expectEnumCDeclSweep(
         }
         if (!found_zig) {
             std.debug.print("abi-facts FAIL: C constant '{s}' has no matching {s} variant\n", .{ decl_name, @typeName(E) });
-            try testing.expect(false);
+            try std.testing.expect(false);
         }
     }
-    try testing.expectEqual(zig_names.len, c_count);
+    try std.testing.expectEqual(zig_names.len, c_count);
 }
 
 fn expectNamedCConstantsMatchPrefix(
@@ -545,7 +545,7 @@ fn expectNamedCConstantsMatchPrefix(
     comptime expected: []const struct { suffix: []const u8, host_val: i64, c_val: i64 },
 ) !void {
     inline for (expected) |row| {
-        try testing.expectEqual(row.host_val, row.c_val);
+        try std.testing.expectEqual(row.host_val, row.c_val);
     }
     const c_decls: []const [:0]const u8 = @typeInfo(c_backend).@"struct".decl_names;
     var c_count: usize = 0;
@@ -562,10 +562,10 @@ fn expectNamedCConstantsMatchPrefix(
         }
         if (!found) {
             std.debug.print("abi-facts FAIL: C constant '{s}' is not covered by host constant sweep\n", .{decl_name});
-            try testing.expect(false);
+            try std.testing.expect(false);
         }
     }
-    try testing.expectEqual(expected.len, c_count);
+    try std.testing.expectEqual(expected.len, c_count);
 }
 
 test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI structs/constants match include/quicksilver_backend.h" {
@@ -676,7 +676,7 @@ test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI str
         .{ .suffix = "ALL", .host_val = reg.QS_BACKEND_BARRIER_ALL, .c_val = c_backend.QS_BACKEND_BARRIER_ALL },
     });
 
-    try std.testing.expectEqual(@as(u32, 2), reg.QS_BACKEND_ABI_VERSION);
+    try std.testing.expectEqual(@as(u32, 3), reg.QS_BACKEND_ABI_VERSION);
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, 2 * @sizeOf(u32)));
 }

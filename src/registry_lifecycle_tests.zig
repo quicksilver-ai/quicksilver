@@ -1314,7 +1314,7 @@ test "fsopen (C07, C08): loadBackendPlugin and scanBackendDir refuse bare/@ name
     try std.testing.expect(!wctx.rescued.load(.acquire));
 }
 
-test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI/bad-size Metal plugins fail loudly with PluginAbiMismatch; CUDA unaffected" {
+test "PG-V3 (#531): Metal plugins load under versioned ABI-3; incomplete/bad-ABI/bad-size Metal plugins fail loudly with PluginAbiMismatch; CUDA unaffected" {
     const Probe = struct {
         fn expectImageRemainsMapped(path: [:0]const u8) !void {
             const still_mapped = dlopen(path.ptr, RTLD_NOLOAD | RTLD_LOCAL);
@@ -1495,7 +1495,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
         const diag = reg.lastDiscoveryError();
         // Pre-ABI mismatch checks abi_ver in the host-owned copy without fabricating plugin_size=0.
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_abi=99") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=3") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_size=") == null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "host_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "pg0_bad_abi") != null);
@@ -1503,35 +1503,35 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
         if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "wrong_abi_plugin"));
         reg.clearDiscoveryFailuresForTest();
 
-        // Explicit ABI-1 plugin reporting the full current struct_size must be refused on ABI 2.
-        const abi1_src =
+        // Explicit legacy ABI-2 plugin reporting the full current struct_size must be refused on ABI 3.
+        const abi2_src =
             \\#include "quicksilver_backend.h"
             \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
             \\static const QsBackendVTable g_vt = {
             \\    .struct_size = sizeof(QsBackendVTable),
             \\    .kind = QS_BACKEND_CUDA,
-            \\    .name = "legacy_abi1_plugin",
-            \\    .version = "1.0.0",
+            \\    .name = "legacy_abi2_plugin",
+            \\    .version = "2.0.0",
             \\    .last_error = dummy_err,
             \\};
             \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
             \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
             \\    *out_vt = g_vt;
             \\    *out_written = sizeof(QsBackendVTable);
-            \\    *out_abi = 1;
+            \\    *out_abi = 2;
             \\    return 0;
             \\}
         ;
-        const abi1_path = try compileSharedC(allocator, &tmp, root, "pg_v1_legacy_abi1", abi1_src);
-        defer allocator.free(abi1_path);
+        const abi2_path = try compileSharedC(allocator, &tmp, root, "pg_v1_legacy_abi2", abi2_src);
+        defer allocator.free(abi2_path);
 
-        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(abi1_path));
-        const abi1_diag = reg.lastDiscoveryError();
-        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "plugin_abi=1") != null);
-        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "host_abi=2") != null);
-        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "pg_v1_legacy_abi1") != null);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(abi2_path));
+        const abi2_diag = reg.lastDiscoveryError();
+        try std.testing.expect(std.mem.indexOf(u8, abi2_diag, "plugin_abi=2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi2_diag, "host_abi=3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi2_diag, "pg_v1_legacy_abi2") != null);
         try std.testing.expectEqual(cuda_loaded_before, reg.isDynamicallyLoaded(.cuda));
-        if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "legacy_abi1_plugin"));
+        if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "legacy_abi2_plugin"));
         reg.clearDiscoveryFailuresForTest();
 
         const bad_size_src =
@@ -1557,7 +1557,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
         reg.clearDiscoveryFailuresForTest();
     }
 
-    // T0e: ABI-2 CUDA plugin with all mandatory core slots loads cleanly (or AlreadyLoaded if
+    // T0e: ABI-3 CUDA plugin with all mandatory core slots loads cleanly (or AlreadyLoaded if
     // an earlier test in this process already loaded a CUDA plugin — never PluginAbiMismatch).
     {
         try tmp.dir.createDirPath(std.testing.io, "pg0_cuda_dir");
@@ -1614,7 +1614,7 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
         try std.testing.expect(std.mem.indexOf(u8, diag, "metal") != null);
     }
 
-    // T2b: Real compiled C CUDA plugin at ABI 2 with one mandatory core slot (`cmd_begin`)
+    // T2b: Real compiled C CUDA plugin at ABI 3 with one mandatory core slot (`cmd_begin`)
     // left NULL is refused by `loadBackendPlugin` with `PluginAbiMismatch` naming `cmd_begin`.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1677,7 +1677,7 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
     try std.testing.expect(std.mem.indexOf(u8, ldiag, "0.3.0") != null);
     try std.testing.expect(std.mem.indexOf(u8, ldiag, "pgv1_t2_missing_slot") != null);
 
-    // T2c (Residency rev 2.7 D3): Real compiled C CUDA plugin at ABI 2 with ONLY
+    // T2c (Residency rev 2.7 D3): Real compiled C CUDA plugin at ABI 3 with ONLY
     // `cmd_add_completed_handler` left NULL is refused by `loadBackendPlugin` with
     // `PluginAbiMismatch` naming `cmd_add_completed_handler`.
     const hookless_src =

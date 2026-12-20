@@ -4,7 +4,7 @@
 # 1. Verifies `backend:metal` derives its default revision from the host checkout (no static pin).
 # 2. Installs and builds `libquickmetal.dylib` offline from the declared `files:` layout via `qpk`.
 # 3. Loads the built plugin into the HEAD host via `metal-plugin-abi-guard` (zero GPU calls).
-# 4. Proves ABI-mismatch refusal by compiling a synthetic legacy ABI-1 Metal plugin.
+# 4. Proves ABI-mismatch refusal by compiling a synthetic legacy ABI-2 Metal plugin.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -84,27 +84,29 @@ if [ "$os_name" = "Darwin" ]; then
   fi
 fi
 
-# 4. Negative checks: an ABI-1 Metal plugin must be refused with PluginAbiMismatch,
+# 4. Negative checks: a legacy ABI-2 Metal plugin must be refused with PluginAbiMismatch,
 #    and `--expect-abi-mismatch` must reject other load errors (e.g. missing file).
-cat > "$tmp/fake_abi1_metal.c" <<'EOF'
+cat > "$tmp/fake_abi2_metal.c" <<'EOF'
 #include "quicksilver_backend.h"
 static QsBackendVTable g_vt = {
     .struct_size = sizeof(QsBackendVTable),
     .kind = QS_BACKEND_METAL,
-    .name = "fake_abi1_metal",
-    .version = "0.0.1",
+    .name = "fake_abi2_metal",
+    .version = "0.0.2",
 };
-int qs_backend_plugin_init(const QsBackendVTable **out_vtable, uint32_t *out_abi_version) {
-    *out_vtable = &g_vt;
-    *out_abi_version = 1;
+int qs_backend_plugin_init(QsBackendVTable *out_vtable, uint32_t out_cap, uint32_t *out_written, uint32_t *out_abi_version) {
+    if (!out_vtable || !out_written || !out_abi_version || out_cap < sizeof(QsBackendVTable)) return -1;
+    *out_vtable = g_vt;
+    *out_written = sizeof(QsBackendVTable);
+    *out_abi_version = 2;
     return 0;
 }
 EOF
 "$CC" -shared -fPIC -std=c11 -Wall -Wextra -Werror -I"$root/include" \
-  "$tmp/fake_abi1_metal.c" -o "$tmp/libfake_abi1_metal$dylib_ext"
-env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch "$tmp/libfake_abi1_metal$dylib_ext"
+  "$tmp/fake_abi2_metal.c" -o "$tmp/libfake_abi2_metal$dylib_ext"
+env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch "$tmp/libfake_abi2_metal$dylib_ext"
 # Verify `--` end-of-options separator works (fails with exit 2 without `--` handling).
-env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch -- "$tmp/libfake_abi1_metal$dylib_ext"
+env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch -- "$tmp/libfake_abi2_metal$dylib_ext"
 if env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch "$tmp/does-not-exist$dylib_ext" >/dev/null 2>&1; then
   echo "metal-plugin-abi-guard --expect-abi-mismatch accepted a non-PluginAbiMismatch error" >&2
   exit 1
