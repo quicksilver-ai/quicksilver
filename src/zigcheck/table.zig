@@ -5154,6 +5154,8 @@ pub const rows = [_]Row{
     },
     .{
         .id = "PLG-METAL-C",
+        // Scope expanded to scripts/, plugin.zig owner dropped, and full qs_metal.h symbol prefixes
+        // + exact qs_device_* Metal C entry points added in #776.
         .added_by = "PG-V3",
         .scope = &.{ "src/", "packages/", "scripts/" },
         .owners = &.{
@@ -5175,6 +5177,11 @@ pub const rows = [_]Row{
                     .{ .prefix = "qs_shared_event_" },
                     .{ .prefix = "qs_cmdbuf_" },
                     .{ .prefix = "qs_encoder_" },
+                    .{ .exact = "qs_device_default" },
+                    .{ .exact = "qs_device_release" },
+                    .{ .exact = "qs_device_info" },
+                    .{ .exact = "qs_device_arch_name" },
+                    .{ .exact = "qs_device_supports_residency_sets" },
                 },
             },
         },
