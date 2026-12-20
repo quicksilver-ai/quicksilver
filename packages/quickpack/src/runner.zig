@@ -378,9 +378,9 @@ fn runScriptImpl(
     var dep_store_opt = try store.Store.openOptional(allocator, ".", .live);
     defer if (dep_store_opt) |*s| s.close();
     for (m.deps.items) |*d| {
-        // Dependencies excluded by the active endpoint are not installed for it,
+        // Dependencies excluded by the active endpoint or `target:` filter are not installed for it,
         // so their env vars and entrypoints must not be exported either.
-        if (!d.matchesEndpoint(active_endpoint)) continue;
+        if (!d.matchesDevice(active_endpoint, &target.device_profile)) continue;
         const up = try toEnvIdent(allocator, d.name);
         defer allocator.free(up);
         const key = try std.fmt.allocPrint(allocator, "{s}{s}", .{ d.kind.envPrefix(), up });
@@ -431,17 +431,38 @@ fn runScriptImpl(
     if (lock_check) |lc| {
         var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk run", true, "");
         defer lf.deinit();
-        if (lf.isLegacy() or lf.entries.items.len > 0 or lf.resolution != null) {
-            _ = try resolution.checkFingerprintWithRecipeDigests(
+        if (lf.isLegacy()) {
+            std.debug.print("qpk run: legacy v{d} lockfile cannot be used; run `qpk lock` to migrate\n", .{lf.legacy_version.?});
+            return error.LegacyLockfile;
+        }
+        if (lf.sections.items.len > 0 or lf.entries.items.len > 0 or lf.resolution != null) {
+            const fm = try resolution.checkFingerprintWithRecipeDigests(
                 &lf,
                 lc.manifest,
                 active_endpoint,
-                target.device,
+                &target.device_profile,
                 null,
                 lc.recipe_digests,
                 lc.recipe_dirs,
                 "qpk run",
             );
+            // Fresh checkout check (#822 F4): when the lockfile has this machine's section and its
+            // fingerprint matches, verify every locked package in that section is present in
+            // `.quickpack/`. If absent, fail closed directing the user to `qpk install --frozen`
+            // (never `ResolutionDrift`).
+            for (fm.section.entries.items) |*e| {
+                var pkg = (if (dep_store_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
+                    error.NotInstalled => {
+                        std.debug.print(
+                            "qpk run: locked package '{s}' ({s}) is not installed in {s}; run `qpk install --frozen`\n",
+                            .{ e.name, fm.section.key, manifest.STORE_DIR },
+                        );
+                        return error.NotInstalled;
+                    },
+                    else => return err,
+                };
+                pkg.close();
+            }
         }
     }
 

@@ -325,7 +325,7 @@ class Inputs(unittest.TestCase):
                 (self.project/"quickpack.yaml").write_text(manifest("    limits:\n      entries: 100\n      bytes: 4096\n"))
                 self.call("install")
                 lock = (self.project/"quickpack.lock").read_text()
-                self.assertIn("    limits:\n      entries: 100\n      bytes: 4096\n", lock)
+                self.assertIn("        limits:\n          entries: 100\n          bytes: 4096\n", lock)
                 self.call("install", "--frozen")
                 self.call("install", "--offline")
                 self.call("verify")

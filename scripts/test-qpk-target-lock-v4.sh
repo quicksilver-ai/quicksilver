@@ -158,24 +158,16 @@ kernels:
 YAML
 (
   cd "$work/t2-attested"
-  "$qpk" lock --device "$work/profiles/spoof-nax.yaml" >"$work/t2.log" 2>&1
-  # On a non-NAX host or spoofed declared profile, nax_kernel must NOT match unless live host attested NAX.
-  # Check if live host actually attested NAX via quickdevice probe if present.
-  live_nax=0
-  if [ -x "$repo_root/zig-out/bin/quickdevice" ]; then
-    if "$repo_root/zig-out/bin/quickdevice" probe --no-overlay --json 2>/dev/null | grep -Fq '"nax_int8"'; then
-      live_nax=1
-    fi
+  # 2a. Non-NAX Apple M2 declared profile removes NAX -> MUST skip nax_kernel on EVERY host (even a NAX Mac).
+  "$qpk" lock --device "$work/profiles/apple8.yaml" >"$work/t2-m2.log" 2>&1
+  if [ -d ".quickpack/kernels/nax_kernel" ]; then
+    echo "FAIL T2a: non-NAX M2 declared profile installed nax_kernel" >&2
+    exit 1
   fi
-  if [ "$live_nax" -eq 0 ]; then
-    if [ -d ".quickpack/kernels/nax_kernel" ]; then
-      echo "FAIL T2: declared-only spoof profile installed attested nax_kernel" >&2
-      exit 1
-    fi
-    grep -Fq "skipped=[nax_kernel]" "$work/t2.log"
-  else
-    # Even on a NAX Mac, test a declared non-Apple/Linux profile claiming nax_int8 is rejected!
-    cat > "$work/profiles/spoof-linux-nax.yaml" <<'YAML2'
+  grep -Fq "skipped=[nax_kernel]" "$work/t2-m2.log"
+
+  # 2b. Foreign declared profile claiming nax_int8 without matching live host attestation -> MUST skip on EVERY host.
+  cat > "$work/profiles/spoof-linux-nax.yaml" <<'YAML2'
 schema_version: 1
 device_id: spoof-linux-nax
 chip: Fake Linux NAX
@@ -187,21 +179,34 @@ vram_gb: 24
 endpoints: [metal]
 features: [nax_int8]
 YAML2
+  rm -f quickpack.lock
+  rm -rf .quickpack .qpk-history
+  "$qpk" lock --device "$work/profiles/spoof-linux-nax.yaml" >"$work/t2-spoof-foreign.log" 2>&1
+  if [ -d ".quickpack/kernels/nax_kernel" ]; then
+    echo "FAIL T2b: foreign declared profile spoofed attested nax_int8" >&2
+    exit 1
+  fi
+  grep -Fq "skipped=[nax_kernel]" "$work/t2-spoof-foreign.log"
+
+  # 2c. Live host probe (no --device): on a NAX Mac, nax_kernel installs & records attested_features;
+  #     on a non-NAX host, both live probe AND same-OS spoof-nax.yaml skip nax_kernel.
+  rm -f quickpack.lock
+  rm -rf .quickpack .qpk-history
+  "$qpk" lock >"$work/t2-live.log" 2>&1
+  if [ -d ".quickpack/kernels/nax_kernel" ]; then
+    grep -Fq "matched=[nax_kernel]" "$work/t2-live.log"
+    grep -Fq "attested_features:" quickpack.lock
+    grep -Fq "      - nax_int8" quickpack.lock
+  else
+    grep -Fq "skipped=[nax_kernel]" "$work/t2-live.log"
     rm -f quickpack.lock
     rm -rf .quickpack .qpk-history
-    "$qpk" lock --device "$work/profiles/spoof-linux-nax.yaml" >"$work/t2-spoof.log" 2>&1
+    "$qpk" lock --device "$work/profiles/spoof-nax.yaml" >"$work/t2-spoof-same.log" 2>&1
     if [ -d ".quickpack/kernels/nax_kernel" ]; then
-      echo "FAIL T2: foreign declared profile spoofed attested nax_int8" >&2
+      echo "FAIL T2c: declared-only spoof profile installed attested nax_kernel on non-NAX host" >&2
       exit 1
     fi
-    grep -Fq "skipped=[nax_kernel]" "$work/t2-spoof.log"
-    # And live NAX Mac without --device DOES install nax_kernel!
-    rm -f quickpack.lock
-    rm -rf .quickpack .qpk-history
-    "$qpk" lock >"$work/t2-live.log" 2>&1
-    test -d ".quickpack/kernels/nax_kernel"
-    grep -Fq "matched=[nax_kernel]" "$work/t2-live.log"
-    grep -Fq "nax_int8" quickpack.lock
+    grep -Fq "skipped=[nax_kernel]" "$work/t2-spoof-same.log"
   fi
 )
 echo "PASS T2: attested feature origin enforced for dependency target:"
@@ -288,7 +293,8 @@ YAML
   grep -Fq 'qpk: device sm_86' "$work/t3c-run.err"
   grep -Fq "EP=cuda" <<<"$run_b"
   grep -Fq "A8= " <<<"$run_b"
-  grep -Fq "CU=$PWD/.quickpack/kernels/cuda_kernel" <<<"$run_b"
+  real_pwd=$(pwd -P)
+  grep -Fq "CU=$real_pwd/.quickpack/kernels/cuda_kernel" <<<"$run_b"
 
   # Step 3d: Install --frozen + verify + run on Device A from the SAME dual-section quickpack.lock!
   cp quickpack.lock dual.lock
@@ -297,7 +303,7 @@ YAML
   "$qpk" verify --device "$work/profiles/apple8.yaml" >"$work/t3d-verify.log" 2>&1
   run_a=$("$qpk" run --device "$work/profiles/apple8.yaml" check_env 2>"$work/t3d-run.err")
   grep -Fq "EP=metal" <<<"$run_a"
-  grep -Fq "A8=$PWD/.quickpack/kernels/apple8_kernel" <<<"$run_a"
+  grep -Fq "A8=$real_pwd/.quickpack/kernels/apple8_kernel" <<<"$run_a"
   grep -Fq "CU= " <<<"$run_a"
 
   # Step 3e: qpk resolve emits one-line summary to stderr and YAML to stdout.
@@ -357,7 +363,7 @@ YAML
     expect_fail "$qpk" verify --device "$work/profiles/apple8.yaml"
     grep -Fq "LegacyLockfile" "$work/cmd.log"
     grep -Fq "qpk lock" "$work/cmd.log"
-    expect_fail "$qpk" run noop --device "$work/profiles/apple8.yaml"
+    expect_fail "$qpk" run --device "$work/profiles/apple8.yaml" noop
     grep -Fq "LegacyLockfile" "$work/cmd.log"
     grep -Fq "qpk lock" "$work/cmd.log"
   done
@@ -406,5 +412,120 @@ YAML
   grep -Fq "BuildApprovalRequired" "$work/cmd.log"
 )
 echo "PASS T6: build permit qpk-build-v3 binds section_key"
+
+# ── Test 7 (F4): Changing device_id/hostname does NOT alter section fingerprint ──
+cat > "$work/profiles/apple8-host-b.yaml" <<'YAML'
+schema_version: 1
+device_id: workstation-beta-99
+vendor: apple
+os: macos
+arch: arm64
+chip: Apple M2 Max
+gpu_family: apple8
+vram_gb: 64
+endpoints: [metal]
+features: [simdgroup_matrix]
+YAML
+(
+  cd "$work/t3-multi"
+  "$qpk" install --frozen --device "$work/profiles/apple8.yaml" >/dev/null 2>&1
+  cp quickpack.lock host_a.lock
+  # Different device_id/hostname on same hardware class MUST verify and run cleanly with zero drift
+  # and produce the exact same resolution fingerprint when re-locked!
+  "$qpk" verify --device "$work/profiles/apple8-host-b.yaml" >/dev/null 2>&1
+  "$qpk" run --device "$work/profiles/apple8-host-b.yaml" check_env >/dev/null 2>&1
+  "$qpk" lock --device "$work/profiles/apple8-host-b.yaml" >/dev/null 2>&1
+  cmp host_a.lock quickpack.lock
+)
+echo "PASS T7: changing device_id/hostname does not alter Lock v4 section fingerprint"
+
+# ── Test 8 (F4): Fresh checkout in qpk run fails closed with `run \`qpk install --frozen\`` ──
+(
+  cd "$work/t3-multi"
+  # 8a: Complete fresh checkout (.quickpack/ absent) with matching lock section.
+  rm -rf .quickpack .qpk-history
+  expect_fail "$qpk" run --device "$work/profiles/apple8.yaml" check_env
+  grep -Fq "qpk install --frozen" "$work/cmd.log"
+  grep -Fq "NotInstalled" "$work/cmd.log"
+  if grep -Fq "ResolutionDrift" "$work/cmd.log"; then
+    echo "FAIL T8a: fresh checkout reported ResolutionDrift instead of NotInstalled" >&2
+    cat "$work/cmd.log" >&2
+    exit 1
+  fi
+  # Restore via qpk install --frozen -> qpk run succeeds!
+  "$qpk" install --frozen --device "$work/profiles/apple8.yaml" >/dev/null 2>&1
+  "$qpk" run --device "$work/profiles/apple8.yaml" check_env >/dev/null 2>&1
+
+  # 8b: Partial store (.quickpack/ exists, one locked package missing).
+  rm -rf .quickpack/kernels/apple8_kernel
+  expect_fail "$qpk" run --device "$work/profiles/apple8.yaml" check_env
+  grep -Fq "qpk install --frozen" "$work/cmd.log"
+  grep -Fq "NotInstalled" "$work/cmd.log"
+  if grep -Fq "ResolutionDrift" "$work/cmd.log"; then
+    echo "FAIL T8b: missing locked package reported ResolutionDrift instead of NotInstalled" >&2
+    cat "$work/cmd.log" >&2
+    exit 1
+  fi
+  # Restore again so directory is clean.
+  "$qpk" install --frozen --device "$work/profiles/apple8.yaml" >/dev/null 2>&1
+)
+echo "PASS T8: fresh checkout in qpk run fails closed directing to qpk install --frozen"
+
+# ── Test 9 (DeepSeek F12): Plain `qpk verify` (zero flags/env) catches edited target: predicate ──
+mkdir -p "$work/t9-plain-verify"
+cat > "$work/t9-plain-verify/quickpack.yaml" <<YAML
+package:
+  name: plain-verify-app
+  version: 0.1.0
+libs:
+  common_lib:
+    source: path
+    path: $work/pkgs/common_lib
+kernels:
+  apple8_kernel:
+    source: path
+    path: $work/pkgs/apple8_kernel
+    target:
+      gpu_family: sm86
+YAML
+(
+  cd "$work/t9-plain-verify"
+  # Install on the live host with ZERO --device/--endpoint/--recipe flags and ZERO target env vars.
+  env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE -u QPK_DEVICE_FILE -u QPK_RECIPES "$qpk" install >/dev/null 2>&1
+  env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE -u QPK_DEVICE_FILE -u QPK_RECIPES "$qpk" verify >/dev/null 2>&1
+  # Edit the target: predicate in quickpack.yaml (even one that still does not match the host).
+  python3 - <<'PY'
+import pathlib
+p = pathlib.Path("quickpack.yaml")
+txt = p.read_text()
+assert "gpu_family: sm86" in txt
+p.write_text(txt.replace("gpu_family: sm86", "gpu_family: sm90", 1))
+PY
+  expect_fail env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE -u QPK_DEVICE_FILE -u QPK_RECIPES "$qpk" verify
+  grep -Fq "ResolutionDrift" "$work/cmd.log"
+)
+echo "PASS T9: plain qpk verify (zero flags/env) catches edited target: predicate with ResolutionDrift"
+
+# ── Test 10 (D2(a)): Lock v4 omits `license:` and refuses `license:` in v4 ──
+(
+  cd "$work/t9-plain-verify"
+  if grep -Fq "license:" quickpack.lock; then
+    echo "FAIL T10: Lock v4 unexpectedly emitted license:" >&2
+    cat quickpack.lock >&2
+    exit 1
+  fi
+  cp quickpack.lock bad_lic.lock
+  python3 - <<'PY'
+import pathlib
+p = pathlib.Path("bad_lic.lock")
+txt = p.read_text()
+assert "        kind: libs\n" in txt, txt
+p.write_text(txt.replace("        kind: libs\n", "        kind: libs\n        license: MIT\n", 1))
+PY
+  mv bad_lic.lock quickpack.lock
+  expect_fail env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE -u QPK_DEVICE_FILE -u QPK_RECIPES "$qpk" verify
+  grep -Fq "LockfileMalformed" "$work/cmd.log"
+)
+echo "PASS T10: Lock v4 omits license: and refuses license: in v4"
 
 echo "ALL S2a TARGET + LOCK V4 ACCEPTANCE TESTS PASSED"

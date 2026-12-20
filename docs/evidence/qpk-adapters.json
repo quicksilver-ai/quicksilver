@@ -8,7 +8,6 @@
       "lock": {
         "adapter": "raw_asset",
         "install_path": ".quickpack/libs/mlx_serve_primitives",
-        "license": "MIT",
         "patches": [],
         "prepared_sha256": "sha256-tree-v2:8bab845716c3d6fa06b25d7255e7caa7c41c94a7c577877ab3dbbf36bb8cffa9",
         "sha256": "sha256-tree-v2:8bab845716c3d6fa06b25d7255e7caa7c41c94a7c577877ab3dbbf36bb8cffa9",
@@ -27,7 +26,6 @@
       "lock": {
         "adapter": "raw_asset",
         "install_path": ".quickpack/libs/mlx_serve_primitives",
-        "license": "MIT",
         "patches": [
           {
             "path": "replacement.txt",

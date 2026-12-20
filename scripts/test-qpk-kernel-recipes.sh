@@ -66,13 +66,16 @@ recipe missing.yaml sky 'tag: v8.0.0'
 recipe ambiguous.yaml sky 'tag: v1.0.0'
 echo '      version: "^2.0.0"' >> ambiguous.yaml
 check() {
+  local repo_name=$1
+  local ver=$2
+  shift 2
   cat .quickpack/kernels/attention/kernel.txt
-  grep -Fxq "$1 $2" .quickpack/kernels/attention/kernel.txt
-  grep -q "recipe: $1" quickpack.lock
-  grep -q "$(git -C "$1.git" rev-parse "v$2")" quickpack.lock
-  grep -Fq "fixture/$1.git" quickpack.lock
+  grep -Fxq "$repo_name $ver" .quickpack/kernels/attention/kernel.txt
+  grep -q "recipe: $repo_name" quickpack.lock
+  grep -q "$(git -C "$repo_name.git" rev-parse "v$ver")" quickpack.lock
+  grep -Fq "fixture/$repo_name.git" quickpack.lock
   cmp original quickpack.yaml
-  "$qpk" verify
+  "$qpk" verify "$@"
 }
 # P12: `qpk recipe apply` is strictly install-from-lock and refuses moving refs (tag/range) without a lock.
 if "$qpk" recipe apply one.yaml --endpoint metal --device "$device" >bad 2>&1; then
@@ -86,14 +89,14 @@ if "$qpk" lock --recipe one.yaml --endpoint metal --device "$device" --allow-bui
 fi
 "$qpk" lock --recipe one.yaml --endpoint metal --device "$device"
 "$qpk" recipe apply one.yaml --endpoint metal --device "$device"
-check sky 1.0.0
+check sky 1.0.0 --recipe one.yaml --endpoint metal --device "$device"
 "$qpk" recipe inspect one.yaml --endpoint metal --device "$device" >plan 2>&1
 grep -Fq 'fixture/sky' plan
 # Chain sky -> sea applies root to winner regardless of CLI order (rev 3: CLI order ignored).
 "$qpk" lock --recipe one.yaml --recipe two.yaml --endpoint metal --device "$device"
-check sea 2.0.0
+check sea 2.0.0 --recipe one.yaml --recipe two.yaml --endpoint metal --device "$device"
 "$qpk" lock --recipe two.yaml --recipe one.yaml --endpoint metal --device "$device"
-check sea 2.0.0
+check sea 2.0.0 --recipe two.yaml --recipe one.yaml --endpoint metal --device "$device"
 # Two off-chain recipes that accept the same device are refused at seal, naming both.
 cp quickpack.lock lock.before
 if "$qpk" install --recipe one.yaml --recipe range.yaml --endpoint metal --device "$device" >seal.log 2>&1; then exit 1; fi
@@ -107,13 +110,13 @@ if "$qpk" recipe apply range.yaml --endpoint metal --device "$device" >bad 2>&1;
 fi
 "$qpk" lock --recipe range.yaml --endpoint metal --device "$device"
 "$qpk" recipe apply range.yaml --endpoint metal --device "$device"
-check sea 1.4.0
+check sea 1.4.0 --recipe range.yaml --endpoint metal --device "$device"
 cp quickpack.lock lock
 for recipe in ambiguous missing; do
   if "$qpk" lock --recipe "$recipe.yaml" --endpoint metal --device "$device" >bad 2>&1; then exit 1; fi
   if "$qpk" recipe apply "$recipe.yaml" --endpoint metal --device "$device" >bad 2>&1; then exit 1; fi
   cmp lock quickpack.lock
-  check sea 1.4.0
+  check sea 1.4.0 --recipe range.yaml --endpoint metal --device "$device"
 done
 "$qpk" install --offline --recipe range.yaml --endpoint metal --device "$device"
 if "$qpk" install --frozen --recipe one.yaml --endpoint metal --device "$device"; then exit 1; fi
@@ -148,5 +151,6 @@ test -f .quickpack/kernels/optional/kernel.txt
 test -f .quickpack/kernels/optional/LICENSE
 test ! -e .quickpack/kernels/optional/unselected
 cmp original quickpack.yaml
+"$qpk" lock --recipe extra.yaml --endpoint cpu
 "$qpk" install --recipe extra.yaml --endpoint cpu
 test ! -e .quickpack/kernels/optional

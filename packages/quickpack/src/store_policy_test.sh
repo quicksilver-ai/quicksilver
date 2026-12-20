@@ -27,7 +27,7 @@ reject_code() {
     fi
 }
 fail_escape_reader() {
-    reject "$qpk" verify
+    reject "$qpk" verify --endpoint cpu
     grep -Fq "qpk verify: $1" log
     reject "$qpk" licenses
     grep -Fq "qpk licenses: $1" log
@@ -162,20 +162,25 @@ for s in ("qpk-base-inputs-v1", "name", dep, "kind", "libs", "source", "github",
     b = s.encode()
     h.update(struct.pack("<Q", len(b)) + b)
 base_id = "qpk-base-inputs-v1:" + h.hexdigest()
-print(f"""version: 3
-resolution: "0000000000000000000000000000000000000000000000000000000000000000"
-packages:
-  {dep}:
-    kind: libs
-    source: github
-    resolved: git+https://github.com/{repo}.git
-    base_identity_sha256: "{base_id}"
-    commit: {commit}
-    install_path: .quickpack/libs/{dep}
-    sha256: {tree_sha}
-    edges:
-      - from: "root:{proj}"
-        want: "rev:{commit}"
+print(f"""version: 4
+sections:
+  metal/macos/arm64:
+    backend: metal
+    os: macos
+    arch: arm64
+    resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+    packages:
+      {dep}:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/{repo}.git
+        base_identity_sha256: "{base_id}"
+        commit: {commit}
+        install_path: .quickpack/libs/{dep}
+        sha256: {tree_sha}
+        edges:
+          - from: "root:{proj}"
+            want: "rev:{commit}"
 """, end="")
 PY
 }
@@ -229,11 +234,18 @@ make_pub_symlink_repo "$work/pub_sym_root"
 ln -s "$work/outside/quickpack" "$work/pub_sym_root/.quickpack"
 check_pub_symlink_case "$work/pub_sym_root"
 
-# Missing package folder table: verify, publish, patch edit, path, licenses,
-# notices, licenses --write-notices, scan, install --frozen/--offline.
+# Missing package folder table (#336, updated for #822 F4 fresh-checkout contract):
+# run fails closed directing the user to qpk install --frozen; verify, publish,
+# patch edit, path, licenses, notices, scan, install --frozen/--offline refuse.
 rm -rf .quickpack/libs/fixture
-"$qpk" run --endpoint cpu --device apple-m4 hello >log 2>&1
-grep -Fq "RAN-HELLO" log
+reject "$qpk" run --endpoint cpu --device apple-m4 hello
+grep -Fq "qpk install --frozen" log
+grep -Fq "NotInstalled" log
+if grep -Fq "RAN-HELLO" log || grep -Fq "ResolutionDrift" log; then
+    echo "qpk run executed or misreported drift on missing locked package" >&2
+    cat log >&2
+    exit 1
+fi
 reject "$qpk" verify --endpoint cpu --device apple-m4
 grep -Fq "qpk verify: FAIL fixture: package folder is not installed" log
 mkdir -p "$work/pub_missing/.quickpack/libs"
@@ -348,7 +360,7 @@ if grep -q BLOCKED log; then
     echo "publish of sub read the cwd store instead of the package store" >&2
     exit 1
 fi
-printf 'version: 3\nresolution: null\npackages: {}\n' > packages/sub/quickpack.lock
+printf 'version: 4\nsections: {}\n' > packages/sub/quickpack.lock
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add packages/sub/quickpack.lock
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm empty-sub-lock
 reject "$qpk" publish --check
