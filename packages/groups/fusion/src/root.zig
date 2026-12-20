@@ -1206,10 +1206,16 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     // Single-owner groupMathMode table.
     try std.testing.expectEqual(@as(?contract.MathMode, null), contract.groupMathMode(.smoke));
     try std.testing.expectEqual(@as(?contract.MathMode, .mlx_safe), contract.groupMathMode(.qwen4));
+    try std.testing.expectEqual(@as(?contract.MathMode, null), contract.groupMathMode(.nax_bf16));
+    try std.testing.expectEqual(@as(?contract.MathMode, null), contract.groupMathMode(.nax_int8));
 
     // Global MathOrder default unchanged (D5/MM-2 owns any global fast_lossless flip).
     try std.testing.expectEqual(contract.MathMode.fast, contract.pipelineMathMode(.fast_lossless, .smoke));
     try std.testing.expectEqual(contract.MathMode.precise, contract.pipelineMathMode(.mlx, .smoke));
+    try std.testing.expectEqual(contract.MathMode.fast, contract.pipelineMathMode(.fast_lossless, .nax_bf16));
+    try std.testing.expectEqual(contract.MathMode.precise, contract.pipelineMathMode(.mlx, .nax_bf16));
+    try std.testing.expectEqual(contract.MathMode.fast, contract.pipelineMathMode(.fast_lossless, .nax_int8));
+    try std.testing.expectEqual(contract.MathMode.precise, contract.pipelineMathMode(.mlx, .nax_int8));
     try std.testing.expectEqual(contract.MathMode.mlx_safe, contract.pipelineMathMode(.fast_lossless, .qwen4));
     try std.testing.expectEqual(contract.MathMode.mlx_safe, contract.pipelineMathMode(.mlx, .qwen4));
 
@@ -1230,7 +1236,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         try std.testing.expectEqual(want, mode);
         switch (entry.group) {
             .qwen4 => dev_qwen4 += 1,
-            .smoke => dev_smoke += 1,
+            .smoke, .nax_bf16, .nax_int8 => dev_smoke += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
@@ -1247,7 +1253,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         try std.testing.expectEqual(want, mode);
         switch (entry.group) {
             .qwen4 => aot_qwen4 += 1,
-            .smoke => aot_smoke += 1,
+            .smoke, .nax_bf16, .nax_int8 => aot_smoke += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
@@ -1431,6 +1437,56 @@ test "MapCore smem_bytes rejects unaligned or >32KiB threadgroup allocations" {
         .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
         .ok => return error.ExpectedOversizedSmemRefusal,
     }
+}
+
+test "composable NAX DAG contracts: K-quantum guard and .tile_2d .act source_loader" {
+    // 1. General K-quantum guard accepts valid multiples across 16/32/64/256 and refuses 0 / non-multiples.
+    for ([_]u32{ 16, 32, 64, 256 }) |q| {
+        try contract.validateNaxKQuantum(q, q);
+        try contract.validateNaxKQuantum(q * 3, q);
+        try std.testing.expectError(error.InvalidNaxKDim, contract.validateNaxKQuantum(0, q));
+        try std.testing.expectError(error.InvalidNaxKDim, contract.validateNaxKQuantum(q + 1, q));
+    }
+    try std.testing.expectError(error.InvalidNaxKDim, contract.validateNaxKQuantum(256, 0));
+
+    // 2. .act slot accepts role=.source_loader (in_arity == 0) only on .tile_2d slots,
+    //    and refuses source_loader with in_arity != 0 or on .element slots.
+    const act_loader = tree.KernelNode.init(
+        "test_i8_act_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .tile_2d,
+            .supported_tiles = graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.contract.supported_tiles,
+            .type_pairs = &.{.{ .in = .{ .dtype = .int8 }, .out = .{ .dtype = .int8 } }},
+            .width_ratio = .{ .in_width = 1, .out_width = 1 },
+            .output_transform = .none,
+            .operands = &.{},
+            .needs_context = contract.ContextMask.empty,
+            .load_schedule = .default,
+            .block_m = 16,
+            .block_k = 32,
+            .cpp_symbol = "TestI8ActLoader",
+            .cpp_header = "nax_int8/nax_int8_matmul_core.qkh.hpp",
+        },
+        graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.cpu_ref,
+        graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.impls,
+        null,
+        null,
+    );
+    var act_slot = graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.slot_contracts.act;
+    act_slot.accepted_granularity = .tile_2d;
+    act_slot.accepted_tiles = graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.contract.supported_tiles;
+    act_slot.accepted_type_pairs = &.{.{ .in = .{ .dtype = .int8 }, .out = .{ .dtype = .int8 } }};
+    try std.testing.expect(tree.validateEdge("nax_act", .act, act_slot, &act_loader, .fast_lossless) == null);
+
+    var bad_act_loader = act_loader;
+    bad_act_loader.contract.in_arity = 1;
+    try std.testing.expectEqual(
+        tree.RuleId.rule1_role_and_arity,
+        (tree.validateEdge("nax_act_bad", .act, act_slot, &bad_act_loader, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
 }
 
 test "fusion Class-B extensions X8, X9, X11-X16: fail-closed contract refusals" {

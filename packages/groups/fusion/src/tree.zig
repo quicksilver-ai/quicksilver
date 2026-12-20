@@ -653,7 +653,7 @@ pub const AvailabilityResult = union(enum) {
     missing: AvailabilityFailure,
 };
 
-fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind) bool {
+fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind, slot_granularity: c.Granularity) bool {
     return switch (slot) {
         .weight, .map_in => (role == .source_loader and in_arity == 0) or
             (role == .hook_prologue and in_arity == 1) or
@@ -664,7 +664,8 @@ fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind) bool {
             (role == .stencil_conv and (in_arity == 0 or in_arity == 1)) or
             (role == .dual_loader and in_arity == 0) or
             (role == .int8_attn_quant and (in_arity == 0 or in_arity == 1)),
-        .act => (role == .hook_prologue and in_arity == 1) or
+        .act => (role == .source_loader and in_arity == 0 and slot_granularity == .tile_2d) or
+            (role == .hook_prologue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
             (role == .indexed_gather and in_arity == 1) or
             (role == .mask_hook and in_arity == 1) or
@@ -1175,7 +1176,7 @@ pub fn validateEdge(
     const nc = child.contract;
 
     // Rule 1: slot role & arity.
-    if (!roleAllowedInSlot(nc.role, nc.in_arity, slot_kind)) {
+    if (!roleAllowedInSlot(nc.role, nc.in_arity, slot_kind, slot.accepted_granularity)) {
         return .{
             .parent = parent_id,
             .child = child.id,
