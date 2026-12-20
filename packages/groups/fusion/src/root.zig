@@ -1255,8 +1255,9 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     }
     try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 17), dev_smoke);
-    try std.testing.expectEqual(@as(usize, 9), dev_nax_bf16);
-    try std.testing.expectEqual(@as(usize, 5), dev_nax_int8);
+    try std.testing.expect(dev_nax_bf16 > 0);
+    try std.testing.expect(dev_nax_int8 > 0);
+    try std.testing.expectEqual(graphs.DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
 
     var aot_qwen4: usize = 0;
     var aot_smoke: usize = 0;
@@ -1278,8 +1279,9 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     }
     try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 38), aot_smoke);
-    try std.testing.expectEqual(@as(usize, 9), aot_nax_bf16);
-    try std.testing.expectEqual(@as(usize, 5), aot_nax_int8);
+    try std.testing.expect(aot_nax_bf16 > 0);
+    try std.testing.expect(aot_nax_int8 > 0);
+    try std.testing.expectEqual(graphs.PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
 }
 
 test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizontal validation" {

@@ -151,3 +151,22 @@ pub const GuardedOutTensor = struct {
         }
     }
 };
+
+pub fn fusionBufSlot(comptime root: anytype, comptime name: []const u8) u32 {
+    return comptime blk: {
+        const kg_fusion = @import("quickgroup_fusion");
+        const abi = kg_fusion.params.deriveRootAbiLayout(root, .metal);
+        for (abi.buffers) |b| {
+            if (std.mem.eql(u8, b.name, name)) break :blk b.index;
+        }
+        @compileError("unknown fusion buffer operand: " ++ name);
+    };
+}
+
+pub fn fusionParamsSlot(comptime root: anytype) u32 {
+    return comptime blk: {
+        const kg_fusion = @import("quickgroup_fusion");
+        const abi = kg_fusion.params.deriveRootAbiLayout(root, .metal);
+        break :blk abi.params_buffer_index;
+    };
+}

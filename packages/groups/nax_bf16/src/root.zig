@@ -11,6 +11,9 @@ pub const NAX_BF16_MLX_AFFINE_LOADERS_SOURCE: []const u8 = @embedFile("nax_bf16_
 pub const NAX_BF16_EPILOGUES_SOURCE: []const u8 = @embedFile("nax_bf16_epilogues.qkh.hpp");
 pub const BACKENDS_TSV: []const u8 = @embedFile("backends.tsv");
 
+pub const EXPECTED_DEV_GRAPH_COUNT: usize = 9;
+pub const EXPECTED_AOT_GRAPH_COUNT: usize = 9;
+
 pub const graph_gemm_nt_bf16 = fusion.graphs.graph_nax_bf16_gemm_nt_bf16;
 pub const graph_gemm_nn_bf16 = fusion.graphs.graph_nax_bf16_gemm_nn_bf16;
 pub const graph_gemm_q4_g64_bf16 = fusion.graphs.graph_nax_bf16_gemm_q4_g64_bf16;
@@ -81,6 +84,18 @@ test "quickgroup-nax-bf16: NT and NN graphs validate on Metal, refuse non-Metal,
     try std.testing.expectEqual(@as(?fusion.contract.MathMode, null), fusion.contract.groupMathMode(.nax_bf16));
     try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, fusion.graphs.graphGroup("nax_bf16_gemm_nt_bf16"));
     try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, fusion.graphs.graphGroup("nax_bf16_gemm_nn_bf16"));
+
+    var dev_nax_bf16: usize = 0;
+    inline for (fusion.graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+        if (entry.group == .nax_bf16) dev_nax_bf16 += 1;
+    }
+    try std.testing.expectEqual(EXPECTED_DEV_GRAPH_COUNT, dev_nax_bf16);
+
+    var aot_nax_bf16: usize = 0;
+    inline for (fusion.graphs.PHASE1_AOT_MATRIX) |entry| {
+        if (entry.group == .nax_bf16) aot_nax_bf16 += 1;
+    }
+    try std.testing.expectEqual(EXPECTED_AOT_GRAPH_COUNT, aot_nax_bf16);
 
     inline for (.{ graph_gemm_nt_bf16, graph_gemm_nn_bf16 }) |g| {
         switch (fusion.tree.validateGraph(g, .fast_lossless, .metal)) {
