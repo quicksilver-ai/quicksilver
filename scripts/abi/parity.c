@@ -117,6 +117,9 @@ static void emit_ints(const char *name,const int32_t *values,int n){
     release(a);
 }
 #define RUN(expr) do { if ((expr)!=0) refuse(r->id,#expr); else emit(r->id,y); } while(0)
+// For a row that expects a refusal: the output is whether the call was refused (1) or not (0), so
+// the row passes when both providers refuse. The rc values differ by provider (#546).
+#define REFUSAL(expr) emit_ints(r->id,(int32_t[]){(expr)!=0},1)
 #define BEGIN(...) { const row row_={__VA_ARGS__}; fprintf(stderr,"CASE %s\n",row_.id); const row *r=&row_;
 #define END }
 
@@ -1743,6 +1746,10 @@ static void f_custom_kernel(const row *r) {
     OK(mlx_vector_string_free(in));OK(mlx_vector_string_free(out));
     OK(mlx_vector_array_free(inputs));OK(mlx_vector_array_free(outputs));
     release(x);
+}
+// The empty handle, the only one a consumer can pass, is refused by both providers.
+static void f_compile_clear_cache_refusal(const row *r) {
+    REFUSAL(mlx_detail_compile_clear_cache((mlx_compile_cache){0}));
 }
 static int dependent_identity(mlx_vector_array *out, const mlx_vector_array input, void *payload) {
     ++*(unsigned *)payload;

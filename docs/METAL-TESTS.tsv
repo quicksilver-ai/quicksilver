@@ -87,7 +87,7 @@ mlx_default_cpu_stream_new	stock comparison, Metal checks	-
 mlx_default_gpu_stream_new	stock comparison, Metal checks	-
 mlx_depends	stock comparison, Metal checks	closure.depends
 mlx_dequantize	stock comparison	dequant.bf16,dequant.b3.gs32.bf16,dequant.b3.gs32.f32,dequant.b3.gs64.bf16,dequant.b3.gs64.f32,dequant.b3.gs128.bf16,dequant.b3.gs128.f32,dequant.b5.gs32.bf16,dequant.b5.gs32.f32,dequant.b5.gs64.bf16,dequant.b5.gs64.f32,dequant.b5.gs128.bf16,dequant.b5.gs128.f32,dequant.b6.gs32.bf16,dequant.b6.gs32.f32,dequant.b6.gs64.bf16,dequant.b6.gs64.f32,dequant.b6.gs128.bf16,dequant.b6.gs128.f32,dequant.b6.gs64.bf16.load,mxfp8.dequant.bf16,mxfp4.dequant.bf16,nvfp4.dequant.bf16,mxfp8.dequant.default_dtype,mxfp4.dequant.default_dtype,nvfp4.dequant.default_dtype,nvfp4.dequant.global_scale,mxfp.refusals
-mlx_detail_compile_clear_cache	Metal checks	-
+mlx_detail_compile_clear_cache	stock comparison, Metal checks	closure.clear_cache_refusal
 mlx_device_count	stock comparison, Metal checks	-
 mlx_device_equal	stock comparison, Metal checks	-
 mlx_device_free	stock comparison, Metal checks	runtime.device,runtime.default_stream,thread_local_stream.float32,clear_streams.float32.2x17,thread_local_two_threads.float32.64x33,save_safetensors.float64

@@ -45,8 +45,7 @@ GENERIC = {'unary': (1,'','in'), 'binary': (2,'','in'), 'axis': (1,'1,','in'), '
            'unary_hashed': (1,'','in_hashed'), 'binary_hashed': (2,'','in_hashed'),
            'unary_special': (1,'','in_special'), 'binary_special': (2,'','in_special')}
 # Exports no row can call on both providers, each with its reason. Every other export must run.
-UNCALLABLE = {'mlx_detail_compile_clear_cache': 'its only consumer input, the empty handle, is a '
-              'refusal; the refusal row waits for #546'}
+UNCALLABLE = {}
 # Input construction and emit() reach these in every row; a row lists everything else it reaches.
 SCAFFOLD = {'mlx_array_new','mlx_array_new_data','mlx_array_free','mlx_array_eval','mlx_contiguous',
             'mlx_array_dtype','mlx_array_ndim','mlx_array_dim','mlx_array_nbytes'}
@@ -79,6 +78,7 @@ FORMS = {
     'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
     'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'limits': (0, (0, 0), None),
     'error_handler': (1, ANY, None), 'compile_closure': (1, ANY, None), 'custom_kernel': (0, (1, 1), None),
+    'compile_clear_cache_refusal': (0, (0, 0), None),
     'from_fp8': (1, ANY, None), 'clip': (1, ANY, None), 'array_equal': (2, ANY, None),
     'save_safetensors_suffix': (1, ANY, None),
     'save_safetensors_empty_path': (1, ANY, None),
@@ -407,10 +407,10 @@ def records(stream):
     """Each output on a provider's binary stdout as (row id, dtype and shape, bytes): a line
     'id meta count' and then count raw bytes. meta is 'error' for a call the provider refused."""
     while header := stream.readline():
-        name, meta, count = header.decode().split()
+        name, meta, count = header.decode().split()  # a ValueError marks a broken stream
         data = stream.read(int(count))
         if len(data) != int(count):
-            sys.exit(f'{name}: {len(data)} of {count} output bytes')
+            raise ValueError(f'{name}: {len(data)} of {count} output bytes')
         yield name, meta, data
 
 
@@ -454,9 +454,12 @@ def parse(provider, stdout, stderr):
             sys.exit(f'{provider}: {r["id"]} lists {"+".join(r["exports"])} but reaches '
                      f'{"+".join(sorted(n for n in got if not scaffold(n)))}')
         # The dtype and shape cells name the row's first table input, or the output of a form
-        # that takes none; '-' means the form uses neither.
+        # that takes none; '-' means the form uses neither. A refused row has no output to check,
+        # so only its INPUT lines are.
         listed = '-' if r['dtype'] == '-' else ','.join([str(DTYPES.index(r['dtype']))] + r['dims'])
         used = inputs[r['id']][0] if inputs[r['id']] else outputs[r['id']][0]
+        if refused and not inputs[r['id']]:
+            continue
         if listed != '-' and listed != used or listed == '-' and inputs[r['id']]:
             sys.exit(f'{provider}: {r["id"]} lists dtype,shape {listed} but uses {used}')
     return outputs, reached & native, devices[0]
@@ -471,10 +474,14 @@ def run(tmp,inc,lib,provider):
     # file so neither pipe blocks the other.
     with tempfile.TemporaryFile('w+') as err:
         with subprocess.Popen([binary],env=child_env,stdout=subprocess.PIPE,stderr=err) as p:
-            out = list(records(p.stdout))
+            try:
+                out, broken = list(records(p.stdout)), False
+            except ValueError:
+                out, broken = None, True
+                p.stdout.read()
         err.seek(0)
         stderr = err.read()
-    if p.returncode:
+    if p.returncode or broken:
         sys.exit(provider+' failed: '+stderr[-700:])
     return parse(provider, out, stderr)
 
@@ -554,6 +561,8 @@ def selftest():
     # The first row refused before it reached its exports: no TRACE lines before the second row.
     second = good[1].index(f'CASE {rows[1]["id"]}')
     untraced = [line for k, line in enumerate(good[1]) if k >= second or not line.startswith('TRACE ')]
+    # ... and before it read a table input, as a form that takes none would.
+    bare = [line for k, line in enumerate(good[1]) if k >= second or not line.startswith(('TRACE ', 'INPUT '))]
     for name, native_run, message in [
         ('identical runs', good, ''),
         ('two DEVICE lines', (good[0], good[1] + ['DEVICE Fake GPU']), 'reported 2 devices'),
@@ -569,7 +578,10 @@ def selftest():
         ('an export-list mismatch', (good[0], swap(good[1], f'CASE {first}', f'CASE {first}\nTRACE {extra}')),
          'but reaches'),
         ('a cell mismatch', (good[0], swap(good[1], f'INPUT {meta0}', 'INPUT 10,99')), 'lists dtype,shape'),
-        ('a refused call', (swap(good[0], line0, f'{first} error'), untraced), 'quicksilver refused the call'),    ]:
+        ('a refused call', (swap(good[0], line0, f'{first} error'), untraced), 'quicksilver refused the call'),
+        ('a refused call before any input', (swap(good[0], line0, f'{first} error'), bare),
+         'quicksilver refused the call'),
+    ]:
         result = verdict(native_run)
         if message not in result or not message and result:
             sys.exit(f'selftest {name}: expected {message!r}, got {result!r}')
