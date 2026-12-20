@@ -54,28 +54,10 @@ pub const GenConfigError = error{
 };
 
 pub const SamplingParams = struct {
-    temperature: f32 = 1.0,
-    top_p: f32 = 1.0,
-    top_k: u32 = 0,
-    min_p: f32 = 0.0,
+    defaults: SamplingDefaults = .{},
     seed: ?u64 = null,
-    presence_penalty: f32 = 0.0,
-    frequency_penalty: f32 = 0.0,
-    repetition_penalty: f32 = 1.0,
     stops: []const []const u8 = &.{},
     logit_bias: []const qe.Bias = &.{},
-
-    pub fn fromDefaults(d: SamplingDefaults) SamplingParams {
-        return .{
-            .temperature = d.temperature,
-            .top_p = d.top_p,
-            .top_k = d.top_k,
-            .min_p = d.min_p,
-            .presence_penalty = d.presence_penalty,
-            .frequency_penalty = d.frequency_penalty,
-            .repetition_penalty = d.repetition_penalty,
-        };
-    }
 };
 
 pub const CompletionRequest = struct {
@@ -498,14 +480,37 @@ pub fn parseSamplingDefaultsFields(
     return null;
 }
 
+/// Check whether startup `SamplingDefaults` require a capability not declared by `caps`
+/// (e.g. non-neutral penalties on an engine without `Caps.penalties`).
+pub fn checkDefaultsAgainstCaps(caps: qe.Caps, defaults: SamplingDefaults) ?qe.Verdict {
+    const probe_req: qe.Request = .{
+        .prompt = .{},
+        .max_tokens = 1,
+        .sampling = .{
+            .temperature = defaults.temperature,
+            .top_p = defaults.top_p,
+            .top_k = defaults.top_k,
+            .min_p = defaults.min_p,
+            .repeat_penalty = defaults.repetition_penalty,
+            .frequency_penalty = defaults.frequency_penalty,
+            .presence_penalty = defaults.presence_penalty,
+        },
+    };
+    return qe.refusal(caps, qe.needs(&probe_req));
+}
+
 /// Parse HuggingFace `generation_config.json` bytes into validated `SamplingDefaults`.
 /// Applies the exact same bounds as HTTP request validation, maps `do_sample: false`
 /// to `temperature = 0.0`, and fails closed on malformed JSON or invalid sampling values.
+/// When `bad_param_out` is non-null and `error.InvalidValue` is returned, it receives the
+/// offending field name (e.g. `"temperature"`, `"do_sample"`).
 pub fn parseGenerationConfigJson(
     arena: Allocator,
     json_bytes: []const u8,
     vocab_size: u32,
+    bad_param_out: ?*?[]const u8,
 ) (GenConfigError || Allocator.Error)!SamplingDefaults {
+    if (bad_param_out) |p| p.* = null;
     const parsed = std.json.parseFromSlice(std.json.Value, arena, json_bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
@@ -516,7 +521,8 @@ pub fn parseGenerationConfigJson(
     };
 
     var out: SamplingDefaults = .{};
-    if (parseSamplingDefaultsFields(root, vocab_size, &out) != null) {
+    if (parseSamplingDefaultsFields(root, vocab_size, &out)) |err_resp| {
+        if (bad_param_out) |p| p.* = err_resp.param;
         return error.InvalidValue;
     }
 
@@ -526,19 +532,26 @@ pub fn parseGenerationConfigJson(
                 out.temperature = 0.0;
             },
             .null => {},
-            else => return error.InvalidValue,
+            else => {
+                if (bad_param_out) |p| p.* = "do_sample";
+                return error.InvalidValue;
+            },
         }
     }
     return out;
 }
 
 /// Load and validate `<model_dir>/generation_config.json` via `fsopen` (`--use-generation-config`).
-/// Fails closed if the file is missing, a symlink, exceeds `MAX_GEN_CONFIG_BYTES`, or has invalid values.
+/// Follows a single-component symlink inside `model_dir` (for HuggingFace Hub snapshot caches)
+/// and fails closed on a missing file, a dangling symlink, a file exceeding `MAX_GEN_CONFIG_BYTES`,
+/// malformed JSON, or invalid sampling values.
 pub fn loadGenerationConfig(
     allocator: Allocator,
     model_dir: []const u8,
     vocab_size: u32,
+    bad_param_out: ?*?[]const u8,
 ) !SamplingDefaults {
+    if (bad_param_out) |p| p.* = null;
     var dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{
         .source = .typed,
         .max_bytes = 0,
@@ -553,7 +566,7 @@ pub fn loadGenerationConfig(
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    return parseGenerationConfigJson(arena_state.allocator(), raw, vocab_size);
+    return parseGenerationConfigJson(arena_state.allocator(), raw, vocab_size, bad_param_out);
 }
 
 pub const ParseSamplingResult = union(enum) {
@@ -567,11 +580,10 @@ pub fn parseSamplingParams(
     vocab_size: u32,
     defaults: SamplingDefaults,
 ) Allocator.Error!ParseSamplingResult {
-    var merged = defaults;
-    if (parseSamplingDefaultsFields(root, vocab_size, &merged)) |err| {
+    var out: SamplingParams = .{ .defaults = defaults };
+    if (parseSamplingDefaultsFields(root, vocab_size, &out.defaults)) |err| {
         return .{ .err = err };
     }
-    var out = SamplingParams.fromDefaults(merged);
 
     // seed
     if (root.get("seed")) |v| {
@@ -974,15 +986,15 @@ pub const ActiveGeneration = struct {
             .prompt = qe.span(u32, prompt_tokens),
             .max_tokens = max_tokens,
             .sampling = .{
-                .temperature = sampling.temperature,
-                .top_p = sampling.top_p,
-                .top_k = sampling.top_k,
-                .min_p = sampling.min_p,
+                .temperature = sampling.defaults.temperature,
+                .top_p = sampling.defaults.top_p,
+                .top_k = sampling.defaults.top_k,
+                .min_p = sampling.defaults.min_p,
                 .seed = sampling.seed orelse 0,
                 .seeded = sampling.seed != null,
-                .repeat_penalty = sampling.repetition_penalty,
-                .frequency_penalty = sampling.frequency_penalty,
-                .presence_penalty = sampling.presence_penalty,
+                .repeat_penalty = sampling.defaults.repetition_penalty,
+                .frequency_penalty = sampling.defaults.frequency_penalty,
+                .presence_penalty = sampling.defaults.presence_penalty,
                 .logit_bias = qe.span(qe.Bias, sampling.logit_bias),
             },
             .eos = host.info.eos,

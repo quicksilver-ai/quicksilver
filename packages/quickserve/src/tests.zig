@@ -1976,27 +1976,39 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
         try testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&args_dup));
     }
 
-    // 2. Pure parser: do_sample=false forces temperature=0.0; invalid values fail closed
+    // 2. Pure parser: do_sample=false forces temperature=0.0; invalid values fail closed & report field name;
+    // startup capability check refuses non-neutral penalties when engine lacks Caps.penalties.
     {
         var pa = std.heap.ArenaAllocator.init(gpa);
         defer pa.deinit();
 
+        var bad_param: ?[]const u8 = null;
         const greedy = try qs.openai.parseGenerationConfigJson(
             pa.allocator(),
             "{\"do_sample\":false,\"temperature\":0.7,\"top_p\":0.9,\"bos_token_id\":1}",
             512,
+            &bad_param,
         );
         try testing.expectApproxEqAbs(@as(f32, 0.0), greedy.temperature, 1e-6);
         try testing.expectApproxEqAbs(@as(f32, 0.9), greedy.top_p, 1e-6);
+        try testing.expect(bad_param == null);
 
-        try testing.expectError(error.InvalidJson, qs.openai.parseGenerationConfigJson(pa.allocator(), "{not-json", 512));
-        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"temperature\":-0.1}", 512));
-        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"top_k\":513}", 512));
-        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"repetition_penalty\":101.0}", 512));
-        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"do_sample\":\"yes\"}", 512));
+        try testing.expectError(error.InvalidJson, qs.openai.parseGenerationConfigJson(pa.allocator(), "{not-json", 512, &bad_param));
+        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"temperature\":-0.1}", 512, &bad_param));
+        try testing.expectEqualStrings("temperature", bad_param.?);
+        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"top_k\":513}", 512, &bad_param));
+        try testing.expectEqualStrings("top_k", bad_param.?);
+        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"repetition_penalty\":101.0}", 512, &bad_param));
+        try testing.expectEqualStrings("repetition_penalty", bad_param.?);
+        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"do_sample\":\"yes\"}", 512, &bad_param));
+        try testing.expectEqualStrings("do_sample", bad_param.?);
+
+        // Capability check against engine Caps
+        try testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = false }, .{ .repetition_penalty = 1.1 }) != null);
+        try testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = true }, .{ .repetition_penalty = 1.1 }) == null);
     }
 
-    // 3. fsopen loader from temp model directory (valid, missing, symlink fail-closed)
+    // 3. fsopen loader from temp model directory (valid, missing, symlink, dangling symlink)
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -2004,18 +2016,18 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
     defer gpa.free(dir_path);
 
     // Missing generation_config.json fails closed.
-    try testing.expectError(error.NotFound, qs.openai.loadGenerationConfig(gpa, dir_path, 512));
+    try testing.expectError(error.NotFound, qs.openai.loadGenerationConfig(gpa, dir_path, 512, null));
 
     // Symlinked generation_config.json (as in HuggingFace Hub snapshot caches) loads cleanly,
     // while a dangling symlink fails closed.
     try tmp.dir.writeFile(io, .{ .sub_path = "real_gen.json", .data = "{\"temperature\":0.5}\n" });
     try tmp.dir.symLink(io, "real_gen.json", "generation_config.json", .{});
-    const sym_defaults = try qs.openai.loadGenerationConfig(gpa, dir_path, 512);
+    const sym_defaults = try qs.openai.loadGenerationConfig(gpa, dir_path, 512, null);
     try testing.expectApproxEqAbs(@as(f32, 0.5), sym_defaults.temperature, 1e-5);
     try tmp.dir.deleteFile(io, "generation_config.json");
 
     try tmp.dir.symLink(io, "does_not_exist.json", "generation_config.json", .{});
-    try testing.expectError(error.NotFound, qs.openai.loadGenerationConfig(gpa, dir_path, 512));
+    try testing.expectError(error.NotFound, qs.openai.loadGenerationConfig(gpa, dir_path, 512, null));
     try tmp.dir.deleteFile(io, "generation_config.json");
 
     // Regular generation_config.json loads cleanly and applies to both /v1/completions and /v1/chat/completions.
@@ -2025,7 +2037,7 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
         \\{"do_sample":true,"temperature":0.6,"top_p":0.9,"top_k":40,"min_p":0.05,"repetition_penalty":1.1,"presence_penalty":0.2,"frequency_penalty":-0.1,"eos_token_id":2}
         ,
     });
-    const loaded_defaults = try qs.openai.loadGenerationConfig(gpa, dir_path, 512);
+    const loaded_defaults = try qs.openai.loadGenerationConfig(gpa, dir_path, 512, null);
     try testing.expectApproxEqAbs(@as(f32, 0.6), loaded_defaults.temperature, 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 0.9), loaded_defaults.top_p, 1e-5);
     try testing.expectEqual(@as(u32, 40), loaded_defaults.top_k);

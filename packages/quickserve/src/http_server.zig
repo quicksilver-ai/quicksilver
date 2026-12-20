@@ -54,15 +54,6 @@ pub const HttpServer = struct {
     inflight: std.ArrayList(InflightEntry) = .empty,
 
     pub fn bind(allocator: Allocator, io: std.Io, host: *engine_host.EngineHost, tok: *const tokenizer.Tokenizer, config: ServerConfig) !HttpServer {
-        // Ignore SIGPIPE so client disconnects mid-SSE write surface as BrokenPipe rather than killing the process.
-        if (@hasDecl(std.posix, "sigaction") and @hasDecl(std.posix.SIG, "PIPE")) {
-            const ign: std.posix.Sigaction = .{
-                .handler = .{ .handler = std.posix.SIG.IGN },
-                .mask = std.posix.sigemptyset(),
-                .flags = 0,
-            };
-            std.posix.sigaction(std.posix.SIG.PIPE, &ign, null);
-        }
         const addr = try std.Io.net.IpAddress.parse(config.host, config.port);
         const listener = try addr.listen(io, .{ .reuse_address = true });
         const port = switch (listener.socket.address) {

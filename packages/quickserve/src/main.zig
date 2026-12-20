@@ -78,13 +78,22 @@ pub fn main(init: std.process.Init) !void {
     };
     defer tok.deinit();
 
-    const sampling_defaults: qs.openai.SamplingDefaults = if (parsed.use_generation_config)
-        qs.openai.loadGenerationConfig(gpa, parsed.model_dir, host.info.vocab_size) catch |err| {
-            std.debug.print("qsr: failed to load generation_config.json from '{s}' ({s})\n", .{ parsed.model_dir, @errorName(err) });
+    const sampling_defaults: qs.openai.SamplingDefaults = if (parsed.use_generation_config) blk: {
+        var bad_param: ?[]const u8 = null;
+        const d = qs.openai.loadGenerationConfig(gpa, parsed.model_dir, host.info.vocab_size, &bad_param) catch |err| {
+            if (bad_param) |field| {
+                std.debug.print("qsr: invalid '{s}' in generation_config.json from '{s}' ({s})\n", .{ field, parsed.model_dir, @errorName(err) });
+            } else {
+                std.debug.print("qsr: failed to load generation_config.json from '{s}' ({s})\n", .{ parsed.model_dir, @errorName(err) });
+            }
+            std.process.exit(1);
+        };
+        if (qs.openai.checkDefaultsAgainstCaps(host.info.caps, d)) |cap_verdict| {
+            std.debug.print("qsr: generation_config.json requires unsupported engine capability: {s}\n", .{qe.items(u8, cap_verdict.why)});
             std.process.exit(1);
         }
-    else
-        .{};
+        break :blk d;
+    } else .{};
 
     var server = qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = parsed.host,
