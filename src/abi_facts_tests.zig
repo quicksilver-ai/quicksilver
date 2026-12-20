@@ -60,6 +60,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .version_module = .{ .label = "quickrdna4", .version = quickrdna4_version.VERSION } },
     },
     .{
+        .manifest_rel = "packages/groups/attn/quickpack.yaml",
+        .source = .{ .exempt = "generic composable attention kernel group package; no Zig/C package semver constant" },
+    },
+    .{
         .manifest_rel = "packages/groups/common/quickpack.yaml",
         .source = .{ .exempt = "header-only kernel group primitives; no Zig/C package semver constant" },
     },
