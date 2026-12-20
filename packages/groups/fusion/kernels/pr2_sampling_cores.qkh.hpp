@@ -194,14 +194,11 @@ static inline void qs_smp05_sort_ids_asc(threadgroup int* ids, uint n) {
 }
 
 static inline uint qs_smp05_f32_to_ord(float x) {
-    if (x == 0.0f) x = 0.0f;
-    uint u = as_type<uint>(x);
-    return (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
+    return qs_f32_to_ord(x);
 }
 
 static inline float qs_smp05_ord_to_f32(uint o) {
-    uint u = (o & 0x80000000u) ? (o ^ 0x80000000u) : (~o);
-    return as_type<float>(u);
+    return qs_ord_to_f32(o);
 }
 
 struct QsSmp05Smem {

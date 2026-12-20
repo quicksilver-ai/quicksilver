@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const devmatch = @import("quickdevice").devmatch;
 const qsyaml = @import("qsyaml");
+const qpk_build_opts = @import("qpk_build_opts");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
@@ -1300,9 +1301,37 @@ fn applyShorthandRef(a: Allocator, dep: *DepSpec, ref_opt: ?[]const u8, default_
     }
 }
 
+/// Default git revision for `backend:metal` shorthand: derived at build time from the
+/// host checkout (never a hand-maintained commit pin).
+pub fn defaultMetalBackendRev() []const u8 {
+    return qpk_build_opts.host_metal_backend_rev;
+}
+
+/// Minimal repository file subset required to build `libquickmetal.dylib` from source
+/// (`zig build quickmetal -Doptimize=ReleaseFast`) without importing unrelated packages
+/// or the root `quickpack.yaml`.
+pub const metal_backend_files = [_][]const u8{
+    "build.zig",
+    "build.zig.zon",
+    "include",
+    "src",
+    "packages/backends/quickmetal",
+    "packages/fsopen",
+    "packages/groups",
+    "packages/qsenv",
+    "packages/qsyaml",
+    "packages/quickdevice",
+    "packages/quickformats",
+    "scripts/build_graph_audit.zig",
+    "scripts/qs_aot.zig",
+    "scripts/ci/fetch-pinned.sh",
+    "scripts/ci/pins.tsv",
+    "THIRD-PARTY-MLX.txt",
+};
+
 /// Parses npm/cargo/terraform-style shorthand package specs (with optional `//<subdir>` monorepo subpath
 /// and `@<ref_or_semver_range>`):
-/// - `backend:cuda[@rev|^range]` -> Quicksilver GPU backend extension (`backend:metal` refused until PG-V3 / #531)
+/// - `backend:<metal|cuda>[@rev|^range]` -> Quicksilver GPU backend extension
 /// - `hf://org/model[//subdir][@rev]` -> Hugging Face weight package
 /// - `github:owner/repo[//subdir][@ref|^range]` -> GitHub kernel/lib/backend package
 /// - `git+https://host/org/repo.git[//subdir][@rev|^range]` or `git:https://...` or `git+ssh://...` -> custom Git server
@@ -1337,18 +1366,35 @@ pub fn parseShorthandSpec(
         if (std.mem.eql(u8, bname, "rdna")) {
             return error.UnsupportedBackendRdna;
         }
-        if (std.mem.eql(u8, bname, "metal")) {
-            return error.UnsupportedBackendMetal;
-        }
-        if (!std.mem.eql(u8, bname, "cuda")) {
+        const metal = std.mem.eql(u8, bname, "metal");
+        if (!(metal or std.mem.eql(u8, bname, "cuda"))) {
             return error.InvalidSpec;
         }
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try std.fmt.allocPrint(a, "quick{s}", .{bname});
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .backend, .source = .github };
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, "quicksilver-ai/quicksilver");
-        try applyShorthandRef(a, &dep, ref_opt, "main");
-        dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
+        try applyShorthandRef(a, &dep, ref_opt, if (metal) defaultMetalBackendRev() else "main");
+        if (metal) {
+            for (metal_backend_files) |path| {
+                const copy = try a.dupe(u8, path);
+                errdefer a.free(copy);
+                try dep.files.append(a, copy);
+            }
+            const ep = try a.dupe(u8, "metal");
+            errdefer a.free(ep);
+            const lib = try a.dupe(u8, "zig-out/lib/libquickmetal.dylib");
+            errdefer a.free(lib);
+            const symbol = try a.dupe(u8, "qs_backend_plugin_init");
+            errdefer a.free(symbol);
+            // Keep compiler caches out of the installed package and its scan.
+            dep.build_cmd = try a.dupe(u8,
+                \\zig build quickmetal -Doptimize=ReleaseFast --cache-dir "$TMPDIR/zig"
+            );
+            try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
+        } else {
+            dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
+        }
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }

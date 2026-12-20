@@ -11,7 +11,7 @@ require "yaml"
 
 ALLOWED_SHELL = "bash -eo pipefail {0}".freeze
 RUNNER_DEFAULT = "bash -e {0}".freeze
-ALLOWED_REMOTE_USES = /\Aactions\/(?:checkout|upload-artifact|download-artifact)@[0-9a-f]{40}\z/
+ALLOWED_REMOTE_USES = /\Aactions\/(?:checkout|upload-artifact|download-artifact|cache)@[0-9a-f]{40}\z/
 ALLOWED_DEFAULTS_KEYS = ["run"].freeze
 ALLOWED_RUN_KEYS = ["shell", "working-directory"].freeze
 LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
@@ -48,11 +48,94 @@ def list_pins(pins_path, errs)
   pins
 end
 
-def static_job_host(runs_on)
+def admitted_macos_runner_labels(pins)
+  pins.select { |_, rows| rows.any? { |h, k| h == "Darwin-arm64" && k == "runner-label" } }.keys.sort
+end
+
+def static_job_host(runs_on, pins)
   return nil unless runs_on.is_a?(String)
+  if pins.key?(runs_on)
+    hosts = pins[runs_on].select { |_, k| k == "runner-label" }.map(&:first).uniq
+    return hosts[0] if hosts.length == 1
+  end
+  return "Linux-aarch64" if runs_on.start_with?("ubuntu-") && runs_on.end_with?("-arm")
   return "Linux-x86_64" if runs_on.start_with?("ubuntu-")
   return "Darwin-arm64" if runs_on.start_with?("macos-")
   nil
+end
+
+# Enforce fail-closed lane syntax matching darkbloom-route.yml and macOS runner-label
+# admission (runner-label rows in pins.tsv are scoped to macOS runners; Linux lanes
+# are syntax-checked here and not subject to macOS runner-label admission).
+def check_darkbloom_route_lanes(file, key_path, job, pins, errs)
+  return unless job["uses"] == "#{LOCAL_WORKFLOW_PREFIX}darkbloom-route.yml"
+  with_map = job["with"]
+  unless with_map.is_a?(Hash)
+    errs << "#{file}: #{key_path}.with: darkbloom-route.yml caller must provide a mapping with lanes"
+    return
+  end
+  lanes = with_map["lanes"]
+  unless lanes.is_a?(String) && !lanes.strip.empty?
+    errs << "#{file}: #{key_path}.with.lanes: must be a non-empty string"
+    return
+  end
+  if lanes.include?("${{")
+    errs << "#{file}: #{key_path}.with.lanes: expressions (${{ ... }}) are forbidden in darkbloom-route lanes"
+    return
+  end
+  admitted = admitted_macos_runner_labels(pins)
+  seen_lanes = {}
+  lane_count = 0
+  lanes.each_line.with_index(1) do |raw_line, line_no|
+    line = raw_line.strip
+    next if line.empty?
+    parts = line.split(/[ \t]+/)
+    if parts.length < 3 || parts.length > 6
+      errs << "#{file}: #{key_path}.with.lanes[line #{line_no}]: expected 3 to 6 fields (got #{parts.length}: #{line.inspect})"
+      next
+    end
+    lane, profile, fallback, count, placement, shape = parts
+    unless lane.match?(/\A[a-z0-9][a-z0-9-]{0,62}\z/)
+      errs << "#{file}: #{key_path}.with.lanes[line #{line_no}]: invalid lane name #{lane.inspect}"
+      next
+    end
+    if seen_lanes[lane]
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: duplicate lane name"
+      next
+    end
+    seen_lanes[lane] = true
+    lane_count += 1
+    if lane_count > 32
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: more than 32 lanes configured"
+      next
+    end
+    unless profile == "macos_arm64" || profile == "linux_arm64"
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: unknown profile #{profile.inspect} (expected macos_arm64 or linux_arm64)"
+      next
+    end
+    unless fallback.match?(/\A[A-Za-z0-9._-]+\z/)
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: invalid fallback label #{fallback.inspect}"
+      next
+    end
+    if count && !count.match?(/\A([0-9]|1[0-6])\z/)
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: invalid count #{count.inspect} (expected 0 to 16)"
+      next
+    end
+    if placement && !(placement == "balanced" || placement == "cheapest")
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: invalid placement #{placement.inspect} (expected balanced or cheapest)"
+      next
+    end
+    if shape
+      m = shape.match(/\A([1-9][0-9]{0,2})x([1-9][0-9]{0,3})\z/)
+      unless m && m[1].to_i <= 256 && m[2].to_i <= 1024
+        errs << "#{file}: #{key_path}.with.lanes[#{lane}]: invalid shape #{shape.inspect}"
+        next
+      end
+    end
+    if profile == "macos_arm64" && !admitted.include?(fallback)
+      errs << "#{file}: #{key_path}.with.lanes[#{lane}]: fallback label #{fallback.inspect} is not an admitted macOS runner-label in scripts/ci/pins.tsv (admitted: #{admitted.join(', ')})"
+    end
+  end
 end
 
 def check_env_map(file, key_path, env_obj, errs)
@@ -246,29 +329,100 @@ def check_fetch_pinned_calls(file, key_path, run_script, job_host, pins, errs)
 
       fetch_args = tokens[(script_idx + 1)..] || []
       if fetch_args.empty? || fetch_args.any?(&:empty?)
-        errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires <name> [out], --sha256 <name>, or --verify <name> (got #{fetch_args.inspect})"
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh requires [--host <host>] [--offline] <name> [out], --sha256 <name>, --cache-dir <name>, or --verify <name> (got #{fetch_args.inspect})"
+        next
       elsif fetch_args.any? { |a| a.include?("://") }
         errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline URL (got #{fetch_args.inspect})"
+        next
       elsif fetch_args.any? { |a| a.match?(/\A[0-9a-fA-F]{64}\z/) }
         errs << "#{file}: #{key_path}.run: fetch-pinned.sh must use a pin name from scripts/ci/pins.tsv, not an inline SHA256 (got #{fetch_args.inspect})"
-      elsif fetch_args[0] == "--sha256"
-        if fetch_args.length != 2
-          errs << "#{file}: #{key_path}.run: fetch-pinned.sh --sha256 requires exactly <name> (got #{fetch_args.inspect})"
+        next
+      end
+
+      mode = :fetch
+      offline = false
+      host_override = nil
+      idx = 0
+      parse_err = false
+      while idx < fetch_args.length
+        arg = fetch_args[idx]
+        if arg == "--sha256" || arg == "--cache-dir" || arg == "--verify"
+          if mode != :fetch
+            errs << "#{file}: #{key_path}.run: fetch-pinned.sh cannot combine multiple mode flags (got #{fetch_args.inspect})"
+            parse_err = true
+            break
+          end
+          mode = arg.delete_prefix("--").to_sym
+          idx += 1
+        elsif arg == "--offline"
+          if offline
+            errs << "#{file}: #{key_path}.run: fetch-pinned.sh duplicate --offline flag (got #{fetch_args.inspect})"
+            parse_err = true
+            break
+          end
+          offline = true
+          idx += 1
+        elsif arg == "--host"
+          if host_override
+            errs << "#{file}: #{key_path}.run: fetch-pinned.sh duplicate --host flag (got #{fetch_args.inspect})"
+            parse_err = true
+            break
+          end
+          if idx + 1 >= fetch_args.length
+            errs << "#{file}: #{key_path}.run: fetch-pinned.sh --host requires a host value (got #{fetch_args.inspect})"
+            parse_err = true
+            break
+          end
+          host_override = fetch_args[idx + 1]
+          unless host_override.match?(/\A[A-Za-z0-9][A-Za-z0-9._-]*\z/) && host_override != "any"
+            errs << "#{file}: #{key_path}.run: fetch-pinned.sh invalid --host #{host_override.inspect}"
+            parse_err = true
+            break
+          end
+          idx += 2
+        elsif arg == "--"
+          idx += 1
+          break
+        elsif arg.start_with?("-")
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh unknown option #{arg.inspect}"
+          parse_err = true
+          break
         else
-          check_pin_ref(file, key_path, fetch_args[1], job_host, pins, errs, required_kind: "archive")
+          break
         end
-      elsif fetch_args[0] == "--verify"
-        if fetch_args.length != 2
+      end
+      next if parse_err
+
+      if host_override && mode == :verify
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh --host is only supported for archive operations (got #{fetch_args.inspect})"
+        next
+      end
+      if offline && mode != :fetch
+        errs << "#{file}: #{key_path}.run: fetch-pinned.sh --offline cannot be combined with --#{mode} (got #{fetch_args.inspect})"
+        next
+      end
+
+      pos = fetch_args[idx..] || []
+      effective_host = host_override || job_host
+      case mode
+      when :sha256, :"cache-dir"
+        if pos.length != 1
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh --#{mode} requires exactly <name> (got #{fetch_args.inspect})"
+        else
+          check_pin_ref(file, key_path, pos[0], effective_host, pins, errs, required_kind: "archive")
+        end
+      when :verify
+        if pos.length != 1
           errs << "#{file}: #{key_path}.run: fetch-pinned.sh --verify requires exactly <name> (got #{fetch_args.inspect})"
         else
-          check_pin_ref(file, key_path, fetch_args[1], job_host, pins, errs, required_kind: "xcode-metal-toolchain")
+          check_pin_ref(file, key_path, pos[0], effective_host, pins, errs, required_kind: "xcode-metal-toolchain")
         end
-      elsif fetch_args[0].start_with?("-")
-        errs << "#{file}: #{key_path}.run: fetch-pinned.sh unknown option #{fetch_args[0].inspect}"
-      elsif fetch_args.length > 2
-        errs << "#{file}: #{key_path}.run: fetch-pinned.sh takes only <name> [out] (got #{fetch_args.inspect})"
-      else
-        check_pin_ref(file, key_path, fetch_args[0], job_host, pins, errs, required_kind: "archive")
+      when :fetch
+        if pos.empty? || pos.length > 2
+          errs << "#{file}: #{key_path}.run: fetch-pinned.sh takes only <name> [out] (got #{fetch_args.inspect})"
+        else
+          check_pin_ref(file, key_path, pos[0], effective_host, pins, errs, required_kind: "archive")
+        end
       end
     end
   end
@@ -299,9 +453,10 @@ def check_workflow(file, doc, names, pins, errs)
     end
     check_env_map(file, jp, job["env"], errs) if job.key?("env")
     job_run = job.key?("defaults") ? run_mapping(file, "#{jp}.defaults", job["defaults"], errs) : nil
-    job_host = static_job_host(job["runs-on"])
+    job_host = static_job_host(job["runs-on"], pins)
     if job.key?("uses")
       check_uses(file, jp, job["uses"], :job, names, errs)
+      check_darkbloom_route_lanes(file, jp, job, pins, errs)
     end
     if job.key?("steps")
       steps = job["steps"]

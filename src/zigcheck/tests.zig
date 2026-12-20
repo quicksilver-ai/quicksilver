@@ -2895,6 +2895,89 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
         defer r_bad.deinit(a);
         try std.testing.expect(hasFindingId(&r_bad, "ZC-PARSE"));
     }
+
+    // 5. #754 (P): unparsable `.zig` file listed in manifest fails closed with ZC-PARSE
+    //    (both as CORE_ROOT and as NON_CORE_ROOT).
+    {
+        try tmp.dir.writeFile(io, .{ .sub_path = "src/broken_syntax.zig", .data = "pub const x = ;;;\n" });
+        const m_core_broken = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/src/broken_syntax.zig\n", .{root_abs});
+        defer a.free(m_core_broken);
+        var r_cb = try zc.resolved_graph.checkManifestBytes(a, io, "core_broken.tsv", m_core_broken);
+        defer r_cb.deinit(a);
+        try std.testing.expect(hasFindingId(&r_cb, "ZC-PARSE"));
+
+        const m_noncore_broken = try std.fmt.allocPrint(
+            a,
+            "CORE_ROOT\t{s}/src/root.zig\nNON_CORE_ROOT\t{s}/src/broken_syntax.zig\n",
+            .{ root_abs, root_abs },
+        );
+        defer a.free(m_noncore_broken);
+        var r_ncb = try zc.resolved_graph.checkManifestBytes(a, io, "noncore_broken.tsv", m_noncore_broken);
+        defer r_ncb.deinit(a);
+        try std.testing.expect(hasFindingId(&r_ncb, "ZC-PARSE"));
+    }
+
+    // 6. #754 (Q): relative `@import` through a symlink targeting a core file is canonicalized and caught (MG-1).
+    {
+        try tmp.dir.createDirPath(io, "consumer");
+        const target_types = try std.fmt.allocPrint(a, "{s}/src/types.zig", .{root_abs});
+        defer a.free(target_types);
+        try tmp.dir.symLink(io, target_types, "consumer/sym_to_types.zig", .{});
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "consumer/via_sym.zig",
+            .data = "pub const T = @import(\"sym_to_types.zig\");\n",
+        });
+        const m_sym = try std.fmt.allocPrint(
+            a,
+            "CORE_ROOT\t{s}/src/root.zig\nNON_CORE_ROOT\t{s}/consumer/via_sym.zig\n",
+            .{ root_abs, root_abs },
+        );
+        defer a.free(m_sym);
+        var r_sym = try zc.resolved_graph.checkManifestBytes(a, io, "sym.tsv", m_sym);
+        defer r_sym.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r_sym.findings.items.len);
+        try std.testing.expectEqualStrings("MG-1", r_sym.findings.items[0].row_id);
+    }
+
+    // 7. #754 (N/O): core closure stays non-test only (a `test {}`-only `@import` inside a core file
+    //    does NOT pull that helper into `core_closure`, while a `test {}` `@import` in a non-core root
+    //    still flags when it reaches `core_closure`).
+    {
+        try tmp.dir.writeFile(io, .{ .sub_path = "src/core_test_only_helper.zig", .data = "pub const h: u32 = 7;\n" });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "src/root_with_test.zig",
+            .data = "pub const types = @import(\"types.zig\");\ntest \"core test\" { _ = @import(\"core_test_only_helper.zig\"); }\n",
+        });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "consumer/uses_test_helper.zig",
+            .data = "pub const h = @import(\"../src/core_test_only_helper.zig\");\n",
+        });
+        const m_nontest = try std.fmt.allocPrint(
+            a,
+            "CORE_ROOT\t{s}/src/root_with_test.zig\nNON_CORE_ROOT\t{s}/consumer/uses_test_helper.zig\n",
+            .{ root_abs, root_abs },
+        );
+        defer a.free(m_nontest);
+        var r_nt = try zc.resolved_graph.checkManifestBytes(a, io, "nontest.tsv", m_nontest);
+        defer r_nt.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_nt.findings.items.len);
+
+        // O: non-core candidate root importing a core file only inside `test {}` IS caught (uses `edges.all`).
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "consumer/noncore_test_leaks_core.zig",
+            .data = "pub const x: u32 = 1;\ntest \"leak\" { _ = @import(\"../src/types.zig\"); }\n",
+        });
+        const m_nc_test = try std.fmt.allocPrint(
+            a,
+            "CORE_ROOT\t{s}/src/root_with_test.zig\nNON_CORE_ROOT\t{s}/consumer/noncore_test_leaks_core.zig\n",
+            .{ root_abs, root_abs },
+        );
+        defer a.free(m_nc_test);
+        var r_nct = try zc.resolved_graph.checkManifestBytes(a, io, "nc_test.tsv", m_nc_test);
+        defer r_nct.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r_nct.findings.items.len);
+        try std.testing.expectEqualStrings("MG-1", r_nct.findings.items[0].row_id);
+    }
 }
 
 // ── Test 16: PG-V3 (#531) T7 — PLG-DLOPEN & PLG-METAL-C negative fixtures ─────

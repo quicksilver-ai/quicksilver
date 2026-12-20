@@ -5,7 +5,10 @@ from __future__ import annotations
 
 Baseline resolution:
   - By default, resolves `git merge-base HEAD <base-ref>` (default `origin/main`) for
-    `src/metal/qs_llm.metal`, `src/ext/llm.zig`, and `src/c/qs_metal.m`, and prints the exact baseline SHA.
+    each requested unit's repo-relative shader path, `src/ext/llm.zig`, and `src/c/qs_metal.m`,
+    and prints the exact baseline SHA.
+  - Pass `--baseline-path` (with optional `--baseline-rev`) or `--baseline-file` to compare
+    against a different shader path (for example, a pre-migration monolith).
   - Never hard-codes a fixed commit SHA.
 
 Allowed AIR normalization (exact, nothing else):
@@ -75,18 +78,50 @@ def metal_compiler_version() -> str:
     return " | ".join(parts)
 
 
-def resolve_merge_base(repo_root: str, base_ref: str) -> str:
-    return subprocess.check_output(
-        ["git", "-C", repo_root, "merge-base", "HEAD", base_ref],
+class BaselineError(RuntimeError):
+    """User-facing failure when baseline git revision, path, or file cannot be resolved."""
+
+
+def resolve_git_rev(repo_root: str, git_args: list[str], label: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", repo_root, *git_args],
+        capture_output=True,
         text=True,
-    ).strip()
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        raise BaselineError(
+            f"cannot resolve {label} (pass --baseline-rev or --base-ref; git: {detail})"
+        )
+    return res.stdout.strip()
+
+
+def resolve_merge_base(repo_root: str, base_ref: str) -> str:
+    return resolve_git_rev(repo_root, ["merge-base", "HEAD", base_ref], f"merge-base HEAD {base_ref}")
 
 
 def git_show(repo_root: str, rev: str, rel_path: str) -> str:
-    return subprocess.check_output(
+    res = subprocess.run(
         ["git", "-C", repo_root, "show", f"{rev}:{rel_path}"],
+        capture_output=True,
         text=True,
     )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        raise BaselineError(
+            f"baseline path {rel_path!r} not found at rev {rev[:12]} "
+            f"(pass --baseline-path, --baseline-rev, or --baseline-file; git: {detail})"
+        )
+    return res.stdout
+
+
+def git_show_optional(repo_root: str, rev: str, rel_path: str) -> str | None:
+    res = subprocess.run(
+        ["git", "-C", repo_root, "show", f"{rev}:{rel_path}"],
+        capture_output=True,
+        text=True,
+    )
+    return res.stdout if res.returncode == 0 else None
 
 
 def compile_to_air_ll(
@@ -289,17 +324,14 @@ def extract_launch_tuple(zig_src: str, dispatch_fn: str, expected_param_bytes: i
     }
 
 
-def load_manifest_math_modes(repo_root: str) -> dict[str, str]:
-    """Read single-owner `backends.tsv` math modes keyed by `quickgroup_llm` constant names."""
-    path = os.path.join(repo_root, "packages/groups/llm/backends.tsv")
+def parse_manifest_math_modes(tsv_text: str) -> dict[str, str]:
+    """Parse `packages/groups/llm/backends.tsv` math modes keyed by `quickgroup_llm` constant names."""
     rel_to_const = {
         "kernels/qs_llm_core.qk.hpp": "CORE_MATH_MODE",
         "kernels/qs_llm_transcendental.qk.hpp": "TRANSCENDENTAL_MATH_MODE",
     }
     modes: dict[str, str] = {}
-    if not os.path.isfile(path):
-        return modes
-    for raw in read_text(path).splitlines():
+    for raw in tsv_text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -307,6 +339,14 @@ def load_manifest_math_modes(repo_root: str) -> dict[str, str]:
         if len(cols) >= 3 and cols[0] in rel_to_const:
             modes[rel_to_const[cols[0]]] = cols[2]
     return modes
+
+
+def load_manifest_math_modes(repo_root: str) -> dict[str, str]:
+    """Read single-owner `backends.tsv` math modes keyed by `quickgroup_llm` constant names."""
+    path = os.path.join(repo_root, "packages/groups/llm/backends.tsv")
+    if not os.path.isfile(path):
+        return {}
+    return parse_manifest_math_modes(read_text(path))
 
 
 def extract_compile_tuple(
@@ -527,8 +567,8 @@ def main() -> int:
     )
     ap.add_argument(
         "--baseline-path",
-        default="src/metal/qs_llm.metal",
-        help="repo-relative baseline Metal shader path in git (default: src/metal/qs_llm.metal)",
+        default=None,
+        help="repo-relative baseline Metal shader path in git (default: each requested unit's own repo-relative path at baseline rev)",
     )
     ap.add_argument("--baseline-file", help="optional baseline Metal file override")
     ap.add_argument(
@@ -539,45 +579,106 @@ def main() -> int:
     )
     ap.add_argument("--repo-root", default=".", help="repository root containing packages/groups and src/")
     ap.add_argument("--kernels", nargs="+", required=True, help="unit:kernel_name pairs")
+    ap.add_argument(
+        "--metal-std",
+        choices=("both", "metal3.2", "metal4.0"),
+        default="both",
+        help="Metal language standard(s) to compile and compare (default: both)",
+    )
     ap.add_argument("--skip-negative", action="store_true", help="skip negative fixtures")
     args = ap.parse_args()
 
-    if args.baseline_rev:
-        baseline_sha = subprocess.check_output(
-            ["git", "-C", args.repo_root, "rev-parse", args.baseline_rev],
-            text=True,
-        ).strip()
-        baseline_desc = f"{baseline_sha[:12]} (explicit --baseline-rev {args.baseline_rev})"
-    else:
-        baseline_sha = resolve_merge_base(args.repo_root, args.base_ref)
-        baseline_desc = f"{baseline_sha[:12]} (git merge-base HEAD {args.base_ref})"
-
-    if args.baseline_file:
-        baseline_msl = read_text(args.baseline_file)
-        msl_source_desc = args.baseline_file
-    else:
-        baseline_msl = git_show(args.repo_root, baseline_sha, args.baseline_path)
-        msl_source_desc = f"{baseline_sha[:12]}:{args.baseline_path}"
-
-    base_host_zig = git_show(args.repo_root, baseline_sha, "src/ext/llm.zig")
-    cand_host_zig = read_text(os.path.join(args.repo_root, "src/ext/llm.zig"))
-    base_metal_m = git_show(args.repo_root, baseline_sha, "src/c/qs_metal.m")
-    cand_metal_m = read_text(os.path.join(args.repo_root, "src/c/qs_metal.m"))
-    cand_manifest_modes = load_manifest_math_modes(args.repo_root)
-
-    hdr_src = read_text(os.path.join(args.repo_root, "packages/groups/common/include/qs_kernel.h"))
+    unit_paths: dict[str, str] = {}
+    unit_rel_paths: dict[str, str | None] = {}
     if args.unit:
-        unit_paths: dict[str, str] = {}
+        abs_root = os.path.realpath(args.repo_root)
         for u_spec in args.unit:
             if "=" not in u_spec:
                 ap.error(f"invalid --unit {u_spec!r}; expected name=path")
-            u_name, u_rel = u_spec.split("=", 1)
-            unit_paths[u_name] = u_rel if os.path.isabs(u_rel) else os.path.join(args.repo_root, u_rel)
+            u_name, u_raw = u_spec.split("=", 1)
+            if os.path.isabs(u_raw):
+                unit_paths[u_name] = u_raw
+                rel = os.path.relpath(os.path.realpath(u_raw), abs_root)
+                unit_rel_paths[u_name] = None if rel.startswith("..") else rel.replace(os.sep, "/")
+            else:
+                unit_paths[u_name] = os.path.join(args.repo_root, u_raw)
+                unit_rel_paths[u_name] = os.path.normpath(u_raw).replace(os.sep, "/")
     else:
-        unit_paths = {
-            "core": os.path.join(args.repo_root, "packages/groups/llm/kernels/qs_llm_core.qk.hpp"),
-            "transcendental": os.path.join(args.repo_root, "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp"),
+        default_units = {
+            "core": "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+            "transcendental": "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp",
         }
+        for u_name, u_rel in default_units.items():
+            unit_paths[u_name] = os.path.join(args.repo_root, u_rel)
+            unit_rel_paths[u_name] = u_rel
+
+    parsed_kernels: list[tuple[str, str]] = []
+    for spec in args.kernels:
+        if ":" not in spec:
+            ap.error(f"invalid kernel spec {spec!r}; expected unit:kernel_name")
+        unit, fn_name = spec.split(":", 1)
+        if unit not in unit_paths:
+            ap.error(f"unknown unit {unit!r}; expected one of {sorted(unit_paths)}")
+        parsed_kernels.append((unit, fn_name))
+
+    try:
+        if args.baseline_rev:
+            baseline_sha = resolve_git_rev(
+                args.repo_root,
+                ["rev-parse", "--verify", f"{args.baseline_rev}^{{commit}}"],
+                f"--baseline-rev {args.baseline_rev!r}",
+            )
+            baseline_desc = f"{baseline_sha[:12]} (explicit --baseline-rev {args.baseline_rev})"
+        else:
+            baseline_sha = resolve_merge_base(args.repo_root, args.base_ref)
+            baseline_desc = f"{baseline_sha[:12]} (git merge-base HEAD {args.base_ref})"
+
+        unit_baseline_msl: dict[str, tuple[str, str]] = {}
+        if args.baseline_file:
+            if not os.path.isfile(args.baseline_file):
+                raise BaselineError(f"baseline file not found: {args.baseline_file!r}")
+            shared_base_msl = read_text(args.baseline_file)
+            for unit, _ in parsed_kernels:
+                unit_baseline_msl[unit] = ("baseline", shared_base_msl)
+            msl_source_desc = args.baseline_file
+        elif args.baseline_path is not None:
+            shared_base_msl = git_show(args.repo_root, baseline_sha, args.baseline_path)
+            for unit, _ in parsed_kernels:
+                unit_baseline_msl[unit] = ("baseline", shared_base_msl)
+            msl_source_desc = f"{baseline_sha[:12]}:{args.baseline_path}"
+        else:
+            desc_parts: list[str] = []
+            for unit, _ in parsed_kernels:
+                if unit in unit_baseline_msl:
+                    continue
+                u_rel = unit_rel_paths[unit]
+                if not u_rel:
+                    raise BaselineError(
+                        f"unit {unit!r} path {unit_paths[unit]!r} is outside repo root "
+                        "(pass --baseline-path or --baseline-file)"
+                    )
+                unit_baseline_msl[unit] = (f"base_{unit}", git_show(args.repo_root, baseline_sha, u_rel))
+                desc_parts.append(f"{unit}={u_rel}")
+            msl_source_desc = f"{baseline_sha[:12]}:per-unit ({', '.join(desc_parts)})"
+
+        base_host_zig = git_show(args.repo_root, baseline_sha, "src/ext/llm.zig")
+        cand_host_zig = read_text(os.path.join(args.repo_root, "src/ext/llm.zig"))
+        base_metal_m = git_show(args.repo_root, baseline_sha, "src/c/qs_metal.m")
+        cand_metal_m = read_text(os.path.join(args.repo_root, "src/c/qs_metal.m"))
+        base_backends_tsv = git_show_optional(args.repo_root, baseline_sha, "packages/groups/llm/backends.tsv")
+        base_manifest_modes = parse_manifest_math_modes(base_backends_tsv) if base_backends_tsv is not None else {}
+        cand_manifest_modes = load_manifest_math_modes(args.repo_root)
+
+        hdr_src = read_text(os.path.join(args.repo_root, "packages/groups/common/include/qs_kernel.h"))
+        needs_base_hdr = any('#include "qs_kernel.h"' in src for _, src in unit_baseline_msl.values())
+        base_hdr_src = (
+            git_show(args.repo_root, baseline_sha, "packages/groups/common/include/qs_kernel.h")
+            if needs_base_hdr
+            else ""
+        )
+    except BaselineError as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        return 1
 
     print(f"metal_compiler: {metal_compiler_version()}")
     print(f"baseline_sha: {baseline_desc}")
@@ -589,23 +690,31 @@ def main() -> int:
             if not run_negative_fixtures(tmp, cand_metal_m):
                 return 1
 
-        base_ll = compile_to_air_ll(baseline_msl, tmp, "baseline", std="metal3.2")
-        base_ll4 = compile_to_air_ll(baseline_msl, tmp, "baseline", std="metal4.0")
-        compiled_units: dict[tuple[str, str], str] = {}
+        stds = ("metal3.2", "metal4.0") if args.metal_std == "both" else (args.metal_std,)
+        compiled_baselines: dict[tuple[str, tuple[str, ...], str], str] = {}
+        compiled_units: dict[tuple[tuple[str, tuple[str, ...]], str], str] = {}
 
-        for spec in args.kernels:
-            if ":" not in spec:
-                ap.error(f"invalid kernel spec {spec!r}; expected unit:kernel_name")
-            unit, fn_name = spec.split(":", 1)
-            if unit not in unit_paths:
-                ap.error(f"unknown unit {unit!r}; expected one of {sorted(unit_paths)}")
+        for unit, fn_name in parsed_kernels:
+            base_tag, raw_base_msl = unit_baseline_msl[unit]
+            base_defines: list[str] = []
             cand_defines: list[str] = []
             if fn_name in KERNEL_TO_HOST_DISPATCH:
                 dfn_pre, _ = KERNEL_TO_HOST_DISPATCH[fn_name]
                 if extract_compile_tuple(cand_host_zig, cand_metal_m, dfn_pre, cand_manifest_modes)["math_mode"] == "mlx_safe":
                     cand_defines = ["-DQS_FP_CONTRACT_ON=1"]
+                if (
+                    '#include "qs_kernel.h"' in raw_base_msl
+                    and extract_compile_tuple(base_host_zig, base_metal_m, dfn_pre, base_manifest_modes)["math_mode"] == "mlx_safe"
+                ):
+                    base_defines = ["-DQS_FP_CONTRACT_ON=1"]
+            base_key = (base_tag, tuple(base_defines))
             unit_key = (unit, tuple(cand_defines))
-            for std in ("metal3.2", "metal4.0"):
+            for std in stds:
+                if (base_key[0], base_key[1], std) not in compiled_baselines:
+                    b_msl = assemble_portable(base_hdr_src, raw_base_msl) if '#include "qs_kernel.h"' in raw_base_msl else raw_base_msl
+                    compiled_baselines[(base_key[0], base_key[1], std)] = compile_to_air_ll(
+                        b_msl, tmp, f"{base_tag}_{len(base_defines)}", std=std, extra_defines=base_defines
+                    )
                 if (unit_key, std) not in compiled_units:
                     unit_src = read_text(unit_paths[unit])
                     msl = assemble_portable(hdr_src, unit_src) if '#include "qs_kernel.h"' in unit_src else unit_src
@@ -613,10 +722,22 @@ def main() -> int:
                         msl, tmp, f"{unit}_{len(cand_defines)}", std=std, extra_defines=cand_defines
                     )
 
-            ok3, diff3, n_base, n_cand = compare_kernel(base_ll, compiled_units[(unit_key, "metal3.2")], fn_name)
-            ok4, diff4, _, _ = compare_kernel(base_ll4, compiled_units[(unit_key, "metal4.0")], fn_name)
-            ok = ok3 and ok4
-            diff = diff3 if not ok3 else diff4
+            ok = True
+            diff: list[str] = []
+            n_base = 0
+            n_cand = 0
+            for std in stds:
+                ok_s, diff_s, nb_s, nc_s = compare_kernel(
+                    compiled_baselines[(base_key[0], base_key[1], std)],
+                    compiled_units[(unit_key, std)],
+                    fn_name,
+                )
+                if n_base == 0:
+                    n_base, n_cand = nb_s, nc_s
+                if not ok_s and ok:
+                    ok = False
+                    diff = diff_s
+                    n_base, n_cand = nb_s, nc_s
 
             extra_info = ""
             if fn_name in KERNEL_TO_HOST_DISPATCH:
@@ -627,7 +748,7 @@ def main() -> int:
                 cand_l_cmp = {k: v for k, v in cand_launch.items() if k != "pso_helper"}
                 base_l_cmp = {k: v for k, v in base_launch.items() if k != "pso_helper"}
                 cand_compile = extract_compile_tuple(cand_host_zig, cand_metal_m, dfn, cand_manifest_modes)
-                base_compile = extract_compile_tuple(base_host_zig, base_metal_m, dfn)
+                base_compile = extract_compile_tuple(base_host_zig, base_metal_m, dfn, base_manifest_modes)
                 extra_info = f" | {format_launch(cand_launch)} | {format_compile(cand_compile)}"
                 if base_l_cmp != cand_l_cmp:
                     all_ok = False
@@ -642,8 +763,9 @@ def main() -> int:
                     print(f"  candidate: {format_compile(cand_compile)}")
                     continue
 
+            std_label = "+".join(stds)
             if ok:
-                print(f"[PASS] {unit}:{fn_name} (AIR+attrs+!air.kernel identical metal3.2+metal4.0, {n_base} IR lines{extra_info})")
+                print(f"[PASS] {unit}:{fn_name} (AIR+attrs+!air.kernel identical {std_label}, {n_base} IR lines{extra_info})")
             else:
                 all_ok = False
                 print(f"[FAIL] {unit}:{fn_name} (baseline={n_base}, candidate={n_cand}, diff={len(diff)} lines)")
