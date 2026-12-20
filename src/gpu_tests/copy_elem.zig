@@ -710,7 +710,7 @@ test "gpu: #667 qs_ops_layout sigmoid fast_lossless (bf16 + f32) exact + guard t
         } else if (v >= 88.0) {
             try std.testing.expectEqual(@as(f32, 1.0), got_fl);
         } else {
-            // qs_sigmoid_f32 uses MathMode.fast `metal::exp` (<= 3 f32 ULP vs CPU libm `@exp`).
+            // qs_sigmoid_f32 compiles with `.precise` (src/ops.zig), using `metal::exp` (<= 3 f32 ULP vs CPU libm `@exp`).
             const want = refSafeSigmoidF32(v);
             const ulp = layoutUlpDiffF32(want, got_fl);
             if (ulp > 3) {
@@ -2407,15 +2407,15 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
         }
     }
 
-    // 3. qs_arange_i32: negative start and descending negative step.
+    // 3. qs_arange_i32: negative start and descending negative step (kills abs(start_i) mutant).
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&out, 17.0, -20.0, -5.0, .int32, s));
-        const n: usize = 8; // 17, 12, 7, 2, -3, -8, -13, -18
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&out, -17.0, -55.0, -5.0, .int32, s));
+        const n: usize = 8; // -17, -22, -27, -32, -37, -42, -47, -52
         const got = try elemSlice2EvalAndRead(i32, out, n);
         for (0..n) |i| {
-            const ref: i32 = 17 + @as(i32, @intCast(i)) * (-5);
+            const ref: i32 = -17 + @as(i32, @intCast(i)) * (-5);
             try std.testing.expectEqual(ref, got[i]);
         }
     }
@@ -2672,5 +2672,185 @@ test "gpu: #667 qs_elem_slice2 dyn_slice_update (u8, u16, u64) in-range, neg-wra
 
     try Helper.run(u8, .uint8, 0x11, 0xC0, s);
     try Helper.run(u16, .uint16, 0x2100, 0xD400, s);
+    try Helper.run(u32, .uint32, 0x3000_0001, 0xE000_0005, s);
     try Helper.run(u64, .uint64, 0x4000_0003, 0xF000_0007, s);
+}
+
+// ============================================================================
+// #667 quickgroup-elem Slice 3b (#653): 6 remaining copy-into-slice / tile
+// kernels (qs_copy_into_slice_{u8,u64}, qs_tile_general_{u8,u16,u64},
+// qs_tile_vec16)
+// ============================================================================
+
+fn elemSlice3bExpectShape(arr: qs.mlx.mlx_array, expected: []const c_int) !void {
+    const m = qs.mlx;
+    try std.testing.expectEqual(expected.len, m.mlx_array_ndim(arr));
+    for (expected, 0..) |dim, d| {
+        try std.testing.expectEqual(dim, m.mlx_array_dim(arr, @intCast(d)));
+    }
+}
+
+test "gpu: #667 qs_elem_slice3b copy_into_slice (u8, u64) strided 3-way concat exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // Concatenate 3 3D arrays along middle axis=1: [2,2,5] + [2,3,5] (non-contig slice+transpose)
+    // + [2,4,5] -> [2,9,5]. Non-contiguous input forces qs_copy_into_slice_u8 (bypassing
+    // ext.ops.concatAxis); 8-byte dtype always dispatches qs_copy_into_slice_u64.
+    const Helper = struct {
+        fn run(comptime T: type, dt: m.mlx_dtype, seed: u64, stream: m.mlx_stream) !void {
+            var a0_h: [2 * 2 * 5]T = undefined;
+            for (&a0_h, 0..) |*v, i| {
+                const raw = seed +% @as(u64, @intCast(i * 11 + 1));
+                v.* = if (T == u64) (raw << 32) | (raw ^ 0x1357_2468) else @truncate(raw);
+            }
+            // Backing [2, 7, 5] -> slice [0..2, 1..6, 1..4] -> [2, 5, 3] -> transpose [0, 2, 1] -> [2, 3, 5]
+            var a1_back: [2 * 7 * 5]T = undefined;
+            for (&a1_back, 0..) |*v, i| {
+                const raw = (seed +% 0x40) +% @as(u64, @intCast(i * 19 + 3));
+                v.* = if (T == u64) (raw << 32) | (raw ^ 0x9ABC_DEF0) else @truncate(raw);
+            }
+            var a2_h: [2 * 4 * 5]T = undefined;
+            for (&a2_h, 0..) |*v, i| {
+                const raw = (seed +% 0x90) +% @as(u64, @intCast(i * 23 + 7));
+                v.* = if (T == u64) (raw << 32) | (raw ^ 0x55AA_33CC) else @truncate(raw);
+            }
+
+            const sh0 = [_]c_int{ 2, 2, 5 };
+            const sh1b = [_]c_int{ 2, 7, 5 };
+            const sh2 = [_]c_int{ 2, 4, 5 };
+            const a0 = m.mlx_array_new_data(@ptrCast(&a0_h), &sh0, 3, dt);
+            defer _ = m.mlx_array_free(a0);
+            const a1_base = m.mlx_array_new_data(@ptrCast(&a1_back), &sh1b, 3, dt);
+            defer _ = m.mlx_array_free(a1_base);
+            const a2 = m.mlx_array_new_data(@ptrCast(&a2_h), &sh2, 3, dt);
+            defer _ = m.mlx_array_free(a2);
+
+            const st = [_]c_int{ 0, 1, 1 };
+            const sp = [_]c_int{ 2, 6, 4 };
+            const sr = [_]c_int{ 1, 1, 1 };
+            var a1_sl = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a1_sl);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&a1_sl, a1_base, &st, 3, &sp, 3, &sr, 3, stream));
+            const perm = [_]c_int{ 0, 2, 1 };
+            var a1 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(a1);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&a1, a1_sl, &perm, 3, stream));
+
+            const vec = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(vec);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_append_value(vec, a0));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_append_value(vec, a1));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_append_value(vec, a2));
+
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&out, vec, 1, stream));
+            try elemSlice3bExpectShape(out, &.{ 2, 9, 5 });
+            const got = try elemSlice2EvalAndRead(T, out, 2 * 9 * 5);
+
+            for (0..2) |b| for (0..9) |r| for (0..5) |c| {
+                const expected: T = if (r < 2)
+                    a0_h[(b * 2 + r) * 5 + c]
+                else if (r < 5)
+                    // a1[b, r-2, c] = a1_sl[b, c, r-2] = a1_back[b, c+1, (r-2)+1]
+                    a1_back[(b * 7 + (c + 1)) * 5 + (r - 1)]
+                else
+                    a2_h[(b * 4 + (r - 5)) * 5 + c];
+                try std.testing.expectEqual(expected, got[(b * 9 + r) * 5 + c]);
+            };
+        }
+    };
+
+    try Helper.run(u8, .uint8, 0x05, s);
+    try Helper.run(u64, .uint64, 0x7000_0001, s);
+}
+
+test "gpu: #667 qs_elem_slice3b tile (general u8/u16/u64 + vec16) padded/strided exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 1-3. qs_tile_general_{u8,u16,u64}: non-16B-aligned inner widths (5B, 10B, 24B) + transposed
+    //      strided inputs guarantee bypass of qs_tile_vec16 and exercise qs_tile_coord strides.
+    const GenHelper = struct {
+        fn run(comptime T: type, dt: m.mlx_dtype, comptime C: usize, seed: u64, stream: m.mlx_stream) !void {
+            // Backing [2, C+2, 5] -> slice [0..2, 1..C+1, 1..4] -> [2, C, 3] -> transpose [0, 2, 1] -> [2, 3, C]
+            const B1 = C + 2;
+            var back: [2 * B1 * 5]T = undefined;
+            for (&back, 0..) |*v, i| {
+                const raw = seed +% @as(u64, @intCast(i * 17 + 5));
+                v.* = if (T == u64) (raw << 32) | (raw ^ 0xA5A5_1234) else @truncate(raw);
+            }
+            const sh_b = [_]c_int{ 2, @intCast(B1), 5 };
+            const base = m.mlx_array_new_data(@ptrCast(&back), &sh_b, 3, dt);
+            defer _ = m.mlx_array_free(base);
+
+            const st = [_]c_int{ 0, 1, 1 };
+            const sp = [_]c_int{ 2, @intCast(C + 1), 4 };
+            const sr = [_]c_int{ 1, 1, 1 };
+            var sl = m.mlx_array_new();
+            defer _ = m.mlx_array_free(sl);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl, base, &st, 3, &sp, 3, &sr, 3, stream));
+            const perm = [_]c_int{ 0, 2, 1 };
+            var tr = m.mlx_array_new();
+            defer _ = m.mlx_array_free(tr);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&tr, sl, &perm, 3, stream));
+
+            const reps = [_]c_int{ 2, 3, 2 };
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_tile(&out, tr, &reps, 3, stream));
+            try elemSlice3bExpectShape(out, &.{ 4, 9, @intCast(C * 2) });
+
+            const got = try elemSlice2EvalAndRead(T, out, 4 * 9 * (C * 2));
+            for (0..4) |b| for (0..9) |r| for (0..C * 2) |c| {
+                const sb = b % 2;
+                const sr_i = r % 3;
+                const sc = c % C;
+                // tr[sb, sr_i, sc] = sl[sb, sc, sr_i] = back[sb, sc+1, sr_i+1]
+                const expected = back[(sb * B1 + (sc + 1)) * 5 + (sr_i + 1)];
+                try std.testing.expectEqual(expected, got[(b * 9 + r) * (C * 2) + c]);
+            };
+        }
+    };
+
+    try GenHelper.run(u8, .uint8, 5, 0x10, s); // inner = 5B
+    try GenHelper.run(u16, .uint16, 5, 0x2200, s); // inner = 10B
+    try GenHelper.run(u64, .uint64, 3, 0x8000_0001, s); // inner = 24B
+
+    // 4. qs_tile_vec16: 16B-aligned contiguous inner dim (16 uint16 = 32B) with padded 16B-aligned
+    //    outer stride ([2, 5, 16] sliced to [2, 3, 16] -> outer stride 160B, byte_offset=0).
+    //    Exercises both rep[last]==1 (out_inner_v4 == in_inner_v4) and rep[last]==3 (col % in_inner_v4).
+    {
+        var back: [2 * 5 * 16]u16 = undefined;
+        for (&back, 0..) |*v, i| v.* = @intCast(0x3000 + i * 29 + 7);
+        const sh_b = [_]c_int{ 2, 5, 16 };
+        const base = m.mlx_array_new_data(@ptrCast(&back), &sh_b, 3, .uint16);
+        defer _ = m.mlx_array_free(base);
+
+        // Slice [0..2, 0..3, 0..16] -> shape [2, 3, 16], strides [80, 16, 1], byte_offset=0.
+        const st = [_]c_int{ 0, 0, 0 };
+        const sp = [_]c_int{ 2, 3, 16 };
+        const sr = [_]c_int{ 1, 1, 1 };
+        var view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(view);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&view, base, &st, 3, &sp, 3, &sr, 3, s));
+
+        for ([_]c_int{ 1, 3 }) |rep_last| {
+            const reps = [_]c_int{ 2, 2, rep_last };
+            const out_c: usize = @intCast(16 * rep_last);
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_tile(&out, view, &reps, 3, s));
+            try elemSlice3bExpectShape(out, &.{ 4, 6, @intCast(out_c) });
+
+            const got = try elemSlice2EvalAndRead(u16, out, 4 * 6 * out_c);
+            for (0..4) |b| for (0..6) |r| for (0..out_c) |c| {
+                const expected = back[((b % 2) * 5 + (r % 3)) * 16 + (c % 16)];
+                try std.testing.expectEqual(expected, got[(b * 6 + r) * out_c + c]);
+            };
+        }
+    }
 }
