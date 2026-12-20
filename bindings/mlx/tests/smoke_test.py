@@ -398,6 +398,27 @@ def config_update(mx, np):
     return {"update": mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 1)}
 
 
+@case("config")
+def sdpa_pad_head_dim(mx, np):
+    # Evidence for accepting MLX_SDPA_PAD_HEAD_DIM=1 as a no-op (src/config.cpp): with the value
+    # set as oMLX sets it, SDPA must match stock MLX's bits at oMLX's Qwen4 shapes (bf16,
+    # head_dim 256, 16 query heads, 2 KV heads, scale 1/16; omlx-parity-cases.tsv sdpa rows).
+    # Lq 4096 with Lk 2051 is skipped: the prefill path never has more queries than keys.
+    mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 1)
+    out = {}
+    for lk in (2051, 8192):
+        k = det(mx, np, (1, 2, lk, 256), mx.bfloat16, 20 + lk)
+        v = det(mx, np, (1, 2, lk, 256), mx.bfloat16, 30 + lk)
+        for lq in (1, 4, 4096):
+            if lq > lk:
+                continue
+            q = det(mx, np, (1, 16, lq, 256), mx.bfloat16, 40 + lq)
+            mask = None if lq == 1 else "causal"
+            out[f"q{lq}_k{lk}"] = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=1.0 / 16, mask=mask)
+    return out
+
+
 # --- runner -----------------------------------------------------------------
 
 def to_plain(mx, np, v):
