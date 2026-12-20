@@ -3341,6 +3341,71 @@ pub const rows = [_]Row{
         },
     },
     .{
+        .id = "PLG-DLOPEN",
+        .added_by = "PG-V3",
+        .scope = &.{""},
+        .owners = &.{
+            .{ .path = "src/backend/cuda_api.zig" },
+            .{ .path = "src/backend/registry.zig" },
+            .{ .path = "src/ext/plugin_registry.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "dlopen" },
+                .name = "dlopen",
+                .count = 1,
+                .reason = "test-only extern dlopen for foreign-image RTLD_NOLOAD pin verification",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
+                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "dlsym" },
+                .name = "dlsym",
+                .count = 1,
+                .reason = "test-only extern dlsym for foreign-image RTLD_NOLOAD pin verification",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
+                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "dlclose" },
+                .name = "dlclose",
+                .count = 1,
+                .reason = "test-only extern dlclose for foreign-image RTLD_NOLOAD pin verification",
+                .remover = "none: test file top-level extern decl",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "dlopen" },
+                    .{ .exact = "dlsym" },
+                    .{ .exact = "dlvsym" },
+                    .{ .exact = "dlclose" },
+                    .{ .exact = "DynLib" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "PLG-METAL-C",
+        .added_by = "PG-V3",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/backends/quickmetal/src/plugin.zig" },
+            .{ .path = "src/backend/backend.zig" },
+            .{ .path = "src/backend/metal.zig" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "qs_metal_c" },
+                    .{ .suffix = "metal.zig" },
+                },
+            },
+        },
+    },
+    .{
         .id = "TL-1",
         .added_by = "TL-Z",
         .scope = &.{ "packages/", "src/" },

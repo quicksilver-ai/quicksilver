@@ -1008,14 +1008,14 @@ test "VL-E1 R12: backend discovery records failed plugin loads and refuses silen
     try std.testing.expect(reg.lastDiscoveryError().len > 0);
     try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), "libquickmetal") != null);
     try std.testing.expect(reg.hasLoadFailure(.metal));
-    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
-    // The refused Metal plugin must fail loudly on both `getVTable` and `getVTableChecked` (never silent fallback).
-    try std.testing.expectError(error.PluginRefused, reg.resolveVTable(.metal));
-    try std.testing.expectError(error.PluginRefused, qs.backend.getVTable(.metal));
-    try std.testing.expectError(error.PluginRefused, qs.backend.getVTableChecked(.metal));
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginLoadFailed), reg.loadFailureError(.metal));
+    // A failed Metal plugin load must fail loudly on both `getVTable` and `getVTableChecked` (never silent fallback).
+    try std.testing.expectError(error.PluginLoadFailed, reg.resolveVTable(.metal));
+    try std.testing.expectError(error.PluginLoadFailed, qs.backend.getVTable(.metal));
+    try std.testing.expectError(error.PluginLoadFailed, qs.backend.getVTableChecked(.metal));
     if (@import("builtin").os.tag == .macos) {
-        try std.testing.expectError(error.PluginRefused, qs.backend.defaultVTable());
-        try std.testing.expectError(error.PluginRefused, qs.Event.fromExternal(0x1234));
+        try std.testing.expectError(error.PluginLoadFailed, qs.backend.defaultVTable());
+        try std.testing.expectError(error.PluginLoadFailed, qs.Event.fromExternal(0x1234));
     }
     reg.clearDiscoveryFailuresForTest();
     try std.testing.expect(!reg.hasLoadFailure(.metal));

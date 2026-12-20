@@ -590,6 +590,11 @@ comptime {
     {
         @compileError("QsMetalReplayRc mismatch with QsBackendReplayRc");
     }
+    if (types.MAX_METAL_BUFFERS != qs_metal_c.QS_METAL_MAX_BUFFERS or
+        types.MIN_METAL_BUFFER_LEN != qs_metal_c.QS_METAL_MIN_BUFFER_LEN)
+    {
+        @compileError("types.MAX_METAL_BUFFERS / MIN_METAL_BUFFER_LEN mismatch with qs_metal.h");
+    }
     if (qs_metal_c.QS_METAL_BARRIER_SCHEDULED != qs_metal_c.QS_BACKEND_BARRIER_SCHEDULED or
         qs_metal_c.QS_METAL_BARRIER_NONE != qs_metal_c.QS_BACKEND_BARRIER_NONE or
         qs_metal_c.QS_METAL_BARRIER_ALL != qs_metal_c.QS_BACKEND_BARRIER_ALL)
@@ -879,9 +884,9 @@ const stub_vtable: hal.VTable = .{
     .lastError = stubLastError,
 };
 
-// Shrink-only comptime enforcement of the `pub` surface of `backend.metal`.
-// Adding any new `pub` declaration fails compilation immediately; removing a temporary
-// migration function requires shrinking `TEMP_MIGRATION_PUB_DECLS` in the same PR.
+// Exact comptime enforcement of the `pub` surface of `backend.metal`.
+// Adding any new `pub` declaration fails compilation immediately; new backend ops
+// must be added to `hal.VTable` instead.
 const PERMANENT_PUB_DECLS = [_][]const u8{
     "vtable",
     "comptimeAssertSameLayout",
@@ -898,11 +903,9 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "eagerImpHitsForTest",
 };
 
-const TEMP_MIGRATION_PUB_DECLS = [_][]const u8{};
-
 comptime {
     @setEvalBranchQuota(10_000);
-    const allowed = PERMANENT_PUB_DECLS ++ TEMP_MIGRATION_PUB_DECLS;
+    const allowed = PERMANENT_PUB_DECLS;
     const decl_names = @typeInfo(@This()).@"struct".decl_names;
 
     for (decl_names) |dname| {
