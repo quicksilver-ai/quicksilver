@@ -116,6 +116,16 @@ arange.p6.bfloat16	mlx_arange	arange_step	6	bfloat16	33	-
 arange.p7.float32	mlx_arange	arange_step	7	float32	33	-
 arange.p7.float16	mlx_arange	arange_step	7	float16	33	-
 arange.p7.bfloat16	mlx_arange	arange_step	7	bfloat16	33	-
+arange.p8.int8	mlx_arange	arange_step	8	int8	33	-
+arange.p8.uint8	mlx_arange	arange_step	8	uint8	33	-
+arange.p8.int16	mlx_arange	arange_step	8	int16	33	-
+arange.p8.uint16	mlx_arange	arange_step	8	uint16	33	-
+arange.p8.int32	mlx_arange	arange_step	8	int32	33	-
+arange.p8.uint32	mlx_arange	arange_step	8	uint32	33	-
+arange.p9.int16	mlx_arange	arange_step	9	int16	33	-
+arange.p9.uint16	mlx_arange	arange_step	9	uint16	33	-
+arange.p9.int32	mlx_arange	arange_step	9	int32	33	-
+arange.p9.uint32	mlx_arange	arange_step	9	uint32	33	-
 mlx_full	mlx_array_new_float+mlx_full	full	-	float32	17x2	-
 mlx_ones	mlx_ones	ones	-	float32	17x2	-
 mlx_zeros	mlx_zeros	zeros	-	float32	17x2	-

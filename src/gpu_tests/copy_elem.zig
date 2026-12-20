@@ -2366,13 +2366,19 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
     }
 }
 
-test "gpu: arange refuses a length above INT_MAX and takes an infinite step as stock does" {
+test "gpu: arange refuses bool and a length above INT_MAX, and takes an infinite step as stock does" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
     const inf = std.math.inf(f64);
 
-    // Stock's arange (ops.cpp) refuses ceil((stop - start) / step) > INT_MAX.
+    // Stock's arange (ops.cpp) refuses bool before anything else, so even at length 0.
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expect(m.mlx_arange(&out, 0, 0, 1, .bool_, s) != 0);
+    }
+    // It refuses ceil((stop - start) / step) > INT_MAX.
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
