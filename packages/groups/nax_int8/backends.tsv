@@ -4,4 +4,5 @@
 kernels/nax_int8_matmul_core.qkh.hpp	metal	precise
 kernels/nax_int8_k_fold_hooks.qkh.hpp	metal	precise
 kernels/nax_int8_hint_loaders.qkh.hpp	metal	precise
+kernels/nax_int8_q80_loader.qkh.hpp	metal	precise
 kernels/nax_int8_epilogues.qkh.hpp	metal,cuda,hip,rdna4_hsa	precise

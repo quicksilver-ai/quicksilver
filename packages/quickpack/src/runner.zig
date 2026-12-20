@@ -428,7 +428,7 @@ fn runScriptImpl(
     if (lock_check) |lc| {
         var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk run", true, "");
         defer lf.deinit();
-        if (lf.entries.items.len > 0 or lf.resolution != null) {
+        if (lf.isLegacy() or lf.entries.items.len > 0 or lf.resolution != null) {
             const patchsrc = @import("patchsrc.zig");
             const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", decl.recipes.items);
             defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);

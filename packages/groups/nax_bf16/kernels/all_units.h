@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Umbrella header for `quickgroup-nax-bf16` kernel units.
+#pragma once
+#include "nax_bf16_matmul_core.qkh.hpp"
+#include "nax_bf16_mlx_affine_loaders.qkh.hpp"
+#include "nax_bf16_epilogues.qkh.hpp"

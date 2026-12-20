@@ -1,4 +1,4 @@
-//! `quickserve` CLI entrypoint.
+//! `qsr` (`quickserve`) CLI entrypoint.
 
 const std = @import("std");
 const qe = @import("quickengine");
@@ -43,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
 
     const cli_args = if (arg_list.items.len > 1) arg_list.items[1..] else &.{};
     const parsed = qs.cli.parseArgs(cli_args) catch |err| {
-        std.debug.print("quickserve: {s}\n\n{s}", .{ @errorName(err), qs.cli.USAGE });
+        std.debug.print("qsr: {s}\n\n{s}", .{ @errorName(err), qs.cli.USAGE });
         std.process.exit(2);
     };
     if (parsed.help) {
@@ -62,24 +62,30 @@ pub fn main(init: std.process.Init) !void {
     var verdict: qe.Verdict = .{};
     var host = if (std.mem.eql(u8, parsed.engine, "builtin"))
         qs.EngineHost.open(gpa, &qe.qs_engine_v1, open_cfg, created, &verdict) catch |err| {
-            std.debug.print("quickserve: failed to open builtin engine ({s}): {s}\n", .{ @errorName(err), qe.items(u8, verdict.why) });
+            std.debug.print("qsr: failed to open builtin engine ({s}): {s}\n", .{ @errorName(err), qe.items(u8, verdict.why) });
             std.process.exit(1);
         }
     else
         qs.EngineHost.openDynamic(gpa, parsed.engine, open_cfg, created, &verdict) catch |err| {
-            std.debug.print("quickserve: failed to open engine '{s}' ({s}): {s}\n", .{ parsed.engine, @errorName(err), qe.items(u8, verdict.why) });
+            std.debug.print("qsr: failed to open engine '{s}' ({s}): {s}\n", .{ parsed.engine, @errorName(err), qe.items(u8, verdict.why) });
             std.process.exit(1);
         };
     defer host.close();
 
-    var server = qs.HttpServer.bind(gpa, io, &host, .{
+    var tok = qs.Tokenizer.init(&host) catch |err| {
+        std.debug.print("quickserve: engine does not provide a tokenizer ({s})\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    defer tok.deinit();
+
+    var server = qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = parsed.host,
         .port = parsed.port,
         .max_connections = parsed.max_connections,
         .max_body_bytes = parsed.max_body_bytes,
         .api_key = parsed.api_key,
     }) catch |err| {
-        std.debug.print("quickserve: failed to bind {s}:{d} ({s})\n", .{ parsed.host, parsed.port, @errorName(err) });
+        std.debug.print("qsr: failed to bind {s}:{d} ({s})\n", .{ parsed.host, parsed.port, @errorName(err) });
         std.process.exit(1);
     };
 
@@ -107,7 +113,7 @@ pub fn main(init: std.process.Init) !void {
         server.deinit();
     }
 
-    std.log.info("quickserve listening on http://{s}:{d} (model={s})", .{
+    std.log.info("qsr listening on http://{s}:{d} (model={s})", .{
         parsed.host,
         server.boundPort(),
         host.servedModelName(),

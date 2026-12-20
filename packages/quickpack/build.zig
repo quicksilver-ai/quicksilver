@@ -66,6 +66,7 @@ fn createQpkModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     quickdevice_mod: *std.Build.Module,
+    backend_catalog_mod: *std.Build.Module,
     qsyaml_mod: *std.Build.Module,
     fsopen_mod: *std.Build.Module,
     qsenv_mod: *std.Build.Module,
@@ -79,6 +80,7 @@ fn createQpkModule(
         .link_libc = true,
         .imports = &.{
             .{ .name = "quickdevice", .module = quickdevice_mod },
+            .{ .name = "backend_catalog", .module = backend_catalog_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
@@ -115,25 +117,26 @@ pub fn build(b: *std.Build) void {
     });
 
     const quickdevice_mod = qd_dep.module("quickdevice");
+    const backend_catalog_mod = qd_dep.module("backend_catalog");
     const qsyaml_mod = qsyaml_dep.module("qsyaml");
     const fsopen_mod = fsopen_dep.module("fsopen");
     const qsenv_mod = qsenv_dep.module("qsenv");
 
     const build_opts_mod = createHostRevModule(b, target, optimize);
 
-    const qpk_mod = createQpkModule(b, b.path("src/main.zig"), target, optimize, quickdevice_mod, qsyaml_mod, fsopen_mod, qsenv_mod, build_opts_mod, true);
+    const qpk_mod = createQpkModule(b, b.path("src/main.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, build_opts_mod, true);
     const qpk_exe = b.addExecutable(.{
         .name = "qpk",
         .root_module = qpk_mod,
     });
 
-    const qpk_patch_probe_mod = createQpkModule(b, b.path("src/patch_probe.zig"), target, optimize, quickdevice_mod, qsyaml_mod, fsopen_mod, qsenv_mod, build_opts_mod, false);
+    const qpk_patch_probe_mod = createQpkModule(b, b.path("src/patch_probe.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, build_opts_mod, false);
     const qpk_patch_probe_exe = b.addExecutable(.{
         .name = "qpk-patch-probe",
         .root_module = qpk_patch_probe_mod,
     });
 
-    const qpk_fault_mod = createQpkModule(b, b.path("src/fault_cli.zig"), target, optimize, quickdevice_mod, qsyaml_mod, fsopen_mod, qsenv_mod, build_opts_mod, true);
+    const qpk_fault_mod = createQpkModule(b, b.path("src/fault_cli.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, build_opts_mod, true);
     const qpk_fault_exe = b.addExecutable(.{
         .name = "qpk-fault-cli",
         .root_module = qpk_fault_mod,
@@ -146,6 +149,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quickdevice", .module = quickdevice_mod },
+            .{ .name = "backend_catalog", .module = backend_catalog_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qsenv", .module = qsenv_mod },

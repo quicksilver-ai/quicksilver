@@ -3768,6 +3768,78 @@ test "quickpack.activation: reader lease shares project, pins store across relea
     try std.testing.expectEqual(@as(usize, 1), state.recovered);
 }
 
+test "quickpack.activation: hasPendingRecovery handles missing, regular, symlink, FIFO, and non-dir history" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const missing_hist = try std.fmt.allocPrint(alloc, "{s}/does-not-exist", .{root});
+    defer alloc.free(missing_hist);
+    try std.testing.expect(!activation.hasPendingRecovery(io, missing_hist));
+
+    // Non-directory history_dir -> false (NotDir).
+    const file_hist = try std.fmt.allocPrint(alloc, "{s}/not-a-dir", .{root});
+    defer alloc.free(file_hist);
+    try cwd.writeFile(io, .{ .sub_path = file_hist, .data = "x" });
+    try std.testing.expect(!activation.hasPendingRecovery(io, file_hist));
+
+    // Empty history dir -> false.
+    const hist = try std.fmt.allocPrint(alloc, "{s}/.qpk-history", .{root});
+    defer alloc.free(hist);
+    try cwd.createDirPath(io, hist);
+    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+
+    // Symlinked history_dir -> true (fail closed so exclusive recovery refuses symlink).
+    const sym_hist = try std.fmt.allocPrint(alloc, "{s}/sym-history", .{root});
+    defer alloc.free(sym_hist);
+    try cwd.symLink(io, ".qpk-history", sym_hist, .{});
+    try std.testing.expect(activation.hasPendingRecovery(io, sym_hist));
+
+    // Regular pending file -> true, then removed -> false.
+    const pending = try std.fmt.allocPrint(alloc, "{s}/pending", .{hist});
+    defer alloc.free(pending);
+    try cwd.writeFile(io, .{ .sub_path = pending, .data = "p" });
+    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try cwd.deleteFile(io, pending);
+    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+
+    // Regular journal file -> true, then removed -> false.
+    const journal = try std.fmt.allocPrint(alloc, "{s}/journal", .{hist});
+    defer alloc.free(journal);
+    try cwd.writeFile(io, .{ .sub_path = journal, .data = "j" });
+    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try cwd.deleteFile(io, journal);
+    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+
+    // Dangling symlink pending -> true (no-follow stat sees the symlink itself).
+    try cwd.symLink(io, "nonexistent-target", pending, .{});
+    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try cwd.deleteFile(io, pending);
+
+    // FIFO pending -> true without blocking.
+    const pending_z = try alloc.dupeSentinel(u8, pending, 0);
+    defer alloc.free(pending_z);
+    const c_fifo = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    try std.testing.expectEqual(@as(c_int, 0), c_fifo.mkfifo(pending_z.ptr, 0o600));
+    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try cwd.deleteFile(io, pending);
+
+    // Absolute history_dir path -> false when empty, true when journal exists (even dangling symlink).
+    const abs_hist = try cwd.realPathFileAlloc(io, hist, alloc);
+    defer alloc.free(abs_hist);
+    try std.testing.expect(!activation.hasPendingRecovery(io, abs_hist));
+    try cwd.symLink(io, "missing-journal-target", journal, .{});
+    try std.testing.expect(activation.hasPendingRecovery(io, abs_hist));
+    try cwd.deleteFile(io, journal);
+    try std.testing.expect(!activation.hasPendingRecovery(io, abs_hist));
+}
+
 test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned locks, and floating defaults" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -7328,6 +7400,26 @@ test "qpk-tag-verify: HEAD is exact-only and never falls back to refs/tags/HEAD 
         try std.testing.expectEqualStrings("HEAD", r.ref);
         try std.testing.expectEqualStrings(head_sha, r.expected.slice());
     }
+
+    // 4. Case/prefix lookalikes ("head", "HEADS") are ordinary shorthand refs, not exact "HEAD".
+    const lower_head_sha = "5555555555555555555555555555555555555555";
+    const heads_branch_sha = "6666666666666666666666666666666666666666";
+    const with_lookalikes =
+        head_sha ++ "\tHEAD\n" ++
+        lower_head_sha ++ "\trefs/heads/head\n" ++
+        heads_branch_sha ++ "\trefs/heads/HEADS\n";
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, with_lookalikes, "head", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/head", r.ref);
+        try std.testing.expectEqualStrings(lower_head_sha, r.expected.slice());
+    }
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, with_lookalikes, "HEADS", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/HEADS", r.ref);
+        try std.testing.expectEqualStrings(heads_branch_sha, r.expected.slice());
+    }
 }
 
 test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with RevNotCommit" {
@@ -8438,6 +8530,100 @@ test "manifest: isValidHostMetalBackendRev single owner accepts main and full SH
     try std.testing.expect(!manifest.isValidHostMetalBackendRev("--upload-pack=evil"));
     try std.testing.expect(!manifest.isValidHostMetalBackendRev("foo bar"));
     try std.testing.expect(manifest.isValidHostMetalBackendRev(manifest.defaultMetalBackendRev()));
+}
+
+test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lock" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const runner = @import("runner.zig");
+    const resolution = @import("resolution.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+
+    const prev_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(prev_cwd);
+    const prev_cwd_z = try alloc.dupeSentinel(u8, prev_cwd, 0);
+    defer alloc.free(prev_cwd_z);
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(prev_cwd_z.ptr);
+
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: empty-legacy-lock-test
+        \\  version: 0.1.0
+        \\scripts:
+        \\  touch_out: 'printf ran > ran.txt'
+        \\
+    );
+    defer m.deinit();
+
+    var base_env = std.process.Environ.Map.init(alloc);
+    defer base_env.deinit();
+    try base_env.put("HOME", root);
+    const run_env: runner.RunEnv = .{ .home = .{ .home = root } };
+
+    var decl = try declaration.classify(alloc, .{ .endpoint = "cpu" }, .{}, root);
+    defer decl.deinit(alloc);
+    var target = try recipe.resolveDeclarationWithIoAlloc(alloc, io, &decl);
+    defer target.deinit(alloc);
+
+    // 1. Empty legacy v1 lockfile -> fails closed with LegacyLockfile without running script.
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = manifest.LOCK_FILE,
+        .data = "version: 1\npackages: {}\n",
+    });
+    try std.testing.expectError(
+        error.LegacyLockfile,
+        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, null, null),
+    );
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
+
+    // 2. Empty legacy v2 lockfile with resolution: null -> fails closed with LegacyLockfile without running script.
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = manifest.LOCK_FILE,
+        .data = "version: 2\nresolution: null\npackages: {}\n",
+    });
+    try std.testing.expectError(
+        error.LegacyLockfile,
+        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, null, null),
+    );
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
+
+    // 3. Green control: valid empty v3 lockfile with matching resolution fingerprint runs cleanly.
+    var empty_v3 = manifest.Lockfile.init(alloc);
+    defer empty_v3.deinit();
+    const inputs = try resolution.prepareWithRecipeDigests(&m, &.{}, &.{});
+    empty_v3.resolution = try empty_v3.fingerprint(&m, "cpu", null, false, inputs);
+    const v3_yaml = try empty_v3.serialize(alloc);
+    defer alloc.free(v3_yaml);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.LOCK_FILE, .data = v3_yaml });
+    {
+        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, null, null);
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "ran.txt", alloc, .limited(64));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("ran", out);
+    }
+
+    // 4. Green control: valid empty v3 lockfile with resolution: null runs cleanly.
+    std.Io.Dir.cwd().deleteFile(io, "ran.txt") catch {};
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = manifest.LOCK_FILE,
+        .data = "version: 3\nresolution: null\npackages: {}\n",
+    });
+    {
+        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, null, null);
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "ran.txt", alloc, .limited(64));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("ran", out);
+    }
 }
 
 test {

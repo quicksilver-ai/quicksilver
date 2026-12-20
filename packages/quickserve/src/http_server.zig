@@ -12,7 +12,9 @@
 const std = @import("std");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
+const tokenizer = @import("tokenizer.zig");
 const openai = @import("openai.zig");
+const chat_completions = @import("chat_completions.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -37,6 +39,7 @@ pub const HttpServer = struct {
     allocator: Allocator,
     io: std.Io,
     host: *engine_host.EngineHost,
+    tok: *const tokenizer.Tokenizer,
     config: ServerConfig,
     listener: std.Io.net.Server,
     bound_port: u16,
@@ -49,7 +52,7 @@ pub const HttpServer = struct {
     live_sockets: std.ArrayList(std.posix.fd_t) = .empty,
     inflight: std.ArrayList(InflightEntry) = .empty,
 
-    pub fn bind(allocator: Allocator, io: std.Io, host: *engine_host.EngineHost, config: ServerConfig) !HttpServer {
+    pub fn bind(allocator: Allocator, io: std.Io, host: *engine_host.EngineHost, tok: *const tokenizer.Tokenizer, config: ServerConfig) !HttpServer {
         const addr = try std.Io.net.IpAddress.parse(config.host, config.port);
         const listener = try addr.listen(io, .{ .reuse_address = true });
         const port = switch (listener.socket.address) {
@@ -60,6 +63,7 @@ pub const HttpServer = struct {
             .allocator = allocator,
             .io = io,
             .host = host,
+            .tok = tok,
             .config = config,
             .listener = listener,
             .bound_port = port,
@@ -265,11 +269,14 @@ pub const HttpServer = struct {
         const content_length = req.head.content_length;
 
         var auth_header: ?[]const u8 = null;
+        var auth_count: usize = 0;
         var hit = req.iterateHeaders();
         while (hit.next()) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
-                auth_header = arena.dupe(u8, h.value) catch null;
-                break;
+                auth_count += 1;
+                if (auth_count == 1) {
+                    auth_header = arena.dupe(u8, h.value) catch null;
+                }
             }
         }
 
@@ -291,9 +298,9 @@ pub const HttpServer = struct {
             return;
         }
 
-        // Optional Bearer auth on /v1/* routes.
+        // Optional Bearer auth on /v1/* routes (reject duplicate Authorization headers).
         if (self.config.api_key) |expected_key| {
-            if (!verifyBearerAuth(auth_header, expected_key)) {
+            if (auth_count != 1 or !verifyBearerAuth(auth_header, expected_key)) {
                 openai.respondError(req, arena, .{
                     .status = .unauthorized,
                     .message = "invalid or missing API key",
@@ -369,31 +376,12 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyBounded(req, arena, content_length, self.config.max_body_bytes) catch |err| {
-                switch (err) {
-                    error.PayloadTooLarge => openai.respondError(req, arena, .{
-                        .status = .payload_too_large,
-                        .message = "request body exceeds max_body_bytes limit",
-                        .err_type = "invalid_request_error",
-                    }),
-                    error.ExpectationFailed => openai.respondError(req, arena, .{
-                        .status = .expectation_failed,
-                        .message = "unsupported Expect header",
-                        .err_type = "invalid_request_error",
-                    }),
-                    else => openai.respondError(req, arena, .{
-                        .status = .bad_request,
-                        .message = "failed to read request body",
-                        .err_type = "invalid_request_error",
-                    }),
-                }
-                return;
-            };
-            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, body, self.tracker());
+            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
+            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.tracker());
             return;
         }
 
-        // POST /v1/chat/completions (enabled in QS-4; fail closed in QS-1)
+        // POST /v1/chat/completions (delegates to engine when Caps.owns_template; fails closed with 501 otherwise)
         if (std.mem.eql(u8, path, "/v1/chat/completions")) {
             if (method != .POST) {
                 openai.respondError(req, arena, .{
@@ -403,12 +391,17 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            openai.respondError(req, arena, .{
-                .status = .not_implemented,
-                .message = "/v1/chat/completions is not yet enabled in this build",
-                .err_type = "invalid_request_error",
-                .code = "not_implemented",
-            });
+            if (!self.host.ownsTemplate()) {
+                openai.respondError(req, arena, .{
+                    .status = .not_implemented,
+                    .message = "engine does not own a chat template renderer (Caps.owns_template=false); use /v1/completions",
+                    .err_type = "invalid_request_error",
+                    .code = "template_engine_unavailable",
+                });
+                return;
+            }
+            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
+            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.tracker());
             return;
         }
 
@@ -449,6 +442,39 @@ const BodyReadError = error{
     OutOfMemory,
 };
 
+fn readBodyOrRespond(
+    req: *std.http.Server.Request,
+    arena: Allocator,
+    content_length: ?u64,
+    max_body_bytes: usize,
+) ?[]u8 {
+    return readBodyBounded(req, arena, content_length, max_body_bytes) catch |err| {
+        switch (err) {
+            error.PayloadTooLarge => openai.respondError(req, arena, .{
+                .status = .payload_too_large,
+                .message = "request body exceeds max_body_bytes limit",
+                .err_type = "invalid_request_error",
+            }),
+            error.ExpectationFailed => openai.respondError(req, arena, .{
+                .status = .expectation_failed,
+                .message = "unsupported Expect header",
+                .err_type = "invalid_request_error",
+            }),
+            error.OutOfMemory => openai.respondError(req, arena, .{
+                .status = .internal_server_error,
+                .message = "out of memory reading request body",
+                .err_type = "server_error",
+            }),
+            error.ReadFailed => openai.respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "failed to read request body",
+                .err_type = "invalid_request_error",
+            }),
+        }
+        return null;
+    };
+}
+
 fn readBodyBounded(
     req: *std.http.Server.Request,
     arena: Allocator,
@@ -464,8 +490,17 @@ fn readBodyBounded(
 
     var transfer_buf: [8192]u8 = undefined;
     const body_reader = req.readerExpectContinue(&transfer_buf) catch |err| switch (err) {
-        error.HttpExpectationFailed => return error.ExpectationFailed,
-        else => return error.ReadFailed,
+        error.HttpExpectationFailed => {
+            // Clear `expect` so `respondError` -> `req.respond` does not re-trigger
+            // `writeExpectContinue` and swallow the 417 response.
+            req.head.expect = null;
+            req.head.keep_alive = false;
+            return error.ExpectationFailed;
+        },
+        else => {
+            req.head.keep_alive = false;
+            return error.ReadFailed;
+        },
     };
 
     var out: std.ArrayList(u8) = .empty;
@@ -478,6 +513,12 @@ fn readBodyBounded(
             return error.PayloadTooLarge;
         }
         try out.appendSlice(arena, chunk[0..n]);
+    }
+    if (content_length) |cl| {
+        if (out.items.len != cl) {
+            req.head.keep_alive = false;
+            return error.ReadFailed;
+        }
     }
     return out.items;
 }

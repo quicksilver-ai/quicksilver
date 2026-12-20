@@ -385,7 +385,7 @@ test "PG-V1 T4: host latches eager_v2 ON and fake C plugin receives bit 0 throug
         }
         fn devRel(_: *anyopaque) callconv(.c) void {}
     };
-    var c_vt = reg.exportZigVTable(&qs.backend.cuda.vtable, "t4_cuda_on", "0.1.0");
+    var c_vt = reg.exportZigVTable(&qs.backend.cuda.vtable, "0.1.0");
     c_vt.device_init_default = FakeC.devInit;
     c_vt.device_release = FakeC.devRel;
     reg.registerCBridgeForTest(.cuda, &c_vt);
@@ -415,7 +415,7 @@ test "PG-V1 T4: fake C plugin config conflict returns InvalidEnvValue without la
             return reg.QS_BACKEND_INIT_ERR_CONFIG;
         }
     };
-    var c_vt = reg.exportZigVTable(&qs.backend.cuda.vtable, "t4_cuda_conflict", "0.1.0");
+    var c_vt = reg.exportZigVTable(&qs.backend.cuda.vtable, "0.1.0");
     c_vt.device_init_default = ConflictC.devInit;
     reg.registerCBridgeForTest(.cuda, &c_vt);
     defer reg.registerCBridgeForTest(.cuda, null);

@@ -12,6 +12,8 @@
 const std = @import("std");
 const quickdevice_build = @import("quickdevice");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
+const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
+const nax_int8_units = @import("packages/groups/nax_int8/units.zig");
 
 const CoreModulesOpts = struct {
     target: std.Build.ResolvedTarget,
@@ -40,6 +42,7 @@ const CoreModules = struct {
     qsenv: *std.Build.Module,
     quickformats: *std.Build.Module,
     cabi_error: *std.Build.Module,
+    backend_catalog: *std.Build.Module,
     op_contract: *std.Build.Module,
     lifecycle_handle: *std.Build.Module,
     qsyaml: *std.Build.Module,
@@ -80,6 +83,7 @@ const CoreModules = struct {
             self.qsenv,
             self.quickformats,
             self.cabi_error,
+            self.backend_catalog,
             self.op_contract,
             self.lifecycle_handle,
             self.qsyaml,
@@ -128,6 +132,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .optimize = opts.optimize,
     });
     const cabi_error_mod = qdev_dep.module("cabi_error");
+    const backend_catalog_mod = qdev_dep.module("backend_catalog");
     const devmatch_mod = qdev_dep.module("devmatch");
     const qdev_mod = qdev_dep.module("quickdevice");
 
@@ -407,6 +412,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "qsenv", .module = qsenv_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "backend_catalog", .module = backend_catalog_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
             .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
             .{ .name = "devmatch", .module = devmatch_mod },
@@ -464,6 +470,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "qsenv", .module = qsenv_mod },
                 .{ .name = "quickformats", .module = qf_mod },
                 .{ .name = "cabi_error", .module = cabi_error_mod },
+                .{ .name = "backend_catalog", .module = backend_catalog_mod },
                 .{ .name = "op_contract", .module = op_contract_mod },
                 .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
                 .{ .name = "devmatch", .module = devmatch_mod },
@@ -498,6 +505,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .qsenv = qsenv_mod,
         .quickformats = qf_mod,
         .cabi_error = cabi_error_mod,
+        .backend_catalog = backend_catalog_mod,
         .op_contract = op_contract_mod,
         .lifecycle_handle = lifecycle_handle_mod,
         .qsyaml = qsyaml_mod,
@@ -1210,11 +1218,12 @@ pub fn build(b: *std.Build) void {
         },
     });
     const quickserve_exe = b.addExecutable(.{
-        .name = "quickserve",
+        .name = "qsr",
         .root_module = quickserve_exe_mod,
     });
     const install_quickserve = b.addInstallArtifact(quickserve_exe, .{});
-    b.step("quickserve", "Build and install the quickserve OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
+    b.step("qsr", "Build and install the qsr (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
+    b.step("quickserve", "Build and install the qsr (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
     const qdev_mod = core.quickdevice;
 
     // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickformats + quickquant + quickpack + quickstream + quickengine + quickdevice.
@@ -2098,10 +2107,9 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/map_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/rope_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"));
+    inline for (nax_int8_units.KERNEL_UNITS) |unit| {
+        run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/" ++ unit));
+    }
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/drf04_hooks.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/fwht256_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/row_quant_core.qkh.hpp"));
@@ -2118,9 +2126,9 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3b_qsa_tail_commit_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x1_x5_extensions.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x8_x17_extensions.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/nax_bf16_epilogues.qkh.hpp"));
+    inline for (nax_bf16_units.KERNEL_UNITS) |unit| {
+        run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/" ++ unit));
+    }
 
     const kg_fusion_generated_test_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
@@ -2141,6 +2149,23 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const kg_nax_bf16_air_proofs_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_bf16/air_proofs.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+        },
+    });
+    const kg_nax_int8_air_proofs_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_int8/air_proofs.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+        },
+    });
+
     const kg_fusion_zo_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/fusion/test/zero_overhead_check.zig"),
         .target = b.graph.host,
@@ -2148,6 +2173,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
             .{ .name = "quickgroup_common", .module = kg_common_host_mod },
+            .{ .name = "nax_bf16_air_proofs", .module = kg_nax_bf16_air_proofs_mod },
+            .{ .name = "nax_int8_air_proofs", .module = kg_nax_int8_air_proofs_mod },
         },
     });
     const kg_fusion_zo_exe = b.addExecutable(.{
@@ -2168,14 +2195,7 @@ pub fn build(b: *std.Build) void {
     }
     run_kg_fusion_zo.addArg(b.graph.zig_exe);
     run_kg_fusion_zo.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
-    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_identity_metal.metal"));
-    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_scaled_metal.metal"));
-    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_rope_empty_metal.metal"));
-    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_gemm_i8_b256f_bf16_metal.metal"));
-    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_bf16_gemm_nt_bf16_metal.metal"));
-    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_bf16_gemm_q4_g64_bf16_metal.metal"));
-    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_int8_gemm_hint4l_g16_bf16_metal.metal"));
-    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_bf16_gemm_q4_g64_residual_bf16_metal.metal"));
+    run_kg_fusion_zo.addDirectoryArg(gen_dev_dir);
     _ = run_kg_fusion_zo.addOutputFileArg("zero_overhead.ok");
 
     const kg_fusion_cpp_mod = b.createModule(.{
@@ -2448,18 +2468,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
         },
     });
-    kg_nax_int8_mod.addAnonymousImport("nax_int8_matmul_core.qkh.hpp", .{
-        .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"),
-    });
-    kg_nax_int8_mod.addAnonymousImport("nax_int8_k_fold_hooks.qkh.hpp", .{
-        .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"),
-    });
-    kg_nax_int8_mod.addAnonymousImport("nax_int8_hint_loaders.qkh.hpp", .{
-        .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp"),
-    });
-    kg_nax_int8_mod.addAnonymousImport("nax_int8_epilogues.qkh.hpp", .{
-        .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp"),
-    });
+    inline for (nax_int8_units.KERNEL_UNITS) |unit| {
+        kg_nax_int8_mod.addAnonymousImport(unit, .{
+            .root_source_file = b.path("packages/groups/nax_int8/kernels/" ++ unit),
+        });
+    }
     kg_nax_int8_mod.addAnonymousImport("backends.tsv", .{
         .root_source_file = b.path("packages/groups/nax_int8/backends.tsv"),
     });
@@ -2483,15 +2496,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
         },
     });
-    kg_nax_bf16_mod.addAnonymousImport("nax_bf16_matmul_core.qkh.hpp", .{
-        .root_source_file = b.path("packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp"),
-    });
-    kg_nax_bf16_mod.addAnonymousImport("nax_bf16_mlx_affine_loaders.qkh.hpp", .{
-        .root_source_file = b.path("packages/groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp"),
-    });
-    kg_nax_bf16_mod.addAnonymousImport("nax_bf16_epilogues.qkh.hpp", .{
-        .root_source_file = b.path("packages/groups/nax_bf16/kernels/nax_bf16_epilogues.qkh.hpp"),
-    });
+    inline for (nax_bf16_units.KERNEL_UNITS) |unit| {
+        kg_nax_bf16_mod.addAnonymousImport(unit, .{
+            .root_source_file = b.path("packages/groups/nax_bf16/kernels/" ++ unit),
+        });
+    }
     kg_nax_bf16_mod.addAnonymousImport("backends.tsv", .{
         .root_source_file = b.path("packages/groups/nax_bf16/backends.tsv"),
     });
@@ -2960,7 +2969,7 @@ pub fn build(b: *std.Build) void {
         const qd_bin_name = b.fmt("quickdevice{s}", .{target.result.exeFileExt()});
         qdev_cli_step.dependOn(&b.addInstallBinFile(qdev_dep.namedLazyPath("quickdevice-cli"), qd_bin_name).step);
 
-        const qd_lib_name = if (target.result.os.tag == .macos) "libquickdevice.dylib" else "libquickdevice.so";
+        const qd_lib_name = b.fmt("libquickdevice{s}", .{target.result.dynamicLibSuffix()});
         qdev_lib_step.dependOn(&b.addInstallLibFile(qdev_dep.namedLazyPath("quickdevice-shared"), qd_lib_name).step);
         qdev_lib_step.dependOn(&b.addInstallFile(qdev_dep.namedLazyPath("quickdevice-header"), "include/quickdevice.h").step);
 
@@ -2977,40 +2986,8 @@ pub fn build(b: *std.Build) void {
     }
 
     // Modular Dynamic GPU Backend Extensions (`zig build backends` or `zig build quick<metal|cuda|rdna4|hip>`).
-    // Each builds a standalone shared library (`libquick<name>.{dylib,so}`) installed by `qpk`
-    // into `.quickpack/backends/` and dynamically discovered via `QUICKSILVER_BACKEND_PATH`.
+    // Single-owner table: `quickdevice_build.backend_catalog.ENTRIES` (#787).
     const backends_step = b.step("backends", "Build all 4 modular GPU backend extensions (quickmetal, quickcuda, quickrdna4, quickhip)");
-    const backend_specs = [_]struct {
-        cli: []const u8,
-        lib_name: []const u8,
-        src: []const u8,
-        desc: []const u8,
-    }{
-        .{
-            .cli = "quickmetal",
-            .lib_name = "quickmetal",
-            .src = "packages/backends/quickmetal/src/plugin.zig",
-            .desc = "Build the standalone Apple Metal + NAX backend extension (libquickmetal)",
-        },
-        .{
-            .cli = "quickcuda",
-            .lib_name = "quickcuda",
-            .src = "packages/backends/quickcuda/src/plugin.zig",
-            .desc = "Build the standalone NVIDIA CUDA backend extension (libquickcuda)",
-        },
-        .{
-            .cli = "quickrdna4",
-            .lib_name = "quickrdna4",
-            .src = "packages/backends/quickrdna4/src/plugin.zig",
-            .desc = "Build the standalone Direct AMD RDNA 4 (GFX12) HSA-AQL backend extension (libquickrdna4)",
-        },
-        .{
-            .cli = "quickhip",
-            .lib_name = "quickhip",
-            .src = "packages/backends/quickhip/src/plugin.zig",
-            .desc = "Build the standalone AMD ROCm/HIP backend extension (libquickhip)",
-        },
-    };
     // Option E Rule 3 (#494 / #740): backend plugin shared libraries import a dedicated core
     // module instance with `is_plugin = true`, so any process-env load hits `@compileError`.
     const core_plugin = quicksilverModules(b, .{
@@ -3025,9 +3002,9 @@ pub fn build(b: *std.Build) void {
     var quickmetal_lib: ?*std.Build.Step.Compile = null;
     var quickcuda_lib: ?*std.Build.Step.Compile = null;
     var quickhip_lib: ?*std.Build.Step.Compile = null;
-    for (backend_specs) |spec| {
+    for (quickdevice_build.backend_catalog.ENTRIES) |spec| {
         const bmod = b.createModule(.{
-            .root_source_file = b.path(spec.src),
+            .root_source_file = b.path(spec.plugin_src),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -3039,15 +3016,15 @@ pub fn build(b: *std.Build) void {
             .root_module = bmod,
         });
         const binstall = b.addInstallArtifact(blib, .{});
-        const bstep = b.step(spec.cli, spec.desc);
+        const bstep = b.step(spec.lib_name, spec.desc);
         bstep.dependOn(&binstall.step);
         backends_step.dependOn(&binstall.step);
-        if (std.mem.eql(u8, spec.cli, "quickmetal")) {
+        if (spec.kind == .metal) {
             quickmetal_install_step = &binstall.step;
             quickmetal_lib = blib;
-        } else if (std.mem.eql(u8, spec.cli, "quickcuda")) {
+        } else if (spec.kind == .cuda) {
             quickcuda_lib = blib;
-        } else if (std.mem.eql(u8, spec.cli, "quickhip")) {
+        } else if (spec.kind == .hip) {
             quickhip_lib = blib;
         }
     }
