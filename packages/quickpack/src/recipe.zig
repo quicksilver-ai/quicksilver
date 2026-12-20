@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const quickdevice = @import("quickdevice");
+const backend_catalog = @import("backend_catalog");
 const devmatch = quickdevice.devmatch;
 const qsyaml = @import("qsyaml");
 const declaration = @import("declaration.zig");
@@ -55,6 +56,7 @@ pub fn probeToMatchProfile(probe: HostProbe) devmatch.MatchProfile {
         .runtime_abi = probe.runtime_abi orelse "",
         .driver_version = probe.driver_version orelse "",
         .features = probe.features,
+        .features_origins = probe.features_origins,
         .tags = probe.tags,
     };
 }
@@ -96,23 +98,6 @@ fn endpointMatchesOne(pattern: []const u8, candidate: []const u8) bool {
     return false;
 }
 
-fn hostDefaultArch() ?[]const u8 {
-    return switch (builtin.cpu.arch) {
-        .aarch64 => "arm64",
-        .x86_64 => "x86_64",
-        else => null,
-    };
-}
-
-fn hostDefaultOs() ?[]const u8 {
-    return switch (builtin.os.tag) {
-        .macos => "macos",
-        .linux => "linux",
-        .windows => "windows",
-        else => null,
-    };
-}
-
 pub const ProfileOverrides = std.StringArrayHashMapUnmanaged([]u8);
 pub const profile_schema_version: u32 = 1;
 
@@ -141,6 +126,7 @@ pub const HostProbe = struct {
     gpu_cores: ?u64 = null,
     unified_memory: ?bool = null,
     features: []const []const u8 = &.{},
+    features_origins: []const quickdevice.Origin = &.{},
     tags: []const []const u8 = &.{},
 };
 
@@ -168,6 +154,7 @@ pub const OwnedHostProbe = struct {
     gpu_cores: ?u64 = null,
     unified_memory: ?bool = null,
     features: std.ArrayListUnmanaged([]const u8) = .empty,
+    features_origins: std.ArrayListUnmanaged(quickdevice.Origin) = .empty,
     tags: std.ArrayListUnmanaged([]const u8) = .empty,
     profile_path: ?[]u8 = null,
 
@@ -194,6 +181,7 @@ pub const OwnedHostProbe = struct {
         if (self.gpu_family) |gf| a.free(gf);
         for (self.features.items) |f| a.free(f);
         self.features.deinit(a);
+        self.features_origins.deinit(a);
         for (self.tags.items) |t| a.free(t);
         self.tags.deinit(a);
         if (self.profile_path) |pp| a.free(pp);
@@ -225,6 +213,7 @@ pub const OwnedHostProbe = struct {
             .gpu_cores = self.gpu_cores,
             .unified_memory = self.unified_memory,
             .features = self.features.items,
+            .features_origins = self.features_origins.items,
             .tags = self.tags.items,
         };
     }
@@ -249,19 +238,129 @@ fn observe(a: Allocator, slot: *?[]u8, raw: []const u8) !void {
     } else slot.* = try a.dupe(u8, value);
 }
 
-/// Projects a parsed `quickdevice.DeviceProfile` onto `qpk`'s `OwnedHostProbe` and applies
-/// `qpk`'s run-time rules (reserved keys via `declaration`, `QUICKSILVER_ENDPOINT`, active
-/// endpoint selection and compatibility, and treating literal `unknown` / zero counts as absent).
+fn appendCatalogBackends(allocator: Allocator, list: *std.ArrayListUnmanaged([]const u8)) Allocator.Error!void {
+    for (backend_catalog.ENTRIES) |entry| {
+        if (!strSliceContains(list.items, entry.shorthand)) {
+            try list.append(allocator, entry.shorthand);
+        }
+    }
+    if (!strSliceContains(list.items, "cpu")) {
+        try list.append(allocator, "cpu");
+    }
+}
+
+fn strSliceContains(haystack: []const []const u8, needle: []const u8) bool {
+    for (haystack) |item| {
+        if (std.ascii.eqlIgnoreCase(item, needle)) return true;
+    }
+    return false;
+}
+
+pub const CPU_FALLBACK_NOTICE = "no usable GPU backend; using cpu";
+
+fn appendCanonicalBackendUnique(
+    allocator: Allocator,
+    list: *std.ArrayListUnmanaged([]const u8),
+    token: []const u8,
+) Allocator.Error!void {
+    if (quickdevice.canonicalBackendName(token)) |canon| {
+        if (!strSliceContains(list.items, canon)) {
+            try list.append(allocator, canon);
+        }
+    }
+}
+
+/// Derives the `provided` backend list from a package manifest (#826):
+///   named backend keys in `entrypoints:` (catalog shorthands + `"cpu"`)
+///   ∪ top-level `endpoints:`
+///   ∪ backend kinds of `backends:` deps (via `backend_catalog.byLibStem` and dep `endpoints:`).
+/// `default:` and OS/arch keys (`macos-arm64`, `linux-x86_64`, ...) contribute nothing on their
+/// own — they name platform builds, not backends.
+///
+/// When that union is non-empty, returns ONLY that exact union (never widened to the catalog,
+/// and `"cpu"` is included only when explicitly named). When the union is empty (or no manifest
+/// is present), the package is backend-agnostic and resolves with no package constraint
+/// (`backend_catalog.ENTRIES` + `"cpu"`).
+pub fn manifestProvidedBackendsAlloc(
+    allocator: Allocator,
+    m_opt: ?*const manifest.Manifest,
+) Allocator.Error![]const []const u8 {
+    var list: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer list.deinit(allocator);
+
+    const m = m_opt orelse {
+        try appendCatalogBackends(allocator, &list);
+        return list.toOwnedSlice(allocator);
+    };
+
+    var ep_it = m.entrypoints.iterator();
+    while (ep_it.next()) |kv| {
+        try appendCanonicalBackendUnique(allocator, &list, kv.key_ptr.*);
+    }
+
+    for (m.endpoints.items) |ep| {
+        try appendCanonicalBackendUnique(allocator, &list, ep);
+    }
+
+    for (m.deps.items) |dep| {
+        if (dep.kind != .backend) continue;
+        if (backend_catalog.byLibStem(dep.name)) |entry| {
+            try appendCanonicalBackendUnique(allocator, &list, entry.shorthand);
+        } else {
+            try appendCanonicalBackendUnique(allocator, &list, dep.name);
+        }
+        for (dep.endpoints.items) |ep| {
+            try appendCanonicalBackendUnique(allocator, &list, ep);
+        }
+    }
+
+    if (list.items.len == 0) {
+        try appendCatalogBackends(allocator, &list);
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn appendFeatureWithOriginUnique(
+    a: Allocator,
+    features: *std.ArrayListUnmanaged([]const u8),
+    origins: *std.ArrayListUnmanaged(quickdevice.Origin),
+    item: []const u8,
+    origin: quickdevice.Origin,
+) Allocator.Error!void {
+    const trimmed = std.mem.trim(u8, item, " \t\r\n");
+    if (trimmed.len == 0) return;
+    for (features.items) |existing| {
+        if (std.ascii.eqlIgnoreCase(existing, trimmed)) return;
+    }
+    const d = try a.dupe(u8, trimmed);
+    errdefer a.free(d);
+    try features.append(a, d);
+    errdefer _ = features.pop();
+    try origins.append(a, origin);
+}
+
+/// Projects a `quickdevice.DeviceResolution` onto `qpk`'s `OwnedHostProbe` (preserving
+/// per-feature provenance origins for attested-feature matching, #826).
+pub fn probeFromResolution(
+    allocator: Allocator,
+    res: *const quickdevice.DeviceResolution,
+    source_path_opt: ?[]const u8,
+) !OwnedHostProbe {
+    return ownedHostProbeFromDeviceProfile(allocator, &res.profile, source_path_opt, res.backend);
+}
+
+/// Projects a resolved `quickdevice.DeviceProfile` and backend choice onto `qpk`'s
+/// `OwnedHostProbe`, preserving per-feature origins for attested-feature matching (#826)
+/// and checking reserved keys via `declaration` (#695).
 fn ownedHostProbeFromDeviceProfile(
     allocator: Allocator,
     dp: *const devmatch.DeviceProfile,
     source_path_opt: ?[]const u8,
-    fallback_endpoint: []const u8,
-    allow_endpoint_override: bool,
+    resolved_endpoint: []const u8,
 ) !OwnedHostProbe {
     var next: OwnedHostProbe = .{
         .schema_version = dp.schema_version,
-        .endpoint = try allocator.dupe(u8, if (allow_endpoint_override) "default" else fallback_endpoint),
+        .endpoint = try allocator.dupe(u8, resolved_endpoint),
     };
     errdefer next.deinit(allocator);
 
@@ -285,20 +384,19 @@ fn ownedHostProbeFromDeviceProfile(
     if (dp.provenance.unified_memory != .missing) next.unified_memory = dp.unified_memory;
 
     for (dp.endpoints) |ep| try appendConstUnique(allocator, &next.endpoints, ep);
-    for (dp.features) |f| try appendConstUnique(allocator, &next.features, f);
+    for (dp.features, 0..) |f, fi| {
+        const orig: quickdevice.Origin = if (fi < dp.features_origins.items.len) dp.features_origins.items[fi] else .declared;
+        try appendFeatureWithOriginUnique(allocator, &next.features, &next.features_origins, f, orig);
+    }
     for (dp.tags) |t| try appendConstUnique(allocator, &next.tags, t);
-
-    var preferred: ?[]u8 = null;
-    defer if (preferred) |ep| allocator.free(ep);
 
     for (dp.overrides) |kv| {
         if (!declaration.isEndpointVar(kv.key)) {
             try declaration.checkNotReservedKey(kv.key, "device profile", source_path_opt);
-        }
-        // D4a: a profile's `overrides: QUICKSILVER_ENDPOINT` stays a profile
-        // preference and is never copied into any child environment.
-        if (declaration.isEndpointVar(kv.key)) {
-            try observe(allocator, &preferred, kv.value);
+        } else {
+            // D4a: a profile's `overrides: QUICKSILVER_ENDPOINT` stays a profile
+            // preference (consumed by quickdevice.resolveDevice) and is never copied
+            // into any child environment.
             continue;
         }
         try AppliedRecipes.putOverwrite(allocator, &next.overrides, kv.key, kv.value);
@@ -307,30 +405,12 @@ fn ownedHostProbeFromDeviceProfile(
     if (next.device == null) {
         if (next.device_id orelse next.chip) |id| try setOptDup(allocator, &next.device, id);
     }
-    if (preferred) |ep| {
-        if (!manifest.isSafeEndpointName(ep) or !devmatch.isKnown(ep)) return error.InvalidEndpoint;
-        if (next.endpoints.items.len == 0) try appendConstUnique(allocator, &next.endpoints, ep);
-    }
-    if (allow_endpoint_override and next.endpoints.items.len != 0) {
-        const selected = try allocator.dupe(u8, preferred orelse next.endpoints.items[0]);
-        allocator.free(next.endpoint);
-        next.endpoint = selected;
-    }
-    var supported = next.endpoints.items.len == 0;
-    for (next.endpoints.items) |ep| {
-        if (endpointMatchesOne(ep, next.endpoint)) supported = true;
-    }
-    if (!supported) return error.IncompatibleDeviceEndpoint;
-    if (preferred) |requested| {
-        for (next.endpoints.items) |ep| {
-            if (endpointMatchesOne(ep, requested)) break;
-        } else return error.ConflictingDeviceProfile;
-    }
     return next;
 }
 
 /// Parses a complete `quickdevice.yaml` capability profile through the single
-/// `quickdevice` reader (`devmatch.yaml.parseCompleteProfile`, #620 S1).
+/// `quickdevice` reader (`devmatch.yaml.parseCompleteProfile`, #620 S1) and resolves
+/// its active endpoint through the single `devmatch.resolveBackend` decider (#826).
 pub fn parseDeviceProfileYaml(
     allocator: Allocator,
     text: []const u8,
@@ -340,15 +420,13 @@ pub fn parseDeviceProfileYaml(
     return parseDeviceProfileYamlAt(allocator, text, null, out, allow_endpoint_override);
 }
 
-pub fn parseDeviceProfileYamlAt(
+fn parseCompleteProfileFileDiag(
     allocator: Allocator,
     text: []const u8,
     source_path_opt: ?[]const u8,
-    out: *OwnedHostProbe,
-    allow_endpoint_override: bool,
-) !void {
+) !quickdevice.DeviceProfile {
     var diag: devmatch.yaml.ProfileDiagnostic = .{};
-    var dp = devmatch.yaml.parseCompleteProfile(allocator, text, &diag) catch |err| {
+    return devmatch.yaml.parseCompleteProfile(allocator, text, &diag) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (diag.hasMessage()) {
             std.debug.print("qpk: invalid device profile '{s}' (key '{s}'): {s}\n", .{
@@ -364,14 +442,40 @@ pub fn parseDeviceProfileYamlAt(
         }
         return error.InvalidDeviceProfile;
     };
+}
+
+pub fn parseDeviceProfileYamlAt(
+    allocator: Allocator,
+    text: []const u8,
+    source_path_opt: ?[]const u8,
+    out: *OwnedHostProbe,
+    allow_endpoint_override: bool,
+) !void {
+    var dp = try parseCompleteProfileFileDiag(allocator, text, source_path_opt);
     defer dp.deinit(allocator);
 
+    const explicit_ep: ?[]const u8 = if (!allow_endpoint_override and out.endpoint.len > 0 and !std.ascii.eqlIgnoreCase(out.endpoint, "default"))
+        out.endpoint
+    else
+        null;
+    const provided = try manifestProvidedBackendsAlloc(allocator, null);
+    defer allocator.free(provided);
+    const pure = try devmatch.resolveBackend(
+        allocator,
+        .{},
+        null,
+        &dp,
+        .{
+            .explicit_endpoint = explicit_ep,
+            .provided = provided,
+        },
+        null,
+    );
     const next = try ownedHostProbeFromDeviceProfile(
         allocator,
         &dp,
         source_path_opt,
-        out.endpoint,
-        allow_endpoint_override,
+        pure.backend,
     );
     out.deinit(allocator);
     out.* = next;
@@ -383,8 +487,8 @@ pub fn loadDeviceProfileFile(
     file_path: []const u8,
     out: *OwnedHostProbe,
     allow_endpoint_override: bool,
+    provided_opt: ?[]const []const u8,
 ) !void {
-    _ = io;
     const text = fsopen.readAlloc(allocator, fsopen.CWD, file_path, .{
         .source = .typed,
         .max_bytes = devmatch.yaml.COMPLETE_PROFILE_MAX_BYTES,
@@ -393,7 +497,49 @@ pub fn loadDeviceProfileFile(
         else => return err,
     };
     defer allocator.free(text);
-    try parseDeviceProfileYamlAt(allocator, text, file_path, out, allow_endpoint_override);
+    var dp = try parseCompleteProfileFileDiag(allocator, text, file_path);
+    defer dp.deinit(allocator);
+
+    var owned_provided: ?[]const []const u8 = null;
+    defer if (owned_provided) |p| allocator.free(p);
+    const provided: []const []const u8 = provided_opt orelse blk_p: {
+        owned_provided = try manifestProvidedBackendsAlloc(allocator, null);
+        break :blk_p owned_provided.?;
+    };
+
+    const explicit_ep: ?[]const u8 = if (!allow_endpoint_override and out.endpoint.len > 0 and !std.ascii.eqlIgnoreCase(out.endpoint, "default"))
+        out.endpoint
+    else
+        null;
+    var choice: quickdevice.BackendChoicePrompt = .{};
+    defer choice.deinit(allocator);
+    var res = quickdevice.resolveDevice(allocator, io, .{
+        .explicit_endpoint = explicit_ep,
+        .declared_profile = &dp,
+        .project_dir = null,
+        .provided = provided,
+        .probe_options = .{
+            .query_metal = (builtin.os.tag == .macos),
+            .load_overlays = false,
+        },
+    }, &choice) catch |err| switch (err) {
+        error.BackendChoiceNeeded, error.UnsupportedEndpoint, error.InvalidEndpoint, error.NoUsableBackend, error.UnknownDeviceId => {
+            if (choice.formatRefusal(allocator)) |msg| {
+                defer allocator.free(msg);
+                std.debug.print("qpk: {s}\n", .{msg});
+            } else |_| {}
+            return err;
+        },
+        else => return err,
+    };
+    defer res.deinit(allocator);
+    if (res.rule == .cpu_fallback) {
+        std.debug.print("qpk: {s}\n", .{CPU_FALLBACK_NOTICE});
+    }
+
+    const next = try ownedHostProbeFromDeviceProfile(allocator, &res.profile, file_path, res.backend);
+    out.deinit(allocator);
+    out.* = next;
     try setOptDup(allocator, &out.profile_path, file_path);
 }
 
@@ -402,28 +548,62 @@ pub fn resolveDeclarationWithIoAlloc(
     io_opt: ?std.Io,
     decl: *const declaration.Declaration,
 ) !OwnedHostProbe {
-    const ep = try allocator.dupe(u8, decl.activeEndpoint());
-    var out: OwnedHostProbe = .{ .endpoint = ep };
-    errdefer out.deinit(allocator);
+    return resolveDeclarationWithEnvAlloc(allocator, io_opt, decl, null, null);
+}
 
-    if (hostDefaultArch()) |da| out.arch = try allocator.dupe(u8, da);
-    if (hostDefaultOs()) |do| out.os = try allocator.dupe(u8, do);
+pub fn resolveDeclarationWithEnvAlloc(
+    allocator: Allocator,
+    io_opt: ?std.Io,
+    decl: *const declaration.Declaration,
+    home_dir: ?[]const u8,
+    m_opt: ?*const manifest.Manifest,
+) !OwnedHostProbe {
+    const provided = try manifestProvidedBackendsAlloc(allocator, m_opt);
+    defer allocator.free(provided);
 
     const allow_ep_override = decl.endpoint == null;
-    switch (decl.device) {
-        .none => {},
-        .id => |id| {
-            try observe(allocator, &out.device, id);
-            try observe(allocator, &out.device_id, id);
-        },
-        .file => |path| {
-            // Only an explicitly named profile file is read: `qpk` never auto-loads a
-            // project-local `./quickdevice.yaml` or `~/.quickdevice/device.yaml` on its own.
-            try loadDeviceProfileFile(allocator, io_opt orelse return error.DeviceProfileNotFound, path, &out, allow_ep_override);
-        },
+    if (decl.device == .file) {
+        var out: OwnedHostProbe = .{
+            .endpoint = try allocator.dupe(u8, decl.endpoint orelse "default"),
+        };
+        errdefer out.deinit(allocator);
+        // Only an explicitly named profile file is read: `qpk` never auto-loads a
+        // project-local `./quickdevice.yaml` or `~/.quickdevice/device.yaml` on its own.
+        try loadDeviceProfileFile(allocator, io_opt orelse return error.DeviceProfileNotFound, decl.device.file, &out, allow_ep_override, provided);
+        return out;
     }
 
-    return out;
+    var choice: quickdevice.BackendChoicePrompt = .{};
+    defer choice.deinit(allocator);
+    const catalog_id: ?[]const u8 = if (decl.device == .id) decl.device.id else null;
+    var res = quickdevice.resolveDevice(allocator, io_opt, .{
+        .explicit_endpoint = decl.endpoint,
+        .declared_profile = null,
+        .declared_device_id = catalog_id,
+        .project_dir = if (catalog_id == null) "." else null,
+        .home_dir = home_dir,
+        .provided = provided,
+        .warn_malformed_choice = true,
+        .probe_options = .{
+            .query_metal = (builtin.os.tag == .macos),
+            .load_overlays = false,
+        },
+    }, &choice) catch |err| switch (err) {
+        error.BackendChoiceNeeded, error.UnsupportedEndpoint, error.InvalidEndpoint, error.NoUsableBackend, error.UnknownDeviceId => {
+            if (choice.formatRefusal(allocator)) |msg| {
+                defer allocator.free(msg);
+                std.debug.print("qpk: {s}\n", .{msg});
+            } else |_| {}
+            return err;
+        },
+        else => return err,
+    };
+    defer res.deinit(allocator);
+    if (res.rule == .cpu_fallback) {
+        std.debug.print("qpk: {s}\n", .{CPU_FALLBACK_NOTICE});
+    }
+
+    return ownedHostProbeFromDeviceProfile(allocator, &res.profile, null, res.backend);
 }
 
 pub const TargetEnv = declaration.EnvInput;
@@ -444,6 +624,17 @@ pub fn detectHostProbeWithIoAlloc(
     explicit_device: ?[]const u8,
     target_env: TargetEnv,
 ) !OwnedHostProbe {
+    return detectHostProbeWithManifestAlloc(allocator, io_opt, explicit_endpoint, explicit_device, target_env, null);
+}
+
+pub fn detectHostProbeWithManifestAlloc(
+    allocator: Allocator,
+    io_opt: ?std.Io,
+    explicit_endpoint: ?[]const u8,
+    explicit_device: ?[]const u8,
+    target_env: TargetEnv,
+    m_opt: ?*const manifest.Manifest,
+) !OwnedHostProbe {
     const cwd_opt = if (io_opt) |io| try std.process.currentPathAlloc(io, allocator) else null;
     defer if (cwd_opt) |c| allocator.free(c);
     var decl = try declaration.classify(allocator, .{
@@ -451,7 +642,7 @@ pub fn detectHostProbeWithIoAlloc(
         .device = explicit_device,
     }, target_env, cwd_opt orelse "");
     defer decl.deinit(allocator);
-    return resolveDeclarationWithIoAlloc(allocator, io_opt, &decl);
+    return resolveDeclarationWithEnvAlloc(allocator, io_opt, &decl, target_env.home, m_opt);
 }
 
 pub const TargetSpec = devmatch.Target;
@@ -1262,7 +1453,7 @@ test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfil
             var dp = try devmatch.yaml.parseCompleteProfile(a, yaml_text, &diag);
             defer dp.deinit(a);
             const mp = devmatch.MatchProfile.fromDeviceProfile(&dp);
-            var hp = try ownedHostProbeFromDeviceProfile(a, &dp, null, "default", true);
+            var hp = try ownedHostProbeFromDeviceProfile(a, &dp, null, "default");
             defer hp.deinit(a);
 
             inline for (std.enums.values(ScalarField)) |f| {
@@ -1374,7 +1565,7 @@ test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfil
         .os_version = "unknown",
     };
     const raw_mp = devmatch.MatchProfile.fromDeviceProfile(&raw_unknown);
-    var raw_hp = try ownedHostProbeFromDeviceProfile(alloc, &raw_unknown, null, "default", true);
+    var raw_hp = try ownedHostProbeFromDeviceProfile(alloc, &raw_unknown, null, "default");
     defer raw_hp.deinit(alloc);
     try std.testing.expect(!devmatch.isKnown(raw_mp.device_id));
     try std.testing.expect(!devmatch.isKnown(raw_mp.chip));

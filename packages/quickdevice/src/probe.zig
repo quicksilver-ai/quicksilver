@@ -19,6 +19,7 @@ const capability = @import("capability");
 const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
 const devmatch = @import("devmatch.zig");
+const backend_catalog = @import("backend_catalog");
 
 const Allocator = std.mem.Allocator;
 const DeviceProfile = prof.DeviceProfile;
@@ -137,6 +138,13 @@ const FEAT_NVIDIA_HOPPER = [_][]const u8{
 };
 const FEAT_NVIDIA_ADA = [_][]const u8{
     "fp8",
+    "bf16",
+    "fp16",
+    "int8",
+    "tensor_cores",
+    "flash_attn",
+};
+const FEAT_NVIDIA_AMPERE = [_][]const u8{
     "bf16",
     "fp16",
     "int8",
@@ -574,7 +582,107 @@ pub const CATALOG = [_]CatalogEntry{
         .endpoints = &EP_NVIDIA_CUDA,
         .features = &FEAT_NVIDIA_ADA,
     },
+    .{
+        .match_substring = "RTX 3090",
+        .device_id = "nvidia-rtx-3090",
+        .chip = "NVIDIA GeForce RTX 3090",
+        .vendor = .nvidia,
+        .gpu_family = "sm86",
+        .pci_vendor = 0x10de,
+        .pci_device = 0x2204,
+        .default_gpu_cores = 82,
+        .default_vram_gb = 24,
+        .unified_memory = false,
+        .memory_bandwidth_gbs = 936,
+        .shared_mem_kb = 100,
+        .max_threads_per_group = 1024,
+        .endpoints = &EP_NVIDIA_CUDA,
+        .features = &FEAT_NVIDIA_AMPERE,
+    },
 };
+
+comptime {
+    // Every feature referenced by a hardware CATALOG entry must exist in `profile.FEATURE_CATALOG`
+    // so attested vs non-attested gating has a single source of truth (#826).
+    for (CATALOG) |entry| {
+        for (entry.features) |feat| {
+            if (prof.lookupFeatureSpec(feat) == null) {
+                @compileError("CATALOG feature '" ++ feat ++ "' missing from profile.FEATURE_CATALOG");
+            }
+        }
+    }
+}
+
+/// Looks up a built-in hardware catalog entry by exact `device_id` (case-insensitive, F7 #826).
+pub fn findCatalogEntryById(id: []const u8) ?*const CatalogEntry {
+    const trimmed = std.mem.trim(u8, id, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    for (&CATALOG) |*entry| {
+        if (std.ascii.eqlIgnoreCase(entry.device_id, trimmed)) return entry;
+    }
+    return null;
+}
+
+/// Formats the comma-separated list of all built-in catalog `device_id` values for F7 diagnostics.
+pub fn formatCatalogIds(allocator: Allocator) Allocator.Error![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    for (CATALOG, 0..) |entry, i| {
+        if (i > 0) try buf.appendSlice(allocator, ", ");
+        try buf.appendSlice(allocator, entry.device_id);
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Materializes a built-in `CatalogEntry` into a declared `DeviceProfile` (F7, #826).
+/// Every field and feature carries `.declared` provenance/origin so attested features
+/// (`metal4`, `nax_*`) never pretend to be live hardware observations unless the live probe
+/// on matching vendor/OS also attested them.
+pub fn catalogEntryToProfile(allocator: Allocator, entry: *const CatalogEntry) Allocator.Error!DeviceProfile {
+    var dp: DeviceProfile = .{
+        .schema_version = prof.CURRENT_SCHEMA_VERSION,
+        .source = .declared,
+        .vendor = entry.vendor,
+        .gpu_cores = entry.default_gpu_cores,
+        .vram_gb = entry.default_vram_gb,
+        .unified_memory = entry.unified_memory,
+        .memory_bandwidth_gbs = entry.memory_bandwidth_gbs,
+        .shared_mem_kb = entry.shared_mem_kb,
+        .max_threads_per_group = entry.max_threads_per_group,
+    };
+    errdefer dp.deinit(allocator);
+
+    dp.device_id = try prof.dupStr(allocator, entry.device_id);
+    dp.chip = try prof.dupStr(allocator, entry.chip);
+    dp.gpu_family = try prof.dupStr(allocator, entry.gpu_family);
+    dp.provenance.device_id = .declared;
+    dp.provenance.chip = .declared;
+    dp.provenance.vendor = .declared;
+    dp.provenance.gpu_family = .declared;
+    if (entry.default_gpu_cores > 0) dp.provenance.gpu_cores = .declared;
+    if (entry.default_vram_gb > 0) dp.provenance.vram_gb = .declared;
+    dp.provenance.unified_memory = .declared;
+    if (entry.memory_bandwidth_gbs > 0) dp.provenance.memory_bandwidth_gbs = .declared;
+    if (entry.shared_mem_kb > 0) dp.provenance.shared_mem_kb = .declared;
+    if (entry.max_threads_per_group > 0) dp.provenance.max_threads_per_group = .declared;
+
+    if (entry.vendor == .apple) {
+        dp.os = .macos;
+        dp.arch = .arm64;
+        dp.provenance.os = .declared;
+        dp.provenance.arch = .declared;
+    }
+
+    dp.endpoints = try prof.cloneStrList(allocator, entry.endpoints);
+    try dp.endpoints_origins.ensureTotalCapacity(allocator, dp.endpoints.len);
+    for (0..dp.endpoints.len) |_| dp.endpoints_origins.appendAssumeCapacity(.declared);
+
+    dp.features = try prof.cloneStrList(allocator, entry.features);
+    try dp.features_origins.ensureTotalCapacity(allocator, dp.features.len);
+    for (0..dp.features.len) |_| dp.features_origins.appendAssumeCapacity(.declared);
+
+    return dp;
+}
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0 or needle.len > haystack.len) return false;
@@ -626,12 +734,12 @@ pub fn applyCatalogEntry(allocator: Allocator, profile: *DeviceProfile, entry: *
             try profile.setField(allocator, f, @field(entry, @tagName(f)), .catalog);
         }
     }
-    // Configurable capacities and NAX eligibility require observations or declarations.
+    // Configurable capacities and attested hardware features require live probe observations (#826).
     for (entry.endpoints) |ep| {
-        if (!std.mem.eql(u8, ep, "metal4")) try profile.addEndpoint(allocator, ep);
+        if (!prof.isAttestedFeature(ep)) try profile.addEndpoint(allocator, ep);
     }
     for (entry.features) |feat| {
-        if (std.mem.startsWith(u8, feat, "nax_") or std.mem.eql(u8, feat, "metal4")) continue;
+        if (prof.isAttestedFeature(feat)) continue;
         try profile.addFeature(allocator, feat);
     }
 }
@@ -923,30 +1031,51 @@ pub fn readSysfsAttr(allocator: Allocator, path: []const u8) ![]u8 {
     return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 64 * 1024 });
 }
 
-fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
-    if (builtin.os.tag != .linux) return;
+fn probeLinux(allocator: Allocator) !HostProbe {
+    if (builtin.os.tag != .linux) return .{};
 
-    if (fsopen.readAlloc(allocator, fsopen.CWD, "/proc/cpuinfo", .{ .source = .typed, .max_bytes = 2 * 1024 * 1024 })) |cpu_txt| {
-        defer allocator.free(cpu_txt);
-        const parsed = parseProcCpuinfo(cpu_txt);
-        if (parsed.cpu_cores > 0) try profile.setField(allocator, .cpu_cores, parsed.cpu_cores, .host);
-        if (!prof.isUnsetString(parsed.model_name)) {
-            try profile.setField(allocator, .chip, parsed.model_name, .host);
-        }
+    const cpu_txt = fsopen.readAlloc(allocator, fsopen.CWD, "/proc/cpuinfo", .{ .source = .typed, .max_bytes = 2 * 1024 * 1024 }) catch null;
+    defer if (cpu_txt) |t| allocator.free(t);
+    const cpu_info = if (cpu_txt) |t| parseProcCpuinfo(t) else CpuInfoParsed{};
+
+    const osrel = fsopen.readAlloc(allocator, fsopen.CWD, "/proc/sys/kernel/osrelease", .{ .source = .typed, .max_bytes = 4096 }) catch null;
+    defer if (osrel) |t| allocator.free(t);
+    const os_ver = if (osrel) |t| std.mem.trim(u8, t, " \t\r\n") else "";
+
+    const nv_ver = fsopen.readAlloc(allocator, fsopen.CWD, "/proc/driver/nvidia/version", .{ .source = .typed, .max_bytes = 4096 }) catch null;
+    defer if (nv_ver) |t| allocator.free(t);
+    const nv_drv = if (nv_ver) |t| std.mem.trim(u8, std.mem.sliceTo(t, '\n'), " \t\r") else "";
+
+    // Collect all KFD nodes once so every AMD DRM card can match by `drm_render_minor`.
+    var kfd_nodes: std.ArrayListUnmanaged(KfdNodeCandidate) = .empty;
+    defer kfd_nodes.deinit(allocator);
+    if (fsopen.openDir(allocator, fsopen.CWD, "/sys/class/kfd/kfd/topology/nodes", .{ .source = .typed, .max_bytes = 0 })) |kfd_val| {
+        var kfd_dir = kfd_val;
+        defer kfd_dir.close();
+        if (fsopen.iterate(allocator, kfd_dir.fd)) |it_val| {
+            var kfd_it = it_val;
+            defer kfd_it.deinit();
+            while (kfd_it.next() catch null) |ent| {
+                const index = std.fmt.parseInt(u32, ent.name, 10) catch continue;
+                const ppath = try std.fmt.allocPrint(allocator, "/sys/class/kfd/kfd/topology/nodes/{s}/properties", .{ent.name});
+                defer allocator.free(ppath);
+                const ptxt = readSysfsAttr(allocator, ppath) catch continue;
+                defer allocator.free(ptxt);
+                const kfd = parseKfdProperties(ptxt);
+                if (kfd.gfx_target_version == 0) continue;
+                try kfd_nodes.append(allocator, .{ .node_index = index, .props = kfd });
+            }
+        } else |_| {}
     } else |_| {}
 
-    if (fsopen.readAlloc(allocator, fsopen.CWD, "/proc/sys/kernel/osrelease", .{ .source = .typed, .max_bytes = 4096 })) |osrel| {
-        defer allocator.free(osrel);
-        const clean = std.mem.trim(u8, osrel, " \t\r\n");
-        if (!prof.isUnsetString(clean)) try profile.setField(allocator, .os_version, clean, .host);
-    } else |_| {}
-
-    var card_index: u32 = std.math.maxInt(u32);
-    var pci_vendor: u16 = 0;
-    var pci_device: u16 = 0;
-    var drm_vram_gb: u32 = 0;
-
-    // 1. Scan `/sys/class/drm/card*` for discrete/integrated GPUs.
+    // Enumerate all `/sys/class/drm/card[0-9]+` GPUs.
+    var cards: std.ArrayListUnmanaged(LinuxDrmCard) = .empty;
+    var slot_allocs: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (slot_allocs.items) |s| allocator.free(s);
+        slot_allocs.deinit(allocator);
+        cards.deinit(allocator);
+    }
     if (fsopen.openDir(allocator, fsopen.CWD, "/sys/class/drm", .{ .source = .typed, .max_bytes = 0 })) |drm_val| {
         var drm_dir = drm_val;
         defer drm_dir.close();
@@ -955,15 +1084,14 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
             defer drm_it.deinit();
             while (drm_it.next() catch null) |ent| {
                 const ename = ent.name;
-                if (!std.mem.startsWith(u8, ename, "card")) continue;
-                // Skip connector entries like `card0-DP-1`.
-                if (std.mem.indexOfScalar(u8, ename, '-') != null) continue;
+                const index = parseDrmCardIndex(ename) orelse continue;
 
                 const vpath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/vendor", .{ename});
                 defer allocator.free(vpath);
                 const vtxt = readSysfsAttr(allocator, vpath) catch continue;
                 defer allocator.free(vtxt);
                 const vid = parseHexU16(vtxt) orelse continue;
+                if (vid == 0) continue;
 
                 const dpath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/device", .{ename});
                 defer allocator.free(dpath);
@@ -973,114 +1101,57 @@ fn probeLinux(allocator: Allocator, profile: *DeviceProfile) !void {
                     did = parseHexU16(dtxt) orelse 0;
                 } else |_| {}
 
-                // Prefer AMD (0x1002) or NVIDIA (0x10de) discrete GPUs over Intel iGPU if multiple cards exist.
-                const index = std.fmt.parseInt(u32, ename[4..], 10) catch continue;
-                if (vid != 0 and preferCard(vid, index, pci_vendor, card_index)) {
-                    card_index = index;
-                    drm_vram_gb = 0;
-                    pci_vendor = vid;
-                    pci_device = did;
-
-                    const vrampath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/mem_info_vram_total", .{ename});
-                    defer allocator.free(vrampath);
-                    if (readSysfsAttr(allocator, vrampath)) |vrtxt| {
-                        defer allocator.free(vrtxt);
-                        const vr_clean = std.mem.trim(u8, vrtxt, " \t\r\n");
-                        if (std.fmt.parseInt(u64, vr_clean, 10)) |vbytes| {
-                            drm_vram_gb = devmatch.bytesToMemoryGb(vbytes);
-                        } else |_| {}
+                var vram_gb: u32 = 0;
+                const vrampath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/mem_info_vram_total", .{ename});
+                defer allocator.free(vrampath);
+                if (readSysfsAttr(allocator, vrampath)) |vrtxt| {
+                    defer allocator.free(vrtxt);
+                    const vr_clean = std.mem.trim(u8, vrtxt, " \t\r\n");
+                    if (std.fmt.parseInt(u64, vr_clean, 10)) |vbytes| {
+                        vram_gb = devmatch.bytesToMemoryGb(vbytes);
                     } else |_| {}
+                } else |_| {}
+
+                var pci_slot: []const u8 = "";
+                const upath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/uevent", .{ename});
+                defer allocator.free(upath);
+                if (readSysfsAttr(allocator, upath)) |utxt| {
+                    defer allocator.free(utxt);
+                    if (parsePciSlotFromUevent(utxt)) |slot| {
+                        const dup = try allocator.dupe(u8, slot);
+                        try slot_allocs.append(allocator, dup);
+                        pci_slot = dup;
+                    }
+                } else |_| {}
+
+                var matched_kfd: ?KfdNodeProps = null;
+                if (vid == 0x1002) {
+                    var matched: std.ArrayListUnmanaged(KfdNodeCandidate) = .empty;
+                    defer matched.deinit(allocator);
+                    for (kfd_nodes.items) |cand| {
+                        if (cand.props.drm_render_minor == 0) continue;
+                        const render = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/drm/renderD{d}", .{ ename, cand.props.drm_render_minor });
+                        defer allocator.free(render);
+                        var rdir = fsopen.openDir(allocator, fsopen.CWD, render, .{ .source = .typed, .max_bytes = 0 }) catch continue;
+                        rdir.close();
+                        try matched.append(allocator, cand);
+                    }
+                    if (pickKfdNode(matched.items)) |best| matched_kfd = best.props;
                 }
+
+                try cards.append(allocator, .{
+                    .card_index = index,
+                    .pci_slot = pci_slot,
+                    .pci_vendor = vid,
+                    .pci_device = did,
+                    .vram_gb = vram_gb,
+                    .kfd = matched_kfd,
+                });
             }
         } else |_| {}
     } else |_| {}
 
-    // 2. Scan AMD KFD topology (`/sys/class/kfd/kfd/topology/nodes/*/properties`) for RDNA4 / HIP GPUs.
-    var kfd_candidates: std.ArrayListUnmanaged(KfdNodeCandidate) = .empty;
-    defer kfd_candidates.deinit(allocator);
-    if (fsopen.openDir(allocator, fsopen.CWD, "/sys/class/kfd/kfd/topology/nodes", .{ .source = .typed, .max_bytes = 0 })) |kfd_val| {
-        var kfd_dir = kfd_val;
-        defer kfd_dir.close();
-        if (fsopen.iterate(allocator, kfd_dir.fd)) |it_val| {
-            var kfd_it = it_val;
-            defer kfd_it.deinit();
-            while (kfd_it.next() catch null) |ent| {
-                const ename = ent.name;
-                const index = std.fmt.parseInt(u32, ename, 10) catch continue;
-                const ppath = try std.fmt.allocPrint(allocator, "/sys/class/kfd/kfd/topology/nodes/{s}/properties", .{ename});
-                defer allocator.free(ppath);
-                const ptxt = readSysfsAttr(allocator, ppath) catch continue;
-                defer allocator.free(ptxt);
-                const kfd = parseKfdProperties(ptxt);
-                if (kfd.gfx_target_version == 0) continue;
-                if (pci_vendor != 0 and pci_vendor != 0x1002) continue;
-                if (pci_vendor == 0x1002 and kfd.drm_render_minor != 0) {
-                    const render = try std.fmt.allocPrint(allocator, "/sys/class/drm/card{d}/device/drm/renderD{d}", .{ card_index, kfd.drm_render_minor });
-                    defer allocator.free(render);
-                    var rdir = fsopen.openDir(allocator, fsopen.CWD, render, .{ .source = .typed, .max_bytes = 0 }) catch continue;
-                    rdir.close();
-                } else if (pci_vendor != 0) continue;
-                try kfd_candidates.append(allocator, .{ .node_index = index, .props = kfd });
-            }
-        } else |_| {}
-    } else |_| {}
-    if (pickKfdNode(kfd_candidates.items)) |best| {
-        const kfd = best.props;
-        try profile.setField(allocator, .vendor, .amd, .host);
-        const fam = try gfxTargetVersionToFamilyAlloc(allocator, kfd.gfx_target_version);
-        defer allocator.free(fam);
-        try profile.setField(allocator, .gpu_family, fam, .host);
-        const cus = kfd.computeUnits();
-        if (cus > 0) try profile.setField(allocator, .gpu_cores, cus, .host);
-        if (kfd.lds_size_in_kb > 0) try profile.setField(allocator, .shared_mem_kb, kfd.lds_size_in_kb, .host);
-        try profile.setField(allocator, .max_threads_per_group, 1024, .derived);
-        if (std.mem.startsWith(u8, fam, "gfx12")) {
-            try profile.addEndpoint(allocator, "rdna4");
-            try profile.addFeature(allocator, "rdna4");
-            try profile.addFeature(allocator, "wmma_bf16");
-            try profile.addFeature(allocator, "wmma_fp8");
-            try profile.addFeature(allocator, "wave32");
-        }
-        try profile.addEndpoint(allocator, "hip");
-    }
-
-    // 3. Apply PCI vendor / NVIDIA driver enrichment.
-    if (pci_vendor == 0x1002) {
-        try profile.setField(allocator, .vendor, .amd, .host);
-        if (drm_vram_gb > 0) try profile.setField(allocator, .vram_gb, drm_vram_gb, .host);
-        if (lookupCatalogByPci(pci_vendor, pci_device)) |entry| {
-            // Replace CPU model name with GPU chip name from catalog.
-            try profile.setField(allocator, .chip, entry.chip, .catalog);
-            try applyCatalogEntry(allocator, profile, entry);
-        } else if (lookupCatalogByGfxFamily(profile.gpu_family)) |entry| {
-            try profile.setField(allocator, .chip, entry.chip, .catalog);
-            try applyCatalogEntry(allocator, profile, entry);
-        } else {
-            try profile.addEndpoint(allocator, "hip");
-        }
-    } else if (pci_vendor == 0x10de) {
-        try profile.setField(allocator, .vendor, .nvidia, .host);
-        if (fsopen.readAlloc(allocator, fsopen.CWD, "/proc/driver/nvidia/version", .{ .source = .typed, .max_bytes = 4096 })) |nv_ver| {
-            defer allocator.free(nv_ver);
-            const first_line = std.mem.sliceTo(nv_ver, '\n');
-            const clean = std.mem.trim(u8, first_line, " \t\r");
-            if (!prof.isUnsetString(clean)) try profile.setField(allocator, .driver_version, clean, .host);
-        } else |_| {}
-        if (lookupCatalogByPci(pci_vendor, pci_device)) |entry| {
-            try profile.setField(allocator, .chip, entry.chip, .catalog);
-            try applyCatalogEntry(allocator, profile, entry);
-        } else {
-            try profile.addEndpoint(allocator, "cuda");
-            try profile.addFeature(allocator, "bf16");
-            try profile.addFeature(allocator, "fp16");
-            try profile.addFeature(allocator, "int8");
-        }
-    } else if (pci_vendor == 0x8086) {
-        try profile.setField(allocator, .vendor, .intel, .host);
-    }
-
-    try profile.addEndpoint(allocator, "cpu");
-    try profile.normalizeIdentity(allocator);
+    return buildLinuxHostProbe(allocator, cpu_info, os_ver, nv_drv, Arch.fromBuiltin(), cards.items);
 }
 
 // ── Overlay Discovery & Unified `probeHost` Entry Point ──────────────────────
@@ -1122,49 +1193,12 @@ fn applyOverlayPathIfExists(allocator: Allocator, profile: *DeviceProfile, path:
 /// 4. `$QUICKDEVICE_FILE` (if set and present)
 /// 5. `options.explicit_overlay_path` (if provided)
 pub fn probeHost(allocator: Allocator, options: ProbeOptions) !DeviceProfile {
-    var profile: DeviceProfile = .{
-        .schema_version = prof.CURRENT_SCHEMA_VERSION,
-        .source = .host,
-    };
-    errdefer profile.deinit(allocator);
-    try profile.setField(allocator, .arch, Arch.fromBuiltin(), .host);
-    try profile.setField(allocator, .os, Os.fromBuiltin(), .host);
-
-    switch (builtin.os.tag) {
-        .macos => try probeMacOs(allocator, &profile, options),
-        .linux => try probeLinux(allocator, &profile),
-        else => {
-            try profile.addEndpoint(allocator, "cpu");
-            try profile.normalizeIdentity(allocator);
-        },
+    const hp = try probeHostDevices(allocator, options);
+    defer {
+        for (hp.gpus) |*g| g.deinit(allocator);
+        if (hp.gpus.len > 0) allocator.free(hp.gpus);
     }
-
-    profile.source = .declared;
-    try profile.checkPresence();
-    if (options.load_overlays) {
-        if (options.home) |home| {
-            if (home.len > 0) {
-                const user_path = try std.fmt.allocPrint(allocator, "{s}/.quickdevice/device.yaml", .{home});
-                defer allocator.free(user_path);
-                try applyOverlayPathIfExists(allocator, &profile, user_path, .user);
-            }
-        }
-        try applyOverlayPathIfExists(allocator, &profile, "quickdevice.yaml", .project);
-
-        if (options.overlay_path) |env_path| {
-            const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
-            if (trimmed.len > 0) {
-                try applyOverlayPathIfExists(allocator, &profile, trimmed, .environment);
-            }
-        }
-    }
-
-    if (options.explicit_overlay_path) |exp_path| {
-        try applyOverlayPathIfExists(allocator, &profile, exp_path, .explicit);
-    }
-
-    try profile.checkPresence();
-    return profile;
+    return hp.host_profile;
 }
 
 /// Evaluates live NAX eligibility from one `QdObservation` via the single `capability` rule.
@@ -1177,4 +1211,443 @@ pub fn observeNaxFromObservation(obs: QdObservation) bool {
 pub fn observeHostNax(_: Allocator) !bool {
     const obs = qd_observe.observeDefault() orelse return false;
     return observeNaxFromObservation(obs);
+}
+
+// ── Multi-Device GPU Probing (#826 S1) ───────────────────────────────────────
+
+pub const MAX_PROBED_GPUS: usize = 32;
+
+/// One probed physical GPU with its stable hardware id, full per-GPU `DeviceProfile`,
+/// and ordered GPU backend endpoints (preference order, e.g. `["rdna4", "hip"]`).
+pub const ProbedGpu = struct {
+    /// Stable hardware identifier: PCI slot address on Linux (e.g. `"0000:01:00.0"`),
+    /// Metal registry id on macOS (e.g. `"metal:0x1000004a2"`).
+    id: []const u8 = "",
+    profile: DeviceProfile = .{},
+    /// Ordered GPU backend endpoints (filtered through `backend_catalog`, excluding `"cpu"`).
+    endpoints: []const []const u8 = &.{},
+
+    pub fn deinit(self: *ProbedGpu, allocator: Allocator) void {
+        prof.freeStr(allocator, self.id);
+        self.profile.deinit(allocator);
+        prof.freeStrList(allocator, self.endpoints);
+        self.* = .{};
+    }
+
+    pub fn clone(self: *const ProbedGpu, allocator: Allocator) !ProbedGpu {
+        var out: ProbedGpu = .{};
+        errdefer out.deinit(allocator);
+        out.id = try prof.dupStr(allocator, self.id);
+        out.profile = try self.profile.clone(allocator);
+        out.endpoints = try prof.cloneStrList(allocator, self.endpoints);
+        return out;
+    }
+
+    pub fn supportsBackend(self: *const ProbedGpu, backend: []const u8) bool {
+        for (self.endpoints) |ep| {
+            if (std.ascii.eqlIgnoreCase(ep, backend)) return true;
+        }
+        return false;
+    }
+};
+
+/// Result of multi-device host probing: CPU/OS baseline profile plus every discovered GPU.
+pub const HostProbe = struct {
+    /// Host baseline profile (CPU/OS facts; when 1+ GPU exists, matches `gpus[0].profile`).
+    host_profile: DeviceProfile = .{},
+    /// Every discovered GPU in deterministic preference order.
+    gpus: []ProbedGpu = &.{},
+
+    pub fn deinit(self: *HostProbe, allocator: Allocator) void {
+        self.host_profile.deinit(allocator);
+        for (self.gpus) |*g| g.deinit(allocator);
+        if (self.gpus.len > 0) allocator.free(self.gpus);
+        self.* = .{};
+    }
+
+    pub fn findGpuById(self: *const HostProbe, id: []const u8) ?*const ProbedGpu {
+        for (self.gpus) |*g| {
+            if (std.ascii.eqlIgnoreCase(g.id, id)) return g;
+        }
+        return null;
+    }
+};
+
+/// One Linux DRM card plus optional matched KFD topology node (pure data for cross-OS testing).
+pub const LinuxDrmCard = struct {
+    card_index: u32,
+    pci_slot: []const u8 = "",
+    pci_vendor: u16,
+    pci_device: u16 = 0,
+    vram_gb: u32 = 0,
+    kfd: ?KfdNodeProps = null,
+};
+
+/// Strictly matches Linux DRM card entries `^card[0-9]+$` (refusing connectors such as
+/// `card0-HDMI-A-1`, `card+0`, or `card0_1`).
+pub fn parseDrmCardIndex(name: []const u8) ?u32 {
+    if (!std.mem.startsWith(u8, name, "card")) return null;
+    const digits = name[4..];
+    if (digits.len == 0) return null;
+    for (digits) |c| {
+        if (c < '0' or c > '9') return null;
+    }
+    return std.fmt.parseInt(u32, digits, 10) catch null;
+}
+
+/// Parses `PCI_SLOT_NAME=<addr>` from `/sys/class/drm/cardN/device/uevent`.
+pub fn parsePciSlotFromUevent(text: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, trimmed, "PCI_SLOT_NAME=")) {
+            const val = std.mem.trim(u8, trimmed["PCI_SLOT_NAME=".len..], " \t\r");
+            if (val.len > 0) return val;
+        }
+    }
+    return null;
+}
+
+/// Extracts ordered canonical GPU backend endpoints (matching `backend_catalog.byShorthand`)
+/// from `p.endpoints`, excluding `"cpu"` and non-backend feature tokens such as `"metal4"`.
+pub fn gpuEndpointsFromProfile(allocator: Allocator, p: *const DeviceProfile) ![]const []const u8 {
+    var list: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer {
+        for (list.items) |s| allocator.free(s);
+        list.deinit(allocator);
+    }
+    for (p.endpoints) |ep| {
+        const entry = backend_catalog.byShorthand(ep) orelse continue;
+        var dup = false;
+        for (list.items) |existing| {
+            if (std.ascii.eqlIgnoreCase(existing, entry.shorthand)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        try list.append(allocator, try allocator.dupe(u8, entry.shorthand));
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn linuxCardOrder(_: void, a: LinuxDrmCard, b: LinuxDrmCard) bool {
+    const a_disc = a.pci_vendor == 0x1002 or a.pci_vendor == 0x10de;
+    const b_disc = b.pci_vendor == 0x1002 or b.pci_vendor == 0x10de;
+    if (a_disc != b_disc) return a_disc;
+    if (a.card_index != b.card_index) return a.card_index < b.card_index;
+    return std.mem.lessThan(u8, a.pci_slot, b.pci_slot);
+}
+
+/// Pure, cross-platform builder for Linux multi-device probing (used by live Linux probing
+/// and headless unit tests across all OSes).
+pub fn buildLinuxHostProbe(
+    allocator: Allocator,
+    cpu_info: CpuInfoParsed,
+    os_version: []const u8,
+    nvidia_driver: []const u8,
+    arch: Arch,
+    cards_in: []const LinuxDrmCard,
+) !HostProbe {
+    var base: DeviceProfile = .{
+        .schema_version = prof.CURRENT_SCHEMA_VERSION,
+        .source = .host,
+    };
+    errdefer base.deinit(allocator);
+    try base.setField(allocator, .arch, arch, .host);
+    try base.setField(allocator, .os, .linux, .host);
+    if (cpu_info.cpu_cores > 0) try base.setField(allocator, .cpu_cores, cpu_info.cpu_cores, .host);
+    if (!prof.isUnsetString(cpu_info.model_name)) try base.setField(allocator, .chip, cpu_info.model_name, .host);
+    if (!prof.isUnsetString(os_version)) try base.setField(allocator, .os_version, os_version, .host);
+
+    const cards = try allocator.dupe(LinuxDrmCard, cards_in);
+    defer allocator.free(cards);
+    std.mem.sort(LinuxDrmCard, cards, {}, linuxCardOrder);
+
+    var gpus: std.ArrayListUnmanaged(ProbedGpu) = .empty;
+    errdefer {
+        for (gpus.items) |*g| g.deinit(allocator);
+        gpus.deinit(allocator);
+    }
+
+    for (cards) |card| {
+        if (card.pci_vendor == 0) continue;
+        var p = try base.clone(allocator);
+        errdefer p.deinit(allocator);
+        p.source = .host;
+
+        if (card.kfd) |kfd| {
+            if (kfd.gfx_target_version != 0) {
+                try p.setField(allocator, .vendor, .amd, .host);
+                const fam = try gfxTargetVersionToFamilyAlloc(allocator, kfd.gfx_target_version);
+                defer allocator.free(fam);
+                try p.setField(allocator, .gpu_family, fam, .host);
+                const cus = kfd.computeUnits();
+                if (cus > 0) try p.setField(allocator, .gpu_cores, cus, .host);
+                if (kfd.lds_size_in_kb > 0) try p.setField(allocator, .shared_mem_kb, kfd.lds_size_in_kb, .host);
+                try p.setField(allocator, .max_threads_per_group, 1024, .derived);
+                if (std.mem.startsWith(u8, fam, "gfx12")) {
+                    try p.addEndpoint(allocator, "rdna4");
+                    try p.addFeature(allocator, "rdna4");
+                    try p.addFeature(allocator, "wmma_bf16");
+                    try p.addFeature(allocator, "wmma_fp8");
+                    try p.addFeature(allocator, "wave32");
+                }
+                try p.addEndpoint(allocator, "hip");
+            }
+        }
+
+        if (card.pci_vendor == 0x1002) {
+            try p.setField(allocator, .vendor, .amd, .host);
+            if (card.vram_gb > 0) try p.setField(allocator, .vram_gb, card.vram_gb, .host);
+            if (lookupCatalogByPci(card.pci_vendor, card.pci_device)) |entry| {
+                try p.setField(allocator, .chip, entry.chip, .catalog);
+                try applyCatalogEntry(allocator, &p, entry);
+            } else if (lookupCatalogByGfxFamily(p.gpu_family)) |entry| {
+                try p.setField(allocator, .chip, entry.chip, .catalog);
+                try applyCatalogEntry(allocator, &p, entry);
+            } else {
+                try p.addEndpoint(allocator, "hip");
+            }
+        } else if (card.pci_vendor == 0x10de) {
+            try p.setField(allocator, .vendor, .nvidia, .host);
+            if (card.vram_gb > 0) try p.setField(allocator, .vram_gb, card.vram_gb, .host);
+            if (!prof.isUnsetString(nvidia_driver)) {
+                try p.setField(allocator, .driver_version, nvidia_driver, .host);
+            }
+            if (lookupCatalogByPci(card.pci_vendor, card.pci_device)) |entry| {
+                try p.setField(allocator, .chip, entry.chip, .catalog);
+                try applyCatalogEntry(allocator, &p, entry);
+            } else {
+                try p.addEndpoint(allocator, "cuda");
+                try p.addFeature(allocator, "bf16");
+                try p.addFeature(allocator, "fp16");
+                try p.addFeature(allocator, "int8");
+            }
+        } else if (card.pci_vendor == 0x8086) {
+            try p.setField(allocator, .vendor, .intel, .host);
+        }
+
+        try p.addEndpoint(allocator, "cpu");
+        try p.normalizeIdentity(allocator);
+        p.source = .declared;
+        try p.checkPresence();
+
+        const eps = try gpuEndpointsFromProfile(allocator, &p);
+        errdefer prof.freeStrList(allocator, eps);
+        if (eps.len == 0) {
+            prof.freeStrList(allocator, eps);
+            p.deinit(allocator);
+            continue;
+        }
+        const id = if (card.pci_slot.len > 0)
+            try allocator.dupe(u8, card.pci_slot)
+        else
+            try std.fmt.allocPrint(allocator, "drm:card{d}", .{card.card_index});
+        errdefer allocator.free(id);
+
+        try gpus.append(allocator, .{
+            .id = id,
+            .profile = p,
+            .endpoints = eps,
+        });
+    }
+
+    try base.addEndpoint(allocator, "cpu");
+    try base.normalizeIdentity(allocator);
+    base.source = .declared;
+    try base.checkPresence();
+
+    const host_profile = if (gpus.items.len > 0) blk: {
+        base.deinit(allocator);
+        break :blk try gpus.items[0].profile.clone(allocator);
+    } else base;
+
+    return .{
+        .host_profile = host_profile,
+        .gpus = try gpus.toOwnedSlice(allocator),
+    };
+}
+
+/// Pure, cross-platform builder for macOS multi-device probing (used by live macOS probing
+/// and headless unit tests across all OSes).
+pub fn buildMacOsHostProbe(
+    allocator: Allocator,
+    brand: []const u8,
+    ncpu: u32,
+    mem_bytes: u64,
+    os_ver: []const u8,
+    arch: Arch,
+    metal_devs: []const QdObservation,
+) !HostProbe {
+    var base: DeviceProfile = .{
+        .schema_version = prof.CURRENT_SCHEMA_VERSION,
+        .source = .host,
+    };
+    errdefer base.deinit(allocator);
+    try base.setField(allocator, .arch, arch, .host);
+    try base.setField(allocator, .os, .macos, .host);
+    if (!prof.isUnsetString(brand)) try base.setField(allocator, .chip, brand, .host);
+    if (ncpu > 0) try base.setField(allocator, .cpu_cores, ncpu, .host);
+    if (arch == .arm64 and mem_bytes > 0) {
+        const vram = devmatch.bytesToMemoryGb(mem_bytes);
+        if (vram > 0) try base.setField(allocator, .vram_gb, vram, .host);
+    }
+    if (!prof.isUnsetString(os_ver)) try base.setField(allocator, .os_version, os_ver, .host);
+    if (arch == .arm64 or containsIgnoreCase(brand, "Apple")) {
+        try base.setField(allocator, .vendor, .apple, .host);
+        try base.setField(allocator, .unified_memory, true, .derived);
+    }
+
+    var gpus: std.ArrayListUnmanaged(ProbedGpu) = .empty;
+    errdefer {
+        for (gpus.items) |*g| g.deinit(allocator);
+        gpus.deinit(allocator);
+    }
+
+    for (metal_devs, 0..) |minfo, idx| {
+        var p = try base.clone(allocator);
+        errdefer p.deinit(allocator);
+        p.source = .host;
+        try applyMetalProbe(allocator, &p, minfo);
+        if (lookupCatalogByChip(p.chip)) |entry| {
+            try applyCatalogEntry(allocator, &p, entry);
+        } else if (p.vendor == .apple) {
+            try p.addEndpoint(allocator, "metal");
+        }
+        try p.addEndpoint(allocator, "cpu");
+        try p.normalizeIdentity(allocator);
+        p.source = .declared;
+        try p.checkPresence();
+
+        const eps = try gpuEndpointsFromProfile(allocator, &p);
+        errdefer prof.freeStrList(allocator, eps);
+        const id = if (minfo.registry_id != 0)
+            try std.fmt.allocPrint(allocator, "metal:0x{x}", .{minfo.registry_id})
+        else
+            try std.fmt.allocPrint(allocator, "metal:idx-{d}", .{idx});
+        errdefer allocator.free(id);
+
+        try gpus.append(allocator, .{
+            .id = id,
+            .profile = p,
+            .endpoints = eps,
+        });
+    }
+
+    if (gpus.items.len == 0) {
+        if (lookupCatalogByChip(base.chip)) |entry| {
+            try applyCatalogEntry(allocator, &base, entry);
+        } else if (base.vendor == .apple) {
+            try base.addEndpoint(allocator, "metal");
+        }
+        try base.addEndpoint(allocator, "cpu");
+        try base.normalizeIdentity(allocator);
+        base.source = .declared;
+        try base.checkPresence();
+
+        const eps = try gpuEndpointsFromProfile(allocator, &base);
+        errdefer prof.freeStrList(allocator, eps);
+        if (eps.len > 0) {
+            const p = try base.clone(allocator);
+            const id = try std.fmt.allocPrint(allocator, "metal:host-{s}", .{if (base.device_id.len > 0) base.device_id else "default"});
+            try gpus.append(allocator, .{
+                .id = id,
+                .profile = p,
+                .endpoints = eps,
+            });
+        } else {
+            prof.freeStrList(allocator, eps);
+        }
+    }
+
+    const host_profile = if (gpus.items.len > 0) blk: {
+        base.deinit(allocator);
+        break :blk try gpus.items[0].profile.clone(allocator);
+    } else base;
+
+    return .{
+        .host_profile = host_profile,
+        .gpus = try gpus.toOwnedSlice(allocator),
+    };
+}
+
+fn applyOverlaysToProfile(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptions) !void {
+    if (options.load_overlays) {
+        if (options.home) |home| {
+            if (home.len > 0) {
+                const user_path = try std.fmt.allocPrint(allocator, "{s}/.quickdevice/device.yaml", .{home});
+                defer allocator.free(user_path);
+                try applyOverlayPathIfExists(allocator, profile, user_path, .user);
+            }
+        }
+        try applyOverlayPathIfExists(allocator, profile, "quickdevice.yaml", .project);
+
+        if (options.overlay_path) |env_path| {
+            const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
+            if (trimmed.len > 0) {
+                try applyOverlayPathIfExists(allocator, profile, trimmed, .environment);
+            }
+        }
+    }
+
+    if (options.explicit_overlay_path) |exp_path| {
+        try applyOverlayPathIfExists(allocator, profile, exp_path, .explicit);
+    }
+    try profile.checkPresence();
+}
+
+/// Probes every GPU device on the host with stable hardware IDs (Metal registry ID on macOS,
+/// PCI slot address on Linux) and applies optional declared overlays (#826 S1).
+pub fn probeHostDevices(allocator: Allocator, options: ProbeOptions) !HostProbe {
+    var result: HostProbe = switch (builtin.os.tag) {
+        .macos => blk: {
+            const brand = sysctlStringAlloc(allocator, "machdep.cpu.brand_string");
+            defer if (brand) |b| allocator.free(b);
+            const ncpu = sysctlU32("hw.ncpu") orelse 0;
+            const mem_bytes = if (Arch.fromBuiltin() == .arm64) (sysctlU64("hw.memsize") orelse 0) else 0;
+            const os_ver = sysctlStringAlloc(allocator, "kern.osproductversion");
+            defer if (os_ver) |o| allocator.free(o);
+
+            var obs_buf: [MAX_PROBED_GPUS]QdObservation = undefined;
+            const obs_slice: []const QdObservation = if (options.query_metal)
+                qd_observe.observeAll(&obs_buf)
+            else
+                &.{};
+            break :blk try buildMacOsHostProbe(
+                allocator,
+                brand orelse "",
+                ncpu,
+                mem_bytes,
+                os_ver orelse "",
+                Arch.fromBuiltin(),
+                obs_slice,
+            );
+        },
+        .linux => try probeLinux(allocator),
+        else => blk: {
+            var base: DeviceProfile = .{
+                .schema_version = prof.CURRENT_SCHEMA_VERSION,
+                .source = .host,
+            };
+            errdefer base.deinit(allocator);
+            try base.setField(allocator, .arch, Arch.fromBuiltin(), .host);
+            try base.setField(allocator, .os, Os.fromBuiltin(), .host);
+            try base.addEndpoint(allocator, "cpu");
+            try base.normalizeIdentity(allocator);
+            base.source = .declared;
+            try base.checkPresence();
+            break :blk .{ .host_profile = base, .gpus = &.{} };
+        },
+    };
+    errdefer result.deinit(allocator);
+
+    try applyOverlaysToProfile(allocator, &result.host_profile, options);
+    for (result.gpus) |*g| {
+        try applyOverlaysToProfile(allocator, &g.profile, options);
+        const updated_eps = try gpuEndpointsFromProfile(allocator, &g.profile);
+        prof.freeStrList(allocator, g.endpoints);
+        g.endpoints = updated_eps;
+    }
+    return result;
 }

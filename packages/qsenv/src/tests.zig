@@ -250,3 +250,33 @@ test "qsenv.formatDocs renders every TABLE entry deterministically" {
         try std.testing.expect(std.mem.indexOf(u8, md, row.doc) != null);
     }
 }
+
+test "qsenv.Config QUICKSILVER_ENDPOINT is owned across libquicksilver, quickdevice, and qpk (#826)" {
+    var diag: qsenv.ParseDiagnostic = .{};
+
+    inline for (.{ qsenv.Image.libquicksilver, qsenv.Image.quickdevice, qsenv.Image.qpk }) |img| {
+        const unset_cfg = try qsenv.Config.initForImageFromLookup(
+            img,
+            SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = null },
+            SingleVarLookup.lookup,
+            &diag,
+        );
+        try std.testing.expectEqual(@as(?[]const u8, null), unset_cfg.get(.endpoint));
+
+        const empty_cfg = try qsenv.Config.initForImageFromLookup(
+            img,
+            SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = "" },
+            SingleVarLookup.lookup,
+            &diag,
+        );
+        try std.testing.expectEqual(@as(?[]const u8, null), empty_cfg.get(.endpoint));
+
+        const set_cfg = try qsenv.Config.initForImageFromLookup(
+            img,
+            SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = "rdna4" },
+            SingleVarLookup.lookup,
+            &diag,
+        );
+        try std.testing.expectEqualStrings("rdna4", set_cfg.get(.endpoint).?);
+    }
+}

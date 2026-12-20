@@ -2408,6 +2408,27 @@ pub const rows = [_]Row{
                 .remover = "none: audited fixed system path",
             },
             .{
+                .site = .{ .path = "packages/quickdevice/src/resolve.zig", .decl = "saveBackendChoice" },
+                .name = "home_config",
+                .count = 1,
+                .reason = "per-project saved backend choice ~/.quickdevice/choices/<hash>.yaml (#826)",
+                .remover = "none: audited home_config choice write",
+            },
+            .{
+                .site = .{ .path = "packages/quickdevice/src/resolve.zig", .decl = "loadBackendChoice" },
+                .name = "home_config",
+                .count = 1,
+                .reason = "per-project saved backend choice ~/.quickdevice/choices/<hash>.yaml (#826)",
+                .remover = "none: audited home_config choice read",
+            },
+            .{
+                .site = .{ .path = "packages/quickdevice/src/recipes.zig", .decl = "loadRecipes" },
+                .name = "typed",
+                .count = 2,
+                .reason = "caller-supplied recipe directories and YAML files (#826)",
+                .remover = "none: audited recipe directory/file read",
+            },
+            .{
                 .site = .{ .path = "packages/quickformats/src/containers/gguf.zig", .decl = "GgufFile.open" },
                 .name = "typed",
                 .count = 1,
