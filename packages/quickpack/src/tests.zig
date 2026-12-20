@@ -7837,6 +7837,75 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
             \\
         , null),
     );
+    // Shorthand without `@ref` fills a default rev (`ref_from_default = true`), so explicit
+    // `version` or `rev` replaces the default across adapter `extra_deps` and recipe overrides.
+    {
+        var ao_ver = try adapter.AdapterOverlay.parseFromYaml(alloc,
+            \\kind: cmake
+            \\extra_deps:
+            \\  x:
+            \\    source: "github:o/x"
+            \\    version: "^1.0"
+            \\
+        );
+        defer ao_ver.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), ao_ver.extra_deps.items.len);
+        const ed_ver = &ao_ver.extra_deps.items[0];
+        try std.testing.expectEqualStrings("o/x", ed_ver.repo.?);
+        try std.testing.expectEqualStrings("^1.0", ed_ver.version.?);
+        try std.testing.expect(ed_ver.rev == null);
+
+        var ao_rev = try adapter.AdapterOverlay.parseFromYaml(alloc,
+            \\kind: cmake
+            \\extra_deps:
+            \\  x:
+            \\    source: "github:o/x"
+            \\    rev: v1.3.0
+            \\
+        );
+        defer ao_rev.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), ao_rev.extra_deps.items.len);
+        const ed_rev = &ao_rev.extra_deps.items[0];
+        try std.testing.expectEqualStrings("o/x", ed_rev.repo.?);
+        try std.testing.expect(ed_rev.version == null);
+        try std.testing.expectEqualStrings("v1.3.0", ed_rev.rev.?);
+
+        var rec_ver = try recipe.Recipe.parseFromYaml(alloc,
+            \\name: shorthand-default-ver
+            \\match:
+            \\  os: macos
+            \\overrides:
+            \\  libs:
+            \\    x:
+            \\      source: "github:o/x"
+            \\      version: "^1.0"
+            \\
+        , null);
+        defer rec_ver.deinit();
+        try std.testing.expectEqual(@as(usize, 1), rec_ver.overrides.items.len);
+        const ov_ver = &rec_ver.overrides.items[0];
+        try std.testing.expectEqualStrings("o/x", ov_ver.repo.?);
+        try std.testing.expectEqualStrings("^1.0", ov_ver.version.?);
+        try std.testing.expect(ov_ver.rev == null);
+
+        var rec_rev = try recipe.Recipe.parseFromYaml(alloc,
+            \\name: shorthand-default-rev
+            \\match:
+            \\  os: macos
+            \\overrides:
+            \\  libs:
+            \\    x:
+            \\      source: "github:o/x"
+            \\      rev: v1.3.0
+            \\
+        , null);
+        defer rec_rev.deinit();
+        try std.testing.expectEqual(@as(usize, 1), rec_rev.overrides.items.len);
+        const ov_rev = &rec_rev.overrides.items[0];
+        try std.testing.expectEqualStrings("o/x", ov_rev.repo.?);
+        try std.testing.expect(ov_rev.version == null);
+        try std.testing.expectEqualStrings("v1.3.0", ov_rev.rev.?);
+    }
     // hf:// shorthand without @ref fills default rev (`ref_from_default = true`), so explicit
     // `version:` is accepted (clearing default rev), while `hf://org/model@main` + `version:`
     // is refused with ConflictingRevision.
