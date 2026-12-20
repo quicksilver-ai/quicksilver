@@ -13,6 +13,7 @@ changes bytes.
   parity.py --write                          rewrite docs/METAL-TESTS.tsv
 """
 import hashlib
+import io
 import math
 import os
 from pathlib import Path
@@ -93,6 +94,9 @@ FORMS = {
     'sdpa': (3, (4, 4), None), 'quantize': (1, (2, 2), (0, 1, 2)),
     'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
 }
+# The oMLX path's quantized projections: x (M,K) is the row, param is the weight's N.
+QMM_N = (1, 32, 64, 256, 512, 640, 2048, 4096, 8192, 12352, 248320)
+FORMS.update({f'qmm_{layout}': (2, (2, 2), QMM_N) for layout in ('b8g64', 'b8g128', 'b6g64', 'b3g128')})
 # make() builds host bits for these dtypes, so a dtype cell or an astype target is one of them.
 BUILT = [d for d in DTYPES if d not in ('float64', 'complex64')]
 DECIMAL = re.compile(r'0|[1-9][0-9]*')  # ASCII only, no leading zero: C would read 023 as octal
@@ -273,11 +277,15 @@ if sys.argv[1:] == ['--check']:
     sys.exit(0)
 
 
-def records(lines):
-    """Each stdout line as (row id, dtype and shape, output bytes)."""
-    for line in lines:
-        name, meta, *data = line.split(maxsplit=2)
-        yield name, meta, bytes.fromhex(data[0] if data else '')
+def records(stream):
+    """Each output on a provider's binary stdout as (row id, dtype and shape, bytes): a line
+    'id meta count' and then count raw bytes. meta is 'error' for a call the provider refused."""
+    while header := stream.readline():
+        name, meta, count = header.decode().split()
+        data = stream.read(int(count))
+        if len(data) != int(count):
+            sys.exit(f'{name}: {len(data)} of {count} output bytes')
+        yield name, meta, data
 
 
 def parse(provider, stdout, stderr):
@@ -314,7 +322,9 @@ def parse(provider, stdout, stderr):
     for r in rows:
         got = traced[r['id']] & native
         listed = set(r['exports'])
-        if not listed <= got or {n for n in got - listed if not scaffold(n)}:
+        # A refused call ends its row early, so the row may not reach every export it lists.
+        refused = outputs[r['id']][0] == 'error'
+        if not (listed <= got or refused) or {n for n in got - listed if not scaffold(n)}:
             sys.exit(f'{provider}: {r["id"]} lists {"+".join(r["exports"])} but reaches '
                      f'{"+".join(sorted(n for n in got if not scaffold(n)))}')
         # The dtype and shape cells name the row's first table input, or the output of a form
@@ -331,10 +341,10 @@ def run(tmp,inc,lib,provider):
     old='window_size' not in (inc/'mlx/c/fast.h').read_text()
     subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),'-I'+str(inc),'-I'+str(tmp),
                     str(here/'parity.c'),'-L'+str(lib),'-l'+provider,'-Wl,-rpath,'+str(lib),'-o',str(binary)],check=True)
-    # At served shapes the outputs are hundreds of MB of hex, so each stdout line becomes bytes as
-    # it arrives; stderr goes to a file so neither pipe blocks the other.
+    # Outputs at served shapes reach 128 MB per row: read them as they arrive. stderr goes to a
+    # file so neither pipe blocks the other.
     with tempfile.TemporaryFile('w+') as err:
-        with subprocess.Popen([binary],env=child_env,stdout=subprocess.PIPE,stderr=err,text=True) as p:
+        with subprocess.Popen([binary],env=child_env,stdout=subprocess.PIPE,stderr=err) as p:
             out = list(records(p.stdout))
         err.seek(0)
         stderr = err.read()
@@ -359,7 +369,10 @@ def compare(ref, actual, stock_device, native_device):
     failed=[]
     for name in ids:
         (meta,data),(shape,values)=ref[name],actual[name]
-        if meta!=shape or len(values)!=len(data) or not data:
+        if 'error' in (meta, shape):
+            who = ' and '.join(p for p, m in (('mlx', meta), ('quicksilver', shape)) if m == 'error')
+            failed.append((name, f'{who} refused the call'))
+        elif meta!=shape or len(values)!=len(data) or not data:
             failed.append((name,f'metadata mismatch {meta} {shape}, {len(data)} and {len(values)} bytes'))
         elif data!=values:
             delta=[i for i,(a,b) in enumerate(zip(data,values)) if a!=b]
@@ -379,10 +392,18 @@ def selftest():
             out.append(f'{r["id"]} {meta} 00 01')
         return out, err + ['CASES END']
     good = fake()
+    def stream(lines):
+        """The binary stdout records() reads, from 'id meta hex...' lines."""
+        out = b''
+        for line in lines:
+            name, meta, *data = line.split()
+            body = bytes.fromhex(''.join(data))
+            out += f'{name} {meta} {len(body)}\n'.encode() + body
+        return io.BytesIO(out)
     def verdict(native):
         try:
-            ref, _, ref_device = parse('mlxc', records(good[0]), '\n'.join(good[1]))
-            got, _, got_device = parse('quicksilver', records(native[0]), '\n'.join(native[1]))
+            ref, _, ref_device = parse('mlxc', records(stream(good[0])), '\n'.join(good[1]))
+            got, _, got_device = parse('quicksilver', records(stream(native[0])), '\n'.join(native[1]))
             return ' '.join(message for _, message in compare(ref, got, ref_device, got_device))
         except SystemExit as exit:
             return str(exit)
@@ -394,6 +415,9 @@ def selftest():
     meta0 = line0.split()[1]
     swap = lambda lines, old, new: [new if line == old else line for line in lines]
     extra = next(n for n in sorted(native) if not scaffold(n) and n not in rows[0]['exports'])
+    # The first row refused before it reached its exports: no TRACE lines before the second row.
+    second = good[1].index(f'CASE {rows[1]["id"]}')
+    untraced = [line for k, line in enumerate(good[1]) if k >= second or not line.startswith('TRACE ')]
     for name, native_run, message in [
         ('identical runs', good, ''),
         ('two DEVICE lines', (good[0], good[1] + ['DEVICE Fake GPU']), 'reported 2 devices'),
@@ -409,7 +433,7 @@ def selftest():
         ('an export-list mismatch', (good[0], swap(good[1], f'CASE {first}', f'CASE {first}\nTRACE {extra}')),
          'but reaches'),
         ('a cell mismatch', (good[0], swap(good[1], f'INPUT {meta0}', 'INPUT 10,99')), 'lists dtype,shape'),
-    ]:
+        ('a refused call', (swap(good[0], line0, f'{first} error'), untraced), 'quicksilver refused the call'),    ]:
         result = verdict(native_run)
         if message not in result or not message and result:
             sys.exit(f'selftest {name}: expected {message!r}, got {result!r}')

@@ -80,6 +80,7 @@ static mlx_array in(const row *r,int k) {
 }
 static void release(mlx_array a) { OK(mlx_array_free(a)); }
 
+// Each output is a line "<row id> <dtype>,<dims...> <byte count>" followed by its raw bytes.
 static void emit(const char *name,mlx_array out){
     mlx_array dense=mlx_array_new();
     OK(mlx_contiguous(&dense,out,false,s));
@@ -97,23 +98,22 @@ static void emit(const char *name,mlx_array out){
     }
     if(!raw) exit(4);
     size_t n=mlx_array_nbytes(dense);
-    char *text=malloc(n*3+2);
-    for(size_t i=0;i<n;i++) {
-        text[3*i]=' ';
-        text[3*i+1]="0123456789abcdef"[raw[i]>>4];
-        text[3*i+2]="0123456789abcdef"[raw[i]&15];
-    }
-    text[3*n]='\n';
-    fwrite(text,1,3*n+1,stdout);
-    free(text);
+    printf(" %zu\n",n);
+    fwrite(raw,1,n,stdout);
     release(dense);
+}
+// A call one provider refuses ends its row with the output "error", which matches nothing, and the
+// run goes on to the next row.
+static void refuse(const char *id,const char *call) {
+    fprintf(stderr,"%s refused\n",call);
+    printf("%s error 0\n",id);
 }
 static void emit_ints(const char *name,const int32_t *values,int n){
     mlx_array a=mlx_array_new_data(values,(int[]){n},1,MLX_INT32);
     emit(name,a);
     release(a);
 }
-#define RUN(expr) do { OK(expr); emit(r->id,y); } while(0)
+#define RUN(expr) do { if ((expr)!=0) refuse(r->id,#expr); else emit(r->id,y); } while(0)
 #define BEGIN(...) { const row row_={__VA_ARGS__}; fprintf(stderr,"CASE %s\n",row_.id); const row *r=&row_;
 #define END }
 
@@ -565,6 +565,48 @@ static void f_qmm(const row *r) {
     RUN(mlx_quantized_matmul(&y,x,packed,scales,biases,true,group64,bits4,"affine",s));
     release(x); release(packed); release(scales); release(biases);
 }
+// bf16 weights whose quantization groups differ: a hash of the index picks one of 256 values in
+// [-2,2), so each group gets its own min and max (make_bf16_mixed repeats one set every 64).
+static mlx_array make_bf16_hashed(const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    uint16_t lut[256];
+    for(int j=0;j<256;j++) lut[j]=bf16_bits((float)(j-128)/64.f+(float)(j%7)/448.f);
+    uint16_t *data=malloc(n*sizeof(uint16_t));
+    for(size_t i=0;i<n;i++) {
+        uint32_t h=(uint32_t)i*2654435761u+(uint32_t)seed*40503u;
+        h^=h>>15;
+        h*=2246822519u;
+        h^=h>>13;
+        data[i]=lut[h&255u];
+    }
+    mlx_array x=mlx_array_new_data(data,dims,rank,MLX_BFLOAT16);
+    free(data);
+    return x;
+}
+// Affine quantized_matmul at a served layout: x (M,K) is the row (seeds[1]); w (param=N,K) seeds[0]
+// is quantized at the form's bits and group size, then used transposed.
+static void qmm_affine(const row *r,int bits,int group) {
+    note_input(r,r->dt);
+    mlx_array x=make_bf16_mixed(r->dims,2,r->seeds[1]);
+    mlx_array w=make_bf16_hashed((int[]){r->param,r->dims[1]},2,r->seeds[0]);
+    const mlx_optional_int g={group,true},b={bits,true};
+    mlx_vector_array parts=mlx_vector_array_new();
+    mlx_array packed=mlx_array_new(),scales=mlx_array_new(),biases=mlx_array_new();
+    if(mlx_quantize(&parts,w,g,b,"affine",none,s)) refuse(r->id,"mlx_quantize");
+    else {
+        OK(mlx_vector_array_get(&packed,parts,0));
+        OK(mlx_vector_array_get(&scales,parts,1));
+        OK(mlx_vector_array_get(&biases,parts,2));
+        RUN(mlx_quantized_matmul(&y,x,packed,scales,biases,true,g,b,"affine",s));
+    }
+    OK(mlx_vector_array_free(parts));
+    release(w); release(x); release(packed); release(scales); release(biases);
+}
+static void f_qmm_b8g64(const row *r) { qmm_affine(r,8,64); }
+static void f_qmm_b8g128(const row *r) { qmm_affine(r,8,128); }
+static void f_qmm_b6g64(const row *r) { qmm_affine(r,6,64); }
+static void f_qmm_b3g128(const row *r) { qmm_affine(r,3,128); }
 // The (N,K) weight split into 2 experts; a: (2,1,K) seeds[1].
 static void f_gather_qmm(const row *r) {
     int n=r->dims[0]/2,k=r->dims[1];
