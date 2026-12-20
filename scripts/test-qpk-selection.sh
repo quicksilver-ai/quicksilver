@@ -468,12 +468,18 @@ git -C m13-repo add .
 git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qm v1
 m13_v1_sha=$(git -C m13-repo rev-parse HEAD)
 git -C m13-repo tag v1.0.0
+git -C m13-repo tag sub@1.0.0
+git -C m13-repo tag sub2@1.0.0
 echo v1.3 > m13-repo/data.txt
 echo v1.3 > m13-repo/sub/data.txt
 echo v1.3 > m13-repo/sub2/data.txt
 git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qam v1.3
 git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture tag -a v1.3.0 -m "release v1.3.0"
+git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture tag -a sub@1.3.0 -m "release sub@1.3.0"
+git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture tag -a sub2@1.3.0 -m "release sub2@1.3.0"
 git -C m13-repo tag v1.3.1
+git -C m13-repo tag sub@1.3.1
+git -C m13-repo tag sub2@1.3.1
 m13_v130_sha=$(git -C m13-repo rev-parse 'v1.3.0^{commit}')
 m13_v130_tag_oid=$(git -C m13-repo rev-parse refs/tags/v1.3.0)
 test "$m13_v130_tag_oid" != "$m13_v130_sha"
@@ -533,7 +539,11 @@ if [ "\$is_ls_remote" -eq 1 ]; then
   if [ -f "$tmp/m13-arm" ]; then
     rm -f "$tmp/m13-arm"
     "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "moved v1.3.0" "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub@1.3.0 -m "moved sub@1.3.0" "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub2@1.3.0 -m "moved sub2@1.3.0" "$m13_moved_sha"
     "$real_git" -C "$tmp/m13-repo" tag -f v1.3.1 "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" tag -f sub@1.3.1 "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" tag -f sub2@1.3.1 "$m13_moved_sha"
   fi
   if [ -f "$tmp/m13-arm-branch" ]; then
     rm -f "$tmp/m13-arm-branch"
@@ -551,7 +561,11 @@ if [ "\$is_fetch" -eq 1 ] && [ -f "$tmp/m13-arm-second-fetch" ]; then
   if [ "\$rc" -eq 0 ]; then
     rm -f "$tmp/m13-arm-second-fetch"
     "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "moved v1.3.0" "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub@1.3.0 -m "moved sub@1.3.0" "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub2@1.3.0 -m "moved sub2@1.3.0" "$m13_moved_sha"
     "$real_git" -C "$tmp/m13-repo" tag -f v1.3.1 "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" tag -f sub@1.3.1 "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" tag -f sub2@1.3.1 "$m13_moved_sha"
   fi
   exit "\$rc"
 fi
@@ -561,7 +575,11 @@ chmod +x "$tmp/m13-bin/git"
 
 m13_reset() {
   git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "release v1.3.0" "$m13_v130_sha"
+  git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub@1.3.0 -m "release sub@1.3.0" "$m13_v130_sha"
+  git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub2@1.3.0 -m "release sub2@1.3.0" "$m13_v130_sha"
   git -C "$tmp/m13-repo" tag -f v1.3.1 "$m13_v130_sha"
+  git -C "$tmp/m13-repo" tag -f sub@1.3.1 "$m13_v130_sha"
+  git -C "$tmp/m13-repo" tag -f sub2@1.3.1 "$m13_v130_sha"
   git -C "$tmp/m13-repo" update-ref refs/heads/main "$m13_v130_sha"
   rm -f \
     "$tmp/m13-arm" \
@@ -729,6 +747,8 @@ YAML
   rm -rf .quickpack
   m13_reset
   git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "moved after lock" "$m13_moved_sha"
+  git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub@1.3.0 -m "moved after lock" "$m13_moved_sha"
+  git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub2@1.3.0 -m "moved after lock" "$m13_moved_sha"
   [ "$shape" = "subdir-nonsparse" ] && touch "$tmp/m13-fail-sparse-clone"
   PATH="$tmp/m13-bin:$PATH" "$qpk" install --frozen
   test "$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')" -eq 0
