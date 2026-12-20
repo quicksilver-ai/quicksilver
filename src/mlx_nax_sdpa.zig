@@ -86,8 +86,8 @@ fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pip
 /// Matches upstream `scaled_dot_product_attention.cpp:1024,1041-1043`:
 /// NAX target threadgroups = 320 on Pro/Max/Ultra (`devc == 'c' || 's' || 'd'`),
 /// halved to 160 only on base GPUs (`devc == 'g' || devc == 'p'`).
-fn targetTgsForDevice(dev: Device) u32 {
-    const nm = dev.info.name();
+fn targetTgsForInfo(info: device.DeviceInfo) u32 {
+    const nm = info.name();
     if (std.mem.indexOf(u8, nm, "Pro") != null or
         std.mem.indexOf(u8, nm, "Max") != null or
         std.mem.indexOf(u8, nm, "Ultra") != null)
@@ -114,13 +114,10 @@ pub fn shouldUseSplitNax(dev: Device, HQ: u32, HKV: u32, SQ: u32, SK: u32, D: u3
     return rows > 32 and rows <= 128 and SK >= 128;
 }
 
-/// Exact match to Stock MLX `scaled_dot_product_attention.cpp:1017-1054` block partitioning
-/// for `attention_split_nax` (`bq = 16`, `bk = 32`).
-pub fn splitNaxBlocks(dev: Device, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32) SplitNaxBlocks {
+fn splitNaxBlocksForTarget(target_tgs: u32, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32) SplitNaxBlocks {
     const bk: u32 = 32;
     const bq: u32 = 16;
     const gqa_factor: u32 = if (HKV > 0) HQ / HKV else 1;
-    const target_tgs: u32 = targetTgsForDevice(dev);
     const total_rows: u32 = gqa_factor *| SQ;
     const row_groups: u32 = @max(@as(u32, 1), ceilDiv(@max(@as(u32, 1), total_rows), bq));
     const nk: u32 = @max(@as(u32, 1), ceilDiv(@max(@as(u32, 1), SK), bk));
@@ -134,53 +131,10 @@ pub fn splitNaxBlocks(dev: Device, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32) 
     };
 }
 
-const ValidatedAttnDims = struct {
-    B: u32,
-    HQ: u32,
-    HKV: u32,
-    SQ: u32,
-    SK: u32,
-    D: u32,
-};
-
-fn validateBf16AttnTensors(q: Tensor, k: Tensor, v: Tensor, o: Tensor) Error!ValidatedAttnDims {
-    if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or o.dtype != .bfloat16) {
-        return Error.InvalidDType;
-    }
-    if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or o.ndim != 4) return Error.InvalidShape;
-    if (q.strides[3] != 1 or k.strides[3] != 1 or v.strides[3] != 1 or o.strides[3] != 1) {
-        return Error.InvalidShape;
-    }
-    if (q.strides[0] < 0 or q.strides[1] < 0 or q.strides[2] < 0) return Error.InvalidShape;
-    if (k.strides[0] < 0 or k.strides[1] < 0 or k.strides[2] < 0) return Error.InvalidShape;
-    if (v.strides[0] < 0 or v.strides[1] < 0 or v.strides[2] < 0) return Error.InvalidShape;
-    if (o.strides[0] < 0 or o.strides[1] < 0 or o.strides[2] < 0) return Error.InvalidShape;
-
-    const B = std.math.cast(u32, q.shape[0]) orelse return Error.InvalidShape;
-    const HQ = std.math.cast(u32, q.shape[1]) orelse return Error.InvalidShape;
-    const SQ = std.math.cast(u32, q.shape[2]) orelse return Error.InvalidShape;
-    const D = std.math.cast(u32, q.shape[3]) orelse return Error.InvalidShape;
-    const HKV = std.math.cast(u32, k.shape[1]) orelse return Error.InvalidShape;
-    const SK = std.math.cast(u32, k.shape[2]) orelse return Error.InvalidShape;
-
-    if (!supportsFullNax(D)) return Error.UnsupportedOperation;
-    if (HKV == 0 or (HQ % HKV) != 0) return Error.InvalidShape;
-    if (k.shape[0] != q.shape[0] or k.shape[3] != q.shape[3]) return Error.InvalidShape;
-    if (v.shape[0] != k.shape[0] or v.shape[1] != k.shape[1] or v.shape[2] != k.shape[2] or v.shape[3] != k.shape[3]) {
-        return Error.InvalidShape;
-    }
-    if (o.shape[0] != q.shape[0] or o.shape[1] != q.shape[1] or o.shape[2] != q.shape[2] or o.shape[3] != q.shape[3]) {
-        return Error.InvalidShape;
-    }
-
-    return .{
-        .B = B,
-        .HQ = HQ,
-        .HKV = HKV,
-        .SQ = SQ,
-        .SK = SK,
-        .D = D,
-    };
+/// Exact match to Stock MLX `scaled_dot_product_attention.cpp:1017-1054` block partitioning
+/// for `attention_split_nax` (`bq = 16`, `bk = 32`).
+pub fn splitNaxBlocks(dev: Device, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32) SplitNaxBlocks {
+    return splitNaxBlocksForTarget(targetTgsForInfo(dev.info), B, HQ, HKV, SQ, SK);
 }
 
 fn fullSdpaMlxNaxImpl(
@@ -188,7 +142,7 @@ fn fullSdpaMlxNaxImpl(
     cache: *PipelineCache,
     enc: *Encoder,
     t: anytype,
-    dims: ValidatedAttnDims,
+    dims: op_contract.SdpaDims,
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -265,12 +219,7 @@ pub const FullSdpaNaxRoute = enum {
 };
 
 pub const FullSdpaNaxDims = struct {
-    B: u32,
-    HQ: u32,
-    HKV: u32,
-    SQ: u32,
-    SK: u32,
-    D: u32,
+    sdpa: op_contract.SdpaDims,
     ql_off: i32,
 };
 
@@ -283,44 +232,100 @@ fn fullSdpaNaxDims(
     const vf = facts.get(.v) orelse return error.InvalidShape;
     const of = facts.get(.o) orelse return error.InvalidShape;
 
-    const B = try op_contract.dimU32(qf, 0);
-    const HQ = try op_contract.dimU32(qf, 1);
-    const SQ = try op_contract.dimU32(qf, 2);
-    const D = try op_contract.dimU32(qf, 3);
-    const HKV = try op_contract.dimU32(kf, 1);
-    const SK = try op_contract.dimU32(kf, 2);
-
-    if (HKV == 0 or (HQ % HKV) != 0) return error.InvalidShape;
-    if (kf.shape[0] != qf.shape[0] or kf.shape[3] != qf.shape[3]) return error.InvalidShape;
-    if (vf.shape[0] != kf.shape[0] or vf.shape[1] != kf.shape[1] or vf.shape[2] != kf.shape[2] or vf.shape[3] != kf.shape[3]) {
-        return error.InvalidShape;
-    }
-    if (of.shape[0] != qf.shape[0] or of.shape[1] != qf.shape[1] or of.shape[2] != qf.shape[2] or of.shape[3] != qf.shape[3]) {
-        return error.InvalidShape;
-    }
-
+    const sd = try op_contract.sdpaDims(qf, kf, vf, of);
     const ql_off = std.math.cast(i32, causal_offset) orelse return error.InvalidShape;
-    const q_elems = try op_contract.checkedElemCount(qf);
-    const k_elems = try op_contract.checkedElemCount(kf);
 
     return .{
         .dims = .{
-            .B = B,
-            .HQ = HQ,
-            .HKV = HKV,
-            .SQ = SQ,
-            .SK = SK,
-            .D = D,
+            .sdpa = sd,
             .ql_off = ql_off,
         },
         .elems = .init(.{
-            .q = q_elems,
-            .k = k_elems,
-            .v = k_elems,
-            .o = q_elems,
+            .q = sd.q_elems,
+            .k = sd.k_elems,
+            .v = sd.k_elems,
+            .o = sd.q_elems,
         }),
     };
 }
+
+fn fullSdpaNaxRightAlignedDims(
+    facts: *const op_contract.Facts(FullSdpaNaxArg),
+    _: void,
+) op_contract.Error!op_contract.Need(FullSdpaNaxArg, FullSdpaNaxDims) {
+    const qf = facts.get(.q) orelse return error.InvalidShape;
+    const kf = facts.get(.k) orelse return error.InvalidShape;
+    const vf = facts.get(.v) orelse return error.InvalidShape;
+    const of = facts.get(.o) orelse return error.InvalidShape;
+
+    const sd = try op_contract.sdpaDims(qf, kf, vf, of);
+    const sk_i32 = std.math.cast(i32, sd.SK) orelse return error.InvalidShape;
+    const sq_i32 = std.math.cast(i32, sd.SQ) orelse return error.InvalidShape;
+
+    return .{
+        .dims = .{
+            .sdpa = sd,
+            .ql_off = sk_i32 - sq_i32,
+        },
+        .elems = .init(.{
+            .q = sd.q_elems,
+            .k = sd.k_elems,
+            .v = sd.k_elems,
+            .o = sd.q_elems,
+        }),
+    };
+}
+
+const full_sdpa_nax_args: std.enums.EnumArray(FullSdpaNaxArg, op_contract.ArgContract(FullSdpaNaxRoute)) = .init(.{
+    .q = .{
+        .role = .buffer_ro,
+        .required = true,
+        .rank = op_contract.Rank.exact(4),
+        .dtypes = op_contract.DTypeSet.only(.bfloat16),
+        .dtype_as = null,
+        .layout = .init(.{ .metal_nax = .inner_unit }),
+        .extent = .exact,
+        .in_place_with = null,
+    },
+    .k = .{
+        .role = .buffer_ro,
+        .required = true,
+        .rank = op_contract.Rank.exact(4),
+        .dtypes = op_contract.DTypeSet.only(.bfloat16),
+        .dtype_as = @intFromEnum(FullSdpaNaxArg.q),
+        .layout = .init(.{ .metal_nax = .inner_unit }),
+        .extent = .exact,
+        .in_place_with = null,
+    },
+    .v = .{
+        .role = .buffer_ro,
+        .required = true,
+        .rank = op_contract.Rank.exact(4),
+        .dtypes = op_contract.DTypeSet.only(.bfloat16),
+        .dtype_as = @intFromEnum(FullSdpaNaxArg.q),
+        .layout = .init(.{ .metal_nax = .inner_unit }),
+        .extent = .exact,
+        .in_place_with = null,
+    },
+    .o = .{
+        .role = .buffer_wo,
+        .required = true,
+        .rank = op_contract.Rank.exact(4),
+        .dtypes = op_contract.DTypeSet.only(.bfloat16),
+        .dtype_as = @intFromEnum(FullSdpaNaxArg.q),
+        .layout = .init(.{ .metal_nax = .inner_unit }),
+        .extent = .exact,
+        .in_place_with = null,
+    },
+});
+
+const full_sdpa_nax_kernels: std.enums.EnumArray(FullSdpaNaxRoute, []const [:0]const u8) = .init(.{
+    .metal_nax = &.{
+        "qs_mlx_attn_nax_dsplit_bf16_d256",
+        "qs_mlx_attn_nax_bf16_d128",
+        "qs_mlx_attn_nax_bf16_d64",
+    },
+});
 
 /// Argument contract for `fullSdpaMlxNaxWithOffset` (`packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal`):
 /// all four 4D BF16 tensors require `inner_unit` (`stride[3] == 1`, non-negative strides),
@@ -331,57 +336,27 @@ pub const full_sdpa_nax_contract: op_contract.OpContract(
     u32,
     FullSdpaNaxDims,
 ) = .{
-    .args = .init(.{
-        .q = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal_nax = .inner_unit }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .k = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(FullSdpaNaxArg.q),
-            .layout = .init(.{ .metal_nax = .inner_unit }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .v = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(FullSdpaNaxArg.q),
-            .layout = .init(.{ .metal_nax = .inner_unit }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .o = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(FullSdpaNaxArg.q),
-            .layout = .init(.{ .metal_nax = .inner_unit }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{
-        .metal_nax = &.{
-            "qs_mlx_attn_nax_dsplit_bf16_d256",
-            "qs_mlx_attn_nax_bf16_d128",
-            "qs_mlx_attn_nax_bf16_d64",
-        },
-    }),
+    .args = full_sdpa_nax_args,
+    .kernels = full_sdpa_nax_kernels,
     .dims = fullSdpaNaxDims,
 };
+
+/// Argument contract for right-aligned `fullSdpaMlxNax` (`qL_off = SK - SQ`).
+pub const full_sdpa_nax_right_aligned_contract: op_contract.OpContract(
+    FullSdpaNaxArg,
+    FullSdpaNaxRoute,
+    void,
+    FullSdpaNaxDims,
+) = .{
+    .args = full_sdpa_nax_args,
+    .kernels = full_sdpa_nax_kernels,
+    .dims = fullSdpaNaxRightAlignedDims,
+};
+
+fn mlxNaxSdpaRoute(dev: Device) Error!FullSdpaNaxRoute {
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return Error.UnsupportedOperation;
+    return .metal_nax;
+}
 
 fn dispatchFullSdpaNaxMetal(
     dev: Device,
@@ -395,17 +370,10 @@ fn dispatchFullSdpaNaxMetal(
     is_causal: bool,
     val: op_contract.Validated(FullSdpaNaxRoute, FullSdpaNaxDims),
 ) Error!void {
-    if (!dev.info.supportsNax() or !supportsFullNax(val.dims.D)) return Error.UnsupportedOperation;
-    if (val.dims.B == 0 or val.dims.HQ == 0 or val.dims.SQ == 0 or val.dims.SK == 0) return;
-    const dims: ValidatedAttnDims = .{
-        .B = val.dims.B,
-        .HQ = val.dims.HQ,
-        .HKV = val.dims.HKV,
-        .SQ = val.dims.SQ,
-        .SK = val.dims.SK,
-        .D = val.dims.D,
-    };
-    return fullSdpaMlxNaxImpl(dev, cache, enc, val.ticket(), dims, q, k, v, o, scale, is_causal, val.dims.ql_off);
+    const d = val.dims.sdpa;
+    if (!supportsFullNax(d.D)) return Error.UnsupportedOperation;
+    if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
+    return fullSdpaMlxNaxImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, scale, is_causal, val.dims.ql_off);
 }
 
 /// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64)
@@ -423,13 +391,14 @@ pub fn fullSdpaMlxNaxWithOffset(
     is_causal: bool,
     causal_offset: u32,
 ) Error!void {
+    const r = try mlxNaxSdpaRoute(dev);
     const facts: op_contract.Facts(FullSdpaNaxArg) = .init(.{
         .q = q.facts(),
         .k = k.facts(),
         .v = v.facts(),
         .o = o.facts(),
     });
-    const val = try op_contract.validate(&full_sdpa_nax_contract, .metal_nax, &facts, causal_offset);
+    const val = try op_contract.validate(&full_sdpa_nax_contract, r, &facts, causal_offset);
     switch (val.route) {
         .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val),
     }
@@ -449,13 +418,280 @@ pub fn fullSdpaMlxNax(
     scale: f32,
     is_causal: bool,
 ) Error!void {
-    if (!dev.info.supportsNax()) return Error.UnsupportedOperation;
-    const dims = try validateBf16AttnTensors(q, k, v, o);
+    const r = try mlxNaxSdpaRoute(dev);
+    const facts: op_contract.Facts(FullSdpaNaxArg) = .init(.{
+        .q = q.facts(),
+        .k = k.facts(),
+        .v = v.facts(),
+        .o = o.facts(),
+    });
+    const val = try op_contract.validate(&full_sdpa_nax_right_aligned_contract, r, &facts, {});
+    switch (val.route) {
+        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val),
+    }
+}
+
+pub const SplitSdpaNaxArg = enum(u8) {
+    q = 0,
+    k = 1,
+    v = 2,
+    partials = 3,
+    sums = 4,
+    maxs = 5,
+    o = 6,
+};
+
+pub const SplitSdpaNaxRoute = enum(u8) {
+    metal_nax = 0,
+};
+
+pub const SplitSdpaNaxDims = struct {
+    sdpa: op_contract.SdpaDims,
+    blocks: u32,
+    split_blocks: u32,
+    grid_x: u32,
+    ql_off: i32,
+};
+
+fn splitSdpaNaxDims(
+    facts: *const op_contract.Facts(SplitSdpaNaxArg),
+    info: device.DeviceInfo,
+) op_contract.Error!op_contract.Need(SplitSdpaNaxArg, SplitSdpaNaxDims) {
+    const qf = facts.get(.q) orelse return error.InvalidShape;
+    const kf = facts.get(.k) orelse return error.InvalidShape;
+    const vf = facts.get(.v) orelse return error.InvalidShape;
+    const of = facts.get(.o) orelse return error.InvalidShape;
+
+    const sd = try op_contract.sdpaDims(qf, kf, vf, of);
+    const sk_i32 = std.math.cast(i32, sd.SK) orelse return error.InvalidShape;
+    const sq_i32 = std.math.cast(i32, sd.SQ) orelse return error.InvalidShape;
+    const sb = splitNaxBlocksForTarget(targetTgsForInfo(info), sd.B, sd.HQ, sd.HKV, sd.SQ, sd.SK);
+
+    const bq: u32 = 16;
+    const gqa_factor: u32 = sd.HQ / sd.HKV;
+    const gqa_sq = std.math.mul(u32, gqa_factor, sd.SQ) catch return error.InvalidShape;
+    const row_groups: u32 = ceilDiv(gqa_sq, bq);
+    const grid_x = std.math.mul(u32, sb.blocks, row_groups) catch return error.InvalidShape;
+
+    const b_hq = try op_contract.checkedMulU64(sd.B, sd.HQ);
+    const total_rows = try op_contract.checkedMulU64(b_hq, sd.SQ);
+    const sm_needed = try op_contract.checkedMulU64(total_rows, sb.blocks);
+    const p_needed = try op_contract.checkedMulU64(sm_needed, sd.D);
+
+    return .{
+        .dims = .{
+            .sdpa = sd,
+            .blocks = sb.blocks,
+            .split_blocks = sb.split_blocks,
+            .grid_x = grid_x,
+            .ql_off = sk_i32 - sq_i32,
+        },
+        .elems = .init(.{
+            .q = sd.q_elems,
+            .k = sd.k_elems,
+            .v = sd.k_elems,
+            .partials = p_needed,
+            .sums = sm_needed,
+            .maxs = sm_needed,
+            .o = sd.q_elems,
+        }),
+    };
+}
+
+/// Argument contract for `splitSdpaMlxNax`:
+/// 4D BF16 `inner_unit` Q/K/V/O plus row-contiguous F32 `at_least` scratch (`partials`, `sums`, `maxs`).
+pub const split_sdpa_nax_contract: op_contract.OpContract(
+    SplitSdpaNaxArg,
+    SplitSdpaNaxRoute,
+    device.DeviceInfo,
+    SplitSdpaNaxDims,
+) = .{
+    .args = .init(.{
+        .q = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_nax = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .k = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SplitSdpaNaxArg.q),
+            .layout = .init(.{ .metal_nax = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .v = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SplitSdpaNaxArg.q),
+            .layout = .init(.{ .metal_nax = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .partials = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.float32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_nax = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .sums = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.float32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_nax = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .maxs = .{
+            .role = .buffer_rw,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.float32),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_nax = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .o = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.exact(4),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(SplitSdpaNaxArg.q),
+            .layout = .init(.{ .metal_nax = .inner_unit }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal_nax = &.{
+            "qs_mlx_attn_split_nax_bf16_d256",
+            "qs_mlx_attn_split_nax_bf16_d128",
+            "qs_mlx_attn_split_nax_bf16_d64",
+            "qs_mlx_sdpa_split_reduce_bf16_d256",
+            "qs_mlx_sdpa_split_reduce_bf16_d128",
+            "qs_mlx_sdpa_split_reduce_bf16_d64",
+        },
+    }),
+    .dims = splitSdpaNaxDims,
+};
+
+fn splitSdpaNaxRoute(dev: Device) Error!SplitSdpaNaxRoute {
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return Error.UnsupportedOperation;
+    return .metal_nax;
+}
+
+fn dispatchSplitSdpaNaxMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    partials: Tensor,
+    sums: Tensor,
+    maxs: Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+    val: op_contract.Validated(SplitSdpaNaxRoute, SplitSdpaNaxDims),
+) Error!void {
+    const dims = val.dims.sdpa;
+    if (!supportsFullNax(dims.D)) return Error.UnsupportedOperation;
     if (dims.B == 0 or dims.HQ == 0 or dims.SQ == 0 or dims.SK == 0) return;
-    const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
-    const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
-    const t = op_contract.mintUnmigratedOpTicket();
-    return fullSdpaMlxNaxImpl(dev, cache, enc, t, dims, q, k, v, o, scale, is_causal, sk_i32 - sq_i32);
+
+    const bk: u32 = 32;
+    const gqa_factor: u32 = dims.HQ / dims.HKV;
+    const nk: u32 = ceilDiv(dims.SK, bk);
+    const nk_aligned: u32 = dims.SK / bk;
+    const kl_rem: u32 = dims.SK - nk_aligned * bk;
+
+    const sk_i32: i32 = @intCast(dims.SK);
+    const sq_i32: i32 = @intCast(dims.SQ);
+
+    const params: QsMlxAttnParams = .{
+        .B = std.math.cast(i32, dims.B) orelse return Error.InvalidShape,
+        .H = std.math.cast(i32, dims.HQ) orelse return Error.InvalidShape,
+        .D = @intCast(dims.D),
+        .qL = sq_i32,
+        .kL = sk_i32,
+        .gqa_factor = @intCast(gqa_factor),
+        .scale = scale,
+        .NQ = 1,
+        .NK = @intCast(nk),
+        .NQ_aligned = 0,
+        .NK_aligned = @intCast(nk_aligned),
+        .qL_rem = sq_i32,
+        .kL_rem = @intCast(kl_rem),
+        .qL_off = val.dims.ql_off,
+        .align_Q = 0,
+        .align_K = if (kl_rem == 0) 1 else 0,
+        .do_causal = if (is_causal) 1 else 0,
+        .split_blocks = @intCast(val.dims.split_blocks),
+        .Q_strides = .{ q.strides[0], q.strides[1], q.strides[2] },
+        .K_strides = .{ k.strides[0], k.strides[1], k.strides[2] },
+        .V_strides = .{ v.strides[0], v.strides[1], v.strides[2] },
+        .O_strides = .{ o.strides[0], o.strides[1], o.strides[2] },
+    };
+
+    const split_fn_z: [:0]const u8 = switch (dims.D) {
+        256 => "qs_mlx_attn_split_nax_bf16_d256",
+        128 => "qs_mlx_attn_split_nax_bf16_d128",
+        64 => "qs_mlx_attn_split_nax_bf16_d64",
+        else => return Error.UnsupportedOperation,
+    };
+    const reduce_fn_z: [:0]const u8 = switch (dims.D) {
+        256 => "qs_mlx_sdpa_split_reduce_bf16_d256",
+        128 => "qs_mlx_sdpa_split_reduce_bf16_d128",
+        64 => "qs_mlx_sdpa_split_reduce_bf16_d64",
+        else => return Error.UnsupportedOperation,
+    };
+    const wn: u32 = if (dims.D == 256) 2 else 1;
+
+    const ticket = val.ticket();
+    const pso1 = try getPso(dev, cache, split_fn_z);
+    try enc.bindPipeline(ticket, pso1);
+    try enc.setTensorReadOnly(q, 0);
+    try enc.setTensorReadOnly(k, 1);
+    try enc.setTensorReadOnly(v, 2);
+    try enc.setTensor(partials, 3);
+    try enc.setTensor(sums, 4);
+    try enc.setTensor(maxs, 5);
+    try enc.setValue(QsMlxAttnParams, &params, 6);
+    try enc.launchThreadgroups(ticket, .{ val.dims.grid_x, dims.HKV, dims.B }, .{ 32, wn, 1 });
+
+    // During ReplayGraph capture (`enc.recorder != null`), `replay.zig` tracks buffer-level RAW
+    // dependencies on `partials`, `sums`, and `maxs` (written by pass 1, read by pass 2) and
+    // inserts only the local pass1 -> pass2 edge instead of a full-graph fence.
+    if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+    const rparams: QsMlxSplitReduceParams = .{
+        .blocks = @intCast(val.dims.blocks),
+        .out_strides = .{ o.strides[0], o.strides[1], o.strides[2] },
+    };
+    const pso2 = try getPso(dev, cache, reduce_fn_z);
+    try enc.bindPipeline(ticket, pso2);
+    try enc.setTensorReadOnly(partials, 0);
+    try enc.setTensorReadOnly(sums, 1);
+    try enc.setTensorReadOnly(maxs, 2);
+    try enc.setTensor(o, 3);
+    try enc.setValue(QsMlxSplitReduceParams, &rparams, 4);
+    try enc.launchThreadgroups(ticket, .{ dims.SQ, dims.HQ, dims.B }, .{ 32, 1, 1 });
 }
 
 /// Split-KV NAX Attention (`attention_split_nax` + `sdpa_split_reduce` for D=64, D=128, D=256).
@@ -478,105 +714,18 @@ pub fn splitSdpaMlxNax(
     scale: f32,
     is_causal: bool,
 ) Error!void {
-    if (!dev.info.supportsNax()) return Error.UnsupportedOperation;
-    const dims = try validateBf16AttnTensors(q, k, v, o);
-    if (partials.dtype != .float32 or sums.dtype != .float32 or maxs.dtype != .float32) {
-        return Error.InvalidDType;
+    const r = try splitSdpaNaxRoute(dev);
+    const facts: op_contract.Facts(SplitSdpaNaxArg) = .init(.{
+        .q = q.facts(),
+        .k = k.facts(),
+        .v = v.facts(),
+        .partials = partials.facts(),
+        .sums = sums.facts(),
+        .maxs = maxs.facts(),
+        .o = o.facts(),
+    });
+    const val = try op_contract.validate(&split_sdpa_nax_contract, r, &facts, dev.info);
+    switch (val.route) {
+        .metal_nax => try dispatchSplitSdpaNaxMetal(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, val),
     }
-    if (!partials.isRowContiguous() or !sums.isRowContiguous() or !maxs.isRowContiguous()) {
-        return Error.InvalidShape;
-    }
-    if (dims.B == 0 or dims.HQ == 0 or dims.SQ == 0 or dims.SK == 0) return;
-
-    const sb = splitNaxBlocks(dev, dims.B, dims.HQ, dims.HKV, dims.SQ, dims.SK);
-    const b_hq = std.math.mul(usize, @as(usize, dims.B), @as(usize, dims.HQ)) catch return Error.InvalidShape;
-    const total_rows = std.math.mul(usize, b_hq, @as(usize, dims.SQ)) catch return Error.InvalidShape;
-    const sm_needed = std.math.mul(usize, total_rows, @as(usize, sb.blocks)) catch return Error.InvalidShape;
-    const p_needed = std.math.mul(usize, sm_needed, @as(usize, dims.D)) catch return Error.InvalidShape;
-    if (partials.elemCount() < p_needed or sums.elemCount() < sm_needed or maxs.elemCount() < sm_needed) {
-        return Error.InvalidShape;
-    }
-
-    const bk: u32 = 32;
-    const bq: u32 = 16;
-    const gqa_factor: u32 = dims.HQ / dims.HKV;
-    const gqa_sq = std.math.mul(u32, gqa_factor, dims.SQ) catch return Error.InvalidShape;
-    const row_groups: u32 = ceilDiv(gqa_sq, bq);
-    const nk: u32 = ceilDiv(dims.SK, bk);
-    const nk_aligned: u32 = dims.SK / bk;
-    const kl_rem: u32 = dims.SK - nk_aligned * bk;
-
-    const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
-    const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
-    const ql_off: i32 = sk_i32 - sq_i32;
-
-    const params: QsMlxAttnParams = .{
-        .B = std.math.cast(i32, dims.B) orelse return Error.InvalidShape,
-        .H = std.math.cast(i32, dims.HQ) orelse return Error.InvalidShape,
-        .D = @intCast(dims.D),
-        .qL = sq_i32,
-        .kL = sk_i32,
-        .gqa_factor = @intCast(gqa_factor),
-        .scale = scale,
-        .NQ = 1,
-        .NK = @intCast(nk),
-        .NQ_aligned = 0,
-        .NK_aligned = @intCast(nk_aligned),
-        .qL_rem = sq_i32,
-        .kL_rem = @intCast(kl_rem),
-        .qL_off = ql_off,
-        .align_Q = 0,
-        .align_K = if (kl_rem == 0) 1 else 0,
-        .do_causal = if (is_causal) 1 else 0,
-        .split_blocks = @intCast(sb.split_blocks),
-        .Q_strides = .{ q.strides[0], q.strides[1], q.strides[2] },
-        .K_strides = .{ k.strides[0], k.strides[1], k.strides[2] },
-        .V_strides = .{ v.strides[0], v.strides[1], v.strides[2] },
-        .O_strides = .{ o.strides[0], o.strides[1], o.strides[2] },
-    };
-
-    const split_fn_z: [:0]const u8 = switch (dims.D) {
-        256 => "qs_mlx_attn_split_nax_bf16_d256",
-        128 => "qs_mlx_attn_split_nax_bf16_d128",
-        64 => "qs_mlx_attn_split_nax_bf16_d64",
-        else => return Error.UnsupportedOperation,
-    };
-    const reduce_fn_z: [:0]const u8 = switch (dims.D) {
-        256 => "qs_mlx_sdpa_split_reduce_bf16_d256",
-        128 => "qs_mlx_sdpa_split_reduce_bf16_d128",
-        64 => "qs_mlx_sdpa_split_reduce_bf16_d64",
-        else => return Error.UnsupportedOperation,
-    };
-    const wn: u32 = if (dims.D == 256) 2 else 1;
-
-    const t = op_contract.mintUnmigratedOpTicket();
-    const pso1 = try getPso(dev, cache, split_fn_z);
-    try enc.bindPipeline(t, pso1);
-    try enc.setTensorReadOnly(q, 0);
-    try enc.setTensorReadOnly(k, 1);
-    try enc.setTensorReadOnly(v, 2);
-    try enc.setTensor(partials, 3);
-    try enc.setTensor(sums, 4);
-    try enc.setTensor(maxs, 5);
-    try enc.setValue(QsMlxAttnParams, &params, 6);
-    const grid_x = std.math.mul(u32, sb.blocks, row_groups) catch return Error.InvalidShape;
-    try enc.launchThreadgroups(t, .{ grid_x, dims.HKV, dims.B }, .{ 32, wn, 1 });
-
-    // During ReplayGraph capture (`enc.recorder != null`), `replay.zig` tracks buffer-level RAW
-    // dependencies on `partials`, `sums`, and `maxs` (written by pass 1, read by pass 2) and
-    // inserts only the local pass1 -> pass2 edge instead of a full-graph fence.
-    if (enc.recorder == null) enc.memoryBarrierBuffers();
-
-    const rparams: QsMlxSplitReduceParams = .{
-        .blocks = @intCast(sb.blocks),
-        .out_strides = .{ o.strides[0], o.strides[1], o.strides[2] },
-    };
-    const pso2 = try getPso(dev, cache, reduce_fn_z);
-    try enc.bindPipeline(t, pso2);
-    try enc.setTensorReadOnly(partials, 0);
-    try enc.setTensorReadOnly(sums, 1);
-    try enc.setTensorReadOnly(maxs, 2);
-    try enc.setTensor(o, 3);
-    try enc.setValue(QsMlxSplitReduceParams, &rparams, 4);
-    try enc.launchThreadgroups(t, .{ dims.SQ, dims.HQ, dims.B }, .{ 32, 1, 1 });
 }

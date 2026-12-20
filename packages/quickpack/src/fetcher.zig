@@ -185,6 +185,8 @@ fn isShortHexSha(s: []const u8) bool {
 
 /// Resolves a symbolic `rev:` or `"HEAD"` against `git ls-remote` output in git's rule order:
 /// exact `<name>`, then `refs/<name>`, then `refs/tags/<name>`, then `refs/heads/<name>`.
+/// `"HEAD"` is matched exact-only (an unborn/missing remote `HEAD` never falls back to
+/// `refs/tags/HEAD` or `refs/heads/HEAD`; use an explicit ref like `refs/tags/HEAD` instead).
 /// Only `HEAD`, `refs/heads/*`, and `refs/tags/*` are eligible; tags take their peeled (`^{}`)
 /// commit SHA. Short SHAs and refs outside `refs/heads/*` and `refs/tags/*` are refused loudly.
 pub fn resolveGitRefFromListing(
@@ -232,15 +234,17 @@ pub fn resolveGitRefFromListing(
         return .{ .ref = try allocator.dupe(u8, requested_ref), .expected = expected };
     }
 
-    const prefixes = [_][]const u8{ "refs/", "refs/tags/", "refs/heads/" };
-    for (prefixes) |prefix| {
-        const cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, requested_ref });
-        errdefer allocator.free(cand);
-        if (refs.get(cand)) |sha| {
-            const expected = try Expected.parse(sha);
-            return .{ .ref = cand, .expected = expected };
+    if (!std.mem.eql(u8, requested_ref, "HEAD")) {
+        const prefixes = [_][]const u8{ "refs/", "refs/tags/", "refs/heads/" };
+        for (prefixes) |prefix| {
+            const cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, requested_ref });
+            errdefer allocator.free(cand);
+            if (refs.get(cand)) |sha| {
+                const expected = try Expected.parse(sha);
+                return .{ .ref = cand, .expected = expected };
+            }
+            allocator.free(cand);
         }
-        allocator.free(cand);
     }
 
     if (std.mem.startsWith(u8, requested_ref, "refs/") and
@@ -303,6 +307,8 @@ pub const InstallOptions = struct {
     license_policy: ?*const license.LicensePolicy = null,
     /// Optional extra environment variables from active external device recipes (`--recipe`).
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8) = null,
+    /// Normalized absolute recipe directories for lexical containment of absolute patch source paths.
+    recipe_dirs: []const []const u8 = &.{},
     /// Parent-environment lookup forwarded to `tools.zig` (tests inject maps).
     tool_env: tools.EnvLookup = .{},
     /// Typed home/path settings resolved once at CLI startup via `qsenv` (for build permits).
@@ -2193,7 +2199,7 @@ pub fn installDepWithOptions(
     }
     if (dep.patches.items.len > 0) {
         for (dep.patches.items) |*pref| {
-            const p_sha = patcher.applyPatchRef(allocator, io, install_rel, pref, dep.name) catch |err| switch (err) {
+            const p_sha = patcher.applyPatchRef(allocator, io, install_rel, pref, dep.name, options.recipe_dirs) catch |err| switch (err) {
                 patcher.PatchError.OutOfMemory => return FetchError.OutOfMemory,
                 patcher.PatchError.PatchTargetEscape => return FetchError.PathEscape,
                 patcher.PatchError.PatchSecurityScanFailed => return FetchError.SecurityScanFailed,
@@ -2217,9 +2223,10 @@ pub fn installDepWithOptions(
     const overlay_ptr: ?*const adapter.AdapterOverlay = if (dep.adapter_overlay) |*ov|
         ov
     else if (dep.adapter_recipe) |recipe_path| blk_rec: {
-        loaded_recipe_overlay = adapter.AdapterOverlay.loadRecipeFile(allocator, io, recipe_path) catch |err| switch (err) {
+        loaded_recipe_overlay = adapter.AdapterOverlay.loadRecipeFileWithDirs(allocator, recipe_path, options.recipe_dirs) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
             error.GitMetadataPath => return FetchError.GitMetadataPath,
+            error.PathEscape => return FetchError.PathEscape,
             else => return FetchError.InvalidAdapter,
         };
         break :blk_rec &loaded_recipe_overlay.?;
@@ -2817,6 +2824,7 @@ const GraphResolver = struct {
             .recipe_digest = self.options.recipe_digest,
             .license_policy = self.options.license_policy,
             .recipe_env = self.options.recipe_env,
+            .recipe_dirs = self.options.recipe_dirs,
             .tool_env = self.options.tool_env,
             .home_env = self.options.home_env,
             .build_path = self.options.build_path,

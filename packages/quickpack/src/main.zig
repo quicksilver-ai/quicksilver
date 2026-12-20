@@ -15,6 +15,7 @@ const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
+const patchsrc = @import("patchsrc.zig");
 const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
@@ -575,12 +576,16 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, cli_env: CliEnv, args: []
         const tenv = cli_env.targetEnv();
         var rc = try collectAndApplyRecipes(allocator, io, tenv, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
-        const inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests);
+        const env_recipes = cli_env.targetEnv().recipes orelse "";
+        const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes.items);
+        defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
+        const inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests, recipe_dirs);
         _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
             .remove_root = dep_name,
             .device = rc.probe.device,
             .expected_epoch = observed_epoch,
             .recipe_digest = inputs,
+            .recipe_dirs = recipe_dirs,
             .tool_env = cli_env.toolEnv(),
             .home_env = cli_env.homeEnv(),
             .build_path = cli_env.buildPath(),
@@ -738,6 +743,9 @@ fn cmdInstallWithMode(
             return error.UnsupportedEndpoint;
         }
     }
+    const env_recipes = cli_env.targetEnv().recipes orelse "";
+    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes.items);
+    defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
     var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
     var sort_lists = true;
@@ -749,11 +757,12 @@ fn cmdInstallWithMode(
             rc.probe.device,
             allow_builds,
             rc.recipe_digests,
+            recipe_dirs,
             "qpk",
         );
         inputs = fm.inputs;
         sort_lists = fm.sort_lists;
-        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, fm.expected, offline)) {
+        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, fm.expected, offline, recipe_dirs)) {
             .warm => {
                 try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
                 std.debug.print("qpk: verified {d} locked packages from local store\n", .{lf.entries.items.len});
@@ -765,7 +774,7 @@ fn cmdInstallWithMode(
             },
         }
     } else {
-        inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests);
+        inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests, recipe_dirs);
     }
 
     if (reader_lease) |*rl| {
@@ -791,6 +800,7 @@ fn cmdInstallWithMode(
             .expected_epoch = observed_epoch,
             .sort_lists = sort_lists,
             .recipe_env = if (rc.applied.env.count() > 0) &rc.applied.env else null,
+            .recipe_dirs = recipe_dirs,
             .tool_env = cli_env.toolEnv(),
             .home_env = cli_env.homeEnv(),
             .build_path = cli_env.buildPath(),
@@ -1146,6 +1156,10 @@ fn cmdVerify(
     }
 
     const tenv = cli_env.targetEnv();
+    const env_recipes = tenv.recipes orelse "";
+    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes.items);
+    defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
+
     if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0 or resolution.hasEnvTargetOrRecipes(tenv)) {
         var m = try readManifest(allocator, io);
         defer m.deinit();
@@ -1158,6 +1172,7 @@ fn cmdVerify(
             rc.probe.device,
             null,
             rc.recipe_digests,
+            recipe_dirs,
             "qpk verify",
         );
     }
@@ -1201,19 +1216,24 @@ fn cmdVerify(
             std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, pkg.path, e.sha256, got });
             return error.HashMismatch;
         }
-        // Verify every locked patch file bit-for-bit so tampered or missing patches fail closed!
+        // Verify every locked patch file bit-for-bit through the single patchsrc owner.
+        // Missing, unreadable, symlinked, oversize, and tampered patches all produce one
+        // unified L1 diagnostic without leaking on-disk hashes or existence.
         for (e.patches.items) |lp| {
-            if (!manifest.isSafePatchSourcePath(lp.path)) {
-                std.debug.print("qpk verify: FAIL {s}: unsafe locked patch path '{s}'\n", .{ e.name, lp.path });
-                return error.InvalidPath;
-            }
-            const patch_got = fetcher.sha256File(allocator, lp.path) catch {
-                std.debug.print("qpk verify: FAIL {s}: locked patch file '{s}' missing or unreadable\n", .{ e.name, lp.path });
-                return error.HashMismatch;
-            };
-            if (!std.ascii.eqlIgnoreCase(lp.sha256, &patch_got)) {
-                std.debug.print("qpk verify: FAIL {s}: tampered patch '{s}' (expected {s}, got {s})\n", .{ e.name, lp.path, lp.sha256, patch_got });
-                return error.HashMismatch;
+            const outcome = try patchsrc.verifyLockedPatch(allocator, fsopen.CWD, lp.path, lp.sha256, recipe_dirs);
+            switch (outcome) {
+                .ok => {},
+                .invalid_path => {
+                    std.debug.print("qpk verify: FAIL {s}: unsafe locked patch path '{s}'\n", .{ e.name, lp.path });
+                    return error.InvalidPath;
+                },
+                .mismatch, .recipe_required => {
+                    const prefix = try std.fmt.allocPrint(allocator, "qpk verify: FAIL {s}: ", .{e.name});
+                    defer allocator.free(prefix);
+                    patchsrc.printMismatch(prefix, lp.path, outcome == .recipe_required);
+                    std.debug.print("\n", .{});
+                    return error.HashMismatch;
+                },
             }
         }
         std.debug.print("qpk verify: OK   {s}{s} ({s}", .{
@@ -3207,6 +3227,7 @@ pub fn main(init: std.process.Init) !void {
             explicit_ep,
             explicit_dev,
             rc.recipe_digests,
+            cli_recipes.items,
             if (rc.applied.env.count() > 0) &rc.applied.env else null,
             if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
         );
@@ -3266,6 +3287,7 @@ pub fn main(init: std.process.Init) !void {
                 explicit_ep,
                 explicit_dev,
                 rc.recipe_digests,
+                cli_recipes.items,
                 if (rc.applied.env.count() > 0) &rc.applied.env else null,
                 if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
             );

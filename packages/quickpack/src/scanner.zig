@@ -718,6 +718,111 @@ fn specialFileLabel(ftype: u32) []const u8 {
     };
 }
 
+const PrefixDecision = enum {
+    skip_binary,
+    scan_text,
+};
+
+fn classifyFilePrefix(
+    report: *ScanReport,
+    path: []const u8,
+    first_slice: []const u8,
+    total_size: u64,
+    mode: ScanMode,
+    trust: NativeTrust,
+    real_opt: ?[]const u8,
+) ScanError!PrefixDecision {
+    if (detectNativeBinaryMagic(first_slice)) |kind| {
+        if (real_opt == null or !isTrustedNativeBinary(mode, trust, real_opt.?)) {
+            try report.addFinding(.high, path, 0, "unexpected-native-binary", kind);
+        }
+        return .skip_binary;
+    }
+
+    // Validate `.gguf` and `.safetensors` headers strictly before skipping text scan.
+    var spoofed_weight = false;
+    if (std.ascii.endsWithIgnoreCase(path, ".gguf")) {
+        if (isValidGgufHeader(first_slice)) {
+            return .skip_binary;
+        }
+        spoofed_weight = true;
+        try report.addFinding(.high, path, 0, "spoofed-weight-file", "invalid .gguf magic/version header; scanning file contents as text");
+    } else if (std.ascii.endsWithIgnoreCase(path, ".safetensors")) {
+        if (isValidSafetensorsHeader(first_slice, total_size)) {
+            return .skip_binary;
+        }
+        spoofed_weight = true;
+        try report.addFinding(.high, path, 0, "spoofed-weight-file", "invalid .safetensors header length or JSON prefix; scanning file contents as text");
+    }
+
+    // Skip verified binary image formats (GIF/PNG/JPEG/WebP) with strict magic header validation
+    // so spoofed scripts named `.gif`/`.png` are still scanned as text.
+    const is_valid_image =
+        (std.ascii.endsWithIgnoreCase(path, ".gif") and first_slice.len >= 6 and (std.mem.eql(u8, first_slice[0..6], "GIF87a") or std.mem.eql(u8, first_slice[0..6], "GIF89a"))) or
+        (std.ascii.endsWithIgnoreCase(path, ".png") and first_slice.len >= 8 and std.mem.eql(u8, first_slice[0..8], "\x89PNG\r\n\x1a\n")) or
+        ((std.ascii.endsWithIgnoreCase(path, ".jpg") or std.ascii.endsWithIgnoreCase(path, ".jpeg")) and first_slice.len >= 3 and first_slice[0] == 0xff and first_slice[1] == 0xd8 and first_slice[2] == 0xff) or
+        (std.ascii.endsWithIgnoreCase(path, ".webp") and first_slice.len >= 12 and std.mem.eql(u8, first_slice[0..4], "RIFF") and std.mem.eql(u8, first_slice[8..12], "WEBP"));
+    if (is_valid_image) {
+        return .skip_binary;
+    }
+
+    const is_known_text = isKnownTextExt(path);
+    const has_shebang = first_slice.len >= 2 and first_slice[0] == '#' and first_slice[1] == '!';
+    const force_text_scan = is_known_text or has_shebang or isGitHookOrConfig(real_opt orelse path) or spoofed_weight;
+
+    if (!force_text_scan and isProbablyBinary(first_slice)) {
+        return .skip_binary;
+    }
+
+    return .scan_text;
+}
+
+/// Scans already-read file bytes with the same per-file rules as `scanFileInDir`,
+/// using `path_for_rules` only for filename/extension rules without reopening on disk.
+pub fn scanBytes(allocator: Allocator, path_for_rules: []const u8, bytes: []const u8) ScanError!ScanReport {
+    var report = ScanReport.init(allocator);
+    errdefer report.deinit();
+
+    if (isUnsafeWeightExt(path_for_rules)) {
+        try report.addFinding(.high, path_for_rules, 0, "unsafe-weight-format", "pickle/PyTorch checkpoint can execute arbitrary code on load; use .safetensors or .gguf only");
+    }
+
+    report.files_scanned += 1;
+    if (bytes.len == 0) return report;
+
+    const first_slice = bytes[0..@min(bytes.len, CHUNK_SIZE)];
+    switch (try classifyFilePrefix(&report, path_for_rules, first_slice, bytes.len, .package, .{}, null)) {
+        .skip_binary => {
+            report.bytes_scanned +|= bytes.len;
+            return report;
+        },
+        .scan_text => {},
+    }
+
+    if (bytes.len > MAX_TEXT_SCAN_BYTES) {
+        try report.addFinding(.medium, path_for_rules, 0, "oversized-text-file", "text/script file exceeds 2 MiB; scanning in chunks up to 64 MiB");
+    }
+    const scan_len = @min(bytes.len, MAX_CHUNK_SCAN_BYTES);
+    const scan_slice = bytes[0..scan_len];
+
+    if (std.mem.indexOfScalar(u8, scan_slice, 0) != null) {
+        try report.addFinding(.high, path_for_rules, 0, "embedded-nul-in-text", "text/script file contains embedded NUL bytes");
+        const sanitized = try allocator.dupe(u8, scan_slice);
+        defer allocator.free(sanitized);
+        for (sanitized) |*b| {
+            if (b.* == 0) b.* = ' ';
+        }
+        try scanTextBuffer(&report, path_for_rules, sanitized);
+    } else {
+        try scanTextBuffer(&report, path_for_rules, scan_slice);
+    }
+    if (bytes.len > MAX_CHUNK_SCAN_BYTES) {
+        try report.addFinding(.high, path_for_rules, 0, "oversized-text-file", "text/script file exceeds 64 MiB scan cap; tail not scanned");
+    }
+    report.bytes_scanned +|= scan_len;
+    return report;
+}
+
 fn scanFileInDir(
     allocator: Allocator,
     report: *ScanReport,
@@ -774,51 +879,12 @@ fn scanFileInDir(
     const real_opt = realpathAlloc(allocator, path);
     defer if (real_opt) |r| allocator.free(r);
 
-    if (detectNativeBinaryMagic(first_slice)) |kind| {
-        report.bytes_scanned +|= st.size;
-        if (real_opt == null or !isTrustedNativeBinary(mode, trust, real_opt.?)) {
-            try report.addFinding(.high, path, 0, "unexpected-native-binary", kind);
-        }
-        return;
-    }
-
-    // Validate `.gguf` and `.safetensors` headers strictly before skipping text scan.
-    var spoofed_weight = false;
-    if (std.ascii.endsWithIgnoreCase(path, ".gguf")) {
-        if (isValidGgufHeader(first_slice)) {
+    switch (try classifyFilePrefix(report, path, first_slice, st.size, mode, trust, real_opt)) {
+        .skip_binary => {
             report.bytes_scanned +|= st.size;
             return;
-        }
-        spoofed_weight = true;
-        try report.addFinding(.high, path, 0, "spoofed-weight-file", "invalid .gguf magic/version header; scanning file contents as text");
-    } else if (std.ascii.endsWithIgnoreCase(path, ".safetensors")) {
-        if (isValidSafetensorsHeader(first_slice, st.size)) {
-            report.bytes_scanned +|= st.size;
-            return;
-        }
-        spoofed_weight = true;
-        try report.addFinding(.high, path, 0, "spoofed-weight-file", "invalid .safetensors header length or JSON prefix; scanning file contents as text");
-    }
-
-    // Skip verified binary image formats (GIF/PNG/JPEG/WebP) with strict magic header validation
-    // so spoofed scripts named `.gif`/`.png` are still scanned as text.
-    const is_valid_image =
-        (std.ascii.endsWithIgnoreCase(path, ".gif") and first_slice.len >= 6 and (std.mem.eql(u8, first_slice[0..6], "GIF87a") or std.mem.eql(u8, first_slice[0..6], "GIF89a"))) or
-        (std.ascii.endsWithIgnoreCase(path, ".png") and first_slice.len >= 8 and std.mem.eql(u8, first_slice[0..8], "\x89PNG\r\n\x1a\n")) or
-        ((std.ascii.endsWithIgnoreCase(path, ".jpg") or std.ascii.endsWithIgnoreCase(path, ".jpeg")) and first_slice.len >= 3 and first_slice[0] == 0xff and first_slice[1] == 0xd8 and first_slice[2] == 0xff) or
-        (std.ascii.endsWithIgnoreCase(path, ".webp") and first_slice.len >= 12 and std.mem.eql(u8, first_slice[0..4], "RIFF") and std.mem.eql(u8, first_slice[8..12], "WEBP"));
-    if (is_valid_image) {
-        report.bytes_scanned +|= st.size;
-        return;
-    }
-
-    const is_known_text = isKnownTextExt(path);
-    const has_shebang = first.n >= 2 and first_slice[0] == '#' and first_slice[1] == '!';
-    const force_text_scan = is_known_text or has_shebang or isGitHookOrConfig(real_opt orelse path) or spoofed_weight;
-
-    if (!force_text_scan and isProbablyBinary(first_slice)) {
-        report.bytes_scanned +|= st.size;
-        return;
+        },
+        .scan_text => {},
     }
 
     // Chunked streaming text scan with line-boundary preservation and 256 B overlap for giant lines.
