@@ -2301,10 +2301,14 @@ test "QPK-1: untrusted-git subcommand allowlist enforces single commit reader, l
         try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
     }
 
-    // 7. Fail-closed: aliased tool row or computed subcommand -> QPK-1.
+    // 7. Fail-closed: aliased tool row, non-enum-literal spellings (field access, @field), or computed subcommand -> QPK-1.
     for ([_][]const u8{
         "fn aliasRow() void { const r = .git_untrusted_meta; _ = r; }\n",
         "fn dynSub(t: anytype, sub: []const u8) void { t.run(.git_untrusted_meta, .{ .git_args = &.{ sub, \"HEAD\" } }); }\n",
+        "fn fieldAccessRow(t: anytype) void { t.run(t.Purpose.git_untrusted_meta, .{ .git_args = &.{ \"rev-parse\", \"HEAD\" } }); }\n",
+        "fn fieldAccessEscaped(t: anytype) void { t.run(t.Purpose.@\"git_untrusted_fetch\", .{ .git_args = &.{ \"fetch\", \"origin\" } }); }\n",
+        "fn atFieldRow(t: anytype) void { t.run(@field(t.Purpose, \"git_untrusted_meta\"), .{ .git_args = &.{ \"rev-parse\", \"HEAD\" } }); }\n",
+        "fn atFieldFetchRow(t: anytype) void { t.runVoid(@field(t.Purpose, \"git_untrusted_fetch\"), .{ .git_args = &.{ \"fetch\", \"origin\" } }); }\n",
     }) |snippet| {
         const bad = try std.fmt.allocPrint(a, "{s}{s}", .{ clean_fetcher, snippet });
         defer a.free(bad);

@@ -900,29 +900,125 @@ const Walker = struct {
 
         try stack.append(self.scratch, .root);
         while (stack.pop()) |n| {
-            if (self.tree.nodeTag(n) == .enum_literal) {
-                const tok = self.tree.nodeMainToken(n);
-                const lit_name = try ast.decodeIdent(self.scratch, self.tree.tokenSlice(tok));
-                const tok_idx: usize = @intCast(tok);
-                const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
-                const cur_decl = if (tok_idx < self.tok_decl_id.len)
-                    self.decl_names.items[self.tok_decl_id[tok_idx]]
-                else
-                    "";
+            switch (self.tree.nodeTag(n)) {
+                .enum_literal => {
+                    const tok = self.tree.nodeMainToken(n);
+                    const lit_name = try ast.decodeIdent(self.scratch, self.tree.tokenSlice(tok));
+                    const tok_idx: usize = @intCast(tok);
+                    const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+                    const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                        self.decl_names.items[self.tok_decl_id[tok_idx]]
+                    else
+                        "";
 
-                for (self.rows, 0..) |row, ri| {
-                    const spec = switch (row.rule) {
-                        .untrusted_git_subcommands => |s| s,
-                        else => continue,
-                    };
-                    if (!self.rowActiveHere(ri, in_test)) continue;
-                    if (!listContains(spec.tool_rows, lit_name)) continue;
-                    if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
+                    for (self.rows, 0..) |row, ri| {
+                        const spec = switch (row.rule) {
+                            .untrusted_git_subcommands => |s| s,
+                            else => continue,
+                        };
+                        if (!self.rowActiveHere(ri, in_test)) continue;
+                        if (!listContains(spec.tool_rows, lit_name)) continue;
+                        if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
 
-                    if (try checkUntrustedGitEnumLiteral(self.scratch, self.tree, &pm, n, self.rel_path, cur_decl, spec)) |fail_msg| {
-                        try self.emitRowHitAtDecl(ri, tok, cur_decl, lit_name, fail_msg);
+                        if (try checkUntrustedGitEnumLiteral(self.scratch, self.tree, &pm, n, self.rel_path, cur_decl, spec)) |fail_msg| {
+                            try self.emitRowHitAtDecl(ri, tok, cur_decl, lit_name, fail_msg);
+                        }
                     }
-                }
+                },
+                .field_access => {
+                    const ftok = self.tree.nodeData(n).node_and_token[1];
+                    const field_name = try ast.decodeIdent(self.scratch, self.tree.tokenSlice(ftok));
+                    const tok_idx: usize = @intCast(ftok);
+                    const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+                    const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                        self.decl_names.items[self.tok_decl_id[tok_idx]]
+                    else
+                        "";
+
+                    for (self.rows, 0..) |row, ri| {
+                        const spec = switch (row.rule) {
+                            .untrusted_git_subcommands => |s| s,
+                            else => continue,
+                        };
+                        if (!self.rowActiveHere(ri, in_test)) continue;
+                        if (!listContains(spec.tool_rows, field_name)) continue;
+                        if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
+
+                        try self.emitRowHitAtDecl(
+                            ri,
+                            ftok,
+                            cur_decl,
+                            field_name,
+                            "untrusted git tool row must use a direct enum literal (field access spelling is forbidden)",
+                        );
+                    }
+                },
+                .identifier => {
+                    const tok = self.tree.nodeMainToken(n);
+                    const ident_name = try ast.decodeIdent(self.scratch, self.tree.tokenSlice(tok));
+                    const tok_idx: usize = @intCast(tok);
+                    const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+                    const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                        self.decl_names.items[self.tok_decl_id[tok_idx]]
+                    else
+                        "";
+
+                    for (self.rows, 0..) |row, ri| {
+                        const spec = switch (row.rule) {
+                            .untrusted_git_subcommands => |s| s,
+                            else => continue,
+                        };
+                        if (!self.rowActiveHere(ri, in_test)) continue;
+                        if (!listContains(spec.tool_rows, ident_name)) continue;
+                        if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
+
+                        try self.emitRowHitAtDecl(
+                            ri,
+                            tok,
+                            cur_decl,
+                            ident_name,
+                            "untrusted git tool row must use a direct enum literal (bare identifier spelling is forbidden)",
+                        );
+                    }
+                },
+                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                    const btok = self.tree.nodeMainToken(n);
+                    const bname = self.tree.tokenSlice(btok);
+                    if (std.mem.eql(u8, bname, "@field")) {
+                        var pbuf: [2]Ast.Node.Index = undefined;
+                        const params = self.tree.builtinCallParams(&pbuf, n) orelse &.{};
+                        if (params.len >= 2) {
+                            const inner = ast.unwrapNameExpr(self.tree, params[1]);
+                            if (try ast.decodeStringNode(self.scratch, self.tree, inner)) |field_name| {
+                                const tok_idx: usize = @intCast(btok);
+                                const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+                                const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                                    self.decl_names.items[self.tok_decl_id[tok_idx]]
+                                else
+                                    "";
+
+                                for (self.rows, 0..) |row, ri| {
+                                    const spec = switch (row.rule) {
+                                        .untrusted_git_subcommands => |s| s,
+                                        else => continue,
+                                    };
+                                    if (!self.rowActiveHere(ri, in_test)) continue;
+                                    if (!listContains(spec.tool_rows, field_name)) continue;
+                                    if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
+
+                                    try self.emitRowHitAtDecl(
+                                        ri,
+                                        btok,
+                                        cur_decl,
+                                        field_name,
+                                        "untrusted git tool row must use a direct enum literal (@field spelling is forbidden)",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                },
+                else => {},
             }
 
             const kids = try ast.children(self.tree, n, &child_buf, self.scratch);
