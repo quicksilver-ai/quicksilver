@@ -1336,8 +1336,46 @@ const Walker = struct {
                         },
                         .field_access, .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                             if (tree.nodeTag(node) != .field_access) {
-                                if (!std.mem.eql(u8, tree.tokenSlice(main_tok), "@field")) return true;
+                                const bname = tree.tokenSlice(main_tok);
+                                if (std.mem.eql(u8, bname, "@TypeOf")) {
+                                    if (isForbiddenTypeOfPosition(tree, ctx.pm, node)) {
+                                        const cur_decl = ctx.walker.tokDecl(main_tok);
+                                        if (!ctx.walker.consumeStdPathAllow(ctx.row_i, cur_decl, "@TypeOf", false)) {
+                                            try ctx.walker.emitUnallowableHit(
+                                                ctx.row_i,
+                                                main_tok,
+                                                cur_decl,
+                                                "@TypeOf(...) as member-access base, declaration initializer, or return requires an FS-N allow row",
+                                            );
+                                        }
+                                    }
+                                    return true;
+                                }
+                                if (!std.mem.eql(u8, bname, "@field")) return true;
                             }
+
+                            // N4b: `<x>.vtable.<m>` where `<m>` starts with `dir[A-Z]` or `file[A-Z]`
+                            // (or non-literal `@field(<x>.vtable, ...)`).
+                            if (try checkVtableFsAccess(ctx.walker.scratch, tree, node)) |vfat| {
+                                const cur_decl = ctx.walker.tokDecl(vfat.tok);
+                                if (vfat.non_literal) {
+                                    try ctx.walker.emitUnallowableHit(
+                                        ctx.row_i,
+                                        vfat.tok,
+                                        cur_decl,
+                                        "non-literal @field on '.vtable' is forbidden outside fsopen (fail-closed)",
+                                    );
+                                } else {
+                                    const msg = try std.fmt.allocPrint(
+                                        ctx.walker.allocator,
+                                        "filesystem vtable member '.vtable.{s}' is forbidden outside fsopen",
+                                        .{vfat.member},
+                                    );
+                                    defer ctx.walker.allocator.free(msg);
+                                    try ctx.walker.emitUnallowableHit(ctx.row_i, vfat.tok, cur_decl, msg);
+                                }
+                            }
+
                             if (isStdChainContinuation(tree, ctx.pm, node)) return true;
 
                             const chain = (try extractStdPathChain(ctx.walker.scratch, tree, node)) orelse return true;
@@ -2659,6 +2697,86 @@ fn isContainerNodeTag(tag: Ast.Node.Tag) bool {
         => true,
         else => false,
     };
+}
+
+fn isForbiddenTypeOfPosition(tree: *const Ast, pm: *const ast.ParentMap, node: Ast.Node.Index) bool {
+    const step = parentStripping(tree, pm, node, true) orelse return false;
+    const p = step.parent;
+    const c = step.child;
+    switch (tree.nodeTag(p)) {
+        .field_access => return tree.nodeData(p).node_and_token[0] == c,
+        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(p)), "@field")) return false;
+            var pbuf: [2]Ast.Node.Index = undefined;
+            const params = tree.builtinCallParams(&pbuf, p) orelse return false;
+            return params.len >= 1 and params[0] == c;
+        },
+        .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+            const vd = tree.fullVarDecl(p).?;
+            return vd.ast.init_node.unwrap() == c;
+        },
+        .@"return" => return true,
+        else => return false,
+    }
+}
+
+const VtableFsAccess = struct {
+    tok: Ast.TokenIndex,
+    member: []const u8,
+    non_literal: bool,
+};
+
+fn isVtableFieldAccess(scratch: std.mem.Allocator, tree: *const Ast, raw_node: Ast.Node.Index) !bool {
+    const n = ast.unwrapParens(tree, raw_node);
+    switch (tree.nodeTag(n)) {
+        .field_access => {
+            const ftok = tree.nodeData(n).node_and_token[1];
+            const nm = try ast.decodeIdent(scratch, tree.tokenSlice(ftok));
+            return std.mem.eql(u8, nm, "vtable");
+        },
+        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(n)), "@field")) return false;
+            var pbuf: [2]Ast.Node.Index = undefined;
+            const params = tree.builtinCallParams(&pbuf, n) orelse return false;
+            if (params.len < 2) return false;
+            const decoded = (try ast.decodeStringNode(scratch, tree, ast.unwrapNameExpr(tree, params[1]))) orelse return false;
+            return std.mem.eql(u8, decoded, "vtable");
+        },
+        else => return false,
+    }
+}
+
+fn isVtableFsMember(name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, "dir") and name.len > 3 and std.ascii.isUpper(name[3])) return true;
+    if (std.mem.startsWith(u8, name, "file") and name.len > 4 and std.ascii.isUpper(name[4])) return true;
+    return false;
+}
+
+fn checkVtableFsAccess(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) !?VtableFsAccess {
+    switch (tree.nodeTag(node)) {
+        .field_access => {
+            const pair = tree.nodeData(node).node_and_token;
+            if (!try isVtableFieldAccess(scratch, tree, pair[0])) return null;
+            const nm = try ast.decodeIdent(scratch, tree.tokenSlice(pair[1]));
+            if (!isVtableFsMember(nm)) return null;
+            return .{ .tok = pair[1], .member = nm, .non_literal = false };
+        },
+        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@field")) return null;
+            var pbuf: [2]Ast.Node.Index = undefined;
+            const params = tree.builtinCallParams(&pbuf, node) orelse return null;
+            if (params.len < 2) return null;
+            if (!try isVtableFieldAccess(scratch, tree, params[0])) return null;
+            const name_node = ast.unwrapNameExpr(tree, params[1]);
+            const mtok = tree.nodeMainToken(name_node);
+            const decoded = (try ast.decodeStringNode(scratch, tree, name_node)) orelse {
+                return .{ .tok = mtok, .member = "", .non_literal = true };
+            };
+            if (!isVtableFsMember(decoded)) return null;
+            return .{ .tok = mtok, .member = decoded, .non_literal = false };
+        },
+        else => return null,
+    }
 }
 
 fn isStdChainContinuation(tree: *const Ast, pm: *const ast.ParentMap, node: Ast.Node.Index) bool {

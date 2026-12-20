@@ -4149,6 +4149,158 @@ test "FS-N std_path_gate: deny-by-default std paths, N1-N3, B1/B2, O2, and rev 2
     }
 }
 
+// ── Test 18c: `FS-N` N4 (`@TypeOf` base/init/return and `.vtable.dir[A-Z]`/`file[A-Z]`) ──
+
+test "FS-N N4: catches @TypeOf base/init/return and .vtable.dir*/file* escapes; allows non-FS vtable and rowed @TypeOf" {
+    const a = std.testing.allocator;
+    const fsn_live = findLiveRow("FS-N") orelse return error.MissingFsNRow;
+    var fsn = fsn_live;
+    fsn.allow = &.{};
+
+    // 1. N4a red fixtures: @TypeOf as member-access base, @field base, decl initializer, or return (map 3a#8b).
+    const bad_typeof_cases = [_][]const u8{
+        "const std = @import(\"std\");\npub fn f(io: std.Io) void { _ = @TypeOf(io).Dir.cwd(); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io) void { _ = (@TypeOf(io)).Dir; }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io) void { _ = @field(@TypeOf(io), \"Dir\"); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io) void { const T = @TypeOf(io); _ = T; }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io) void { comptime var T = @TypeOf(io); _ = T; }\n",
+        "const std = @import(\"std\");\npub fn ty(io: std.Io) type { return @TypeOf(io); }\n",
+    };
+    for (bad_typeof_cases) |src| {
+        try expectCleanParse(a, src);
+        var r = try runFsRowFixture(a, fsn, "src/bad_n4.zig", src);
+        defer r.deinit(a);
+        try std.testing.expect(hasFindingId(&r, "FS-N"));
+    }
+
+    // 2. N4b red fixtures: <x>.vtable.dir[A-Z] and <x>.vtable.file[A-Z] + @field variants (map 3a#19).
+    const bad_vtable_cases = [_][]const u8{
+        "const std = @import(\"std\");\npub fn f(io: std.Io, d: anytype) void { _ = io.vtable.dirOpenFile(io.userdata, d, \"a\", .{}); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io) void { _ = io.vtable.dirSymLink; }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io) void { _ = io.vtable.fileStat; }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io) void { _ = io.vtable.fileOpen; }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io) void { _ = @field(io.vtable, \"dirOpenFile\"); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io) void { _ = @field(@field(io, \"vtable\"), \"fileReadPositional\"); }\n",
+    };
+    for (bad_vtable_cases) |src| {
+        try expectCleanParse(a, src);
+        var r = try runFsRowFixture(a, fsn, "src/bad_n4.zig", src);
+        defer r.deinit(a);
+        try std.testing.expect(hasFindingId(&r, "FS-N"));
+    }
+
+    // 3. Non-literal @field on .vtable fails closed under FS-N even with ZC-COMPUTED allowlisted.
+    {
+        const dyn_vt_src =
+            \\const std = @import("std");
+            \\pub fn f(io: std.Io, comptime nm: []const u8) void {
+            \\    _ = @field(io.vtable, nm);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, dyn_vt_src);
+        const comp_allow = [_]zc.Allow{.{
+            .site = .{ .path = "src/bad_n4.zig", .decl = "f" },
+            .name = "@field",
+            .count = 1,
+            .reason = "test computed allow",
+            .remover = "none: test",
+        }};
+        const single = [_]zc.Row{fsn};
+        var st = try zc.rules.RunState.init(a, &single, &comp_allow);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "packages/fsopen/src/fsopen.zig", "pub const CWD = 0;\n", &single, &comp_allow, &st, &r);
+        try zc.rules.checkBytes(a, "src/bad_n4.zig", dyn_vt_src, &single, &comp_allow, &st, &r);
+        try st.finalize(a, &single, &comp_allow, &r);
+        try std.testing.expect(hasFindingId(&r, "FS-N"));
+    }
+
+    // 4. Nameless FS-N row cannot absorb N4 findings; counted @TypeOf row allows decl init and enforces ZC-STALE.
+    {
+        const nameless = [_]zc.Allow{.{
+            .site = .{ .path = "src/n4_nl.zig", .decl = "f" },
+            .name = null,
+            .count = 1,
+            .reason = "synthetic nameless",
+            .remover = "none: test",
+        }};
+        var fsn_nl = fsn_live;
+        fsn_nl.allow = &nameless;
+        for ([_][]const u8{
+            "const std = @import(\"std\");\npub fn f(io: std.Io) void { const T = @TypeOf(io); _ = T; }\n",
+            "const std = @import(\"std\");\npub fn f(io: std.Io) void { _ = io.vtable.dirOpenFile; }\n",
+        }) |src| {
+            try expectCleanParse(a, src);
+            var r = try runFsRowFixture(a, fsn_nl, "src/n4_nl.zig", src);
+            defer r.deinit(a);
+            try std.testing.expect(hasFindingId(&r, "FS-N"));
+            try std.testing.expect(hasFindingId(&r, "ZC-STALE"));
+        }
+
+        const typeof_allow = [_]zc.Allow{.{
+            .site = .{ .path = "src/n4_ok.zig", .decl = "f" },
+            .name = "@TypeOf",
+            .count = 1,
+            .reason = "test @TypeOf allow",
+            .remover = "none: test",
+        }};
+        var fsn_ok = fsn_live;
+        fsn_ok.allow = &typeof_allow;
+        const ok_rowed = "pub fn f(val: anytype) void { const T = @TypeOf(val); _ = T; }\n";
+        try expectCleanParse(a, ok_rowed);
+        var r_ok = try runFsRowFixture(a, fsn_ok, "src/n4_ok.zig", ok_rowed);
+        defer r_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+    }
+
+    // 5. Green controls: non-base/init @TypeOf, non-FS vtable members (incl. lowercase dir*/file*), owner, test block.
+    {
+        const green_src =
+            \\const std = @import("std");
+            \\pub fn ok(x: anytype, be: anytype, comptime cb: fn (@TypeOf(x)) void) void {
+            \\    cb(x);
+            \\    if (@TypeOf(x) == bool) {}
+            \\    _ = @typeInfo(@TypeOf(x));
+            \\    var copy: @TypeOf(x) = x;
+            \\    _ = copy;
+            \\    _ = be.vtable.alloc;
+            \\    _ = be.vtable.destroy;
+            \\    _ = be.vtable.direction;
+            \\    _ = be.vtable.filename;
+            \\    _ = be.vtable.dir;
+            \\    _ = be.vtable.file;
+            \\}
+            \\test "N4 skipped inside test block" {
+            \\    const io = std.testing.io;
+            \\    const T = @TypeOf(io);
+            \\    _ = T;
+            \\    _ = io.vtable.dirOpenFile;
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, green_src);
+        var r_green = try runFsRowFixture(a, fsn, "src/green_n4.zig", green_src);
+        defer r_green.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_green.findings.items.len);
+
+        const owner_src =
+            \\const std = @import("std");
+            \\pub fn raw(io: std.Io) void {
+            \\    const T = @TypeOf(io);
+            \\    _ = T;
+            \\    _ = @TypeOf(io).Dir;
+            \\    _ = io.vtable.dirOpenFile;
+            \\}
+            \\
+        ;
+        var r_own = try runFsRowFixture(a, fsn, "packages/fsopen/src/fsopen.zig", owner_src);
+        defer r_own.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_own.findings.items.len);
+    }
+}
+
 // ── Test 19: `literal_arg` (`FS-D`) red/green fixtures, bypasses, and audited tag counts ──
 
 test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field, audits typed/entry/home_config/output with ZC-STALE" {
