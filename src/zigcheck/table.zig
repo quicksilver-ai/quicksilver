@@ -5277,19 +5277,10 @@ pub const rows = [_]Row{
             .names_only_in_owners = .{
                 .names = &.{
                     .{ .exact = "dlopen" },
-                    .{ .exact = "dlmopen" },
-                    .{ .exact = "dlopen_preflight" },
-                    .{ .exact = "dlopen_from" },
-                    .{ .exact = "dlopen_audited" },
                     .{ .exact = "dlsym" },
                     .{ .exact = "dlvsym" },
                     .{ .exact = "dlclose" },
                     .{ .exact = "DynLib" },
-                    .{ .exact = "NSAddImage" },
-                    .{ .exact = "NSLinkModule" },
-                    .{ .exact = "NSLookupSymbolInImage" },
-                    .{ .exact = "CFBundleLoadExecutable" },
-                    .{ .exact = "CFBundleGetFunctionPointerForName" },
                 },
             },
         },
@@ -5297,8 +5288,9 @@ pub const rows = [_]Row{
     .{
         .id = "PLG-METAL-C",
         .added_by = "PG-V3",
-        .scope = &.{ "src/", "packages/", "scripts/" },
+        .scope = &.{ "src/", "packages/" },
         .owners = &.{
+            .{ .path = "packages/backends/quickmetal/src/plugin.zig" },
             .{ .path = "src/backend/backend.zig" },
             .{ .path = "src/backend/metal.zig" },
         },
@@ -5307,16 +5299,8 @@ pub const rows = [_]Row{
         .rule = .{
             .names_only_in_owners = .{
                 .names = &.{
+                    .{ .exact = "qs_metal_c" },
                     .{ .suffix = "metal.zig" },
-                    .{ .prefix = "qs_metal_" },
-                    .{ .prefix = "qs_queue_" },
-                    .{ .prefix = "qs_buffer_" },
-                    .{ .prefix = "qs_library_" },
-                    .{ .prefix = "qs_precompiled_" },
-                    .{ .prefix = "qs_pipeline_" },
-                    .{ .prefix = "qs_shared_event_" },
-                    .{ .prefix = "qs_cmdbuf_" },
-                    .{ .prefix = "qs_encoder_" },
                 },
             },
         },

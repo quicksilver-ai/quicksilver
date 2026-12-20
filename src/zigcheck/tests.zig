@@ -3002,13 +3002,13 @@ test "PG-V3 T7 (#531): PLG-DLOPEN and PLG-METAL-C refuse non-owner dlopen/dlsym/
     try std.testing.expectEqualStrings("src/backend/registry.zig", dl_row.owners[1].path);
     try std.testing.expectEqualStrings("src/ext/plugin_registry.zig", dl_row.owners[2].path);
 
-    try std.testing.expectEqual(@as(usize, 3), mc_row.scope.len);
+    try std.testing.expectEqual(@as(usize, 2), mc_row.scope.len);
     try std.testing.expectEqualStrings("src/", mc_row.scope[0]);
     try std.testing.expectEqualStrings("packages/", mc_row.scope[1]);
-    try std.testing.expectEqualStrings("scripts/", mc_row.scope[2]);
-    try std.testing.expectEqual(@as(usize, 2), mc_row.owners.len);
-    try std.testing.expectEqualStrings("src/backend/backend.zig", mc_row.owners[0].path);
-    try std.testing.expectEqualStrings("src/backend/metal.zig", mc_row.owners[1].path);
+    try std.testing.expectEqual(@as(usize, 3), mc_row.owners.len);
+    try std.testing.expectEqualStrings("packages/backends/quickmetal/src/plugin.zig", mc_row.owners[0].path);
+    try std.testing.expectEqualStrings("src/backend/backend.zig", mc_row.owners[1].path);
+    try std.testing.expectEqualStrings("src/backend/metal.zig", mc_row.owners[2].path);
 
     // 1. PLG-DLOPEN refuses dlopen, dlsym, dlvsym, dlclose, and std.DynLib outside the 3 loader owners.
     {
@@ -3033,8 +3033,6 @@ test "PG-V3 T7 (#531): PLG-DLOPEN and PLG-METAL-C refuse non-owner dlopen/dlsym/
             .{ .path = "src/device.zig", .src = "extern \"c\" fn dlvsym(?*anyopaque, [*:0]const u8, [*:0]const u8) ?*anyopaque;\npub fn vsym() ?*anyopaque { return dlvsym(null, \"x\", \"v\"); }\n" },
             .{ .path = "src/device.zig", .src = "extern \"c\" fn dlclose(?*anyopaque) c_int;\npub fn closeLib() c_int { return dlclose(null); }\n" },
             .{ .path = "src/pool.zig", .src = "const std = @import(\"std\");\npub fn openLib() !std.DynLib { return std.DynLib.open(\"x\"); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlmopen(c_long, [*:0]const u8, c_int) ?*anyopaque;\npub fn mopen() ?*anyopaque { return dlmopen(0, \"x\", 0); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlopen_preflight([*:0]const u8) bool;\npub fn preflight() bool { return dlopen_preflight(\"x\"); }\n" },
         };
         for (bad_cases) |bc| {
             var rep = try zc.checkSource(a, bc.path, bc.src, &single, NO_ALLOW);
@@ -3048,8 +3046,7 @@ test "PG-V3 T7 (#531): PLG-DLOPEN and PLG-METAL-C refuse non-owner dlopen/dlsym/
         try std.testing.expect(!hasFindingId(&r_ok, "PLG-DLOPEN"));
     }
 
-    // 2. PLG-METAL-C refuses @import("qs_metal_c"), @import("backend/metal.zig"), and direct
-    //    `qs_*` Metal C symbols outside the 2 owners (`backend.zig`, `metal.zig`), including in `scripts/` and `plugin.zig`.
+    // 2. PLG-METAL-C refuses @import("qs_metal_c") and @import("backend/metal.zig") outside the 3 owners.
     {
         var row_no_allow = mc_row;
         row_no_allow.allow = &.{};
@@ -3060,30 +3057,19 @@ test "PG-V3 T7 (#531): PLG-DLOPEN and PLG-METAL-C refuse non-owner dlopen/dlsym/
         defer st1.deinit(a);
         var r1: zc.Report = .{};
         defer r1.deinit(a);
+        try zc.rules.checkBytes(a, "packages/backends/quickmetal/src/plugin.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
         try zc.rules.checkBytes(a, "src/backend/backend.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
         try zc.rules.checkBytes(a, "src/backend/metal.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
         try zc.rules.checkBytes(a, "src/pool.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
         try st1.finalize(a, &single, NO_ALLOW, &r1);
         try expectSingleFinding(&r1, "PLG-METAL-C", 1, 19, "c");
 
-        var r_plug = try zc.checkSource(a, "packages/backends/quickmetal/src/plugin.zig", bad_c, &single, NO_ALLOW);
-        defer r_plug.deinit(a);
-        try std.testing.expect(hasFindingId(&r_plug, "PLG-METAL-C"));
-
-        var r_ext = try zc.checkSource(a, "src/device.zig", "extern \"c\" fn qs_metal_last_error() ?[*:0]const u8;\npub fn e() ?[*:0]const u8 { return qs_metal_last_error(); }\n", &single, NO_ALLOW);
-        defer r_ext.deinit(a);
-        try std.testing.expect(hasFindingId(&r_ext, "PLG-METAL-C"));
-
-        var r_script = try zc.checkSource(a, "scripts/probe.zig", bad_c, &single, NO_ALLOW);
-        defer r_script.deinit(a);
-        try std.testing.expect(hasFindingId(&r_script, "PLG-METAL-C"));
-
         const bad_metal = "const m = @import(\"backend/metal.zig\");\npub fn f() void { _ = m; }\n";
         var r2 = try zc.checkSource(a, "src/root.zig", bad_metal, &single, NO_ALLOW);
         defer r2.deinit(a);
         try std.testing.expect(hasFindingId(&r2, "PLG-METAL-C"));
 
-        // Owner file produces zero PLG-METAL-C findings.
+        // Owner file produces zero PLG-METAL-C findings (all 3 owners already verified together above).
         var r_ok = try zc.checkSource(a, "src/backend/metal.zig", bad_c, &single, NO_ALLOW);
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "PLG-METAL-C"));

@@ -8028,3 +8028,13 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
     _ = h.releaseGpu();
     try std.testing.expectEqual(@as(usize, 1), FakeRb.buf_released);
 }
+
+test "backend.metal: probe-enabled macOS test build exposes Metal test probes" {
+    if (comptime @import("builtin").os.tag != .macos) return;
+    comptime {
+        if (@typeInfo(qs.backend.metal.c.test_probes).@"struct".decl_names.len == 0) {
+            @compileError("probe-enabled macOS test build must expose Metal test probes");
+        }
+    }
+    try std.testing.expect(qs.backend.metal.eagerImpHitsForTest() != null);
+}
