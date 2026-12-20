@@ -5696,8 +5696,8 @@ test "quickpack.release: 36-case matrix and 17 oracle extras via releaseInputErr
         .{ .id = "F07", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    rev: \"refs/heads/main\"\n" },
         .{ .id = "P01", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    rev: \"5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8\"\n" },
         .{ .id = "P02", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: ssh://git@ssh.github.com:443/quicksilver-ai/quicksilver.git\n    rev: \"5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8\"\n" },
-        .{ .id = "X01", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"backend:cuda\"\n" },
-        .{ .id = "X02", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"backend:cuda@19ced5edd7dd655f4aa33b7bbeadd1a8863790a9\"\n" },
+        .{ .id = "X01", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nbackends:\n  quickbatch: \"backend:cuda\"\n" },
+        .{ .id = "X02", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nbackends:\n  quickbatch: \"backend:cuda@19ced5edd7dd655f4aa33b7bbeadd1a8863790a9\"\n" },
         .{ .id = "X03", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"hf://org/model\"\n" },
         .{ .id = "X04", .expect_accept = true, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch: \"hf://org/model@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8\"\n" },
         .{ .id = "X05", .expect_accept = false, .text = "package:\n  name: demo\n  version: 0.1.0\n  license: Apache-2.0\nlibs:\n  quickbatch:\n    source: git\n    url: https://github.com/quicksilver-ai/quicksilver.git\n    version: \"*\"\n" },
@@ -8326,6 +8326,83 @@ test "baseIdentityDigest matches installer effectiveAdapter precedence and extra
     const d_12 = try manifest.baseIdentityDigest(alloc, &dep_ord_12);
     const d_21 = try manifest.baseIdentityDigest(alloc, &dep_ord_21);
     try std.testing.expectEqualSlices(u8, &d_12, &d_21);
+}
+
+test "#775: backend:* shorthands refuse non-backend kinds and allow YAML files/entrypoints overrides" {
+    const alloc = std.testing.allocator;
+
+    const bad_kinds = [_]manifest.DepKind{ .lib, .kernel, .weight, .model, .asset };
+    for (bad_kinds) |k| {
+        try std.testing.expectError(error.InvalidKind, manifest.parseShorthandSpec(alloc, "backend:metal", null, k));
+        try std.testing.expectError(error.InvalidKind, manifest.parseShorthandSpec(alloc, "backend:cuda", null, k));
+    }
+
+    // YAML under non-backend sections must also fail closed.
+    try std.testing.expectError(error.InvalidKind, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\libs:
+        \\  quickmetal: "backend:metal"
+        \\
+    ));
+    try std.testing.expectError(error.InvalidKind, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\kernels:
+        \\  quickcuda:
+        \\    source: "backend:cuda"
+        \\
+    ));
+
+    // YAML `source: "backend:metal"` may override `files:` and `entrypoints.metal` cleanly.
+    {
+        var m = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: demo
+            \\  version: 0.1.0
+            \\backends:
+            \\  quickmetal:
+            \\    source: "backend:metal"
+            \\    files:
+            \\      - build.zig
+            \\      - src
+            \\    entrypoints:
+            \\      metal:
+            \\        library: zig-out/lib/custom_metal.dylib
+            \\        symbol: qs_backend_plugin_init
+            \\
+        );
+        defer m.deinit();
+        try std.testing.expectEqual(@as(usize, 1), m.deps.items.len);
+        const dep = &m.deps.items[0];
+        try std.testing.expectEqual(manifest.DepKind.backend, dep.kind);
+        try std.testing.expectEqual(@as(usize, 2), dep.files.items.len);
+        try std.testing.expectEqualStrings("build.zig", dep.files.items[0]);
+        try std.testing.expectEqualStrings("src", dep.files.items[1]);
+        const ep = dep.entrypoints.get("metal") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("zig-out/lib/custom_metal.dylib", ep.library);
+    }
+
+    // Duplicate `metal` across both `entrypoints:` and `endpoint_overrides:` still fails closed.
+    try std.testing.expectError(error.DuplicateEndpoint, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\backends:
+        \\  quickmetal:
+        \\    source: "backend:metal"
+        \\    entrypoints:
+        \\      metal:
+        \\        library: zig-out/lib/a.dylib
+        \\        symbol: qs_backend_plugin_init
+        \\    endpoint_overrides:
+        \\      metal:
+        \\        library: zig-out/lib/b.dylib
+        \\        symbol: qs_backend_plugin_init
+        \\
+    ));
 }
 
 test {

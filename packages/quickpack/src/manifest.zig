@@ -1190,6 +1190,7 @@ fn parseDepFromMap(
         kind = DepKind.fromString(ks) orelse return error.InvalidManifest;
     }
 
+    var from_shorthand = false;
     var dep: DepSpec = blk_init: {
         if (entries.getOptionalString("source", null) catch return error.InvalidSource) |ss| {
             if (SourceKind.fromString(ss)) |sk| {
@@ -1200,6 +1201,7 @@ fn parseDepFromMap(
                 };
             }
             if (looksLikeShorthandSpec(ss)) {
+                from_shorthand = true;
                 break :blk_init try parseShorthandSpec(a, ss, name, kind);
             }
             return error.InvalidSource;
@@ -1283,6 +1285,10 @@ fn parseDepFromMap(
         try parsePatchList(a, arr, &dep.patches);
     }
     if (entries.getOptionalList("files", null) catch return error.InvalidManifest) |arr| {
+        if (from_shorthand) {
+            for (dep.files.items) |f| a.free(f);
+            dep.files.clearRetainingCapacity();
+        }
         for (arr) |item| {
             const fs = item.asString("files", null) catch return error.InvalidManifest;
             const f_dup = try a.dupe(u8, fs);
@@ -1290,10 +1296,33 @@ fn parseDepFromMap(
             try dep.files.append(a, f_dup);
         }
     }
-    if (entries.getOptionalMap("entrypoints", null) catch return error.InvalidEntrypoint) |ep_m| {
+    const ep_map_opt = entries.getOptionalMap("entrypoints", null) catch return error.InvalidEntrypoint;
+    if (ep_map_opt) |ep_m| {
+        if (from_shorthand) {
+            var it = ep_m.entries.iterator();
+            while (it.next()) |kv| {
+                if (dep.entrypoints.fetchSwapRemove(kv.key_ptr.*)) |old| {
+                    var old_val = old.value;
+                    a.free(old.key);
+                    old_val.deinit(a);
+                }
+            }
+        }
         try parseEntrypointsMap(a, ep_m, &dep.entrypoints);
     }
     if (entries.getOptionalMap("endpoint_overrides", null) catch return error.InvalidEntrypoint) |ov_m| {
+        if (from_shorthand) {
+            var it = ov_m.entries.iterator();
+            while (it.next()) |kv| {
+                const key = kv.key_ptr.*;
+                if (ep_map_opt != null and ep_map_opt.?.entries.contains(key)) continue;
+                if (dep.entrypoints.fetchSwapRemove(key)) |old| {
+                    var old_val = old.value;
+                    a.free(old.key);
+                    old_val.deinit(a);
+                }
+            }
+        }
         try parseEntrypointsMap(a, ov_m, &dep.entrypoints);
     }
     return dep;
@@ -1420,8 +1449,11 @@ pub fn parseShorthandSpec(
         if (!(metal or std.mem.eql(u8, bname, "cuda"))) {
             return error.InvalidSpec;
         }
+        if (explicit_kind) |ek| {
+            if (ek != .backend) return error.InvalidKind;
+        }
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try std.fmt.allocPrint(a, "quick{s}", .{bname});
-        var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .backend, .source = .github };
+        var dep: DepSpec = .{ .name = nm, .kind = .backend, .source = .github };
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, "quicksilver-ai/quicksilver");
         try applyShorthandRef(a, &dep, ref_opt, if (metal) defaultMetalBackendRev() else "main");

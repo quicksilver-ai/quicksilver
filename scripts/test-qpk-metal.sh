@@ -24,7 +24,10 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-(cd "$root" && zig build metal-plugin-abi-guard -Doptimize=ReleaseFast -Dprecompile-metal=false --prefix "$tmp/guard-out")
+ZIG="${ZIG:-zig}"
+CC="${CC:-cc}"
+
+(cd "$root" && "$ZIG" build metal-plugin-abi-guard -Doptimize=ReleaseFast -Dprecompile-metal=false --prefix "$tmp/guard-out")
 guard="$tmp/guard-out/bin/metal-plugin-abi-guard"
 test -x "$guard"
 
@@ -39,6 +42,11 @@ export GIT_CONFIG_VALUE_0="https://github.com/quicksilver-ai/quicksilver.git"
 mkdir "$tmp/consumer"
 cd "$tmp/consumer"
 "$qpk" init consumer
+# Reject non-backend --kind up front for backend:* shorthands.
+if "$qpk" add backend:metal --kind lib --endpoint metal >/dev/null 2>&1; then
+  echo "qpk add backend:metal --kind lib unexpectedly succeeded" >&2
+  exit 1
+fi
 "$qpk" add backend:metal --endpoint metal
 grep -Fq "rev: $host_head" quickpack.yaml
 grep -Fq "commit: $host_head" quickpack.lock
@@ -60,7 +68,7 @@ if [ "$os_name" = "Darwin" ]; then
     cmp "$built_lib" "$active_lib"
 
     # 3. Load the qpk-built plugin into the HEAD host with zero GPU calls.
-    "$guard" "$PWD/$active_lib"
+    env -u QUICKSILVER_BACKEND_PATH "$guard" "$PWD/$active_lib"
   elif [ "${GITHUB_JOB:-}" = "build-and-test-macos" ]; then
     echo "FAIL T10: pinned Metal toolchain missing in build-and-test-macos" >&2
     exit 1
@@ -85,16 +93,25 @@ int qs_backend_plugin_init(const QsBackendVTable **out_vtable, uint32_t *out_abi
     return 0;
 }
 EOF
-cc -shared -fPIC -std=c11 -Wall -Wextra -Werror -I"$root/include" \
+"$CC" -shared -fPIC -std=c11 -Wall -Wextra -Werror -I"$root/include" \
   "$tmp/fake_abi1_metal.c" -o "$tmp/libfake_abi1_metal$dylib_ext"
-"$guard" --expect-abi-mismatch "$tmp/libfake_abi1_metal$dylib_ext"
-if "$guard" --expect-abi-mismatch "$tmp/does-not-exist$dylib_ext" >/dev/null 2>&1; then
+env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch "$tmp/libfake_abi1_metal$dylib_ext"
+if env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch "$tmp/does-not-exist$dylib_ext" >/dev/null 2>&1; then
   echo "metal-plugin-abi-guard --expect-abi-mismatch accepted a non-PluginAbiMismatch error" >&2
   exit 1
 fi
+set +e
+env -u QUICKSILVER_BACKEND_PATH "$guard" --unknown-flag "$tmp/libfake_abi1_metal$dylib_ext" >/dev/null 2>&1
+unknown_rc=$?
+set -e
+if [ "$unknown_rc" -ne 2 ]; then
+  echo "metal-plugin-abi-guard --unknown-flag exited $unknown_rc (want 2)" >&2
+  exit 1
+fi
 
-# 5. Remove cleans the installed plugin copy.
+# 5. Remove cleans the installed plugin copy and package directory.
 "$qpk" remove quickmetal
 test ! -e "$active_lib"
+test ! -e .quickpack/backends/quickmetal
 
 echo "PASS test-qpk-metal (host_rev=$host_head, os=$os_name)"
