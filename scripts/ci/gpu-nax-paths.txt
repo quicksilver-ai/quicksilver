@@ -1,0 +1,31 @@
+# Fail-closed non-GPU exclude list for Lane B (`quicksilver/gpu-nax`).
+# The NAX hardware lane runs on every PR UNLESS every changed path matches a
+# pattern below. Any new, unnamed, or GPU-relevant path queues the lane by default.
+# Lane B trigger files are also hard-coded in `scripts/ci/gpu-nax-trigger.py` so
+# they can never be excluded.
+
+# Documentation and Markdown (non-executable; never compiled into quicksilver-gpu-test):
+docs/**
+**/*.md
+
+# Language bindings (compiled and tested separately from quicksilver-gpu-test):
+bindings/**
+
+# Host/packaging packages not imported by src/gpu_tests.zig (verified in build.zig):
+packages/quickpack/**
+packages/qsyaml/**
+packages/fsopen/**
+
+# Non-GPU GitHub workflows (excludes ci.yml, kernel-groups-aot.yml, gpu-nax-trigger.yml):
+.github/workflows/darkbloom-route.yml
+.github/workflows/quickcuda.yml
+.github/workflows/quickdevice.yml
+.github/workflows/release-qpk.yml
+
+# Non-GPU scripts/ci helpers (excludes pins.tsv, fetch-pinned.sh, run-gpu-tests.py,
+# gpu-test-runner-fixture.zig, and Lane B trigger files):
+scripts/ci/nvrtc-12.6.85.requirements.txt
+scripts/ci/run-test
+scripts/ci/test-fetch-pinned.sh
+scripts/ci/test-lib.sh
+scripts/ci/test-run-test.sh
