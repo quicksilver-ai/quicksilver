@@ -4,6 +4,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const common = @import("common.zig");
+const checkOptionalNaxSection = common.checkOptionalNaxSection;
 const requireNax = common.requireNax;
 const randUniform = common.randUniform;
 
@@ -1506,10 +1507,7 @@ test "nax_bf16: composable NaxBf16MatmulCore NT and NN parity vs qs_bf16_gemm_na
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) {
-        std.debug.print("[quicksilver] Skipping nax_bf16 composable parity test (Metal 4.0 NAX unavailable)\n", .{});
-        return error.SkipZigTest;
-    }
+    if (!try checkOptionalNaxSection(ctx.dev.info, "nax_bf16 composable parity")) return;
 
     const pso_fus_nt = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = fusion_gen.nax_bf16_gemm_nt_bf16_metal_fn,
