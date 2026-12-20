@@ -946,6 +946,23 @@ SH
     fail "F07n check-kernel-groups-aot.sh --metal must use --verify tools" \
          "rc=$rc7n v_used=$(test -f "$KG_V_USED" && echo yes || echo no) x_used=$(test -e "$KG_X_USED" && echo yes || echo no) out=$out7n"
   fi
+
+  # F07p1/F07p2: --probe-rejects serves validated metal-probe-rejects pin and refuses wrong kinds.
+  rc7p1=0
+  out7p1="$("$FETCH" --probe-rejects metal-probe-rejects-32023.921 2>&1)" || rc7p1=$?
+  if [ "$rc7p1" -eq 0 ] && [ "$out7p1" = "1:unknown_flag,1:unsupported_std,1:min_os_required" ]; then
+    pass "F07p1 --probe-rejects returns validated probe-rejects list for admitted version"
+  else
+    fail "F07p1 --probe-rejects valid pin" "rc=$rc7p1 out=$out7p1"
+  fi
+
+  rc7p2=0
+  out7p2="$("$FETCH" --probe-rejects metal-toolchain 2>&1)" || rc7p2=$?
+  if [ "$rc7p2" -eq 2 ] && printf '%s' "$out7p2" | grep -Fq "only supported for metal-probe-rejects"; then
+    pass "F07p2 --probe-rejects refuses non-metal-probe-rejects pin (rc=2)"
+  else
+    fail "F07p2 --probe-rejects wrong kind" "rc=$rc7p2 out=$out7p2"
+  fi
 fi
 
 d_metal_ok="$(wf_case fetch-metal-ok '          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain' macos-15)"
