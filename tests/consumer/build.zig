@@ -40,6 +40,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_elem", .module = qs_dep.module("quickgroup_elem") },
             .{ .name = "quickgroup_llm", .module = qs_dep.module("quickgroup_llm") },
             .{ .name = "quickgroup_ops", .module = qs_dep.module("quickgroup_ops") },
+            .{ .name = "quickgroup_nax", .module = qs_dep.module("quickgroup_nax") },
             .{ .name = "metal_units", .module = qs_dep.module("metal_units") },
         },
     });
