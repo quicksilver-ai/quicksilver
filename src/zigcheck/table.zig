@@ -666,6 +666,20 @@ pub const rows = [_]Row{
                 .remover = "qpk-spawn-helper",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/tests.zig", .decl = "test:quickpack.entrypoints (#786): install scan, build command, and qpk run agree when package endpoint beats consumer default" },
+                .name = "Environ",
+                .count = 1,
+                .reason = "test constructs local Environ.Map fixture for runner.runScriptWithOverrides child env verification",
+                .remover = "qpk-spawn-helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tests.zig", .decl = "test:quickpack.entrypoints (#786): consumer specific override with dep.build_cmd agrees across build, install scan, and qpk run" },
+                .name = "Environ",
+                .count = 1,
+                .reason = "test constructs local Environ.Map fixture for runner.runScriptWithOverrides child env verification",
+                .remover = "qpk-spawn-helper",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/tools_tests.zig", .decl = "test:tools (TL-2 T8): runner maps signals to 128+sig and script_env is refused on non-script rows" },
                 .name = "Environ",
                 .count = 1,
