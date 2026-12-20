@@ -19,4 +19,5 @@ comptime {
     _ = @import("gpu_tests/fusion.zig");
     _ = @import("gpu_tests/fusion_x.zig");
     _ = @import("gpu_tests/attn.zig");
+    _ = @import("gpu_tests/mxfp.zig");
 }

@@ -118,6 +118,7 @@ pub const UnitId = enum {
     qs_mlx_nax_qmm,
     qs_mlx_nax_sdpa,
     qs_mlx_nax_gemm_thin,
+    qs_mxfp,
     kg_ops_copy,
     kg_ops_layout,
     kg_ops_norm_reduce,
@@ -184,6 +185,13 @@ pub const units = [_]Unit{
         .name = "qs_mlx_nax_gemm_thin.metal",
         .source = kg_nax.GEMM_THIN_MSL,
         .modes = &.{.precise},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .qs_mxfp,
+        .name = "qs_mxfp.metal",
+        .source = @embedFile("metal/qs_mxfp.metal"),
+        .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
     },
     .{

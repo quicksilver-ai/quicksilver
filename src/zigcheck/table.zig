@@ -2310,6 +2310,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "saveSafetensorsImpl" },
+                .name = "typed",
+                .count = 1,
+                .reason = "MLX-C caller-supplied safetensors output file path",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "src/weights.zig", .decl = "SafetensorsFile.openIfExists" },
                 .name = "typed",
                 .count = 1,
@@ -2344,6 +2351,7 @@ pub const rows = [_]Row{
                     .{ .name = "checkLoadable", .arg_index = 2 },
                     .{ .name = "checkLoadableInDir", .arg_index = 3 },
                     .{ .name = "replaceFile", .arg_index = 4 },
+                    .{ .name = "replaceFileChunks", .arg_index = 4 },
                 },
                 .tag_field = "source",
                 .struct_type_name = "Policy",
