@@ -32,6 +32,7 @@ const c_impl = struct {
         pub extern "c" fn qs_metal_set_residency_refresh_ms_override(ms: c_long) void;
         pub extern "c" fn qs_metal_reset_eager_imp_hits() void;
         pub extern "c" fn qs_metal_eager_imp_hits() u64;
+        pub extern "c" fn qs_device_supports_residency_sets(dev: ?*anyopaque) c_int;
         pub extern "c" fn qs_queue_residency_stats(
             queue: ?*anyopaque,
             out_refs: ?*u32,
@@ -322,6 +323,17 @@ pub fn setResidencyRefreshMsOverrideForTest(ms: ?u32) void {
     if (comptime is_macos and c_impl.has_test_probes) {
         c_impl.test_probes.qs_metal_set_residency_refresh_ms_override(if (ms) |v| @as(c_long, @intCast(v)) else -1);
     }
+}
+
+pub fn supportsResidencySetsForTest(dev_raw: *anyopaque) bool {
+    comptime {
+        if (!builtin.is_test) @compileError("supportsResidencySetsForTest is test-only");
+    }
+    if (hal.registry.isDynamicallyLoaded(.metal)) return false;
+    if (comptime is_macos and c_impl.has_test_probes) {
+        return c_impl.test_probes.qs_device_supports_residency_sets(dev_raw) > 0;
+    }
+    return false;
 }
 
 pub fn residencyStatsForTest(stream_raw: *anyopaque) ?ResidencyStats {
@@ -878,6 +890,7 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "latchEagerV2ForTest",
     "ResidencyStats",
     "setResidencyRefreshMsOverrideForTest",
+    "supportsResidencySetsForTest",
     "residencyStatsForTest",
     "residencyContainsForTest",
     "bufferTrackingInfoForTest",
