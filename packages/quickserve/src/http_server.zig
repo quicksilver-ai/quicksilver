@@ -12,6 +12,7 @@
 const std = @import("std");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
+const tokenizer = @import("tokenizer.zig");
 const openai = @import("openai.zig");
 
 const Allocator = std.mem.Allocator;
@@ -37,6 +38,7 @@ pub const HttpServer = struct {
     allocator: Allocator,
     io: std.Io,
     host: *engine_host.EngineHost,
+    tok: *const tokenizer.Tokenizer,
     config: ServerConfig,
     listener: std.Io.net.Server,
     bound_port: u16,
@@ -49,7 +51,7 @@ pub const HttpServer = struct {
     live_sockets: std.ArrayList(std.posix.fd_t) = .empty,
     inflight: std.ArrayList(InflightEntry) = .empty,
 
-    pub fn bind(allocator: Allocator, io: std.Io, host: *engine_host.EngineHost, config: ServerConfig) !HttpServer {
+    pub fn bind(allocator: Allocator, io: std.Io, host: *engine_host.EngineHost, tok: *const tokenizer.Tokenizer, config: ServerConfig) !HttpServer {
         const addr = try std.Io.net.IpAddress.parse(config.host, config.port);
         const listener = try addr.listen(io, .{ .reuse_address = true });
         const port = switch (listener.socket.address) {
@@ -60,6 +62,7 @@ pub const HttpServer = struct {
             .allocator = allocator,
             .io = io,
             .host = host,
+            .tok = tok,
             .config = config,
             .listener = listener,
             .bound_port = port,
@@ -265,11 +268,14 @@ pub const HttpServer = struct {
         const content_length = req.head.content_length;
 
         var auth_header: ?[]const u8 = null;
+        var auth_count: usize = 0;
         var hit = req.iterateHeaders();
         while (hit.next()) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
-                auth_header = arena.dupe(u8, h.value) catch null;
-                break;
+                auth_count += 1;
+                if (auth_count == 1) {
+                    auth_header = arena.dupe(u8, h.value) catch null;
+                }
             }
         }
 
@@ -291,9 +297,9 @@ pub const HttpServer = struct {
             return;
         }
 
-        // Optional Bearer auth on /v1/* routes.
+        // Optional Bearer auth on /v1/* routes (reject duplicate Authorization headers).
         if (self.config.api_key) |expected_key| {
-            if (!verifyBearerAuth(auth_header, expected_key)) {
+            if (auth_count != 1 or !verifyBearerAuth(auth_header, expected_key)) {
                 openai.respondError(req, arena, .{
                     .status = .unauthorized,
                     .message = "invalid or missing API key",
@@ -389,7 +395,7 @@ pub const HttpServer = struct {
                 }
                 return;
             };
-            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, body, self.tracker());
+            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.tracker());
             return;
         }
 
@@ -464,8 +470,17 @@ fn readBodyBounded(
 
     var transfer_buf: [8192]u8 = undefined;
     const body_reader = req.readerExpectContinue(&transfer_buf) catch |err| switch (err) {
-        error.HttpExpectationFailed => return error.ExpectationFailed,
-        else => return error.ReadFailed,
+        error.HttpExpectationFailed => {
+            // Clear `expect` so `respondError` -> `req.respond` does not re-trigger
+            // `writeExpectContinue` and swallow the 417 response.
+            req.head.expect = null;
+            req.head.keep_alive = false;
+            return error.ExpectationFailed;
+        },
+        else => {
+            req.head.keep_alive = false;
+            return error.ReadFailed;
+        },
     };
 
     var out: std.ArrayList(u8) = .empty;
@@ -478,6 +493,12 @@ fn readBodyBounded(
             return error.PayloadTooLarge;
         }
         try out.appendSlice(arena, chunk[0..n]);
+    }
+    if (content_length) |cl| {
+        if (out.items.len != cl) {
+            req.head.keep_alive = false;
+            return error.ReadFailed;
+        }
     }
     return out.items;
 }

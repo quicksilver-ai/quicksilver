@@ -72,7 +72,13 @@ pub fn main(init: std.process.Init) !void {
         };
     defer host.close();
 
-    var server = qs.HttpServer.bind(gpa, io, &host, .{
+    var tok = qs.Tokenizer.init(gpa, &host, parsed.model_dir) catch |err| {
+        std.debug.print("quickserve: failed to initialize tokenizer for '{s}' ({s})\n", .{ parsed.model_dir, @errorName(err) });
+        std.process.exit(1);
+    };
+    defer tok.deinit();
+
+    var server = qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = parsed.host,
         .port = parsed.port,
         .max_connections = parsed.max_connections,

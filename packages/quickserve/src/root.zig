@@ -6,6 +6,7 @@
 
 pub const engine_host = @import("engine_host.zig");
 pub const stream_bridge = @import("stream_bridge.zig");
+pub const tokenizer = @import("tokenizer.zig");
 pub const openai = @import("openai.zig");
 pub const http_server = @import("http_server.zig");
 pub const cli = @import("cli.zig");
@@ -13,6 +14,9 @@ pub const cli = @import("cli.zig");
 pub const EngineHost = engine_host.EngineHost;
 pub const OpenConfig = engine_host.OpenConfig;
 pub const RequestBridge = stream_bridge.RequestBridge;
+pub const Tokenizer = tokenizer.Tokenizer;
+pub const HfTokenizer = tokenizer.HfTokenizer;
+pub const TokenizerError = tokenizer.TokenizerError;
 pub const HttpServer = http_server.HttpServer;
 pub const ServerConfig = http_server.ServerConfig;
 pub const CliArgs = cli.CliArgs;

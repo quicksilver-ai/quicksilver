@@ -12,6 +12,7 @@ const qe = @import("quickengine");
 const qst = @import("quickstream");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
+const tokenizer = @import("tokenizer.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -149,9 +150,14 @@ fn parseU32(val: std.json.Value) ?u32 {
     };
 }
 
+pub const MAX_UNBOUNDED_TOKENS: u32 = 1_048_576;
+pub const MAX_TOP_K_FALLBACK: u32 = 1_000_000;
+pub const MAX_REPETITION_PENALTY: f32 = 100.0;
+
 fn parseSeedU64(val: std.json.Value) ?u64 {
     return switch (val) {
-        .integer => |v| @bitCast(v),
+        .integer => |v| if (v >= 0) @intCast(v) else null,
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
         else => null,
     };
 }
@@ -462,12 +468,22 @@ pub fn parseCompletionRequest(
     // top_k
     if (root.get("top_k")) |v| {
         if (v != .null) {
-            out.top_k = parseU32(v) orelse return .{ .err = .{
+            const tk = parseU32(v) orelse return .{ .err = .{
                 .status = .bad_request,
                 .message = "'top_k' must be a non-negative integer",
                 .err_type = "invalid_request_error",
                 .param = "top_k",
             } };
+            const max_tk: u32 = if (vocab_size > 0) vocab_size else MAX_TOP_K_FALLBACK;
+            if (tk > max_tk) {
+                return .{ .err = .{
+                    .status = .bad_request,
+                    .message = "'top_k' exceeds maximum allowed value",
+                    .err_type = "invalid_request_error",
+                    .param = "top_k",
+                } };
+            }
+            out.top_k = tk;
         }
     }
 
@@ -551,10 +567,10 @@ pub fn parseCompletionRequest(
                 .err_type = "invalid_request_error",
                 .param = "repetition_penalty",
             } };
-            if (p <= 0.0) {
+            if (p <= 0.0 or p > MAX_REPETITION_PENALTY) {
                 return .{ .err = .{
                     .status = .bad_request,
-                    .message = "'repetition_penalty' must be > 0",
+                    .message = "'repetition_penalty' must be in (0, 100]",
                     .err_type = "invalid_request_error",
                     .param = "repetition_penalty",
                 } };
@@ -648,6 +664,14 @@ pub fn parseCompletionRequest(
         switch (v) {
             .null => {},
             .object => |obj| {
+                if (obj.count() > 0 and vocab_size == 0) {
+                    return .{ .err = .{
+                        .status = .bad_request,
+                        .message = "'logit_bias' cannot be validated when model vocab_size is 0",
+                        .err_type = "invalid_request_error",
+                        .param = "logit_bias",
+                    } };
+                }
                 var biases: std.ArrayList(qe.Bias) = .empty;
                 var it = obj.iterator();
                 while (it.next()) |entry| {
@@ -659,7 +683,7 @@ pub fn parseCompletionRequest(
                             .param = "logit_bias",
                         } };
                     };
-                    if (vocab_size > 0 and tok_id >= vocab_size) {
+                    if (tok_id >= vocab_size) {
                         return .{ .err = .{
                             .status = .bad_request,
                             .message = "'logit_bias' token ID exceeds model vocab_size",
@@ -729,14 +753,14 @@ fn finishReasonToString(reason: qe.Reason, stopped_by_sequence: bool, overflowed
 
 fn writeCompletionLogprobsJson(
     w: *std.Io.Writer,
-    host: *const engine_host.EngineHost,
+    tok: *const tokenizer.Tokenizer,
     snaps: []const stream_bridge.LogprobSnapshot,
     offsets: []const usize,
 ) !void {
     try w.writeAll("{\"tokens\":[");
     for (snaps, 0..) |s, i| {
         if (i > 0) try w.writeByte(',');
-        const piece = host.tokenBytes(s.token) orelse "";
+        const piece = tok.tokenBytes(s.token) orelse "";
         try std.json.Stringify.encodeJsonString(piece, .{}, w);
     }
     try w.writeAll("],\"token_logprobs\":[");
@@ -750,7 +774,7 @@ fn writeCompletionLogprobsJson(
         try w.writeByte('{');
         for (0..s.top_count) |j| {
             if (j > 0) try w.writeByte(',');
-            const piece = host.tokenBytes(s.top[j].token) orelse "";
+            const piece = tok.tokenBytes(s.top[j].token) orelse "";
             try std.json.Stringify.encodeJsonString(piece, .{}, w);
             try w.print(":{d}", .{s.top[j].logprob});
         }
@@ -766,7 +790,7 @@ fn writeCompletionLogprobsJson(
 
 fn writeCompletionSseChunk(
     bw: *std.http.BodyWriter,
-    host: *const engine_host.EngineHost,
+    tok: *const tokenizer.Tokenizer,
     id: []const u8,
     created: i64,
     model: []const u8,
@@ -786,7 +810,7 @@ fn writeCompletionSseChunk(
     if (logprob) |lp| {
         const snaps = [_]stream_bridge.LogprobSnapshot{lp};
         const offs = [_]usize{text_offset};
-        try writeCompletionLogprobsJson(w, host, &snaps, &offs);
+        try writeCompletionLogprobsJson(w, tok, &snaps, &offs);
     } else {
         try w.writeAll("null");
     }
@@ -829,6 +853,7 @@ pub fn handleCompletions(
     arena: Allocator,
     gpa: Allocator,
     host: *engine_host.EngineHost,
+    tok: *const tokenizer.Tokenizer,
     body: []const u8,
     tracker: ?InflightTracker,
 ) void {
@@ -849,13 +874,20 @@ pub fn handleCompletions(
     };
 
     // Tokenize raw completion prompt without special-token parsing (specials=false).
-    const prompt_tokens = host.tokenizeAlloc(arena, comp_req.prompt, false) catch |err| {
+    const prompt_tokens = tok.encodeAlloc(arena, comp_req.prompt, false) catch |err| {
         switch (err) {
-            error.TokenizerUnavailable => respondError(req, arena, .{
+            error.TokenizerOverflow => respondError(req, arena, .{
                 .status = .bad_request,
-                .message = "engine does not own a tokenizer and no host tokenizer is configured",
+                .message = "prompt exceeds maximum token length",
                 .err_type = "invalid_request_error",
-                .code = "tokenizer_unavailable",
+                .param = "prompt",
+                .code = "context_length_exceeded",
+            }),
+            error.TokenizerUnavailable, error.UnknownToken => respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "failed to tokenize prompt with active tokenizer",
+                .err_type = "invalid_request_error",
+                .code = "tokenizer_error",
             }),
             else => respondError(req, arena, .{
                 .status = .internal_server_error,
@@ -916,7 +948,18 @@ pub fn handleCompletions(
             }
             break :blk remaining;
         } else {
-            break :blk comp_req.max_tokens orelse 256;
+            const mt = comp_req.max_tokens orelse 256;
+            if (mt > MAX_UNBOUNDED_TOKENS) {
+                respondError(req, arena, .{
+                    .status = .bad_request,
+                    .message = "'max_tokens' exceeds server maximum when context window is unreported",
+                    .err_type = "invalid_request_error",
+                    .param = "max_tokens",
+                    .code = "context_length_exceeded",
+                });
+                return;
+            }
+            break :blk mt;
         }
     };
 
@@ -1030,7 +1073,7 @@ pub fn handleCompletions(
 
         var emitted_bytes: usize = 0;
         if (comp_req.echo) {
-            writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, comp_req.prompt, null, 0, null) catch return;
+            writeCompletionSseChunk(&bw, tok, cmpl_id, created, comp_req.model, comp_req.prompt, null, 0, null) catch return;
             emitted_bytes += comp_req.prompt.len;
         }
 
@@ -1040,20 +1083,20 @@ pub fn handleCompletions(
 
         while (true) {
             switch (bridge.next()) {
-                .token => |tok| {
+                .token => |tok_ev| {
                     completion_tokens += 1;
-                    const raw = host.tokenBytes(tok.ev.token_id) orelse "";
+                    const raw = tok.tokenBytes(tok_ev.ev.token_id) orelse "";
                     if (raw.len == 0) {
-                        if (tok.logprob) |lp| {
-                            writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, "", lp, emitted_bytes, null) catch return;
+                        if (tok_ev.logprob) |lp| {
+                            writeCompletionSseChunk(&bw, tok, cmpl_id, created, comp_req.model, "", lp, emitted_bytes, null) catch return;
                         }
                         continue;
                     }
 
                     const valid_utf8 = utf8_buf.push(raw) catch return;
                     if (valid_utf8.len == 0) {
-                        if (tok.logprob) |lp| {
-                            writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, "", lp, emitted_bytes, null) catch return;
+                        if (tok_ev.logprob) |lp| {
+                            writeCompletionSseChunk(&bw, tok, cmpl_id, created, comp_req.model, "", lp, emitted_bytes, null) catch return;
                         }
                         continue;
                     }
@@ -1061,8 +1104,8 @@ pub fn handleCompletions(
                     var chk = stop_matcher.checkAndHold(valid_utf8) catch return;
                     defer chk.deinit();
 
-                    if (chk.emit.len > 0 or tok.logprob != null) {
-                        writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, chk.emit, tok.logprob, emitted_bytes, null) catch return;
+                    if (chk.emit.len > 0 or tok_ev.logprob != null) {
+                        writeCompletionSseChunk(&bw, tok, cmpl_id, created, comp_req.model, chk.emit, tok_ev.logprob, emitted_bytes, null) catch return;
                         emitted_bytes += chk.emit.len;
                     }
                     if (chk.matched_stop != null) {
@@ -1086,7 +1129,7 @@ pub fn handleCompletions(
                 var chk = stop_matcher.checkAndHold(rem_utf8) catch return;
                 defer chk.deinit();
                 if (chk.emit.len > 0) {
-                    writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, chk.emit, null, emitted_bytes, null) catch return;
+                    writeCompletionSseChunk(&bw, tok, cmpl_id, created, comp_req.model, chk.emit, null, emitted_bytes, null) catch return;
                     emitted_bytes += chk.emit.len;
                 }
                 if (chk.matched_stop != null) stopped_by_seq = true;
@@ -1094,14 +1137,14 @@ pub fn handleCompletions(
             if (!stopped_by_seq) {
                 const rem_stop = stop_matcher.flush() catch return;
                 if (rem_stop.len > 0) {
-                    writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, rem_stop, null, emitted_bytes, null) catch return;
+                    writeCompletionSseChunk(&bw, tok, cmpl_id, created, comp_req.model, rem_stop, null, emitted_bytes, null) catch return;
                     emitted_bytes += rem_stop.len;
                 }
             }
         }
 
         const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
-        writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, "", null, emitted_bytes, fr) catch return;
+        writeCompletionSseChunk(&bw, tok, cmpl_id, created, comp_req.model, "", null, emitted_bytes, fr) catch return;
 
         if (comp_req.include_usage) {
             const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else prompt_len_u32;
@@ -1130,9 +1173,9 @@ pub fn handleCompletions(
 
     while (true) {
         switch (bridge.next()) {
-            .token => |tok| {
+            .token => |tok_ev| {
                 completion_tokens += 1;
-                if (tok.logprob) |lp| {
+                if (tok_ev.logprob) |lp| {
                     lp_offsets.append(arena, out_text.items.len) catch {
                         respondError(req, arena, .{ .status = .internal_server_error, .message = "out of memory", .err_type = "server_error" });
                         return;
@@ -1142,7 +1185,7 @@ pub fn handleCompletions(
                         return;
                     };
                 }
-                const raw = host.tokenBytes(tok.ev.token_id) orelse "";
+                const raw = tok.tokenBytes(tok_ev.ev.token_id) orelse "";
                 if (raw.len == 0) continue;
 
                 const valid_utf8 = utf8_buf.push(raw) catch {
@@ -1240,7 +1283,7 @@ pub fn handleCompletions(
         std.json.Stringify.encodeJsonString(out_text.items, .{}, w) catch break :blk false;
         w.writeAll(",\"index\":0,\"logprobs\":") catch break :blk false;
         if (comp_req.logprobs > 0) {
-            writeCompletionLogprobsJson(w, host, lp_snaps.items, lp_offsets.items) catch break :blk false;
+            writeCompletionLogprobsJson(w, tok, lp_snaps.items, lp_offsets.items) catch break :blk false;
         } else {
             w.writeAll("null") catch break :blk false;
         }

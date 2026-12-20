@@ -197,7 +197,7 @@ const FakeEngineState = struct {
         const seq: []const u32 = switch (self.mode) {
             .normal => &.{ 200, 201, 202, 203 },
             .split_utf8 => &.{ 200, 204, 205, 203 },
-            .stop_seq => &.{ 200, 201, 206, 207 },
+            .stop_seq => &.{ 200, 201, 206, 207, 207, 207, 207, 207, 207, 207, 207, 207, 207, 207, 207 },
             .slow_stream => &.{ 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203 },
             else => &.{ 200, 203 },
         };
@@ -211,6 +211,8 @@ const FakeEngineState = struct {
             }
             if (self.mode == .slow_stream) {
                 self.io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+            } else if (self.mode == .stop_seq and emitted >= 3) {
+                self.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
             }
             if (self.isJobCancelled(job.id)) {
                 _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
@@ -586,7 +588,10 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
     }, 1700000000, null);
     defer host.close();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, .{
+    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent-dir-never-opened");
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = "127.0.0.1",
         .port = 0,
         .max_body_bytes = 2048,
@@ -676,13 +681,52 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
         try testing.expectEqual(@as(u16, 400), r4.status);
         try testing.expect(std.mem.indexOf(u8, r4.body, "context_length_exceeded") != null);
 
-        // Oversized body (> 2048 bytes) -> 413
+        // Oversized body (> 2048 bytes) via Content-Length -> 413
         const big_body = try gpa.alloc(u8, 3000);
         defer gpa.free(big_body);
         @memset(big_body, 'a');
         var r5 = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", big_body, null);
         defer r5.deinit(gpa);
         try testing.expectEqual(@as(u16, 413), r5.status);
+
+        // Oversized chunked body (> 2048 bytes) without Content-Length -> 413
+        {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+            const cs = try addr.connect(io, .{ .mode = .stream });
+            defer cs.close(io);
+            var cwbuf: [4096]u8 = undefined;
+            var csw = cs.writer(io, &cwbuf);
+            csw.interface.print(
+                "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nbb8\r\n{s}\r\n0\r\n\r\n",
+                .{ port, big_body },
+            ) catch {};
+            csw.interface.flush() catch {};
+
+            var crbuf: [1024]u8 = undefined;
+            var csr = cs.reader(io, &crbuf);
+            var resp_bytes: std.ArrayList(u8) = .empty;
+            defer resp_bytes.deinit(gpa);
+            var tmp_chunk: [512]u8 = undefined;
+            while (true) {
+                const rn = csr.interface.readSliceShort(&tmp_chunk) catch break;
+                if (rn == 0) break;
+                try resp_bytes.appendSlice(gpa, tmp_chunk[0..rn]);
+            }
+            try testing.expect(std.mem.indexOf(u8, resp_bytes.items, "413 Payload Too Large") != null);
+        }
+
+        // Stop sequence bounds: >4 stops and empty stop strings -> 400
+        var r_stop_many = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"a\",\"stop\":[\"1\",\"2\",\"3\",\"4\",\"5\"]}", null);
+        defer r_stop_many.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_stop_many.status);
+
+        var r_stop_empty_str = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"a\",\"stop\":\"\"}", null);
+        defer r_stop_empty_str.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_stop_empty_str.status);
+
+        var r_stop_empty_arr = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"a\",\"stop\":[\"\"]}", null);
+        defer r_stop_empty_arr.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_stop_empty_arr.status);
 
         // Unknown route -> 404, wrong method -> 405
         var r6 = try sendRawHttp(gpa, io, port, "GET", "/v1/nope", null, null);
@@ -714,7 +758,10 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
     }, 1700000000, null);
     defer host.close();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, .{ .host = "127.0.0.1", .port = 0 });
+    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent-dir-never-opened");
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
     defer {
@@ -739,9 +786,10 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
         try testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
     }
 
-    // 2. Stop sequence halts output cleanly before "END" and omits "TAIL"
+    // 2. Stop sequence halts output cleanly before "END", omits "TAIL", and cancels the engine (SSE + non-streaming)
     fake.mode = .stop_seq;
     {
+        const cancel_before = fake.running_cancel_observed.load(.acquire);
         const req_json =
             \\{"model":"utf8-model","prompt":"go","stream":true,"stop":["END"]}
         ;
@@ -753,6 +801,21 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
         try testing.expect(std.mem.indexOf(u8, r.body, "TAIL") == null);
         try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
         try testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
+        try testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before);
+    }
+    {
+        const cancel_before = fake.running_cancel_observed.load(.acquire);
+        const req_json =
+            \\{"model":"utf8-model","prompt":"go","stream":false,"stop":["END"]}
+        ;
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", req_json, null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"Hello, \"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "END") == null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "TAIL") == null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
+        try testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before);
     }
 }
 
@@ -774,7 +837,10 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
     }, 1700000000, null);
     defer host.close();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, .{
+    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent-dir-never-opened");
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = "127.0.0.1",
         .port = 0,
         .api_key = "top-secret-key",
@@ -867,7 +933,10 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
     }, 1700000000, null);
     defer host.close();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, .{
+    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent-dir-never-opened");
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = "127.0.0.1",
         .port = 0,
         .max_connections = 16,
@@ -947,7 +1016,10 @@ test "http: ring overflow fails closed (500 non-streaming, error finish_reason o
     }, 1700000000, null);
     defer host.close();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, .{ .host = "127.0.0.1", .port = 0 });
+    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent");
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
     defer {
@@ -988,7 +1060,10 @@ test "http: SSE streaming with logprobs emits token_logprobs and top_logprobs" {
     }, 1700000000, null);
     defer host.close();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, .{ .host = "127.0.0.1", .port = 0 });
+    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent");
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
     defer {
@@ -1018,9 +1093,12 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
     }, 1700000000, null);
     defer host.close();
 
+    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent");
+    defer tok.deinit();
+
     // 1. max_connections=1 rejects 2nd connection with 503 AND idle keep-alive unblocks on stop()
     {
-        var srv = try qs.HttpServer.bind(gpa, io, &host, .{
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
             .host = "127.0.0.1",
             .port = 0,
             .max_connections = 1,
@@ -1064,7 +1142,7 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
 
     // 2. Shutdown with an in-flight slow streaming request cancels and drains cleanly, plus 431 JSON test.
     {
-        var srv = try qs.HttpServer.bind(gpa, io, &host, .{
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
             .host = "127.0.0.1",
             .port = 0,
             .max_connections = 4,
@@ -1158,4 +1236,419 @@ test "engine_host: tokenizeAlloc returns TokenizerOverflow cleanly without doubl
     @memset(oversized, 'a');
 
     try testing.expectError(error.TokenizerOverflow, host.tokenizeAlloc(gpa, oversized, false));
+}
+
+test "stream_bridge: requestCancel causes Sink.event to return .stop" {
+    var bridge = qs.stream_bridge.RequestBridge.init(testing.io, null);
+    bridge.requestCancel();
+    const s = bridge.sink();
+    const toks = [_]u32{200};
+    const ev: qe.Event = .{ .kind = .tokens, .tokens = qe.span(u32, &toks) };
+    try testing.expectEqual(qe.Action.stop, s.event(s.ctx, 1, &ev));
+}
+
+// ── QS-2 Tokenizer Bridge Tests ──────────────────────────────────────────────
+
+test "tokenizer: Caps.owns_tokenizer delegates to engine and never opens tokenizer.json" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .caps = .{ .owns_tokenizer = true } };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "/definitely/missing/dir" }, 0, null);
+    defer host.close();
+
+    var tok = try qs.Tokenizer.init(gpa, &host, "/definitely/missing/dir");
+    defer tok.deinit();
+    try testing.expect(tok == .engine);
+
+    const ids = try tok.encodeAlloc(gpa, "Hi", true);
+    defer gpa.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 'H', 'i' }, ids);
+    try testing.expectEqualStrings("Hello", tok.tokenBytes(200).?);
+}
+
+test "tokenizer: HF ByteLevel BPE round-trip, array merges, and special added tokens" {
+    const gpa = testing.allocator;
+
+    // Synthetic HF tokenizer.json covering ByteLevel ('Ġ' = U+0120 for space),
+    // both string ("h e") and pair-array (["he", "ll"]) merges, and special added tokens.
+    const fixture_full =
+        \\{
+        \\  "added_tokens": [
+        \\    {"id": 100, "content": "<|im_start|>", "special": true, "lstrip": false, "rstrip": false},
+        \\    {"id": 101, "content": "<|im_end|>", "special": true, "lstrip": true, "rstrip": false}
+        \\  ],
+        \\  "pre_tokenizer": {
+        \\    "type": "Sequence",
+        \\    "pretokenizers": [
+        \\      {"type": "ByteLevel", "add_prefix_space": false, "use_regex": true}
+        \\    ]
+        \\  },
+        \\  "decoder": {"type": "ByteLevel"},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {
+        \\      "h": 1, "e": 2, "l": 3, "o": 4, "w": 5, "r": 6, "d": 7,
+        \\      "Ġ": 8, "<": 9, "|": 10, "i": 11, "m": 12, "_": 13, "s": 14, "t": 15, "a": 16, ">": 17, "n": 18,
+        \\      "he": 20, "ll": 21, "hell": 22, "hello": 23,
+        \\      "Ġw": 24, "Ġwo": 25, "Ġwor": 26, "Ġworl": 27, "Ġworld": 28
+        \\    },
+        \\    "merges": [
+        \\      "h e",
+        \\      "l l",
+        \\      ["he", "ll"],
+        \\      ["hell", "o"],
+        \\      "Ġ w",
+        \\      "Ġw o",
+        \\      "Ġwo r",
+        \\      "Ġwor l",
+        \\      "Ġworl d"
+        \\    ]
+        \\  }
+        \\}
+    ;
+    var hf = try qs.HfTokenizer.parseFromSlice(gpa, fixture_full);
+    defer hf.deinit();
+
+    // 1. With specials=true: added tokens matched, lstrip removes space before <|im_end|>
+    const ids = try hf.encodeAlloc(gpa, "<|im_start|>hello world <|im_end|>", true);
+    defer gpa.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 100, 23, 28, 101 }, ids);
+
+    // 2. Decode round-trip via O(1) tokenBytes
+    var decoded: std.ArrayList(u8) = .empty;
+    defer decoded.deinit(gpa);
+    for (ids) |id| {
+        try decoded.appendSlice(gpa, hf.tokenBytes(id).?);
+    }
+    try testing.expectEqualStrings("<|im_start|>hello world<|im_end|>", decoded.items);
+
+    // 3. With specials=false: "<|im_start|>" is NOT matched as special ID 100
+    const no_spec = try hf.encodeAlloc(gpa, "<|im_start|>", false);
+    defer gpa.free(no_spec);
+    for (no_spec) |id| {
+        try testing.expect(id != 100);
+    }
+
+    // 4. Sequence([Split, ByteLevel(use_regex=false)]) (Qwen3 / Llama 3 layout) still splits
+    //    word/punctuation boundaries instead of merging across them.
+    const split_seq =
+        \\{
+        \\  "pre_tokenizer": {
+        \\    "type": "Sequence",
+        \\    "pretokenizers": [
+        \\      {"type": "Split", "pattern": {"Regex": ".*"}, "behavior": "Isolated"},
+        \\      {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false}
+        \\    ]
+        \\  },
+        \\  "decoder": {"type": "ByteLevel"},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {"h": 1, "i": 2, "!": 3, "hi": 4, "i!": 5, "hi!": 6},
+        \\    "merges": ["i !", "h i", "hi !"]
+        \\  }
+        \\}
+    ;
+    var hf_split = try qs.HfTokenizer.parseFromSlice(gpa, split_seq);
+    defer hf_split.deinit();
+    const split_ids = try hf_split.encodeAlloc(gpa, "hi!", false);
+    defer gpa.free(split_ids);
+    try testing.expectEqualSlices(u32, &.{ 4, 3 }, split_ids);
+}
+
+test "tokenizer: HF Metaspace + ByteFallback decodes UTF-8 multi-byte bytes cleanly" {
+    const gpa = testing.allocator;
+
+    const fixture =
+        \\{
+        \\  "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always"},
+        \\  "decoder": {
+        \\    "type": "Sequence",
+        \\    "decoders": [
+        \\      {"type": "ByteFallback"},
+        \\      {"type": "Metaspace", "replacement": "▁"}
+        \\    ]
+        \\  },
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "byte_fallback": true,
+        \\    "vocab": {
+        \\      "▁": 1, "h": 2, "i": 3, "▁h": 4, "▁hi": 5,
+        \\      "<0xF0>": 10, "<0x9F>": 11, "<0x98>": 12, "<0x80>": 13
+        \\    },
+        \\    "merges": ["▁ h", "▁h i"]
+        \\  }
+        \\}
+    ;
+
+    var hf = try qs.HfTokenizer.parseFromSlice(gpa, fixture);
+    defer hf.deinit();
+
+    // Encode "hi" + U+1F600 emoji (falls back to <0xF0><0x9F><0x98><0x80>)
+    const ids = try hf.encodeAlloc(gpa, "hi\xF0\x9F\x98\x80", true);
+    defer gpa.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 5, 10, 11, 12, 13 }, ids);
+
+    var utf8 = qst.Utf8StreamBuffer.init(gpa);
+    defer utf8.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    for (ids) |id| {
+        const piece = try utf8.push(hf.tokenBytes(id).?);
+        defer gpa.free(piece);
+        try out.appendSlice(gpa, piece);
+    }
+    try testing.expectEqualStrings(" hi\xF0\x9F\x98\x80", out.items);
+}
+
+test "tokenizer: fail-closed on missing, malformed, unsupported model, and unknown token" {
+    const gpa = testing.allocator;
+
+    try testing.expectError(error.TokenizerNotFound, qs.HfTokenizer.loadFromDir(gpa, "/nonexistent/model/dir"));
+    try testing.expectError(error.InvalidTokenizerJson, qs.HfTokenizer.parseFromSlice(gpa, "{not json"));
+    try testing.expectError(error.InvalidTokenizerJson, qs.HfTokenizer.parseFromSlice(gpa, "{}"));
+    try testing.expectError(
+        error.UnsupportedTokenizerModel,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"type\":\"WordLevel\",\"vocab\":{\"a\":1}}}"),
+    );
+    try testing.expectError(
+        error.UnsupportedPreTokenizer,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"pre_tokenizer\":{\"type\":\"CustomUnknown\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
+    );
+
+    var minimal = try qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}");
+    defer minimal.deinit();
+    try testing.expectError(error.UnknownToken, minimal.encodeAlloc(gpa, "z", true));
+}
+
+test "http: /v1/completions with Caps.owns_tokenizer=false uses HfTokenizer fallback end-to-end" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // Write a temporary tokenizer.json inside testing tmpDir and load via fsopen.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tok_json =
+        \\{
+        \\  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+        \\  "decoder": {"type": "ByteLevel"},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "vocab": {
+        \\      "H": 1, "i": 2, "Hi": 3,
+        \\      "Hello": 200, ",Ġ": 201, "world": 202, "!": 203
+        \\    },
+        \\    "merges": ["H i"]
+        \\  }
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = tok_json });
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_path);
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .normal,
+        .caps = .{ .owns_tokenizer = false },
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = tmp_path,
+        .served_model_name = "hf-fallback-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = try qs.Tokenizer.init(gpa, &host, tmp_path);
+    defer tok.deinit();
+    try testing.expect(tok == .hf);
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"hf-fallback-model\",\"prompt\":\"Hi\"}", null);
+    defer r.deinit(gpa);
+    try testing.expectEqual(@as(u16, 200), r.status);
+    try testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"Hello, world!\"") != null);
+    try testing.expect(std.mem.indexOf(u8, r.body, "\"prompt_tokens\":1") != null);
+}
+
+test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, seed u64, bounds, TokenizerOverflow 400)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .normal,
+        .context_window = 128,
+        .vocab_size = 512,
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "l1-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent");
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .api_key = "secret-k",
+        .max_body_bytes = 128 * 1024,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // 1. Short body vs Content-Length -> 400 (and engine never runs)
+    {
+        const before_fin = fake.finished_count.load(.acquire);
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const st = try addr.connect(io, .{ .mode = .stream });
+        defer st.close(io);
+        var wbuf: [512]u8 = undefined;
+        var sw = st.writer(io, &wbuf);
+        const short_json = "{\"model\":\"l1-model\",\"prompt\":\"a\"}";
+        try sw.interface.print(
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret-k\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{s}",
+            .{ port, short_json },
+        );
+        try sw.interface.flush();
+        _ = std.c.shutdown(st.socket.handle, std.posix.SHUT.WR);
+
+        var rbuf: [1024]u8 = undefined;
+        var sr = st.reader(io, &rbuf);
+        var all: std.ArrayList(u8) = .empty;
+        defer all.deinit(gpa);
+        var ch: [512]u8 = undefined;
+        while (true) {
+            const rn = sr.interface.readSliceShort(&ch) catch break;
+            if (rn == 0) break;
+            try all.appendSlice(gpa, ch[0..rn]);
+        }
+        try testing.expect(std.mem.indexOf(u8, all.items, "400 Bad Request") != null);
+        try testing.expectEqual(before_fin, fake.finished_count.load(.acquire));
+    }
+
+    // 2. Expect: bogus -> 417 Expectation Failed (non-empty JSON body)
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const st = try addr.connect(io, .{ .mode = .stream });
+        defer st.close(io);
+        var wbuf: [512]u8 = undefined;
+        var sw = st.writer(io, &wbuf);
+        const body = "{\"model\":\"l1-model\",\"prompt\":\"a\"}";
+        try sw.interface.print(
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret-k\r\nExpect: bogus\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, body.len, body },
+        );
+        try sw.interface.flush();
+
+        var rbuf: [1024]u8 = undefined;
+        var sr = st.reader(io, &rbuf);
+        var all: std.ArrayList(u8) = .empty;
+        defer all.deinit(gpa);
+        var ch: [512]u8 = undefined;
+        while (true) {
+            const rn = sr.interface.readSliceShort(&ch) catch break;
+            if (rn == 0) break;
+            try all.appendSlice(gpa, ch[0..rn]);
+        }
+        try testing.expect(std.mem.indexOf(u8, all.items, "417 Expectation Failed") != null);
+        try testing.expect(std.mem.indexOf(u8, all.items, "unsupported Expect header") != null);
+    }
+
+    // 3. Duplicate Authorization headers -> 401
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const st = try addr.connect(io, .{ .mode = .stream });
+        defer st.close(io);
+        var wbuf: [512]u8 = undefined;
+        var sw = st.writer(io, &wbuf);
+        try sw.interface.print(
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret-k\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n",
+            .{port},
+        );
+        try sw.interface.flush();
+
+        var rbuf: [1024]u8 = undefined;
+        var sr = st.reader(io, &rbuf);
+        var all: std.ArrayList(u8) = .empty;
+        defer all.deinit(gpa);
+        var ch: [512]u8 = undefined;
+        while (true) {
+            const rn = sr.interface.readSliceShort(&ch) catch break;
+            if (rn == 0) break;
+            try all.appendSlice(gpa, ch[0..rn]);
+        }
+        try testing.expect(std.mem.indexOf(u8, all.items, "401 Unauthorized") != null);
+    }
+
+    // 4. Seed: -1 rejected (400), maxInt(u64) accepted (200) with exact value
+    {
+        var r_neg = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"l1-model\",\"prompt\":\"a\",\"seed\":-1}", "secret-k");
+        defer r_neg.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_neg.status);
+
+        var r_max = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"l1-model\",\"prompt\":\"a\",\"seed\":18446744073709551615}", "secret-k");
+        defer r_max.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r_max.status);
+        try testing.expectEqual(std.math.maxInt(u64), fake.last_seed);
+    }
+
+    // 5. Bounds: top_k > vocab_size -> 400, repetition_penalty > 100 -> 400
+    {
+        var r_tk = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"l1-model\",\"prompt\":\"a\",\"top_k\":513}", "secret-k");
+        defer r_tk.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_tk.status);
+
+        var r_rp = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"l1-model\",\"prompt\":\"a\",\"repetition_penalty\":100.5}", "secret-k");
+        defer r_rp.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_rp.status);
+    }
+
+    // 6. TokenizerOverflow -> 400 context_length_exceeded (never 500)
+    {
+        var big_req: std.ArrayList(u8) = .empty;
+        defer big_req.deinit(gpa);
+        try big_req.appendSlice(gpa, "{\"model\":\"l1-model\",\"prompt\":\"");
+        const chunk_a: [1000]u8 = @splat('a');
+        for (0..70) |_| try big_req.appendSlice(gpa, &chunk_a);
+        try big_req.appendSlice(gpa, "\"}");
+        var r_ovf = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", big_req.items, "secret-k");
+        defer r_ovf.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_ovf.status);
+        try testing.expect(std.mem.indexOf(u8, r_ovf.body, "context_length_exceeded") != null);
+    }
+
+    // 7. Parser-level checks: vocab_size==0 rejects logit_bias; ctx==0 caps max_tokens
+    {
+        var pa = std.heap.ArenaAllocator.init(gpa);
+        defer pa.deinit();
+        const res = try qs.openai.parseCompletionRequest(pa.allocator(), "{\"model\":\"m\",\"prompt\":\"a\",\"logit_bias\":{\"1\":1.0}}", "m", 0);
+        try testing.expect(res == .err);
+        try testing.expectEqual(std.http.Status.bad_request, res.err.status);
+    }
 }
