@@ -30,6 +30,7 @@ const c_sys = struct {
     extern "c" fn free(ptr: ?*anyopaque) void;
     extern "c" fn getpid() c_int;
     extern "c" fn rmdir(path: [*:0]const u8) c_int;
+    extern "c" fn rename(oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
     extern "c" fn unlinkat(dirfd: c_int, pathname: [*:0]const u8, flags: c_int) c_int;
     extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
     extern "c" fn fchmodat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t, flags: c_int) c_int;
@@ -49,7 +50,8 @@ pub const FetchError = error{
     BuildApprovalRequired,
     InvalidVersion,
     VersionResolutionFailed,
-    TagMoved,
+    RefMoved,
+    RevNotCommit,
     DependencyVersionConflict,
     InvalidTransitiveManifest,
     InvalidAdapter,
@@ -113,28 +115,153 @@ pub const GitListingCache = struct {
     ) FetchError![]const u8 {
         const key = normalizeUrlKey(git_url);
         if (self.entries.get(key)) |cached| return cached;
-        const out_dup = try fetchGitListing(allocator, io, git_url, tool_env);
+        const out_dup = try fetchListing(allocator, io, git_url, tool_env);
         errdefer allocator.free(out_dup);
         const key_dup = try allocator.dupe(u8, key);
         errdefer allocator.free(key_dup);
         try self.entries.put(allocator, key_dup, out_dup);
         return out_dup;
     }
+
+    pub fn fetchListing(
+        allocator: Allocator,
+        io: std.Io,
+        git_url: []const u8,
+        tool_env: tools.EnvLookup,
+    ) FetchError![]u8 {
+        var ls_res = try tools.run(allocator, io, .git_untrusted_meta, .{
+            .git_args = &.{ "ls-remote", "--", git_url, "HEAD", "refs/heads/*", "refs/tags/*" },
+            .ceiling_dir = ".",
+            .env_lookup = tool_env,
+        });
+        defer ls_res.deinit(allocator);
+        return try allocator.dupe(u8, ls_res.stdout);
+    }
 };
 
-fn fetchGitListing(
+/// Required full commit SHA (40 or 64 hex, stored lowercased) against which every
+/// untrusted git checkout is verified in `verifyCheckout`. Built only via `manifest.isFullCommitSha`.
+pub const Expected = struct {
+    buf: [64]u8,
+    len: u8,
+
+    pub fn parse(raw: []const u8) FetchError!Expected {
+        if (!manifest.isFullCommitSha(raw)) return FetchError.VersionResolutionFailed;
+        var out: Expected = .{ .buf = undefined, .len = @intCast(raw.len) };
+        for (raw, 0..) |c, i| {
+            out.buf[i] = std.ascii.toLower(c);
+        }
+        return out;
+    }
+
+    pub fn slice(self: *const Expected) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn matches(self: *const Expected, got_raw: []const u8) bool {
+        if (!manifest.isFullCommitSha(got_raw)) return false;
+        if (got_raw.len != self.len) return false;
+        return std.ascii.eqlIgnoreCase(self.slice(), got_raw);
+    }
+};
+
+pub const ResolvedGitRef = struct {
+    ref: []u8,
+    expected: Expected,
+
+    pub fn deinit(self: *ResolvedGitRef, allocator: Allocator) void {
+        allocator.free(self.ref);
+    }
+};
+
+fn isShortHexSha(s: []const u8) bool {
+    if (s.len < 4 or s.len >= 64 or s.len == 40) return false;
+    for (s) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
+/// Resolves a symbolic `rev:` or `"HEAD"` against `git ls-remote` output in git's rule order:
+/// exact `<name>`, then `refs/<name>`, then `refs/tags/<name>`, then `refs/heads/<name>`.
+/// Only `HEAD`, `refs/heads/*`, and `refs/tags/*` are eligible; tags take their peeled (`^{}`)
+/// commit SHA. Short SHAs and refs outside `refs/heads/*` and `refs/tags/*` are refused loudly.
+pub fn resolveGitRefFromListing(
     allocator: Allocator,
-    io: std.Io,
+    ls_remote_stdout: []const u8,
+    requested_ref: []const u8,
+    dep_name: []const u8,
     git_url: []const u8,
-    tool_env: tools.EnvLookup,
-) FetchError![]u8 {
-    var ls_res = try tools.run(allocator, io, .git_untrusted_meta, .{
-        .git_args = &.{ "ls-remote", "--", git_url, "HEAD", "refs/heads/*", "refs/tags/*" },
-        .ceiling_dir = ".",
-        .env_lookup = tool_env,
-    });
-    defer ls_res.deinit(allocator);
-    return try allocator.dupe(u8, ls_res.stdout);
+) FetchError!ResolvedGitRef {
+    var refs: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer refs.deinit(allocator);
+
+    var line_it = std.mem.splitScalar(u8, ls_remote_stdout, '\n');
+    while (line_it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        const tab = std.mem.indexOfAny(u8, line, "\t ") orelse continue;
+        const sha = std.mem.trim(u8, line[0..tab], " \t");
+        const ref = std.mem.trim(u8, line[tab + 1 ..], " \t");
+        if (!manifest.isFullCommitSha(sha)) continue;
+
+        if (std.mem.eql(u8, ref, "HEAD")) {
+            try refs.put(allocator, "HEAD", sha);
+        } else if (std.mem.startsWith(u8, ref, "refs/heads/")) {
+            if (ref.len > "refs/heads/".len and !std.mem.endsWith(u8, ref, "^{}")) {
+                try refs.put(allocator, ref, sha);
+            }
+        } else if (std.mem.startsWith(u8, ref, "refs/tags/")) {
+            if (std.mem.endsWith(u8, ref, "^{}")) {
+                const base = ref[0 .. ref.len - 3];
+                if (base.len > "refs/tags/".len) {
+                    try refs.put(allocator, base, sha);
+                }
+            } else if (ref.len > "refs/tags/".len) {
+                const gop = try refs.getOrPut(allocator, ref);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = sha;
+                }
+            }
+        }
+    }
+
+    if (refs.get(requested_ref)) |sha| {
+        const expected = try Expected.parse(sha);
+        return .{ .ref = try allocator.dupe(u8, requested_ref), .expected = expected };
+    }
+
+    const prefixes = [_][]const u8{ "refs/", "refs/tags/", "refs/heads/" };
+    for (prefixes) |prefix| {
+        const cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, requested_ref });
+        errdefer allocator.free(cand);
+        if (refs.get(cand)) |sha| {
+            const expected = try Expected.parse(sha);
+            return .{ .ref = cand, .expected = expected };
+        }
+        allocator.free(cand);
+    }
+
+    if (std.mem.startsWith(u8, requested_ref, "refs/") and
+        !std.mem.startsWith(u8, requested_ref, "refs/heads/") and
+        !std.mem.startsWith(u8, requested_ref, "refs/tags/"))
+    {
+        std.debug.print(
+            "qpk: refusing git rev '{s}' for '{s}': refs outside refs/heads/* and refs/tags/* are not supported; pin a full commit SHA or use a branch/tag\n",
+            .{ requested_ref, dep_name },
+        );
+    } else if (isShortHexSha(requested_ref)) {
+        std.debug.print(
+            "qpk: refusing short commit SHA rev '{s}' for '{s}'; pin a full 40- or 64-character commit SHA or use a branch/tag\n",
+            .{ requested_ref, dep_name },
+        );
+    } else {
+        std.debug.print(
+            "qpk: git rev '{s}' for '{s}' not found in HEAD, refs/heads/*, or refs/tags/* of '{s}'\n",
+            .{ requested_ref, dep_name, git_url },
+        );
+    }
+    return FetchError.VersionResolutionFailed;
 }
 
 pub const baseIdentityDigest = manifest.baseIdentityDigest;
@@ -1109,162 +1236,291 @@ pub fn canHonorPinnedHfLock(
     return std.mem.eql(u8, lock.git_ref orelse return false, want_ref);
 }
 
-/// Single owner for reading a peeled commit SHA (`<rev>^{commit}`) in a staged git checkout
-/// and verifying it against an expected commit observed during `ls-remote` (M13).
-/// Fails closed with `FetchError.TagMoved` on mismatch.
-fn verifyFetchedCommitAlloc(
+const Staged = struct {
+    dir: []u8,
+};
+
+pub const VerifiedCheckout = struct {
+    dir: []u8,
+    commit: []u8,
+    moved: bool = false,
+
+    pub fn deinit(self: *VerifiedCheckout, allocator: Allocator, io: std.Io) void {
+        if (!self.moved) {
+            std.Io.Dir.cwd().deleteTree(io, self.dir) catch {};
+        }
+        allocator.free(self.dir);
+        allocator.free(self.commit);
+    }
+};
+
+const FetchShape = union(enum) {
+    full,
+    subdir: []const u8,
+    files: []const []u8,
+};
+
+/// Single owner for reading `HEAD^{commit}` from a staged untrusted git checkout, comparing it
+/// against a required `Expected` commit SHA, and producing a `VerifiedCheckout`.
+/// Fails closed with `RevNotCommit` (when a full-SHA `rev:` named an annotated tag object) or
+/// `RefMoved` before anything leaves staging.
+fn verifyCheckout(
     allocator: Allocator,
     io: std.Io,
-    git_dir: []const u8,
-    rev_spec: []const u8,
-    expected_commit: ?[]const u8,
+    staged: Staged,
+    expected: Expected,
     target_ref: []const u8,
-    ceiling_dir: []const u8,
     tool_env: tools.EnvLookup,
-) FetchError![]u8 {
+) FetchError!VerifiedCheckout {
+    const ceil = parentDirOf(staged.dir);
     var rev_res = try tools.run(allocator, io, .git_untrusted_meta, .{
-        .git_dir = git_dir,
-        .git_args = &.{ "rev-parse", rev_spec },
-        .ceiling_dir = ceiling_dir,
+        .git_dir = staged.dir,
+        .git_args = &.{ "rev-parse", "HEAD^{commit}" },
+        .ceiling_dir = ceil,
         .env_lookup = tool_env,
     });
     defer rev_res.deinit(allocator);
     const got = std.mem.trim(u8, rev_res.stdout, " \t\r\n");
-    if (expected_commit) |exp| {
-        if (!std.ascii.eqlIgnoreCase(got, exp)) {
-            std.debug.print(
-                "qpk: git ref '{s}' moved between ls-remote and fetch (expected {s}, got {s})\n",
-                .{ target_ref, exp, got },
-            );
-            return FetchError.TagMoved;
+    if (!expected.matches(got)) {
+        if (expected.matches(target_ref)) {
+            const tag_spec = try std.fmt.allocPrint(allocator, "{s}^{{tag}}", .{expected.slice()});
+            defer allocator.free(tag_spec);
+            if (tools.run(allocator, io, .git_untrusted_meta, .{
+                .git_dir = staged.dir,
+                .git_args = &.{ "rev-parse", "--verify", "--quiet", tag_spec },
+                .ceiling_dir = ceil,
+                .env_lookup = tool_env,
+            })) |tag_res_val| {
+                var tag_res = tag_res_val;
+                tag_res.deinit(allocator);
+                std.debug.print(
+                    "qpk: git rev '{s}' names an annotated tag object, not a commit (peels to {s}); pin the commit SHA or use the tag name\n",
+                    .{ target_ref, got },
+                );
+                return FetchError.RevNotCommit;
+            } else |_| {}
         }
+        std.debug.print(
+            "qpk: git ref '{s}' moved between ls-remote and fetch (expected {s}, got {s})\n",
+            .{ target_ref, expected.slice(), got },
+        );
+        return FetchError.RefMoved;
     }
-    return try allocator.dupe(u8, got);
+    const commit_dup = try allocator.dupe(u8, got);
+    return .{
+        .dir = staged.dir,
+        .commit = commit_dup,
+    };
 }
 
-pub fn cloneAndCheckoutGit(
+fn unshallowAndCheckout(
+    allocator: Allocator,
+    io: std.Io,
+    stage_dir: []const u8,
+    stage_ceil: []const u8,
+    target_ref: []const u8,
+    tool_env: tools.EnvLookup,
+) FetchError!void {
+    if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{
+        .git_dir = stage_dir,
+        .git_args = &.{ "fetch", "--unshallow", "origin", "--", target_ref },
+        .ceiling_dir = stage_ceil,
+        .env_lookup = tool_env,
+    })) {
+        try tools.runVoid(allocator, io, .git_untrusted_fetch, .{
+            .git_dir = stage_dir,
+            .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" },
+            .ceiling_dir = stage_ceil,
+            .env_lookup = tool_env,
+        });
+        return;
+    } else |_| {}
+    try tools.runVoid(allocator, io, .git_untrusted_fetch, .{
+        .git_dir = stage_dir,
+        .git_args = &.{ "fetch", "--unshallow", "origin" },
+        .ceiling_dir = stage_ceil,
+        .env_lookup = tool_env,
+    });
+    try tools.runVoid(allocator, io, .git_untrusted_fetch, .{
+        .git_dir = stage_dir,
+        .git_args = &.{ "checkout", "--detach", target_ref },
+        .ceiling_dir = stage_ceil,
+        .env_lookup = tool_env,
+    });
+}
+
+fn fetchAndDetachRef(
+    allocator: Allocator,
+    io: std.Io,
+    stage_dir: []const u8,
+    stage_ceil: []const u8,
+    target_ref: []const u8,
+    tool_env: tools.EnvLookup,
+) FetchError!void {
+    if (std.mem.eql(u8, target_ref, "HEAD")) {
+        try tools.runVoid(allocator, io, .git_untrusted_fetch, .{
+            .git_dir = stage_dir,
+            .git_args = &.{ "checkout", "--detach" },
+            .ceiling_dir = stage_ceil,
+            .env_lookup = tool_env,
+        });
+        return;
+    }
+    if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{
+        .git_dir = stage_dir,
+        .git_args = &.{ "fetch", "--depth", "1", "origin", "--", target_ref },
+        .ceiling_dir = stage_ceil,
+        .env_lookup = tool_env,
+    })) {
+        try tools.runVoid(allocator, io, .git_untrusted_fetch, .{
+            .git_dir = stage_dir,
+            .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" },
+            .ceiling_dir = stage_ceil,
+            .env_lookup = tool_env,
+        });
+    } else |_| {
+        try unshallowAndCheckout(allocator, io, stage_dir, stage_ceil, target_ref, tool_env);
+    }
+}
+
+fn stageSelection(
+    a: Allocator,
+    io: std.Io,
+    stage_dir: []u8,
+    ceil: []const u8,
+    url: []const u8,
+    ref: []const u8,
+    files: []const []u8,
+    tool_env: tools.EnvLookup,
+) FetchError!Staged {
+    try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", stage_dir }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--depth=1", "--", url, ref }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "update-ref", "--no-deref", "HEAD", "FETCH_HEAD^{commit}" }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    var names_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD" }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    defer names_res.deinit(a);
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(a);
+    try args.appendSlice(a, &.{ "--literal-pathspecs", "checkout", "HEAD", "--" });
+    for (files) |rel| try args.append(a, rel);
+    var it = std.mem.tokenizeScalar(u8, names_res.stdout, 0);
+    while (it.next()) |name| {
+        if (license.isLicenseFileName(name) or license.isNoticeFileName(name)) try args.append(a, name);
+    }
+    try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = args.items, .ceiling_dir = ceil, .env_lookup = tool_env });
+    return .{ .dir = stage_dir };
+}
+
+/// Single entry and exit for all untrusted git dependency fetches (full, subdir sparse/non-sparse,
+/// and `files:`). Creates a private staging directory, deletes it on any error, executes the route
+/// strategy into staging so HEAD resolves to the fetched commit, and calls `verifyCheckout` once.
+fn fetchCheckout(
     allocator: Allocator,
     io: std.Io,
     git_url: []const u8,
     target_ref: []const u8,
-    subdir_opt: ?[]const u8,
-    install_rel: []const u8,
-    dep_name: []const u8,
-) FetchError!struct { commit_sha: []u8, pre_digest: ?[64]u8 } {
-    return cloneAndCheckoutGitInStaging(
-        allocator,
-        io,
-        git_url,
-        target_ref,
-        null,
-        subdir_opt,
-        install_rel,
-        dep_name,
-        manifest.STORE_DIR ++ "/.staging",
-        .{},
-    );
-}
-
-fn cloneAndCheckoutGitInStaging(
-    allocator: Allocator,
-    io: std.Io,
-    git_url: []const u8,
-    target_ref: []const u8,
-    expected_commit: ?[]const u8,
-    subdir_opt: ?[]const u8,
-    install_rel: []const u8,
+    expected: Expected,
+    shape: FetchShape,
     dep_name: []const u8,
     staging_parent: []const u8,
     tool_env: tools.EnvLookup,
-) FetchError!struct { commit_sha: []u8, pre_digest: ?[64]u8 } {
+) FetchError!VerifiedCheckout {
     const cwd = std.Io.Dir.cwd();
-    if (subdir_opt) |subdir| {
-        if (!manifest.isSafeSubdir(subdir)) return FetchError.InvalidSubdir;
-        const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, "git", dep_name);
-        defer allocator.free(stage_dir);
-        defer cwd.deleteTree(io, stage_dir) catch {};
-        const stage_ceil = parentDirOf(stage_dir);
+    const prefix: []const u8 = switch (shape) {
+        .files => "selected",
+        .subdir, .full => "git",
+    };
+    if (shape == .subdir and !manifest.isSafeSubdir(shape.subdir)) {
+        return FetchError.InvalidSubdir;
+    }
 
-        // Prefer blobless sparse-checkout (`--filter=blob:none --no-checkout` + cone mode)
-        // for fast monorepo installs; fall back to standard shallow clone if unsupported.
-        var sparse_ok = false;
-        var commit_opt: ?[]u8 = null;
-        errdefer if (commit_opt) |c| allocator.free(c);
-        if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--filter=blob:none", "--no-checkout", "--", git_url, stage_dir }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
-            if (tools.runVoid(allocator, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "sparse-checkout", "init", "--cone" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
-                if (tools.runVoid(allocator, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "sparse-checkout", "set", "--", subdir }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
-                    if (std.mem.eql(u8, target_ref, "HEAD")) {
-                        if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{"checkout"}, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
-                            sparse_ok = true;
-                        } else |_| {}
-                    } else {
-                        if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--depth", "1", "--filter=blob:none", "origin", "--", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
-                            const verified = try verifyFetchedCommitAlloc(allocator, io, stage_dir, "FETCH_HEAD^{commit}", expected_commit, target_ref, stage_ceil, tool_env);
-                            errdefer allocator.free(verified);
-                            if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
-                                commit_opt = verified;
+    const stage_dir = try makeUniqueStagingDirIn(allocator, io, staging_parent, prefix, dep_name);
+    errdefer allocator.free(stage_dir);
+    errdefer cwd.deleteTree(io, stage_dir) catch {};
+    const stage_ceil = parentDirOf(stage_dir);
+
+    const staged: Staged = switch (shape) {
+        .files => |files| try stageSelection(allocator, io, stage_dir, stage_ceil, git_url, target_ref, files, tool_env),
+        .subdir => |subdir| blk_sub: {
+            // Prefer blobless sparse-checkout (`--filter=blob:none --no-checkout` + cone mode)
+            // for fast monorepo installs; fall back to standard shallow clone if unsupported.
+            var sparse_ok = false;
+            if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--filter=blob:none", "--no-checkout", "--", git_url, stage_dir }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
+                if (tools.runVoid(allocator, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "sparse-checkout", "init", "--cone" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
+                    if (tools.runVoid(allocator, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "sparse-checkout", "set", "--", subdir }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
+                        if (std.mem.eql(u8, target_ref, "HEAD")) {
+                            if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                 sparse_ok = true;
-                            } else |_| {
-                                allocator.free(verified);
-                            }
-                        } else |_| {
-                            if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--unshallow", "origin" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
-                                if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
-                                    commit_opt = try verifyFetchedCommitAlloc(allocator, io, stage_dir, "HEAD^{commit}", expected_commit, target_ref, stage_ceil, tool_env);
+                            } else |_| {}
+                        } else {
+                            if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--depth", "1", "--filter=blob:none", "origin", "--", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
+                                if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
                                     sparse_ok = true;
                                 } else |_| {}
-                            } else |_| {}
+                            } else |_| {
+                                if (unshallowAndCheckout(allocator, io, stage_dir, stage_ceil, target_ref, tool_env)) {
+                                    sparse_ok = true;
+                                } else |_| {}
+                            }
                         }
-                    }
+                    } else |_| {}
                 } else |_| {}
             } else |_| {}
-        } else |_| {}
 
-        if (!sparse_ok) {
-            cwd.deleteTree(io, stage_dir) catch {};
-            try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", git_url, stage_dir }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
-            if (!std.mem.eql(u8, target_ref, "HEAD")) {
-                if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--depth", "1", "origin", "--", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env })) {
-                    commit_opt = try verifyFetchedCommitAlloc(allocator, io, stage_dir, "FETCH_HEAD^{commit}", expected_commit, target_ref, stage_ceil, tool_env);
-                    try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
-                } else |_| {
-                    try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--unshallow", "origin" }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
-                    try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "checkout", "--detach", target_ref }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
-                    commit_opt = try verifyFetchedCommitAlloc(allocator, io, stage_dir, "HEAD^{commit}", expected_commit, target_ref, stage_ceil, tool_env);
-                }
+            if (!sparse_ok) {
+                cwd.deleteTree(io, stage_dir) catch {};
+                try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", git_url, stage_dir }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
+                try fetchAndDetachRef(allocator, io, stage_dir, stage_ceil, target_ref, tool_env);
             }
-        }
+            break :blk_sub .{ .dir = stage_dir };
+        },
+        .full => blk_full: {
+            try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", git_url, stage_dir }, .ceiling_dir = stage_ceil, .env_lookup = tool_env });
+            try fetchAndDetachRef(allocator, io, stage_dir, stage_ceil, target_ref, tool_env);
+            break :blk_full .{ .dir = stage_dir };
+        },
+    };
 
-        const commit_dup = commit_opt orelse try verifyFetchedCommitAlloc(allocator, io, stage_dir, "HEAD^{commit}", expected_commit, target_ref, stage_ceil, tool_env);
-        commit_opt = null;
-        errdefer allocator.free(commit_dup);
+    return try verifyCheckout(allocator, io, staged, expected, target_ref, tool_env);
+}
 
-        const digest = try extractSubdirClean(allocator, io, stage_dir, subdir, install_rel, dep_name);
-        return .{ .commit_sha = commit_dup, .pre_digest = digest };
+fn extractCheckoutSubdir(
+    allocator: Allocator,
+    io: std.Io,
+    verified: VerifiedCheckout,
+    subdir: []const u8,
+    install_rel: []const u8,
+    dep_name: []const u8,
+) FetchError![64]u8 {
+    return extractSubdirClean(allocator, io, verified.dir, subdir, install_rel, dep_name);
+}
+
+fn copyCheckoutSelection(
+    allocator: Allocator,
+    io: std.Io,
+    verified: VerifiedCheckout,
+    install_rel: []const u8,
+    paths: []const []u8,
+) FetchError!void {
+    return copySelection(allocator, io, verified.dir, install_rel, paths);
+}
+
+fn moveCheckoutInto(
+    allocator: Allocator,
+    io: std.Io,
+    verified: *VerifiedCheckout,
+    install_rel: []const u8,
+) FetchError!void {
+    const cwd = std.Io.Dir.cwd();
+    if (std.mem.lastIndexOfScalar(u8, install_rel, '/')) |slash| {
+        cwd.createDirPath(io, install_rel[0..slash]) catch return FetchError.IoFailed;
     }
-
-    // Full repository checkout (no `subdir`).
-    const install_ceil = parentDirOf(install_rel);
     cwd.deleteTree(io, install_rel) catch {};
-    try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", git_url, install_rel }, .ceiling_dir = install_ceil, .env_lookup = tool_env });
-    var commit_opt: ?[]u8 = null;
-    errdefer if (commit_opt) |c| allocator.free(c);
-    if (!std.mem.eql(u8, target_ref, "HEAD")) {
-        if (tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = install_rel, .git_args = &.{ "fetch", "--depth", "1", "origin", "--", target_ref }, .ceiling_dir = install_ceil, .env_lookup = tool_env })) {
-            commit_opt = try verifyFetchedCommitAlloc(allocator, io, install_rel, "FETCH_HEAD^{commit}", expected_commit, target_ref, install_ceil, tool_env);
-            try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = install_rel, .git_args = &.{ "checkout", "--detach", "FETCH_HEAD" }, .ceiling_dir = install_ceil, .env_lookup = tool_env });
-        } else |_| {
-            try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = install_rel, .git_args = &.{ "fetch", "--unshallow", "origin" }, .ceiling_dir = install_ceil, .env_lookup = tool_env });
-            try tools.runVoid(allocator, io, .git_untrusted_fetch, .{ .git_dir = install_rel, .git_args = &.{ "checkout", "--detach", target_ref }, .ceiling_dir = install_ceil, .env_lookup = tool_env });
-            commit_opt = try verifyFetchedCommitAlloc(allocator, io, install_rel, "HEAD^{commit}", expected_commit, target_ref, install_ceil, tool_env);
-        }
-    }
-    const commit_dup = commit_opt orelse try verifyFetchedCommitAlloc(allocator, io, install_rel, "HEAD^{commit}", expected_commit, target_ref, install_ceil, tool_env);
-    commit_opt = null;
-    errdefer allocator.free(commit_dup);
-
-    // Caller (`installDepWithOptions`) runs `admitTree` (point b), symlink check, scan, and hash.
-    return .{ .commit_sha = commit_dup, .pre_digest = null };
+    const src_z = try allocator.dupeSentinel(u8, verified.dir, 0);
+    defer allocator.free(src_z);
+    const dst_z = try allocator.dupeSentinel(u8, install_rel, 0);
+    defer allocator.free(dst_z);
+    if (c_sys.rename(src_z.ptr, dst_z.ptr) != 0) return FetchError.IoFailed;
+    verified.moved = true;
 }
 
 // Local and Git manifests select literal source paths. Keep the selected paths
@@ -1290,30 +1546,6 @@ fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, pat
         });
     }
     license.preserveMonorepoAttribution(a, io, src, dst) catch return FetchError.IoFailed;
-}
-
-fn checkoutSelection(a: Allocator, io: std.Io, url: []const u8, ref: []const u8, expected_commit: ?[]const u8, dep: *const manifest.DepSpec, staging: []const u8, dst: []const u8, tool_env: tools.EnvLookup) FetchError![]u8 {
-    const dir = try makeUniqueStagingDirIn(a, io, staging, "selected", dep.name);
-    defer a.free(dir);
-    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
-    const ceil = parentDirOf(dir);
-    try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", dir }, .ceiling_dir = ceil, .env_lookup = tool_env });
-    try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = dir, .git_args = &.{ "fetch", "--depth=1", "--", url, ref }, .ceiling_dir = ceil, .env_lookup = tool_env });
-    const commit_dup = try verifyFetchedCommitAlloc(a, io, dir, "FETCH_HEAD^{commit}", expected_commit, ref, ceil, tool_env);
-    errdefer a.free(commit_dup);
-    var names_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "FETCH_HEAD" }, .ceiling_dir = ceil, .env_lookup = tool_env });
-    defer names_res.deinit(a);
-    var args: std.ArrayList([]const u8) = .empty;
-    defer args.deinit(a);
-    try args.appendSlice(a, &.{ "--literal-pathspecs", "checkout", "FETCH_HEAD", "--" });
-    for (dep.files.items) |rel| try args.append(a, rel);
-    var it = std.mem.tokenizeScalar(u8, names_res.stdout, 0);
-    while (it.next()) |name| {
-        if (license.isLicenseFileName(name) or license.isNoticeFileName(name)) try args.append(a, name);
-    }
-    try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = dir, .git_args = args.items, .ceiling_dir = ceil, .env_lookup = tool_env });
-    try copySelection(a, io, dir, dst, dep.files.items);
-    return commit_dup;
 }
 
 /// Installs one dependency into `.quickpack/<kind>/<name>` and returns its `LockEntry`.
@@ -1651,10 +1883,8 @@ pub fn installDepWithOptions(
 
             var target_ref_owned: ?[]u8 = null;
             defer if (target_ref_owned) |tr| allocator.free(tr);
-            var expected_commit_owned: ?[]u8 = null;
-            defer if (expected_commit_owned) |ec| allocator.free(ec);
-            var target_ref: []const u8 = dep.rev orelse "HEAD";
-            var honored_pin = false;
+            var target_ref: []const u8 = undefined;
+            var expected: Expected = undefined;
 
             if (dep.version) |ver_range| {
                 // Honor pinned lockfile when still satisfying the manifest range
@@ -1664,8 +1894,8 @@ pub fn installDepWithOptions(
                 {
                     const pin = options.pinned_lock.?;
                     target_ref = pin.commit.?;
+                    expected = try Expected.parse(pin.commit.?);
                     resolved_version = try allocator.dupe(u8, pin.version.?);
-                    honored_pin = true;
                     std.debug.print("qpk: using locked {s}@{s} ({s})\n", .{
                         dep.name,
                         pin.version.?,
@@ -1699,7 +1929,7 @@ pub fn installDepWithOptions(
                     const ls_out: []const u8 = if (options.git_listings) |cache|
                         try cache.getOrFetch(allocator, io, git_url, options.tool_env)
                     else blk_ls: {
-                        ls_owned = try fetchGitListing(allocator, io, git_url, options.tool_env);
+                        ls_owned = try GitListingCache.fetchListing(allocator, io, git_url, options.tool_env);
                         break :blk_ls ls_owned.?;
                     };
 
@@ -1717,7 +1947,7 @@ pub fn installDepWithOptions(
                         defer m_tag.deinit(allocator);
                         target_ref_owned = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{m_tag.tag});
                         target_ref = target_ref_owned.?;
-                        expected_commit_owned = try allocator.dupe(u8, m_tag.commit_sha);
+                        expected = try Expected.parse(m_tag.commit_sha);
                         resolved_version = try allocator.dupe(u8, m_tag.version);
                         std.debug.print("qpk: resolved {s} ({s}) -> tag '{s}' (v{s})\n", .{
                             dep.name,
@@ -1734,39 +1964,71 @@ pub fn installDepWithOptions(
                         return FetchError.VersionResolutionFailed;
                     }
                 }
-            }
+            } else {
+                const honored_pin: ?*const manifest.LockEntry = if (!options.allow_update) blk_pin: {
+                    if (options.pinned_lock) |pin| {
+                        if (canHonorPinnedLock(allocator, dep, git_url, pin)) break :blk_pin pin;
+                    }
+                    break :blk_pin null;
+                } else null;
 
-            if (dep.version == null and !options.allow_update) {
-                if (options.pinned_lock) |pin| {
-                    if (canHonorPinnedLock(allocator, dep, git_url, pin)) {
-                        target_ref = pin.commit.?;
-                        honored_pin = true;
+                if (honored_pin) |pin| {
+                    target_ref = pin.commit.?;
+                    expected = try Expected.parse(pin.commit.?);
+                } else {
+                    if (options.expected_fingerprint != null or !options.allow_resolution) {
+                        try requireContentPin(dep);
+                    }
+                    const requested_ref = dep.rev orelse "HEAD";
+                    if (requested_ref.len == 0 or requested_ref[0] == '-') return FetchError.MissingSourceField;
+                    if (manifest.isFullCommitSha(requested_ref)) {
+                        target_ref = requested_ref;
+                        expected = try Expected.parse(requested_ref);
+                    } else {
+                        var ls_owned: ?[]u8 = null;
+                        defer if (ls_owned) |buf| allocator.free(buf);
+                        const ls_out: []const u8 = if (options.git_listings) |cache|
+                            try cache.getOrFetch(allocator, io, git_url, options.tool_env)
+                        else blk_ls: {
+                            ls_owned = try GitListingCache.fetchListing(allocator, io, git_url, options.tool_env);
+                            break :blk_ls ls_owned.?;
+                        };
+                        const resolved_ref = try resolveGitRefFromListing(allocator, ls_out, requested_ref, dep.name, git_url);
+                        target_ref_owned = resolved_ref.ref;
+                        target_ref = target_ref_owned.?;
+                        expected = resolved_ref.expected;
                     }
                 }
             }
-            if (!honored_pin and (options.expected_fingerprint != null or !options.allow_resolution)) {
-                try requireContentPin(dep);
-            }
+
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
 
+            var verified = try fetchCheckout(
+                allocator,
+                io,
+                git_url,
+                target_ref,
+                expected,
+                if (dep.files.items.len > 0)
+                    .{ .files = dep.files.items }
+                else if (dep.subdir) |sd|
+                    .{ .subdir = sd }
+                else
+                    .full,
+                dep.name,
+                staging_parent,
+                options.tool_env,
+            );
+            defer verified.deinit(allocator, io);
+
             if (dep.files.items.len > 0) {
-                resolved_commit = try checkoutSelection(allocator, io, git_url, target_ref, expected_commit_owned, dep, staging_parent, install_rel, options.tool_env);
+                try copyCheckoutSelection(allocator, io, verified, install_rel, dep.files.items);
+            } else if (dep.subdir) |sd| {
+                computed_pre_digest = try extractCheckoutSubdir(allocator, io, verified, sd, install_rel, dep.name);
             } else {
-                const git_res = try cloneAndCheckoutGitInStaging(
-                    allocator,
-                    io,
-                    git_url,
-                    target_ref,
-                    expected_commit_owned,
-                    dep.subdir,
-                    install_rel,
-                    dep.name,
-                    staging_parent,
-                    options.tool_env,
-                );
-                resolved_commit = git_res.commit_sha;
-                computed_pre_digest = git_res.pre_digest;
+                try moveCheckoutInto(allocator, io, &verified, install_rel);
             }
+            resolved_commit = try allocator.dupe(u8, verified.commit);
 
             if (dep.subdir) |sd| {
                 resolved = try std.fmt.allocPrint(allocator, "git+{s}//{s}@{s}", .{ git_url, sd, resolved_commit.? });

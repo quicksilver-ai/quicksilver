@@ -6559,6 +6559,226 @@ test "listing cache and selectSharedTag ignore HEAD and refs/heads/* lines" {
     try std.testing.expectEqualStrings(out1, out2);
 }
 
+test "qpk-tag-verify: Expected requires 40- or 64-hex commit SHA and lowercases" {
+    const sha1_upper = "AABBCCDDEEFF00112233445566778899AABBCCDD";
+    const sha1_lower = "aabbccddeeff00112233445566778899aabbccdd";
+    const e1 = try fetcher.Expected.parse(sha1_upper);
+    try std.testing.expectEqualStrings(sha1_lower, e1.slice());
+    try std.testing.expect(e1.matches(sha1_lower));
+    try std.testing.expect(e1.matches(sha1_upper));
+    try std.testing.expect(!e1.matches("0000000000000000000000000000000000000000"));
+    try std.testing.expect(!e1.matches("aabbccdd"));
+
+    const sha256_upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    const sha256_lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const e2 = try fetcher.Expected.parse(sha256_upper);
+    try std.testing.expectEqualStrings(sha256_lower, e2.slice());
+    try std.testing.expect(e2.matches(sha256_lower));
+    try std.testing.expect(!e2.matches(sha1_lower));
+
+    for ([_][]const u8{
+        "",
+        "abc1234",
+        "111111111111111111111111111111111111111",
+        "11111111111111111111111111111111111111111",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        "main",
+    }) |bad| {
+        try std.testing.expectError(fetcher.FetchError.VersionResolutionFailed, fetcher.Expected.parse(bad));
+    }
+}
+
+test "qpk-tag-verify: resolveGitRefFromListing follows git rule order and enforces D1 refusals" {
+    const alloc = std.testing.allocator;
+    const head_sha = "1111111111111111111111111111111111111111";
+    const branch_main_sha = "2222222222222222222222222222222222222222";
+    const tag_main_obj = "3333333333333333333333333333333333333333";
+    const tag_main_peeled = "4444444444444444444444444444444444444444";
+    const tag_v1_obj = "5555555555555555555555555555555555555555";
+    const tag_v1_peeled = "6666666666666666666666666666666666666666";
+    const branch_only_sha = "7777777777777777777777777777777777777777";
+    const pull_sha = "8888888888888888888888888888888888888888";
+
+    const listing =
+        head_sha ++ "\tHEAD\n" ++
+        branch_main_sha ++ "\trefs/heads/main\n" ++
+        branch_only_sha ++ "\trefs/heads/feature\n" ++
+        tag_main_obj ++ "\trefs/tags/main\n" ++
+        tag_main_peeled ++ "\trefs/tags/main^{}\n" ++
+        tag_v1_peeled ++ "\trefs/tags/v1.0.0^{}\n" ++
+        tag_v1_obj ++ "\trefs/tags/v1.0.0\n" ++
+        pull_sha ++ "\trefs/pull/1/head\n";
+
+    // 1. Exact `<name>` matches HEAD, refs/heads/main, and refs/tags/v1.0.0 (taking peeled commit regardless of line order).
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "HEAD", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("HEAD", r.ref);
+        try std.testing.expectEqualStrings(head_sha, r.expected.slice());
+    }
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "refs/heads/main", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/main", r.ref);
+        try std.testing.expectEqualStrings(branch_main_sha, r.expected.slice());
+    }
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "refs/tags/v1.0.0", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/tags/v1.0.0", r.ref);
+        try std.testing.expectEqualStrings(tag_v1_peeled, r.expected.slice());
+    }
+
+    // 2. `refs/<name>` matches `tags/v1.0.0` and `heads/main`.
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "tags/v1.0.0", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/tags/v1.0.0", r.ref);
+        try std.testing.expectEqualStrings(tag_v1_peeled, r.expected.slice());
+    }
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "heads/main", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/main", r.ref);
+        try std.testing.expectEqualStrings(branch_main_sha, r.expected.slice());
+    }
+
+    // 3. `refs/tags/<name>` takes precedence over `refs/heads/<name>` (kills heads-before-tags mutant).
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "main", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/tags/main", r.ref);
+        try std.testing.expectEqualStrings(tag_main_peeled, r.expected.slice());
+    }
+
+    // 4. `refs/heads/<name>` matches branch-only name.
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "feature", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/feature", r.ref);
+        try std.testing.expectEqualStrings(branch_only_sha, r.expected.slice());
+    }
+
+    // 5. D1 refusals: short SHA, refs outside refs/heads and refs/tags (even if present in listing), and literal ^{}.
+    for ([_][]const u8{
+        "1111111",
+        "222222222222",
+        "refs/pull/1/head",
+        "pull/1/head",
+        "refs/tags/v1.0.0^{}",
+        "nonexistent-branch",
+    }) |bad_ref| {
+        try std.testing.expectError(
+            fetcher.FetchError.VersionResolutionFailed,
+            fetcher.resolveGitRefFromListing(alloc, listing, bad_ref, "pkg", "https://example.invalid/r.git"),
+        );
+    }
+}
+
+test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with RevNotCommit" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root_dir);
+    const repo_dir = try std.fmt.allocPrint(alloc, "{s}/repo", .{root_dir});
+    defer alloc.free(repo_dir);
+    const store_dir = try std.fmt.allocPrint(alloc, "{s}/store", .{root_dir});
+    defer alloc.free(store_dir);
+
+    try tmp.dir.createDirPath(io, "repo");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/data.txt", .data = "ok\n" });
+
+    const tools_mod = @import("tools.zig");
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", repo_dir }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_dir = repo_dir, .git_args = &.{ "add", "." }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "init" },
+        .ceiling_dir = ".",
+    });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "tag", "-a", "v1.0.0", "-m", "annotated" },
+        .ceiling_dir = ".",
+    });
+
+    var tag_res = try tools_mod.run(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "rev-parse", "refs/tags/v1.0.0" },
+        .ceiling_dir = ".",
+    });
+    defer tag_res.deinit(alloc);
+    const tag_oid = std.mem.trim(u8, tag_res.stdout, " \t\r\n");
+
+    var commit_res = try tools_mod.run(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "rev-parse", "refs/tags/v1.0.0^{commit}" },
+        .ceiling_dir = ".",
+    });
+    defer commit_res.deinit(alloc);
+    const commit_oid = std.mem.trim(u8, commit_res.stdout, " \t\r\n");
+    try std.testing.expect(!std.mem.eql(u8, tag_oid, commit_oid));
+
+    const real_repo = try std.Io.Dir.cwd().realPathFileAlloc(io, repo_dir, alloc);
+    defer alloc.free(real_repo);
+    const instead_key = try std.fmt.allocPrint(alloc, "url.file://{s}.insteadOf", .{real_repo});
+    defer alloc.free(instead_key);
+
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    const host_path: []const u8 = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
+    try env_map.put(alloc, "PATH", host_path);
+    try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
+    try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_key);
+    try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/ann.git");
+
+    // 1. Full-SHA rev naming annotated tag object -> refused with RevNotCommit.
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "ann"),
+            .kind = .lib,
+            .source = .github,
+            .repo = try alloc.dupe(u8, "fixture/ann"),
+            .rev = try alloc.dupe(u8, tag_oid),
+        };
+        defer dep.deinit(alloc);
+        try std.testing.expectError(
+            fetcher.FetchError.RevNotCommit,
+            fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+                .allow_resolution = true,
+                .store_root = store_dir,
+                .tool_env = tools_mod.EnvLookup.fromMap(&env_map),
+            }),
+        );
+    }
+
+    // 2. Full-SHA rev naming the peeled commit object -> succeeds.
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "ann"),
+            .kind = .lib,
+            .source = .github,
+            .repo = try alloc.dupe(u8, "fixture/ann"),
+            .rev = try alloc.dupe(u8, commit_oid),
+        };
+        defer dep.deinit(alloc);
+        var entry = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .allow_resolution = true,
+            .store_root = store_dir,
+            .tool_env = tools_mod.EnvLookup.fromMap(&env_map),
+        });
+        defer entry.deinit(alloc);
+        try std.testing.expectEqualStrings(commit_oid, entry.commit.?);
+    }
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);

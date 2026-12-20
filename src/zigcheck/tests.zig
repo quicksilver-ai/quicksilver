@@ -2163,3 +2163,166 @@ test "OA-V1, OA-V1-W, OA-V2: validate* camel_prefix semantics and witness constr
         }
     }
 }
+
+test "QPK-1: untrusted-git subcommand allowlist enforces single commit reader, listing owner, and staging clone" {
+    const a = std.testing.allocator;
+    var qpk_row: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "QPK-1")) qpk_row = row;
+    }
+    const qpk = qpk_row orelse return error.MissingQpkRow;
+    const rows = [_]zc.Row{qpk};
+
+    const runWithFetcher = struct {
+        fn check(alloc: std.mem.Allocator, fetcher_src: []const u8, extra_path: ?[]const u8, extra_src: ?[]const u8, row_slice: []const zc.Row) !zc.Report {
+            var st = try zc.rules.RunState.init(alloc, row_slice, NO_ALLOW);
+            defer st.deinit(alloc);
+            var rep: zc.Report = .{};
+            errdefer rep.deinit(alloc);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/tools.zig", "pub const Tool = enum { git_untrusted_meta, git_untrusted_fetch };\n", row_slice, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/runtime.zig", "pub fn f(t: anytype) void { t.run(.git_untrusted_meta, .{ .git_args = &.{\"rev-parse\", \"HEAD\"} }); }\n", row_slice, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/fetcher.zig", fetcher_src, row_slice, NO_ALLOW, &st, &rep);
+            if (extra_path) |ep| {
+                try zc.rules.checkBytes(alloc, ep, extra_src.?, row_slice, NO_ALLOW, &st, &rep);
+            }
+            try st.finalize(alloc, row_slice, NO_ALLOW, &rep);
+            return rep;
+        }
+    }.check;
+
+    // 1. Clean baseline: verifyCheckout uses rev-parse, GitListingCache uses ls-remote,
+    //    fetchCheckout clones into stage_dir, stageSelection uses dynamic checkout with --literal-pathspecs,
+    //    main.zig uses .git_publish rev-parse (different tool row), runtime.zig excluded per D3.
+    const clean_fetcher =
+        \\pub const GitListingCache = struct {
+        \\    pub fn fetchListing(t: anytype, url: []const u8) void {
+        \\        t.run(.git_untrusted_meta, .{ .git_args = &.{ "ls-remote", "--", url } });
+        \\    }
+        \\};
+        \\fn verifyCheckout(t: anytype) void {
+        \\    t.run(.git_untrusted_meta, .{ .git_args = &.{ "rev-parse", "HEAD^{commit}" } });
+        \\}
+        \\fn fetchCheckout(t: anytype, url: []const u8, stage_dir: []const u8) void {
+        \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", url, stage_dir } });
+        \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = &.{ "fetch", "--depth", "1", "origin" } });
+        \\    t.runVoid(.git_untrusted_meta, .{ .git_args = &.{ "update-ref", "--no-deref", "HEAD", "FETCH_HEAD^{commit}" } });
+        \\    t.runVoid(.git_untrusted_meta, .{ .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD" } });
+        \\}
+        \\fn stageSelection(t: anytype, alloc: anytype) !void {
+        \\    var args: @TypeOf(alloc) = .empty;
+        \\    defer args.deinit(alloc);
+        \\    try args.appendSlice(alloc, &.{ "--literal-pathspecs", "checkout", "HEAD", "--" });
+        \\    try args.append(alloc, "a.txt");
+        \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = args.items });
+        \\}
+        \\
+    ;
+    const clean_main =
+        \\fn runPublishGit(t: anytype) void {
+        \\    t.run(.git_publish, .{ .git_args = &.{ "rev-parse", "HEAD" } });
+        \\}
+        \\
+    ;
+    {
+        var r = try runWithFetcher(a, clean_fetcher, "packages/quickpack/src/main.zig", clean_main, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 2. Mutant: route reads commit with its own rev-parse outside verifyCheckout -> QPK-1.
+    {
+        const bad = clean_fetcher ++
+            \\fn rogueRoute(t: anytype) void {
+            \\    t.run(.git_untrusted_meta, .{ .git_args = &.{ "rev-parse", "FETCH_HEAD^{commit}" } });
+            \\}
+            \\
+        ;
+        var r = try runWithFetcher(a, bad, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("rogueRoute", r.findings.items[0].decl);
+    }
+
+    // 3. Mutant: route reads commit with `log --format=%H` or `show-ref` -> QPK-1.
+    for ([_][]const u8{
+        "fn rogueLog(t: anytype) void { t.run(.git_untrusted_meta, .{ .git_args = &.{ \"log\", \"--format=%H\" } }); }\n",
+        "fn rogueShowRef(t: anytype) void { t.run(.git_untrusted_meta, .{ .git_args = &.{ \"show-ref\", \"HEAD\" } }); }\n",
+    }) |snippet| {
+        const bad = try std.fmt.allocPrint(a, "{s}{s}", .{ clean_fetcher, snippet });
+        defer a.free(bad);
+        var r = try runWithFetcher(a, bad, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 4. Mutant: ls-remote outside GitListingCache -> QPK-1.
+    {
+        const bad = clean_fetcher ++
+            \\fn rogueList(t: anytype, url: []const u8) void {
+            \\    t.run(.git_untrusted_meta, .{ .git_args = &.{ "ls-remote", "--", url } });
+            \\}
+            \\
+        ;
+        var r = try runWithFetcher(a, bad, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 5. Mutant: full route clones into install_rel instead of stage_dir -> QPK-1.
+    {
+        const bad_clone_dst =
+            \\pub const GitListingCache = struct {};
+            \\fn verifyCheckout() void {}
+            \\fn fetchCheckout(t: anytype, url: []const u8, install_rel: []const u8) void {
+            \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", url, install_rel } });
+            \\}
+            \\
+        ;
+        var r = try runWithFetcher(a, bad_clone_dst, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 6. Mutant: clone outside fetchCheckout -> QPK-1.
+    {
+        const bad = clean_fetcher ++
+            \\fn rogueClone(t: anytype, url: []const u8, stage_dir: []const u8) void {
+            \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = &.{ "clone", "--", url, stage_dir } });
+            \\}
+            \\
+        ;
+        var r = try runWithFetcher(a, bad, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 7. Fail-closed: aliased tool row or computed subcommand -> QPK-1.
+    for ([_][]const u8{
+        "fn aliasRow() void { const r = .git_untrusted_meta; _ = r; }\n",
+        "fn dynSub(t: anytype, sub: []const u8) void { t.run(.git_untrusted_meta, .{ .git_args = &.{ sub, \"HEAD\" } }); }\n",
+    }) |snippet| {
+        const bad = try std.fmt.allocPrint(a, "{s}{s}", .{ clean_fetcher, snippet });
+        defer a.free(bad);
+        var r = try runWithFetcher(a, bad, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 8. Missing owner declaration (e.g. verifyCheckout renamed) -> ZC-SCOPE.
+    {
+        const missing_owner =
+            \\pub const GitListingCache = struct {};
+            \\fn fetchCheckout() void {}
+            \\
+        ;
+        var r = try runWithFetcher(a, missing_owner, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expect(hasFindingId(&r, "ZC-SCOPE"));
+    }
+}
