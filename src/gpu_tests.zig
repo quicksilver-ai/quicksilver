@@ -10523,11 +10523,11 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         try std.testing.expectEqualSlices(i32, &.{ 37, 2046, 512, 0 }, got_ids[0..4]);
     }
 
-    // X15: 256-thread parallel IEEE order-key bounded top-k per row (edge cases: +inf, -inf skipped matching SMP-05, NaN, ties).
+    // X15: 256-thread parallel IEEE order-key bounded top-k per row (edge cases: +inf, -inf skipped matching SMP-05, NaN, ties, mixed-sign ordering).
     {
-        const rows: usize = 5;
+        const rows: usize = 6;
         const width: usize = 6;
-        const max_k: usize = 4;
+        const max_k: usize = 5;
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.x15_bounded_topk_metal_fn,
             .msl_source = fusion_gen.x15_bounded_topk_metal_msl,
@@ -10544,27 +10544,31 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         const bf_pinf: u16 = 0x7F80;
         const bf_ninf: u16 = 0xFF80;
         const bf_nan: u16 = 0x7FC0;
-        // Row 0 (bound=3): ties [1, 5, 3, 5, 2, 0] -> [1, 3, 2, -1]
+        // Row 0 (bound=3): ties [1, 5, 3, 5, 2, 0] -> [1, 3, 2, -1, -1]
         const r0 = [_]u16{ qs.f32ToBf16(1.0), qs.f32ToBf16(5.0), qs.f32ToBf16(3.0), qs.f32ToBf16(5.0), qs.f32ToBf16(2.0), qs.f32ToBf16(0.0) };
-        // Row 1 (bound=2): [-1, 0.5, 4, 2, 8, 3] -> [4, 2, -1, -1]
+        // Row 1 (bound=2): [-1, 0.5, 4, 2, 8, 3] -> [4, 2, -1, -1, -1]
         const r1 = [_]u16{ qs.f32ToBf16(-1.0), qs.f32ToBf16(0.5), qs.f32ToBf16(4.0), qs.f32ToBf16(2.0), qs.f32ToBf16(8.0), qs.f32ToBf16(3.0) };
-        // Row 2 (bound=3): +inf MUST be selected first: [+inf, 2, 1, -5, -6, -7] -> [0, 1, 2, -1]
+        // Row 2 (bound=3): +inf MUST be selected first: [+inf, 2, 1, -5, -6, -7] -> [0, 1, 2, -1, -1]
         const r2 = [_]u16{ bf_pinf, qs.f32ToBf16(2.0), qs.f32ToBf16(1.0), qs.f32ToBf16(-5.0), qs.f32ToBf16(-6.0), qs.f32ToBf16(-7.0) };
-        // Row 3 (bound=4): -inf and NaN skipped (matching SMP-05): [-inf, 1, NaN, NaN, NaN, NaN] -> [1, -1, -1, -1]
+        // Row 3 (bound=4): -inf and NaN skipped (matching SMP-05): [-inf, 1, NaN, NaN, NaN, NaN] -> [1, -1, -1, -1, -1]
         const r3 = [_]u16{ bf_ninf, qs.f32ToBf16(1.0), bf_nan, bf_nan, bf_nan, bf_nan };
-        // Row 4 (bound=4): [NaN, 1, NaN, 2, NaN, NaN] -> [3, 1, -1, -1]
+        // Row 4 (bound=4): [NaN, 1, NaN, 2, NaN, NaN] -> [3, 1, -1, -1, -1]
         const r4 = [_]u16{ bf_nan, qs.f32ToBf16(1.0), bf_nan, qs.f32ToBf16(2.0), bf_nan, bf_nan };
+        // Row 5 (bound=5): small positives vs negatives and zero [0.5, -1, 0.25, -0.5, -2, 0] -> [0, 2, 5, 3, 1]
+        const r5 = [_]u16{ qs.f32ToBf16(0.5), qs.f32ToBf16(-1.0), qs.f32ToBf16(0.25), qs.f32ToBf16(-0.5), qs.f32ToBf16(-2.0), qs.f32ToBf16(0.0) };
         @memcpy(sc[0 * width .. 1 * width], &r0);
         @memcpy(sc[1 * width .. 2 * width], &r1);
         @memcpy(sc[2 * width .. 3 * width], &r2);
         @memcpy(sc[3 * width .. 4 * width], &r3);
         @memcpy(sc[4 * width .. 5 * width], &r4);
+        @memcpy(sc[5 * width .. 6 * width], &r5);
         const bnd = b_bounds.sliceAs(u32, rows).?;
         bnd[0] = 3;
         bnd[1] = 2;
         bnd[2] = 3;
         bnd[3] = 4;
         bnd[4] = 4;
+        bnd[5] = 5;
 
         const p: g.X15BoundedTopKParams = .{ .num_rows = rows, .row_width = width, .max_k = max_k };
         var cb = try ctx.beginCommandBuffer(true);
@@ -10579,11 +10583,12 @@ test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, Mas
         _ = try cb.commitAndWait();
 
         try std.testing.expectEqualSlices(i32, &.{
-            1, 3, 2, -1,
-            4, 2, -1, -1,
-            0, 1, 2, -1,
-            1, -1, -1, -1,
-            3, 1, -1, -1,
+            1, 3, 2, -1, -1,
+            4, 2, -1, -1, -1,
+            0, 1, 2, -1, -1,
+            1, -1, -1, -1, -1,
+            3, 1, -1, -1, -1,
+            0, 2, 5, 3, 1,
         }, b_ids.sliceAs(i32, rows * max_k).?);
 
         // Enforce kMaxBoundedK = 64 cap: with width = 80, max_k = 80, row_k_bounds[0] = 80,
