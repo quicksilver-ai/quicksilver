@@ -36,6 +36,16 @@ pub fn objcFlags(
     return std.mem.concat(b.allocator, []const u8, &.{ &OBJC_BASE_FLAGS, extra }) catch @panic("OOM");
 }
 
+/// Build the shared Objective-C compile flags from a `quickdevice` dependency, keeping the
+/// `src/c/qs_no_env.h` header path owned exclusively inside `packages/quickdevice/build.zig`.
+pub fn objcFlagsForDep(
+    b: *std.Build,
+    qdev_dep: *std.Build.Dependency,
+    enable_test_probes: bool,
+) []const []const u8 {
+    return objcFlags(b, qdev_dep.builder.root, "src/c/qs_no_env.h", enable_test_probes);
+}
+
 pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     mod.addIncludePath(b.path("src/c"));
     if (target.result.os.tag == .macos) {

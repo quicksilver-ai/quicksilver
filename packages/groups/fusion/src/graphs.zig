@@ -4089,8 +4089,11 @@ pub fn splitmix64Sign(k_global: u64) f32 {
 
 fn refX1SplitmixSign(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("x1_splitmix_block_sign");
+    const row_stride: usize = if (ctx.cols > 0) ctx.cols else ctx.values.len;
+    if (row_stride == 0) return;
     for (ctx.values, 0..) |*v, i| {
-        v.* *= splitmix64Sign(@intCast(i));
+        const k_col: u64 = @intCast(i % row_stride);
+        v.* *= splitmix64Sign(k_col);
     }
 }
 
@@ -4202,13 +4205,15 @@ pub const node_x1_splitmix_sign: tree.KernelNode = tree.KernelNode.init(
         .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
         .width_ratio = RATIO_1_1,
         .output_transform = .none,
-        .operands = &.{},
+        .operands = &.{
+            .{ .name = "blocks_per_row", .spec = .scalar_u32, .required = true },
+        },
         .needs_context = .{
             .row_idx = false,
-            .col_idx = true,
-            .k_idx = false,
+            .col_idx = false,
+            .k_idx = true,
             .batch_idx = false,
-            .group_idx = false,
+            .group_idx = true,
             .lane_idx = false,
             .warp_idx = false,
             .row_len = false,

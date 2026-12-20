@@ -3311,3 +3311,60 @@ test "YAML PR 2 (#617 F1): refuse device: wrapper with siblings and unread map/l
     try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "schema_version: 1\nextra_list: [a, b]\n"));
     try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "device:\n  device:\n    name: nested\n"));
 }
+
+test "quickdevice #340: hasObservedFeature and hasObservedNaxProvenance require live Metal observation" {
+    const a = testing.allocator;
+
+    // 1. Declared-only apple10 YAML fixture has features, but NOT observed hardware provenance.
+    var declared = try qd.parseProfileYaml(a, @embedFile("fixtures/apple10.yaml"));
+    defer declared.deinit(a);
+    try testing.expect(declared.hasFeature("metal4"));
+    try testing.expect(declared.hasFeature("nax_int8"));
+    try testing.expect(declared.hasFeature("nax_bf16"));
+    try testing.expect(!declared.hasObservedFeature("metal4"));
+    try testing.expect(!declared.hasObservedFeature("nax_int8"));
+    try testing.expect(!declared.hasObservedNaxProvenance());
+
+    // 2. Live Metal observation of Apple10 + Metal 4 + NAX satisfies observed provenance.
+    var observed: qd.DeviceProfile = .{};
+    defer observed.deinit(a);
+    var minfo: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
+    @memcpy(minfo.name[0..8], "Apple M5");
+    minfo.apple_family = 10;
+    minfo.has_unified_memory = 1;
+    minfo.supports_metal4 = 1;
+    minfo.supports_nax = 1;
+    try qd.probe.applyMetalProbe(a, &observed, minfo);
+    try testing.expect(observed.hasObservedFeature("metal4"));
+    try testing.expect(observed.hasObservedFeature("nax_int8"));
+    try testing.expect(observed.hasObservedFeature("nax_bf16"));
+    try testing.expect(observed.hasObservedNaxProvenance());
+
+    // 3. Non-Apple10 Metal host + declared overlay claiming apple10/metal4/nax_* stays false.
+    var non_nax: qd.DeviceProfile = .{};
+    defer non_nax.deinit(a);
+    var m9: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
+    @memcpy(m9.name[0..8], "Apple M4");
+    m9.apple_family = 9;
+    m9.has_unified_memory = 1;
+    m9.supports_metal4 = 0;
+    m9.supports_nax = 0;
+    try qd.probe.applyMetalProbe(a, &non_nax, m9);
+    try testing.expect(!non_nax.hasObservedNaxProvenance());
+    var spoof_ov = try qd.parseOverlayYaml(a,
+        \\gpu_family: apple10
+        \\add_features: [metal4, nax_int8, nax_bf16]
+        \\
+    );
+    defer spoof_ov.deinit(a);
+    var merged = try qd.yaml.mergeFrom(a, &non_nax, &spoof_ov, .user);
+    defer merged.deinit(a);
+    try testing.expect(merged.hasFeature("nax_int8"));
+    try testing.expect(!merged.hasObservedFeature("nax_int8"));
+    try testing.expect(!merged.hasObservedNaxProvenance());
+
+    // 4. `qd.observeHostNax` is exported with the bool-only gate signature (comptime check keeps
+    //    `quickdevice-test` headless without invoking Metal).
+    const observer_fn: *const fn (std.mem.Allocator) anyerror!bool = qd.observeHostNax;
+    _ = observer_fn;
+}

@@ -16,19 +16,9 @@ fn addValidateCli(
     b: *std.Build,
     optimize: std.builtin.OptimizeMode,
     root_source: std.Build.LazyPath,
+    cli_smoke_msl_mod: *std.Build.Module,
     val_opts: *std.Build.Step.Options,
 ) *std.Build.Step.Compile {
-    const cli_hdr_mod = b.createModule(.{
-        .root_source_file = b.path("header.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-    });
-    const cli_smoke_msl_mod = b.createModule(.{
-        .root_source_file = b.path("smoke_msl.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = cli_hdr_mod }},
-    });
     const cli_mod = b.createModule(.{
         .root_source_file = root_source,
         .target = b.graph.host,
@@ -68,13 +58,9 @@ pub fn build(b: *std.Build) void {
 
     const hdr_mod = b.addModule("quickgroup_common_header", .{
         .root_source_file = b.path("header.zig"),
-        .target = target,
-        .optimize = optimize,
     });
     const smoke_msl_mod = b.addModule("quickgroup_common_smoke_msl", .{
         .root_source_file = b.path("smoke_msl.zig"),
-        .target = target,
-        .optimize = optimize,
         .imports = &.{.{ .name = "quickgroup_common_header", .module = hdr_mod }},
     });
     const mod = b.addModule("quickgroup_common", .{
@@ -89,7 +75,7 @@ pub fn build(b: *std.Build) void {
     mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = ptx_out });
     mod.addOptions("kg_val_opts", val_opts);
 
-    const val_cli = addValidateCli(b, optimize, b.path("src/validate_cli.zig"), val_opts);
+    const val_cli = addValidateCli(b, optimize, b.path("src/validate_cli.zig"), smoke_msl_mod, val_opts);
     b.installArtifact(val_cli);
     mod.addOptions("kg_cli_test_opts", addCliTestOptions(b, val_cli));
 
