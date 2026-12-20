@@ -2549,3 +2549,159 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         }
     }
 }
+
+test "op_contract: ops rmsNorm and embedTakeTile refuse strided views and aliases with zero dispatches" {
+    _ = try qs.device.latchEagerV2FromEnv();
+    defer qs.types.setMathOrder(null);
+    CountingMock.resetAll();
+
+    const metal_vt = CountingMock.makeVTable(.metal);
+    const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
+    const cuda_vt = CountingMock.makeVTable(.cuda);
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(metal_stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. ops.rmsNorm: strided x, strided weight, strided out must fail with InvalidShape and 0 dispatches
+    //    on Metal fast_lossless, Metal mlx, and CUDA routes.
+    for ([_]DType{ .bfloat16, .float32 }) |dt| {
+        const x_ok = makeBufTensor(0x10000, 0, &.{ 2, 8 }, dt);
+        const w_ok = makeBufTensor(0x20000, 0, &.{8}, dt);
+        const o_ok = makeBufTensor(0x30000, 0, &.{ 2, 8 }, dt);
+        const x_str = makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, dt);
+        const w_str = makeStridedTensor(0x20000, 0, &.{8}, &.{2}, dt);
+        const o_str = makeStridedTensor(0x30000, 0, &.{ 2, 8 }, &.{ 16, 1 }, dt);
+
+        for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+            qs.types.setMathOrder(ord);
+            CountingMock.resetCounts();
+            try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(metal_dev, &cache, &enc, x_str, w_ok, o_ok, 1e-5));
+            try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(metal_dev, &cache, &enc, x_ok, w_str, o_ok, 1e-5));
+            try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(metal_dev, &cache, &enc, x_ok, w_ok, o_str, 1e-5));
+            try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        }
+
+        // CUDA route: strided inputs must return InvalidShape (not UnsupportedOperation) with 0 dispatches.
+        qs.types.setMathOrder(.fast_lossless);
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x_str, w_ok, o_ok, 1e-5));
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x_ok, w_str, o_ok, 1e-5));
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x_ok, w_ok, o_str, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // 2. ops.embedTakeTile: strided table/ids/out and aliasing refused with InvalidShape and 0 dispatches
+    //    across vec16 bf16, scalar bf16, and scalar f32 routes.
+    qs.types.setMathOrder(.fast_lossless);
+    const EmbedCase = struct { dt: DType, h: i32, tc: u32 };
+    for ([_]EmbedCase{
+        .{ .dt = .bfloat16, .h = 16, .tc = 1 },
+        .{ .dt = .bfloat16, .h = 12, .tc = 1 },
+        .{ .dt = .bfloat16, .h = 16, .tc = 2 },
+        .{ .dt = .float32, .h = 8, .tc = 1 },
+    }) |ec| {
+        const t_ok = makeBufTensor(0x40000, 0, &.{ 4, ec.h }, ec.dt);
+        const t_str = makeStridedTensor(0x40000, 0, &.{ 4, ec.h }, &.{ @as(i64, ec.h) * 2, 1 }, ec.dt);
+        const ids_ok = makeBufTensor(0x50000, 0, &.{2}, .int32);
+        const ids_str = makeStridedTensor(0x50000, 0, &.{2}, &.{2}, .int32);
+        const out_w: i32 = ec.h * @as(i32, @intCast(ec.tc));
+        const out_ok = makeBufTensor(0x60000, 0, &.{ 2, out_w }, ec.dt);
+        const out_str = makeStridedTensor(0x60000, 0, &.{ 2, out_w }, &.{ @as(i64, out_w) * 2, 1 }, ec.dt);
+        const out_alias = makeBufTensor(0x40000, 0, &.{ 2, out_w }, ec.dt);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_str, ids_ok, out_ok, ec.tc));
+        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_ok, ids_str, out_ok, ec.tc));
+        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_ok, ids_ok, out_str, ec.tc));
+        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_ok, ids_ok, out_alias, ec.tc));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+}
+
+test "op_contract: ops tileBf16 refuses strided layouts, short extents, bad dtypes, and aliasing with zero dispatches" {
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    const metal_vt = CountingMock.makeVTable(.metal);
+    const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(metal_stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    const s_ok = makeBufTensor(0x70000, 0, &.{ 2, 4 }, .bfloat16);
+    const d_ok = makeBufTensor(0x80000, 0, &.{ 2, 3, 4 }, .bfloat16);
+    const s_str = makeStridedTensor(0x70000, 0, &.{ 2, 4 }, &.{ 8, 1 }, .bfloat16);
+    const d_str = makeStridedTensor(0x80000, 0, &.{ 2, 3, 4 }, &.{ 24, 8, 1 }, .bfloat16);
+    const d_alias = makeBufTensor(0x70000, 0, &.{ 2, 3, 4 }, .bfloat16);
+    const s_f32 = makeBufTensor(0x70000, 0, &.{ 2, 4 }, .float32);
+
+    CountingMock.resetCounts();
+    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_str, d_ok, 2, 4, 3));
+    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_ok, d_str, 2, 4, 3));
+    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, makeBufTensor(0x70000, 0, &.{7}, .bfloat16), d_ok, 2, 4, 3));
+    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_ok, makeBufTensor(0x80000, 0, &.{23}, .bfloat16), 2, 4, 3));
+    try testing.expectError(Error.InvalidDType, qs.ops.tileBf16(metal_dev, &cache, &enc, s_f32, d_ok, 2, 4, 3));
+    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_ok, d_alias, 2, 4, 3));
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+}
+
+test "op_contract: ops elemwiseBroadcast refuses strided output, shape mismatch, bad dtypes, and forbidden aliases with zero dispatches" {
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    const metal_vt = CountingMock.makeVTable(.metal);
+    const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(metal_stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    for ([_]DType{ .bfloat16, .float32 }) |dt| {
+        const a = makeBufTensor(0x90000, 0, &.{ 2, 8 }, dt);
+        const b = makeBufTensor(0xa0000, 0, &.{ 2, 8 }, dt);
+        const out = makeBufTensor(0xb0000, 0, &.{ 2, 8 }, dt);
+        const a_bcast = makeBufTensor(0x90000, 0, &.{ 1, 8 }, dt);
+        const out_str = makeStridedTensor(0xb0000, 0, &.{ 2, 8 }, &.{ 16, 1 }, dt);
+        const out_partial_a = makeBufTensor(0x90000, 4, &.{ 2, 8 }, dt);
+        const out_alias_a_bcast = makeBufTensor(0x90000, 0, &.{ 2, 8 }, dt);
+        const a_bad = makeBufTensor(0x90000, 0, &.{ 2, 3 }, dt);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a, b, out_str, .add));
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a_bad, b, out, .add));
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a, b, b, .sub));
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a, b, out_partial_a, .sub));
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a_bcast, b, out_alias_a_bcast, .add));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    CountingMock.resetCounts();
+    try testing.expectError(
+        Error.InvalidDType,
+        qs.ops.elemwiseBroadcast(
+            metal_dev,
+            &cache,
+            &enc,
+            makeBufTensor(0x90000, 0, &.{ 2, 8 }, .float16),
+            makeBufTensor(0xa0000, 0, &.{ 2, 8 }, .float16),
+            makeBufTensor(0xb0000, 0, &.{ 2, 8 }, .float16),
+            .add,
+        ),
+    );
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+}
