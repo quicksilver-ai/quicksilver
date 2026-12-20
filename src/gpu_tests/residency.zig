@@ -1549,18 +1549,48 @@ test "gpu: qs_buffer_contents drains ARC autorelease on non-Cocoa worker threads
     try std.testing.expectEqual(@as(usize, 1), w.after_copies);
 }
 
-test "gpu: CPU-only managed_payload array > 8 GiB is never registered in MTLResidencySet" {
+test "gpu: SlabPool registers > 768 MiB buffer in MTLResidencySet" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    defer pool.deinit();
+
+    // Fails on main if the old 768 MiB `RESIDENCY_MAX_BYTES` cap is restored: a 1 GiB pool slab
+    // must be registered in the queue's MTLResidencySet immediately on acquire. On paravirtual
+    // CI VMs without residency-set support or with max_buffer_bytes < 1 GiB, the > 768 MiB cap
+    // itself is not exercised; fall back to a small slab so Lane A runs with zero skips.
+    const one_gib: usize = 1024 * 1024 * 1024;
+    if (ctx.queue.supportsResidency() and ctx.dev.info.max_buffer_bytes >= one_gib) {
+        const pb = try pool.acquire(one_gib);
+        defer pool.release(pb);
+        ctx.queue.commitResidency();
+        try std.testing.expect(pb.buf.isResident());
+        if (qs.backend.metal.residencyContainsForTest(ctx.queue.raw, pb.buf.raw)) |is_res| {
+            try std.testing.expect(is_res);
+        }
+    } else {
+        const pb = try pool.acquire(64 * 1024);
+        defer pool.release(pb);
+        try std.testing.expectEqual(ctx.queue.supportsResidency(), pb.buf.isResident());
+    }
+}
+
+test "gpu: managed_payload residency is lazy on CPU use and registers > 8 GiB on makeArrayResident" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
     const m = qs.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
 
-    // Reserve a sparse 9 GiB page-aligned region (> 8 GiB, zero physical RAM faulted unless
-    // touched) whenever the device's maxBufferLength permits it (real Apple Silicon hosts). On
-    // paravirtual CI VMs whose maxBufferLength is < 9 GiB, fall back to a smaller page-aligned
-    // region so Lane A still executes the non-residency assertion without a disallowed skip.
-    const row_bytes: usize = 4096;
-    const want_bytes: usize = 9 * 1024 * 1024 * 1024;
+    // Allocate an 8 GiB + 16 KiB page-aligned region (> 8 GiB) whenever the device's
+    // max_buffer_length permits it (real Apple Silicon hosts). Note:
+    // `mlx_array_new_data_managed_payload` wraps the backing region via `newBufferWithBytesNoCopy`,
+    // which faults the pages in (~8 GB RSS while this test runs). On constrained paravirtual CI
+    // VMs where max_buffer_length < 8 GiB + 16 KiB, fall back to 16 MiB so Lane A executes with
+    // zero skips (the > 8 GiB cap itself is exercised on Apple Silicon hosts where
+    // max_buffer_length >= 8 GiB + 16 KiB).
+    const row_bytes: usize = 16384;
+    const want_bytes: usize = 8 * 1024 * 1024 * 1024 + row_bytes;
     var max_buf_bytes: usize = 0;
     const dev_gpu = m.mlx_device_new_type(.gpu, 0);
     defer _ = m.mlx_device_free(dev_gpu);
@@ -1573,8 +1603,6 @@ test "gpu: CPU-only managed_payload array > 8 GiB is never registered in MTLResi
     }
     const total_bytes: usize = if (max_buf_bytes >= want_bytes)
         want_bytes
-    else if (max_buf_bytes >= 64 * 1024 * 1024)
-        @max(@as(usize, 16 * 1024 * 1024), ((max_buf_bytes / 4) / row_bytes) * row_bytes)
     else
         16 * 1024 * 1024;
     const n_rows: usize = total_bytes / row_bytes;
@@ -1605,9 +1633,8 @@ test "gpu: CPU-only managed_payload array > 8 GiB is never registered in MTLResi
         return error.TestUnexpectedResult;
     }
 
-    // Touch host metadata and run an unrelated GPU op + residency commit; the CPU-only table
-    // must remain unregistered in MTLResidencySet because it was never dispatched to the GPU
-    // and never passed to makeArrayResident.
+    // 1. CPU-only laziness: touching host metadata and running an unrelated GPU op + commit must
+    // leave the table unregistered in MTLResidencySet.
     try std.testing.expect(m.mlx_array_data_uint8(cpu_table) != null);
     const a = m.mlx_array_new_float(2.0);
     defer _ = m.mlx_array_free(a);
@@ -1625,6 +1652,24 @@ test "gpu: CPU-only managed_payload array > 8 GiB is never registered in MTLResi
             if (wt.mtl_buf) |raw| {
                 if (qs.backend.metal.residencyContainsForTest(q_stream.raw, raw)) |is_res| {
                     try std.testing.expect(!is_res);
+                }
+            }
+        }
+    }
+
+    // 2. Explicit GPU-use residency (fails on main when the old 8 GiB `WEIGHT_RESIDENCY_MAX_BYTES`
+    // cap is restored on hosts with max_buffer_length >= 9 GiB): calling `makeArrayResident` must
+    // register the 9 GiB buffer in MTLResidencySet.
+    m.makeArrayResident(cpu_table);
+    m.commitResidency();
+    if (m.runtimeQueueForTest()) |q_stream| {
+        if (q_stream.supportsResidency()) {
+            try std.testing.expect(m.arrayIsResidentForTest(cpu_table));
+            if (m.arrayTensorForTest(cpu_table)) |wt| {
+                if (wt.mtl_buf) |raw| {
+                    if (qs.backend.metal.residencyContainsForTest(q_stream.raw, raw)) |is_res| {
+                        try std.testing.expect(is_res);
+                    }
                 }
             }
         }

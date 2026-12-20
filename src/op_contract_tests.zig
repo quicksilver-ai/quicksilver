@@ -1290,11 +1290,11 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
     try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
-    // Dimension of 2^31 (0x8000_0000, wraps to minInt(i32) in signed 32-bit shape buffers) must
-    // be refused with InvalidShape and zero dispatches.
-    const dim_2p31: i32 = @bitCast(@as(u32, 1 << 31));
+    // Negative dimension (e.g. a 2^31 value wrapped into signed 32-bit `i32` shape storage)
+    // must be refused with InvalidShape and zero dispatches.
+    const dim_neg_wrap: i32 = @bitCast(@as(u32, 1 << 31));
     var bad_dim_in = big_in;
-    bad_dim_in.shape[0] = dim_2p31;
+    bad_dim_in.shape[0] = dim_neg_wrap;
     bad_dim_in.shape[1] = 1;
     bad_dim_in.strides[0] = 1;
     bad_dim_in.strides[1] = 1;

@@ -548,13 +548,14 @@ pub fn checkStridedAccess(
     }
 }
 
-/// Checked element count (`<= max_elems`), failing closed on negative dims, dims above
-/// `maxInt(i32)` (matching 32-bit `const constant int*` kernel shape buffers), or `u64` overflow.
+/// Checked element count (`<= max_elems`), failing closed on negative dims or `u64` overflow.
+/// Individual dimensions are statically bounded to `i32` by `ArgFacts.shape` (matching 32-bit
+/// `const constant int*` kernel shape buffers).
 pub fn checkedElemCountWithLimit(f: ArgFacts, max_elems: u64) Error!u64 {
+    comptime std.debug.assert(@TypeOf(f.shape[0]) == i32);
     if (f.ndim > MAX_DIMS) return Error.InvalidShape;
     for (0..f.ndim) |i| {
-        const d: i64 = f.shape[i];
-        if (d < 0 or d > std.math.maxInt(i32)) return Error.InvalidShape;
+        if (f.shape[i] < 0) return Error.InvalidShape;
     }
     var elems: u64 = 1;
     for (0..f.ndim) |i| {

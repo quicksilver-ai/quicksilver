@@ -1389,14 +1389,10 @@ fn customKernelDims(
     var slots: u64 = 0;
     for (s.inputs, 0..) |in_t, i| {
         // Generated MSL passes `<name>_shape` as `const constant int*` (signed 32-bit), so every
-        // individual dimension must stay in `[0, maxInt(i32)]` (enforced by `Tensor.shape`'s `i32`
-        // type and `checkedElemCountWithLimit`), while the total element count may exceed `u32::max`
+        // individual dimension is bounded to `i32` by `Tensor.shape`'s type (with `< 0` rejected
+        // by `checkedElemCountWithLimit`), while the total element count may exceed `u32::max`
         // for custom Metal kernels using 64-bit `ulong` byte indexing over multi-GB lookup tables.
         comptime std.debug.assert(@TypeOf(in_t.shape[0]) == i32);
-        for (0..in_t.ndim) |d| {
-            const dim_i64: i64 = in_t.shape[d];
-            if (dim_i64 < 0 or dim_i64 > std.math.maxInt(i32)) return error.InvalidShape;
-        }
         _ = try op_contract.computeSpanWithLimit(in_t.facts(), std.math.maxInt(u64));
         slots += 1;
         if (s.shape_infos) |sis| {
