@@ -5270,6 +5270,257 @@ pub fn mlx_map_string_to_string_free(map: mlx_map_string_to_string) callconv(.c)
     return 0;
 }
 
+pub fn mlx_map_string_to_string_insert(map: mlx_map_string_to_string, key: [*:0]const u8, value: [*:0]const u8) callconv(.c) c_int {
+    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse return -1));
+    const k_slice = std.mem.span(key);
+    const v_dup = std.heap.c_allocator.dupeSentinel(u8, std.mem.span(value), 0) catch return -1;
+    if (m.entries.getPtr(k_slice)) |existing| {
+        std.heap.c_allocator.free(existing.*);
+        existing.* = v_dup;
+        return 0;
+    }
+    const k_dup = std.heap.c_allocator.dupeSentinel(u8, k_slice, 0) catch {
+        std.heap.c_allocator.free(v_dup);
+        return -1;
+    };
+    m.keys_z.append(std.heap.c_allocator, k_dup) catch {
+        std.heap.c_allocator.free(k_dup);
+        std.heap.c_allocator.free(v_dup);
+        return -1;
+    };
+    m.entries.put(std.heap.c_allocator, k_dup, v_dup) catch {
+        _ = m.keys_z.pop();
+        std.heap.c_allocator.free(k_dup);
+        std.heap.c_allocator.free(v_dup);
+        return -1;
+    };
+    return 0;
+}
+
+pub fn mlx_map_string_to_string_get(value: *[*:0]const u8, map: mlx_map_string_to_string, key: [*:0]const u8) callconv(.c) c_int {
+    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse return -1));
+    const found = m.entries.get(std.mem.span(key)) orelse return -1;
+    value.* = found.ptr;
+    return 0;
+}
+
+fn safetensorsDTypeName(dt: ext.DType) []const u8 {
+    return switch (dt) {
+        .bool_ => "BOOL",
+        .uint8 => "U8",
+        .uint16 => "U16",
+        .uint32 => "U32",
+        .uint64 => "U64",
+        .int8 => "I8",
+        .int16 => "I16",
+        .int32 => "I32",
+        .int64 => "I64",
+        .float16 => "F16",
+        .float32 => "F32",
+        .bfloat16 => "BF16",
+    };
+}
+
+fn appendJsonEscaped(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), text: []const u8) !void {
+    const hex = "0123456789abcdef";
+    try out.append(alloc, '"');
+    for (text) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(alloc, "\\\""),
+            '\\' => try out.appendSlice(alloc, "\\\\"),
+            0x08 => try out.appendSlice(alloc, "\\b"),
+            0x0c => try out.appendSlice(alloc, "\\f"),
+            '\n' => try out.appendSlice(alloc, "\\n"),
+            '\r' => try out.appendSlice(alloc, "\\r"),
+            '\t' => try out.appendSlice(alloc, "\\t"),
+            0x00...0x07, 0x0b, 0x0e...0x1f => {
+                const esc = [6]u8{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0x0f] };
+                try out.appendSlice(alloc, &esc);
+            },
+            else => try out.append(alloc, ch),
+        }
+    }
+    try out.append(alloc, '"');
+}
+
+fn appendDecI32(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), val: i32) !void {
+    var num_buf: [16]u8 = undefined;
+    const s = std.fmt.bufPrint(&num_buf, "{d}", .{val}) catch unreachable;
+    try out.appendSlice(alloc, s);
+}
+
+fn appendDecU64(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), val: u64) !void {
+    var num_buf: [24]u8 = undefined;
+    const s = std.fmt.bufPrint(&num_buf, "{d}", .{val}) catch unreachable;
+    try out.appendSlice(alloc, s);
+}
+
+const SafetensorsTensorEntry = struct {
+    key: []const u8,
+    arr: mlx_array,
+    cbox: ?*ArrayBox = null,
+    start: u64 = 0,
+    end: u64 = 0,
+
+    fn lessThan(_: void, a: SafetensorsTensorEntry, b: SafetensorsTensorEntry) bool {
+        return std.mem.lessThan(u8, a.key, b.key);
+    }
+};
+
+const SafetensorsMetaEntry = struct {
+    key: []const u8,
+    val: []const u8,
+
+    fn lessThan(_: void, a: SafetensorsMetaEntry, b: SafetensorsMetaEntry) bool {
+        return std.mem.lessThan(u8, a.key, b.key);
+    }
+};
+
+fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: ?*MapStrStrBox) !void {
+    if (file[0] == 0) return error.InvalidPath;
+    const alloc = std.heap.c_allocator;
+
+    const n_tensors = pm.entries.count();
+    const tensors = try alloc.alloc(SafetensorsTensorEntry, n_tensors);
+    for (tensors) |*t| t.* = .{ .key = "", .arr = .{ .ctx = null } };
+    defer {
+        for (tensors) |t| {
+            if (t.cbox) |cb| cb.release();
+        }
+        alloc.free(tensors);
+    }
+
+    var t_idx: usize = 0;
+    var t_it = pm.entries.iterator();
+    while (t_it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) return error.ReservedTensorName;
+        tensors[t_idx] = .{
+            .key = kv.key_ptr.*,
+            .arr = kv.value_ptr.*,
+        };
+        t_idx += 1;
+    }
+    std.mem.sort(SafetensorsTensorEntry, tensors, {}, SafetensorsTensorEntry.lessThan);
+
+    const n_meta: usize = if (mm) |m| m.entries.count() else 0;
+    var empty_metas: [0]SafetensorsMetaEntry = .{};
+    const metas: []SafetensorsMetaEntry = if (n_meta > 0) try alloc.alloc(SafetensorsMetaEntry, n_meta) else &empty_metas;
+    defer if (metas.len > 0) alloc.free(metas);
+
+    if (mm) |m| {
+        if (n_meta > 0) {
+            var m_idx: usize = 0;
+            var m_it = m.entries.iterator();
+            while (m_it.next()) |kv| {
+                metas[m_idx] = .{
+                    .key = kv.key_ptr.*,
+                    .val = kv.value_ptr.*,
+                };
+                m_idx += 1;
+            }
+            std.mem.sort(SafetensorsMetaEntry, metas, {}, SafetensorsMetaEntry.lessThan);
+        }
+    }
+
+    for (tensors) |*t| {
+        const box = boxFromArr(t.arr) orelse return error.InvalidArray;
+        if (box.storage == .empty) return error.InvalidArray;
+        t.cbox = try ensureContiguousBox(box);
+    }
+
+    var cur_off: u64 = 0;
+    for (tensors) |*t| {
+        const cb = t.cbox.?;
+        try ensureHostReadable(cb);
+        const nb = cb.tensor.nbytes();
+        // Match stock MLX parity: refuse zero-byte tensors.
+        if (nb == 0) return error.EmptyTensor;
+        if (cb.tensor.host_ptr == null and cb.tensor.inline_ptr == null) {
+            return error.UnreadableBuffer;
+        }
+        const next_off = std.math.add(u64, cur_off, @as(u64, @intCast(nb))) catch return error.SizeOverflow;
+        t.start = cur_off;
+        t.end = next_off;
+        cur_off = next_off;
+    }
+
+    var hdr: std.ArrayListUnmanaged(u8) = .empty;
+    defer hdr.deinit(alloc);
+
+    try hdr.append(alloc, '{');
+    var first = true;
+    if (metas.len > 0) {
+        try hdr.appendSlice(alloc, "\"__metadata__\":{");
+        for (metas, 0..) |m_entry, i| {
+            if (i > 0) try hdr.append(alloc, ',');
+            try appendJsonEscaped(alloc, &hdr, m_entry.key);
+            try hdr.append(alloc, ':');
+            try appendJsonEscaped(alloc, &hdr, m_entry.val);
+        }
+        try hdr.append(alloc, '}');
+        first = false;
+    }
+
+    for (tensors) |t| {
+        const cb = t.cbox.?;
+        if (!first) try hdr.append(alloc, ',');
+        first = false;
+        try appendJsonEscaped(alloc, &hdr, t.key);
+        try hdr.appendSlice(alloc, ":{\"dtype\":\"");
+        try hdr.appendSlice(alloc, safetensorsDTypeName(cb.tensor.dtype));
+        try hdr.appendSlice(alloc, "\",\"shape\":[");
+        for (0..cb.tensor.ndim) |d| {
+            if (d > 0) try hdr.append(alloc, ',');
+            try appendDecI32(alloc, &hdr, cb.tensor.shape[d]);
+        }
+        try hdr.appendSlice(alloc, "],\"data_offsets\":[");
+        try appendDecU64(alloc, &hdr, t.start);
+        try hdr.append(alloc, ',');
+        try appendDecU64(alloc, &hdr, t.end);
+        try hdr.appendSlice(alloc, "]}");
+    }
+    try hdr.append(alloc, '}');
+
+    while ((hdr.items.len & 7) != 0) {
+        try hdr.append(alloc, ' ');
+    }
+
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, @intCast(hdr.items.len), .little);
+
+    var chunks: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer chunks.deinit(alloc);
+    try chunks.ensureTotalCapacity(alloc, 2 + tensors.len);
+    chunks.appendAssumeCapacity(&len_buf);
+    chunks.appendAssumeCapacity(hdr.items);
+    for (tensors) |t| {
+        const cb = t.cbox.?;
+        const nb = cb.tensor.nbytes();
+        const ptr: [*]const u8 = cb.tensor.host_ptr orelse @ptrCast(cb.tensor.inline_ptr.?);
+        chunks.appendAssumeCapacity(ptr[0..nb]);
+    }
+
+    try fsopen.replaceFileChunks(alloc, fsopen.CWD, std.mem.span(file), chunks.items, .{
+        .source = .typed,
+        .max_bytes = 0,
+    });
+}
+
+pub fn mlx_save_safetensors(
+    file: [*:0]const u8,
+    param: mlx_map_string_to_array,
+    metadata: mlx_map_string_to_string,
+) callconv(.c) c_int {
+    const pm: *MapStrArrBox = @ptrCast(@alignCast(param.ctx orelse return failErr("mlx_save_safetensors: null param map")));
+    const mm: ?*MapStrStrBox = if (metadata.ctx) |p| @ptrCast(@alignCast(p)) else null;
+    saveSafetensorsImpl(file, pm, mm) catch |err| {
+        var msg_buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "mlx_save_safetensors: {s}", .{@errorName(err)}) catch "mlx_save_safetensors failed";
+        return failErr(msg);
+    };
+    return 0;
+}
+
 // ── Internal Metal Param Structs (exact 8-byte alignment matching `qs_elem_ops.metal`) ─
 
 const QsUnaryParams = extern struct {

@@ -158,6 +158,8 @@ mlx_map_string_to_array_get	stock comparison, ABI smoke	-
 mlx_map_string_to_array_insert	stock comparison, ABI smoke	-
 mlx_map_string_to_array_new	stock comparison, ABI smoke	-
 mlx_map_string_to_string_free	stock comparison, ABI smoke	-
+mlx_map_string_to_string_get	stock comparison, ABI smoke	-
+mlx_map_string_to_string_insert	stock comparison, ABI smoke	-
 mlx_map_string_to_string_new	stock comparison, ABI smoke	-
 mlx_matmul	stock comparison	gemv.f32,gemv.bf16,matmul_mlx.bf16.dot,matmul_mlx.bf16.wide_nv2_kl32,matmul_mlx.bf16.wide_nv3_kl32,matmul_mlx.bf16.wide_nv5_kl32,matmul_mlx.bf16.wide_nv3_kl16,matmul_mlx.bf16.wide_nv5_kl16,matmul_mlx.bf16.gemv_s_tm1,matmul_mlx.bf16.gemv_s_tm4,matmul_mlx.bf16.gemv_bn8_tm1,matmul_mlx.bf16.gemv_bn8_tm4,matmul_mlx.bf16.gemv_bm8,matmul_mlx.bf16.gemv_bm4,matmul_mlx.bf16.gemv_t_bm4,matmul_mlx.bf16.gemv_t_bn8_large,matmul_mlx.bf16.gemv_t_bn16_sn8,matmul_mlx.bf16.gemv_t_bn16_sn4,matmul_mlx.bf16.gemv_t_bn4,matmul_mlx.bf16.gemv_t_bn2_tn1,matmul_mlx.bf16.gemv_t_bn2_tn4
 mlx_max	stock comparison	mlx_max
@@ -196,6 +198,7 @@ mlx_reshape	stock comparison	mlx_reshape,mlx_gather_qmm,mxfp8.gather_qmm,mxfp4.g
 mlx_right_shift	stock comparison	mlx_right_shift,binary.right_shift.bool.bool,binary.right_shift.bool.uint8,binary.right_shift.bool.int8,binary.right_shift.bool.uint16,binary.right_shift.bool.int16,binary.right_shift.uint8.uint8,binary.right_shift.uint8.int8,binary.right_shift.uint8.uint16,binary.right_shift.uint8.int16,binary.right_shift.int8.int8,binary.right_shift.int8.uint16,binary.right_shift.int8.int16,binary.right_shift.uint16.uint16,binary.right_shift.uint16.int16,binary.right_shift.int16.int16,binary.right_shift.bool.uint32,binary.right_shift.bool.int32,binary.right_shift.bool.uint64,binary.right_shift.bool.int64,binary.right_shift.uint8.uint32,binary.right_shift.uint8.int32,binary.right_shift.uint8.uint64,binary.right_shift.uint8.int64,binary.right_shift.int8.uint32,binary.right_shift.int8.int32,binary.right_shift.int8.int64,binary.right_shift.uint16.uint32,binary.right_shift.uint16.int32,binary.right_shift.uint16.uint64,binary.right_shift.uint16.int64,binary.right_shift.int16.uint32,binary.right_shift.int16.int32,binary.right_shift.int16.int64,binary.edges.right_shift.uint8,binary.edges.right_shift.int8,binary.edges.right_shift.uint16,binary.edges.right_shift.int16,binary.edges.right_shift.uint32,binary.edges.right_shift.int32,binary.edges.right_shift.uint64,binary.edges.right_shift.int64
 mlx_round	stock comparison	mlx_round
 mlx_rsqrt	stock comparison	mlx_rsqrt
+mlx_save_safetensors	stock comparison, ABI smoke	-
 mlx_scatter_add_axis	stock comparison	mlx_scatter_add_axis
 mlx_segmented_mm	stock comparison, Metal checks	mlx_segmented_mm
 mlx_set_cache_limit	stock comparison, Metal checks	runtime.limits

@@ -684,3 +684,30 @@ test "fsopen: readOptional and statOptional return null only on NotFound and ref
         try std.testing.expectError(fsopen.Error.AccessDenied, fsopen.statOptional(a, anchor.fd, "locked_dir/any", .{ .source = .project, .max_bytes = 0 }, .file));
     }
 }
+
+test "fsopen: replaceFileChunks writes multiple chunks, skips empty chunks, and atomically replaces" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "chunks");
+    const dir_path = try std.fmt.allocPrint(a, "{s}/chunks", .{root});
+    defer a.free(dir_path);
+    var dir = try fsopen.openDir(a, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+
+    const chunks_v1 = [_][]const u8{ "hello ", "", "world", "", "!" };
+    try fsopen.replaceFileChunks(a, dir.fd, "out.bin", &chunks_v1, .{ .source = .project, .max_bytes = 0 });
+    const got1 = try fsopen.readAlloc(a, dir.fd, "out.bin", .{ .source = .project, .max_bytes = 1024 });
+    defer a.free(got1);
+    try std.testing.expectEqualStrings("hello world!", got1);
+
+    const chunks_v2 = [_][]const u8{ "", "v2" };
+    try fsopen.replaceFileChunks(a, dir.fd, "out.bin", &chunks_v2, .{ .source = .project, .max_bytes = 0 });
+    const got2 = try fsopen.readAlloc(a, dir.fd, "out.bin", .{ .source = .project, .max_bytes = 1024 });
+    defer a.free(got2);
+    try std.testing.expectEqualStrings("v2", got2);
+}
