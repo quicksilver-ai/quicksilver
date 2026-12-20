@@ -427,40 +427,6 @@ fn pluginIdentity(c_vt_opt: ?*const QsBackendVTable) struct {
     return .{ .name = name, .version = version, .struct_size = c_vt.struct_size };
 }
 
-/// Single owner of which backend kinds are refused from dynamic plugin loading and why.
-/// Metal backend plugins are accepted under the versioned ABI-2 vtable (PG-V3).
-pub fn isRefusedPluginKind(_: BackendKind) bool {
-    return false;
-}
-
-pub const REFUSED_PLUGIN_REASON =
-    "backend plugin kind is refused by host policy; remove the plugin to use the built-in backend";
-
-fn formatRefusedPluginDiag(
-    out: *[MAX_DISCOVERY_DIAG_BYTES]u8,
-    kind: BackendKind,
-    stage: []const u8,
-    id_opt: ?struct { name: []const u8, version: []const u8 },
-    path: []const u8,
-) []const u8 {
-    var pbuf: [320]u8 = undefined;
-    const prefix = if (id_opt) |id|
-        std.fmt.bufPrint(
-            &pbuf,
-            "{s} backend plugin refused {s} (PluginRefused, plugin={s} version={s} host_abi={d}; {s}): ",
-            .{ @tagName(kind), stage, id.name, id.version, QS_BACKEND_ABI_VERSION, REFUSED_PLUGIN_REASON },
-        ) catch "backend plugin refused (PluginRefused): "
-    else
-        std.fmt.bufPrint(
-            &pbuf,
-            "{s} backend plugin refused {s} (PluginRefused, host_abi={d}; {s}): ",
-            .{ @tagName(kind), stage, QS_BACKEND_ABI_VERSION, REFUSED_PLUGIN_REASON },
-        ) catch "backend plugin refused (PluginRefused): ";
-    const p_len = @min(prefix.len, MAX_DISCOVERY_DIAG_BYTES - 1);
-    @memcpy(out[0..p_len], prefix[0..p_len]);
-    return appendTruncatedPath(out, p_len, path);
-}
-
 /// Copy a failure diagnostic into a threadlocal buffer so callers can keep the slice
 /// after releasing `g_mu` without racing a concurrent failure write.
 fn copyDiagToThreadlocal(f: *const LoadFailure) []const u8 {
@@ -1182,17 +1148,6 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         .max_bytes = std.math.maxInt(usize),
     }) catch return Error.PluginLoadFailed;
 
-    // Refuse plugins whose filename identifies a refused backend kind BEFORE `dlopen` so
-    // their image constructors and `qs_backend_plugin_init` never execute.
-    if (inferBackendKindFromPath(path_z)) |inferred| {
-        if (isRefusedPluginKind(inferred)) {
-            const diag = formatRefusedPluginDiag(&tl_last_load_diag_buf, inferred, "before dlopen", null, path_z);
-            tl_last_load_diag_len = diag.len;
-            tl_last_load_kind = inferred;
-            return Error.PluginRefused;
-        }
-    }
-
     const handle = std.c.dlopen(path_z.ptr, if (comptime builtin.os.tag == .linux) .{ .LAZY = true } else .{ .LAZY = true, .LOCAL = true }) orelse {
         return Error.PluginLoadFailed;
     };
@@ -1208,9 +1163,6 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     const host_size: u32 = @sizeOf(QsBackendVTable);
     const inferred_kind = inferBackendKindFromPath(path_z);
 
-    // Check refused kind BEFORE init_rc, abi_ver, and struct_size checks so any library
-    // reporting a refused kind returns `PluginRefused` (not `PluginAbiMismatch`) as soon as
-    // the vtable pointer is non-null and `struct_size` covers the header's `kind` field.
     // Never `dlclose` after `qs_backend_plugin_init` has run (process-lifetime residency invariant).
     const kind_header_min_size: u32 = @offsetOf(QsBackendVTable, "kind") + @sizeOf(u8);
     const reported_kind: ?BackendKind = if (c_vt_opt) |c_vt|
@@ -1218,20 +1170,6 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     else
         null;
     const diag_kind = reported_kind orelse inferred_kind;
-    if (reported_kind) |rk| {
-        if (isRefusedPluginKind(rk)) {
-            const diag = formatRefusedPluginDiag(
-                &tl_last_load_diag_buf,
-                rk,
-                "after init",
-                .{ .name = id.name, .version = id.version },
-                path_z,
-            );
-            tl_last_load_diag_len = diag.len;
-            tl_last_load_kind = rk;
-            return Error.PluginRefused;
-        }
-    }
 
     if (init_rc != 0) {
         var pbuf: [320]u8 = undefined;

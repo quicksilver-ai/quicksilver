@@ -155,6 +155,13 @@ jobs:
             ${{ runner.temp }}/gpu-test-summary.txt
             ${{ runner.temp }}/gpu-test.log
 
+      - name: Build and run Metal plugin E2E test (`metal-plugin-gpu-test`, PG-V3 T8)
+        run: |
+          zig build metal-plugin-gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
+          plugin_dir=$(mktemp -d "$RUNNER_TEMP/metal-plugin.XXXXXX")
+          cp zig-out/lib/libquickmetal.dylib "$plugin_dir/libquickmetal.dylib"
+          QUICKSILVER_BACKEND_PATH="$plugin_dir" ./zig-out/bin/metal-plugin-e2e-test
+
   fsopen-linux:
     name: fsopen Linux tests
     timeout-minutes: 20

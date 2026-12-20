@@ -561,7 +561,7 @@ test "ext_cabi (#428): qs_backend_load long path keeps non-empty diagnostic with
     try std.testing.expect(std.mem.endsWith(u8, disc_msg, lib_name));
 }
 
-test "ext_cabi: qs_backend_load refuses Metal plugin with path and refusal detail in qs_ext_last_error" {
+test "ext_cabi: qs_backend_load fails closed on invalid Metal plugin file with path and PluginLoadFailed in qs_ext_last_error" {
     const reg = qs.BackendRegistry;
     reg.clearDiscoveryFailuresForTest();
     defer reg.clearDiscoveryFailuresForTest();
@@ -573,7 +573,7 @@ test "ext_cabi: qs_backend_load refuses Metal plugin with path and refusal detai
     const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
     const lib_name = try std.fmt.allocPrint(a, "libquickmetal{s}", .{suffix});
     defer a.free(lib_name);
-    // Write a real regular file so fsopen.checkLoadable passes and the filename refusal path runs.
+    // Write a non-dylib regular file so fsopen.checkLoadable passes and dlopen fails closed with PluginLoadFailed.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = lib_name, .data = "not a real dylib" });
 
     const path_z = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, lib_name }, 0);

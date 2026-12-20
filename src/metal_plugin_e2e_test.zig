@@ -45,6 +45,54 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     pool.clearCache();
 
     // 4. Compile & execute a real MSL kernel through the plugin on a concurrent compute encoder.
+    try std.testing.expect(ctx.dev.vt.cmdBeginComputeConcurrent != null);
+    try std.testing.expect(ctx.dev.vt.encReplayBatch != null);
+    try std.testing.expect(ctx.dev.vt.encSetBuffers != null);
+
+    // Install a zero-production-overhead counting trampoline over the loaded plugin VTable
+    // to prove `cmdBeginComputeConcurrent` and `encReplayBatch` actually execute (no fallback).
+    const PluginProbe = struct {
+        var orig_vt: *const hal.VTable = undefined;
+        var counted_vt: hal.VTable = undefined;
+        var concurrent_calls: usize = 0;
+        var batch_replay_calls: usize = 0;
+
+        fn cmdBeginComputeConcurrent(cmd: *anyopaque) qs.Error!*anyopaque {
+            concurrent_calls += 1;
+            return orig_vt.cmdBeginComputeConcurrent.?(cmd);
+        }
+
+        fn encReplayBatch(
+            enc: *anyopaque,
+            cmds: [*]const hal.ReplayCmd,
+            n_cmds: u32,
+            binds: [*]const hal.ReplayBind,
+            n_binds: u32,
+            bytes_pool: ?[*]const u8,
+            bytes_pool_len: usize,
+            patches: ?[*]const hal.ReplayPatchTensor,
+            n_patches: u32,
+            barrier_mode: u8,
+        ) qs.Error!void {
+            batch_replay_calls += 1;
+            return orig_vt.encReplayBatch.?(enc, cmds, n_cmds, binds, n_binds, bytes_pool, bytes_pool_len, patches, n_patches, barrier_mode);
+        }
+    };
+    PluginProbe.orig_vt = ctx.dev.vt;
+    PluginProbe.concurrent_calls = 0;
+    PluginProbe.batch_replay_calls = 0;
+    PluginProbe.counted_vt = ctx.dev.vt.*;
+    PluginProbe.counted_vt.cmdBeginComputeConcurrent = &PluginProbe.cmdBeginComputeConcurrent;
+    PluginProbe.counted_vt.encReplayBatch = &PluginProbe.encReplayBatch;
+    const saved_dev_vt = ctx.dev.vt;
+    const saved_queue_vt = ctx.queue.vt;
+    ctx.dev.vt = &PluginProbe.counted_vt;
+    ctx.queue.vt = &PluginProbe.counted_vt;
+    defer {
+        ctx.dev.vt = saved_dev_vt;
+        ctx.queue.vt = saved_queue_vt;
+    }
+
     const msl =
         \\#include <metal_stdlib>
         \\using namespace metal;
@@ -78,6 +126,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         enc.end();
         _ = try cb.commitAndWait();
     }
+    try std.testing.expectEqual(@as(usize, 1), PluginProbe.concurrent_calls);
     for (0..64) |i| {
         try std.testing.expectEqual(@as(u32, 0x1000 + @as(u32, @intCast(i))), out_u32[i]);
     }
@@ -87,7 +136,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     var graph = qs.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
     {
-        var rec_enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        var rec_enc: qs.Encoder = .{ .vt = &PluginProbe.counted_vt, .raw = null };
         rec_enc.attachRecorder(&graph);
         try rec_enc.bindPipeline(test_ticket, pso);
         try rec_enc.setBuffer(out_buf.raw, 0, 0);
@@ -98,8 +147,6 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     try std.testing.expectEqual(@as(usize, 1), graph.cmdCount());
     try graph.bakeReplayBatch();
     try std.testing.expect(graph.baked_valid);
-    try std.testing.expect(ctx.dev.vt.encReplayBatch != null);
-    try std.testing.expect(ctx.dev.vt.encSetBuffers != null);
 
     {
         var cb = try ctx.beginCommandBuffer(false);
@@ -110,6 +157,8 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         enc.end();
         _ = try cb.commitAndWait();
     }
+    try std.testing.expectEqual(@as(usize, 2), PluginProbe.concurrent_calls);
+    try std.testing.expectEqual(@as(usize, 1), PluginProbe.batch_replay_calls);
     for (0..64) |i| {
         try std.testing.expectEqual(@as(u32, 0x2000 + @as(u32, @intCast(i))), out_u32[i]);
     }
