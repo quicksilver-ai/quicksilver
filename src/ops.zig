@@ -288,6 +288,11 @@ fn getGroupOpsMatmulFastPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]c
     return cache.getOrCompileBundle(dev, bundle);
 }
 
+pub fn getGroupOpsMatmulFastPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    if (comptime !@import("builtin").is_test) @compileError("getGroupOpsMatmulFastPsoForTest is test-only");
+    return getGroupOpsMatmulFastPso(dev, cache, fn_name_z);
+}
+
 fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
@@ -304,6 +309,11 @@ fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Erro
         .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
+}
+
+pub fn getNaxOpPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    if (comptime !@import("builtin").is_test) @compileError("getNaxOpPsoForTest is test-only");
+    return getNaxOpPso(dev, cache, fn_name_z);
 }
 
 const ceilDiv = types.ceilDiv;

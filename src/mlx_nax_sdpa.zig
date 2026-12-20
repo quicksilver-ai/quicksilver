@@ -3,7 +3,8 @@
 //!
 //! Ported from Apple MLX `scaled_dot_product_attention.cpp` + `steel_attention_nax.h` +
 //! `sdpa_vector.h` (`sdpa_split_reduce`), MIT License.
-//! All pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`).
+//! Pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) under `MathOrder.mlx`
+//! and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`.
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -81,6 +82,11 @@ fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pip
         .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
+}
+
+pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    if (comptime !@import("builtin").is_test) @compileError("getPsoForTest is test-only");
+    return getPso(dev, cache, fn_name_z);
 }
 
 /// Matches upstream `scaled_dot_product_attention.cpp:1024,1041-1043`:

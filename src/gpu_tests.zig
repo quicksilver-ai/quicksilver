@@ -12066,6 +12066,87 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     try std.testing.expectEqual(expected_checks, checks_run);
 }
 
+test "gpu: metal_units production getters hit precompiled metallibs under default and mlx math orders (A1)" {
+    const precompiled_metallibs = @import("precompiled_metallibs");
+    if (!precompiled_metallibs.precompile_enabled) return error.SkipZigTest;
+
+    const kg_ops = @import("quickgroup_ops");
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const prev_order = qs.types.getMathOrder();
+    defer qs.types.setMathOrder(prev_order);
+
+    const mc = qs.backend.metal.c;
+    const misses_before = mc.qs_library_precompiled_miss_count();
+    const has_nax = try checkOptionalNaxSection(ctx.dev.info, "metal_units A1 production getters NAX");
+
+    inline for ([_]struct { order: qs.types.MathOrder, mode: qs.types.MathMode }{
+        .{ .order = .fast_lossless, .mode = .fast },
+        .{ .order = .mlx, .mode = .precise },
+    }) |tc| {
+        qs.types.setMathOrder(tc.order);
+
+        const p_mm = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt");
+        try std.testing.expectEqual(tc.mode, p_mm.math_mode);
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            ctx.dev.raw,
+            kg_ops.MATMUL_MSL.ptr,
+            kg_ops.MATMUL_MSL.len,
+            @intFromEnum(tc.mode),
+        ));
+
+        if (has_nax) {
+            const p_nax = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax");
+            try std.testing.expectEqual(tc.mode, p_nax.math_mode);
+            try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+                ctx.dev.raw,
+                qs.ops.NAX_OPS_MSL.ptr,
+                qs.ops.NAX_OPS_MSL.len,
+                @intFromEnum(tc.mode),
+            ));
+
+            const p_thin = try qs.mlx_nax_gemm.getThinPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_gemm_thin_nax_nt_sn1_bf16");
+            try std.testing.expectEqual(tc.mode, p_thin.math_mode);
+            try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+                ctx.dev.raw,
+                qs.mlx_nax_gemm.THIN_SOURCE.ptr,
+                qs.mlx_nax_gemm.THIN_SOURCE.len,
+                @intFromEnum(tc.mode),
+            ));
+
+            const p_qmm = try qs.mlx_nax_qmm.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_fast_bf16");
+            try std.testing.expectEqual(tc.mode, p_qmm.math_mode);
+            try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+                ctx.dev.raw,
+                qs.mlx_nax_qmm.SOURCE.ptr,
+                qs.mlx_nax_qmm.SOURCE.len,
+                @intFromEnum(tc.mode),
+            ));
+
+            const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax");
+            try std.testing.expectEqual(tc.mode, p_qmm_ops.math_mode);
+            try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+                ctx.dev.raw,
+                qs.ops.NAX_OPS_MSL.ptr,
+                qs.ops.NAX_OPS_MSL.len,
+                @intFromEnum(tc.mode),
+            ));
+
+            const p_sdpa = try qs.mlx_nax_sdpa.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_attn_split_nax_bf16_d256");
+            try std.testing.expectEqual(tc.mode, p_sdpa.math_mode);
+            try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+                ctx.dev.raw,
+                qs.mlx_nax_sdpa.SOURCE.ptr,
+                qs.mlx_nax_sdpa.SOURCE.len,
+                @intFromEnum(tc.mode),
+            ));
+        }
+    }
+
+    try std.testing.expectEqual(misses_before, mc.qs_library_precompiled_miss_count());
+}
+
 const GatherCase = struct {
     name: []const u8,
     a_shape: []const c_int,
