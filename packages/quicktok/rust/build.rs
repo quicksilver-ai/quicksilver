@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Build script deriving `QT_TOKENIZERS_VERSION` and verifying the resolved `onig`
-//! regex backend directly from `Cargo.lock` so `qt_info()` always reports the actual
-//! built crate rather than a hand-written constant.
+//! Build script deriving `QT_TOKENIZERS_VERSION`, `QT_MINIJINJA_VERSION`, and verifying the
+//! resolved `onig` regex backend directly from `Cargo.lock`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -16,6 +15,7 @@ fn main() {
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", lock_path.display()));
 
     let mut tok_version: Option<String> = None;
+    let mut mj_version: Option<String> = None;
     let mut tok_has_onig_dep = false;
     let mut onig_present = false;
 
@@ -44,11 +44,13 @@ fn main() {
 
         match name {
             Some("tokenizers") => {
-                if tok_version.is_some() {
-                    panic!("Cargo.lock contains multiple `tokenizers` packages; expected exactly one");
-                }
+                assert!(tok_version.is_none(), "multiple `tokenizers` entries in Cargo.lock");
                 tok_version = version.map(str::to_string);
                 tok_has_onig_dep = has_onig;
+            }
+            Some("minijinja") => {
+                assert!(mj_version.is_none(), "multiple `minijinja` entries in Cargo.lock");
+                mj_version = version.map(str::to_string);
             }
             Some("onig") => {
                 onig_present = true;
@@ -57,12 +59,14 @@ fn main() {
         }
     }
 
-    let ver = tok_version.expect("Cargo.lock is missing the `tokenizers` package");
+    let tok_ver = tok_version.expect("Cargo.lock is missing the `tokenizers` package");
+    let mj_ver = mj_version.expect("Cargo.lock is missing the `minijinja` package");
     assert!(
         tok_has_onig_dep && onig_present,
         "Cargo.lock `tokenizers` package must depend on `onig` regex backend"
     );
 
-    println!("cargo:rustc-env=QT_TOKENIZERS_VERSION={ver}");
+    println!("cargo:rustc-env=QT_TOKENIZERS_VERSION={tok_ver}");
+    println!("cargo:rustc-env=QT_MINIJINJA_VERSION={mj_ver}");
     println!("cargo:rustc-env=QT_REGEX_BACKEND=onig");
 }

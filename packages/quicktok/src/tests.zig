@@ -13,14 +13,19 @@ const FakeConfig = struct {
     info_abi_ver: u32 = qt.ABI_REV,
     info_status: qt.Status = .ok,
     tok_ver: ?[*:0]const u8 = "0.22.1",
+    mj_ver: ?[*:0]const u8 = "2.24.0",
     regex_backend: ?[*:0]const u8 = "onig",
     open_status: qt.Status = .ok,
     encode_status: qt.Status = .ok,
+    normalize_status: qt.Status = .ok,
+    tpl_open_status: qt.Status = .ok,
+    tpl_render_status: qt.Status = .ok,
     last_err: []const u8 = "",
 };
 
 var g_fake_cfg: FakeConfig = .{};
 var g_fake_tok_sentinel: u8 = 0;
+var g_fake_tpl_sentinel: u8 = 0;
 
 fn fakeAbiVersion() callconv(.c) u32 {
     return g_fake_cfg.abi_fn_ver;
@@ -30,6 +35,7 @@ fn fakeInfo(out: *qt.Info) callconv(.c) qt.Status {
     out.abi_version = g_fake_cfg.info_abi_ver;
     out.tokenizers_version = g_fake_cfg.tok_ver;
     out.regex_backend = g_fake_cfg.regex_backend;
+    out.minijinja_version = g_fake_cfg.mj_ver;
     return g_fake_cfg.info_status;
 }
 
@@ -113,6 +119,55 @@ fn fakeStreamStep(_: *qt.RawDecodeStream, _: u32, out_ptr: *?[*]const u8, out_le
 
 fn fakeStreamFree(_: ?*qt.RawDecodeStream) callconv(.c) void {}
 
+fn fakeNormalize(
+    _: ?[*]const u8,
+    _: usize,
+    out_bytes: *?[*]u8,
+    out_len: *usize,
+) callconv(.c) qt.Status {
+    out_bytes.* = null;
+    out_len.* = 0;
+    return g_fake_cfg.normalize_status;
+}
+
+fn fakeTplIsAllowlisted(_: ?[*]const u8, _: usize, out_hex: ?[*]u8) callconv(.c) bool {
+    if (out_hex) |p| {
+        @memset(p[0..64], '0');
+    }
+    return false;
+}
+
+fn fakeTplOpen(
+    _: ?[*]const u8,
+    _: usize,
+    _: ?[*]const u8,
+    _: usize,
+    out_handle: *?*qt.RawTemplate,
+) callconv(.c) qt.Status {
+    if (g_fake_cfg.tpl_open_status != .ok) {
+        out_handle.* = null;
+        return g_fake_cfg.tpl_open_status;
+    }
+    out_handle.* = @ptrCast(&g_fake_tpl_sentinel);
+    return .ok;
+}
+
+fn fakeTplRender(
+    _: *const qt.RawTemplate,
+    _: ?[*]const u8,
+    _: usize,
+    _: i64,
+    _: bool,
+    out_bytes: *?[*]u8,
+    out_len: *usize,
+) callconv(.c) qt.Status {
+    out_bytes.* = null;
+    out_len.* = 0;
+    return g_fake_cfg.tpl_render_status;
+}
+
+fn fakeTplFree(_: ?*qt.RawTemplate) callconv(.c) void {}
+
 const fake_vtable: qt.VTable = .{
     .abi_version = fakeAbiVersion,
     .info = fakeInfo,
@@ -128,9 +183,14 @@ const fake_vtable: qt.VTable = .{
     .decode_stream_new = fakeStreamNew,
     .decode_stream_step = fakeStreamStep,
     .decode_stream_free = fakeStreamFree,
+    .normalize_chat_request = fakeNormalize,
+    .tpl_is_allowlisted = fakeTplIsAllowlisted,
+    .tpl_open = fakeTplOpen,
+    .tpl_render = fakeTplRender,
+    .tpl_free = fakeTplFree,
 };
 
-test "quicktok: Library.openFromVTable enforces ABI revision, pinned crate version, onig backend, and status mapping" {
+test "quicktok: Library.openFromVTable enforces ABI v2, pinned tokenizers & minijinja versions, onig backend, and status mapping" {
     const gpa = testing.allocator;
 
     // 1. Valid vtable succeeds.
@@ -138,17 +198,22 @@ test "quicktok: Library.openFromVTable enforces ABI revision, pinned crate versi
     var lib = try qt.Library.openFromVTable(fake_vtable);
     defer lib.close();
     try testing.expectEqualStrings(qt.PINNED_TOKENIZERS_CRATE, lib.tokenizers_version);
+    try testing.expectEqualStrings(qt.PINNED_MINIJINJA_CRATE, lib.minijinja_version);
     try testing.expectEqualStrings(qt.PINNED_REGEX_BACKEND, lib.regex_backend);
 
     // 2. ABI version mismatch (function & struct).
     g_fake_cfg = .{ .abi_fn_ver = 99 };
     try testing.expectError(error.AbiVersionMismatch, qt.Library.openFromVTable(fake_vtable));
-    g_fake_cfg = .{ .info_abi_ver = 2 };
+    g_fake_cfg = .{ .info_abi_ver = 1 };
     try testing.expectError(error.AbiVersionMismatch, qt.Library.openFromVTable(fake_vtable));
 
-    // 3. Crate version mismatch refused.
+    // 3. Crate version mismatches refused (both tokenizers and minijinja).
     g_fake_cfg = .{ .tok_ver = "0.21.0" };
     try testing.expectError(error.VersionMismatch, qt.Library.openFromVTable(fake_vtable));
+    g_fake_cfg = .{ .mj_ver = "2.23.0" };
+    try testing.expectError(error.VersionMismatch, qt.Library.openFromVTable(fake_vtable));
+    g_fake_cfg = .{ .mj_ver = null };
+    try testing.expectError(error.InvalidInfo, qt.Library.openFromVTable(fake_vtable));
 
     // 4. Non-onig regex backend (`fancy-regex`) refused.
     g_fake_cfg = .{ .regex_backend = "fancy-regex" };
@@ -168,7 +233,7 @@ test "quicktok: Library.openFromVTable enforces ABI revision, pinned crate versi
     defer gpa.free(empty_diag);
     try testing.expectEqualStrings("empty json", empty_diag);
 
-    // 8. Error mapping + lastErrorAlloc through valid fake vtable.
+    // 8. Tokenizer status mapping + lastErrorAlloc through valid fake vtable.
     g_fake_cfg = .{ .encode_status = .invalid_utf8, .last_err = "invalid utf8 test" };
     var tok = try qt.Tokenizer.openJsonBytes(&lib, "{}");
     defer tok.deinit();
@@ -188,4 +253,24 @@ test "quicktok: Library.openFromVTable enforces ABI revision, pinned crate versi
     }));
 
     try testing.expect((try tok.idToTokenAlloc(gpa, 123)) == null);
+
+    // 9. Normalizer & Template status mappings (D4/D10).
+    g_fake_cfg = .{ .normalize_status = .unsupported_feature };
+    try testing.expectError(error.UnsupportedFeature, lib.normalizeChatRequestAlloc(gpa, "{}"));
+    g_fake_cfg.normalize_status = .unsupported_content_part;
+    try testing.expectError(error.UnsupportedContentPart, lib.normalizeChatRequestAlloc(gpa, "{}"));
+
+    var hex: [64]u8 = undefined;
+    try testing.expect(!lib.isTemplateAllowlisted("hello", &hex));
+    try testing.expectEqual(@as(u8, '0'), hex[0]);
+
+    g_fake_cfg = .{ .tpl_open_status = .template_not_allowlisted };
+    try testing.expectError(error.TemplateNotAllowlisted, qt.Template.open(&lib, "x", null));
+    g_fake_cfg.tpl_open_status = .template_unsupported;
+    try testing.expectError(error.TemplateUnsupported, qt.Template.open(&lib, "x", null));
+
+    g_fake_cfg = .{ .tpl_open_status = .ok, .tpl_render_status = .template_error };
+    var tpl = try qt.Template.open(&lib, "x", null);
+    defer tpl.deinit();
+    try testing.expectError(error.TemplateError, tpl.renderAlloc(gpa, "{}", null));
 }
