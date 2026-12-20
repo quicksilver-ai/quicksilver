@@ -19,7 +19,7 @@ const CoreModulesOpts = struct {
     test_probes: bool = false,
     precompile: bool = false,
     /// When true, registers public named modules (`quicksilver`, `op_contract`, `qsenv`,
-    /// `quickformats`, `quickgroup_llm`, `quickgroup_ops`, `metal_units`) via `b.addModule` for R0 and dependency consumers.
+    /// `quickformats`, `quickgroup_elem`, `quickgroup_llm`, `quickgroup_ops`, `metal_units`) via `b.addModule` for R0 and dependency consumers.
     export_modules: bool = false,
 };
 
@@ -37,6 +37,7 @@ const CoreModules = struct {
     quickgroup_common_header: *std.Build.Module,
     quickgroup_common_smoke_msl: *std.Build.Module,
     quickgroup_formats_msl: *std.Build.Module,
+    quickgroup_elem: *std.Build.Module,
     quickgroup_llm: *std.Build.Module,
     quickgroup_ops: *std.Build.Module,
     metal_units: *std.Build.Module,
@@ -192,6 +193,16 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
     });
 
+    const kg_elem_create: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("packages/groups/elem/root.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    };
+    const kg_elem_mod = if (opts.export_modules)
+        b.addModule("quickgroup_elem", kg_elem_create)
+    else
+        b.createModule(kg_elem_create);
+
     const kg_llm_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("packages/groups/llm/root.zig"),
         .target = opts.target,
@@ -309,6 +320,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "op_contract", .module = op_contract_mod },
             .{ .name = "devmatch", .module = devmatch_mod },
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "metal_units", .module = metal_units_mod },
@@ -351,6 +363,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_common_header = kg_common_hdr_mod,
         .quickgroup_common_smoke_msl = kg_common_smoke_msl_mod,
         .quickgroup_formats_msl = kg_formats_msl_mod,
+        .quickgroup_elem = kg_elem_mod,
         .quickgroup_llm = kg_llm_mod,
         .quickgroup_ops = kg_ops_mod,
         .metal_units = metal_units_mod,
@@ -391,6 +404,7 @@ fn createTestRootModule(
             .{ .name = "op_contract", .module = core.op_contract },
             .{ .name = "devmatch", .module = core.devmatch },
             .{ .name = "quickgroup_common_header", .module = core.quickgroup_common_header },
+            .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
             .{ .name = "quickgroup_llm", .module = core.quickgroup_llm },
             .{ .name = "quickgroup_ops", .module = core.quickgroup_ops },
             .{ .name = "metal_units", .module = core.metal_units },

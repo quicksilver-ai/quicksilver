@@ -167,7 +167,7 @@ kernel void qs_strided_slice_copy_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Generic 2-Input Concat Along Axis (`qs_concat2_bf16`, `qs_concat2_f32`)
+// 6. Generic 2-Input Concat Along Axis (`qs_concat2_{u8,u16,u32,vec16}`)
 //    Logical shape: A = [outer, a_dim, inner], B = [outer, b_dim, inner]
 //    Output:        O = [outer, a_dim + b_dim, inner]
 // ---------------------------------------------------------------------------
@@ -177,46 +177,6 @@ struct QsConcatParams {
     uint b_dim;
     uint inner;
 };
-
-kernel void qs_concat2_bf16(
-    const device bfloat16_t* a [[buffer(0)]],
-    const device bfloat16_t* b [[buffer(1)]],
-    device bfloat16_t* out     [[buffer(2)]],
-    constant QsConcatParams& p [[buffer(3)]],
-    uint tid                   [[thread_position_in_grid]]) {
-    const uint out_dim = p.a_dim + p.b_dim;
-    const uint total = p.outer * out_dim * p.inner;
-    if (tid >= total) return;
-    const uint in_idx = tid % p.inner;
-    const uint rem = tid / p.inner;
-    const uint d = rem % out_dim;
-    const uint o = rem / out_dim;
-    if (d < p.a_dim) {
-        out[tid] = a[(size_t(o) * size_t(p.a_dim) + size_t(d)) * size_t(p.inner) + size_t(in_idx)];
-    } else {
-        out[tid] = b[(size_t(o) * size_t(p.b_dim) + size_t(d - p.a_dim)) * size_t(p.inner) + size_t(in_idx)];
-    }
-}
-
-kernel void qs_concat2_f32(
-    const device float* a      [[buffer(0)]],
-    const device float* b      [[buffer(1)]],
-    device float* out          [[buffer(2)]],
-    constant QsConcatParams& p [[buffer(3)]],
-    uint tid                   [[thread_position_in_grid]]) {
-    const uint out_dim = p.a_dim + p.b_dim;
-    const uint total = p.outer * out_dim * p.inner;
-    if (tid >= total) return;
-    const uint in_idx = tid % p.inner;
-    const uint rem = tid / p.inner;
-    const uint d = rem % out_dim;
-    const uint o = rem / out_dim;
-    if (d < p.a_dim) {
-        out[tid] = a[(size_t(o) * size_t(p.a_dim) + size_t(d)) * size_t(p.inner) + size_t(in_idx)];
-    } else {
-        out[tid] = b[(size_t(o) * size_t(p.b_dim) + size_t(d - p.a_dim)) * size_t(p.inner) + size_t(in_idx)];
-    }
-}
 
 kernel void qs_concat2_u8(
     const device uchar* a      [[buffer(0)]],
@@ -393,66 +353,12 @@ kernel void qs_cast_f32_to_bf16(
     dst[tid] = bfloat16_t(src[tid]);
 }
 
-struct QsTileParams {
-    uint outer;
-    uint inner;
-    uint reps;
-    uint _pad;
-};
-
-kernel void qs_tile_bf16(
-    const device bfloat16_t* src [[buffer(0)]],
-    device bfloat16_t* dst       [[buffer(1)]],
-    constant QsTileParams& p     [[buffer(2)]],
-    uint tid                     [[thread_position_in_grid]]) {
-    const uint total = p.outer * p.reps * p.inner;
-    if (tid >= total) return;
-    const uint in_idx = tid % p.inner;
-    const uint rem = tid / p.inner;
-    const uint o = rem / p.reps;
-    dst[tid] = src[size_t(o) * size_t(p.inner) + size_t(in_idx)];
-}
-
 struct QsStridedCopyParams {
     uint total;
     uint ndim;
     int shape[8];
     int64_t strides[8];
 };
-
-kernel void qs_copy_strided_bf16(
-    const device bfloat16_t* src       [[buffer(0)]],
-    device bfloat16_t* dst             [[buffer(1)]],
-    constant QsStridedCopyParams& p    [[buffer(2)]],
-    uint tid                           [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    uint rem = tid;
-    int64_t off = 0;
-    for (int d = int(p.ndim) - 1; d >= 0; --d) {
-        const uint dim = uint(p.shape[d]);
-        const uint idx = rem % dim;
-        rem /= dim;
-        off += int64_t(idx) * p.strides[d];
-    }
-    dst[tid] = src[off];
-}
-
-kernel void qs_copy_strided_f32(
-    const device float* src            [[buffer(0)]],
-    device float* dst                  [[buffer(1)]],
-    constant QsStridedCopyParams& p    [[buffer(2)]],
-    uint tid                           [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    uint rem = tid;
-    int64_t off = 0;
-    for (int d = int(p.ndim) - 1; d >= 0; --d) {
-        const uint dim = uint(p.shape[d]);
-        const uint idx = rem % dim;
-        rem /= dim;
-        off += int64_t(idx) * p.strides[d];
-    }
-    dst[tid] = src[off];
-}
 
 kernel void qs_copy_strided_u16(
     const device ushort* src           [[buffer(0)]],

@@ -928,6 +928,78 @@ fn isForbiddenPlainStart(s: []const u8) bool {
     };
 }
 
+fn isPlainCommentAt(s: []const u8, idx: usize) bool {
+    return s[idx] == '#' and (idx == 0 or s[idx - 1] == ' ');
+}
+
+const PlainStop = enum {
+    /// Stop only at a plain ` #` comment or end of slice (plain scalar values, block map keys).
+    comment_only,
+    /// Stop at a block mapping separator (`:` followed by EOL, `' '`, or `'\t'`) or a plain ` #` comment.
+    block_mapping_colon,
+    /// Stop at flow value delimiters (`,`, `]`, `}`, `\n`, `\r`) or a plain ` #` comment.
+    flow_value,
+    /// Stop at flow key delimiters (`:`, `,`, `]`, `}`, `\n`, `\r`) or a plain ` #` comment.
+    flow_key,
+};
+
+const PlainScan = struct {
+    /// Prefix of `raw` before the stop delimiter or plain ` #` comment (not right-trimmed).
+    prefix: []const u8,
+    /// Byte index in `raw` where scanning stopped.
+    end_pos: usize,
+    /// True iff scanning stopped at a plain ` #` (or leading `#`) comment boundary.
+    hit_comment: bool,
+};
+
+/// Single owner of the plain-scalar comment boundary (` #` or leading `#`) and
+/// no-tab-outside-quotes scanning rule, shared by block mapping-colon search,
+/// block map keys, plain scalar values, flow map keys, and flow plain values.
+fn scanPlain(
+    raw: []const u8,
+    mode: PlainStop,
+    line: usize,
+    base_col: usize,
+    diag: ?*Diagnostic,
+) Error!PlainScan {
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        const ch = raw[i];
+        if (ch == '\t') {
+            setDiag(diag, line, base_col + i, null, "tab is forbidden outside quoted scalars");
+            return Error.TabForbidden;
+        }
+        if (isPlainCommentAt(raw, i)) {
+            // Once an unquoted `#` comment starts, the rest of the line is a comment
+            // and cannot contain raw tabs anywhere.
+            if (std.mem.indexOfScalar(u8, raw[i..], '\t')) |toff| {
+                setDiag(diag, line, base_col + i + toff, null, "tab is forbidden outside quoted scalars");
+                return Error.TabForbidden;
+            }
+            return .{ .prefix = raw[0..i], .end_pos = i, .hit_comment = true };
+        }
+        switch (mode) {
+            .comment_only => {},
+            .block_mapping_colon => {
+                if (ch == ':' and (i + 1 == raw.len or raw[i + 1] == ' ' or raw[i + 1] == '\t')) {
+                    return .{ .prefix = raw[0..i], .end_pos = i, .hit_comment = false };
+                }
+            },
+            .flow_value => {
+                if (ch == ',' or ch == ']' or ch == '}' or ch == '\n' or ch == '\r') {
+                    return .{ .prefix = raw[0..i], .end_pos = i, .hit_comment = false };
+                }
+            },
+            .flow_key => {
+                if (ch == ':' or ch == ',' or ch == ']' or ch == '}' or ch == '\n' or ch == '\r') {
+                    return .{ .prefix = raw[0..i], .end_pos = i, .hit_comment = false };
+                }
+            },
+        }
+    }
+    return .{ .prefix = raw, .end_pos = raw.len, .hit_comment = false };
+}
+
 fn validatePlainScalar(s: []const u8, in_flow: bool, line: usize, col: usize, diag: ?*Diagnostic) Error!void {
     if (s.len == 0) {
         setDiag(diag, line, col, null, "empty plain scalar");
@@ -945,6 +1017,10 @@ fn validatePlainScalar(s: []const u8, in_flow: bool, line: usize, col: usize, di
         if (c == '\t') {
             setDiag(diag, line, col + idx, null, "tab is forbidden outside quoted scalars");
             return Error.TabForbidden;
+        }
+        if (isPlainCommentAt(s, idx)) {
+            setDiag(diag, line, col + idx, null, "' #' comment is forbidden inside plain scalar");
+            return Error.InvalidYaml;
         }
         if (c == ':' and idx + 1 < s.len and s[idx + 1] == ' ') {
             setDiag(diag, line, col + idx, null, "': ' is forbidden inside plain scalar");
@@ -996,22 +1072,8 @@ fn validateTrailingLine(rest: []const u8, line: usize, col: usize, diag: ?*Diagn
 /// Strips a trailing ` #` comment from an unquoted plain scalar line and rejects
 /// tabs outside quotes. Quotes do not begin mid-scalar in YAML plain scalars.
 fn stripPlainCommentStrict(raw: []const u8, line: usize, base_col: usize, diag: ?*Diagnostic) Error![]const u8 {
-    var i: usize = 0;
-    while (i < raw.len) : (i += 1) {
-        const ch = raw[i];
-        if (ch == '\t') {
-            setDiag(diag, line, base_col + i, null, "tab is forbidden outside quoted scalars");
-            return Error.TabForbidden;
-        }
-        if (ch == '#' and (i == 0 or raw[i - 1] == ' ')) {
-            if (std.mem.indexOfScalar(u8, raw[i..], '\t')) |toff| {
-                setDiag(diag, line, base_col + i + toff, null, "tab is forbidden outside quoted scalars");
-                return Error.TabForbidden;
-            }
-            return std.mem.trimEnd(u8, raw[0..i], " ");
-        }
-    }
-    return std.mem.trimEnd(u8, raw, " ");
+    const scan = try scanPlain(raw, .comment_only, line, base_col, diag);
+    return std.mem.trimEnd(u8, scan.prefix, " ");
 }
 
 fn leadingSpaces(s: []const u8, line: usize, base_col: usize, diag: ?*Diagnostic) Error!usize {
@@ -1032,8 +1094,8 @@ fn isSeqIndicator(s: []const u8) bool {
     return s.len == 1 or s[1] == ' ';
 }
 
-/// Finds the mapping separator `:` on a single block line (respecting quoted keys
-/// and refusing tabs outside quotes).
+/// Finds the mapping separator `:` on a single block line (respecting quoted keys,
+/// stopping at unquoted ` #` comments, and refusing tabs outside quotes).
 fn findMappingColon(s: []const u8, line: usize, base_col: usize, diag: ?*Diagnostic) Error!?usize {
     if (s.len == 0) return null;
     if (s[0] == '"') {
@@ -1085,21 +1147,15 @@ fn findMappingColon(s: []const u8, line: usize, base_col: usize, diag: ?*Diagnos
     if (s[0] == '[' or s[0] == '{' or s[0] == '?' or s[0] == '|' or s[0] == '>' or s[0] == '&' or s[0] == '*' or s[0] == '!') {
         return null;
     }
-    for (s, 0..) |ch, idx| {
-        if (ch == '\t') {
-            setDiag(diag, line, base_col + idx, null, "tab is forbidden outside quoted scalars");
-            return Error.TabForbidden;
-        }
-        if (ch == ':' and (idx + 1 == s.len or s[idx + 1] == ' ' or s[idx + 1] == '\t')) {
-            if (idx == 0) return null;
-            if (idx + 1 < s.len and s[idx + 1] == '\t') {
-                setDiag(diag, line, base_col + idx + 1, null, "tab is forbidden after ':'");
-                return Error.TabForbidden;
-            }
-            return idx;
-        }
+    const scan = try scanPlain(s, .block_mapping_colon, line, base_col, diag);
+    if (scan.hit_comment or scan.end_pos >= s.len) return null;
+    const idx = scan.end_pos;
+    if (idx == 0) return null;
+    if (idx + 1 < s.len and s[idx + 1] == '\t') {
+        setDiag(diag, line, base_col + idx + 1, null, "tab is forbidden after ':'");
+        return Error.TabForbidden;
     }
-    return null;
+    return idx;
 }
 
 fn parseScalarInline(a: Allocator, raw_in: []const u8, line: usize, col: usize, diag: ?*Diagnostic) Error!Node {
@@ -1145,12 +1201,17 @@ fn parseMapKeyScalar(a: Allocator, key_raw: []const u8, line: usize, col: usize,
         }
         return dec.slice;
     }
-    try validatePlainScalar(trimmed, false, line, col, diag);
-    if (isTypedPlainScalar(trimmed)) {
-        setDiag(diag, line, col, trimmed, "typed plain key must be quoted (N2)");
+    const scan = try scanPlain(trimmed, .comment_only, line, col, diag);
+    if (scan.hit_comment) {
+        setDiag(diag, line, col + scan.end_pos, null, "comment is forbidden inside plain map key");
         return Error.InvalidYaml;
     }
-    return a.dupe(u8, trimmed);
+    try validatePlainScalar(scan.prefix, false, line, col, diag);
+    if (isTypedPlainScalar(scan.prefix)) {
+        setDiag(diag, line, col, scan.prefix, "typed plain key must be quoted (N2)");
+        return Error.InvalidYaml;
+    }
+    return a.dupe(u8, scan.prefix);
 }
 
 // ── Single-line Flow Parser (`[...]` / `{...}`) ──────────────────────────────
@@ -1213,21 +1274,13 @@ const FlowParser = struct {
             return .{ .scalar = .{ .text = dec.slice, .style = .single, .line = self.line, .col = start_col } };
         }
         const start = self.pos;
-        while (self.pos < self.src.len) {
-            const cur = self.src[self.pos];
-            if (cur == ',' or cur == ']' or cur == '}') break;
-            if (cur == '\t') {
-                setDiag(self.diag, self.line, self.col(), null, "tab is forbidden outside quoted scalars");
-                return Error.TabForbidden;
-            }
-            if (cur == '\n' or cur == '\r') {
-                setDiag(self.diag, self.line, self.col(), null, "multi-line flow collection is forbidden");
-                return Error.InvalidYaml;
-            }
-            if (cur == '#' and self.pos > start and self.src[self.pos - 1] == ' ') break;
-            self.pos += 1;
+        const scan = try scanPlain(self.src[start..], .flow_value, self.line, start_col, self.diag);
+        self.pos = start + scan.end_pos;
+        if (self.pos < self.src.len and (self.src[self.pos] == '\n' or self.src[self.pos] == '\r')) {
+            setDiag(self.diag, self.line, self.col(), null, "multi-line flow collection is forbidden");
+            return Error.InvalidYaml;
         }
-        const slice = std.mem.trimEnd(u8, self.src[start..self.pos], " ");
+        const slice = std.mem.trimEnd(u8, scan.prefix, " ");
         try validatePlainScalar(slice, true, self.line, start_col, self.diag);
         return .{ .scalar = .{ .text = try self.allocator.dupe(u8, slice), .style = .plain, .line = self.line, .col = start_col } };
     }
@@ -1312,16 +1365,13 @@ const FlowParser = struct {
             return Error.InvalidYaml;
         }
         const start = self.pos;
-        while (self.pos < self.src.len) {
-            const cur = self.src[self.pos];
-            if (cur == '\t') {
-                setDiag(self.diag, self.line, self.col(), null, "tab is forbidden outside quoted scalars");
-                return Error.TabForbidden;
-            }
-            if (cur == ':' or cur == ',' or cur == '}' or cur == ']' or cur == '\n' or cur == '\r') break;
-            self.pos += 1;
+        const scan = try scanPlain(self.src[start..], .flow_key, self.line, kcol, self.diag);
+        self.pos = start + scan.end_pos;
+        if (self.pos < self.src.len and (self.src[self.pos] == '\n' or self.src[self.pos] == '\r')) {
+            setDiag(self.diag, self.line, self.col(), null, "multi-line flow collection is forbidden");
+            return Error.InvalidYaml;
         }
-        const slice = std.mem.trimEnd(u8, self.src[start..self.pos], " ");
+        const slice = std.mem.trimEnd(u8, scan.prefix, " ");
         try validatePlainScalar(slice, true, self.line, kcol, self.diag);
         if (isTypedPlainScalar(slice)) {
             setDiag(self.diag, self.line, kcol, slice, "typed plain key must be quoted (N2)");

@@ -23,6 +23,7 @@ const builtin = @import("builtin");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const metal_units = @import("metal_units");
+const kg_elem = @import("quickgroup_elem");
 
 pub const ELEM_OPS_MSL = metal_units.get(.qs_elem_ops).source;
 
@@ -4246,7 +4247,7 @@ inline fn ceilDiv(a: u32, b: u32) u32 {
 fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
     const bundle: ext.KernelBundle = .{
         .fn_name_z = fn_name_z,
-        .msl_source = ELEM_OPS_MSL,
+        .msl_source = kg_elem.sourceFor(fn_name_z) orelse ELEM_OPS_MSL,
         .math_mode = .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);

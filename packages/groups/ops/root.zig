@@ -15,8 +15,6 @@ pub const COPY_ENTRIES = [_][:0]const u8{
     "qs_embed_take_f32",
     "qs_take_axis_vec16_bf16",
     "qs_strided_slice_copy_bf16",
-    "qs_concat2_bf16",
-    "qs_concat2_f32",
     "qs_concat2_u16",
     "qs_concat2_u32",
     "qs_concat2_u8",
@@ -35,9 +33,6 @@ pub const COPY_ENTRIES = [_][:0]const u8{
     "qs_cast_f32_to_i32",
     "qs_cast_i32_to_bf16",
     "qs_cast_bf16_to_i32",
-    "qs_tile_bf16",
-    "qs_copy_strided_bf16",
-    "qs_copy_strided_f32",
     "qs_copy_strided_u16",
     "qs_copy_strided_u32",
     "qs_copy_strided_u8",
@@ -50,8 +45,6 @@ pub const LAYOUT_ENTRIES = [_][:0]const u8{
     "qs_sigmoid_mlx_bf16",
     "qs_sigmoid_f32",
     "qs_sigmoid_mlx_f32",
-    "qs_elemwise_bcast_bf16",
-    "qs_elemwise_bcast_f32",
     "qs_slice_update_vec16",
     "qs_slice_update_u8",
     "qs_slice_update_u16",
@@ -105,8 +98,6 @@ pub const NORM_REDUCE_ENTRIES = [_][:0]const u8{
 
 pub const MATMUL_MLX_ENTRIES = [_][:0]const u8{
     "qs_bf16_mlx_gemv_nt_m1_bf16",
-    "qs_bf16_mlx_gemv_nt_kl32_bf16",
-    "qs_bf16_mlx_gemv_nt_kl16_bf16",
     "qs_bf16_mlx_gemv_nn_bf16",
     "qs_bf16_mlx_dot_product_bf16",
     "qs_bf16_mlx_gemv_wide_nv2_kl16_bf16",
@@ -131,8 +122,6 @@ pub const MATMUL_MLX_ENTRIES = [_][:0]const u8{
     "qs_bf16_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4",
     "qs_bf16_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4",
     "qs_bf16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4",
-    "qs_q4_g64_mlx_qmv_fast_bf16",
-    "qs_q4_g64_mlx_qmv_wide_bf16",
 };
 
 pub const MATMUL_ENTRIES = [_][:0]const u8{
