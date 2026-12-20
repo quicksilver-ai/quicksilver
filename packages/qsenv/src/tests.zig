@@ -240,7 +240,7 @@ test "qsenv.Config.initFromEnv resolves current process environment once" {
     try std.testing.expectEqualStrings("", diag.var_name);
 }
 
-test "qsenv.formatDocs renders every TABLE entry deterministically" {
+test "qsenv.formatDocs renders every TABLE entry deterministically with direction and bounds" {
     const md = try qsenv.formatDocs(std.testing.allocator);
     defer std.testing.allocator.free(md);
 
@@ -248,5 +248,58 @@ test "qsenv.formatDocs renders every TABLE entry deterministically" {
         try std.testing.expect(std.mem.indexOf(u8, md, row.name) != null);
         try std.testing.expect(std.mem.indexOf(u8, md, row.consumer) != null);
         try std.testing.expect(std.mem.indexOf(u8, md, row.doc) != null);
+        try std.testing.expect(std.mem.indexOf(u8, md, row.direction.label()) != null);
     }
+    try std.testing.expect(std.mem.indexOf(u8, md, "`32`..=`256`, multiple of `32`") != null);
+}
+
+test "qsenv.formatEnvError (item 36): CLI full value and C ABI 96-char cut share one formatter" {
+    const alloc = std.testing.allocator;
+    const long_val: [120]u8 = @splat('x');
+    const short_val: [96]u8 = @splat('x');
+    const diag: qsenv.ParseDiagnostic = .{
+        .var_name = qsenv.name(.cuda_rms_threads),
+        .raw_value = &long_val,
+        .expected = qsenv.grammarExpected(.cuda_rms_threads),
+    };
+
+    var cli_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer cli_aw.deinit();
+    try qsenv.formatEnvError(&cli_aw.writer, diag, null);
+
+    var cabi_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer cabi_aw.deinit();
+    try qsenv.formatEnvError(&cabi_aw.writer, diag, 96);
+
+    var memo: qsenv.Memo(.libquicksilver) = .{};
+    memo.fail(diag);
+    try std.testing.expectEqualStrings(cabi_aw.written(), memo.lastError());
+
+    const expected_cli = try std.fmt.allocPrint(
+        alloc,
+        "invalid environment variable {s}=\"{s}\" (expected {s})",
+        .{ qsenv.name(.cuda_rms_threads), long_val[0..], qsenv.grammarExpected(.cuda_rms_threads) },
+    );
+    defer alloc.free(expected_cli);
+    const expected_cabi = try std.fmt.allocPrint(
+        alloc,
+        "invalid environment variable {s}=\"{s}...\" (expected {s})",
+        .{ qsenv.name(.cuda_rms_threads), short_val[0..], qsenv.grammarExpected(.cuda_rms_threads) },
+    );
+    defer alloc.free(expected_cabi);
+    try std.testing.expectEqualStrings(expected_cli, cli_aw.written());
+    try std.testing.expectEqualStrings(expected_cabi, cabi_aw.written());
+}
+
+test "qsenv.formatNames emits every TABLE row name one per line" {
+    const names = try qsenv.formatNames(std.testing.allocator);
+    defer std.testing.allocator.free(names);
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, names, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        try std.testing.expectEqualStrings(qsenv.TABLE[count].name, line);
+        count += 1;
+    }
+    try std.testing.expectEqual(qsenv.TABLE.len, count);
 }

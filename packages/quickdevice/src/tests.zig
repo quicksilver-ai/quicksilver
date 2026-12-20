@@ -146,7 +146,7 @@ test "quickdevice.yaml: parse, clone, predicates, JSON, and byte-identical YAML 
     try testing.expect(!p.hasTag("rdna4-dev"));
 
     try testing.expectEqualStrings("64", p.getOverride("QWEN4_TILE_M").?);
-    try testing.expectEqualStrings("metal", p.getOverride("QUICKSILVER_ENDPOINT").?);
+    try testing.expectEqualStrings("metal", p.getOverride(qd.c_abi.ENDPOINT_VAR).?);
 
     // Clone independence check.
     var cloned = try p.clone(alloc);
@@ -215,7 +215,7 @@ test "quickdevice.yaml: device wrapper, tab rejection, and declared-over-probed 
     // Preserved untouched probed fields:
     try testing.expectEqualStrings("apple-m5-ultra-80c", merged.device_id);
     try testing.expectEqual(@as(u32, 80), merged.gpu_cores);
-    try testing.expectEqualStrings("metal", merged.getOverride("QUICKSILVER_ENDPOINT").?);
+    try testing.expectEqualStrings("metal", merged.getOverride(qd.c_abi.ENDPOINT_VAR).?);
     try testing.expectEqualStrings("prompt-logits-dump", merged.getOverride("MLX_SERVE_DIAG").?);
     // Additive features & tags preserved originals + added new ones:
     try testing.expect(merged.hasFeature("nax_int8"));

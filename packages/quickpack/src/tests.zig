@@ -4746,7 +4746,7 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
     var cuda_env = std.process.Environ.Map.init(alloc);
     defer cuda_env.deinit();
     try cuda_env.put("HOME", root);
-    try cuda_env.put("QPK_DEVICE_FILE", cuda_profile_path);
+    try cuda_env.put(declaration.DEVICE_FILE_VAR, cuda_profile_path);
 
     const cuda_rc = try runner.runScript(alloc, io, &cuda_env, .{ .target = .{ .device_file = cuda_profile_path }, .home = .{ .home = root } }, &m, "dump", &.{});
     try std.testing.expectEqual(@as(u8, 0), cuda_rc);
@@ -4756,7 +4756,7 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
 
     try std.testing.expect(envHasLine(cuda_dump, "QPK_ENDPOINT=cuda"));
     try std.testing.expect(envHasLine(cuda_dump, "QPK_DEVICE_ID=test-cuda-gpu"));
-    try std.testing.expect(!envHasKey(cuda_dump, "QPK_DEVICE"));
+    try std.testing.expect(!envHasKey(cuda_dump, declaration.DEVICE_VAR));
     const expected_df_line = try std.fmt.allocPrint(alloc, "QPK_DEVICE_FILE={s}", .{cuda_profile_path});
     defer alloc.free(expected_df_line);
     try std.testing.expect(envHasLine(cuda_dump, expected_df_line));

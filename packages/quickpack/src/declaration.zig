@@ -12,24 +12,26 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const qsenv = @import("qsenv");
 const manifest = @import("manifest.zig");
 
 const Allocator = std.mem.Allocator;
 
-// ── Single-Owner Environment Variable Names ──────────────────────────────────
+// ── Environment Variable Names (owned by `qsenv.TABLE`) ──────────────────────
 
-pub const ENDPOINT_VAR: [:0]const u8 = "QUICKSILVER_ENDPOINT";
-pub const DEVICE_VAR: [:0]const u8 = "QPK_DEVICE";
-pub const DEVICE_FILE_VAR: [:0]const u8 = "QPK_DEVICE_FILE";
-pub const RECIPES_VAR: [:0]const u8 = "QPK_RECIPES";
-pub const DEVICE_ID_VAR: [:0]const u8 = "QPK_DEVICE_ID";
+pub const ENDPOINT_VAR: [:0]const u8 = qsenv.name(.endpoint);
+pub const DEVICE_VAR: [:0]const u8 = qsenv.name(.qpk_device);
+pub const DEVICE_FILE_VAR: [:0]const u8 = qsenv.name(.qpk_device_file);
+pub const RECIPES_VAR: [:0]const u8 = qsenv.name(.qpk_recipes);
+pub const DEVICE_ID_VAR: [:0]const u8 = qsenv.name(.qpk_device_id);
 
-pub const OUTPUT_ENDPOINT_VAR: [:0]const u8 = "QPK_ENDPOINT";
-pub const QUICKPACK_ROOT_VAR: [:0]const u8 = "QUICKPACK_ROOT";
-pub const QUICKPACK_HOME_VAR: [:0]const u8 = "QUICKPACK_HOME";
-pub const QUICKSILVER_HOME_VAR: [:0]const u8 = "QUICKSILVER_HOME";
-pub const QUICKSILVER_BACKEND_PATH_VAR: [:0]const u8 = "QUICKSILVER_BACKEND_PATH";
-pub const OUTPUT_KEYS_VAR: [:0]const u8 = "QPK_OUTPUT_KEYS";
+pub const OUTPUT_ENDPOINT_VAR: [:0]const u8 = qsenv.name(.qpk_endpoint);
+pub const QUICKPACK_ROOT_VAR: [:0]const u8 = qsenv.name(.quickpack_root);
+pub const QUICKPACK_HOME_VAR: [:0]const u8 = qsenv.name(.quickpack_home);
+pub const QUICKSILVER_HOME_VAR: [:0]const u8 = qsenv.name(.quicksilver_home);
+pub const QUICKSILVER_BACKEND_PATH_VAR: [:0]const u8 = qsenv.name(.backend_path);
+pub const OUTPUT_KEYS_VAR: [:0]const u8 = qsenv.name(.qpk_output_keys);
+pub const HF_TOKEN_VAR: [:0]const u8 = qsenv.name(.hf_token);
 
 /// The five boundary declaration/device variables cleared before `Declaration.exportTo`.
 pub const TARGET_VARS = [_][:0]const u8{
@@ -676,4 +678,37 @@ test "declaration: D2 dual env device refusal, lexical join without '..' folding
     try std.testing.expect(!isReservedKey("QPK_SETTING_NAX"));
     try std.testing.expect(!isReservedKey("PATH"));
     try std.testing.expect(!isReservedKey("qpk_device"));
+}
+
+test "declaration (D1 name parity): TARGET_VARS, RESERVED_KEYS, and output keys match exported qsenv.TABLE rows" {
+    const checkInExportedTable = struct {
+        fn run(key: [:0]const u8) !void {
+            for (qsenv.TABLE) |row| {
+                if (std.mem.eql(u8, row.name, key)) {
+                    try std.testing.expect(row.direction.isExported());
+                    return;
+                }
+            }
+            return error.MissingFromQsenvTable;
+        }
+    }.run;
+
+    for (TARGET_VARS) |k| try checkInExportedTable(k);
+    for (RESERVED_KEYS) |k| try checkInExportedTable(k);
+    for ([_][:0]const u8{
+        DEVICE_ID_VAR,
+        OUTPUT_ENDPOINT_VAR,
+        QUICKPACK_ROOT_VAR,
+        QUICKSILVER_HOME_VAR,
+        OUTPUT_KEYS_VAR,
+    }) |k| {
+        try checkInExportedTable(k);
+    }
+
+    // Conversely, every exported row in qsenv.TABLE must appear in RESERVED_KEYS.
+    for (qsenv.TABLE) |row| {
+        if (row.direction.isExported()) {
+            try std.testing.expect(isReservedKey(row.name));
+        }
+    }
 }
