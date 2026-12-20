@@ -45,6 +45,8 @@ const CoreModules = struct {
     quickgroup_elem: *std.Build.Module,
     quickgroup_llm: *std.Build.Module,
     quickgroup_ops: *std.Build.Module,
+    quickgroup_gather_msl: *std.Build.Module,
+    metal_flatten: *std.Build.Module,
     metal_units: *std.Build.Module,
     qs_aot_exe: ?*std.Build.Step.Compile,
     qs_aot_modules: []const *std.Build.Module,
@@ -81,6 +83,8 @@ const CoreModules = struct {
             self.quickgroup_elem,
             self.quickgroup_llm,
             self.quickgroup_ops,
+            self.quickgroup_gather_msl,
+            self.metal_flatten,
             self.metal_units,
             self.qs_metal_c,
             self.precompiled_metallibs,
@@ -93,6 +97,32 @@ const CoreModules = struct {
         if (self.test_qs_metal_tc) |tc| tcs.append(allocator, tc) catch @panic("OOM");
     }
 };
+
+const gather_wrappers = [_][]const u8{
+    "qs_mlx_gather_offsets.metal",
+    "qs_mlx_gemv_gather.metal",
+    "qs_mlx_quantized_gather.metal",
+    "qs_mlx_quantized_gather_nax.metal",
+    "qs_mlx_steel_gather.metal",
+    "qs_mlx_steel_gather_nax.metal",
+};
+
+/// Inlines the vendored MLX headers into each gather wrapper (`scripts/metal_flatten.zig`):
+/// qs-aot compiles unit sources without `-I`, and the runtime hashes and source-compiles the same bytes.
+fn flattenGatherWrappers(b: *std.Build) struct { root: std.Build.LazyPath, tool: *std.Build.Module } {
+    const tool_mod = b.createModule(.{
+        .root_source_file = b.path("scripts/metal_flatten.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const run = b.addRunArtifact(b.addExecutable(.{ .name = "metal-flatten", .root_module = tool_mod }));
+    run.setName("flatten-gather-msl");
+    run.addDirectoryArg(b.path("packages/groups/gather"));
+    const out_dir = run.addOutputDirectoryArg("quickgroup_gather_msl");
+    _ = run.addDepFileOutputArg("quickgroup_gather_msl.d");
+    for (gather_wrappers) |w| run.addFileArg(b.path(b.fmt("packages/groups/gather/{s}", .{w})));
+    return .{ .root = out_dir.path(b, "root.zig"), .tool = tool_mod };
+}
 
 /// Single authoritative owner of the Quicksilver module graph.
 /// Every core target (R0, TSan, host fusion, negative compile checks) and every external
@@ -173,6 +203,13 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
     });
 
+    const gather_msl = flattenGatherWrappers(b);
+    const kg_gather_msl_mod = b.createModule(.{
+        .root_source_file = gather_msl.root,
+        .target = opts.target,
+        .optimize = opts.optimize,
+    });
+
     const kg_elem_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("packages/groups/elem/root.zig"),
         .target = opts.target,
@@ -213,6 +250,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = kg_common_smoke_msl_mod },
             .{ .name = "quickgroup_formats_msl", .module = kg_formats_msl_mod },
+            .{ .name = "quickgroup_gather_msl", .module = kg_gather_msl_mod },
         },
     };
     const metal_units_mod = if (opts.export_modules)
@@ -257,6 +295,11 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .target = host,
             .optimize = .ReleaseFast,
         });
+        const kg_gather_msl_host = b.createModule(.{
+            .root_source_file = gather_msl.root,
+            .target = host,
+            .optimize = .ReleaseFast,
+        });
         const metal_units_host = b.createModule(.{
             .root_source_file = b.path("src/metal_units.zig"),
             .target = host,
@@ -266,6 +309,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickgroup_ops", .module = kg_ops_host },
                 .{ .name = "quickgroup_common_smoke_msl", .module = kg_smoke_host },
                 .{ .name = "quickgroup_formats_msl", .module = kg_formats_host },
+                .{ .name = "quickgroup_gather_msl", .module = kg_gather_msl_host },
             },
         });
         const aot_mod = b.createModule(.{
@@ -280,6 +324,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             kg_formats_host,
             kg_llm_host,
             kg_ops_host,
+            kg_gather_msl_host,
             metal_units_host,
             aot_mod,
         }) catch @panic("OOM");
@@ -458,6 +503,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_elem = kg_elem_mod,
         .quickgroup_llm = kg_llm_mod,
         .quickgroup_ops = kg_ops_mod,
+        .quickgroup_gather_msl = kg_gather_msl_mod,
+        .metal_flatten = gather_msl.tool,
         .metal_units = metal_units_mod,
         .qs_aot_exe = qs_aot_exe_opt,
         .qs_aot_modules = qs_aot_modules,

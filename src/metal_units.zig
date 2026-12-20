@@ -10,6 +10,7 @@ const kg_llm = @import("quickgroup_llm");
 const kg_ops = @import("quickgroup_ops");
 const kg_formats_msl = @import("quickgroup_formats_msl");
 const kg_common_smoke_msl = @import("quickgroup_common_smoke_msl");
+const kg_gather_msl = @import("quickgroup_gather_msl");
 
 /// Metal language standard declared per unit.
 pub const MetalStd = enum {
@@ -127,6 +128,12 @@ pub const UnitId = enum {
     kg_llm_transcendental,
     kg_formats_decode,
     kg_common_smoke,
+    kg_gather_offsets,
+    kg_gather_gemv,
+    kg_gather_quantized,
+    kg_gather_quantized_nax,
+    kg_gather_steel,
+    kg_gather_steel_nax,
 };
 
 pub const Unit = struct {
@@ -146,9 +153,9 @@ fn kgLlmMathMode(m: kg_llm.UnitMathMode) MathMode {
     };
 }
 
-/// Single authoritative table of all static Metal compilation units.
-/// Slice 1 covers all 15 static units on main (5 remaining legacy `src/metal` units +
-/// 6 `quickgroup-ops` units + 2 `quickgroup-llm` units + `quickgroup-formats` + `quickgroup-common` smoke).
+/// Single authoritative table of all static Metal compilation units: 5 remaining legacy
+/// `src/metal` units, 6 `quickgroup-ops` units, 2 `quickgroup-llm` units, `quickgroup-formats`,
+/// `quickgroup-common` smoke, and 6 `quickgroup-gather` units (flattened at build time).
 pub const units = [_]Unit{
     .{
         .id = .qs_elem_ops,
@@ -254,6 +261,48 @@ pub const units = [_]Unit{
         .source = kg_common_smoke_msl.SMOKE_MSL,
         .modes = &.{.precise},
         .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_gather_offsets,
+        .name = "qs_mlx_gather_offsets.metal",
+        .source = kg_gather_msl.qs_mlx_gather_offsets,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_gather_gemv,
+        .name = "qs_mlx_gemv_gather.metal",
+        .source = kg_gather_msl.qs_mlx_gemv_gather,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_gather_quantized,
+        .name = "qs_mlx_quantized_gather.metal",
+        .source = kg_gather_msl.qs_mlx_quantized_gather,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_gather_quantized_nax,
+        .name = "qs_mlx_quantized_gather_nax.metal",
+        .source = kg_gather_msl.qs_mlx_quantized_gather_nax,
+        .modes = &.{.precise},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_gather_steel,
+        .name = "qs_mlx_steel_gather.metal",
+        .source = kg_gather_msl.qs_mlx_steel_gather,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_gather_steel_nax,
+        .name = "qs_mlx_steel_gather_nax.metal",
+        .source = kg_gather_msl.qs_mlx_steel_gather_nax,
+        .modes = &.{.precise},
+        .metal_std = .metal4_0,
     },
 };
 
