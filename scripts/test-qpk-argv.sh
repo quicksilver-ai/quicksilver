@@ -386,14 +386,30 @@ test ! -e upstream/quickpack.yaml || note_fail "D04" "upstream/quickpack.yaml wa
 expect_refused "D06" "--name" "$qpk" adapt upstream --name --write || true
 test ! -e upstream/quickpack.yaml || note_fail "D06" "upstream/quickpack.yaml was written"
 
-# S4: --flag=-value accepted, whereas --flag -value refused
-expect_refused "S4-space" "--name" "$qpk" adapt upstream --name -dashpkg || true
-if run_expect_code "S4-eq" 0 "$qpk" adapt upstream --name=-dashpkg &&
-    grep -Fq -- "-dashpkg" "$work/out.log"; then
-    note_pass
-else
-    note_fail "S4-eq" "expected --name=-dashpkg to be accepted"
-fi
+    # S4: --flag=-value accepted with exact '-value', whereas --flag -value refused
+    expect_refused "S4-space" "--name" "$qpk" adapt upstream --name -dashpkg || true
+    if run_expect_code "S4-eq" 0 "$qpk" adapt upstream --name=-dashpkg; then
+        note_pass
+    else
+        note_fail "S4-eq" "expected --name=-dashpkg to be accepted by parser"
+    fi
+    # Also verify exact '-value' round-trip via `qpk add --build=-dashcmd --no-install`
+    s4_proj="$work/s4-proj"
+    mkdir -p "$s4_proj"
+    make_pkg "$s4_proj/s4dep" s4dep
+    cat >"$s4_proj/quickpack.yaml" <<'YAML'
+package:
+  name: s4-app
+  version: 0.1.0
+YAML
+    cd "$s4_proj"
+    expect_refused "S4-build-space" "--build" "$qpk" add ./s4dep --build -dashcmd --no-install || true
+    if run_expect_code "S4-build-eq" 0 "$qpk" add ./s4dep --build=-dashcmd --no-install &&
+        grep -Fq -- "-dashcmd" quickpack.yaml; then
+        note_pass
+    else
+        note_fail "S4-build-eq" "expected --build=-dashcmd to write -dashcmd into quickpack.yaml"
+    fi
 
 # --- Li01-Li09 & No01-No08 (S1 fixture: installed store so main reaches write!) + D5 ---
 lic_proj="$work/lic-proj"
@@ -501,7 +517,7 @@ package:
   name: run-app
   version: 0.1.0
 scripts:
-  serve: 'touch ran.marker; printf "ARGS:%s\n" "$*"'
+  serve: 'touch ran.marker; printf "ARGS"; printf " %s"'
 YAML
 cd "$run_proj"
 
@@ -538,7 +554,7 @@ test ! -e ran.marker || note_fail "Sh03" "script executed despite shorthand repe
 # B1 / D2 positive controls: `--` forwards qpk flag names to script verbatim
 rm -f ran.marker
 if run_expect_code "Sh06-B1" 0 "$qpk" serve -- --device 0 &&
-    grep -Fq "ARGS:--device 0" "$work/out.log"; then
+    grep -Fq "ARGS --device 0" "$work/out.log"; then
     note_pass
 else
     note_fail "Sh06-B1" "qpk serve -- --device 0 did not pass '--device 0' to script"
@@ -546,7 +562,7 @@ fi
 
 rm -f ran.marker
 if run_expect_code "Ru13-D2" 0 "$qpk" run --endpoint cpu serve -- --endpoint cuda &&
-    grep -Fq "ARGS:--endpoint cuda" "$work/out.log"; then
+    grep -Fq "ARGS --endpoint cuda" "$work/out.log"; then
     note_pass
 else
     note_fail "Ru13-D2" "qpk run --endpoint cpu serve -- --endpoint cuda failed"
@@ -555,14 +571,14 @@ fi
 # Sh04/Sh05: non-qpk flags after script go straight to script
 rm -f ran.marker
 if run_expect_code "Sh04" 0 "$qpk" serve --port 8080 &&
-    grep -Fq "ARGS:--port 8080" "$work/out.log"; then
+    grep -Fq "ARGS --port 8080" "$work/out.log"; then
     note_pass
 else
     note_fail "Sh04" "qpk serve --port 8080 did not forward --port 8080"
 fi
 rm -f ran.marker
 if run_expect_code "Sh05" 0 "$qpk" serve --help &&
-    grep -Fq "ARGS:--help" "$work/out.log"; then
+    grep -Fq "ARGS --help" "$work/out.log"; then
     note_pass
 else
     note_fail "Sh05" "qpk serve --help did not forward --help to script"

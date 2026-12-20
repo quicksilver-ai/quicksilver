@@ -74,23 +74,23 @@ fn capture(a: std.mem.Allocator, name: []const u8, target: []const u8, path: []c
     };
 }
 
+pub const Op = enum { list, edit, add, remove };
+
 // Returns true only for manifest mutations. Neither the store nor upstream is edited.
-pub fn run(a: std.mem.Allocator, io: std.Io, m: *manifest.Manifest, args: []const []const u8) !bool {
+pub fn run(a: std.mem.Allocator, io: std.Io, m: *manifest.Manifest, op: Op, name: []const u8, target_or_path: ?[]const u8) !bool {
     _ = io;
-    if (args.len < 2 or !manifest.isSafeName(args[1])) return error.InvalidArgs;
-    const op = args[0];
-    const name = args[1];
+    if (!manifest.isSafeName(name)) return error.InvalidArgs;
     const dep = m.findDep(name) orelse return error.UnknownDependency;
     const refs = &dep.patches;
-    if (eq(u8, op, "list") and args.len == 2) {
+    if (op == .list) {
         for (refs.items) |ref| std.debug.print("{s} -> {s}\n", .{ ref.path, ref.replace orelse "unified diff" });
         return false;
     }
-    const edit = eq(u8, op, "edit");
-    const remove = eq(u8, op, "remove");
-    if (!edit and !remove and !eq(u8, op, "add")) return error.InvalidArgs;
-    if (args.len != 3 or !patcher.isSafePatchTargetRel(args[2])) return error.InvalidArgs;
-    const path = if (edit) try std.fmt.allocPrint(a, "patches/{s}/{s}", .{ name, args[2] }) else try a.dupe(u8, args[2]);
+    const arg_path = target_or_path orelse return error.InvalidArgs;
+    if (!patcher.isSafePatchTargetRel(arg_path)) return error.InvalidArgs;
+    const edit = op == .edit;
+    const remove = op == .remove;
+    const path = if (edit) try std.fmt.allocPrint(a, "patches/{s}/{s}", .{ name, arg_path }) else try a.dupe(u8, arg_path);
     defer a.free(path);
     for (refs.items, 0..) |ref, i| {
         if (!eq(u8, ref.path, path)) continue;
@@ -105,7 +105,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, m: *manifest.Manifest, args: []cons
     if (remove) return error.UnknownPatch;
     try patcher.validateTargetContained(a, ".", path);
     if (edit) {
-        try capture(a, name, args[2], path);
+        try capture(a, name, arg_path, path);
         std.debug.print("Edit {s}, then run qpk install {s}\n", .{ path, name });
     } else {
         var src = try patchsrc.read(a, fsopen.CWD, path, &.{});
@@ -113,7 +113,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, m: *manifest.Manifest, args: []cons
     }
     const owned = try a.dupe(u8, path);
     errdefer a.free(owned);
-    const replacement = if (edit) try a.dupe(u8, args[2]) else null;
+    const replacement = if (edit) try a.dupe(u8, arg_path) else null;
     errdefer if (replacement) |r| a.free(r);
     try refs.append(a, .{ .path = owned, .replace = replacement });
     return true;

@@ -1038,7 +1038,7 @@ pub const rows = [_]Row{
                 .remover = "none: containment realpath",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdClean" },
                 .name = "deleteTree",
                 .count = 1,
                 .reason = "cleanup of staging dir on publish or .quickpack store on qpk clean",
@@ -1727,7 +1727,7 @@ pub const rows = [_]Row{
                 .remover = "none: staging/store tree cleanup",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdClean" },
                 .name = "Io.Dir",
                 .count = 1,
                 .reason = "cleanup of staging dir on publish or .quickpack store on qpk clean",
@@ -2184,7 +2184,7 @@ pub const rows = [_]Row{
                 .remover = "none: test helper in *_tests.zig",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdSkillInstall" },
                 .name = "typed",
                 .count = 1,
                 .reason = "CLI skill install output path outside project",
@@ -5194,7 +5194,7 @@ pub const rows = [_]Row{
                 .remover = "none: consumer of version.zig (ZC-STALE guards against literal copy)",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "main" },
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdVersion" },
                 .name = "VERSION",
                 .count = 1,
                 .reason = "reads package version.VERSION from single version.zig owner",
@@ -5238,6 +5238,95 @@ pub const rows = [_]Row{
                     .{ .exact = "RECIPE_SCHEMA_VERSION" }, // packages/quickpack/src/recipe.zig
                     .{ .exact = "ADAPTER_SCHEMA_VERSION" }, // packages/quickpack/src/adapter.zig
                     .{ .exact = "LOCK_MAX_VERSION" }, // packages/quickpack/src/manifest.zig
+                },
+            },
+        },
+    },
+    .{
+        .id = "QPK-ARGV-1",
+        .added_by = "qpk-argv",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "main" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/patch_probe.zig", .decl = "main" },
+                .name = "minimal",
+                .count = 1,
+                .reason = "non-shipped differential-test probe entry point reads its single CLI path arg",
+                .remover = "none: standalone non-shipped test probe binary",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/patch_probe.zig", .decl = "main" },
+                .name = "toSlice",
+                .count = 1,
+                .reason = "non-shipped differential-test probe entry point reads its single CLI path arg",
+                .remover = "none: standalone non-shipped test probe binary",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "buildTestArchive" },
+                .name = "argv",
+                .count = 1,
+                .reason = "test-only fixture helper constructs child-process argv for tar/zip archive creation",
+                .remover = "none: test-only helper in *_tests.zig",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "EnvPolicy" },
+                .name = "minimal",
+                .count = 1,
+                .reason = "EnvPolicy.minimal enum tag (child-process env policy, not std.process.Init.minimal)",
+                .remover = "none: unrelated enum tag in tools.zig",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "SPEC_TABLE" },
+                .name = "minimal",
+                .count = 5,
+                .reason = "EnvPolicy.minimal enum value in child-process tool table",
+                .remover = "none: unrelated enum tag in tools.zig",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "buildChildEnv" },
+                .name = "minimal",
+                .count = 1,
+                .reason = "EnvPolicy.minimal switch prong in child-process env builder",
+                .remover = "none: unrelated enum tag in tools.zig",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "spawnAndRun" },
+                .name = "argv",
+                .count = 3,
+                .reason = "child-process spawn argv parameter in single subprocess owner tools.zig (TL-1)",
+                .remover = "none: subprocess spawner owned by TL-1",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "openBatch" },
+                .name = "argv",
+                .count = 8,
+                .reason = "child-process spawn argv builder in single subprocess owner tools.zig (TL-1)",
+                .remover = "none: subprocess spawner owned by TL-1",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
+                .name = "argv",
+                .count = 28,
+                .reason = "child-process spawn argv builder in single subprocess owner tools.zig (TL-1)",
+                .remover = "none: subprocess spawner owned by TL-1",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "argsAlloc" },
+                    .{ .exact = "argsWithAllocator" },
+                    .{ .exact = "argsFree" },
+                    .{ .exact = "ArgIterator" },
+                    .{ .exact = "iterateAllocator" },
+                    .{ .exact = "toSlice" },
+                    .{ .exact = "argv" },
+                    .{ .exact = "minimal" },
+                    .{ .exact = "Minimal" },
                 },
             },
         },

@@ -8457,6 +8457,7 @@ test {
     std.testing.refAllDecls(store_tests);
     std.testing.refAllDecls(@import("runtime.zig"));
     std.testing.refAllDecls(@import("tools.zig"));
+    std.testing.refAllDecls(@import("cli_args.zig"));
 }
 
 comptime {

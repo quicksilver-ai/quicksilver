@@ -601,7 +601,7 @@ check_refused_qpk_args() {
   local label="$1"; shift
   local rc=0 out=""
   out="$(cd "$R_ARGS" && "$QPK_BIN" publish "$@" 2>&1)" || rc=$?
-  if [ "$rc" -ne 0 ] && grep -Eiq "unknown option|expected exactly one mode flag" <<< "$out" \
+  if [ "$rc" -ne 0 ] && grep -Eiq "unknown option|expected exactly one mode flag|unexpected extra argument|cannot be used together" <<< "$out" \
      && assert_zero_tags "$label" "$R_ARGS"; then
     pass "$label"
   else
