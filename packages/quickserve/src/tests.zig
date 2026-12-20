@@ -1333,30 +1333,47 @@ test "tokenizer: HF ByteLevel BPE round-trip, array merges, and special added to
         try testing.expect(id != 100);
     }
 
-    // 4. Sequence([Split, ByteLevel(use_regex=false)]) (Qwen3 / Llama 3 layout) still splits
-    //    word/punctuation boundaries instead of merging across them.
-    const split_seq =
+    // 4. Exact Llama 3 Split + ByteLevel(use_regex=false) keeps "(foo" as one pre-token (Probe C),
+    //    while arbitrary unrecognized Split regexes fail closed with UnsupportedPreTokenizer.
+    const llama3_split =
         \\{
         \\  "pre_tokenizer": {
         \\    "type": "Sequence",
         \\    "pretokenizers": [
-        \\      {"type": "Split", "pattern": {"Regex": ".*"}, "behavior": "Isolated"},
-        \\      {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false}
+        \\      {"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}, "behavior": "Isolated", "invert": false},
+        \\      {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
         \\    ]
         \\  },
         \\  "decoder": {"type": "ByteLevel"},
         \\  "model": {
         \\    "type": "BPE",
-        \\    "vocab": {"h": 1, "i": 2, "!": 3, "hi": 4, "i!": 5, "hi!": 6},
-        \\    "merges": ["i !", "h i", "hi !"]
+        \\    "ignore_merges": true,
+        \\    "vocab": {"(": 1, "f": 2, "o": 3, "(f": 4, "(fo": 5, "(foo": 6, "fo": 7, "foo": 8},
+        \\    "merges": ["( f", "(f o", "(fo o", "f o", "fo o"]
         \\  }
         \\}
     ;
-    var hf_split = try qs.HfTokenizer.parseFromSlice(gpa, split_seq);
-    defer hf_split.deinit();
-    const split_ids = try hf_split.encodeAlloc(gpa, "hi!", false);
-    defer gpa.free(split_ids);
-    try testing.expectEqualSlices(u32, &.{ 4, 3 }, split_ids);
+    var hf_llama3 = try qs.HfTokenizer.parseFromSlice(gpa, llama3_split);
+    defer hf_llama3.deinit();
+    const l3_ids = try hf_llama3.encodeAlloc(gpa, "(foo", false);
+    defer gpa.free(l3_ids);
+    try testing.expectEqualSlices(u32, &.{6}, l3_ids);
+
+    // Arbitrary Split regex fails closed.
+    try testing.expectError(
+        error.UnsupportedPreTokenizer,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"Regex\":\".*\"},\"behavior\":\"Isolated\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
+    );
+
+    // ignore_merges=false (default) runs BPE merges rather than taking direct vocab shortcut.
+    const no_ignore_merges =
+        \\{"model":{"type":"BPE","ignore_merges":false,"vocab":{"a":1,"b":2,"ab":3},"merges":[]}}
+    ;
+    var hf_no_im = try qs.HfTokenizer.parseFromSlice(gpa, no_ignore_merges);
+    defer hf_no_im.deinit();
+    const nim_ids = try hf_no_im.encodeAlloc(gpa, "ab", false);
+    defer gpa.free(nim_ids);
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, nim_ids);
 }
 
 test "tokenizer: HF Metaspace + ByteFallback decodes UTF-8 multi-byte bytes cleanly" {
@@ -1392,6 +1409,39 @@ test "tokenizer: HF Metaspace + ByteFallback decodes UTF-8 multi-byte bytes clea
     defer gpa.free(ids);
     try testing.expectEqualSlices(u32, &.{ 5, 10, 11, 12, 13 }, ids);
 
+    // Probe A: Metaspace prepend_scheme=always with leading space must NOT emit double U+2581.
+    const lead_space = try hf.encodeAlloc(gpa, " hi", false);
+    defer gpa.free(lead_space);
+    try testing.expectEqualSlices(u32, &.{5}, lead_space);
+
+    // Metaspace split=true (default MergedWithNext) splits on replacement boundaries.
+    const two_words = try hf.encodeAlloc(gpa, "hi hi", false);
+    defer gpa.free(two_words);
+    try testing.expectEqualSlices(u32, &.{ 5, 5 }, two_words);
+
+    // Probe B: Llama-2-style normalizer (Sequence([Prepend("▁"), Replace(" ", "▁")])) with pre_tokenizer=null.
+    const llama2_norm =
+        \\{
+        \\  "normalizer": {"type": "Sequence", "normalizers": [
+        \\    {"type": "Prepend", "prepend": "▁"},
+        \\    {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}
+        \\  ]},
+        \\  "pre_tokenizer": null,
+        \\  "decoder": {"type": "Sequence", "decoders": [
+        \\    {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+        \\    {"type": "ByteFallback"},
+        \\    {"type": "Fuse"},
+        \\    {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+        \\  ]},
+        \\  "model": {"type": "BPE", "byte_fallback": true, "vocab": {"▁": 1, "h": 2, "i": 3, "▁h": 4, "▁hi": 5, "<0x20>": 6}, "merges": ["▁ h", "▁h i"]}
+        \\}
+    ;
+    var hf_l2 = try qs.HfTokenizer.parseFromSlice(gpa, llama2_norm);
+    defer hf_l2.deinit();
+    const l2_ids = try hf_l2.encodeAlloc(gpa, "hi", false);
+    defer gpa.free(l2_ids);
+    try testing.expectEqualSlices(u32, &.{5}, l2_ids);
+
     var utf8 = qst.Utf8StreamBuffer.init(gpa);
     defer utf8.deinit();
     var out: std.ArrayList(u8) = .empty;
@@ -1418,10 +1468,66 @@ test "tokenizer: fail-closed on missing, malformed, unsupported model, and unkno
         error.UnsupportedPreTokenizer,
         qs.HfTokenizer.parseFromSlice(gpa, "{\"pre_tokenizer\":{\"type\":\"CustomUnknown\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
     );
+    try testing.expectError(
+        error.UnsupportedPreTokenizer,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"pre_tokenizer\":{\"type\":\"Digits\",\"individual_digits\":true},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
+    );
+    // Missing model.type fails closed (never silently defaults to BPE).
+    try testing.expectError(
+        error.InvalidTokenizerJson,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"vocab\":{\"a\":1},\"merges\":[]}}"),
+    );
+    // Unsupported normalizer (NFC, Regex Replace) fails closed.
+    try testing.expectError(
+        error.UnsupportedNormalizer,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"normalizer\":{\"type\":\"NFC\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
+    );
+    try testing.expectError(
+        error.UnsupportedNormalizer,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"normalizer\":{\"type\":\"Replace\",\"pattern\":{\"Regex\":\"a+\"},\"content\":\"b\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
+    );
+    // Probe D: unknown decoder type and Regex Replace decoder fail closed.
+    try testing.expectError(
+        error.UnsupportedDecoder,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
+    );
+    try testing.expectError(
+        error.UnsupportedDecoder,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"decoder\":{\"type\":\"Replace\",\"pattern\":{\"Regex\":\"a+\"},\"content\":\"b\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
+    );
+    // Probe E: unsupported BPE model options fail closed.
+    try testing.expectError(
+        error.UnsupportedModelOption,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"type\":\"BPE\",\"end_of_word_suffix\":\"</w>\",\"vocab\":{\"a</w>\":1,\"a\":2},\"merges\":[]}}"),
+    );
+    try testing.expectError(
+        error.UnsupportedModelOption,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"type\":\"BPE\",\"continuing_subword_prefix\":\"##\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
+    );
+    try testing.expectError(
+        error.UnsupportedModelOption,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"type\":\"BPE\",\"dropout\":0.1,\"vocab\":{\"a\":1},\"merges\":[]}}"),
+    );
+    // Unsupported post_processor (TemplateProcessing) fails closed; ByteLevel post_processor allowed.
+    try testing.expectError(
+        error.UnsupportedPostProcessor,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"post_processor\":{\"type\":\"TemplateProcessing\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
+    );
+    // unk_token missing from vocab fails closed.
+    try testing.expectError(
+        error.InvalidTokenizerJson,
+        qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
+    );
 
-    var minimal = try qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}");
+    var minimal = try qs.HfTokenizer.parseFromSlice(gpa, "{\"post_processor\":{\"type\":\"ByteLevel\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}");
     defer minimal.deinit();
     try testing.expectError(error.UnknownToken, minimal.encodeAlloc(gpa, "z", true));
+
+    // Oversized BPE piece fails closed with PieceTooLong (guards against O(n^2) DoS).
+    const huge_piece = try gpa.alloc(u8, qs.tokenizer.MAX_BPE_PIECE_BYTES + 1);
+    defer gpa.free(huge_piece);
+    @memset(huge_piece, 'a');
+    try testing.expectError(error.PieceTooLong, minimal.encodeAlloc(gpa, huge_piece, false));
 }
 
 test "http: /v1/completions with Caps.owns_tokenizer=false uses HfTokenizer fallback end-to-end" {
@@ -1580,16 +1686,19 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
         try testing.expect(std.mem.indexOf(u8, all.items, "unsupported Expect header") != null);
     }
 
-    // 3. Duplicate Authorization headers -> 401
-    {
+    // 3. Duplicate Authorization headers -> 401 (both good-first AND bad-first orders)
+    for ([_][2][]const u8{
+        .{ "Bearer secret-k", "Bearer wrong" },
+        .{ "Bearer wrong", "Bearer secret-k" },
+    }) |pair| {
         const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
         const st = try addr.connect(io, .{ .mode = .stream });
         defer st.close(io);
         var wbuf: [512]u8 = undefined;
         var sw = st.writer(io, &wbuf);
         try sw.interface.print(
-            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret-k\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n",
-            .{port},
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: {s}\r\nAuthorization: {s}\r\nConnection: close\r\n\r\n",
+            .{ port, pair[0], pair[1] },
         );
         try sw.interface.flush();
 
@@ -1643,12 +1752,41 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
         try testing.expect(std.mem.indexOf(u8, r_ovf.body, "context_length_exceeded") != null);
     }
 
-    // 7. Parser-level checks: vocab_size==0 rejects logit_bias; ctx==0 caps max_tokens
+    // 7. Parser-level checks: vocab_size==0 rejects logit_bias & enforces MAX_TOP_K_FALLBACK
     {
         var pa = std.heap.ArenaAllocator.init(gpa);
         defer pa.deinit();
         const res = try qs.openai.parseCompletionRequest(pa.allocator(), "{\"model\":\"m\",\"prompt\":\"a\",\"logit_bias\":{\"1\":1.0}}", "m", 0);
         try testing.expect(res == .err);
         try testing.expectEqual(std.http.Status.bad_request, res.err.status);
+
+        const res_tk = try qs.openai.parseCompletionRequest(pa.allocator(), "{\"model\":\"m\",\"prompt\":\"a\",\"top_k\":1000001}", "m", 0);
+        try testing.expect(res_tk == .err);
+        try testing.expectEqual(std.http.Status.bad_request, res_tk.err.status);
+    }
+
+    // 8. context_window == 0 enforces MAX_UNBOUNDED_TOKENS on HTTP /v1/completions
+    {
+        var fake0: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .normal, .context_window = 0, .vocab_size = 512 };
+        const prev = g_fake_state;
+        g_fake_state = &fake0;
+        defer g_fake_state = prev;
+
+        var host0 = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "ctx0-model" }, 1700000000, null);
+        defer host0.close();
+        var tok0 = try qs.Tokenizer.init(gpa, &host0, "nonexistent");
+        defer tok0.deinit();
+        var srv0 = try qs.HttpServer.bind(gpa, io, &host0, &tok0, .{ .host = "127.0.0.1", .port = 0 });
+        const port0 = srv0.boundPort();
+        const t0 = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv0});
+        defer {
+            srv0.stop();
+            t0.join();
+            srv0.deinit();
+        }
+        var r_big = try sendRawHttp(gpa, io, port0, "POST", "/v1/completions", "{\"model\":\"ctx0-model\",\"prompt\":\"a\",\"max_tokens\":2000000}", null);
+        defer r_big.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_big.status);
+        try testing.expect(std.mem.indexOf(u8, r_big.body, "context_length_exceeded") != null);
     }
 }

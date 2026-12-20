@@ -3,10 +3,12 @@
 //! Resolution order (never two active tokenizers):
 //! 1. If `host.ownsTokenizer()` (`info.caps.owns_tokenizer` + `tokenize` + `token_bytes`),
 //!    delegate directly to `EngineHost` without opening or reading `tokenizer.json`.
-//! 2. Otherwise, load `<model_dir>/tokenizer.json` via `fsopen` (HuggingFace BPE format
-//!    with `added_tokens`, `ByteLevel` / `Metaspace` / `ByteFallback` / `Replace` / `Sequence`
-//!    pre-tokenizers and decoders) and pre-decode an O(1) `tokenBytes(id)` lookup table.
-//! 3. Fail closed if neither engine tokenizer nor a valid supported `tokenizer.json` exists.
+//! 2. Otherwise, load `<model_dir>/tokenizer.json` via `fsopen` (HuggingFace BPE format)
+//!    and pre-decode an O(1) `tokenBytes(id)` lookup table.
+//! 3. Fail closed at startup if neither engine tokenizer nor a valid, explicitly supported
+//!    `tokenizer.json` exists. Any unsupported normalizer, pre-tokenizer, decoder,
+//!    post-processor, or BPE model option returns a typed error rather than silently
+//!    producing mismatched token IDs.
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -16,13 +18,23 @@ const Allocator = std.mem.Allocator;
 
 pub const MAX_TOKENIZER_JSON_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_VOCAB_SIZE: u32 = 2_000_000;
+pub const MAX_BPE_PIECE_BYTES: usize = 16 * 1024;
+
+/// Exact Llama 3 / cl100k-i Split regex pattern supported verbatim.
+pub const LLAMA3_SPLIT_REGEX =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 pub const TokenizerError = error{
     TokenizerNotFound,
     TokenizerTooLarge,
     InvalidTokenizerJson,
     UnsupportedTokenizerModel,
+    UnsupportedModelOption,
+    UnsupportedNormalizer,
     UnsupportedPreTokenizer,
+    UnsupportedDecoder,
+    UnsupportedPostProcessor,
+    PieceTooLong,
     UnknownToken,
     OutOfMemory,
 };
@@ -120,14 +132,26 @@ pub fn byteLevelDecode(allocator: Allocator, encoded: []const u8) Allocator.Erro
 
 const PrependScheme = enum { never, first, always };
 
+const SplitPatternKind = enum {
+    none,
+    gpt2,
+    llama3,
+};
+
+const NormalizerStep = union(enum) {
+    prepend: []const u8,
+    replace: struct { from: []const u8, to: []const u8 },
+};
+
 const PreTokenizerConfig = struct {
     byte_level: bool = false,
     byte_level_add_prefix_space: bool = false,
     byte_level_use_regex: bool = true,
-    has_split_pretok: bool = false,
+    split_pattern: SplitPatternKind = .none,
     metaspace: bool = false,
     metaspace_replacement: []const u8 = "\xE2\x96\x81", // U+2581 '▁'
     metaspace_prepend: PrependScheme = .always,
+    metaspace_split: bool = true,
 };
 
 const DecoderConfig = struct {
@@ -145,6 +169,7 @@ const AddedToken = struct {
     special: bool = false,
     lstrip: bool = false,
     rstrip: bool = false,
+    normalized: bool = false,
 };
 
 const MergePair = struct {
@@ -174,9 +199,11 @@ pub const HfTokenizer = struct {
     added_tokens: []AddedToken = &.{},
     added_first_byte: [256]bool = @splat(false),
     id_to_bytes: []?[]const u8 = &.{},
+    normalizers: []const NormalizerStep = &.{},
     pre: PreTokenizerConfig = .{},
     dec: DecoderConfig = .{},
     byte_fallback: bool = false,
+    ignore_merges: bool = false,
     unk_id: ?u32 = null,
 
     pub fn loadFromDir(allocator: Allocator, model_dir: []const u8) TokenizerError!HfTokenizer {
@@ -230,13 +257,45 @@ pub const HfTokenizer = struct {
             else => return error.InvalidTokenizerJson,
         };
 
-        if (model_obj.get("type")) |type_val| {
-            switch (type_val) {
-                .string => |s| {
-                    if (!std.mem.eql(u8, s, "BPE")) {
-                        return error.UnsupportedTokenizerModel;
-                    }
-                },
+        // Require explicit model.type == "BPE" (never silently default missing type).
+        const type_val = model_obj.get("type") orelse return error.InvalidTokenizerJson;
+        switch (type_val) {
+            .string => |s| {
+                if (!std.mem.eql(u8, s, "BPE")) {
+                    return error.UnsupportedTokenizerModel;
+                }
+            },
+            else => return error.InvalidTokenizerJson,
+        }
+
+        // Check unsupported BPE model options fail-closed.
+        if (model_obj.get("end_of_word_suffix")) |v| {
+            switch (v) {
+                .null => {},
+                .string => |s| if (s.len > 0) return error.UnsupportedModelOption,
+                else => return error.InvalidTokenizerJson,
+            }
+        }
+        if (model_obj.get("continuing_subword_prefix")) |v| {
+            switch (v) {
+                .null => {},
+                .string => |s| if (s.len > 0) return error.UnsupportedModelOption,
+                else => return error.InvalidTokenizerJson,
+            }
+        }
+        if (model_obj.get("dropout")) |v| {
+            switch (v) {
+                .null => {},
+                .float => |f| if (f != 0.0) return error.UnsupportedModelOption,
+                .integer => |n| if (n != 0) return error.UnsupportedModelOption,
+                else => return error.InvalidTokenizerJson,
+            }
+        }
+
+        var ignore_merges = false;
+        if (model_obj.get("ignore_merges")) |v| {
+            switch (v) {
+                .bool => |b| ignore_merges = b,
                 .null => {},
                 else => return error.InvalidTokenizerJson,
             }
@@ -249,6 +308,15 @@ pub const HfTokenizer = struct {
         };
         if (vocab_obj.count() == 0) return error.InvalidTokenizerJson;
 
+        // Parse normalizer (fail closed on any unsupported normalizer type).
+        var norm_steps: std.ArrayList(NormalizerStep) = .empty;
+        if (root.get("normalizer")) |norm_val| {
+            if (norm_val != .null) {
+                try parseNormalizer(aa, norm_val, &norm_steps);
+            }
+        }
+
+        // Parse pre_tokenizer (fail closed on any unsupported type/pattern/option).
         var pre: PreTokenizerConfig = .{};
         if (root.get("pre_tokenizer")) |pt_val| {
             if (pt_val != .null) {
@@ -256,10 +324,18 @@ pub const HfTokenizer = struct {
             }
         }
 
+        // Parse decoder (fail closed on any unknown decoder type or Regex Replace).
         var dec: DecoderConfig = .{};
         if (root.get("decoder")) |dec_val| {
             if (dec_val != .null) {
                 try parseDecoder(aa, dec_val, &dec);
+            }
+        }
+
+        // Validate post_processor (only null or ByteLevel no-op is supported; fail closed on TemplateProcessing etc.).
+        if (root.get("post_processor")) |pp_val| {
+            if (pp_val != .null) {
+                try validatePostProcessor(pp_val);
             }
         }
 
@@ -311,6 +387,14 @@ pub const HfTokenizer = struct {
                         const special = parseOptionalBool(obj.get("special")) orelse return error.InvalidTokenizerJson;
                         const lstrip = parseOptionalBool(obj.get("lstrip")) orelse return error.InvalidTokenizerJson;
                         const rstrip = parseOptionalBool(obj.get("rstrip")) orelse return error.InvalidTokenizerJson;
+                        const single_word = parseOptionalBool(obj.get("single_word")) orelse return error.InvalidTokenizerJson;
+                        if (single_word) return error.UnsupportedModelOption;
+
+                        const normalized: bool = if (obj.get("normalized")) |nv| switch (nv) {
+                            .bool => |b| b,
+                            .null => !special,
+                            else => return error.InvalidTokenizerJson,
+                        } else !special;
 
                         try added_list.append(aa, .{
                             .id = id,
@@ -318,6 +402,7 @@ pub const HfTokenizer = struct {
                             .special = special,
                             .lstrip = lstrip,
                             .rstrip = rstrip,
+                            .normalized = normalized,
                         });
                     }
                 },
@@ -397,7 +482,9 @@ pub const HfTokenizer = struct {
             switch (unk_v) {
                 .null => {},
                 .string => |s| {
-                    if (s.len > 0) unk_id = vocab.get(s);
+                    if (s.len > 0) {
+                        unk_id = vocab.get(s) orelse return error.InvalidTokenizerJson;
+                    }
                 },
                 else => return error.InvalidTokenizerJson,
             }
@@ -416,9 +503,11 @@ pub const HfTokenizer = struct {
             .added_tokens = added_list.items,
             .added_first_byte = added_first_byte,
             .id_to_bytes = id_to_bytes,
+            .normalizers = norm_steps.items,
             .pre = pre,
             .dec = dec,
             .byte_fallback = byte_fallback,
+            .ignore_merges = ignore_merges,
             .unk_id = unk_id,
         };
     }
@@ -435,7 +524,10 @@ pub const HfTokenizer = struct {
     }
 
     /// Encode UTF-8 `text` into token IDs.
-    /// When `specials == true`, special added tokens are matched verbatim before BPE.
+    /// When `specials == true`, special added tokens are matched verbatim before normalization/BPE.
+    /// Note: no `post_processor` BOS/EOS template is applied (only null / ByteLevel post-processors
+    /// are accepted at load time), matching raw prompt tokenization (`specials = false`) and
+    /// already-templated chat prompts (`specials = true`).
     pub fn encodeAlloc(self: *const HfTokenizer, allocator: Allocator, text: []const u8, specials: bool) TokenizerError![]u32 {
         if (text.len == 0) return allocator.alloc(u32, 0);
 
@@ -495,14 +587,40 @@ pub const HfTokenizer = struct {
         return null;
     }
 
+    fn applyNormalizers(self: *const HfTokenizer, scratch: Allocator, segment: []const u8) Allocator.Error![]const u8 {
+        var cur = segment;
+        for (self.normalizers) |step| {
+            switch (step) {
+                .prepend => |prefix| {
+                    if (cur.len > 0 and prefix.len > 0) {
+                        var buf = try scratch.alloc(u8, prefix.len + cur.len);
+                        @memcpy(buf[0..prefix.len], prefix);
+                        @memcpy(buf[prefix.len..], cur);
+                        cur = buf;
+                    }
+                },
+                .replace => |rep| {
+                    cur = try replaceAllAlloc(scratch, cur, rep.from, rep.to);
+                },
+            }
+        }
+        return cur;
+    }
+
     fn encodePlainSegment(
         self: *const HfTokenizer,
         out_alloc: Allocator,
         scratch: Allocator,
-        segment: []const u8,
+        raw_segment: []const u8,
         is_first_segment: bool,
         out: *std.ArrayList(u32),
     ) TokenizerError!void {
+        if (raw_segment.len == 0) return;
+
+        const segment = if (self.normalizers.len > 0)
+            try self.applyNormalizers(scratch, raw_segment)
+        else
+            raw_segment;
         if (segment.len == 0) return;
 
         if (self.pre.byte_level) {
@@ -513,10 +631,21 @@ pub const HfTokenizer = struct {
                 @memcpy(prefixed[1..], segment);
                 input = prefixed;
             }
-            if (self.pre.byte_level_use_regex or self.pre.has_split_pretok) {
+            const split_kind: SplitPatternKind = if (self.pre.split_pattern != .none)
+                self.pre.split_pattern
+            else if (self.pre.byte_level_use_regex)
+                .gpt2
+            else
+                .none;
+
+            if (split_kind != .none) {
                 var cursor: usize = 0;
                 while (cursor < input.len) {
-                    const next = nextPreTokChunk(input, cursor);
+                    const next = switch (split_kind) {
+                        .gpt2 => nextGpt2Chunk(input, cursor),
+                        .llama3 => nextLlama3Chunk(input, cursor),
+                        .none => input.len,
+                    };
                     const piece = input[cursor..next];
                     const mapped = try byteLevelEncode(scratch, piece);
                     try self.bpeEncodePiece(out_alloc, scratch, mapped, out);
@@ -530,27 +659,58 @@ pub const HfTokenizer = struct {
         }
 
         if (self.pre.metaspace) {
-            var buf: std.ArrayList(u8) = .empty;
+            const rep = self.pre.metaspace_replacement;
+            // HF Metaspace replaces ASCII spaces with `replacement` first, THEN checks
+            // `starts_with(replacement)` before applying `prepend_scheme`.
+            var replaced: std.ArrayList(u8) = .empty;
+            for (segment) |b| {
+                if (b == ' ') {
+                    try replaced.appendSlice(scratch, rep);
+                } else {
+                    try replaced.append(scratch, b);
+                }
+            }
+
             const should_prepend = switch (self.pre.metaspace_prepend) {
                 .always => true,
                 .first => is_first_segment,
                 .never => false,
             };
-            if (should_prepend and !std.mem.startsWith(u8, segment, self.pre.metaspace_replacement)) {
-                try buf.appendSlice(scratch, self.pre.metaspace_replacement);
+
+            var transformed: []const u8 = replaced.items;
+            if (should_prepend and !std.mem.startsWith(u8, transformed, rep)) {
+                var prefixed = try scratch.alloc(u8, rep.len + transformed.len);
+                @memcpy(prefixed[0..rep.len], rep);
+                @memcpy(prefixed[rep.len..], transformed);
+                transformed = prefixed;
             }
-            for (segment) |b| {
-                if (b == ' ') {
-                    try buf.appendSlice(scratch, self.pre.metaspace_replacement);
-                } else {
-                    try buf.append(scratch, b);
+
+            if (self.pre.metaspace_split and rep.len > 0) {
+                // HF Metaspace split=true (MergedWithNext): split before each occurrence of `rep`
+                // after index 0 so every piece starts with `rep` (except possibly piece 0).
+                var start: usize = 0;
+                var scan: usize = if (std.mem.startsWith(u8, transformed, rep)) rep.len else 0;
+                while (scan < transformed.len) {
+                    if (std.mem.indexOfPos(u8, transformed, scan, rep)) |idx| {
+                        if (idx > start) {
+                            try self.bpeEncodePiece(out_alloc, scratch, transformed[start..idx], out);
+                        }
+                        start = idx;
+                        scan = idx + rep.len;
+                    } else {
+                        break;
+                    }
                 }
+                if (start < transformed.len) {
+                    try self.bpeEncodePiece(out_alloc, scratch, transformed[start..], out);
+                }
+            } else {
+                try self.bpeEncodePiece(out_alloc, scratch, transformed, out);
             }
-            try self.bpeEncodePiece(out_alloc, scratch, buf.items, out);
             return;
         }
 
-        // Plain BPE without ByteLevel/Metaspace wrapper.
+        // Plain BPE without ByteLevel/Metaspace wrapper (e.g. normalizer-only SentencePiece BPE).
         try self.bpeEncodePiece(out_alloc, scratch, segment, out);
     }
 
@@ -562,11 +722,14 @@ pub const HfTokenizer = struct {
         out: *std.ArrayList(u32),
     ) TokenizerError!void {
         if (piece.len == 0) return;
+        if (piece.len > MAX_BPE_PIECE_BYTES) return error.PieceTooLong;
 
-        // Fast path: whole piece already in vocab (common for frequent words).
-        if (self.vocab.get(piece)) |direct_id| {
-            try out.append(out_alloc, direct_id);
-            return;
+        // Whole-piece direct lookup is ONLY valid when `ignore_merges == true` (HF semantics).
+        if (self.ignore_merges) {
+            if (self.vocab.get(piece)) |direct_id| {
+                try out.append(out_alloc, direct_id);
+                return;
+            }
         }
 
         // Split into initial UTF-8 codepoint symbols (or single bytes if invalid UTF-8).
@@ -661,12 +824,18 @@ pub const Tokenizer = union(enum) {
 
     /// Resolve the single active tokenizer:
     /// - Delegates to `host` when `host.ownsTokenizer()` (never opens `tokenizer.json`).
-    /// - Otherwise loads `<model_dir>/tokenizer.json` as `HfTokenizer`.
+    /// - Otherwise loads `<model_dir>/tokenizer.json` as `HfTokenizer` and checks that its
+    ///   max token ID fits within `host.info.vocab_size` when reported.
     pub fn init(allocator: Allocator, host: *const engine_host.EngineHost, model_dir: []const u8) TokenizerError!Tokenizer {
         if (host.ownsTokenizer()) {
             return .{ .engine = host };
         }
-        return .{ .hf = try HfTokenizer.loadFromDir(allocator, model_dir) };
+        var hf = try HfTokenizer.loadFromDir(allocator, model_dir);
+        errdefer hf.deinit();
+        if (host.info.vocab_size > 0 and hf.id_to_bytes.len > host.info.vocab_size) {
+            return error.InvalidTokenizerJson;
+        }
+        return .{ .hf = hf };
     }
 
     pub fn fromHf(hf: HfTokenizer) Tokenizer {
@@ -714,6 +883,65 @@ fn parseOptionalBool(opt: ?std.json.Value) ?bool {
     };
 }
 
+fn parseNormalizer(aa: Allocator, val: std.json.Value, steps: *std.ArrayList(NormalizerStep)) TokenizerError!void {
+    const obj = switch (val) {
+        .object => |o| o,
+        else => return error.InvalidTokenizerJson,
+    };
+    const t_val = obj.get("type") orelse return error.InvalidTokenizerJson;
+    const t_str = switch (t_val) {
+        .string => |s| s,
+        else => return error.InvalidTokenizerJson,
+    };
+
+    if (std.mem.eql(u8, t_str, "Sequence")) {
+        const list_v = obj.get("normalizers") orelse return error.InvalidTokenizerJson;
+        const arr = switch (list_v) {
+            .array => |a| a,
+            else => return error.InvalidTokenizerJson,
+        };
+        for (arr.items) |sub| {
+            try parseNormalizer(aa, sub, steps);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, t_str, "Prepend")) {
+        const p_v = obj.get("prepend") orelse return error.InvalidTokenizerJson;
+        const p_s = switch (p_v) {
+            .string => |s| s,
+            else => return error.InvalidTokenizerJson,
+        };
+        try steps.append(aa, .{ .prepend = try aa.dupe(u8, p_s) });
+        return;
+    }
+
+    if (std.mem.eql(u8, t_str, "Replace")) {
+        const pat_v = obj.get("pattern") orelse return error.InvalidTokenizerJson;
+        const pat_obj = switch (pat_v) {
+            .object => |o| o,
+            else => return error.InvalidTokenizerJson,
+        };
+        const from_v = pat_obj.get("String") orelse return error.UnsupportedNormalizer;
+        const from_s = switch (from_v) {
+            .string => |s| s,
+            else => return error.InvalidTokenizerJson,
+        };
+        const content_v = obj.get("content") orelse return error.InvalidTokenizerJson;
+        const content_s = switch (content_v) {
+            .string => |s| s,
+            else => return error.InvalidTokenizerJson,
+        };
+        try steps.append(aa, .{ .replace = .{
+            .from = try aa.dupe(u8, from_s),
+            .to = try aa.dupe(u8, content_s),
+        } });
+        return;
+    }
+
+    return error.UnsupportedNormalizer;
+}
+
 fn parsePreTokenizer(aa: Allocator, val: std.json.Value, cfg: *PreTokenizerConfig) TokenizerError!void {
     const obj = switch (val) {
         .object => |o| o,
@@ -740,10 +968,18 @@ fn parsePreTokenizer(aa: Allocator, val: std.json.Value, cfg: *PreTokenizerConfi
     if (std.mem.eql(u8, t_str, "ByteLevel")) {
         cfg.byte_level = true;
         if (obj.get("add_prefix_space")) |v| {
-            if (v == .bool) cfg.byte_level_add_prefix_space = v.bool;
+            switch (v) {
+                .bool => |b| cfg.byte_level_add_prefix_space = b,
+                .null => {},
+                else => return error.InvalidTokenizerJson,
+            }
         }
         if (obj.get("use_regex")) |v| {
-            if (v == .bool) cfg.byte_level_use_regex = v.bool;
+            switch (v) {
+                .bool => |b| cfg.byte_level_use_regex = b,
+                .null => {},
+                else => return error.InvalidTokenizerJson,
+            }
         }
         return;
     }
@@ -751,39 +987,76 @@ fn parsePreTokenizer(aa: Allocator, val: std.json.Value, cfg: *PreTokenizerConfi
     if (std.mem.eql(u8, t_str, "Metaspace")) {
         cfg.metaspace = true;
         if (obj.get("replacement")) |v| {
-            if (v == .string and v.string.len > 0) {
-                cfg.metaspace_replacement = try aa.dupe(u8, v.string);
+            switch (v) {
+                .string => |s| {
+                    if (s.len == 0) return error.InvalidTokenizerJson;
+                    cfg.metaspace_replacement = try aa.dupe(u8, s);
+                },
+                .null => {},
+                else => return error.InvalidTokenizerJson,
             }
         }
         if (obj.get("prepend_scheme")) |v| {
-            if (v == .string) {
-                if (std.mem.eql(u8, v.string, "always")) {
-                    cfg.metaspace_prepend = .always;
-                } else if (std.mem.eql(u8, v.string, "first")) {
-                    cfg.metaspace_prepend = .first;
-                } else if (std.mem.eql(u8, v.string, "never")) {
-                    cfg.metaspace_prepend = .never;
-                }
+            switch (v) {
+                .string => |s| {
+                    if (std.mem.eql(u8, s, "always")) {
+                        cfg.metaspace_prepend = .always;
+                    } else if (std.mem.eql(u8, s, "first")) {
+                        cfg.metaspace_prepend = .first;
+                    } else if (std.mem.eql(u8, s, "never")) {
+                        cfg.metaspace_prepend = .never;
+                    } else {
+                        return error.InvalidTokenizerJson;
+                    }
+                },
+                .null => {},
+                else => return error.InvalidTokenizerJson,
             }
         } else if (obj.get("add_prefix_space")) |v| {
-            if (v == .bool) {
-                cfg.metaspace_prepend = if (v.bool) .always else .never;
+            switch (v) {
+                .bool => |b| cfg.metaspace_prepend = if (b) .always else .never,
+                .null => {},
+                else => return error.InvalidTokenizerJson,
+            }
+        }
+        if (obj.get("split")) |v| {
+            switch (v) {
+                .bool => |b| cfg.metaspace_split = b,
+                .null => {},
+                else => return error.InvalidTokenizerJson,
             }
         }
         return;
     }
 
-    // Split / Digits / Punctuation / Whitespace commonly wrap ByteLevel(use_regex=false) or
-    // Metaspace in HF Sequences (e.g. Qwen3 / Llama 3). Record that a split stage was present
-    // so ByteLevel(use_regex=false) still chunks at word/punctuation boundaries.
-    if (std.mem.eql(u8, t_str, "Split") or
-        std.mem.eql(u8, t_str, "Digits") or
-        std.mem.eql(u8, t_str, "Punctuation") or
-        std.mem.eql(u8, t_str, "Whitespace") or
-        std.mem.eql(u8, t_str, "WhitespaceSplit"))
-    {
-        cfg.has_split_pretok = true;
-        return;
+    if (std.mem.eql(u8, t_str, "Split")) {
+        // Only accept exact known Split patterns with behavior="Isolated" and invert=false.
+        const beh_v = obj.get("behavior") orelse return error.UnsupportedPreTokenizer;
+        if (beh_v != .string or !std.mem.eql(u8, beh_v.string, "Isolated")) {
+            return error.UnsupportedPreTokenizer;
+        }
+        if (obj.get("invert")) |inv_v| {
+            switch (inv_v) {
+                .bool => |b| if (b) return error.UnsupportedPreTokenizer,
+                .null => {},
+                else => return error.InvalidTokenizerJson,
+            }
+        }
+        const pat_v = obj.get("pattern") orelse return error.UnsupportedPreTokenizer;
+        const pat_obj = switch (pat_v) {
+            .object => |o| o,
+            else => return error.UnsupportedPreTokenizer,
+        };
+        const rx_v = pat_obj.get("Regex") orelse return error.UnsupportedPreTokenizer;
+        const rx_s = switch (rx_v) {
+            .string => |s| s,
+            else => return error.InvalidTokenizerJson,
+        };
+        if (std.mem.eql(u8, rx_s, LLAMA3_SPLIT_REGEX)) {
+            cfg.split_pattern = .llama3;
+            return;
+        }
+        return error.UnsupportedPreTokenizer;
     }
 
     return error.UnsupportedPreTokenizer;
@@ -814,32 +1087,87 @@ fn parseDecoder(aa: Allocator, val: std.json.Value, cfg: *DecoderConfig) Tokeniz
 
     if (std.mem.eql(u8, t_str, "ByteLevel")) {
         cfg.byte_level = true;
-    } else if (std.mem.eql(u8, t_str, "Metaspace")) {
+        return;
+    }
+    if (std.mem.eql(u8, t_str, "Metaspace")) {
         cfg.metaspace = true;
         if (obj.get("replacement")) |v| {
-            if (v == .string and v.string.len > 0) {
-                cfg.metaspace_replacement = try aa.dupe(u8, v.string);
+            switch (v) {
+                .string => |s| {
+                    if (s.len == 0) return error.InvalidTokenizerJson;
+                    cfg.metaspace_replacement = try aa.dupe(u8, s);
+                },
+                .null => {},
+                else => return error.InvalidTokenizerJson,
             }
         }
-    } else if (std.mem.eql(u8, t_str, "ByteFallback")) {
-        cfg.byte_fallback = true;
-    } else if (std.mem.eql(u8, t_str, "Replace")) {
-        if (obj.get("pattern")) |pat| {
-            if (pat == .object) {
-                if (pat.object.get("String")) |s| {
-                    if (s == .string and s.string.len > 0) {
-                        cfg.replace_from = try aa.dupe(u8, s.string);
-                    }
-                }
-            }
-        }
-        if (obj.get("content")) |c| {
-            if (c == .string) {
-                cfg.replace_to = try aa.dupe(u8, c.string);
-            }
-        }
+        return;
     }
-    // Strip / Fuse / BPEDecoder are streaming no-ops for per-token byte lookup.
+    if (std.mem.eql(u8, t_str, "ByteFallback")) {
+        cfg.byte_fallback = true;
+        return;
+    }
+    if (std.mem.eql(u8, t_str, "Replace")) {
+        const pat = obj.get("pattern") orelse return error.InvalidTokenizerJson;
+        const pat_obj = switch (pat) {
+            .object => |o| o,
+            else => return error.InvalidTokenizerJson,
+        };
+        const s_val = pat_obj.get("String") orelse return error.UnsupportedDecoder;
+        const s_str = switch (s_val) {
+            .string => |s| s,
+            else => return error.InvalidTokenizerJson,
+        };
+        if (s_str.len == 0) return error.InvalidTokenizerJson;
+        cfg.replace_from = try aa.dupe(u8, s_str);
+
+        const c_val = obj.get("content") orelse return error.InvalidTokenizerJson;
+        const c_str = switch (c_val) {
+            .string => |s| s,
+            else => return error.InvalidTokenizerJson,
+        };
+        cfg.replace_to = try aa.dupe(u8, c_str);
+        return;
+    }
+    // Streaming no-op decoders for per-token byte lookup.
+    if (std.mem.eql(u8, t_str, "Fuse") or
+        std.mem.eql(u8, t_str, "Strip") or
+        std.mem.eql(u8, t_str, "BPEDecoder"))
+    {
+        return;
+    }
+
+    return error.UnsupportedDecoder;
+}
+
+fn validatePostProcessor(val: std.json.Value) TokenizerError!void {
+    const obj = switch (val) {
+        .object => |o| o,
+        else => return error.InvalidTokenizerJson,
+    };
+    const t_val = obj.get("type") orelse return error.InvalidTokenizerJson;
+    const t_str = switch (t_val) {
+        .string => |s| s,
+        else => return error.InvalidTokenizerJson,
+    };
+
+    if (std.mem.eql(u8, t_str, "ByteLevel")) {
+        // ByteLevel post-processor only trims offsets; it never inserts BOS/EOS tokens.
+        return;
+    }
+    if (std.mem.eql(u8, t_str, "Sequence")) {
+        const list_v = obj.get("processors") orelse return error.InvalidTokenizerJson;
+        const arr = switch (list_v) {
+            .array => |a| a,
+            else => return error.InvalidTokenizerJson,
+        };
+        for (arr.items) |sub| {
+            try validatePostProcessor(sub);
+        }
+        return;
+    }
+
+    return error.UnsupportedPostProcessor;
 }
 
 fn parseByteFallbackToken(piece: []const u8) ?u8 {
@@ -889,72 +1217,227 @@ fn isAsciiSpace(b: u8) bool {
     return b == ' ' or b == '\t' or b == '\n' or b == '\r';
 }
 
-fn isAsciiLetter(b: u8) bool {
-    return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z');
+const DecodedCp = struct { cp: u21, len: usize };
+
+fn decodeCpAt(s: []const u8, pos: usize) DecodedCp {
+    const slen = std.unicode.utf8ByteSequenceLength(s[pos]) catch return .{ .cp = s[pos], .len = 1 };
+    if (pos + slen > s.len) return .{ .cp = s[pos], .len = 1 };
+    const cp = std.unicode.utf8Decode(s[pos .. pos + slen]) catch return .{ .cp = s[pos], .len = 1 };
+    return .{ .cp = cp, .len = slen };
 }
 
-fn isAsciiDigit(b: u8) bool {
-    return b >= '0' and b <= '9';
+fn isUnicodeWhitespace(cp: u21) bool {
+    return cp == ' ' or cp == '\t' or cp == '\n' or cp == '\r' or cp == 0x0B or cp == 0x0C or
+        cp == 0x00A0 or cp == 0x1680 or (cp >= 0x2000 and cp <= 0x200A) or cp == 0x2028 or
+        cp == 0x2029 or cp == 0x202F or cp == 0x205F or cp == 0x3000;
 }
 
-/// Lightweight GPT-2 / cl100k-compatible pre-tokenization chunker:
-/// keeps contractions, `[ ]?<letters>`, 1..3 digit runs, punctuation runs, and newline/whitespace runs.
-fn nextPreTokChunk(s: []const u8, start: usize) usize {
+fn isUnicodeDigit(cp: u21) bool {
+    return cp >= '0' and cp <= '9';
+}
+
+fn isUnicodeLetter(cp: u21) bool {
+    if ((cp >= 'a' and cp <= 'z') or (cp >= 'A' and cp <= 'Z')) return true;
+    if (cp < 0x80) return false;
+    // Latin Extended, Greek, Cyrillic, Arabic, Hebrew, Devanagari, Hangul, Hiragana, Katakana, CJK Ideographs.
+    if ((cp >= 0x00C0 and cp <= 0x024F and cp != 0x00D7 and cp != 0x00F7) or
+        (cp >= 0x0370 and cp <= 0x052F) or
+        (cp >= 0x0590 and cp <= 0x06FF) or
+        (cp >= 0x0900 and cp <= 0x097F) or
+        (cp >= 0x3040 and cp <= 0x309F) or
+        (cp >= 0x30A0 and cp <= 0x30FF) or
+        (cp >= 0x3400 and cp <= 0x4DBF) or
+        (cp >= 0x4E00 and cp <= 0x9FFF) or
+        (cp >= 0xAC00 and cp <= 0xD7AF))
+    {
+        return true;
+    }
+    return false;
+}
+
+fn matchContraction(s: []const u8, start: usize, case_insensitive: bool) ?usize {
+    if (s[start] != '\'' or start + 1 >= s.len) return null;
+    const c1 = if (case_insensitive) std.ascii.toLower(s[start + 1]) else s[start + 1];
+    if (c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd') return start + 2;
+    if (start + 2 < s.len) {
+        const c2 = if (case_insensitive) std.ascii.toLower(s[start + 2]) else s[start + 2];
+        if ((c1 == 'r' and c2 == 'e') or (c1 == 'v' and c2 == 'e') or (c1 == 'l' and c2 == 'l')) {
+            return start + 3;
+        }
+    }
+    return null;
+}
+
+/// Exact GPT-2 ByteLevel regex:
+/// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
+fn nextGpt2Chunk(s: []const u8, start: usize) usize {
     const n = s.len;
     if (start >= n) return n;
 
-    // Contractions: 's, 't, 're, 've, 'm, 'll, 'd (case-insensitive)
-    if (s[start] == '\'' and start + 1 < n) {
-        const c1 = std.ascii.toLower(s[start + 1]);
-        if (c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd') return start + 2;
-        if (start + 2 < n) {
-            const c2 = std.ascii.toLower(s[start + 2]);
-            if ((c1 == 'r' and c2 == 'e') or (c1 == 'v' and c2 == 'e') or (c1 == 'l' and c2 == 'l')) {
-                return start + 3;
+    if (matchContraction(s, start, false)) |end| return end;
+
+    const first = decodeCpAt(s, start);
+
+    // Optional single space followed by letters, digits, or non-space/letter/digit punctuation.
+    if (first.cp == ' ' and start + 1 < n) {
+        const next_cp = decodeCpAt(s, start + 1);
+        if (isUnicodeLetter(next_cp.cp)) {
+            var i = start + 1;
+            while (i < n) {
+                const d = decodeCpAt(s, i);
+                if (!isUnicodeLetter(d.cp)) break;
+                i += d.len;
             }
+            return i;
+        }
+        if (isUnicodeDigit(next_cp.cp)) {
+            var i = start + 1;
+            while (i < n) {
+                const d = decodeCpAt(s, i);
+                if (!isUnicodeDigit(d.cp)) break;
+                i += d.len;
+            }
+            return i;
+        }
+        if (!isUnicodeWhitespace(next_cp.cp)) {
+            var i = start + 1;
+            while (i < n) {
+                const d = decodeCpAt(s, i);
+                if (isUnicodeWhitespace(d.cp) or isUnicodeLetter(d.cp) or isUnicodeDigit(d.cp)) break;
+                i += d.len;
+            }
+            return i;
         }
     }
 
-    // Newline runs (\r?\n)+
-    if (s[start] == '\r' or s[start] == '\n') {
+    if (isUnicodeLetter(first.cp)) {
         var i = start;
+        while (i < n) {
+            const d = decodeCpAt(s, i);
+            if (!isUnicodeLetter(d.cp)) break;
+            i += d.len;
+        }
+        return i;
+    }
+
+    if (isUnicodeDigit(first.cp)) {
+        var i = start;
+        while (i < n) {
+            const d = decodeCpAt(s, i);
+            if (!isUnicodeDigit(d.cp)) break;
+            i += d.len;
+        }
+        return i;
+    }
+
+    if (!isUnicodeWhitespace(first.cp)) {
+        var i = start;
+        while (i < n) {
+            const d = decodeCpAt(s, i);
+            if (isUnicodeWhitespace(d.cp) or isUnicodeLetter(d.cp) or isUnicodeDigit(d.cp)) break;
+            i += d.len;
+        }
+        return i;
+    }
+
+    // \s+(?!\S) | \s+
+    var i = start;
+    var last_start = start;
+    while (i < n) {
+        const d = decodeCpAt(s, i);
+        if (!isUnicodeWhitespace(d.cp)) break;
+        last_start = i;
+        i += d.len;
+    }
+    if (i < n and last_start > start) return last_start;
+    return i;
+}
+
+/// Exact Llama 3 Split regex:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn nextLlama3Chunk(s: []const u8, start: usize) usize {
+    const n = s.len;
+    if (start >= n) return n;
+
+    // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    if (matchContraction(s, start, true)) |end| return end;
+
+    const first = decodeCpAt(s, start);
+
+    // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+    if (isUnicodeLetter(first.cp)) {
+        var i = start;
+        while (i < n) {
+            const d = decodeCpAt(s, i);
+            if (!isUnicodeLetter(d.cp)) break;
+            i += d.len;
+        }
+        return i;
+    }
+    if (first.cp != '\r' and first.cp != '\n' and !isUnicodeDigit(first.cp) and start + first.len < n) {
+        const next_cp = decodeCpAt(s, start + first.len);
+        if (isUnicodeLetter(next_cp.cp)) {
+            var i = start + first.len;
+            while (i < n) {
+                const d = decodeCpAt(s, i);
+                if (!isUnicodeLetter(d.cp)) break;
+                i += d.len;
+            }
+            return i;
+        }
+    }
+
+    // 3. \p{N}{1,3}
+    if (isUnicodeDigit(first.cp)) {
+        var i = start;
+        var count: usize = 0;
+        while (i < n and count < 3) : (count += 1) {
+            const d = decodeCpAt(s, i);
+            if (!isUnicodeDigit(d.cp)) break;
+            i += d.len;
+        }
+        return i;
+    }
+
+    // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
+    if (first.cp == ' ' and start + 1 < n) {
+        const next_cp = decodeCpAt(s, start + 1);
+        if (!isUnicodeWhitespace(next_cp.cp) and !isUnicodeLetter(next_cp.cp) and !isUnicodeDigit(next_cp.cp)) {
+            var i = start + 1;
+            while (i < n) {
+                const d = decodeCpAt(s, i);
+                if (isUnicodeWhitespace(d.cp) or isUnicodeLetter(d.cp) or isUnicodeDigit(d.cp)) break;
+                i += d.len;
+            }
+            while (i < n and (s[i] == '\r' or s[i] == '\n')) : (i += 1) {}
+            return i;
+        }
+    }
+    if (!isUnicodeWhitespace(first.cp)) {
+        var i = start;
+        while (i < n) {
+            const d = decodeCpAt(s, i);
+            if (isUnicodeWhitespace(d.cp) or isUnicodeLetter(d.cp) or isUnicodeDigit(d.cp)) break;
+            i += d.len;
+        }
         while (i < n and (s[i] == '\r' or s[i] == '\n')) : (i += 1) {}
         return i;
     }
 
-    // Optional single leading space followed by letters or non-ASCII UTF-8 word bytes.
-    if (s[start] == ' ' and start + 1 < n and (isAsciiLetter(s[start + 1]) or s[start + 1] >= 0x80)) {
-        var i = start + 1;
-        while (i < n and (isAsciiLetter(s[i]) or s[i] >= 0x80)) : (i += 1) {}
-        return i;
-    }
-
-    // Letters / UTF-8 multibyte letters
-    if (isAsciiLetter(s[start]) or s[start] >= 0x80) {
-        var i = start;
-        while (i < n and (isAsciiLetter(s[i]) or s[i] >= 0x80)) : (i += 1) {}
-        return i;
-    }
-
-    // Numbers: up to 3 digits (matches Llama 3 / Qwen 2.5 / cl100k)
-    if (isAsciiDigit(s[start])) {
-        var i = start;
-        while (i < n and i - start < 3 and isAsciiDigit(s[i])) : (i += 1) {}
-        return i;
-    }
-
-    // Horizontal whitespace run (leaving trailing space before next word if > 1 space)
-    if (s[start] == ' ' or s[start] == '\t') {
-        var i = start;
-        while (i < n and (s[i] == ' ' or s[i] == '\t')) : (i += 1) {}
-        if (i - start > 1 and i < n and s[i] != '\r' and s[i] != '\n') {
-            return i - 1;
+    // 5. \s*[\r\n]+ | \s+(?!\S) | \s+
+    var i = start;
+    var last_nl_end: ?usize = null;
+    var last_ws_start = start;
+    while (i < n) {
+        const d = decodeCpAt(s, i);
+        if (!isUnicodeWhitespace(d.cp)) break;
+        last_ws_start = i;
+        i += d.len;
+        if (d.cp == '\r' or d.cp == '\n') {
+            last_nl_end = i;
         }
-        return i;
     }
-
-    // Punctuation / symbols
-    var i = start + 1;
-    while (i < n and !isAsciiLetter(s[i]) and !isAsciiDigit(s[i]) and !isAsciiSpace(s[i]) and s[i] < 0x80) : (i += 1) {}
+    if (last_nl_end) |nl_end| return nl_end;
+    if (i < n and last_ws_start > start) return last_ws_start;
     return i;
 }
