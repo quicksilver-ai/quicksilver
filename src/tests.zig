@@ -8276,3 +8276,16 @@ test "backend.metal: probe-enabled macOS test build exposes Metal test probes" {
     }
     try std.testing.expect(qs.backend.metal.eagerImpHitsForTest() != null);
 }
+
+test "lifecycle.hold: non-test process exit emits zero stderr diagnostic noise" {
+    const probe_path = @import("mem_diag_probe_opts").probe_exe_path;
+    const res = try std.process.run(std.testing.allocator, std.testing.io, .{
+        .argv = &.{probe_path},
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    });
+    defer std.testing.allocator.free(res.stdout);
+    defer std.testing.allocator.free(res.stderr);
+    try std.testing.expect(res.term == .exited and res.term.exited == 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+}
