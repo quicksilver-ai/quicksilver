@@ -1239,13 +1239,13 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     };
     const vt_addr = @intFromPtr(vt_raw);
     const vt_align: usize = @alignOf(QsBackendVTable);
-    const min_valid_addr: usize = 4096; // POSIX page zero is always unmapped.
+    const min_valid_addr: usize = std.heap.pageSize(); // Page zero is always unmapped (e.g. 16 KiB on macOS arm64, 4 KiB/64 KiB on Linux).
     if (vt_addr < min_valid_addr or (vt_addr & (vt_align - 1)) != 0) {
         var pbuf: [320]u8 = undefined;
         const prefix = std.fmt.bufPrint(
             &pbuf,
-            "backend plugin returned invalid/misaligned vtable pointer (PluginAbiMismatch, addr=0x{x} required_align={d} host_abi={d}; rebuild plugin or remove it): ",
-            .{ vt_addr, vt_align, QS_BACKEND_ABI_VERSION },
+            "backend plugin returned invalid/misaligned vtable pointer (PluginAbiMismatch, addr=0x{x} min_valid_addr=0x{x} required_align={d} host_abi={d}; rebuild plugin or remove it): ",
+            .{ vt_addr, min_valid_addr, vt_align, QS_BACKEND_ABI_VERSION },
         ) catch "backend plugin returned invalid/misaligned vtable pointer (PluginAbiMismatch): ";
         _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
         return Error.PluginAbiMismatch;
