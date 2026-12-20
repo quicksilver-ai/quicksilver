@@ -130,7 +130,25 @@ jobs:
           (cd packages/groups/common && zig build test)
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
-        run: zig build gpu-test-build -Doptimize=ReleaseFast
+        run: zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
+
+      - name: Run Metal GPU test binary with skip allow-list (Lane A)
+        run: |
+          python3 -I scripts/ci/test-run-gpu-tests.py -v
+          python3 -I scripts/ci/run-gpu-tests.py \
+            --binary ./zig-out/bin/quicksilver-gpu-test \
+            --allowlist src/gpu_tests_skip_allowlist.txt \
+            --summary-out "$RUNNER_TEMP/gpu-test-summary.txt" \
+            --log-out "$RUNNER_TEMP/gpu-test.log"
+
+      - name: Upload GPU test summary artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gpu-test-summary-macos
+          path: |
+            ${{ runner.temp }}/gpu-test-summary.txt
+            ${{ runner.temp }}/gpu-test.log
 
   fsopen-linux:
     name: fsopen Linux tests

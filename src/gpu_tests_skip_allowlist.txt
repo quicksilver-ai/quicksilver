@@ -1,0 +1,20 @@
+# Single owner of allowed skipped tests in `quicksilver-gpu-test` (shared by Lane A and Lane B).
+# Seeded from Darkbloom macOS runner run 50575895130 (job 156058150187, main 16f2c3e1):
+# Apple Paravirtual device | backend=metal | API 4.1 | unified=true | NAX=false | max_buf=8 GiB
+# (pass 79, skip 6, fail 0).
+#
+# Rules:
+# - Exact Zig test names only (one per line; no wildcards or regexes).
+# - Every entry must correspond to a real `test "..."` in `src/gpu_tests.zig`.
+# - Any skipped test NOT listed here fails the run.
+# - Under `QS_REQUIRE_NAX=1` (Lane B on NAX hardware), NAX tests fail instead of skipping.
+
+# Metal 4.0 NAX tests (unsupported on paravirtual / pre-M5 GPUs where supportsNax() == false):
+gpu_tests.test.gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)
+gpu_tests.test.gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)
+gpu_tests.test.gpu: NAX int8->int32 Q4-G64 accumulator boundary
+gpu_tests.test.gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determinism & accuracy
+gpu_tests.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE-11 SwiGLU/FWHT256/Quant)
+
+# Metal 3 MTLResidencySet test (unsupported on Apple Paravirtual Apple5 GPU):
+gpu_tests.test.gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits
