@@ -223,7 +223,7 @@ flowchart TD
 5. **Run the zero-overhead check.** `fusion/test/zero_overhead_check.zig` compares generated and hand-written kernels. The next section explains it.
 6. **Check Zig source rules.** `zig build zigcheck` parses the repository's Zig files with `std.zig.Ast` and applies the rules in `src/zigcheck/table.zig`, which include rows for the fusion sources.
 
-At run time, the GPU tests and the Qwen4 suites give the generated Metal source to the Metal backend, which compiles it. The Metal precompiler does not include these sources (see [Gaps](#gaps)).
+At run time, the GPU tests and the Qwen4 suites give the generated Metal source to the Metal backend, which compiles it. The project requires every kernel to be precompiled at build, from one list. The Metal precompiler does not include these sources yet; #851 tracks the work (see [Gaps](#gaps)).
 
 <details>
 <summary>Generator output details</summary>
@@ -357,7 +357,7 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | No runtime path selects a fused kernel. No code registers fused kernels, and no load path resolves a `DispatchTable`. | Registration and load-time selection in #221 ("Registration"). |
 | Nothing picks the tier for a model, and no issue says which mechanism will. | A ruling under #791 and #221, then the package filter (#822) or kernel pins. |
 | The Fast 8-bit tier has no attention kernels: the `int8` part of `attn` has types only. | INT8 attention kernels in `packages/groups/attn` (#221). |
-| The Metal precompiler does not include the generated sources, so they compile from Metal source at run time. | Precompile for generated units under #223. The open precompile work in [#723](https://github.com/quicksilver-ai/quicksilver/pull/723) covers static units only; no issue tracks generated units yet. |
+| The Metal precompiler does not include the generated sources, so they compile from Metal source at run time. | [#851](https://github.com/quicksilver-ai/quicksilver/issues/851): precompile every generated unit at build, from the same single list as the static units. It builds on [#723](https://github.com/quicksilver-ai/quicksilver/pull/723), which precompiles static units only. |
 | The zero-overhead check covers a fixed set of kernels and compares each hook only with itself. | Proofs for more graphs, and the IR proof tooling in #221 ("Proofs", [#215](https://github.com/quicksilver-ai/quicksilver/issues/215)). |
 | Only the Qwen4 benchmark suite times fused kernels, against their Qwen4 controls. No CI job runs it, and nothing times the `nax_bf16_gemm_*` or `nax_int8_gemm_*` graphs. | The paired A/B in #223 for the NAX graphs. |
 | Rule 6 refuses every `mlx` graph. | Unfused output types in the operation contracts and parity evidence (#223). |
