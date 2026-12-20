@@ -9972,7 +9972,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
     try std.testing.expectEqual(@as(c_int, @intCast(qs.metal_units.expectedPrecompiledEntryCount())), reg_count);
 
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_unary_bf16",
+        .fn_name_z = "qs_elem_rope_bf16",
         .msl_source = qs.mlx.ELEM_OPS_MSL,
         .math_mode = .precise,
     });

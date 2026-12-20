@@ -9,7 +9,7 @@
 //!   - 16 KB zero-copy `WrapCache` (`wrapTensor`, `wrapReadOnlyInline`, draining `invalidateRange`)
 //!   - Multi-target `KernelBundle` (`.msl`, `.cuda_c`, `.hip_c`, `.hsaco`) & `PipelineCache`
 //!   - Deterministic fused LLM ops (`embedTakeTile`, row-invariant `q4G64Gemm`, `stridedSliceCopy`,
-//!     causal GQA `denseSdpa`, `fillAny`, `cast`, `sigmoid`, `tileBf16`, `copyStrided`)
+//!     causal GQA `denseSdpa`, `fillAny`, `cast`, `sigmoid`, `copyStrided`)
 
 pub const backend = @import("../backend/backend.zig");
 pub const types = @import("../types.zig");
