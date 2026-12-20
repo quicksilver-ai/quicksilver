@@ -1,7 +1,7 @@
 //! Standalone Zig 0.17.1 build for `quickserve`.
 //!
 //! Artifacts:
-//! - `zig build`               -> installs `zig-out/bin/qsr`
+//! - `zig build`               -> installs `zig-out/bin/qsrv`
 //! - `zig build test`          -> runs headless CPU unit + fake-engine HTTP loopback tests
 //! - `zig build tsan-test`     -> runs quickserve tests under ThreadSanitizer
 
@@ -57,7 +57,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const exe = b.addExecutable(.{
-        .name = "qsr",
+        .name = "qsrv",
         .root_module = exe_mod,
     });
     b.installArtifact(exe);
