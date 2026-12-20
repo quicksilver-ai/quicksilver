@@ -88,6 +88,8 @@ const c_impl = struct {
         math_mode: c_int,
         jit_math_mode: u32,
         macro_mask: u32,
+        constants: ?[*]const hal.FnConstant,
+        n_constants: u32,
         out_max_tg_threads: ?*u32,
         out_simd_width: ?*u32,
     ) ?*anyopaque;
@@ -96,6 +98,8 @@ const c_impl = struct {
         metallib_bytes: [*]const u8,
         metallib_len: usize,
         fn_name: [*:0]const u8,
+        constants: ?[*]const hal.FnConstant,
+        n_constants: u32,
         out_max_tg_threads: ?*u32,
         out_simd_width: ?*u32,
     ) ?*anyopaque;
@@ -498,39 +502,74 @@ fn checkPrecompiledHitOrMiss(
     return true;
 }
 
-fn kernelCompile(
+fn compileMslWith(
+    comptime compile_fn: anytype,
+    dev: *anyopaque,
+    source: []const u8,
+    fn_name_z: [:0]const u8,
+    math_mode: MathMode,
+    constants: []const hal.FnConstant,
+    out_max_tg: *u32,
+    out_simd_w: *u32,
+) Error!?*anyopaque {
+    registerPrecompiledLibraries();
+    const lang_ver = try resolveMetalLangVer(dev);
+    const mu_mode: metal_units.MathMode = switch (math_mode) {
+        .fast => .fast,
+        .precise => .precise,
+        .relaxed => .relaxed,
+        .mlx_safe => .mlx_safe,
+    };
+    const co = metal_units.compileOptions(mu_mode, .metal3_2);
+    const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
+    return compile_fn(
+        dev,
+        source.ptr,
+        source.len,
+        fn_name_z.ptr,
+        lang_ver,
+        @intFromEnum(math_mode),
+        @intFromEnum(co.jit_math_mode),
+        co.macro_mask,
+        cs_ptr,
+        @intCast(constants.len),
+        out_max_tg,
+        out_simd_w,
+    );
+}
+
+fn compileWithConstants(
     dev: *anyopaque,
     lang: hal.KernelLanguage,
     source: []const u8,
     fn_name_z: [:0]const u8,
     math_mode: MathMode,
+    fc: *const hal.FnConstants,
 ) Error!hal.CompiledKernel {
+    const constants = fc.slice();
+    const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
     var max_tg: u32 = 0;
     var simd_w: u32 = 0;
     const pso = switch (lang) {
         .msl => blk: {
-            registerPrecompiledLibraries();
-            const lang_ver = try resolveMetalLangVer(dev);
-            const mu_mode: metal_units.MathMode = switch (math_mode) {
-                .fast => .fast,
-                .precise => .precise,
-                .relaxed => .relaxed,
-                .mlx_safe => .mlx_safe,
-            };
-            const co = metal_units.compileOptions(mu_mode, .metal3_2);
-            const compiled = c_impl.qs_pipeline_compile(
+            const compiled = try compileMslWith(
+                c_impl.qs_pipeline_compile,
                 dev,
-                source.ptr,
-                source.len,
-                fn_name_z.ptr,
-                lang_ver,
-                @intFromEnum(math_mode),
-                @intFromEnum(co.jit_math_mode),
-                co.macro_mask,
+                source,
+                fn_name_z,
+                math_mode,
+                constants,
                 &max_tg,
                 &simd_w,
             );
             if (compiled != null and comptime precompiled_metallibs.precompile_enabled) {
+                const lang_ver = try resolveMetalLangVer(dev);
+                const mu_mode: metal_units.MathMode = switch (math_mode) {
+                    .fast => .fast,
+                    .precise => .precise,
+                    .relaxed => .relaxed,
+                    .mlx_safe => .mlx_safe,
+                };
                 const hit = c_impl.qs_library_is_precompiled(dev, source.ptr, source.len, lang_ver, @intFromEnum(math_mode)) == 1;
                 _ = checkPrecompiledHitOrMiss(true, source, mu_mode, hit, fn_name_z, comptime builtin.mode == .debug);
             }
@@ -543,6 +582,8 @@ fn kernelCompile(
                 source.ptr,
                 source.len,
                 fn_name_z.ptr,
+                cs_ptr,
+                @intCast(constants.len),
                 &max_tg,
                 &simd_w,
             );
@@ -556,6 +597,27 @@ fn kernelCompile(
         .warp_size = simd_w,
         .static_tg_memory_bytes = static_tg_bytes,
     };
+}
+
+fn kernelCompile(
+    dev: *anyopaque,
+    lang: hal.KernelLanguage,
+    source: []const u8,
+    fn_name_z: [:0]const u8,
+    math_mode: MathMode,
+) Error!hal.CompiledKernel {
+    return compileWithConstants(dev, lang, source, fn_name_z, math_mode, &.none);
+}
+
+fn kernelCompileFc(
+    dev: *anyopaque,
+    lang: hal.KernelLanguage,
+    source: []const u8,
+    fn_name_z: [:0]const u8,
+    math_mode: MathMode,
+    fc: *const hal.FnConstants,
+) Error!hal.CompiledKernel {
+    return compileWithConstants(dev, lang, source, fn_name_z, math_mode, fc);
 }
 
 fn kernelRelease(kernel: *anyopaque) void {
@@ -832,6 +894,7 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .copyH2D = copyH2D,
     .copyD2H = copyD2H,
     .kernelCompile = kernelCompile,
+    .kernelCompileFc = kernelCompileFc,
     .kernelRelease = kernelRelease,
     .eventCreate = eventCreate,
     .eventRelease = eventRelease,
@@ -939,6 +1002,7 @@ const stub_vtable: hal.VTable = .{
     .copyH2D = stubCopyH2D,
     .copyD2H = stubCopyD2H,
     .kernelCompile = stubCompile,
+    .kernelCompileFc = null,
     .kernelRelease = stubRelease,
     .eventCreate = stubEvent,
     .eventRelease = stubRelease,
@@ -1090,6 +1154,10 @@ test "metal.compileMslWith: forwards latched metal language version to C compile
             _: [*:0]const u8,
             lang_ver: u32,
             math_mode: c_int,
+            _: u32,
+            _: u32,
+            _: ?[*]const hal.FnConstant,
+            _: u32,
             out_max_tg: ?*u32,
             out_simd_w: ?*u32,
         ) ?*anyopaque {
@@ -1113,6 +1181,7 @@ test "metal.compileMslWith: forwards latched metal language version to C compile
         "kernel void noop() {}",
         "noop",
         .precise,
+        &.{},
         &max_tg,
         &simd_w,
     );
@@ -1130,6 +1199,7 @@ test "metal.compileMslWith: forwards latched metal language version to C compile
         "kernel void noop() {}",
         "noop",
         .fast,
+        &.{},
         &max_tg,
         &simd_w,
     );

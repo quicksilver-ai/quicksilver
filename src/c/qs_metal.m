@@ -36,6 +36,122 @@ static void set_err_ns(const char* prefix, NSError* err) {
     }
 }
 
+static MTLDataType fn_constant_type(uint8_t kind) {
+    switch (kind) {
+        case QS_BACKEND_FN_CONSTANT_BOOL: return MTLDataTypeBool;
+        case QS_BACKEND_FN_CONSTANT_INT32: return MTLDataTypeInt;
+        case QS_BACKEND_FN_CONSTANT_UINT32: return MTLDataTypeUInt;
+        default: return MTLDataTypeNone;
+    }
+}
+
+// Single owner for Metal function lookup and constant specialization (fc-specialize).
+// - `*out_missing` is set ONLY when `lib` has no function named `name`.
+// - Every supplied constant must have a known kind and an index declared by the function.
+// - Every required declared constant must be supplied.
+// - Returns the unspecialized base function ONLY when the function declares zero constants.
+// - Whenever the function declares any constant (including all-optional with `n_constants == 0`),
+//   always calls `newFunctionWithName:constantValues:error:` so optional constants become properly
+//   specialized ("not defined") instead of aborting in Metal pipeline creation.
+static id<MTLFunction> qs_specialize(
+    id<MTLLibrary> lib,
+    NSString* name,
+    const char* lib_kind,
+    const QsBackendFnConstant* constants,
+    uint32_t n_constants,
+    int* out_missing,
+    NSError** out_err) {
+    *out_missing = 0;
+    id<MTLFunction> base = [lib newFunctionWithName:name];
+    if (base == nil) {
+        *out_missing = 1;
+        return nil;
+    }
+    NSDictionary<NSString*, MTLFunctionConstant*>* declared = base.functionConstantsDictionary;
+    for (uint32_t i = 0; i < n_constants; ++i) {
+        const QsBackendFnConstant* c = &constants[i];
+        if (fn_constant_type(c->kind) == MTLDataTypeNone) {
+            snprintf(g_qs_err, sizeof(g_qs_err), "function constant %u has unknown kind %u", c->index, c->kind);
+            return nil;
+        }
+        MTLFunctionConstant* decl = nil;
+        for (NSString* key in declared) {
+            if (declared[key].index == c->index) {
+                decl = declared[key];
+                break;
+            }
+        }
+        if (decl == nil) {
+            snprintf(g_qs_err, sizeof(g_qs_err),
+                     "MSL function '%s' (%s library) declares no function constant at index %u",
+                     name.UTF8String, lib_kind, c->index);
+            return nil;
+        }
+    }
+    for (NSString* key in declared) {
+        MTLFunctionConstant* decl = declared[key];
+        if (!decl.required) continue;
+        bool supplied = false;
+        for (uint32_t i = 0; i < n_constants && !supplied; ++i) {
+            supplied = constants[i].index == decl.index;
+        }
+        if (!supplied) {
+            snprintf(g_qs_err, sizeof(g_qs_err),
+                     "MSL function '%s' (%s library) needs a value for function constant '%s'",
+                     name.UTF8String, lib_kind, key.UTF8String);
+            return nil;
+        }
+    }
+    if (declared == nil || declared.count == 0) {
+        return base;
+    }
+    MTLFunctionConstantValues* values = [[MTLFunctionConstantValues alloc] init];
+    for (uint32_t i = 0; i < n_constants; ++i) {
+        const QsBackendFnConstant* c = &constants[i];
+        if (c->kind == QS_BACKEND_FN_CONSTANT_BOOL) {
+            const bool b = c->value != 0;
+            [values setConstantValue:&b type:MTLDataTypeBool atIndex:c->index];
+        } else {
+            [values setConstantValue:&c->value type:fn_constant_type(c->kind) atIndex:c->index];
+        }
+    }
+    return [lib newFunctionWithName:name constantValues:values error:out_err];
+}
+
+// Single owner for Metal compute pipeline creation (fc-specialize).
+// Takes only a function returned by `qs_specialize`.
+static void* qs_make_pipeline(
+    id<MTLDevice> d,
+    id<MTLFunction> fn,
+    NSString* label,
+    uint32_t* out_max_tg_threads,
+    uint32_t* out_simd_width) {
+    NSError* err = nil;
+    MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
+    pdesc.label = label;
+    pdesc.computeFunction = fn;
+    id<MTLComputePipelineState> pso = [d newComputePipelineStateWithDescriptor:pdesc
+                                                                       options:MTLPipelineOptionNone
+                                                                    reflection:nil
+                                                                         error:&err];
+    if (pso == nil) {
+        set_err_ns("newComputePipelineStateWithDescriptor failed", err);
+        return NULL;
+    }
+    if (out_max_tg_threads != NULL) {
+        *out_max_tg_threads = (uint32_t)pso.maxTotalThreadsPerThreadgroup;
+    }
+    if (out_simd_width != NULL) {
+        *out_simd_width = (uint32_t)pso.threadExecutionWidth;
+    }
+    return (void*)CFBridgingRetain(pso);
+}
+
+// Compile-time enforcement (fc-specialize): no code below this line may call Metal function
+// lookup or compute-pipeline creation directly; every path goes through `qs_specialize` and
+// `qs_make_pipeline`.
+#pragma GCC poison newFunctionWithName newFunctionWithDescriptor newComputePipelineStateWithDescriptor newComputePipelineStateWithFunction
+
 QS_HIDDEN const char* qs_metal_last_error(void) {
     return g_qs_err;
 }
@@ -756,9 +872,12 @@ QS_HIDDEN void* qs_pipeline_compile(
     int math_mode,
     uint32_t jit_math_mode,
     uint32_t macro_mask,
+    const QsBackendFnConstant* constants,
+    uint32_t n_constants,
     uint32_t* out_max_tg_threads,
     uint32_t* out_simd_width) {
-    if (dev == NULL || source == NULL || source_len == 0 || fn_name == NULL || lang_ver_u32 == 0) {
+    if (dev == NULL || source == NULL || source_len == 0 || fn_name == NULL || lang_ver_u32 == 0 ||
+        (constants == NULL && n_constants != 0)) {
         set_err("qs_pipeline_compile: invalid argument");
         return NULL;
     }
@@ -831,18 +950,26 @@ QS_HIDDEN void* qs_pipeline_compile(
             set_err("qs_pipeline_compile: invalid UTF-8 function name");
             return NULL;
         }
-        id<MTLFunction> fn = [lib newFunctionWithName:ns_fn];
-        if (fn == nil && loaded_from_precompiled) {
+        set_err(NULL);
+        int fn_missing = 0;
+        const char* lib_kind = loaded_from_precompiled ? "precompiled" : "runtime-compiled";
+        id<MTLFunction> fn = qs_specialize(lib, ns_fn, lib_kind, constants, n_constants, &fn_missing, &err);
+        if (fn == nil && fn_missing && loaded_from_precompiled) {
             // Graceful degradation if a precompiled .metallib lacks a function gated on a newer
-            // Metal version: recompile from source and replace the cache entry.
+            // Metal version: compile from source, verify the function exists via `qs_specialize`,
+            // and replace the precompiled cache entry ONLY when the function exists in `src_lib`
+            // (P07: a function in neither library must not evict the precompiled cache entry).
             err = nil;
             set_err(NULL);
             id<MTLLibrary> src_lib = compile_library_from_source(d, lang_ver, jit_math_mode, macro_mask, source, source_len, &err);
             if (src_lib != nil) {
-                lib = src_lib;
-                loaded_from_precompiled = 0;
-                lib_cache_put(dev, (uint32_t)lang_ver, (int32_t)math_mode, src_sha, lib, 0, 1);
-                fn = [lib newFunctionWithName:ns_fn];
+                int src_missing = 0;
+                fn = qs_specialize(src_lib, ns_fn, "runtime-compiled", constants, n_constants, &src_missing, &err);
+                if (!src_missing) {
+                    lib = src_lib;
+                    loaded_from_precompiled = 0;
+                    lib_cache_put(dev, (uint32_t)lang_ver, (int32_t)math_mode, src_sha, lib, 0, 1);
+                }
             } else {
                 if (g_qs_err[0] == '\0' || err != nil) {
                     set_err_ns("MSL compile failed", err);
@@ -851,29 +978,15 @@ QS_HIDDEN void* qs_pipeline_compile(
             }
         }
         if (fn == nil) {
-            snprintf(g_qs_err, sizeof(g_qs_err), "MSL function '%s' not found in compiled library", fn_name);
+            if (err != nil) {
+                set_err_ns("newFunctionWithName:constantValues: failed", err);
+            } else if (g_qs_err[0] == '\0') {
+                snprintf(g_qs_err, sizeof(g_qs_err), "MSL function '%s' not found in compiled library", fn_name);
+            }
             return NULL;
         }
 
-        err = nil;
-        MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
-        pdesc.label = ns_fn;
-        pdesc.computeFunction = fn;
-        id<MTLComputePipelineState> pso = [d newComputePipelineStateWithDescriptor:pdesc
-                                                                           options:MTLPipelineOptionNone
-                                                                        reflection:nil
-                                                                             error:&err];
-        if (pso == nil) {
-            set_err_ns("newComputePipelineStateWithDescriptor failed", err);
-            return NULL;
-        }
-        if (out_max_tg_threads != NULL) {
-            *out_max_tg_threads = (uint32_t)pso.maxTotalThreadsPerThreadgroup;
-        }
-        if (out_simd_width != NULL) {
-            *out_simd_width = (uint32_t)pso.threadExecutionWidth;
-        }
-        return (void*)CFBridgingRetain(pso);
+        return qs_make_pipeline(d, fn, ns_fn, out_max_tg_threads, out_simd_width);
     }
 }
 
@@ -882,9 +995,12 @@ QS_HIDDEN void* qs_pipeline_compile_metallib(
     const void* metallib_bytes,
     size_t metallib_len,
     const char* fn_name,
+    const QsBackendFnConstant* constants,
+    uint32_t n_constants,
     uint32_t* out_max_tg_threads,
     uint32_t* out_simd_width) {
-    if (dev == NULL || metallib_bytes == NULL || metallib_len == 0 || fn_name == NULL) {
+    if (dev == NULL || metallib_bytes == NULL || metallib_len == 0 || fn_name == NULL ||
+        (constants == NULL && n_constants != 0)) {
         set_err("qs_pipeline_compile_metallib: invalid argument");
         return NULL;
     }
@@ -907,30 +1023,19 @@ QS_HIDDEN void* qs_pipeline_compile_metallib(
             set_err("qs_pipeline_compile_metallib: invalid UTF-8 function name");
             return NULL;
         }
-        id<MTLFunction> fn = [lib newFunctionWithName:ns_fn];
-        if (fn == nil) {
-            snprintf(g_qs_err, sizeof(g_qs_err), "Metallib function '%s' not found", fn_name);
-            return NULL;
-        }
-        MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
-        pdesc.label = ns_fn;
-        pdesc.computeFunction = fn;
+        set_err(NULL);
         err = nil;
-        id<MTLComputePipelineState> pso = [d newComputePipelineStateWithDescriptor:pdesc
-                                                                           options:MTLPipelineOptionNone
-                                                                        reflection:nil
-                                                                             error:&err];
-        if (pso == nil) {
-            set_err_ns("newComputePipelineStateWithDescriptor failed", err);
+        int fn_missing = 0;
+        id<MTLFunction> fn = qs_specialize(lib, ns_fn, "metallib", constants, n_constants, &fn_missing, &err);
+        if (fn == nil) {
+            if (err != nil) {
+                set_err_ns("newFunctionWithName:constantValues: failed", err);
+            } else if (g_qs_err[0] == '\0') {
+                snprintf(g_qs_err, sizeof(g_qs_err), "Metallib function '%s' not found", fn_name);
+            }
             return NULL;
         }
-        if (out_max_tg_threads != NULL) {
-            *out_max_tg_threads = (uint32_t)pso.maxTotalThreadsPerThreadgroup;
-        }
-        if (out_simd_width != NULL) {
-            *out_simd_width = (uint32_t)pso.threadExecutionWidth;
-        }
-        return (void*)CFBridgingRetain(pso);
+        return qs_make_pipeline(d, fn, ns_fn, out_max_tg_threads, out_simd_width);
     }
 }
 

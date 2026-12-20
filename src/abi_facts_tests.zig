@@ -445,6 +445,17 @@ test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated
         assertSameLayout(reg.QsBackendDeviceInfo, c_backend.QsBackendDeviceInfo);
         assertSameLayout(reg.QsBackendRawBuffer, c_backend.QsBackendRawBuffer);
         assertSameLayout(reg.QsBackendCompiledKernel, c_backend.QsBackendCompiledKernel);
+        assertSameLayout(reg.QsBackendFnConstant, c_backend.QsBackendFnConstant);
+        assertSameLayout(hal.FnConstant, c_backend.QsBackendFnConstant);
+        if (@intFromEnum(hal.FnConstantKind.bool) != c_backend.QS_BACKEND_FN_CONSTANT_BOOL or
+            @intFromEnum(hal.FnConstantKind.int32) != c_backend.QS_BACKEND_FN_CONSTANT_INT32 or
+            @intFromEnum(hal.FnConstantKind.uint32) != c_backend.QS_BACKEND_FN_CONSTANT_UINT32 or
+            reg.QS_BACKEND_FN_CONSTANT_BOOL != c_backend.QS_BACKEND_FN_CONSTANT_BOOL or
+            reg.QS_BACKEND_FN_CONSTANT_INT32 != c_backend.QS_BACKEND_FN_CONSTANT_INT32 or
+            reg.QS_BACKEND_FN_CONSTANT_UINT32 != c_backend.QS_BACKEND_FN_CONSTANT_UINT32)
+        {
+            @compileError("QsBackendFnConstantKind mismatch between backend/registry and quicksilver_backend.h");
+        }
         assertSameLayout(reg.QsBackendTiming, c_backend.QsBackendTiming);
         assertSameLayout(hal.ReplayCmd, c_backend.QsBackendReplayCmd);
         assertSameLayout(hal.ReplayBind, c_backend.QsBackendReplayBind);

@@ -79,6 +79,7 @@ pub const MatrixAccel = backend.MatrixAccel;
 pub const MemoryDomain = backend.MemoryDomain;
 pub const KernelLanguage = backend.KernelLanguage;
 pub const KernelBundle = backend.KernelBundle;
+pub const FnConstants = backend.FnConstants;
 
 pub const Error = types.Error;
 pub const DType = types.DType;

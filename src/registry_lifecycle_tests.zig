@@ -2962,6 +2962,7 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
         \\}
         \\static void m_res(void* s, void* b) { (void)s; (void)b; }
         \\static int m_set_bufs(void* e, void* const* b, const size_t* o, uint32_t s, uint32_t n) { (void)e; (void)b; (void)o; (void)s; (void)n; return 0; }
+        \\static int m_kcomp_fc(void* d, uint8_t lg, const char* sr, size_t sl, const char* fn, int32_t mm, const QsBackendFnConstant* cs, uint32_t ncs, QsBackendCompiledKernel* o) { (void)d;(void)lg;(void)sr;(void)sl;(void)fn;(void)mm;(void)cs;(void)ncs;(void)o; return -1; }
         \\static int m_replay(void* e, const QsBackendReplayCmd* c, uint32_t nc, const QsBackendReplayBind* b, uint32_t nb, const uint8_t* bp, size_t bpl, const QsBackendReplayPatchTensor* p, uint32_t np, uint8_t bm) { (void)e;(void)c;(void)nc;(void)b;(void)nb;(void)bp;(void)bpl;(void)p;(void)np;(void)bm; return 0; }
         \\static const QsBackendVTable g_vt = {
         \\    .struct_size = sizeof(QsBackendVTable),
@@ -2984,6 +2985,7 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
         \\    .copy_h2d = s_h2d,
         \\    .copy_d2h = s_d2h,
         \\    .kernel_compile = s_kcomp,
+        \\    .kernel_compile_fc = m_kcomp_fc,
         \\    .kernel_release = s_rel,
         \\    .event_create = s_out1,
         \\    .event_release = s_rel,

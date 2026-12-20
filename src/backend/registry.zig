@@ -97,6 +97,17 @@ pub const QsBackendCompiledKernel = extern struct {
     warp_size: u32 = 0,
 };
 
+pub const QS_BACKEND_FN_CONSTANT_BOOL: u8 = 0;
+pub const QS_BACKEND_FN_CONSTANT_INT32: u8 = 1;
+pub const QS_BACKEND_FN_CONSTANT_UINT32: u8 = 2;
+
+pub const QsBackendFnConstant = extern struct {
+    index: u16 = 0,
+    kind: u8 = 0,
+    _pad: u8 = 0,
+    value: u32 = 0,
+};
+
 pub const QsBackendTiming = extern struct {
     start_s: f64 = 0.0,
     end_s: f64 = 0.0,
@@ -130,6 +141,7 @@ pub const QsBackendVTable = extern struct {
     copy_d2h: ?*const fn (*anyopaque, ?[*]u8, usize, *anyopaque, usize) callconv(.c) c_int,
 
     kernel_compile: ?*const fn (*anyopaque, u8, ?[*]const u8, usize, ?[*:0]const u8, i32, ?*QsBackendCompiledKernel) callconv(.c) c_int,
+    kernel_compile_fc: ?*const fn (*anyopaque, u8, ?[*]const u8, usize, ?[*:0]const u8, i32, ?[*]const QsBackendFnConstant, u32, ?*QsBackendCompiledKernel) callconv(.c) c_int,
     kernel_release: ?*const fn (*anyopaque) callconv(.c) void,
 
     event_create: ?*const fn (*anyopaque, ?*?*anyopaque) callconv(.c) c_int,
@@ -184,6 +196,7 @@ pub const SlotShape = enum {
     copy_h2d,
     copy_d2h,
     kernel_compile,
+    kernel_compile_fc,
     event_value,
     event_signal_cpu,
     cmd_begin,
@@ -228,6 +241,7 @@ pub const SLOT_MAP = [_]SlotMapping{
     .{ .hal_name = "copyH2D", .c_name = "copy_h2d", .shape = .copy_h2d },
     .{ .hal_name = "copyD2H", .c_name = "copy_d2h", .shape = .copy_d2h },
     .{ .hal_name = "kernelCompile", .c_name = "kernel_compile", .shape = .kernel_compile },
+    .{ .hal_name = "kernelCompileFc", .c_name = "kernel_compile_fc", .shape = .kernel_compile_fc },
     .{ .hal_name = "kernelRelease", .c_name = "kernel_release", .shape = .void_1 },
     .{ .hal_name = "eventCreate", .c_name = "event_create", .shape = .create_handle, .fail_err = Error.SharedEventCreateFailed },
     .{ .hal_name = "eventRelease", .c_name = "event_release", .shape = .void_1 },
@@ -775,6 +789,22 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
                 .static_tg_memory_bytes = null,
             };
         }
+        fn callKernelCompileFc(dev: *anyopaque, lang: KernelLanguage, src: []const u8, fn_z: [:0]const u8, mm: MathMode, fc: *const hal.FnConstants) Error!CompiledKernel {
+            const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
+            const cs = fc.slice();
+            var ck: QsBackendCompiledKernel = .{};
+            const raw: ?[*]const QsBackendFnConstant = if (cs.len == 0) null else @ptrCast(cs.ptr);
+            if (f(dev, @backingInt(lang), src.ptr, src.len, fn_z.ptr, @backingInt(mm), raw, @intCast(cs.len), &ck) != 0) {
+                return Error.PipelineCompileFailed;
+            }
+            return .{
+                .raw = ck.raw orelse return Error.PipelineCompileFailed,
+                .max_threads_per_block = ck.max_threads_per_block,
+                .warp_size = ck.warp_size,
+                .static_tg_memory_bytes = null,
+            };
+        }
         fn callEventValue(ev: *anyopaque) u64 {
             const c = cvt() orelse return 0;
             const f = slotFn(c) orelse return 0;
@@ -878,6 +908,7 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
         .copy_h2d => S.callCopyH2D,
         .copy_d2h => S.callCopyD2H,
         .kernel_compile => S.callKernelCompile,
+        .kernel_compile_fc => S.callKernelCompileFc,
         .event_value => S.callEventValue,
         .event_signal_cpu => S.callEventSignalCpu,
         .cmd_begin => S.callCmdBegin,
@@ -1039,6 +1070,26 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             out_k.* = .{ .raw = ck.raw, .max_threads_per_block = ck.max_threads_per_block, .warp_size = ck.warp_size };
             return 0;
         }
+        fn callKernelCompileFc(d: *anyopaque, lang_u: u8, src_opt: ?[*]const u8, src_len: usize, fn_z_opt: ?[*:0]const u8, mm_i: i32, cs_opt: ?[*]const QsBackendFnConstant, n_cs: u32, out_k_opt: ?*QsBackendCompiledKernel) callconv(.c) c_int {
+            const fn_z = fn_z_opt orelse return -1;
+            const out_k = out_k_opt orelse return -1;
+            const src_slice: []const u8 = if (src_len == 0)
+                ""
+            else
+                (src_opt orelse return -1)[0..src_len];
+            const lang = std.enums.fromInt(KernelLanguage, lang_u) orelse return -1;
+            const mm = std.enums.fromInt(MathMode, mm_i) orelse return -1;
+            const cs = cs_opt orelse return -1;
+            if (n_cs == 0) return -1;
+            var fc: hal.FnConstants = .{};
+            for (cs[0..n_cs]) |c| {
+                const c_kind = std.enums.fromInt(hal.FnConstantKind, c.kind) orelse return -1;
+                fc.put(.{ .index = c.index, .kind = c_kind, .value = c.value }) catch return -1;
+            }
+            const ck = hal_fn(d, lang, src_slice, std.mem.span(fn_z), mm, &fc) catch return -1;
+            out_k.* = .{ .raw = ck.raw, .max_threads_per_block = ck.max_threads_per_block, .warp_size = ck.warp_size };
+            return 0;
+        }
         fn callEventValue(e: *anyopaque) callconv(.c) u64 {
             return hal_fn(e);
         }
@@ -1137,6 +1188,7 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
         .copy_h2d => S.callCopyH2D,
         .copy_d2h => S.callCopyD2H,
         .kernel_compile => S.callKernelCompile,
+        .kernel_compile_fc => S.callKernelCompileFc,
         .event_value => S.callEventValue,
         .event_signal_cpu => S.callEventSignalCpu,
         .cmd_begin => S.callCmdBegin,

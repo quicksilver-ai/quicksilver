@@ -884,6 +884,7 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
+            .kernelCompileFc = null,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,
@@ -1025,6 +1026,7 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
+            .kernelCompileFc = null,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,
@@ -1675,6 +1677,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kCompile,
+            .kernelCompileFc = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -2037,6 +2040,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kCompile,
+            .kernelCompileFc = null,
             .kernelRelease = noop1,
             .eventCreate = create1,
             .eventRelease = noop1,
@@ -2224,6 +2228,9 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
         fn kComp(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!hal.CompiledKernel {
             return qs.Error.UnsupportedOperation;
         }
+        fn kCompFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const hal.FnConstants) qs.Error!hal.CompiledKernel {
+            return qs.Error.UnsupportedOperation;
+        }
         fn evVal(_: *anyopaque) u64 {
             return 0;
         }
@@ -2265,6 +2272,7 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
             .copyH2D = cpH2D,
             .copyD2H = cpD2H,
             .kernelCompile = kComp,
+            .kernelCompileFc = kCompFc,
             .kernelRelease = noop1,
             .eventCreate = create1,
             .eventRelease = noop1,
@@ -2895,6 +2903,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
+            .kernelCompileFc = null,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,
@@ -4472,6 +4481,7 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .copyH2D = copyH2D,
                 .copyD2H = copyD2H,
                 .kernelCompile = kCompile,
+                .kernelCompileFc = null,
                 .kernelRelease = noopRel,
                 .eventCreate = evCreate,
                 .eventRelease = noopRel,
@@ -4927,6 +4937,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
+            .kernelCompileFc = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -5412,6 +5423,7 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
+            .kernelCompileFc = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -6743,6 +6755,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
+            .kernelCompileFc = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -8283,6 +8296,7 @@ test "encoder: live XOR recording refuses attachRecorder on live encoder and ver
             .copyH2D = undefined,
             .copyD2H = undefined,
             .kernelCompile = undefined,
+            .kernelCompileFc = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -8419,6 +8433,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
             .copyH2D = undefined,
             .copyD2H = undefined,
             .kernelCompile = undefined,
+            .kernelCompileFc = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -9103,4 +9118,120 @@ test "config + Hold: QUICKSILVER_STRICT_COW single-owner routing and Hold.cpuRef
     _ = h.release();
     try std.testing.expectEqual(@as(u32, 1), h.cpuRefCount());
     _ = h.release();
+}
+
+test "FnConstants: sorted canonical bytes, validation, and PipelineCache static key parity" {
+    var a: qs.FnConstants = .{};
+    try a.putBool(202, true);
+    try a.putBool(10, false);
+    try a.putBool(200, true);
+    var b: qs.FnConstants = .{};
+    try b.putBool(10, false);
+    try b.putBool(200, true);
+    try b.putBool(202, true);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a.slice()), std.mem.sliceAsBytes(b.slice()));
+    try std.testing.expectEqual(@as(u16, 10), a.slice()[0].index);
+    try std.testing.expectEqual(@as(u16, 202), a.slice()[2].index);
+
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, a.putBool(200, false));
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, a.put(.{ .index = 7, .kind = .bool, .value = 2 }));
+    var full: qs.FnConstants = .{};
+    for (0..qs.FnConstants.capacity) |i| try full.putUint32(@intCast(i), 1);
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, full.putUint32(99, 1));
+
+    const src: []const u8 = "kernel source";
+    var h = std.hash.Wyhash.init(0x5153_5053_4f53_0001);
+    const meta: [3]u8 = .{ @backingInt(qs.BackendKind.metal), @backingInt(qs.KernelLanguage.msl), @intCast(@backingInt(qs.MathMode.precise)) };
+    h.update(&meta);
+    const src_id: [2]u64 = .{ @intFromPtr(src.ptr), src.len };
+    h.update(std.mem.asBytes(&src_id));
+    const fn_len: u64 = 2;
+    h.update(std.mem.asBytes(&fn_len));
+    h.update("fn");
+    const today = h.final();
+
+    const PC = qs.PipelineCache;
+    try std.testing.expectEqual(today, PC.hashStaticKey(.metal, .msl, src, "fn", .precise));
+    try std.testing.expectEqual(today, PC.hashStaticKeyFc(.metal, .msl, src, "fn", .precise, &.none));
+
+    const ka = PC.hashStaticKeyFc(.metal, .msl, src, "fn", .precise, &a);
+    try std.testing.expectEqual(ka, PC.hashStaticKeyFc(.metal, .msl, src, "fn", .precise, &b));
+    try std.testing.expect(ka != today);
+    var c: qs.FnConstants = .{};
+    try c.putBool(10, false);
+    try c.putBool(200, true);
+    try c.putBool(202, false);
+    try std.testing.expect(PC.hashStaticKeyFc(.metal, .msl, src, "fn", .precise, &c) != ka);
+    var d: qs.FnConstants = .{};
+    try d.putBool(10, false);
+    try d.putBool(201, true);
+    try d.putBool(202, true);
+    try std.testing.expect(PC.hashStaticKeyFc(.metal, .msl, src, "fn", .precise, &d) != ka);
+}
+
+test "FnConstants: Device and C exporter route validated *const FnConstants through kernelCompileFc" {
+    const reg = qs.BackendRegistry;
+    const Rec = struct {
+        var plain: u32 = 0;
+        var with_fc: u32 = 0;
+        var seen: qs.FnConstants = .{};
+        fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            plain += 1;
+            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32 };
+        }
+        fn compileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, fc: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            with_fc += 1;
+            seen = fc.*;
+            return .{ .raw = @ptrFromInt(0x410), .max_threads_per_block = 1024, .warp_size = 32 };
+        }
+        fn vtable(comptime fc_slot: bool) qs.backend.VTable {
+            var v = qs.backend.cuda.vtable;
+            v.kernelCompile = compile;
+            v.kernelCompileFc = if (fc_slot) compileFc else null;
+            return v;
+        }
+        const without_fc = vtable(false);
+        const with_fc_vt = vtable(true);
+    };
+    const env_snap = try qs.config.snapshot();
+    const dev: qs.Device = .{ .vt = &Rec.without_fc, .raw = @ptrFromInt(0x100), .info = .{}, .env = env_snap };
+    const dev_fc: qs.Device = .{ .vt = &Rec.with_fc_vt, .raw = @ptrFromInt(0x100), .info = .{}, .env = env_snap };
+    var fc: qs.FnConstants = .{};
+    try fc.putBool(10, true);
+    try fc.putUint32(201, 64);
+
+    // Without the slot a non-empty set is refused and never compiled unspecialized.
+    try std.testing.expectError(qs.Error.UnsupportedOperation, dev.compileKernelFc(.msl, "s", "k", .precise, &fc));
+    try std.testing.expectEqual(@as(u32, 0), Rec.plain);
+    try std.testing.expect(reg.exportZigVTable(&Rec.without_fc, "0.1.0").kernel_compile_fc == null);
+    _ = try dev.compileKernelFc(.msl, "s", "k", .precise, &.none);
+    try std.testing.expectEqual(@as(u32, 1), Rec.plain);
+
+    const p = try dev_fc.compileKernelFc(.msl, "s", "k", .precise, &fc);
+    try std.testing.expectEqual(@as(usize, 0x410), @intFromPtr(p.raw));
+    try std.testing.expectEqual(@as(u32, 1), Rec.plain);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fc.slice()), std.mem.sliceAsBytes(Rec.seen.slice()));
+
+    // The C exporter validates raw entries through FnConstants.put and hands the HAL a sorted *const FnConstants.
+    const c_vt = reg.exportZigVTable(&Rec.with_fc_vt, "0.1.0");
+    const compile_fc = c_vt.kernel_compile_fc.?;
+    const lang: u8 = @backingInt(qs.KernelLanguage.msl);
+    const mm: i32 = @backingInt(qs.MathMode.precise);
+    var ck: reg.QsBackendCompiledKernel = .{};
+    const unsorted = [_]reg.QsBackendFnConstant{
+        .{ .index = 201, .kind = @backingInt(qs.backend.FnConstantKind.uint32), .value = 64 },
+        .{ .index = 10, .kind = @backingInt(qs.backend.FnConstantKind.bool), .value = 1 },
+    };
+    try std.testing.expectEqual(@as(c_int, 0), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &unsorted, 2, &ck));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fc.slice()), std.mem.sliceAsBytes(Rec.seen.slice()));
+    const calls = Rec.with_fc;
+    const bad_kind = [_]reg.QsBackendFnConstant{.{ .index = 1, .kind = 9, .value = 0 }};
+    const bad_bool = [_]reg.QsBackendFnConstant{.{ .index = 1, .kind = @backingInt(qs.backend.FnConstantKind.bool), .value = 2 }};
+    const repeated = [_]reg.QsBackendFnConstant{ .{ .index = 3, .kind = 1, .value = 0 }, .{ .index = 3, .kind = 1, .value = 1 } };
+    try std.testing.expectEqual(@as(c_int, -1), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &bad_kind, 1, &ck));
+    try std.testing.expectEqual(@as(c_int, -1), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &bad_bool, 1, &ck));
+    try std.testing.expectEqual(@as(c_int, -1), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &repeated, 2, &ck));
+    try std.testing.expectEqual(@as(c_int, -1), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &unsorted, 0, &ck));
+    try std.testing.expectEqual(@as(c_int, -1), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, null, 1, &ck));
+    try std.testing.expectEqual(calls, Rec.with_fc);
 }

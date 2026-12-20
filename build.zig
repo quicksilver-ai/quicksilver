@@ -101,6 +101,8 @@ const CoreModules = struct {
     qs_aot_exe: ?*std.Build.Step.Compile,
     qs_aot_modules: []const *std.Build.Module,
     precompile_step: ?*std.Build.Step,
+    precompile_base_record: ?std.Build.LazyPath,
+    precompile_probe_record: ?std.Build.LazyPath,
     qs_metal_c: *std.Build.Module,
     qs_metal_tc: *std.Build.Step.TranslateC,
     test_qs_metal_c: ?*std.Build.Module,
@@ -408,6 +410,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     } else null;
 
     var precompile_step_opt: ?*std.Build.Step = null;
+    var precompile_base_record_opt: ?std.Build.LazyPath = null;
+    var precompile_probe_record_opt: ?std.Build.LazyPath = null;
     const precompiled_mod = if (opts.shared_precompiled) |shared| shared else if (want_precompile) blk: {
         const qs_aot_exe = qs_aot_exe_opt.?;
 
@@ -430,6 +434,9 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         run_probe.addFileArg(base_record);
         run_probe.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
         run_probe.addFileInput(b.path("scripts/ci/pins.tsv"));
+
+        precompile_base_record_opt = base_record;
+        precompile_probe_record_opt = probe_record;
 
         // Step 3: compile metallibs using ONLY base_record.txt + probe_record.txt (zero xcrun/PATH).
         const run_aot = b.addRunArtifact(qs_aot_exe);
@@ -606,6 +613,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .qs_aot_exe = qs_aot_exe_opt,
         .qs_aot_modules = qs_aot_modules,
         .precompile_step = precompile_step_opt,
+        .precompile_base_record = precompile_base_record_opt,
+        .precompile_probe_record = precompile_probe_record_opt,
         .qs_metal_c = qs_metal_c_mod,
         .qs_metal_tc = tc,
         .test_qs_metal_c = test_qs_metal_c_opt,
@@ -3024,6 +3033,44 @@ pub fn build(b: *std.Build) void {
     qs_test_operands_step.dependOn(&run_qs_test_operands.step);
     test_step.dependOn(qs_test_operands_step);
 
+    // Test-only precompiled `.metallib` fixture for fc-specialize GPU tests (T3-T5),
+    // built through the existing `qs-aot --test-unit` pipeline (never linked into production).
+    const fc_probe_metallib_mod: *std.Build.Module = if (core.precompile_base_record != null and core.precompile_probe_record != null and core.qs_aot_exe != null) blk: {
+        const run_fc_aot = b.addRunArtifact(core.qs_aot_exe.?);
+        run_fc_aot.setName("precompile-fc-probe-metallib");
+        const fc_out_dir = run_fc_aot.addOutputDirectoryArg("fc_probe_metallib");
+        run_fc_aot.addArg("--identity-file");
+        run_fc_aot.addFileArg(core.precompile_base_record.?);
+        run_fc_aot.addArg("--probe-file");
+        run_fc_aot.addFileArg(core.precompile_probe_record.?);
+        run_fc_aot.addArg("--test-unit");
+        run_fc_aot.addPrefixedFileArg("fc_probe.metal:fast:metal3_2:", b.path("src/gpu_tests/fixtures/fc_probe.metal"));
+        break :blk b.createModule(.{
+            .root_source_file = fc_out_dir.path(b, "precompiled_metallibs.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+    } else blk: {
+        const wf = b.addWriteFiles();
+        const stub = wf.add("precompiled_metallibs.zig",
+            \\pub const Entry = struct {
+            \\    name: []const u8,
+            \\    source_sha256: [32]u8,
+            \\    lang_ver: u32,
+            \\    math_mode: c_int,
+            \\    metallib: []const u8,
+            \\};
+            \\pub const precompile_enabled: bool = false;
+            \\pub const entries: []const Entry = &.{};
+            \\
+        );
+        break :blk b.createModule(.{
+            .root_source_file = stub,
+            .target = target,
+            .optimize = optimize,
+        });
+    };
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),
@@ -3046,6 +3093,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
             .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },
+            .{ .name = "fc_probe_metallib", .module = fc_probe_metallib_mod },
         },
     });
     const gpu_tests = b.addTest(.{
