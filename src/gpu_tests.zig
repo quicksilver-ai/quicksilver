@@ -11696,8 +11696,7 @@ const GuardedOutTensor = struct {
         var buf = try ctx.allocBuffer(out_bytes + GUARD_BYTES);
         errdefer buf.deinit();
         @memset(buf.bytes().?, SENTINEL);
-        var tensor = try qs.Tensor.initContiguous(buf.raw, 0, buf.ptr, dims, dtype);
-        tensor.owner = buf.ownerHold();
+        const tensor = try buf.asTensor(dims, dtype);
         return .{ .buf = buf, .tensor = tensor, .out_bytes = out_bytes };
     }
 
