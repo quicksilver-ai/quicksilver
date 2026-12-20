@@ -353,6 +353,26 @@ kernel void qs_cast_f32_to_bf16(
     dst[tid] = bfloat16_t(src[tid]);
 }
 
+struct QsTileParams {
+    uint outer;
+    uint inner;
+    uint reps;
+    uint _pad;
+};
+
+kernel void qs_tile_bf16(
+    const device bfloat16_t* src [[buffer(0)]],
+    device bfloat16_t* dst       [[buffer(1)]],
+    constant QsTileParams& p     [[buffer(2)]],
+    uint tid                     [[thread_position_in_grid]]) {
+    const uint total = p.outer * p.reps * p.inner;
+    if (tid >= total) return;
+    const uint in_idx = tid % p.inner;
+    const uint rem = tid / p.inner;
+    const uint o = rem / p.reps;
+    dst[tid] = src[size_t(o) * size_t(p.inner) + size_t(in_idx)];
+}
+
 struct QsStridedCopyParams {
     uint total;
     uint ndim;

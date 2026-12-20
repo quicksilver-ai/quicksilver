@@ -322,7 +322,7 @@ fn fullSdpaNaxDims(
     };
 }
 
-/// Argument contract for `fullSdpaMlxNaxWithOffset` (`src/metal/qs_mlx_nax_sdpa.metal`):
+/// Argument contract for `fullSdpaMlxNaxWithOffset` (`packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal`):
 /// all four 4D BF16 tensors require `inner_unit` (`stride[3] == 1`, non-negative strides),
 /// `o` is `buffer_wo` (store-only; aliasing `o` with `q`/`k`/`v` is refused).
 pub const full_sdpa_nax_contract: op_contract.OpContract(
