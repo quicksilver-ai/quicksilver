@@ -154,6 +154,10 @@ package() {
   printf 'Metadata-Version: 2.1\nName: mlx\nVersion: %s\nSummary: MLX Python API over the mlx-c ABI (%s)\n' \
     "$version" "$backend" > "$di/METADATA"
   echo mlx > "$di/top_level.txt"
+  # WHEEL makes the dist-info complete for installers and `pip check` (PEP 427). The extension
+  # is built for this interpreter and platform, so the package is not pure Python.
+  printf 'Wheel-Version: 1.0\nGenerator: bindings/mlx/build.sh\nRoot-Is-Purelib: false\nTag: %s\n' \
+    "$("$python" -I -c 'import sysconfig,sys; v="cp%d%d"%sys.version_info[:2]; p=sysconfig.get_platform().replace("-","_").replace(".","_"); print(f"{v}-{v}-{p}")')" > "$di/WHEEL"
   (cd "$out/$backend" && find mlx "$(basename "$di")" -type f | LC_ALL=C sort | sed 's/$/,,/') > "$di/RECORD"
   echo "build.sh: $pkg ($version)"
 }
