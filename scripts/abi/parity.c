@@ -535,12 +535,10 @@ static void f_sdpa(const row *r) {
 #endif
     release(q); release(k); release(v);
 }
-// Affine 4-bit, group 64, of w: (N,K) seeds[0].
-static const mlx_optional_int group64={64,true},bits4={4,true};
-static void quantize(const row *r,mlx_array *packed,mlx_array *scales,mlx_array *biases) {
-    mlx_array w=in(r,0);
+// Affine quantize of w at group_size gs and bits; releases w.
+static void quantize_w(mlx_array w,mlx_optional_int gs,mlx_optional_int bits,mlx_array *packed,mlx_array *scales,mlx_array *biases) {
     mlx_vector_array parts=mlx_vector_array_new();
-    OK(mlx_quantize(&parts,w,group64,bits4,"affine",none,s));
+    OK(mlx_quantize(&parts,w,gs,bits,"affine",none,s));
     *packed=mlx_array_new(); *scales=mlx_array_new(); *biases=mlx_array_new();
     OK(mlx_vector_array_get(packed,parts,0));
     OK(mlx_vector_array_get(scales,parts,1));
@@ -548,11 +546,61 @@ static void quantize(const row *r,mlx_array *packed,mlx_array *scales,mlx_array 
     OK(mlx_vector_array_free(parts));
     release(w);
 }
+// Affine 4-bit, group 64, of w: (N,K) seeds[0].
+static const mlx_optional_int group64={64,true},bits4={4,true};
+static void quantize(const row *r,mlx_array *packed,mlx_array *scales,mlx_array *biases) {
+    quantize_w(in(r,0),group64,bits4,packed,scales,biases);
+}
 static void f_quantize(const row *r) {
     mlx_array part[3];
     quantize(r,&part[0],&part[1],&part[2]);
     emit(r->id,part[r->param]);
     for(int i=0;i<3;i++) release(part[i]);
+}
+static uint32_t mix32(uint32_t x) {
+    x^=x>>16; x*=0x7feb352du; x^=x>>15; x*=0x846ca68bu; x^=x>>16;
+    return x;
+}
+// The `hashed` input set: each element's sign, 16 mantissa bits and a power of two in [1/8, 8]
+// come from a hash of (i, seed). Groups then differ in min, max and scale, and no pattern repeats
+// with the group size. Written on the host as the row dtype's bits, like the ramp.
+static mlx_array make_hashed(const row *r) {
+    note_input(r,r->dt);
+    size_t n=1;
+    for(int i=0;i<r->rank;i++) n*=(size_t)r->dims[i];
+    unsigned char *data=malloc(n*4);
+    uint32_t key=mix32((uint32_t)r->seeds[0]);
+    for(size_t i=0;i<n;i++) {
+        uint32_t h=mix32((uint32_t)i^key);
+        float v=(1.f+(float)(h&0xffffu)/65536.f)*(float)(1u<<((h>>16)%7u))/8.f;
+        if(h>>31) v=-v;
+        switch(r->dt) {
+            case MLX_FLOAT32: ((float*)data)[i]=v; break;
+            case MLX_FLOAT16: ((_Float16*)data)[i]=(_Float16)v; break;
+            case MLX_BFLOAT16: ((uint16_t*)data)[i]=bf16_bits(v); break;
+            default: fprintf(stderr,"no hashed bits for dtype %d\n",r->dt); exit(3);
+        }
+    }
+    mlx_array x=mlx_array_new_data(data,r->dims,r->rank,r->dt);
+    free(data);
+    return x;
+}
+// param = bits*10000 + group_size*10 + part: affine quantize of the hashed w: (N,K) seeds[0] at
+// that width and group size. quantize_bits emits the part (0 packed, 1 scales, 2 biases);
+// dequantize_bits emits the dequantized w in the row dtype.
+static mlx_optional_int param_bits(const row *r) { return (mlx_optional_int){r->param/10000,true}; }
+static mlx_optional_int param_group(const row *r) { return (mlx_optional_int){r->param/10%1000,true}; }
+static void f_quantize_bits(const row *r) {
+    mlx_array part[3];
+    quantize_w(make_hashed(r),param_group(r),param_bits(r),&part[0],&part[1],&part[2]);
+    emit(r->id,part[r->param%10]);
+    for(int i=0;i<3;i++) release(part[i]);
+}
+static void f_dequantize_bits(const row *r) {
+    mlx_array packed,scales,biases;
+    quantize_w(make_hashed(r),param_group(r),param_bits(r),&packed,&scales,&biases);
+    RUN(mlx_dequantize(&y,packed,scales,biases,param_group(r),param_bits(r),"affine",none,(mlx_optional_dtype){r->dt,true},s));
+    release(packed); release(scales); release(biases);
 }
 // x: (1,K) seeds[1].
 static void f_qmm(const row *r) {

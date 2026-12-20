@@ -46,6 +46,9 @@ def scaffold(name):
 # 'dtype' for a dtype make() builds, or the tuple of integers the form accepts. Rows with dtype '-'
 # have rank 0.
 ANY = (1, 6)
+# quantize_bits and dequantize_bits: param = bits*10000 + group_size*10 + part (0 packed, 1 scales,
+# 2 biases; dequantize_bits takes part 0).
+QUANT_BITS = tuple(b*10000 + g*10 + p for b in (2, 3, 4, 5, 6, 8) for g in (32, 64, 128) for p in (0, 1, 2))
 FORMS = {
     'unary': (1, ANY, None), 'binary': (2, ANY, None), 'flag': (1, ANY, None),
     'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
@@ -85,6 +88,8 @@ FORMS = {
     'softmax_last': (1, ANY, None), 'softmax_shifted': (1, (2, 4), (0, 1)),
     'sdpa': (3, (4, 4), None), 'quantize': (1, (2, 2), (0, 1, 2)),
     'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
+    'quantize_bits': (1, (2, 2), QUANT_BITS),
+    'dequantize_bits': (1, (2, 2), tuple(q for q in QUANT_BITS if q % 10 == 0)),
 }
 # make() builds host bits for these dtypes, so a dtype cell or an astype target is one of them.
 BUILT = [d for d in DTYPES if d not in ('float64', 'complex64')]
