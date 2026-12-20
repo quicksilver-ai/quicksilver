@@ -729,6 +729,27 @@ pub fn validateNaxBlock256Inter(inter: u32) error{InvalidNaxNDim}!void {
     if (inter == 0 or (inter % 256) != 0) return error.InvalidNaxNDim;
 }
 
+/// Zero-default Metal 4.0 AIR zero-overhead proof specification registered by each NAX kernel
+/// group (`packages/groups/<group>/air_proofs.zig`) and executed by
+/// `packages/groups/fusion/test/zero_overhead_check.zig`.
+pub const Metal4AirProofSpec = struct {
+    label: []const u8,
+    graph_id: []const u8,
+    generated_filename: []const u8,
+    k_marker: []const u8,
+    gen_fn: []const u8,
+    dir_fn: []const u8,
+    direct_tail: []const u8,
+    mut_needle: []const u8,
+    mut_replacement: []const u8,
+    file_gen: []const u8,
+    file_dir: []const u8,
+    file_mut: []const u8,
+    ll_gen: []const u8,
+    ll_dir: []const u8,
+    ll_mut: []const u8,
+};
+
 test "contract: NAX block-256 host guards refuse zero and non-multiples of 256" {
     for ([_]u32{ 0, 1, 64, 128, 255, 257, 511, 2049 }) |bad| {
         try std.testing.expectError(error.InvalidNaxKDim, validateNaxBlock256K(bad));

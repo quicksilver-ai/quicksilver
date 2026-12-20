@@ -30,6 +30,9 @@ pub const NAX_INT8_Q80_LOADER_SOURCE: []const u8 = @embedFile("nax_int8_q80_load
 pub const NAX_INT8_EPILOGUES_SOURCE: []const u8 = @embedFile("nax_int8_epilogues.qkh.hpp");
 pub const BACKENDS_TSV_SOURCE: []const u8 = @embedFile("backends.tsv");
 
+pub const EXPECTED_DEV_GRAPH_COUNT: usize = 5;
+pub const EXPECTED_AOT_GRAPH_COUNT: usize = 5;
+
 // Single-owner re-exports of canonical NAX INT8 nodes and graphs.
 pub const node_int8_dense_act_loader = fusion.graphs.node_int8_dense_act_loader;
 pub const node_bf16_dense_act_loader = fusion.graphs.node_bf16_dense_act_loader;
@@ -181,6 +184,18 @@ test "quickgroup-nax-int8: all NAX INT8 graphs bind .act source_loader, use nax_
     try std.testing.expectEqual(fusion.contract.KernelGroup.nax_int8, fusion.graphs.graphGroup("nax_int8_gemm_q8_0_bf16"));
     try std.testing.expectEqual(fusion.contract.KernelGroup.nax_int8, fusion.graphs.graphGroup("nax_int8_gemm_hint4l_g16_residual_bf16"));
     try std.testing.expectEqual(fusion.contract.KernelGroup.nax_int8, fusion.graphs.graphGroup("nax_int8_gemm_b256f_bias_bf16"));
+
+    var dev_nax_int8: usize = 0;
+    inline for (fusion.graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+        if (entry.group == .nax_int8) dev_nax_int8 += 1;
+    }
+    try std.testing.expectEqual(EXPECTED_DEV_GRAPH_COUNT, dev_nax_int8);
+
+    var aot_nax_int8: usize = 0;
+    inline for (fusion.graphs.PHASE1_AOT_MATRIX) |entry| {
+        if (entry.group == .nax_int8) aot_nax_int8 += 1;
+    }
+    try std.testing.expectEqual(EXPECTED_AOT_GRAPH_COUNT, aot_nax_int8);
 
     // Two-stage Split-K graph stage 1 also binds .act and uses nax_int8/ headers.
     const s1 = fusion.graphs.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage1;
