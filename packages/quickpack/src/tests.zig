@@ -7837,6 +7837,46 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
             \\
         , null),
     );
+    // hf:// shorthand without @ref fills default rev (`ref_from_default = true`), so explicit
+    // `version:` is accepted (clearing default rev), while `hf://org/model@main` + `version:`
+    // is refused with ConflictingRevision.
+    {
+        var m_hf_ver = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: m25_hf
+            \\weights:
+            \\  model:
+            \\    source: "hf://org/model"
+            \\    version: "^1.0"
+            \\
+        );
+        defer m_hf_ver.deinit();
+        const d_hf = m_hf_ver.findDepConst("model").?;
+        try std.testing.expectEqualStrings("^1.0", d_hf.version.?);
+        try std.testing.expect(d_hf.rev == null);
+        try std.testing.expect(!d_hf.ref_from_default);
+
+        var dep_add = try manifest.parseShorthandSpec(alloc, "hf://org/model", "model", .weight);
+        defer dep_add.deinit(alloc);
+        try std.testing.expect(dep_add.ref_from_default);
+        try manifest.applyExplicitSelectors(alloc, &dep_add.version, &dep_add.rev, &dep_add.ref_from_default, "^1", null, null);
+        try std.testing.expectEqualStrings("^1", dep_add.version.?);
+        try std.testing.expect(dep_add.rev == null);
+        try std.testing.expect(!dep_add.ref_from_default);
+
+        try std.testing.expectError(
+            error.ConflictingRevision,
+            manifest.Manifest.parseFromYaml(alloc,
+                \\package:
+                \\  name: m25_hf_explicit
+                \\weights:
+                \\  model:
+                \\    source: "hf://org/model@main"
+                \\    version: "^1.0"
+                \\
+            ),
+        );
+    }
 
     // Decision 11 helper: isShortCommitSha accepts 4..39 and 41..63 hex, rejects full 40/64 and non-hex.
     try std.testing.expect(semver.isShortCommitSha("deadbeef"));
