@@ -25,7 +25,7 @@ An unsupported name is never enough to authorize fallback. For a non-LLM operati
 
 ## Evidence and limits
 
-The inventory uses the pinned MLX-C header manifest, Qwen4 worktree at `c6c09604` plus local edits, and TurboNAX `aa0091957f28c48d1923234ad29e6eeda053dca2` from the plugin manifest. Regenerate from Quicksilver with the following command.
+The inventory uses the pinned MLX-C header manifest, Qwen4 plugin at `c6c09604` plus uncommitted edits, and TurboNAX `aa0091957f28c48d1923234ad29e6eeda053dca2` from the plugin manifest. Regenerate from Quicksilver with the following command.
 
 ```sh
 python3 scripts/abi/scope.py <plugins-checkout>/plugins/qwen4_hint8 <turbonax-checkout> > docs/METAL-API.tsv
