@@ -24,13 +24,12 @@ pub const MAX_DIMS: usize = 8;
 pub const MAX_METAL_BUFFERS: usize = 31;
 pub const index_limit: u64 = std.math.maxInt(u32);
 
-/// Single owner of custom-kernel writable-input bitmask testing.
+/// Single owner of custom-kernel writable-input bitmask testing (#875).
 /// - `write_in_mask == 0`: strictly read-only inputs (all slots return `false`).
-/// - `write_in_mask == 0xFFFF_FFFF`: conservative all-inputs-writable sentinel (all slots return `true`).
-/// - Otherwise: bit `slot` (`0 <= slot < MAX_METAL_BUFFERS`) selects whether input `slot` is mutated.
+/// - Bit `slot` (`0 <= slot < MAX_METAL_BUFFERS`) selects whether input `slot` may be mutated.
+/// - Slots `>= MAX_METAL_BUFFERS` (including bit 31) always return `false` (no sentinel value).
 pub inline fn isWriteInputSlot(write_in_mask: u32, slot: usize) bool {
-    if (write_in_mask == 0) return false;
-    if (slot >= MAX_METAL_BUFFERS) return write_in_mask == 0xFFFF_FFFF;
+    if (write_in_mask == 0 or slot >= MAX_METAL_BUFFERS) return false;
     return ((write_in_mask >> @as(u5, @intCast(slot))) & 1) != 0;
 }
 
