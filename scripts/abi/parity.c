@@ -340,6 +340,42 @@ static void f_gemv(const row *r) {
     RUN(mlx_matmul(&y,a,wt,s));
     release(a); release(w); release(wt);
 }
+// Fast mixed-sign bf16 host builder (handles up to 8192x4096 in a few ms without overflowing dot products).
+static mlx_array make_bf16_mixed(const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    uint16_t lut[64];
+    for(int j=0;j<64;j++) {
+        float sign=(j&1) ? -1.f : 1.f;
+        float v=sign*(float)((j*7+3)%31+1)/64.f;
+        lut[j]=bf16_bits(v);
+    }
+    uint16_t *data=malloc(n*sizeof(uint16_t));
+    uint32_t sd=(uint32_t)seed;
+    for(size_t i=0;i<n;i++) data[i]=lut[(i*sd+(i>>6)+7u)&63u];
+    mlx_array x=mlx_array_new_data(data,dims,rank,MLX_BFLOAT16);
+    free(data);
+    return x;
+}
+// a: (M,K) seeds[0]; w: (param=N,K) seeds[1], transposed -> (K,N). Covers gemv_wide and gemv (transpose_mat=false).
+static void f_matmul_mlx_nt(const row *r) {
+    note_input(r,r->dt);
+    mlx_array a=make_bf16_mixed(r->dims,2,r->seeds[0]);
+    int wdims[2]={r->param,r->dims[1]};
+    mlx_array w=make_bf16_mixed(wdims,2,r->seeds[1]),wt=mlx_array_new();
+    OK(mlx_transpose(&wt,w,s));
+    RUN(mlx_matmul(&y,a,wt,s));
+    release(a); release(w); release(wt);
+}
+// a: (M,K) seeds[0]; b: (K,param=N) seeds[1] contiguous. Covers dot_product (M=1,N=1) and gemv_t (transpose_mat=true).
+static void f_matmul_mlx_nn(const row *r) {
+    note_input(r,r->dt);
+    mlx_array a=make_bf16_mixed(r->dims,2,r->seeds[0]);
+    int bdims[2]={r->dims[1],r->param};
+    mlx_array b=make_bf16_mixed(bdims,2,r->seeds[1]);
+    RUN(mlx_matmul(&y,a,b,s));
+    release(a); release(b);
+}
 // c=a: (1,K) seeds[0]; b: (K,K) seeds[1].
 static void f_addmm(const row *r) {
     int k=r->dims[1];
