@@ -1,0 +1,17 @@
+Third-party code in bindings/mlx/vendor
+
+Source: MLX (https://github.com/ml-explore/mlx), tag v0.33.0, commit
+e3bfb83227c593f289824ee011d1e13e1f44ceb7. Copyright © 2023-2026 Apple Inc.
+License: MIT (vendor/LICENSE). Acknowledgments: vendor/ACKNOWLEDGMENTS.md.
+
+What is vendored:
+- vendor/python/src: MLX's Python binding sources (python/src). The binding compiles
+  them against the C++ layer in bindings/mlx/include and bindings/mlx/src, which calls
+  the mlx-c ABI. Local changes are in git history; bindings/mlx/python-src-changes.tsv
+  lists each changed file and the reason.
+- vendor/python/mlx: MLX's pure-Python package (nn, optimizers, utils, ...), unchanged.
+- vendor/mlx: MLX public C++ headers that the C++ layer uses as written (declarations
+  and inline helpers). Headers the binding must implement differently (array.h,
+  device.h, stream.h, allocator.h, ...) are hand-written in bindings/mlx/include.
+- vendor/mlx-src: MLX C++ sources for host-only helpers with no mlx-c route (dtype
+  promotion, finfo/iinfo, array printing). No libmlx is built.
