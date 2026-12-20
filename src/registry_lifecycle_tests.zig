@@ -2638,3 +2638,75 @@ test "#816: loadBackendPlugin rejects misaligned and page-zero *out_vt pointers 
     try std.testing.expect(reg.hasLoadFailure(.metal));
     try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "0x10") != null);
 }
+
+test "#859: loadBackendPlugin rejects vtable pointers below host page size (0x1000..0x3fff on 16 KiB pages) with PluginAbiMismatch" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+    const page_size: usize = std.heap.pageSize();
+    const vt_align: usize = @alignOf(reg.QsBackendVTable);
+    const sub_page_hi: usize = page_size - vt_align;
+
+    // On macOS arm64 (16 KiB pages), verify we actually test inside 0x1000..0x3fff.
+    if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
+        try std.testing.expectEqual(@as(usize, 16384), page_size);
+        try std.testing.expect(sub_page_hi >= 0x1000 and sub_page_hi <= 0x3fff);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "subpage_hi_dir");
+
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    // Highest aligned address still inside page zero (0x3ff8 on macOS arm64, 0x0ff8 on 4 KiB).
+    const hi_src = try std.fmt.allocPrint(allocator,
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {{
+        \\    *out_vt = (const QsBackendVTable*)(uintptr_t)0x{x}u;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}}
+    , .{sub_page_hi});
+    defer allocator.free(hi_src);
+    const hi_out = try std.fmt.allocPrint(allocator, "subpage_hi_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(hi_out);
+    const hi_path = try compileSharedCWithFilename(allocator, &tmp, root, "subpage_hi_vt.c", hi_out, hi_src);
+    defer allocator.free(hi_path);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(hi_path));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    const hi_hex = try std.fmt.allocPrint(allocator, "0x{x}", .{sub_page_hi});
+    defer allocator.free(hi_hex);
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), hi_hex) != null);
+    const min_hex = try std.fmt.allocPrint(allocator, "min_valid_addr=0x{x}", .{page_size});
+    defer allocator.free(min_hex);
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), min_hex) != null);
+
+    // On systems with >4 KiB pages (e.g., 16 KiB macOS arm64, 64 KiB Linux arm64), also verify
+    // the exact old hardcoded 4096 boundary (0x1000) is refused before deref.
+    if (page_size > 4096) {
+        try tmp.dir.createDirPath(std.testing.io, "subpage_4k_dir");
+        reg.clearDiscoveryFailuresForTest();
+        const lo_src =
+            \\#include <stdint.h>
+            \\#include "quicksilver_backend.h"
+            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+            \\    *out_vt = (const QsBackendVTable*)(uintptr_t)0x1000u;
+            \\    *out_abi = QS_BACKEND_ABI_VERSION;
+            \\    return 0;
+            \\}
+        ;
+        const lo_out = try std.fmt.allocPrint(allocator, "subpage_4k_dir/libquickmetal{s}", .{dylibSuffix()});
+        defer allocator.free(lo_out);
+        const lo_path = try compileSharedCWithFilename(allocator, &tmp, root, "subpage_4k_vt.c", lo_out, lo_src);
+        defer allocator.free(lo_path);
+
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(lo_path));
+        try std.testing.expect(reg.hasLoadFailure(.metal));
+        try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "0x1000") != null);
+    }
+}
