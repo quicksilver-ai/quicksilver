@@ -191,16 +191,60 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const shared_lib = b.addLibrary(.{
-        .name = "quickdevice",
-        .linkage = .dynamic,
-        .root_module = qd_cabi_mod,
-    });
     const static_lib = b.addLibrary(.{
         .name = "quickdevice",
         .linkage = .static,
         .root_module = qd_cabi_mod,
     });
+
+    // Export-controlled shared library (#863): only `qs_device_*` symbols may be exported so
+    // linker-synthesized symbols such as `___dso_handle` / `__mh_dylib_header` are never
+    // leaked into the dynamic symbol table (which breaks linking C++ consumers on macOS).
+    const shared_lib_path: std.Build.LazyPath = blk: {
+        if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
+            const shared_archive = b.addLibrary(.{
+                .name = "quickdevice_shared_obj",
+                .linkage = .static,
+                .root_module = qd_cabi_mod,
+            });
+            shared_archive.bundle_compiler_rt = true;
+            if (optimize == .debug or optimize == .safe) shared_archive.bundle_ubsan_rt = true;
+
+            const exp_wf = b.addWriteFiles();
+            const exp_list = exp_wf.add("quickdevice.exports", "_qs_device_*\n");
+            const link_cmd = b.addSystemCommand(&.{ "/usr/bin/clang", "-dynamiclib" });
+            const arch_arg: []const u8 = switch (target.result.cpu.arch) {
+                .aarch64 => "arm64",
+                .x86_64 => "x86_64",
+                else => @tagName(target.result.cpu.arch),
+            };
+            link_cmd.addArgs(&.{ "-arch", arch_arg });
+            link_cmd.addPrefixedArtifactArg("-Wl,-force_load,", shared_archive);
+            link_cmd.addPrefixedFileArg("-Wl,-exported_symbols_list,", exp_list);
+            link_cmd.addArgs(&.{
+                "-install_name",
+                "@rpath/libquickdevice.dylib",
+                "-framework",
+                "Metal",
+                "-framework",
+                "Foundation",
+                "-lobjc",
+                "-o",
+            });
+            break :blk link_cmd.addOutputFileArg("libquickdevice.dylib");
+        }
+        const shared_lib = b.addLibrary(.{
+            .name = "quickdevice",
+            .linkage = .dynamic,
+            .root_module = qd_cabi_mod,
+        });
+        if (target.result.os.tag == .linux) {
+            const vs_wf = b.addWriteFiles();
+            const vs_file = vs_wf.add("quickdevice.map", "{\n  global:\n    qs_device_*;\n  local:\n    *;\n};\n");
+            shared_lib.setVersionScript(vs_file);
+        }
+        break :blk shared_lib.getEmittedBin();
+    };
 
     const cli_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -222,10 +266,11 @@ pub fn build(b: *std.Build) void {
     // (such as `packages/quickpack` and the repo root) do not collide across the three
     // artifacts that share the name `quickdevice`.
     b.addNamedLazyPath("quickdevice-cli", cli_exe.getEmittedBin());
-    b.addNamedLazyPath("quickdevice-shared", shared_lib.getEmittedBin());
+    b.addNamedLazyPath("quickdevice-shared", shared_lib_path);
     b.addNamedLazyPath("quickdevice-header", b.path("include/quickdevice.h"));
 
-    const install_shared = b.addInstallArtifact(shared_lib, .{});
+    const shared_filename = b.fmt("libquickdevice{s}", .{target.result.dynamicLibSuffix()});
+    const install_shared = b.addInstallFileWithDir(shared_lib_path, .lib, shared_filename);
     const install_static = b.addInstallArtifact(static_lib, .{});
     const install_cli = b.addInstallArtifact(cli_exe, .{});
     const install_header = b.addInstallFile(b.path("include/quickdevice.h"), "include/quickdevice.h");
@@ -308,7 +353,7 @@ pub fn build(b: *std.Build) void {
     });
     b.addNamedLazyPath("quickdevice-cabi-audit", cabi_audit_exe.getEmittedBin());
     const run_cabi_audit = b.addRunArtifact(cabi_audit_exe);
-    run_cabi_audit.addArtifactArg(shared_lib);
+    run_cabi_audit.addFileArg(shared_lib_path);
     run_cabi_audit.addFileArg(b.path("src/c_abi.zig"));
     run_cabi_audit.addFileArg(b.path("include/quickdevice.h"));
     run_cabi_audit.addDirectoryArg(b.path("src"));

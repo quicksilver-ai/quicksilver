@@ -3155,6 +3155,77 @@ pub fn build(b: *std.Build) void {
     const opts = b.addOptions();
     opts.addOption(bool, "export_mlx_abi", export_mlx_abi);
 
+    // Single owner for `libquicksilver` shared library export-list control (#863, Part of #562):
+    // - macOS (native): compiles a private static archive with compiler_rt (+ ubsan_rt in Debug)
+    //   and links `libquicksilver.dylib` via Apple `clang -dynamiclib` with
+    //   `-Wl,-exported_symbols_list` so linker-synthesized symbols (`___dso_handle`,
+    //   `__mh_dylib_header`) are never exported into the dynamic symbol table.
+    // - Linux (ELF): links with `--version-script` exposing only the declared symbol namespace.
+    const lib_builder = struct {
+        fn buildShared(
+            builder: *std.Build,
+            archive_name: []const u8,
+            mod: *std.Build.Module,
+            tgt: std.Build.ResolvedTarget,
+            opt: std.builtin.OptimizeMode,
+            with_mlx_abi: bool,
+        ) std.Build.LazyPath {
+            if (tgt.result.os.tag == .macos and builder.graph.host.result.os.tag == .macos) {
+                const archive = builder.addLibrary(.{
+                    .name = archive_name,
+                    .linkage = .static,
+                    .root_module = mod,
+                });
+                archive.bundle_compiler_rt = true;
+                if (opt == .debug or opt == .safe) archive.bundle_ubsan_rt = true;
+
+                const exp_wf = builder.addWriteFiles();
+                const exp_patterns: []const u8 = if (with_mlx_abi)
+                    "_qs_*\n_mlx_*\n"
+                else
+                    "_qs_*\n";
+                const exp_file = exp_wf.add(builder.fmt("{s}.exports", .{archive_name}), exp_patterns);
+
+                const link_cmd = builder.addSystemCommand(&.{ "/usr/bin/clang", "-dynamiclib" });
+                const arch_arg: []const u8 = switch (tgt.result.cpu.arch) {
+                    .aarch64 => "arm64",
+                    .x86_64 => "x86_64",
+                    else => @tagName(tgt.result.cpu.arch),
+                };
+                link_cmd.addArgs(&.{ "-arch", arch_arg });
+                link_cmd.addPrefixedArtifactArg("-Wl,-force_load,", archive);
+                link_cmd.addPrefixedFileArg("-Wl,-exported_symbols_list,", exp_file);
+                link_cmd.addArgs(&.{
+                    "-install_name",
+                    "@rpath/libquicksilver.dylib",
+                    "-framework",
+                    "Metal",
+                    "-framework",
+                    "Foundation",
+                    "-lobjc",
+                    "-o",
+                });
+                return link_cmd.addOutputFileArg("libquicksilver.dylib");
+            }
+
+            const dyn = builder.addLibrary(.{
+                .name = "quicksilver",
+                .linkage = .dynamic,
+                .root_module = mod,
+            });
+            if (tgt.result.os.tag == .linux) {
+                const vs_wf = builder.addWriteFiles();
+                const vs_src: []const u8 = if (with_mlx_abi)
+                    "{\n  global:\n    qs_*;\n    mlx_*;\n  local:\n    *;\n};\n"
+                else
+                    "{\n  global:\n    qs_*;\n  local:\n    *;\n};\n";
+                const vs_file = vs_wf.add(builder.fmt("{s}.map", .{archive_name}), vs_src);
+                dyn.setVersionScript(vs_file);
+            }
+            return dyn.getEmittedBin();
+        }
+    };
+
     const c_abi_mod = b.createModule(.{
         .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
         .target = target,
@@ -3166,13 +3237,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = opts.createModule() },
         },
     });
-    const lib = b.addLibrary(.{
-        .name = "quicksilver",
-        .linkage = .dynamic,
-        .root_module = c_abi_mod,
-    });
+    const lib_path = lib_builder.buildShared(b, "quicksilver_shared_obj", c_abi_mod, target, optimize, export_mlx_abi);
+    const lib_filename = b.fmt("libquicksilver{s}", .{target.result.dynamicLibSuffix()});
     const lib_step = b.step("lib", "Build libquicksilver.dylib (C ABI: qs_ext_* + optional drop-in mlx_*)");
-    lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
+    lib_step.dependOn(&b.addInstallFileWithDir(lib_path, .lib, lib_filename).step);
 
     const c_abi_test_mod = b.createModule(.{
         .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
@@ -3206,6 +3274,19 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = ext_cabi_test_opts.createModule() },
         },
     });
+    const mlx_cabi_audit_opts = b.addOptions();
+    mlx_cabi_audit_opts.addOption(bool, "export_mlx_abi", true);
+    const mlx_cabi_audit_mod = b.createModule(.{
+        .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "build_options", .module = mlx_cabi_audit_opts.createModule() },
+        },
+    });
     const ext_cabi_test_cabi_mod = b.createModule(.{
         .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
         .target = target,
@@ -3235,11 +3316,15 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(ext_cabi_tests).step);
 
-    const ext_audit_lib = if (!export_mlx_abi) lib else b.addLibrary(.{
-        .name = "quicksilver",
-        .linkage = .dynamic,
-        .root_module = ext_cabi_audit_mod,
-    });
+    const ext_audit_lib_path = if (!export_mlx_abi)
+        lib_path
+    else
+        lib_builder.buildShared(b, "quicksilver_ext_audit_obj", ext_cabi_audit_mod, target, optimize, false);
+    const mlx_audit_lib_path = if (export_mlx_abi)
+        lib_path
+    else
+        lib_builder.buildShared(b, "quicksilver_mlx_audit_obj", mlx_cabi_audit_mod, target, optimize, true);
+
     const ext_cabi_audit_tool_mod = b.createModule(.{
         .root_source_file = b.path("src/mlx_compat/cabi_audit_tool.zig"),
         .target = target,
@@ -3255,7 +3340,7 @@ pub fn build(b: *std.Build) void {
         .root_module = ext_cabi_audit_tool_mod,
     });
     const run_ext_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
-    run_ext_cabi_audit.addArtifactArg(ext_audit_lib);
+    run_ext_cabi_audit.addFileArg(ext_audit_lib_path);
     run_ext_cabi_audit.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_ext_cabi_audit.addFileArg(b.path("include/quicksilver.h"));
     run_ext_cabi_audit.addFileArg(b.path("include/quicksilver_ext.h"));
@@ -3263,30 +3348,155 @@ pub fn build(b: *std.Build) void {
     run_ext_cabi_audit.addDirectoryArg(b.path("src/ext"));
     test_step.dependOn(&run_ext_cabi_audit.step);
 
-    // Negative fixture proving `ext-cabi-audit` executes its `nm` symbol-table check (kills c5).
+    // Audit the `-Dexport-mlx-abi=true` artifact too (#863): fails on any defined global export
+    // (text OR data, including `___dso_handle` / `__mh_dylib_header`) outside `qs_*` and `mlx_*`.
+    const run_mlx_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
+    run_mlx_cabi_audit.addFileArg(mlx_audit_lib_path);
+    run_mlx_cabi_audit.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
+    run_mlx_cabi_audit.addFileArg(b.path("include/quicksilver.h"));
+    run_mlx_cabi_audit.addFileArg(b.path("include/quicksilver_ext.h"));
+    run_mlx_cabi_audit.addFileArg(b.path("include/quicksilver_backend.h"));
+    run_mlx_cabi_audit.addDirectoryArg(b.path("src/ext"));
+    run_mlx_cabi_audit.addArg("--mlx-abi");
+    test_step.dependOn(&run_mlx_cabi_audit.step);
+    const cabi_audit_step = b.step("cabi-audit", "Audit libquicksilver (default and -Dexport-mlx-abi=true) exported symbols");
+    cabi_audit_step.dependOn(&run_ext_cabi_audit.step);
+    cabi_audit_step.dependOn(&run_mlx_cabi_audit.step);
+
+    // Negative fixtures proving `ext-cabi-audit` executes its `nm` symbol-table check on both
+    // rogue text symbols (kills c5) and rogue data symbols such as `___dso_handle` (#863).
     const rogue_audit_wf = b.addWriteFiles();
     const rogue_audit_src = rogue_audit_wf.add(
         "rogue_export.zig",
         "pub export fn qs_rogue_unaudited_symbol() callconv(.c) void {}\n",
     );
-    const rogue_audit_lib = b.addLibrary(.{
-        .name = "quicksilver_rogue_audit_fixture",
-        .linkage = .dynamic,
-        .root_module = b.createModule(.{
+    const rogue_audit_lib_path = lib_builder.buildShared(
+        b,
+        "quicksilver_rogue_audit_obj",
+        b.createModule(.{
             .root_source_file = rogue_audit_src,
             .target = target,
             .optimize = optimize,
         }),
-    });
+        target,
+        optimize,
+        false,
+    );
     const run_ext_cabi_audit_neg = b.addRunArtifact(ext_cabi_audit_exe);
-    run_ext_cabi_audit_neg.addArtifactArg(rogue_audit_lib);
+    run_ext_cabi_audit_neg.addFileArg(rogue_audit_lib_path);
     run_ext_cabi_audit_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
     run_ext_cabi_audit_neg.addFileArg(b.path("include/quicksilver.h"));
     run_ext_cabi_audit_neg.addFileArg(b.path("include/quicksilver_ext.h"));
     run_ext_cabi_audit_neg.addFileArg(b.path("include/quicksilver_backend.h"));
     run_ext_cabi_audit_neg.addDirectoryArg(b.path("src/ext"));
     run_ext_cabi_audit_neg.expectExitCode(1);
+    run_ext_cabi_audit_neg.expectStdErrMatch("qs_rogue_unaudited_symbol");
     test_step.dependOn(&run_ext_cabi_audit_neg.step);
+    cabi_audit_step.dependOn(&run_ext_cabi_audit_neg.step);
+
+    const rogue_data_src = rogue_audit_wf.add(
+        "rogue_data_export.zig",
+        "pub export var rogue_dso_handle: usize = 1;\n",
+    );
+    const rogue_data_lib = b.addLibrary(.{
+        .name = "quicksilver_rogue_data_audit_fixture",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = rogue_data_src,
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_mlx_cabi_audit_neg = b.addRunArtifact(ext_cabi_audit_exe);
+    run_mlx_cabi_audit_neg.addArtifactArg(rogue_data_lib);
+    run_mlx_cabi_audit_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
+    run_mlx_cabi_audit_neg.addFileArg(b.path("include/quicksilver.h"));
+    run_mlx_cabi_audit_neg.addFileArg(b.path("include/quicksilver_ext.h"));
+    run_mlx_cabi_audit_neg.addFileArg(b.path("include/quicksilver_backend.h"));
+    run_mlx_cabi_audit_neg.addDirectoryArg(b.path("src/ext"));
+    run_mlx_cabi_audit_neg.addArg("--mlx-abi");
+    run_mlx_cabi_audit_neg.expectExitCode(1);
+    run_mlx_cabi_audit_neg.expectStdErrMatch("UnexpectedArtifactSymbol");
+    test_step.dependOn(&run_mlx_cabi_audit_neg.step);
+    cabi_audit_step.dependOn(&run_mlx_cabi_audit_neg.step);
+
+    // C++ shared-library link + runtime test (#863, Part of #562):
+    // Builds a C++ shared library containing a static `std::string` (which emits a reference to
+    // the image's own `__dso_handle` via `__cxa_atexit`) and links it against `-lquicksilver`
+    // (both default and `-Dexport-mlx-abi=true`), then dlopens it and asserts `consumer_version()`.
+    const cpp_link_step = b.step(
+        "cpp-link-test",
+        "Verify a C++ shared library with static destructors links and runs against -lquicksilver (#863)",
+    );
+    if (target.query.isNative() and (target.result.os.tag == .macos or target.result.os.tag == .linux)) {
+        const cpp_wf = b.addWriteFiles();
+        const consumer_cpp = cpp_wf.add("consumer_863.cpp",
+            \\#include <string>
+            \\extern "C" int qs_abi_version(void);
+            \\static std::string g_name = "consumer";
+            \\extern "C" int consumer_version() { return qs_abi_version() + (int)g_name.size(); }
+            \\
+        );
+        const runner_zig = cpp_wf.add("consumer_863_runner.zig",
+            \\const std = @import("std");
+            \\extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
+            \\extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+            \\extern "c" fn dlerror() ?[*:0]const u8;
+            \\pub fn main(init: std.process.Init) !void {
+            \\    var it = try init.minimal.args.iterateAllocator(init.gpa);
+            \\    defer it.deinit();
+            \\    _ = it.next();
+            \\    const lib_path = it.next() orelse return error.MissingArg;
+            \\    const h = dlopen(lib_path.ptr, 2) orelse {
+            \\        std.debug.print("cpp-link-test dlopen failed: {s}\n", .{std.mem.span(dlerror() orelse "unknown")});
+            \\        return error.DlopenFailed;
+            \\    };
+            \\    const sym = dlsym(h, "consumer_version") orelse return error.DlsymFailed;
+            \\    const fn_ptr: *const fn () callconv(.c) c_int = @ptrCast(@alignCast(sym));
+            \\    const got = fn_ptr();
+            \\    // qs_abi_version() == 2, strlen("consumer") == 8 => 10.
+            \\    if (got != 10) {
+            \\        std.debug.print("cpp-link-test expected 10, got {d}\n", .{got});
+            \\        return error.UnexpectedVersion;
+            \\    }
+            \\}
+            \\
+        );
+        const runner_exe = b.addExecutable(.{
+            .name = "cpp-link-863-runner",
+            .root_module = b.createModule(.{
+                .root_source_file = runner_zig,
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        const variants = [_]struct { tag: []const u8, lib: std.Build.LazyPath }{
+            .{ .tag = "ext", .lib = ext_audit_lib_path },
+            .{ .tag = "mlx", .lib = mlx_audit_lib_path },
+        };
+        for (variants) |v| {
+            const stage_wf = b.addWriteFiles();
+            _ = stage_wf.addCopyFile(v.lib, lib_filename);
+            const stage_dir = stage_wf.getDirectory();
+
+            const cpp_cmd = if (target.result.os.tag == .macos)
+                b.addSystemCommand(&.{ "/usr/bin/clang++", "-std=c++17", "-shared" })
+            else
+                b.addSystemCommand(&.{ b.graph.zig_exe, "c++", "-std=c++17", "-shared", "-fPIC" });
+            cpp_cmd.addFileArg(consumer_cpp);
+            cpp_cmd.addPrefixedDirectoryArg("-L", stage_dir);
+            cpp_cmd.addArg("-lquicksilver");
+            cpp_cmd.addPrefixedDirectoryArg("-Wl,-rpath,", stage_dir);
+            cpp_cmd.addArg("-o");
+            const consumer_lib = cpp_cmd.addOutputFileArg(b.fmt("libconsumer_863_{s}{s}", .{ v.tag, target.result.dynamicLibSuffix() }));
+
+            const run_runner = b.addRunArtifact(runner_exe);
+            run_runner.addFileArg(consumer_lib);
+            cpp_link_step.dependOn(&run_runner.step);
+        }
+        test_step.dependOn(cpp_link_step);
+    }
 
     // Quickpack (`qpk`) CLI binary (`zig build qpk` -> `zig-out/bin/qpk`), forwarded from `packages/quickpack`.
     const qpk_step = b.step("qpk", "Build the Quickpack (`qpk`) package manager & script runner CLI");
