@@ -12,6 +12,39 @@ pub const CodecLayout = struct {
     is_dense_float: bool = false,
 };
 
+pub const SplitScaleLayoutKind = enum {
+    per_group,
+    derived,
+};
+
+pub const SplitU32Rule = union(enum) {
+    fixed: u32,
+    /// Value comes from the format's codec group size (e.g. `mlx_affine.affineSpec(qf).group_size`).
+    format_block_size,
+    declared_confirmed: struct {
+        min: u32,
+        default: ?u32,
+    },
+};
+
+pub const SplitScaleDTypeRule = union(enum) {
+    fixed: manifest.ScaleDType,
+    observed: []const manifest.ScaleDType,
+};
+
+/// Single-owner split-tensor layout specification exported by codecs that support
+/// `StorageLayout.split_tensors` (`ocp_mx`, `float_fp8`, `mlx_affine`).
+pub const SplitLayoutSpec = struct {
+    orientation: manifest.Orientation = .row_major_nt,
+    pack_order: manifest.PackOrder = .default,
+    group_size: SplitU32Rule,
+    block_m: SplitU32Rule,
+    scale_layout: SplitScaleLayoutKind,
+    scale_dtype: SplitScaleDTypeRule,
+    zero_point: manifest.ZeroPointKind,
+    transform: manifest.TransformKind = .none,
+};
+
 /// Exact IEEE-754 RNE float32 -> bfloat16 (uint16 bit representation).
 pub inline fn f32ToBf16(x: f32) u16 {
     const bits: u32 = @bitCast(x);
