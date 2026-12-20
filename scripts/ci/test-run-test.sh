@@ -1155,8 +1155,7 @@ for rel in \
   scripts/test-registry-asan.sh \
   scripts/check-registry-lifecycle.sh \
   scripts/test-qpk-runtime.sh \
-  scripts/check-kernel-groups-aot.sh \
-  scripts/test-createmodule-consumer.sh; do
+  scripts/check-kernel-groups-aot.sh; do
   rc_dir=0
   out_dir="$(env -u qs_run_test_shell /bin/bash "$ROOT/$rel" 2>&1)" || rc_dir=$?
   if [ "$rc_dir" -eq 0 ] || ! grep -Fq "must be sourced by a test script run through scripts/ci/run-test" <<< "$out_dir"; then

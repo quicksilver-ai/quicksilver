@@ -237,7 +237,6 @@ if [ "$rc" -ne 0 ] && [ ! -e "$native_archive" ] && grep -Fq "header does not ma
 else
   fail "P6 mismatched header must fail closed for $NATIVE_TARGET" "rc=$rc out=$out"
 fi
-fi
 
 # P7 & P8 (Darwin-arm64): darwin-arm64 build passes -Dtarget=aarch64-macos.15.0 and enforces LC_BUILD_VERSION minos 15.0 via otool -l.
 if [ "$HOST_KEY" = "Darwin-arm64" ]; then
@@ -284,6 +283,7 @@ SH
   else
     fail "P8b package-qpk.sh darwin-arm64 must accept minos 15.0" "out=$out_ok"
   fi
+fi
 fi
 
 echo "package-qpk tests: ${PASS} passed, ${FAIL} failed"
