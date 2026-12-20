@@ -13,17 +13,35 @@
 
 const std = @import("std");
 const qsenv = @import("qsenv");
+const backend_catalog = @import("backend_catalog");
 const qs_image_opts = @import("qs_image_opts");
 const types = @import("types.zig");
 const cuda_tuning = @import("cuda/tuning.zig");
 
 // `qsenv.MathOrder` and `types.MathOrder` are kept as separate enums so `types.zig` stays
 // free of `qsenv` imports (`ENV-2`); this comptime check pins their integer representation.
+// Similarly, `qsenv.Endpoint` is pinned against `backend_catalog.ENTRIES` shorthands + `"cpu"`
+// so `qsenv` (zero package dependencies) can never drift from `backend_catalog` (#826).
 comptime {
     if (@intFromEnum(qsenv.MathOrder.fast_lossless) != @intFromEnum(types.MathOrder.fast_lossless) or
         @intFromEnum(qsenv.MathOrder.mlx) != @intFromEnum(types.MathOrder.mlx))
     {
         @compileError("qsenv.MathOrder must match types.MathOrder");
+    }
+    const ep_fields = @typeInfo(qsenv.Endpoint).@"enum".field_names;
+    if (ep_fields.len != backend_catalog.ENTRIES.len + 1) {
+        @compileError("qsenv.Endpoint must match backend_catalog.ENTRIES shorthands plus cpu");
+    }
+    for (backend_catalog.ENTRIES) |entry| {
+        const ep = qsenv.parseEndpoint(entry.shorthand) catch
+            @compileError("backend_catalog shorthand missing from qsenv.Endpoint: " ++ entry.shorthand);
+        if (!std.mem.eql(u8, ep.asString(), entry.shorthand)) {
+            @compileError("qsenv.Endpoint.asString mismatch for " ++ entry.shorthand);
+        }
+    }
+    const cpu_ep = qsenv.parseEndpoint("cpu") catch @compileError("qsenv.Endpoint missing cpu");
+    if (!std.mem.eql(u8, cpu_ep.asString(), "cpu")) {
+        @compileError("qsenv.Endpoint.cpu mismatch");
     }
 }
 
@@ -149,6 +167,12 @@ pub fn backendSearchPath() types.Error!?[]const u8 {
 pub fn mathOrder() types.Error!types.MathOrder {
     const memo = try loadProcessEnv();
     return toTypesMathOrder(memo.inner.cfg.get(.math_order));
+}
+
+/// Pre-object getter for `QUICKSILVER_ENDPOINT`, loading the memo on first use.
+pub fn endpoint() types.Error!?qsenv.Endpoint {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.endpoint);
 }
 
 /// Returns the sticky environment diagnostic after ensuring the process memo has been loaded,

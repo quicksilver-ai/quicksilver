@@ -9,6 +9,7 @@
 #ifndef QUICKDEVICE_INTERNAL_METAL_H
 #define QUICKDEVICE_INTERNAL_METAL_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -23,6 +24,7 @@ extern "C" {
 
 typedef struct QdMetalInfo {
     char name[128];
+    uint64_t registry_id;
     uint64_t max_buffer_length;
     uint64_t recommended_working_set_size;
     uint32_t max_threadgroup_memory_length;
@@ -37,6 +39,10 @@ typedef struct QdMetalInfo {
 
 /* Returns 0 on success, -1 if no Metal device is available or invalid arg. */
 QD_HIDDEN int qd_metal_probe(QdMetalInfo* out_info);
+
+/* Enumerates all Metal GPUs on macOS via MTLCopyAllDevices() into out_infos[0..max_infos].
+ * Writes the number of populated entries to *out_count and returns 0 on success, -1 on invalid args. */
+QD_HIDDEN int qd_metal_probe_all(QdMetalInfo* out_infos, size_t max_infos, size_t* out_count);
 
 #ifdef __cplusplus
 }

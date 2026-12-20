@@ -387,8 +387,14 @@ test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback
     defer p_sm100.deinit(alloc);
 
     // Deprecated score is always 0 (no scores in rev 3).
+    // Declared M5 profile without probed Metal provenance must NOT match attested NAX targets (#826).
     try testing.expectEqual(@as(u32, 0), qd.match(&m5, &p_generic.target).specificity_score);
     try testing.expect(qd.match(&m5, &p_generic.target).matched);
+    try testing.expect(!qd.match(&m5, &p_m5_fam.target).matched);
+    try testing.expect(!qd.match(&m5, &p_m5_exact.target).matched);
+
+    // Stamp live Metal provenance on `m5` features to simulate a probed Apple10 NAX Mac.
+    for (m5.features_origins.items) |*o| o.* = .metal;
     try testing.expect(qd.match(&m5, &p_m5_fam.target).matched);
     try testing.expect(qd.match(&m5, &p_m5_exact.target).matched);
 
@@ -486,11 +492,12 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
 
     // Match YAML recipe through C ABI (both match and mismatch).
     // Active endpoint for M5_ULTRA_YAML (`endpoints: [metal, metal4, cpu]`) is `metal`.
+    // Declared YAML handle matches non-attested `simdgroup_matrix` and refuses attested `nax_int8` (#826).
     const ok_recipe =
         \\target:
         \\  device_id: apple-m5-ultra-80c
         \\  endpoint: metal
-        \\  required_features: [nax_int8]
+        \\  required_features: [simdgroup_matrix]
         \\
     ;
     var mres: qd.c_abi.QsDeviceMatchResult = .{};
@@ -501,6 +508,20 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     try testing.expectEqual(@as(u8, 1), mres.matched);
     try testing.expectEqual(@as(u32, 0), mres.specificity_score); // deprecated, always 0
     try testing.expect(mres.mismatch_reason == null);
+
+    const attested_recipe =
+        \\target:
+        \\  device_id: apple-m5-ultra-80c
+        \\  endpoint: metal
+        \\  required_features: [nax_int8]
+        \\
+    ;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        qd.c_abi.qs_device_match_yaml(handle, attested_recipe.ptr, attested_recipe.len, &mres),
+    );
+    try testing.expectEqual(@as(u8, 0), mres.matched);
+    try testing.expect(mres.mismatch_reason != null);
 
     const bad_recipe =
         \\target:
@@ -809,20 +830,25 @@ test "Q2 replay standalone targets without host probes or catalog fallback" {
         .{ .name = parsed[3].name.?, .fallback = parsed[3].fallback, .target = parsed[3].target },
     };
     const sealed = try qd.seal(&entries, null);
-    const cases = [_]struct { data: []const u8, best: ?usize }{
-        .{ .data = @embedFile("fixtures/apple10.yaml"), .best = 1 },
-        .{ .data = @embedFile("fixtures/apple9.yaml"), .best = 0 },
-        .{ .data = @embedFile("fixtures/apple-m5-ultra-512.yaml"), .best = 2 },
-        .{ .data = @embedFile("fixtures/gfx1201.yaml"), .best = 3 },
-        .{ .data = @embedFile("fixtures/unknown.yaml"), .best = null },
+    // Declared fixtures without live Metal attestation fall back to apple-metal (index 0)
+    // rather than matching attested NAX targets (#826); once Metal-probed, they match NAX/M5.
+    const cases = [_]struct { data: []const u8, declared_best: ?usize, probed_best: ?usize }{
+        .{ .data = @embedFile("fixtures/apple10.yaml"), .declared_best = 0, .probed_best = 1 },
+        .{ .data = @embedFile("fixtures/apple9.yaml"), .declared_best = 0, .probed_best = 0 },
+        .{ .data = @embedFile("fixtures/apple-m5-ultra-512.yaml"), .declared_best = 0, .probed_best = 2 },
+        .{ .data = @embedFile("fixtures/gfx1201.yaml"), .declared_best = 3, .probed_best = 3 },
+        .{ .data = @embedFile("fixtures/unknown.yaml"), .declared_best = null, .probed_best = null },
     };
     for (cases) |case| {
         var p = try qd.parseProfileYaml(a, case.data);
         defer p.deinit(a);
         const view = qd.MatchProfile.fromDeviceProfile(&p);
-        try testing.expectEqual(case.best, qd.select(sealed, &view));
-        const expected_origin: qd.profile.Origin = if (case.best == null) .missing else .declared;
+        try testing.expectEqual(case.declared_best, qd.select(sealed, &view));
+        const expected_origin: qd.profile.Origin = if (case.declared_best == null) .missing else .declared;
         try testing.expectEqual(expected_origin, p.provenance.device_id);
+        for (p.features_origins.items) |*o| o.* = .metal;
+        const probed_view = qd.MatchProfile.fromDeviceProfile(&p);
+        try testing.expectEqual(case.probed_best, qd.select(sealed, &probed_view));
     }
 }
 
@@ -1550,6 +1576,7 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
         .gpu_cores = 80,
         .unified_memory = true,
         .features = &.{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix" },
+        .features_origins = &.{ .metal, .metal, .metal, .metal },
     };
     try testing.expectEqual(@as(?usize, 0), dm.select(sealed, &m5_ultra));
     const m5_chain = try dm.chain(a, sealed, &m5_ultra);
@@ -1568,6 +1595,7 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
         .gpu_cores = 40,
         .unified_memory = true,
         .features = &.{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix" },
+        .features_origins = &.{ .metal, .metal, .metal, .metal },
     };
     try testing.expectEqual(@as(?usize, 4), dm.select(sealed, &m5_max));
     const max_chain = try dm.chain(a, sealed, &m5_max);
@@ -1613,7 +1641,12 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
 
     // M16: endpoint `cpu` misses apple10 (`endpoints: [metal, metal4, cpu]`), matches with `--endpoint cpu`.
     const cpu_target: dm.Target = .{ .endpoint = "cpu" };
-    try testing.expectEqualStrings("metal", dm.resolveDeviceEndpoint(null, &m5_max));
+    const m5_dp: qd.DeviceProfile = .{
+        .device_id = "apple-m5-max",
+        .endpoints = &.{ "metal", "metal4", "cpu" },
+    };
+    const pure_m5 = try dm.resolveBackend(a, .{}, null, &m5_dp, .{ .provided = &.{ "metal", "cpu" } }, null);
+    try testing.expectEqualStrings("metal", pure_m5.backend);
     try testing.expect(!dm.accepts(&m5_max, &cpu_target).matched);
     try testing.expect(dm.acceptsWithEndpoint(&m5_max, "cpu", &cpu_target).matched);
 
@@ -1655,6 +1688,7 @@ test "devmatch rev 3 unknown field fails closed for every matchable field" {
         .driver_version = "Metal 4.1",
         .unified_memory = true,
         .features = &.{"nax_int8"},
+        .features_origins = &.{.metal},
         .tags = &.{"workstation"},
     };
     const full_target: dm.Target = .{
@@ -2751,18 +2785,23 @@ test "M13/M18: shipped recipe chain selects m5-ultra-512 on M5 Ultra 512 and app
     }
     const sealed = try dm.seal(entries[0..n], null);
 
-    // M5 Ultra 512 fixture -> m5-ultra-512, chain apple-metal -> apple-nax -> m5-ultra-512.
+    // M5 Ultra 512 fixture: declared-only falls back to apple-metal (#826); with probed Metal
+    // provenance it selects m5-ultra-512 (chain apple-metal -> apple-nax -> m5-ultra-512).
     var m5u = try qd.parseProfileYaml(a, @embedFile("fixtures/apple-m5-ultra-512.yaml"));
     defer m5u.deinit(a);
+    try testing.expectEqual(@as(?usize, 0), dm.select(sealed, &dm.MatchProfile.fromDeviceProfile(&m5u)));
+    for (m5u.features_origins.items) |*o| o.* = .metal;
     const m5u_view = dm.MatchProfile.fromDeviceProfile(&m5u);
     try testing.expectEqual(@as(?usize, 2), dm.select(sealed, &m5u_view));
     const m5u_chain = try dm.chain(a, sealed, &m5u_view);
     defer a.free(m5u_chain);
     try testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, m5u_chain);
 
-    // Generic apple10 -> apple-nax (chain apple-metal -> apple-nax).
+    // Generic apple10: declared-only falls back to apple-metal; with probed Metal -> apple-nax.
     var apple10 = try qd.parseProfileYaml(a, @embedFile("fixtures/apple10.yaml"));
     defer apple10.deinit(a);
+    try testing.expectEqual(@as(?usize, 0), dm.select(sealed, &dm.MatchProfile.fromDeviceProfile(&apple10)));
+    for (apple10.features_origins.items) |*o| o.* = .metal;
     const a10_view = dm.MatchProfile.fromDeviceProfile(&apple10);
     try testing.expectEqual(@as(?usize, 1), dm.select(sealed, &a10_view));
     const a10_chain = try dm.chain(a, sealed, &a10_view);
@@ -2970,7 +3009,11 @@ test "M19/M08: shared exact-match language and vendor alias normalization" {
     const profile: dm.MatchProfile = .{ .vendor = ati, .gpu_family = "gfx1201" };
     try testing.expect(dm.accepts(&profile, &.{ .vendor = .amd }).matched);
     // M19: feature/tag/endpoint names are exact (no globs) in the single language.
-    const dev: dm.MatchProfile = .{ .features = &.{ "nax_int8", "nax_bf16" }, .endpoints = &.{"metal"} };
+    const dev: dm.MatchProfile = .{
+        .features = &.{ "nax_int8", "nax_bf16" },
+        .features_origins = &.{ .metal, .metal },
+        .endpoints = &.{"metal"},
+    };
     try testing.expect(dm.accepts(&dev, &.{ .features = &.{"nax_int8"} }).matched);
     try testing.expect(!dm.accepts(&dev, &.{ .features = &.{"nax_bf16_only"} }).matched);
 }
@@ -3421,7 +3464,11 @@ test "quickdevice #340: hasObservedFeature and hasObservedNaxProvenance require 
     defer spoof_ov.deinit(a);
     var merged = try qd.yaml.mergeFrom(a, &non_nax, &spoof_ov, .user);
     defer merged.deinit(a);
+    // #826 F8: overlay-claimed attested features stay in the record with their non-probed
+    // origin (so diagnostics can report `"nax_int8 (user)"`), but NEVER become observed/probed.
     try testing.expect(merged.hasFeature("nax_int8"));
+    try testing.expectEqual(@as(?qd.Origin, .user), merged.featureOrigin("nax_int8"));
+    try testing.expect(!merged.hasProbedFeature("nax_int8"));
     try testing.expect(!merged.hasObservedFeature("nax_int8"));
     try testing.expect(!merged.hasObservedNaxProvenance());
 
@@ -3762,4 +3809,787 @@ test "#415 (Guard Test 9): probeHost without metal or overlays satisfies checkPr
     inline for (std.enums.values(qd.ScalarField)) |f| {
         try testing.expectEqual(host.present(f), rt.present(f));
     }
+}
+
+test "#826 S1: multi-device probe, simpledrm exclusion, RTX 3090 catalog, and 2-GPU refusal" {
+    const a = testing.allocator;
+
+    // 1. Strict DRM card name parser: ^card[0-9]+$ only.
+    try testing.expectEqual(@as(?u32, 0), qd.probe.parseDrmCardIndex("card0"));
+    try testing.expectEqual(@as(?u32, 12), qd.probe.parseDrmCardIndex("card12"));
+    try testing.expectEqual(@as(?u32, null), qd.probe.parseDrmCardIndex("card0-DP-1"));
+    try testing.expectEqual(@as(?u32, null), qd.probe.parseDrmCardIndex("renderD128"));
+    try testing.expectEqual(@as(?u32, null), qd.probe.parseDrmCardIndex("card"));
+    try testing.expectEqual(@as(?u32, null), qd.probe.parseDrmCardIndex("card0a"));
+
+    const cpu: qd.probe.CpuInfoParsed = .{ .model_name = "AMD Ryzen 9 9950X", .cpu_cores = 16 };
+
+    // 2. simpledrm (card0) + single AMD gfx1201 (card1): simpledrm excluded, resolves to rdna4 with no prompt.
+    const gfx12_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 1,
+        .pci_slot = "0000:03:00.0",
+        .pci_vendor = 0x1002,
+        .pci_device = 0x7550,
+        .vram_gb = 16,
+        .kfd = .{
+            .gfx_target_version = 120001,
+            .simd_count = 128,
+            .simd_per_cu = 2,
+            .lds_size_in_kb = 64,
+            .max_waves_per_simd = 16,
+            .wave_front_size = 32,
+            .drm_render_minor = 128,
+        },
+    };
+    const simpledrm_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 0,
+        .pci_slot = "0000:00:02.0",
+        .pci_vendor = 0x1234, // unbacked virtual/simpledrm device
+        .pci_device = 0x1111,
+        .vram_gb = 0,
+    };
+    {
+        var host = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "", .x86_64, &.{ simpledrm_card, gfx12_card });
+        defer host.deinit(a);
+        try testing.expectEqual(@as(usize, 1), host.gpus.len);
+        try testing.expectEqualStrings("0000:03:00.0", host.gpus[0].id);
+        try testing.expectEqualStrings("gfx1201", host.gpus[0].profile.gpu_family);
+
+        var prompt: qd.BackendChoicePrompt = .{};
+        defer prompt.deinit(a);
+        var res = try qd.resolveDevice(a, testing.io, .{
+            .provided = &.{ "rdna4", "hip", "cuda", "cpu" },
+            .synthetic_host = &host,
+        }, &prompt);
+        defer res.deinit(a);
+        try testing.expectEqualStrings("rdna4", res.backend);
+        try testing.expectEqualStrings("0000:03:00.0", res.device_id);
+        try testing.expectEqual(qd.SelectionRule.single_device, res.rule);
+    }
+
+    // 3. RTX 3090 catalog entry: gpu_family=sm86, chip="NVIDIA GeForce RTX 3090", matches recipes/rtx-3090.yaml.
+    const rtx3090_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 0,
+        .pci_slot = "0000:01:00.0",
+        .pci_vendor = 0x10de,
+        .pci_device = 0x2204,
+        .vram_gb = 24,
+    };
+    {
+        var host = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "570.124", .x86_64, &.{rtx3090_card});
+        defer host.deinit(a);
+        try testing.expectEqual(@as(usize, 1), host.gpus.len);
+        try testing.expectEqualStrings("sm86", host.gpus[0].profile.gpu_family);
+        try testing.expectEqualStrings("NVIDIA GeForce RTX 3090", host.gpus[0].profile.chip);
+        try testing.expectEqual(@as(u32, 24), host.gpus[0].profile.vram_gb);
+
+        const rtx_recipe_yaml =
+            \\recipe:
+            \\  name: rtx-3090
+            \\target:
+            \\  vendor: nvidia
+            \\  os: linux
+            \\  endpoint: cuda
+            \\  gpu_family: sm86
+            \\  chip: "NVIDIA GeForce RTX 3090"
+            \\  memory_gb: 24
+            \\
+        ;
+        var pt = try qd.parseTargetSpecFromYaml(a, rtx_recipe_yaml);
+        defer pt.deinit(a);
+        try testing.expect(qd.match(&host.gpus[0].profile, &pt.target).matched);
+    }
+
+    // 4. Two GPU devices with no terminal / no override: refused with BackendChoiceNeeded listing both + override.
+    {
+        var host = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "570.124", .x86_64, &.{ rtx3090_card, gfx12_card });
+        defer host.deinit(a);
+        try testing.expectEqual(@as(usize, 2), host.gpus.len);
+
+        var prompt: qd.BackendChoicePrompt = .{};
+        defer prompt.deinit(a);
+        try testing.expectError(error.BackendChoiceNeeded, qd.resolveDevice(a, testing.io, .{
+            .provided = &.{ "cuda", "rdna4", "hip", "cpu" },
+            .synthetic_host = &host,
+        }, &prompt));
+        try testing.expectEqual(@as(usize, 2), prompt.choices.len);
+        const msg = try prompt.formatRefusal(a);
+        defer a.free(msg);
+        try testing.expect(std.mem.indexOf(u8, msg, "0000:01:00.0") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "0000:03:00.0") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "cuda") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "rdna4") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "QUICKSILVER_ENDPOINT") != null);
+    }
+}
+
+test "#826 S1: step-1 refusal, 0-GPU cpu choice, provided validation, and saved choice lifecycle" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const cpu: qd.probe.CpuInfoParsed = .{ .model_name = "Test CPU", .cpu_cores = 8 };
+
+    // 1. 0-GPU host ruling (#826 2026-12-20):
+    //    - provided=["cpu"] (or ["metal", "cpu"]): 1 runnable candidate (`cpu`) auto-resolves with NO prompt!
+    //    - provided=["metal"] (GPU-only on 0-GPU host): 0 runnable candidates -> NoUsableBackend with hint;
+    //      GPU backend is NEVER offered in prompt.choices.
+    //    - provided=null: refused with NoUsableBackend.
+    {
+        var host0 = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "", .x86_64, &.{});
+        defer host0.deinit(a);
+        try testing.expectEqual(@as(usize, 0), host0.gpus.len);
+
+        var res_cpu = try qd.resolveDevice(a, io, .{
+            .provided = &.{"cpu"},
+            .synthetic_host = &host0,
+        }, null);
+        defer res_cpu.deinit(a);
+        try testing.expectEqualStrings("cpu", res_cpu.backend);
+        try testing.expectEqual(qd.SelectionRule.no_gpu_cpu, res_cpu.rule);
+
+        // Even when package also provides GPU backends, 0-GPU host auto-resolves cpu with no prompt.
+        var res_mix = try qd.resolveDevice(a, io, .{
+            .provided = &.{ "metal", "cuda", "cpu" },
+            .synthetic_host = &host0,
+        }, null);
+        defer res_mix.deinit(a);
+        try testing.expectEqualStrings("cpu", res_mix.backend);
+        try testing.expectEqual(qd.SelectionRule.no_gpu_cpu, res_mix.rule);
+
+        // Package provides ONLY metal on a 0-GPU host -> refused with NoUsableBackend + override hint,
+        // and metal is NEVER offered in choices.
+        var prompt: qd.BackendChoicePrompt = .{};
+        defer prompt.deinit(a);
+        try testing.expectError(error.NoUsableBackend, qd.resolveDevice(a, io, .{
+            .provided = &.{"metal"},
+            .synthetic_host = &host0,
+        }, &prompt));
+        try testing.expectEqual(@as(usize, 0), prompt.choices.len);
+        const msg_metal = try prompt.formatRefusal(a);
+        defer a.free(msg_metal);
+        try testing.expect(std.mem.indexOf(u8, msg_metal, "--device <profile.yaml>") != null);
+
+        // provided == null refuses 0-GPU and step-3.
+        try testing.expectError(error.NoUsableBackend, qd.resolveDevice(a, io, .{
+            .provided = null,
+            .synthetic_host = &host0,
+        }, &prompt));
+
+        // Unknown backend name in provided -> InvalidEndpoint.
+        try testing.expectError(error.InvalidEndpoint, qd.resolveDevice(a, io, .{
+            .provided = &.{"rdna3"},
+            .synthetic_host = &host0,
+        }, &prompt));
+    }
+
+    // 2. Step-1 refusal: --endpoint or QUICKSILVER_ENDPOINT unsupported by device or not in provided.
+    var m5_info: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
+    @memcpy(m5_info.name[0..12], "Apple M5 Max");
+    m5_info.registry_id = 0x1000004a2;
+    m5_info.apple_family = 10;
+    m5_info.has_unified_memory = 1;
+    m5_info.supports_metal4 = 1;
+    m5_info.supports_nax = 1;
+    m5_info.recommended_working_set_size = 128 * 1024 * 1024 * 1024;
+    var mac_host = try qd.probe.buildMacOsHostProbe(a, "Apple M5 Max", 16, 128 * 1024 * 1024 * 1024, "26.0", .arm64, &.{m5_info});
+    defer mac_host.deinit(a);
+
+    {
+        var prompt: qd.BackendChoicePrompt = .{};
+        defer prompt.deinit(a);
+        try testing.expectError(error.UnsupportedEndpoint, qd.resolveDevice(a, io, .{
+            .explicit_endpoint = "cuda",
+            .provided = &.{ "metal", "cuda", "cpu" },
+            .synthetic_host = &mac_host,
+        }, &prompt));
+        const msg = try prompt.formatRefusal(a);
+        defer a.free(msg);
+        try testing.expect(std.mem.indexOf(u8, msg, "endpoint 'cuda' is not supported by this host's devices [metal]") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "--device <profile.yaml>") != null);
+
+        // 0-GPU host UnsupportedEndpoint also lists [none] and the --device hint.
+        var empty_host: qd.probe.HostProbe = .{};
+        try testing.expectError(error.UnsupportedEndpoint, qd.resolveDevice(a, io, .{
+            .explicit_endpoint = "rdna4",
+            .provided = &.{ "rdna4", "cpu" },
+            .synthetic_host = &empty_host,
+        }, &prompt));
+        const empty_msg = try prompt.formatRefusal(a);
+        defer a.free(empty_msg);
+        try testing.expect(std.mem.indexOf(u8, empty_msg, "endpoint 'rdna4' is not supported by this host's devices [none]") != null);
+        try testing.expect(std.mem.indexOf(u8, empty_msg, "--device <profile.yaml>") != null);
+
+        try testing.expectError(error.UnsupportedEndpoint, qd.resolveDevice(a, io, .{
+            .env_endpoint = "metal",
+            .provided = &.{"cpu"},
+            .synthetic_host = &mac_host,
+        }, &prompt));
+
+        // provided == null refuses step 3 (single GPU without explicit override).
+        try testing.expectError(error.NoUsableBackend, qd.resolveDevice(a, io, .{
+            .provided = null,
+            .synthetic_host = &mac_host,
+        }, &prompt));
+    }
+
+    // 3. Saved choice: realpath canonicalization, outside .quickpack/, stale & malformed ignored without deletion.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "proj/.quickpack");
+    const home_dir = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home_dir);
+    const proj_dir = try std.fmt.allocPrint(a, "{s}/proj", .{root});
+    defer a.free(proj_dir);
+    const proj_link = try std.fmt.allocPrint(a, "{s}/proj-link", .{root});
+    defer a.free(proj_link);
+    try tmp.dir.symLink(io, "proj", "proj-link", .{ .is_directory = true });
+
+    const rtx_card: qd.probe.LinuxDrmCard = .{ .card_index = 0, .pci_slot = "0000:01:00.0", .pci_vendor = 0x10de, .pci_device = 0x2204, .vram_gb = 24 };
+    const amd_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 1,
+        .pci_slot = "0000:03:00.0",
+        .pci_vendor = 0x1002,
+        .pci_device = 0x7550,
+        .vram_gb = 16,
+        .kfd = .{ .gfx_target_version = 120001, .simd_count = 128, .simd_per_cu = 2, .drm_render_minor = 128 },
+    };
+    var dual_host = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "570", .x86_64, &.{ rtx_card, amd_card });
+    defer dual_host.deinit(a);
+
+    // Save choice via proj_dir; verify path is outside .quickpack/ and matches symlink path.
+    try qd.saveBackendChoice(a, io, home_dir, proj_dir, "0000:03:00.0", "hip");
+    const path_real = try qd.resolve.choiceFilePathAlloc(a, io, home_dir, proj_dir);
+    defer a.free(path_real);
+    const path_link = try qd.resolve.choiceFilePathAlloc(a, io, home_dir, proj_link);
+    defer a.free(path_link);
+    try testing.expectEqualStrings(path_real, path_link);
+    try testing.expect(std.mem.indexOf(u8, path_real, ".quickpack") == null);
+
+    // Removing .quickpack/ (simulating qpk clean) does NOT affect the saved choice.
+    try tmp.dir.deleteTree(io, "proj/.quickpack");
+    {
+        var res = try qd.resolveDevice(a, io, .{
+            .project_dir = proj_link,
+            .home_dir = home_dir,
+            .provided = &.{ "cuda", "rdna4", "hip", "cpu" },
+            .synthetic_host = &dual_host,
+        }, null);
+        defer res.deinit(a);
+        try testing.expectEqualStrings("hip", res.backend);
+        try testing.expectEqualStrings("0000:03:00.0", res.device_id);
+        try testing.expectEqual(qd.SelectionRule.saved_choice, res.rule);
+    }
+
+    // Unset HOME skips saved choice cleanly (falls through to BackendChoiceNeeded on 2 GPUs).
+    try testing.expectError(error.BackendChoiceNeeded, qd.resolveDevice(a, io, .{
+        .project_dir = proj_dir,
+        .home_dir = null,
+        .provided = &.{ "cuda", "rdna4", "hip", "cpu" },
+        .synthetic_host = &dual_host,
+    }, null));
+
+    // Stale saved choice (device_id not present on host) is ignored without deleting the file.
+    try qd.saveBackendChoice(a, io, home_dir, proj_dir, "0000:99:00.0", "cuda");
+    try testing.expectError(error.BackendChoiceNeeded, qd.resolveDevice(a, io, .{
+        .project_dir = proj_dir,
+        .home_dir = home_dir,
+        .provided = &.{ "cuda", "rdna4", "hip", "cpu" },
+        .synthetic_host = &dual_host,
+    }, null));
+    // File must still exist on disk.
+    const stale_stat = try std.Io.Dir.cwd().statFile(io, path_real, .{});
+    try testing.expect(stale_stat.size > 0);
+
+    // Malformed / unknown backend choice file is ignored cleanly and never deleted.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path_real, .data = "schema_version: 1\ndevice_id: 0000:01:00.0\nbackend: rdna3\n" });
+    try testing.expect((try qd.loadBackendChoice(a, io, home_dir, proj_dir, false)) == null);
+    try testing.expectError(error.BackendChoiceNeeded, qd.resolveDevice(a, io, .{
+        .project_dir = proj_dir,
+        .home_dir = home_dir,
+        .provided = &.{ "cuda", "rdna4", "hip", "cpu" },
+        .synthetic_host = &dual_host,
+    }, null));
+    const bad_stat = try std.Io.Dir.cwd().statFile(io, path_real, .{});
+    try testing.expect(bad_stat.size > 0);
+}
+
+test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRecipes/selectChain" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    // 1. Live NAX Mac vs live non-NAX Mac.
+    var m5_info: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
+    @memcpy(m5_info.name[0..12], "Apple M5 Max");
+    m5_info.registry_id = 0x1000004a2;
+    m5_info.apple_family = 10;
+    m5_info.has_unified_memory = 1;
+    m5_info.supports_metal4 = 1;
+    m5_info.supports_nax = 1;
+    m5_info.recommended_working_set_size = 128 * 1024 * 1024 * 1024;
+    var nax_mac = try qd.probe.buildMacOsHostProbe(a, "Apple M5 Max", 16, 128 * 1024 * 1024 * 1024, "26.0", .arm64, &.{m5_info});
+    defer nax_mac.deinit(a);
+
+    var m4_info: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
+    @memcpy(m4_info.name[0..8], "Apple M4");
+    m4_info.registry_id = 0x100000201;
+    m4_info.apple_family = 9;
+    m4_info.has_unified_memory = 1;
+    m4_info.supports_metal4 = 0;
+    m4_info.supports_nax = 0;
+    m4_info.recommended_working_set_size = 32 * 1024 * 1024 * 1024;
+    var non_nax_mac = try qd.probe.buildMacOsHostProbe(a, "Apple M4", 10, 32 * 1024 * 1024 * 1024, "25.4", .arm64, &.{m4_info});
+    defer non_nax_mac.deinit(a);
+
+    // 2. Write schema-2 recipes under recipes/metal/ and load via loadRecipes.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, "recipes/metal");
+    try tmp.dir.createDirPath(io, "recipes/cuda");
+
+    const base_yaml =
+        \\recipe:
+        \\  name: apple-metal
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\serve:
+        \\  kv_quant: bf16
+        \\
+    ;
+    const nax_yaml =
+        \\recipe:
+        \\  name: apple-nax
+        \\  schema: 2
+        \\  extends: apple-metal
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\  required_features: [metal4, nax_int8, nax_bf16]
+        \\serve:
+        \\  kv_quant: int8
+        \\  nax: true
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipes/metal/base.yaml", .data = base_yaml });
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipes/metal/nax.yaml", .data = nax_yaml });
+    const recipes_dir = try std.fmt.allocPrint(a, "{s}/recipes/metal", .{root});
+    defer a.free(recipes_dir);
+
+    var set = try qd.loadRecipes(a, io, &.{recipes_dir}, "serve", null);
+    defer set.deinit(a);
+    try testing.expectEqual(@as(usize, 2), set.recipes.len);
+    // Folder recipes/metal/ sets target.endpoint = "metal" automatically.
+    for (set.recipes) |r| {
+        try testing.expectEqualStrings("metal", r.target.endpoint.?);
+        try testing.expect(r.payload_raw.len > 0);
+        try testing.expect(std.mem.indexOf(u8, r.payload_raw, "kv_quant:") != null);
+        // SHA-256 hex digest is 64 lowercase hex chars.
+        for (r.sha256) |ch| try testing.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
+    }
+
+    // NAX Mac with no flags matches the full chain [apple-metal, apple-nax].
+    {
+        var res = try qd.resolveDevice(a, io, .{
+            .provided = &.{ "metal", "cpu" },
+            .synthetic_host = &nax_mac,
+        }, null);
+        defer res.deinit(a);
+        try testing.expectEqualStrings("metal", res.backend);
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, null, null);
+        defer sel.deinit(a);
+        try testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
+        try testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try testing.expectEqualStrings("apple-metal", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("apple-nax", set.recipes[sel.chain[1]].name);
+    }
+
+    // Non-NAX Mac + declared fixtures/apple10.yaml claiming nax_int8 does NOT match apple-nax.
+    // F7: declared profile overlays onto non_nax_mac without erasing observed cpu_cores/os_version.
+    // F8: declared nax_int8 stays in res.profile with `.declared` origin, and mismatch detail names "nax_int8 (declared)".
+    // F6: forcing `apple-nax` refuses with AttestedFeatureNotObserved and diag names recipe + missing features.
+    {
+        var declared_a10 = try qd.parseProfileYaml(a, @embedFile("fixtures/apple10.yaml"));
+        defer declared_a10.deinit(a);
+        var res = try qd.resolveDevice(a, io, .{
+            .declared_profile = &declared_a10,
+            .provided = &.{ "metal", "cpu" },
+            .synthetic_host = &non_nax_mac,
+        }, null);
+        defer res.deinit(a);
+        // F7: observed probe fields not specified by apple10.yaml (cpu_cores=10, os_version="25.4") are preserved!
+        try testing.expectEqual(@as(u32, 10), res.profile.cpu_cores);
+        try testing.expectEqualStrings("25.4", res.profile.os_version);
+        try testing.expectEqual(qd.Origin.host, res.profile.getOrigin(.cpu_cores));
+        try testing.expectEqual(qd.Origin.host, res.profile.getOrigin(.os_version));
+        // F8: declared attested feature stays in profile with `.declared` origin.
+        try testing.expectEqual(@as(?qd.Origin, .declared), res.profile.featureOrigin("nax_int8"));
+
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, null, null);
+        defer sel.deinit(a);
+        try testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
+        try testing.expectEqual(@as(usize, 1), sel.chain.len);
+        try testing.expectEqualStrings("apple-metal", set.recipes[sel.chain[0]].name);
+        try testing.expectEqual(@as(usize, 1), sel.mismatches.len);
+        try testing.expectEqualStrings("apple-nax", sel.mismatches[0].name);
+        try testing.expectEqual(@as(?qd.Origin, .declared), sel.mismatches[0].outcome.mismatch_origin);
+        const det = try sel.mismatches[0].outcome.formatDetailAlloc(a);
+        defer a.free(det);
+        try testing.expect(std.mem.indexOf(u8, det, "(declared)") != null);
+
+        // F6: even forcing `apple-nax` on non-NAX hardware is refused and names recipe + missing attested features.
+        var sdiag: qd.SelectDiagnostic = .{};
+        defer sdiag.deinit(a);
+        try testing.expectError(
+            error.AttestedFeatureNotObserved,
+            qd.selectChain(a, &set, &res.profile, res.backend, "apple-nax", null, &sdiag),
+        );
+        try testing.expectEqualStrings("apple-nax", sdiag.recipe_name);
+        try testing.expect(std.mem.indexOf(u8, sdiag.message, "recipe 'apple-nax' requires observed") != null);
+        try testing.expect(std.mem.indexOf(u8, sdiag.message, "nax_int8") != null);
+        try testing.expect(std.mem.indexOf(u8, sdiag.message, "metal4") != null);
+    }
+
+    // F7: `--device <id>` resolves known catalog id onto live probe and refuses unknown id with catalog list.
+    {
+        var res_cat = try qd.resolveDevice(a, io, .{
+            .declared_device_id = "nvidia-rtx-3090",
+            .provided = &.{ "cuda", "cpu" },
+            .synthetic_host = &non_nax_mac,
+        }, null);
+        defer res_cat.deinit(a);
+        try testing.expectEqualStrings("cuda", res_cat.backend);
+        try testing.expectEqualStrings("nvidia-rtx-3090", res_cat.profile.device_id);
+        try testing.expectEqualStrings("sm86", res_cat.profile.gpu_family);
+        try testing.expectEqual(qd.Vendor.nvidia, res_cat.profile.vendor);
+        try testing.expectEqual(@as(u32, 24), res_cat.profile.vram_gb);
+
+        var prompt_unk: qd.BackendChoicePrompt = .{};
+        defer prompt_unk.deinit(a);
+        try testing.expectError(error.UnknownDeviceId, qd.resolveDevice(a, io, .{
+            .declared_device_id = "unknown-gpu-999",
+            .provided = &.{ "cuda", "cpu" },
+            .synthetic_host = &non_nax_mac,
+        }, &prompt_unk));
+        const unk_msg = try prompt_unk.formatRefusal(a);
+        defer a.free(unk_msg);
+        try testing.expect(std.mem.indexOf(u8, unk_msg, "unknown-gpu-999") != null);
+        try testing.expect(std.mem.indexOf(u8, unk_msg, "nvidia-rtx-3090") != null);
+        try testing.expect(std.mem.indexOf(u8, unk_msg, "apple-m5-ultra-80c") != null);
+    }
+
+    // Folder endpoint disagreement refused (recipes/cuda/ file declaring target.endpoint: metal).
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/cuda/mismatch.yaml",
+        .data =
+            \\recipe:
+            \\  name: bad-folder
+            \\  schema: 2
+            \\target:
+            \\  endpoint: metal
+            \\
+        ,
+    });
+    const bad_folder_path = try std.fmt.allocPrint(a, "{s}/recipes/cuda/mismatch.yaml", .{root});
+    defer a.free(bad_folder_path);
+    try testing.expectError(error.FolderEndpointMismatch, qd.loadRecipes(a, io, &.{bad_folder_path}, "serve", null));
+
+    // Unknown root key refused; schema: 1 refused.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/metal/bad-root.yaml",
+        .data =
+            \\recipe:
+            \\  name: bad-root
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\bogus_root:
+            \\  x: 1
+            \\
+        ,
+    });
+    const bad_root_path = try std.fmt.allocPrint(a, "{s}/recipes/metal/bad-root.yaml", .{root});
+    defer a.free(bad_root_path);
+    try testing.expectError(error.UnknownRootKey, qd.loadRecipes(a, io, &.{bad_root_path}, "serve", null));
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/metal/bad-schema.yaml",
+        .data =
+            \\recipe:
+            \\  name: bad-schema
+            \\  schema: 1
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    const bad_schema_path = try std.fmt.allocPrint(a, "{s}/recipes/metal/bad-schema.yaml", .{root});
+    defer a.free(bad_schema_path);
+    try testing.expectError(error.UnsupportedRecipeSchema, qd.loadRecipes(a, io, &.{bad_schema_path}, "serve", null));
+}
+
+test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const dm = qd.devmatch;
+
+    // 1. validateRecipeName accepts single '@' separator and rejects malformed variants.
+    try dm.validateRecipeName("apple10@long-context");
+    try dm.validateRecipeName("apple10-m5-ultra-512@low_mem.v1");
+    try testing.expectError(error.InvalidName, dm.validateRecipeName("@long-context"));
+    try testing.expectError(error.InvalidName, dm.validateRecipeName("apple10@"));
+    try testing.expectError(error.InvalidName, dm.validateRecipeName("a@b@c"));
+    try testing.expectError(error.InvalidName, dm.validateRecipeName("apple10@-bad"));
+    try testing.expectError(error.InvalidName, dm.validateRecipeName("apple10@a..b"));
+
+    // 2. Plain + multiple @variant files with identical target: seal cleanly together.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, "vrecipes/metal");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vrecipes/metal/default.yaml",
+        .data =
+            \\recipe:
+            \\  name: default
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\serve:
+            \\  context: 8192
+            \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vrecipes/metal/apple10.yaml",
+        .data =
+            \\recipe:
+            \\  name: apple10
+            \\  schema: 2
+            \\  extends: default
+            \\target:
+            \\  vendor: apple
+            \\  gpu_family: apple10
+            \\  required_features: [nax_int8]
+            \\serve:
+            \\  context: 32768
+            \\
+        ,
+    });
+    // Variant extending plain apple10 with identical target:.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vrecipes/metal/apple10@long-context.yaml",
+        .data =
+            \\recipe:
+            \\  name: apple10@long-context
+            \\  schema: 2
+            \\  extends: apple10
+            \\target:
+            \\  vendor: apple
+            \\  gpu_family: apple10
+            \\  required_features: [nax_int8]
+            \\serve:
+            \\  context: 131072
+            \\
+        ,
+    });
+    // Second independent variant extending default with identical target: to apple10.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vrecipes/metal/apple10@low-mem.yaml",
+        .data =
+            \\recipe:
+            \\  name: apple10@low-mem
+            \\  schema: 2
+            \\  extends: default
+            \\target:
+            \\  vendor: apple
+            \\  gpu_family: apple10
+            \\  required_features: [nax_int8]
+            \\serve:
+            \\  context: 4096
+            \\
+        ,
+    });
+
+    const vdir = try std.fmt.allocPrint(a, "{s}/vrecipes", .{root});
+    defer a.free(vdir);
+
+    var set = try qd.loadRecipes(a, io, &.{vdir}, "serve", null);
+    defer set.deinit(a);
+    try testing.expectEqual(@as(usize, 4), set.recipes.len);
+
+    var m5_info: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
+    @memcpy(m5_info.name[0..12], "Apple M5 Max");
+    m5_info.registry_id = 0x1000004a2;
+    m5_info.apple_family = 10;
+    m5_info.has_unified_memory = 1;
+    m5_info.supports_metal4 = 1;
+    m5_info.supports_nax = 1;
+    m5_info.recommended_working_set_size = 128 * 1024 * 1024 * 1024;
+    var nax_mac = try qd.probe.buildMacOsHostProbe(a, "Apple M5 Max", 16, 128 * 1024 * 1024 * 1024, "26.0", .arm64, &.{m5_info});
+    defer nax_mac.deinit(a);
+
+    var res = try qd.resolveDevice(a, io, .{
+        .provided = &.{ "metal", "cpu" },
+        .synthetic_host = &nax_mac,
+    }, null);
+    defer res.deinit(a);
+
+    // Without --variant: plain wins ([default, apple10]), NOT @long-context.
+    {
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, null, null);
+        defer sel.deinit(a);
+        try testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
+        try testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try testing.expectEqualStrings("default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("apple10", set.recipes[sel.chain[1]].name);
+    }
+
+    // With --variant long-context: selects full chain including plain ancestors.
+    {
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, "long-context", null);
+        defer sel.deinit(a);
+        try testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
+        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqualStrings("default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("apple10", set.recipes[sel.chain[1]].name);
+        try testing.expectEqualStrings("apple10@long-context", set.recipes[sel.chain[2]].name);
+        try testing.expectEqualStrings("long-context", set.recipes[sel.chain[2]].variant.?);
+    }
+
+    // With --variant low-mem: selects [default, apple10@low-mem].
+    {
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, "low-mem", null);
+        defer sel.deinit(a);
+        try testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
+        try testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try testing.expectEqualStrings("default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("apple10@low-mem", set.recipes[sel.chain[1]].name);
+    }
+
+    // Unknown/typo variant fails closed with error.VariantNotFound (never falls back to plain).
+    try testing.expectError(
+        error.VariantNotFound,
+        qd.selectChain(a, &set, &res.profile, res.backend, null, "long-contxt", null),
+    );
+
+    // Forced exact name works for @variant recipes too.
+    {
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, "apple10@long-context", null, null);
+        defer sel.deinit(a);
+        try testing.expectEqual(qd.recipes.ChainRule.forced, sel.rule);
+        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqualStrings("apple10@long-context", set.recipes[sel.chain[2]].name);
+    }
+
+    // 3. Same-variant off-chain overlap is still refused by seal (AmbiguousOffChain).
+    try tmp.dir.createDirPath(io, "voverlap/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "voverlap/metal/a@dup.yaml",
+        .data =
+            \\recipe:
+            \\  name: a@dup
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "voverlap/metal/b@dup.yaml",
+        .data =
+            \\recipe:
+            \\  name: b@dup
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    const ov_dir = try std.fmt.allocPrint(a, "{s}/voverlap", .{root});
+    defer a.free(ov_dir);
+    try testing.expectError(error.AmbiguousOffChain, qd.loadRecipes(a, io, &.{ov_dir}, "serve", null));
+
+    // 4. Plain extending a variant and cross-variant extends: are refused (InvalidVariantExtends).
+    try tmp.dir.createDirPath(io, "vbadext/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vbadext/metal/a@v1.yaml",
+        .data =
+            \\recipe:
+            \\  name: a@v1
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vbadext/metal/plain.yaml",
+        .data =
+            \\recipe:
+            \\  name: plain
+            \\  schema: 2
+            \\  extends: a@v1
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    const badext_dir = try std.fmt.allocPrint(a, "{s}/vbadext", .{root});
+    defer a.free(badext_dir);
+    try testing.expectError(error.InvalidVariantExtends, qd.loadRecipes(a, io, &.{badext_dir}, "serve", null));
+
+    try tmp.dir.createDirPath(io, "vcross/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vcross/metal/a@v1.yaml",
+        .data =
+            \\recipe:
+            \\  name: a@v1
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vcross/metal/b@v2.yaml",
+        .data =
+            \\recipe:
+            \\  name: b@v2
+            \\  schema: 2
+            \\  extends: a@v1
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    const cross_dir = try std.fmt.allocPrint(a, "{s}/vcross", .{root});
+    defer a.free(cross_dir);
+    try testing.expectError(error.InvalidVariantExtends, qd.loadRecipes(a, io, &.{cross_dir}, "serve", null));
+
+    // 5. Malformed '@' filename fails closed with InvalidName.
+    try tmp.dir.createDirPath(io, "vbadname/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vbadname/metal/bad@.yaml",
+        .data =
+            \\recipe:
+            \\  name: bad
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    const badname_dir = try std.fmt.allocPrint(a, "{s}/vbadname", .{root});
+    defer a.free(badname_dir);
+    try testing.expectError(error.InvalidName, qd.loadRecipes(a, io, &.{badname_dir}, "serve", null));
 }

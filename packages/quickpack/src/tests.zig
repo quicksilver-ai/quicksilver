@@ -2756,7 +2756,40 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     ;
     var r_cap = try recipe.Recipe.parseFromYaml(alloc, cap_recipe_yaml, null);
     defer r_cap.deinit();
-    try std.testing.expect(recipe.targetMatches(&r_cap.target, probe.asProbe()));
+
+    // Hardware-independent attested-feature verification (#826 ruling 2026-12-20):
+    // inject synthetic NAX and non-NAX hosts so CI runners never depend on host hardware.
+    {
+        const qd = @import("quickdevice");
+        var decl = try declaration.classify(alloc, .{ .device = qd_path }, .{}, "");
+        defer decl.deinit(alloc);
+
+        var nax_info: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
+        @memcpy(nax_info.name[0..14], "Apple M5 Ultra");
+        nax_info.registry_id = 0x100000800;
+        nax_info.apple_family = 10;
+        nax_info.has_unified_memory = 1;
+        nax_info.supports_metal4 = 1;
+        nax_info.supports_nax = 1;
+        nax_info.recommended_working_set_size = 512 * 1024 * 1024 * 1024;
+        var synth_nax = try qd.probe.buildMacOsHostProbe(alloc, "Apple M5 Ultra", 32, 512 * 1024 * 1024 * 1024, "26.0", .arm64, &.{nax_info});
+        defer synth_nax.deinit(alloc);
+        var probe_nax = try recipe.resolveDeclarationWithProvidedAlloc(alloc, std.testing.io, &decl, null, &.{ "metal", "cpu" }, &synth_nax);
+        defer probe_nax.deinit(alloc);
+        try std.testing.expect(recipe.targetMatches(&r_cap.target, probe_nax.asProbe()));
+
+        var non_nax_info: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
+        @memcpy(non_nax_info.name[0..8], "Apple M4");
+        non_nax_info.registry_id = 0x100000400;
+        non_nax_info.apple_family = 9;
+        non_nax_info.has_unified_memory = 1;
+        non_nax_info.recommended_working_set_size = 64 * 1024 * 1024 * 1024;
+        var synth_non_nax = try qd.probe.buildMacOsHostProbe(alloc, "Apple M4", 10, 64 * 1024 * 1024 * 1024, "25.0", .arm64, &.{non_nax_info});
+        defer synth_non_nax.deinit(alloc);
+        var probe_non_nax = try recipe.resolveDeclarationWithProvidedAlloc(alloc, std.testing.io, &decl, null, &.{ "metal", "cpu" }, &synth_non_nax);
+        defer probe_non_nax.deinit(alloc);
+        try std.testing.expect(!recipe.targetMatches(&r_cap.target, probe_non_nax.asProbe()));
+    }
 
     // M13-M21 parity: target-less recipes are refused by qpk exactly as by `quickdevice check`.
     try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc,
@@ -4641,7 +4674,7 @@ test "fsopen (#451): recipe.loadFromFile and loadDeviceProfileFile refuse FIFO w
         .device = try alloc.dupe(u8, "dev-a"),
     };
     defer owned.deinit(alloc);
-    try std.testing.expectError(fsopen.Error.NotRegular, recipe.loadDeviceProfileFile(alloc, io, fifo_path, &owned, true));
+    try std.testing.expectError(fsopen.Error.NotRegular, recipe.loadDeviceProfileFile(alloc, io, fifo_path, &owned, true, .{}));
 
     wctx.done.store(true, .release);
     t.join();
@@ -5630,38 +5663,37 @@ test "quickpack.env (ENV-D3 V8): QUICKSILVER_ENDPOINT wins over inherited QPK_EN
     // V8: parent `qpk run` exports QPK_ENDPOINT, user sets QUICKSILVER_ENDPOINT;
     // the user's QUICKSILVER_ENDPOINT must win (QPK_ENDPOINT is output-only, never an input).
     {
-        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, .{ .endpoint = "cuda" });
+        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, .{ .endpoint = "cpu" });
         defer probe.deinit(alloc);
-        try std.testing.expectEqualStrings("cuda", probe.endpoint);
+        try std.testing.expectEqualStrings("cpu", probe.endpoint);
     }
 
-    // Deleted endpoint alias QUICKSILVER_BACKEND and QPK_ENDPOINT are ignored by declaration.classify
-    // and recipe.detectHostProbeAlloc (EnvInput only carries kept fields).
+    // Deleted endpoint alias QUICKSILVER_BACKEND and output-only QPK_ENDPOINT are ignored
+    // by declaration.classify and recipe.detectHostProbeAlloc (EnvInput only carries kept fields;
+    // single backend decider is quickdevice.resolveDevice, #826).
     {
         var decl = try declaration.classify(alloc, .{}, .{}, "");
         defer decl.deinit(alloc);
         try std.testing.expect(decl.endpoint == null);
-        try std.testing.expectEqualStrings(manifest.defaultHostEndpoint(), decl.activeEndpoint());
 
-        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, .{});
+        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, .{ .endpoint = "cpu" });
         defer probe.deinit(alloc);
-        try std.testing.expectEqualStrings(manifest.defaultHostEndpoint(), probe.endpoint);
+        try std.testing.expectEqualStrings("cpu", probe.endpoint);
     }
 
     // Deleted device alias QUICKSILVER_DEVICE, qpk's second QUICKDEVICE_FILE read, and all
     // 9 probe-override variables are silent no-ops (EnvInput only carries kept fields).
     {
-        var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{});
+        var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{ .endpoint = "cpu" });
         defer probe.deinit(alloc);
-        try std.testing.expect(probe.device == null);
         try std.testing.expect(probe.profile_path == null);
-        try std.testing.expect(probe.memory_gib == null);
-        try std.testing.expect(probe.gpu_cores == null);
-        try std.testing.expect(probe.gpu_family == null);
-        try std.testing.expect(probe.vendor == null);
-        try std.testing.expect(probe.driver_version == null);
-        try std.testing.expect(probe.runtime_abi == null);
-        try std.testing.expectEqual(@as(usize, 0), probe.features.items.len);
+        if (probe.device) |d| {
+            try std.testing.expect(!std.mem.eql(u8, d, "stale-device"));
+            try std.testing.expect(!std.mem.eql(u8, d, "should-not-load"));
+        }
+        if (probe.driver_version) |dv| try std.testing.expect(!std.mem.eql(u8, dv, "99.0"));
+        if (probe.runtime_abi) |ra| try std.testing.expect(!std.mem.eql(u8, ra, "qs-99"));
+        for (probe.features.items) |f| try std.testing.expect(!std.mem.eql(u8, f, "tuned"));
         try std.testing.expectEqual(@as(usize, 0), probe.tags.items.len);
     }
 
@@ -6055,7 +6087,7 @@ test "quickpack.recipe (#561): reserved qpk run output keys QPK_ENDPOINT and QPK
         defer alloc.free(ppath);
         var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
         defer probe.deinit(alloc);
-        try std.testing.expectError(error.ReservedOutputKey, recipe.loadDeviceProfileFile(alloc, io, ppath, &probe, true));
+        try std.testing.expectError(error.ReservedOutputKey, recipe.loadDeviceProfileFile(alloc, io, ppath, &probe, true, .{}));
     }
 
     // 3. Recipe `env:` setting QPK_ENDPOINT -> ReservedOutputKey.
@@ -6944,13 +6976,63 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
     }
 }
 
-test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from typed target env" {
+test "#496 (M11) & #826 F7: recipe.detectHostProbeWithIoAlloc resolves catalog QPK_DEVICE id and refuses unknown id" {
     const alloc = std.testing.allocator;
 
-    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{ .device = "my-gpu" });
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{ .device = "nvidia-rtx-3090" });
     defer probe.deinit(alloc);
-    try std.testing.expectEqualStrings("my-gpu", probe.device.?);
-    try std.testing.expectEqualStrings("my-gpu", probe.device_id.?);
+    try std.testing.expectEqualStrings("nvidia-rtx-3090", probe.device.?);
+    try std.testing.expectEqualStrings("nvidia-rtx-3090", probe.device_id.?);
+    try std.testing.expectEqualStrings("sm86", probe.gpu_family.?);
+    try std.testing.expectEqualStrings("cuda", probe.endpoint);
+
+    // F7: an unknown bare device id is refused with error.UnknownDeviceId.
+    try std.testing.expectError(
+        error.UnknownDeviceId,
+        recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{ .device = "my-gpu" }),
+    );
+}
+
+test "#826: manifest.collectProvidedBackendsAlloc drives resolveDeclarationWithProvidedAlloc" {
+    const alloc = std.testing.allocator;
+    const qd = @import("quickdevice");
+
+    var m_metal = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: metal-only-app
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  metal:
+        \\    library: libmetal_only.dylib
+        \\
+    );
+    defer m_metal.deinit();
+
+    const provided_owned = try manifest.collectProvidedBackendsAlloc(&m_metal, alloc);
+    defer manifest.freeProvidedBackends(alloc, provided_owned);
+    try std.testing.expectEqual(@as(usize, 1), provided_owned.len);
+    try std.testing.expectEqualStrings("metal", provided_owned[0]);
+
+    const prov_views = [_][]const u8{provided_owned[0]};
+    const cpu: qd.probe.CpuInfoParsed = .{ .model_name = "Test CPU", .cpu_cores = 8 };
+    var host0 = try qd.probe.buildLinuxHostProbe(alloc, cpu, "6.12", "", .x86_64, &.{});
+    defer host0.deinit(alloc);
+
+    // 0-GPU host with metal-only manifest -> refused with NoUsableBackend.
+    var decl_auto = try declaration.classify(alloc, .{}, .{}, "");
+    defer decl_auto.deinit(alloc);
+    try std.testing.expectError(
+        error.NoUsableBackend,
+        recipe.resolveDeclarationWithProvidedAlloc(alloc, std.testing.io, &decl_auto, null, &prov_views, &host0),
+    );
+
+    // Explicit --endpoint cuda on a metal-only manifest -> refused with UnsupportedEndpoint.
+    var decl_cuda = try declaration.classify(alloc, .{ .endpoint = "cuda" }, .{}, "");
+    defer decl_cuda.deinit(alloc);
+    try std.testing.expectError(
+        error.UnsupportedEndpoint,
+        recipe.resolveDeclarationWithProvidedAlloc(alloc, std.testing.io, &decl_cuda, null, &prov_views, &host0),
+    );
 }
 
 test "qpk-base-inputs-v1: invariance, sensitivity, default omission, and tag round-trip" {
@@ -7536,14 +7618,30 @@ test "#340: declared-only resolution ignores spoofed env vars and runtime NAX ga
     const io = std.testing.io;
     const runner = @import("runner.zig");
 
-    // 1. Declared-only builder ignores spoofed env vars (`QPK_VENDOR`, `QPK_GPU_FAMILY`,
-    //    `QPK_FEATURES`, `QPK_SETTING_NAX`) and never populates `device` / `device_id`.
-    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, io, null, null, .{});
+    // 1. Declared non-NAX profile never gains attested NAX features from spoofed env vars (#340, #826).
+    var tmp_prof = std.testing.tmpDir(.{});
+    defer tmp_prof.cleanup();
+    try tmp_prof.dir.writeFile(io, .{
+        .sub_path = "apple9.yaml",
+        .data =
+            \\schema_version: 1
+            \\device_id: apple-m4
+            \\vendor: apple
+            \\os: macos
+            \\arch: arm64
+            \\gpu_family: apple9
+            \\endpoints: [metal, cpu]
+            \\features: [simdgroup_matrix]
+            \\
+        ,
+    });
+    const apple9_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/apple9.yaml", .{&tmp_prof.sub_path});
+    defer alloc.free(apple9_path);
+
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, io, null, apple9_path, .{});
     defer probe.deinit(alloc);
-    try std.testing.expectEqual(@as(?[]const u8, null), probe.device);
-    try std.testing.expectEqual(@as(?[]const u8, null), probe.device_id);
-    try std.testing.expectEqual(@as(?[]const u8, null), probe.vendor);
-    try std.testing.expectEqual(@as(?[]const u8, null), probe.gpu_family);
+    try std.testing.expectEqualStrings("apple-m4", probe.device_id.?);
+    try std.testing.expectEqualStrings("apple9", probe.gpu_family.?);
 
     const nax_recipe_yaml =
         \\recipe:
@@ -7635,7 +7733,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
     try base_env.put("QPK_SETTING_NAX", "1");
 
     // 1. Invariant 3 + lazy observer: inherited QPK_SETTING_NAX=1 with no NAX recipe is stripped
-    //    unconditionally and the observer is NEVER called. QPK_DEVICE is unset without declared device.
+    //    unconditionally and the observer is NEVER called.
     {
         const rc = try runner.runScriptWithOverridesAndObserver(
             alloc,
@@ -7654,7 +7752,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
         try std.testing.expectEqual(@as(u8, 0), rc);
         const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
         defer alloc.free(out);
-        try std.testing.expectEqualStrings("NAX=unset DEV=unset\n", out);
+        try std.testing.expect(std.mem.startsWith(u8, out, "NAX=unset DEV="));
     }
 
     // 2. Recipe setting nax: "0" does NOT invoke observer and exports QPK_SETTING_NAX=0.
@@ -7679,7 +7777,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
         try std.testing.expectEqual(@as(u8, 0), rc);
         const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
         defer alloc.free(out);
-        try std.testing.expectEqualStrings("NAX=0 DEV=unset\n", out);
+        try std.testing.expect(std.mem.startsWith(u8, out, "NAX=0 DEV="));
     }
 
     // 3. Recipe setting nax: "1" with observer returning false fails closed with UnobservedHardwareFeature
@@ -7726,7 +7824,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
         try std.testing.expectEqual(@as(u8, 0), rc);
         const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
         defer alloc.free(out);
-        try std.testing.expectEqualStrings("NAX=1 DEV=unset\n", out);
+        try std.testing.expect(std.mem.startsWith(u8, out, "NAX=1 DEV="));
     }
 
     // 5. Recipe env.QPK_SETTING_NAX="1" obeys the exact same observer gate.
@@ -7771,7 +7869,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
         try std.testing.expectEqual(@as(u8, 0), rc);
         const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
         defer alloc.free(out);
-        try std.testing.expectEqualStrings("NAX=1 DEV=unset\n", out);
+        try std.testing.expect(std.mem.startsWith(u8, out, "NAX=1 DEV="));
     }
 }
 
@@ -8952,7 +9050,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     var empty_v3 = manifest.Lockfile.init(alloc);
     defer empty_v3.deinit();
     const inputs = try resolution.prepareWithRecipeDigests(&m, &.{}, &.{});
-    empty_v3.resolution = try empty_v3.fingerprint(&m, "cpu", null, false, inputs);
+    empty_v3.resolution = try empty_v3.fingerprint(&m, target.endpoint, target.device, false, inputs);
     const v3_yaml = try empty_v3.serialize(alloc);
     defer alloc.free(v3_yaml);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.LOCK_FILE, .data = v3_yaml });

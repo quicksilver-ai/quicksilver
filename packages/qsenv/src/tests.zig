@@ -205,7 +205,7 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
         }
     };
     const qpk_v8 = try qsenv.Config.initForImageFromLookup(.qpk, QpkOnlyLookup{}, QpkOnlyLookup.get, null);
-    try std.testing.expectEqualStrings("cuda", qpk_v8.get(.endpoint).?);
+    try std.testing.expectEqual(@as(?qsenv.Endpoint, .cuda), qpk_v8.get(.endpoint));
 
     try std.testing.expectEqualStrings("128:64,max:256", cfg.get(.cuda_rms_threads));
 
@@ -249,4 +249,61 @@ test "qsenv.formatDocs renders every TABLE entry deterministically" {
         try std.testing.expect(std.mem.indexOf(u8, md, row.consumer) != null);
         try std.testing.expect(std.mem.indexOf(u8, md, row.doc) != null);
     }
+}
+
+test "qsenv.parseEndpoint accepts canonical endpoints and refuses malformed/unknown values" {
+    try std.testing.expectEqual(qsenv.Endpoint.metal, try qsenv.parseEndpoint("metal"));
+    try std.testing.expectEqual(qsenv.Endpoint.metal, try qsenv.parseEndpoint("METAL"));
+    try std.testing.expectEqual(qsenv.Endpoint.cuda, try qsenv.parseEndpoint("cuda"));
+    try std.testing.expectEqual(qsenv.Endpoint.hip, try qsenv.parseEndpoint("hip"));
+    try std.testing.expectEqual(qsenv.Endpoint.rdna4, try qsenv.parseEndpoint("rdna4"));
+    try std.testing.expectEqual(qsenv.Endpoint.rdna4, try qsenv.parseEndpoint("rdna4_hsa"));
+    try std.testing.expectEqual(qsenv.Endpoint.cpu, try qsenv.parseEndpoint("cpu"));
+    try std.testing.expectEqualStrings("rdna4", qsenv.Endpoint.rdna4.asString());
+
+    const bads = [_][]const u8{ "", " ", "rdna", "rdna3", "rocm", "vulkan", " metal", "metal ", "metal\n" };
+    for (bads) |raw| {
+        try std.testing.expectError(qsenv.Error.InvalidEnvValue, qsenv.parseEndpoint(raw));
+    }
+}
+
+test "qsenv.Config QUICKSILVER_ENDPOINT resolves unset/empty to null, parses valid, fails closed on bad" {
+    var diag: qsenv.ParseDiagnostic = .{};
+
+    const unset_cfg = try qsenv.Config.initFromLookup(
+        SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = null },
+        SingleVarLookup.lookup,
+        &diag,
+    );
+    try std.testing.expectEqual(@as(?qsenv.Endpoint, null), unset_cfg.get(.endpoint));
+
+    const empty_cfg = try qsenv.Config.initFromLookup(
+        SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = "" },
+        SingleVarLookup.lookup,
+        &diag,
+    );
+    try std.testing.expectEqual(@as(?qsenv.Endpoint, null), empty_cfg.get(.endpoint));
+
+    const rdna_cfg = try qsenv.Config.initFromLookup(
+        SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = "rdna4_hsa" },
+        SingleVarLookup.lookup,
+        &diag,
+    );
+    try std.testing.expectEqual(@as(?qsenv.Endpoint, .rdna4), rdna_cfg.get(.endpoint));
+
+    const ov = unset_cfg.withOverride(.endpoint, .cuda);
+    try std.testing.expectEqual(@as(?qsenv.Endpoint, .cuda), ov.get(.endpoint));
+
+    diag = .{};
+    try std.testing.expectError(
+        qsenv.Error.InvalidEnvValue,
+        qsenv.Config.initFromLookup(
+            SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = "rdna3" },
+            SingleVarLookup.lookup,
+            &diag,
+        ),
+    );
+    try std.testing.expectEqualStrings("QUICKSILVER_ENDPOINT", diag.var_name);
+    try std.testing.expectEqualStrings("rdna3", diag.raw_value);
+    try std.testing.expect(diag.expected.len > 0);
 }

@@ -517,7 +517,7 @@ grep -Fq 'rdna_only' none.log
 grep -Fq 'allowed endpoints: rdna4, hip' none.log
 grep -Fq -- '--endpoint' none.log
 test ! -e .quickpack/libs/rdna_only
-"$qpk" install --endpoint rdna4 --no-build
+"$qpk" install --endpoint rdna4 --device "$root/packages/quickdevice/src/fixtures/gfx1201.yaml" --no-build
 test -f .quickpack/libs/rdna_only/data
 
 # A project `licenses:` policy denies adaptation of an otherwise-permissive package.

@@ -508,6 +508,26 @@ pub fn iterate(allocator: Allocator, dir_fd: Fd) Error!Iterator {
     };
 }
 
+extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
+
+/// Resolves `path` to its canonical absolute path via POSIX `realpath(3)`.
+/// Caller owns the returned slice.
+pub fn canonicalPath(allocator: Allocator, path: []const u8) Error![]u8 {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const res = realpath(path_z.ptr, &buf) orelse {
+        return switch (std.posix.errno(-1)) {
+            .NOENT => Error.NotFound,
+            .NOTDIR => Error.NotDir,
+            .ACCES, .PERM => Error.AccessDenied,
+            else => Error.Io,
+        };
+    };
+    return allocator.dupe(u8, std.mem.span(res));
+}
+
 /// Reads the target string of a symlink `name` below `dir_fd`.
 pub fn readLinkAt(allocator: Allocator, dir_fd: Fd, name: []const u8) Error![]u8 {
     if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return Error.PathEscape;

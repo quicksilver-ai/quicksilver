@@ -118,7 +118,7 @@ make_pkg "$work/pkg-override" alpha
 
 cat >"$work/spark.yaml" <<'YAML'
 schema_version: 1
-device_id: spark-1
+device_id: nvidia-rtx-3090
 vendor: nvidia
 gpu_family: sm121
 endpoints: [cuda]
@@ -219,7 +219,7 @@ cat >"$work/rec-spark-id.yaml" <<'YAML'
 recipe:
   name: rec-spark-id
 target:
-  device_id: spark-1
+  device_id: nvidia-rtx-3090
 env:
   SPARK_ID_ACTIVE: "1"
 YAML
@@ -251,12 +251,12 @@ scripts:
   ci: 'qpk install --frozen'
   postci: 'printf "%s\n" "\${QUICKSILVER_ENDPOINT-unset}" > post.txt'
 YAML
-expect_ok "B01-lock" "$p" "$qpk" lock --endpoint cuda
-expect_ok "B01-run" "$p" "$qpk" run --endpoint cuda ci
-if [ "$(cat "$p/pre.txt" 2>/dev/null || true)" = "cuda" ] && [ "$(cat "$p/post.txt" 2>/dev/null || true)" = "cuda" ]; then
+expect_ok "B01-lock" "$p" "$qpk" lock --endpoint cpu
+expect_ok "B01-run" "$p" "$qpk" run --endpoint cpu ci
+if [ "$(cat "$p/pre.txt" 2>/dev/null || true)" = "cpu" ] && [ "$(cat "$p/post.txt" 2>/dev/null || true)" = "cpu" ]; then
     note_pass
 else
-    note_fail "B01-hooks" "expected QUICKSILVER_ENDPOINT=cuda in pre/post hooks, got pre='$(cat "$p/pre.txt" 2>/dev/null || true)' post='$(cat "$p/post.txt" 2>/dev/null || true)'"
+    note_fail "B01-hooks" "expected QUICKSILVER_ENDPOINT=cpu in pre/post hooks, got pre='$(cat "$p/pre.txt" 2>/dev/null || true)' post='$(cat "$p/post.txt" 2>/dev/null || true)'"
 fi
 
 # ── B02: stale inherited QUICKSILVER_ENDPOINT replaced by --endpoint ─────────
@@ -267,17 +267,17 @@ package:
   name: b02-app
   version: 0.1.0
 entrypoints:
-  cuda:
-    library: libcuda.so
+  cpu:
+    library: libcpu.so
   metal:
     library: libmetal.dylib
 scripts:
   ci: 'qpk resolve > resolved.txt'
 YAML
-if clean_run "$p" QUICKSILVER_ENDPOINT=metal "$qpk" run --endpoint cuda ci && grep -Fq "endpoint: cuda" "$p/resolved.txt" && grep -Fq "library: libcuda.so" "$p/resolved.txt"; then
+if clean_run "$p" QUICKSILVER_ENDPOINT=metal "$qpk" run --endpoint cpu ci && grep -Fq "endpoint: cpu" "$p/resolved.txt" && grep -Fq "library: libcpu.so" "$p/resolved.txt"; then
     note_pass
 else
-    note_fail "B02" "expected child to resolve cuda over stale QUICKSILVER_ENDPOINT=metal, got: $(cat "$p/resolved.txt" 2>/dev/null || true)"
+    note_fail "B02" "expected child to resolve cpu over stale QUICKSILVER_ENDPOINT=metal, got: $(cat "$p/resolved.txt" 2>/dev/null || true)"
 fi
 
 # ── B04: profile endpoint from --device spark.yaml survives into nested qpk ──
@@ -343,7 +343,7 @@ libs:
 YAML
 expect_ok "B07-lock" "$p/sub" "$qpk" lock
 expect_ok "B07-install" "$p/sub" "$qpk" install
-expect_fail "B07-nested-verify" "ResolutionDrift" "$p" "$qpk" run --endpoint cuda ci
+expect_fail "B07-nested-verify" "ResolutionDrift" "$p" "$qpk" run --device "$work/spark.yaml" --endpoint cuda ci
 
 # ── B10 & D2 outputs: --device apple10.yaml keeps profile fields in child ────
 p="$work/b10"
@@ -388,13 +388,13 @@ scripts:
 YAML
 expect_ok "B11-lock" "$p" QPK_DEVICE="$work/spark.yaml" "$qpk" lock
 if clean_run "$p" QPK_DEVICE="$work/spark.yaml" "$qpk" run ci \
-    && grep -Fq "DEV=unset ID=spark-1 FILE=$work/spark.yaml" "$p/env.txt"; then
+    && grep -Fq "DEV=unset ID=nvidia-rtx-3090 FILE=$work/spark.yaml" "$p/env.txt"; then
     note_pass
 else
     note_fail "B11" "QPK_DEVICE=<file> failed round trip: env='$(cat "$p/env.txt" 2>/dev/null || true)'"
 fi
 
-# ── B12: --device spark-1 removes stale inherited QPK_DEVICE_FILE ────────────
+# ── B12: --device nvidia-rtx-3090 removes stale inherited QPK_DEVICE_FILE ────────────
 p="$work/b12"
 mkdir -p "$p"
 cat >"$p/quickpack.yaml" <<'YAML'
@@ -404,8 +404,8 @@ package:
 scripts:
   ci: 'printf "DEV=%s ID=%s FILE=%s\n" "${QPK_DEVICE-unset}" "${QPK_DEVICE_ID-unset}" "${QPK_DEVICE_FILE-unset}" > env.txt && qpk list > list.txt 2>&1'
 YAML
-if clean_run "$p" QPK_DEVICE_FILE="$work/m4.yaml" "$qpk" run --device spark-1 --recipe "$work/rec-m4.yaml" --recipe "$work/rec-spark-id.yaml" ci \
-    && grep -Fq "DEV=spark-1 ID=spark-1 FILE=unset" "$p/env.txt" \
+if clean_run "$p" QPK_DEVICE_FILE="$work/m4.yaml" "$qpk" run --device nvidia-rtx-3090 --recipe "$work/rec-m4.yaml" --recipe "$work/rec-spark-id.yaml" ci \
+    && grep -Fq "DEV=nvidia-rtx-3090 ID=nvidia-rtx-3090 FILE=unset" "$p/env.txt" \
     && grep -Fxq "Active recipes: rec-spark-id" "$p/list.txt" \
     && ! grep -Fq "applied recipe 'rec-m4'" "$p/list.txt"; then
     note_pass
@@ -558,7 +558,7 @@ YAML
 expect_ok "verify-lock" "$p" "$qpk" lock
 expect_ok "verify-install" "$p" "$qpk" install
 expect_fail "verify-env-recipe-drift" "ResolutionDrift" "$p" QPK_RECIPES=r.yaml "$qpk" verify
-expect_fail "verify-dual-device-refused" "" "$p" QPK_DEVICE=spark-1 QPK_DEVICE_FILE="$work/spark.yaml" "$qpk" verify
+expect_fail "verify-dual-device-refused" "" "$p" QPK_DEVICE=nvidia-rtx-3090 QPK_DEVICE_FILE="$work/spark.yaml" "$qpk" verify
 
 # ── B21, B22, B23, B29: recipe env reserved-key refusals + PATH allowed ──────
 p="$work/b21"
@@ -872,14 +872,16 @@ package:
 entrypoints:
   cuda:
     library: libcuda.so
+  metal:
+    library: libmetal.dylib
   cpu:
     library: libcpu.so
 scripts:
   override_ep: 'QUICKSILVER_ENDPOINT=cpu qpk resolve > resolved.txt'
-  override_dev_flag: 'qpk list --device spark-1 > list.txt 2>&1'
-  conflict_dev_env: 'QPK_DEVICE=spark-1 qpk list'
+  override_dev_flag: 'qpk list --device nvidia-rtx-3090 > list.txt 2>&1'
+  conflict_dev_env: 'QPK_DEVICE=nvidia-rtx-3090 qpk list'
 YAML
-if clean_run "$p" "$qpk" run --endpoint cuda override_ep && grep -Fq "endpoint: cpu" "$p/resolved.txt"; then
+if clean_run "$p" "$qpk" run --device "$work/pref-ep.yaml" --endpoint cuda override_ep && grep -Fq "endpoint: cpu" "$p/resolved.txt"; then
     note_pass
 else
     note_fail "D1-script-override-ep" "script override QUICKSILVER_ENDPOINT=cpu did not take effect: $(cat "$p/resolved.txt" 2>/dev/null || true)"
@@ -895,7 +897,7 @@ fi
 # D2: parent declared file, script sets QPK_DEVICE=<id> -> refused (both set in env)
 expect_fail "D2-script-dual-device" "" "$p" "$qpk" run --device "$work/m4.yaml" conflict_dev_env
 # D2: top-level dual device in env (id + file, and path + file) -> refused
-expect_fail "D2-env-id-and-file" "" "$p" QPK_DEVICE=spark-1 QPK_DEVICE_FILE="$work/spark.yaml" "$qpk" list
+expect_fail "D2-env-id-and-file" "" "$p" QPK_DEVICE=nvidia-rtx-3090 QPK_DEVICE_FILE="$work/spark.yaml" "$qpk" list
 expect_fail "D2-env-path-and-file" "" "$p" QPK_DEVICE="$work/m4.yaml" QPK_DEVICE_FILE="$work/spark.yaml" "$qpk" list
 
 echo "qpk-boundary tests: $pass_count passed, $fail_count failed"

@@ -9,7 +9,10 @@
 //!   - Direct AMD RDNA 4 (GFX12: `gfx1200`/`gfx1201`, `/dev/kfd` HSA-AQL + HSACO, Wave32 WMMA v2)
 
 const std = @import("std");
+const builtin = @import("builtin");
 pub const catalog = @import("backend_catalog");
+pub const quickdevice = @import("quickdevice");
+const qs_config = @import("../config.zig");
 const types = @import("../types.zig");
 const Error = types.Error;
 const MathMode = types.MathMode;
@@ -333,24 +336,255 @@ pub fn getVTableChecked(kind: BackendKind) Error!*const VTable {
     return registry.resolveVTable(kind);
 }
 
-/// Default native backend kind for the current compilation target.
-pub fn defaultBackendKind() BackendKind {
-    const builtin = @import("builtin");
-    return if (comptime builtin.os.tag == .macos) .metal else .cuda;
+const LastResolveDiag = struct {
+    resolved_kind: ?BackendKind = null,
+    msg_buf: [512]u8 = @splat(0),
+    msg_len: usize = 0,
+
+    fn setMessage(self: *LastResolveDiag, text: []const u8) void {
+        self.resolved_kind = null;
+        const n = @min(text.len, self.msg_buf.len);
+        @memcpy(self.msg_buf[0..n], text[0..n]);
+        self.msg_len = n;
+    }
+
+    fn setKind(self: *LastResolveDiag, kind: BackendKind) void {
+        self.resolved_kind = kind;
+        self.msg_len = 0;
+    }
+};
+
+threadlocal var tl_last_resolve: LastResolveDiag = .{};
+
+/// Collects the backends this process can actually use (compiled-in backends plus any
+/// dynamically discovered/failed-to-load plugins in `registry`), as validated catalog shorthands.
+/// Never returns an unvalidated name; runtime always passes this non-null slice to `resolveDevice`.
+fn collectProcessUsableBackends(buf: *[catalog.ENTRIES.len][]const u8) []const []const u8 {
+    _ = registry.discoverBackends();
+    var n: usize = 0;
+    for (catalog.ENTRIES) |entry| {
+        const k = BackendKind.fromCatalogKind(entry.kind);
+        const compiled_in = (builtin.os.tag == .macos and k == .metal) or
+            (builtin.os.tag == .linux and k == .cuda);
+        if (compiled_in or registry.isDynamicallyLoaded(k) or registry.hasLoadFailure(k)) {
+            buf[n] = entry.shorthand;
+            n += 1;
+        }
+    }
+    return buf[0..n];
 }
 
-/// Propagates a load failure for the default backend that would be selected
-/// instead of silently substituting the built-in implementation.
+const DefaultResolveCache = struct {
+    /// 0 = uninitialized, 1 = initialized (published with `.release`).
+    state: u8 = 0,
+    resolved_kind: ?BackendKind = null,
+    err: ?Error = null,
+    msg_buf: [512]u8 = @splat(0),
+    msg_len: usize = 0,
+
+    fn applyToThreadDiag(self: *const DefaultResolveCache) void {
+        if (self.msg_len > 0) {
+            tl_last_resolve.setMessage(self.msg_buf[0..self.msg_len]);
+        } else if (self.resolved_kind) |k| {
+            tl_last_resolve.setKind(k);
+        } else {
+            tl_last_resolve = .{};
+        }
+    }
+};
+
+var g_default_cache_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_default_cache: DefaultResolveCache = .{};
+
+const TestSyntheticOverride = struct {
+    active: bool = false,
+    host: ?*const quickdevice.HostProbe = null,
+    env_endpoint: ?[]const u8 = null,
+    provided: ?[]const []const u8 = null,
+    probe_count: usize = 0,
+};
+var g_test_override: TestSyntheticOverride = .{};
+
+fn resolveDefaultKindInternal(
+    synthetic_host: ?*const quickdevice.HostProbe,
+    env_endpoint_override: ?[]const u8,
+    use_env_override: bool,
+    provided_override: ?[]const []const u8,
+) Error!BackendKind {
+    const allocator = std.heap.c_allocator;
+
+    const env_ep: ?[]const u8 = if (use_env_override)
+        env_endpoint_override
+    else blk: {
+        const ep_opt = try qs_config.endpoint();
+        break :blk if (ep_opt) |ep| ep.asString() else null;
+    };
+
+    var usable_buf: [catalog.ENTRIES.len][]const u8 = undefined;
+    const provided: []const []const u8 = provided_override orelse collectProcessUsableBackends(&usable_buf);
+
+    if (comptime builtin.is_test) {
+        g_test_override.probe_count += 1;
+    }
+
+    var choice: quickdevice.BackendChoicePrompt = .{};
+    defer choice.deinit(allocator);
+
+    var res = quickdevice.resolveDevice(allocator, null, .{
+        .explicit_endpoint = null,
+        .env_endpoint = env_ep,
+        .declared_profile = null,
+        // Runtime MUST pass project_dir = null so it never reads saved choices (#826).
+        .project_dir = null,
+        .home_dir = null,
+        .provided = provided,
+        .warn_malformed_choice = false,
+        .probe_options = .{
+            .query_metal = (builtin.os.tag == .macos),
+            .load_overlays = false,
+        },
+        .synthetic_host = synthetic_host,
+    }, &choice) catch |err| switch (err) {
+        error.OutOfMemory => return Error.OutOfMemory,
+        error.InvalidEndpoint => {
+            tl_last_resolve.setMessage("invalid backend endpoint in QUICKSILVER_ENDPOINT");
+            return Error.InvalidEnvValue;
+        },
+        error.BackendChoiceNeeded, error.UnsupportedEndpoint, error.NoUsableBackend => {
+            if (choice.formatRefusal(allocator)) |msg| {
+                defer allocator.free(msg);
+                tl_last_resolve.setMessage(msg);
+            } else |_| {
+                tl_last_resolve.setMessage("backend resolution refused: specify QUICKSILVER_ENDPOINT=<backend>");
+            }
+            return Error.BackendUnavailable;
+        },
+        else => {
+            tl_last_resolve.setMessage("quickdevice backend resolution failed");
+            return Error.BackendUnavailable;
+        },
+    };
+    defer res.deinit(allocator);
+
+    const kind = BackendKind.fromEndpointName(res.backend) orelse {
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "backend resolution selected '{s}', which has no GPU VTable (set QUICKSILVER_ENDPOINT=<backend>)",
+            .{res.backend},
+        ) catch "backend resolution selected a non-GPU backend";
+        tl_last_resolve.setMessage(msg);
+        return Error.BackendUnavailable;
+    };
+    tl_last_resolve.setKind(kind);
+    return kind;
+}
+
+/// Select the default native backend for this host via the single `quickdevice.resolveDevice`
+/// decider (reading `QUICKSILVER_ENDPOINT` through `qsenv` and passing process-usable backends).
+/// Resolves and probes AT MOST ONCE per process and caches the chosen `BackendKind` or refusal
+/// diagnostic so hot-path callers (`invokeTensors`, `lastError`, etc.) never re-probe (#826).
+/// Fails loudly with the recorded load error if the resolved backend plugin failed to load, or
+/// with `Error.BackendUnavailable` (and a formatted refusal in `lastDefaultError()`) if backend
+/// resolution requires an explicit override.
 pub fn defaultVTableChecked() Error!*const VTable {
-    const builtin = @import("builtin");
-    if (comptime builtin.os.tag == .macos) {
-        return getVTableChecked(.metal);
+    if (@atomicLoad(u8, &g_default_cache.state, .acquire) == 0) {
+        _ = std.c.pthread_mutex_lock(&g_default_cache_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_default_cache_mu);
+        if (@atomicLoad(u8, &g_default_cache.state, .monotonic) == 0) {
+            const synth_host = if (comptime builtin.is_test) (if (g_test_override.active) g_test_override.host else null) else null;
+            const use_env_ov = if (comptime builtin.is_test) g_test_override.active else false;
+            const env_ov = if (comptime builtin.is_test) (if (g_test_override.active) g_test_override.env_endpoint else null) else null;
+            const prov_ov = if (comptime builtin.is_test) (if (g_test_override.active) g_test_override.provided else null) else null;
+
+            tl_last_resolve = .{};
+            if (resolveDefaultKindInternal(synth_host, env_ov, use_env_ov, prov_ov)) |kind| {
+                g_default_cache.resolved_kind = kind;
+                g_default_cache.err = null;
+                g_default_cache.msg_len = 0;
+            } else |err| {
+                g_default_cache.resolved_kind = null;
+                g_default_cache.err = err;
+                const n = @min(tl_last_resolve.msg_len, g_default_cache.msg_buf.len);
+                @memcpy(g_default_cache.msg_buf[0..n], tl_last_resolve.msg_buf[0..n]);
+                g_default_cache.msg_len = n;
+            }
+            @atomicStore(u8, &g_default_cache.state, 1, .release);
+        }
     }
-    inline for (.{ .cuda, .rdna4_hsa, .hip }) |kind| {
-        if (try registry.lookupRegistered(kind)) |vt| return vt;
-        if (registry.loadFailureError(kind)) |err| return err;
+
+    g_default_cache.applyToThreadDiag();
+    if (g_default_cache.err) |err| return err;
+    return getVTableChecked(g_default_cache.resolved_kind.?);
+}
+
+/// Diagnostic for the most recent `defaultVTableChecked()` failure:
+/// returns the resolver's refusal message if resolution refused, or the discovery/load
+/// diagnostic for the exact `BackendKind` resolved by `quickdevice` (never a hardcoded kind).
+pub fn lastDefaultError() []const u8 {
+    if (tl_last_resolve.msg_len > 0) {
+        return tl_last_resolve.msg_buf[0..tl_last_resolve.msg_len];
     }
-    return &cuda.vtable;
+    if (tl_last_resolve.resolved_kind) |kind| {
+        return registry.lastDiscoveryErrorFor(kind);
+    }
+    return registry.lastDiscoveryError();
+}
+
+/// Test seam: resolves a VTable against a synthetic multi-device `HostProbe` without
+/// touching host hardware, reading saved choices, or populating the process cache.
+pub fn resolveVTableWithProbeForTest(
+    synthetic_host: *const quickdevice.HostProbe,
+    env_endpoint: ?[]const u8,
+    provided_override: ?[]const []const u8,
+) Error!*const VTable {
+    const kind = try resolveDefaultKindInternal(synthetic_host, env_endpoint, true, provided_override);
+    return getVTableChecked(kind);
+}
+
+/// Test seam: resets the once-per-process default-backend cache and synthetic override.
+pub fn resetDefaultCacheForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetDefaultCacheForTest is test-only");
+    _ = std.c.pthread_mutex_lock(&g_default_cache_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_default_cache_mu);
+    g_default_cache = .{};
+    g_test_override = .{};
+    tl_last_resolve = .{};
+}
+
+/// Test seam: installs a synthetic host override for `defaultVTableChecked()` and resets
+/// the process cache + probe counter so tests can verify once-per-process caching.
+pub fn setTestSyntheticProbeForTest(
+    synthetic_host: *const quickdevice.HostProbe,
+    env_endpoint: ?[]const u8,
+    provided_override: ?[]const []const u8,
+) void {
+    if (comptime !builtin.is_test) @compileError("setTestSyntheticProbeForTest is test-only");
+    _ = std.c.pthread_mutex_lock(&g_default_cache_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_default_cache_mu);
+    g_default_cache = .{};
+    g_test_override = .{
+        .active = true,
+        .host = synthetic_host,
+        .env_endpoint = env_endpoint,
+        .provided = provided_override,
+        .probe_count = 0,
+    };
+    tl_last_resolve = .{};
+}
+
+/// Test seam: returns how many times `resolveDefaultKindInternal` ran since the last reset.
+pub fn defaultProbeCountForTest() usize {
+    if (comptime !builtin.is_test) @compileError("defaultProbeCountForTest is test-only");
+    _ = std.c.pthread_mutex_lock(&g_default_cache_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_default_cache_mu);
+    return g_test_override.probe_count;
+}
+
+/// Test seam: returns the exact `BackendKind` resolved by the most recent `defaultVTableChecked`
+/// or `resolveVTableWithProbeForTest` call on this thread (`null` if resolution itself refused).
+pub fn lastResolvedKindForTest() ?BackendKind {
+    return tl_last_resolve.resolved_kind;
 }
 
 /// Headless fail-closed `VTable` template for custom-vtable callers and downstream plugin tests.

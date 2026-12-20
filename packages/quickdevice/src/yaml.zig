@@ -676,9 +676,32 @@ pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *
 
     if (declared.features_set) {
         try merged.replaceFeatures(allocator, &.{});
-        for (declared.features) |f| try merged.addFeature(allocator, f);
+        for (declared.features) |f| {
+            if (prof.isAttestedFeature(f)) {
+                if (probed.featureOrigin(f)) |orig| {
+                    if (orig.isProbed()) {
+                        try merged.addFeatureWithOrigin(allocator, f, orig);
+                        continue;
+                    }
+                }
+                // F8 (#826): overlay- or declared-claimed attested features stay in the record
+                // with their non-probed origin and NEVER satisfy an attested target; mismatch
+                // diagnostics report `<feature> (<origin>)` and `qsr recipe show` displays them.
+            }
+            try merged.addFeatureWithOrigin(allocator, f, source);
+        }
     }
-    for (declared.add_features) |f| try merged.addFeature(allocator, f);
+    for (declared.add_features) |f| {
+        if (prof.isAttestedFeature(f)) {
+            if (probed.featureOrigin(f)) |orig| {
+                if (orig.isProbed()) {
+                    try merged.addFeatureWithOrigin(allocator, f, orig);
+                    continue;
+                }
+            }
+        }
+        try merged.addFeatureWithOrigin(allocator, f, source);
+    }
     for (declared.remove_features) |f| try merged.removeFeature(allocator, f);
 
     if (declared.tags_set) {

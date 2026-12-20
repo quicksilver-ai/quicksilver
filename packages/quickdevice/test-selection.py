@@ -2,10 +2,28 @@ import itertools, json, os, subprocess, tempfile
 cli = os.path.abspath('./zig-out/bin/quickdevice')
 recipes = ['recipes/apple-metal.yaml', 'recipes/apple-nax.yaml',
            '../../recipes/rdna4-gfx1201.yaml', '../../recipes/m5-ultra-512.yaml']
+
+live_prof = json.loads(subprocess.check_output([cli, 'probe', '--no-overlay', '--json']))
+live_prov = live_prof.get('provenance', {})
+live_feats = live_prof.get('features', [])
+live_fprov = live_prov.get('features', [])
+def _has_obs(name):
+    for idx, feat in enumerate(live_feats):
+        if feat.lower() == name.lower():
+            return idx < len(live_fprov) and live_fprov[idx] in ('metal', 'host')
+    return False
+live_has_nax = (
+    live_prov.get('gpu_family') == 'metal'
+    and str(live_prof.get('gpu_family', '')).lower() == 'apple10'
+    and _has_obs('metal4')
+    and _has_obs('nax_int8')
+    and _has_obs('nax_bf16')
+)
+
 expected_chain = {
-    'apple10': ['recipes/apple-metal.yaml', 'recipes/apple-nax.yaml'],
+    'apple10': ['recipes/apple-metal.yaml', 'recipes/apple-nax.yaml'] if live_has_nax else ['recipes/apple-metal.yaml'],
     'apple9': ['recipes/apple-metal.yaml'],
-    'apple-m5-ultra-512': ['recipes/apple-metal.yaml', 'recipes/apple-nax.yaml', '../../recipes/m5-ultra-512.yaml'],
+    'apple-m5-ultra-512': ['recipes/apple-metal.yaml', 'recipes/apple-nax.yaml', '../../recipes/m5-ultra-512.yaml'] if live_has_nax else ['recipes/apple-metal.yaml'],
     'gfx1201': ['../../recipes/rdna4-gfx1201.yaml'],
     'unknown': [],
 }
@@ -18,7 +36,8 @@ for fixture, expected in expected_chain.items():
     for order in itertools.permutations(recipes):
         result = subprocess.run([cli, 'check', *args, *[v for r in order for v in ('--recipe', r)]],
                                 stdout=subprocess.PIPE)
-        assert result.returncode == (2 if not expected else 0), result
+        # #826 Acceptance: `quickdevice check` exits 0 even on no-match (reports it on stderr).
+        assert result.returncode == 0, result
         # Byte-identical output for every input permutation.
         if fixture in ref_output:
             assert result.stdout == ref_output[fixture], (fixture, order, result.stdout, ref_output[fixture])
@@ -40,11 +59,19 @@ with tempfile.TemporaryDirectory() as work:
         f.write('target:\n  memory_gb: 32\n')
     result = subprocess.run([cli, 'check', '--file', 'src/fixtures/gfx1201.yaml', '--json',
                              '--recipe', path('floor.yaml')], stdout=subprocess.PIPE)
-    assert result.returncode == 2, result
+    assert result.returncode == 0, result
     decision = json.loads(result.stdout)
     assert decision['matched'] is False
     assert decision['mismatch_reason'] == 'memory_gb mismatch', decision
     assert decision['mismatch_detail'] == 'memory_gb', decision
+
+    # #826 Acceptance: with --no-metal, declared apple10.yaml never matches attested apple-nax.
+    nomtl = subprocess.run([cli, 'check', '--no-metal', '--file', 'src/fixtures/apple10.yaml', '--json',
+                            '--recipe', 'recipes/apple-metal.yaml', '--recipe', 'recipes/apple-nax.yaml'],
+                           stdout=subprocess.PIPE)
+    assert nomtl.returncode == 0, nomtl
+    nomtl_dec = json.loads(nomtl.stdout)
+    assert [d['recipe'] for d in nomtl_dec if d['matched']] == ['recipes/apple-metal.yaml'], nomtl_dec
 
     with open(path('glob.yaml'), 'w') as f:
         f.write('target:\n  gpu_family: "gfx120*"\n')
@@ -72,13 +99,13 @@ with tempfile.TemporaryDirectory() as work:
     result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
                              '--endpoint', 'cpu', '--recipe', path('metal-only.yaml')],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert result.returncode == 2, result
+    assert result.returncode == 0, result
     assert b'no recipe matches detected profile' in result.stderr, result.stderr
     assert b'endpoint=cpu' in result.stderr, result.stderr
     result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
                              '--endpoint', 'cpu', '--json', '--recipe', path('metal-only.yaml')],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert result.returncode == 2, result
+    assert result.returncode == 0, result
     decision = json.loads(result.stdout)
     assert decision['matched'] is False and decision['mismatch_reason'] == 'endpoint mismatch', decision
 

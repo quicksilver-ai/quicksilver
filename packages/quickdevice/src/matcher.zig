@@ -77,7 +77,3 @@ pub fn chain(allocator: Allocator, sealed: SealedSet, view: *const MatchProfile)
 pub fn chainWithEndpoint(allocator: Allocator, sealed: SealedSet, view: *const MatchProfile, explicit_endpoint: ?[]const u8) Allocator.Error![]usize {
     return devmatch.chainWithEndpoint(allocator, sealed, view, explicit_endpoint);
 }
-
-pub fn resolveDeviceEndpoint(explicit_endpoint: ?[]const u8, view: *const MatchProfile) []const u8 {
-    return devmatch.resolveDeviceEndpoint(explicit_endpoint, view);
-}

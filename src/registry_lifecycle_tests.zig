@@ -2710,3 +2710,135 @@ test "#859: loadBackendPlugin rejects vtable pointers below host page size (0x10
         try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "0x1000") != null);
     }
 }
+
+test "#826 S1 (REPEAT): runtime backend resolution diagnoses exact resolved kind and refuses multi-GPU without override" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+    const hal = qs.backend;
+    const qd = hal.quickdevice;
+
+    reg.clearDiscoveryFailuresForTest();
+    reg.registerCBridgeForTest(.rdna4_hsa, null);
+    reg.registerCBridgeForTest(.cuda, null);
+    defer {
+        reg.clearDiscoveryFailuresForTest();
+        reg.registerCBridgeForTest(.rdna4_hsa, null);
+        reg.registerCBridgeForTest(.cuda, null);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "s1_diag");
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+
+    // Build broken ABI-1 plugins for BOTH `rdna4` and `cuda`.
+    const bad_abi1_src =
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = 0;
+        \\    *out_abi = 1;
+        \\    return 0;
+        \\}
+    ;
+    const rdna_out = try std.fmt.allocPrint(allocator, "s1_diag/libquickrdna4{s}", .{dylibSuffix()});
+    defer allocator.free(rdna_out);
+    const rdna_path = try compileSharedCWithFilename(allocator, &tmp, root, "s1_rdna_bad.c", rdna_out, bad_abi1_src);
+    defer allocator.free(rdna_path);
+
+    const cuda_out = try std.fmt.allocPrint(allocator, "s1_diag/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(cuda_out);
+    const cuda_path = try compileSharedCWithFilename(allocator, &tmp, root, "s1_cuda_bad.c", cuda_out, bad_abi1_src);
+    defer allocator.free(cuda_path);
+
+    // Poison rdna4 FIRST, then poison cuda AFTER so `lastDiscoveryError()` (global most-recent)
+    // points to cuda while `lastDiscoveryErrorFor(.rdna4_hsa)` points to libquickrdna4.
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(rdna_path));
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(cuda_path));
+
+    const cpu: qd.probe.CpuInfoParsed = .{ .model_name = "Test Host", .cpu_cores = 16 };
+    const gfx12_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 0,
+        .pci_slot = "0000:03:00.0",
+        .pci_vendor = 0x1002,
+        .pci_device = 0x7550,
+        .vram_gb = 16,
+        .kfd = .{ .gfx_target_version = 120001, .simd_count = 128, .simd_per_cu = 2, .drm_render_minor = 128 },
+    };
+    const rtx_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 1,
+        .pci_slot = "0000:01:00.0",
+        .pci_vendor = 0x10de,
+        .pci_device = 0x2204,
+        .vram_gb = 24,
+    };
+
+    // 1. Single gfx12 card resolves `.rdna4_hsa`: MUST fail with PluginAbiMismatch and
+    //    `lastDefaultError()` MUST diagnose `libquickrdna4` (exact resolved kind, NOT cuda/metal!).
+    {
+        var host = try qd.probe.buildLinuxHostProbe(allocator, cpu, "6.12", "", .x86_64, &.{gfx12_card});
+        defer host.deinit(allocator);
+        try std.testing.expectError(
+            qs.Error.PluginAbiMismatch,
+            hal.resolveVTableWithProbeForTest(&host, null, &.{ "cuda", "rdna4", "hip" }),
+        );
+        try std.testing.expectEqual(@as(?hal.BackendKind, .rdna4_hsa), hal.lastResolvedKindForTest());
+        const diag = hal.lastDefaultError();
+        try std.testing.expect(std.mem.indexOf(u8, diag, "libquickrdna4") != null);
+    }
+
+    // 2. Two GPUs with no QUICKSILVER_ENDPOINT override -> BackendUnavailable + refusal listing both GPUs.
+    {
+        var host = try qd.probe.buildLinuxHostProbe(allocator, cpu, "6.12", "570", .x86_64, &.{ rtx_card, gfx12_card });
+        defer host.deinit(allocator);
+        try std.testing.expectError(
+            qs.Error.BackendUnavailable,
+            hal.resolveVTableWithProbeForTest(&host, null, &.{ "cuda", "rdna4", "hip" }),
+        );
+        try std.testing.expectEqual(@as(?hal.BackendKind, null), hal.lastResolvedKindForTest());
+        const diag = hal.lastDefaultError();
+        try std.testing.expect(std.mem.indexOf(u8, diag, "0000:01:00.0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "0000:03:00.0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "QUICKSILVER_ENDPOINT") != null);
+
+        // Explicit QUICKSILVER_ENDPOINT=rdna4 on the 2-GPU host selects .rdna4_hsa and diagnoses it.
+        try std.testing.expectError(
+            qs.Error.PluginAbiMismatch,
+            hal.resolveVTableWithProbeForTest(&host, "rdna4", &.{ "cuda", "rdna4", "hip" }),
+        );
+        try std.testing.expectEqual(@as(?hal.BackendKind, .rdna4_hsa), hal.lastResolvedKindForTest());
+        try std.testing.expect(std.mem.indexOf(u8, hal.lastDefaultError(), "libquickrdna4") != null);
+    }
+
+    // 3. Step-1 refusal: single gfx12 card with QUICKSILVER_ENDPOINT=metal -> BackendUnavailable.
+    {
+        var host = try qd.probe.buildLinuxHostProbe(allocator, cpu, "6.12", "", .x86_64, &.{gfx12_card});
+        defer host.deinit(allocator);
+        try std.testing.expectError(
+            qs.Error.BackendUnavailable,
+            hal.resolveVTableWithProbeForTest(&host, "metal", &.{ "metal", "rdna4", "hip" }),
+        );
+        try std.testing.expectEqual(@as(?hal.BackendKind, null), hal.lastResolvedKindForTest());
+        try std.testing.expect(std.mem.indexOf(u8, hal.lastDefaultError(), "rdna4") != null);
+    }
+
+    // 4. Once-per-process cache (#826): repeated defaultVTableChecked() calls must NOT re-probe.
+    {
+        var host = try qd.probe.buildLinuxHostProbe(allocator, cpu, "6.12", "", .x86_64, &.{gfx12_card});
+        defer host.deinit(allocator);
+        defer hal.resetDefaultCacheForTest();
+
+        hal.setTestSyntheticProbeForTest(&host, null, &.{ "cuda", "rdna4", "hip" });
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, hal.defaultVTableChecked());
+        try std.testing.expectEqual(@as(usize, 1), hal.defaultProbeCountForTest());
+        try std.testing.expectEqual(@as(?hal.BackendKind, .rdna4_hsa), hal.lastResolvedKindForTest());
+        try std.testing.expect(std.mem.indexOf(u8, hal.lastDefaultError(), "libquickrdna4") != null);
+
+        // Second call returns cached BackendKind + diagnostic with zero additional probes.
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, hal.defaultVTableChecked());
+        try std.testing.expectEqual(@as(usize, 1), hal.defaultProbeCountForTest());
+        try std.testing.expectEqual(@as(?hal.BackendKind, .rdna4_hsa), hal.lastResolvedKindForTest());
+        try std.testing.expect(std.mem.indexOf(u8, hal.lastDefaultError(), "libquickrdna4") != null);
+    }
+}

@@ -164,7 +164,85 @@ pub fn isSafeName(s: []const u8) bool {
 /// Validates safe lowercase endpoint identifiers (`default`, `metal`, `rdna4`, `rdna4-gfx1201`, `cuda`, `hip`, `cpu`):
 /// non-empty, `<= 64` chars, lowercase ASCII `[a-z0-9_-]`, not starting with `-`.
 /// Re-exported from `quickdevice` (`profile.zig`), the single validator owner (#620).
-pub const isSafeEndpointName = devmatch.isSafeEndpointName;
+pub fn isSafeEndpointName(s: []const u8) bool {
+    return devmatch.isSafeEndpointName(s);
+}
+
+fn appendCanonicalBackendUnique(
+    allocator: Allocator,
+    out: *std.ArrayListUnmanaged([]u8),
+    raw: []const u8,
+) Allocator.Error!void {
+    const canon = devmatch.canonicalBackendName(raw) orelse blk: {
+        // Support hyphenated endpoint keys such as `rdna4-gfx1201` -> `rdna4`.
+        if (std.mem.indexOfScalar(u8, raw, '-')) |dash| {
+            break :blk devmatch.canonicalBackendName(raw[0..dash]);
+        }
+        break :blk null;
+    } orelse return;
+    for (out.items) |existing| {
+        if (std.mem.eql(u8, existing, canon)) return;
+    }
+    try out.append(allocator, try allocator.dupe(u8, canon));
+}
+
+/// Collects the canonical backend names provided by a project manifest (`quickpack.yaml`)
+/// from its top-level `entrypoints:` and `backends:` dependency declarations (`backend_catalog.ENTRIES`).
+/// Optional endpoint filters on `libs:`/`kernels:`/`weights:` dependencies are excluded because a project
+/// can still run scripts or other endpoints when an optional dependency is skipped.
+/// Returns an empty slice when the manifest declares no backend-specific entrypoints or backend deps (#826).
+pub fn collectProvidedBackendsAlloc(m: *const Manifest, allocator: Allocator) Allocator.Error![][]u8 {
+    var out: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (out.items) |s| allocator.free(s);
+        out.deinit(allocator);
+    }
+    var has_default = false;
+
+    var ep_it = m.entrypoints.iterator();
+    while (ep_it.next()) |kv| {
+        if (std.ascii.eqlIgnoreCase(kv.key_ptr.*, "default")) {
+            has_default = true;
+        } else {
+            try appendCanonicalBackendUnique(allocator, &out, kv.key_ptr.*);
+        }
+    }
+
+    for (m.deps.items) |dep| {
+        if (dep.kind != .backend) continue;
+        for (dep.endpoints.items) |ep| {
+            try appendCanonicalBackendUnique(allocator, &out, ep);
+        }
+        var dep_ep_it = dep.entrypoints.iterator();
+        while (dep_ep_it.next()) |kv| {
+            if (std.ascii.eqlIgnoreCase(kv.key_ptr.*, "default")) {
+                has_default = true;
+            } else {
+                try appendCanonicalBackendUnique(allocator, &out, kv.key_ptr.*);
+            }
+        }
+        if (dep.endpoints.items.len == 0 and dep.entrypoints.count() == 0) {
+            for (backend_catalog.ENTRIES) |entry| {
+                if (std.ascii.eqlIgnoreCase(dep.name, entry.lib_name) or
+                    std.ascii.eqlIgnoreCase(dep.name, entry.shorthand))
+                {
+                    try appendCanonicalBackendUnique(allocator, &out, entry.shorthand);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (has_default and out.items.len > 0) {
+        try appendCanonicalBackendUnique(allocator, &out, "cpu");
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn freeProvidedBackends(allocator: Allocator, list: [][]u8) void {
+    for (list) |s| allocator.free(s);
+    allocator.free(list);
+}
 
 /// Validates safe C symbol identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
 /// Re-exported from `quickdevice` (`profile.zig`), the single validator owner (#620).
@@ -470,11 +548,6 @@ pub fn resolveDepEntrypoint(
 ) ?EntrypointSpec {
     return if (resolveDepEntrypointWithSource(dep_opt, pkg_opt, endpoint)) |r| r.spec else null;
 }
-
-pub fn defaultHostEndpoint() []const u8 {
-    return if (builtin.os.tag == .macos) "metal" else "cpu";
-}
-
 pub fn normalizeEndpointAlloc(allocator: Allocator, raw: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     const lower = try allocator.alloc(u8, trimmed.len);

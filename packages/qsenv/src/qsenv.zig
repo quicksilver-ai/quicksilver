@@ -55,6 +55,26 @@ pub const MathOrder = enum(u8) {
     }
 };
 
+/// Canonical backend endpoint enum for `QUICKSILVER_ENDPOINT`.
+/// Pinned at comptime in `src/backend/backend.zig` against `backend_catalog.ENTRIES` + `"cpu"`.
+pub const Endpoint = enum(u8) {
+    metal,
+    cuda,
+    hip,
+    rdna4,
+    cpu,
+
+    pub fn asString(self: Endpoint) []const u8 {
+        return switch (self) {
+            .metal => "metal",
+            .cuda => "cuda",
+            .hip => "hip",
+            .rdna4 => "rdna4",
+            .cpu => "cpu",
+        };
+    }
+};
+
 pub const VarKind = enum {
     /// Strict boolean toggle: unset or "" -> default, "0" -> false, "1" -> true.
     bool_01,
@@ -62,6 +82,10 @@ pub const VarKind = enum {
     uint,
     /// Exact lowercase enum value (`MathOrder`: `"fast_lossless"` | `"mlx"`).
     math_order,
+    /// Optional canonical backend endpoint: unset or "" -> null;
+    /// `"metal"`, `"cuda"`, `"hip"`, `"rdna4"`, `"rdna4_hsa"`, `"cpu"` (case-insensitive,
+    /// no padding) -> `Endpoint`; any other non-empty string -> `Error.InvalidEnvValue`.
+    optional_endpoint,
     /// Any non-empty string (paths, path lists, tokens, or formulas). Empty `""` -> default.
     path,
 };
@@ -101,6 +125,7 @@ pub const VarSpec = struct {
     min_uint: u64 = 0,
     max_uint: u64 = std.math.maxInt(u64),
     default_math_order: MathOrder = .fast_lossless,
+    default_endpoint: ?Endpoint = null,
     default_path: ?[]const u8 = null,
     grammar_hint: []const u8 = "",
     consumer: []const u8,
@@ -244,12 +269,12 @@ pub const TABLE = [_]VarSpec{
     .{
         .id = .endpoint,
         .name = "QUICKSILVER_ENDPOINT",
-        .kind = .path,
-        .images = .{ .qpk = true },
-        .default_path = null,
-        .grammar_hint = "endpoint name",
-        .consumer = "packages/quickpack/src/main.zig",
-        .doc = "Default backend endpoint (`metal`, `cuda`, `rdna4`, `hip`, `cpu`) for `qpk`.",
+        .kind = .optional_endpoint,
+        .images = .{ .libquicksilver = true, .quickdevice = true, .qpk = true },
+        .default_endpoint = null,
+        .grammar_hint = "`metal` \\| `cuda` \\| `hip` \\| `rdna4` \\| `cpu`",
+        .consumer = "src/backend/backend.zig, quickdevice CLI, qpk CLI (single backend decider, #826)",
+        .doc = "Override the active backend endpoint (`metal`, `cuda`, `hip`, `rdna4`, `cpu`). Unset or empty defers to quickdevice resolution.",
     },
     .{
         .id = .quickpack_home,
@@ -332,6 +357,7 @@ pub fn ValueType(comptime id: VarId) type {
         .bool_01 => bool,
         .uint => u64,
         .math_order => MathOrder,
+        .optional_endpoint => ?Endpoint,
         .path => if (row.default_path != null) []const u8 else ?[]const u8,
     };
 }
@@ -342,6 +368,7 @@ pub fn defaultValue(comptime id: VarId) ValueType(id) {
         .bool_01 => row.default_bool,
         .uint => row.default_uint,
         .math_order => row.default_math_order,
+        .optional_endpoint => row.default_endpoint,
         .path => if (row.default_path) |dp| dp else null,
     };
 }
@@ -374,10 +401,23 @@ pub fn parseMathOrder(raw: []const u8) Error!MathOrder {
     return Error.InvalidEnvValue;
 }
 
+/// Strict fail-closed parser for non-empty `.optional_endpoint` values.
+/// Accepts canonical backend names (`metal`, `cuda`, `hip`, `rdna4`, `rdna4_hsa`, `cpu`)
+/// case-insensitively with no whitespace padding; refuses all other values (`rdna`, `rdna3`, etc.).
+pub fn parseEndpoint(raw: []const u8) Error!Endpoint {
+    if (std.ascii.eqlIgnoreCase(raw, "metal")) return .metal;
+    if (std.ascii.eqlIgnoreCase(raw, "cuda")) return .cuda;
+    if (std.ascii.eqlIgnoreCase(raw, "hip")) return .hip;
+    if (std.ascii.eqlIgnoreCase(raw, "rdna4") or std.ascii.eqlIgnoreCase(raw, "rdna4_hsa")) return .rdna4;
+    if (std.ascii.eqlIgnoreCase(raw, "cpu")) return .cpu;
+    return Error.InvalidEnvValue;
+}
+
 fn expectedSummary(comptime row: VarSpec) []const u8 {
     return switch (row.kind) {
         .bool_01 => "\"0\" or \"1\"",
         .math_order => "\"fast_lossless\" or \"mlx\"",
+        .optional_endpoint => "metal, cuda, hip, rdna4, or cpu",
         .uint => "decimal integer within range",
         .path => "non-empty string",
     };
@@ -397,7 +437,7 @@ pub const Config = struct {
     qpk_device: ?[]const u8 = defaultValue(.qpk_device),
     qpk_device_file: ?[]const u8 = defaultValue(.qpk_device_file),
     qpk_recipes: ?[]const u8 = defaultValue(.qpk_recipes),
-    endpoint: ?[]const u8 = defaultValue(.endpoint),
+    endpoint: ?Endpoint = defaultValue(.endpoint),
     quickpack_home: ?[]const u8 = defaultValue(.quickpack_home),
     hf_token: ?[]const u8 = defaultValue(.hf_token),
     path: []const u8 = defaultValue(.path),
@@ -482,6 +522,10 @@ pub const Config = struct {
                 return err;
             },
             .math_order => parseMathOrder(raw) catch |err| {
+                if (diag) |d| d.* = .{ .var_name = row.name, .raw_value = raw, .expected = expectedSummary(row) };
+                return err;
+            },
+            .optional_endpoint => parseEndpoint(raw) catch |err| {
                 if (diag) |d| d.* = .{ .var_name = row.name, .raw_value = raw, .expected = expectedSummary(row) };
                 return err;
             },
@@ -600,6 +644,7 @@ pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
             .bool_01 => "`0` \\| `1`",
             .uint => "decimal integer",
             .math_order => "`fast_lossless` \\| `mlx`",
+            .optional_endpoint => "`metal` \\| `cuda` \\| `hip` \\| `rdna4` \\| `cpu`",
             .path => "non-empty string",
         };
         switch (row.kind) {
@@ -624,6 +669,21 @@ pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
                     "| `{s}` | {s} | {s} | `{s}` | `{s}` | {s} |\n",
                     .{ row.name, imgs, grammar_str, row.default_math_order.name(), row.consumer, row.doc },
                 );
+            },
+            .optional_endpoint => {
+                if (row.default_endpoint) |ep| {
+                    try out.print(
+                        allocator,
+                        "| `{s}` | {s} | {s} | `{s}` | `{s}` | {s} |\n",
+                        .{ row.name, imgs, grammar_str, ep.asString(), row.consumer, row.doc },
+                    );
+                } else {
+                    try out.print(
+                        allocator,
+                        "| `{s}` | {s} | {s} | unset | `{s}` | {s} |\n",
+                        .{ row.name, imgs, grammar_str, row.consumer, row.doc },
+                    );
+                }
             },
             .path => {
                 if (row.default_path) |dp| {
@@ -709,6 +769,10 @@ pub fn Memo(comptime img: Image) type {
                 &self.err_buf,
                 "invalid environment variable {s}=\"{s}{s}\" (expected {s})",
                 .{ diag.var_name, shown, suffix, exp },
+            ) catch std.fmt.bufPrint(
+                &self.err_buf,
+                "invalid environment variable {s} (InvalidEnvValue)",
+                .{diag.var_name},
             ) catch "invalid environment variable (InvalidEnvValue)";
             self.err_len = msg.len;
             self.state = .err;

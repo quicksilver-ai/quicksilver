@@ -36,10 +36,11 @@ const CliEnv = struct {
 
     fn targetEnv(self: CliEnv) declaration.EnvInput {
         return .{
-            .endpoint = self.cfg.get(.endpoint),
+            .endpoint = if (self.cfg.get(.endpoint)) |ep| ep.asString() else null,
             .device = self.cfg.get(.qpk_device),
             .device_file = self.cfg.get(.qpk_device_file),
             .recipes = self.cfg.get(.qpk_recipes),
+            .home = self.cfg.get(.home),
         };
     }
 
@@ -163,8 +164,9 @@ fn applyClassifiedDeclaration(
     io: std.Io,
     decl: *const declaration.Declaration,
     m: *manifest.Manifest,
+    home_dir: ?[]const u8,
 ) !AppliedTarget {
-    var probe = try recipe.resolveDeclarationWithIoAlloc(allocator, io, decl);
+    var probe = try recipe.resolveDeclarationWithManifestAlloc(allocator, io, decl, m, home_dir);
     errdefer probe.deinit(allocator);
 
     var applied = recipe.AppliedRecipes.init(allocator);
@@ -249,7 +251,7 @@ fn collectAndApplyRecipes(
     }, target_env, cwd_path);
     errdefer decl.deinit(allocator);
 
-    const res = try applyClassifiedDeclaration(allocator, io, &decl, m);
+    const res = try applyClassifiedDeclaration(allocator, io, &decl, m, target_env.home);
     return .{
         .decl = decl,
         .probe = res.probe,
@@ -854,7 +856,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }, ctx.cli_env.targetEnv(), cwd_path);
     defer decl.deinit(allocator);
 
-    var probe = try recipe.resolveDeclarationWithIoAlloc(allocator, io, &decl);
+    var probe = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.homeEnv().home);
     defer probe.deinit(allocator);
     const active_endpoint = probe.endpoint;
 
@@ -880,7 +882,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             defer allocator.free(root_txt);
             var root_m = try manifest.Manifest.parseFromYaml(allocator, root_txt);
             defer root_m.deinit();
-            var rc = try applyClassifiedDeclaration(allocator, io, &decl, &root_m);
+            var rc = try applyClassifiedDeclaration(allocator, io, &decl, &root_m, ctx.cli_env.homeEnv().home);
             defer rc.deinit(allocator);
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
@@ -931,7 +933,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             break :blk_rm try readManifest(allocator, io);
         };
         defer m.deinit();
-        var rc = try applyClassifiedDeclaration(allocator, io, &decl, &m);
+        var rc = try applyClassifiedDeclaration(allocator, io, &decl, &m, ctx.cli_env.homeEnv().home);
         defer rc.deinit(allocator);
         if (m.resolveEntrypoint(rc.probe.endpoint)) |root_ep| {
             resolved_opt = try root_ep.clone(allocator);
@@ -1014,7 +1016,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const recipe_dirs: []const patchsrc.RecipeDirEntry = if (decl.hasAny()) blk_rc: {
         var m = try readManifest(allocator, io);
         defer m.deinit();
-        target_opt = try applyClassifiedDeclaration(allocator, io, &decl, &m);
+        target_opt = try applyClassifiedDeclaration(allocator, io, &decl, &m, ctx.cli_env.homeEnv().home);
         const rc = &target_opt.?;
         const dirs = rc.recipe_dirs.slice();
         _ = try resolution.checkFingerprintWithRecipeDigests(
