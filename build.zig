@@ -1828,7 +1828,17 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(qsyaml_oracle_step);
 
     const qpk_test_step = b.step("quickpack-test", "Run Quickpack headless tests");
+    const qpk_lookup_test_step = b.step("quickpack-lookup-test", "Run isolated quickpack_lookup read-only unit tests");
     if (qpk_dep_opt) |qpk_dep| {
+        const qpk_lookup_tests = b.addTest(.{
+            .name = "quickpack-lookup-test",
+            .root_module = qpk_dep.module("quickpack_lookup"),
+        });
+        const run_qpk_lookup = b.addRunArtifact(qpk_lookup_tests);
+        qpk_lookup_test_step.dependOn(&run_qpk_lookup.step);
+        qpk_test_step.dependOn(&run_qpk_lookup.step);
+        test_step.dependOn(&run_qpk_lookup.step);
+
         const qpk_tests = b.addTest(.{
             .name = "quickpack-test",
             .root_module = qpk_dep.module("quickpack_tests"),
@@ -1840,6 +1850,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_qpk.step);
         qpk_test_step.dependOn(&run_qpk.step);
     } else {
+        qpk_lookup_test_step.dependOn(&b.addFail("packages/quickpack is not in this tree").step);
         qpk_test_step.dependOn(&b.addFail("packages/quickpack is not in this tree").step);
     }
 

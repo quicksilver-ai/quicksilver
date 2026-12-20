@@ -142,6 +142,24 @@ pub fn build(b: *std.Build) void {
         .root_module = qpk_fault_mod,
     });
 
+    const qpk_lookup_mod = b.addModule("quickpack_lookup", .{
+        .root_source_file = b.path("src/lookup.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickdevice", .module = quickdevice_mod },
+            .{ .name = "backend_catalog", .module = backend_catalog_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qpk_build_opts", .module = build_opts_mod },
+        },
+    });
+    const qpk_lookup_tests = b.addTest(.{
+        .name = "quickpack-lookup-test",
+        .root_module = qpk_lookup_mod,
+    });
+
     const qpk_test_mod = b.addModule("quickpack_tests", .{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -186,10 +204,15 @@ pub fn build(b: *std.Build) void {
     const fault_cli_step = b.step("fault-cli", "Build the non-shipped fault-injection CLI for recovery tests");
     fault_cli_step.dependOn(&b.addInstallArtifact(qpk_fault_exe, .{}).step);
 
+    const run_qpk_lookup_tests = b.addRunArtifact(qpk_lookup_tests);
+    const lookup_test_step = b.step("lookup-test", "Run isolated quickpack_lookup read-only unit tests");
+    lookup_test_step.dependOn(&run_qpk_lookup_tests.step);
+
     const run_qpk_tests = b.addRunArtifact(qpk_tests);
     // quickpack-test reads repo manifests, recipes, and fixtures at run time without declaring
     // them as build inputs, so it must never return a cached pass after a data-only edit.
     run_qpk_tests.has_side_effects = true;
     const test_step = b.step("test", "Run Quickpack headless unit tests");
+    test_step.dependOn(&run_qpk_lookup_tests.step);
     test_step.dependOn(&run_qpk_tests.step);
 }
