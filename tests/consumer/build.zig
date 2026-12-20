@@ -57,4 +57,7 @@ pub fn build(b: *std.Build) void {
     });
     const test_step = b.step("test", "Run consumer precompiled metallib verification tests");
     test_step.dependOn(&b.addRunArtifact(consumer_tests).step);
+
+    const audit = qs_build.addGraphAuditStep(b, qs_dep, .{});
+    b.getInstallStep().dependOn(audit);
 }

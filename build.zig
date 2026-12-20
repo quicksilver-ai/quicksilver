@@ -12,6 +12,9 @@
 const std = @import("std");
 const quickdevice_build = @import("quickdevice");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
+pub const DepRootOverride = build_graph_audit.DepRootOverride;
+pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
+pub const addGraphAuditStep = build_graph_audit.addConsumerGraphAudit;
 const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
 const nax_int8_units = @import("packages/groups/nax_int8/units.zig");
 
@@ -1041,6 +1044,7 @@ fn addZigCheckHandles(
         .name = "zigcheck",
         .root_module = exe_mod,
     });
+    b.installArtifact(exe);
     const run_check = b.addRunArtifact(exe);
     run_check.addDirectoryArg(b.path("."));
     if (detected_skip_root_dir) |base| {
