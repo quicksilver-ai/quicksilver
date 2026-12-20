@@ -124,11 +124,17 @@ CustomKernelFunction metal_kernel(
         MLXC_FN(mlx_fast_metal_kernel_config_add_template_arg_int),
         MLXC_FN(mlx_fast_metal_kernel_config_add_template_arg_bool),
         MLXC_FN(mlx_fast_metal_kernel_config_add_template_arg_dtype));
+    // MLX 0.33.0 runs a metal_kernel call without a stream on the GPU's default stream, not
+    // on the default device's (mlx/backend/common/custom_kernel.cpp:20-31), so a call inside
+    // `with mx.stream(mx.cpu)` still runs. mlx-c takes a concrete stream: resolve it here.
+    StreamOrDevice resolved = std::holds_alternative<std::monostate>(s)
+        ? StreamOrDevice(default_stream(Device::gpu))
+        : s;
     bridge::OutVec res;
     MLXC_CALL(
         mlx_fast_metal_kernel_apply, res.out(),
         mlx_fast_metal_kernel{kernel.get()}, bridge::VA(inputs).get(), cfg,
-        bridge::S(s));
+        bridge::S(resolved));
     return res.take();
   };
 }
