@@ -6,6 +6,7 @@
 //! and compiler macros cannot drift apart.
 
 const std = @import("std");
+const kg_elem = @import("quickgroup_elem");
 const kg_llm = @import("quickgroup_llm");
 const kg_ops = @import("quickgroup_ops");
 const kg_formats_msl = @import("quickgroup_formats_msl");
@@ -137,6 +138,7 @@ pub const UnitId = enum {
     qs_mlx_nax_qmm,
     qs_mlx_nax_sdpa,
     qs_mlx_nax_gemm_thin,
+    kg_elem_unary_binary,
     kg_ops_copy,
     kg_ops_layout,
     kg_ops_norm_reduce,
@@ -167,8 +169,9 @@ fn kgLlmMathMode(m: kg_llm.UnitMathMode) MathMode {
 }
 
 /// Single authoritative table of all static Metal compilation units.
-/// Slice 2 adds `.fast` precompilation for all 5 dual-mode units (20 entries total across 15 units)
-/// and routes all production call sites through this table.
+/// Slice 2 adds `.fast` precompilation for all 5 dual-mode units (21 entries total across 16 units,
+/// including `quickgroup_elem`'s `qs_elem_unary_binary.qk.hpp`) and routes all production call sites
+/// through this table.
 pub const units = [_]Unit{
     .{
         .id = .qs_elem_ops,
@@ -204,6 +207,13 @@ pub const units = [_]Unit{
         .source = @embedFile("metal/qs_mlx_nax_gemm_thin.metal"),
         .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_elem_unary_binary,
+        .name = "qs_elem_unary_binary.qk.hpp",
+        .source = kg_elem.UNARY_BINARY_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
     },
     .{
         .id = .kg_ops_copy,

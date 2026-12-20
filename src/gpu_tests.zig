@@ -9927,6 +9927,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
 test "gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)" {
     const allocator = std.testing.allocator;
     const kg_common = @import("quickgroup_common");
+    const kg_elem = @import("quickgroup_elem");
     const kg_formats = @import("quickgroup_formats");
     const kg_ops = @import("quickgroup_ops");
     const precompiled_metallibs = @import("precompiled_metallibs");
@@ -9947,8 +9948,9 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     const misses_before = mc.qs_library_precompiled_miss_count();
     var checks_run: usize = 0;
 
-    // 1. quickgroup-ops units (6 units; kg_ops_matmul dual-mode precise+fast) + remaining Metal 3.2 legacy units.
+    // 1. quickgroup-elem + quickgroup-ops units (kg_ops_matmul dual-mode precise+fast) + remaining Metal 3.2 legacy units.
     const ops_checks = [_]struct { src: []const u8, fn_z: [:0]const u8, mode: qs.types.MathMode }{
+        .{ .src = kg_elem.UNARY_BINARY_MSL, .fn_z = "qs_unary_bf16", .mode = .precise },
         .{ .src = kg_ops.COPY_MSL, .fn_z = "qs_embed_take_bf16", .mode = .precise },
         .{ .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16", .mode = .precise },
         .{ .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16", .mode = .precise },

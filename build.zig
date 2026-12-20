@@ -51,6 +51,7 @@ fn createMetalUnitsModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    kg_elem_mod: *std.Build.Module,
     kg_llm_mod: *std.Build.Module,
     kg_ops_mod: *std.Build.Module,
     kg_common_smoke_msl: *std.Build.Module,
@@ -62,6 +63,7 @@ fn createMetalUnitsModule(
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = kg_common_smoke_msl },
@@ -93,6 +95,11 @@ fn createQsAotExe(b: *std.Build) *std.Build.Step.Compile {
         .optimize = .ReleaseFast,
         .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
     });
+    const kg_elem_host = b.createModule(.{
+        .root_source_file = b.path("packages/groups/elem/root.zig"),
+        .target = host,
+        .optimize = .ReleaseFast,
+    });
     const kg_llm_host = b.createModule(.{
         .root_source_file = b.path("packages/groups/llm/root.zig"),
         .target = host,
@@ -104,7 +111,7 @@ fn createQsAotExe(b: *std.Build) *std.Build.Step.Compile {
         .target = host,
         .optimize = .ReleaseFast,
     });
-    const metal_units_host = createMetalUnitsModule(b, host, .ReleaseFast, kg_llm_host, kg_ops_host, kg_smoke_host, kg_formats_host, false);
+    const metal_units_host = createMetalUnitsModule(b, host, .ReleaseFast, kg_elem_host, kg_llm_host, kg_ops_host, kg_smoke_host, kg_formats_host, false);
     const aot_mod = b.createModule(.{
         .root_source_file = b.path("scripts/qs_aot.zig"),
         .target = host,
@@ -228,6 +235,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         b,
         opts.target,
         opts.optimize,
+        kg_elem_mod,
         kg_llm_mod,
         kg_ops_mod,
         kg_common_smoke_msl_mod,
@@ -1983,6 +1991,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },

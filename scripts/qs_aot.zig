@@ -24,7 +24,7 @@ const builtin = @import("builtin");
 const metal_units = @import("metal_units");
 
 const IDENTITY_FORMAT = "qs-aot-identity-v1";
-const PROBE_FORMAT = "qs-aot-probe-v1";
+const PROBE_FORMAT = "qs-aot-probe-v2";
 
 const MathFlagKind = enum {
     fmetal_math_mode,
@@ -71,6 +71,7 @@ const ProbeRecord = struct {
     metal32_needs_min_os: bool,
     has_metal4: bool,
     metal4_needs_min_os: bool,
+    probe_metal32_minos: []const u8,
     probe_metal32_base: []const u8,
     probe_math_fmetal: []const u8,
     probe_math_fmath: []const u8,
@@ -78,6 +79,7 @@ const ProbeRecord = struct {
     probe_metal4_minos: []const u8,
 
     fn deinit(self: ProbeRecord, allocator: std.mem.Allocator) void {
+        allocator.free(self.probe_metal32_minos);
         allocator.free(self.probe_metal32_base);
         allocator.free(self.probe_math_fmetal);
         allocator.free(self.probe_math_fmath);
@@ -1242,6 +1244,7 @@ fn serializeProbeRecord(allocator: std.mem.Allocator, pr: ProbeRecord) ![]u8 {
             "metal32_needs_min_os={d}\n" ++
             "has_metal4={d}\n" ++
             "metal4_needs_min_os={d}\n" ++
+            "probe_metal32_minos={s}\n" ++
             "probe_metal32_base={s}\n" ++
             "probe_math_fmetal={s}\n" ++
             "probe_math_fmath={s}\n" ++
@@ -1252,6 +1255,7 @@ fn serializeProbeRecord(allocator: std.mem.Allocator, pr: ProbeRecord) ![]u8 {
             @intFromBool(pr.metal32_needs_min_os),
             @intFromBool(pr.has_metal4),
             @intFromBool(pr.metal4_needs_min_os),
+            pr.probe_metal32_minos,
             pr.probe_metal32_base,
             pr.probe_math_fmetal,
             pr.probe_math_fmath,
@@ -1267,6 +1271,7 @@ fn parseProbeRecord(allocator: std.mem.Allocator, content: []const u8) !ProbeRec
     var metal32_needs_min_os: ?bool = null;
     var has_metal4: ?bool = null;
     var metal4_needs_min_os: ?bool = null;
+    var probe_metal32_minos: ?[]const u8 = null;
     var probe_metal32_base: ?[]const u8 = null;
     var probe_math_fmetal: ?[]const u8 = null;
     var probe_math_fmath: ?[]const u8 = null;
@@ -1292,6 +1297,8 @@ fn parseProbeRecord(allocator: std.mem.Allocator, content: []const u8) !ProbeRec
             has_metal4 = try parseBool01(val);
         } else if (std.mem.eql(u8, key, "metal4_needs_min_os")) {
             metal4_needs_min_os = try parseBool01(val);
+        } else if (std.mem.eql(u8, key, "probe_metal32_minos")) {
+            probe_metal32_minos = val;
         } else if (std.mem.eql(u8, key, "probe_metal32_base")) {
             probe_metal32_base = val;
         } else if (std.mem.eql(u8, key, "probe_math_fmetal")) {
@@ -1308,8 +1315,10 @@ fn parseProbeRecord(allocator: std.mem.Allocator, content: []const u8) !ProbeRec
     }
 
     if (!format_ok) return error.InvalidProbeRecord;
-    const p32 = try allocator.dupe(u8, probe_metal32_base orelse return error.InvalidProbeRecord);
-    errdefer allocator.free(p32);
+    const p32m = try allocator.dupe(u8, probe_metal32_minos orelse return error.InvalidProbeRecord);
+    errdefer allocator.free(p32m);
+    const p32b = try allocator.dupe(u8, probe_metal32_base orelse return error.InvalidProbeRecord);
+    errdefer allocator.free(p32b);
     const pfm = try allocator.dupe(u8, probe_math_fmetal orelse return error.InvalidProbeRecord);
     errdefer allocator.free(pfm);
     const pfa = try allocator.dupe(u8, probe_math_fmath orelse return error.InvalidProbeRecord);
@@ -1323,7 +1332,8 @@ fn parseProbeRecord(allocator: std.mem.Allocator, content: []const u8) !ProbeRec
         .metal32_needs_min_os = metal32_needs_min_os orelse return error.InvalidProbeRecord,
         .has_metal4 = has_metal4 orelse return error.InvalidProbeRecord,
         .metal4_needs_min_os = metal4_needs_min_os orelse return error.InvalidProbeRecord,
-        .probe_metal32_base = p32,
+        .probe_metal32_minos = p32m,
+        .probe_metal32_base = p32b,
         .probe_math_fmetal = pfm,
         .probe_math_fmath = pfa,
         .probe_metal4_base = p4b,
@@ -1409,8 +1419,10 @@ fn runProbeMode(
         p32_lib,
         &.{ m32_std, m32_min_os },
     );
-    var p32_tag: []u8 = r_m32_min.tag;
-    defer gpa.free(p32_tag);
+    const p32_minos_tag: []u8 = r_m32_min.tag;
+    defer gpa.free(p32_minos_tag);
+    var p32_base_tag: []u8 = try gpa.dupe(u8, "skipped");
+    defer gpa.free(p32_base_tag);
 
     var metal32_needs_min_os = true;
     if (!r_m32_min.accepted) {
@@ -1426,10 +1438,10 @@ fn runProbeMode(
             p32_lib,
             &.{m32_std},
         );
-        gpa.free(p32_tag);
-        p32_tag = r_m32_base.tag;
+        gpa.free(p32_base_tag);
+        p32_base_tag = r_m32_base.tag;
         if (!r_m32_base.accepted) {
-            std.debug.print("[qs-aot] ERROR: Metal 3.2 probe rejected with and without {s} ({s})\n", .{ m32_min_os, p32_tag });
+            std.debug.print("[qs-aot] ERROR: Metal 3.2 probe rejected with and without {s} ({s})\n", .{ m32_min_os, p32_base_tag });
             return error.ReportedFailure;
         }
         metal32_needs_min_os = false;
@@ -1586,7 +1598,8 @@ fn runProbeMode(
         .metal32_needs_min_os = metal32_needs_min_os,
         .has_metal4 = has_metal4,
         .metal4_needs_min_os = metal4_needs_min_os,
-        .probe_metal32_base = p32_tag,
+        .probe_metal32_minos = p32_minos_tag,
+        .probe_metal32_base = p32_base_tag,
         .probe_math_fmetal = r_fmetal.tag,
         .probe_math_fmath = r_fmath_tag,
         .probe_metal4_base = p4_base_tag,

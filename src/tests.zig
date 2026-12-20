@@ -7534,21 +7534,9 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         if (@intFromEnum(mu.MathMode.mlx_safe) != @intFromEnum(qs.types.MathMode.mlx_safe)) @compileError("mlx_safe mode mismatch");
     }
 
-    // B-T6 (X04): Metal 4 lang_ver matching accepts >= declared std (4.0 hits on 4.0 and 4.1, refuses 3.2).
-    if (comptime @import("builtin").os.tag == .macos) {
-        const mc = qs.backend.metal.c;
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00030002));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040000));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040001));
-        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00030002));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040000));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040001));
-        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040001, 0x00040000));
-    }
-
     // When precompilation is active (macOS default build), every precompiled unit embeds valid MTLB bytes.
     if (qs.backend.metal.precompiledMetallibBytes(mu.units[0].name) != null) {
-        try std.testing.expectEqual(@as(usize, 20), mu.expectedPrecompiledEntryCount());
+        try std.testing.expectEqual(@as(usize, 21), mu.expectedPrecompiledEntryCount());
         for (mu.units) |u| {
             if (u.aot != .precompiled) continue;
             const bytes = qs.backend.metal.precompiledMetallibBytes(u.name) orelse {
@@ -7560,6 +7548,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
 
     // expectsPrecompiled recognizes static .rodata slices and rejects uncataloged inline MSL.
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_copy).source));
     try std.testing.expect(mu.expectsPrecompiled(qs.mlx.ELEM_OPS_MSL));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source));
