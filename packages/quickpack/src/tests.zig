@@ -15,7 +15,8 @@ const toml = @import("toml.zig");
 const patcher = @import("patcher.zig");
 const recipe = @import("recipe.zig");
 const activation = @import("activation.zig");
-const devmatch = @import("devmatch");
+const quickdevice = @import("quickdevice");
+const devmatch = quickdevice.devmatch;
 const store_mod = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const golden_tests = @import("golden_tests.zig");
@@ -6402,6 +6403,699 @@ test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from env ma
     defer probe.deinit(alloc);
     try std.testing.expectEqualStrings("my-gpu", probe.device.?);
     try std.testing.expectEqualStrings("my-gpu", probe.device_id.?);
+}
+
+test "qpk-base-inputs-v1: invariance, sensitivity, default omission, and tag round-trip" {
+    const alloc = std.testing.allocator;
+
+    // 1. Invariant to version, rev, endpoints, and list/map order.
+    var m_a = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: app
+        \\  version: 0.1.0
+        \\libs:
+        \\  pkg:
+        \\    source: github
+        \\    repo: org/pkg
+        \\    subdir: packages/core
+        \\    version: "^1.0.0"
+        \\    endpoints: [metal, cuda]
+        \\    files: [src/b.zig, src/a.zig]
+        \\    entrypoints:
+        \\      metal:
+        \\        library: lib/m.dylib
+        \\        symbol: init_m
+        \\      cuda:
+        \\        library: lib/c.so
+        \\        symbol: init_c
+        \\    adapter:
+        \\      kind: cmake
+        \\      env:
+        \\        Z_FLAG: "2"
+        \\        A_FLAG: "1"
+        \\      extra_deps:
+        \\        z_dep:
+        \\          source: github
+        \\          repo: org/z
+        \\          version: "^1.0.0"
+        \\        a_dep:
+        \\          source: github
+        \\          repo: org/a
+        \\          version: "^1.0.0"
+        \\
+    );
+    defer m_a.deinit();
+
+    var m_b = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: app
+        \\  version: 0.1.0
+        \\libs:
+        \\  pkg:
+        \\    source: github
+        \\    repo: org/pkg
+        \\    subdir: packages/core
+        \\    rev: 0123456789abcdef0123456789abcdef01234567
+        \\    endpoints: [cpu]
+        \\    files: [src/a.zig, src/b.zig]
+        \\    entrypoints:
+        \\      cuda:
+        \\        library: lib/c.so
+        \\        symbol: init_c
+        \\      metal:
+        \\        library: lib/m.dylib
+        \\        symbol: init_m
+        \\    adapter:
+        \\      kind: cmake
+        \\      env:
+        \\        A_FLAG: "1"
+        \\        Z_FLAG: "2"
+        \\      extra_deps:
+        \\        a_dep:
+        \\          source: github
+        \\          repo: org/a
+        \\          version: "^1.0.0"
+        \\        z_dep:
+        \\          source: github
+        \\          repo: org/z
+        \\          version: "^1.0.0"
+        \\
+    );
+    defer m_b.deinit();
+
+    const h_a = try fetcher.baseIdentitySha256(alloc, m_a.findDepConst("pkg").?);
+    defer alloc.free(h_a);
+    const h_b = try fetcher.baseIdentitySha256(alloc, m_b.findDepConst("pkg").?);
+    defer alloc.free(h_b);
+    try std.testing.expectEqualStrings(h_a, h_b);
+    try std.testing.expect(std.mem.startsWith(u8, h_a, manifest.BASE_INPUTS_PREFIX));
+
+    // Tag round-trip and unknown/malformed tag handling.
+    const parsed = try manifest.parseBaseIdentity(h_a);
+    try std.testing.expectEqualStrings(manifest.BASE_INPUTS_TAG, parsed.tag);
+    try std.testing.expectEqual(@as(usize, 64), parsed.hex.len);
+    const raw_digest = try manifest.baseIdentityDigest(alloc, m_a.findDepConst("pkg").?);
+    const formatted = try manifest.formatBaseIdentity(alloc, &raw_digest);
+    defer alloc.free(formatted);
+    try std.testing.expectEqualStrings(h_a, formatted);
+
+    try std.testing.expectError(
+        error.LegacyLockfile,
+        manifest.parseBaseIdentity("qpk-base-inputs-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+    );
+    try std.testing.expectError(error.InvalidLockfile, manifest.parseBaseIdentity("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+    try std.testing.expectError(error.InvalidLockfile, manifest.parseBaseIdentity("qpk-base-inputs-v1:not-hex"));
+    try std.testing.expectError(error.InvalidLockfile, manifest.parseBaseIdentity(":0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+
+    // 2. Empty/default optional fields hash identically to unset.
+    var d_plain: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "x"),
+        .kind = .lib,
+        .source = .git,
+        .url = try alloc.dupe(u8, "https://example.invalid/org/x.git"),
+    };
+    defer d_plain.deinit(alloc);
+
+    var d_defaults: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "x"),
+        .kind = .lib,
+        .source = .git,
+        .url = try alloc.dupe(u8, "https://example.invalid/org/x.git/"),
+        .version = try alloc.dupe(u8, "^1.0.0"),
+        .rev = try alloc.dupe(u8, "main"),
+        .ref_from_default = true,
+        .archive_limits = .{},
+        .adapter_overlay = .{},
+    };
+    defer d_defaults.deinit(alloc);
+
+    const h_plain = try manifest.baseIdentitySha256(alloc, &d_plain);
+    defer alloc.free(h_plain);
+    const h_defaults = try manifest.baseIdentitySha256(alloc, &d_defaults);
+    defer alloc.free(h_defaults);
+    try std.testing.expectEqualStrings(h_plain, h_defaults);
+
+    // 3. Sensitive to every install-affecting input: source, url, subdir, sha256, patches, adapter, kind, build.
+    const variants = [_][]const u8{
+        "libs:\n  x:\n    source: github\n    repo: org/x\n",
+        "kernels:\n  x:\n    source: github\n    repo: org/x\n",
+        "libs:\n  x:\n    source: git\n    url: https://github.com/org/x.git\n",
+        "libs:\n  x:\n    source: git\n    url: https://github.com/org/other.git\n",
+        "libs:\n  x:\n    source: github\n    repo: org/x\n    subdir: sub/a\n",
+        "libs:\n  x:\n    source: github\n    repo: org/x\n    sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+        "libs:\n  x:\n    source: github\n    repo: org/x\n    build: zig build\n",
+        "libs:\n  x:\n    source: github\n    repo: org/x\n    patches:\n      - patches/a.patch\n",
+        "libs:\n  x:\n    source: github\n    repo: org/x\n    adapter: adapters/x.yaml\n",
+    };
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = seen.keyIterator();
+        while (it.next()) |k| alloc.free(k.*);
+        seen.deinit(alloc);
+    }
+    for (variants) |yaml| {
+        var mv = try manifest.Manifest.parseFromYaml(alloc, yaml);
+        defer mv.deinit();
+        const hv = try manifest.baseIdentitySha256(alloc, mv.findDepConst("x").?);
+        const gop = try seen.getOrPut(alloc, hv);
+        if (gop.found_existing) {
+            alloc.free(hv);
+            return error.TestExpectedEqual;
+        }
+    }
+    try std.testing.expectEqual(variants.len, seen.count());
+}
+
+test "listing cache and selectSharedTag ignore HEAD and refs/heads/* lines" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. selectSharedTag ignores HEAD and refs/heads/* (even a branch named v9.9.9)
+    //    and returns the peeled commit SHA for annotated tags.
+    const full_listing =
+        "9999999999999999999999999999999999999999\tHEAD\n" ++
+        "8888888888888888888888888888888888888888\trefs/heads/main\n" ++
+        "7777777777777777777777777777777777777777\trefs/heads/v9.9.9\n" ++
+        "1111111111111111111111111111111111111111\trefs/tags/v1.0.0\n" ++
+        "2222222222222222222222222222222222222222\trefs/tags/v1.3.0\n" ++
+        "3333333333333333333333333333333333333333\trefs/tags/v1.3.0^{}\n";
+
+    var match = (try semver.selectSharedTag(alloc, full_listing, &.{"^1.0.0"}, &.{"pkg"}, &.{})).?;
+    defer match.deinit(alloc);
+    try std.testing.expectEqualStrings("v1.3.0", match.tag);
+    try std.testing.expectEqualStrings("1.3.0", match.version);
+    try std.testing.expectEqualStrings("3333333333333333333333333333333333333333", match.commit_sha);
+
+    // A range that would only match the v9.9.9 branch must NOT match.
+    const no_branch_match = try semver.selectSharedTag(alloc, full_listing, &.{"^9.0.0"}, &.{"pkg"}, &.{});
+    try std.testing.expect(no_branch_match == null);
+
+    // 2. GitListingCache normalizes trailing slash and caches per-URL listing in memory.
+    try std.testing.expectEqualStrings(
+        "https://example.invalid/org/repo.git",
+        fetcher.GitListingCache.normalizeUrlKey("https://example.invalid/org/repo.git/"),
+    );
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repo", .{&tmp.sub_path});
+    defer alloc.free(repo_dir);
+    try tmp.dir.createDirPath(io, "repo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/file.txt", .data = "ok\n" });
+
+    const tools_mod = @import("tools.zig");
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", repo_dir }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_dir = repo_dir, .git_args = &.{ "add", "." }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "init" },
+        .ceiling_dir = ".",
+    });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "tag", "-a", "v1.2.0", "-m", "rel" },
+        .ceiling_dir = ".",
+    });
+
+    var cache: fetcher.GitListingCache = .{};
+    defer cache.deinit(alloc);
+
+    const out1 = try cache.getOrFetch(alloc, io, repo_dir, .{});
+    try std.testing.expectEqual(@as(usize, 1), cache.count());
+    try std.testing.expect(std.mem.indexOf(u8, out1, "\tHEAD\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out1, "\trefs/tags/v1.2.0^{}\n") != null);
+
+    const repo_slash = try std.fmt.allocPrint(alloc, "{s}/", .{repo_dir});
+    defer alloc.free(repo_slash);
+    const out2 = try cache.getOrFetch(alloc, io, repo_slash, .{});
+    try std.testing.expectEqual(@as(usize, 1), cache.count());
+    try std.testing.expectEqualStrings(out1, out2);
+}
+
+test "qpk-tag-verify: Expected requires 40- or 64-hex commit SHA and lowercases" {
+    const sha1_upper = "AABBCCDDEEFF00112233445566778899AABBCCDD";
+    const sha1_lower = "aabbccddeeff00112233445566778899aabbccdd";
+    const e1 = try fetcher.Expected.parse(sha1_upper);
+    try std.testing.expectEqualStrings(sha1_lower, e1.slice());
+    try std.testing.expect(e1.matches(sha1_lower));
+    try std.testing.expect(e1.matches(sha1_upper));
+    try std.testing.expect(!e1.matches("0000000000000000000000000000000000000000"));
+    try std.testing.expect(!e1.matches("aabbccdd"));
+
+    const sha256_upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    const sha256_lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const e2 = try fetcher.Expected.parse(sha256_upper);
+    try std.testing.expectEqualStrings(sha256_lower, e2.slice());
+    try std.testing.expect(e2.matches(sha256_lower));
+    try std.testing.expect(!e2.matches(sha1_lower));
+
+    for ([_][]const u8{
+        "",
+        "abc1234",
+        "111111111111111111111111111111111111111",
+        "11111111111111111111111111111111111111111",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        "main",
+    }) |bad| {
+        try std.testing.expectError(fetcher.FetchError.VersionResolutionFailed, fetcher.Expected.parse(bad));
+    }
+}
+
+test "qpk-tag-verify: resolveGitRefFromListing follows git rule order and enforces D1 refusals" {
+    const alloc = std.testing.allocator;
+    const head_sha = "1111111111111111111111111111111111111111";
+    const branch_main_sha = "2222222222222222222222222222222222222222";
+    const tag_main_obj = "3333333333333333333333333333333333333333";
+    const tag_main_peeled = "4444444444444444444444444444444444444444";
+    const tag_v1_obj = "5555555555555555555555555555555555555555";
+    const tag_v1_peeled = "6666666666666666666666666666666666666666";
+    const branch_only_sha = "7777777777777777777777777777777777777777";
+    const pull_sha = "8888888888888888888888888888888888888888";
+
+    const listing =
+        head_sha ++ "\tHEAD\n" ++
+        branch_main_sha ++ "\trefs/heads/main\n" ++
+        branch_only_sha ++ "\trefs/heads/feature\n" ++
+        tag_main_obj ++ "\trefs/tags/main\n" ++
+        tag_main_peeled ++ "\trefs/tags/main^{}\n" ++
+        tag_v1_peeled ++ "\trefs/tags/v1.0.0^{}\n" ++
+        tag_v1_obj ++ "\trefs/tags/v1.0.0\n" ++
+        pull_sha ++ "\trefs/pull/1/head\n";
+
+    // 1. Exact `<name>` matches HEAD, refs/heads/main, and refs/tags/v1.0.0 (taking peeled commit regardless of line order).
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "HEAD", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("HEAD", r.ref);
+        try std.testing.expectEqualStrings(head_sha, r.expected.slice());
+    }
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "refs/heads/main", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/main", r.ref);
+        try std.testing.expectEqualStrings(branch_main_sha, r.expected.slice());
+    }
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "refs/tags/v1.0.0", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/tags/v1.0.0", r.ref);
+        try std.testing.expectEqualStrings(tag_v1_peeled, r.expected.slice());
+    }
+
+    // 2. `refs/<name>` matches `tags/v1.0.0` and `heads/main`.
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "tags/v1.0.0", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/tags/v1.0.0", r.ref);
+        try std.testing.expectEqualStrings(tag_v1_peeled, r.expected.slice());
+    }
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "heads/main", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/main", r.ref);
+        try std.testing.expectEqualStrings(branch_main_sha, r.expected.slice());
+    }
+
+    // 3. `refs/tags/<name>` takes precedence over `refs/heads/<name>` (kills heads-before-tags mutant).
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "main", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/tags/main", r.ref);
+        try std.testing.expectEqualStrings(tag_main_peeled, r.expected.slice());
+    }
+
+    // 4. `refs/heads/<name>` matches branch-only name.
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, listing, "feature", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/feature", r.ref);
+        try std.testing.expectEqualStrings(branch_only_sha, r.expected.slice());
+    }
+
+    // 5. D1 refusals: short SHA, refs outside refs/heads and refs/tags (even if present in listing), and literal ^{}.
+    for ([_][]const u8{
+        "1111111",
+        "222222222222",
+        "refs/pull/1/head",
+        "pull/1/head",
+        "refs/tags/v1.0.0^{}",
+        "nonexistent-branch",
+    }) |bad_ref| {
+        try std.testing.expectError(
+            fetcher.FetchError.VersionResolutionFailed,
+            fetcher.resolveGitRefFromListing(alloc, listing, bad_ref, "pkg", "https://example.invalid/r.git"),
+        );
+    }
+}
+
+test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with RevNotCommit" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root_dir);
+    const repo_dir = try std.fmt.allocPrint(alloc, "{s}/repo", .{root_dir});
+    defer alloc.free(repo_dir);
+    const store_dir = try std.fmt.allocPrint(alloc, "{s}/store", .{root_dir});
+    defer alloc.free(store_dir);
+
+    try tmp.dir.createDirPath(io, "repo");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/data.txt", .data = "ok\n" });
+
+    const tools_mod = @import("tools.zig");
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", repo_dir }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_dir = repo_dir, .git_args = &.{ "add", "." }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "init" },
+        .ceiling_dir = ".",
+    });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "tag", "-a", "v1.0.0", "-m", "annotated" },
+        .ceiling_dir = ".",
+    });
+
+    var tag_res = try tools_mod.run(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "rev-parse", "refs/tags/v1.0.0" },
+        .ceiling_dir = ".",
+    });
+    defer tag_res.deinit(alloc);
+    const tag_oid = std.mem.trim(u8, tag_res.stdout, " \t\r\n");
+
+    var commit_res = try tools_mod.run(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_dir,
+        .git_args = &.{ "rev-parse", "refs/tags/v1.0.0^{commit}" },
+        .ceiling_dir = ".",
+    });
+    defer commit_res.deinit(alloc);
+    const commit_oid = std.mem.trim(u8, commit_res.stdout, " \t\r\n");
+    try std.testing.expect(!std.mem.eql(u8, tag_oid, commit_oid));
+
+    const real_repo = try std.Io.Dir.cwd().realPathFileAlloc(io, repo_dir, alloc);
+    defer alloc.free(real_repo);
+    const instead_key = try std.fmt.allocPrint(alloc, "url.file://{s}.insteadOf", .{real_repo});
+    defer alloc.free(instead_key);
+
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    const host_path: []const u8 = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
+    try env_map.put(alloc, "PATH", host_path);
+    try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
+    try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_key);
+    try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/ann.git");
+
+    // 1. Full-SHA rev naming annotated tag object -> refused with RevNotCommit.
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "ann"),
+            .kind = .lib,
+            .source = .github,
+            .repo = try alloc.dupe(u8, "fixture/ann"),
+            .rev = try alloc.dupe(u8, tag_oid),
+        };
+        defer dep.deinit(alloc);
+        try std.testing.expectError(
+            fetcher.FetchError.RevNotCommit,
+            fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+                .allow_resolution = true,
+                .store_root = store_dir,
+                .tool_env = tools_mod.EnvLookup.fromMap(&env_map),
+            }),
+        );
+    }
+
+    // 2. Full-SHA rev naming the peeled commit object -> succeeds.
+    {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, "ann"),
+            .kind = .lib,
+            .source = .github,
+            .repo = try alloc.dupe(u8, "fixture/ann"),
+            .rev = try alloc.dupe(u8, commit_oid),
+        };
+        defer dep.deinit(alloc);
+        var entry = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .allow_resolution = true,
+            .store_root = store_dir,
+            .tool_env = tools_mod.EnvLookup.fromMap(&env_map),
+        });
+        defer entry.deinit(alloc);
+        try std.testing.expectEqualStrings(commit_oid, entry.commit.?);
+    }
+}
+
+test "#340: declared-only resolution ignores spoofed env vars and runtime NAX gate enforces observer" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const runner = @import("runner.zig");
+
+    // 1. Declared-only builder ignores spoofed env vars (`QPK_VENDOR`, `QPK_GPU_FAMILY`,
+    //    `QPK_FEATURES`, `QPK_SETTING_NAX`) and never populates `device` / `device_id`.
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("QPK_VENDOR", "apple");
+    try env.put("QPK_GPU_FAMILY", "apple10");
+    try env.put("QPK_ENDPOINT", "metal");
+    try env.put("QPK_FEATURES", "metal4,nax_int8,nax_bf16,simdgroup_matrix");
+    try env.put("QPK_SETTING_NAX", "1");
+
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, io, null, null, &env);
+    defer probe.deinit(alloc);
+    try std.testing.expectEqual(@as(?[]const u8, null), probe.device);
+    try std.testing.expectEqual(@as(?[]const u8, null), probe.device_id);
+    try std.testing.expectEqual(@as(?[]const u8, null), probe.vendor);
+    try std.testing.expectEqual(@as(?[]const u8, null), probe.gpu_family);
+
+    const nax_recipe_yaml =
+        \\recipe:
+        \\  name: apple-nax
+        \\  version: 1
+        \\target:
+        \\  vendor: apple
+        \\  gpu_family: apple10
+        \\  endpoint: metal
+        \\  required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
+        \\settings:
+        \\  nax: "1"
+        \\
+    ;
+    var r_nax = try recipe.Recipe.parseFromYaml(alloc, nax_recipe_yaml, null);
+    defer r_nax.deinit();
+    try std.testing.expect(!recipe.targetMatches(&r_nax.target, probe.asProbe()));
+
+    // 2. recipeRequestsNax + validateRuntimeNaxExport: refuses truthy settings.nax / env.QPK_SETTING_NAX
+    //    when unobserved, allows falsy values (nax=0), and allows truthy values when observed=true.
+    var settings_on: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+    defer settings_on.deinit(alloc);
+    try settings_on.put(alloc, @constCast("nax"), @constCast("1"));
+    try std.testing.expect(runner.recipeRequestsNax(null, &settings_on));
+    try std.testing.expectError(error.UnobservedHardwareFeature, runner.validateRuntimeNaxExport(false, null, &settings_on));
+    try runner.validateRuntimeNaxExport(true, null, &settings_on);
+
+    var settings_off: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+    defer settings_off.deinit(alloc);
+    try settings_off.put(alloc, @constCast("nax"), @constCast("0"));
+    try std.testing.expect(!runner.recipeRequestsNax(null, &settings_off));
+    try runner.validateRuntimeNaxExport(false, null, &settings_off);
+
+    var env_on: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+    defer env_on.deinit(alloc);
+    try env_on.put(alloc, @constCast("QPK_SETTING_NAX"), @constCast("1"));
+    try std.testing.expect(runner.recipeRequestsNax(&env_on, null));
+    try std.testing.expectError(error.UnobservedHardwareFeature, runner.validateRuntimeNaxExport(false, &env_on, null));
+    try runner.validateRuntimeNaxExport(true, &env_on, null);
+
+    try std.testing.expect(!runner.recipeRequestsNax(null, null));
+}
+
+test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer only when recipe requests NAX" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const runner = @import("runner.zig");
+
+    const Observers = struct {
+        fn mustNotBeCalled(_: std.mem.Allocator) anyerror!bool {
+            return error.UnexpectedObserverCall;
+        }
+        fn alwaysFalse(_: std.mem.Allocator) anyerror!bool {
+            return false;
+        }
+        fn alwaysTrue(_: std.mem.Allocator) anyerror!bool {
+            return true;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+
+    const prev_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(prev_cwd);
+    const prev_cwd_z = try alloc.dupeSentinel(u8, prev_cwd, 0);
+    defer alloc.free(prev_cwd_z);
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(prev_cwd_z.ptr);
+
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: nax-gate-runner-test
+        \\  version: 0.1.0
+        \\scripts:
+        \\  dump: 'printf "NAX=%s DEV=%s\n" "${QPK_SETTING_NAX-unset}" "${QPK_DEVICE-unset}" > out.txt'
+        \\
+    );
+    defer m.deinit();
+
+    var base_env = std.process.Environ.Map.init(alloc);
+    defer base_env.deinit();
+    try base_env.put("HOME", root);
+    try base_env.put("QPK_SETTING_NAX", "1");
+
+    // 1. Invariant 3 + lazy observer: inherited QPK_SETTING_NAX=1 with no NAX recipe is stripped
+    //    unconditionally and the observer is NEVER called. QPK_DEVICE is unset without declared device.
+    {
+        const rc = try runner.runScriptWithOverridesAndObserver(
+            alloc,
+            io,
+            &base_env,
+            &m,
+            "dump",
+            &.{},
+            null,
+            null,
+            null,
+            null,
+            Observers.mustNotBeCalled,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("NAX=unset DEV=unset\n", out);
+    }
+
+    // 2. Recipe setting nax: "0" does NOT invoke observer and exports QPK_SETTING_NAX=0.
+    {
+        var settings_off: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+        defer settings_off.deinit(alloc);
+        try settings_off.put(alloc, @constCast("nax"), @constCast("0"));
+        const rc = try runner.runScriptWithOverridesAndObserver(
+            alloc,
+            io,
+            &base_env,
+            &m,
+            "dump",
+            &.{},
+            null,
+            null,
+            null,
+            &settings_off,
+            Observers.mustNotBeCalled,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("NAX=0 DEV=unset\n", out);
+    }
+
+    // 3. Recipe setting nax: "1" with observer returning false fails closed with UnobservedHardwareFeature
+    //    and never runs the script.
+    {
+        std.Io.Dir.cwd().deleteFile(io, "out.txt") catch {};
+        var settings_on: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+        defer settings_on.deinit(alloc);
+        try settings_on.put(alloc, @constCast("nax"), @constCast("1"));
+        try std.testing.expectError(
+            error.UnobservedHardwareFeature,
+            runner.runScriptWithOverridesAndObserver(
+                alloc,
+                io,
+                &base_env,
+                &m,
+                "dump",
+                &.{},
+                null,
+                null,
+                null,
+                &settings_on,
+                Observers.alwaysFalse,
+            ),
+        );
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "out.txt", .{}));
+
+        // 4. Same recipe with observer returning true exports QPK_SETTING_NAX=1 (D2(a)).
+        const rc = try runner.runScriptWithOverridesAndObserver(
+            alloc,
+            io,
+            &base_env,
+            &m,
+            "dump",
+            &.{},
+            null,
+            null,
+            null,
+            &settings_on,
+            Observers.alwaysTrue,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("NAX=1 DEV=unset\n", out);
+    }
+
+    // 5. Recipe env.QPK_SETTING_NAX="1" obeys the exact same observer gate.
+    {
+        std.Io.Dir.cwd().deleteFile(io, "out.txt") catch {};
+        var env_on: std.StringArrayHashMapUnmanaged([]u8) = .empty;
+        defer env_on.deinit(alloc);
+        try env_on.put(alloc, @constCast("QPK_SETTING_NAX"), @constCast("1"));
+        try std.testing.expectError(
+            error.UnobservedHardwareFeature,
+            runner.runScriptWithOverridesAndObserver(
+                alloc,
+                io,
+                &base_env,
+                &m,
+                "dump",
+                &.{},
+                null,
+                null,
+                &env_on,
+                null,
+                Observers.alwaysFalse,
+            ),
+        );
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "out.txt", .{}));
+
+        const rc = try runner.runScriptWithOverridesAndObserver(
+            alloc,
+            io,
+            &base_env,
+            &m,
+            "dump",
+            &.{},
+            null,
+            null,
+            &env_on,
+            null,
+            Observers.alwaysTrue,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("NAX=1 DEV=unset\n", out);
+    }
 }
 
 test {

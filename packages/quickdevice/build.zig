@@ -39,6 +39,16 @@ pub fn objcFlags(
 pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     mod.addIncludePath(b.path("src/c"));
     if (target.result.os.tag == .macos) {
+        if (b.graph.host.result.os.tag == .macos and !target.query.isNative()) {
+            const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result) orelse
+                std.debug.panic(
+                    "quickdevice: macOS SDK lookup (xcrun --show-sdk-path) failed while configuring non-native macOS target {s}",
+                    .{target.query.zigTriple(b.allocator) catch "macos"},
+                );
+            mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System", "Library", "Frameworks" }) });
+            mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
+            mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "lib" }) });
+        }
         mod.addCSourceFile(.{
             .file = b.path("src/c/qd_metal.m"),
             .flags = objcFlags(b, b.root, "src/c/qs_no_env.h", false),

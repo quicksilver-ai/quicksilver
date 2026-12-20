@@ -4,6 +4,110 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 
+const RequireNaxMode = enum { optional, required };
+
+fn parseRequireNaxValue(raw: ?[]const u8) !RequireNaxMode {
+    const val = raw orelse return .optional;
+    if (val.len == 0) return .optional;
+    const enabled = qs.qsenv.parseBool01(val) catch |err| {
+        std.debug.print("[quicksilver] invalid QS_REQUIRE_NAX='{s}' (expected '0' or '1')\n", .{val});
+        return err;
+    };
+    return if (enabled) .required else .optional;
+}
+
+fn requireNaxFromEnv() !RequireNaxMode {
+    const raw = if (std.c.getenv("QS_REQUIRE_NAX")) |p| std.mem.span(p) else null;
+    return parseRequireNaxValue(raw);
+}
+
+fn checkOptionalNaxSectionWithMode(supports_nax: bool, mode: RequireNaxMode, test_label: []const u8) !bool {
+    if (supports_nax) return true;
+    switch (mode) {
+        .required => {
+            std.debug.print("[quicksilver] FAIL {s}: QS_REQUIRE_NAX=1 requires Metal 4.0 NAX support, but device reports supportsNax()=false\n", .{test_label});
+            return error.NaxRequired;
+        },
+        .optional => {
+            std.debug.print("[quicksilver] Skipping NAX section of {s} (Metal 4.0 NAX unavailable)\n", .{test_label});
+            return false;
+        },
+    }
+}
+
+fn checkOptionalNaxSection(info: qs.backend.DeviceInfo, test_label: []const u8) !bool {
+    const mode = try requireNaxFromEnv();
+    return checkOptionalNaxSectionWithMode(info.supportsNax(), mode, test_label);
+}
+
+fn requireNax(info: qs.backend.DeviceInfo, test_label: []const u8) !void {
+    if (!try checkOptionalNaxSection(info, test_label)) {
+        return error.SkipZigTest;
+    }
+}
+
+fn handleMissingDeviceWithMode(err: anyerror, mode: RequireNaxMode) anyerror {
+    return switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => switch (mode) {
+            .required => err,
+            .optional => error.SkipZigTest,
+        },
+        else => err,
+    };
+}
+
+fn handleMissingDevice(err: anyerror) anyerror {
+    const mode = requireNaxFromEnv() catch |env_err| return env_err;
+    return handleMissingDeviceWithMode(err, mode);
+}
+
+test "gpu: QS_REQUIRE_NAX policy fails closed on missing NAX or device and refuses invalid values" {
+    try std.testing.expectEqual(RequireNaxMode.optional, try parseRequireNaxValue(null));
+    try std.testing.expectEqual(RequireNaxMode.optional, try parseRequireNaxValue(""));
+    try std.testing.expectEqual(RequireNaxMode.optional, try parseRequireNaxValue("0"));
+    try std.testing.expectEqual(RequireNaxMode.required, try parseRequireNaxValue("1"));
+    try std.testing.expectError(error.InvalidEnvValue, parseRequireNaxValue("true"));
+    try std.testing.expectError(error.InvalidEnvValue, parseRequireNaxValue("yes"));
+    try std.testing.expectError(error.InvalidEnvValue, parseRequireNaxValue("2"));
+
+    const non_nax: qs.backend.DeviceInfo = .{ .matrix_accel = .none };
+    const nax_dev: qs.backend.DeviceInfo = .{ .matrix_accel = .apple_nax };
+
+    try std.testing.expectEqual(true, try checkOptionalNaxSectionWithMode(nax_dev.supportsNax(), .optional, "policy-sec"));
+    try std.testing.expectEqual(true, try checkOptionalNaxSectionWithMode(nax_dev.supportsNax(), .required, "policy-sec"));
+    try std.testing.expectEqual(false, try checkOptionalNaxSectionWithMode(non_nax.supportsNax(), .optional, "policy-sec"));
+    try std.testing.expectError(error.NaxRequired, checkOptionalNaxSectionWithMode(non_nax.supportsNax(), .required, "policy-sec"));
+
+    try std.testing.expectEqual(error.SkipZigTest, handleMissingDeviceWithMode(error.NoMetalDevice, .optional));
+    try std.testing.expectEqual(error.SkipZigTest, handleMissingDeviceWithMode(error.BackendUnavailable, .optional));
+    try std.testing.expectEqual(error.NoMetalDevice, handleMissingDeviceWithMode(error.NoMetalDevice, .required));
+    try std.testing.expectEqual(error.BackendUnavailable, handleMissingDeviceWithMode(error.BackendUnavailable, .required));
+    try std.testing.expectEqual(error.OutOfMemory, handleMissingDeviceWithMode(error.OutOfMemory, .optional));
+    try std.testing.expectEqual(error.OutOfMemory, handleMissingDeviceWithMode(error.OutOfMemory, .required));
+}
+
+test "gpu: QS_REQUIRE_NAX env integration obeys process environment" {
+    const raw = if (std.c.getenv("QS_REQUIRE_NAX")) |p| std.mem.span(p) else null;
+    const mode = try requireNaxFromEnv();
+    const non_nax: qs.backend.DeviceInfo = .{ .matrix_accel = .none };
+    const nax_dev: qs.backend.DeviceInfo = .{ .matrix_accel = .apple_nax };
+
+    try requireNax(nax_dev, "env-probe-nax");
+    try std.testing.expectEqual(true, try checkOptionalNaxSection(nax_dev, "env-probe-nax"));
+
+    if (raw != null and std.mem.eql(u8, raw.?, "1")) {
+        try std.testing.expectEqual(RequireNaxMode.required, mode);
+        try std.testing.expectError(error.NaxRequired, requireNax(non_nax, "env-probe-non-nax"));
+        try std.testing.expectError(error.NaxRequired, checkOptionalNaxSection(non_nax, "env-probe-non-nax"));
+        try std.testing.expectEqual(error.NoMetalDevice, handleMissingDevice(error.NoMetalDevice));
+    } else {
+        try std.testing.expectEqual(RequireNaxMode.optional, mode);
+        try std.testing.expectError(error.SkipZigTest, requireNax(non_nax, "env-probe-non-nax"));
+        try std.testing.expectEqual(false, try checkOptionalNaxSection(non_nax, "env-probe-non-nax"));
+        try std.testing.expectEqual(error.SkipZigTest, handleMissingDevice(error.NoMetalDevice));
+    }
+}
+
 fn lcgNext(state: *u64) u32 {
     state.* = state.* *% 6364136223846793005 +% 1442695040888963407;
     return @intCast(state.* >> 32);
@@ -32,6 +136,7 @@ test "gpu: device info & Metal 4.0 NAX capability" {
     );
     try std.testing.expect(ctx.dev.info.has_unified_memory);
     try std.testing.expect(ctx.dev.info.max_buffer_bytes >= 1024 * 1024 * 1024);
+    _ = try checkOptionalNaxSection(ctx.dev.info, "device info & Metal 4.0 NAX capability");
 }
 
 test "gpu: embedTake & fused embedTakeTile (Qwen4 Seg-0 hc=4) 0-ULP bit-exact" {
@@ -455,10 +560,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
 test "gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) {
-        std.debug.print("[quicksilver] Skipping NAX MPP test (macOS 26.2+ / Apple GPU gen 17+ unavailable)\n", .{});
-        return;
-    }
+    try requireNax(ctx.dev.info, "NAX MPP matmul2d");
 
     var arena = try ctx.createArena(4 * 1024 * 1024);
     defer arena.deinit();
@@ -2772,7 +2874,7 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
 test "gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return;
+    try requireNax(ctx.dev.info, "NAX bf16->fp32 accumulator boundary");
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -2830,7 +2932,7 @@ test "gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)" {
 test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return;
+    try requireNax(ctx.dev.info, "NAX int8->int32 Q4-G64 accumulator boundary");
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -3481,7 +3583,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    if (ctx.dev.info.supportsNax()) {
+    if (try checkOptionalNaxSection(ctx.dev.info, "Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX")) {
         var arena = try ctx.createArena(64 * 1024 * 1024);
         defer arena.deinit();
 
@@ -3621,7 +3723,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
 test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determinism & accuracy" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return;
+    try requireNax(ctx.dev.info, "Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA");
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -6714,10 +6816,7 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) {
-        std.debug.print("[quicksilver] Skipping quickgroup-fusion NAX GEMM test (Metal 4.0 NAX unavailable)\n", .{});
-        return error.SkipZigTest;
-    }
+    try requireNax(ctx.dev.info, "quickgroup-fusion NAX fused GEMMs");
 
     const pso_b256f = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = fusion_gen.nax_gemm_i8_b256f_bf16_metal_fn,
@@ -7334,7 +7433,7 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
     //    native `ops.sdpa` routes through `mlx_nax_sdpa.fullSdpaMlxNaxWithOffset` with the
     //    caller's `MathOrder` math mode and matches `mlx_nax_sdpa.fullSdpaMlxNax` bit-for-bit
     //    under the same `MathOrder` (`.fast_lossless` -> `.fast`; `.mlx` -> `.precise`).
-    if (ctx.dev.info.supportsNax()) {
+    if (try checkOptionalNaxSection(ctx.dev.info, "#568 ops.sdpa NAX prefill")) {
         for ([_]struct { sq: i32, sk: i32, d: i32, off: u32 }{
             .{ .sq = 512, .sk = 512, .d = 256, .off = 0 },
             .{ .sq = 64, .sk = 128, .d = 256, .off = 64 },
@@ -8731,9 +8830,8 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
 }
 
 test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqaAttention, denseGqaAttention)" {
-    var ctx = qs.Context.init(std.testing.allocator) catch |err| switch (err) {
-        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
-        else => return err,
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| {
+        return handleMissingDevice(err);
     };
     defer ctx.deinit();
 
@@ -11223,7 +11321,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
 
     // 4. Metal 4 NAX units (L03/L04, L08, L09, L10, B-T6: metal4.0 hits on >= 4.0 runtimes).
     var expected_checks: usize = ops_checks.len + 5 + 1;
-    if (ctx.dev.info.supportsNax()) {
+    if (try checkOptionalNaxSection(ctx.dev.info, "metal_units precompiled Metal 4 NAX metallibs")) {
         const nax_checks = [_]struct { src: []const u8, fn_z: [:0]const u8 }{
             .{ .src = qs.ops.NAX_OPS_MSL, .fn_z = "qs_bf16_gemm_nt_nax" },
             .{ .src = qs.mlx_nax_qmm.SOURCE, .fn_z = "qs_q4_g64_mlx_qmv_fast_bf16" },

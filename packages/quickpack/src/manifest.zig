@@ -1640,6 +1640,213 @@ pub fn hashField(h: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
     h.update(bytes);
 }
 
+pub const BASE_INPUTS_TAG = "qpk-base-inputs-v1";
+pub const BASE_INPUTS_PREFIX = "qpk-base-inputs-v1:";
+
+pub const BaseIdentity = struct {
+    tag: []const u8,
+    hex: []const u8,
+};
+
+/// Parses a versioned `base_identity_sha256` string (`"<tag>:<64-hex>"`).
+/// Unknown encoding tags fail closed with `error.LegacyLockfile`; malformed syntax
+/// or invalid hex fails with `error.InvalidLockfile`.
+pub fn parseBaseIdentity(raw: []const u8) error{ LegacyLockfile, InvalidLockfile }!BaseIdentity {
+    const colon = std.mem.indexOfScalar(u8, raw, ':') orelse return error.InvalidLockfile;
+    const tag = raw[0..colon];
+    const hex = raw[colon + 1 ..];
+    if (!isSafeName(tag) or hex.len == 0) return error.InvalidLockfile;
+    if (!std.mem.eql(u8, tag, BASE_INPUTS_TAG)) return error.LegacyLockfile;
+    if (!validDigest(hex)) return error.InvalidLockfile;
+    return .{ .tag = tag, .hex = hex };
+}
+
+/// Formats a raw 32-byte base-inputs digest as `"qpk-base-inputs-v1:<64-hex>"`.
+pub fn formatBaseIdentity(a: Allocator, digest: *const [32]u8) Allocator.Error![]u8 {
+    const hex = std.fmt.bytesToHex(digest.*, .lower);
+    return std.fmt.allocPrint(a, "{s}{s}", .{ BASE_INPUTS_PREFIX, &hex });
+}
+
+fn hashTaggedBytes(h: *std.crypto.hash.sha2.Sha256, tag: []const u8, value: []const u8) void {
+    hashField(h, tag);
+    hashField(h, value);
+}
+
+fn hashTaggedU64(h: *std.crypto.hash.sha2.Sha256, tag: []const u8, value: u64) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, value, .little);
+    hashTaggedBytes(h, tag, &buf);
+}
+
+fn hashEntrypointMap(
+    h: *std.crypto.hash.sha2.Sha256,
+    a: Allocator,
+    tag: []const u8,
+    map: *const EntrypointMap,
+) Allocator.Error!void {
+    const n = map.count();
+    if (n == 0) return;
+    const keys = try a.alloc([]const u8, n);
+    defer a.free(keys);
+    var idx: usize = 0;
+    var it = map.iterator();
+    while (it.next()) |kv| {
+        keys[idx] = kv.key_ptr.*;
+        idx += 1;
+    }
+    std.mem.sort([]const u8, keys, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+
+    hashTaggedU64(h, tag, n);
+    for (keys) |ep_name| {
+        const spec = map.get(ep_name).?;
+        hashField(h, ep_name);
+        hashField(h, spec.library);
+        if (spec.symbol) |v| hashTaggedBytes(h, "symbol", v);
+        if (spec.shutdown_symbol) |v| hashTaggedBytes(h, "shutdown_symbol", v);
+        if (spec.build) |v| hashTaggedBytes(h, "build", v);
+        hashField(h, "end");
+    }
+}
+
+/// Computes the 32-byte SHA-256 digest of a dependency's base inputs under the
+/// versioned `qpk-base-inputs-v1` encoding: all install-affecting inputs EXCEPT
+/// `version`, `rev`, and `endpoints`, with unordered lists/maps sorted and
+/// default/empty optional fields omitted so new optional fields keep old hashes.
+pub fn baseIdentityDigest(a: Allocator, dep: *const DepSpec) Allocator.Error![32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    hashField(&h, BASE_INPUTS_TAG);
+
+    hashTaggedBytes(&h, "name", dep.name);
+    hashTaggedBytes(&h, "kind", dep.kind.sectionPrefix());
+    hashTaggedBytes(&h, "source", dep.source.asString());
+
+    if (dep.repo) |r| hashTaggedBytes(&h, "repo", r);
+    if (dep.url) |u| {
+        const norm_u = if (dep.source == .git) std.mem.trimEnd(u8, u, "/") else u;
+        hashTaggedBytes(&h, "url", norm_u);
+    }
+    if (dep.path) |p| {
+        const norm_p = if (std.mem.eql(u8, p, "/")) p else std.mem.trimEnd(u8, p, "/");
+        hashTaggedBytes(&h, "path", norm_p);
+    }
+    if (dep.subdir) |sd| hashTaggedBytes(&h, "subdir", sd);
+    if (dep.sha256) |s| hashTaggedBytes(&h, "sha256", s);
+    if (dep.build_cmd) |bc| hashTaggedBytes(&h, "build", bc);
+
+    if (dep.archive_limits) |lim| {
+        if (lim.entries) |n| hashTaggedU64(&h, "limits.entries", n);
+        if (lim.bytes) |n| hashTaggedU64(&h, "limits.bytes", n);
+    }
+
+    if (dep.adapter_recipe) |rec| {
+        hashTaggedBytes(&h, "adapter_recipe", rec);
+    } else if (dep.adapter_overlay) |*ov| {
+        if (ov.kind) |v| hashTaggedBytes(&h, "adapter.kind", v);
+        if (ov.language) |v| hashTaggedBytes(&h, "adapter.language", v);
+        if (ov.build) |v| hashTaggedBytes(&h, "adapter.build", v);
+        if (ov.library) |v| hashTaggedBytes(&h, "adapter.library", v);
+        if (ov.symbol) |v| hashTaggedBytes(&h, "adapter.symbol", v);
+        if (ov.shutdown_symbol) |v| hashTaggedBytes(&h, "adapter.shutdown_symbol", v);
+        if (ov.include) |v| hashTaggedBytes(&h, "adapter.include", v);
+        if (ov.header) |v| hashTaggedBytes(&h, "adapter.header", v);
+        if (ov.shim) |v| hashTaggedBytes(&h, "adapter.shim", v);
+        if (ov.env.count() > 0) {
+            const keys = try a.alloc([]const u8, ov.env.count());
+            defer a.free(keys);
+            var ki: usize = 0;
+            var it = ov.env.iterator();
+            while (it.next()) |kv| {
+                keys[ki] = kv.key_ptr.*;
+                ki += 1;
+            }
+            std.mem.sort([]const u8, keys, {}, struct {
+                fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                    return std.mem.lessThan(u8, x, y);
+                }
+            }.lessThan);
+            hashTaggedU64(&h, "adapter.env", keys.len);
+            for (keys) |k| {
+                hashField(&h, k);
+                hashField(&h, ov.env.get(k).?);
+            }
+        }
+        try hashEntrypointMap(&h, a, "adapter.entrypoints", &ov.entrypoints);
+        if (ov.extra_deps.items.len > 0) {
+            const order = try a.alloc(usize, ov.extra_deps.items.len);
+            defer a.free(order);
+            for (order, 0..) |*slot, i| slot.* = i;
+            std.mem.sort(usize, order, ov.extra_deps.items, struct {
+                fn lessThan(items: []const adapter.ExtraDep, x: usize, y: usize) bool {
+                    const ord = std.mem.order(u8, items[x].name, items[y].name);
+                    if (ord != .eq) return ord == .lt;
+                    if (items[x].kind != items[y].kind) return @intFromEnum(items[x].kind) < @intFromEnum(items[y].kind);
+                    return @intFromEnum(items[x].source) < @intFromEnum(items[y].source);
+                }
+            }.lessThan);
+            hashTaggedU64(&h, "adapter.extra_deps", order.len);
+            for (order) |idx| {
+                const ed = &ov.extra_deps.items[idx];
+                hashField(&h, ed.name);
+                hashField(&h, ed.kind.sectionPrefix());
+                hashField(&h, ed.source.asString());
+                if (ed.repo) |v| hashTaggedBytes(&h, "repo", v);
+                if (ed.url) |v| hashTaggedBytes(&h, "url", v);
+                if (ed.path) |v| hashTaggedBytes(&h, "path", v);
+                if (ed.subdir) |v| hashTaggedBytes(&h, "subdir", v);
+                if (ed.version) |v| hashTaggedBytes(&h, "version", v);
+                if (ed.rev) |v| hashTaggedBytes(&h, "rev", v);
+                if (ed.sha256) |v| hashTaggedBytes(&h, "sha256", v);
+                if (ed.build_cmd) |v| hashTaggedBytes(&h, "build", v);
+                hashField(&h, "end");
+            }
+        }
+    }
+
+    if (dep.patches.items.len > 0) {
+        hashTaggedU64(&h, "patches", dep.patches.items.len);
+        for (dep.patches.items) |p| {
+            hashField(&h, p.path);
+            if (p.replace) |rep| {
+                hashField(&h, "replace");
+                hashField(&h, rep);
+            } else {
+                hashField(&h, "diff");
+            }
+        }
+    }
+
+    if (dep.files.items.len > 0) {
+        const order = try a.alloc(usize, dep.files.items.len);
+        defer a.free(order);
+        for (order, 0..) |*slot, i| slot.* = i;
+        std.mem.sort(usize, order, dep.files.items, struct {
+            fn lessThan(items: []const []u8, x: usize, y: usize) bool {
+                return std.mem.lessThan(u8, items[x], items[y]);
+            }
+        }.lessThan);
+        hashTaggedU64(&h, "files", order.len);
+        for (order) |idx| {
+            hashField(&h, dep.files.items[idx]);
+        }
+    }
+
+    try hashEntrypointMap(&h, a, "entrypoints", &dep.entrypoints);
+
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return digest;
+}
+
+/// Computes the versioned base-inputs hash string (`"qpk-base-inputs-v1:<64-hex>"`).
+pub fn baseIdentitySha256(a: Allocator, dep: *const DepSpec) Allocator.Error![]u8 {
+    const digest = try baseIdentityDigest(a, dep);
+    return formatBaseIdentity(a, &digest);
+}
+
 pub const Lockfile = struct {
     allocator: Allocator,
     entries: std.ArrayListUnmanaged(LockEntry) = .empty,

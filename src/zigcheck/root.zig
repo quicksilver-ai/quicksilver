@@ -91,6 +91,22 @@ pub const NoSelfAfterRmw = struct {
     drop_guard_var: []const u8 = "prev_refs",
 };
 
+/// Enforces an allowlist of git subcommands on untrusted-git tool calls (`.git_untrusted_meta`
+/// and `.git_untrusted_fetch`), confining `rev-parse` to `verifyCheckout`, `ls-remote` to the
+/// listing owner, and `clone` to `fetchCheckout` targeting the staging directory identifier.
+pub const UntrustedGitSubcommands = struct {
+    tool_rows: []const []const u8,
+    allowed_subcommands: []const []const u8,
+    verify_owners: []const Site,
+    verify_subcommands: []const []const u8,
+    listing_owners: []const Site,
+    listing_subcommands: []const []const u8,
+    clone_owners: []const Site,
+    clone_target_ident: []const u8,
+    allowed_leading_flags: []const []const u8 = &.{"--literal-pathspecs"},
+    excluded_sites: []const Site = &.{},
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
@@ -99,6 +115,7 @@ pub const Rule = union(enum) {
     fn_requires: FnRequires,
     forbid_names_in_decls: ForbidNamesInDecls,
     no_self_after_rmw: NoSelfAfterRmw,
+    untrusted_git_subcommands: UntrustedGitSubcommands,
 };
 
 /// One owner-rule row in `table.zig`.
