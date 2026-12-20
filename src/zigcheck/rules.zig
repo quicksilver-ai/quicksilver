@@ -1105,6 +1105,77 @@ const Walker = struct {
                                         try ctx.walker.emitRowHitAtDecl(ctx.row_i, main_tok, cur_decl, callee.name, msg);
                                     }
                                 }
+                            } else if (std.mem.eql(u8, bname, "@extern") and ctx.spec.extern_symbols.len > 0) {
+                                const cur_decl = ctx.walker.tokDecl(main_tok);
+                                if (params.len < 2) {
+                                    try ctx.walker.emitRowHitAtDecl(
+                                        ctx.row_i,
+                                        main_tok,
+                                        cur_decl,
+                                        "@extern",
+                                        "malformed @extern missing options argument outside owner (fail-closed)",
+                                    );
+                                    return true;
+                                }
+                                switch (try extractExternName(ctx.walker.scratch, tree, params[1])) {
+                                    .literal => |lit| {
+                                        if (listContains(ctx.spec.extern_symbols, lit.name)) {
+                                            const msg = try std.fmt.allocPrint(
+                                                ctx.walker.allocator,
+                                                "forbidden @extern filesystem symbol '{s}' outside owner",
+                                                .{lit.name},
+                                            );
+                                            defer ctx.walker.allocator.free(msg);
+                                            try ctx.walker.emitRowHitAtDecl(ctx.row_i, lit.tok, cur_decl, lit.name, msg);
+                                        }
+                                    },
+                                    .non_literal => |tok| {
+                                        try ctx.walker.emitRowHitAtDecl(
+                                            ctx.row_i,
+                                            tok,
+                                            cur_decl,
+                                            "@extern",
+                                            "non-literal @extern .name outside owner (fail-closed)",
+                                        );
+                                    },
+                                }
+                            }
+                        },
+                        .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
+                            if (ctx.spec.extern_symbols.len == 0) return true;
+                            var pbuf: [1]Ast.Node.Index = undefined;
+                            const fp = tree.fullFnProto(&pbuf, node) orelse return true;
+                            const ext_tok = fp.extern_export_inline_token orelse return true;
+                            if (tree.tokenTag(ext_tok) != .keyword_extern) return true;
+                            const name_tok = fp.name_token orelse return true;
+                            const sym_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(name_tok));
+                            if (listContains(ctx.spec.extern_symbols, sym_name)) {
+                                const cur_decl = ctx.walker.tokDecl(name_tok);
+                                const msg = try std.fmt.allocPrint(
+                                    ctx.walker.allocator,
+                                    "forbidden extern filesystem declaration '{s}' outside owner",
+                                    .{sym_name},
+                                );
+                                defer ctx.walker.allocator.free(msg);
+                                try ctx.walker.emitRowHitAtDecl(ctx.row_i, name_tok, cur_decl, sym_name, msg);
+                            }
+                        },
+                        .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                            if (ctx.spec.extern_symbols.len == 0) return true;
+                            const vd = tree.fullVarDecl(node) orelse return true;
+                            const ext_tok = vd.extern_export_token orelse return true;
+                            if (tree.tokenTag(ext_tok) != .keyword_extern) return true;
+                            const name_tok = vd.ast.mut_token + 1;
+                            const sym_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(name_tok));
+                            if (listContains(ctx.spec.extern_symbols, sym_name)) {
+                                const cur_decl = ctx.walker.tokDecl(name_tok);
+                                const msg = try std.fmt.allocPrint(
+                                    ctx.walker.allocator,
+                                    "forbidden extern filesystem symbol '{s}' outside owner",
+                                    .{sym_name},
+                                );
+                                defer ctx.walker.allocator.free(msg);
+                                try ctx.walker.emitRowHitAtDecl(ctx.row_i, name_tok, cur_decl, sym_name, msg);
                             }
                         },
                         .call, .call_comma, .call_one, .call_one_comma => {
@@ -1272,7 +1343,9 @@ const Walker = struct {
                     const fa_node = parent_step.parent;
                     const member_tok = tree.nodeData(fa_node).node_and_token[1];
                     const member_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(member_tok));
-                    const callee_spec = findLiteralArgCallee(ctx.spec.callees, member_name) orelse return true;
+                    const is_audited_callee = listContains(ctx.spec.audited_callees, member_name);
+                    const callee_spec_opt = findLiteralArgCallee(ctx.spec.callees, member_name);
+                    if (!is_audited_callee and callee_spec_opt == null) return true;
 
                     // Checked callee MUST be the direct `fn_expr` of a call (never taken as a function value).
                     const call_step = parentStripping(tree, ctx.pm, fa_node, false) orelse {
@@ -1310,6 +1383,20 @@ const Walker = struct {
                         try ctx.walker.emitRowHitAtDecl(ctx.row_i, member_tok, cur_decl, null, msg);
                         return true;
                     }
+
+                    if (is_audited_callee) {
+                        const cur_decl = ctx.walker.tokDecl(member_tok);
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "audited link-following call '{s}.{s}' requires allowlist entry",
+                            .{ ctx.spec.import_module, member_name },
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, member_tok, cur_decl, member_name, msg);
+                        return true;
+                    }
+
+                    const callee_spec = callee_spec_opt.?;
 
                     // Validate the required struct-literal argument at `callee_spec.arg_index`.
                     if (callee_spec.arg_index >= call.ast.params.len) {
@@ -2562,6 +2649,45 @@ fn extractSyscallArg0(
         },
         else => return .{ .non_literal = tree.nodeMainToken(cur) },
     }
+}
+
+const ExternNameResult = union(enum) {
+    literal: CalleeLastName,
+    non_literal: Ast.TokenIndex,
+};
+
+fn extractExternName(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    opts_node: Ast.Node.Index,
+) !ExternNameResult {
+    const unwrapped = ast.unwrapNameExpr(tree, opts_node);
+    var sbuf: [2]Ast.Node.Index = undefined;
+    const si = tree.fullStructInit(&sbuf, unwrapped) orelse {
+        return .{ .non_literal = tree.nodeMainToken(unwrapped) };
+    };
+    var name_count: usize = 0;
+    var name_val_node: Ast.Node.Index = undefined;
+    for (si.ast.fields) |val_node| {
+        const val_first = tree.firstToken(val_node);
+        if (val_first < 3) continue;
+        if (tree.tokenTag(val_first - 1) != .equal) continue;
+        if (tree.tokenTag(val_first - 2) != .identifier) continue;
+        if (tree.tokenTag(val_first - 3) != .period) continue;
+        const fname = try ast.decodeIdent(scratch, tree.tokenSlice(val_first - 2));
+        if (std.mem.eql(u8, fname, "name")) {
+            name_count += 1;
+            name_val_node = val_node;
+        }
+    }
+    if (name_count != 1) {
+        return .{ .non_literal = tree.nodeMainToken(unwrapped) };
+    }
+    const inner = ast.unwrapNameExpr(tree, name_val_node);
+    if (try ast.decodeStringNode(scratch, tree, inner)) |decoded| {
+        return .{ .literal = .{ .name = decoded, .tok = tree.nodeMainToken(inner) } };
+    }
+    return .{ .non_literal = tree.nodeMainToken(inner) };
 }
 
 fn findLiteralArgCallee(callees: []const root.LiteralArgCallee, name: []const u8) ?root.LiteralArgCallee {

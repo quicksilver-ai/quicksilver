@@ -3060,6 +3060,7 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     const fs2_live = findLiveRow("FS-2") orelse return error.MissingFs2Row;
     const fsd_live = findLiveRow("FS-D") orelse return error.MissingFsDRow;
 
+    var temp_follow_up_count: usize = 0;
     for ([_]zc.Row{ fs1_live, fs2_live, fsd_live }) |row| {
         try std.testing.expectEqual(@as(usize, 1), row.owners.len);
         try std.testing.expectEqualStrings("packages/fsopen/src/fsopen.zig", row.owners[0].path);
@@ -3074,8 +3075,21 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
             // Temporary PR 1 migration reason must never appear in FS-* rows.
             try std.testing.expect(!containsIgnoreCase(al.reason, "routed in pr 2"));
             try std.testing.expect(!containsIgnoreCase(al.remover, "routed in pr 2"));
+            if (std.mem.eql(u8, al.reason, "routed in a follow-up")) {
+                temp_follow_up_count += 1;
+                // Every temporary follow-up entry must name its tracking issue (`#NNN`).
+                try std.testing.expect(std.mem.indexOfScalar(u8, al.remover, '#') != null);
+            } else {
+                // Non-temporary entries must be permanent (`none: ...`) and cannot smuggle follow-ups.
+                try std.testing.expect(std.mem.startsWith(u8, al.remover, "none:"));
+                try std.testing.expect(!containsIgnoreCase(al.reason, "follow-up"));
+                try std.testing.expect(!containsIgnoreCase(al.remover, "follow-up"));
+            }
         }
     }
+    // Shrink-only exact pin on temporary `"routed in a follow-up"` entries across FS-1/FS-2/FS-D:
+    // 6 OUT-W writer entries (#369) + 5 quickpack helper entries (#752 / #682).
+    try std.testing.expectEqual(@as(usize, 11), temp_follow_up_count);
 
     // store.zig and license.zig must carry zero raw FS-1 / FS-2 allow entries.
     for ([_]zc.Row{ fs1_live, fs2_live }) |row| {
@@ -3217,9 +3231,12 @@ test "FS-2 receiver_aware_calls: catches colliding raw calls, qualified refs, an
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.open;\n}\n", .line = 3, .col = 19, .decl = "f" },
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.c.open;\n}\n", .line = 3, .col = 15, .decl = "f" },
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.open;\n}\n", .line = 3, .col = 22, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.system.open(\"a\", .{}, 0);\n}\n", .line = 3, .col = 26, .decl = "f" },
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.stat;\n}\n", .line = 3, .col = 19, .decl = "f" },
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.c.stat;\n}\n", .line = 3, .col = 15, .decl = "f" },
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.stat;\n}\n", .line = 3, .col = 22, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.system.stat(\"a\", null);\n}\n", .line = 3, .col = 26, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.system.creat(\"a\", 0);\n}\n", .line = 3, .col = 26, .decl = "f" },
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.Io.Dir;\n}\n", .line = 3, .col = 16, .decl = "f" },
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.fs.cwd;\n}\n", .line = 3, .col = 16, .decl = "f" },
         // Same-file std namespace alias bypasses (single-hop and multi-hop)
@@ -3239,6 +3256,32 @@ test "FS-2 receiver_aware_calls: catches colliding raw calls, qualified refs, an
         .{
             .src =
             \\const std = @import("std");
+            \\const sys = std.posix.system;
+            \\pub fn f() void {
+            \\    _ = sys.stat("a", null);
+            \\}
+            \\
+            ,
+            .line = 4,
+            .col = 13,
+            .decl = "f",
+        },
+        .{
+            .src =
+            \\const std = @import("std");
+            \\const sys = std.posix.system;
+            \\pub fn f() void {
+            \\    _ = sys.open("a", .{}, 0);
+            \\}
+            \\
+            ,
+            .line = 4,
+            .col = 13,
+            .decl = "f",
+        },
+        .{
+            .src =
+            \\const std = @import("std");
             \\const os = std.os;
             \\const l = os.linux;
             \\pub fn f() void {
@@ -3251,8 +3294,74 @@ test "FS-2 receiver_aware_calls: catches colliding raw calls, qualified refs, an
             .decl = "f",
         },
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = @field(std.posix, \"open\");\n}\n", .line = 3, .col = 27, .decl = "f" },
+        // Local extern fn / extern var declarations and literal @extern bypasses
+        .{
+            .src =
+            \\extern "c" fn open(p: [*:0]const u8, flags: c_int) c_int;
+            \\pub fn f() void {
+            \\    _ = open("a", 0);
+            \\}
+            \\
+            ,
+            .line = 1,
+            .col = 15,
+            .decl = "open",
+        },
+        .{
+            .src =
+            \\extern "c" fn stat(p: [*:0]const u8, b: *anyopaque) c_int;
+            \\pub fn f(b: *anyopaque) void {
+            \\    _ = stat("a", b);
+            \\}
+            \\
+            ,
+            .line = 1,
+            .col = 15,
+            .decl = "stat",
+        },
+        .{
+            .src =
+            \\const sys = struct {
+            \\    extern "c" fn open(p: [*:0]const u8, flags: c_int) c_int;
+            \\};
+            \\pub fn f() void {
+            \\    _ = sys.open("a", 0);
+            \\}
+            \\
+            ,
+            .line = 2,
+            .col = 19,
+            .decl = "sys.open",
+        },
+        .{
+            .src =
+            \\extern "c" const open: *const fn ([*:0]const u8, c_int) callconv(.c) c_int;
+            \\pub fn f() void {
+            \\    _ = open("a", 0);
+            \\}
+            \\
+            ,
+            .line = 1,
+            .col = 18,
+            .decl = "open",
+        },
+        .{
+            .src =
+            \\pub fn f() void {
+            \\    const op = @extern(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, .{ .name = "open" });
+            \\    _ = op("a", 0);
+            \\}
+            \\
+            ,
+            .line = 2,
+            .col = 88,
+            .decl = "f",
+        },
         // Syscall* with forbidden FS syscall names (enum literal, SYS.name, @intFromEnum, non-literal fail-closed, @call)
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall3(.openat, 0, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall2(.creat, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall3(.getdents, 0, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
+        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall3(.getdents64, 0, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall5(.renameat2, 0, 0, 0, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall2(std.os.linux.SYS.stat, 0, 0);\n}\n", .line = 3, .col = 48, .decl = "f" },
         .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.c.syscall(@intFromEnum(std.os.linux.SYS.mmap), 0);\n}\n", .line = 3, .col = 53, .decl = "f" },
@@ -3268,11 +3377,50 @@ test "FS-2 receiver_aware_calls: catches colliding raw calls, qualified refs, an
         try expectSingleFinding(&r, "FS-2", c.line, c.col, c.decl);
     }
 
-    // Green controls: fsopen + aliased fsopen + direct import + safe colliding APIs + non-FS syscall + test block + owner.
+    // Non-literal `@extern` `.name` fails closed under FS-2 (even if ZC-COMPUTED were allowlisted).
+    {
+        const dyn_extern_src =
+            \\pub fn f(comptime sym: []const u8) void {
+            \\    const op = @extern(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, .{ .name = sym });
+            \\    _ = op("a", 0);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, dyn_extern_src);
+        // Without computed allowlist: both ZC-COMPUTED and FS-2 report it.
+        {
+            var r = try runFsRowFixture(a, fs2, "src/bad_fs2.zig", dyn_extern_src);
+            defer r.deinit(a);
+            try std.testing.expect(hasFindingId(&r, "ZC-COMPUTED"));
+            try std.testing.expect(hasFindingId(&r, "FS-2"));
+        }
+        // Even with ZC-COMPUTED allowlisted, FS-2 still fails closed at `sym`.
+        {
+            const comp_allow = [_]zc.Allow{.{
+                .site = .{ .path = "src/bad_fs2.zig", .decl = "f" },
+                .name = "@extern",
+                .count = 1,
+                .reason = "test computed allow",
+                .remover = "none: test",
+            }};
+            const single = [_]zc.Row{fs2};
+            var st = try zc.rules.RunState.init(a, &single, &comp_allow);
+            defer st.deinit(a);
+            var r: zc.Report = .{};
+            defer r.deinit(a);
+            try zc.rules.checkBytes(a, "packages/fsopen/src/fsopen.zig", "pub const CWD = 0;\n", &single, &comp_allow, &st, &r);
+            try zc.rules.checkBytes(a, "src/bad_fs2.zig", dyn_extern_src, &single, &comp_allow, &st, &r);
+            try st.finalize(a, &single, &comp_allow, &r);
+            try expectSingleFinding(&r, "FS-2", 2, 88, "f");
+        }
+    }
+
+    // Green controls: fsopen + aliased fsopen + direct import + safe colliding APIs + non-FS syscall/extern + test block + owner.
     const clean_src =
         \\const std = @import("std");
         \\const fsopen = @import("fsopen");
         \\const fs = @import("fsopen");
+        \\extern "c" fn getpid() c_int;
         \\pub fn ok(a: anytype, store_dir: anytype, GgufFile: anytype, ast: anytype, ent: anytype) void {
         \\    _ = fsopen.openFile(a, fsopen.CWD, "x", .{ .source = .project, .max_bytes = 10 });
         \\    _ = fsopen.openDir(a, fsopen.CWD, "d", .{ .source = .walk, .max_bytes = 0 });
@@ -3286,11 +3434,16 @@ test "FS-2 receiver_aware_calls: catches colliding raw calls, qualified refs, an
         \\    _ = ent.stat.mode;
         \\    _ = .{ .source = .walk };
         \\    _ = std.os.linux.syscall1(.getpid, 0);
+        \\    _ = getpid();
+        \\    _ = @extern(*const fn () callconv(.c) c_int, .{ .name = "getpid" });
         \\}
         \\test "raw calls inside test skipped" {
         \\    _ = std.Io.Dir.cwd().openFile(std.testing.io, "a", .{});
         \\    _ = std.posix.open;
+        \\    _ = std.posix.system.open("a", .{}, 0);
         \\    _ = std.os.linux.syscall3(.openat, 0, 0, 0);
+        \\    const s = struct { extern "c" fn open(p: [*:0]const u8, f: c_int) c_int; };
+        \\    _ = s.open("a", 0);
         \\}
         \\
     ;
@@ -3313,12 +3466,14 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
     const a = std.testing.allocator;
     const fsd_live = findLiveRow("FS-D") orelse return error.MissingFsDRow;
 
-    // Verify all 8 Policy-taking callees and arg indices on the live FS-D row.
+    // Verify all 8 Policy-taking callees and audited link-following callees on the live FS-D row.
     const live_spec = switch (fsd_live.rule) {
         .literal_arg => |s| s,
         else => return error.UnexpectedRuleKind,
     };
     try std.testing.expectEqual(@as(usize, 8), live_spec.callees.len);
+    try std.testing.expectEqual(@as(usize, 1), live_spec.audited_callees.len);
+    try std.testing.expectEqualStrings("statFollow", live_spec.audited_callees[0]);
 
     var fsd = fsd_live;
     fsd.allow = &.{};
@@ -3343,6 +3498,7 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
             \\    _ = try fs.openFile(a, fs.CWD, "q", fs.Policy{ .source = .field, .max_bytes = cap });
             \\    _ = try @import("fsopen").openFile(a, d, "r", .{ .source = .walk, .max_bytes = cap });
             \\    _ = fsopen.iterate(a, d);
+            \\    _ = try fsopen.statNoFollow(a, d, "f");
             \\    _ = fsopen.Error.NotFound;
             \\}
             \\test "test block skipped" {
@@ -3367,6 +3523,9 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
         "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype, c: bool) void {\n    _ = fsopen.openFile(a, d, \"x\", if (c) .{ .source = .project, .max_bytes = 0 } else .{ .source = .walk, .max_bytes = 0 });\n}\n",
         // Non-literal .source (variable)
         "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype, src: fsopen.Source) void {\n    _ = fsopen.readAlloc(a, d, \"x\", .{ .source = src, .max_bytes = 10 });\n}\n",
+        // Non-literal .source whose identifier name matches an allowed_tags entry (`project`) — tests
+        // the `.enum_literal` check independently of the `allowed_tags` fallback (kills M2 mutant).
+        "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype) void {\n    const project = fsopen.Source.typed;\n    _ = fsopen.readAlloc(a, d, \"x\", .{ .source = project, .max_bytes = 10 });\n}\n",
         // Non-literal .source (qualified enum rather than .enum_literal)
         "const fsopen = @import(\"fsopen\");\npub fn bad(a: anytype, d: anytype) void {\n    _ = fsopen.readAlloc(a, d, \"x\", .{ .source = fsopen.Source.project, .max_bytes = 10 });\n}\n",
         // Non-literal .source (conditional)
@@ -3501,6 +3660,101 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
         {
             const zero_src = "const fs = @import(\"fsopen\");\npub fn load(a: anytype, d: anytype) void {\n    _ = fs.readAlloc(a, d, \"x\", .{ .source = .project, .max_bytes = 10 });\n}\n";
             var r_stale = try runFsRowFixture(a, fsd_allow, "src/aud.zig", zero_src);
+            defer r_stale.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r_stale.findings.items.len);
+            try std.testing.expectEqualStrings("ZC-STALE", r_stale.findings.items[0].row_id);
+        }
+    }
+
+    // 4. Audited no-Policy link-following callee (`fsopen.statFollow`): unlisted fails, function-value
+    //    and @field bypasses fail closed (not swallowed by allowlist), exact count passes, over-count
+    //    fails, and 0 hits triggers ZC-STALE.
+    {
+        const allow_sf = [_]zc.Allow{.{
+            .site = .{ .path = "src/sf.zig", .decl = "probe" },
+            .name = "statFollow",
+            .count = 1,
+            .reason = "audited statFollow test",
+            .remover = "none: test",
+        }};
+        var fsd_sf = fsd_live;
+        fsd_sf.allow = &allow_sf;
+
+        const sf_one =
+            \\const fs = @import("fsopen");
+            \\pub fn probe(a: anytype, d: anytype) void {
+            \\    _ = fs.statFollow(a, d, "x");
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, sf_one);
+
+        // Unlisted -> 1 FS-D finding.
+        {
+            var r_unlisted = try runFsRowFixture(a, fsd, "src/sf.zig", sf_one);
+            defer r_unlisted.deinit(a);
+            try expectSingleFinding(&r_unlisted, "FS-D", 3, 12, "probe");
+        }
+        // Direct @import("fsopen").statFollow -> 1 FS-D finding.
+        {
+            const sf_direct =
+                \\pub fn probe(a: anytype, d: anytype) void {
+                \\    _ = @import("fsopen").statFollow(a, d, "x");
+                \\}
+                \\
+            ;
+            try expectCleanParse(a, sf_direct);
+            var r_dir = try runFsRowFixture(a, fsd, "src/sf.zig", sf_direct);
+            defer r_dir.deinit(a);
+            try expectSingleFinding(&r_dir, "FS-D", 2, 27, "probe");
+        }
+        // Exact count = 1 -> 0 findings.
+        {
+            var r_ok = try runFsRowFixture(a, fsd_sf, "src/sf.zig", sf_one);
+            defer r_ok.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+        }
+        // Function-value bypass is NOT swallowed by the `"statFollow"` allowlist entry.
+        {
+            const sf_fnval =
+                \\const fs = @import("fsopen");
+                \\pub fn probe(a: anytype, d: anytype) void {
+                \\    _ = fs.statFollow(a, d, "x");
+                \\    const g = fs.statFollow;
+                \\    _ = g;
+                \\}
+                \\
+            ;
+            try expectCleanParse(a, sf_fnval);
+            var r_fnval = try runFsRowFixture(a, fsd_sf, "src/sf.zig", sf_fnval);
+            defer r_fnval.deinit(a);
+            try expectSingleFinding(&r_fnval, "FS-D", 4, 18, "probe");
+        }
+        // 2 hits with count = 1 -> 2nd hit reported as FS-D.
+        {
+            const sf_two =
+                \\const fs = @import("fsopen");
+                \\pub fn probe(a: anytype, d: anytype) void {
+                \\    _ = fs.statFollow(a, d, "x");
+                \\    _ = fs.statFollow(a, d, "y");
+                \\}
+                \\
+            ;
+            try expectCleanParse(a, sf_two);
+            var r_over = try runFsRowFixture(a, fsd_sf, "src/sf.zig", sf_two);
+            defer r_over.deinit(a);
+            try expectSingleFinding(&r_over, "FS-D", 4, 12, "probe");
+        }
+        // 0 hits with count = 1 -> ZC-STALE.
+        {
+            const sf_zero =
+                \\const fs = @import("fsopen");
+                \\pub fn probe(a: anytype, d: anytype) void {
+                \\    _ = fs.statNoFollow(a, d, "x");
+                \\}
+                \\
+            ;
+            var r_stale = try runFsRowFixture(a, fsd_sf, "src/sf.zig", sf_zero);
             defer r_stale.deinit(a);
             try std.testing.expectEqual(@as(usize, 1), r_stale.findings.items.len);
             try std.testing.expectEqualStrings("ZC-STALE", r_stale.findings.items[0].row_id);

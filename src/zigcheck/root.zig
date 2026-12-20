@@ -129,6 +129,10 @@ pub const ReceiverAwareCalls = struct {
     /// Forbidden syscall number names in arg 0 of any `syscall_callees` call.
     /// Non-literal / dynamic arg 0 fails closed as a hit.
     syscall_arg0_names: []const []const u8 = &.{},
+    /// Extern C/ABI symbol names forbidden in `extern fn <name>(...)` / `extern var/const <name>`
+    /// declarations (top-level or container-nested) and `@extern(..., .{ .name = "<name>" })`
+    /// outside owners. When non-empty, non-literal or malformed `@extern` `.name` fails closed.
+    extern_symbols: []const []const u8 = &.{},
 };
 
 /// One callee checked by `LiteralArg` (0-based argument index of the required struct literal).
@@ -154,6 +158,10 @@ pub const LiteralArg = struct {
     /// Enum tag names permitted without an allowlist entry. When non-empty, any tag not in
     /// `audited_tags` or `allowed_tags` fails closed.
     allowed_tags: []const []const u8 = &.{},
+    /// Module member names (e.g. `"statFollow"`) that unconditionally follow symlinks without
+    /// taking a `Policy` argument. Every direct call requires an allowlist entry keyed by the
+    /// callee name; taking one as a function value or escaping via `@field` fails closed.
+    audited_callees: []const []const u8 = &.{},
 };
 
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
