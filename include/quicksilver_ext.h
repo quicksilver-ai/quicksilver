@@ -96,6 +96,8 @@ uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
 // Metal kernel (`mlx_fast_metal_kernel.ctx`) mutates in place, overriding the source-text
 // heuristic (`computeWriteInMaskDesc`). Pass `0` for strictly read-only inputs or `0xFFFFFFFFu`
 // for conservative all-inputs-writable; non-`0xFFFFFFFFu` masks with bit 31 set are refused.
+// Note: this mask is caller-declared and unverified until AIR-level verification (#274);
+// under-declaring a mask drops RAW/WAR barriers on inputs the kernel actually writes.
 // Caller-serialized: call before first `apply` (or while idle).
 // Returns 0 on success, -1 on invalid arguments (sets `qs_ext_last_error()`).
 int qs_mlx_fast_metal_kernel_set_write_mask(void* kernel_ctx, uint32_t write_in_mask);

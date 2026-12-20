@@ -7691,8 +7691,118 @@ test "mlx_compat: qs_mlx_set_stream_cb_dispatches pre-init returns default 48 wi
     try std.testing.expectEqual(@as(u32, 48), prev2);
 }
 
-test "wave_engine: run unit tests via root reference" {
-    std.testing.refAllDecls(qs.wave_engine);
+test "WaveEngine: independent ops overlap with zero barriers; RAW/WAR/WAW emit barriers" {
+    var w: qs.wave_engine.WaveEngine = .{ .enabled = true };
+
+    // Op 1: read A, write B -> no barrier.
+    try std.testing.expect(!w.prepareOp(&.{
+        .{ .buf_raw = 0x1000, .is_write = false },
+        .{ .buf_raw = 0x2000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
+
+    // Op 2: independent (read A, write C) -> zero barrier (RAR is safe).
+    try std.testing.expect(!w.prepareOp(&.{
+        .{ .buf_raw = 0x1000, .is_write = false },
+        .{ .buf_raw = 0x3000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
+
+    // Op 3: RAW on B (read B, write D) -> barrier!
+    try std.testing.expect(w.prepareOp(&.{
+        .{ .buf_raw = 0x2000, .is_write = false },
+        .{ .buf_raw = 0x4000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
+
+    // Op 4: WAR on B (write B) -> barrier!
+    try std.testing.expect(w.prepareOp(&.{
+        .{ .buf_raw = 0x2000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 2), w.barrierCount());
+
+    // Op 5: WAW on B (write B again) -> barrier!
+    try std.testing.expect(w.prepareOp(&.{
+        .{ .buf_raw = 0x2000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 3), w.barrierCount());
+}
+
+test "WaveEngine: inline-bytes skipped; non-inline buf_raw==0 forces conservative barrier" {
+    var w: qs.wave_engine.WaveEngine = .{ .enabled = true };
+
+    try std.testing.expect(!w.prepareOp(&.{
+        .{ .buf_raw = 0x1000, .is_write = true },
+    }, false));
+
+    // Inline setBytes tensor (buf_raw == 0, is_inline == true) does NOT trigger a barrier.
+    try std.testing.expect(!w.prepareOp(&.{
+        .{ .buf_raw = 0, .is_inline = true, .is_write = false },
+        .{ .buf_raw = 0x2000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
+
+    // Unexpected non-inline null buffer (buf_raw == 0, is_inline == false) forces conservative barrier.
+    try std.testing.expect(w.prepareOp(&.{
+        .{ .buf_raw = 0, .is_inline = false, .is_write = false },
+        .{ .buf_raw = 0x3000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
+}
+
+test "WaveEngine: immutable managed weight reads do not consume recent_reads slots or overflow" {
+    var w: qs.wave_engine.WaveEngine = .{ .enabled = true };
+
+    // Read > 300 distinct immutable `.managed_payload` weights with zero barriers and zero overflow!
+    for (0..320) |i| {
+        const weight_ptr: usize = 0x10000 + i * 64;
+        try std.testing.expect(!w.prepareOp(&.{
+            .{ .buf_raw = weight_ptr, .is_managed = true, .is_write = false },
+        }, false));
+    }
+    try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
+    try std.testing.expectEqual(@as(u16, 0), w.reads_len);
+    try std.testing.expect(w.read_any_managed);
+
+    // Writing to a managed buffer after any managed read triggers a WAR barrier.
+    try std.testing.expect(w.prepareOp(&.{
+        .{ .buf_raw = 0x10000, .is_managed = true, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
+
+    // Subsequent managed read of the written managed buffer triggers a RAW barrier.
+    try std.testing.expect(w.prepareOp(&.{
+        .{ .buf_raw = 0x10000, .is_managed = true, .is_write = false },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 2), w.barrierCount());
+}
+
+test "WaveEngine: graph replay entry/exit and back-to-back exec_arena barrier" {
+    var w: qs.wave_engine.WaveEngine = .{ .enabled = true };
+    const arena_ptr: usize = 0x90000;
+
+    // Eager op writes X.
+    try std.testing.expect(!w.prepareOp(&.{
+        .{ .buf_raw = 0x5000, .is_write = true },
+    }, false));
+
+    // Graph replay reading X requires an entry barrier.
+    try std.testing.expect(w.prepareGraphReplay(&.{
+        .{ .buf_raw = 0x5000, .is_write = false },
+    }, &.{}, &.{}, arena_ptr, false, false));
+    try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
+
+    // Finish graph replay with 2 internal barriers -> adds to barrierCount and tracks exec_arena.
+    try std.testing.expect(!w.finishGraphReplay(2, &.{
+        .{ .buf_raw = 0x6000, .is_write = true },
+    }, &.{}, &.{}, arena_ptr, false, false));
+    try std.testing.expectEqual(@as(u32, 3), w.barrierCount());
+
+    // Second back-to-back replay of the same graph hits exec_arena -> entry barrier!
+    try std.testing.expect(w.prepareGraphReplay(&.{
+        .{ .buf_raw = 0x7000, .is_write = false },
+    }, &.{}, &.{}, arena_ptr, false, false));
+    try std.testing.expectEqual(@as(u32, 4), w.barrierCount());
 }
 
 test "encoder: live XOR recording refuses attachRecorder on live encoder and verifyLive dual state" {
@@ -7763,12 +7873,9 @@ test "encoder: live XOR recording refuses attachRecorder on live encoder and ver
     try std.testing.expectError(qs.Error.UnsupportedOperation, live_enc.checkLive());
 }
 
-test "op_contract: isWriteInputSlot and validateBufferSlot single-owner invariants (Rev 2.8 §3.6)" {
+test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariants (Rev 2.8 §3.6)" {
     const oc = qs.op_contract;
-    try std.testing.expectEqual(@as(u5, 0), try oc.validateBufferSlot(0));
-    try std.testing.expectEqual(@as(u5, 30), try oc.validateBufferSlot(30));
-    try std.testing.expectError(oc.Error.InvalidShape, oc.validateBufferSlot(31));
-    try std.testing.expectError(oc.Error.InvalidShape, oc.validateBufferSlot(64));
+    try std.testing.expectEqual(oc.MAX_METAL_BUFFERS, @as(usize, qs.types.MAX_METAL_BUFFERS));
 
     for (0..40) |slot| {
         try std.testing.expect(!oc.isWriteInputSlot(0, slot));

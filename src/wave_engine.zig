@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `quicksilver.wave_engine.WaveEngine` — Single Dynamic Intra-CB Write/Read Order Owner.
 //!
-//! Replaces `ConcurrentBarrierTracker` (`src/mlx_compat/mlx.zig`) one-for-one (Epic #464 Rev 2.8 §3.4):
+//! Extracts the 512-entry `ConcurrentBarrierTracker` out of `src/mlx_compat/mlx.zig` into a
+//! dedicated single-owner module (Epic #464 P1, #482):
 //! - Computes dynamic intra-CB `memoryBarrierBuffers()` requirements for live eager dispatches and
-//!   at `NativeGraph.replayIntoOpenStream` entry/exit boundaries.
+//!   at `NativeGraph.replayIntoOpenStream` entry/exit boundaries using bounded linear-scan sets
+//!   (`BARRIER_TRACK_CAP = 512`) keyed on opaque `buf_raw: usize` (`@intFromPtr(buf_raw)`).
 //! - Disjoint from `ReplayGraph`'s static capture-time scheduler (`src/replay.zig`), which bakes
 //!   static intra-graph barriers once at capture time over immutable `ReplayCmd` lists.
-//! - Keys on opaque `buf_raw: usize` (`@intFromPtr(buf_raw)`), skipping CPU-copied `setBytes`
-//!   inline-bytes tensors (`buf_raw == 0 and is_inline`), forcing a conservative barrier on
-//!   unexpected `buf_raw == 0` non-inline buffers, and preserving the immutable `.managed_payload`
-//!   weight-read skip (1-bit `read_any_managed` / `dirty_has_managed` fast path).
+//! - Skips CPU-copied `setBytes` inline-bytes tensors (`buf_raw == 0 and is_inline`), forces a
+//!   conservative barrier via the overflow path on unexpected `buf_raw == 0` non-inline refs,
+//!   records writable inputs/outputs solely in `dirty_writes` (covering RAW/WAR/WAW), sets
+//!   `read_any_managed` on managed outputs, and skips per-slot `recent_reads` tracking for
+//!   immutable `.managed_payload` reads (using the 1-bit `read_any_managed`/`dirty_has_managed`
+//!   fast path).
+//! - Note: O(1) slot/epoch tracking, overlapping sub-buffer alias refusal, and `.heavy` SLC
+//!   barriers remain follow-up work under #482.
 
 const std = @import("std");
 
@@ -361,119 +367,3 @@ pub const WaveEngine = struct {
         return false;
     }
 };
-
-// ── Unit Tests ───────────────────────────────────────────────────────────────
-
-test "WaveEngine: independent ops overlap with zero barriers; RAW/WAR/WAW emit barriers" {
-    var w: WaveEngine = .{ .enabled = true };
-
-    // Op 1: read A, write B -> no barrier.
-    try std.testing.expect(!w.prepareOp(&.{
-        .{ .buf_raw = 0x1000, .is_write = false },
-        .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
-    try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
-
-    // Op 2: independent (read A, write C) -> zero barrier (RAR is safe).
-    try std.testing.expect(!w.prepareOp(&.{
-        .{ .buf_raw = 0x1000, .is_write = false },
-        .{ .buf_raw = 0x3000, .is_write = true },
-    }, false));
-    try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
-
-    // Op 3: RAW on B (read B, write D) -> barrier!
-    try std.testing.expect(w.prepareOp(&.{
-        .{ .buf_raw = 0x2000, .is_write = false },
-        .{ .buf_raw = 0x4000, .is_write = true },
-    }, false));
-    try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
-
-    // Op 4: WAR on B (write B) -> barrier!
-    try std.testing.expect(w.prepareOp(&.{
-        .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
-    try std.testing.expectEqual(@as(u32, 2), w.barrierCount());
-
-    // Op 5: WAW on B (write B again) -> barrier!
-    try std.testing.expect(w.prepareOp(&.{
-        .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
-    try std.testing.expectEqual(@as(u32, 3), w.barrierCount());
-}
-
-test "WaveEngine: inline-bytes skipped; non-inline buf_raw==0 forces conservative barrier" {
-    var w: WaveEngine = .{ .enabled = true };
-
-    try std.testing.expect(!w.prepareOp(&.{
-        .{ .buf_raw = 0x1000, .is_write = true },
-    }, false));
-
-    // Inline setBytes tensor (buf_raw == 0, is_inline == true) does NOT trigger a barrier.
-    try std.testing.expect(!w.prepareOp(&.{
-        .{ .buf_raw = 0, .is_inline = true, .is_write = false },
-        .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
-    try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
-
-    // Unexpected non-inline null buffer (buf_raw == 0, is_inline == false) forces conservative barrier.
-    try std.testing.expect(w.prepareOp(&.{
-        .{ .buf_raw = 0, .is_inline = false, .is_write = false },
-        .{ .buf_raw = 0x3000, .is_write = true },
-    }, false));
-    try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
-}
-
-test "WaveEngine: immutable managed weight reads do not consume recent_reads slots or overflow" {
-    var w: WaveEngine = .{ .enabled = true };
-
-    // Read > 300 distinct immutable `.managed_payload` weights with zero barriers and zero overflow!
-    for (0..320) |i| {
-        const weight_ptr: usize = 0x10000 + i * 64;
-        try std.testing.expect(!w.prepareOp(&.{
-            .{ .buf_raw = weight_ptr, .is_managed = true, .is_write = false },
-        }, false));
-    }
-    try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
-    try std.testing.expectEqual(@as(u16, 0), w.reads_len);
-    try std.testing.expect(w.read_any_managed);
-
-    // Writing to a managed buffer after any managed read triggers a WAR barrier.
-    try std.testing.expect(w.prepareOp(&.{
-        .{ .buf_raw = 0x10000, .is_managed = true, .is_write = true },
-    }, false));
-    try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
-
-    // Subsequent managed read of the written managed buffer triggers a RAW barrier.
-    try std.testing.expect(w.prepareOp(&.{
-        .{ .buf_raw = 0x10000, .is_managed = true, .is_write = false },
-    }, false));
-    try std.testing.expectEqual(@as(u32, 2), w.barrierCount());
-}
-
-test "WaveEngine: graph replay entry/exit and back-to-back exec_arena barrier" {
-    var w: WaveEngine = .{ .enabled = true };
-    const arena_ptr: usize = 0x90000;
-
-    // Eager op writes X.
-    try std.testing.expect(!w.prepareOp(&.{
-        .{ .buf_raw = 0x5000, .is_write = true },
-    }, false));
-
-    // Graph replay reading X requires an entry barrier.
-    try std.testing.expect(w.prepareGraphReplay(&.{
-        .{ .buf_raw = 0x5000, .is_write = false },
-    }, &.{}, &.{}, arena_ptr, false, false));
-    try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
-
-    // Finish graph replay with 2 internal barriers -> adds to barrierCount and tracks exec_arena.
-    try std.testing.expect(!w.finishGraphReplay(2, &.{
-        .{ .buf_raw = 0x6000, .is_write = true },
-    }, &.{}, &.{}, arena_ptr, false, false));
-    try std.testing.expectEqual(@as(u32, 3), w.barrierCount());
-
-    // Second back-to-back replay of the same graph hits exec_arena -> entry barrier!
-    try std.testing.expect(w.prepareGraphReplay(&.{
-        .{ .buf_raw = 0x7000, .is_write = false },
-    }, &.{}, &.{}, arena_ptr, false, false));
-    try std.testing.expectEqual(@as(u32, 4), w.barrierCount());
-}
