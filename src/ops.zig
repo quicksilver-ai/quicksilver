@@ -7553,6 +7553,7 @@ pub fn kvAppendPairBf16(
 }
 
 test "ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-nax entries" {
+    const kg_nax = @import("quickgroup_nax");
     const src: [:0]const u8 = @embedFile("ops.zig");
     var known = std.StringHashMap(void).init(std.testing.allocator);
     defer known.deinit();

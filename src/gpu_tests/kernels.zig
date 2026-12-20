@@ -813,11 +813,10 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
     if (!precompiled_metallibs.precompile_enabled) return error.SkipZigTest;
 
     const kg_ops = @import("quickgroup_ops");
-    var ctx = try qs.Context.init(std.testing.allocator);
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return common.handleMissingDevice(err);
     defer ctx.deinit();
 
-    const prev_order = qs.types.getMathOrder();
-    defer qs.types.setMathOrder(prev_order);
+    defer qs.types.setMathOrder(null);
 
     const mc = qs.backend.metal.c;
     const misses_before = mc.qs_library_precompiled_miss_count();
