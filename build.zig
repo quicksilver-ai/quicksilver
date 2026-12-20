@@ -1778,6 +1778,12 @@ pub fn build(b: *std.Build) void {
         .root_module = kg_common_mod,
     });
     const run_kg_common = b.addRunArtifact(kg_common_tests);
+    const metal_verify_tests = b.addTest(.{
+        .name = "metal-verify-record-test",
+        .filters = filters,
+        .root_module = core.metal_verify_record,
+    });
+    const run_metal_verify = b.addRunArtifact(metal_verify_tests);
 
     const w64_precise_mod = b.createModule(.{
         .target = target,
@@ -1811,6 +1817,7 @@ pub fn build(b: *std.Build) void {
 
     const kg_common_step = b.step("quickgroup-common-test", "Run quickgroup-common header, PTX emit, and Wave64 harness tests");
     kg_common_step.dependOn(&run_kg_common.step);
+    kg_common_step.dependOn(&run_metal_verify.step);
     kg_common_step.dependOn(&run_w64_precise.step);
     kg_common_step.dependOn(&run_w64_fast.step);
     test_step.dependOn(kg_common_step);

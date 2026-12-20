@@ -199,7 +199,6 @@ test "quickgroup-common: assemblePortableUnits concatenates with #line and fails
 }
 
 test {
-    _ = metal_verify_record;
     _ = validators;
     _ = @import("validate_cli.zig");
 }

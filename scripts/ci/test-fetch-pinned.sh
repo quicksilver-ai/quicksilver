@@ -1296,10 +1296,13 @@ SH
   # check-kernel-groups-aot.sh --metal must take its tools from fetch-pinned.sh --verify via
   # single-owner `qs-kg-validate parse-verify`, never xcrun --find or ad-hoc bash TSV parsing.
   KG_VAL_BIN="${ROOT}/zig-out/bin/qs-kg-validate"
+  KG_VAL_BUILD_ERR=""
   if [ ! -x "$KG_VAL_BIN" ]; then
     KG_VAL_PREFIX="$TMP/kg-val-prefix"
-    if (cd "$ROOT" && zig build qs-kg-validate --prefix "$KG_VAL_PREFIX" >/dev/null 2>&1); then
+    if (cd "$ROOT" && zig build qs-kg-validate --prefix "$KG_VAL_PREFIX" >"$TMP/kg-val-build.out" 2>"$TMP/kg-val-build.err"); then
       KG_VAL_BIN="${KG_VAL_PREFIX}/bin/qs-kg-validate"
+    else
+      KG_VAL_BUILD_ERR="$(cat "$TMP/kg-val-build.err" 2>/dev/null || true)"
     fi
   fi
   KG_FIX="$TMP/kg-aot-verify-owner"
@@ -1368,33 +1371,34 @@ SH
     pass "F07n check-kernel-groups-aot.sh --metal uses tools from fetch-pinned.sh --verify via qs-kg-validate parse-verify, never xcrun"
   else
     fail "F07n check-kernel-groups-aot.sh --metal must use --verify tools" \
-         "rc=$rc7n v_used=$(test -f "$KG_V_USED" && echo yes || echo no) x_used=$(test -e "$KG_X_USED" && echo yes || echo no) out=$out7n"
+         "rc=$rc7n v_used=$(test -f "$KG_V_USED" && echo yes || echo no) x_used=$(test -e "$KG_X_USED" && echo yes || echo no) build_err=$KG_VAL_BUILD_ERR out=$out7n"
   fi
 
-  # F07n2: shell gate enforces every single-owner record rule via qs-kg-validate parse-verify.
+  # F07n2: shell gate enforces every single-owner record rule via qs-kg-validate parse-verify,
+  # matching the exact expected parse-verify error name on stderr so missing-binary failures cannot pass.
   kg_bad_failed=""
-  while IFS='|' read -r b_label b_raw; do
+  while IFS='|' read -r b_label b_err b_raw; do
     [ -n "$b_label" ] || continue
     rm -f "$KG_V_USED"
     rc_bad=0
-    MOCK_VERIFY_RAW="$b_raw" PATH="$KG_POISON:/usr/bin:/bin" \
-      /bin/bash "$ROOT/scripts/ci/run-test" "$KG_FIX/scripts/check-kernel-groups-aot.sh" --metal --validator "$KG_VAL_BIN" >/dev/null 2>&1 || rc_bad=$?
-    if [ "$rc_bad" -eq 0 ] || [ -e "$KG_V_USED" ]; then
-      kg_bad_failed="${kg_bad_failed}${b_label}(rc=${rc_bad}) "
+    out_bad="$(MOCK_VERIFY_RAW="$b_raw" PATH="$KG_POISON:/usr/bin:/bin" \
+      /bin/bash "$ROOT/scripts/ci/run-test" "$KG_FIX/scripts/check-kernel-groups-aot.sh" --metal --validator "$KG_VAL_BIN" 2>&1)" || rc_bad=$?
+    if [ "$rc_bad" -eq 0 ] || [ -e "$KG_V_USED" ] || ! grep -Fq "mode=parse-verify error=${b_err}" <<< "$out_bad"; then
+      kg_bad_failed="${kg_bad_failed}${b_label}(rc=${rc_bad},want=${b_err}) "
     fi
   done <<EOF
-empty_installed_dir|${KG_VTOOLS}/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\t\t/dev/mock\n
-relative_installed_dir|${KG_VTOOLS}/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\trel/dir\t/dev/mock\n
-five_fields|${KG_VTOOLS}/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\t${KG_VTOOLS}\n
-seven_fields|${KG_VTOOLS}/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\t${KG_VTOOLS}\t/dev/mock\textra\n
-multiline|${KG_VTOOLS}/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\t${KG_VTOOLS}\t/dev/mock\nsecond\n
-relative_metal_bin|rel/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\t${KG_VTOOLS}\t/dev/mock\n
-empty_developer_dir|${KG_VTOOLS}/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\t${KG_VTOOLS}\t\n
+empty_installed_dir|EmptyField|${KG_VTOOLS}/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\t\t/dev/mock\n
+relative_installed_dir|RelativePath|${KG_VTOOLS}/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\trel/dir\t/dev/mock\n
+five_fields|WrongFieldCount|${KG_VTOOLS}/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\t${KG_VTOOLS}\n
+seven_fields|WrongFieldCount|${KG_VTOOLS}/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\t${KG_VTOOLS}\t/dev/mock\textra\n
+multiline|MultiLineOutput|${KG_VTOOLS}/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\t${KG_VTOOLS}\t/dev/mock\nsecond\n
+relative_metal_bin|RelativePath|rel/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\t${KG_VTOOLS}\t/dev/mock\n
+empty_developer_dir|EmptyField|${KG_VTOOLS}/metal\t${KG_VTOOLS}/metallib\t32023.922\t32023.922.4\t${KG_VTOOLS}\t\n
 EOF
   if [ -z "$kg_bad_failed" ]; then
-    pass "F07n2 check-kernel-groups-aot.sh --metal refuses empty/relative installed_dir, wrong field counts, multi-line, and relative paths"
+    pass "F07n2 check-kernel-groups-aot.sh --metal refuses empty/relative installed_dir, wrong field counts, multi-line, and relative paths with exact parse-verify errors"
   else
-    fail "F07n2 check-kernel-groups-aot.sh --metal must refuse malformed verify records" "accepted: $kg_bad_failed"
+    fail "F07n2 check-kernel-groups-aot.sh --metal must refuse malformed verify records" "failed: $kg_bad_failed"
   fi
 
   # F07p1/F07p2: --probe-rejects serves validated metal-probe-rejects pin and refuses wrong kinds.
