@@ -20,7 +20,7 @@ jobs:
     with:
       require-darkbloom: false
       lanes: |
-        build-and-test-macos macos_arm64 xcode-27
+        build-and-test-macos macos_arm64 xcode-27 0
 
   build-and-test-macos:
     needs: route
