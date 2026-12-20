@@ -2112,35 +2112,21 @@ fn denseGqaAttnDims(
     const vf = facts.get(.v) orelse return error.InvalidShape;
     const of = facts.get(.out) orelse return error.InvalidShape;
 
+    const sd = try op_contract.sdpaDims(qf, kf, vf, of);
     if (kf.strides[3] != 1 or vf.strides[3] != 1) return error.InvalidShape;
     if (kf.strides[0] < 0 or kf.strides[1] < 0 or kf.strides[2] < 0) return error.InvalidShape;
     if (vf.strides[0] < 0 or vf.strides[1] < 0 or vf.strides[2] < 0) return error.InvalidShape;
-    if (!std.mem.eql(i32, qf.shape[0..4], of.shape[0..4]) or !std.mem.eql(i32, kf.shape[0..4], vf.shape[0..4])) {
-        return error.InvalidShape;
-    }
-
-    const B = try op_contract.checkedDimU32(qf.shape[0]);
-    const HQ = try op_contract.checkedPosDimU32(qf.shape[1]);
-    const SQ = try op_contract.checkedDimU32(qf.shape[2]);
-    const D = try op_contract.checkedPosDimU32(qf.shape[3]);
-    const HKV = try op_contract.checkedPosDimU32(kf.shape[1]);
-    const SK = try op_contract.checkedDimU32(kf.shape[2]);
-
-    if (kf.shape[0] != qf.shape[0] or kf.shape[3] != qf.shape[3]) return error.InvalidShape;
-    if (D > 256 or (HQ % HKV) != 0) return error.InvalidShape;
-    if (!cfg.is_causal and cfg.window_size > 0 and SQ > 1) return error.InvalidShape;
-
-    const q_elems = try op_contract.checkedElemCount(qf);
-    const k_elems = try op_contract.checkedElemCount(kf);
+    if (sd.HQ == 0 or sd.D == 0 or sd.D > 256) return error.InvalidShape;
+    if (!cfg.is_causal and cfg.window_size > 0 and sd.SQ > 1) return error.InvalidShape;
 
     return .{
         .dims = .{
-            .B = B,
-            .HQ = HQ,
-            .HKV = HKV,
-            .SQ = SQ,
-            .SK = SK,
-            .D = D,
+            .B = sd.B,
+            .HQ = sd.HQ,
+            .HKV = sd.HKV,
+            .SQ = sd.SQ,
+            .SK = sd.SK,
+            .D = sd.D,
             .k_sb = @intCast(kf.strides[0]),
             .k_sh = @intCast(kf.strides[1]),
             .k_ss = @intCast(kf.strides[2]),
@@ -2149,10 +2135,10 @@ fn denseGqaAttnDims(
             .v_ss = @intCast(vf.strides[2]),
         },
         .elems = .init(.{
-            .q = q_elems,
-            .k = k_elems,
-            .v = k_elems,
-            .out = q_elems,
+            .q = sd.q_elems,
+            .k = sd.k_elems,
+            .v = sd.k_elems,
+            .out = sd.q_elems,
         }),
     };
 }
