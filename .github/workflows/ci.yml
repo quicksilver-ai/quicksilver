@@ -222,6 +222,14 @@ jobs:
           cp zig-out/lib/libquickmetal.dylib "$plugin_dir/libquickmetal.dylib"
           QUICKSILVER_BACKEND_PATH="$plugin_dir" ./zig-out/bin/metal-plugin-e2e-test
 
+      # Last, so a parity failure hides no other result. Fails, never skips, without a GPU: both
+      # providers must report the same Metal device.
+      - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, mlx order)
+        run: |
+          zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
+          bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
+          python3 scripts/abi/parity.py "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
+
   fsopen-linux:
     name: fsopen Linux tests
     timeout-minutes: 20

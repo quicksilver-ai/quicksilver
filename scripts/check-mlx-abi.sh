@@ -50,6 +50,7 @@ if exports != cov_native:
 PY
 python3 scripts/abi/generate.py
 python3 scripts/abi/parity.py --check
+python3 scripts/abi/parity.py --selftest
 if [[ ${QS_METAL_TESTS:-0} == 1 ]]; then
   clang -std=c11 -Wall -Werror -I"$headers" scripts/metal-inference.c \
     -Lzig-out/lib -lquicksilver -Wl,-rpath,"$PWD/zig-out/lib" -o "$tmp/inference"
