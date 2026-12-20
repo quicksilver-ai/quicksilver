@@ -275,22 +275,22 @@ YAML
 "$qpk" install --endpoint metal --recipe "$root/ext-recipes/r.yaml"
 grep -qx recipe-overlay .quickpack/libs/demo/src/value.txt
 "$qpk" verify --endpoint metal --recipe "$root/ext-recipes/r.yaml"
-QPK_RECIPES="$root/ext-recipes/r.yaml" "$qpk" verify
+QPK_RECIPES="$root/ext-recipes/r.yaml" "$qpk" verify --endpoint metal
 "$qpk" install --frozen --offline --endpoint metal --recipe "$root/ext-recipes/r.yaml"
 
 # Plain verify without recipe refuses with the L1 message + hint.
-reject_fast "$qpk" verify
+reject_fast env -u QUICKSILVER_ENDPOINT "$qpk" verify
 grep -Fq "does not match quickpack.lock" unexpected.log
 grep -Fq "pass the recipe that declares this patch" unexpected.log
 
 # Wrong recipe directory refuses: with --recipe or QPK_RECIPES (resolution drift on v2 lock,
 # and LegacyLockfile on a v1 lock via #412 checkFingerprint).
 reject_fast "$qpk" verify --endpoint metal --recipe "$root/other-recipes/other.yaml"
-reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify
+reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify --endpoint metal
 grep -Fq "FAIL resolution drift" unexpected.log || { cat unexpected.log >&2; exit 1; }
 cp quickpack.lock abs-orig.lock
 sed 's/^version: 2$/version: 1/; /^resolution:/d' abs-orig.lock > quickpack.lock
-reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify
+reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify --endpoint metal
 grep -Fq "run qpk lock to migrate the v1 lock" unexpected.log || { cat unexpected.log >&2; exit 1; }
 mv abs-orig.lock quickpack.lock
 
@@ -306,7 +306,7 @@ mv "$root/ext-recipes/patches/ov-target.txt" "$root/ext-recipes/patches/ov.txt"
 cp quickpack.lock abs-orig.lock
 sed "s|[^[:space:]\"']*ext-recipes/patches/ov.txt|/net/example/x.patch|" abs-orig.lock > quickpack.lock
 grep -Fq "/net/example/x.patch" quickpack.lock
-reject_fast "$qpk" verify
+reject_fast env -u QUICKSILVER_ENDPOINT "$qpk" verify
 grep -Fq "pass the recipe that declares this patch" unexpected.log
 mv abs-orig.lock quickpack.lock
 
