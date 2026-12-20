@@ -1877,3 +1877,67 @@ test "quickengine e2e (#465): worker-path speculative with penalties, bias, and 
     }
     try testing.expect(total_toks > 0);
 }
+
+test "quickengine R12: open, load_bytes, and context_for fail closed on non-empty Open.settings_json and Open.options_json" {
+    ensureMockRegistered();
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var th: TestHost = .{};
+    const host = th.host();
+    const base_open: abi.Open = .{
+        .model_dir = abi.Str.of("mock://r12"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 256,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+
+    // 1. Both empty -> succeeds.
+    {
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        const handle = eng.open(&base_open, &info, &v) orelse return error.OpenFailed;
+        defer eng.close(handle);
+        try testing.expect(v.isOk());
+    }
+
+    // 2. Non-empty settings_json (reserved) -> .unsupported across open, load_bytes, context_for.
+    {
+        var o = base_open;
+        o.settings_json = abi.Str.of("{\"x\":1}");
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        try testing.expect(eng.open(&o, &info, &v) == null);
+        try testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
+
+        var bytes: u64 = 0;
+        try testing.expectEqual(abi.Verdict.Code.unsupported, eng.load_bytes(&o, &bytes).code);
+
+        var ctx_out: u32 = 0;
+        if (eng.contextFor()) |cf| {
+            try testing.expectEqual(abi.Verdict.Code.unsupported, cf(&o, &ctx_out).code);
+        }
+    }
+
+    // 3. Non-empty options_json (unknown keys; no open-time options supported yet) -> .unsupported.
+    {
+        var o = base_open;
+        o.options_json = abi.Str.of("{\"x\":1}");
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        try testing.expect(eng.open(&o, &info, &v) == null);
+        try testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
+
+        var bytes: u64 = 0;
+        try testing.expectEqual(abi.Verdict.Code.unsupported, eng.load_bytes(&o, &bytes).code);
+
+        var ctx_out: u32 = 0;
+        if (eng.contextFor()) |cf| {
+            try testing.expectEqual(abi.Verdict.Code.unsupported, cf(&o, &ctx_out).code);
+        }
+    }
+}
