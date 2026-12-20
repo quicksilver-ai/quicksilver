@@ -20,8 +20,8 @@ use std::sync::Arc;
 use tokenizers::{DecodeStream, Tokenizer};
 
 pub const QT_ABI_VERSION: u32 = 1;
-static TOKENIZERS_VERSION_CSTR: &[u8] = b"0.22.1\0";
-static REGEX_BACKEND_CSTR: &[u8] = b"onig\0";
+static TOKENIZERS_VERSION_CSTR: &[u8] = concat!(env!("QT_TOKENIZERS_VERSION"), "\0").as_bytes();
+static REGEX_BACKEND_CSTR: &[u8] = concat!(env!("QT_REGEX_BACKEND"), "\0").as_bytes();
 
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -46,6 +46,8 @@ pub struct QtInfo {
 
 /// Immutable, thread-safe (`Send + Sync`) tokenizer handle holding both
 /// `encode_special_tokens` modes so concurrent HTTP workers encode lock-free.
+/// Holding two `Tokenizer` instances doubles vocabulary memory in exchange for
+/// lock-free concurrent encoding across both modes.
 pub struct QtTokenizer {
     /// `encode_special_tokens = false` (matches special tokens in input; e.g. rendered chat prompts).
     /// Wrapped in `Arc` so active `QtDecodeStream` instances pin its address safely across FFI.
@@ -53,6 +55,11 @@ pub struct QtTokenizer {
     /// `encode_special_tokens = true` (encodes special-token text as ordinary text; e.g. raw `/v1/completions`).
     tok_encode_special: Tokenizer,
 }
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<QtTokenizer>;
+};
 
 /// Per-request stateful decode stream wrapping `tokenizers::DecodeStream`.
 /// Field order is load-bearing: `inner` borrows `_owner` and MUST be declared first
@@ -232,14 +239,20 @@ pub unsafe extern "C" fn qt_tok_vocab_size(
     if handle.is_null() {
         return 0;
     }
-    catch_unwind(AssertUnwindSafe(|| {
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(|| {
         let tok = unsafe { &*handle };
         tok.tok_match_special
             .get_vocab_size(with_added_tokens)
             .try_into()
             .unwrap_or(u32::MAX)
-    }))
-    .unwrap_or(0)
+    })) {
+        Ok(n) => n,
+        Err(_) => {
+            set_last_error("rust panic in qt_tok_vocab_size");
+            0
+        }
+    }
 }
 
 /// Encode valid UTF-8 `text` into an owned buffer of token IDs freed with `qt_u32_free`.

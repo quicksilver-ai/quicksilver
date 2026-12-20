@@ -2,12 +2,10 @@
 
 //! Standalone Zig 0.17.1 build for `packages/quicktok`.
 //!
-//! Artifacts:
-//! - `zig build test`       -> runs headless CPU unit + FFI dylib tests
-//! - `zig build tsan-test`  -> runs quicktok tests under ThreadSanitizer
-//!
-//! Pass `-Dquicktok-lib=<path>` (or set `QUICKSILVER_QUICKTOK_LIB`) to exercise tests
-//! against a built `libquicktok.{dylib,so}`.
+//! Steps:
+//! - `zig build test`                                     -> pure-Zig unit tests (no dylib needed)
+//! - `zig build dylib-test -Dquicktok-lib=<path>`         -> real `libquicktok` C-ABI FFI tests (fails if `-Dquicktok-lib` omitted)
+//! - `zig build dylib-tsan-test -Dquicktok-lib=<path>`    -> real `libquicktok` FFI tests with Zig-side ThreadSanitizer
 
 const std = @import("std");
 
@@ -15,9 +13,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const quicktok_lib_opt = b.option([]const u8, "quicktok-lib", "Path to built libquicktok.{dylib,so} for FFI tests");
-    const opts = b.addOptions();
-    opts.addOption(?[]const u8, "quicktok_lib_path", quicktok_lib_opt);
+    const quicktok_lib_opt = b.option([]const u8, "quicktok-lib", "Path to built libquicktok.{dylib,so} (required for dylib-test / dylib-tsan-test)");
 
     const fsopen_mod = b.createModule(.{
         .root_source_file = b.path("../fsopen/src/fsopen.zig"),
@@ -36,53 +32,84 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const suite_mod = b.createModule(.{
+    const unit_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicktok", .module = quicktok_mod },
-            .{ .name = "quicktok_test_opts", .module = opts.createModule() },
         },
     });
-    const suite_tests = b.addTest(.{
+    const unit_tests = b.addTest(.{
         .name = "quicktok-test",
-        .root_module = suite_mod,
+        .root_module = unit_mod,
     });
-    b.step("test", "Run quicktok unit and C-ABI dylib tests").dependOn(&b.addRunArtifact(suite_tests).step);
+    b.step("test", "Run pure-Zig quicktok unit tests (no dylib required)").dependOn(&b.addRunArtifact(unit_tests).step);
 
-    const tsan_fsopen_mod = b.createModule(.{
-        .root_source_file = b.path("../fsopen/src/fsopen.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-    });
-    const tsan_quicktok_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = tsan_fsopen_mod },
-        },
-    });
-    const tsan_suite_mod = b.createModule(.{
-        .root_source_file = b.path("src/tests.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "quicktok", .module = tsan_quicktok_mod },
-            .{ .name = "quicktok_test_opts", .module = opts.createModule() },
-        },
-    });
-    const tsan_tests = b.addTest(.{
-        .name = "quicktok-tsan-test",
-        .root_module = tsan_suite_mod,
-    });
-    b.step("tsan-test", "Run quicktok tests under ThreadSanitizer").dependOn(&b.addRunArtifact(tsan_tests).step);
+    const dylib_step = b.step("dylib-test", "Run real libquicktok C-ABI FFI tests (requires -Dquicktok-lib)");
+    const dylib_tsan_step = b.step("dylib-tsan-test", "Run real libquicktok C-ABI FFI tests under Zig-side ThreadSanitizer (requires -Dquicktok-lib)");
+
+    if (quicktok_lib_opt) |lib_path| {
+        const opts = b.addOptions();
+        opts.addOption([]const u8, "quicktok_lib_path", lib_path);
+        const opts_mod = opts.createModule();
+
+        const dylib_mod = b.createModule(.{
+            .root_source_file = b.path("src/dylib_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quicktok", .module = quicktok_mod },
+                .{ .name = "quicktok_dylib_opts", .module = opts_mod },
+            },
+        });
+        const dylib_tests = b.addTest(.{
+            .name = "quicktok-dylib-test",
+            .root_module = dylib_mod,
+        });
+        const run_dylib = b.addRunArtifact(dylib_tests);
+        run_dylib.has_side_effects = true;
+        dylib_step.dependOn(&run_dylib.step);
+
+        const tsan_fsopen_mod = b.createModule(.{
+            .root_source_file = b.path("../fsopen/src/fsopen.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_thread = true,
+        });
+        const tsan_quicktok_mod = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = tsan_fsopen_mod },
+            },
+        });
+        const tsan_dylib_mod = b.createModule(.{
+            .root_source_file = b.path("src/dylib_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "quicktok", .module = tsan_quicktok_mod },
+                .{ .name = "quicktok_dylib_opts", .module = opts_mod },
+            },
+        });
+        const tsan_dylib_tests = b.addTest(.{
+            .name = "quicktok-dylib-tsan-test",
+            .root_module = tsan_dylib_mod,
+        });
+        const run_tsan_dylib = b.addRunArtifact(tsan_dylib_tests);
+        run_tsan_dylib.has_side_effects = true;
+        dylib_tsan_step.dependOn(&run_tsan_dylib.step);
+    } else {
+        dylib_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for dylib-test").step);
+        dylib_tsan_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for dylib-tsan-test").step);
+    }
 }

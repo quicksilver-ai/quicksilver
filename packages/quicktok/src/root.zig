@@ -47,7 +47,7 @@ pub const VTable = struct {
     info: *const fn (*Info) callconv(.c) Status,
     last_error: *const fn (?[*]u8, usize) callconv(.c) usize,
 
-    tok_open_json: *const fn ([*]const u8, usize, *?*RawTokenizer) callconv(.c) Status,
+    tok_open_json: *const fn (?[*]const u8, usize, *?*RawTokenizer) callconv(.c) Status,
     tok_free: *const fn (?*RawTokenizer) callconv(.c) void,
     tok_vocab_size: *const fn (*const RawTokenizer, bool) callconv(.c) u32,
     tok_encode: *const fn (
@@ -144,7 +144,7 @@ pub const Library = struct {
             .abi_version = dl.lookup(*const fn () callconv(.c) u32, "qt_abi_version") orelse return error.MissingSymbol,
             .info = dl.lookup(*const fn (*Info) callconv(.c) Status, "qt_info") orelse return error.MissingSymbol,
             .last_error = dl.lookup(*const fn (?[*]u8, usize) callconv(.c) usize, "qt_last_error") orelse return error.MissingSymbol,
-            .tok_open_json = dl.lookup(*const fn ([*]const u8, usize, *?*RawTokenizer) callconv(.c) Status, "qt_tok_open_json") orelse return error.MissingSymbol,
+            .tok_open_json = dl.lookup(*const fn (?[*]const u8, usize, *?*RawTokenizer) callconv(.c) Status, "qt_tok_open_json") orelse return error.MissingSymbol,
             .tok_free = dl.lookup(*const fn (?*RawTokenizer) callconv(.c) void, "qt_tok_free") orelse return error.MissingSymbol,
             .tok_vocab_size = dl.lookup(*const fn (*const RawTokenizer, bool) callconv(.c) u32, "qt_tok_vocab_size") orelse return error.MissingSymbol,
             .tok_encode = dl.lookup(*const fn (*const RawTokenizer, ?[*]const u8, usize, bool, bool, *?[*]u32, *usize) callconv(.c) Status, "qt_tok_encode") orelse return error.MissingSymbol,
@@ -218,9 +218,9 @@ pub const Tokenizer = struct {
     handle: *RawTokenizer,
 
     pub fn openJsonBytes(lib: *const Library, json_bytes: []const u8) Error!Tokenizer {
-        if (json_bytes.len == 0) return error.InvalidArg;
         var raw: ?*RawTokenizer = null;
-        try mapStatus(lib.vt.tok_open_json(json_bytes.ptr, json_bytes.len, &raw));
+        const ptr: ?[*]const u8 = if (json_bytes.len > 0) json_bytes.ptr else null;
+        try mapStatus(lib.vt.tok_open_json(ptr, json_bytes.len, &raw));
         return .{
             .lib = lib,
             .handle = raw orelse return error.LoadFailed,
