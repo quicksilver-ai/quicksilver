@@ -1807,8 +1807,11 @@ test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while si
 test "P0a TSan: real Metal CBs + 1 ms residency timer + event_notify (skips without Metal/residency)" {
     // Real library-thread TSan check (B3 + B6): drive REAL Metal command buffers +
     // makeBufferResident while a 1 ms residency refresh timer ACTUALLY FIRES alongside
-    // `ai.quicksilver.event_notify` callbacks. Skips explicitly if Metal or residency
-    // set / Debug test probes are unavailable rather than passing vacuously.
+    // `ai.quicksilver.event_notify` callbacks. In Debug builds on macOS, test probes MUST be
+    // wired by `quicksilverModules` (never silently downgraded to SkipZigTest).
+    if (builtin.os.tag == .macos and builtin.mode == .debug) {
+        try std.testing.expect(qs.backend.metal.eagerImpHitsForTest() != null);
+    }
     var dev = qs.Device.initBackend(.metal) catch |err| switch (err) {
         qs.Error.InvalidEnvValue => return err,
         else => return error.SkipZigTest,
