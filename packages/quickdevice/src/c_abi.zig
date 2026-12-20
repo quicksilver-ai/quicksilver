@@ -164,6 +164,8 @@ fn loadQuickdeviceEnv() AbiError!qsenv.Config {
     }
 }
 
+/// Probes the host device profile. When `PROBE_NO_OVERLAY` is set, `HOME` and
+/// `QUICKDEVICE_FILE` are not used so the once-per-image env load is intentionally skipped.
 fn implProbe(flags: u32) AbiError!*QsDeviceHandle {
     const alloc = std.heap.c_allocator;
     const load_overlays = (flags & PROBE_NO_OVERLAY) == 0;

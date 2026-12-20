@@ -1306,6 +1306,13 @@ pub fn setBackendSearchPath(path: ?[]const u8) void {
     g_backend_search_path = path;
 }
 
+/// Records an environment configuration failure during `discoverBackends()` without
+/// proceeding to scan plugins under an unconfigured search path.
+pub fn recordDiscoveryConfigError(diag: []const u8) void {
+    const msg = if (diag.len > 0) diag else "invalid environment configuration (InvalidEnvValue)";
+    recordLoadFailureWithDiag(null, msg, Error.InvalidEnvValue);
+}
+
 /// Discover and load backend extensions from the configured search path (colon-separated dirs)
 /// and `.quickpack/backends/` (installed by `qpk`). Returns count of newly loaded backends.
 pub fn discoverBackends() usize {

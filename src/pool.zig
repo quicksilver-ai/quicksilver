@@ -29,7 +29,6 @@ pub const UNPOOLED_TRIM_FLOOR_BYTES: usize = 4 * 1024 * 1024 * 1024; // 4 GiB ho
 pub const BACKPRESSURE_MIN_ALLOC_BYTES: usize = 16 * 1024 * 1024; // Only apply GPU backpressure on >=16 MiB misses
 pub const BACKPRESSURE_MIN_RECLAIM_BYTES: usize = 1024 * 1024; // Prefer waiting on >=1 MiB reclaimable slabs first
 pub const MAX_BACKPRESSURE_WAITS: usize = 8; // Upper bound on backpressure waits per miss
-pub const DEFAULT_WARM_POOL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB default startup warmbuffer budget
 pub const WARM_PAGE_STRIDE: usize = 16 * 1024; // 16 KiB Apple Silicon VM page stride
 pub const UNPOOLED_CLASS: u8 = 0xFF;
 
@@ -124,19 +123,10 @@ const PendingFree = struct {
     retired_epochs: EpochVec,
 };
 
-/// Returns null: pool cache limits are configured via `SlabPool.setCacheLimit` / `qs_mlx_set_cache_limit`.
-pub fn maxPoolBytesOverride() ?usize {
-    return null;
-}
-
-fn resolveDefaultMaxPoolBytes() usize {
-    return DEFAULT_MAX_POOL_BYTES;
-}
-
-/// Returns the startup warmbuffer byte budget resolved once via `config.envConfig()`
-/// (`QUICKSILVER_WARM_POOL_MB`, default 64 MiB).
-pub fn resolveDefaultWarmPoolBytes() usize {
-    return config.warmPoolBytes();
+/// Returns the startup warmbuffer byte budget from the already-loaded process config
+/// (`QUICKSILVER_WARM_POOL_MB`, single default owned in `qsenv.TABLE`). Fails closed if unloaded/failed.
+pub fn resolveDefaultWarmPoolBytes() types.Error!usize {
+    return config.loadedWarmPoolBytes();
 }
 
 /// Fault every 16 KiB VM page of a host-visible unified-memory buffer so request #1 hits zero
@@ -187,7 +177,7 @@ pub const SlabPool = struct {
             .dev = dev,
             .queue = queue,
             .event = ev,
-            .max_pool_bytes = resolveDefaultMaxPoolBytes(),
+            .max_pool_bytes = DEFAULT_MAX_POOL_BYTES,
             .pending_free = pending,
         };
     }

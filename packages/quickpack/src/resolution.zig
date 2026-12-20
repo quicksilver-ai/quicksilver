@@ -55,12 +55,12 @@ pub fn loadReader(
     };
 }
 
-pub fn hasEnvTargetOrRecipes(env_map: *const std.process.Environ.Map) bool {
-    if (env_map.get(recipe.RECIPES_ENV_VAR)) |raw| {
+pub fn hasEnvTargetOrRecipes(target_env: recipe.TargetEnv) bool {
+    if (target_env.recipes) |raw| {
         if (std.mem.trim(u8, raw, " \t\r\n:,").len > 0) return true;
     }
-    for (recipe.TARGET_ENV_VARS) |key| {
-        if (env_map.get(key)) |raw| {
+    for ([_]?[]const u8{ target_env.endpoint, target_env.device, target_env.device_file }) |opt| {
+        if (opt) |raw| {
             if (std.mem.trim(u8, raw, " \t\r\n").len > 0) return true;
         }
     }

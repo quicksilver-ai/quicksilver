@@ -428,10 +428,6 @@ const InflightCb = struct {
 
 const WEIGHT_RESIDENCY_MAX_BYTES: usize = 8 * 1024 * 1024 * 1024; // 8 GiB cap (wires GPU weights/shards, never 38 GiB CPU tables)
 
-fn isUnretainedCbEnabled() bool {
-    return root.config.isUnretainedCbEnabled();
-}
-
 /// Returns true iff input slot `idx` is writable under `write_in_mask`.
 /// Critically, when `write_in_mask == 0` (strictly read-only inputs, e.g. 128-way concat),
 /// slots `idx >= ext.types.MAX_METAL_BUFFERS` are read-only rather than spuriously treated as writable.
@@ -874,6 +870,7 @@ const ActiveStream = struct {
     session_early_kick_dispatches: u32 = 0,
     session_early_kicked: bool = false,
     session_total_dispatches: u32 = 0,
+    unretained_cb: bool = false,
     external_session: ActiveSession = undefined,
 
     fn initInPlace(
@@ -881,12 +878,14 @@ const ActiveStream = struct {
         queue: ext.Stream,
         residency_stream: ?ext.Stream,
         event: ext.Event,
+        unretained_cb: bool,
     ) void {
         self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.open_cv = std.c.PTHREAD_COND_INITIALIZER;
         self.queue = queue;
         self.residency_stream = residency_stream;
         self.event = event;
+        self.unretained_cb = unretained_cb;
         self.next_epoch_counter = .init(EPOCH_NONE);
         self.open = .none;
         self.open_epoch = .init(EPOCH_NONE);
@@ -1317,7 +1316,7 @@ const ActiveStream = struct {
             return;
         }
 
-        var cb = try ext.CommandBuffer.begin(self.queue, isUnretainedCbEnabled());
+        var cb = try ext.CommandBuffer.begin(self.queue, self.unretained_cb);
         errdefer cb.release();
 
         const use_concurrent = true;
@@ -1378,7 +1377,7 @@ const ActiveStream = struct {
         try self.onExternalSessionAcquired();
         errdefer self.onExternalSessionReleased();
 
-        var cb = try ext.CommandBuffer.begin(self.queue, isUnretainedCbEnabled());
+        var cb = try ext.CommandBuffer.begin(self.queue, self.unretained_cb);
         errdefer cb.release();
         const enc = if (use_concurrent)
             try cb.beginComputeConcurrent()
@@ -1457,7 +1456,7 @@ const ActiveStream = struct {
         }
 
         // Open replacement CB at `cur_ep + 1`.
-        var next_cb = ext.CommandBuffer.begin(self.queue, isUnretainedCbEnabled()) catch |e| {
+        var next_cb = ext.CommandBuffer.begin(self.queue, self.unretained_cb) catch |e| {
             self.clearOpenSlotLocked();
             self.onExternalSessionReleased();
             _ = std.c.pthread_cond_broadcast(&self.open_cv);
@@ -2001,7 +2000,7 @@ const Runtime = struct {
         errdefer self.ctx.deinit();
         self.pool = try root.pool.SlabPool.init(std.heap.c_allocator, self.ctx.dev, self.ctx.queue);
         errdefer self.pool.deinit();
-        _ = self.pool.warmBufferPool(root.pool.resolveDefaultWarmPoolBytes());
+        _ = self.pool.warmBufferPool(try root.pool.resolveDefaultWarmPoolBytes());
         self.tiny_ring.initInPlace(&self.ctx);
         errdefer self.tiny_ring.deinit();
         self.med_ring.initInPlace(&self.ctx);
@@ -2021,6 +2020,7 @@ const Runtime = struct {
             self.ctx.queue,
             self.ctx.queue,
             self.pool.event,
+            try root.config.loadedUnretainedCbEnabled(),
         );
         self.pool.registerStreamSubmittedEpoch(0, &self.streams[0].submitted_epoch);
         self.pool.setBackpressureWaiter(self, &Runtime.backpressureWait);
@@ -12562,7 +12562,7 @@ pub const slice_a_test = struct {
 
     pub fn initInPlace(self: *EpochStream, queue: ext.Stream, event: ext.Event) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        self.initInPlace(queue, null, event);
+        self.initInPlace(queue, null, event, false);
     }
 
     pub fn initInPlaceWithResidency(
@@ -12572,7 +12572,7 @@ pub const slice_a_test = struct {
         event: ext.Event,
     ) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        self.initInPlace(queue, residency_stream, event);
+        self.initInPlace(queue, residency_stream, event, false);
     }
 
     pub fn exerciseConstRingForTest(ctx: *root.Context) bool {

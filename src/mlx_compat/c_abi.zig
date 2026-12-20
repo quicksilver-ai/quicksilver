@@ -145,7 +145,12 @@ fn implSetMathOrder(math_order: c_int) AbiError!c_int {
     return 0;
 }
 
-fn implGetMathOrder() c_int {
+fn implGetMathOrder() AbiError!c_int {
+    _ = qs.envConfig() catch {
+        const msg = qs.config.lastEnvError();
+        if (msg.len > 0) Err.set(msg) else Err.set("qs_ext_get_math_order: InvalidEnvValue");
+        return error.Failed;
+    };
     return @intCast(@intFromEnum(qs.types.getMathOrder()));
 }
 
@@ -346,7 +351,7 @@ pub export fn qs_ext_set_math_order(math_order: c_int) callconv(.c) c_int {
 }
 
 pub export fn qs_ext_get_math_order() callconv(.c) c_int {
-    return Err.callValue(c_int, implGetMathOrder, .{});
+    return Err.callOrDefault(c_int, "qs_ext_get_math_order", -1, implGetMathOrder, .{});
 }
 
 pub export fn qs_ext_arena_create(capacity_bytes: usize) callconv(.c) ?*anyopaque {
@@ -476,7 +481,6 @@ pub const infallible_symbols = [_][]const u8{
     "qs_abi_version",
     "qs_version_string",
     "qs_backend_discover",
-    "qs_ext_get_math_order",
     "qs_ext_arena_destroy",
     "qs_ext_arena_reset",
     "qs_ext_graph_destroy",

@@ -22,6 +22,8 @@ const InitState = enum(u8) {
     err = 2,
 };
 
+// `qsenv.MathOrder` and `types.MathOrder` are kept as separate enums so `types.zig` stays
+// free of `qsenv` imports (`ENV-2`); this comptime check pins their integer representation.
 comptime {
     if (@intFromEnum(qsenv.MathOrder.fast_lossless) != @intFromEnum(types.MathOrder.fast_lossless) or
         @intFromEnum(qsenv.MathOrder.mlx) != @intFromEnum(types.MathOrder.mlx))
@@ -78,7 +80,7 @@ pub const Memo = struct {
         const parsed_formula = cuda_tuning.RmsFormula.parse(formula_raw) catch {
             self.recordDiag(.{
                 .var_name = "QPK_SETTING_CUDA_RMS_THREADS",
-                .raw_value = formula_raw orelse "",
+                .raw_value = formula_raw,
                 .expected = "<limit>:<threads>,...,max:<threads> (threads in 32..=256, multiple of 32)",
             });
             self.state = .err;
@@ -89,6 +91,23 @@ pub const Memo = struct {
         self.err_len = 0;
         self.state = .ok;
         return self.cfg;
+    }
+
+    /// Reads an already-loaded `Config` without reading the process environment or falling back.
+    /// Fails closed with `Error.InvalidEnvValue` if no entry point loaded the memo or if loading failed.
+    pub fn loaded(self: *const Memo) types.Error!qsenv.Config {
+        return switch (self.state) {
+            .ok => self.cfg,
+            .err, .uninit => types.Error.InvalidEnvValue,
+        };
+    }
+
+    /// Reads the pre-parsed CUDA RMS formula from an already-loaded memo (fails closed if unloaded/failed).
+    pub fn loadedRmsFormula(self: *const Memo) types.Error!*const cuda_tuning.RmsFormula {
+        return switch (self.state) {
+            .ok => &self.rms_formula,
+            .err, .uninit => types.Error.InvalidEnvValue,
+        };
     }
 
     pub fn lastError(self: *const Memo) []const u8 {
@@ -130,35 +149,44 @@ pub fn lastEnvError() []const u8 {
     return g_memo.lastError();
 }
 
-/// Resolved default `types.MathOrder` from `QUICKSILVER_MATH_ORDER` (via single-owner `envConfig()`).
-pub fn defaultMathOrder() types.MathOrder {
-    const cfg = envConfig() catch return .fast_lossless;
-    return switch (cfg.get(.math_order)) {
-        .fast_lossless => .fast_lossless,
-        .mlx => .mlx,
+/// Reads the already-loaded `MathOrder` from the process memo without reading the environment.
+/// Never falls back on `.err` (panics if called after a failed `envConfig()`; debug-asserts if unloaded).
+pub fn loadedMathOrder() types.MathOrder {
+    return switch (g_memo.state) {
+        .ok => switch (g_memo.cfg.get(.math_order)) {
+            .fast_lossless => .fast_lossless,
+            .mlx => .mlx,
+        },
+        .err => @panic("quicksilver: config.loadedMathOrder called after failed envConfig()"),
+        .uninit => {
+            // Only pure unit code before any entry point can reach this state; never read env lazily.
+            return switch (qsenv.defaultValue(.math_order)) {
+                .fast_lossless => .fast_lossless,
+                .mlx => .mlx,
+            };
+        },
     };
 }
 
-/// Resolved startup warmbuffer byte budget from `QUICKSILVER_WARM_POOL_MB` (via single-owner `envConfig()`).
-pub fn warmPoolBytes() usize {
-    const cfg = envConfig() catch return @as(usize, @intCast(qsenv.defaultValue(.warm_pool_mb))) * 1024 * 1024;
+/// Resolved startup warmbuffer byte budget from the already-loaded process memo (fails closed if unloaded/failed).
+pub fn loadedWarmPoolBytes() types.Error!usize {
+    const cfg = try g_memo.loaded();
     return @as(usize, @intCast(cfg.get(.warm_pool_mb))) * 1024 * 1024;
 }
 
-/// Pre-parsed CUDA RMSNorm thread-count formula from `QPK_SETTING_CUDA_RMS_THREADS`.
-pub fn cudaRmsFormula() *const cuda_tuning.RmsFormula {
-    _ = envConfig() catch return &cuda_tuning.RmsFormula.default;
-    return &g_memo.rms_formula;
+/// Pre-parsed CUDA RMSNorm thread-count formula from the already-loaded process memo (fails closed if unloaded/failed).
+pub fn loadedCudaRmsFormula() types.Error!*const cuda_tuning.RmsFormula {
+    return g_memo.loadedRmsFormula();
 }
 
-/// Resolved `QS_TRACE_CUDA` boolean from single-owner `envConfig()`.
-pub fn isCudaTraceEnabled() bool {
-    const cfg = envConfig() catch return false;
+/// Resolved `QS_TRACE_CUDA` boolean from the already-loaded process memo (fails closed if unloaded/failed).
+pub fn loadedCudaTraceEnabled() types.Error!bool {
+    const cfg = try g_memo.loaded();
     return cfg.get(.trace_cuda);
 }
 
-/// Resolved `QUICKSILVER_UNRETAINED_CB` boolean from single-owner `envConfig()`.
-pub fn isUnretainedCbEnabled() bool {
-    const cfg = envConfig() catch return false;
+/// Resolved `QUICKSILVER_UNRETAINED_CB` boolean from the already-loaded process memo (fails closed if unloaded/failed).
+pub fn loadedUnretainedCbEnabled() types.Error!bool {
+    const cfg = try g_memo.loaded();
     return cfg.get(.unretained_cb);
 }

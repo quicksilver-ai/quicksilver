@@ -140,16 +140,24 @@ fn runShellCommand(
     return tools.statusToExitCode(res.status);
 }
 
+/// Typed environment values resolved once at CLI startup via `qsenv` and forwarded to `runner`.
+pub const RunEnv = struct {
+    target: recipe.TargetEnv = .{},
+    home: runtime_mod.HomeEnv = .{},
+    build_path: ?[]const u8 = null,
+};
+
 /// Runs `script_name` from `m.scripts` (with `pre<script_name>` and `post<script_name>` hooks).
 pub fn runScript(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
+    run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
 ) !u8 {
-    return runScriptWithOverrides(allocator, io, base_env, m, script_name, extra_args, null, null, null, null);
+    return runScriptWithOverrides(allocator, io, base_env, run_env, m, script_name, extra_args, null, null, null, null);
 }
 
 const LockCheck = struct {
@@ -163,6 +171,7 @@ pub fn runScriptWithRecipes(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
+    run_env: RunEnv,
     m: *manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
@@ -176,6 +185,7 @@ pub fn runScriptWithRecipes(
         allocator,
         io,
         base_env,
+        run_env,
         m,
         script_name,
         extra_args,
@@ -194,6 +204,7 @@ pub fn runScriptWithOverrides(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
+    run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
@@ -206,6 +217,7 @@ pub fn runScriptWithOverrides(
         allocator,
         io,
         base_env,
+        run_env,
         m,
         script_name,
         extra_args,
@@ -223,6 +235,7 @@ pub fn runScriptWithOverridesAndObserver(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
+    run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
@@ -236,6 +249,7 @@ pub fn runScriptWithOverridesAndObserver(
         allocator,
         io,
         base_env,
+        run_env,
         m,
         script_name,
         extra_args,
@@ -252,6 +266,7 @@ fn runScriptImpl(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
+    run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
@@ -289,7 +304,7 @@ fn runScriptImpl(
         try env.put("QUICKSILVER_BACKEND_PATH", backend_dir);
     }
 
-    const active_rt = runtime_mod.activeRuntimeDir(allocator) catch null;
+    const active_rt = runtime_mod.activeRuntimeDir(allocator, run_env.home) catch null;
     defer if (active_rt) |r| allocator.free(r);
     if (active_rt) |rt| {
         try env.put("QUICKSILVER_HOME", rt);
@@ -297,7 +312,7 @@ fn runScriptImpl(
 
     const local_bin = try std.fmt.allocPrint(allocator, "{s}/bin", .{qp_root});
     defer allocator.free(local_bin);
-    const old_path = env.get("PATH") orelse "/usr/bin:/bin";
+    const old_path = run_env.build_path orelse (env.get("PATH") orelse "");
     const new_path = if (active_rt) |rt|
         try std.fmt.allocPrint(allocator, "{s}:{s}/{s}:{s}", .{ local_bin, rt, runtime_mod.BIN_SUBDIR, old_path })
     else
@@ -305,7 +320,7 @@ fn runScriptImpl(
     defer allocator.free(new_path);
     try env.put("PATH", new_path);
 
-    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_endpoint, explicit_device, &env);
+    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_endpoint, explicit_device, run_env.target);
     defer probe.deinit(allocator);
     const active_endpoint = probe.endpoint;
     try env.put("QPK_ENDPOINT", active_endpoint);
@@ -398,7 +413,7 @@ fn runScriptImpl(
                 active_endpoint,
                 probe.device,
                 null,
-                base_env.get(recipe.RECIPES_ENV_VAR) orelse "",
+                run_env.target.recipes orelse "",
                 lc.cli_recipes,
                 "qpk run",
             );

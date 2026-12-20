@@ -456,9 +456,9 @@ pub fn rmsNorm(
             if (t.mtl_buf == null or !t.isRowContiguous()) return Error.UnsupportedOperation;
             if (t.byte_offset % t.dtype.byteSize() != 0) return Error.InvalidShape;
         }
-        break :blk config.cudaRmsFormula().select(dev.info.name(), H);
+        break :blk (try config.loadedCudaRmsFormula()).select(dev.info.name(), H);
     } else 0;
-    if (cuda and config.isCudaTraceEnabled()) {
+    if (cuda and try config.loadedCudaTraceEnabled()) {
         std.debug.print("CUDA {s} {s} width={d} threads={d}\n", .{ dev.info.name(), fn_name, H, cuda_threads });
     }
     const pso = if (cuda) try cache.getOrCompileBundle(dev, .{

@@ -155,16 +155,53 @@ const RecipeContext = struct {
     }
 };
 
+const CliEnv = struct {
+    cfg: qsenv.Config,
+    raw_map: *const std.process.Environ.Map,
+
+    fn targetEnv(self: CliEnv) recipe.TargetEnv {
+        return .{
+            .endpoint = self.cfg.get(.endpoint),
+            .device = self.cfg.get(.qpk_device),
+            .device_file = self.cfg.get(.qpk_device_file),
+            .recipes = self.cfg.get(.qpk_recipes),
+        };
+    }
+
+    fn homeEnv(self: CliEnv) runtime_mod.HomeEnv {
+        return .{
+            .quickpack_home = self.cfg.get(.quickpack_home),
+            .home = self.cfg.get(.home),
+        };
+    }
+
+    fn buildPath(self: CliEnv) []const u8 {
+        return self.cfg.get(.path);
+    }
+
+    fn toolEnv(self: CliEnv) tools.EnvLookup {
+        return tools.EnvLookup.fromEnvironMapWithConfig(self.raw_map, self.cfg.get(.path), self.cfg.get(.hf_token));
+    }
+
+    fn runEnv(self: CliEnv) runner.RunEnv {
+        return .{
+            .target = self.targetEnv(),
+            .home = self.homeEnv(),
+            .build_path = self.buildPath(),
+        };
+    }
+};
+
 fn collectAndApplyRecipes(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env_map: *const std.process.Environ.Map,
+    target_env: recipe.TargetEnv,
     m: *manifest.Manifest,
     cli_recipes: []const []const u8,
     explicit_ep: ?[]const u8,
     explicit_device: ?[]const u8,
 ) !RecipeContext {
-    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_device, env_map);
+    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_device, target_env);
     errdefer probe.deinit(allocator);
 
     var applied = recipe.AppliedRecipes.init(allocator);
@@ -174,8 +211,8 @@ fn collectAndApplyRecipes(
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
     defer paths.deinit(allocator);
 
-    // 1. Environment variable `QPK_RECIPES` (colon or comma separated).
-    if (env_map.get(recipe.RECIPES_ENV_VAR)) |env_val| {
+    // 1. Environment variable `QPK_RECIPES` (colon or comma separated) resolved once via `qsenv`.
+    if (target_env.recipes) |env_val| {
         var it = std.mem.tokenizeAny(u8, env_val, ":,");
         while (it.next()) |raw| {
             const p = std.mem.trim(u8, raw, " \t\r\n");
@@ -302,7 +339,7 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
 fn cmdAdd(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env_map: *const std.process.Environ.Map,
+    cli_env: CliEnv,
     args: []const []const u8,
 ) !void {
     if (args.len == 0) {
@@ -419,7 +456,7 @@ fn cmdAdd(
     try m.deps.append(allocator, dep);
     dep_owned = false;
     const install_args: []const []const u8 = if (explicit_ep) |ep| &.{ "--endpoint", ep, dep_name } else &.{dep_name};
-    try saveAndInstall(allocator, io, env_map, &m, if (no_install) null else install_args, .resolve_add);
+    try saveAndInstall(allocator, io, cli_env, &m, if (no_install) null else install_args, .resolve_add);
     std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
 
 }
@@ -427,7 +464,7 @@ fn cmdAdd(
 fn saveAndInstall(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env_map: *const std.process.Environ.Map,
+    cli_env: CliEnv,
     m: *const manifest.Manifest,
     args: ?[]const []const u8,
     mode: InstallMode,
@@ -447,10 +484,10 @@ fn saveAndInstall(
             }
         } else |_| {}
     }
-    if (args) |install_args| try cmdInstallWithMode(allocator, io, env_map, install_args, mode);
+    if (args) |install_args| try cmdInstallWithMode(allocator, io, cli_env, install_args, mode);
 }
 
-fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !void {
+fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, cli_env: CliEnv, args: []const []const u8) !void {
     var target_name: ?[]const u8 = null;
     var explicit_ep: ?[]const u8 = null;
     var explicit_dev: ?[]const u8 = null;
@@ -506,14 +543,18 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.E
     try writeManifest(allocator, io, &m);
     errdefer cwd.writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = before }) catch {};
     if (lock.findEntry(dep_name) != null) {
-        var rc = try collectAndApplyRecipes(allocator, io, env, &m, cli_recipes.items, explicit_ep, explicit_dev);
+        const tenv = cli_env.targetEnv();
+        var rc = try collectAndApplyRecipes(allocator, io, tenv, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
-        const inputs = try resolution.prepare(&m, env.get("QPK_RECIPES") orelse "", cli_recipes.items);
+        const inputs = try resolution.prepare(&m, tenv.recipes orelse "", cli_recipes.items);
         _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
             .remove_root = dep_name,
             .device = rc.probe.device,
             .expected_epoch = observed_epoch,
             .recipe_digest = inputs,
+            .tool_env = cli_env.toolEnv(),
+            .home_env = cli_env.homeEnv(),
+            .build_path = cli_env.buildPath(),
         });
     }
     std.debug.print("qpk: removed '{s}' from {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
@@ -529,16 +570,16 @@ const InstallMode = enum {
 fn cmdInstall(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env_map: *const std.process.Environ.Map,
+    cli_env: CliEnv,
     raw_args: []const []const u8,
 ) !void {
-    return cmdInstallWithMode(allocator, io, env_map, raw_args, .install);
+    return cmdInstallWithMode(allocator, io, cli_env, raw_args, .install);
 }
 
 fn cmdInstallWithMode(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env_map: *const std.process.Environ.Map,
+    cli_env: CliEnv,
     raw_args: []const []const u8,
     mode: InstallMode,
 ) anyerror!void {
@@ -647,10 +688,11 @@ fn cmdInstallWithMode(
         for (cli_recipes.items) |recipe_path| try filter_names.appendSlice(allocator, &.{ "--recipe", recipe_path });
         if (allow_builds) try filter_names.append(allocator, "--allow-builds");
         if (no_build) try filter_names.append(allocator, "--no-build");
-        return saveAndInstall(allocator, io, env_map, &m, filter_names.items, mode);
+        return saveAndInstall(allocator, io, cli_env, &m, filter_names.items, mode);
     }
 
-    var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
+    const tenv = cli_env.targetEnv();
+    var rc = try collectAndApplyRecipes(allocator, io, tenv, &m, cli_recipes.items, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
     // A direct approval should resolve just that root and its dependencies.
@@ -669,7 +711,7 @@ fn cmdInstallWithMode(
             return error.UnsupportedEndpoint;
         }
     }
-    const env_recipes = env_map.get(recipe.RECIPES_ENV_VAR) orelse "";
+    const env_recipes = tenv.recipes orelse "";
     var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
     var sort_lists = true;
@@ -724,6 +766,9 @@ fn cmdInstallWithMode(
             .expected_epoch = observed_epoch,
             .sort_lists = sort_lists,
             .recipe_env = if (rc.applied.env.count() > 0) &rc.applied.env else null,
+            .tool_env = cli_env.toolEnv(),
+            .home_env = cli_env.homeEnv(),
+            .build_path = cli_env.buildPath(),
         },
     );
 
@@ -847,7 +892,7 @@ fn cmdAdapt(
 fn cmdResolve(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env_map: *const std.process.Environ.Map,
+    cli_env: CliEnv,
     args: []const []const u8,
 ) !void {
     var dep_opt: ?[]const u8 = null;
@@ -900,7 +945,8 @@ fn cmdResolve(
     var lease = try fetcher.openReaderLease(allocator, io);
     defer lease.deinit();
 
-    var probe = recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, env_map) catch {
+    const tenv = cli_env.targetEnv();
+    var probe = recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, tenv) catch {
         std.debug.print("qpk resolve: invalid endpoint or device profile\n", .{});
         std.process.exit(1);
     };
@@ -922,7 +968,7 @@ fn cmdResolve(
             defer allocator.free(root_txt);
             var root_m = try manifest.Manifest.parseFromYaml(allocator, root_txt);
             defer root_m.deinit();
-            var rc = try collectAndApplyRecipes(allocator, io, env_map, &root_m, cli_recipes.items, explicit_ep, explicit_dev);
+            var rc = try collectAndApplyRecipes(allocator, io, tenv, &root_m, cli_recipes.items, explicit_ep, explicit_dev);
             defer rc.deinit(allocator);
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
@@ -973,7 +1019,7 @@ fn cmdResolve(
             break :blk_rm try readManifest(allocator, io);
         };
         defer m.deinit();
-        var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
+        var rc = try collectAndApplyRecipes(allocator, io, tenv, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
         if (m.resolveEntrypoint(rc.probe.endpoint)) |root_ep| {
             resolved_opt = try root_ep.clone(allocator);
@@ -1020,7 +1066,7 @@ fn cmdResolve(
 fn cmdVerify(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env_map: *const std.process.Environ.Map,
+    cli_env: CliEnv,
     args: []const []const u8,
 ) !void {
     var explicit_ep: ?[]const u8 = null;
@@ -1067,10 +1113,11 @@ fn cmdVerify(
         return error.EmptyLockfile;
     }
 
-    if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0 or resolution.hasEnvTargetOrRecipes(env_map)) {
+    const tenv = cli_env.targetEnv();
+    if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0 or resolution.hasEnvTargetOrRecipes(tenv)) {
         var m = try readManifest(allocator, io);
         defer m.deinit();
-        var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
+        var rc = try collectAndApplyRecipes(allocator, io, tenv, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
         _ = try resolution.checkFingerprint(
             &lf,
@@ -1078,7 +1125,7 @@ fn cmdVerify(
             rc.probe.endpoint,
             rc.probe.device,
             null,
-            env_map.get(recipe.RECIPES_ENV_VAR) orelse "",
+            tenv.recipes orelse "",
             cli_recipes.items,
             "qpk verify",
         );
@@ -1175,7 +1222,7 @@ fn printMutStrSlice(label: []const u8, items: []const []u8) void {
 fn cmdRecipe(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env_map: *const std.process.Environ.Map,
+    cli_env: CliEnv,
     args: []const []const u8,
 ) !void {
     if (args.len < 2) {
@@ -1190,7 +1237,7 @@ fn cmdRecipe(
         try fwd.append(allocator, "--recipe");
         try fwd.append(allocator, recipe_file);
         for (args[2..]) |a| try fwd.append(allocator, a);
-        try cmdInstallWithMode(allocator, io, env_map, fwd.items, .install);
+        try cmdInstallWithMode(allocator, io, cli_env, fwd.items, .install);
         return;
     }
     if (!std.mem.eql(u8, sub, "inspect")) {
@@ -1234,7 +1281,7 @@ fn cmdRecipe(
     };
     defer r.deinit();
 
-    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, env_map);
+    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, cli_env.targetEnv());
     defer probe.deinit(allocator);
     const match_res = recipe.matchTargetSpec(&r.target, probe.asProbe());
     if (match_res.mismatch_predicate) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
@@ -2234,7 +2281,7 @@ fn cmdPublish(
 fn cmdList(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env_map: *const std.process.Environ.Map,
+    cli_env: CliEnv,
     args: []const []const u8,
 ) !void {
     var explicit_ep: ?[]const u8 = null;
@@ -2269,7 +2316,7 @@ fn cmdList(
     var m = try readManifest(allocator, io);
     defer m.deinit();
 
-    var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
+    var rc = try collectAndApplyRecipes(allocator, io, cli_env.targetEnv(), &m, cli_recipes.items, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
     const resolution = @import("resolution.zig");
@@ -2359,25 +2406,27 @@ fn cmdList(
     }
 }
 
-fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, cli_env: CliEnv, args: []const []const u8) !void {
+    const home_env = cli_env.homeEnv();
+    const build_path = cli_env.buildPath();
     if (args.len == 0 or std.mem.eql(u8, args[0], "list") or std.mem.eql(u8, args[0], "ls")) {
-        try runtime_mod.listVersions(allocator);
+        try runtime_mod.listVersions(allocator, home_env);
         return;
     }
     const sub = args[0];
     if (std.mem.eql(u8, sub, "rollback")) {
         if (args.len != 2) return error.InvalidArgs;
-        return runtime_mod.rollbackVersion(allocator, io, args[1]);
+        return runtime_mod.rollbackVersion(allocator, io, home_env, args[1]);
     }
     if (std.mem.eql(u8, sub, "which")) {
-        const cur = try runtime_mod.activeRuntimeDir(allocator);
+        const cur = try runtime_mod.activeRuntimeDir(allocator, home_env);
         defer allocator.free(cur);
         std.debug.print("{s}\n", .{cur});
         return;
     }
     if (std.mem.eql(u8, sub, "use")) {
         if (args.len < 2) return error.InvalidArgs;
-        try runtime_mod.useVersion(allocator, io, args[1]);
+        try runtime_mod.useVersion(allocator, io, home_env, args[1]);
         return;
     }
     if (std.mem.eql(u8, sub, "approve")) {
@@ -2416,7 +2465,7 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
             std.debug.print("qpk runtime approve: --commit <40-char-sha> is required\n", .{});
             return error.InvalidCommitPin;
         };
-        try runtime_mod.approveVersion(allocator, io, ver, repo, sha);
+        try runtime_mod.approveVersion(allocator, io, home_env, build_path, ver, repo, sha);
         return;
     }
     if (std.mem.eql(u8, sub, "install") or std.mem.eql(u8, sub, "update")) {
@@ -2458,9 +2507,9 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
             std.debug.print("Runtime compilation requires --allow-builds and a commit-bound approval (--commit <sha> or `qpk runtime approve <version> --commit <sha>`).\n", .{});
             return error.BuildApprovalRequired;
         }
-        const installed_dir = try runtime_mod.installVersion(allocator, io, ver, repo, expected_commit);
+        const installed_dir = try runtime_mod.installVersion(allocator, io, home_env, build_path, ver, repo, expected_commit, cli_env.toolEnv());
         allocator.free(installed_dir);
-        try runtime_mod.useVersion(allocator, io, ver);
+        try runtime_mod.useVersion(allocator, io, home_env, ver);
         return;
     }
     std.debug.print("qpk runtime: unknown subcommand '{s}' (expected approve|install|use|update|list|which|rollback)\n", .{sub});
@@ -2835,8 +2884,10 @@ pub fn main(init: std.process.Init) !void {
         });
         std.process.exit(2);
     };
-    tools.setDefaultEnvironMap(init.environ_map);
-    approval.setBuildPath(env_cfg.get(.path));
+    const cli_env: CliEnv = .{
+        .cfg = env_cfg,
+        .raw_map = init.environ_map,
+    };
 
     var arg_list: std.ArrayListUnmanaged([]const u8) = .empty;
     defer arg_list.deinit(gpa);
@@ -2867,7 +2918,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "add")) {
-        try cmdAdd(gpa, io, init.environ_map, rest);
+        try cmdAdd(gpa, io, cli_env, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "gc")) {
@@ -2894,7 +2945,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "rm")) {
-        try cmdRemove(gpa, io, init.environ_map, rest);
+        try cmdRemove(gpa, io, cli_env, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "approve")) {
@@ -2903,14 +2954,14 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(forwarded);
         forwarded[0] = "--approve-build";
         @memcpy(forwarded[1..], rest);
-        return cmdInstallWithMode(gpa, io, init.environ_map, forwarded, .install);
+        return cmdInstallWithMode(gpa, io, cli_env, forwarded, .install);
     }
     if (std.mem.eql(u8, cmd, "lock")) {
-        try cmdInstallWithMode(gpa, io, init.environ_map, rest, .lock);
+        try cmdInstallWithMode(gpa, io, cli_env, rest, .lock);
         return;
     }
     if (std.mem.eql(u8, cmd, "install") or std.mem.eql(u8, cmd, "i")) {
-        try cmdInstall(gpa, io, init.environ_map, rest);
+        try cmdInstall(gpa, io, cli_env, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "update")) {
@@ -2919,14 +2970,14 @@ pub fn main(init: std.process.Init) !void {
             defer gpa.free(forwarded);
             forwarded[0] = "update";
             @memcpy(forwarded[1..], rest[1..]);
-            try cmdRuntime(gpa, io, forwarded);
+            try cmdRuntime(gpa, io, cli_env, forwarded);
             return;
         }
-        try cmdInstallWithMode(gpa, io, init.environ_map, rest, .update);
+        try cmdInstallWithMode(gpa, io, cli_env, rest, .update);
         return;
     }
     if (std.mem.eql(u8, cmd, "recipe")) {
-        try cmdRecipe(gpa, io, init.environ_map, rest);
+        try cmdRecipe(gpa, io, cli_env, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "adapt")) {
@@ -2934,11 +2985,11 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "resolve")) {
-        try cmdResolve(gpa, io, init.environ_map, rest);
+        try cmdResolve(gpa, io, cli_env, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "verify")) {
-        try cmdVerify(gpa, io, init.environ_map, rest);
+        try cmdVerify(gpa, io, cli_env, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "licenses")) {
@@ -2996,7 +3047,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
     if (std.mem.eql(u8, cmd, "list") or std.mem.eql(u8, cmd, "ls") or std.mem.eql(u8, cmd, "status")) {
-        try cmdList(gpa, io, init.environ_map, rest);
+        try cmdList(gpa, io, cli_env, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "clean")) {
@@ -3008,7 +3059,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "runtime")) {
-        try cmdRuntime(gpa, io, rest);
+        try cmdRuntime(gpa, io, cli_env, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "run")) {
@@ -3080,12 +3131,13 @@ pub fn main(init: std.process.Init) !void {
         const script_name = script_opt orelse return error.InvalidArgs;
         var m = try readManifest(gpa, io);
         defer m.deinit();
-        var rc = try collectAndApplyRecipes(gpa, io, init.environ_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
+        var rc = try collectAndApplyRecipes(gpa, io, cli_env.targetEnv(), &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(gpa);
         const exit_code = try runner.runScriptWithRecipes(
             gpa,
             io,
             init.environ_map,
+            cli_env.runEnv(),
             &m,
             script_name,
             extra_args.items,
@@ -3138,12 +3190,13 @@ pub fn main(init: std.process.Init) !void {
                     try extra_args.append(gpa, a);
                 }
             }
-            var rc = try collectAndApplyRecipes(gpa, io, init.environ_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
+            var rc = try collectAndApplyRecipes(gpa, io, cli_env.targetEnv(), &m, cli_recipes.items, explicit_ep, explicit_dev);
             defer rc.deinit(gpa);
             const exit_code = try runner.runScriptWithRecipes(
                 gpa,
                 io,
                 init.environ_map,
+                cli_env.runEnv(),
                 &m,
                 cmd,
                 extra_args.items,

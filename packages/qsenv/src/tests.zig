@@ -125,7 +125,8 @@ test "qsenv V1+V2+V3: initFromLookup treats unset and empty as default and fails
         try std.testing.expectEqual(qsenv.Config.defaults.get(.trace_cuda), cfg.get(.trace_cuda));
         try std.testing.expectEqual(qsenv.Config.defaults.get(.unretained_cb), cfg.get(.unretained_cb));
         try std.testing.expect(cfg.get(.backend_path) == null);
-        try std.testing.expect(cfg.get(.cuda_rms_threads) == null);
+        try std.testing.expectEqualStrings("max:256", cfg.get(.cuda_rms_threads));
+        try std.testing.expectEqualStrings("/usr/bin:/bin", cfg.get(.path));
         try std.testing.expect(cfg.get(.home) == null);
         try std.testing.expect(cfg.get(.quickdevice_file) == null);
         try std.testing.expect(cfg.get(.quickpack_home) == null);
@@ -194,7 +195,19 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     try std.testing.expectEqual(true, cfg.get(.eager_v2));
     try std.testing.expectEqual(true, cfg.get(.unretained_cb));
     try std.testing.expectEqualStrings("/tmp/b1:/tmp/b2", cfg.get(.backend_path).?);
-    try std.testing.expectEqualStrings("128:64,max:256", cfg.get(.cuda_rms_threads).?);
+    // Non-qpk / deleted names (such as QPK_ENDPOINT or QUICKSILVER_BACKEND) are never read by `.qpk`.
+    const QpkOnlyLookup = struct {
+        fn get(_: @This(), name: [:0]const u8) ?[]const u8 {
+            if (std.mem.eql(u8, name, "QPK_ENDPOINT")) return "metal";
+            if (std.mem.eql(u8, name, "QUICKSILVER_BACKEND")) return "rdna4";
+            if (std.mem.eql(u8, name, "QUICKSILVER_ENDPOINT")) return "cuda";
+            return null;
+        }
+    };
+    const qpk_v8 = try qsenv.Config.initForImageFromLookup(.qpk, QpkOnlyLookup{}, QpkOnlyLookup.get, null);
+    try std.testing.expectEqualStrings("cuda", qpk_v8.get(.endpoint).?);
+
+    try std.testing.expectEqualStrings("128:64,max:256", cfg.get(.cuda_rms_threads));
 
     inline for (qsenv.TABLE, 0..) |row, i| {
         const expected_calls: usize = if (row.images.libquicksilver) 1 else 0;

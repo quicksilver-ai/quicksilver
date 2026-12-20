@@ -253,21 +253,24 @@ pub fn statusToExitCode(status: Status) u8 {
     };
 }
 
-var g_default_env_map: ?*const std.process.Environ.Map = null;
-
-/// Bind `tools.EnvLookup` default parent-environment reads to the single `init.environ_map`
-/// captured once at CLI startup (`packages/quickpack/src/main.zig`), avoiding direct `getenv`.
-pub fn setDefaultEnvironMap(map: *const std.process.Environ.Map) void {
-    g_default_env_map = map;
-}
-
-/// Parent-environment lookup used solely inside `tools.zig`. Uses the CLI's bound
-/// `init.environ_map` in production; tests inject an explicit map without mutating process env.
+/// Parent-environment lookup used solely inside `tools.zig` when constructing child
+/// environments. Zero mutable globals and zero `std.c.getenv` calls: production callers
+/// pass `fromEnvironMap(init.environ_map)` plus `path_override` / `hf_token_override`
+/// resolved once by `qsenv`; tests inject an explicit map without mutating process env.
 pub const EnvLookup = struct {
     ctx: ?*const anyopaque = null,
-    getFn: *const fn (ctx: ?*const anyopaque, key: [:0]const u8) ?[]const u8 = defaultGetEnv,
+    getFn: *const fn (ctx: ?*const anyopaque, key: [:0]const u8) ?[]const u8 = emptyGetEnv,
+    /// `PATH` resolved once by `qsenv` (overrides parent map lookup when set).
+    path_override: ?[]const u8 = null,
+    /// `HF_TOKEN` resolved once by `qsenv` (overrides parent map lookup when set).
+    hf_token_override: ?[]const u8 = null,
 
     pub fn get(self: EnvLookup, key: [:0]const u8) ?[]const u8 {
+        if (std.mem.eql(u8, key, "PATH")) {
+            if (self.path_override) |p| return p;
+        } else if (std.mem.eql(u8, key, "HF_TOKEN")) {
+            if (self.hf_token_override) |t| return t;
+        }
         return self.getFn(self.ctx, key);
     }
 
@@ -285,10 +288,21 @@ pub const EnvLookup = struct {
         };
     }
 
-    fn defaultGetEnv(_: ?*const anyopaque, key: [:0]const u8) ?[]const u8 {
-        if (g_default_env_map) |m| return m.get(key);
-        const ptr = std.c.getenv(key.ptr) orelse return null;
-        return std.mem.span(ptr);
+    pub fn fromEnvironMapWithConfig(
+        map: *const std.process.Environ.Map,
+        build_path: []const u8,
+        hf_token: ?[]const u8,
+    ) EnvLookup {
+        return .{
+            .ctx = @ptrCast(map),
+            .getFn = environMapGetEnv,
+            .path_override = build_path,
+            .hf_token_override = hf_token,
+        };
+    }
+
+    fn emptyGetEnv(_: ?*const anyopaque, _: [:0]const u8) ?[]const u8 {
+        return null;
     }
 
     fn mapGetEnv(ctx: ?*const anyopaque, key: [:0]const u8) ?[]const u8 {

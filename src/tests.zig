@@ -2388,11 +2388,10 @@ test "Tensor.tryReshapeView zero-copy strided views and copy fallbacks" {
 }
 
 test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, strict grammar, chip-independent CUDA formula, sticky error" {
-    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), qs.pool.DEFAULT_WARM_POOL_BYTES);
+    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), @as(usize, @intCast(qs.qsenv.defaultValue(.warm_pool_mb))) * 1024 * 1024);
     try std.testing.expectEqual(@as(usize, 16 * 1024), qs.pool.WARM_PAGE_STRIDE);
     try std.testing.expectEqual(qs.pool.WarmSpec, qs.SlabPool.WarmSpec);
     try std.testing.expectEqual(qs.pool.WarmSpec, qs.WarmSpec);
-    try std.testing.expect(qs.pool.maxPoolBytesOverride() == null);
 
     const CountingEnv = struct {
         counts: [qs.qsenv.TABLE.len]usize = @splat(0),
@@ -2416,7 +2415,10 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
     // V4: counting lookup over library Memo called twice — each libquicksilver row looked up
     // exactly once on the first call, zero lookups on the second call, non-library rows untouched.
     {
+        // B1: unloaded memo fails closed on loaded() / loadedRmsFormula() without reading env or falling back.
         var memo: qs.config.Memo = .{};
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
         var env: CountingEnv = .{};
         env.set(.math_order, "mlx");
         env.set(.warm_pool_mb, "128");
@@ -2442,7 +2444,10 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
 
     // V1 + V5: QUICKSILVER_MATH_ORDER=precise fails closed naming the variable, and stays sticky without retry.
     {
+        // B1: unloaded memo fails closed on loaded() / loadedRmsFormula() without reading env or falling back.
         var memo: qs.config.Memo = .{};
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
         var env: CountingEnv = .{};
         env.set(.math_order, "precise");
 
@@ -2451,15 +2456,21 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         const total_after_first = env.counts[@backingInt(qs.qsenv.VarId.math_order)];
         try std.testing.expectEqual(@as(usize, 1), total_after_first);
 
-        // V5: second entry point gets the same sticky error and performs zero retries.
+        // V5: second entry point gets the same sticky error and performs zero retries;
+        // loaded() / loadedRmsFormula() fail closed without falling back to defaults.
         env.set(.math_order, "mlx");
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
         try std.testing.expectEqual(total_after_first, env.counts[@backingInt(qs.qsenv.VarId.math_order)]);
     }
 
     // V1: bad QPK_SETTING_CUDA_RMS_THREADS fails at Memo load on every chip (including Apple Silicon).
     {
+        // B1: unloaded memo fails closed on loaded() / loadedRmsFormula() without reading env or falling back.
         var memo: qs.config.Memo = .{};
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
         var env: CountingEnv = .{};
         env.set(.cuda_rms_threads, "max:33");
 
@@ -2470,7 +2481,10 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
 
     // V2: strict QUICKSILVER_WARM_POOL_MB rejects whitespace, suffixes, negative, and overflow (no clamp/fallback).
     for ([_][]const u8{ " 64", "250ms", "-1", "12.5", "4294967296", "99999999999999999999" }) |bad| {
+        // B1: unloaded memo fails closed on loaded() / loadedRmsFormula() without reading env or falling back.
         var memo: qs.config.Memo = .{};
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
         var env: CountingEnv = .{};
         env.set(.warm_pool_mb, bad);
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));

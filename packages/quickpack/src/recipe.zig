@@ -243,26 +243,18 @@ pub const OwnedHostProbe = struct {
     }
 };
 
-pub const ENDPOINT_ENV_VAR = "QUICKSILVER_ENDPOINT";
-pub const DEVICE_ENV_VAR = "QPK_DEVICE";
-pub const DEVICE_FILE_ENV_VAR = "QPK_DEVICE_FILE";
-pub const RECIPES_ENV_VAR = "QPK_RECIPES";
-
-/// All environment variables that influence target or recipe resolution.
-/// Shared by `detectHostProbeWithIoAlloc`, `collectAndApplyRecipes`, and `resolution.hasEnvTargetOrRecipes`.
-pub const TARGET_ENV_VARS = [_][:0]const u8{
-    ENDPOINT_ENV_VAR,
-    DEVICE_ENV_VAR,
-    DEVICE_FILE_ENV_VAR,
+/// Typed target/recipe environment fields resolved once at CLI startup via `qsenv`.
+/// Consumers never read `std.process.Environ.Map` or raw variable names by string.
+pub const TargetEnv = struct {
+    endpoint: ?[]const u8 = null,
+    device: ?[]const u8 = null,
+    device_file: ?[]const u8 = null,
+    recipes: ?[]const u8 = null,
 };
 
-fn getEnvOpt(env_map: ?*const std.process.Environ.Map, key: [:0]const u8) ?[]const u8 {
-    if (env_map) |em| {
-        if (em.get(key)) |v| {
-            if (v.len > 0) return v;
-        }
-    }
-    return null;
+fn nonEmptyOpt(val: ?[]const u8) ?[]const u8 {
+    const s = val orelse return null;
+    return if (s.len > 0) s else null;
 }
 
 fn looksLikeYamlPath(s: []const u8) bool {
@@ -573,9 +565,9 @@ pub fn detectHostProbeAlloc(
     allocator: Allocator,
     explicit_endpoint: ?[]const u8,
     explicit_device: ?[]const u8,
-    env_map: ?*const std.process.Environ.Map,
+    target_env: TargetEnv,
 ) !OwnedHostProbe {
-    return detectHostProbeWithIoAlloc(allocator, null, explicit_endpoint, explicit_device, env_map);
+    return detectHostProbeWithIoAlloc(allocator, null, explicit_endpoint, explicit_device, target_env);
 }
 
 pub fn detectHostProbeWithIoAlloc(
@@ -583,18 +575,19 @@ pub fn detectHostProbeWithIoAlloc(
     io_opt: ?std.Io,
     explicit_endpoint: ?[]const u8,
     explicit_device: ?[]const u8,
-    env_map: ?*const std.process.Environ.Map,
+    target_env: TargetEnv,
 ) !OwnedHostProbe {
-    const requested = if (explicit_endpoint != null and explicit_endpoint.?.len != 0) explicit_endpoint else null;
-    const ep = try manifest.detectActiveEndpointAlloc(allocator, requested, env_map);
+    const requested = nonEmptyOpt(explicit_endpoint);
+    const env_ep = nonEmptyOpt(target_env.endpoint);
+    const ep = try manifest.detectActiveEndpointAlloc(allocator, requested, env_ep);
     var out: OwnedHostProbe = .{ .endpoint = ep };
     errdefer out.deinit(allocator);
 
     if (hostDefaultArch()) |da| out.arch = try allocator.dupe(u8, da);
     if (hostDefaultOs()) |do| out.os = try allocator.dupe(u8, do);
 
-    const has_explicit_ep = requested != null or getEnvOpt(env_map, ENDPOINT_ENV_VAR) != null;
-    const device = explicit_device orelse getEnvOpt(env_map, DEVICE_ENV_VAR);
+    const has_explicit_ep = requested != null or env_ep != null;
+    const device = nonEmptyOpt(explicit_device) orelse nonEmptyOpt(target_env.device);
     if (device) |raw| {
         const id = std.mem.trim(u8, raw, " \t\r\n");
         if (looksLikeYamlPath(id) or std.mem.indexOfScalar(u8, id, '/') != null) {
@@ -610,7 +603,7 @@ pub fn detectHostProbeWithIoAlloc(
             // project-local `./quickdevice.yaml` or `~/.quickdevice/device.yaml` on its own.
             // Device profiles and their overlays are owned by `quickdevice`; reading them
             // through a second parser here would bypass its `.project` elevation guard.
-            if (getEnvOpt(env_map, DEVICE_FILE_ENV_VAR)) |df| {
+            if (nonEmptyOpt(target_env.device_file)) |df| {
                 try loadDeviceProfileFile(allocator, io, df, &out, !has_explicit_ep);
             }
             if (out.profile_path != null and device != null) {

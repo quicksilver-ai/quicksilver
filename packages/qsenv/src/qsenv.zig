@@ -149,17 +149,17 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "colon-separated path list",
         .consumer = "src/config.zig (backend.registry discovery)",
-        .doc = "Additional colon-separated directories scanned before `.quickpack/backends` for backend plugins.",
+        .doc = "Additional colon-separated directories scanned before `.quickpack/backends` for backend plugins (unset adds none).",
     },
     .{
         .id = .cuda_rms_threads,
         .name = "QPK_SETTING_CUDA_RMS_THREADS",
         .kind = .path,
         .images = .{ .libquicksilver = true },
-        .default_path = null,
+        .default_path = "max:256",
         .grammar_hint = "`<limit>:<threads>,...,max:<threads>`",
         .consumer = "src/config.zig (cuda/tuning.zig + ops.rmsNorm)",
-        .doc = "RTX 3090 CUDA RMSNorm thread-count formula validated once at library init (default `256`).",
+        .doc = "RTX 3090 CUDA RMSNorm thread-count formula validated once at library init.",
     },
     .{
         .id = .trace_cuda,
@@ -259,7 +259,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "non-empty path",
         .consumer = "packages/quickpack/src/main.zig (runtime store)",
-        .doc = "Override root directory for managed Quicksilver runtimes (default `$HOME/.quickpack`).",
+        .doc = "Override root directory for managed Quicksilver runtimes (unset resolves to `$HOME/.quickpack`).",
     },
     .{
         .id = .hf_token,
@@ -276,10 +276,10 @@ pub const TABLE = [_]VarSpec{
         .name = "PATH",
         .kind = .path,
         .images = .{ .qpk = true },
-        .default_path = null,
+        .default_path = "/usr/bin:/bin",
         .grammar_hint = "colon-separated path list",
         .consumer = "packages/quickpack/src/main.zig (tools + approval)",
-        .doc = "Host executable search path for `qpk` child tools and build-permit digesting (default `/usr/bin:/bin`).",
+        .doc = "Host executable search path for `qpk` child tools and build-permit digesting.",
     },
     .{
         .id = .quicksilver_lib,
@@ -327,11 +327,12 @@ pub fn specFor(comptime id: VarId) VarSpec {
 }
 
 pub fn ValueType(comptime id: VarId) type {
-    return switch (specFor(id).kind) {
+    const row = comptime specFor(id);
+    return switch (row.kind) {
         .bool_01 => bool,
         .uint => u64,
         .math_order => MathOrder,
-        .path => ?[]const u8,
+        .path => if (row.default_path != null) []const u8 else ?[]const u8,
     };
 }
 
@@ -341,7 +342,7 @@ pub fn defaultValue(comptime id: VarId) ValueType(id) {
         .bool_01 => row.default_bool,
         .uint => row.default_uint,
         .math_order => row.default_math_order,
-        .path => row.default_path,
+        .path => if (row.default_path) |dp| dp else null,
     };
 }
 
@@ -387,7 +388,7 @@ pub const Config = struct {
     math_order: MathOrder = defaultValue(.math_order),
     warm_pool_mb: u64 = defaultValue(.warm_pool_mb),
     backend_path: ?[]const u8 = defaultValue(.backend_path),
-    cuda_rms_threads: ?[]const u8 = defaultValue(.cuda_rms_threads),
+    cuda_rms_threads: []const u8 = defaultValue(.cuda_rms_threads),
     trace_cuda: bool = defaultValue(.trace_cuda),
     eager_v2: bool = defaultValue(.eager_v2),
     unretained_cb: bool = defaultValue(.unretained_cb),
@@ -399,7 +400,7 @@ pub const Config = struct {
     endpoint: ?[]const u8 = defaultValue(.endpoint),
     quickpack_home: ?[]const u8 = defaultValue(.quickpack_home),
     hf_token: ?[]const u8 = defaultValue(.hf_token),
-    path: ?[]const u8 = defaultValue(.path),
+    path: []const u8 = defaultValue(.path),
     quicksilver_lib: ?[]const u8 = defaultValue(.quicksilver_lib),
 
     /// Compile-time default config (equivalent to every variable unset or empty).

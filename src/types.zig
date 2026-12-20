@@ -77,11 +77,11 @@ pub fn setMathOrder(opt: ?MathOrder) void {
 }
 
 /// Returns the active `MathOrder`: runtime override if set, else the single-owner
-/// `QUICKSILVER_MATH_ORDER` resolved once by `config.envConfig()` (`"mlx"` or `"fast_lossless"`).
+/// `QUICKSILVER_MATH_ORDER` loaded by a top-level entry point (never reads env lazily).
 pub fn getMathOrder() MathOrder {
     const ov = g_math_order_override.load(.acquire);
     if (ov >= 0) return if (ov == @intFromEnum(MathOrder.mlx)) .mlx else .fast_lossless;
-    return config.defaultMathOrder();
+    return config.loadedMathOrder();
 }
 
 /// Convenience predicate: true when `getMathOrder() == .mlx`.

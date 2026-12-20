@@ -59,7 +59,10 @@ pub const BackendKind = backend.BackendKind;
 pub const BackendRegistry = backend.registry;
 pub const loadBackendPlugin = backend.registry.loadBackendPlugin;
 pub fn discoverBackends() usize {
-    _ = config.envConfig() catch {};
+    _ = config.envConfig() catch {
+        backend.registry.recordDiscoveryConfigError(config.lastEnvError());
+        return 0;
+    };
     return backend.registry.discoverBackends();
 }
 pub fn discoverBackendsChecked() Error!usize {
