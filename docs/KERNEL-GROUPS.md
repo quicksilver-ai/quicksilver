@@ -1,6 +1,6 @@
 # Kernel Groups and DAG Fusion (KGDAG)
 
-Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `dac3fde4` on 2026-12-20. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
+Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `100e8cbf` on 2026-12-20. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
 
 Editing rule: this page never copies the members of a set that the code grows, such as cores, loaders, store hooks, graphs, weight formats or counts. It names the file that owns the set instead. Closed enums that the code defines, such as core kinds, slot names, rule tags and math-mode tags, may be listed.
 
@@ -14,7 +14,7 @@ The zero-overhead check tests the claim that the generated glue code adds no ins
 
 Two precision tiers use this design for matmul. The Standard BF16 tier uses the `nax_bf16` group, and the Fast 8-bit tier uses the `nax_int8` group. In both, weight loaders plug into the core's `weight` slot, so one core serves many weight formats.
 
-Today the fused kernels run only in GPU tests and in the Qwen4 parity and benchmark suites. No runtime path selects them yet.
+Today the fused kernels run only in GPU tests and in the Qwen4 parity and benchmark suites. No runtime path selects them yet; [Gaps](#gaps) lists what is missing.
 
 ### Why generate fused kernels
 
@@ -163,7 +163,12 @@ flowchart LR
 
 ### The six rules
 
-`tree.assertValidGraph` runs at `comptime`. It checks the root core, each edge between a slot and its node, and graph-wide limits such as the total buffer count. It also checks that every node has an implementation for the requested backend. A failure stops the build. A rule failure names the parent, child, slot, rule and reason. A missing backend implementation names the graph, the node and the backend.
+`tree.assertValidGraph` runs at `comptime`. It checks each edge between a slot and its node against six rules (`tree.RuleId`): role, granularity, value types, coordinates, operands, and load schedule with math order. It also checks graph-wide limits and that every node has an implementation for the requested backend. A failure stops the build with a message that names the failing part.
+
+<details>
+<summary>The six rules in detail</summary>
+
+A rule failure names the parent, child, slot, rule and reason. A missing backend implementation names the graph, the node and the backend.
 
 | Rule (`tree.RuleId`) | What it checks | What failure it stops |
 |---|---|---|
@@ -172,7 +177,9 @@ flowchart LR
 | `rule3_type_pair_width_transform` | Value types, widths and format transforms match across the edge. | A loader whose output type differs from what the core reads. The build finds it before any C++ is written. |
 | `rule4_context_availability` | The slot provides every coordinate that the node declares. Some roles must declare certain coordinates. | A hook that requests a coordinate, such as a row index, that the slot does not provide. A mask hook that does not declare row and column indices. A hook that uses an undeclared coordinate in C++ fails to compile instead, because its generated context struct has only the declared fields. |
 | `rule5_operands_and_bindings` | Extra operands and buffer bindings are valid and within the backend limit. | Duplicate bindings, or more buffers than the backend can bind. |
-| `rule6_schedule_and_math_order` | The slot supports the node's load schedule (the order in which it reads input). The math order is not `mlx`. | A node whose load schedule the slot does not allow. A graph that requests the `mlx` math order: rule 6 refuses every such request until the operation contracts record unfused output types and parity evidence exists. |
+| `rule6_schedule_and_math_order` | The slot supports the node's load schedule (the order in which it reads input). The math order is not `mlx`. | A node whose load schedule the slot does not allow. A graph that requests the `mlx` math order (see [Gaps](#gaps)). |
+
+</details>
 
 ### Build matrices and math mode
 
@@ -184,9 +191,9 @@ A graph compiles only through an entry in a build matrix (`AotMatrixEntry` in `g
 `contract.pipelineMathMode` sets the math mode of each generated kernel:
 
 - An entry tagged `qwen4` compiles in `mlx_safe` mode.
-- Other entries follow their math order. `fast_lossless` gives `fast`; the code marks this mapping as temporary. `mlx` would give `precise`, but rule 6 refuses `mlx`, so every entry on main uses `fast_lossless`.
+- Other entries follow their math order. `fast_lossless` gives `fast`; the code marks this mapping as temporary. `mlx` would give `precise`, but every entry on main uses `fast_lossless`.
 
-The tag follows the graph's use, not the package that holds its hooks. For example, the `nax_gemm_i8_*` and `nax_w8a16_*` graphs use `nax_int8` hooks but carry the tag `qwen4`, so they compile in `mlx_safe` mode. Graphs whose ids start with `nax_int8_` carry the tag `nax_int8`. Separately, the `backends.tsv` files of both NAX groups declare `precise` for their kernel files, and the cross-backend CI script reads them.
+The tag follows the graph's use, not the package that holds its hooks. For example, the `nax_gemm_i8_*` and `nax_w8a16_*` graphs use `nax_int8` hooks but carry the tag `qwen4`, so they compile in `mlx_safe` mode. Graphs whose ids start with `nax_int8_` carry the tag `nax_int8`.
 
 ## The build flow
 
@@ -225,7 +232,7 @@ flowchart TD
 5. **Run the zero-overhead check.** `fusion/test/zero_overhead_check.zig` compares generated and hand-written kernels. The next section explains it.
 6. **Check Zig source rules.** `zig build zigcheck` parses the repository's Zig files with `std.zig.Ast` and applies the rules in `src/zigcheck/table.zig`, which include rows for the fusion sources.
 
-At run time, the GPU tests and the Qwen4 suites give the generated Metal source to the Metal backend, which compiles it. The project requires every kernel to be precompiled at build, from one list. The Metal precompiler does not include these sources yet; #851 tracks the work (see [Gaps](#gaps)).
+At run time, the GPU tests and the Qwen4 suites give the generated Metal source to the Metal backend, which compiles it. Every kernel must be precompiled at build, from one list ([#851](https://github.com/quicksilver-ai/quicksilver/issues/851) states the rule for generated units). The Metal precompiler does not include these sources yet (see [Gaps](#gaps)).
 
 <details>
 <summary>Generator output details</summary>
@@ -249,9 +256,14 @@ The check covers a fixed set of kernels:
 | Smoke map core with empty hook chains; smoke rope core with an empty optional slot | The core with no hooks | Empty slots and empty chains add no instructions. |
 | The NAX matmul graphs listed in `nax_bf16/air_proofs.zig` and `nax_int8/air_proofs.zig` | The core with the same hook structs, bound by hand | The generated entry point and binding code add no instructions. |
 
+<details>
+<summary>Platforms, toolchain and the contraction probe</summary>
+
 The smoke kernels compile to NVPTX LLVM IR with `zig c++` on every platform, and to AIR on macOS. The NAX kernels compile to Metal 4.0 AIR on macOS only. On macOS the check finds the pinned Metal compiler with `scripts/ci/fetch-pinned.sh --verify metal-toolchain`. Under `CI` a missing compiler fails the check. Outside `CI`, and on other platforms, the check prints `SKIP` for the Metal proofs. Zig never caches this step, so each run of `quickgroup-fusion-test` or `zig build test` repeats it.
 
 The same program also compiles the Metal sources of the smoke map and rope graphs. On macOS it compiles one probe kernel in `mlx_safe` and `precise` modes. The `mlx_safe` form must contain fused multiply-adds, and the `precise` form must not.
+
+</details>
 
 In the NAX proofs, both sides use the same hook structs and the generated `Params` and `Bindings` types. So the check shows that the generated entry point and binding add nothing. It does not show that a composed kernel matches a hand-fused kernel. It does not cover the other graphs, and it does not measure speed.
 
@@ -264,7 +276,14 @@ Standard BF16 and Fast 8-bit are precision tiers, and each tier spans more than 
 | Matmul | `nax_bf16`: cores that multiply in BF16. Its loaders read dense BF16 weights or decode quantized weights to BF16. | `nax_int8`: cores whose weights are INT8 or packed low-bit formats with scales. Some cores take INT8 activations; others take BF16 activations, for example the W8A16 core. Its `k_fold` hooks apply the scales. |
 | Attention | The `bf16` part of `attn` | The `int8` part of `attn`, which has types but no kernels |
 
-A `nax_int8` core that takes INT8 activations reads activations that an earlier kernel quantized. Quantized activations change the result, so such a core's outputs differ from a `nax_bf16` core's. A `nax_bf16` graph with an 8-bit weight loader also differs from a W8A16 graph. The `nax_bf16` loader decodes weights to BF16 before the NAX multiply. The W8A16 core multiplies INT8 weights directly. The node contracts in `fusion/src/graphs.zig` say which activation type each graph reads. No measurement on main compares the tiers' speed or accuracy. As [Build matrices and math mode](#build-matrices-and-math-mode) says, some Fast 8-bit graphs carry the `qwen4` tag and compile in `mlx_safe` mode.
+No measurement on main compares the tiers' speed or accuracy.
+
+<details>
+<summary>How the tiers' results differ</summary>
+
+A `nax_int8` core that takes INT8 activations reads activations that an earlier kernel quantized. Quantized activations change the result, so such a core's outputs differ from a `nax_bf16` core's. A `nax_bf16` graph with an 8-bit weight loader also differs from a W8A16 graph. The `nax_bf16` loader decodes weights to BF16 before the NAX multiply. The W8A16 core multiplies INT8 weights directly. The node contracts in `fusion/src/graphs.zig` say which activation type each graph reads. Math modes also differ by tag; see [Build matrices and math mode](#build-matrices-and-math-mode).
+
+</details>
 
 The `weight` slot makes the weight loader swappable, and the core does not change. A new weight format needs these changes:
 
@@ -325,13 +344,16 @@ On main, only tests run the resolve and dispatch steps. Outside tests, only `reg
 
 ### How a model will get one tier or the other
 
-The maintainers plan a static choice: a package dependency or a kernel pin decides it, not a flag that a running kernel reads. #791 owns these mechanisms, and this page does not restate them. In short:
+The maintainers plan a static choice: a package dependency or a kernel pin decides it, not a flag that a running kernel reads. #791 owns these mechanisms. No issue yet says which of them picks the tier for a model, and on main nothing picks it (see [Gaps](#gaps)).
+
+<details>
+<summary>The mechanisms in short</summary>
 
 - A device profile reports features such as `nax_int8` and `nax_bf16` in its `features` list (`packages/quickdevice`). An Apple10 NAX device reports both. A feature match therefore says only that a tier is available.
 - #791 plans a `target:` filter on package dependencies, so that a package depends on a group only on matching devices. Issue #822 tracks it; it is not on main.
 - The registry can already pin one registered entry for an operation (`RecipePin`). #791 renames these pins to "kernel pins".
 
-No issue yet says which of these picks the tier for a model. On main nothing picks it, because no runtime path selects a fused kernel.
+</details>
 
 ## Checks
 
@@ -346,7 +368,7 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | NAX groups | `zig build quickgroup-nax-bf16-test`, `zig build quickgroup-nax-int8-test` | Each group's tests, including its expected matrix-entry count | Yes, through `zig build test` |
 | Zig source rules | `zig build zigcheck` | Rules in `src/zigcheck/table.zig` | Yes, through `zig build test` |
 | GPU execution | `zig build gpu-test` | Fused kernels run on a Metal device against references (`src/gpu_tests/fusion*.zig`) | Yes. The macOS job in `ci.yml` builds the test binary with `gpu-test-build` and runs it; NAX sections skip on a device without NAX. The `quicksilver/gpu-nax` status check runs them on NAX hardware. |
-| Qwen4 candidate parity | `zig build qwen4-fus-parity` | Candidates with a Metal control must match it bit for bit. The suite skips rows that need an MLX reference. | No |
+| Qwen4 candidate parity | `zig build qwen4-fus-parity` | Candidates with a Metal control must match it bit for bit | No |
 | Qwen4 candidate timing | `zig build qwen4-fus-bench -Dmicrobench=<path>` | Paired A/B timing and bit-exact checks of candidates against their controls, on a GPU | No |
 | Cross-backend compile | `.github/workflows/kernel-groups-aot.yml` | Group and generated sources compile for CUDA and AMD targets on Linux, and to `.metallib` on macOS | Yes, on pull requests that change `packages/groups/**` |
 
@@ -358,13 +380,21 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 |---|---|
 | No runtime path selects a fused kernel. No code registers fused kernels, and no load path resolves a `DispatchTable`. | Registration and load-time selection in #221 ("Registration"). |
 | Nothing picks the tier for a model, and no issue says which mechanism will. | A ruling under #791 and #221, then the package filter (#822) or kernel pins. |
-| The Fast 8-bit tier has no attention kernels: the `int8` part of `attn` has types only. | INT8 attention kernels in `packages/groups/attn` (#221). |
+| The Fast 8-bit tier has no attention kernels. The `int8` part of `attn` has types only. | INT8 attention kernels in `packages/groups/attn` (#221). |
 | The Metal precompiler does not include the generated sources, so they compile from Metal source at run time. | [#851](https://github.com/quicksilver-ai/quicksilver/issues/851): precompile every generated unit at build, from the same single list as the static units. It builds on [#723](https://github.com/quicksilver-ai/quicksilver/pull/723), which precompiles static units only. |
+
+<details>
+<summary>Smaller gaps</summary>
+
+| Gap | What closes it |
+|---|---|
 | The zero-overhead check covers a fixed set of kernels and compares each hook only with itself. | Proofs for more graphs, and the IR proof tooling in #221 ("Proofs", [#215](https://github.com/quicksilver-ai/quicksilver/issues/215)). |
 | Only the Qwen4 benchmark suite times fused kernels, against their Qwen4 controls. No CI job runs it, and nothing times the graphs tagged `nax_bf16` or `nax_int8`. | The paired A/B in #223 for the NAX graphs. |
-| Rule 6 refuses every `mlx` graph. | Unfused output types in the operation contracts and parity evidence (#223). |
+| Rule 6 refuses every graph that requests the `mlx` math order. | Unfused output types in the operation contracts, and parity evidence (#223). |
 | The rules do not check cross-thread register reads or tail safety (correct results when a shape is not a multiple of the tile). | The maintainers plan to add these rules when an analysis of compiled AIR can compute those facts, as `fusion/src/tree.zig` says (#221 "Proofs"). |
-| Two sources set NAX math modes: `backends.tsv` declares `precise`, while `pipelineMathMode` gives `fast` or `mlx_safe`. Some Fast 8-bit graphs compile in `mlx_safe` because they carry the `qwen4` tag. | A decision on NAX math modes under #223. |
+| Two sources set NAX math modes. The `backends.tsv` files of both NAX groups declare `precise`, and the cross-backend CI script reads them. Generated kernels use the mode from `pipelineMathMode` instead ([Build matrices and math mode](#build-matrices-and-math-mode)). | A decision on NAX math modes under #223. |
 | The `fast_lossless` to `fast` mapping is marked temporary in `contract.zig`. | The math-mode owner work in [#520](https://github.com/quicksilver-ai/quicksilver/issues/520). |
 | No CI job runs `qwen4-fus-parity`, and the suite skips rows that need an MLX reference. | Add the suite to CI, and wire the MLX reference from #525 into it. |
 | All nodes and graphs live in `fusion/src/graphs.zig`. | Move each group's nodes and graphs into the group, as a follow-up to #835 under #221. |
+
+</details>
