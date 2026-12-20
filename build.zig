@@ -1257,6 +1257,19 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
     });
+    const mem_diag_probe_exe = b.addExecutable(.{
+        .name = "qs-mem-diag-exit-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mem_diag_exit_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        }),
+    });
+    const mem_diag_probe_opts = b.addOptions();
+    mem_diag_probe_opts.addOptionPath("probe_exe_path", mem_diag_probe_exe.getEmittedBin());
+    cpu_test_mod.addOptions("mem_diag_probe_opts", mem_diag_probe_opts);
     cpu_test_mod.addAnonymousImport("quicksilver_backend.h", .{ .root_source_file = b.path("include/quicksilver_backend.h") });
     cpu_test_mod.addAnonymousImport("quicksilver_ext.h", .{ .root_source_file = b.path("include/quicksilver_ext.h") });
     cpu_test_mod.addAnonymousImport("env_docs.md", .{ .root_source_file = b.path("docs/ENVIRONMENT.md") });
