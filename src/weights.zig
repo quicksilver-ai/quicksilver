@@ -17,6 +17,8 @@ const qf = @import("quickformats");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const buffer = @import("buffer.zig");
+const hold_mod = @import("lifecycle/hold.zig");
+const HoldContext = hold_mod.HoldContext;
 
 const Allocator = std.mem.Allocator;
 const Error = types.Error;
@@ -779,9 +781,14 @@ pub const AlignedWeightArena = struct {
     total_copied_bytes: usize = 0,
     copied_tensor_count: usize = 0,
     residency_dirty: bool = false,
+    hold_ctx: ?*HoldContext = null,
 
     pub fn init(allocator: Allocator) AlignedWeightArena {
         return .{ .allocator = allocator };
+    }
+
+    pub fn initWithHoldContext(allocator: Allocator, hold_ctx: *HoldContext) AlignedWeightArena {
+        return .{ .allocator = allocator, .hold_ctx = hold_ctx };
     }
 
     pub fn needsAlignment(byte_offset: usize, nbytes: usize, max_bytes: usize) bool {
@@ -822,9 +829,10 @@ pub const AlignedWeightArena = struct {
         }
 
         if (target_slab_idx == null) {
-            const needed = types.alignUp(src.len, types.APPLE_PAGE_SIZE);
+            const needed = types.alignUpChecked(src.len, types.APPLE_PAGE_SIZE) orelse return Error.InvalidShape;
             const slab_len = @max(self.next_slab_bytes, needed);
-            var buf = try buffer.Buffer.alloc(dev, slab_len);
+            const hc = self.hold_ctx orelse hold_mod.fallbackContext();
+            var buf = try buffer.Buffer.allocWithHoldContext(dev, slab_len, hc);
             errdefer buf.deinit();
             if (buf.ptr == null) return Error.UnsupportedOperation;
             self.slabs.append(self.allocator, .{ .buf = buf, .used = 0 }) catch return Error.OutOfMemory;
