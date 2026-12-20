@@ -1326,3 +1326,861 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         try std.testing.expect(out.hostSlice(u16).?[0] != sentinel);
     }
 }
+
+fn elemSlice5ExpectShape(arr: qs.mlx.mlx_array, expected: []const c_int) !void {
+    const m = qs.mlx;
+    try std.testing.expectEqual(expected.len, m.mlx_array_ndim(arr));
+    var expected_size: usize = 1;
+    for (expected, 0..) |d, i| {
+        try std.testing.expectEqual(d, m.mlx_array_dim(arr, @intCast(i)));
+        expected_size *= @intCast(d);
+    }
+    try std.testing.expectEqual(expected_size, m.mlx_array_size(arr));
+}
+
+fn elemSlice5ExpectF32Bits(expected: f32, actual: f32) !void {
+    if (std.math.isNan(expected)) {
+        try std.testing.expect(std.math.isNan(actual));
+    } else {
+        try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(actual)));
+    }
+}
+
+fn elemSlice5RintNonNeg(v: f32) u32 {
+    const fl = @floor(v);
+    const frac = v - fl;
+    const fi: u32 = @intFromFloat(fl);
+    if (frac > 0.5) return fi + 1;
+    if (frac < 0.5) return fi;
+    return if ((fi & 1) != 0) fi + 1 else fi;
+}
+
+fn elemSlice5PackE4(x: f32) u8 {
+    const bits: u32 = @bitCast(x);
+    const magnitude: u32 = bits & 0x7fff_ffff;
+    const sign: u8 = @intCast((bits >> 24) & 128);
+    if (magnitude > 0x7f80_0000) return sign | 127;
+    if (magnitude >= 0x43e0_0000) return sign | 126;
+    if (magnitude < 0x3c80_0000) return sign | @as(u8, @intCast(elemSlice5RintNonNeg(@abs(x) * 512.0)));
+    const rounded: u32 = (magnitude + 0x7ffff + ((magnitude >> 20) & 1)) >> 20;
+    return sign | @as(u8, @intCast(rounded - 960));
+}
+
+fn elemSlice5UnpackE4(byte: u8) f32 {
+    const sign: u32 = @as(u32, byte & 128) << 24;
+    const mag: u32 = byte & 127;
+    if (mag == 127) return @bitCast(sign | 0x7fc0_0000);
+    const bits: u32 = if (mag < 8)
+        @bitCast(@as(f32, @floatFromInt(mag)) / 512.0)
+    else
+        (mag + 960) << 20;
+    return @bitCast(sign | bits);
+}
+
+const ELEM_SLICE5_FP4_LEVELS = [_]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+
+fn elemSlice5Round4(x: f32) f32 {
+    const a = @abs(x);
+    for (0..7) |i| {
+        const mid = (ELEM_SLICE5_FP4_LEVELS[i] + ELEM_SLICE5_FP4_LEVELS[i + 1]) * 0.5;
+        if (a < mid or (a == mid and (i & 1) == 0)) return std.math.copysign(ELEM_SLICE5_FP4_LEVELS[i], x);
+    }
+    return std.math.copysign(@as(f32, 6.0), x);
+}
+
+fn elemSlice5QqGroupsRef(
+    dst: []f32,
+    float_in: ?[]const f32,
+    packed_in: ?[]const u32,
+    scales_in: ?[]const u8,
+    global_scale: ?f32,
+    size: usize,
+    bits: u5,
+    dt: qs.DType,
+) void {
+    const n_groups = dst.len / size;
+    const enc: f32 = if (global_scale) |g| 2688.0 / g else 1.0;
+    const nv = (size == 16);
+    const has_scales = (scales_in != null);
+    const elems_per_word: usize = @as(usize, 32) / @as(usize, bits);
+    const mask: u32 = (@as(u32, 1) << bits) - 1;
+    const dt_tag: u8 = @intFromEnum(dt);
+
+    for (0..n_groups) |gid| {
+        const base = gid * size;
+        var scale: f32 = 0.0;
+        if (has_scales) {
+            const sc = scales_in.?[gid];
+            scale = if (nv)
+                elemSlice5UnpackE4(sc)
+            else if (sc == 255)
+                std.math.nan(f32)
+            else
+                std.math.exp2(@as(f32, @floatFromInt(sc)) - 127.0);
+        } else {
+            var mx: f32 = 0.0;
+            for (0..size) |i| {
+                const av = @abs(float_in.?[base + i]);
+                if (av > mx) mx = av;
+            }
+            const raw: f32 = (mx / (if (bits == 4) @as(f32, 6.0) else @as(f32, 448.0))) * enc;
+            scale = if (nv)
+                elemSlice5UnpackE4(elemSlice5PackE4(raw))
+            else
+                std.math.exp2(std.math.clamp(@ceil(@log2(raw)), @as(f32, -127.0), @as(f32, 127.0)));
+        }
+        const decoded: f32 = if (has_scales)
+            (if (global_scale) |g| scale * (g / 2688.0) else scale)
+        else
+            scale / enc;
+
+        for (0..size) |i| {
+            const pos = base + i;
+            const val: f32 = if (has_scales) blk: {
+                const shift: u5 = @intCast((pos % elems_per_word) * @as(usize, bits));
+                const code: u32 = (packed_in.?[pos / elems_per_word] >> shift) & mask;
+                break :blk if (bits == 4)
+                    ELEM_SLICE5_FP4_LEVELS[code & 7] * (if ((code & 8) != 0) @as(f32, -1.0) else @as(f32, 1.0))
+                else
+                    elemSlice5UnpackE4(@intCast(code));
+            } else blk: {
+                const x: f32 = if (scale == 0.0) 0.0 else float_in.?[pos] * (enc / scale);
+                break :blk if (bits == 4) elemSlice5Round4(x) else elemSlice5UnpackE4(elemSlice5PackE4(x));
+            };
+            const v = decoded * val;
+            dst[pos] = if (dt_tag == 9)
+                @as(f32, @floatCast(@as(f16, @floatCast(v))))
+            else if (dt_tag == 11)
+                qs.bf16ToF32(qs.f32ToBf16(v))
+            else
+                v;
+        }
+    }
+}
+
+test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul+addmm 0-ULP" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const B: usize = 2;
+    const M: usize = 5;
+    const N: usize = 11;
+    const K: usize = 19;
+
+    // A stored transposed [B, K, M] then swapaxes(-1, -2) -> [B, M, K] with non-unit a_sk=M.
+    // B stored transposed [B, N, K] then swapaxes(-1, -2) -> [B, K, N] with non-unit b_sn=K.
+    var a_f32_raw: [B * K * M]f32 = undefined;
+    var b_f32_raw: [B * N * K]f32 = undefined;
+    var c_f32: [B * M * N]f32 = undefined;
+    for (0..B) |bi| {
+        for (0..K) |k| {
+            for (0..M) |mi| {
+                const v_i: i32 = @as(i32, @intCast((bi * 17 + mi * 7 + k * 5) % 19)) - 9;
+                a_f32_raw[(bi * K + k) * M + mi] = @as(f32, @floatFromInt(v_i)) * 0.125 + 0.03125;
+            }
+        }
+        for (0..N) |ni| {
+            for (0..K) |k| {
+                const v_i: i32 = @as(i32, @intCast((bi * 13 + ni * 11 + k * 3) % 17)) - 8;
+                b_f32_raw[(bi * N + ni) * K + k] = @as(f32, @floatFromInt(v_i)) * 0.125 - 0.015625;
+            }
+        }
+        for (0..M) |mi| {
+            for (0..N) |ni| {
+                const v_i: i32 = @as(i32, @intCast((bi * 23 + mi * 9 + ni * 5) % 21)) - 10;
+                c_f32[(bi * M + mi) * N + ni] = @as(f32, @floatFromInt(v_i)) * 0.25 + 0.0625;
+            }
+        }
+    }
+
+    const sh_a_raw = [_]c_int{ @intCast(B), @intCast(K), @intCast(M) };
+    const sh_b_raw = [_]c_int{ @intCast(B), @intCast(N), @intCast(K) };
+    const sh_c = [_]c_int{ @intCast(B), @intCast(M), @intCast(N) };
+
+    // 1) qs_matmul_gen_f32: both mlx_matmul (has_c=0) and mlx_addmm (has_c=1)
+    {
+        const a_raw = m.mlx_array_new_data(@ptrCast(&a_f32_raw), &sh_a_raw, 3, .float32);
+        defer _ = m.mlx_array_free(a_raw);
+        const b_raw = m.mlx_array_new_data(@ptrCast(&b_f32_raw), &sh_b_raw, 3, .float32);
+        defer _ = m.mlx_array_free(b_raw);
+        const c_arr = m.mlx_array_new_data(@ptrCast(&c_f32), &sh_c, 3, .float32);
+        defer _ = m.mlx_array_free(c_arr);
+
+        var a_view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a_view);
+        var b_view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(b_view);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&a_view, a_raw, -1, -2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&b_view, b_raw, -1, -2, s));
+
+        var out_mm = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_mm);
+        var out_add = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_add);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&out_mm, a_view, b_view, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 1.375, -0.625, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_mm));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_add));
+        try elemSlice5ExpectShape(out_mm, &sh_c);
+        try elemSlice5ExpectShape(out_add, &sh_c);
+
+        const mm_ptr = m.mlx_array_data_float32(out_mm).?;
+        const add_ptr = m.mlx_array_data_float32(out_add).?;
+        for (0..B) |bi| {
+            for (0..M) |mi| {
+                for (0..N) |ni| {
+                    var lanes: [8]f32 = @splat(0.0);
+                    for (0..K) |k| {
+                        const av = a_f32_raw[(bi * K + k) * M + mi];
+                        const bv = b_f32_raw[(bi * N + ni) * K + k];
+                        lanes[k & 7] = av * bv + lanes[k & 7];
+                    }
+                    const acc = ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6])) + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]));
+                    const idx = (bi * M + mi) * N + ni;
+                    try elemSlice5ExpectF32Bits(acc, mm_ptr[idx]);
+                    try elemSlice5ExpectF32Bits(acc * 1.375 + (-0.625) * c_f32[idx], add_ptr[idx]);
+                }
+            }
+        }
+    }
+
+    // 2) qs_matmul_gen_bf16: mlx_addmm with empty c + alpha != 1 (has_c=0) AND with c + alpha/beta (has_c=1)
+    // Both bypass the NAX/MLX fast path (which requires c==null && alpha==1 && beta==0).
+    {
+        var a_bf16_raw: [B * K * M]u16 = undefined;
+        var b_bf16_raw: [B * N * K]u16 = undefined;
+        var c_bf16: [B * M * N]u16 = undefined;
+        for (a_f32_raw, 0..) |v, i| a_bf16_raw[i] = qs.f32ToBf16(v);
+        for (b_f32_raw, 0..) |v, i| b_bf16_raw[i] = qs.f32ToBf16(v);
+        for (c_f32, 0..) |v, i| c_bf16[i] = qs.f32ToBf16(v);
+
+        const a_raw = m.mlx_array_new_data(@ptrCast(&a_bf16_raw), &sh_a_raw, 3, .bfloat16);
+        defer _ = m.mlx_array_free(a_raw);
+        const b_raw = m.mlx_array_new_data(@ptrCast(&b_bf16_raw), &sh_b_raw, 3, .bfloat16);
+        defer _ = m.mlx_array_free(b_raw);
+        const c_arr = m.mlx_array_new_data(@ptrCast(&c_bf16), &sh_c, 3, .bfloat16);
+        defer _ = m.mlx_array_free(c_arr);
+        const empty_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(empty_c);
+
+        var a_view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a_view);
+        var b_view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(b_view);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&a_view, a_raw, -1, -2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&b_view, b_raw, -1, -2, s));
+
+        var out_noc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_noc);
+        var out_add = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_add);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_noc, empty_c, a_view, b_view, 1.1875, 0.0, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 0.75, -1.25, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_noc));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_add));
+        try elemSlice5ExpectShape(out_noc, &sh_c);
+        try elemSlice5ExpectShape(out_add, &sh_c);
+
+        const noc_ptr = m.mlx_array_data_bfloat16(out_noc).?;
+        const add_ptr = m.mlx_array_data_bfloat16(out_add).?;
+        for (0..B) |bi| {
+            for (0..M) |mi| {
+                for (0..N) |ni| {
+                    var lanes: [8]f32 = @splat(0.0);
+                    for (0..K) |k| {
+                        const av = qs.bf16ToF32(a_bf16_raw[(bi * K + k) * M + mi]);
+                        const bv = qs.bf16ToF32(b_bf16_raw[(bi * N + ni) * K + k]);
+                        lanes[k & 7] = av * bv + lanes[k & 7];
+                    }
+                    const acc = ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6])) + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]));
+                    const idx = (bi * M + mi) * N + ni;
+                    try std.testing.expectEqual(qs.f32ToBf16(acc * 1.1875), noc_ptr[idx]);
+                    const exp_add = acc * 0.75 + (-1.25) * qs.bf16ToF32(c_bf16[idx]);
+                    try std.testing.expectEqual(qs.f32ToBf16(exp_add), add_ptr[idx]);
+                }
+            }
+        }
+    }
+
+    // 3) qs_matmul_gen_f16: both mlx_matmul (has_c=0) and mlx_addmm (has_c=1)
+    {
+        var a_f16_raw: [B * K * M]f16 = undefined;
+        var b_f16_raw: [B * N * K]f16 = undefined;
+        var c_f16: [B * M * N]f16 = undefined;
+        for (a_f32_raw, 0..) |v, i| a_f16_raw[i] = @floatCast(v);
+        for (b_f32_raw, 0..) |v, i| b_f16_raw[i] = @floatCast(v);
+        for (c_f32, 0..) |v, i| c_f16[i] = @floatCast(v);
+
+        const a_raw = m.mlx_array_new_data(@ptrCast(&a_f16_raw), &sh_a_raw, 3, .float16);
+        defer _ = m.mlx_array_free(a_raw);
+        const b_raw = m.mlx_array_new_data(@ptrCast(&b_f16_raw), &sh_b_raw, 3, .float16);
+        defer _ = m.mlx_array_free(b_raw);
+        const c_arr = m.mlx_array_new_data(@ptrCast(&c_f16), &sh_c, 3, .float16);
+        defer _ = m.mlx_array_free(c_arr);
+
+        var a_view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a_view);
+        var b_view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(b_view);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&a_view, a_raw, -1, -2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&b_view, b_raw, -1, -2, s));
+
+        var out_mm = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_mm);
+        var out_add = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_add);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&out_mm, a_view, b_view, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 0.6875, -1.3125, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_mm));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_add));
+        try elemSlice5ExpectShape(out_mm, &sh_c);
+        try elemSlice5ExpectShape(out_add, &sh_c);
+
+        const mm_ptr = m.mlx_array_data_float16(out_mm).?;
+        const add_ptr = m.mlx_array_data_float16(out_add).?;
+        for (0..B) |bi| {
+            for (0..M) |mi| {
+                for (0..N) |ni| {
+                    var lanes: [8]f32 = @splat(0.0);
+                    for (0..K) |k| {
+                        const av: f32 = @floatCast(a_f16_raw[(bi * K + k) * M + mi]);
+                        const bv: f32 = @floatCast(b_f16_raw[(bi * N + ni) * K + k]);
+                        lanes[k & 7] = av * bv + lanes[k & 7];
+                    }
+                    const acc = ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6])) + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]));
+                    const idx = (bi * M + mi) * N + ni;
+                    const exp_mm: f16 = @floatCast(acc);
+                    const exp_add: f16 = @floatCast(acc * 0.6875 + (-1.3125) * @as(f32, @floatCast(c_f16[idx])));
+                    try std.testing.expectEqual(@as(u16, @bitCast(exp_mm)), @as(u16, @bitCast(mm_ptr[idx])));
+                    try std.testing.expectEqual(@as(u16, @bitCast(exp_add)), @as(u16, @bitCast(add_ptr[idx])));
+                }
+            }
+        }
+    }
+}
+
+test "gpu: #667 qs_elem_matmul qs_interval_mm segmented matmul 0-ULP" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // Case 1: f32 A[5,11], B[11,7], segments[2,2,2] covering prefix, interior, clamped end>K, empty.
+    {
+        const M: usize = 5;
+        const K: usize = 11;
+        const N: usize = 7;
+        var a_data: [M * K]f32 = undefined;
+        var b_data: [K * N]f32 = undefined;
+        for (0..M) |r| {
+            for (0..K) |j| {
+                a_data[r * K + j] = @as(f32, @floatFromInt(@as(i32, @intCast((r * 13 + j * 7) % 19)) - 9)) * 0.25 + 0.0625;
+            }
+        }
+        for (0..K) |j| {
+            for (0..N) |c| {
+                b_data[j * N + c] = @as(f32, @floatFromInt(@as(i32, @intCast((j * 11 + c * 5) % 17)) - 8)) * 0.25 - 0.03125;
+            }
+        }
+        const seg_data = [_]u32{ 0, 4, 3, 9, 7, 15, 6, 6 };
+        const sh_a = [_]c_int{ M, K };
+        const sh_b = [_]c_int{ K, N };
+        const sh_seg = [_]c_int{ 2, 2, 2 };
+        const sh_out = [_]c_int{ 2, 2, M, N };
+
+        const a_arr = m.mlx_array_new_data(@ptrCast(&a_data), &sh_a, 2, .float32);
+        defer _ = m.mlx_array_free(a_arr);
+        const b_arr = m.mlx_array_new_data(@ptrCast(&b_data), &sh_b, 2, .float32);
+        defer _ = m.mlx_array_free(b_arr);
+        const seg_arr = m.mlx_array_new_data(@ptrCast(&seg_data), &sh_seg, 3, .uint32);
+        defer _ = m.mlx_array_free(seg_arr);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_segmented_mm(&out, a_arr, b_arr, seg_arr, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try elemSlice5ExpectShape(out, &sh_out);
+
+        const out_ptr = m.mlx_array_data_float32(out).?;
+        for (0..4) |g| {
+            const start: usize = seg_data[2 * g];
+            const end: usize = @min(K, @as(usize, seg_data[2 * g + 1]));
+            for (0..M) |r| {
+                for (0..N) |c| {
+                    var acc: f32 = 0.0;
+                    var j = start;
+                    while (j < end) : (j += 1) {
+                        acc += a_data[r * K + j] * b_data[j * N + c];
+                    }
+                    try elemSlice5ExpectF32Bits(acc, out_ptr[(g * M + r) * N + c]);
+                }
+            }
+        }
+    }
+
+    // Case 2: bf16 output promotion via finishFloat + i32 segment bounds.
+    {
+        const M: usize = 3;
+        const K: usize = 9;
+        const N: usize = 5;
+        var a_bf16: [M * K]u16 = undefined;
+        var b_bf16: [K * N]u16 = undefined;
+        for (0..M * K) |i| a_bf16[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 3) % 15)) - 7)) * 0.375);
+        for (0..K * N) |i| b_bf16[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 5 + 1) % 13)) - 6)) * 0.25 + 0.125);
+        const seg_i32 = [_]i32{ 1, 6, 4, 12 };
+        const sh_a = [_]c_int{ M, K };
+        const sh_b = [_]c_int{ K, N };
+        const sh_seg = [_]c_int{ 2, 2 };
+        const sh_out = [_]c_int{ 2, M, N };
+
+        const a_arr = m.mlx_array_new_data(@ptrCast(&a_bf16), &sh_a, 2, .bfloat16);
+        defer _ = m.mlx_array_free(a_arr);
+        const b_arr = m.mlx_array_new_data(@ptrCast(&b_bf16), &sh_b, 2, .bfloat16);
+        defer _ = m.mlx_array_free(b_arr);
+        const seg_arr = m.mlx_array_new_data(@ptrCast(&seg_i32), &sh_seg, 2, .int32);
+        defer _ = m.mlx_array_free(seg_arr);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_segmented_mm(&out, a_arr, b_arr, seg_arr, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try elemSlice5ExpectShape(out, &sh_out);
+
+        const out_ptr = m.mlx_array_data_bfloat16(out).?;
+        for (0..2) |g| {
+            const start: usize = @intCast(seg_i32[2 * g]);
+            const end: usize = @min(K, @as(usize, @intCast(seg_i32[2 * g + 1])));
+            for (0..M) |r| {
+                for (0..N) |c| {
+                    var acc: f32 = 0.0;
+                    var j = start;
+                    while (j < end) : (j += 1) {
+                        acc += qs.bf16ToF32(a_bf16[r * K + j]) * qs.bf16ToF32(b_bf16[j * N + c]);
+                    }
+                    try std.testing.expectEqual(qs.f32ToBf16(acc), out_ptr[(g * M + r) * N + c]);
+                }
+            }
+        }
+    }
+}
+
+test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // Case 1: bs=32, batch=2, M=35, N=37, K=36 (2x2x2 non-multiple blocks), all 3 masks active
+    // with non-unit float weights and NaN planted in every zero-masked block to prove zero-skip.
+    {
+        const B: usize = 2;
+        const M: usize = 35;
+        const N: usize = 37;
+        const K: usize = 36;
+        const BS: usize = 32;
+        const BM: usize = (M + BS - 1) / BS;
+        const BN: usize = (N + BS - 1) / BS;
+        const BK: usize = (K + BS - 1) / BS;
+
+        const a_data = try std.testing.allocator.alloc(f32, B * M * K);
+        defer std.testing.allocator.free(a_data);
+        const b_data = try std.testing.allocator.alloc(f32, B * K * N);
+        defer std.testing.allocator.free(b_data);
+
+        for (0..B) |g| {
+            for (0..M) |r| {
+                for (0..K) |j| {
+                    a_data[(g * M + r) * K + j] = @as(f32, @floatFromInt(@as(i32, @intCast((g * 31 + r * 7 + j * 5) % 17)) - 8)) * 0.125;
+                }
+            }
+            for (0..K) |j| {
+                for (0..N) |c| {
+                    b_data[(g * K + j) * N + c] = @as(f32, @floatFromInt(@as(i32, @intCast((g * 29 + j * 3 + c * 11) % 19)) - 9)) * 0.125;
+                }
+            }
+        }
+
+        // Batch 0: outmask has (rb=0,cb=1)=0; left has (rb=1,kb=0)=0; right has (kb=1,cb=0)=0.
+        // Batch 1: outmask has entire row-block rb=1 zeroed ((1,0)=0 and (1,1)=0) while left/right are non-zero.
+        const om_data = [_]f32{
+            0.5,  0.0,
+            -1.5, 2.0,
+            0.75, -0.5,
+            0.0,  0.0,
+        };
+        const lm_data = [_]f32{
+            1.25, -0.5,
+            0.0,  0.75,
+            -0.25, 1.5,
+            2.0,  -1.0,
+        };
+        const rm_data = [_]f32{
+            -0.75, 1.5,
+            0.0,   -1.25,
+            0.5,   2.0,
+            -1.5,  0.25,
+        };
+
+        // Plant NaNs in masked-out blocks:
+        // - left[0, rb=1, kb=0] == 0.0 -> A[0, r=33, j=5] = NaN
+        a_data[(0 * M + 33) * K + 5] = std.math.nan(f32);
+        // - right[0, kb=1, cb=0] == 0.0 -> B[0, j=34, c=7] = NaN
+        b_data[(0 * K + 34) * N + 7] = std.math.nan(f32);
+        // - outmask[1, rb=1, cb=0..1] == 0.0 (both col blocks!) -> A[1, r=34, j=2] = NaN
+        a_data[(1 * M + 34) * K + 2] = std.math.nan(f32);
+
+        const sh_a = [_]c_int{ B, M, K };
+        const sh_b = [_]c_int{ B, K, N };
+        const sh_om = [_]c_int{ B, BM, BN };
+        const sh_lm = [_]c_int{ B, BM, BK };
+        const sh_rm = [_]c_int{ B, BK, BN };
+        const sh_out = [_]c_int{ B, M, N };
+
+        const a_arr = m.mlx_array_new_data(@ptrCast(a_data.ptr), &sh_a, 3, .float32);
+        defer _ = m.mlx_array_free(a_arr);
+        const b_arr = m.mlx_array_new_data(@ptrCast(b_data.ptr), &sh_b, 3, .float32);
+        defer _ = m.mlx_array_free(b_arr);
+        const om_arr = m.mlx_array_new_data(@ptrCast(&om_data), &sh_om, 3, .float32);
+        defer _ = m.mlx_array_free(om_arr);
+        const lm_arr = m.mlx_array_new_data(@ptrCast(&lm_data), &sh_lm, 3, .float32);
+        defer _ = m.mlx_array_free(lm_arr);
+        const rm_arr = m.mlx_array_new_data(@ptrCast(&rm_data), &sh_rm, 3, .float32);
+        defer _ = m.mlx_array_free(rm_arr);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_block_masked_mm(&out, a_arr, b_arr, @intCast(BS), om_arr, lm_arr, rm_arr, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try elemSlice5ExpectShape(out, &sh_out);
+
+        const out_ptr = m.mlx_array_data_float32(out).?;
+        for (0..B) |g| {
+            for (0..M) |r| {
+                const rm = g * BM + r / BS;
+                for (0..N) |c| {
+                    const om = om_data[rm * BN + c / BS];
+                    var acc: f32 = 0.0;
+                    if (om != 0.0) {
+                        for (0..K) |j| {
+                            const l = lm_data[rm * BK + j / BS];
+                            const rf = rm_data[(g * BK + j / BS) * BN + c / BS];
+                            if (l != 0.0 and rf != 0.0) {
+                                acc += (a_data[(g * M + r) * K + j] * l) * (b_data[(g * K + j) * N + c] * rf);
+                            }
+                        }
+                    }
+                    try elemSlice5ExpectF32Bits(acc * om, out_ptr[(g * M + r) * N + c]);
+                }
+            }
+        }
+    }
+
+    // Case 2: bs=64, 2D bf16, partial masks (only left mask active; outmask/right empty -> p[4]=0, p[6]=0).
+    {
+        const M: usize = 5;
+        const N: usize = 7;
+        const K: usize = 68;
+        const BS: usize = 64;
+        var a_bf16: [M * K]u16 = undefined;
+        var b_bf16: [K * N]u16 = undefined;
+        for (0..M * K) |i| a_bf16[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 5) % 15)) - 7)) * 0.125);
+        for (0..K * N) |i| b_bf16[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 3) % 13)) - 6)) * 0.125);
+        const lm_data = [_]f32{ 0.75, -1.5 };
+        const sh_a = [_]c_int{ M, K };
+        const sh_b = [_]c_int{ K, N };
+        const sh_lm = [_]c_int{ 1, 2 };
+        const sh_out = [_]c_int{ M, N };
+
+        const a_arr = m.mlx_array_new_data(@ptrCast(&a_bf16), &sh_a, 2, .bfloat16);
+        defer _ = m.mlx_array_free(a_arr);
+        const b_arr = m.mlx_array_new_data(@ptrCast(&b_bf16), &sh_b, 2, .bfloat16);
+        defer _ = m.mlx_array_free(b_arr);
+        const lm_arr = m.mlx_array_new_data(@ptrCast(&lm_data), &sh_lm, 2, .float32);
+        defer _ = m.mlx_array_free(lm_arr);
+        const empty = m.mlx_array_new();
+        defer _ = m.mlx_array_free(empty);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_block_masked_mm(&out, a_arr, b_arr, @intCast(BS), empty, lm_arr, empty, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try elemSlice5ExpectShape(out, &sh_out);
+
+        const out_ptr = m.mlx_array_data_bfloat16(out).?;
+        for (0..M) |r| {
+            for (0..N) |c| {
+                var acc: f32 = 0.0;
+                for (0..K) |j| {
+                    const l = lm_data[j / BS];
+                    acc += (qs.bf16ToF32(a_bf16[r * K + j]) * l) * qs.bf16ToF32(b_bf16[j * N + c]);
+                }
+                try std.testing.expectEqual(qs.f32ToBf16(acc), out_ptr[r * N + c]);
+            }
+        }
+    }
+}
+
+test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + gather 0-ULP" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+
+    // Case A: nvfp4 mlx_qqmm (bf16, pre-quantized RHS + global scales gx/gw, zero LHS group + FP4 tie midpoints)
+    {
+        const M: usize = 3;
+        const N: usize = 5;
+        const K: usize = 32;
+        var a_bf16: [M * K]u16 = undefined;
+        var a_f32: [M * K]f32 = undefined;
+        for (0..M) |mi| {
+            for (0..K) |j| {
+                const v: f32 = if (mi == 1 and j < 16)
+                    0.0 // all-zero group exercises scale == 0.0 branch
+                else if (mi == 0 and j < 16) blk: {
+                    // Explicit FP4 ties-to-even midpoints when max == 6.0 (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+                    const vals = [_]f32{ 6.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -0.25, -0.75, -1.25, -1.75, -2.5, -3.5, -5.0, 4.25 };
+                    break :blk vals[j];
+                } else @as(f32, @floatFromInt(@as(i32, @intCast((mi * 19 + j * 7 + 3) % 23)) - 11)) * 0.375;
+                a_bf16[mi * K + j] = qs.f32ToBf16(v);
+                a_f32[mi * K + j] = qs.bf16ToF32(a_bf16[mi * K + j]);
+            }
+        }
+        // Pre-quantized RHS: N=5, K/8=4 u32 words per row; scales u8[5, 2] (E4M3FN codes).
+        var w_u32: [N * (K / 8)]u32 = undefined;
+        var sc_u8: [N * (K / 16)]u8 = undefined;
+        for (0..N) |ni| {
+            for (0..(K / 8)) |wi| {
+                var word: u32 = 0;
+                for (0..8) |nib| {
+                    const code: u32 = @intCast((ni * 7 + wi * 5 + nib * 3 + 1) & 15);
+                    word |= code << @intCast(nib * 4);
+                }
+                w_u32[ni * (K / 8) + wi] = word;
+            }
+            for (0..(K / 16)) |gi| {
+                // Valid E4M3FN positive scales (codes 0x20..0x58)
+                sc_u8[ni * (K / 16) + gi] = @intCast(0x28 + ((ni * 5 + gi * 3) % 24));
+            }
+        }
+        const gx_val = [_]f32{12.5};
+        const gw_val = [_]f32{8.25};
+        const sh_a = [_]c_int{ M, K };
+        const sh_w = [_]c_int{ N, K / 8 };
+        const sh_sc = [_]c_int{ N, K / 16 };
+        const sh_g = [_]c_int{1};
+        const sh_out = [_]c_int{ M, N };
+
+        const a_arr = m.mlx_array_new_data(@ptrCast(&a_bf16), &sh_a, 2, .bfloat16);
+        defer _ = m.mlx_array_free(a_arr);
+        const w_arr = m.mlx_array_new_data(@ptrCast(&w_u32), &sh_w, 2, .uint32);
+        defer _ = m.mlx_array_free(w_arr);
+        const sc_arr = m.mlx_array_new_data(@ptrCast(&sc_u8), &sh_sc, 2, .uint8);
+        defer _ = m.mlx_array_free(sc_arr);
+        const gx_arr = m.mlx_array_new_data(@ptrCast(&gx_val), &sh_g, 1, .float32);
+        defer _ = m.mlx_array_free(gx_arr);
+        const gw_arr = m.mlx_array_new_data(@ptrCast(&gw_val), &sh_g, 1, .float32);
+        defer _ = m.mlx_array_free(gw_arr);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            m.mlx_qqmm(&out, a_arr, w_arr, sc_arr, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", gx_arr, gw_arr, s),
+        );
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try elemSlice5ExpectShape(out, &sh_out);
+
+        var left_ref: [M * K]f32 = undefined;
+        var right_ref: [N * K]f32 = undefined;
+        elemSlice5QqGroupsRef(&left_ref, &a_f32, null, null, gx_val[0], 16, 4, .bfloat16);
+        elemSlice5QqGroupsRef(&right_ref, null, &w_u32, &sc_u8, gw_val[0], 16, 4, .bfloat16);
+
+        const out_ptr = m.mlx_array_data_bfloat16(out).?;
+        for (0..M) |mi| {
+            for (0..N) |ni| {
+                var acc: f32 = 0.0;
+                for (0..K) |j| acc += left_ref[mi * K + j] * right_ref[ni * K + j];
+                try std.testing.expectEqual(qs.f32ToBf16(acc), out_ptr[mi * N + ni]);
+            }
+        }
+    }
+
+    // Case B: mxfp4 mlx_qqmm (f16, float LHS + float RHS, size=32, bits=4, no global scales)
+    {
+        const M: usize = 2;
+        const N: usize = 4;
+        const K: usize = 64;
+        var a_f16: [M * K]f16 = undefined;
+        var w_f16: [N * K]f16 = undefined;
+        var a_f32: [M * K]f32 = undefined;
+        var w_f32: [N * K]f32 = undefined;
+        for (0..M * K) |i| {
+            const v: f16 = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + 5) % 21)) - 10)) * 0.375);
+            a_f16[i] = v;
+            a_f32[i] = @floatCast(v);
+        }
+        for (0..N * K) |i| {
+            const v: f16 = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + 7) % 19)) - 9)) * 0.25);
+            w_f16[i] = v;
+            w_f32[i] = @floatCast(v);
+        }
+        const sh_a = [_]c_int{ M, K };
+        const sh_w = [_]c_int{ N, K };
+        const sh_out = [_]c_int{ M, N };
+
+        const a_arr = m.mlx_array_new_data(@ptrCast(&a_f16), &sh_a, 2, .float16);
+        defer _ = m.mlx_array_free(a_arr);
+        const w_arr = m.mlx_array_new_data(@ptrCast(&w_f16), &sh_w, 2, .float16);
+        defer _ = m.mlx_array_free(w_arr);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            m.mlx_qqmm(&out, a_arr, w_arr, empty, m.mlx_optional_int.some(32), m.mlx_optional_int.some(4), "mxfp4", empty, empty, s),
+        );
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try elemSlice5ExpectShape(out, &sh_out);
+
+        var left_ref: [M * K]f32 = undefined;
+        var right_ref: [N * K]f32 = undefined;
+        elemSlice5QqGroupsRef(&left_ref, &a_f32, null, null, null, 32, 4, .float16);
+        elemSlice5QqGroupsRef(&right_ref, &w_f32, null, null, null, 32, 4, .float16);
+
+        const out_ptr = m.mlx_array_data_float16(out).?;
+        for (0..M) |mi| {
+            for (0..N) |ni| {
+                var acc: f32 = 0.0;
+                for (0..K) |j| acc += left_ref[mi * K + j] * right_ref[ni * K + j];
+                const exp: f16 = @floatCast(acc);
+                try std.testing.expectEqual(@as(u16, @bitCast(exp)), @as(u16, @bitCast(out_ptr[mi * N + ni])));
+            }
+        }
+    }
+
+    // Case C: mxfp8 mlx_qqmm (f32, float LHS + pre-quantized RHS including E8M0 scale==255 -> NaN)
+    {
+        const M: usize = 2;
+        const N: usize = 3;
+        const K: usize = 64;
+        var a_f32: [M * K]f32 = undefined;
+        for (0..M * K) |i| {
+            a_f32[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 3) % 25)) - 12)) * 0.375;
+        }
+        var w_u32: [N * (K / 4)]u32 = undefined;
+        var sc_u8: [N * (K / 32)]u8 = undefined;
+        for (0..N) |ni| {
+            for (0..(K / 4)) |wi| {
+                var word: u32 = 0;
+                for (0..4) |bi| {
+                    // Mix positive/negative normal and subnormal E4M3FN byte codes (avoid 0x7f/0xff NaN)
+                    const mag: u32 = @intCast((ni * 13 + wi * 7 + bi * 19 + 3) % 90);
+                    const sgn: u32 = if (((ni + wi + bi) & 1) != 0) 0x80 else 0;
+                    word |= (sgn | mag) << @intCast(bi * 8);
+                }
+                w_u32[ni * (K / 4) + wi] = word;
+            }
+            for (0..(K / 32)) |gi| {
+                sc_u8[ni * (K / 32) + gi] = if (ni == 2 and gi == 1) 255 else @intCast(125 + ni + gi);
+            }
+        }
+        const sh_a = [_]c_int{ M, K };
+        const sh_w = [_]c_int{ N, K / 4 };
+        const sh_sc = [_]c_int{ N, K / 32 };
+        const sh_out = [_]c_int{ M, N };
+
+        const a_arr = m.mlx_array_new_data(@ptrCast(&a_f32), &sh_a, 2, .float32);
+        defer _ = m.mlx_array_free(a_arr);
+        const w_arr = m.mlx_array_new_data(@ptrCast(&w_u32), &sh_w, 2, .uint32);
+        defer _ = m.mlx_array_free(w_arr);
+        const sc_arr = m.mlx_array_new_data(@ptrCast(&sc_u8), &sh_sc, 2, .uint8);
+        defer _ = m.mlx_array_free(sc_arr);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            m.mlx_qqmm(&out, a_arr, w_arr, sc_arr, m.mlx_optional_int.some(32), m.mlx_optional_int.some(8), "mxfp8", empty, empty, s),
+        );
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try elemSlice5ExpectShape(out, &sh_out);
+
+        var left_ref: [M * K]f32 = undefined;
+        var right_ref: [N * K]f32 = undefined;
+        elemSlice5QqGroupsRef(&left_ref, &a_f32, null, null, null, 32, 8, .float32);
+        elemSlice5QqGroupsRef(&right_ref, null, &w_u32, &sc_u8, null, 32, 8, .float32);
+
+        const out_ptr = m.mlx_array_data_float32(out).?;
+        for (0..M) |mi| {
+            for (0..N) |ni| {
+                var acc: f32 = 0.0;
+                for (0..K) |j| acc += left_ref[mi * K + j] * right_ref[ni * K + j];
+                try elemSlice5ExpectF32Bits(acc, out_ptr[mi * N + ni]);
+            }
+        }
+    }
+
+    // Case D: mlx_gather_qqmm (nvfp4, f32, permuted lhs/rhs batch indices + both l>=p[4] and r>=p[5] OOB -> NaN)
+    {
+        const LB: usize = 2;
+        const RB: usize = 3;
+        const G: usize = 5;
+        const M: usize = 2;
+        const N: usize = 4;
+        const K: usize = 16;
+        var a_f32: [LB * M * K]f32 = undefined;
+        var w_f32: [RB * N * K]f32 = undefined;
+        for (0..a_f32.len) |i| a_f32[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 5) % 19)) - 9)) * 0.25;
+        for (0..w_f32.len) |i| w_f32[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 1) % 17)) - 8)) * 0.25;
+        const li_data = [_]u32{ 1, 0, 1, 2, 0 }; // group 3: l=2 >= LB=2 -> NaN
+        const ri_data = [_]u32{ 2, 1, 0, 1, 3 }; // group 4: r=3 >= RB=3 -> NaN
+
+        const sh_a = [_]c_int{ LB, M, K };
+        const sh_w = [_]c_int{ RB, N, K };
+        const sh_idx = [_]c_int{G};
+        const sh_out = [_]c_int{ G, M, N };
+
+        const a_arr = m.mlx_array_new_data(@ptrCast(&a_f32), &sh_a, 3, .float32);
+        defer _ = m.mlx_array_free(a_arr);
+        const w_arr = m.mlx_array_new_data(@ptrCast(&w_f32), &sh_w, 3, .float32);
+        defer _ = m.mlx_array_free(w_arr);
+        const li_arr = m.mlx_array_new_data(@ptrCast(&li_data), &sh_idx, 1, .uint32);
+        defer _ = m.mlx_array_free(li_arr);
+        const ri_arr = m.mlx_array_new_data(@ptrCast(&ri_data), &sh_idx, 1, .uint32);
+        defer _ = m.mlx_array_free(ri_arr);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            m.mlx_gather_qqmm(&out, a_arr, w_arr, empty, li_arr, ri_arr, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", empty, empty, false, s),
+        );
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try elemSlice5ExpectShape(out, &sh_out);
+
+        var left_ref: [LB * M * K]f32 = undefined;
+        var right_ref: [RB * N * K]f32 = undefined;
+        elemSlice5QqGroupsRef(&left_ref, &a_f32, null, null, null, 16, 4, .float32);
+        elemSlice5QqGroupsRef(&right_ref, &w_f32, null, null, null, 16, 4, .float32);
+
+        const out_ptr = m.mlx_array_data_float32(out).?;
+        for (0..G) |g| {
+            const l = li_data[g];
+            const r = ri_data[g];
+            for (0..M) |mi| {
+                for (0..N) |ni| {
+                    const oidx = (g * M + mi) * N + ni;
+                    if (l >= LB or r >= RB) {
+                        try std.testing.expect(std.math.isNan(out_ptr[oidx]));
+                    } else {
+                        var acc: f32 = 0.0;
+                        for (0..K) |j| acc += left_ref[(l * M + mi) * K + j] * right_ref[(r * N + ni) * K + j];
+                        try elemSlice5ExpectF32Bits(acc, out_ptr[oidx]);
+                    }
+                }
+            }
+        }
+    }
+}
+
