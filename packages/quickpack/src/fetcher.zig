@@ -427,15 +427,6 @@ fn hashMapErr(err: store.OpenError) FetchError {
     };
 }
 
-fn readlinkAllocZ(allocator: Allocator, path_z: [*:0]const u8) FetchError![]u8 {
-    var buf: [4096]u8 = undefined;
-    const n = std.c.readlink(path_z, &buf, buf.len);
-    if (n < 0) return FetchError.IoFailed;
-    const len: usize = @intCast(n);
-    if (len >= buf.len) return FetchError.PathEscape;
-    return try allocator.dupe(u8, buf[0..len]);
-}
-
 pub var test_fail_readdir: bool = false;
 
 const AdmitChild = struct {
