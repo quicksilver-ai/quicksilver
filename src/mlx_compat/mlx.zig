@@ -10086,6 +10086,94 @@ pub fn mlx_addmm(res: *mlx_array, c: mlx_array, a: mlx_array, b: mlx_array, alph
     return runMatmulImpl(res, a, b, c, alpha, beta);
 }
 
+/// Batch indices for gather_mm and gather_qmm, built as stock builds them (ops.cpp
+/// indices_or_default and the broadcast after it). `lhs` and `rhs` are contiguous arrays of
+/// `count` elements in the row-major order of `shape`: int32 for signed input indices, so the
+/// kernel's qs_read_idx wraps negatives, and uint32 otherwise.
+const GatherIndices = struct {
+    lhs: *ArrayBox,
+    rhs: *ArrayBox,
+    shape: [ext.types.MAX_DIMS]i32,
+    ndim: usize,
+    count: u32,
+
+    fn release(self: GatherIndices) void {
+        self.lhs.release();
+        self.rhs.release();
+    }
+};
+
+fn gatherIndexDType(dt: ext.DType) ?ext.DType {
+    return switch (dt) {
+        .uint8, .uint16, .uint32, .uint64 => .uint32,
+        .int8, .int16, .int32, .int64 => .int32,
+        .bool_, .float16, .float32, .bfloat16 => null,
+    };
+}
+
+/// A given index array cast to int32 or uint32, or arange(prod(batch)) reshaped to `batch`
+/// when absent.
+fn gatherIndexOrDefault(given: ?*ArrayBox, batch: []const i32) ext.Error!*ArrayBox {
+    if (given) |g| {
+        const dt = gatherIndexDType(g.tensor.dtype) orelse return ext.Error.InvalidDType;
+        const gc = try ensureContiguousBox(g);
+        defer gc.release();
+        return castBox(gc, dt);
+    }
+    var total: usize = 1;
+    for (batch) |d| total = std.math.mul(usize, total, @intCast(d)) catch return ext.Error.InvalidShape;
+    var r = mlx_array_new();
+    defer _ = mlx_array_free(r);
+    if (mlx_arange(&r, 0, @floatFromInt(total), 1, .uint32, .{}) != 0) return ext.Error.InvalidShape;
+    const flat = boxFromArr(r) orelse return ext.Error.InvalidShape;
+    const t = flat.tensor.tryReshapeView(batch) orelse return ext.Error.InvalidShape;
+    return makeViewBox(flat, t);
+}
+
+/// Broadcasts lhs against rhs (each defaulted from its operand's batch shape) and materializes
+/// both. Fails with InvalidShape when the shapes do not broadcast, as stock does.
+fn gatherBroadcastIndices(lhs: ?*ArrayBox, rhs: ?*ArrayBox, a_batch: []const i32, b_batch: []const i32) ext.Error!GatherIndices {
+    const l = try gatherIndexOrDefault(lhs, a_batch);
+    defer l.release();
+    const r = try gatherIndexOrDefault(rhs, b_batch);
+    defer r.release();
+    const bc = try computeBroadcast2(l.tensor, r.tensor);
+    var lt = l.tensor;
+    var rt = r.tensor;
+    lt.ndim = @intCast(bc.ndim);
+    rt.ndim = @intCast(bc.ndim);
+    lt.shape = bc.shape;
+    rt.shape = bc.shape;
+    lt.strides = bc.a_strides;
+    rt.strides = bc.b_strides;
+    const lv = try makeViewBox(l, lt);
+    defer lv.release();
+    const rv = try makeViewBox(r, rt);
+    defer rv.release();
+    const lc = try ensureContiguousBox(lv);
+    errdefer lc.release();
+    const rc = try ensureContiguousBox(rv);
+    return .{
+        .lhs = lc,
+        .rhs = rc,
+        .shape = bc.shape,
+        .ndim = bc.ndim,
+        .count = std.math.cast(u32, lc.tensor.elemCount()) orelse {
+            rc.release();
+            return ext.Error.InvalidShape;
+        },
+    };
+}
+
+/// Output dims of a gather matmul with one row per batch entry: gi.shape + [1, N].
+fn gatherOutDims(gi: GatherIndices, N: u32) ?[ext.types.MAX_DIMS]i32 {
+    if (gi.ndim + 2 > ext.types.MAX_DIMS) return null;
+    var dims = gi.shape;
+    dims[gi.ndim] = 1;
+    dims[gi.ndim + 1] = @intCast(N);
+    return dims;
+}
+
 pub fn mlx_gather_mm(
     res: *mlx_array,
     a: mlx_array,
@@ -10097,6 +10185,8 @@ pub fn mlx_gather_mm(
 ) callconv(.c) c_int {
     _ = s;
     _ = sorted_indices;
+    // Stock gathers only when an index array is given; otherwise it returns matmul(a, b).
+    if (optionalBox(lhs_indices) == null and optionalBox(rhs_indices) == null) return runMatmulImpl(res, a, b, null, 1.0, 0.0);
     const ab_raw = boxFromArr(a) orelse return -1;
     const bb_raw = boxFromArr(b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty or bb_raw.tensor.ndim != 3) return -1;
@@ -10114,60 +10204,33 @@ pub fn mlx_gather_mm(
     const K: u32 = @intCast(bb.tensor.shape[1]);
     const N: u32 = @intCast(bb.tensor.shape[2]);
     if (K == 0 or E == 0 or ab.tensor.ndim < 2 or ab.tensor.shape[ab.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
+    if (ab.tensor.shape[ab.tensor.ndim - 2] != 1) return failErr("mlx_gather_mm: indexed gather_mm requires a.shape[-2] == 1");
     const lhs_rows: u32 = @intCast(ab.tensor.elemCount() / K);
 
-    const lhs_b_raw = boxFromArr(lhs_indices);
-    const rhs_b_raw = boxFromArr(rhs_indices);
-    const has_lhs = (lhs_b_raw != null and lhs_b_raw.?.storage != .empty);
-    const has_rhs = (rhs_b_raw != null and rhs_b_raw.?.storage != .empty);
-    if ((has_lhs or has_rhs) and ab.tensor.shape[ab.tensor.ndim - 2] != 1) {
-        return failErr("mlx_gather_mm: indexed gather_mm requires a.shape[-2] == 1");
-    }
+    const gi = gatherBroadcastIndices(optionalBox(lhs_indices), optionalBox(rhs_indices), ab.tensor.shape[0 .. ab.tensor.ndim - 2], bb.tensor.shape[0..1]) catch {
+        return failErr("mlx_gather_mm: indices must be integer and broadcast together");
+    };
+    defer gi.release();
+    const out_dims = gatherOutDims(gi, N) orelse return failErr("mlx_gather_mm: output ndim exceeds MAX_DIMS");
 
-    var lhs_c: ?*ArrayBox = null;
-    defer if (lhs_c) |l| l.release();
-    var rhs_c: ?*ArrayBox = null;
-    defer if (rhs_c) |r| r.release();
-    if (has_lhs) lhs_c = ensureContiguousBox(lhs_b_raw.?) catch return -1;
-    if (has_rhs) rhs_c = ensureContiguousBox(rhs_b_raw.?) catch return -1;
-
-    const M: u32 = if (rhs_c) |rc| @intCast(rc.tensor.elemCount()) else if (lhs_c) |lc| @intCast(lc.tensor.elemCount()) else lhs_rows;
-    var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
-    var out_nd: usize = 0;
-    if (rhs_c) |rc| {
-        if (@as(usize, rc.tensor.ndim) + 2 > ext.types.MAX_DIMS) {
-            return failErr("mlx_gather_mm: output ndim exceeds MAX_DIMS");
-        }
-        for (0..rc.tensor.ndim) |i| out_dims[i] = rc.tensor.shape[i];
-        out_dims[rc.tensor.ndim] = ab.tensor.shape[ab.tensor.ndim - 2];
-        out_dims[rc.tensor.ndim + 1] = @intCast(N);
-        out_nd = @as(usize, rc.tensor.ndim) + 2;
-    } else {
-        out_dims = ab.tensor.shape;
-        out_dims[ab.tensor.ndim - 1] = @intCast(N);
-        out_nd = ab.tensor.ndim;
-    }
-
-    const out = allocOutputBox(out_dims[0..out_nd], .bfloat16) catch return -1;
+    const out = allocOutputBox(out_dims[0 .. gi.ndim + 2], .bfloat16) catch return -1;
     defer out.release();
-    if (M > 0 and N > 0) {
+    if (gi.count > 0 and N > 0) {
         if (lhs_rows == 0) return -1;
         const params: QsGatherMmParams = .{
-            .M = M,
+            .M = gi.count,
             .N = N,
             .K = K,
             .E = E,
             .lhs_rows = lhs_rows,
-            .has_lhs_idx = if (has_lhs) 1 else 0,
-            .has_rhs_idx = if (has_rhs) 1 else 0,
+            .has_lhs_idx = 1,
+            .has_rhs_idx = 1,
             .transpose_w = 0,
             .group_size = 0,
             .bits = 0,
-            .lhs_is_u32 = if (lhs_c != null and lhs_c.?.tensor.dtype == .uint32) 1 else 0,
-            .rhs_is_u32 = if (rhs_c != null and rhs_c.?.tensor.dtype == .uint32) 1 else 0,
+            .lhs_is_u32 = @intFromBool(gi.lhs.tensor.dtype == .uint32),
+            .rhs_is_u32 = @intFromBool(gi.rhs.tensor.dtype == .uint32),
         };
-        const lt = if (lhs_c) |lc| lc.tensor else ab.tensor;
-        const rt_t = if (rhs_c) |rc| rc.tensor else ab.tensor;
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, xt: ext.Tensor, wt: ext.Tensor, l_t: ext.Tensor, r_t: ext.Tensor, ot: ext.Tensor, p: QsGatherMmParams) ext.Error!void {
                 const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_gather_mm_bf16");
@@ -10181,13 +10244,7 @@ pub fn mlx_gather_mm(
                 try enc.dispatchThreadgroups(.{ p.M, ceilDiv(p.N, 8), 1 }, .{ 64, 1, 1 });
             }
         };
-        var ins_buf: [4]*ArrayBox = undefined;
-        var n_ins: usize = 0;
-        ins_buf[n_ins] = ab; n_ins += 1;
-        ins_buf[n_ins] = bb; n_ins += 1;
-        if (lhs_c) |lc| { ins_buf[n_ins] = lc; n_ins += 1; }
-        if (rhs_c) |rc| { ins_buf[n_ins] = rc; n_ins += 1; }
-        encodeOp(ins_buf[0..n_ins], &.{out}, Runner.run, .{ ab.tensor, bb.tensor, lt, rt_t, out.tensor, params }) catch return -1;
+        encodeOp(&.{ ab, bb, gi.lhs, gi.rhs }, &.{out}, Runner.run, .{ ab.tensor, bb.tensor, gi.lhs.tensor, gi.rhs.tensor, out.tensor, params }) catch return -1;
     }
 
     if (ab_raw.tensor.dtype != .bfloat16) {
@@ -10213,7 +10270,7 @@ pub fn mlx_gather_qmm(
     mode: ?[*:0]const u8,
     global_scale: mlx_array,
     sorted_indices: bool,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_gather_qmm: global_scale is unsupported");
@@ -10254,60 +10311,40 @@ pub fn mlx_gather_qmm(
     const N: u32 = @intCast(wb.tensor.shape[1]);
     const K: u32 = @as(u32, @intCast(wb.tensor.shape[2])) * pack;
     if (K == 0 or E == 0 or xb.tensor.ndim < 2 or xb.tensor.shape[xb.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
-    const lhs_rows: u32 = @intCast(xb.tensor.elemCount() / K);
-
-    const lhs_b_raw = boxFromArr(lhs_indices);
-    const rhs_b_raw = boxFromArr(rhs_indices);
-    const has_lhs = (lhs_b_raw != null and lhs_b_raw.?.storage != .empty);
-    const has_rhs = (rhs_b_raw != null and rhs_b_raw.?.storage != .empty);
-    if ((has_lhs or has_rhs) and xb.tensor.shape[xb.tensor.ndim - 2] != 1) {
+    if (xb.tensor.shape[xb.tensor.ndim - 2] != 1) {
+        // Stock answers a call with no indices with quantized_matmul; for rows == 1 the gather
+        // kernel below gives the same result.
+        if (optionalBox(lhs_indices) == null and optionalBox(rhs_indices) == null) {
+            return mlx_quantized_matmul(res, x, w, scales, biases, transpose_w, group_size, bits, mode, s);
+        }
         return failErr("mlx_gather_qmm: indexed gather_qmm requires x.shape[-2] == 1");
     }
+    const lhs_rows: u32 = @intCast(xb.tensor.elemCount() / K);
 
-    var lhs_c: ?*ArrayBox = null;
-    defer if (lhs_c) |l| l.release();
-    var rhs_c: ?*ArrayBox = null;
-    defer if (rhs_c) |r| r.release();
-    if (has_lhs) lhs_c = ensureContiguousBox(lhs_b_raw.?) catch return -1;
-    if (has_rhs) rhs_c = ensureContiguousBox(rhs_b_raw.?) catch return -1;
+    const gi = gatherBroadcastIndices(optionalBox(lhs_indices), optionalBox(rhs_indices), xb.tensor.shape[0 .. xb.tensor.ndim - 2], wb.tensor.shape[0..1]) catch {
+        return failErr("mlx_gather_qmm: indices must be integer and broadcast together");
+    };
+    defer gi.release();
+    const out_dims = gatherOutDims(gi, N) orelse return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
 
-    const M: u32 = if (rhs_c) |rc| @intCast(rc.tensor.elemCount()) else if (lhs_c) |lc| @intCast(lc.tensor.elemCount()) else lhs_rows;
-    var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
-    var out_nd: usize = 0;
-    if (rhs_c) |rc| {
-        if (@as(usize, rc.tensor.ndim) + 2 > ext.types.MAX_DIMS) {
-            return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
-        }
-        for (0..rc.tensor.ndim) |i| out_dims[i] = rc.tensor.shape[i];
-        out_dims[rc.tensor.ndim] = xb.tensor.shape[xb.tensor.ndim - 2];
-        out_dims[rc.tensor.ndim + 1] = @intCast(N);
-        out_nd = @as(usize, rc.tensor.ndim) + 2;
-    } else {
-        out_dims = xb.tensor.shape;
-        out_dims[xb.tensor.ndim - 1] = @intCast(N);
-        out_nd = xb.tensor.ndim;
-    }
-
-    const out = allocOutputBox(out_dims[0..out_nd], .bfloat16) catch return -1;
+    const out = allocOutputBox(out_dims[0 .. gi.ndim + 2], .bfloat16) catch return -1;
     defer out.release();
-    if (M > 0 and N > 0) {
+    if (gi.count > 0 and N > 0) {
         if (lhs_rows == 0) return -1;
         const params: QsGatherMmParams = .{
-            .M = M,
+            .M = gi.count,
             .N = N,
             .K = K,
             .E = E,
             .lhs_rows = lhs_rows,
-            .has_lhs_idx = if (has_lhs) 1 else 0,
-            .has_rhs_idx = if (has_rhs) 1 else 0,
+            .has_lhs_idx = 1,
+            .has_rhs_idx = 1,
             .transpose_w = 1,
             .group_size = gs,
             .bits = b,
-            .lhs_is_u32 = if (lhs_c != null and lhs_c.?.tensor.dtype == .uint32) 1 else 0,
-            .rhs_is_u32 = if (rhs_c != null and rhs_c.?.tensor.dtype == .uint32) 1 else 0,
+            .lhs_is_u32 = @intFromBool(gi.lhs.tensor.dtype == .uint32),
+            .rhs_is_u32 = @intFromBool(gi.rhs.tensor.dtype == .uint32),
         };
-        const lt = if (lhs_c) |lc| lc.tensor else xb.tensor;
-        const rt_t = if (rhs_c) |rc| rc.tensor else xb.tensor;
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, l_t: ext.Tensor, r_t: ext.Tensor, ot: ext.Tensor, p: QsGatherMmParams) ext.Error!void {
                 const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_gather_qmm_affine_bf16");
@@ -10323,15 +10360,7 @@ pub fn mlx_gather_qmm(
                 try enc.dispatchThreadgroups(.{ p.M, ceilDiv(p.N, 8), 1 }, .{ 64, 1, 1 });
             }
         };
-        var ins_buf: [6]*ArrayBox = undefined;
-        var n_ins: usize = 0;
-        ins_buf[n_ins] = xb; n_ins += 1;
-        ins_buf[n_ins] = wb; n_ins += 1;
-        ins_buf[n_ins] = sb; n_ins += 1;
-        ins_buf[n_ins] = bb; n_ins += 1;
-        if (lhs_c) |lc| { ins_buf[n_ins] = lc; n_ins += 1; }
-        if (rhs_c) |rc| { ins_buf[n_ins] = rc; n_ins += 1; }
-        encodeOp(ins_buf[0..n_ins], &.{out}, Runner.run, .{ xb.tensor, wb.tensor, sb.tensor, bb.tensor, lt, rt_t, out.tensor, params }) catch return -1;
+        encodeOp(&.{ xb, wb, sb, bb, gi.lhs, gi.rhs }, &.{out}, Runner.run, .{ xb.tensor, wb.tensor, sb.tensor, bb.tensor, gi.lhs.tensor, gi.rhs.tensor, out.tensor, params }) catch return -1;
     }
 
     if (xb_raw.tensor.dtype != .bfloat16) {
