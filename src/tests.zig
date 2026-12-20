@@ -1062,12 +1062,15 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     // A C plugin that leaves both device-info warp_size and compiled-kernel warp_size
     // untouched must yield unknown (0), never the former 32 default.
     const UnsetC = struct {
-        fn deviceInit(_: ?*const reg.QsBackendConfig, out_c: *reg.QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
+        fn deviceInit(_: ?*const reg.QsBackendConfig, out_c_opt: ?*reg.QsBackendDeviceInfo, out_dev_opt: ?*?*anyopaque) callconv(.c) c_int {
+            const out_c = out_c_opt orelse return -1;
+            const out_dev = out_dev_opt orelse return -1;
             out_c.backend = @intFromEnum(qs.BackendKind.hip);
             out_dev.* = @ptrFromInt(0x700);
             return 0;
         }
-        fn kernelCompile(_: *anyopaque, _: u8, _: [*]const u8, _: usize, _: [*:0]const u8, _: i32, out_k: *reg.QsBackendCompiledKernel) callconv(.c) c_int {
+        fn kernelCompile(_: *anyopaque, _: u8, _: ?[*]const u8, _: usize, _: ?[*:0]const u8, _: i32, out_k_opt: ?*reg.QsBackendCompiledKernel) callconv(.c) c_int {
+            const out_k = out_k_opt orelse return -1;
             out_k.raw = @ptrFromInt(0x710);
             out_k.max_threads_per_block = 1024;
             return 0;
@@ -1278,9 +1281,11 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             completed_rc = 0;
         }
 
-        fn devInit(cfg_opt: ?*const reg.QsBackendConfig, out_info: *reg.QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
+        fn devInit(cfg_opt: ?*const reg.QsBackendConfig, out_info_opt: ?*reg.QsBackendDeviceInfo, out_dev_opt: ?*?*anyopaque) callconv(.c) c_int {
             dev_init_calls += 1;
             const cfg = cfg_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            const out_info = out_info_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            const out_dev = out_dev_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             dev_init_flags = cfg.flags;
             if ((cfg.flags & ~reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return reg.QS_BACKEND_INIT_ERR_CONFIG;
             out_info.backend = @intFromEnum(qs.BackendKind.metal);
@@ -1314,7 +1319,8 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             purge_calls += 1;
             purge_buf = @intFromPtr(b);
         }
-        fn beginConc(_: *anyopaque, out_enc: *?*anyopaque) callconv(.c) c_int {
+        fn beginConc(_: *anyopaque, out_enc_opt: ?*?*anyopaque) callconv(.c) c_int {
+            const out_enc = out_enc_opt orelse return -1;
             conc_calls += 1;
             out_enc.* = @ptrFromInt(0x6060);
             return 0;
@@ -1343,7 +1349,8 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             replay_barrier = barrier_mode;
             return replay_rc;
         }
-        fn addCompleted(_: *anyopaque, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) callconv(.c) c_int {
+        fn addCompleted(_: *anyopaque, fn_opt: ?hal.CmdCompletedFn, ctx: ?*anyopaque) callconv(.c) c_int {
+            const fn_ptr = fn_opt orelse return -1;
             completed_calls += 1;
             completed_ctx = ctx;
             if (completed_rc == 0) fn_ptr(ctx, 0);
@@ -8116,4 +8123,14 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
     try std.testing.expectEqual(@as(usize, 0), FakeRb.buf_released);
     _ = h.releaseGpu();
     try std.testing.expectEqual(@as(usize, 1), FakeRb.buf_released);
+}
+
+test "backend.metal: probe-enabled macOS test build exposes Metal test probes" {
+    if (comptime @import("builtin").os.tag != .macos) return;
+    comptime {
+        if (@typeInfo(qs.backend.metal.c.test_probes).@"struct".decl_names.len == 0) {
+            @compileError("probe-enabled macOS test build must expose Metal test probes");
+        }
+    }
+    try std.testing.expect(qs.backend.metal.eagerImpHitsForTest() != null);
 }
