@@ -64,7 +64,10 @@ jobs:
           QS_EAGER_V2=1 zig build residency-hold-test -Doptimize=ReleaseSafe
 
       - name: Consumer dependency fixture (path + .paths-filtered archive + Metal precompile)
-        run: scripts/ci/run-test scripts/test-consumer-fixture.sh
+        run: |
+          scripts/ci/run-test scripts/test-consumer-fixture.sh
+          scripts/ci/run-test scripts/test-mg1-core-graph.sh
+          zig build mg1-graph-audit -Dprecompile-metal=false
 
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
         run: zig build quickengine-tsan-test
