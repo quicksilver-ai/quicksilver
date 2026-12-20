@@ -1269,7 +1269,8 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
 
     // 64-bit lookup-table input (> u32::max elements, e.g. 56.85 GB uint8 [13_880_000, 4096])
     // succeeds for custom Metal kernels that use 64-bit `ulong` byte indexing, while malformed
-    // negative dims and u64 byte-span overflows still fail closed with zero dispatches.
+    // per-dimension values (>= 2^31 wrapped to i32 / negative) and u64 byte-span overflows still
+    // fail closed with zero dispatches.
     const big_in = makeBufTensor(0x30000, 0, &.{ 13_880_000, 4096 }, .uint8);
     const big_span = try op_contract.computeSpanWithLimit(big_in.facts(), std.math.maxInt(u64));
     try testing.expectEqual(@as(u64, 13_880_000 * 4096), big_span.elems);
@@ -1280,6 +1281,30 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0);
     try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
     try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    // Per-dimension boundary: maxInt(i32) (2^31 - 1) x 3 exceeds u32::max total elements but
+    // every dimension fits in signed 32-bit `const constant int* <name>_shape`, so it succeeds.
+    const max_i32_dim_in = makeBufTensor(0x30000, 0, &.{ std.math.maxInt(i32), 3 }, .uint8);
+    CountingMock.resetCounts();
+    try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{max_i32_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0);
+    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    // Dimension of 2^31 (0x8000_0000, wraps to minInt(i32) in signed 32-bit shape buffers) must
+    // be refused with InvalidShape and zero dispatches.
+    const dim_2p31: i32 = @bitCast(@as(u32, 1 << 31));
+    var bad_dim_in = big_in;
+    bad_dim_in.shape[0] = dim_2p31;
+    bad_dim_in.shape[1] = 1;
+    bad_dim_in.strides[0] = 1;
+    bad_dim_in.strides[1] = 1;
+    CountingMock.resetCounts();
+    try testing.expectError(
+        Error.InvalidShape,
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0),
+    );
+    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     var bad_big_in = big_in;
     bad_big_in.byte_offset = std.math.maxInt(u64) - 16;

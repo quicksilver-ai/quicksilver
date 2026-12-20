@@ -1548,3 +1548,69 @@ test "gpu: qs_buffer_contents drains ARC autorelease on non-Cocoa worker threads
     try std.testing.expectEqual(@as(usize, 1), w.after_alloc);
     try std.testing.expectEqual(@as(usize, 1), w.after_copies);
 }
+
+test "gpu: CPU-only managed_payload array > 8 GiB is never registered in MTLResidencySet" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    // Reserve a sparse 9 GiB page-aligned region (> 8 GiB, zero physical RAM faulted unless touched).
+    const row_bytes: usize = 4096;
+    const n_rows: usize = (9 * 1024 * 1024 * 1024) / row_bytes;
+    const total_bytes: usize = n_rows * row_bytes;
+    const backing = std.heap.page_allocator.alloc(u8, total_bytes) catch return error.SkipZigTest;
+
+    const BackingOwner = struct {
+        slice: []u8,
+        freed: std.atomic.Value(u32) = .init(0),
+
+        fn dtor(ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx orelse return));
+            std.heap.page_allocator.free(self.slice);
+            _ = self.freed.fetchAdd(1, .acq_rel);
+        }
+    };
+    var owner: BackingOwner = .{ .slice = backing };
+    const sh = [_]c_int{ @intCast(n_rows), @intCast(row_bytes) };
+    const cpu_table = m.mlx_array_new_data_managed_payload(
+        backing.ptr,
+        &sh,
+        2,
+        .uint8,
+        &owner,
+        BackingOwner.dtor,
+    );
+    if (cpu_table.ctx == null) {
+        std.heap.page_allocator.free(backing);
+        return error.SkipZigTest;
+    }
+
+    // Touch host metadata and run an unrelated GPU op + residency commit; the CPU-only table
+    // must remain unregistered in MTLResidencySet because it was never dispatched to the GPU
+    // and never passed to makeArrayResident.
+    try std.testing.expect(m.mlx_array_data_uint8(cpu_table) != null);
+    const a = m.mlx_array_new_float(2.0);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_float(3.0);
+    defer _ = m.mlx_array_free(b);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, a, b, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    m.commitResidency();
+
+    try std.testing.expect(!m.arrayIsResidentForTest(cpu_table));
+    if (m.runtimeQueueForTest()) |q_stream| {
+        if (m.arrayTensorForTest(cpu_table)) |wt| {
+            if (wt.mtl_buf) |raw| {
+                if (qs.backend.metal.residencyContainsForTest(q_stream.raw, raw)) |is_res| {
+                    try std.testing.expect(!is_res);
+                }
+            }
+        }
+    }
+
+    _ = m.mlx_array_free(cpu_table);
+    try std.testing.expectEqual(@as(u32, 1), owner.freed.load(.acquire));
+}
