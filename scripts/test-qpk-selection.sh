@@ -913,8 +913,8 @@ git -C unborn-head-repo update-ref refs/tags/HEAD "$unborn_c1"
 git -C unborn-head-repo update-ref -d refs/heads/main
 # Confirm fixture precondition: ls-remote lists refs/tags/HEAD and has no HEAD line.
 ls_unborn=$(git ls-remote "file://$tmp/unborn-head-repo")
-printf '%s\n' "$ls_unborn" | grep -Fq "refs/tags/HEAD"
-if printf '%s\n' "$ls_unborn" | grep -Eq $'\tHEAD$'; then
+grep -Fq "refs/tags/HEAD" <<< "$ls_unborn"
+if grep -Eq $'\tHEAD$' <<< "$ls_unborn"; then
   echo "fixture error: unborn-head-repo unexpectedly advertised HEAD" >&2
   exit 1
 fi
