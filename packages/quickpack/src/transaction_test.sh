@@ -187,3 +187,79 @@ if "$qpk" install --endpoint cpu --allow-builds >log 2>&1; then exit 1; fi
 grep RuntimeLibraryConflict log
 cmp native.lock quickpack.lock
 cmp "$original" "$wired"
+
+# qpk rollback in a fresh project (no .quickpack/.qpk-previous or no .quickpack/)
+# must return NoPreviousInstallation, not raw FileNotFound (#417).
+for rb_case in initialized empty; do
+    rb_dir="$work/rollback-$rb_case"
+    mkdir -p "$rb_dir"
+    (
+        cd "$rb_dir"
+        if [ "$rb_case" = initialized ]; then
+            "$qpk" init fresh
+        fi
+        if "$qpk" rollback >rb.log 2>&1; then exit 1; fi
+        grep -q '^error: NoPreviousInstallation$' rb.log
+        if grep -q '^error: FileNotFound$' rb.log; then exit 1; fi
+    )
+done
+
+# qpk init must refuse to overwrite an existing quickpack.yaml unless --force (#441).
+init_dir="$work/init-guard"
+mkdir -p "$init_dir"
+(
+    cd "$init_dir"
+
+    # Unknown flags and extra positionals must fail with InvalidArgs even in an empty folder
+    # (and with --force), without creating quickpack.yaml or .quickpack.
+    if "$qpk" init --bogus >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' init.log
+    test ! -e quickpack.yaml
+    test ! -e .quickpack
+    if "$qpk" init one two >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' init.log
+    test ! -e quickpack.yaml
+    test ! -e .quickpack
+    if "$qpk" init --force --bogus >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' init.log
+    test ! -e quickpack.yaml
+    test ! -e .quickpack
+    if "$qpk" init --force one two >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' init.log
+    test ! -e quickpack.yaml
+    test ! -e .quickpack
+
+    "$qpk" init myapp
+    grep -q '^  name: myapp$' quickpack.yaml
+    test -d .quickpack/backends
+    printf 'libs:\n  keep:\n    source: path\n    path: ../upstream\n' >> quickpack.yaml
+    cp quickpack.yaml saved.yaml
+
+    if "$qpk" init otherapp >init.log 2>&1; then exit 1; fi
+    grep -q 'already exists' init.log
+    grep -q -- '--force' init.log
+    cmp saved.yaml quickpack.yaml
+
+    if "$qpk" init --force --bogus >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' init.log
+    cmp saved.yaml quickpack.yaml
+    if "$qpk" init --force one two >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidArgs$' init.log
+    cmp saved.yaml quickpack.yaml
+
+    "$qpk" init otherapp --force
+    grep -q '^  name: otherapp$' quickpack.yaml
+    if grep -q '^  keep:$' quickpack.yaml; then exit 1; fi
+
+    "$qpk" init --force thirdapp
+    grep -q '^  name: thirdapp$' quickpack.yaml
+
+    # Dangling or live symlink at quickpack.yaml must be refused both with and without --force.
+    printf 'keep-target\n' > external.yaml
+    rm quickpack.yaml
+    ln -s external.yaml quickpack.yaml
+    if "$qpk" init symapp >init.log 2>&1; then exit 1; fi
+    if "$qpk" init --force symapp >init.log 2>&1; then exit 1; fi
+    test -L quickpack.yaml
+    test "$(cat external.yaml)" = keep-target
+)

@@ -1997,13 +1997,6 @@ pub const rows = [_]Row{
                 .remover = "op-args PR 5",
             },
             .{
-                .site = .{ .path = "src/ops.zig", .decl = "elemwiseBroadcast" },
-                .name = "isRowContiguous",
-                .count = 3,
-                .reason = "legacy hand check 'isRowContiguous' prior to op_contract migration",
-                .remover = "op-args PR 5",
-            },
-            .{
                 .site = .{ .path = "src/ops.zig", .decl = "embedTakeTile" },
                 .name = "isRowContiguous",
                 .count = 3,
@@ -2105,13 +2098,6 @@ pub const rows = [_]Row{
                 .site = .{ .path = "src/ops.zig", .decl = "takeAxisVec16Bf16" },
                 .name = "isRowContiguous",
                 .count = 3,
-                .reason = "legacy hand check 'isRowContiguous' prior to op_contract migration",
-                .remover = "op-args PR 5",
-            },
-            .{
-                .site = .{ .path = "src/ops.zig", .decl = "tileBf16" },
-                .name = "isRowContiguous",
-                .count = 2,
                 .reason = "legacy hand check 'isRowContiguous' prior to op_contract migration",
                 .remover = "op-args PR 5",
             },
@@ -2530,13 +2516,6 @@ pub const rows = [_]Row{
                 .remover = "op-args PR 5",
             },
             .{
-                .site = .{ .path = "src/ops.zig", .decl = "elemwiseBroadcast" },
-                .name = "mintUnmigratedOpTicket",
-                .count = 1,
-                .reason = "transitional unmigrated op dispatch ticket",
-                .remover = "op-args PR 5",
-            },
-            .{
                 .site = .{ .path = "src/ops.zig", .decl = "embedTakeTile" },
                 .name = "mintUnmigratedOpTicket",
                 .count = 1,
@@ -2657,13 +2636,6 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "src/ops.zig", .decl = "takeAxisVec16Bf16" },
-                .name = "mintUnmigratedOpTicket",
-                .count = 1,
-                .reason = "transitional unmigrated op dispatch ticket",
-                .remover = "op-args PR 5",
-            },
-            .{
-                .site = .{ .path = "src/ops.zig", .decl = "tileBf16" },
                 .name = "mintUnmigratedOpTicket",
                 .count = 1,
                 .reason = "transitional unmigrated op dispatch ticket",
@@ -2850,13 +2822,6 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "src/ops.zig", .decl = "elemwiseBf16" },
                 .name = "elemwiseBf16",
-                .count = 1,
-                .reason = "unmigrated op entrypoint prior to op_contract.validate adoption",
-                .remover = "op-args PR 5",
-            },
-            .{
-                .site = .{ .path = "src/ops.zig", .decl = "elemwiseBroadcast" },
-                .name = "elemwiseBroadcast",
                 .count = 1,
                 .reason = "unmigrated op entrypoint prior to op_contract.validate adoption",
                 .remover = "op-args PR 5",
@@ -3057,13 +3022,6 @@ pub const rows = [_]Row{
                 .reason = "unmigrated op entrypoint prior to op_contract.validate adoption",
                 .remover = "op-args PR 5",
             },
-            .{
-                .site = .{ .path = "src/ops.zig", .decl = "tileBf16" },
-                .name = "tileBf16",
-                .count = 1,
-                .reason = "unmigrated op entrypoint prior to op_contract.validate adoption",
-                .remover = "op-args PR 5",
-            },
         },
         .include_tests = false,
         .rule = .{
@@ -3219,20 +3177,6 @@ pub const rows = [_]Row{
                 .remover = "none: build audit tool outside quickpack",
             },
             .{
-                .site = .{ .path = "src/op_contract/neg_check.zig", .decl = "runExpectCompileFail" },
-                .name = "argv",
-                .count = 1,
-                .reason = "op-contract negative compile-check tool invokes zig compiler",
-                .remover = "none: build negative-check tool outside quickpack",
-            },
-            .{
-                .site = .{ .path = "src/op_contract/neg_check.zig", .decl = "runWithCore" },
-                .name = "argv",
-                .count = 10,
-                .reason = "op-contract negative compile-check tool constructs zig compiler argv",
-                .remover = "none: build negative-check tool outside quickpack",
-            },
-            .{
                 .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "fork" },
                 .name = "fork",
                 .count = 1,
@@ -3278,6 +3222,23 @@ pub const rows = [_]Row{
                     .{ .exact = "posix_spawnp" },
                     .{ .exact = "popen" },
                     .{ .exact = "_popen" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "TP-1",
+        .added_by = "#681",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/backend/metal.zig" },
+        },
+        .include_tests = true,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "has_test_probes" },
+                    .{ .exact = "has_is_precompiled" },
                 },
             },
         },

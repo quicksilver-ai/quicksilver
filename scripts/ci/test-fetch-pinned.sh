@@ -637,6 +637,15 @@ exit 0
 SH
 cat > "$METAL_MOCK/metallib" <<'SH'
 #!/bin/sh
+if [ "$1" = "--version" ]; then
+  if [ -n "${MOCK_METALLIB_VER:-}" ]; then
+    echo "AIR-LLD ${MOCK_METALLIB_VER%.*} (metalfe-${MOCK_METALLIB_VER}) (compatible with legacy metallib linker)"
+  else
+    v="${MOCK_METAL_VER:-32023.921}"
+    echo "AIR-LLD ${v} (metalfe-${v}.6) (compatible with legacy metallib linker)"
+  fi
+  exit 0
+fi
 exit 0
 SH
 for sib in metal-readobj metal-nm metal-objcopy; do
@@ -663,11 +672,20 @@ done
 chmod 755 "$METAL_MOCK/xcrun" "$METAL_MOCK/metal" "$METAL_MOCK/metallib"
 
 if [ "$HOST_KEY" = "Darwin-arm64" ]; then
+  active_dev_dir="${DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || true)}"
   v_out="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" bash "$FETCH" --verify metal-toolchain 2>"$TMP/t7d.err")"
-  if [ "$v_out" = "$(printf '%s\t%s\t32023.921\t32023.921.6\t/mock/Metal.xctoolchain/usr/metal/current/bin' "$METAL_MOCK/metal" "$METAL_MOCK/metallib")" ]; then
-    pass "F07d --verify metal-toolchain accepts admitted 32023.921 and prints path+metallib+ver+full_ver+installed_dir"
+  if [ "$v_out" = "$(printf '%s\t%s\t32023.921\t32023.921.6\t/mock/Metal.xctoolchain/usr/metal/current/bin\t%s' "$METAL_MOCK/metal" "$METAL_MOCK/metallib" "$active_dev_dir")" ]; then
+    pass "F07d --verify metal-toolchain accepts admitted 32023.921 and prints 6-field TSV incl. developer_dir"
   else
     fail "F07d --verify metal-toolchain accepts admitted 32023.921" "out=$v_out err=$(cat "$TMP/t7d.err" 2>/dev/null)"
+  fi
+
+  rc7o=0
+  out7o="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_METALLIB_VER="32023.922.6" bash "$FETCH" --verify-only metal-toolchain 2>&1)" || rc7o=$?
+  if [ "$rc7o" -eq 1 ] && grep -Fq "sibling metallib version" <<< "$out7o"; then
+    pass "F07o --verify-only refuses metallib at mismatched version (K7, rc=1)"
+  else
+    fail "F07o metallib version mismatch must be refused" "rc=$rc7o out=$out7o"
   fi
 
   rc7e=0
@@ -783,12 +801,24 @@ exit 1
 SH
   chmod 755 "$DL_BIN/xcrun" "$DL_BIN/xcodebuild"
   out7j="$(CI=true GITHUB_ENV="$GH_ENV_FILE" PATH="$DL_BIN:/usr/bin:/bin" bash "$FX_PRESENT_XCODE/fetch-pinned.sh" --verify metal-toolchain 2>"$TMP/t7j.err")"
-  expected7j="$(printf '%s\t%s\t32023.921\t32023.921.6\t/mock/Metal.xctoolchain/usr/metal/current/bin' "$DL_BIN/metal" "$DL_BIN/metallib")"
+  expected7j="$(printf '%s\t%s\t32023.921\t32023.921.6\t/mock/Metal.xctoolchain/usr/metal/current/bin\t%s' "$DL_BIN/metal" "$DL_BIN/metallib" "$FAKE_XCODE_DEV")"
   if [ -f "$DL_STATE" ] && grep -Fqx "DEVELOPER_DIR=$FAKE_XCODE_DEV" "$GH_ENV_FILE" \
      && [ "$out7j" = "$expected7j" ]; then
-    pass "F07j CI=true --verify downloads MetalToolchain on rc=3 (stdout clean), exports DEVELOPER_DIR, and prints 5-field TSV"
+    pass "F07j CI=true --verify downloads MetalToolchain on rc=3 (stdout clean), exports DEVELOPER_DIR, and prints 6-field TSV"
   else
     fail "F07j CI=true --verify installs and verifies" "out=$out7j expected=$expected7j env=$(cat "$GH_ENV_FILE") err=$(cat "$TMP/t7j.err" 2>/dev/null)"
+  fi
+
+  # CI=true --verify-only must NEVER download MetalToolchain or mutate GITHUB_ENV when toolchain is absent (rc=3).
+  rm -f "$DL_STATE"
+  GH_ENV_VO="$TMP/github-env-vo"
+  : > "$GH_ENV_VO"
+  rc7j2=0
+  out7j2="$(CI=true GITHUB_ENV="$GH_ENV_VO" PATH="$DL_BIN:/usr/bin:/bin" bash "$FX_PRESENT_XCODE/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/t7j2.err")" || rc7j2=$?
+  if [ "$rc7j2" -eq 3 ] && [ ! -f "$DL_STATE" ] && [ ! -s "$GH_ENV_VO" ] && [ -z "$out7j2" ]; then
+    pass "F07j2 CI=true --verify-only fails closed (rc=3) without downloading or mutating GITHUB_ENV"
+  else
+    fail "F07j2 CI=true --verify-only must not download or mutate GITHUB_ENV" "rc=$rc7j2 dl=$( [ -f "$DL_STATE" ] && echo yes || echo no ) env=$(cat "$GH_ENV_VO") out=$out7j2 err=$(cat "$TMP/t7j2.err" 2>/dev/null)"
   fi
 
   # Host with no xcode-metal-toolchain row must return exit 3 (absent), not exit 2.
@@ -801,6 +831,13 @@ SH
     pass "F07l --verify metal-toolchain on host without Metal row returns exit 3 (absent)"
   else
     fail "F07l host without Metal row must return rc=3" "rc=$rc7l out=$out7l"
+  fi
+  rc7l2=0
+  out7l2="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" bash "$FX_OTHER_HOST/fetch-pinned.sh" --verify-only metal-toolchain 2>&1)" || rc7l2=$?
+  if [ "$rc7l2" -eq 3 ]; then
+    pass "F07l2 --verify-only metal-toolchain on host without Metal row returns exit 3 (absent)"
+  else
+    fail "F07l2 --verify-only host without Metal row must return rc=3" "rc=$rc7l2 out=$out7l2"
   fi
 
   # Tool path containing a tab or newline must be refused (rc 1) before printing tab-separated fields.
@@ -889,7 +926,7 @@ SH
   cat > "$KG_FIX/scripts/ci/fetch-pinned.sh" <<SH
 #!/usr/bin/env bash
 if [ "\$1" = "--verify" ] && [ "\$2" = "metal-toolchain" ]; then
-  printf '%s\t%s\t32023.921\t32023.921.6\t%s\n' "$KG_VTOOLS/metal" "$KG_VTOOLS/metallib" "$KG_VTOOLS"
+  printf '%s\t%s\t32023.921\t32023.921.6\t%s\t/dev/mock\n' "$KG_VTOOLS/metal" "$KG_VTOOLS/metallib" "$KG_VTOOLS"
   exit 0
 fi
 exit 2
@@ -908,6 +945,23 @@ SH
   else
     fail "F07n check-kernel-groups-aot.sh --metal must use --verify tools" \
          "rc=$rc7n v_used=$(test -f "$KG_V_USED" && echo yes || echo no) x_used=$(test -e "$KG_X_USED" && echo yes || echo no) out=$out7n"
+  fi
+
+  # F07p1/F07p2: --probe-rejects serves validated metal-probe-rejects pin and refuses wrong kinds.
+  rc7p1=0
+  out7p1="$("$FETCH" --probe-rejects metal-probe-rejects-32023.921 2>&1)" || rc7p1=$?
+  if [ "$rc7p1" -eq 0 ] && [ "$out7p1" = "1:unknown_flag,1:unsupported_std,1:min_os_required" ]; then
+    pass "F07p1 --probe-rejects returns validated probe-rejects list for admitted version"
+  else
+    fail "F07p1 --probe-rejects valid pin" "rc=$rc7p1 out=$out7p1"
+  fi
+
+  rc7p2=0
+  out7p2="$("$FETCH" --probe-rejects metal-toolchain 2>&1)" || rc7p2=$?
+  if [ "$rc7p2" -eq 2 ] && grep -Fq "only supported for metal-probe-rejects" <<<"$out7p2"; then
+    pass "F07p2 --probe-rejects refuses non-metal-probe-rejects pin (rc=2)"
+  else
+    fail "F07p2 --probe-rejects wrong kind" "rc=$rc7p2 out=$out7p2"
   fi
 fi
 

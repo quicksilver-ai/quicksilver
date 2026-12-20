@@ -64,6 +64,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .exempt = "header-only kernel group primitives; no Zig/C package semver constant" },
     },
     .{
+        .manifest_rel = "packages/groups/elem/quickpack.yaml",
+        .source = .{ .exempt = "Metal elementwise kernel group package; no Zig/C package semver constant" },
+    },
+    .{
         .manifest_rel = "packages/groups/formats/quickpack.yaml",
         .source = .{ .exempt = "portable quickformats kernel group package; no Zig/C package semver constant" },
     },
@@ -74,6 +78,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
     .{
         .manifest_rel = "packages/groups/llm/quickpack.yaml",
         .source = .{ .exempt = "portable qs.llm kernel group package; no Zig/C package semver constant" },
+    },
+    .{
+        .manifest_rel = "packages/groups/ops/quickpack.yaml",
+        .source = .{ .exempt = "foundation ops kernel group package; no Zig/C package semver constant" },
     },
     .{ .manifest_rel = "packages/quickbatch/quickpack.yaml", .source = .quickbatch_live },
     .{

@@ -25,9 +25,9 @@
 
 // Enforce precise FP semantics by default unless a fast-mode kernel explicitly defines QS_FAST_MATH.
 // Per-group Safe-with-contraction policy (matching Stock MLX `MTLMathModeSafe`) injects
-// `-DQS_FP_CONTRACT_ON=1` strictly from the host compile policy (`KernelBundle.math_mode = .mlx_safe` /
-// `contract.pipelineCompilePolicy`) and the AOT manifest (`backends.tsv` `mlx_safe`), keeping strict
-// division and transcendentals. Kernel sources must never `#define QS_FP_CONTRACT_ON`.
+// `-DQS_FP_CONTRACT_ON=1` strictly from the host compile policy (`KernelBundle.math_mode = .mlx_safe`)
+// and the AOT manifest (`backends.tsv` `mlx_safe`), keeping strict division and transcendentals.
+// Kernel sources must never `#define QS_FP_CONTRACT_ON`.
 #if !defined(QS_FAST_MATH) && !defined(QS_FP_CONTRACT_ON)
 #pragma STDC FP_CONTRACT OFF
 #if defined(__clang__) && !defined(__METAL_VERSION__)
@@ -110,6 +110,11 @@ typedef long               qs_i64;
 #define QS_METAL_TG1_TID_ATTRS \
     , uint qs_tg1 [[threadgroup_position_in_grid]] \
     , uint qs_tflat [[thread_index_in_threadgroup]]
+#define QS_METAL_TG1_TID_LANE_SG_ATTRS \
+    , uint qs_tg1 [[threadgroup_position_in_grid]] \
+    , uint qs_tflat [[thread_index_in_threadgroup]] \
+    , uint qs_lane [[thread_index_in_simdgroup]] \
+    , uint qs_sgi [[simdgroup_index_in_threadgroup]]
 #define QS_METAL_TG1_LANE_ATTRS \
     , uint qs_tg1 [[threadgroup_position_in_grid]] \
     , uint qs_lane [[thread_index_in_simdgroup]]
@@ -222,6 +227,7 @@ typedef long long          qs_i64;
 #define QS_METAL_GRID2_ATTRS
 #define QS_METAL_GRID3_ATTRS
 #define QS_METAL_TG1_TID_ATTRS
+#define QS_METAL_TG1_TID_LANE_SG_ATTRS
 #define QS_METAL_TG1_LANE_ATTRS
 #define QS_METAL_TG2_LANE_ATTRS
 #define QS_METAL_TG3_LANE_ATTRS
@@ -611,11 +617,7 @@ QS_FUNC QS_FORCEINLINE float qs_sin_f32(float x) {
 #endif
 }
 QS_FUNC QS_FORCEINLINE float qs_exp2_precise_f32(float x) {
-#if defined(__CUDACC_RTC__)
-    return exp2f(x);
-#else
-    return __builtin_exp2f(x);
-#endif
+    return qs_exp2_f32(x);
 }
 QS_FUNC QS_FORCEINLINE float qs_log2_precise_f32(float x) {
 #if defined(__CUDACC_RTC__)

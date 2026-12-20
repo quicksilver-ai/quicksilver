@@ -912,5 +912,221 @@ class TestRuntimeDiscovery(unittest.TestCase):
                 self.assertIsNone(qs._lib._runtime_lib_dir(fifo_rt))
 
 
+class TestCtypesBoundaryValidation(unittest.TestCase):
+    """Single ctypes boundary validation: embedded NUL refusal (#720) and C integer range checks (#721)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        qs.load_lib()
+
+    def test_embedded_nul_op_names_refused_without_truncation(self) -> None:
+        """Red-first repro for #720: embedded NUL must never truncate to a registered op."""
+        _run_isolated(
+            self,
+            """
+            calls = {"n": 0}
+
+            @qs.OpInvokeFn
+            def _invoke(_ctx_ptr, _ud):
+                calls["n"] += 1
+                return 0
+
+            desc = qs.OpDesc(
+                abi_version=qs.QS_PLUGIN_ABI_VERSION,
+                backends_mask=qs.QS_BACKEND_MASK_ALL,
+                min_inputs=0,
+                max_inputs=1,
+                num_outputs=0,
+                flags=qs.QS_OP_FLAG_DETERMINISTIC,
+                name=b"py.probe.nul",
+                userdata=None,
+                invoke=_invoke,
+            )
+            qs.PluginRegistry.register_op(desc)
+            qs.PluginRegistry.freeze()
+            ctx = qs.OpContext(abi_version=qs.QS_PLUGIN_ABI_VERSION, backend_kind=0)
+
+            for bad_name in (
+                "py.probe.nul\\x00garbage",
+                b"py.probe.nul\\x00garbage",
+                bytearray(b"py.probe.nul\\x00garbage"),
+                "\\x00",
+                b"\\x00",
+            ):
+                try:
+                    qs.PluginRegistry.has_op(bad_name)
+                    raise AssertionError(f"has_op accepted embedded NUL: {bad_name!r}")
+                except ValueError:
+                    pass
+                try:
+                    qs.PluginRegistry.invoke_op(bad_name, ctx)
+                    raise AssertionError(f"invoke_op accepted embedded NUL: {bad_name!r}")
+                except ValueError:
+                    pass
+
+            assert calls["n"] == 0, f"NUL-suffixed invoke_op ran callback {calls['n']} times"
+
+            # Control: exact registered name still works cleanly.
+            assert qs.PluginRegistry.has_op("py.probe.nul")
+            qs.PluginRegistry.invoke_op("py.probe.nul", ctx)
+            assert calls["n"] == 1
+
+            # OpDesc construction and mutation refuse embedded NUL before ctypes truncates.
+            try:
+                qs.OpDesc(
+                    abi_version=qs.QS_PLUGIN_ABI_VERSION,
+                    backends_mask=qs.QS_BACKEND_MASK_ALL,
+                    min_inputs=0,
+                    max_inputs=1,
+                    num_outputs=0,
+                    flags=qs.QS_OP_FLAG_DETERMINISTIC,
+                    name=b"py.probe.nul\\x00garbage",
+                    userdata=None,
+                    invoke=_invoke,
+                )
+                raise AssertionError("OpDesc.__init__ accepted embedded NUL in name")
+            except ValueError:
+                pass
+
+            good_desc = qs.OpDesc(name=b"py.probe.ok")
+            try:
+                good_desc.name = b"py.probe.ok\\x00suffix"
+                raise AssertionError("OpDesc.__setattr__ accepted embedded NUL in name")
+            except ValueError:
+                pass
+            assert good_desc.name == b"py.probe.ok"
+            qs.shutdown()
+            """,
+        )
+
+    def test_embedded_nul_load_backend_path_refused(self) -> None:
+        from pathlib import Path
+
+        for bad_path in (
+            "/tmp/libquicksilver\x00evil.dylib",
+            b"/tmp/libquicksilver\x00evil.dylib",
+            Path("/tmp/libquicksilver\x00evil.dylib"),
+        ):
+            with self.assertRaises(ValueError):
+                qs.load_backend(bad_path)
+
+    def test_oversized_ints_refused_in_init_backend_and_arena(self) -> None:
+        """Red-first repro for #721: oversized/wrapping ints must never wrap through c_int/c_size_t."""
+        c_int_bits = ctypes.sizeof(ctypes.c_int) * 8
+        c_int_min = -(1 << (c_int_bits - 1))
+        c_int_max = (1 << (c_int_bits - 1)) - 1
+        c_size_bits = ctypes.sizeof(ctypes.c_size_t) * 8
+
+        # 1. init_backend: values outside c_int range must raise ValueError (not wrap to Metal=0).
+        for bad_kind in (1 << c_int_bits, c_int_max + 1, c_int_min - 1, -(1 << c_int_bits)):
+            with self.assertRaises(ValueError, msg=f"init_backend({bad_kind})"):
+                qs.init_backend(bad_kind)
+        for bad_type in (True, False, 1.5, "0"):
+            with self.assertRaises(TypeError, msg=f"init_backend({bad_type!r})"):
+                qs.init_backend(bad_type)  # type: ignore[arg-type]
+
+        # Exact in-range invalid backend kinds still reach C and raise QuicksilverError.
+        with self.assertRaises(qs.QuicksilverError):
+            qs.init_backend(c_int_max)
+        with self.assertRaises(qs.QuicksilverError):
+            qs.init_backend(c_int_min)
+
+        # 2. Arena capacity: values outside c_size_t range (or <= 0) must raise ValueError.
+        for bad_cap in ((1 << c_size_bits) + 16384, 1 << c_size_bits, -1, 0):
+            with self.assertRaises(ValueError, msg=f"Arena({bad_cap})"):
+                qs.Arena(bad_cap)
+        for bad_type in (True, False, 4096.5, "4096", ctypes.c_size_t(16384)):
+            with self.assertRaises(TypeError, msg=f"Arena({bad_type!r})"):
+                qs.Arena(bad_type)  # type: ignore[arg-type]
+
+        # Positive control: valid Arena capacity allocates and closes cleanly via `_call_c`.
+        with qs.Arena(16384) as arena:
+            self.assertGreater(arena.handle, 0)
+            self.assertEqual(arena.used, 0)
+            self.assertEqual(arena.high_water, 0)
+            arena.reset()
+
+        # Pre-wrapped ctypes scalars/strings cannot sneak past boundary validation.
+        with self.assertRaises(TypeError):
+            qs.init_backend(ctypes.c_int(0))  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            qs.PluginRegistry.has_op(ctypes.c_char_p(b"py.probe"))  # type: ignore[arg-type]
+
+        # 3. uint8 backend queries.
+        for bad_u8 in (-1, 256, 1 << 8, 1 << 32):
+            with self.assertRaises(ValueError):
+                qs.is_backend_loaded(bad_u8)
+            with self.assertRaises(ValueError):
+                qs.backend_name(bad_u8)
+        with self.assertRaises(TypeError):
+            qs.is_backend_loaded(True)
+
+    def test_checked_structure_int_ranges_and_null_control(self) -> None:
+        with self.assertRaises(ValueError):
+            qs.OpDesc(abi_version=1 << 32)
+        with self.assertRaises(ValueError):
+            qs.OpDesc(flags=-1)
+        with self.assertRaises(ValueError):
+            qs.OpContext(backend_kind=1 << 32)
+        with self.assertRaises(ValueError):
+            qs.OpContext(num_inputs=1 << (ctypes.sizeof(ctypes.c_size_t) * 8))
+        with self.assertRaises(ValueError):
+            qs.TensorView(dtype=256)
+        with self.assertRaises(ValueError):
+            qs.TensorView(ndim=-1)
+        with self.assertRaises(ValueError):
+            qs.TensorView(shape=(1 << 32,))
+        with self.assertRaises(ValueError):
+            qs.TensorView(byte_offset=-1)
+        with self.assertRaises(TypeError):
+            qs.OpContext(backend_kind=True)
+        with self.assertRaises(AttributeError):
+            qs.OpDesc(nonexistent_field=1)
+        with self.assertRaises(TypeError):
+            qs.OpDesc(1, abi_version=1)
+        with self.assertRaises(ValueError):
+            qs.TensorView(shape=(1, 2, 3, 4, 5, 6, 7, 8, 9))
+
+        # Controls: None name, non-UTF-8 bytes without NUL, valid IntEnum, and valid shape tuple pass.
+        d_null = qs.OpDesc(name=None)
+        self.assertIsNone(d_null.name)
+        d_raw = qs.OpDesc(name=b"py.ok.\xff")
+        self.assertEqual(d_raw.name, b"py.ok.\xff")
+        tv = qs.TensorView(dtype=qs.DType.FLOAT32, ndim=2, shape=(4, 8))
+        self.assertEqual(tv.dtype, int(qs.DType.FLOAT32))
+        self.assertEqual((tv.shape[0], tv.shape[1]), (4, 8))
+
+    def test_every_c_call_in_init_routes_through_single_boundary_helper(self) -> None:
+        """Structural guard: no direct `*.qs_*(` calls bypass `_call_c` in `quicksilver/__init__.py`."""
+        import ast
+        from pathlib import Path
+
+        init_path = Path(qs.__file__).resolve()
+        tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+
+        direct_c_calls: list[str] = []
+        called_via_helper: set[str] = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute) and node.func.attr.startswith("qs_"):
+                    direct_c_calls.append(f"{node.lineno}:{node.func.attr}")
+                elif isinstance(node.func, ast.Name) and node.func.id == "_call_c":
+                    self.assertTrue(
+                        node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str),
+                        f"_call_c at line {node.lineno} must pass a literal C symbol name",
+                    )
+                    called_via_helper.add(node.args[0].value)
+
+        self.assertEqual(
+            direct_c_calls,
+            [],
+            f"Direct C calls bypassing _call_c found in __init__.py: {direct_c_calls}",
+        )
+        self.assertGreater(len(called_via_helper), 0)
+        missing = called_via_helper - set(qs._lib._C_SIGNATURES.keys())
+        self.assertEqual(missing, set(), f"_call_c names missing from _C_SIGNATURES: {missing}")
+
+
 if __name__ == "__main__":
     unittest.main()
