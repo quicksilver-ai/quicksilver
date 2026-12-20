@@ -88,6 +88,7 @@ static void emit(const char *name,mlx_array out){
     switch(mlx_array_dtype(dense)){
         DATA(FLOAT32,float32); DATA(FLOAT16,float16); DATA(BFLOAT16,bfloat16);
         DATA(INT32,int32); DATA(UINT32,uint32); DATA(UINT16,uint16); DATA(UINT8,uint8);
+        DATA(INT64,int64); DATA(UINT64,uint64); DATA(INT16,int16); DATA(INT8,int8);
         DATA(BOOL,bool);
         default: exit(3);
     }
@@ -184,6 +185,14 @@ static void f_broadcast_to(const row *r) {
     release(low);
 }
 static void f_arange(const row *r) { RUN(mlx_arange(&y,0,r->dims[0],1,r->dt,s)); }
+// Stock casts start and start+step to the output dtype and steps by their difference in that
+// dtype. Each (start, step) pair is inexact in some dtype; stop gives a length of dims[0].
+static void f_arange_step(const row *r) {
+    static const double pairs[][2]={{-7.0234375,1.37890625},{.5,.75},{9.005859375,-1.37548828125},
+                                    {4294967301.0,3},{.1,.2}};
+    double start=pairs[r->param][0],step=pairs[r->param][1];
+    RUN(mlx_arange(&y,start,start+(r->dims[0]-.5)*step,step,r->dt,s));
+}
 static void f_full(const row *r) {
     mlx_array low=mlx_array_new_float(.25f);
     RUN(mlx_full(&y,r->dims,r->rank,low,r->dt,s));
