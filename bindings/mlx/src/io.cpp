@@ -13,6 +13,9 @@ namespace {
 
 // --- maps ------------------------------------------------------------------
 
+// mlx_map_*_iterator_next returns 0 for an entry, 2 at the end and 1 on an error (mlx-c map.cpp).
+constexpr int kIteratorEnd = 2;
+
 struct ArrayMap {
   mlx_map_string_to_array m = MLXC_FN(mlx_map_string_to_array_new)();
   ArrayMap() = default;
@@ -36,10 +39,14 @@ struct ArrayMap {
     while (true) {
       const char* key = nullptr;
       mlx_array value = MLXC_FN(mlx_array_new)();
-      if (MLXC_FN(mlx_map_string_to_array_iterator_next)(&key, &value, it) !=
-          0) {
+      int rc =
+          MLXC_FN(mlx_map_string_to_array_iterator_next)(&key, &value, it);
+      if (rc != 0) {
         MLXC_FN(mlx_array_free)(value);
-        break;
+        if (rc == kIteratorEnd) {
+          break;
+        }
+        bridge::raise("mlx_map_string_to_array_iterator_next");
       }
       out.insert_or_assign(key, array(array::Adopt{}, value.ctx));
     }
@@ -70,10 +77,12 @@ struct StringMap {
     while (true) {
       const char* key = nullptr;
       const char* value = nullptr;
-      if (MLXC_FN(mlx_map_string_to_string_iterator_next)(&key, &value, it) !=
-          0) {
+      int rc =
+          MLXC_FN(mlx_map_string_to_string_iterator_next)(&key, &value, it);
+      if (rc == kIteratorEnd) {
         break;
       }
+      bridge::check(rc, "mlx_map_string_to_string_iterator_next");
       out.insert_or_assign(key, value);
     }
     return out;
