@@ -145,6 +145,9 @@ pub fn prepareWithRecipeDigestsOrder(
             var src = patchsrc.readWithMax(m.allocator, fsopen.CWD, path, recipe_dirs, adapter.adapter_max_bytes) catch |err| switch (err) {
                 patchsrc.Error.OutOfMemory => return error.OutOfMemory,
                 patchsrc.Error.PathEscape => return error.PathEscape,
+                patchsrc.Error.NotRegular => return fsopen.Error.NotRegular,
+                patchsrc.Error.TooLarge => return fsopen.Error.TooLarge,
+                patchsrc.Error.NotFound => return fsopen.Error.NotFound,
                 else => return error.InvalidAdapter,
             };
             defer src.deinit(m.allocator);
