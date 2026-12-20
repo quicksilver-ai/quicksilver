@@ -1068,5 +1068,148 @@ else
   fail "C04h new snippet on 100-line stdout" "failed or wrong line count"
 fi
 
+# P5: Darkbloom route lanes with an unadmitted macOS fallback label (e.g. macos-15) must be refused;
+# an admitted runner-label (xcode-27) passes.
+mkdir -p "$TMP/p5-unadmitted/workflows"
+cat > "$TMP/p5-unadmitted/workflows/darkbloom-route.yml" <<'YAML'
+name: Route
+on:
+  workflow_call:
+    inputs:
+      lanes:
+        type: string
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
+YAML
+cat > "$TMP/p5-unadmitted/workflows/w.yml" <<'YAML'
+name: UnadmittedFallback
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  route:
+    uses: ./.github/workflows/darkbloom-route.yml
+    with:
+      lanes: |
+        build-and-test-macos macos_arm64 macos-15
+  build:
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)['build-and-test-macos'] }}
+    steps:
+      - run: echo ok
+YAML
+expect_fail_msg "P5a unadmitted macOS fallback label macos-15 refused by workflow checker" "$TMP/p5-unadmitted" \
+  "$TMP/p5-unadmitted/workflows/w.yml: jobs.route.with.lanes[build-and-test-macos]: fallback label \"macos-15\" is not an admitted macOS runner-label"
+
+mkdir -p "$TMP/p5-admitted/workflows"
+cp "$TMP/p5-unadmitted/workflows/darkbloom-route.yml" "$TMP/p5-admitted/workflows/darkbloom-route.yml"
+sed 's/macos-15/xcode-27/' "$TMP/p5-unadmitted/workflows/w.yml" > "$TMP/p5-admitted/workflows/w.yml"
+expect_pass "P5b admitted macOS fallback label xcode-27 passes workflow checker" "$TMP/p5-admitted"
+
+make_p5_case() {
+  local name="$1" with_block="$2"
+  local dir="$TMP/p5-${name}"
+  mkdir -p "$dir/workflows"
+  cp "$TMP/p5-unadmitted/workflows/darkbloom-route.yml" "$dir/workflows/darkbloom-route.yml"
+  cat > "$dir/workflows/w.yml" <<YAML
+name: RouteCase
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  route:
+    uses: ./.github/workflows/darkbloom-route.yml
+${with_block}
+  build:
+    needs: route
+    runs-on: \${{ fromJSON(needs.route.outputs.routes)['build'] }}
+    steps:
+      - run: echo ok
+YAML
+  printf '%s' "$dir"
+}
+
+d_p5c="$(make_p5_case expr-lanes "    with:
+      lanes: \${{ vars.QS_LANES }}")"
+expect_fail_msg "P5c expression-only lanes refused by workflow checker" "$d_p5c" \
+  "$d_p5c/workflows/w.yml: jobs.route.with.lanes: expressions (\${{ ... }}) are forbidden in darkbloom-route lanes"
+
+d_p5d="$(make_p5_case expr-profile "    with:
+      lanes: |
+        darwin-arm64 \${{ vars.P }} macos-15")"
+expect_fail_msg "P5d expression in lane profile refused by workflow checker" "$d_p5d" \
+  "$d_p5d/workflows/w.yml: jobs.route.with.lanes: expressions (\${{ ... }}) are forbidden in darkbloom-route lanes"
+
+d_p5e="$(make_p5_case missing-with '')"
+expect_fail_msg "P5e missing with block on darkbloom-route caller refused" "$d_p5e" \
+  "$d_p5e/workflows/w.yml: jobs.route.with: darkbloom-route.yml caller must provide a mapping with lanes"
+
+d_p5e2="$(make_p5_case non-string-lanes '    with:
+      lanes:
+        - build macos_arm64 xcode-27')"
+expect_fail_msg "P5e2 non-string lanes value refused by workflow checker" "$d_p5e2" \
+  "$d_p5e2/workflows/w.yml: jobs.route.with.lanes: must be a non-empty string"
+
+d_p5f="$(make_p5_case bad-profile '    with:
+      lanes: |
+        darwin-arm64 macos_x86_64 xcode-27')"
+expect_fail_msg "P5f unknown lane profile refused by workflow checker" "$d_p5f" \
+  "$d_p5f/workflows/w.yml: jobs.route.with.lanes[darwin-arm64]: unknown profile \"macos_x86_64\""
+
+d_p5f2="$(make_p5_case comment-line '    with:
+      lanes: |
+        # comment
+        build macos_arm64 xcode-27')"
+expect_fail_msg "P5f2 comment line in lanes refused (mirrors route parser)" "$d_p5f2" \
+  "$d_p5f2/workflows/w.yml: jobs.route.with.lanes[line 1]: expected 3 to 6 fields"
+
+d_p5f3="$(make_p5_case two-fields '    with:
+      lanes: |
+        build macos_arm64')"
+expect_fail_msg "P5f3 2-field lane line without fallback label refused" "$d_p5f3" \
+  "$d_p5f3/workflows/w.yml: jobs.route.with.lanes[line 1]: expected 3 to 6 fields"
+
+d_p5g="$(make_p5_case multi-line '    with:
+      lanes: |
+        first macos_arm64 xcode-27
+        second macos_arm64 macos-15')"
+expect_fail_msg "P5g second lane with unadmitted fallback refused (kills first-line-only mutant)" "$d_p5g" \
+  "$d_p5g/workflows/w.yml: jobs.route.with.lanes[second]: fallback label \"macos-15\" is not an admitted macOS runner-label"
+
+d_p5h_ok="$(make_p5_case count-placement-ok '    with:
+      lanes: |
+        build macos_arm64 xcode-27 2 cheapest')"
+expect_pass "P5h1 lane with count and placement fields passes when token 3 is admitted" "$d_p5h_ok"
+
+d_p5h_bad="$(make_p5_case count-placement-bad '    with:
+      lanes: |
+        build macos_arm64 macos-15 2 cheapest')"
+expect_fail_msg "P5h2 lane with count and placement fields refuses unadmitted token 3" "$d_p5h_bad" \
+  "$d_p5h_bad/workflows/w.yml: jobs.route.with.lanes[build]: fallback label \"macos-15\" is not an admitted macOS runner-label"
+
+d_p5i="$(make_p5_case linux-label '    with:
+      lanes: |
+        build macos_arm64 linux-only-label')"
+P5I_PINS="$TMP/p5i-pins.tsv"
+cat > "$P5I_PINS" <<'TSV'
+name	host	kind	source	pin
+linux-only-label	Linux-x86_64	runner-label	linux-only-label	12345:ubuntu-24.04
+TSV
+rc_p5i=0
+out_p5i="$(ruby "$CHECKER" "$d_p5i" "$P5I_PINS" 2>&1)" || rc_p5i=$?
+if [ "$rc_p5i" -ne 0 ] && grep -Fq 'fallback label "linux-only-label" is not an admitted macOS runner-label' <<< "$out_p5i"; then
+  pass "P5i Linux runner-label row cannot admit a macOS lane"
+else
+  fail "P5i Linux runner-label must not admit macOS lane" "rc=$rc_p5i out=$out_p5i"
+fi
+
 echo "VL-D C04 checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]
