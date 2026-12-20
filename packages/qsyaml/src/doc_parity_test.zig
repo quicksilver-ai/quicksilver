@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 
 const testing = std.testing;
 const alloc = testing.allocator;
 
 const qsyaml_src = @embedFile("qsyaml.zig");
-const yaml_subset_doc = @embedFile("YAML-SUBSET.md");
+const yaml_subset_doc_rel = "docs/YAML-SUBSET.md";
+const max_doc_bytes: usize = 256 * 1024;
 
 const heading = "## Normative Subset Table";
 const expected_header = "| Topic | Accept | Refuse |";
@@ -93,6 +95,12 @@ fn validateTableShape(table: []const u8) !usize {
 test "qsyaml (A9): Normative Subset Table in qsyaml.zig and docs/YAML-SUBSET.md are identical" {
     const code_table = try extractNormativeSubsetTable(alloc, qsyaml_src, true);
     defer alloc.free(code_table);
+
+    const yaml_subset_doc = try fsopen.readAlloc(alloc, fsopen.CWD, yaml_subset_doc_rel, .{
+        .source = .project,
+        .max_bytes = max_doc_bytes,
+    });
+    defer alloc.free(yaml_subset_doc);
 
     const doc_table = try extractNormativeSubsetTable(alloc, yaml_subset_doc, false);
     defer alloc.free(doc_table);
