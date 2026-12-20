@@ -655,6 +655,13 @@ pub const rows = [_]Row{
                 .remover = "qpk-spawn-helper",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/tests.zig", .decl = "test:#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lock" },
+                .name = "Environ",
+                .count = 1,
+                .reason = "test constructs local Environ.Map fixture for runner legacy-lock refusal test",
+                .remover = "qpk-spawn-helper",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/tools_tests.zig", .decl = "test:tools (TL-2 T8): runner maps signals to 128+sig and script_env is refused on non-script rows" },
                 .name = "Environ",
                 .count = 1,
