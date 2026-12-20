@@ -6,7 +6,6 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const op_contract = @import("op_contract");
 
-const testing = std.testing;
 const Error = qs.Error;
 const Tensor = qs.Tensor;
 const DType = qs.DType;
@@ -243,7 +242,7 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
     const vt = CountingMock.makeVTable(.metal);
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     var cb = try qs.CommandBuffer.begin(stream, true);
@@ -261,49 +260,49 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
     {
         CountingMock.resetCounts();
         const w_strided = makeStridedTensor(0x30000, 0, &.{8}, &.{2}, .bfloat16);
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, w_strided, x_out, normed, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, w_strided, x_out, normed, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // Deliberate alias narrowing: x_out == residual, normed == x, normed == x_out, normed == residual,
     // x_out/normed overlapping weight, and partial overlap with x all refused with 0 dispatches.
     {
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, residual, normed, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, residual, normed, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
     {
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, x, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, x, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
     {
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, x_out, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, x_out, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
     {
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, residual, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, residual, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
     {
         CountingMock.resetCounts();
         const x_out_on_w = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out_on_w, normed, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out_on_w, normed, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
     {
         CountingMock.resetCounts();
         const normed_on_w = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, normed_on_w, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, normed_on_w, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
     {
         CountingMock.resetCounts();
         const x_out_partial = makeBufTensor(0x10000, 2, &.{ 2, 8 }, .bfloat16);
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out_partial, normed, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out_partial, normed, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // Valid in-place x_out == x, read-only alias residual == x, optional weight == null (binds x at slot 2),
@@ -311,22 +310,22 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
     {
         CountingMock.resetCounts();
         try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x, normed, 1e-5);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
     {
         // E01 residual == x: both are buffer_ro, so aliasing is accepted (kills buffer_ro -> buffer_rw mutant).
         CountingMock.resetCounts();
         try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, x, weight, x_out, normed, 1e-5);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
     {
         // E01 optional weight = null: accepted under real contract and binds x at slot 2.
         CountingMock.resetCounts();
         const x_off = makeBufTensor(0x10000, 128, &.{ 2, 8 }, .bfloat16);
         try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x_off, residual, null, x_out, normed, 1e-5);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try testing.expectEqual(x_off.mtl_buf, CountingMock.bound_bufs[2]);
-        try testing.expectEqual(@as(usize, 128), CountingMock.bound_buf_offsets[2]);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(x_off.mtl_buf, CountingMock.bound_bufs[2]);
+        try std.testing.expectEqual(@as(usize, 128), CountingMock.bound_buf_offsets[2]);
     }
     {
         CountingMock.resetCounts();
@@ -336,7 +335,7 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
         const a3 = makeBufTensor(0x90000, 80, &.{ 2, 8 }, .bfloat16); // [80, 112)
         const a4 = makeBufTensor(0x90000, 112, &.{ 2, 8 }, .bfloat16); // [112, 144)
         try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, a0, a1, a2, a3, a4, 1e-5);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
 }
 
@@ -345,7 +344,7 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
     const vt = CountingMock.makeVTable(.metal);
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     var cb = try qs.CommandBuffer.begin(stream, true);
@@ -363,14 +362,14 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
     {
         CountingMock.resetCounts();
         const w_short = makeBufTensor(0x30000, 0, &.{7}, .bfloat16);
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, w_short, x_out, normed, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, w_short, x_out, normed, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
     {
         CountingMock.resetCounts();
         const w_larger = makeBufTensor(0x30000, 0, &.{12}, .bfloat16);
         try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, w_larger, x_out, normed, 1e-5);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
 
     // Wrong dtype on each argument AND all-five-f32 (breaks DTypeSet only; dtype_as passes) -> InvalidDType, 0 dispatches.
@@ -389,8 +388,8 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
     };
     inline for (dtype_cases) |c| {
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidDType, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, c[0], c[1], c[2], c[3], c[4], 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, c[0], c[1], c[2], c[3], c[4], 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // Step 4 only through `validate` with a dims fn that does NOT recheck computeSpan:
@@ -433,25 +432,25 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
         // 1. byte_offset overflow past maxInt(u64)
         CountingMock.resetCounts();
         const t_off_ovf = makeStridedTensor(0x10000, std.math.maxInt(u64) - 2, &.{2}, &.{std.math.maxInt(i64)}, .bfloat16);
-        try testing.expectError(Error.InvalidShape, runS4(&enc, pso_s4, t_off_ovf));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, runS4(&enc, pso_s4, t_off_ovf));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // 2. negative-stride span underflow below byte 0
         CountingMock.resetCounts();
         const t_neg_under = makeStridedTensor(0x10000, 4, &.{4}, &.{-1}, .bfloat16);
-        try testing.expectError(Error.InvalidShape, runS4(&enc, pso_s4, t_neg_under));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, runS4(&enc, pso_s4, t_neg_under));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // 3. element count > index_limit (2^32) with dims fn that never calls checkedElemCount
         CountingMock.resetCounts();
         const t_over_lim = makeBufTensor(0x10000, 0, &.{ 65536, 65536 }, .bfloat16);
-        try testing.expectError(Error.InvalidShape, runS4(&enc, pso_s4, t_over_lim));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, runS4(&enc, pso_s4, t_over_lim));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Control: valid tensor passes validate and dispatches once.
         CountingMock.resetCounts();
         try runS4(&enc, pso_s4, x);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
     }
 
     // Step 4 only (element count > index_limit, valid bf16/rank/layout) -> InvalidShape, 0 dispatches.
@@ -462,8 +461,8 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
         const big_w = makeBufTensor(0x30000, 0, &.{65536}, .bfloat16);
         const big_xo = makeBufTensor(0x40000, 0, &.{ 65536, 65536 }, .bfloat16);
         const big_n = makeBufTensor(0x50000, 0, &.{ 65536, 65536 }, .bfloat16);
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, big_x, big_res, big_w, big_xo, big_n, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, big_x, big_res, big_w, big_xo, big_n, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // Step 1 only on E01 contract (missing required `normed`) -> InvalidShape, 0 dispatches.
@@ -476,8 +475,8 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
             .x_out = x_out.facts(),
             .normed = null,
         });
-        try testing.expectError(Error.InvalidShape, op_contract.validate(&qs.ext.llm.rms_norm_residual_contract, .metal, &missing_normed, {}));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, op_contract.validate(&qs.ext.llm.rms_norm_residual_contract, .metal, &missing_normed, {}));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // Only `dtype_as` violated (both args are inside DTypeSet.all_floats, but disagree) -> InvalidDType, 0 dispatches.
@@ -522,8 +521,8 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
             .src = x.facts(), // bfloat16 (in all_floats)
             .dst = n_f32.facts(), // float32 (also in all_floats, violates dtype_as only)
         });
-        try testing.expectError(Error.InvalidDType, op_contract.validate(&pair_contract, .metal, &bad_pair, {}));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidDType, op_contract.validate(&pair_contract, .metal, &bad_pair, {}));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // Rank 0 on x, H == 0, strided on each tensor, mismatched counts on exact args -> InvalidShape, 0 dispatches.
@@ -540,8 +539,8 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
     };
     inline for (shape_cases) |c| {
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, c[0], c[1], c[2], c[3], c[4], 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.rmsNormResidual(dev, &cache, &enc, c[0], c[1], c[2], c[3], c[4], 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // M == 0 (empty batch, H > 0) returns OK with 0 dispatches.
@@ -552,7 +551,7 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
         const z3 = makeBufTensor(0x40000, 0, &.{ 0, 8 }, .bfloat16);
         const z4 = makeBufTensor(0x50000, 0, &.{ 0, 8 }, .bfloat16);
         try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, z0, z1, weight, z3, z4, 1e-5);
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // Unsupported backends return UnsupportedOperation with 0 compiles and 0 dispatches.
@@ -560,9 +559,9 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
         CountingMock.resetCounts();
         const bvt = CountingMock.makeVTable(bk);
         const bdev: qs.Device = .{ .vt = &bvt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
-        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.rmsNormResidual(bdev, &cache, &enc, x, residual, weight, x_out, normed, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.compile_calls);
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.rmsNormResidual(bdev, &cache, &enc, x, residual, weight, x_out, normed, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.compile_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 }
 
@@ -581,7 +580,7 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
         const vt = CountingMock.makeVTable(bk);
         const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
-        var cache = qs.PipelineCache.init(testing.allocator);
+        var cache = qs.PipelineCache.init(std.testing.allocator);
         defer cache.deinit();
 
         var cb = try qs.CommandBuffer.begin(stream, true);
@@ -591,10 +590,10 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
 
         CountingMock.resetCounts();
         try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x, residual, weight, x_out, normed, 1e-5);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
         const bound = CountingMock.boundPipelines();
-        try testing.expectEqual(@as(usize, 1), bound.len);
+        try std.testing.expectEqual(@as(usize, 1), bound.len);
         const allowed = qs.ext.llm.rms_norm_residual_contract.kernels.get(route);
         var matched = false;
         for (allowed) |kname| {
@@ -603,7 +602,7 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
                 break;
             }
         }
-        try testing.expect(matched);
+        try std.testing.expect(matched);
     }
 }
 
@@ -687,52 +686,52 @@ test "op_contract DispatchTicket: bindPipeline enforces route kernel IDs with ze
 
     // 0. Launch with no bind since `beginCompute` must fail closed with 0 vtable calls.
     CountingMock.resetCounts();
-    try testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(va_fast.ticket(), .{ 1, 1, 1 }, .{ 16, 1, 1 }));
-    try testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(va_fast.ticket(), .{ 16, 1, 1 }, .{ 16, 1, 1 }));
-    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(va_fast.ticket(), .{ 1, 1, 1 }, .{ 16, 1, 1 }));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(va_fast.ticket(), .{ 16, 1, 1 }, .{ 16, 1, 1 }));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     // 1. Validated route refuses an unlisted kernel, another route's kernel, another op's kernel,
     //    and a default-initialized kernel_id=0 pipeline — with 0 encSetKernel and 0 dispatch calls.
     for ([_]qs.Pipeline{ pso_unlisted, pso_a_fallback, pso_b, pso_zero_id }) |bad_pso| {
         CountingMock.resetCounts();
-        try testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(va_fast.ticket(), bad_pso));
-        try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(va_fast.ticket(), bad_pso));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // 1b. Unticketed `setPipeline` followed by a ticketed launch with another route's validated
     //     ticket fails closed with 0 dispatch calls.
     CountingMock.resetCounts();
     enc.setPipeline(pso_b);
-    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(va_fast.ticket(), .{ 1, 1, 1 }, .{ 16, 1, 1 }));
-    try testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(va_fast.ticket(), .{ 16, 1, 1 }, .{ 16, 1, 1 }));
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(va_fast.ticket(), .{ 1, 1, 1 }, .{ 16, 1, 1 }));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(va_fast.ticket(), .{ 16, 1, 1 }, .{ 16, 1, 1 }));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     // 1c. Previous ticketed bind followed by a different op's launch without re-binding fails closed
     //     with 0 dispatch calls.
     CountingMock.resetCounts();
     try enc.bindPipeline(va_fast.ticket(), pso_a_fast_0);
-    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(vb.ticket(), .{ 1, 1, 1 }, .{ 16, 1, 1 }));
-    try testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(vb.ticket(), .{ 16, 1, 1 }, .{ 16, 1, 1 }));
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreadgroups(vb.ticket(), .{ 1, 1, 1 }, .{ 16, 1, 1 }));
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.launchThreads(vb.ticket(), .{ 16, 1, 1 }, .{ 16, 1, 1 }));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     // 2. Ticket from Op B cannot bind Op A's kernel.
     CountingMock.resetCounts();
-    try testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(vb.ticket(), pso_a_fast_0));
-    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(vb.ticket(), pso_a_fast_0));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     // 3. Ticket from `.fallback` refuses `.fast` kernels and accepts `.fallback`.
     CountingMock.resetCounts();
-    try testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(va_fallback.ticket(), pso_a_fast_0));
-    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(va_fallback.ticket(), pso_a_fast_0));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try enc.bindPipeline(va_fallback.ticket(), pso_a_fallback);
     try enc.launchThreadgroups(va_fallback.ticket(), .{ 1, 1, 1 }, .{ 32, 1, 1 });
-    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
     // 4. Multi-kernel route accepts every listed variant and launches via ticketed methods.
     CountingMock.resetCounts();
@@ -740,8 +739,8 @@ test "op_contract DispatchTicket: bindPipeline enforces route kernel IDs with ze
     try enc.launchThreads(va_fast.ticket(), .{ 16, 1, 1 }, .{ 16, 1, 1 });
     try enc.bindPipeline(va_fast.ticket(), pso_a_fast_1);
     try enc.launchThreadgroups(va_fast.ticket(), .{ 1, 1, 1 }, .{ 16, 1, 1 });
-    try testing.expectEqual(@as(usize, 2), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 2), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
 
     // 5. Test mint succeeds in test builds for any pipeline (including synthetic kernel_id=0).
     CountingMock.resetCounts();
@@ -750,30 +749,30 @@ test "op_contract DispatchTicket: bindPipeline enforces route kernel IDs with ze
     try enc.launchThreads(tt, .{ 8, 1, 1 }, .{ 8, 1, 1 });
     try enc.bindPipeline(tt, pso_zero_id);
     try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 8, 1, 1 });
-    try testing.expectEqual(@as(usize, 2), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 2), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
 }
 
 test "op_contract: Tensor.facts() and llm.preflightOne index_limit integration" {
     const t_buf = makeBufTensor(0x12340, 64, &.{ 2, 4 }, .bfloat16);
     const f_buf = t_buf.facts();
-    try testing.expectEqual(DType.bfloat16, f_buf.dtype);
-    try testing.expectEqual(@as(u8, 2), f_buf.ndim);
-    try testing.expectEqual(@as(usize, 0x12340), f_buf.buffer_id);
-    try testing.expectEqual(@as(usize, 64), f_buf.byte_offset);
-    try testing.expectEqual(@as(i32, 2), f_buf.shape[0]);
-    try testing.expectEqual(@as(i32, 4), f_buf.shape[1]);
-    try testing.expectEqual(@as(i64, 4), f_buf.strides[0]);
-    try testing.expectEqual(@as(i64, 1), f_buf.strides[1]);
+    try std.testing.expectEqual(DType.bfloat16, f_buf.dtype);
+    try std.testing.expectEqual(@as(u8, 2), f_buf.ndim);
+    try std.testing.expectEqual(@as(usize, 0x12340), f_buf.buffer_id);
+    try std.testing.expectEqual(@as(usize, 64), f_buf.byte_offset);
+    try std.testing.expectEqual(@as(i32, 2), f_buf.shape[0]);
+    try std.testing.expectEqual(@as(i32, 4), f_buf.shape[1]);
+    try std.testing.expectEqual(@as(i64, 4), f_buf.strides[0]);
+    try std.testing.expectEqual(@as(i64, 1), f_buf.strides[1]);
 
     var inline_data = [_]u16{ 0, 1, 2, 3 };
     const t_inline = try Tensor.initInline(&inline_data, &.{4}, .bfloat16);
     const f_inline = t_inline.facts();
-    try testing.expectEqual(@intFromPtr(&inline_data), f_inline.buffer_id);
-    try testing.expectEqual(@as(usize, 0), f_inline.byte_offset);
+    try std.testing.expectEqual(@intFromPtr(&inline_data), f_inline.buffer_id);
+    try std.testing.expectEqual(@as(usize, 0), f_inline.byte_offset);
 
     const t_none = try Tensor.initContiguous(null, 0, null, &.{4}, .float32);
-    try testing.expectEqual(@as(usize, 0), t_none.facts().buffer_id);
+    try std.testing.expectEqual(@as(usize, 0), t_none.facts().buffer_id);
 
     // preflightOne uses op_contract.index_limit (2^32 - 1 accepted; 2^32 refused).
     const ok_req: qs.llm.Requirement = .{
@@ -782,7 +781,7 @@ test "op_contract: Tensor.facts() and llm.preflightOne index_limit integration" 
         .dtype = .bfloat16,
         .max_shape = try qs.llm.Shape.from(&.{ 65535, 65535 }),
     };
-    try testing.expectEqual(@as(?qs.llm.PreflightError, null), qs.llm.preflight(.metal, .fast_lossless, &.{ok_req}));
+    try std.testing.expectEqual(@as(?qs.llm.PreflightError, null), qs.llm.preflight(.metal, .fast_lossless, &.{ok_req}));
 
     const over_req: qs.llm.Requirement = .{
         .layer = 0,
@@ -791,7 +790,7 @@ test "op_contract: Tensor.facts() and llm.preflightOne index_limit integration" 
         .max_shape = try qs.llm.Shape.from(&.{ 65536, 65536 }),
     };
     const err = qs.llm.preflight(.metal, .fast_lossless, &.{over_req}) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(qs.llm.PreflightReason.shape_exceeds_limit, err.reason);
+    try std.testing.expectEqual(qs.llm.PreflightReason.shape_exceeds_limit, err.reason);
 }
 
 test "op_contract: Tensor.isRowContiguous agrees with op_contract.layoutOf across table" {
@@ -828,8 +827,8 @@ test "op_contract: Tensor.isRowContiguous agrees with op_contract.layoutOf acros
 
     for (cases) |c| {
         const from_layout = (op_contract.layoutOf(c.t.facts()) catch null) == .row_contiguous;
-        try testing.expectEqual(c.expect_rc, from_layout);
-        try testing.expectEqual(from_layout, c.t.isRowContiguous());
+        try std.testing.expectEqual(c.expect_rc, from_layout);
+        try std.testing.expectEqual(from_layout, c.t.isRowContiguous());
     }
 }
 
@@ -838,7 +837,7 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
     const vt = CountingMock.makeVTable(.metal);
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     const cuda_vt = CountingMock.makeVTable(.cuda);
@@ -862,32 +861,32 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 
         // Fails on main: Metal fusedGateUp previously accepted overlapping gate_up/out.
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu, out_alias));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu, out_alias));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.fusedGeglu(dev, &cache, &enc, gu_odd, out));
-        try testing.expectError(Error.InvalidDType, qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu_f32, out));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu_strided, out));
-        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.fusedSwiglu(hip_dev, &cache, &enc, gu, out));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.fusedGeglu(dev, &cache, &enc, gu_odd, out));
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu_f32, out));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu_strided, out));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.fusedSwiglu(hip_dev, &cache, &enc, gu, out));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // CUDA route checks: unaligned byte_offset, overlapping output, inline tensor, and valid dispatch.
         const out_unaligned = makeBufTensor(0x20000, 1, &.{ 2, 4 }, .bfloat16);
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.fusedSwiglu(cuda_dev, &cache, &enc, gu, out_unaligned));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.fusedGeglu(cuda_dev, &cache, &enc, gu, out_alias));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.fusedSwiglu(cuda_dev, &cache, &enc, gu, out_unaligned));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.fusedGeglu(cuda_dev, &cache, &enc, gu, out_alias));
         var inline_buf: [16]u16 = @splat(0);
         const gu_inline = try Tensor.initInline(&inline_buf, &.{ 2, 8 }, .bfloat16);
-        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.fusedSwiglu(cuda_dev, &cache, &enc, gu_inline, out));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.fusedSwiglu(cuda_dev, &cache, &enc, gu_inline, out));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.ext.llm.fusedSwiglu(dev, &cache, &enc, gu, out);
         try qs.ext.llm.fusedGeglu(cuda_dev, &cache, &enc, gu, out);
-        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try testing.expectEqualStrings("qs_llm_fused_gate_up_bf16", CountingMock.boundPipelines()[0]);
-        try testing.expectEqualStrings("qs_llm_fused_gate_up_bf16", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try std.testing.expectEqualStrings("qs_llm_fused_gate_up_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_llm_fused_gate_up_bf16", CountingMock.boundPipelines()[1]);
     }
 
     // 2. ropePagedKvAppend
@@ -906,22 +905,22 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         const pos_strided = makeStridedTensor(0x13000, 0, &.{2}, &.{2}, .int32);
         const qnw_strided = makeStridedTensor(0x11000, 0, &.{8}, &.{2}, .bfloat16);
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos_strided, slots, q_out, kc, vc, cfg));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw_strided, knw, pos, slots, q_out, kc, vc, cfg));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, kc, cfg));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .rope_theta = std.math.nan(f64) }));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .rope_theta = std.math.inf(f64) }));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .pos_scale = std.math.nan(f32) }));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .eps = std.math.inf(f32) }));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = std.math.maxInt(u32), .hkv = 1, .head_dim = 8, .rope_dims = 8 }));
-        try testing.expectError(Error.InvalidDType, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, null, null, makeBufTensor(0x13000, 0, &.{2}, .float32), slots, q_out, kc, vc, cfg));
-        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.ropePagedKvAppend(cuda_dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, cfg));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos_strided, slots, q_out, kc, vc, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw_strided, knw, pos, slots, q_out, kc, vc, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, kc, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .rope_theta = std.math.nan(f64) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .rope_theta = std.math.inf(f64) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .pos_scale = std.math.nan(f32) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .eps = std.math.inf(f32) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = std.math.maxInt(u32), .hkv = 1, .head_dim = 8, .rope_dims = 8 }));
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, null, null, makeBufTensor(0x13000, 0, &.{2}, .float32), slots, q_out, kc, vc, cfg));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.ropePagedKvAppend(cuda_dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, cfg));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, cfg);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try testing.expectEqualStrings("qs_llm_rope_paged_kv_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqualStrings("qs_llm_rope_paged_kv_bf16", CountingMock.boundPipelines()[0]);
     }
 
     // 3. pagedGqaAttention
@@ -938,21 +937,21 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         const bt_strided = makeStridedTensor(0x23000, 0, &.{ 1, 2 }, &.{ 4, 2 }, .int32);
         const sl_strided = makeStridedTensor(0x24000, 0, &.{2}, &.{2}, .int32);
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, q, cfg));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt_strided, sl, out, cfg));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl_strided, out, cfg));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = std.math.maxInt(u32), .scale = 0.25 }));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = std.math.nan(f32) }));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = 0.25, .softcap = std.math.inf(f32) }));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = 0.25, .softcap = -1.0 }));
-        try testing.expectError(Error.InvalidDType, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, makeBufTensor(0x24000, 0, &.{1}, .float32), out, cfg));
-        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.pagedGqaAttention(cuda_dev, &cache, &enc, q, kc, vc, bt, sl, out, cfg));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, q, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt_strided, sl, out, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl_strided, out, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = std.math.maxInt(u32), .scale = 0.25 }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = std.math.nan(f32) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = 0.25, .softcap = std.math.inf(f32) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = 0.25, .softcap = -1.0 }));
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, makeBufTensor(0x24000, 0, &.{1}, .float32), out, cfg));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.pagedGqaAttention(cuda_dev, &cache, &enc, q, kc, vc, bt, sl, out, cfg));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, cfg);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try testing.expectEqualStrings("qs_llm_paged_gqa_attn_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqualStrings("qs_llm_paged_gqa_attn_bf16", CountingMock.boundPipelines()[0]);
     }
 
     // 4. moeRouteTopK
@@ -967,17 +966,17 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 
         // Fails on main: out_ids overlapping out_weights was not checked.
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_alias, cfg));
-        try testing.expectError(Error.InvalidDType, qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_bf16, .{ .top_k = 2, .use_sigmoid = true }));
-        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.moeRouteTopK(cuda_dev, &cache, &enc, logits, bias, ids, w_f32, cfg));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_alias, cfg));
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_bf16, .{ .top_k = 2, .use_sigmoid = true }));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.moeRouteTopK(cuda_dev, &cache, &enc, logits, bias, ids, w_f32, cfg));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, bias, ids, w_f32, cfg);
         try qs.ext.llm.moeRouteTopK(dev, &cache, &enc, logits, null, ids, w_bf16, cfg);
-        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try testing.expectEqualStrings("qs_llm_moe_route_topk_bf16", CountingMock.boundPipelines()[0]);
-        try testing.expectEqualStrings("qs_llm_moe_route_topk_bf16_out_bf16", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try std.testing.expectEqualStrings("qs_llm_moe_route_topk_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_llm_moe_route_topk_bf16_out_bf16", CountingMock.boundPipelines()[1]);
     }
 
     // 5. greedyArgmax
@@ -990,17 +989,17 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 
         // Fails on main: out_ids overlapping out_vals was not checked.
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.greedyArgmax(dev, &cache, &enc, logits_bf, ids, vals_alias));
-        try testing.expectError(Error.InvalidDType, qs.ext.llm.greedyArgmax(dev, &cache, &enc, makeBufTensor(0x40000, 0, &.{ 2, 16 }, .float16), ids, vals));
-        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.greedyArgmax(cuda_dev, &cache, &enc, logits_bf, ids, vals));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.greedyArgmax(dev, &cache, &enc, logits_bf, ids, vals_alias));
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.greedyArgmax(dev, &cache, &enc, makeBufTensor(0x40000, 0, &.{ 2, 16 }, .float16), ids, vals));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.greedyArgmax(cuda_dev, &cache, &enc, logits_bf, ids, vals));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.ext.llm.greedyArgmax(dev, &cache, &enc, logits_bf, ids, vals);
         try qs.ext.llm.greedyArgmax(dev, &cache, &enc, logits_f32, ids, vals);
-        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try testing.expectEqualStrings("qs_llm_greedy_argmax_bf16", CountingMock.boundPipelines()[0]);
-        try testing.expectEqualStrings("qs_llm_greedy_argmax_f32", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try std.testing.expectEqualStrings("qs_llm_greedy_argmax_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_llm_greedy_argmax_f32", CountingMock.boundPipelines()[1]);
     }
 
     // 6. gdnStep
@@ -1016,16 +1015,16 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         // Fails on main: strided decay and out == v overlap were not checked.
         const decay_strided = makeStridedTensor(0x53000, 0, &.{ 1, 2 }, &.{ 4, 2 }, .float32);
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay_strided, beta, state, out));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, beta, state, v));
-        try testing.expectError(Error.InvalidDType, qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, makeBufTensor(0x54000, 0, &.{ 1, 2 }, .bfloat16), state, out));
-        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.gdnStep(cuda_dev, &cache, &enc, q, k, v, decay, beta, state, out));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay_strided, beta, state, out));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, beta, state, v));
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, makeBufTensor(0x54000, 0, &.{ 1, 2 }, .bfloat16), state, out));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.gdnStep(cuda_dev, &cache, &enc, q, k, v, decay, beta, state, out));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.ext.llm.gdnStep(dev, &cache, &enc, q, k, v, decay, beta, state, out);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try testing.expectEqualStrings("qs_llm_gdn_step_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqualStrings("qs_llm_gdn_step_bf16", CountingMock.boundPipelines()[0]);
     }
 
     // 7. dispatchGrouped
@@ -1046,23 +1045,23 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         const out_bad_m = makeBufTensor(0x66000, 0, &.{ 1, 2, 16 }, .bfloat16);
         const w_zero_e = makeBufTensor(0x61000, 0, &.{ 0, 16, 64 }, .bfloat16);
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out_alias));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x_bad_m, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x3_bad_m, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x3_bad_r, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out_bad_m));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_zero_e }, ids, out));
-        try testing.expectError(Error.InvalidDType, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, makeBufTensor(0x60000, 0, &.{ 2, 64 }, .float32), .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = null, .biases = biases }, ids, out));
-        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.dispatchGrouped(cuda_dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out_alias));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x_bad_m, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x3_bad_m, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x3_bad_r, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out_bad_m));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_zero_e }, ids, out));
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, makeBufTensor(0x60000, 0, &.{ 2, 64 }, .float32), .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = null, .biases = biases }, ids, out));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.dispatchGrouped(cuda_dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_bf }, ids, out);
         try qs.ext.llm.dispatchGrouped(dev, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = scales, .biases = biases }, ids, out);
-        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try testing.expectEqualStrings("qs_gather_mm_bf16", CountingMock.boundPipelines()[0]);
-        try testing.expectEqualStrings("qs_gather_qmm_affine_bf16", CountingMock.boundPipelines()[1]);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try std.testing.expectEqualStrings("qs_gather_mm_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_gather_qmm_affine_bf16", CountingMock.boundPipelines()[1]);
     }
 
     // 8. dispatchCombine
@@ -1074,19 +1073,19 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 
         // Fails on main: dispatchCombine had no validation on dtype, shape, or alias.
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, out_alias));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, makeBufTensor(0x71000, 0, &.{ 1, 2 }, .float32), out));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, makeBufTensor(0x71000, 0, &.{ 2, 3 }, .float32), out));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, makeBufTensor(0x72000, 0, &.{ 1, 16 }, .bfloat16)));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, makeBufTensor(0x72000, 0, &.{ 2, 8 }, .bfloat16)));
-        try testing.expectError(Error.InvalidDType, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, makeBufTensor(0x71000, 0, &.{ 2, 2 }, .bfloat16), out));
-        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.dispatchCombine(cuda_dev, &cache, &enc, x, w, out));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, out_alias));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, makeBufTensor(0x71000, 0, &.{ 1, 2 }, .float32), out));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, makeBufTensor(0x71000, 0, &.{ 2, 3 }, .float32), out));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, makeBufTensor(0x72000, 0, &.{ 1, 16 }, .bfloat16)));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, makeBufTensor(0x72000, 0, &.{ 2, 8 }, .bfloat16)));
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, makeBufTensor(0x71000, 0, &.{ 2, 2 }, .bfloat16), out));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.dispatchCombine(cuda_dev, &cache, &enc, x, w, out));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.ext.llm.dispatchCombine(dev, &cache, &enc, x, w, out);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try testing.expectEqualStrings("qs_llm_combine_bf16", CountingMock.boundPipelines()[0]);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqualStrings("qs_llm_combine_bf16", CountingMock.boundPipelines()[0]);
     }
 
     // 9. ropePositions
@@ -1103,34 +1102,34 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         const out_partial = makeBufTensor(0x80000, 2, &.{ 1, 2, 3, 8 }, .bfloat16);
         const out_on_pos = makeBufTensor(0x82000, 0, &.{ 1, 2, 3, 8 }, .bfloat16);
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_partial, cfg));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_on_pos, cfg));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_bf, .{ .dims = 8, .base = std.math.nan(f32) }));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_bf, .{ .dims = 8, .scale = std.math.inf(f32) }));
-        try testing.expectError(Error.InvalidDType, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_f32, cfg));
-        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.ropePositions(cuda_dev, &cache, &enc, x_bf, pos, out_bf, cfg));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_partial, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_on_pos, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_bf, .{ .dims = 8, .base = std.math.nan(f32) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_bf, .{ .dims = 8, .scale = std.math.inf(f32) }));
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_f32, cfg));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.ropePositions(cuda_dev, &cache, &enc, x_bf, pos, out_bf, cfg));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, x_bf, cfg);
         try qs.ext.llm.ropePositions(dev, &cache, &enc, x_bf, pos, out_bf, cfg);
         try qs.ext.llm.ropePositions(dev, &cache, &enc, x_f32, pos, out_f32, cfg);
-        try testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
-        try testing.expectEqual(@as(usize, 3), CountingMock.dispatchedPipelines().len);
-        try testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[0]);
-        try testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[1]);
-        try testing.expectEqualStrings("qs_llm_rope_positions_f32", CountingMock.dispatchedPipelines()[2]);
+        try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatchedPipelines().len);
+        try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", CountingMock.dispatchedPipelines()[1]);
+        try std.testing.expectEqualStrings("qs_llm_rope_positions_f32", CountingMock.dispatchedPipelines()[2]);
         // Under QS_EAGER_V2=1, the consecutive identical BF16 PSO bind is deduplicated.
         const rope_binds = CountingMock.boundPipelines();
         if (qs.device.isEagerV2Enabled()) {
-            try testing.expectEqual(@as(usize, 2), rope_binds.len);
-            try testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[0]);
-            try testing.expectEqualStrings("qs_llm_rope_positions_f32", rope_binds[1]);
+            try std.testing.expectEqual(@as(usize, 2), rope_binds.len);
+            try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[0]);
+            try std.testing.expectEqualStrings("qs_llm_rope_positions_f32", rope_binds[1]);
         } else {
-            try testing.expectEqual(@as(usize, 3), rope_binds.len);
-            try testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[0]);
-            try testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[1]);
-            try testing.expectEqualStrings("qs_llm_rope_positions_f32", rope_binds[2]);
+            try std.testing.expectEqual(@as(usize, 3), rope_binds.len);
+            try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[0]);
+            try std.testing.expectEqualStrings("qs_llm_rope_positions_bf16", rope_binds[1]);
+            try std.testing.expectEqualStrings("qs_llm_rope_positions_f32", rope_binds[2]);
         }
     }
 
@@ -1144,32 +1143,32 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 
         // Fails on main: out == q overlap was not checked; also covers window rule and non-finite config.
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, q, cfg));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = 0.25, .is_causal = false, .window_size = 2 }));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = std.math.nan(f32) }));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = 0.25, .softcap = std.math.inf(f32) }));
-        try testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = 0.25, .softcap = -1.0 }));
-        try testing.expectError(Error.InvalidDType, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, makeBufTensor(0x93000, 0, &.{ 1, 2, 2, 8 }, .float32), cfg));
-        try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.denseGqaAttention(cuda_dev, &cache, &enc, q, k, v, out, cfg));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, q, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = 0.25, .is_causal = false, .window_size = 2 }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = std.math.nan(f32) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = 0.25, .softcap = std.math.inf(f32) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, .{ .scale = 0.25, .softcap = -1.0 }));
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, makeBufTensor(0x93000, 0, &.{ 1, 2, 2, 8 }, .float32), cfg));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.denseGqaAttention(cuda_dev, &cache, &enc, q, k, v, out, cfg));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         const q_sq1 = makeBufTensor(0x90000, 0, &.{ 1, 2, 1, 8 }, .bfloat16);
         const out_sq1 = makeBufTensor(0x93000, 0, &.{ 1, 2, 1, 8 }, .bfloat16);
         CountingMock.resetCounts();
         try qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q, k, v, out, cfg);
         try qs.ext.llm.denseGqaAttention(dev, &cache, &enc, q_sq1, k, v, out_sq1, .{ .scale = 0.25, .is_causal = false, .window_size = 2 });
-        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
-        try testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
-        try testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[0]);
-        try testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[1]);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
+        try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[0]);
+        try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", CountingMock.dispatchedPipelines()[1]);
         const dense_binds = CountingMock.boundPipelines();
         if (qs.device.isEagerV2Enabled()) {
-            try testing.expectEqual(@as(usize, 1), dense_binds.len);
-            try testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[0]);
+            try std.testing.expectEqual(@as(usize, 1), dense_binds.len);
+            try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[0]);
         } else {
-            try testing.expectEqual(@as(usize, 2), dense_binds.len);
-            try testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[0]);
-            try testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[1]);
+            try std.testing.expectEqual(@as(usize, 2), dense_binds.len);
+            try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[0]);
+            try std.testing.expectEqualStrings("qs_llm_dense_gqa_attn_bf16", dense_binds[1]);
         }
     }
 }
@@ -1179,7 +1178,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     const vt = CountingMock.makeVTable(.metal);
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     const cuda_vt = CountingMock.makeVTable(.cuda);
@@ -1195,9 +1194,9 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     const shape_infos = [_]qs.custom_kernel.ShapeInfo{.{}};
 
     const pso_ck = try dev.compileKernel(.msl, "", "qs_ck_demo_float_float", .precise);
-    try testing.expectEqual(op_contract.kernelId(op_contract.CUSTOM_KERNEL_FAMILY_NAME), pso_ck.kernel_id);
+    try std.testing.expectEqual(op_contract.kernelId(op_contract.CUSTOM_KERNEL_FAMILY_NAME), pso_ck.kernel_id);
     const pso_builtin = try dev.compileKernel(.msl, "", "qs_llm_rmsnorm_residual_bf16", .precise);
-    try testing.expect(pso_builtin.kernel_id != pso_ck.kernel_id);
+    try std.testing.expect(pso_builtin.kernel_id != pso_ck.kernel_id);
     const pso_other = try dev.compileKernel(.msl, "", "arbitrary_user_kernel", .precise);
     const pso_zero: qs.Pipeline = .{
         .vt = &vt,
@@ -1222,9 +1221,9 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         });
         const v_rms = try op_contract.validate(&qs.ext.llm.rms_norm_residual_contract, .metal, &rms_facts, {});
         CountingMock.resetCounts();
-        try testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(v_rms.ticket(), pso_ck));
-        try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.UnvalidatedDispatch, enc.bindPipeline(v_rms.ticket(), pso_ck));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     const ro_ws = qs.custom_kernel.WriteSet.resolve(0, &.{in0}, 0);
@@ -1234,40 +1233,40 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     // even when init_value != null.
     for ([_]qs.Pipeline{ pso_builtin, pso_other, pso_zero }) |bad_pso| {
         CountingMock.resetCounts();
-        try testing.expectError(
+        try std.testing.expectError(
             Error.UnvalidatedDispatch,
             qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, bad_pso, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, 0.0, ro_ws),
         );
-        try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // Invalid contract inputs: empty outputs, short shape_infos, zero grid, unsupported backend.
     CountingMock.resetCounts();
-    try testing.expectError(
+    try std.testing.expectError(
         Error.InvalidShape,
         qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
-    try testing.expectError(
+    try std.testing.expectError(
         Error.InvalidShape,
         qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &.{}, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
-    try testing.expectError(
+    try std.testing.expectError(
         Error.InvalidShape,
         qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 0, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
-    try testing.expectError(
+    try std.testing.expectError(
         Error.UnsupportedOperation,
         qs.custom_kernel.dispatchPsoRw(cuda_dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
-    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     // Valid custom_kernel pipeline succeeds via dispatchPsoRw and dispatch.
     CountingMock.resetCounts();
     try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws);
-    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
     // 64-bit lookup-table input (> u32::max elements, e.g. 56.85 GB uint8 [13_880_000, 4096])
     // succeeds for custom Metal kernels that use 64-bit `ulong` byte indexing, while malformed
@@ -1320,7 +1319,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
 
     CountingMock.resetCounts();
     try qs.custom_kernel.dispatch(
-        testing.allocator,
+        std.testing.allocator,
         dev,
         &cache,
         &enc,
@@ -1336,8 +1335,8 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         .{ 16, 1, 1 },
         .{ 16, 1, 1 },
     );
-    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 }
 
 test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads via mintReplayTicket" {
@@ -1355,7 +1354,7 @@ test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads vi
         .math_mode = .precise,
     };
 
-    var graph = qs.ReplayGraph.init(testing.allocator);
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
 
     var c0 = graph.beginCmd();
@@ -1373,8 +1372,8 @@ test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads vi
 
     CountingMock.resetCounts();
     try graph.replay(&enc, &.{});
-    try testing.expectEqual(@as(usize, 2), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 2), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
 }
 
 test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and refuses unlisted pipelines with zero dispatches" {
@@ -1388,7 +1387,7 @@ test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and re
     };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     var cb = try qs.CommandBuffer.begin(stream, true);
@@ -1421,11 +1420,11 @@ test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and re
     };
 
     CountingMock.resetCounts();
-    try testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(sdpa_ticket, pso_unlisted));
-    try testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(sdpa_ticket, pso_other));
-    try testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(sdpa_ticket, pso_synth));
-    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(sdpa_ticket, pso_unlisted));
+    try std.testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(sdpa_ticket, pso_other));
+    try std.testing.expectError(qs.Error.UnvalidatedDispatch, enc.bindPipeline(sdpa_ticket, pso_synth));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     // 2. End-to-end headless dispatch of `fullSdpaMlxNaxWithOffset` binds and launches all 3 route
     //    variants (`d64`, `d128`, `d256`) under `val.ticket()`.
@@ -1442,16 +1441,16 @@ test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and re
         const o = makeBufTensor(0x800000, 0, &.{ 1, 16, 32, cs.d }, .bfloat16);
         try qs.mlx_nax_sdpa.fullSdpaMlxNaxWithOffset(dev, &cache, &enc, q, k, v, o, 0.125, true, 32);
     }
-    try testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
     const dispatched = CountingMock.dispatchedPipelines();
-    try testing.expectEqual(@as(usize, 3), dispatched.len);
+    try std.testing.expectEqual(@as(usize, 3), dispatched.len);
     for (dims_cases, 0..) |cs, idx| {
-        try testing.expectEqualStrings(cs.name, dispatched[idx]);
+        try std.testing.expectEqualStrings(cs.name, dispatched[idx]);
     }
 }
 
 fn expectDispatchedInList(dispatched: []const []const u8, allowed: []const [:0]const u8) !void {
-    try testing.expect(dispatched.len > 0);
+    try std.testing.expect(dispatched.len > 0);
     for (dispatched) |name| {
         var found = false;
         for (allowed) |k| {
@@ -1460,7 +1459,7 @@ fn expectDispatchedInList(dispatched: []const []const u8, allowed: []const [:0]c
                 break;
             }
         }
-        try testing.expect(found);
+        try std.testing.expect(found);
     }
 }
 
@@ -1489,7 +1488,7 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
     const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     var cb = try qs.CommandBuffer.begin(stream, true);
@@ -1509,19 +1508,19 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
         const out_large = makeBufTensor(0x30000, 0, &.{4}, .bfloat16);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidDType, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{64}, .float32), b, out, 64));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a_strided, b, out, 64));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a, b_strided, out, 64));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a, b, out, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a_short, b, out, 64));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a, b, makeBufTensor(0x10000, 0, &.{1}, .bfloat16), 64));
-        try testing.expectError(Error.UnsupportedOperation, qs.ops.bf16DotProductMlx(cuda_dev, &cache, &enc, a, b, out, 64));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidDType, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{64}, .float32), b, out, 64));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a_strided, b, out, 64));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a, b_strided, out, 64));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a, b, out, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a_short, b, out, 64));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a, b, makeBufTensor(0x10000, 0, &.{1}, .bfloat16), 64));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.bf16DotProductMlx(cuda_dev, &cache, &enc, a, b, out, 64));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Larger at_least buffers accepted.
         CountingMock.resetCounts();
         try qs.ops.bf16DotProductMlx(dev_non_nax, &cache, &enc, a_large, b, out_large, 64);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
         try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_dot_product_mlx_contract.kernels.get(.metal));
     }
 
@@ -1534,23 +1533,23 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
         const a_bad_inner = makeStridedTensor(0x10000, 0, &.{ 2, 64 }, &.{ 128, 2 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidDType, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float16), b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_unaligned, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 1, 2, 8, 64, 60, 64, 0, 0, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 1024, 0, 16));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_bad_inner, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemvWideBatchedMlx(cuda_dev, &cache, &enc, a, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float16), b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_unaligned, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 1, 2, 8, 64, 60, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 1024, 0, 16));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_bad_inner, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemvWideBatchedMlx(cuda_dev, &cache, &enc, a, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
         // batch == 0 returns cleanly with 0 dispatches.
         try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 0, 2, 8, 64, 64, 64, 0, 0, 0);
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Valid broadcast batch_stride == 0 and strided transposed b succeed.
         const b_trans = makeStridedTensor(0x20000, 0, &.{ 64, 8 }, &.{ 1, 64 }, .bfloat16);
         const out_b2 = makeBufTensor(0x30000, 0, &.{ 2, 2, 8 }, .bfloat16);
         CountingMock.resetCounts();
         try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b_trans, out_b2, 2, 2, 8, 64, 64, 64, 0, 0, 16);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
         try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_gemv_wide_batched_mlx_contract.kernels.get(.metal));
     }
 
@@ -1562,15 +1561,15 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
         const vec_bad_inner = makeStridedTensor(0x20000, 0, &.{ 1, 64 }, &.{ 128, 2 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidDType, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, makeBufTensor(0x20000, 0, &.{ 1, 64 }, .float32), out, 1, 64, 8, 64, 0, 0, 0, false));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 1, 64, 8, 32, 0, 0, 0, false));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 1, 64, 8, 256, 0, 0, 0, false));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 512, 0, 8, false));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec_bad_inner, out, 1, 64, 8, 64, 0, 0, 0, false));
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, makeBufTensor(0x20000, 0, &.{ 1, 8 }, .bfloat16), 1, 64, 8, 64, 0, 0, 0, false));
-        try testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemvMlx(cuda_dev, &cache, &enc, mat, vec, out, 1, 64, 8, 64, 0, 0, 0, false));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, makeBufTensor(0x20000, 0, &.{ 1, 64 }, .float32), out, 1, 64, 8, 64, 0, 0, 0, false));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 1, 64, 8, 32, 0, 0, 0, false));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 1, 64, 8, 256, 0, 0, 0, false));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 512, 0, 8, false));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec_bad_inner, out, 1, 64, 8, 64, 0, 0, 0, false));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, makeBufTensor(0x20000, 0, &.{ 1, 8 }, .bfloat16), 1, 64, 8, 64, 0, 0, 0, false));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemvMlx(cuda_dev, &cache, &enc, mat, vec, out, 1, 64, 8, 64, 0, 0, 0, false));
         try qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 0, 64, 8, 64, 0, 0, 0, false);
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Both routes dispatch kernels listed in contract.
         const mat_t = makeBufTensor(0x10000, 0, &.{ 64, 8 }, .bfloat16);
@@ -1598,31 +1597,31 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
         for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
             qs.types.setMathOrder(ord);
             CountingMock.resetCounts();
-            try testing.expectError(Error.InvalidDType, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float32), w_nt, y));
-            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x_strided, w_nt, y));
-            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x, w_nt_strided, y));
-            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x, w_nt, y_strided));
-            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x, w_nt, y_short));
-            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x, w_nt, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16)));
-            try testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemmNt(cuda_dev, &cache, &enc, x, w_nt, y));
+            try std.testing.expectError(Error.InvalidDType, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float32), w_nt, y));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x_strided, w_nt, y));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x, w_nt_strided, y));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x, w_nt, y_strided));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x, w_nt, y_short));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNt(dev_non_nax, &cache, &enc, x, w_nt, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16)));
+            try std.testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemmNt(cuda_dev, &cache, &enc, x, w_nt, y));
 
-            try testing.expectError(Error.InvalidDType, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{ 64, 8 }, .float32), y));
-            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x_strided, w_nn, y));
-            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, w_nn_strided, y));
-            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, w_nn, y_strided));
-            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, w_nn, y_short));
-            try testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, w_nn, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16)));
-            try testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemmNn(cuda_dev, &cache, &enc, x, w_nn, y));
+            try std.testing.expectError(Error.InvalidDType, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{ 64, 8 }, .float32), y));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x_strided, w_nn, y));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, w_nn_strided, y));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, w_nn, y_strided));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, w_nn, y_short));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemmNn(dev_non_nax, &cache, &enc, x, w_nn, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16)));
+            try std.testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemmNn(cuda_dev, &cache, &enc, x, w_nn, y));
 
-            try testing.expectError(Error.InvalidShape, qs.ops.matmul(dev_non_nax, &cache, &enc, x_strided, w_nt, y, true));
-            try testing.expectError(Error.InvalidShape, qs.ops.matmul(dev_non_nax, &cache, &enc, x_strided, w_nn, y, false));
-            try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+            try std.testing.expectError(Error.InvalidShape, qs.ops.matmul(dev_non_nax, &cache, &enc, x_strided, w_nt, y, true));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.matmul(dev_non_nax, &cache, &enc, x_strided, w_nn, y, false));
+            try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
             // Larger at_least output accepted.
             CountingMock.resetCounts();
             try qs.ops.matmulBf16NT(dev_non_nax, &cache, &enc, x, w_nt, y_large);
             try qs.ops.matmulBf16NN(dev_non_nax, &cache, &enc, x, w_nn, y_large);
-            try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+            try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
         }
     }
 
@@ -1642,31 +1641,31 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
         for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
             qs.types.setMathOrder(ord);
             CountingMock.resetCounts();
-            try testing.expectError(Error.InvalidDType, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{ 8, 8 }, .bfloat16), scales, biases, y));
-            try testing.expectError(Error.InvalidShape, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x_strided, w_q4, scales, biases, y));
-            try testing.expectError(Error.InvalidShape, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, w_q4, s_short, biases, y));
-            try testing.expectError(Error.InvalidShape, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, w_q4, scales, biases, y_short));
-            try testing.expectError(Error.InvalidShape, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, w_q4, scales, biases, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16)));
-            try testing.expectError(Error.UnsupportedOperation, qs.ops.q4G64Gemm(cuda_dev, &cache, &enc, x, w_q4, scales, biases, y));
+            try std.testing.expectError(Error.InvalidDType, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{ 8, 8 }, .bfloat16), scales, biases, y));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x_strided, w_q4, scales, biases, y));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, w_q4, s_short, biases, y));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, w_q4, scales, biases, y_short));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, w_q4, scales, biases, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16)));
+            try std.testing.expectError(Error.UnsupportedOperation, qs.ops.q4G64Gemm(cuda_dev, &cache, &enc, x, w_q4, scales, biases, y));
 
-            try testing.expectError(Error.InvalidDType, qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x, makeBufTensor(0x21000, 0, &.{ 8, 4 }, .int32), scales, biases, y));
-            try testing.expectError(Error.InvalidShape, qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x_strided, w_q2, scales, biases, y));
-            try testing.expectError(Error.InvalidShape, qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x, w_q2, s_short, biases, y));
-            try testing.expectError(Error.InvalidShape, qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x, w_q2, scales, biases, y_short));
-            try testing.expectError(Error.UnsupportedOperation, qs.ops.q2G64Gemm(cuda_dev, &cache, &enc, x, w_q2, scales, biases, y));
+            try std.testing.expectError(Error.InvalidDType, qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x, makeBufTensor(0x21000, 0, &.{ 8, 4 }, .int32), scales, biases, y));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x_strided, w_q2, scales, biases, y));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x, w_q2, s_short, biases, y));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x, w_q2, scales, biases, y_short));
+            try std.testing.expectError(Error.UnsupportedOperation, qs.ops.q2G64Gemm(cuda_dev, &cache, &enc, x, w_q2, scales, biases, y));
 
             // ext.llm.quantLinear single-clause checks.
-            try testing.expectError(Error.InvalidShape, qs.ext.llm.quantLinear(dev_non_nax, &cache, &enc, x_strided, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = scales, .biases = biases }, y));
-            try testing.expectError(Error.InvalidShape, qs.ext.llm.quantLinear(dev_non_nax, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = null, .biases = biases }, y));
-            try testing.expectError(Error.InvalidDType, qs.ext.llm.quantLinear(dev_non_nax, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_q4 }, y));
-            try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.quantLinear(cuda_dev, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = scales, .biases = biases }, y));
-            try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+            try std.testing.expectError(Error.InvalidShape, qs.ext.llm.quantLinear(dev_non_nax, &cache, &enc, x_strided, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = scales, .biases = biases }, y));
+            try std.testing.expectError(Error.InvalidShape, qs.ext.llm.quantLinear(dev_non_nax, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = null, .biases = biases }, y));
+            try std.testing.expectError(Error.InvalidDType, qs.ext.llm.quantLinear(dev_non_nax, &cache, &enc, x, .{ .format = .bf16_nt, .weight = w_q4 }, y));
+            try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.quantLinear(cuda_dev, &cache, &enc, x, .{ .format = .q4_g64_affine, .weight = w_q4, .scales = scales, .biases = biases }, y));
+            try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
             // Larger at_least scales/biases accepted.
             CountingMock.resetCounts();
             try qs.ops.q4G64Gemm(dev_non_nax, &cache, &enc, x, w_q4, s_large, s_large, y);
             try qs.ops.q2G64Gemm(dev_non_nax, &cache, &enc, x, w_q2, s_large, s_large, y);
-            try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+            try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
         }
     }
 
@@ -1681,25 +1680,25 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
         const sc_ok = makeBufTensor(0x40000, 0, &.{@as(i32, @intCast(need_sc + 16))}, .float32);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_non_nax, &cache, &enc, x, w, y, sc_ok, false));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, x, w, y, null, false));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, x, w, y, sc_short, false));
-        try testing.expectError(Error.InvalidDType, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, x, w, y, makeBufTensor(0x40000, 0, &.{@as(i32, @intCast(need_sc))}, .bfloat16), false));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 16, 2048 }, &.{ 4096, 1 }, .bfloat16), w, y, sc_ok, false));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_non_nax, &cache, &enc, x, w, y, sc_ok, false));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, x, w, y, null, false));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, x, w, y, sc_short, false));
+        try std.testing.expectError(Error.InvalidDType, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, x, w, y, makeBufTensor(0x40000, 0, &.{@as(i32, @intCast(need_sc))}, .bfloat16), false));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 16, 2048 }, &.{ 4096, 1 }, .bfloat16), w, y, sc_ok, false));
         // matmulFusedBatched raw-stride OOB and lda < K.
         const lhs = makeBufTensor(0x10000, 0, &.{ 4, 64 }, .bfloat16);
         const rhs = makeBufTensor(0x20000, 0, &.{ 64, 8 }, .bfloat16);
         const dst = makeBufTensor(0x30000, 0, &.{ 4, 8 }, .bfloat16);
-        try testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_gemm.matmulFusedBatched(dev_non_nax, &cache, &enc, lhs, rhs, dst, 1, 4, 8, 64, 64, 8, 8, 0, 0, 0, false));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 1, 4, 8, 64, 32, 8, 8, 0, 0, 0, false));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 1024, 0, 32, false));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), 1, 4, 8, 64, 64, 8, 8, 0, 0, 0, false));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_gemm.matmulFusedBatched(dev_non_nax, &cache, &enc, lhs, rhs, dst, 1, 4, 8, 64, 64, 8, 8, 0, 0, 0, false));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 1, 4, 8, 64, 32, 8, 8, 0, 0, 0, false));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 1024, 0, 32, false));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), 1, 4, 8, 64, 64, 8, 8, 0, 0, 0, false));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Valid split-K with larger scratch dispatches 2 kernels (splitk + accum).
         CountingMock.resetCounts();
         try qs.mlx_nax_gemm.bf16GemmMlxNax(dev_nax, &cache, &enc, x, w, y, sc_ok, false);
-        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
         try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.mlx_nax_gemm.bf16_gemm_mlx_nax_contract.kernels.get(.splitk));
     }
 }
@@ -1713,7 +1712,7 @@ test "op_contract GEMM/QMM route-to-kernel table: every route binds only kernels
     const dev_nax = try makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     var cb = try qs.CommandBuffer.begin(stream, true);
@@ -1986,7 +1985,7 @@ test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validat
     const dev_nax = try makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
     var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
@@ -2005,8 +2004,8 @@ test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validat
         makeBufTensor(0x20000, 0, &.{ 128, 512 }, .bfloat16),
         makeBufTensor(0x30000, 0, &.{ 128, 128 }, .bfloat16),
     );
-    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-    try testing.expectEqualStrings("qs_bf16_gemm_nt_bm8", CountingMock.dispatchedPipelines()[0]);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try std.testing.expectEqualStrings("qs_bf16_gemm_nt_bm8", CountingMock.dispatchedPipelines()[0]);
 
     // bf16GemmNn: NAX compile fails -> route resolves to fast_tiled before validate and dispatches qs_bf16_gemm_nn_tiled.
     CountingMock.resetCounts();
@@ -2018,8 +2017,8 @@ test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validat
         makeBufTensor(0x20000, 0, &.{ 512, 128 }, .bfloat16),
         makeBufTensor(0x30000, 0, &.{ 128, 128 }, .bfloat16),
     );
-    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-    try testing.expectEqualStrings("qs_bf16_gemm_nn_tiled", CountingMock.dispatchedPipelines()[0]);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try std.testing.expectEqualStrings("qs_bf16_gemm_nn_tiled", CountingMock.dispatchedPipelines()[0]);
 
     // q4G64Gemm: NAX compile fails -> route resolves to fast_bm8 before validate and dispatches qs_q4_g64_gemm_bm8_bf16.
     CountingMock.resetCounts();
@@ -2033,8 +2032,8 @@ test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validat
         makeBufTensor(0x40000, 0, &.{ 2048, 32 }, .bfloat16),
         makeBufTensor(0x50000, 0, &.{ 32, 2048 }, .bfloat16),
     );
-    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-    try testing.expectEqualStrings("qs_q4_g64_gemm_bm8_bf16", CountingMock.dispatchedPipelines()[0]);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try std.testing.expectEqualStrings("qs_q4_g64_gemm_bm8_bf16", CountingMock.dispatchedPipelines()[0]);
 }
 
 test "op_contract checkStridedAccess: exact span boundary accepted and +1 element past end refused" {
@@ -2044,13 +2043,13 @@ test "op_contract checkStridedAccess: exact span boundary accepted and +1 elemen
     // Direct unit checks at exact span.byte_hi and one element past span.byte_hi.
     const f_zero = makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16).facts();
     try op_contract.checkStridedAccess(f_zero, 2, 1, 64, 64, 64);
-    try testing.expectError(Error.InvalidShape, op_contract.checkStridedAccess(f_zero, 2, 1, 64, 64, 65));
+    try std.testing.expectError(Error.InvalidShape, op_contract.checkStridedAccess(f_zero, 2, 1, 64, 64, 65));
     try op_contract.checkStridedAccess(f_zero, 1, 2, 64, 64, 0);
-    try testing.expectError(Error.InvalidShape, op_contract.checkStridedAccess(f_zero, 1, 2, 64, 65, 0));
+    try std.testing.expectError(Error.InvalidShape, op_contract.checkStridedAccess(f_zero, 1, 2, 64, 65, 0));
 
     const f_off = makeBufTensor(0x10000, 16, &.{128}, .bfloat16).facts();
     try op_contract.checkStridedAccess(f_off, 2, 1, 64, 64, 64);
-    try testing.expectError(Error.InvalidShape, op_contract.checkStridedAccess(f_off, 2, 1, 64, 64, 65));
+    try std.testing.expectError(Error.InvalidShape, op_contract.checkStridedAccess(f_off, 2, 1, 64, 64, 65));
 
     // End-to-end checks via bf16GemvMlx and matmulFusedBatched at exact boundary vs +1 element past end.
     const vt = CountingMock.makeVTable(.metal);
@@ -2058,7 +2057,7 @@ test "op_contract checkStridedAccess: exact span boundary accepted and +1 elemen
     const dev_nax = try makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
     var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
@@ -2071,14 +2070,14 @@ test "op_contract checkStridedAccess: exact span boundary accepted and +1 elemen
 
     CountingMock.resetCounts();
     try qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 512, 8, false);
-    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
     CountingMock.resetCounts();
-    try testing.expectError(
+    try std.testing.expectError(
         Error.InvalidShape,
         qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 65, 512, 8, false),
     );
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     const lhs = makeBufTensor(0x10000, 0, &.{ 2, 4, 64 }, .bfloat16);
     const rhs = makeBufTensor(0x20000, 0, &.{ 2, 64, 8 }, .bfloat16);
@@ -2086,14 +2085,14 @@ test "op_contract checkStridedAccess: exact span boundary accepted and +1 elemen
 
     CountingMock.resetCounts();
     try qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 512, 32, false);
-    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
     CountingMock.resetCounts();
-    try testing.expectError(
+    try std.testing.expectError(
         Error.InvalidShape,
         qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 257, 512, 32, false),
     );
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 }
 
 test "op_contract mlx_nax_qmm: q4G64Mlx and q2G64Mlx refuse non-row-contiguous layout on each operand" {
@@ -2104,7 +2103,7 @@ test "op_contract mlx_nax_qmm: q4G64Mlx and q2G64Mlx refuse non-row-contiguous l
     const dev_nax = try makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
     var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
@@ -2130,29 +2129,29 @@ test "op_contract mlx_nax_qmm: q4G64Mlx and q2G64Mlx refuse non-row-contiguous l
     // Contiguous baselines succeed.
     CountingMock.resetCounts();
     try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales, biases, y, 2, 64, 128, null, .bf16);
-    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
     CountingMock.resetCounts();
     try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales, biases, y, 2, 64, 128, null);
-    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
     // q4G64Mlx: each of the 5 operands made non-row-contiguous one at a time.
     CountingMock.resetCounts();
-    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x_nrc, w_q4, scales, biases, y, 2, 64, 128, null, .bf16));
-    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4_nrc, scales, biases, y, 2, 64, 128, null, .bf16));
-    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales_nrc, biases, y, 2, 64, 128, null, .bf16));
-    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales, biases_nrc, y, 2, 64, 128, null, .bf16));
-    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales, biases, y_nrc, 2, 64, 128, null, .bf16));
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x_nrc, w_q4, scales, biases, y, 2, 64, 128, null, .bf16));
+    try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4_nrc, scales, biases, y, 2, 64, 128, null, .bf16));
+    try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales_nrc, biases, y, 2, 64, 128, null, .bf16));
+    try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales, biases_nrc, y, 2, 64, 128, null, .bf16));
+    try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x, w_q4, scales, biases, y_nrc, 2, 64, 128, null, .bf16));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     // q2G64Mlx: each of the 5 operands made non-row-contiguous one at a time.
     CountingMock.resetCounts();
-    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x_nrc, w_q2, scales, biases, y, 2, 64, 128, null));
-    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2_nrc, scales, biases, y, 2, 64, 128, null));
-    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales_nrc, biases, y, 2, 64, 128, null));
-    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales, biases_nrc, y, 2, 64, 128, null));
-    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales, biases, y_nrc, 2, 64, 128, null));
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x_nrc, w_q2, scales, biases, y, 2, 64, 128, null));
+    try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2_nrc, scales, biases, y, 2, 64, 128, null));
+    try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales_nrc, biases, y, 2, 64, 128, null));
+    try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales, biases_nrc, y, 2, 64, 128, null));
+    try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x, w_q2, scales, biases, y_nrc, 2, 64, 128, null));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     // Optional scratch operand non-row-contiguous refused on split-K route for both Q4 and Q2.
     const x_sk = makeBufTensor(0x10000, 0, &.{ 64, 2048 }, .bfloat16);
@@ -2166,16 +2165,16 @@ test "op_contract mlx_nax_qmm: q4G64Mlx and q2G64Mlx refuse non-row-contiguous l
 
     CountingMock.resetCounts();
     try qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x_sk, w_q4_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_ok, .bf16);
-    try testing.expect(CountingMock.dispatch_calls > 0);
+    try std.testing.expect(CountingMock.dispatch_calls > 0);
 
     CountingMock.resetCounts();
     try qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x_sk, w_q2_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_ok);
-    try testing.expect(CountingMock.dispatch_calls > 0);
+    try std.testing.expect(CountingMock.dispatch_calls > 0);
 
     CountingMock.resetCounts();
-    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x_sk, w_q4_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_nrc, .bf16));
-    try testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x_sk, w_q2_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_nrc));
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q4G64Mlx(dev_nax, &cache, &enc, x_sk, w_q4_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_nrc, .bf16));
+    try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_qmm.q2G64Mlx(dev_nax, &cache, &enc, x_sk, w_q2_sk, sb_sk, b_sk, y_sk, 64, 2048, 2048, sc_nrc));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 }
 
 test "op_contract GEMM/GEMV strided access: isolated per-argument OOB checks refuse with zero dispatches" {
@@ -2187,7 +2186,7 @@ test "op_contract GEMM/GEMV strided access: isolated per-argument OOB checks ref
     const dev_nax = try makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
     var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
@@ -2202,16 +2201,16 @@ test "op_contract GEMM/GEMV strided access: isolated per-argument OOB checks ref
 
         CountingMock.resetCounts();
         try qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 512, 8, false);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         // mat OOB only (mat_batch_stride = 513 -> 1025 > 1024).
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 513, 8, false));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 513, 8, false));
         // vec OOB only (vec_batch_stride = 65 -> 129 > 128).
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 65, 512, 8, false));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 65, 512, 8, false));
         // out OOB only (out_batch_stride = 9 -> 17 > 16).
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 512, 9, false));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvMlx(dev_non_nax, &cache, &enc, mat, vec, out, 2, 64, 8, 64, 64, 512, 9, false));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // 2. bf16GemvWideBatchedMlx: isolate a, b, and out OOB one at a time.
@@ -2222,16 +2221,16 @@ test "op_contract GEMM/GEMV strided access: isolated per-argument OOB checks ref
 
         CountingMock.resetCounts();
         try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 16);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         // a OOB only (a_batch_stride = 132 -> 260 > 256; remains 4-aligned for eligibility).
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 132, 512, 16));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 132, 512, 16));
         // b OOB only (b_batch_stride = 516 -> 1028 > 1024; remains 4-aligned for eligibility).
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 516, 16));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 516, 16));
         // out OOB only (out_batch_stride = 17 -> 33 > 32).
-        try testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 17));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 17));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // 3. matmulFusedBatched: isolate a, b, and out OOB one at a time.
@@ -2242,16 +2241,16 @@ test "op_contract GEMM/GEMV strided access: isolated per-argument OOB checks ref
 
         CountingMock.resetCounts();
         try qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 512, 32, false);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         // a OOB only (a_batch_stride = 257 -> 513 > 512).
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 257, 512, 32, false));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 257, 512, 32, false));
         // b OOB only (b_batch_stride = 513 -> 1025 > 1024).
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 513, 32, false));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 513, 32, false));
         // out OOB only (d_batch_stride = 33 -> 65 > 64).
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 512, 33, false));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_gemm.matmulFusedBatched(dev_nax, &cache, &enc, lhs, rhs, dst, 2, 4, 8, 64, 64, 8, 8, 256, 512, 33, false));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 }
 
@@ -2260,7 +2259,7 @@ test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layo
     const vt = CountingMock.makeVTable(.metal);
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     var cb = try qs.CommandBuffer.begin(stream, true);
@@ -2292,8 +2291,8 @@ test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layo
     };
     inline for (shape_cases) |sc| {
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, sc[0], sc[1], pm, pl, po, sc[2], 0.125, false, 0, n_splits));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, sc[0], sc[1], pm, pl, po, sc[2], 0.125, false, 0, n_splits));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // Wrong dtype on each of the 7 arguments -> InvalidDType, 0 dispatches.
@@ -2308,8 +2307,8 @@ test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layo
     };
     inline for (dtype_cases) |dc| {
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidDType, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, dc[0], dc[1], dc[2], dc[3], dc[4], dc[5], dc[6], 0.125, false, 0, n_splits));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidDType, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, dc[0], dc[1], dc[2], dc[3], dc[4], dc[5], dc[6], 0.125, false, 0, n_splits));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // Strided refusals on row_contiguous args (q, partial_m, partial_l, partial_o, out) and non-inner-unit k/v -> InvalidShape, 0 dispatches.
@@ -2331,8 +2330,8 @@ test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layo
     };
     inline for (layout_cases) |lc| {
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, lc[0], lc[1], lc[2], lc[3], lc[4], lc[5], lc[6], 0.125, false, 0, n_splits));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, lc[0], lc[1], lc[2], lc[3], lc[4], lc[5], lc[6], 0.125, false, 0, n_splits));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // D == 256 stride alignment refusal, D > 256 refusal, HKV does not divide HQ, and forbidden aliases -> InvalidShape, 0 dispatches.
@@ -2345,7 +2344,7 @@ test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layo
         const po256 = makeBufTensor(0x60000, 0, &.{ 2, 1, 4, 256 }, .float32);
         const o256 = makeBufTensor(0x70000, 0, &.{ 1, 2, 1, 256 }, .bfloat16);
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q256, k256_unaligned, v256, pm256, pl256, po256, o256, 0.0625, false, 0, n_splits));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q256, k256_unaligned, v256, pm256, pl256, po256, o256, 0.0625, false, 0, n_splits));
 
         // D == 257 (> 256)
         const q257 = makeBufTensor(0x10000, 0, &.{ 1, 2, 1, 257 }, .bfloat16);
@@ -2353,19 +2352,19 @@ test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layo
         const v257 = makeBufTensor(0x30000, 0, &.{ 1, 1, 4, 257 }, .bfloat16);
         const po257 = makeBufTensor(0x60000, 0, &.{ 2, 1, 4, 257 }, .float32);
         const o257 = makeBufTensor(0x70000, 0, &.{ 1, 2, 1, 257 }, .bfloat16);
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q257, k257, v257, pm256, pl256, po257, o257, 0.0625, false, 0, n_splits));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q257, k257, v257, pm256, pl256, po257, o257, 0.0625, false, 0, n_splits));
 
         // HKV=3 does not divide HQ=4
         const k_bad_hkv = makeBufTensor(0x20000, 0, &.{ 1, 3, 64, 64 }, .bfloat16);
         const v_bad_hkv = makeBufTensor(0x30000, 0, &.{ 1, 3, 64, 64 }, .bfloat16);
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k_bad_hkv, v_bad_hkv, pm, pl, po, out, 0.125, false, 0, n_splits));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k_bad_hkv, v_bad_hkv, pm, pl, po, out, 0.125, false, 0, n_splits));
 
         // Forbidden overlaps: out == q, partial_m == partial_l, partial_o overlaps out
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl, po, q, 0.125, false, 0, n_splits));
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pm, po, out, 0.125, false, 0, n_splits));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl, po, q, 0.125, false, 0, n_splits));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pm, po, out, 0.125, false, 0, n_splits));
         const po_on_out = makeBufTensor(0x70000, 0, &.{ 4, 2, 4, 64 }, .float32);
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl, po_on_out, out, 0.125, false, 0, n_splits));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl, po_on_out, out, 0.125, false, 0, n_splits));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // at_least extent checks (1 element short refused; exact and larger accepted).
@@ -2374,10 +2373,10 @@ test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layo
         const pl_short = makeBufTensor(0x50000, 0, &.{31}, .float32);
         const po_short = makeBufTensor(0x60000, 0, &.{ 4 * 2 * 4 * 64 - 1 }, .float32);
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm_short, pl, po, out, 0.125, false, 0, n_splits));
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl_short, po, out, 0.125, false, 0, n_splits));
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl, po_short, out, 0.125, false, 0, n_splits));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm_short, pl, po, out, 0.125, false, 0, n_splits));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl_short, po, out, 0.125, false, 0, n_splits));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl, po_short, out, 0.125, false, 0, n_splits));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         const pm_big = makeBufTensor(0x40000, 0, &.{64}, .float32);
         const pl_big = makeBufTensor(0x50000, 0, &.{64}, .float32);
@@ -2386,7 +2385,7 @@ test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layo
         const v_inner_unit = makeStridedTensor(0x30000, 0, &.{ 1, 2, 64, 64 }, &.{ 16384, 8192, 64, 1 }, .bfloat16);
         CountingMock.resetCounts();
         try qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k_inner_unit, v_inner_unit, pm_big, pl_big, po_big, out, 0.125, false, 0, n_splits);
-        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
         try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.ops.dense_sdpa_splitk_bf16_contract.kernels.get(.metal));
     }
 
@@ -2394,8 +2393,8 @@ test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layo
     {
         CountingMock.resetCounts();
         try qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl, po, out, 0.125, false, 0, 1);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try testing.expectEqualStrings("qs_dense_sdpa_mlx_bf16", CountingMock.dispatchedPipelines()[0]);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqualStrings("qs_dense_sdpa_mlx_bf16", CountingMock.dispatchedPipelines()[0]);
     }
 
     // Unsupported backends refused with 0 compiles and 0 dispatches.
@@ -2403,9 +2402,9 @@ test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layo
         CountingMock.resetCounts();
         const bvt = CountingMock.makeVTable(bk);
         const bdev: qs.Device = .{ .vt = &bvt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
-        try testing.expectError(Error.UnsupportedOperation, qs.ops.denseSdpaSplitKBf16(bdev, &cache, &enc, q, k, v, pm, pl, po, out, 0.125, false, 0, n_splits));
-        try testing.expectEqual(@as(usize, 0), CountingMock.compile_calls);
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.denseSdpaSplitKBf16(bdev, &cache, &enc, q, k, v, pm, pl, po, out, 0.125, false, 0, n_splits));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.compile_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 }
 
@@ -2415,7 +2414,7 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
     const dev_non_nax: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const dev_nax: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal, .matrix_accel = .apple_nax }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     var cb = try qs.CommandBuffer.begin(stream, true);
@@ -2431,10 +2430,10 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         const out = makeBufTensor(0x40000, 0, &.{ 1, 4, 2, 64 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaBf16(dev_non_nax, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 1, 4, 2, 64 }, &.{ 1024, 256, 128, 1 }, .bfloat16), k, v, out, 0.125, false, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaBf16(dev_non_nax, &cache, &enc, q, k, v, q, 0.125, false, 0));
-        try testing.expectError(Error.InvalidDType, qs.ops.denseSdpaBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 1, 4, 2, 64 }, .float32), 0.125, false, 0));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaBf16(dev_non_nax, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 1, 4, 2, 64 }, &.{ 1024, 256, 128, 1 }, .bfloat16), k, v, out, 0.125, false, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaBf16(dev_non_nax, &cache, &enc, q, k, v, q, 0.125, false, 0));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.denseSdpaBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 1, 4, 2, 64 }, .float32), 0.125, false, 0));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.ops.denseSdpaBf16(dev_non_nax, &cache, &enc, q, k, v, out, 0.125, false, 0);
@@ -2453,25 +2452,25 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         const out = makeBufTensor(0x70000, 0, &.{ 1, 4, 2, 64 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, pm, pl, out, 0.125, false, 0, 0));
-        try testing.expectError(Error.InvalidDType, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 4, 2, 4, 64 }, .float32), pm, pl, out, 0.125, false, 0, blocks));
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 4 * 2 * 4 * 64 - 1 }, .bfloat16), pm, pl, out, 0.125, false, 0, blocks));
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, makeBufTensor(0x50000, 0, &.{31}, .float32), pl, out, 0.125, false, 0, blocks));
-        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, pm, pm, out, 0.125, false, 0, blocks));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, pm, pl, out, 0.125, false, 0, 0));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 4, 2, 4, 64 }, .float32), pm, pl, out, 0.125, false, 0, blocks));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 4 * 2 * 4 * 64 - 1 }, .bfloat16), pm, pl, out, 0.125, false, 0, blocks));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, makeBufTensor(0x50000, 0, &.{31}, .float32), pl, out, 0.125, false, 0, blocks));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, pm, pm, out, 0.125, false, 0, blocks));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // SQ == 0 early return must not divide by zero or dispatch.
         const q_z = makeBufTensor(0x10000, 0, &.{ 1, 4, 0, 64 }, .bfloat16);
         const o_z = makeBufTensor(0x70000, 0, &.{ 1, 4, 0, 64 }, .bfloat16);
         CountingMock.resetCounts();
         try qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q_z, k, v, po, pm, pl, o_z, 0.125, false, 0, blocks);
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Valid larger partials (at_least) dispatch both stages.
         const po_big = makeBufTensor(0x40000, 0, &.{ 4 * 2 * 4 * 64 + 32 }, .bfloat16);
         CountingMock.resetCounts();
         try qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po_big, pm, pl, out, 0.125, false, 0, blocks);
-        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
         try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.ops.dense_sdpa_mlx_2pass_bf16_contract.kernels.get(.metal));
     }
 
@@ -2487,7 +2486,7 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         };
         CountingMock.resetCounts();
         try qs.ops.flashSdpaPrefillBf16(target_dev, &cache, &enc, q, k, v, out, 0.125, true, 16);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
         try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.ops.flash_sdpa_prefill_bf16_contract.kernels.get(route));
     }
 
@@ -2498,9 +2497,9 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         const v = makeBufTensor(0x30000, 0, &.{ 1, 2, 32, 64 }, .bfloat16);
         const out = makeBufTensor(0x40000, 0, &.{ 1, 4, 16, 64 }, .bfloat16);
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.flashSdpaPrefillBf16(dev_nax, &cache, &enc, q, k, v, out, 0.125, true, std.math.maxInt(u32)));
-        try testing.expectError(Error.InvalidShape, qs.ops.flashSdpaPrefillBf16(dev_nax, &cache, &enc, q, k, v, q, 0.125, true, 16));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.flashSdpaPrefillBf16(dev_nax, &cache, &enc, q, k, v, out, 0.125, true, std.math.maxInt(u32)));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.flashSdpaPrefillBf16(dev_nax, &cache, &enc, q, k, v, q, 0.125, true, 16));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // 4. sdpa: every route in SdpaRoute binds only kernels in sdpa_contract.kernels.get(route).
@@ -2519,7 +2518,7 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         const out = makeBufTensor(0x40000, 0, &.{ 1, 4, sq, 64 }, .bfloat16);
         CountingMock.resetCounts();
         try qs.ops.sdpa(target_dev, &cache, &enc, q, k, v, out, 0.125, true, 16);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
         try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.ops.sdpa_contract.kernels.get(route));
     }
 
@@ -2531,19 +2530,19 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         const o_iu = makeStridedTensor(0x40000, 0, &.{ 1, 8, 16, 64 }, &.{ 16384, 2048, 128, 1 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_non_nax, &cache, &enc, q_iu, k_iu, v_iu, o_iu, 0.125, true));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k_iu, v_iu, q_iu, 0.125, true));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 1, 8, 16, 64 }, &.{ 32768, 4096, 256, 2 }, .bfloat16), k_iu, v_iu, o_iu, 0.125, true));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_non_nax, &cache, &enc, q_iu, k_iu, v_iu, o_iu, 0.125, true));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k_iu, v_iu, q_iu, 0.125, true));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 1, 8, 16, 64 }, &.{ 32768, 4096, 256, 2 }, .bfloat16), k_iu, v_iu, o_iu, 0.125, true));
         const q96 = makeBufTensor(0x10000, 0, &.{ 1, 8, 16, 96 }, .bfloat16);
         const k96 = makeBufTensor(0x20000, 0, &.{ 1, 2, 32, 96 }, .bfloat16);
         const v96 = makeBufTensor(0x30000, 0, &.{ 1, 2, 32, 96 }, .bfloat16);
         const o96 = makeBufTensor(0x40000, 0, &.{ 1, 8, 16, 96 }, .bfloat16);
-        try testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q96, k96, v96, o96, 0.125, true));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q96, k96, v96, o96, 0.125, true));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k_iu, v_iu, o_iu, 0.125, true);
-        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
         try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.mlx_nax_sdpa.full_sdpa_nax_right_aligned_contract.kernels.get(.metal_nax));
     }
 
@@ -2561,14 +2560,14 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         const o_iu = makeStridedTensor(0x70000, 0, &.{ 1, 16, 4, 64 }, &.{ 8192, 512, 128, 1 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_non_nax, &cache, &enc, q_iu, k, v, partials, sums, maxs, o_iu, 0.125, true));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, makeBufTensor(0x40000, 0, &.{p_elems - 1}, .float32), sums, maxs, o_iu, 0.125, true));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, partials, makeBufTensor(0x50000, 0, &.{sm_elems - 1}, .float32), maxs, o_iu, 0.125, true));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, partials, sums, makeBufTensor(0x60000, 0, &.{sm_elems - 1}, .float32), o_iu, 0.125, true));
-        try testing.expectError(Error.InvalidDType, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, makeBufTensor(0x40000, 0, &.{p_elems}, .bfloat16), sums, maxs, o_iu, 0.125, true));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, makeStridedTensor(0x40000, 0, &.{p_elems}, &.{2}, .float32), sums, maxs, o_iu, 0.125, true));
-        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, partials, sums, sums, o_iu, 0.125, true));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_non_nax, &cache, &enc, q_iu, k, v, partials, sums, maxs, o_iu, 0.125, true));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, makeBufTensor(0x40000, 0, &.{p_elems - 1}, .float32), sums, maxs, o_iu, 0.125, true));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, partials, makeBufTensor(0x50000, 0, &.{sm_elems - 1}, .float32), maxs, o_iu, 0.125, true));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, partials, sums, makeBufTensor(0x60000, 0, &.{sm_elems - 1}, .float32), o_iu, 0.125, true));
+        try std.testing.expectError(Error.InvalidDType, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, makeBufTensor(0x40000, 0, &.{p_elems}, .bfloat16), sums, maxs, o_iu, 0.125, true));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, makeStridedTensor(0x40000, 0, &.{p_elems}, &.{2}, .float32), sums, maxs, o_iu, 0.125, true));
+        try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, partials, sums, sums, o_iu, 0.125, true));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         for ([_]i32{ 64, 128, 256 }) |d| {
             const qd = makeBufTensor(0x10000, 0, &.{ 1, 16, 4, d }, .bfloat16);
@@ -2580,7 +2579,7 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
             const od = makeBufTensor(0x70000, 0, &.{ 1, 16, 4, d }, .bfloat16);
             CountingMock.resetCounts();
             try qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, qd, kd, vd, pd, sd, md, od, 0.125, true);
-            try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+            try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
             try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.mlx_nax_sdpa.split_sdpa_nax_contract.kernels.get(.metal_nax));
         }
     }
@@ -2595,7 +2594,7 @@ test "op_contract: ops rmsNorm and embedTakeTile refuse strided views and aliase
     const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
     const cuda_vt = CountingMock.makeVTable(.cuda);
     const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     var cb = try qs.CommandBuffer.begin(metal_stream, true);
@@ -2616,19 +2615,19 @@ test "op_contract: ops rmsNorm and embedTakeTile refuse strided views and aliase
         for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
             qs.types.setMathOrder(ord);
             CountingMock.resetCounts();
-            try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(metal_dev, &cache, &enc, x_str, w_ok, o_ok, 1e-5));
-            try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(metal_dev, &cache, &enc, x_ok, w_str, o_ok, 1e-5));
-            try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(metal_dev, &cache, &enc, x_ok, w_ok, o_str, 1e-5));
-            try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+            try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(metal_dev, &cache, &enc, x_str, w_ok, o_ok, 1e-5));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(metal_dev, &cache, &enc, x_ok, w_str, o_ok, 1e-5));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(metal_dev, &cache, &enc, x_ok, w_ok, o_str, 1e-5));
+            try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
         }
 
         // CUDA route: strided inputs must return InvalidShape (not UnsupportedOperation) with 0 dispatches.
         qs.types.setMathOrder(.fast_lossless);
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x_str, w_ok, o_ok, 1e-5));
-        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x_ok, w_str, o_ok, 1e-5));
-        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x_ok, w_ok, o_str, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x_str, w_ok, o_ok, 1e-5));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x_ok, w_str, o_ok, 1e-5));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x_ok, w_ok, o_str, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     // 2. ops.embedTakeTile: strided table/ids/out and aliasing refused with InvalidShape and 0 dispatches
@@ -2651,11 +2650,11 @@ test "op_contract: ops rmsNorm and embedTakeTile refuse strided views and aliase
         const out_alias = makeBufTensor(0x40000, 0, &.{ 2, out_w }, ec.dt);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_str, ids_ok, out_ok, ec.tc));
-        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_ok, ids_str, out_ok, ec.tc));
-        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_ok, ids_ok, out_str, ec.tc));
-        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_ok, ids_ok, out_alias, ec.tc));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_str, ids_ok, out_ok, ec.tc));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_ok, ids_str, out_ok, ec.tc));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_ok, ids_ok, out_str, ec.tc));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_ok, ids_ok, out_alias, ec.tc));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 }
 
@@ -2665,7 +2664,7 @@ test "op_contract: ops tileBf16 refuses strided layouts, short extents, bad dtyp
     const metal_vt = CountingMock.makeVTable(.metal);
     const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     var cb = try qs.CommandBuffer.begin(metal_stream, true);
@@ -2681,13 +2680,13 @@ test "op_contract: ops tileBf16 refuses strided layouts, short extents, bad dtyp
     const s_f32 = makeBufTensor(0x70000, 0, &.{ 2, 4 }, .float32);
 
     CountingMock.resetCounts();
-    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_str, d_ok, 2, 4, 3));
-    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_ok, d_str, 2, 4, 3));
-    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, makeBufTensor(0x70000, 0, &.{7}, .bfloat16), d_ok, 2, 4, 3));
-    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_ok, makeBufTensor(0x80000, 0, &.{23}, .bfloat16), 2, 4, 3));
-    try testing.expectError(Error.InvalidDType, qs.ops.tileBf16(metal_dev, &cache, &enc, s_f32, d_ok, 2, 4, 3));
-    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_ok, d_alias, 2, 4, 3));
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_str, d_ok, 2, 4, 3));
+    try std.testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_ok, d_str, 2, 4, 3));
+    try std.testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, makeBufTensor(0x70000, 0, &.{7}, .bfloat16), d_ok, 2, 4, 3));
+    try std.testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_ok, makeBufTensor(0x80000, 0, &.{23}, .bfloat16), 2, 4, 3));
+    try std.testing.expectError(Error.InvalidDType, qs.ops.tileBf16(metal_dev, &cache, &enc, s_f32, d_ok, 2, 4, 3));
+    try std.testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_ok, d_alias, 2, 4, 3));
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 }
 
 test "op_contract: ops elemwiseBroadcast refuses strided output, shape mismatch, bad dtypes, and forbidden aliases with zero dispatches" {
@@ -2696,7 +2695,7 @@ test "op_contract: ops elemwiseBroadcast refuses strided output, shape mismatch,
     const metal_vt = CountingMock.makeVTable(.metal);
     const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     var cb = try qs.CommandBuffer.begin(metal_stream, true);
@@ -2715,16 +2714,16 @@ test "op_contract: ops elemwiseBroadcast refuses strided output, shape mismatch,
         const a_bad = makeBufTensor(0x90000, 0, &.{ 2, 3 }, dt);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a, b, out_str, .add));
-        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a_bad, b, out, .add));
-        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a, b, b, .sub));
-        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a, b, out_partial_a, .sub));
-        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a_bcast, b, out_alias_a_bcast, .add));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a, b, out_str, .add));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a_bad, b, out, .add));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a, b, b, .sub));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a, b, out_partial_a, .sub));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a_bcast, b, out_alias_a_bcast, .add));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
     CountingMock.resetCounts();
-    try testing.expectError(
+    try std.testing.expectError(
         Error.InvalidDType,
         qs.ops.elemwiseBroadcast(
             metal_dev,
@@ -2736,11 +2735,11 @@ test "op_contract: ops elemwiseBroadcast refuses strided output, shape mismatch,
             .add,
         ),
     );
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 }
 
 fn expectDispatchedInRoute(comptime Contract: type, contract: *const Contract, route: Contract.RouteType, dispatched: []const []const u8) !void {
-    try testing.expect(dispatched.len > 0);
+    try std.testing.expect(dispatched.len > 0);
     const allowed = contract.kernels.get(route);
     for (dispatched) |name| {
         var found = false;
@@ -2765,7 +2764,7 @@ test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least exte
     const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const hip_vt = CountingMock.makeVTable(.hip);
     const hip_dev: qs.Device = .{ .vt = &hip_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     var cb = try qs.CommandBuffer.begin(stream, true);
@@ -2782,32 +2781,32 @@ test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least exte
 
         CountingMock.resetCounts();
         // Short weight (7 < 8) and short out (15 < 16) refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{7}, .bfloat16), out, 1e-5));
-        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x30000, 0, &.{15}, .bfloat16), 1e-5));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{7}, .bfloat16), out, 1e-5));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x30000, 0, &.{15}, .bfloat16), 1e-5));
         // Partial overlap out/x and out overlapping weight refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x10000, 2, &.{ 2, 8 }, .bfloat16), 1e-5));
-        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16), 1e-5));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x10000, 2, &.{ 2, 8 }, .bfloat16), 1e-5));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16), 1e-5));
         // Wrong dtype, rank 0, H == 0 refused.
-        try testing.expectError(Error.InvalidDType, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float16), null, makeBufTensor(0x30000, 0, &.{ 2, 8 }, .float16), 1e-5));
-        try testing.expectError(Error.InvalidDType, qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{8}, .float32), out, 1e-5));
-        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{}, .bfloat16), null, out, 1e-5));
-        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 0 }, .bfloat16), null, out, 1e-5));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float16), null, makeBufTensor(0x30000, 0, &.{ 2, 8 }, .float16), 1e-5));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{8}, .float32), out, 1e-5));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{}, .bfloat16), null, out, 1e-5));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 0 }, .bfloat16), null, out, 1e-5));
         // CUDA misaligned byte_offset -> InvalidShape; CUDA inline -> UnsupportedOperation; CUDA mlx order -> UnsupportedOperation; HIP -> UnsupportedOperation.
-        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, makeBufTensor(0x10000, 1, &.{ 2, 8 }, .bfloat16), w, out, 1e-5));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, makeBufTensor(0x10000, 1, &.{ 2, 8 }, .bfloat16), w, out, 1e-5));
         var inline_w_data = [_]u16{ 1, 2, 3, 4, 5, 6, 7, 8 };
         const w_inline = try Tensor.initInline(&inline_w_data, &.{8}, .bfloat16);
-        try testing.expectError(Error.UnsupportedOperation, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x, w_inline, out, 1e-5));
-        try testing.expectError(Error.UnsupportedOperation, qs.ops.rmsNorm(hip_dev, &cache, &enc, x, w, out, 1e-5));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x, w_inline, out, 1e-5));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.rmsNorm(hip_dev, &cache, &enc, x, w, out, 1e-5));
         qs.types.setMathOrder(.mlx);
-        try testing.expectError(Error.UnsupportedOperation, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x, w, out, 1e-5));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x, w, out, 1e-5));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Larger weight (12 >= 8), larger out (24 >= 16), and exact in-place out == x accepted.
         qs.types.setMathOrder(.fast_lossless);
         CountingMock.resetCounts();
         try qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{12}, .bfloat16), makeBufTensor(0x30000, 0, &.{24}, .bfloat16), 1e-5);
         try qs.ops.rmsNorm(dev, &cache, &enc, x, w, x, 1e-5);
-        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
     }
 
     // 2. embedTakeTile / takeAxisVec16Bf16: at_least out extent, alias, bad dtypes, tile_copies == 0, H%16!=0.
@@ -2817,20 +2816,20 @@ test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least exte
         const out = makeBufTensor(0x30000, 0, &.{ 2, 16 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(dev, &cache, &enc, tbl, ids, makeBufTensor(0x30000, 0, &.{31}, .bfloat16), 1));
-        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(dev, &cache, &enc, tbl, ids, out, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(dev, &cache, &enc, tbl, ids, makeBufTensor(0x10000, 0, &.{ 2, 16 }, .bfloat16), 1));
-        try testing.expectError(Error.InvalidDType, qs.ops.embedTakeTile(dev, &cache, &enc, tbl, makeBufTensor(0x20000, 0, &.{2}, .uint32), out, 1));
-        try testing.expectError(Error.InvalidShape, qs.ops.takeAxisVec16Bf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 12 }, .bfloat16), ids, out));
-        try testing.expectError(Error.InvalidShape, qs.ops.takeAxisVec16Bf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 4, 16 }, &.{ 32, 1 }, .bfloat16), ids, out));
-        try testing.expectError(Error.UnsupportedOperation, qs.ops.takeAxisVec16Bf16(cuda_dev, &cache, &enc, tbl, ids, out));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(dev, &cache, &enc, tbl, ids, makeBufTensor(0x30000, 0, &.{31}, .bfloat16), 1));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(dev, &cache, &enc, tbl, ids, out, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(dev, &cache, &enc, tbl, ids, makeBufTensor(0x10000, 0, &.{ 2, 16 }, .bfloat16), 1));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.embedTakeTile(dev, &cache, &enc, tbl, makeBufTensor(0x20000, 0, &.{2}, .uint32), out, 1));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.takeAxisVec16Bf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 12 }, .bfloat16), ids, out));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.takeAxisVec16Bf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 4, 16 }, &.{ 32, 1 }, .bfloat16), ids, out));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.takeAxisVec16Bf16(cuda_dev, &cache, &enc, tbl, ids, out));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Larger out accepted.
         CountingMock.resetCounts();
         try qs.ops.embedTakeTile(dev, &cache, &enc, tbl, ids, makeBufTensor(0x30000, 0, &.{40}, .bfloat16), 1);
         try qs.ops.takeAxisVec16Bf16(dev, &cache, &enc, tbl, makeBufTensor(0x20000, 0, &.{2}, .uint32), makeBufTensor(0x30000, 0, &.{40}, .bfloat16));
-        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
     }
 
     // 3. stridedSliceCopyBf16 & tileBf16: strided refused, alias refused, at_least short refused / larger accepted.
@@ -2838,21 +2837,21 @@ test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least exte
         const s = makeBufTensor(0x10000, 0, &.{ 2, 4, 8 }, .bfloat16);
         const d = makeBufTensor(0x20000, 0, &.{ 4, 8 }, .bfloat16);
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 4, 8 }, &.{ 64, 8, 1 }, .bfloat16), d, 2, 4, 1, 2, 8));
-        try testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, s, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), 2, 4, 1, 2, 8));
-        try testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{63}, .bfloat16), d, 2, 4, 1, 2, 8));
-        try testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, s, makeBufTensor(0x20000, 0, &.{31}, .bfloat16), 2, 4, 1, 2, 8));
-        try testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, s, d, 2, 4, 3, 2, 8));
-        try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 4 }, &.{ 8, 1 }, .bfloat16), d, 2, 4, 3));
-        try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{7}, .bfloat16), d, 2, 4, 3));
-        try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{8}, .bfloat16), makeBufTensor(0x20000, 0, &.{23}, .bfloat16), 2, 4, 3));
-        try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{8}, .bfloat16), makeBufTensor(0x10000, 0, &.{24}, .bfloat16), 2, 4, 3));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 4, 8 }, &.{ 64, 8, 1 }, .bfloat16), d, 2, 4, 1, 2, 8));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, s, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), 2, 4, 1, 2, 8));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{63}, .bfloat16), d, 2, 4, 1, 2, 8));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, s, makeBufTensor(0x20000, 0, &.{31}, .bfloat16), 2, 4, 1, 2, 8));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, s, d, 2, 4, 3, 2, 8));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.tileBf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 4 }, &.{ 8, 1 }, .bfloat16), d, 2, 4, 3));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.tileBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{7}, .bfloat16), d, 2, 4, 3));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.tileBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{8}, .bfloat16), makeBufTensor(0x20000, 0, &.{23}, .bfloat16), 2, 4, 3));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.tileBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{8}, .bfloat16), makeBufTensor(0x10000, 0, &.{24}, .bfloat16), 2, 4, 3));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{70}, .bfloat16), makeBufTensor(0x20000, 0, &.{40}, .bfloat16), 2, 4, 1, 2, 8);
         try qs.ops.tileBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{12}, .bfloat16), makeBufTensor(0x20000, 0, &.{30}, .bfloat16), 2, 4, 3);
-        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
     }
 
     // 4. concatAxis2 & concatAxis: aliasing (incl. 3rd input overlapping out), strided, at_least extents.
@@ -2864,21 +2863,21 @@ test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least exte
         const out3 = makeBufTensor(0x50000, 0, &.{ 2, 10, 8 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try testing.expectError(Error.InvalidShape, qs.ops.concatAxis2(dev, &cache, &enc, a, b, makeBufTensor(0x20000, 0, &.{ 2, 8, 8 }, .bfloat16), 2, 3, 5, 8));
-        try testing.expectError(Error.InvalidShape, qs.ops.concatAxis2(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{47}, .bfloat16), b, out2, 2, 3, 5, 8));
-        try testing.expectError(Error.InvalidShape, qs.ops.concatAxis2(dev, &cache, &enc, a, b, makeBufTensor(0x40000, 0, &.{127}, .bfloat16), 2, 3, 5, 8));
-        try testing.expectError(Error.InvalidDType, qs.ops.concatAxis2(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 3, 8 }, .int64), makeBufTensor(0x20000, 0, &.{ 2, 5, 8 }, .int64), makeBufTensor(0x40000, 0, &.{ 2, 8, 8 }, .int64), 2, 3, 5, 8));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.concatAxis2(dev, &cache, &enc, a, b, makeBufTensor(0x20000, 0, &.{ 2, 8, 8 }, .bfloat16), 2, 3, 5, 8));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.concatAxis2(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{47}, .bfloat16), b, out2, 2, 3, 5, 8));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.concatAxis2(dev, &cache, &enc, a, b, makeBufTensor(0x40000, 0, &.{127}, .bfloat16), 2, 3, 5, 8));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.concatAxis2(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 3, 8 }, .int64), makeBufTensor(0x20000, 0, &.{ 2, 5, 8 }, .int64), makeBufTensor(0x40000, 0, &.{ 2, 8, 8 }, .int64), 2, 3, 5, 8));
         // 3rd input overlapping out must be refused before ANY dispatch!
         const c_alias_out = makeBufTensor(0x50000, 16, &.{ 2, 2, 8 }, .bfloat16);
-        try testing.expectError(Error.InvalidShape, qs.ops.concatAxis(dev, &cache, &enc, &.{ a, b, c_alias_out }, out3, 1));
-        try testing.expectError(Error.InvalidShape, qs.ops.concatAxis(dev, &cache, &enc, &.{}, out3, 1));
-        try testing.expectError(Error.InvalidShape, qs.ops.concatAxis(dev, &cache, &enc, &.{ a, makeStridedTensor(0x20000, 0, &.{ 2, 5, 8 }, &.{ 80, 8, 1 }, .bfloat16), c }, out3, 1));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.concatAxis(dev, &cache, &enc, &.{ a, b, c_alias_out }, out3, 1));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.concatAxis(dev, &cache, &enc, &.{}, out3, 1));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.concatAxis(dev, &cache, &enc, &.{ a, makeStridedTensor(0x20000, 0, &.{ 2, 5, 8 }, &.{ 80, 8, 1 }, .bfloat16), c }, out3, 1));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.ops.concatAxis2(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{50}, .bfloat16), makeBufTensor(0x20000, 0, &.{90}, .bfloat16), makeBufTensor(0x40000, 0, &.{140}, .bfloat16), 2, 3, 5, 8);
         try qs.ops.concatAxis(dev, &cache, &enc, &.{ a, b, c }, out3, 1);
-        try testing.expectEqual(@as(usize, 4), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 4), CountingMock.dispatch_calls);
     }
 
     // 5. elemwiseBf16, elemwiseBroadcast, cast, sigmoid, fill*, copyStrided.
@@ -2890,33 +2889,33 @@ test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least exte
 
         CountingMock.resetCounts();
         // Partial overlap on elemwiseBf16 refused; out == b refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBf16(dev, &cache, &enc, a, b, makeBufTensor(0x10000, 2, &.{ 2, 8 }, .bfloat16), .add));
-        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBf16(dev, &cache, &enc, a, b, b, .add));
-        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), b, out, .add));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.elemwiseBf16(dev, &cache, &enc, a, b, makeBufTensor(0x10000, 2, &.{ 2, 8 }, .bfloat16), .add));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.elemwiseBf16(dev, &cache, &enc, a, b, b, .add));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.elemwiseBf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), b, out, .add));
         // elemwiseBroadcast: strided out refused; incompatible broadcast shape refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(dev, &cache, &enc, a, b, makeStridedTensor(0x30000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), .add));
-        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 3 }, .bfloat16), b, out, .add));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(dev, &cache, &enc, a, b, makeStridedTensor(0x30000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), .add));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 3 }, .bfloat16), b, out, .add));
         // cast: bf16 -> f32 aliasing src refused; unsupported dtype pair refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.cast(dev, &cache, &enc, a, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float32)));
-        try testing.expectError(Error.InvalidDType, qs.ops.cast(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float16), out_f32));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.cast(dev, &cache, &enc, a, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float32)));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.cast(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float16), out_f32));
         // sigmoid: partial overlap refused; strided refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.sigmoid(dev, &cache, &enc, a, makeBufTensor(0x10000, 2, &.{ 2, 8 }, .bfloat16)));
-        try testing.expectError(Error.InvalidShape, qs.ops.sigmoid(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), out));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.sigmoid(dev, &cache, &enc, a, makeBufTensor(0x10000, 2, &.{ 2, 8 }, .bfloat16)));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.sigmoid(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), out));
         // fillAny: NaN / negative for uint32 refused; strided fill refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.fillAny(dev, &cache, &enc, makeBufTensor(0x30000, 0, &.{8}, .uint32), -1.0));
-        try testing.expectError(Error.InvalidShape, qs.ops.fillAny(dev, &cache, &enc, makeBufTensor(0x30000, 0, &.{8}, .int32), std.math.nan(f32)));
-        try testing.expectError(Error.InvalidShape, qs.ops.fillBf16(dev, &cache, &enc, makeStridedTensor(0x30000, 0, &.{8}, &.{2}, .bfloat16), 1.0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.fillAny(dev, &cache, &enc, makeBufTensor(0x30000, 0, &.{8}, .uint32), -1.0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.fillAny(dev, &cache, &enc, makeBufTensor(0x30000, 0, &.{8}, .int32), std.math.nan(f32)));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.fillBf16(dev, &cache, &enc, makeStridedTensor(0x30000, 0, &.{8}, &.{2}, .bfloat16), 1.0));
         // copyStrided: in-place transpose (dst == src buffer) refused; strided dst refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.copyStrided(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 8, 8 }, &.{ 1, 8 }, .bfloat16), makeBufTensor(0x10000, 0, &.{ 8, 8 }, .bfloat16)));
-        try testing.expectError(Error.InvalidShape, qs.ops.copyStrided(dev, &cache, &enc, a, makeStridedTensor(0x30000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16)));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.copyStrided(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 8, 8 }, &.{ 1, 8 }, .bfloat16), makeBufTensor(0x10000, 0, &.{ 8, 8 }, .bfloat16)));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.copyStrided(dev, &cache, &enc, a, makeStridedTensor(0x30000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16)));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Exact in-place out == a on elemwiseBf16, elemwiseBroadcast, and dst == src on sigmoid accepted.
         CountingMock.resetCounts();
         try qs.ops.elemwiseBf16(dev, &cache, &enc, a, b, a, .add);
         try qs.ops.elemwiseBroadcast(dev, &cache, &enc, a, b, a, .sub);
         try qs.ops.sigmoid(dev, &cache, &enc, a, a);
-        try testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
     }
 
     // 6. rope, ropeDynamic, reduceAxis, softmaxAxisPrecise, sliceUpdate, kvAppendBf16, kvAppendPairBf16.
@@ -2927,37 +2926,37 @@ test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least exte
 
         CountingMock.resetCounts();
         // rope: inner stride 2 refused, strided out refused, partial overlap refused, odd dims refused, bad base refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 4, 3, 8 }, &.{ 192, 48, 16, 2 }, .bfloat16), rout, 8, false, 10000.0, 1.0, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, rx, makeStridedTensor(0x20000, 0, &.{ 2, 4, 3, 8 }, &.{ 192, 48, 16, 1 }, .bfloat16), 8, false, 10000.0, 1.0, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, rx, makeBufTensor(0x10000, 2, &.{ 2, 4, 3, 8 }, .bfloat16), 8, false, 10000.0, 1.0, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, rx, rout, 7, false, 10000.0, 1.0, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, rx, rout, 8, false, 0.0, 1.0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 4, 3, 8 }, &.{ 192, 48, 16, 2 }, .bfloat16), rout, 8, false, 10000.0, 1.0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, rx, makeStridedTensor(0x20000, 0, &.{ 2, 4, 3, 8 }, &.{ 192, 48, 16, 1 }, .bfloat16), 8, false, 10000.0, 1.0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, rx, makeBufTensor(0x10000, 2, &.{ 2, 4, 3, 8 }, .bfloat16), 8, false, 10000.0, 1.0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, rx, rout, 7, false, 10000.0, 1.0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, rx, rout, 8, false, 0.0, 1.0, 0));
         // ropeDynamic: strided offsets refused, bad offsets length refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.ropeDynamic(dev, &cache, &enc, rx, makeStridedTensor(0x30000, 0, &.{2}, &.{2}, .int32), rout, 8, false, 10000.0, 1.0));
-        try testing.expectError(Error.InvalidShape, qs.ops.ropeDynamic(dev, &cache, &enc, rx, makeBufTensor(0x30000, 0, &.{3}, .int32), rout, 8, false, 10000.0, 1.0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.ropeDynamic(dev, &cache, &enc, rx, makeStridedTensor(0x30000, 0, &.{2}, &.{2}, .int32), rout, 8, false, 10000.0, 1.0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.ropeDynamic(dev, &cache, &enc, rx, makeBufTensor(0x30000, 0, &.{3}, .int32), rout, 8, false, 10000.0, 1.0));
         // reduceAxis: short dst refused, i32 logsumexp refused, strided src refused, alias refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{1}, .bfloat16), 1, .sum));
-        try testing.expectError(Error.InvalidDType, qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .int32), makeBufTensor(0x20000, 0, &.{2}, .int32), 1, .logsumexp));
-        try testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .sum));
-        try testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x10000, 0, &.{2}, .bfloat16), 1, .sum));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{1}, .bfloat16), 1, .sum));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .int32), makeBufTensor(0x20000, 0, &.{2}, .int32), 1, .logsumexp));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .sum));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x10000, 0, &.{2}, .bfloat16), 1, .sum));
         // softmaxAxisPrecise: wrong dst count, strided src, alias refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.softmaxAxisPrecise(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 7 }, .bfloat16), 1, true));
-        try testing.expectError(Error.InvalidShape, qs.ops.softmaxAxisPrecise(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16), 1, true));
-        try testing.expectError(Error.InvalidShape, qs.ops.softmaxAxisPrecise(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), 1, true));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.softmaxAxisPrecise(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 7 }, .bfloat16), 1, true));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.softmaxAxisPrecise(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16), 1, true));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.softmaxAxisPrecise(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), 1, true));
         // sliceUpdate: out-of-bounds start and alias dst==update refused.
-        try testing.expectError(Error.InvalidShape, qs.ops.sliceUpdate(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 4 }, .bfloat16), &.{ 3, 0 }));
-        try testing.expectError(Error.InvalidShape, qs.ops.sliceUpdate(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), makeBufTensor(0x10000, 0, &.{ 2, 4 }, .bfloat16), &.{ 0, 0 }));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.sliceUpdate(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 4 }, .bfloat16), &.{ 3, 0 }));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.sliceUpdate(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), makeBufTensor(0x10000, 0, &.{ 2, 4 }, .bfloat16), &.{ 0, 0 }));
         // kvAppendBf16 & kvAppendPairBf16: src/dst overlap, k_dst/v_dst overlap, inner stride 2, step OOB, split-route bad V with 0 dispatches!
         const ks = makeBufTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, .bfloat16);
         const vs = makeBufTensor(0x20000, 0, &.{ 1, 2, 2, 8 }, .bfloat16);
         const kd = makeBufTensor(0x30000, 0, &.{ 1, 2, 4, 8 }, .bfloat16);
         const vd = makeBufTensor(0x40000, 0, &.{ 1, 2, 4, 8 }, .bfloat16);
-        try testing.expectError(Error.InvalidShape, qs.ops.kvAppendBf16(dev, &cache, &enc, ks, makeBufTensor(0x10000, 0, &.{ 1, 2, 4, 8 }, .bfloat16), 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.kvAppendBf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, &.{ 64, 32, 16, 2 }, .bfloat16), kd, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.kvAppendBf16(dev, &cache, &enc, ks, kd, 3));
-        try testing.expectError(Error.InvalidShape, qs.ops.kvAppendPairBf16(dev, &cache, &enc, ks, vs, kd, kd, 0));
-        try testing.expectError(Error.InvalidShape, qs.ops.kvAppendPairBf16(dev, &cache, &enc, ks, makeBufTensor(0x20000, 0, &.{ 1, 2, 3, 8 }, .bfloat16), kd, vd, 2));
-        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.kvAppendBf16(dev, &cache, &enc, ks, makeBufTensor(0x10000, 0, &.{ 1, 2, 4, 8 }, .bfloat16), 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.kvAppendBf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, &.{ 64, 32, 16, 2 }, .bfloat16), kd, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.kvAppendBf16(dev, &cache, &enc, ks, kd, 3));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.kvAppendPairBf16(dev, &cache, &enc, ks, vs, kd, kd, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.kvAppendPairBf16(dev, &cache, &enc, ks, makeBufTensor(0x20000, 0, &.{ 1, 2, 3, 8 }, .bfloat16), kd, vd, 2));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Positive: rope exact in-place & inner-unit strided input; reduceAxis larger dst; ropeDynamic valid offsets.
         CountingMock.resetCounts();
@@ -2965,7 +2964,7 @@ test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least exte
         try qs.ops.rope(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 4, 3, 8 }, &.{ 192, 48, 16, 1 }, .bfloat16), rout, 8, false, 10000.0, 1.0, 0);
         try qs.ops.ropeDynamic(dev, &cache, &enc, rx, roff, rout, 8, false, 10000.0, 1.0);
         try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{8}, .bfloat16), 1, .sum);
-        try testing.expectEqual(@as(usize, 4), CountingMock.dispatch_calls);
+        try std.testing.expectEqual(@as(usize, 4), CountingMock.dispatch_calls);
     }
 }
 
@@ -2978,7 +2977,7 @@ test "op_contract ops route-to-kernel table: every route binds and dispatches on
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     const cuda_vt = CountingMock.makeVTable(.cuda);
     const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
-    var cache = qs.PipelineCache.init(testing.allocator);
+    var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
 
     var cb = try qs.CommandBuffer.begin(stream, true);

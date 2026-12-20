@@ -614,7 +614,6 @@ pub fn verifySpeculative(
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────
 
-const testing = std.testing;
 
 test "sampler: Philox-4x32-10 is bit-for-bit deterministic and well-distributed" {
     var r1 = Philox4x32.init(0x1234_5678_9abc_def0);
@@ -628,35 +627,35 @@ test "sampler: Philox-4x32-10 is bit-for-bit deterministic and well-distributed"
         const a = r1.nextU32();
         const b = r2.nextU32();
         const c = r3.nextU32();
-        try testing.expectEqual(a, b);
+        try std.testing.expectEqual(a, b);
         if (a == c) same_as_diff += 1;
     }
-    try testing.expect(same_as_diff < 4);
+    try std.testing.expect(same_as_diff < 4);
 
     for (0..n_draws) |_| {
         const u = r1.nextUniformF32();
-        try testing.expect(u >= 0.0 and u < 1.0);
+        try std.testing.expect(u >= 0.0 and u < 1.0);
         mean += @as(f64, u);
     }
     mean /= @as(f64, n_draws);
-    try testing.expectApproxEqAbs(0.5, mean, 0.03);
+    try std.testing.expectApproxEqAbs(0.5, mean, 0.03);
 }
 
 test "sampler: greedy argmax breaks ties by lowest token_id and ignores NaNs" {
     const logits = [_]f32{ std.math.nan(f32), 2.5, 5.0, 5.0, 1.0 };
     var scratch: SamplerScratch = .{};
-    defer scratch.deinit(testing.allocator);
+    defer scratch.deinit(std.testing.allocator);
     var rng = Philox4x32.init(42);
-    const tok = try sample(testing.allocator, &logits, .{ .temperature = 0.0 }, &rng, &scratch);
-    try testing.expectEqual(@as(u32, 2), tok);
+    const tok = try sample(std.testing.allocator, &logits, .{ .temperature = 0.0 }, &rng, &scratch);
+    try std.testing.expectEqual(@as(u32, 2), tok);
 }
 
 test "sampler: penalties and logit_bias match mlx-serve semantics" {
     var hist: TokenHistory = .{};
-    defer hist.deinit(testing.allocator);
-    try hist.record(testing.allocator, 1);
-    try hist.record(testing.allocator, 1);
-    try hist.record(testing.allocator, 2);
+    defer hist.deinit(std.testing.allocator);
+    try hist.record(std.testing.allocator, 1);
+    try hist.record(std.testing.allocator, 1);
+    try hist.record(std.testing.allocator, 2);
 
     var row = [_]f32{ 1.0, 4.0, -2.0, 3.0 };
     const bias = [_]abi.Bias{ .{ .token = 3, .bias = -10.0 }, .{ .token = 999, .bias = 5.0 } };
@@ -667,34 +666,34 @@ test "sampler: penalties and logit_bias match mlx-serve semantics" {
         .logit_bias = abi.span(abi.Bias, &bias),
     }, &hist);
 
-    try testing.expectApproxEqAbs(@as(f32, 1.0), row[0], 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 4.0 / 2.0 - 0.5 - 0.5), row[1], 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, -2.0 * 2.0 - 0.5 - 0.25), row[2], 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, -7.0), row[3], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), row[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0 / 2.0 - 0.5 - 0.5), row[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.0 * 2.0 - 0.5 - 0.25), row[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -7.0), row[3], 1e-6);
 }
 
 test "sampler: top_k, top_p, min_p, and seeded sampling are deterministic" {
     const logits = [_]f32{ 0.1, 3.0, 2.8, 0.2, 2.9, -5.0 };
     var scratch: SamplerScratch = .{};
-    defer scratch.deinit(testing.allocator);
+    defer scratch.deinit(std.testing.allocator);
 
     // Seeded determinism across two runs.
     var rng_a = Philox4x32.init(9999);
     var rng_b = Philox4x32.init(9999);
     const cfg: abi.Sampling = .{ .temperature = 0.8, .top_k = 3, .top_p = 0.9, .min_p = 0.05 };
     for (0..32) |_| {
-        const ta = try sample(testing.allocator, &logits, cfg, &rng_a, &scratch);
-        const tb = try sample(testing.allocator, &logits, cfg, &rng_b, &scratch);
-        try testing.expectEqual(ta, tb);
+        const ta = try sample(std.testing.allocator, &logits, cfg, &rng_a, &scratch);
+        const tb = try sample(std.testing.allocator, &logits, cfg, &rng_b, &scratch);
+        try std.testing.expectEqual(ta, tb);
         // top_k=3 allows only {1, 4, 2}.
-        try testing.expect(ta == 1 or ta == 4 or ta == 2);
+        try std.testing.expect(ta == 1 or ta == 4 or ta == 2);
     }
 
     // min_p = 0.95 keeps only token 1 (3.0 vs 2.9 -> exp(-0.1) = 0.9048 < 0.95).
     var rng_c = Philox4x32.init(77);
     for (0..16) |_| {
-        const tc = try sample(testing.allocator, &logits, .{ .temperature = 1.0, .min_p = 0.95 }, &rng_c, &scratch);
-        try testing.expectEqual(@as(u32, 1), tc);
+        const tc = try sample(std.testing.allocator, &logits, .{ .temperature = 1.0, .min_p = 0.95 }, &rng_c, &scratch);
+        try std.testing.expectEqual(@as(u32, 1), tc);
     }
 }
 
@@ -702,11 +701,11 @@ test "sampler: computeLogprob matches log-softmax and orders top-k deterministic
     const row = [_]f32{ 0.0, @log(@as(f32, 3.0)), 0.0, @log(@as(f32, 4.0)) }; // probs: 1/9, 3/9, 1/9, 4/9
     var top: [2]abi.Bias = undefined;
     const lp = computeLogprob(&row, 1, &top);
-    try testing.expectApproxEqAbs(@log(@as(f32, 3.0 / 9.0)), lp.logprob, 1e-5);
-    try testing.expectEqual(@as(usize, 2), lp.top.len);
-    try testing.expectEqual(@as(u32, 3), top[0].token);
-    try testing.expectApproxEqAbs(@log(@as(f32, 4.0 / 9.0)), top[0].bias, 1e-5);
-    try testing.expectEqual(@as(u32, 1), top[1].token);
+    try std.testing.expectApproxEqAbs(@log(@as(f32, 3.0 / 9.0)), lp.logprob, 1e-5);
+    try std.testing.expectEqual(@as(usize, 2), lp.top.len);
+    try std.testing.expectEqual(@as(u32, 3), top[0].token);
+    try std.testing.expectApproxEqAbs(@log(@as(f32, 4.0 / 9.0)), top[0].bias, 1e-5);
+    try std.testing.expectEqual(@as(u32, 1), top[1].token);
 }
 
 test "sampler: speculative verification (greedy exact accept/reject, bonus, shaping once, intra-round history)" {
@@ -717,13 +716,13 @@ test "sampler: speculative verification (greedy exact accept/reject, bonus, shap
     const rows = [_][]f32{ &r0, &r1, &r2, &r3 };
     const hist: TokenHistory = .{};
     var scratch: SamplerScratch = .{};
-    defer scratch.deinit(testing.allocator);
+    defer scratch.deinit(std.testing.allocator);
     var rng = Philox4x32.init(1);
     var out: [4]u32 = undefined;
 
     // All 3 accepted + bonus token 0 (kills compare-false and wrong-bonus-row mutants).
     const all_ok = try verifySpeculative(
-        testing.allocator,
+        std.testing.allocator,
         &.{ 1, 2, 3 },
         &rows,
         .{ .temperature = 0.0 },
@@ -732,13 +731,13 @@ test "sampler: speculative verification (greedy exact accept/reject, bonus, shap
         &scratch,
         &out,
     );
-    try testing.expectEqual(@as(usize, 3), all_ok.accepted);
-    try testing.expectEqual(@as(usize, 4), all_ok.emitted);
-    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 0 }, out[0..all_ok.emitted]);
+    try std.testing.expectEqual(@as(usize, 3), all_ok.accepted);
+    try std.testing.expectEqual(@as(usize, 4), all_ok.emitted);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 0 }, out[0..all_ok.emitted]);
 
     // Reject at draft[1] (drafted 0 instead of 2) -> emit [1, 2] and stop (kills compare-true and no-stop mutants).
     const partial = try verifySpeculative(
-        testing.allocator,
+        std.testing.allocator,
         &.{ 1, 0, 3 },
         &rows,
         .{ .temperature = 0.0 },
@@ -747,9 +746,9 @@ test "sampler: speculative verification (greedy exact accept/reject, bonus, shap
         &scratch,
         &out,
     );
-    try testing.expectEqual(@as(usize, 1), partial.accepted);
-    try testing.expectEqual(@as(usize, 2), partial.emitted);
-    try testing.expectEqualSlices(u32, &.{ 1, 2 }, out[0..partial.emitted]);
+    try std.testing.expectEqual(@as(usize, 1), partial.accepted);
+    try std.testing.expectEqual(@as(usize, 2), partial.emitted);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, out[0..partial.emitted]);
 
     // Intra-round history update on accept (kills skip-round_hist-record mutant):
     // Position 0 accepts token 1; frequency_penalty=2.0 lowers token 1 on position 1 from 5.0 to 3.0
@@ -761,7 +760,7 @@ test "sampler: speculative verification (greedy exact accept/reject, bonus, shap
         const hrows = [_][]f32{ &h0, &h1, &h2 };
         var hout: [3]u32 = undefined;
         const hres = try verifySpeculative(
-            testing.allocator,
+            std.testing.allocator,
             &.{ 1, 0 },
             &hrows,
             .{ .temperature = 0.0, .frequency_penalty = 2.0 },
@@ -770,9 +769,9 @@ test "sampler: speculative verification (greedy exact accept/reject, bonus, shap
             &scratch,
             &hout,
         );
-        try testing.expectEqual(@as(usize, 2), hres.accepted);
-        try testing.expectEqual(@as(usize, 3), hres.emitted);
-        try testing.expectEqualSlices(u32, &.{ 1, 0, 2 }, hout[0..hres.emitted]);
+        try std.testing.expectEqual(@as(usize, 2), hres.accepted);
+        try std.testing.expectEqual(@as(usize, 3), hres.emitted);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 0, 2 }, hout[0..hres.emitted]);
     }
 
     // Shaping applied strictly ONCE per row (kills shape-twice mutant):
@@ -785,7 +784,7 @@ test "sampler: speculative verification (greedy exact accept/reject, bonus, shap
         const srows = [_][]f32{ &s0, &s1 };
         var sout: [2]u32 = undefined;
         const sres = try verifySpeculative(
-            testing.allocator,
+            std.testing.allocator,
             &.{1},
             &srows,
             .{ .temperature = 0.0, .logit_bias = abi.span(abi.Bias, &bias) },
@@ -794,9 +793,9 @@ test "sampler: speculative verification (greedy exact accept/reject, bonus, shap
             &scratch,
             &sout,
         );
-        try testing.expectEqual(@as(usize, 1), sres.accepted);
-        try testing.expectEqual(@as(usize, 2), sres.emitted);
-        try testing.expectEqualSlices(u32, &.{ 1, 1 }, sout[0..sres.emitted]);
+        try std.testing.expectEqual(@as(usize, 1), sres.accepted);
+        try std.testing.expectEqual(@as(usize, 2), sres.emitted);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 1 }, sout[0..sres.emitted]);
     }
 }
 
@@ -811,7 +810,7 @@ test "sampler (#465): sample-and-compare speculative verify matches exact target
     };
     const hist: TokenHistory = .{};
     var scratch: SamplerScratch = .{};
-    defer scratch.deinit(testing.allocator);
+    defer scratch.deinit(std.testing.allocator);
 
     const trials: usize = 60_000;
     const tol: f64 = 0.008;
@@ -831,7 +830,7 @@ test "sampler (#465): sample-and-compare speculative verify matches exact target
             const rows = [_][]f32{ &r0, &r1 };
             var out: [2]u32 = undefined;
             const res = try verifySpeculative(
-                testing.allocator,
+                std.testing.allocator,
                 &.{draft_tok},
                 &rows,
                 .{ .temperature = 1.0 },
@@ -845,11 +844,11 @@ test "sampler (#465): sample-and-compare speculative verify matches exact target
         }
         for (0..3) |t| {
             const emp = @as(f64, @floatFromInt(counts[t])) / @as(f64, @floatFromInt(trials));
-            try testing.expectApproxEqAbs(target_p[t], emp, tol);
+            try std.testing.expectApproxEqAbs(target_p[t], emp, tol);
         }
         // Expected acceptance rate = 0.1*0.3 + 0.7*0.3 + 0.2*0.4 = 0.32.
         const emp_acc = @as(f64, @floatFromInt(accepted_total)) / @as(f64, @floatFromInt(trials));
-        try testing.expectApproxEqAbs(0.32, emp_acc, tol);
+        try std.testing.expectApproxEqAbs(0.32, emp_acc, tol);
     }
 
     // 2. Seeded k = 2 statistical test with dependent drafter (d1 = (d0 + 1) % 3):
@@ -871,7 +870,7 @@ test "sampler (#465): sample-and-compare speculative verify matches exact target
             const rows = [_][]f32{ &r0, &r1, &r2 };
             var out: [3]u32 = undefined;
             const res = try verifySpeculative(
-                testing.allocator,
+                std.testing.allocator,
                 &.{ d0, d1 },
                 &rows,
                 .{ .temperature = 1.0 },
@@ -888,12 +887,12 @@ test "sampler (#465): sample-and-compare speculative verify matches exact target
         }
         for (0..3) |t| {
             const emp0 = @as(f64, @floatFromInt(counts0[t])) / @as(f64, @floatFromInt(trials));
-            try testing.expectApproxEqAbs(target_p[t], emp0, tol);
+            try std.testing.expectApproxEqAbs(target_p[t], emp0, tol);
         }
-        try testing.expect(pos1_total >= 15_000);
+        try std.testing.expect(pos1_total >= 15_000);
         for (0..3) |t| {
             const emp1 = @as(f64, @floatFromInt(counts1[t])) / @as(f64, @floatFromInt(pos1_total));
-            try testing.expectApproxEqAbs(target_p[t], emp1, 0.012);
+            try std.testing.expectApproxEqAbs(target_p[t], emp1, 0.012);
         }
     }
 
@@ -906,8 +905,8 @@ test "sampler (#465): sample-and-compare speculative verify matches exact target
         var rng = Philox4x32.init(1);
 
         const empty_target_rows = [_][]f32{ &empty_row, &r1 };
-        try testing.expectError(error.EmptyLogits, verifySpeculative(
-            testing.allocator,
+        try std.testing.expectError(error.EmptyLogits, verifySpeculative(
+            std.testing.allocator,
             &.{0},
             &empty_target_rows,
             .{ .temperature = 1.0 },
@@ -917,8 +916,8 @@ test "sampler (#465): sample-and-compare speculative verify matches exact target
             &out,
         ));
         const empty_bonus_rows = [_][]f32{ &r0, &empty_row };
-        try testing.expectError(error.EmptyLogits, verifySpeculative(
-            testing.allocator,
+        try std.testing.expectError(error.EmptyLogits, verifySpeculative(
+            std.testing.allocator,
             &.{99}, // out-of-vocab mismatch at pos 0 still fails upfront on empty bonus row
             &empty_bonus_rows,
             .{ .temperature = 0.0 },
@@ -935,15 +934,15 @@ test "sampler: repetition loop detector catches periodic cycles and ignores non-
         .cfg = .{ .enabled = true, .min_period = 1, .max_period = 16, .min_repeats = 4, .min_total_tokens = 12 },
     };
     const normal = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
-    try testing.expect(det.detect(&normal) == null);
+    try std.testing.expect(det.detect(&normal) == null);
 
     // Prefix [99, 98] followed by 4 repeats of [10, 20, 30] (period=3, len=12).
     const looped = [_]u32{ 99, 98, 10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30 };
     const m = det.detect(&looped).?;
-    try testing.expectEqual(@as(usize, 3), m.period);
-    try testing.expectEqual(@as(usize, 4), m.repeats);
-    try testing.expectEqual(@as(u64, 2), m.trim_start);
+    try std.testing.expectEqual(@as(usize, 3), m.period);
+    try std.testing.expectEqual(@as(usize, 4), m.repeats);
+    try std.testing.expectEqual(@as(u64, 2), m.trim_start);
 
-    try testing.expect(isEos(&.{ 2, 151645 }, 151645));
-    try testing.expect(!isEos(&.{}, 151645));
+    try std.testing.expect(isEos(&.{ 2, 151645 }, 151645));
+    try std.testing.expect(!isEos(&.{}, 151645));
 }
