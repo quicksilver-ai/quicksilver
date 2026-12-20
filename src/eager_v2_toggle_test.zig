@@ -332,6 +332,15 @@ test "T-TOGGLE-2 c-latch-on" {
     try std.testing.expect(qs.device.isEagerV2Enabled());
 }
 
+test "ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH" {
+    // First runtime call in a fresh OS process (zero prior envConfig() or discoverBackends()):
+    // Device.initBackend(.cuda) must load envConfig() -> setBackendSearchPath BEFORE
+    // resolveVTable() runs discovery, so QUICKSILVER_BACKEND_PATH is scanned and surfaces
+    // PluginLoadFailed naming the bogus libquickcuda placed in that directory.
+    try std.testing.expectError(qs.Error.PluginLoadFailed, qs.Device.initBackend(.cuda));
+    try std.testing.expect(std.mem.indexOf(u8, qs.BackendRegistry.lastDiscoveryError(), "libquickcuda") != null);
+}
+
 test "PG-V2a: host latchEagerV2 does not touch Metal C mirror" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     // Latch host state to `true` first; PG-V2a removed the host->C metal.latchEagerV2 call,

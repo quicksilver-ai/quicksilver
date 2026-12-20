@@ -198,6 +198,7 @@ test "custom_kernel: MLX-compatible signature, shape_infos, attributes, and 31-s
 }
 
 test "replay: command recording, inline bytes pool, and patch slot bounds" {
+    _ = try qs.envConfig();
     var g = qs.ReplayGraph.init(std.testing.allocator);
     defer g.deinit();
 
@@ -1031,6 +1032,7 @@ test "VL-E1 R12: backend discovery records failed plugin loads and refuses silen
 }
 
 test "backend.registry (#427): successful load supersedes earlier per-kind failure record" {
+    _ = try qs.envConfig();
     const reg = qs.BackendRegistry;
     reg.clearDiscoveryFailuresForTest();
     defer {
@@ -2495,6 +2497,38 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
     const generated_docs = try qs.qsenv.formatDocs(std.testing.allocator);
     defer std.testing.allocator.free(generated_docs);
     try std.testing.expectEqualStrings(generated_docs, @embedFile("env_docs.md"));
+}
+
+test "ENV-O (#740): registry refuses discovery before envConfig() and Device.initBackend scans QUICKSILVER_BACKEND_PATH" {
+    const reg = qs.BackendRegistry;
+    reg.resetDiscoveryConfigForTest();
+    reg.clearDiscoveryFailuresForTest();
+    defer {
+        reg.resetDiscoveryConfigForTest();
+        reg.setBackendSearchPath(null);
+        reg.clearDiscoveryFailuresForTest();
+    }
+
+    // 1. Owner fail-closed guard: calling discovery or resolveVTable before setBackendSearchPath
+    //    must fail loudly with InvalidEnvValue and MUST NOT latch g_discovered.
+    try std.testing.expectError(qs.Error.InvalidEnvValue, reg.discoverBackendsChecked());
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), "QUICKSILVER_BACKEND_PATH") != null);
+    try std.testing.expectError(qs.Error.InvalidEnvValue, reg.resolveVTable(.metal));
+    reg.clearDiscoveryFailuresForTest();
+
+    // 2. Once configured (as envConfig() does before resolveVTable in Device.initBackend / Context.init),
+    //    Device.initBackend(.cuda) scans the configured QUICKSILVER_BACKEND_PATH directory and surfaces
+    //    the plugin load failure from that directory.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const lib_name = if (@import("builtin").os.tag == .macos) "libquickcuda.dylib" else "libquickcuda.so";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = lib_name, .data = "not a real shared library" });
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer std.testing.allocator.free(dir_path);
+
+    reg.setBackendSearchPath(dir_path);
+    try std.testing.expectError(qs.Error.PluginLoadFailed, qs.Device.initBackend(.cuda));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), dir_path) != null);
 }
 
 test "pool: half-step sizeClassFor (4 KiB..1 GiB) & unpooled >1 GiB exactness" {

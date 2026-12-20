@@ -59,20 +59,9 @@ pub const Memo = struct {
         }
     }
 
+    /// Single-owner process-env loader routed through `loadFromLookup` (one state machine, zero duplication).
     pub fn loadFromEnv(self: *Memo) types.Error!qsenv.Config {
-        switch (self.state) {
-            .ok => return self.cfg,
-            .err => return types.Error.InvalidEnvValue,
-            .uninit => {},
-        }
-        var diag: qsenv.ParseDiagnostic = .{};
-        if (qsenv.Config.initForImageFromEnv(.libquicksilver, &diag)) |cfg| {
-            return self.finalizeLoaded(cfg);
-        } else |_| {
-            self.recordDiag(diag);
-            self.state = .err;
-            return types.Error.InvalidEnvValue;
-        }
+        return self.loadFromLookup({}, qsenv.Config.lookupProcessEnv);
     }
 
     fn finalizeLoaded(self: *Memo, cfg: qsenv.Config) types.Error!qsenv.Config {
@@ -135,9 +124,8 @@ var g_memo: Memo = .{};
 /// Returns the immutable process-wide `qsenv.Config` (read once per image),
 /// or sticky `types.Error.InvalidEnvValue` if any `libquicksilver` env var had a malformed value.
 pub fn envConfig() types.Error!qsenv.Config {
-    const was_uninit = (g_memo.state == .uninit);
     const cfg = try g_memo.loadFromEnv();
-    if (was_uninit) {
+    if (!registry.isBackendSearchPathConfigured()) {
         registry.setBackendSearchPath(cfg.get(.backend_path));
     }
     return cfg;
@@ -150,7 +138,8 @@ pub fn lastEnvError() []const u8 {
 }
 
 /// Reads the already-loaded `MathOrder` from the process memo without reading the environment.
-/// Never falls back on `.err` (panics if called after a failed `envConfig()`; debug-asserts if unloaded).
+/// Panics if called after a failed `envConfig()` (never falls back on error); if called in
+/// pure unit code before any entry point initialized the memo, returns `qsenv.defaultValue(.math_order)`.
 pub fn loadedMathOrder() types.MathOrder {
     return switch (g_memo.state) {
         .ok => switch (g_memo.cfg.get(.math_order)) {

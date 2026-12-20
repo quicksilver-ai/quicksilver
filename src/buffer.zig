@@ -10,6 +10,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const hal = @import("backend/backend.zig");
+const config = @import("config.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const DType = types.DType;
@@ -122,6 +123,7 @@ pub const WrapCache = struct {
     map: std.AutoHashMapUnmanaged(WrapKey, *anyopaque) = .{},
 
     pub fn init(allocator: std.mem.Allocator) Error!WrapCache {
+        _ = try config.envConfig();
         return initWithVTable(allocator, try hal.defaultVTableChecked());
     }
 

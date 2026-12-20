@@ -120,6 +120,7 @@ pub const Context = struct {
     wraps: WrapCache,
 
     pub fn init(allocator: std.mem.Allocator) Error!Context {
+        _ = try config.envConfig();
         const vt = try backend.defaultVTableChecked();
         return initBackend(allocator, vt.kind);
     }

@@ -613,6 +613,8 @@ fn buildChildEnv(
             }
         },
         .git_publish => {
+            // Production callers always supply `PATH` via `EnvLookup.fromEnvironMapWithConfig(env_cfg.get(.path))`;
+            // the `"/usr/bin:/bin"` fallback is unreachable in production and exists only for synthetic unit tests.
             const path_val = args.env_lookup.get("PATH") orelse "/usr/bin:/bin";
             try env.put("PATH", if (path_val.len > 0) path_val else "/usr/bin:/bin");
             try env.put("GIT_TERMINAL_PROMPT", "0");
@@ -625,6 +627,7 @@ fn buildChildEnv(
             try env.put("XDG_CONFIG_HOME", "");
         },
         .build => {
+            // Unreachable fallback in production (`main.zig` always binds `path_override = env_cfg.get(.path)`).
             const path_val = args.env_lookup.get("PATH") orelse "/usr/bin:/bin";
             try env.put("PATH", path_val);
             if (args.env_lookup.get("GIT_ALLOW_PROTOCOL")) |proto| {
@@ -667,7 +670,8 @@ fn buildChildEnv(
         .script => unreachable,
     }
 
-    // Ensure PATH always exists when not explicitly stripped to empty in tests.
+    // Ensure PATH always exists when not explicitly stripped to empty in tests
+    // (unreachable in production where `main.zig` supplies `env_cfg.get(.path)`).
     if (env.get("PATH") == null) {
         try env.put("PATH", "/usr/bin:/bin");
     }

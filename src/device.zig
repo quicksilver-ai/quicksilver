@@ -69,10 +69,12 @@ pub const Device = struct {
     info: DeviceInfo,
 
     pub fn initDefault() Error!Device {
+        _ = try config.envConfig();
         return initWithVTable(try hal.defaultVTableChecked());
     }
 
     pub fn initBackend(kind: BackendKind) Error!Device {
+        _ = try config.envConfig();
         return initWithVTable(try hal.getVTableChecked(kind));
     }
 
@@ -208,6 +210,7 @@ pub const Event = struct {
     /// Bridge an external native event handle (e.g., `HostGpu.event_metal` `id<MTLSharedEvent>` on stock
     /// `mlx-serve`, or an external `CUevent` / `hipEvent_t`). Does NOT take ownership.
     pub fn fromExternal(mtl_or_native_event_ptr: usize) Error!Event {
+        _ = try config.envConfig();
         return fromExternalWithVTable(try hal.defaultVTableChecked(), mtl_or_native_event_ptr);
     }
 

@@ -413,15 +413,15 @@ pub const Config = struct {
         return initForImageFromEnv(.libquicksilver, diag);
     }
 
+    /// Process-environment lookup callback backed by libc `getenv` (single owner inside `qsenv`).
+    pub fn lookupProcessEnv(_: void, name: [:0]const u8) ?[]const u8 {
+        const ptr = std.c.getenv(name.ptr) orelse return null;
+        return std.mem.span(ptr);
+    }
+
     /// Parse only the rows owned by `img` once from the current process environment.
     pub fn initForImageFromEnv(comptime img: Image, diag: ?*ParseDiagnostic) Error!Config {
-        const ProcessEnv = struct {
-            fn lookup(_: @This(), name: [:0]const u8) ?[]const u8 {
-                const ptr = std.c.getenv(name.ptr) orelse return null;
-                return std.mem.span(ptr);
-            }
-        };
-        return initForImageFromLookup(img, ProcessEnv{}, ProcessEnv.lookup, diag);
+        return initForImageFromLookup(img, {}, lookupProcessEnv, diag);
     }
 
     /// Parse only the rows owned by `img` once from a `std.process.Environ.Map` (CLI entry points).

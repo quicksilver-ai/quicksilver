@@ -1297,6 +1297,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
 }
 
 var g_backend_search_path: ?[]const u8 = null;
+var g_backend_search_path_configured: bool = false;
 
 /// Sets the colon-separated plugin search path resolved by `src/config.zig` (`QUICKSILVER_BACKEND_PATH`).
 /// Keeps `src/backend/` completely decoupled from `qsenv` and `std.c.getenv` (ENV-1 / ENV-2).
@@ -1304,6 +1305,23 @@ pub fn setBackendSearchPath(path: ?[]const u8) void {
     _ = std.c.pthread_mutex_lock(&g_discover_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
     g_backend_search_path = path;
+    g_backend_search_path_configured = true;
+}
+
+pub fn isBackendSearchPathConfigured() bool {
+    _ = std.c.pthread_mutex_lock(&g_discover_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
+    return g_backend_search_path_configured;
+}
+
+/// Test-only seam to exercise the unconfigured-search-path fail-closed guard.
+pub fn resetDiscoveryConfigForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("resetDiscoveryConfigForTest is test-only");
+    _ = std.c.pthread_mutex_lock(&g_discover_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
+    g_discovered = false;
+    g_backend_search_path = null;
+    g_backend_search_path_configured = false;
 }
 
 /// Records an environment configuration failure during `discoverBackends()` without
@@ -1337,6 +1355,14 @@ pub fn discoverBackendsChecked() Error!usize {
 
 fn discoverLocked() usize {
     if (g_discovered) return 0;
+    if (!g_backend_search_path_configured) {
+        recordLoadFailureWithDiag(
+            null,
+            "backend discovery invoked before config.envConfig() configured QUICKSILVER_BACKEND_PATH",
+            Error.InvalidEnvValue,
+        );
+        return 0;
+    }
 
     var loaded: usize = 0;
     if (g_backend_search_path) |span| {
@@ -1529,6 +1555,7 @@ pub fn resolveVTable(kind: BackendKind) Error!*const VTable {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     if (g_kind_failures[idx]) |f| return f.err;
+    if (!g_backend_search_path_configured) return Error.InvalidEnvValue;
     if (g_registered_vtables[idx]) |vt| return vt;
     return switch (kind) {
         .metal => &hal.metal.vtable,

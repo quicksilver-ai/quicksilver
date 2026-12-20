@@ -33,6 +33,7 @@ const builtin = @import("builtin");
 const cabi_error = @import("cabi_error");
 const types = @import("../types.zig");
 const backend = @import("../backend/backend.zig");
+const config = @import("../config.zig");
 const device = @import("../device.zig");
 const encoder = @import("../encoder.zig");
 const arena_mod = @import("../arena.zig");
@@ -1462,6 +1463,7 @@ pub const Registry = struct {
         var out_views: [16]QsTensorView = undefined;
         for (outputs, 0..) |t, i| out_views[i] = QsTensorView.fromTensor(t);
 
+        if (dev == null) _ = try config.envConfig();
         var ctx: QsOpContext = .{
             .abi_version = QS_PLUGIN_ABI_VERSION,
             .backend_kind = if (dev) |d| @intFromEnum(d.vt.kind) else @intFromEnum((try backend.defaultVTableChecked()).kind),

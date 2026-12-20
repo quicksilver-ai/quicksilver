@@ -972,6 +972,7 @@ test "registry_lifecycle: scanBackendDir loads backend extensions in lexicograph
 }
 
 test "registry_lifecycle (#427): real dlopen loadBackendPluginRecorded supersedes earlier kind load failure" {
+    _ = try qs.envConfig();
     const allocator = std.testing.allocator;
     const reg = qs.BackendRegistry;
     reg.clearDiscoveryFailuresForTest();
@@ -1384,6 +1385,7 @@ test "PG-0 (#531): Metal plugins refused before dlopen; non-metal names and ABI/
         try std.testing.expect(!marker_exists);
 
         // T0d: getVTable / defaultVTable / Event.fromExternal / WrapCache.init / plugin_registry fail loudly.
+        _ = try qs.envConfig();
         try std.testing.expectError(qs.Error.PluginRefused, qs.backend.getVTable(.metal));
         try std.testing.expectError(qs.Error.PluginRefused, qs.backend.getVTableChecked(.metal));
         if (@import("builtin").os.tag == .macos) {

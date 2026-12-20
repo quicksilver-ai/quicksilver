@@ -1161,6 +1161,37 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&trun.step);
     }
 
+    // Fresh-process proof (#740): Device.initBackend(.cuda) as the first call in a new OS process
+    // must load envConfig() -> setBackendSearchPath before registry discovery scans QUICKSILVER_BACKEND_PATH.
+    {
+        const bad_dir = b.addWriteFiles();
+        const bad_lib = if (target.result.os.tag == .macos) "libquickcuda.dylib" else "libquickcuda.so";
+        _ = bad_dir.add(bad_lib, "not a real shared library");
+        const env_o_mod = b.createModule(.{
+            .root_source_file = b.path("src/eager_v2_toggle_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
+        });
+        const env_o_exe = b.addTest(.{
+            .name = "env-o-backend-path-fresh-proc",
+            .filters = &.{"ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH"},
+            .root_module = env_o_mod,
+        });
+        const run_env_o = b.addSystemCommand(&.{
+            "sh",
+            "-c",
+            "QUICKSILVER_BACKEND_PATH=\"$1\" exec \"$2\"",
+            "_",
+        });
+        run_env_o.addDirectoryArg(bad_dir.getDirectory());
+        run_env_o.addArtifactArg(env_o_exe);
+        run_env_o.has_side_effects = true;
+        toggle_test_step.dependOn(&run_env_o.step);
+        test_step.dependOn(&run_env_o.step);
+    }
+
     const core_tsan = quicksilverModules(b, .{
         .target = target,
         .optimize = optimize,
