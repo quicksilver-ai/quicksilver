@@ -169,20 +169,31 @@ libs:
     repo: quicksilver-ai/quicksilver
     rev: "${GPL_SHA}"
 YAML
+GPL_BASE_ID=$(python3 - <<'PY'
+import hashlib, struct
+h = hashlib.sha256()
+for s in ("qpk-base-inputs-v1", "name", "gpl", "kind", "libs", "source", "github", "repo", "quicksilver-ai/quicksilver"):
+    b = s.encode()
+    h.update(struct.pack("<Q", len(b)) + b)
+print("qpk-base-inputs-v1:" + h.hexdigest())
+PY
+)
 cat > quickpack.lock <<YAML
-version: 2
+version: 3
 resolution: "${RES_SHA}"
 packages:
   gpl:
     kind: libs
     source: github
-    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@${GPL_SHA}
-    version: 0.1.0
-    git_ref: ${GPL_SHA}
+    resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+    base_identity_sha256: "${GPL_BASE_ID}"
     commit: ${GPL_SHA}
     license: GPL-3.0
     install_path: .quickpack/libs/gpl
     sha256: ${TREE_SHA}
+    edges:
+      - from: "root:locked-app"
+        want: "rev:${GPL_SHA}"
 YAML
 git_fixture . add quickpack.yaml quickpack.lock LICENSE .quickpack/libs/gpl
 git_fixture . commit -qm init

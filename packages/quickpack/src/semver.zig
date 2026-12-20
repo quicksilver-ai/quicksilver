@@ -809,6 +809,16 @@ pub fn selectBestTagSatisfyingAll(
     return selectSharedTag(allocator, ls_remote_stdout, range_exprs, scope_names, &.{});
 }
 
+/// Returns true when `s` looks like an abbreviated git commit SHA (4..63 hex chars,
+/// excluding full 40-char SHA-1 and 64-char SHA-256 commits).
+pub fn isShortCommitSha(s: []const u8) bool {
+    if (s.len < 4 or s.len >= 64 or s.len == 40) return false;
+    for (s) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
 /// Enforce all required ranges. Prefer releases that can satisfy more
 /// pending requesters, breaking ties by the usual SemVer and scope rules.
 pub fn selectSharedTag(
@@ -818,7 +828,24 @@ pub fn selectSharedTag(
     scope_names: []const []const u8,
     peers: []const Range,
 ) SemverError!?TagMatch {
+    return selectTagForCommits(allocator, ls_remote_stdout, range_exprs, scope_names, null, peers);
+}
+
+/// Single-owner tag selector used by `bindEdge` tiers (a), (b), (c), fallback,
+/// and singleton restart. When `allowed_commits` is non-null, only tags whose
+/// peeled commit SHA appears in `allowed_commits` (case-insensitive) are eligible.
+pub fn selectTagForCommits(
+    allocator: Allocator,
+    ls_remote_stdout: []const u8,
+    range_exprs: []const []const u8,
+    scope_names: []const []const u8,
+    allowed_commits: ?[]const []const u8,
+    peers: []const Range,
+) SemverError!?TagMatch {
     if (range_exprs.len == 0) return SemverError.InvalidRange;
+    if (allowed_commits) |ac| {
+        if (ac.len == 0) return null;
+    }
     var ranges: std.ArrayListUnmanaged(Range) = .empty;
     defer {
         for (ranges.items) |*r| r.deinit(allocator);
@@ -869,6 +896,16 @@ pub fn selectSharedTag(
     while (it.next()) |kv| {
         const tag = kv.key_ptr.*;
         const sha = kv.value_ptr.*;
+        if (allowed_commits) |ac| {
+            var commit_ok = false;
+            for (ac) |cand| {
+                if (std.ascii.eqlIgnoreCase(sha, cand)) {
+                    commit_ok = true;
+                    break;
+                }
+            }
+            if (!commit_ok) continue;
+        }
         const parsed = parseTagVersion(tag, scope_names) orelse continue;
 
         var satisfies_all = true;

@@ -107,14 +107,14 @@ awk '{
   else print
 }' base.lock > quickpack.lock
 reject "$qpk" patch edit rdemo src/value.txt
-grep -q UnpinnedLockEntry unexpected.log
+grep -q InvalidLockfile unexpected.log
 awk '{
   if ($0 == "    source: path") print "    source: github"
   else if ($0 == "    resolved: path:upstream") { print "    resolved: git+https://github.com/fixture/rdemo.git@main"; print "    commit: main" }
   else print
 }' base.lock > quickpack.lock
 reject "$qpk" patch edit rdemo src/value.txt
-grep -q UnpinnedLockEntry unexpected.log
+grep -q InvalidLockfile unexpected.log
 awk '{
   if ($0 == "    source: path") print "    source: github"
   else if ($0 == "    resolved: path:upstream") { print "    resolved: git+https://github.com/fixture/rdemo.git@0123456789abcdef0123456789abcdef01234567"; print "    commit: 0123456789abcdef0123456789abcdef01234567" }
@@ -283,15 +283,23 @@ reject_fast env -u QUICKSILVER_ENDPOINT "$qpk" verify
 grep -Fq "does not match quickpack.lock" unexpected.log
 grep -Fq "pass the recipe that declares this patch" unexpected.log
 
-# Wrong recipe directory refuses: with --recipe or QPK_RECIPES (resolution drift on v2 lock,
-# and LegacyLockfile on a v1 lock via #412 checkFingerprint).
+# Wrong recipe directory refuses: with --recipe or QPK_RECIPES (resolution drift on v3 lock,
+# and LegacyLockfile on a v1 lock).
 reject_fast "$qpk" verify --endpoint metal --recipe "$root/other-recipes/other.yaml"
 reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify --endpoint metal
 grep -Fq "FAIL resolution drift" unexpected.log || { cat unexpected.log >&2; exit 1; }
 cp quickpack.lock abs-orig.lock
-sed 's/^version: 2$/version: 1/; /^resolution:/d' abs-orig.lock > quickpack.lock
+python3 - <<'PY'
+import pathlib, re
+text = pathlib.Path("abs-orig.lock").read_text("ascii")
+text, n = re.subn(r'^version: 3\nresolution: "[0-9a-f]{64}"\n', "version: 1\n", text, count=1, flags=re.M)
+assert n == 1
+text = re.sub(r"^    (?:base_identity_sha256|source_sha256|prepared_sha256): .*\n", "", text, flags=re.M)
+text = re.sub(r"^    edges:\n(?:      .*\n)+", "    required_by:\n      - lp2\n", text, flags=re.M)
+pathlib.Path("quickpack.lock").write_text(text, "ascii")
+PY
 reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify --endpoint metal
-grep -Fq "run qpk lock to migrate the v1 lock" unexpected.log || { cat unexpected.log >&2; exit 1; }
+grep -Fq "legacy v1 lockfile; run \`qpk lock\` to migrate" unexpected.log || { cat unexpected.log >&2; exit 1; }
 mv abs-orig.lock quickpack.lock
 
 # Leaf symlink under the recipe directory is refused by verify and install.

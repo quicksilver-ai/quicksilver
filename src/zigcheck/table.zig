@@ -758,6 +758,27 @@ pub const rows = [_]Row{
                 .remover = "none: test-only fault_cli binary",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.deinit" },
+                .name = "deleteTree",
+                .count = 1,
+                .reason = "process-created staging, extraction, and store pruning directory operations",
+                .remover = "none: process-created staging/store lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.materializeWinningWalk" },
+                .name = "createDirPath",
+                .count = 3,
+                .reason = "process-created staging, extraction, and store pruning directory operations",
+                .remover = "none: process-created staging/store lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.materializeWinningWalk" },
+                .name = "deleteTree",
+                .count = 1,
+                .reason = "process-created staging, extraction, and store pruning directory operations",
+                .remover = "none: process-created staging/store lifecycle",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "VerifiedCheckout.deinit" },
                 .name = "deleteTree",
                 .count = 1,
@@ -857,13 +878,6 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
-                .name = "createDirPath",
-                .count = 1,
-                .reason = "process-created staging, extraction, and store pruning directory operations",
-                .remover = "none: process-created staging/store lifecycle",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
                 .name = "deleteTree",
                 .count = 1,
                 .reason = "process-created staging, extraction, and store pruning directory operations",
@@ -931,6 +945,20 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "containment realpath check on extracted/installed store path",
                 .remover = "none: containment realpath",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "resetStageClean" },
+                .name = "createDirPath",
+                .count = 1,
+                .reason = "process-created staging, extraction, and store pruning directory operations",
+                .remover = "none: process-created staging/store lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "resetStageClean" },
+                .name = "deleteTree",
+                .count = 1,
+                .reason = "process-created staging, extraction, and store pruning directory operations",
+                .remover = "none: process-created staging/store lifecycle",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "runtimeLibrariesImpl" },
@@ -1580,6 +1608,20 @@ pub const rows = [_]Row{
                 .remover = "none: transaction staging cleanup",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.deinit" },
+                .name = "Io.Dir",
+                .count = 1,
+                .reason = "process-created staging, extraction, and store pruning directory operations",
+                .remover = "none: process-created staging/store lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.materializeWinningWalk" },
+                .name = "Io.Dir",
+                .count = 1,
+                .reason = "process-created staging, extraction, and store pruning directory operations",
+                .remover = "none: process-created staging/store lifecycle",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "VerifiedCheckout.deinit" },
                 .name = "Io.Dir",
                 .count = 1,
@@ -1644,6 +1686,13 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "pruneStore" },
+                .name = "Io.Dir",
+                .count = 1,
+                .reason = "process-created staging, extraction, and store pruning directory operations",
+                .remover = "none: process-created staging/store lifecycle",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "resetStageClean" },
                 .name = "Io.Dir",
                 .count = 1,
                 .reason = "process-created staging, extraction, and store pruning directory operations",

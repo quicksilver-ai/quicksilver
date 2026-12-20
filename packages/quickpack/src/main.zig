@@ -399,18 +399,14 @@ fn cmdAdd(
         dep.subdir = dup;
     }
     if (explicit_version) |ver| {
-        var r = semver.Range.parse(allocator, ver) catch {
-            std.debug.print("qpk add: invalid --version SemVer range '{s}'\n", .{ver});
-            return error.InvalidVersion;
+        manifest.applyExplicitSelectors(allocator, &dep.version, &dep.rev, &dep.ref_from_default, ver, null, null) catch |err| {
+            if (err == error.ConflictingRevision) {
+                std.debug.print("qpk add: cannot specify both explicit revision/version and --version '{s}'\n", .{ver});
+            } else if (err == error.InvalidVersion) {
+                std.debug.print("qpk add: invalid --version SemVer range '{s}'\n", .{ver});
+            }
+            return err;
         };
-        r.deinit(allocator);
-        const dup = try allocator.dupe(u8, ver);
-        if (dep.version) |old| allocator.free(old);
-        dep.version = dup;
-        if (dep.rev) |old_rev| {
-            allocator.free(old_rev);
-            dep.rev = null;
-        }
     }
     if (explicit_sha) |h| {
         const dup = try allocator.dupe(u8, h);
@@ -421,6 +417,17 @@ fn cmdAdd(
         const dup = try allocator.dupe(u8, bc);
         if (dep.build_cmd) |old| allocator.free(old);
         dep.build_cmd = dup;
+    }
+
+    // Fail closed on legacy v1/v2 lockfiles before editing quickpack.yaml.
+    {
+        const resolution = @import("resolution.zig");
+        var existing_lock = try resolution.load(allocator, io, false);
+        defer existing_lock.deinit();
+        if (existing_lock.isLegacy()) {
+            std.debug.print("qpk add: legacy v{d} lockfile cannot be used; run `qpk lock` to migrate\n", .{existing_lock.legacy_version.?});
+            return error.LegacyLockfile;
+        }
     }
 
     const dep_name = try allocator.dupe(u8, dep.name);
@@ -522,6 +529,10 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.E
     const resolution = @import("resolution.zig");
     var lock = try resolution.load(allocator, io, false);
     defer lock.deinit();
+    if (lock.isLegacy()) {
+        std.debug.print("qpk remove: legacy v{d} lockfile cannot be used; run `qpk lock` to migrate\n", .{lock.legacy_version.?});
+        return error.LegacyLockfile;
+    }
     const observed_epoch = try activation.readEpoch(allocator, io, ".qpk-history");
     const before = try fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
         .source = .project,
@@ -646,8 +657,11 @@ fn cmdInstallWithMode(
     defer if (reader_lease) |*rl| rl.deinit();
     var lf = try resolution.load(allocator, io, locked_mode or allow_update);
     defer lf.deinit();
-    if (lf.legacy_v1 and mode == .install) {
-        std.debug.print("qpk: legacy v1 lockfile cannot be used with install; run `qpk lock` to migrate the v1 lock\n", .{});
+    if (lf.isLegacy() and (mode == .install or mode == .resolve_add)) {
+        std.debug.print("qpk: legacy v{d} lockfile cannot be used with {s}; run `qpk lock` to migrate\n", .{
+            lf.legacy_version.?,
+            if (mode == .resolve_add) "add" else "install",
+        });
         return error.LegacyLockfile;
     }
     const observed_epoch = try activation.readEpoch(allocator, io, ".qpk-history");
@@ -1101,6 +1115,10 @@ fn cmdVerify(
     const resolution = @import("resolution.zig");
     var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk verify", false, " (run `qpk install` first)");
     defer lf.deinit();
+    if (lf.isLegacy()) {
+        std.debug.print("qpk verify: legacy v{d} lockfile; run `qpk lock` to migrate\n", .{lf.legacy_version.?});
+        return error.LegacyLockfile;
+    }
 
     if (lf.entries.items.len == 0) {
         std.debug.print("qpk verify: FAIL '{s}' has no locked packages\n", .{manifest.LOCK_FILE});
@@ -1189,7 +1207,7 @@ fn cmdVerify(
         }
         std.debug.print("qpk verify: OK   {s}{s} ({s}", .{
             e.name,
-            if (e.transitive) " [transitive]" else "",
+            if (e.isTransitive()) " [transitive]" else "",
             expected_hex[0..@min(expected_hex.len, 16)],
         });
         if (e.recipe) |rn| std.debug.print(", recipe={s}", .{rn});
@@ -1380,10 +1398,11 @@ fn printTransitiveTree(
         if (le.subdir) |sd| {
             std.debug.print(", subdir={s}", .{sd});
         }
-        if (le.version) |lv| {
+        if (le.displayVersionAlloc(lf.allocator, null) catch null) |lv| {
+            defer lf.allocator.free(lv);
             std.debug.print(", locked={s}", .{lv});
         }
-        if (le.transitive) {
+        if (le.isTransitive()) {
             std.debug.print(", transitive", .{});
         }
 
@@ -1458,7 +1477,7 @@ fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u
                 std.debug.print("  [{s}] {s} ({s}): NOT INSTALLED\n", .{
                     e.kind.sectionPrefix(),
                     e.name,
-                    if (e.transitive) "transitive" else "direct",
+                    if (e.isTransitive()) "transitive" else "direct",
                 });
                 missing_count += 1;
                 continue;
@@ -1478,7 +1497,7 @@ fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u
         std.debug.print("  [{s}] {s} ({s}): spdx={s}, category={s}, license_file={s}, notice={s} -> {s}\n", .{
             e.kind.sectionPrefix(),
             e.name,
-            if (e.transitive) "transitive" else "direct",
+            if (e.isTransitive()) "transitive" else "direct",
             spdx,
             rep.primary_category.asString(),
             if (rep.has_license_file) "yes" else "no",
@@ -2402,7 +2421,9 @@ fn cmdList(
             if (d.patches.items.len == 0 and le.patches.items.len > 0) {
                 std.debug.print(", locked_patches={d}", .{le.patches.items.len});
             }
-            if (le.version) |lv| {
+            const disp_ver = le.displayVersionAlloc(allocator, null) catch null;
+            defer if (disp_ver) |v| allocator.free(v);
+            if (disp_ver) |lv| {
                 if (le.commit) |lc| {
                     std.debug.print(", locked={s}@{s}", .{ lv, lc[0..@min(lc.len, 12)] });
                 } else {
