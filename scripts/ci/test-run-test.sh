@@ -946,6 +946,41 @@ else
        "ok_rc=$t6d_ok_rc inj_rc=$t6d_inj_rc called=$(test -f "$PKG_SMOKE_CALLED" && echo yes || echo no) ok_out=$t6d_ok_out inj_out=$t6d_inj_out"
 fi
 
+# T6e: --native removes any stale archive and .sha256 before running package-qpk.sh.
+PKG_STALE_REPO="$TMP/pkg-stale-repo"
+PKG_STALE_HOST="$(uname -s)-$(uname -m)"
+if [ "$PKG_STALE_HOST" = "Linux-aarch64" ]; then
+  PKG_STALE_TARGET="linux-arm64"
+elif [ "$PKG_STALE_HOST" = "Linux-x86_64" ]; then
+  PKG_STALE_TARGET="linux-x86_64"
+else
+  PKG_STALE_TARGET="darwin-arm64"
+fi
+mkdir -p "$PKG_STALE_REPO/scripts/ci" "$PKG_STALE_REPO/packages/quickpack" "$PKG_STALE_REPO/zig-out/packages"
+cp "$TEST_LIB" "$PKG_STALE_REPO/scripts/ci/test-lib.sh"
+cp "$ROOT/packages/quickpack/quickpack.yaml" "$PKG_STALE_REPO/packages/quickpack/quickpack.yaml"
+cp "$ROOT/scripts/test-package-qpk.sh" "$PKG_STALE_REPO/scripts/test-package-qpk.sh"
+stale_archive="qpk-${PKG_SMOKE_VER}-${PKG_STALE_TARGET}.tar.gz"
+printf 'stale-archive\n' > "$PKG_STALE_REPO/zig-out/packages/$stale_archive"
+printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$stale_archive" \
+  > "$PKG_STALE_REPO/zig-out/packages/${stale_archive}.sha256"
+cat > "$PKG_STALE_REPO/scripts/package-qpk.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+echo "qpk ${PKG_SMOKE_VER} (no-build stub)"
+SH
+chmod 755 "$PKG_STALE_REPO/scripts/package-qpk.sh"
+t6e_rc=0
+t6e_out="$(/bin/bash "$RUN_TEST" "$PKG_STALE_REPO/scripts/test-package-qpk.sh" --native 2>&1)" || t6e_rc=$?
+if [ "$t6e_rc" -ne 0 ] \
+   && grep -Fq "FAIL N1 native package-qpk.sh" <<< "$t6e_out" \
+   && grep -Fq "archive=no" <<< "$t6e_out" \
+   && grep -Fq "sha=no" <<< "$t6e_out"; then
+  pass "T6e test-package-qpk.sh --native deletes stale archive/.sha256 before package-qpk.sh and fails N1 on no-build"
+else
+  fail "T6e test-package-qpk.sh --native stale archive" "rc=$t6e_rc out=$t6e_out"
+fi
+
 # T7: callee-owned file-level gate (T7 root-cause design rev 2, bash/awk, no Python).
 # Every tracked test-*/check-*/*_test .sh file (except scripts/ci/test-lib.sh) must contain
 # exactly one unconditional `source "$<VAR>/scripts/ci/test-lib.sh"` line, preceded ONLY by:
