@@ -4528,3 +4528,61 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
     }
 }
+
+// ── Test 52 (B18): completion trampoline double-fire panics in ALL build modes (incl. ReleaseFast) ──
+
+test "B18: completion trampoline fired twice panics in every build mode (including ReleaseFast)" {
+    if (builtin.sanitize_thread) return; // fork() is unsupported under ThreadSanitizer.
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return;
+
+    const posix = struct {
+        extern "c" fn fork() std.c.pid_t;
+        extern "c" fn pipe(fds: *[2]std.c.fd_t) c_int;
+        extern "c" fn dup2(oldfd: std.c.fd_t, newfd: std.c.fd_t) c_int;
+        extern "c" fn _exit(status: c_int) noreturn;
+    };
+
+    var fds: [2]std.c.fd_t = .{ -1, -1 };
+    try std.testing.expectEqual(@as(c_int, 0), posix.pipe(&fds));
+
+    const pid = posix.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        _ = std.c.close(fds[0]);
+        _ = posix.dup2(fds[1], 2);
+        _ = std.c.close(fds[1]);
+
+        FakeBackend.reset();
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+        const hc = createQueueHc(stream) catch posix._exit(2);
+        var cb = qs.CommandBuffer.beginWithHoldContext(stream, false, hc) catch posix._exit(3);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire) orelse posix._exit(4);
+        cb.commitAsync() catch posix._exit(5);
+
+        const hfn = raw_cb.handler_fn orelse posix._exit(6);
+        const hctx = raw_cb.handler_ctx;
+        // 1st fire: valid completion.
+        hfn(hctx, 0);
+        // 2nd fire: MUST hard-panic in every build mode (including ReleaseFast).
+        hfn(hctx, 0);
+        posix._exit(0);
+    }
+
+    _ = std.c.close(fds[1]);
+    var err_buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < err_buf.len) {
+        const n = std.c.read(fds[0], err_buf[total..].ptr, err_buf.len - total);
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+    _ = std.c.close(fds[0]);
+
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    const ustatus: u32 = @bitCast(status);
+    const exited_zero = std.c.W.IFEXITED(ustatus) and std.c.W.EXITSTATUS(ustatus) == 0;
+    try std.testing.expect(!exited_zero);
+    const stderr_text = err_buf[0..total];
+    try std.testing.expect(std.mem.indexOf(u8, stderr_text, "completion trampoline") != null);
+}

@@ -2632,6 +2632,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/engine_host.zig", .decl = "EngineHost.openDynamic" },
+                .name = "typed",
+                .count = 1,
+                .reason = "CLI / host explicit dynamic engine plugin library path",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "src/backend/registry.zig", .decl = "loadBackendPlugin" },
                 .name = "typed",
                 .count = 1,

@@ -2,6 +2,7 @@
 //! Zero GPU calls, zero model weights, zero external network access.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const qe = @import("quickengine");
 const qst = @import("quickstream");
 const qs = @import("quickserve");
@@ -2107,4 +2108,212 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
         try testing.expectApproxEqAbs(@as(f32, 0.9), fake.last_top_p, 1e-5);
         try testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
     }
+}
+
+test "Q05 + engine_host: openDynamic copies verdict.why into host memory, preflights with checkLoadable, and never dlcloses" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return;
+
+    const cc_helper = struct {
+        fn compileFakeEngineDylib(
+            allocator: Allocator,
+            tmp: *std.testing.TmpDir,
+            root: []const u8,
+            src_rel: []const u8,
+            out_rel: []const u8,
+            c_src: []const u8,
+        ) ![]u8 {
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = src_rel, .data = c_src });
+            const src_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, src_rel });
+            defer allocator.free(src_path);
+            const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, out_rel });
+            errdefer allocator.free(out_path);
+
+            const res = try std.process.run(allocator, std.testing.io, .{
+                .argv = &.{ "cc", "-shared", "-fPIC", "-O2", src_path, "-o", out_path },
+            });
+            defer allocator.free(res.stdout);
+            defer allocator.free(res.stderr);
+            const ok = switch (res.term) {
+                .exited => |code| code == 0,
+                else => false,
+            };
+            if (!ok) {
+                std.debug.print("cc failed compiling {s}:\n{s}\n", .{ src_rel, res.stderr });
+                return error.CompileFailed;
+            }
+            return out_path;
+        }
+    };
+
+    const gpa = testing.allocator;
+    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "fail_dir");
+    try tmp.dir.createDirPath(std.testing.io, "ok_dir");
+    const fail_dir = try std.fmt.allocPrint(gpa, "{s}/fail_dir", .{root});
+    defer gpa.free(fail_dir);
+    const ok_dir = try std.fmt.allocPrint(gpa, "{s}/ok_dir", .{root});
+    defer gpa.free(ok_dir);
+
+    // 1. Q05: fake engine whose open() fails with verdict.why pointing at plugin static storage
+    //    and whose __attribute__((destructor)) poisons g_why + drops a marker if dlclosed.
+    const fail_src = try std.fmt.allocPrint(gpa,
+        \\#include <stdint.h>
+        \\#include <stdio.h>
+        \\#include <string.h>
+        \\typedef struct {{ const char* ptr; size_t len; }} Str;
+        \\typedef struct {{ uint8_t code; Str why; }} Verdict;
+        \\typedef struct {{ uint32_t size; uint32_t _pad; Str model_dir; }} OpenHead;
+        \\static char g_why[64] = "fake-engine-refused";
+        \\static char g_marker[512] = {{0}};
+        \\static int g_armed = 0;
+        \\static void* fake_open(const void* o_raw, void* info, Verdict* out) {{
+        \\    (void)info;
+        \\    const OpenHead* o = (const OpenHead*)o_raw;
+        \\    if (o && o->model_dir.ptr && o->model_dir.len > 0 && o->model_dir.len < 400) {{
+        \\        char pbuf[512];
+        \\        snprintf(g_marker, sizeof(g_marker), "%.*s/unloaded", (int)o->model_dir.len, o->model_dir.ptr);
+        \\        snprintf(pbuf, sizeof(pbuf), "%.*s/why_addr", (int)o->model_dir.len, o->model_dir.ptr);
+        \\        FILE* f = fopen(pbuf, "w");
+        \\        if (f) {{ fprintf(f, "%llu", (unsigned long long)(uintptr_t)g_why); fclose(f); }}
+        \\        g_armed = 1;
+        \\    }}
+        \\    if (out) {{
+        \\        out->code = 4;
+        \\        out->why.ptr = g_why;
+        \\        out->why.len = strlen(g_why);
+        \\    }}
+        \\    return NULL;
+        \\}}
+        \\static void fake_noop(void) {{}}
+        \\__attribute__((destructor)) static void on_unload(void) {{
+        \\    memset(g_why, 'X', 19);
+        \\    if (g_armed && g_marker[0] != 0) {{
+        \\        FILE* f = fopen(g_marker, "w");
+        \\        if (f) {{ fputs("unloaded", f); fclose(f); }}
+        \\    }}
+        \\}}
+        \\typedef struct {{
+        \\    uint32_t size;
+        \\    uint32_t version;
+        \\    void* slots[24];
+        \\}} FakeEngine;
+        \\const FakeEngine qs_engine_v1 = {{
+        \\    .size = {d}u,
+        \\    .version = {d}u,
+        \\    .slots = {{
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_open,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        NULL,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\    }},
+        \\}};
+    , .{ @sizeOf(qe.Engine), qe.version });
+    defer gpa.free(fail_src);
+
+    const fail_out = try std.fmt.allocPrint(gpa, "libfake_fail_engine{s}", .{suffix});
+    defer gpa.free(fail_out);
+    const fail_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_fail_engine.c", fail_out, fail_src);
+    defer gpa.free(fail_path);
+
+    var verdict: qe.Verdict = .{};
+    try testing.expectError(
+        error.EngineOpenFailed,
+        qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try testing.expectEqualStrings("fake-engine-refused", qe.items(u8, verdict.why));
+    // Verify verdict.why was copied into host memory (not pointing at plugin's g_why).
+    const addr_txt = try tmp.dir.readFileAlloc(std.testing.io, "fail_dir/why_addr", gpa, .limited(64));
+    defer gpa.free(addr_txt);
+    const plugin_why_addr = try std.fmt.parseInt(usize, std.mem.trim(u8, addr_txt, " \t\r\n"), 10);
+    try testing.expect(@intFromPtr(verdict.why.ptr) != plugin_why_addr);
+    // Verify openDynamic did not unload the plugin after running its code.
+    try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "fail_dir/unloaded", .{}));
+
+    // 2. Successful openDynamic + close() must NOT dlclose the plugin (process-lifetime residency)
+    //    and openDynamic must refuse symlinks / @rpath via fsopen.checkLoadable.
+    const ok_src = try std.fmt.allocPrint(gpa,
+        \\#include <stdint.h>
+        \\#include <stdio.h>
+        \\typedef struct {{ const char* ptr; size_t len; }} Str;
+        \\typedef struct {{ uint32_t size; uint32_t _pad; Str model_dir; }} OpenHead;
+        \\static int g_dummy_handle = 1;
+        \\static char g_marker[512] = {{0}};
+        \\static int g_armed = 0;
+        \\static void* fake_open(const void* o_raw, void* info, void* out) {{
+        \\    (void)info; (void)out;
+        \\    const OpenHead* o = (const OpenHead*)o_raw;
+        \\    if (o && o->model_dir.ptr && o->model_dir.len > 0 && o->model_dir.len < 400) {{
+        \\        snprintf(g_marker, sizeof(g_marker), "%.*s/unloaded", (int)o->model_dir.len, o->model_dir.ptr);
+        \\        g_armed = 1;
+        \\    }}
+        \\    return &g_dummy_handle;
+        \\}}
+        \\static void fake_close(void* h) {{ (void)h; }}
+        \\static void fake_noop(void) {{}}
+        \\__attribute__((destructor)) static void on_unload(void) {{
+        \\    if (g_armed && g_marker[0] != 0) {{
+        \\        FILE* f = fopen(g_marker, "w");
+        \\        if (f) {{ fputs("unloaded", f); fclose(f); }}
+        \\    }}
+        \\}}
+        \\typedef struct {{
+        \\    uint32_t size;
+        \\    uint32_t version;
+        \\    void* slots[24];
+        \\}} FakeEngine;
+        \\const FakeEngine qs_engine_v1 = {{
+        \\    .size = {d}u,
+        \\    .version = {d}u,
+        \\    .slots = {{
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_open,
+        \\        (void*)fake_close,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        NULL,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\    }},
+        \\}};
+    , .{ @sizeOf(qe.Engine), qe.version });
+    defer gpa.free(ok_src);
+
+    const ok_out = try std.fmt.allocPrint(gpa, "libfake_ok_engine{s}", .{suffix});
+    defer gpa.free(ok_out);
+    const ok_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_ok_engine.c", ok_out, ok_src);
+    defer gpa.free(ok_path);
+
+    // fsopen.checkLoadable preflight must refuse FIFOs (non-blocking), directories, @rpath, and
+    // bare library names (no '/') with EngineLoadFailed BEFORE dlopen (on unpatched main,
+    // bare "libSystem.B.dylib" reaches dlopen and returns EngineSymbolNotFound instead).
+    const fifo_rel = try std.fmt.allocPrint(gpa, "libfake_fifo{s}", .{suffix});
+    defer gpa.free(fifo_rel);
+    const fifo_path = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ root, fifo_rel }, 0);
+    defer gpa.free(fifo_path);
+    const mkfifo_fn = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    }.mkfifo;
+    try testing.expectEqual(@as(c_int, 0), mkfifo_fn(fifo_path.ptr, 0o600));
+    try testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, fifo_path, .{ .model_dir = ok_dir }, 0, null));
+    try testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, ok_dir, .{ .model_dir = ok_dir }, 0, null));
+    try testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, "@rpath/libfake.dylib", .{ .model_dir = ok_dir }, 0, null));
+    if (builtin.os.tag == .macos) {
+        try testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, "libSystem.B.dylib", .{ .model_dir = ok_dir }, 0, null));
+    }
+
+    // Real regular path loads cleanly, and host.close() does NOT unload the library.
+    var host = try qs.EngineHost.openDynamic(gpa, ok_path, .{ .model_dir = ok_dir }, 0, null);
+    host.close();
+    try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "ok_dir/unloaded", .{}));
 }

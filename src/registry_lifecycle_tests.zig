@@ -1550,8 +1550,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
 
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(bad_size_path));
         const sdiag = reg.lastDiscoveryError();
-        try std.testing.expect(std.mem.indexOf(u8, sdiag, "wrong_size_plugin") != null);
-        try std.testing.expect(std.mem.indexOf(u8, sdiag, "2.3.4") != null);
+        // B05: struct_size mismatch refuses before spanning plugin name/version pointers.
         try std.testing.expect(std.mem.indexOf(u8, sdiag, "plugin_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, sdiag, "host_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, sdiag, "pg0_bad_size") != null);
@@ -2709,4 +2708,45 @@ test "#859: loadBackendPlugin rejects vtable pointers below host page size (0x10
         try std.testing.expect(reg.hasLoadFailure(.metal));
         try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "0x1000") != null);
     }
+}
+
+test "B05: validatePluginVTable checks struct_size before spanning plugin name/version pointers" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "b05_trunc_dir");
+
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    // Wrong-size vtable (>= header_min_size, != host_size) with unmapped page-zero pointers in
+    // name/version: on unpatched main, validatePluginVTable calls pluginIdentity(c_vt) before
+    // checking struct_size and SIGSEGVs inside std.mem.span(c_vt.name).
+    const trunc_src =
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = 64u,
+        \\    .kind = QS_BACKEND_METAL,
+        \\    .name = (const char*)(uintptr_t)0x10u,
+        \\    .version = (const char*)(uintptr_t)0x20u,
+        \\};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const trunc_out = try std.fmt.allocPrint(allocator, "b05_trunc_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(trunc_out);
+    const trunc_path = try compileSharedCWithFilename(allocator, &tmp, root, "b05_trunc_vt.c", trunc_out, trunc_src);
+    defer allocator.free(trunc_path);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(trunc_path));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "plugin_size=64") != null);
 }
