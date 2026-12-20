@@ -1489,11 +1489,11 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
         const cuda_loaded_before = reg.isDynamicallyLoaded(.cuda);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(bad_abi_path));
         const diag = reg.lastDiscoveryError();
-        // Pre-ABI mismatch must NOT dereference untrusted `c_vt.*` (#776); diagnostic still names
-        // reported ABI, host ABI, sizes, and path.
+        // Pre-ABI mismatch must NOT dereference untrusted `c_vt.*` (#776) and must NOT fabricate
+        // a `plugin_size=0` value; diagnostic names reported ABI, host ABI, host_size, and path.
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_abi=99") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=2") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_size=") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_size=") == null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "host_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "pg0_bad_abi") != null);
         try std.testing.expectEqual(cuda_loaded_before, reg.isDynamicallyLoaded(.cuda));
@@ -2257,14 +2257,27 @@ test "kernel groups: checkAllAllocationFailures across registerKernel, freeze, a
 test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, Arena & AlignedWeightArena HoldContext" {
     const alloc = std.testing.allocator;
     const StubHooks = struct {
+        const Event = enum {
+            residency_add,
+            residency_remove,
+            residency_commit,
+            buffer_release,
+            stream_release,
+            dev_release,
+        };
         const FakeBuf = struct {
             bytes: []align(qs.types.APPLE_PAGE_SIZE) u8,
+            owned: bool,
         };
         var fake_alloc: std.mem.Allocator = undefined;
         var add_calls: usize = 0;
         var remove_calls: usize = 0;
         var commit_calls: usize = 0;
         var release_calls: usize = 0;
+        var stream_release_calls: usize = 0;
+        var dev_release_calls: usize = 0;
+        var events: [32]Event = undefined;
+        var event_len: usize = 0;
 
         fn reset(a: std.mem.Allocator) void {
             fake_alloc = a;
@@ -2272,6 +2285,15 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
             remove_calls = 0;
             commit_calls = 0;
             release_calls = 0;
+            stream_release_calls = 0;
+            dev_release_calls = 0;
+            event_len = 0;
+        }
+        fn record(ev: Event) void {
+            if (event_len < events.len) {
+                events[event_len] = ev;
+                event_len += 1;
+            }
         }
         fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
             const fb = fake_alloc.create(FakeBuf) catch return qs.Error.OutOfMemory;
@@ -2279,64 +2301,140 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
             const aligned_len = qs.types.alignUpChecked(@max(len, qs.types.APPLE_PAGE_SIZE), qs.types.APPLE_PAGE_SIZE) orelse return qs.Error.InvalidShape;
             const mem = fake_alloc.alignedAlloc(u8, .fromByteUnits(qs.types.APPLE_PAGE_SIZE), aligned_len) catch return qs.Error.OutOfMemory;
             @memset(mem, 0);
-            fb.* = .{ .bytes = mem };
+            fb.* = .{ .bytes = mem, .owned = true };
             return .{ .raw = @ptrCast(fb), .host_ptr = mem.ptr, .len = aligned_len, .domain = domain };
+        }
+        fn bufferWrapHostNoCopy(_: *anyopaque, page_ptr: *anyopaque, page_len: usize) qs.Error!*anyopaque {
+            const fb = fake_alloc.create(FakeBuf) catch return qs.Error.OutOfMemory;
+            const ptr: [*]align(qs.types.APPLE_PAGE_SIZE) u8 = @ptrCast(@alignCast(page_ptr));
+            fb.* = .{ .bytes = ptr[0..page_len], .owned = false };
+            return @ptrCast(fb);
         }
         fn bufferRelease(raw: *anyopaque) void {
             release_calls += 1;
+            record(.buffer_release);
             const fb: *FakeBuf = @ptrCast(@alignCast(raw));
-            fake_alloc.free(fb.bytes);
+            if (fb.owned) fake_alloc.free(fb.bytes);
             fake_alloc.destroy(fb);
         }
         fn residencyAdd(_: *anyopaque, _: *anyopaque) void {
             add_calls += 1;
+            record(.residency_add);
         }
         fn residencyRemove(_: *anyopaque, _: *anyopaque) void {
             remove_calls += 1;
+            record(.residency_remove);
         }
         fn residencyCommit(_: *anyopaque) void {
             commit_calls += 1;
+            record(.residency_commit);
+        }
+        fn streamRelease(_: *anyopaque) void {
+            stream_release_calls += 1;
+            record(.stream_release);
+        }
+        fn devRelease(_: *anyopaque) void {
+            dev_release_calls += 1;
+            record(.dev_release);
+        }
+        fn assertTeardownOrder(expected_adds: usize, expected_removes: usize, expected_releases: usize) !void {
+            try std.testing.expectEqual(expected_adds, add_calls);
+            try std.testing.expectEqual(expected_removes, remove_calls);
+            try std.testing.expectEqual(expected_releases, release_calls);
+            try std.testing.expectEqual(@as(usize, 1), stream_release_calls);
+            try std.testing.expectEqual(@as(usize, 1), dev_release_calls);
+            var stream_idx: ?usize = null;
+            var dev_idx: ?usize = null;
+            var last_remove_idx: ?usize = null;
+            var last_buf_release_idx: ?usize = null;
+            for (events[0..event_len], 0..) |ev, i| {
+                switch (ev) {
+                    .residency_remove => last_remove_idx = i,
+                    .buffer_release => last_buf_release_idx = i,
+                    .stream_release => stream_idx = i,
+                    .dev_release => dev_idx = i,
+                    else => {},
+                }
+            }
+            const s_idx = stream_idx orelse return error.TestUnexpectedResult;
+            const d_idx = dev_idx orelse return error.TestUnexpectedResult;
+            // #528 S1/T01 teardown order: residency eviction and buffer releases precede streamRelease,
+            // which precedes devRelease.
+            try std.testing.expect(s_idx < d_idx);
+            if (last_remove_idx) |r_idx| try std.testing.expect(r_idx < s_idx);
+            if (last_buf_release_idx) |b_idx| try std.testing.expect(b_idx < s_idx);
         }
     };
 
+    var page_backing: [qs.types.APPLE_PAGE_SIZE]u8 align(qs.types.APPLE_PAGE_SIZE) = @splat(0);
+
     // 1. stubVTable with residency hooks enabled -> Context.initWithVTable + Arena + AlignedWeightArena
-    //    must bind to ctx.holdContext() (never fallbackContext) and tear down cleanly via ctx.deinit().
+    //    must bind to ctx.holdContext() (never fallbackContext) and tear down in #528 S1/T01 order.
     StubHooks.reset(alloc);
     var vt_res = qs.backend.stubVTable(.metal);
     vt_res.bufferAlloc = &StubHooks.bufferAlloc;
+    vt_res.bufferWrapHostNoCopy = &StubHooks.bufferWrapHostNoCopy;
     vt_res.bufferRelease = &StubHooks.bufferRelease;
     vt_res.residencyAdd = &StubHooks.residencyAdd;
     vt_res.residencyRemove = &StubHooks.residencyRemove;
     vt_res.residencyCommit = &StubHooks.residencyCommit;
+    vt_res.streamRelease = &StubHooks.streamRelease;
+    vt_res.deviceRelease = &StubHooks.devRelease;
 
-    var ctx = try qs.Context.initWithVTable(alloc, &vt_res);
-    defer ctx.deinit();
-    try std.testing.expect(ctx.hold_ctx != null);
-    try std.testing.expect(ctx.queue.supportsResidency());
+    {
+        var ctx = try qs.Context.initWithVTable(alloc, &vt_res);
+        try std.testing.expect(ctx.hold_ctx != null);
+        try std.testing.expect(ctx.queue.supportsResidency());
 
-    // #776 / #635: Arena backing Buffer must bind to ctx.holdContext(), not fallbackContext().
-    var arena = try ctx.createArena(4096);
-    defer arena.deinit();
-    try std.testing.expect(arena.ownerHold().?.ctx == ctx.holdContext());
-    try std.testing.expect(arena.buf.ownerHold().?.ctx == ctx.holdContext());
-    try std.testing.expect(arena.buf.ownerHold().?.ctx != qs.lifecycle.hold.fallbackContext());
+        // Wrap a host buffer in ctx.wraps and mark resident so ctx.deinit() drives wraps teardown.
+        const wrapped = try ctx.wraps.wrapTensor(ctx.dev, &page_backing, &.{16}, .float32);
+        ctx.makeBufferResident(wrapped.mtl_buf.?);
+        ctx.commitResidency();
+        try std.testing.expectEqual(@as(usize, 1), StubHooks.add_calls);
+        try std.testing.expectEqual(@as(usize, 1), StubHooks.commit_calls);
 
-    // #776 / #635: AlignedWeightArena slab Buffer must bind to ctx.holdContext(), not fallbackContext().
-    var warena = ctx.createAlignedWeightArena(alloc);
-    defer warena.deinit();
-    const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
-    const wt = try warena.copyAligned(ctx.dev, std.mem.sliceAsBytes(&vals), &.{ 2, 2 }, .float32, null, null);
-    try std.testing.expect(wt.owner != null);
-    try std.testing.expect(wt.owner.?.ctx == ctx.holdContext());
-    try std.testing.expect(wt.owner.?.ctx != qs.lifecycle.hold.fallbackContext());
+        // #776 / #635: Arena backing Buffer must bind to ctx.holdContext(), not fallbackContext().
+        var arena = try ctx.createArena(4096);
+        try std.testing.expect(arena.ownerHold().?.ctx == ctx.holdContext());
+        try std.testing.expect(arena.buf.ownerHold().?.ctx == ctx.holdContext());
+        try std.testing.expect(arena.buf.ownerHold().?.ctx != qs.lifecycle.hold.fallbackContext());
 
-    // 2. stubVTable without residency hooks -> supportsResidency() is false.
+        // #776 / #635: AlignedWeightArena slab Buffer must bind to ctx.holdContext(), not fallbackContext().
+        var warena = ctx.createAlignedWeightArena(alloc);
+        const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+        const wt = try warena.copyAligned(ctx.dev, std.mem.sliceAsBytes(&vals), &.{ 2, 2 }, .float32, null, null);
+        try std.testing.expect(wt.owner != null);
+        try std.testing.expect(wt.owner.?.ctx == ctx.holdContext());
+        try std.testing.expect(wt.owner.?.ctx != qs.lifecycle.hold.fallbackContext());
+
+        // Explicitly tear down arenas and context, then verify counts & strict #528 teardown order.
+        warena.deinit();
+        arena.deinit();
+        ctx.evictBufferResident(wrapped.mtl_buf.?);
+        ctx.deinit();
+        try StubHooks.assertTeardownOrder(1, 1, 3);
+    }
+
+    // 2. Context.initFromDeviceAndStream preserves the exact same #528 S1/T01 teardown order.
+    StubHooks.reset(alloc);
+    {
+        const dev_ds = try qs.Device.initWithVTable(&vt_res);
+        const stream_ds = try dev_ds.createStream();
+        var ctx_ds = try qs.Context.initFromDeviceAndStream(alloc, dev_ds, stream_ds);
+        const wrapped_ds = try ctx_ds.wraps.wrapTensor(ctx_ds.dev, &page_backing, &.{16}, .float32);
+        ctx_ds.makeBufferResident(wrapped_ds.mtl_buf.?);
+        ctx_ds.evictBufferResident(wrapped_ds.mtl_buf.?);
+        ctx_ds.deinit();
+        try StubHooks.assertTeardownOrder(1, 1, 1);
+    }
+
+    // 3. stubVTable without residency hooks -> supportsResidency() is false.
     var vt_nores = qs.backend.stubVTable(.metal);
     var ctx2 = try qs.Context.initWithVTable(alloc, &vt_nores);
     defer ctx2.deinit();
     try std.testing.expect(!ctx2.queue.supportsResidency());
 
-    // 3. initFromDeviceAndStream rejects mismatched dev.vt != stream.vt.
+    // 4. initFromDeviceAndStream rejects mismatched dev.vt != stream.vt.
     var dev_a = try qs.Device.initWithVTable(&vt_res);
     defer dev_a.deinit();
     var dev_b = try qs.Device.initWithVTable(&vt_nores);

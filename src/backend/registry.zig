@@ -1209,7 +1209,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         var pbuf: [320]u8 = undefined;
         const prefix = std.fmt.bufPrint(
             &pbuf,
-            "backend plugin ABI mismatch (PluginAbiMismatch, plugin_abi={d} host_abi={d} plugin_size=0 host_size={d}; rebuild plugin or remove it): ",
+            "backend plugin ABI mismatch (PluginAbiMismatch, plugin_abi={d} host_abi={d} host_size={d}; rebuild plugin or remove it): ",
             .{ abi_ver, QS_BACKEND_ABI_VERSION, host_size },
         ) catch "backend plugin ABI mismatch (PluginAbiMismatch): ";
         _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
