@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const requireResidencySets = common.requireResidencySets;
 const randUniform = common.randUniform;
@@ -153,37 +154,59 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
         try std.testing.expectEqualSlices(u16, exp_row, got_row);
     }
 
-    // 3. Fast in-place slice update (`mlx_slice_update_inplace`): 4D KV cache `[1, 2, 32, 256]` bf16.
-    const kv_sh = [_]c_int{ 1, 2, 32, 256 };
-    var kv_cache = m.mlx_array_new();
-    defer _ = m.mlx_array_free(kv_cache);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&kv_cache, &kv_sh, 4, .bfloat16, s));
-    const kv_buf_before = (try m.asTensor(kv_cache)).mtl_buf;
+    // 3. Fast in-place slice update (`mlx_slice_update_inplace` -> `qs_kv_append_bf16`):
+    //    multi-batch 4D padded KV cache `[B=2, H=3, CAP=11, D=256]` bf16 with `dst_ss > D`,
+    //    `dst_sh > CAP * dst_ss`, `dst_sb > H * dst_sh`, non-zero offset, and non-zero step.
+    {
+        var ctx = try qs.Context.init(std.testing.allocator);
+        defer ctx.deinit();
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0801 });
+        defer case.deinit();
 
-    const upd_sh = [_]c_int{ 1, 2, 3, 256 };
-    const upd_host = try std.testing.allocator.alloc(u16, 2 * 3 * 256);
-    defer std.testing.allocator.free(upd_host);
-    for (upd_host, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((idx % 97) + 1)) * 0.5);
-    const upd_arr = m.mlx_array_new_data(@ptrCast(upd_host.ptr), &upd_sh, 4, .bfloat16);
-    defer _ = m.mlx_array_free(upd_arr);
+        const d = try case.dims(.{ .B = 2, .H = 3, .CAP = 11, .S_new = 4, .D = 256 });
+        const step: i32 = try case.offset("kv_step", 1, d.CAP - d.S_new);
+        const kv_op = try case.mlxInput("kv", .bfloat16, &.{ d.B, d.H, d.CAP, d.D }, .{});
+        const upd_op = try case.mlxInput("upd", .bfloat16, &.{ d.B, d.H, d.S_new, d.D }, .{});
 
-    const st4 = [_]c_int{ 0, 0, 10, 0 };
-    const sp4 = [_]c_int{ 1, 2, 13, 256 };
-    const sr4 = [_]c_int{ 1, 1, 1, 1 };
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(kv_cache, upd_arr, &st4, 4, &sp4, 4, &sr4, 4, s));
-    // Must mutate the exact same underlying GPU buffer in place!
-    try std.testing.expectEqual(kv_buf_before, (try m.asTensor(kv_cache)).mtl_buf);
-    const kv_ptr = m.mlx_array_data_bfloat16(kv_cache).?;
-    for (0..2) |h| {
-        for (0..32) |t_i| {
-            const dst_row = kv_ptr[(h * 32 + t_i) * 256 ..][0..256];
-            if (t_i >= 10 and t_i < 13) {
-                const exp_row = upd_host[(h * 3 + (t_i - 10)) * 256 ..][0..256];
-                try std.testing.expectEqualSlices(u16, exp_row, dst_row);
-            } else {
-                for (dst_row) |elem| try std.testing.expectEqual(@as(u16, 0), elem);
+        const kv_cache = kv_op.mlx_arr.?;
+        const kv_buf_before = (try m.asTensor(kv_cache)).mtl_buf;
+
+        const st4 = [_]c_int{ 0, 0, @intCast(step), 0 };
+        const sp4 = [_]c_int{ @intCast(d.B), @intCast(d.H), @intCast(step + d.S_new), @intCast(d.D) };
+        const sr4 = [_]c_int{ 1, 1, 1, 1 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(kv_cache, upd_op.mlx_arr.?, &st4, 4, &sp4, 4, &sr4, 4, s));
+        // Must mutate the exact same underlying GPU buffer in place!
+        try std.testing.expectEqual(kv_buf_before, (try m.asTensor(kv_cache)).mtl_buf);
+
+        var kv_mat = m.mlx_array_new();
+        defer _ = m.mlx_array_free(kv_mat);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&kv_mat, kv_cache, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(kv_mat));
+        const kv_ptr = m.mlx_array_data_bfloat16(kv_mat).?;
+
+        const kv_init = try kv_op.logical(u16);
+        const upd_log = try upd_op.logical(u16);
+        const b_u: usize = @intCast(d.B);
+        const h_u: usize = @intCast(d.H);
+        const cap_u: usize = @intCast(d.CAP);
+        const snew_u: usize = @intCast(d.S_new);
+        const d_u: usize = @intCast(d.D);
+        const step_u: usize = @intCast(step);
+        for (0..b_u) |bi| {
+            for (0..h_u) |hi| {
+                for (0..cap_u) |t_i| {
+                    const dst_row = kv_ptr[((bi * h_u + hi) * cap_u + t_i) * d_u ..][0..d_u];
+                    if (t_i >= step_u and t_i < step_u + snew_u) {
+                        const exp_row = upd_log[((bi * h_u + hi) * snew_u + (t_i - step_u)) * d_u ..][0..d_u];
+                        try std.testing.expectEqualSlices(u16, exp_row, dst_row);
+                    } else {
+                        const exp_row = kv_init[((bi * h_u + hi) * cap_u + t_i) * d_u ..][0..d_u];
+                        try std.testing.expectEqualSlices(u16, exp_row, dst_row);
+                    }
+                }
             }
         }
+        try case.finish();
     }
 
     // 4. NativeDirectSession + 16-entry Epoch Ring wrap-around (18 async sessions) + targeted waitForEpoch.
@@ -324,12 +347,31 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
     const upd2_arr = m.mlx_array_new_data(@ptrCast(&upd2_host), &upd_sh, 2, .bfloat16);
     defer _ = m.mlx_array_free(upd2_arr);
 
+    // Distinct concat widths (`a_dim=48 != b_dim=80 != c_dim=32`) via `qs_test_operands` so
+    // `qs_concat2_u16` (`a_dim` vs `b_dim`) is verified against an independent host reference.
+    var ctx_cat = try qs.Context.init(std.testing.allocator);
+    defer ctx_cat.deinit();
+    var cat_case = try test_operands.Case.init(&ctx_cat, std.testing.allocator, .{ .seed = 0x5d9a_0901 });
+    defer cat_case.deinit();
+    const cd = try cat_case.dims(.{ .R = 4, .A = 48, .B = 80, .C = 32 });
+    const cat_a_op = try cat_case.mlxInput("cat_a", .bfloat16, &.{ cd.R, cd.A }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis2_contract, .a, .scalar),
+    });
+    const cat_b_op = try cat_case.mlxInput("cat_b", .bfloat16, &.{ cd.R, cd.B }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis2_contract, .b, .scalar),
+    });
+    const cat_c_op = try cat_case.mlxInput("cat_c", .bfloat16, &.{ cd.R, cd.C }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis2_contract, .a, .scalar),
+    });
+    const cat2_elems: usize = 4 * (48 + 80);
+    const cat3_elems: usize = 4 * (48 + 80 + 32);
+
     const RunResult = struct {
         joined: [n_elems]u16,
         snap_before_mut: [n_elems]u16,
         mut_final: [n_elems]u16,
-        concat2: [n_elems * 2]u16,
-        concat3: [n_elems * 3]u16,
+        concat2: [cat2_elems]u16,
+        concat3: [cat3_elems]u16,
         padded: [4 * 72]u16,
         mid_read_elem0: u16,
         barriers: u32,
@@ -344,6 +386,9 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             wa: m.mlx_array,
             upd_a: m.mlx_array,
             upd_b: m.mlx_array,
+            ca: m.mlx_array,
+            cb: m.mlx_array,
+            cc: m.mlx_array,
             st: m.mlx_stream,
         ) !RunResult {
             try m.syncAll();
@@ -396,15 +441,15 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(mut_buf, upd_a, &st_a, 2, &sp_a, 2, &sr2, 2, st));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(mut_buf, upd_b, &st_b, 2, &sp_b, 2, &sr2, 2, st));
 
-            // 4. `mlx_concatenate_axis` vec16 fast path (both 2-way single-dispatch and 3-way multi-slice).
-            var c2_items = [_]m.mlx_array{ br1, br2 };
+            // 4. `mlx_concatenate_axis` with distinct widths `a_dim=48 != b_dim=80 != c_dim=32`.
+            var c2_items = [_]m.mlx_array{ ca, cb };
             const c2_vec = m.mlx_vector_array_new_data(&c2_items, 2);
             defer _ = m.mlx_vector_array_free(c2_vec);
             var concat2 = m.mlx_array_new();
             defer _ = m.mlx_array_free(concat2);
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&concat2, c2_vec, 1, st));
 
-            var c3_items = [_]m.mlx_array{ br1, br2, br3 };
+            var c3_items = [_]m.mlx_array{ ca, cb, cc };
             const c3_vec = m.mlx_vector_array_new_data(&c3_items, 3);
             defer _ = m.mlx_vector_array_free(c3_vec);
             var concat3 = m.mlx_array_new();
@@ -445,8 +490,8 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             @memcpy(&res.joined, m.mlx_array_data_bfloat16(joined).?[0..n_elems]);
             @memcpy(&res.snap_before_mut, m.mlx_array_data_bfloat16(snap).?[0..n_elems]);
             @memcpy(&res.mut_final, m.mlx_array_data_bfloat16(post_mut).?[0..n_elems]);
-            @memcpy(&res.concat2, m.mlx_array_data_bfloat16(concat2).?[0 .. n_elems * 2]);
-            @memcpy(&res.concat3, m.mlx_array_data_bfloat16(concat3).?[0 .. n_elems * 3]);
+            @memcpy(&res.concat2, m.mlx_array_data_bfloat16(concat2).?[0..cat2_elems]);
+            @memcpy(&res.concat3, m.mlx_array_data_bfloat16(concat3).?[0..cat3_elems]);
             @memcpy(&res.padded, m.mlx_array_data_bfloat16(padded).?[0 .. 4 * 72]);
             res.mid_read_elem0 = mid_elem0;
             res.barriers = barriers;
@@ -455,8 +500,8 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
         }
     };
 
-    const ref_serial = try Runner.run(false, x_arr, y_arr, w_arr, upd1_arr, upd2_arr, s);
-    const got_conc = try Runner.run(true, x_arr, y_arr, w_arr, upd1_arr, upd2_arr, s);
+    const ref_serial = try Runner.run(false, x_arr, y_arr, w_arr, upd1_arr, upd2_arr, cat_a_op.mlx_arr.?, cat_b_op.mlx_arr.?, cat_c_op.mlx_arr.?, s);
+    const got_conc = try Runner.run(true, x_arr, y_arr, w_arr, upd1_arr, upd2_arr, cat_a_op.mlx_arr.?, cat_b_op.mlx_arr.?, cat_c_op.mlx_arr.?, s);
 
     // Serial mode must emit zero concurrent-encoder barriers; concurrent mode must emit strictly
     // fewer barriers than dispatches (parallel overlap!).
@@ -474,6 +519,19 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
     try std.testing.expectEqualSlices(u16, &ref_serial.padded, &got_conc.padded);
     try std.testing.expectEqual(ref_serial.joined[0], got_conc.mid_read_elem0);
     try std.testing.expectEqual(ref_serial.mid_read_elem0, got_conc.mid_read_elem0);
+
+    // Independent host-reference check on `concat2` (48+80) and `concat3` (48+80+32).
+    const ca_log = try cat_a_op.logical(u16);
+    const cb_log = try cat_b_op.logical(u16);
+    const cc_log = try cat_c_op.logical(u16);
+    for (0..4) |r| {
+        try std.testing.expectEqualSlices(u16, ca_log[r * 48 ..][0..48], got_conc.concat2[r * 128 ..][0..48]);
+        try std.testing.expectEqualSlices(u16, cb_log[r * 80 ..][0..80], got_conc.concat2[r * 128 + 48 ..][0..80]);
+        try std.testing.expectEqualSlices(u16, ca_log[r * 48 ..][0..48], got_conc.concat3[r * 160 ..][0..48]);
+        try std.testing.expectEqualSlices(u16, cb_log[r * 80 ..][0..80], got_conc.concat3[r * 160 + 48 ..][0..80]);
+        try std.testing.expectEqualSlices(u16, cc_log[r * 32 ..][0..32], got_conc.concat3[r * 160 + 128 ..][0..32]);
+    }
+    try cat_case.finish();
 
     // Verify `mlx_pad` values directly (`-0.5` border, `0.75` interior).
     const exp_pad = qs.f32ToBf16(-0.5);

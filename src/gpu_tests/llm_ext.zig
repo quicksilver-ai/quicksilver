@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const lcgNext = common.lcgNext;
 const randUniform = common.randUniform;
@@ -1384,73 +1385,100 @@ test "gpu: L1.4 qs.llm.Step.appendKV and attention parity vs llm_ref" {
     const ref = qs.llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var data = try ctx.createArena(4 * 1024 * 1024);
-    defer data.deinit();
-    var scratch = try ctx.createArena(4 * 1024 * 1024);
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0701 });
+    defer case.deinit();
+    var scratch = try case.stepScratch(8 * 1024 * 1024);
     defer scratch.deinit();
-    var rng: u64 = 0x7788_99aa_bbcc_ddee;
-    const B: usize = 1;
-    const HKV: usize = 1;
-    const HQ: usize = 2;
-    const D: usize = 72;
-    const cap: usize = 6;
-    const ck = try data.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(cap), @intCast(D) }, .bfloat16);
-    const cv = try data.allocTensor(ck.shapeSlice(), .bfloat16);
-    for (ck.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    for (cv.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    var kv: qs.llm.KV = .{ .key = ck, .value = cv };
-    const ref_k = try std.testing.allocator.dupe(u16, ck.hostSlice(u16).?);
+
+    // Multi-batch, multi-KV-head GQA with ref_len (2 * S_new = 8) strictly less than CAP (11)
+    // so `k_sh = CAP * D != ref_len * D` and `b`/`h` strides are both active.
+    const d = try case.dims(.{ .B = 2, .HKV = 3, .HQ = 6, .S_new = 4, .CAP = 11, .SQ = 5, .D = 72 });
+    const B: usize = @intCast(d.B);
+    const HKV: usize = @intCast(d.HKV);
+    const HQ: usize = @intCast(d.HQ);
+    const S_new: usize = @intCast(d.S_new);
+    const CAP: usize = @intCast(d.CAP);
+    const SQ: usize = @intCast(d.SQ);
+    const D: usize = @intCast(d.D);
+
+    // `qs.llm.Step` enforces dense tensors via `Step.check` (no op_contract), so inputs use `.packed_no_contract`.
+    const ck = try case.inout("ck", .bfloat16, &.{ d.B, d.HKV, d.CAP, d.D }, .{
+        .layout = .packed_no_contract,
+    });
+    const cv = try case.inout("cv", .bfloat16, &.{ d.B, d.HKV, d.CAP, d.D }, .{
+        .layout = .packed_no_contract,
+    });
+    var kv: qs.llm.KV = .{ .key = ck.tensor, .value = cv.tensor };
+    const ref_k = try std.testing.allocator.dupe(u16, try ck.logical(u16));
     defer std.testing.allocator.free(ref_k);
-    const ref_v = try std.testing.allocator.dupe(u16, cv.hostSlice(u16).?);
+    const ref_v = try std.testing.allocator.dupe(u16, try cv.logical(u16));
     defer std.testing.allocator.free(ref_v);
+
     var ref_len: usize = 0;
-    for (0..2) |_| {
-        const s_new: usize = 2;
-        const k = try data.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(s_new), @intCast(D) }, .bfloat16);
-        const v = try data.allocTensor(k.shapeSlice(), .bfloat16);
-        for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-        for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    const append_names = [_]struct { kn: []const u8, vn: []const u8 }{
+        .{ .kn = "k0", .vn = "v0" },
+        .{ .kn = "k1", .vn = "v1" },
+    };
+    for (append_names) |an| {
+        const k = try case.input(an.kn, .bfloat16, &.{ d.B, d.HKV, d.S_new, d.D }, .{
+            .layout = .packed_no_contract,
+        });
+        const v = try case.input(an.vn, .bfloat16, &.{ d.B, d.HKV, d.S_new, d.D }, .{
+            .layout = .packed_no_contract,
+        });
         var step = try qs.llm.Step.begin(&ctx, &scratch);
-        const next = try step.appendKV(kv, k, v);
+        defer step.deinit();
+        const next = try step.appendKV(kv, k.tensor, v.tensor);
         try step.submit();
         _ = try step.wait();
         kv = next;
-        try ref.appendKV(k.hostSlice(u16).?, ref_k, B, HKV, s_new, D, cap, ref_len);
-        try ref.appendKV(v.hostSlice(u16).?, ref_v, B, HKV, s_new, D, cap, ref_len);
-        ref_len += s_new;
+        try ref.appendKV(try k.logical(u16), ref_k, B, HKV, S_new, D, CAP, ref_len);
+        try ref.appendKV(try v.logical(u16), ref_v, B, HKV, S_new, D, CAP, ref_len);
+        ref_len += S_new;
         try std.testing.expectEqual(@as(u32, @intCast(ref_len)), kv.len);
     }
-    // appendKV copies raw BF16 bits: exact.
-    try std.testing.expectEqualSlices(u16, ref_k, kv.key.hostSlice(u16).?);
-    try std.testing.expectEqualSlices(u16, ref_v, kv.value.hostSlice(u16).?);
+    // appendKV copies raw BF16 bits: bit-exact + full pad check.
+    try ck.expectEqual(u16, ref_k);
+    try cv.expectEqual(u16, ref_v);
 
-    // attention: q [1, HQ, SQ, D], KV prefix of ref_len=4; SQ=2 (dense path) causal and full.
-    const SQ: usize = 2;
-    for ([_]bool{ true, false }) |causal| {
-        const q = try data.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
-        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    // Pack the visible [0..ref_len) KV prefix per (b, hkv) head for `llm_ref.attention`.
+    const k_pfx = try std.testing.allocator.alloc(u16, B * HKV * ref_len * D);
+    defer std.testing.allocator.free(k_pfx);
+    const v_pfx = try std.testing.allocator.alloc(u16, B * HKV * ref_len * D);
+    defer std.testing.allocator.free(v_pfx);
+    for (0..B * HKV) |bh| {
+        @memcpy(k_pfx[bh * ref_len * D ..][0 .. ref_len * D], ref_k[bh * CAP * D ..][0 .. ref_len * D]);
+        @memcpy(v_pfx[bh * ref_len * D ..][0 .. ref_len * D], ref_v[bh * CAP * D ..][0 .. ref_len * D]);
+    }
+
+    // attention: q [B, HQ, SQ, D], KV prefix of ref_len=8 inside CAP=11; causal and full.
+    for ([_]struct { causal: bool, qn: []const u8 }{
+        .{ .causal = true, .qn = "q_causal" },
+        .{ .causal = false, .qn = "q_full" },
+    }) |cfg| {
+        const q = try case.input(cfg.qn, .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+            .layout = .packed_no_contract,
+        });
         var step = try qs.llm.Step.begin(&ctx, &scratch);
-        const y = try step.attention(q, kv, .{ .scale = 1.0 / 8.0, .causal = causal });
+        defer step.deinit();
+        const y = try step.attention(q.tensor, kv, .{ .scale = 1.0 / 8.0, .causal = cfg.causal });
         try step.submit();
         _ = try step.wait();
+
         const ref_y = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
         defer std.testing.allocator.free(ref_y);
-        const offset: u32 = if (causal) @intCast(ref_len - SQ) else 0;
-        try ref.attention(q.hostSlice(u16).?, kv.key.hostSlice(u16).?, kv.value.hostSlice(u16).?, ref_y, B, HQ, HKV, SQ, ref_len, D, .{
+        const offset: u32 = if (cfg.causal) @intCast(ref_len - SQ) else 0;
+        const qs_s = try q.logical(u16);
+        try ref.attention(qs_s, k_pfx, v_pfx, ref_y, B, HQ, HKV, SQ, ref_len, D, .{
             .scale = 1.0 / 8.0,
-            .causal = causal,
+            .causal = cfg.causal,
             .causal_offset = offset,
         });
-        // Per-element floor from denseAttentionFloor (score reassociation + exp2 vs exp +
-        // online softmax rescaling); BF16 output rounding is the 1 ULP relative bound.
-        const qs_s = q.hostSlice(u16).?;
-        const ks_s = kv.key.hostSlice(u16).?;
-        const vs_s = kv.value.hostSlice(u16).?;
         for (0..B) |bi| {
             for (0..HQ) |hi| {
                 for (0..SQ) |si| {
                     for (0..D) |dd| {
-                        const floor = denseAttentionFloor(qs_s, ks_s, vs_s, HQ, HKV, SQ, ref_len, D, 1.0 / 8.0, causal, offset, 0, bi, hi, si, dd, false);
+                        const floor = denseAttentionFloor(qs_s, k_pfx, v_pfx, HQ, HKV, SQ, ref_len, D, 1.0 / 8.0, cfg.causal, offset, 0, bi, hi, si, dd, false);
                         const idx = ((bi * HQ + hi) * SQ + si) * D + dd;
                         try expectBf16Near(ref_y[idx], y.hostSlice(u16).?[idx], floor, BF16_1ULP_REL);
                     }
@@ -1458,50 +1486,70 @@ test "gpu: L1.4 qs.llm.Step.appendKV and attention parity vs llm_ref" {
             }
         }
     }
-    // attention with SQ=17 routes to the flash prefill path (SQ >= 16, fast_lossless): causal.
+    // attention with SQ_F=17 routes to the flash prefill path (SQ >= 16, fast_lossless): causal
+    // with len_f=23 < cap_f=29 so physical head stride `cap_f * D_F` differs from `len_f * D_F`
+    // and `causal_offset = len_f - SQ_F = 6` is non-zero.
     qs.types.setMathOrder(.fast_lossless);
     defer qs.types.setMathOrder(null);
-    const SQ_F: usize = 17;
-    const cap_f: usize = 17;
-    const D_F: usize = 72;
-    const fk = try data.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(cap_f), @intCast(D_F) }, .bfloat16);
-    const fv = try data.allocTensor(fk.shapeSlice(), .bfloat16);
-    for (fk.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    for (fv.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    const fq = try data.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ_F), @intCast(D_F) }, .bfloat16);
-    for (fq.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    const fkv: qs.llm.KV = .{ .key = fk, .value = fv, .len = @intCast(cap_f) };
+    const fd = try case.dims(.{ .B = 2, .HKV = 3, .HQ = 6, .SQ_F = 17, .LEN_F = 23, .CAP_F = 29, .D_F = 72 });
+    const SQ_F: usize = @intCast(fd.SQ_F);
+    const len_f: usize = @intCast(fd.LEN_F);
+    const cap_f: usize = @intCast(fd.CAP_F);
+    const D_F: usize = @intCast(fd.D_F);
+    const fk = try case.input("fk", .bfloat16, &.{ fd.B, fd.HKV, fd.CAP_F, fd.D_F }, .{
+        .layout = .packed_no_contract,
+    });
+    const fv = try case.input("fv", .bfloat16, &.{ fd.B, fd.HKV, fd.CAP_F, fd.D_F }, .{
+        .layout = .packed_no_contract,
+    });
+    const fq = try case.input("fq", .bfloat16, &.{ fd.B, fd.HQ, fd.SQ_F, fd.D_F }, .{
+        .layout = .packed_no_contract,
+    });
+    const fkv: qs.llm.KV = .{ .key = fk.tensor, .value = fv.tensor, .len = @intCast(len_f) };
     var fstep = try qs.llm.Step.begin(&ctx, &scratch);
-    const fy = try fstep.attention(fq, fkv, .{ .scale = 1.0 / 8.0, .causal = true });
+    defer fstep.deinit();
+    const fy = try fstep.attention(fq.tensor, fkv, .{ .scale = 1.0 / 8.0, .causal = true });
     try fstep.submit();
     _ = try fstep.wait();
+
+    const fqs = try fq.logical(u16);
+    const fk_full = try fk.logical(u16);
+    const fv_full = try fv.logical(u16);
+    const fk_pfx = try std.testing.allocator.alloc(u16, B * HKV * len_f * D_F);
+    defer std.testing.allocator.free(fk_pfx);
+    const fv_pfx = try std.testing.allocator.alloc(u16, B * HKV * len_f * D_F);
+    defer std.testing.allocator.free(fv_pfx);
+    for (0..B * HKV) |bh| {
+        @memcpy(fk_pfx[bh * len_f * D_F ..][0 .. len_f * D_F], fk_full[bh * cap_f * D_F ..][0 .. len_f * D_F]);
+        @memcpy(fv_pfx[bh * len_f * D_F ..][0 .. len_f * D_F], fv_full[bh * cap_f * D_F ..][0 .. len_f * D_F]);
+    }
+    const f_off: u32 = @intCast(len_f - SQ_F);
     const ref_fy = try std.testing.allocator.alloc(u16, B * HQ * SQ_F * D_F);
     defer std.testing.allocator.free(ref_fy);
-    try ref.attention(fq.hostSlice(u16).?, fk.hostSlice(u16).?, fv.hostSlice(u16).?, ref_fy, B, HQ, HKV, SQ_F, cap_f, D_F, .{
+    try ref.attention(fqs, fk_pfx, fv_pfx, ref_fy, B, HQ, HKV, SQ_F, len_f, D_F, .{
         .scale = 1.0 / 8.0,
         .causal = true,
-        .causal_offset = 0,
+        .causal_offset = f_off,
     });
     // Flash prefill uses the tiled online-softmax path with exp2 and a different accumulation
     // order across tiles: per-element floor from denseAttentionFloor with bf16_weights=true
     // (dot reassociation, exp2 vs exp, online rescaling, plus 2^-8·max|v| for BF16 softmax
     // weights before P@V) and a 2 BF16 ULP relative bound.
-    {
-        const fqs = fq.hostSlice(u16).?;
-        const fks = fk.hostSlice(u16).?;
-        const fvs = fv.hostSlice(u16).?;
-        for (0..B) |bi| {
-            for (0..HQ) |hi| {
-                for (0..SQ_F) |si| {
-                    for (0..D_F) |dd| {
-                        const floor = denseAttentionFloor(fqs, fks, fvs, HQ, HKV, SQ_F, cap_f, D_F, 1.0 / 8.0, true, 0, 0, bi, hi, si, dd, true);
-                        const idx = ((bi * HQ + hi) * SQ_F + si) * D_F + dd;
-                        try expectBf16Near(ref_fy[idx], fy.hostSlice(u16).?[idx], floor, BF16_2ULP_REL);
-                    }
+    for (0..B) |bi| {
+        for (0..HQ) |hi| {
+            for (0..SQ_F) |si| {
+                for (0..D_F) |dd| {
+                    const floor = denseAttentionFloor(fqs, fk_pfx, fv_pfx, HQ, HKV, SQ_F, len_f, D_F, 1.0 / 8.0, true, f_off, 0, bi, hi, si, dd, true);
+                    const idx = ((bi * HQ + hi) * SQ_F + si) * D_F + dd;
+                    try expectBf16Near(ref_fy[idx], fy.hostSlice(u16).?[idx], floor, BF16_2ULP_REL);
                 }
             }
         }
     }
+    // `y` and `fy` are Step-owned scratch tensors (not `case.output`), so the explicit
+    // `expectBf16Near` loops above perform the full-element host-reference check; `case.finish()`
+    // checks `ck`/`cv` and all input/inout pads.
+    try case.finish();
 }
 
 test "gpu: L1.4 qs.llm.Step.groupedLinear, combine, topK, recurrent parity vs llm_ref" {

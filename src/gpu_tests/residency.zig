@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const requireResidencySets = common.requireResidencySets;
 
@@ -268,34 +269,89 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
     defer pool.release(small_reuse);
     try std.testing.expectEqual(small_s.buf.raw, small_reuse.buf.raw);
 
-    // 2. `mlx_empty` + `mlx_slice_update_inplace` roundtrip (zero GPU fill dispatch).
+    // 2. `mlx_empty` + `mlx_slice_update_inplace` (`qs_slice_update_vec16`) roundtrip with non-zero starts
+    //    on every axis (including 16B-aligned last-axis start `s3 = 4`) and padded 16B-aligned update strides.
     const m = qs.mlx;
     const gs = m.gpuStream();
-    var dst = m.mlx_array_new();
-    defer _ = m.mlx_array_free(dst);
-    const dst_sh = [_]c_int{ 1, 2, 8, 4 };
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&dst, &dst_sh, 4, .float32, gs));
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_1101 });
+        defer case.deinit();
 
-    var vals: [32]f32 = undefined;
-    for (&vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i + 1)) * 0.5;
-    const src_sh = [_]c_int{ 1, 2, 4, 4 };
-    const src = m.mlx_array_new_data(&vals, &src_sh, 4, .float32);
-    defer _ = m.mlx_array_free(src);
-    const st0 = [_]c_int{ 0, 0, 0, 0 };
-    const sp4 = [_]c_int{ 1, 2, 4, 4 };
-    const sr4 = [_]c_int{ 1, 1, 1, 1 };
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(dst, src, &st0, 4, &sp4, 4, &sr4, 4, gs));
+        const d = try case.dims(.{ .B = 4, .H = 5, .CAP = 11, .D = 12, .UB = 2, .UH = 3, .US = 6, .UD = 8 });
+        const s0: i32 = try case.offset("s0", 1, d.B - d.UB + 1);
+        const s1: i32 = try case.offset("s1", 1, d.H - d.UH + 1);
+        const s2: i32 = try case.offset("s2", 1, d.CAP - d.US + 1);
+        const s3: i32 = 4; // 16B-aligned non-zero last-axis start (`4 * 4B = 16B`) for `qs_slice_update_vec16`.
 
-    var view = m.mlx_array_new();
-    defer _ = m.mlx_array_free(view);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&view, dst, &st0, 4, &sp4, 4, &sr4, 4, gs));
-    var contig = m.mlx_array_new();
-    defer _ = m.mlx_array_free(contig);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&contig, view, false, gs));
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
-    const got = m.mlx_array_data_float32(contig).?;
-    for (vals, 0..) |exp, i| {
-        try std.testing.expectEqual(exp, got[i]);
+        var dst = m.mlx_array_new();
+        defer _ = m.mlx_array_free(dst);
+        const dst_sh = [_]c_int{ @intCast(d.B), @intCast(d.H), @intCast(d.CAP), @intCast(d.D) };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&dst, &dst_sh, 4, .float32, gs));
+
+        const bg = try case.mlxInput("bg", .float32, &.{ d.B, d.H, d.CAP, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.slice_update_contract, .update, .vec16),
+            .stride_align = 4,
+        });
+        const src = try case.mlxInput("src", .float32, &.{ d.UB, d.UH, d.US, d.UD }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.slice_update_contract, .update, .vec16),
+            .stride_align = 4,
+        });
+        const st_all = [_]c_int{ 0, 0, 0, 0 };
+        const sp_all = dst_sh;
+        const sr4 = [_]c_int{ 1, 1, 1, 1 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(dst, bg.mlx_arr.?, &st_all, 4, &sp_all, 4, &sr4, 4, gs));
+
+        const st_sub = [_]c_int{ @intCast(s0), @intCast(s1), @intCast(s2), @intCast(s3) };
+        const sp_sub = [_]c_int{ @intCast(s0 + d.UB), @intCast(s1 + d.UH), @intCast(s2 + d.US), @intCast(s3 + d.UD) };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(dst, src.mlx_arr.?, &st_sub, 4, &sp_sub, 4, &sr4, 4, gs));
+
+        // Verify both the sliced sub-view AND the entire `dst` tensor (inside == src, outside == bg).
+        var view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(view);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&view, dst, &st_sub, 4, &sp_sub, 4, &sr4, 4, gs));
+        var contig = m.mlx_array_new();
+        defer _ = m.mlx_array_free(contig);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&contig, view, false, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+
+        const src_log = try src.logical(f32);
+        const bg_log = try bg.logical(f32);
+        const got_sub = m.mlx_array_data_float32(contig).?;
+        for (src_log, 0..) |exp, i| {
+            try std.testing.expectEqual(@as(u32, @bitCast(exp)), @as(u32, @bitCast(got_sub[i])));
+        }
+        const got_all = m.mlx_array_data_float32(dst).?;
+        const b_u: usize = @intCast(d.B);
+        const h_u: usize = @intCast(d.H);
+        const cap_u: usize = @intCast(d.CAP);
+        const d_u: usize = @intCast(d.D);
+        const s0_u: usize = @intCast(s0);
+        const s1_u: usize = @intCast(s1);
+        const s2_u: usize = @intCast(s2);
+        const s3_u: usize = @intCast(s3);
+        const ub_u: usize = @intCast(d.UB);
+        const uh_u: usize = @intCast(d.UH);
+        const us_u: usize = @intCast(d.US);
+        const ud_u: usize = @intCast(d.UD);
+        for (0..b_u) |bi| {
+            for (0..h_u) |hi| {
+                for (0..cap_u) |ci| {
+                    for (0..d_u) |di| {
+                        const dst_idx = ((bi * h_u + hi) * cap_u + ci) * d_u + di;
+                        const in_sub = (bi >= s0_u and bi < s0_u + ub_u) and
+                            (hi >= s1_u and hi < s1_u + uh_u) and
+                            (ci >= s2_u and ci < s2_u + us_u) and
+                            (di >= s3_u and di < s3_u + ud_u);
+                        const want = if (in_sub)
+                            src_log[(((bi - s0_u) * uh_u + (hi - s1_u)) * us_u + (ci - s2_u)) * ud_u + (di - s3_u)]
+                        else
+                            bg_log[dst_idx];
+                        try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got_all[dst_idx])));
+                    }
+                }
+            }
+        }
+        try case.finish();
     }
 
     // 2b. `mlx_empty` boundary cases: scalar (`shape_num=0`) & zero-element `[1, 0, 4]`.

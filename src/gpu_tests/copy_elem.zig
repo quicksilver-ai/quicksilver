@@ -52,49 +52,98 @@ test "gpu: embedTake & fused embedTakeTile (Qwen4 Seg-0 hc=4) 0-ULP bit-exact" {
 test "gpu: stridedSliceCopyBf16 & concatAxis2 0-ULP exact" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(16 * 1024 * 1024);
-    defer arena.deinit();
 
-    // 1. Strided slice `[B=4, Q=5, H=64]` -> `[B*E_d=12, H=64]` starting at q_start=1, E_d=3.
-    const src = try arena.allocTensor(&.{ 4, 5, 64 }, .bfloat16);
-    const dst = try arena.allocTensor(&.{ 12, 64 }, .bfloat16);
-    for (src.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast((i * 13 + 7) & 0xffff);
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_1201 });
+    defer case.deinit();
 
-    // 2. Concat `[outer=2, a_dim=3, inner=8]` + `[outer=2, b_dim=5, inner=8]`.
-    const ca = try arena.allocTensor(&.{ 2, 3, 8 }, .bfloat16);
-    const cb_t = try arena.allocTensor(&.{ 2, 5, 8 }, .bfloat16);
-    const co = try arena.allocTensor(&.{ 2, 8, 8 }, .bfloat16);
-    for (ca.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(100 + i);
-    for (cb_t.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(500 + i);
+    // 1. Strided slice `[B=4, Q=7, H=64]` -> `[B*E_d=12, H=64]` starting at non-zero `q_start`, E_d=3.
+    const sd = try case.dims(.{ .B = 4, .Q = 7, .E_d = 3, .H = 64 });
+    const q_start: i32 = try case.offset("q_start", 1, sd.Q - sd.E_d + 1);
+    const src = try case.input("src", .bfloat16, &.{ sd.B, sd.Q, sd.H }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.strided_slice_copy_bf16_contract, .src, .metal),
+    });
+    const dst = try case.output("dst", .bfloat16, &.{ sd.B * sd.E_d, sd.H }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.strided_slice_copy_bf16_contract, .dst, .metal),
+    });
+
+    // 2. Concat `[outer=2, a_dim=3, inner=8]` + `[outer=2, b_dim=5, inner=8]` (distinct dims + vec16).
+    const cd = try case.dims(.{ .OUTER = 2, .A = 3, .B_DIM = 5, .INNER = 8 });
+    const ca = try case.input("ca", .bfloat16, &.{ cd.OUTER, cd.A, cd.INNER }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis2_contract, .a, .vec16),
+    });
+    const cb_t = try case.input("cb", .bfloat16, &.{ cd.OUTER, cd.B_DIM, cd.INNER }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis2_contract, .b, .vec16),
+    });
+    const co = try case.output("co", .bfloat16, &.{ cd.OUTER, cd.A + cd.B_DIM, cd.INNER }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis2_contract, .out, .vec16),
+    });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.stridedSliceCopyBf16(ctx.dev, &ctx.pipelines, &enc, src, dst, 4, 5, 1, 3, 64);
-    try qs.ops.concatAxis2(ctx.dev, &ctx.pipelines, &enc, ca, cb_t, co, 2, 3, 5, 8);
+    try qs.ops.stridedSliceCopyBf16(
+        ctx.dev,
+        &ctx.pipelines,
+        &enc,
+        src.tensor,
+        dst.tensor,
+        @intCast(sd.B),
+        @intCast(sd.Q),
+        @intCast(q_start),
+        @intCast(sd.E_d),
+        @intCast(sd.H),
+    );
+    try qs.ops.concatAxis2(
+        ctx.dev,
+        &ctx.pipelines,
+        &enc,
+        ca.tensor,
+        cb_t.tensor,
+        co.tensor,
+        @intCast(cd.OUTER),
+        @intCast(cd.A),
+        @intCast(cd.B_DIM),
+        @intCast(cd.INNER),
+    );
     enc.end();
     _ = try cb.commitAndWait();
 
-    const ss = src.hostSlice(u16).?;
-    const ds = dst.hostSlice(u16).?;
-    for (0..4) |b| {
-        for (0..3) |e| {
-            for (0..64) |h| {
-                try std.testing.expectEqual(ss[(b * 5 + (1 + e)) * 64 + h], ds[(b * 3 + e) * 64 + h]);
+    const ss = try src.logical(u16);
+    const b_u: usize = @intCast(sd.B);
+    const q_u: usize = @intCast(sd.Q);
+    const e_u: usize = @intCast(sd.E_d);
+    const h_u: usize = @intCast(sd.H);
+    const qs_u: usize = @intCast(q_start);
+    const want_dst = try std.testing.allocator.alloc(u16, b_u * e_u * h_u);
+    defer std.testing.allocator.free(want_dst);
+    for (0..b_u) |b| {
+        for (0..e_u) |e| {
+            for (0..h_u) |h| {
+                want_dst[(b * e_u + e) * h_u + h] = ss[(b * q_u + (qs_u + e)) * h_u + h];
             }
         }
     }
+    try dst.expectEqual(u16, want_dst);
 
-    const cas = ca.hostSlice(u16).?;
-    const cbs = cb_t.hostSlice(u16).?;
-    const cos = co.hostSlice(u16).?;
-    for (0..2) |o| {
-        for (0..8) |d| {
-            for (0..8) |in_i| {
-                const exp = if (d < 3) cas[(o * 3 + d) * 8 + in_i] else cbs[(o * 5 + (d - 3)) * 8 + in_i];
-                try std.testing.expectEqual(exp, cos[(o * 8 + d) * 8 + in_i]);
+    const cas = try ca.logical(u16);
+    const cbs = try cb_t.logical(u16);
+    const o_u: usize = @intCast(cd.OUTER);
+    const a_u: usize = @intCast(cd.A);
+    const bd_u: usize = @intCast(cd.B_DIM);
+    const in_u: usize = @intCast(cd.INNER);
+    const want_co = try std.testing.allocator.alloc(u16, o_u * (a_u + bd_u) * in_u);
+    defer std.testing.allocator.free(want_co);
+    for (0..o_u) |o| {
+        for (0..a_u + bd_u) |ax| {
+            for (0..in_u) |in_i| {
+                want_co[(o * (a_u + bd_u) + ax) * in_u + in_i] = if (ax < a_u)
+                    cas[(o * a_u + ax) * in_u + in_i]
+                else
+                    cbs[(o * bd_u + (ax - a_u)) * in_u + in_i];
             }
         }
     }
+    try co.expectEqual(u16, want_co);
+    try case.finish();
 }
 
 fn refSigmoidMlxBf16(bits: u16) u16 {
@@ -871,81 +920,116 @@ test "gpu: #667 qs_ops_layout sliceUpdate scalar u8/u16/u32 bit-exact + guard ta
 test "gpu: #667 qs_ops_layout concatAxis 3-way concat_place u8/u16/u32/vec16 bit-exact + guard tail" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
-    var arena = try ctx.createArena(4 * 1024 * 1024);
-    defer arena.deinit();
 
-    // 3 inputs forces concat_place_* (inputs.len == 2 routes to concatAxis2).
-    // 1. qs_concat_place_u8: [2,2,5] + [2,3,5] + [2,1,5] along axis=1.
-    const u8_0 = try arena.allocTensor(&.{ 2, 2, 5 }, .uint8);
-    const u8_1 = try arena.allocTensor(&.{ 2, 3, 5 }, .uint8);
-    const u8_2 = try arena.allocTensor(&.{ 2, 1, 5 }, .uint8);
-    var u8_o = try GuardedOutTensor.init(&ctx, &.{ 2, 6, 5 }, .uint8);
-    defer u8_o.deinit();
-    for (u8_0.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((1 + i) & 0xff);
-    for (u8_1.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((60 + i) & 0xff);
-    for (u8_2.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((150 + i) & 0xff);
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_1301 });
+    defer case.deinit();
 
-    // 2. qs_concat_place_u16: [2,2,5] + [2,3,5] + [2,1,5] along axis=1.
-    const u16_0 = try arena.allocTensor(&.{ 2, 2, 5 }, .bfloat16);
-    const u16_1 = try arena.allocTensor(&.{ 2, 3, 5 }, .bfloat16);
-    const u16_2 = try arena.allocTensor(&.{ 2, 1, 5 }, .bfloat16);
-    var u16_o = try GuardedOutTensor.init(&ctx, &.{ 2, 6, 5 }, .bfloat16);
-    defer u16_o.deinit();
-    for (u16_0.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x1000 + i);
-    for (u16_1.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x2000 + i);
-    for (u16_2.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x3000 + i);
+    // 3 inputs forces concat_place_* (inputs.len == 2 routes to concatAxis2); all dims >= 2 and pairwise distinct.
+    const d = try case.dims(.{ .O = 2, .A0 = 3, .A1 = 4, .A2 = 5, .IN_S = 7, .IN_V = 8 });
+    const sum_a = d.A0 + d.A1 + d.A2; // 12
+    const out_place = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis_contract, .out, .place);
 
-    // 3. qs_concat_place_u32: [2,2,3] + [2,3,3] + [2,1,3] along axis=1.
-    const u32_0 = try arena.allocTensor(&.{ 2, 2, 3 }, .uint32);
-    const u32_1 = try arena.allocTensor(&.{ 2, 3, 3 }, .uint32);
-    const u32_2 = try arena.allocTensor(&.{ 2, 1, 3 }, .uint32);
-    var u32_o = try GuardedOutTensor.init(&ctx, &.{ 2, 6, 3 }, .uint32);
-    defer u32_o.deinit();
-    for (u32_0.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x1000_0000 + i);
-    for (u32_1.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x2000_0000 + i);
-    for (u32_2.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x3000_0000 + i);
+    // 1. qs_concat_place_u8: [2,3,7] + [2,4,7] + [2,5,7] along axis=1.
+    //    `concat_axis_contract` covers `out`; variadic `inputs` are row-contiguous without per-input arg contracts.
+    const u8_0 = try case.input("u8_0", .uint8, &.{ d.O, d.A0, d.IN_S }, .{ .layout = .packed_no_contract });
+    const u8_1 = try case.input("u8_1", .uint8, &.{ d.O, d.A1, d.IN_S }, .{ .layout = .packed_no_contract });
+    const u8_2 = try case.input("u8_2", .uint8, &.{ d.O, d.A2, d.IN_S }, .{ .layout = .packed_no_contract });
+    const u8_o = try case.output("u8_o", .uint8, &.{ d.O, sum_a, d.IN_S }, .{ .layout = out_place });
 
-    // 4. qs_concat_place_vec16: [2,2,8] + [2,3,8] + [2,1,8] bf16 along axis=1 (inner_bytes=16).
-    const v16_0 = try arena.allocTensor(&.{ 2, 2, 8 }, .bfloat16);
-    const v16_1 = try arena.allocTensor(&.{ 2, 3, 8 }, .bfloat16);
-    const v16_2 = try arena.allocTensor(&.{ 2, 1, 8 }, .bfloat16);
-    var v16_o = try GuardedOutTensor.init(&ctx, &.{ 2, 6, 8 }, .bfloat16);
-    defer v16_o.deinit();
-    for (v16_0.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x4000 + i);
-    for (v16_1.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x5000 + i);
-    for (v16_2.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x6000 + i);
+    // 2. qs_concat_place_u16: [2,3,7] + [2,4,7] + [2,5,7] bf16 along axis=1.
+    const u16_0 = try case.input("u16_0", .bfloat16, &.{ d.O, d.A0, d.IN_S }, .{ .layout = .packed_no_contract });
+    const u16_1 = try case.input("u16_1", .bfloat16, &.{ d.O, d.A1, d.IN_S }, .{ .layout = .packed_no_contract });
+    const u16_2 = try case.input("u16_2", .bfloat16, &.{ d.O, d.A2, d.IN_S }, .{ .layout = .packed_no_contract });
+    const u16_o = try case.output("u16_o", .bfloat16, &.{ d.O, sum_a, d.IN_S }, .{ .layout = out_place });
+
+    // 3. qs_concat_place_u32: [2,3,7] + [2,4,7] + [2,5,7] u32 along axis=1 (inner_bytes=28 -> scalar).
+    const u32_0 = try case.input("u32_0", .uint32, &.{ d.O, d.A0, d.IN_S }, .{ .layout = .packed_no_contract });
+    const u32_1 = try case.input("u32_1", .uint32, &.{ d.O, d.A1, d.IN_S }, .{ .layout = .packed_no_contract });
+    const u32_2 = try case.input("u32_2", .uint32, &.{ d.O, d.A2, d.IN_S }, .{ .layout = .packed_no_contract });
+    const u32_o = try case.output("u32_o", .uint32, &.{ d.O, sum_a, d.IN_S }, .{ .layout = out_place });
+
+    // 4. qs_concat_place_vec16: [2,3,8] + [2,4,8] + [2,5,8] bf16 along axis=1 (inner_bytes=16 -> vec16).
+    const v16_0 = try case.input("v16_0", .bfloat16, &.{ d.O, d.A0, d.IN_V }, .{ .layout = .packed_no_contract });
+    const v16_1 = try case.input("v16_1", .bfloat16, &.{ d.O, d.A1, d.IN_V }, .{ .layout = .packed_no_contract });
+    const v16_2 = try case.input("v16_2", .bfloat16, &.{ d.O, d.A2, d.IN_V }, .{ .layout = .packed_no_contract });
+    const v16_o = try case.output("v16_o", .bfloat16, &.{ d.O, sum_a, d.IN_V }, .{ .layout = out_place });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.concatAxis(ctx.dev, &ctx.pipelines, &enc, &.{ u8_0, u8_1, u8_2 }, u8_o.tensor, 1);
-    try qs.ops.concatAxis(ctx.dev, &ctx.pipelines, &enc, &.{ u16_0, u16_1, u16_2 }, u16_o.tensor, 1);
-    try qs.ops.concatAxis(ctx.dev, &ctx.pipelines, &enc, &.{ u32_0, u32_1, u32_2 }, u32_o.tensor, 1);
-    try qs.ops.concatAxis(ctx.dev, &ctx.pipelines, &enc, &.{ v16_0, v16_1, v16_2 }, v16_o.tensor, 1);
+    try qs.ops.concatAxis(ctx.dev, &ctx.pipelines, &enc, &.{ u8_0.tensor, u8_1.tensor, u8_2.tensor }, u8_o.tensor, 1);
+    try qs.ops.concatAxis(ctx.dev, &ctx.pipelines, &enc, &.{ u16_0.tensor, u16_1.tensor, u16_2.tensor }, u16_o.tensor, 1);
+    try qs.ops.concatAxis(ctx.dev, &ctx.pipelines, &enc, &.{ u32_0.tensor, u32_1.tensor, u32_2.tensor }, u32_o.tensor, 1);
+    try qs.ops.concatAxis(ctx.dev, &ctx.pipelines, &enc, &.{ v16_0.tensor, v16_1.tensor, v16_2.tensor }, v16_o.tensor, 1);
     enc.end();
     _ = try cb.commitAndWait();
 
-    for (0..2) |o| {
-        for (0..6) |ax| {
-            for (0..5) |k| {
-                const exp_u8 = if (ax < 2) u8_0.hostSlice(u8).?[(o * 2 + ax) * 5 + k] else if (ax < 5) u8_1.hostSlice(u8).?[(o * 3 + (ax - 2)) * 5 + k] else u8_2.hostSlice(u8).?[(o * 1 + (ax - 5)) * 5 + k];
-                try std.testing.expectEqual(exp_u8, u8_o.tensor.hostSlice(u8).?[(o * 6 + ax) * 5 + k]);
-                const exp_u16 = if (ax < 2) u16_0.hostSlice(u16).?[(o * 2 + ax) * 5 + k] else if (ax < 5) u16_1.hostSlice(u16).?[(o * 3 + (ax - 2)) * 5 + k] else u16_2.hostSlice(u16).?[(o * 1 + (ax - 5)) * 5 + k];
-                try std.testing.expectEqual(exp_u16, u16_o.tensor.hostSlice(u16).?[(o * 6 + ax) * 5 + k]);
+    const o_u: usize = @intCast(d.O);
+    const a0_u: usize = @intCast(d.A0);
+    const a1_u: usize = @intCast(d.A1);
+    const a2_u: usize = @intCast(d.A2);
+    const sa_u: usize = @intCast(sum_a);
+    const ins_u: usize = @intCast(d.IN_S);
+    const inv_u: usize = @intCast(d.IN_V);
+
+    const w_u8 = try std.testing.allocator.alloc(u8, o_u * sa_u * ins_u);
+    defer std.testing.allocator.free(w_u8);
+    const w_u16 = try std.testing.allocator.alloc(u16, o_u * sa_u * ins_u);
+    defer std.testing.allocator.free(w_u16);
+    const w_u32 = try std.testing.allocator.alloc(u32, o_u * sa_u * ins_u);
+    defer std.testing.allocator.free(w_u32);
+    const w_v16 = try std.testing.allocator.alloc(u16, o_u * sa_u * inv_u);
+    defer std.testing.allocator.free(w_v16);
+
+    const s_u8_0 = try u8_0.logical(u8);
+    const s_u8_1 = try u8_1.logical(u8);
+    const s_u8_2 = try u8_2.logical(u8);
+    const s_u16_0 = try u16_0.logical(u16);
+    const s_u16_1 = try u16_1.logical(u16);
+    const s_u16_2 = try u16_2.logical(u16);
+    const s_u32_0 = try u32_0.logical(u32);
+    const s_u32_1 = try u32_1.logical(u32);
+    const s_u32_2 = try u32_2.logical(u32);
+    const s_v16_0 = try v16_0.logical(u16);
+    const s_v16_1 = try v16_1.logical(u16);
+    const s_v16_2 = try v16_2.logical(u16);
+
+    for (0..o_u) |o| {
+        for (0..sa_u) |ax| {
+            for (0..ins_u) |k| {
+                const dst_i = (o * sa_u + ax) * ins_u + k;
+                if (ax < a0_u) {
+                    const si = (o * a0_u + ax) * ins_u + k;
+                    w_u8[dst_i] = s_u8_0[si];
+                    w_u16[dst_i] = s_u16_0[si];
+                    w_u32[dst_i] = s_u32_0[si];
+                } else if (ax < a0_u + a1_u) {
+                    const si = (o * a1_u + (ax - a0_u)) * ins_u + k;
+                    w_u8[dst_i] = s_u8_1[si];
+                    w_u16[dst_i] = s_u16_1[si];
+                    w_u32[dst_i] = s_u32_1[si];
+                } else {
+                    const si = (o * a2_u + (ax - a0_u - a1_u)) * ins_u + k;
+                    w_u8[dst_i] = s_u8_2[si];
+                    w_u16[dst_i] = s_u16_2[si];
+                    w_u32[dst_i] = s_u32_2[si];
+                }
             }
-            for (0..3) |k| {
-                const exp_u32 = if (ax < 2) u32_0.hostSlice(u32).?[(o * 2 + ax) * 3 + k] else if (ax < 5) u32_1.hostSlice(u32).?[(o * 3 + (ax - 2)) * 3 + k] else u32_2.hostSlice(u32).?[(o * 1 + (ax - 5)) * 3 + k];
-                try std.testing.expectEqual(exp_u32, u32_o.tensor.hostSlice(u32).?[(o * 6 + ax) * 3 + k]);
-            }
-            for (0..8) |k| {
-                const exp_v16 = if (ax < 2) v16_0.hostSlice(u16).?[(o * 2 + ax) * 8 + k] else if (ax < 5) v16_1.hostSlice(u16).?[(o * 3 + (ax - 2)) * 8 + k] else v16_2.hostSlice(u16).?[(o * 1 + (ax - 5)) * 8 + k];
-                try std.testing.expectEqual(exp_v16, v16_o.tensor.hostSlice(u16).?[(o * 6 + ax) * 8 + k]);
+            for (0..inv_u) |k| {
+                const dst_i = (o * sa_u + ax) * inv_u + k;
+                w_v16[dst_i] = if (ax < a0_u)
+                    s_v16_0[(o * a0_u + ax) * inv_u + k]
+                else if (ax < a0_u + a1_u)
+                    s_v16_1[(o * a1_u + (ax - a0_u)) * inv_u + k]
+                else
+                    s_v16_2[(o * a2_u + (ax - a0_u - a1_u)) * inv_u + k];
             }
         }
     }
-    try u8_o.expectGuardIntact();
-    try u16_o.expectGuardIntact();
-    try u32_o.expectGuardIntact();
-    try v16_o.expectGuardIntact();
+    try u8_o.expectEqual(u8, w_u8);
+    try u16_o.expectEqual(u16, w_u16);
+    try u32_o.expectEqual(u32, w_u32);
+    try v16_o.expectEqual(u16, w_v16);
+    try case.finish();
 }
 
 test "gpu: #667 qs_ops_layout copyStrided bf16x4/nd_vec16/transpose_tiled/2d_u16/3d_u16 bit-exact + guard tail" {
@@ -2152,117 +2236,132 @@ test "gpu: op_contract tileBf16 and elemwiseBroadcast refuse forbidden aliases a
 test "gpu: op_contract stride-capable sliceUpdate and copyStrided accept strided inputs bit-exact" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
-    var arena = try ctx.createArena(4 * 1024 * 1024);
-    defer arena.deinit();
 
-    // 1. sliceUpdate scalar route: update with inner stride 2 into contiguous dst.
+    // 1. sliceUpdate scalar route: strided update + strided dst (non-unit inner stride + padded outer stride).
     {
-        const dst = try arena.allocTensor(&.{ 4, 8 }, .bfloat16);
-        const upd_backing = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
-        const dst_s = dst.hostSlice(u16).?;
-        const upd_s = upd_backing.hostSlice(u16).?;
-        for (0..32) |i| dst_s[i] = qs.f32ToBf16(@floatFromInt(i + 1));
-        for (0..16) |i| upd_s[i] = qs.f32ToBf16(@floatFromInt(100 + i));
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_1401 });
+        defer case.deinit();
+        const d = try case.dims(.{ .DR = 5, .DC = 9, .UR = 2, .UC = 4 });
+        const st_r: i32 = try case.offset("st_r", 1, d.DR - d.UR + 1);
+        const st_c: i32 = try case.offset("st_c", 1, d.DC - d.UC + 1);
+        const dst = try case.inout("dst", .bfloat16, &.{ d.DR, d.DC }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.slice_update_contract, .dst, .scalar),
+        });
+        const upd = try case.input("upd", .bfloat16, &.{ d.UR, d.UC }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.slice_update_contract, .update, .scalar),
+        });
 
-        var upd_strided = upd_backing;
-        upd_strided.shape[0] = 2;
-        upd_strided.shape[1] = 4;
-        upd_strided.strides[0] = 8;
-        upd_strided.strides[1] = 2;
-
-        var want: [32]u16 = undefined;
-        @memcpy(&want, dst_s);
-        for (0..2) |r| {
-            for (0..4) |c| {
-                want[(r + 1) * 8 + (c + 2)] = upd_s[r * 8 + c * 2];
+        const want = try std.testing.allocator.dupe(u16, try dst.logical(u16));
+        defer std.testing.allocator.free(want);
+        const upd_log = try upd.logical(u16);
+        const dc_u: usize = @intCast(d.DC);
+        const ur_u: usize = @intCast(d.UR);
+        const uc_u: usize = @intCast(d.UC);
+        const sr_u: usize = @intCast(st_r);
+        const sc_u: usize = @intCast(st_c);
+        for (0..ur_u) |r| {
+            for (0..uc_u) |c| {
+                want[(r + sr_u) * dc_u + (c + sc_u)] = upd_log[r * uc_u + c];
             }
         }
 
         var cb = try ctx.beginCommandBuffer(true);
         defer cb.release();
         var enc = try cb.beginCompute();
-        try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, dst, upd_strided, &.{ 1, 2 });
+        try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, dst.tensor, upd.tensor, &.{ st_r, st_c });
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqualSlices(u16, &want, dst_s);
+        try dst.expectEqual(u16, want);
+        try case.finish();
     }
 
-    // 2. sliceUpdate vec16 route: inner-unit update (stride[1]==1, outer stride 32, 16B aligned).
-    try arena.reset();
+    // 2. sliceUpdate vec16 route: padded 16B-aligned inner-unit update and dst (`stride_align = 8` for bf16 = 16B).
     {
-        const dst = try arena.allocTensor(&.{ 4, 32 }, .bfloat16);
-        const upd_backing = try arena.allocTensor(&.{ 2, 32 }, .bfloat16);
-        const dst_s = dst.hostSlice(u16).?;
-        const upd_s = upd_backing.hostSlice(u16).?;
-        for (0..128) |i| dst_s[i] = qs.f32ToBf16(@floatFromInt(i + 1));
-        for (0..64) |i| upd_s[i] = qs.f32ToBf16(@floatFromInt(200 + i));
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_1402 });
+        defer case.deinit();
+        const d = try case.dims(.{ .DR = 5, .DC = 32, .UR = 3, .UC = 16 });
+        const st_r: i32 = try case.offset("st_r", 1, d.DR - d.UR + 1);
+        const st_c: i32 = 8; // 8 * 2B = 16B aligned non-zero inner start for vec16.
+        const dst = try case.inout("dst", .bfloat16, &.{ d.DR, d.DC }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.slice_update_contract, .dst, .vec16),
+            .stride_align = 8,
+        });
+        const upd = try case.input("upd", .bfloat16, &.{ d.UR, d.UC }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.slice_update_contract, .update, .vec16),
+            .stride_align = 8,
+        });
 
-        var upd_inner_unit = upd_backing;
-        upd_inner_unit.shape[0] = 2;
-        upd_inner_unit.shape[1] = 16;
-        upd_inner_unit.strides[0] = 32;
-        upd_inner_unit.strides[1] = 1;
-
-        var want: [128]u16 = undefined;
-        @memcpy(&want, dst_s);
-        for (0..2) |r| {
-            for (0..16) |c| {
-                want[(r + 1) * 32 + (c + 8)] = upd_s[r * 32 + c];
+        const want = try std.testing.allocator.dupe(u16, try dst.logical(u16));
+        defer std.testing.allocator.free(want);
+        const upd_log = try upd.logical(u16);
+        const dc_u: usize = @intCast(d.DC);
+        const ur_u: usize = @intCast(d.UR);
+        const uc_u: usize = @intCast(d.UC);
+        const sr_u: usize = @intCast(st_r);
+        const sc_u: usize = @intCast(st_c);
+        for (0..ur_u) |r| {
+            for (0..uc_u) |c| {
+                want[(r + sr_u) * dc_u + (c + sc_u)] = upd_log[r * uc_u + c];
             }
         }
 
         var cb = try ctx.beginCommandBuffer(true);
         defer cb.release();
         var enc = try cb.beginCompute();
-        try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, dst, upd_inner_unit, &.{ 1, 8 });
+        try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, dst.tensor, upd.tensor, &.{ st_r, st_c });
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqualSlices(u16, &want, dst_s);
+        try dst.expectEqual(u16, want);
+        try case.finish();
     }
 
-    // 3. copyStrided: strided src (inner stride 2 AND transposed view) into contiguous dst.
-    try arena.reset();
+    // 3. copyStrided: strided src (inner stride >= 2 AND transposed view) into contiguous dst.
     {
-        const src_backing = try arena.allocTensor(&.{ 8, 12 }, .bfloat16);
-        const dst_trans = try arena.allocTensor(&.{ 12, 8 }, .bfloat16);
-        const dst_step2 = try arena.allocTensor(&.{ 8, 6 }, .bfloat16);
-        const sb = src_backing.hostSlice(u16).?;
-        for (0..96) |i| sb[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i)) * 0.5);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_1403 });
+        defer case.deinit();
+        const d = try case.dims(.{ .R = 7, .C = 11 });
+        const src_base = try case.input("src_base", .bfloat16, &.{ d.R, d.C }, .{
+            .layout = .packed_no_contract,
+        });
+        const src_strided = try case.input("src_strided", .bfloat16, &.{ d.R, d.C }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.copy_strided_contract, .src, .generic_nd),
+        });
+        const dst_trans = try case.output("dst_trans", .bfloat16, &.{ d.C, d.R }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.copy_strided_contract, .dst, .generic_nd),
+        });
+        const dst_strided = try case.output("dst_strided", .bfloat16, &.{ d.R, d.C }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.copy_strided_contract, .dst, .generic_nd),
+        });
 
-        var src_trans = src_backing;
-        src_trans.shape[0] = 12;
-        src_trans.shape[1] = 8;
+        var src_trans = src_base.tensor;
+        src_trans.shape[0] = d.C;
+        src_trans.shape[1] = d.R;
         src_trans.strides[0] = 1;
-        src_trans.strides[1] = 12;
-
-        var src_step2 = src_backing;
-        src_step2.shape[0] = 8;
-        src_step2.shape[1] = 6;
-        src_step2.strides[0] = 12;
-        src_step2.strides[1] = 2;
+        src_trans.strides[1] = d.C;
 
         var cb = try ctx.beginCommandBuffer(true);
         defer cb.release();
         var enc = try cb.beginCompute();
-        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_trans, dst_trans);
-        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_step2, dst_step2);
+        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_trans, dst_trans.tensor);
+        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_strided.tensor, dst_strided.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
-        const dt = dst_trans.hostSlice(u16).?;
-        for (0..12) |r| {
-            for (0..8) |c| {
-                try std.testing.expectEqual(sb[c * 12 + r], dt[r * 8 + c]);
+        const sb = try src_base.logical(u16);
+        const r_u: usize = @intCast(d.R);
+        const c_u: usize = @intCast(d.C);
+        const want_t = try std.testing.allocator.alloc(u16, r_u * c_u);
+        defer std.testing.allocator.free(want_t);
+        for (0..c_u) |r| {
+            for (0..r_u) |c| {
+                want_t[r * r_u + c] = sb[c * c_u + r];
             }
         }
-        const ds2 = dst_step2.hostSlice(u16).?;
-        for (0..8) |r| {
-            for (0..6) |c| {
-                try std.testing.expectEqual(sb[r * 12 + c * 2], ds2[r * 6 + c]);
-            }
-        }
+        try dst_trans.expectEqual(u16, want_t);
+        try dst_strided.expectEqual(u16, try src_strided.logical(u16));
+        try case.finish();
     }
 }
 

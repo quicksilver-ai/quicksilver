@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const lcgNext = common.lcgNext;
 
@@ -337,29 +338,50 @@ test "gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vector
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&full_upd, a_raw, b_raw, &st2, 2, &sp2, 2, &sr2, 2, s));
     try std.testing.expectEqualSlices(u16, &h_b, m.mlx_array_data_bfloat16(full_upd).?[0 .. 4 * 8]);
 
-    // 4D KV cache `[1, 2, 4, 16]` updated in-place by 3D `[2, 2, 16]` (leading size-1 dim promoted).
-    const kv_sh = [_]c_int{ 1, 2, 4, 16 };
-    var kv = m.mlx_array_new();
-    defer _ = m.mlx_array_free(kv);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&kv, &kv_sh, 4, .bfloat16, s));
-    var upd3_host: [2 * 2 * 16]u16 = undefined;
-    for (&upd3_host, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(idx + 1)) * 0.125);
-    const upd3_sh = [_]c_int{ 2, 2, 16 };
-    const upd3_arr = m.mlx_array_new_data(@ptrCast(&upd3_host), &upd3_sh, 3, .bfloat16);
-    defer _ = m.mlx_array_free(upd3_arr);
-    const kv_st = [_]c_int{ 0, 0, 1, 0 };
-    const kv_sp = [_]c_int{ 1, 2, 3, 16 };
-    const kv_sr = [_]c_int{ 1, 1, 1, 1 };
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(kv, upd3_arr, &kv_st, 4, &kv_sp, 4, &kv_sr, 4, s));
-    const kv_ptr = m.mlx_array_data_bfloat16(kv).?;
-    for (0..2) |h| {
-        for (0..4) |seq| {
-            for (0..16) |d_i| {
-                const got = kv_ptr[(h * 4 + seq) * 16 + d_i];
-                const want = if (seq >= 1 and seq < 3) upd3_host[(h * 2 + (seq - 1)) * 16 + d_i] else @as(u16, 0);
-                try std.testing.expectEqual(want, got);
+    // 4D padded KV cache `[B=1, H=3, CAP=7, D=16]` (`dst_ss > D`, non-zero offset) updated in-place
+    // by 3D `[H=3, S_new=2, D=16]` (leading size-1 dim promoted) at non-zero step offset.
+    {
+        var ctx = try qs.Context.init(std.testing.allocator);
+        defer ctx.deinit();
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_1001 });
+        defer case.deinit();
+
+        const d = try case.dimsAllow(.{ .B = 1, .H = 3, .CAP = 7, .S_new = 2, .D = 16 }, .{ .one = &.{.B} });
+        const step: i32 = try case.offset("kv3d_step", 1, d.CAP - d.S_new);
+        const kv_op = try case.mlxInput("kv3d", .bfloat16, &.{ d.B, d.H, d.CAP, d.D }, .{});
+        const upd3_op = try case.mlxInput("upd3", .bfloat16, &.{ d.H, d.S_new, d.D }, .{});
+
+        const kv_st = [_]c_int{ 0, 0, @intCast(step), 0 };
+        const kv_sp = [_]c_int{ 1, @intCast(d.H), @intCast(step + d.S_new), @intCast(d.D) };
+        const kv_sr = [_]c_int{ 1, 1, 1, 1 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(kv_op.mlx_arr.?, upd3_op.mlx_arr.?, &kv_st, 4, &kv_sp, 4, &kv_sr, 4, s));
+
+        var kv_mat = m.mlx_array_new();
+        defer _ = m.mlx_array_free(kv_mat);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&kv_mat, kv_op.mlx_arr.?, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(kv_mat));
+        const kv_ptr = m.mlx_array_data_bfloat16(kv_mat).?;
+
+        const kv_init = try kv_op.logical(u16);
+        const upd3_log = try upd3_op.logical(u16);
+        const h_u: usize = @intCast(d.H);
+        const cap_u: usize = @intCast(d.CAP);
+        const snew_u: usize = @intCast(d.S_new);
+        const d_u: usize = @intCast(d.D);
+        const step_u: usize = @intCast(step);
+        for (0..h_u) |h| {
+            for (0..cap_u) |seq| {
+                for (0..d_u) |d_i| {
+                    const idx = (h * cap_u + seq) * d_u + d_i;
+                    const want = if (seq >= step_u and seq < step_u + snew_u)
+                        upd3_log[(h * snew_u + (seq - step_u)) * d_u + d_i]
+                    else
+                        kv_init[idx];
+                    try std.testing.expectEqual(want, kv_ptr[idx]);
+                }
             }
         }
+        try case.finish();
     }
 }
 

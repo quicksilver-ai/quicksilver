@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const handleMissingDevice = common.handleMissingDevice;
 const randUniform = common.randUniform;
@@ -62,44 +63,154 @@ test "native llm: feed-forward prefill and decode match direct dispatch" {
 }
 
 test "native llm: append, cancel and attend over a bounded KV prefix" {
+    const ref = qs.llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var data = try ctx.createArena(65536);
-    defer data.deinit();
-    var scratch = try ctx.createArena(65536);
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0601 });
+    defer case.deinit();
+    var scratch = try case.stepScratch(4 * 1024 * 1024);
     defer scratch.deinit();
-    const k = try data.allocTensor(&.{ 1, 1, 1, 64 }, .bfloat16);
-    const v = try data.allocTensor(k.shapeSlice(), .bfloat16);
-    const cache_k = try data.allocTensor(&.{ 1, 1, 3, 64 }, .bfloat16);
-    const cache_v = try data.allocTensor(cache_k.shapeSlice(), .bfloat16);
-    @memset(k.hostSlice(u16).?, 0);
-    @memset(v.hostSlice(u16).?, qs.f32ToBf16(2));
-    @memset(cache_k.hostSlice(u16).?, 0);
-    @memset(cache_v.hostSlice(u16).?, qs.f32ToBf16(100));
-    var kv: qs.llm.KV = .{ .key = cache_k, .value = cache_v };
+
+    // Multi-batch, multi-head, multi-step KV prefix (`3 * S_new == CAP`) with seeded non-uniform values.
+    const d = try case.dims(.{ .B = 2, .HKV = 3, .S_new = 4, .CAP = 12, .D = 64 });
+    const B: usize = @intCast(d.B);
+    const HKV: usize = @intCast(d.HKV);
+    const S_new: usize = @intCast(d.S_new);
+    const CAP: usize = @intCast(d.CAP);
+    const D: usize = @intCast(d.D);
+
+    // `qs.llm.Step` enforces dense tensors via `Step.check` (no op_contract), so inputs use `.packed_no_contract`.
+    const cache_k = try case.inout("cache_k", .bfloat16, &.{ d.B, d.HKV, d.CAP, d.D }, .{
+        .layout = .packed_no_contract,
+    });
+    const cache_v = try case.inout("cache_v", .bfloat16, &.{ d.B, d.HKV, d.CAP, d.D }, .{
+        .layout = .packed_no_contract,
+    });
+    const k_cancel = try case.input("k_cancel", .bfloat16, &.{ d.B, d.HKV, d.S_new, d.D }, .{
+        .layout = .packed_no_contract,
+    });
+    const v_cancel = try case.input("v_cancel", .bfloat16, &.{ d.B, d.HKV, d.S_new, d.D }, .{
+        .layout = .packed_no_contract,
+    });
+
+    const ref_k = try std.testing.allocator.dupe(u16, try cache_k.logical(u16));
+    defer std.testing.allocator.free(ref_k);
+    const ref_v = try std.testing.allocator.dupe(u16, try cache_v.logical(u16));
+    defer std.testing.allocator.free(ref_v);
+
+    var kv: qs.llm.KV = .{ .key = cache_k.tensor, .value = cache_v.tensor };
+    // Unsubmitted step must cancel cleanly without mutating the KV cache.
     {
         var step = try qs.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
-        _ = try step.appendKV(kv, k, v);
+        _ = try step.appendKV(kv, k_cancel.tensor, v_cancel.tensor);
     }
-    try std.testing.expectEqual(qs.f32ToBf16(100), cache_v.hostSlice(u16).?[0]);
-    for ([_]f32{ 2, 4, 6 }, 0..) |val, i| {
-        @memset(v.hostSlice(u16).?, qs.f32ToBf16(val));
+    try std.testing.expectEqualSlices(u16, ref_k, try cache_k.logical(u16));
+    try std.testing.expectEqualSlices(u16, ref_v, try cache_v.logical(u16));
+
+    var ref_len: usize = 0;
+    const step_names = [_]struct { kn: []const u8, vn: []const u8, on: []const u8 }{
+        .{ .kn = "k0", .vn = "v0", .on = "rope_off0" },
+        .{ .kn = "k1", .vn = "v1", .on = "rope_off1" },
+        .{ .kn = "k2", .vn = "v2", .on = "rope_off2" },
+    };
+    const q_ref = try std.testing.allocator.alloc(u16, B * HKV * S_new * D);
+    defer std.testing.allocator.free(q_ref);
+    const y_ref = try std.testing.allocator.alloc(u16, B * HKV * S_new * D);
+    defer std.testing.allocator.free(y_ref);
+
+    for (step_names) |sn| {
+        const k_step = try case.input(sn.kn, .bfloat16, &.{ d.B, d.HKV, d.S_new, d.D }, .{
+            .layout = .packed_no_contract,
+        });
+        const v_step = try case.input(sn.vn, .bfloat16, &.{ d.B, d.HKV, d.S_new, d.D }, .{
+            .layout = .packed_no_contract,
+        });
+        const rope_off: i32 = try case.offset(sn.on, 1, 19);
+
         var step = try qs.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
-        const next = try step.appendKV(kv, k, v);
-        const q = try step.rope(k, .{ .dims = 64, .offset = @intCast(i) });
+        const next = try step.appendKV(kv, k_step.tensor, v_step.tensor);
+        const q = try step.rope(k_step.tensor, .{ .dims = @intCast(D), .offset = rope_off });
         const y = try step.attention(q, next, .{ .scale = 0.125 });
         try step.submit();
         _ = try step.wait();
         kv = next;
-        for (y.hostSlice(u16).?) |b| try std.testing.expectEqual(qs.f32ToBf16((val + 2) / 2), b);
+
+        const k_log = try k_step.logical(u16);
+        const v_log = try v_step.logical(u16);
+        try ref.appendKV(k_log, ref_k, B, HKV, S_new, D, CAP, ref_len);
+        try ref.appendKV(v_log, ref_v, B, HKV, S_new, D, CAP, ref_len);
+        ref_len += S_new;
+
+        try ref.rope(u16, k_log, q_ref, B, HKV, S_new, D, .{ .dims = @intCast(D), .offset = rope_off });
+
+        // Pack the active [0..ref_len) KV prefix for `llm_ref.attention`.
+        const k_pfx = try std.testing.allocator.alloc(u16, B * HKV * ref_len * D);
+        defer std.testing.allocator.free(k_pfx);
+        const v_pfx = try std.testing.allocator.alloc(u16, B * HKV * ref_len * D);
+        defer std.testing.allocator.free(v_pfx);
+        for (0..B * HKV) |bh| {
+            @memcpy(k_pfx[bh * ref_len * D ..][0 .. ref_len * D], ref_k[bh * CAP * D ..][0 .. ref_len * D]);
+            @memcpy(v_pfx[bh * ref_len * D ..][0 .. ref_len * D], ref_v[bh * CAP * D ..][0 .. ref_len * D]);
+        }
+        const causal_off: usize = ref_len - S_new;
+        try ref.attention(q_ref, k_pfx, v_pfx, y_ref, B, HKV, HKV, S_new, ref_len, D, .{
+            .scale = 0.125,
+            .causal = true,
+            .causal_offset = @intCast(causal_off),
+        });
+
+        // `y` is a Step-owned scratch tensor (not `case.output`), so the loop below performs the
+        // full-element analytical floor check; `case.finish()` checks `cache_k`/`cache_v` and pads.
+        const y_got = y.hostSlice(u16).?;
+        for (0..B) |bi| {
+            for (0..HKV) |hi| {
+                for (0..S_new) |si| {
+                    for (0..D) |dd| {
+                        const floor = test_operands.denseAttentionFloor(
+                            q_ref,
+                            k_pfx,
+                            v_pfx,
+                            HKV,
+                            HKV,
+                            S_new,
+                            ref_len,
+                            D,
+                            0.125,
+                            true,
+                            causal_off,
+                            0,
+                            bi,
+                            hi,
+                            si,
+                            dd,
+                            false,
+                        );
+                        const idx = ((bi * HKV + hi) * S_new + si) * D + dd;
+                        const wf = qs.bf16ToF32(y_ref[idx]);
+                        const gf = qs.bf16ToF32(y_got[idx]);
+                        try std.testing.expect(std.math.isFinite(gf));
+                        // `q` comes from GPU `step.rope` (up to 1 BF16 ULP from host `q_ref`), so allow 2 BF16 ULP relative + analytical attention floor.
+                        try std.testing.expect(@abs(wf - gf) <= floor + test_operands.BF16_2ULP_REL * @abs(wf) + 0.005);
+                    }
+                }
+            }
+        }
     }
+
+    // Verify full cache bit-exactness and pad integrity on both `cache_k` and `cache_v`.
+    try cache_k.expectEqual(u16, ref_k);
+    try cache_v.expectEqual(u16, ref_v);
+
+    // Overflow and aliased-cache refusals must emit zero dispatches.
     var step = try qs.llm.Step.begin(&ctx, &scratch);
     defer step.deinit();
-    try std.testing.expectError(error.InvalidShape, step.appendKV(kv, k, v));
-    try std.testing.expectError(error.InvalidShape, step.appendKV(.{ .key = cache_k, .value = cache_k }, k, v));
+    try std.testing.expectError(error.InvalidShape, step.appendKV(kv, k_cancel.tensor, v_cancel.tensor));
+    try std.testing.expectError(error.InvalidShape, step.appendKV(.{ .key = cache_k.tensor, .value = cache_k.tensor }, k_cancel.tensor, v_cancel.tensor));
     try std.testing.expectEqual(0, step.enc.dispatch_count);
+
+    try case.finish();
 }
 
 test "native llm: gather, cast, route and update caller-owned recurrent state" {

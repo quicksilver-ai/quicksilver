@@ -3,211 +3,343 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const checkOptionalNaxSection = common.checkOptionalNaxSection;
-const randUniform = common.randUniform;
+
+const SdpaRef = struct {
+    want: []u16,
+    floors: []f32,
+
+    fn deinit(self: SdpaRef, allocator: std.mem.Allocator) void {
+        allocator.free(self.want);
+        allocator.free(self.floors);
+    }
+};
+
+/// Independent f64 host reference + analytical per-element BF16 error floors (`denseAttentionFloor`)
+/// for 4D GQA SDPA `[B, HQ, SQ, D] x [B, HKV, SK, D] -> [B, HQ, SQ, D]`.
+fn computeSdpaRefBf16(
+    allocator: std.mem.Allocator,
+    q_s: []const u16,
+    k_s: []const u16,
+    v_s: []const u16,
+    B: usize,
+    HQ: usize,
+    HKV: usize,
+    SQ: usize,
+    SK: usize,
+    D: usize,
+    scale: f32,
+    is_causal: bool,
+    causal_off: u32,
+    bf16_weights: bool,
+) !SdpaRef {
+    const total = B * HQ * SQ * D;
+    const out = try allocator.alloc(u16, total);
+    errdefer allocator.free(out);
+    const floors = try allocator.alloc(f32, total);
+    errdefer allocator.free(floors);
+    const scores = try allocator.alloc(f64, SK);
+    defer allocator.free(scores);
+    const gqa = HQ / HKV;
+    const scale_f64: f64 = scale;
+
+    for (0..B) |b| {
+        for (0..HQ) |hq| {
+            const hkv = hq / gqa;
+            for (0..SQ) |sq| {
+                const max_k = if (is_causal) @min(SK, @as(usize, causal_off) + sq + 1) else SK;
+                var m_max: f64 = -std.math.inf(f64);
+                var dot_sum_max: f64 = 0.0;
+                for (0..max_k) |sk| {
+                    var dot: f64 = 0.0;
+                    var dot_abs: f64 = 0.0;
+                    const q_base = ((b * HQ + hq) * SQ + sq) * D;
+                    const k_base = ((b * HKV + hkv) * SK + sk) * D;
+                    for (0..D) |di| {
+                        const qv: f64 = qs.bf16ToF32(q_s[q_base + di]);
+                        const kv: f64 = qs.bf16ToF32(k_s[k_base + di]);
+                        dot += qv * kv;
+                        dot_abs += @abs(qv * kv);
+                    }
+                    if (dot_abs > dot_sum_max) dot_sum_max = dot_abs;
+                    scores[sk] = dot * scale_f64;
+                    if (scores[sk] > m_max) m_max = scores[sk];
+                }
+                var l_sum: f64 = 0.0;
+                for (0..max_k) |sk| {
+                    scores[sk] = @exp(scores[sk] - m_max);
+                    l_sum += scores[sk];
+                }
+                const o_base = ((b * HQ + hq) * SQ + sq) * D;
+                for (0..D) |di| {
+                    var acc: f64 = 0.0;
+                    var sum_abs_v: f64 = 0.0;
+                    var max_abs_v: f64 = 0.0;
+                    for (0..max_k) |sk| {
+                        const v_base = ((b * HKV + hkv) * SK + sk) * D;
+                        const vv: f64 = qs.bf16ToF32(v_s[v_base + di]);
+                        acc += (scores[sk] / l_sum) * vv;
+                        const av = @abs(vv);
+                        sum_abs_v += av;
+                        if (av > max_abs_v) max_abs_v = av;
+                    }
+                    out[o_base + di] = qs.f32ToBf16(@floatCast(acc));
+                    floors[o_base + di] = test_operands.attentionWeightsFloor(
+                        max_k,
+                        D,
+                        scale,
+                        dot_sum_max,
+                        sum_abs_v,
+                        0.0,
+                        max_abs_v,
+                        bf16_weights,
+                    );
+                }
+            }
+        }
+    }
+    return .{ .want = out, .floors = floors };
+}
 
 test "gpu: denseSdpaBf16 (GQA HQ=16, HKV=2, D=256 causal) parity" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(16 * 1024 * 1024);
-    defer arena.deinit();
 
-    const B: i32 = 1;
-    const HQ: i32 = 16;
-    const HKV: i32 = 2;
-    const SQ: i32 = 4;
-    const SK: i32 = 32;
-    const D: i32 = 256;
-    const scale: f32 = 1.0 / @sqrt(@as(f32, D));
-    const causal_off: u32 = 28; // last 4 tokens of 32-token context
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0101 });
+    defer case.deinit();
 
-    const q = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
-    const k = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
-    const v = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
-    const o = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const d = try case.dims(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 5, .SK = 37, .D = 256 });
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
+    const causal_off: u32 = @intCast(try case.offset("causal_off", 5, d.SK - d.SQ + 1));
 
-    var rng: u64 = 0x1234_5678_9abc_def0;
-    for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-    for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-    for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+    const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .q, .metal),
+    });
+    const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .k, .metal),
+    });
+    const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .v, .metal),
+    });
+    const o = try case.output("o", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .out, .metal),
+    });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, o, scale, true, causal_off);
+    try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o.tensor, scale, true, causal_off);
     enc.end();
     _ = try cb.commitAndWait();
 
-    const qs_s = q.hostSlice(u16).?;
-    const ks_s = k.hostSlice(u16).?;
-    const vs_s = v.hostSlice(u16).?;
-    const os_s = o.hostSlice(u16).?;
+    const ref = try computeSdpaRefBf16(
+        std.testing.allocator,
+        try q.logical(u16),
+        try k.logical(u16),
+        try v.logical(u16),
+        @intCast(d.B),
+        @intCast(d.HQ),
+        @intCast(d.HKV),
+        @intCast(d.SQ),
+        @intCast(d.SK),
+        @intCast(d.D),
+        scale,
+        true,
+        causal_off,
+        false,
+    );
+    defer ref.deinit(std.testing.allocator);
 
-    var max_err: f32 = 0.0;
-    for (0..@intCast(HQ)) |hq| {
-        const hkv = hq / 8;
-        for (0..@intCast(SQ)) |sq| {
-            const max_k = @min(@as(usize, @intCast(SK)), causal_off + sq + 1);
-            var scores: [32]f64 = undefined;
-            var m_max: f64 = -std.math.inf(f64);
-            for (0..max_k) |sk| {
-                var dot: f64 = 0.0;
-                for (0..@intCast(D)) |d| {
-                    const qv: f64 = qs.bf16ToF32(qs_s[(hq * @as(usize, @intCast(SQ)) + sq) * 256 + d]);
-                    const kv: f64 = qs.bf16ToF32(ks_s[(hkv * @as(usize, @intCast(SK)) + sk) * 256 + d]);
-                    dot += qv * kv;
-                }
-                scores[sk] = dot * scale;
-                if (scores[sk] > m_max) m_max = scores[sk];
-            }
-            var l_sum: f64 = 0.0;
-            for (0..max_k) |sk| {
-                scores[sk] = @exp(scores[sk] - m_max);
-                l_sum += scores[sk];
-            }
-            for (0..@intCast(D)) |d| {
-                var acc: f64 = 0.0;
-                for (0..max_k) |sk| {
-                    const vv: f64 = qs.bf16ToF32(vs_s[(hkv * @as(usize, @intCast(SK)) + sk) * 256 + d]);
-                    acc += (scores[sk] / l_sum) * vv;
-                }
-                const got = qs.bf16ToF32(os_s[(hq * @as(usize, @intCast(SQ)) + sq) * 256 + d]);
-                max_err = @max(max_err, @abs(@as(f32, @floatCast(acc)) - got));
-            }
-        }
-    }
-    try std.testing.expect(max_err <= 0.02);
+    try o.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
+    try case.finish();
 }
 
 test "gpu: denseSdpaSplitKBf16 parity vs denseSdpaBf16 + strided KV + 0-ULP repeat determinism" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try qs.Arena.init(ctx.dev, 64 * 1024 * 1024);
-    defer arena.deinit();
 
-    const B: i32 = 1;
-    const HQ: i32 = 16;
-    const HKV: i32 = 2;
-    const SQ: i32 = 8;
-    const SK: i32 = 512;
-    const SK_CAP: i32 = 1024;
-    const D: i32 = 256;
-    const n_splits: u32 = 16;
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    for ([_]struct { causal: bool, seed: u64 }{
+        .{ .causal = true, .seed = 0x5d9a_0201 },
+        .{ .causal = false, .seed = 0x5d9a_0202 },
+    }) |cfg| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = cfg.seed });
+        defer case.deinit();
 
-    const q = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
-    const k_backing = try arena.allocTensor(&.{ B, HKV, SK_CAP, D }, .bfloat16);
-    const v_backing = try arena.allocTensor(&.{ B, HKV, SK_CAP, D }, .bfloat16);
-    const out_ref = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
-    const out_sk1 = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
-    const out_sk2 = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
-    const pm = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
-    const pl = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
-    const po = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits), D }, .float32);
+        const d = try case.dims(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 5, .SK = 257, .D = 256, .S = 8 });
+        const n_splits: u32 = @intCast(d.S);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
+        const causal_off: u32 = if (cfg.causal)
+            @intCast(try case.offset("causal_off", 17, d.SK - d.SQ + 1))
+        else
+            0;
 
-    // Deterministic synthetic Q/K/V data (non-trivial values across all heads and KV positions).
-    for (q.hostSlice(u16).?, 0..) |*x, i| {
-        const v: f32 = @sin(@as(f32, @floatFromInt(i % 257)) * 0.07) * 0.8;
-        x.* = qs.f32ToBf16(v);
-    }
-    for (k_backing.hostSlice(u16).?, 0..) |*x, i| {
-        const v: f32 = @cos(@as(f32, @floatFromInt(i % 311)) * 0.05) * 0.8;
-        x.* = qs.f32ToBf16(v);
-    }
-    for (v_backing.hostSlice(u16).?, 0..) |*x, i| {
-        const v: f32 = @sin(@as(f32, @floatFromInt(i % 197)) * 0.09) * 0.5;
-        x.* = qs.f32ToBf16(v);
-    }
+        const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .q, .metal),
+        });
+        // `denseSdpaSplitKBf16` at D=256 requires 4-element-aligned outer strides (`bfloat4`),
+        // so `stride_align = 4` keeps k_ss > D, k_sh > SK*k_ss, and k_sb > HKV*k_sh while honoring alignment.
+        const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .k, .metal),
+            .stride_align = 4,
+        });
+        const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
+            .stride_align = 4,
+        });
+        const pm = try case.scratch("pm", .float32, &.{ d.B, d.HQ, d.SQ, d.S }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_m, .metal),
+        });
+        const pl = try case.scratch("pl", .float32, &.{ d.B, d.HQ, d.SQ, d.S }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_l, .metal),
+        });
+        const po = try case.scratch("po", .float32, &.{ d.B, d.HQ, d.SQ, d.S, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_o, .metal),
+        });
+        const out_ref = try case.output("out_ref", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .out, .metal),
+        });
+        const out_sk1 = try case.output("out_sk1", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
+        });
+        const out_sk2 = try case.output("out_sk2", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
+        });
 
-    // Strided K/V views slicing first SK=512 positions out of SK_CAP=1024 KV cache buffer!
-    var k_view = k_backing;
-    k_view.shape[2] = SK;
-    var v_view = v_backing;
-    v_view.shape[2] = SK;
-
-    for ([_]bool{ true, false }) |is_causal| {
-        const causal_off: u32 = if (is_causal) @intCast(SK - SQ) else 0;
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q, k_view, v_view, out_ref, scale, is_causal, causal_off);
-        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k_view, v_view, pm, pl, po, out_sk1, scale, is_causal, causal_off, n_splits);
-        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k_view, v_view, pm, pl, po, out_sk2, scale, is_causal, causal_off, n_splits);
+        try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, out_ref.tensor, scale, cfg.causal, causal_off);
+        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm.tensor, pl.tensor, po.tensor, out_sk1.tensor, scale, cfg.causal, causal_off, n_splits);
+        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm.tensor, pl.tensor, po.tensor, out_sk2.tensor, scale, cfg.causal, causal_off, n_splits);
         enc.end();
         _ = try cb.commitAndWait();
 
-        const ref_s = out_ref.hostSlice(u16).?;
-        const sk1_s = out_sk1.hostSlice(u16).?;
-        const sk2_s = out_sk2.hostSlice(u16).?;
+        // 1. Strict 0-ULP bit-for-bit repeat determinism between split-K runs.
+        try out_sk1.expectSameAs(u16, out_sk2);
 
-        // 1. Strict 0-ULP bit-for-bit repeat determinism between split-K runs!
-        try std.testing.expectEqualSlices(u16, sk1_s, sk2_s);
-
-        // 2. Parity against single-stage reference (`denseSdpaBf16`) within bf16 rounding tolerance.
+        // 2. Direct parity against single-stage GPU reference (`denseSdpaBf16`, <= 0.015).
+        const ref_s = try out_ref.logical(u16);
+        const sk1_s = try out_sk1.logical(u16);
         var max_diff: f32 = 0.0;
         for (ref_s, sk1_s) |rv, sv| {
             const rf = qs.bf16ToF32(rv);
             const sf = qs.bf16ToF32(sv);
             try std.testing.expect(std.math.isFinite(sf));
-            const d = @abs(rf - sf);
-            if (d > max_diff) max_diff = d;
+            max_diff = @max(max_diff, @abs(rf - sf));
         }
         try std.testing.expect(max_diff <= 0.015);
+
+        // 3. Tight per-element analytical floor check against independent CPU f64 reference.
+        const ref = try computeSdpaRefBf16(
+            std.testing.allocator,
+            try q.logical(u16),
+            try k.logical(u16),
+            try v.logical(u16),
+            @intCast(d.B),
+            @intCast(d.HQ),
+            @intCast(d.HKV),
+            @intCast(d.SQ),
+            @intCast(d.SK),
+            @intCast(d.D),
+            scale,
+            cfg.causal,
+            causal_off,
+            false,
+        );
+        defer ref.deinit(std.testing.allocator);
+
+        try out_ref.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
+        try out_sk1.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
+        try out_sk2.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
+        try case.finish();
     }
 }
 
 test "gpu: denseSdpaSplitKBf16 contract rejects single-clause k/v/out mismatches" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try qs.Arena.init(ctx.dev, 16 * 1024 * 1024);
-    defer arena.deinit();
 
-    const B: i32 = 1;
-    const HQ: i32 = 4;
-    const HKV: i32 = 2;
-    const SQ: i32 = 2;
-    const SK: i32 = 64;
-    const D: i32 = 64;
-    const n_splits: u32 = 4;
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0301 });
+    defer case.deinit();
 
-    const q = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
-    const k = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
-    const v = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
-    const out = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
-    const pm = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
-    const pl = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
-    const po = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits), D }, .float32);
-    const po_bf16 = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits), D }, .bfloat16);
+    const d = try case.dims(.{ .B = 3, .HQ = 8, .HKV = 2, .SQ = 5, .SK = 67, .D = 64, .S = 4 });
+    const n_splits: u32 = @intCast(d.S);
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
+
+    const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .q, .metal),
+    });
+    const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .k, .metal),
+    });
+    const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
+    });
+    const out = try case.output("out", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
+    });
+    const pm = try case.scratch("pm", .float32, &.{ d.B, d.HQ, d.SQ, d.S }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_m, .metal),
+    });
+    const pl = try case.scratch("pl", .float32, &.{ d.B, d.HQ, d.SQ, d.S }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_l, .metal),
+    });
+    const po = try case.scratch("po", .float32, &.{ d.B, d.HQ, d.SQ, d.S, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_o, .metal),
+    });
+    const po_bf16 = try case.scratch("po_bf16", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.S, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_mlx_2pass_bf16_contract, .partial_o, .metal),
+    });
 
     // Ten single-clause k/v/out shape mismatches on denseSdpaSplitKBf16.
-    const k_bad_b = try arena.allocTensor(&.{ B + 1, HKV, SK, D }, .bfloat16);
-    const k_bad_d = try arena.allocTensor(&.{ B, HKV, SK, D / 2 }, .bfloat16);
-    const v_bad_b = try arena.allocTensor(&.{ B + 1, HKV, SK, D }, .bfloat16);
-    const v_bad_hkv = try arena.allocTensor(&.{ B, HKV + 2, SK, D }, .bfloat16);
-    const v_bad_sk = try arena.allocTensor(&.{ B, HKV, SK / 2, D }, .bfloat16);
-    const v_bad_d = try arena.allocTensor(&.{ B, HKV, SK, D / 2 }, .bfloat16);
-    const o_bad_b = try arena.allocTensor(&.{ B + 1, HQ, SQ, D }, .bfloat16);
-    const o_bad_hq = try arena.allocTensor(&.{ B, HQ / 2, SQ, D }, .bfloat16);
-    const o_bad_sq = try arena.allocTensor(&.{ B, HQ, SQ + 2, D }, .bfloat16);
-    const o_bad_d = try arena.allocTensor(&.{ B, HQ, SQ, D / 2 }, .bfloat16);
+    const k_bad_b = try case.input("k_bad_b", .bfloat16, &.{ d.B + 1, d.HKV, d.SK, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .k, .metal),
+    });
+    const k_bad_d = try case.input("k_bad_d", .bfloat16, &.{ d.B, d.HKV, d.SK, @divExact(d.D, 2) }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .k, .metal),
+    });
+    const v_bad_b = try case.input("v_bad_b", .bfloat16, &.{ d.B + 1, d.HKV, d.SK, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
+    });
+    const v_bad_hkv = try case.input("v_bad_hkv", .bfloat16, &.{ d.B, d.HKV + 2, d.SK, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
+    });
+    const v_bad_sk = try case.input("v_bad_sk", .bfloat16, &.{ d.B, d.HKV, d.SK - 3, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
+    });
+    const v_bad_d = try case.input("v_bad_d", .bfloat16, &.{ d.B, d.HKV, d.SK, @divExact(d.D, 2) }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
+    });
+    const o_bad_b = try case.scratch("o_bad_b", .bfloat16, &.{ d.B + 1, d.HQ, d.SQ, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
+    });
+    const o_bad_hq = try case.scratch("o_bad_hq", .bfloat16, &.{ d.B, @divExact(d.HQ, 2), d.SQ, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
+    });
+    const o_bad_sq = try case.scratch("o_bad_sq", .bfloat16, &.{ d.B, d.HQ, d.SQ + 2, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
+    });
+    const o_bad_d = try case.scratch("o_bad_d", .bfloat16, &.{ d.B, d.HQ, d.SQ, @divExact(d.D, 2) }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
+    });
 
     const shape_cases = [_]struct { kt: qs.Tensor, vt: qs.Tensor, ot: qs.Tensor }{
-        .{ .kt = k_bad_b, .vt = v, .ot = out },
-        .{ .kt = k_bad_d, .vt = v, .ot = out },
-        .{ .kt = k, .vt = v_bad_b, .ot = out },
-        .{ .kt = k, .vt = v_bad_hkv, .ot = out },
-        .{ .kt = k, .vt = v_bad_sk, .ot = out },
-        .{ .kt = k, .vt = v_bad_d, .ot = out },
-        .{ .kt = k, .vt = v, .ot = o_bad_b },
-        .{ .kt = k, .vt = v, .ot = o_bad_hq },
-        .{ .kt = k, .vt = v, .ot = o_bad_sq },
-        .{ .kt = k, .vt = v, .ot = o_bad_d },
+        .{ .kt = k_bad_b.tensor, .vt = v.tensor, .ot = out.tensor },
+        .{ .kt = k_bad_d.tensor, .vt = v.tensor, .ot = out.tensor },
+        .{ .kt = k.tensor, .vt = v_bad_b.tensor, .ot = out.tensor },
+        .{ .kt = k.tensor, .vt = v_bad_hkv.tensor, .ot = out.tensor },
+        .{ .kt = k.tensor, .vt = v_bad_sk.tensor, .ot = out.tensor },
+        .{ .kt = k.tensor, .vt = v_bad_d.tensor, .ot = out.tensor },
+        .{ .kt = k.tensor, .vt = v.tensor, .ot = o_bad_b.tensor },
+        .{ .kt = k.tensor, .vt = v.tensor, .ot = o_bad_hq.tensor },
+        .{ .kt = k.tensor, .vt = v.tensor, .ot = o_bad_sq.tensor },
+        .{ .kt = k.tensor, .vt = v.tensor, .ot = o_bad_d.tensor },
     };
 
     for (shape_cases) |sc| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        const res = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, sc.kt, sc.vt, pm, pl, po, sc.ot, scale, false, 0, n_splits);
+        const res = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, sc.kt, sc.vt, pm.tensor, pl.tensor, po.tensor, sc.ot, scale, false, 0, n_splits);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectError(qs.Error.InvalidShape, res);
@@ -217,9 +349,9 @@ test "gpu: denseSdpaSplitKBf16 contract rejects single-clause k/v/out mismatches
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        const r_dense = qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v_bad_sk, out, scale, false, 0);
-        const r_2pass = qs.ops.denseSdpaMlx2PassBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, po_bf16, pm, pl, o_bad_sq, scale, false, 0, n_splits);
-        const r_prefill = qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q, k_bad_d, v, out, scale, false, 0);
+        const r_dense = qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v_bad_sk.tensor, out.tensor, scale, false, 0);
+        const r_2pass = qs.ops.denseSdpaMlx2PassBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, po_bf16.tensor, pm.tensor, pl.tensor, o_bad_sq.tensor, scale, false, 0, n_splits);
+        const r_prefill = qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_bad_d.tensor, v.tensor, out.tensor, scale, false, 0);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectError(qs.Error.InvalidShape, r_dense);
@@ -228,23 +360,22 @@ test "gpu: denseSdpaSplitKBf16 contract rejects single-clause k/v/out mismatches
     }
 
     // Single-clause dtype and layout mismatches on k/v/out.
-    const k_f32 = try arena.allocTensor(&.{ B, HKV, SK, D }, .float32);
-    const v_f32 = try arena.allocTensor(&.{ B, HKV, SK, D }, .float32);
-    const o_f32 = try arena.allocTensor(&.{ B, HQ, SQ, D }, .float32);
-    var k_bad_stride = try arena.allocTensor(&.{ B, HKV, SK, D * 2 }, .bfloat16);
-    k_bad_stride.shape[3] = D;
+    const k_f32 = try case.input("k_f32", .float32, &.{ d.B, d.HKV, d.SK, d.D }, .{});
+    const v_f32 = try case.input("v_f32", .float32, &.{ d.B, d.HKV, d.SK, d.D }, .{});
+    const o_f32 = try case.scratch("o_f32", .float32, &.{ d.B, d.HQ, d.SQ, d.D }, .{});
+    var k_bad_stride = k.tensor;
     k_bad_stride.strides[3] = 2;
-    var o_strided = try arena.allocTensor(&.{ B, HQ, SQ * 2, D }, .bfloat16);
-    o_strided.shape[2] = SQ;
-    o_strided.strides[2] = D * 2;
+    const o_strided = try case.scratch("o_strided", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+        .layout = .default_inner_unit,
+    });
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        const r_kd = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k_f32, v, pm, pl, po, out, scale, false, 0, n_splits);
-        const r_vd = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v_f32, pm, pl, po, out, scale, false, 0, n_splits);
-        const r_od = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm, pl, po, o_f32, scale, false, 0, n_splits);
-        const r_ks = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k_bad_stride, v, pm, pl, po, out, scale, false, 0, n_splits);
-        const r_os = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm, pl, po, o_strided, scale, false, 0, n_splits);
+        const r_kd = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_f32.tensor, v.tensor, pm.tensor, pl.tensor, po.tensor, out.tensor, scale, false, 0, n_splits);
+        const r_vd = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v_f32.tensor, pm.tensor, pl.tensor, po.tensor, out.tensor, scale, false, 0, n_splits);
+        const r_od = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm.tensor, pl.tensor, po.tensor, o_f32.tensor, scale, false, 0, n_splits);
+        const r_ks = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_bad_stride, v.tensor, pm.tensor, pl.tensor, po.tensor, out.tensor, scale, false, 0, n_splits);
+        const r_os = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm.tensor, pl.tensor, po.tensor, o_strided.tensor, scale, false, 0, n_splits);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectError(qs.Error.InvalidDType, r_kd);
@@ -254,160 +385,186 @@ test "gpu: denseSdpaSplitKBf16 contract rejects single-clause k/v/out mismatches
         try std.testing.expectError(qs.Error.InvalidShape, r_os);
     }
 
-    // Valid control succeeds cleanly.
+    // Valid control succeeds cleanly and matches CPU f64 reference within analytical BF16 floor.
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm, pl, po, out, scale, false, 0, n_splits);
+        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm.tensor, pl.tensor, po.tensor, out.tensor, scale, false, 0, n_splits);
         enc.end();
         _ = try cb.commitAndWait();
     }
+    const ref = try computeSdpaRefBf16(
+        std.testing.allocator,
+        try q.logical(u16),
+        try k.logical(u16),
+        try v.logical(u16),
+        @intCast(d.B),
+        @intCast(d.HQ),
+        @intCast(d.HKV),
+        @intCast(d.SQ),
+        @intCast(d.SK),
+        @intCast(d.D),
+        scale,
+        false,
+        0,
+        false,
+    );
+    defer ref.deinit(std.testing.allocator);
+    try out.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
+    try case.finish();
 }
 
 test "gpu: denseSdpaSplitKBf16 contract rejects undersized/wrong-dtype/strided partials without sentinel overwrite" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try qs.Arena.init(ctx.dev, 16 * 1024 * 1024);
-    defer arena.deinit();
 
-    const B: i32 = 1;
-    const HQ: i32 = 4;
-    const HKV: i32 = 2;
-    const SQ: i32 = 2;
-    const SK: i32 = 64;
-    const D: i32 = 64;
-    const n_splits: u32 = 4;
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-    const SENTINEL: u32 = 0xDEADBEEF;
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0401 });
+    defer case.deinit();
 
-    const q = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
-    const k = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
-    const v = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
-    const out = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
-    for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(0.5);
-    for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(0.5);
-    for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(0.25);
+    const d = try case.dims(.{ .B = 3, .HQ = 6, .HKV = 2, .SQ = 5, .SK = 67, .D = 64, .S = 4 });
+    const n_splits: u32 = @intCast(d.S);
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
+    const PAD = test_operands.OUTPUT_PAD_BYTE;
 
-    const ml_full_elems: usize = @intCast(B * HQ * SQ * @as(i32, @intCast(n_splits)));
-    const po_full_elems: usize = ml_full_elems * @as(usize, @intCast(D));
-    const po_short_elems: usize = @intCast(B * HQ * SQ * @as(i32, @intCast(n_splits - 1)) * D);
-    const guard_elems: usize = @intCast(B * HQ * SQ * D);
+    const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .q, .metal),
+    });
+    const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .k, .metal),
+    });
+    const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .v, .metal),
+    });
+    const out = try case.output("out", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .out, .metal),
+    });
 
-    const pm_valid = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
-    const pl_valid = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .float32);
-    const po_backing = try arena.allocTensor(&.{@intCast(po_full_elems + guard_elems)}, .float32);
-    const po_words = po_backing.hostSlice(u32).?;
-    @memset(po_words, SENTINEL);
+    const ml_full_elems: usize = @intCast(d.B * d.HQ * d.SQ * d.S);
+    const pm_valid = try case.scratch("pm", .float32, &.{ d.B, d.HQ, d.SQ, d.S }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_m, .metal),
+    });
+    const pl_valid = try case.scratch("pl", .float32, &.{ d.B, d.HQ, d.SQ, d.S }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_l, .metal),
+    });
+    const po_valid = try case.scratch("po", .float32, &.{ d.B, d.HQ, d.SQ, d.S, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_o, .metal),
+    });
 
-    // 1. partial_o one split short: must be refused and leave the trailing sentinel guard untouched.
+    // 1. partial_o one split short: must be refused and leave every sentinel byte untouched.
     {
-        const po_short = try qs.Tensor.initContiguous(
-            po_backing.mtl_buf,
-            po_backing.byte_offset,
-            po_backing.host_ptr,
-            &.{ B, HQ, SQ, @intCast(n_splits - 1), D },
-            .float32,
-        );
+        var po_short = po_valid.tensor;
+        const short_s: i64 = @intCast(d.S - 1);
+        po_short.shape[3] = d.S - 1;
+        po_short.strides[4] = 1;
+        po_short.strides[3] = d.D;
+        po_short.strides[2] = short_s * d.D;
+        po_short.strides[1] = @as(i64, d.SQ) * po_short.strides[2];
+        po_short.strides[0] = @as(i64, d.HQ) * po_short.strides[1];
+
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        const res = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, pl_valid, po_short, out, scale, false, 0, n_splits);
+        const res = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, pl_valid.tensor, po_short, out.tensor, scale, false, 0, n_splits);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectError(qs.Error.InvalidShape, res);
-        for (po_words[po_short_elems .. po_short_elems + guard_elems]) |w| {
-            try std.testing.expectEqual(SENTINEL, w);
-        }
+        for (po_valid.rawBytes()) |b| try std.testing.expectEqual(PAD, b);
     }
 
-    // 2. partial_m and partial_l undersized by one element: refused, trailing sentinel untouched.
-    const ml_backing = try arena.allocTensor(&.{@intCast(ml_full_elems + 64)}, .float32);
-    const ml_words = ml_backing.hostSlice(u32).?;
-    @memset(ml_words, SENTINEL);
-    const ml_short = try qs.Tensor.initContiguous(
-        ml_backing.mtl_buf,
-        ml_backing.byte_offset,
-        ml_backing.host_ptr,
-        &.{@intCast(ml_full_elems - 1)},
-        .float32,
-    );
-    const po_valid = try qs.Tensor.initContiguous(
-        po_backing.mtl_buf,
-        po_backing.byte_offset,
-        po_backing.host_ptr,
-        &.{ B, HQ, SQ, @intCast(n_splits), D },
-        .float32,
-    );
+    // 2. partial_m and partial_l undersized by one element: refused, sentinel bytes untouched.
     {
+        var ml_short = pm_valid.tensor;
+        ml_short.ndim = 1;
+        ml_short.shape = @splat(0);
+        ml_short.strides = @splat(0);
+        ml_short.shape[0] = @intCast(ml_full_elems - 1);
+        ml_short.strides[0] = 1;
+
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        const r_pm = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, ml_short, pl_valid, po_valid, out, scale, false, 0, n_splits);
-        const r_pl = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, ml_short, po_valid, out, scale, false, 0, n_splits);
+        const r_pm = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, ml_short, pl_valid.tensor, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
+        const r_pl = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, ml_short, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectError(qs.Error.InvalidShape, r_pm);
         try std.testing.expectError(qs.Error.InvalidShape, r_pl);
-        for (ml_words[ml_full_elems - 1 .. ml_full_elems + 64]) |w| {
-            try std.testing.expectEqual(SENTINEL, w);
-        }
-        for (po_words) |w| {
-            try std.testing.expectEqual(SENTINEL, w);
-        }
+        for (pm_valid.rawBytes()) |b| try std.testing.expectEqual(PAD, b);
+        for (pl_valid.rawBytes()) |b| try std.testing.expectEqual(PAD, b);
+        for (po_valid.rawBytes()) |b| try std.testing.expectEqual(PAD, b);
     }
 
     // 3. Wrong dtype on partial_o / partial_m / partial_l -> InvalidDType, sentinel untouched.
-    const po_bf16 = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits), D }, .bfloat16);
-    const pm_bf16 = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .bfloat16);
-    const pl_bf16 = try arena.allocTensor(&.{ B, HQ, SQ, @intCast(n_splits) }, .bfloat16);
+    const po_bf16 = try case.scratch("po_bf16", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.S, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_o, .metal),
+    });
+    const pm_bf16 = try case.scratch("pm_bf16", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.S }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_m, .metal),
+    });
+    const pl_bf16 = try case.scratch("pl_bf16", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.S }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_splitk_bf16_contract, .partial_l, .metal),
+    });
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        const r_po = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, pl_valid, po_bf16, out, scale, false, 0, n_splits);
-        const r_pm = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_bf16, pl_valid, po_valid, out, scale, false, 0, n_splits);
-        const r_pl = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, pl_bf16, po_valid, out, scale, false, 0, n_splits);
+        const r_po = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, pl_valid.tensor, po_bf16.tensor, out.tensor, scale, false, 0, n_splits);
+        const r_pm = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_bf16.tensor, pl_valid.tensor, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
+        const r_pl = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, pl_bf16.tensor, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectError(qs.Error.InvalidDType, r_po);
         try std.testing.expectError(qs.Error.InvalidDType, r_pm);
         try std.testing.expectError(qs.Error.InvalidDType, r_pl);
-        for (po_words) |w| {
-            try std.testing.expectEqual(SENTINEL, w);
-        }
+        for (po_valid.rawBytes()) |b| try std.testing.expectEqual(PAD, b);
     }
 
     // 4. Non-contiguous partial_o / partial_m / partial_l -> InvalidShape, sentinel untouched.
-    var po_strided = po_valid;
-    po_strided.strides[3] = D * 2;
-    var pm_strided = pm_valid;
+    var po_strided = po_valid.tensor;
+    po_strided.strides[3] = d.D * 2;
+    var pm_strided = pm_valid.tensor;
     pm_strided.strides[3] = 2;
-    var pl_strided = pl_valid;
+    var pl_strided = pl_valid.tensor;
     pl_strided.strides[3] = 2;
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        const r_po = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, pl_valid, po_strided, out, scale, false, 0, n_splits);
-        const r_pm = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_strided, pl_valid, po_valid, out, scale, false, 0, n_splits);
-        const r_pl = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, pl_strided, po_valid, out, scale, false, 0, n_splits);
+        const r_po = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, pl_valid.tensor, po_strided, out.tensor, scale, false, 0, n_splits);
+        const r_pm = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_strided, pl_valid.tensor, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
+        const r_pl = qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, pl_strided, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectError(qs.Error.InvalidShape, r_po);
         try std.testing.expectError(qs.Error.InvalidShape, r_pm);
         try std.testing.expectError(qs.Error.InvalidShape, r_pl);
-        for (po_words) |w| {
-            try std.testing.expectEqual(SENTINEL, w);
-        }
+        for (po_valid.rawBytes()) |b| try std.testing.expectEqual(PAD, b);
     }
 
-    // 5. Valid control: full-sized partial_o writes only within [0, po_full_elems) and leaves trailing sentinel intact.
+    // 5. Valid control: full-sized partials leave leading/trailing sentinel pads intact (checked by `case.finish()`)
+    //    and `out` matches the independent f64 CPU reference over padded non-uniform GQA Q/K/V.
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, pm_valid, pl_valid, po_valid, out, scale, false, 0, n_splits);
+        try qs.ops.denseSdpaSplitKBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, pm_valid.tensor, pl_valid.tensor, po_valid.tensor, out.tensor, scale, false, 0, n_splits);
         enc.end();
         _ = try cb.commitAndWait();
-        for (po_words[po_full_elems .. po_full_elems + guard_elems]) |w| {
-            try std.testing.expectEqual(SENTINEL, w);
-        }
     }
+    const ref = try computeSdpaRefBf16(
+        std.testing.allocator,
+        try q.logical(u16),
+        try k.logical(u16),
+        try v.logical(u16),
+        @intCast(d.B),
+        @intCast(d.HQ),
+        @intCast(d.HKV),
+        @intCast(d.SQ),
+        @intCast(d.SK),
+        @intCast(d.D),
+        scale,
+        false,
+        0,
+        false,
+    );
+    defer ref.deinit(std.testing.allocator);
+    try out.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
+    try case.finish();
 }
 
 test "gpu: Wave 5 denseSdpaBf16 (B=1, HQ=16, HKV=2, SQ=15, SK=15, D=256 causal) MathOrder fast_lossless & mlx parity + 0-ULP determinism" {
@@ -415,96 +572,65 @@ test "gpu: Wave 5 denseSdpaBf16 (B=1, HQ=16, HKV=2, SQ=15, SK=15, D=256 causal) 
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(16 * 1024 * 1024);
-    defer arena.deinit();
 
-    const B: i32 = 1;
-    const HQ: i32 = 16;
-    const HKV: i32 = 2;
-    const SQ: i32 = 15;
-    const SK: i32 = 15;
-    const D: i32 = 256;
-    const hq_u: usize = @intCast(HQ);
-    const sq_u: usize = @intCast(SQ);
-    const sk_u: usize = @intCast(SK);
-    const d_u: usize = @intCast(D);
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-    const causal_off: u32 = 0;
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0501 });
+    defer case.deinit();
 
-    const q = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
-    const k = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
-    const v = try arena.allocTensor(&.{ B, HKV, SK, D }, .bfloat16);
-    const o1 = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
-    const o2 = try arena.allocTensor(&.{ B, HQ, SQ, D }, .bfloat16);
+    const d = try case.dims(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 15, .SK = 29, .D = 256 });
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
+    const causal_off: u32 = @intCast(try case.offset("causal_off", 3, d.SK - d.SQ + 1));
 
-    var rng: u64 = 0xfeed_5566_7788_99aa;
-    const qs_s = q.hostSlice(u16).?;
-    const ks_s = k.hostSlice(u16).?;
-    const vs_s = v.hostSlice(u16).?;
-    for (qs_s) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-    for (ks_s) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-    for (vs_s) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+    const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .q, .metal),
+    });
+    const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .k, .metal),
+    });
+    const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .v, .metal),
+    });
+    const o1 = try case.output("o1", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .out, .metal),
+    });
+    const o2 = try case.output("o2", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+        .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .out, .metal),
+    });
 
-    // Compute CPU FP32 reference once.
-    const ref_o = try std.testing.allocator.alloc(f32, hq_u * sq_u * d_u);
-    defer std.testing.allocator.free(ref_o);
-    for (0..hq_u) |hq| {
-        const hkv = hq / (hq_u / @as(usize, @intCast(HKV)));
-        for (0..sq_u) |sq| {
-            const max_k = @min(sk_u, causal_off + sq + 1);
-            var scores: [15]f32 = undefined;
-            var m_max: f32 = -std.math.inf(f32);
-            for (0..max_k) |sk| {
-                var dot: f32 = 0.0;
-                for (0..d_u) |d_idx| {
-                    const qv = qs.bf16ToF32(qs_s[(hq * sq_u + sq) * d_u + d_idx]);
-                    const kv = qs.bf16ToF32(ks_s[(hkv * sk_u + sk) * d_u + d_idx]);
-                    dot += qv * kv;
-                }
-                scores[sk] = dot * scale;
-                if (scores[sk] > m_max) m_max = scores[sk];
-            }
-            var l_sum: f32 = 0.0;
-            for (0..max_k) |sk| {
-                scores[sk] = @exp(scores[sk] - m_max);
-                l_sum += scores[sk];
-            }
-            for (0..d_u) |d_idx| {
-                var acc: f32 = 0.0;
-                for (0..max_k) |sk| {
-                    const vv = qs.bf16ToF32(vs_s[(hkv * sk_u + sk) * d_u + d_idx]);
-                    acc += (scores[sk] / l_sum) * vv;
-                }
-                ref_o[(hq * sq_u + sq) * d_u + d_idx] = acc;
-            }
-        }
-    }
+    const ref = try computeSdpaRefBf16(
+        std.testing.allocator,
+        try q.logical(u16),
+        try k.logical(u16),
+        try v.logical(u16),
+        @intCast(d.B),
+        @intCast(d.HQ),
+        @intCast(d.HKV),
+        @intCast(d.SQ),
+        @intCast(d.SK),
+        @intCast(d.D),
+        scale,
+        true,
+        causal_off,
+        false,
+    );
+    defer ref.deinit(std.testing.allocator);
 
-    const orders = [_]qs.types.MathOrder{ .fast_lossless, .mlx };
-    for (orders) |ord| {
+    for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
         qs.types.setMathOrder(ord);
         try std.testing.expectEqual(ord, qs.types.getMathOrder());
 
         inline for (.{ o1, o2 }) |dst| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, dst, scale, true, causal_off);
+            try qs.ops.denseSdpaBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, dst.tensor, scale, true, causal_off);
             enc.end();
             _ = try cb.commitAndWait();
         }
 
-        const o1s = o1.hostSlice(u16).?;
-        const o2s = o2.hostSlice(u16).?;
-        try std.testing.expectEqualSlices(u16, o1s, o2s);
-
-        var max_err: f32 = 0.0;
-        for (0..hq_u * sq_u * d_u) |idx| {
-            const got = qs.bf16ToF32(o1s[idx]);
-            try std.testing.expect(std.math.isFinite(got));
-            max_err = @max(max_err, @abs(ref_o[idx] - got));
-        }
-        try std.testing.expect(max_err < 0.01);
+        try o1.expectSameAs(u16, o2);
+        try o1.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
+        try o2.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
     }
+    try case.finish();
 }
 
 test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.mlx" {
@@ -512,32 +638,41 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(64 * 1024 * 1024);
-    defer arena.deinit();
 
-    var rng: u64 = 0x0568_5D9A_1234_ABCD;
-
-    // 1. Decode (SQ=1, SK=512, HQ=16, HKV=2, D=256): non-causal and causal (offset=511).
+    // 1. Decode (SQ=1, B=3, HQ=16, HKV=2, SK=67, D=256): non-causal and causal with non-trivial offset.
     {
-        const scale: f32 = 1.0 / @sqrt(@as(f32, 256.0));
-        const q = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
-        const k = try arena.allocTensor(&.{ 1, 2, 512, 256 }, .bfloat16);
-        const v = try arena.allocTensor(&.{ 1, 2, 512, 256 }, .bfloat16);
-        const o_fast = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
-        const o_mlx = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
-        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-        for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-        for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0568_0101 });
+        defer case.deinit();
+
+        const d = try case.dimsAllow(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 1, .SK = 67, .D = 256 }, .{ .one = &.{.SQ} });
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
+        const causal_off: u32 = @intCast(try case.offset("causal_off", 11, d.SK - 10));
+
+        const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .q, .metal),
+        });
+        const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .k, .metal),
+        });
+        const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .v, .metal),
+        });
+        const o_fast = try case.output("o_fast", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .out, .metal),
+        });
+        const o_mlx = try case.output("o_mlx", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.dense_sdpa_bf16_contract, .out, .metal),
+        });
 
         for ([_]struct { causal: bool, off: u32 }{
             .{ .causal = false, .off = 0 },
-            .{ .causal = true, .off = 511 },
+            .{ .causal = true, .off = causal_off },
         }) |cs| {
             qs.types.setMathOrder(.fast_lossless);
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q, k, v, o_fast, scale, cs.causal, cs.off);
+                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_fast.tensor, scale, cs.causal, cs.off);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -545,53 +680,104 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q, k, v, o_mlx, scale, cs.causal, cs.off);
+                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_mlx.tensor, scale, cs.causal, cs.off);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            try std.testing.expectEqualSlices(u16, o_mlx.hostSlice(u16).?, o_fast.hostSlice(u16).?);
+            try o_fast.expectSameAs(u16, o_mlx);
+            const ref = try computeSdpaRefBf16(
+                std.testing.allocator,
+                try q.logical(u16),
+                try k.logical(u16),
+                try v.logical(u16),
+                @intCast(d.B),
+                @intCast(d.HQ),
+                @intCast(d.HKV),
+                @intCast(d.SQ),
+                @intCast(d.SK),
+                @intCast(d.D),
+                scale,
+                cs.causal,
+                cs.off,
+                false,
+            );
+            defer ref.deinit(std.testing.allocator);
+            try o_fast.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
+            try o_mlx.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_1ULP_REL);
         }
+        try case.finish();
     }
 
-    // 2. Prefill (D=256 SQ=512 SK=512 causal; D=128/64 SQ=32 SK=64 causal offset=32):
-    //    native `ops.sdpa` routes through `mlx_nax_sdpa.fullSdpaMlxNaxWithOffset` with the
-    //    caller's `MathOrder` math mode and matches `mlx_nax_sdpa.fullSdpaMlxNax` bit-for-bit
-    //    under the same `MathOrder` (`.fast_lossless` -> `.fast`; `.mlx` -> `.precise`).
+    // 2. NAX prefill (D in {64, 128, 256}, aligned and unaligned SQ/SK):
+    //    native `ops.sdpa` / `ops.flashSdpaPrefillBf16` matches `mlx_nax_sdpa.fullSdpaMlxNax`
+    //    bit-for-bit under the same `MathOrder`, AND matches the independent CPU f64 reference.
     if (try checkOptionalNaxSection(ctx.dev.info, "#568 ops.sdpa NAX prefill")) {
-        for ([_]struct { sq: i32, sk: i32, d: i32, off: u32 }{
-            .{ .sq = 512, .sk = 512, .d = 256, .off = 0 },
-            .{ .sq = 64, .sk = 128, .d = 256, .off = 64 },
-            .{ .sq = 32, .sk = 64, .d = 128, .off = 32 },
-            .{ .sq = 32, .sk = 64, .d = 64, .off = 32 },
+        for ([_]struct { sq: i32, sk: i32, d: i32, seed: u64 }{
+            .{ .sq = 67, .sk = 131, .d = 256, .seed = 0x0568_0201 },
+            .{ .sq = 37, .sk = 53, .d = 256, .seed = 0x0568_0202 },
+            .{ .sq = 32, .sk = 67, .d = 128, .seed = 0x0568_0203 },
+            .{ .sq = 32, .sk = 67, .d = 64, .seed = 0x0568_0204 },
         }) |cs| {
-            try arena.reset();
-            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cs.d)));
-            const q = try arena.allocTensor(&.{ 1, 16, cs.sq, cs.d }, .bfloat16);
-            const k = try arena.allocTensor(&.{ 1, 2, cs.sk, cs.d }, .bfloat16);
-            const v = try arena.allocTensor(&.{ 1, 2, cs.sk, cs.d }, .bfloat16);
-            const o_native = try arena.allocTensor(&.{ 1, 16, cs.sq, cs.d }, .bfloat16);
-            const o_ref = try arena.allocTensor(&.{ 1, 16, cs.sq, cs.d }, .bfloat16);
-            for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-            for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-            for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = cs.seed });
+            defer case.deinit();
+
+            const d = try case.dims(.{ .B = 2, .HQ = 16, .HKV = 4, .SQ = cs.sq, .SK = cs.sk, .D = cs.d });
+            const off: u32 = @intCast(d.SK - d.SQ);
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
+
+            const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .q, .metal_nax),
+            });
+            const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .k, .metal_nax),
+            });
+            const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .v, .metal_nax),
+            });
+            const o_native = try case.output("o_native", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
+            });
+            const o_ref = try case.output("o_ref", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
+            });
+
+            const ref = try computeSdpaRefBf16(
+                std.testing.allocator,
+                try q.logical(u16),
+                try k.logical(u16),
+                try v.logical(u16),
+                @intCast(d.B),
+                @intCast(d.HQ),
+                @intCast(d.HKV),
+                @intCast(d.SQ),
+                @intCast(d.SK),
+                @intCast(d.D),
+                scale,
+                true,
+                off,
+                true,
+            );
+            defer ref.deinit(std.testing.allocator);
 
             for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
                 qs.types.setMathOrder(ord);
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q, k, v, o_native, scale, true, cs.off);
+                    try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_native.tensor, scale, true, off);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q, k, v, o_ref, scale, true);
+                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_ref.tensor, scale, true);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
-                try std.testing.expectEqualSlices(u16, o_ref.hostSlice(u16).?, o_native.hostSlice(u16).?);
+                try o_native.expectSameAs(u16, o_ref);
+                try o_native.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
+                try o_ref.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
             }
 
             // Also verify `ops.sdpa` routes `SQ >= 16` under `.fast_lossless` identically to `fullSdpaMlxNax`.
@@ -599,109 +785,206 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q, k, v, o_native, scale, true, cs.off);
+                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_native.tensor, scale, true, off);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q, k, v, o_ref, scale, true);
+                try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o_ref.tensor, scale, true);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            try std.testing.expectEqualSlices(u16, o_ref.hostSlice(u16).?, o_native.hostSlice(u16).?);
+            try o_native.expectSameAs(u16, o_ref);
+            try o_native.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
+            try case.finish();
         }
 
-        // 2b. Explicit non-(SK - SQ) causal_offset proof (R1):
-        //     SK=128, SQ=32, causal_offset=40 (!= SK - SQ = 96) across D in {64, 128, 256}.
-        //     Keys past offset + SQ = 72 are fully masked, so `flashSdpaPrefillBf16` on SK=128
+        // 2b. Explicit non-(SK - SQ) causal_offset proof:
+        //     SK=136, SQ=32, causal_offset=40 (!= SK - SQ = 104) across D in {64, 128, 256}.
+        //     Keys past offset + SQ = 72 are fully masked, so `flashSdpaPrefillBf16` on SK=136
         //     with offset=40 must match `fullSdpaMlxNax` on K/V sliced to the first 72 keys bit for bit.
-        for ([_]i32{ 64, 128, 256 }) |d| {
-            try arena.reset();
-            const sq: i32 = 32;
-            const sk_full: i32 = 128;
+        for ([_]struct { dim: i32, seed: u64 }{
+            .{ .dim = 64, .seed = 0x0568_0301 },
+            .{ .dim = 128, .seed = 0x0568_0302 },
+            .{ .dim = 256, .seed = 0x0568_0303 },
+        }) |cs| {
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = cs.seed });
+            defer case.deinit();
+
+            const d = try case.dims(.{ .B = 2, .HQ = 16, .HKV = 4, .SQ = 32, .SK = 136, .D = cs.dim });
             const off: u32 = 40;
-            const sk_slice: i32 = @as(i32, @intCast(off)) + sq; // 72
-            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+            const sk_slice: i32 = @as(i32, @intCast(off)) + d.SQ; // 72
+            const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
 
-            const q = try arena.allocTensor(&.{ 1, 16, sq, d }, .bfloat16);
-            const k_full = try arena.allocTensor(&.{ 1, 2, sk_full, d }, .bfloat16);
-            const v_full = try arena.allocTensor(&.{ 1, 2, sk_full, d }, .bfloat16);
-            const k_72 = try arena.allocTensor(&.{ 1, 2, sk_slice, d }, .bfloat16);
-            const v_72 = try arena.allocTensor(&.{ 1, 2, sk_slice, d }, .bfloat16);
-            const o_off40 = try arena.allocTensor(&.{ 1, 16, sq, d }, .bfloat16);
-            const o_ref72 = try arena.allocTensor(&.{ 1, 16, sq, d }, .bfloat16);
-            const o_off96 = try arena.allocTensor(&.{ 1, 16, sq, d }, .bfloat16);
+            const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .q, .metal_nax),
+            });
+            const k_full = try case.input("k_full", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .k, .metal_nax),
+            });
+            const v_full = try case.input("v_full", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .v, .metal_nax),
+            });
 
-            for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-            for (k_full.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-            for (v_full.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-
-            const d_u: usize = @intCast(d);
-            const kf_s = k_full.hostSlice(u16).?;
-            const vf_s = v_full.hostSlice(u16).?;
-            const k72_s = k_72.hostSlice(u16).?;
-            const v72_s = v_72.hostSlice(u16).?;
-            for (0..2) |h| {
-                const src_off = h * @as(usize, @intCast(sk_full)) * d_u;
-                const dst_off = h * @as(usize, @intCast(sk_slice)) * d_u;
-                const len = @as(usize, @intCast(sk_slice)) * d_u;
-                @memcpy(k72_s[dst_off .. dst_off + len], kf_s[src_off .. src_off + len]);
-                @memcpy(v72_s[dst_off .. dst_off + len], vf_s[src_off .. src_off + len]);
+            // Build padded 72-key prefix operands from `k_full` / `v_full` logical slices.
+            const b_u: usize = @intCast(d.B);
+            const hkv_u: usize = @intCast(d.HKV);
+            const sk_full_u: usize = @intCast(d.SK);
+            const sk_slice_u: usize = @intCast(sk_slice);
+            const d_u: usize = @intCast(d.D);
+            const kf_s = try k_full.logical(u16);
+            const vf_s = try v_full.logical(u16);
+            const k72_host = try std.testing.allocator.alloc(u16, b_u * hkv_u * sk_slice_u * d_u);
+            defer std.testing.allocator.free(k72_host);
+            const v72_host = try std.testing.allocator.alloc(u16, b_u * hkv_u * sk_slice_u * d_u);
+            defer std.testing.allocator.free(v72_host);
+            for (0..b_u * hkv_u) |bh| {
+                const src_off = bh * sk_full_u * d_u;
+                const dst_off = bh * sk_slice_u * d_u;
+                const len = sk_slice_u * d_u;
+                @memcpy(k72_host[dst_off .. dst_off + len], kf_s[src_off .. src_off + len]);
+                @memcpy(v72_host[dst_off .. dst_off + len], vf_s[src_off .. src_off + len]);
             }
+            const k_72 = try case.input("k_72", .bfloat16, &.{ d.B, d.HKV, sk_slice, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .k, .metal_nax),
+                .set = .{ .literal_u16 = k72_host },
+            });
+            const v_72 = try case.input("v_72", .bfloat16, &.{ d.B, d.HKV, sk_slice, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .v, .metal_nax),
+                .set = .{ .literal_u16 = v72_host },
+            });
+
+            const o_off40 = try case.output("o_off40", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
+            });
+            const o_ref72 = try case.output("o_ref72", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
+            });
+            const o_off104 = try case.output("o_off104", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+                .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_nax),
+            });
+
+            const ref40 = try computeSdpaRefBf16(
+                std.testing.allocator,
+                try q.logical(u16),
+                kf_s,
+                vf_s,
+                b_u,
+                @intCast(d.HQ),
+                hkv_u,
+                @intCast(d.SQ),
+                sk_full_u,
+                d_u,
+                scale,
+                true,
+                off,
+                true,
+            );
+            defer ref40.deinit(std.testing.allocator);
 
             for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
                 qs.types.setMathOrder(ord);
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q, k_full, v_full, o_off40, scale, true, off);
+                    try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_full.tensor, v_full.tensor, o_off40.tensor, scale, true, off);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
                 {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q, k_72, v_72, o_ref72, scale, true);
+                    try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_72.tensor, v_72.tensor, o_ref72.tensor, scale, true);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
-                try std.testing.expectEqualSlices(u16, o_ref72.hostSlice(u16).?, o_off40.hostSlice(u16).?);
+                try o_off40.expectSameAs(u16, o_ref72);
+                try o_off40.expectBf16Floors(ref40.want, ref40.floors, test_operands.BF16_2ULP_REL);
+                try o_ref72.expectBf16Floors(ref40.want, ref40.floors, test_operands.BF16_2ULP_REL);
             }
 
-            // Negative sensitivity check: using SK - SQ = 96 must differ from offset = 40.
+            // Negative sensitivity check: using SK - SQ = 104 must differ from offset = 40 and match its own CPU ref.
+            const right_off: u32 = @intCast(d.SK - d.SQ);
             qs.types.setMathOrder(.fast_lossless);
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q, k_full, v_full, o_off96, scale, true, @intCast(sk_full - sq));
+                try qs.ops.flashSdpaPrefillBf16(ctx.dev, &ctx.pipelines, &enc, q.tensor, k_full.tensor, v_full.tensor, o_off104.tensor, scale, true, right_off);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            try std.testing.expect(!std.mem.eql(u16, o_off40.hostSlice(u16).?, o_off96.hostSlice(u16).?));
+            const ref104 = try computeSdpaRefBf16(
+                std.testing.allocator,
+                try q.logical(u16),
+                kf_s,
+                vf_s,
+                b_u,
+                @intCast(d.HQ),
+                hkv_u,
+                @intCast(d.SQ),
+                sk_full_u,
+                d_u,
+                scale,
+                true,
+                right_off,
+                true,
+            );
+            defer ref104.deinit(std.testing.allocator);
+            try o_off104.expectBf16Floors(ref104.want, ref104.floors, test_operands.BF16_2ULP_REL);
+            try std.testing.expect(!std.mem.eql(u16, try o_off40.logical(u16), try o_off104.logical(u16)));
+            try case.finish();
         }
     }
 
-    // 3. Portable fallback for non-{64,128,256} D=96 prefill (SQ=32, SK=32 causal).
+    // 3. Portable fallback for non-{64,128,256} D=96 prefill (B=3, HQ=6, HKV=2, SQ=19, SK=31 causal).
     {
-        try arena.reset();
-        const scale: f32 = 1.0 / @sqrt(@as(f32, 96.0));
-        const q = try arena.allocTensor(&.{ 1, 4, 32, 96 }, .bfloat16);
-        const k = try arena.allocTensor(&.{ 1, 2, 32, 96 }, .bfloat16);
-        const v = try arena.allocTensor(&.{ 1, 2, 32, 96 }, .bfloat16);
-        const o = try arena.allocTensor(&.{ 1, 4, 32, 96 }, .bfloat16);
-        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-        for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-        for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0568_0401 });
+        defer case.deinit();
+
+        const d = try case.dims(.{ .B = 3, .HQ = 6, .HKV = 2, .SQ = 19, .SK = 31, .D = 96 });
+        const causal_off: u32 = @intCast(try case.offset("causal_off", 3, d.SK - d.SQ + 1));
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
+
+        const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .q, .metal_portable),
+        });
+        const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .k, .metal_portable),
+        });
+        const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .v, .metal_portable),
+        });
+        const o = try case.output("o", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{
+            .layout = test_operands.LayoutSpec.fromContract(qs.ops.flash_sdpa_prefill_bf16_contract, .out, .metal_portable),
+        });
+
         qs.types.setMathOrder(.fast_lossless);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q, k, v, o, scale, true, 0);
+        try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, o.tensor, scale, true, causal_off);
         enc.end();
         _ = try cb.commitAndWait();
-        for (o.hostSlice(u16).?) |bits| {
-            try std.testing.expect(std.math.isFinite(qs.bf16ToF32(bits)));
-        }
+
+        const ref = try computeSdpaRefBf16(
+            std.testing.allocator,
+            try q.logical(u16),
+            try k.logical(u16),
+            try v.logical(u16),
+            @intCast(d.B),
+            @intCast(d.HQ),
+            @intCast(d.HKV),
+            @intCast(d.SQ),
+            @intCast(d.SK),
+            @intCast(d.D),
+            scale,
+            true,
+            causal_off,
+            true,
+        );
+        defer ref.deinit(std.testing.allocator);
+        try o.expectBf16Floors(ref.want, ref.floors, test_operands.BF16_2ULP_REL);
+        try case.finish();
     }
 }
