@@ -1307,6 +1307,13 @@ test "fsopen (C07, C08): loadBackendPlugin and scanBackendDir refuse bare/@ name
 }
 
 test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI/bad-size Metal plugins fail loudly with PluginAbiMismatch; CUDA unaffected" {
+    const Probe = struct {
+        fn expectImageRemainsMapped(path: [:0]const u8) !void {
+            const still_mapped = dlopen(path.ptr, RTLD_NOLOAD | RTLD_LOCAL);
+            try std.testing.expect(still_mapped != null);
+            try std.testing.expectEqual(@as(c_int, 0), dlclose(still_mapped.?));
+        }
+    };
     const allocator = std.testing.allocator;
     const reg = qs.BackendRegistry;
     reg.clearDiscoveryFailuresForTest();
@@ -1357,6 +1364,8 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
 
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(metal_path));
         try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "missing mandatory slot") != null);
+        // Process-lifetime invariant: post-init validation failure must not dlclose the image.
+        try Probe.expectImageRemainsMapped(metal_path);
 
         // Fail-closed check: getVTable / defaultVTable / Event.fromExternal / WrapCache.init / plugin_registry fail loudly.
         try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.backend.getVTable(.metal));
@@ -1399,6 +1408,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
         defer allocator.free(metal_bad_abi_path);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(metal_bad_abi_path));
         try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.metal));
+        try Probe.expectImageRemainsMapped(metal_bad_abi_path);
         reg.clearDiscoveryFailuresForTest();
 
         const metal_bad_size_src =
@@ -1421,6 +1431,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
         defer allocator.free(metal_bad_size_path);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(metal_bad_size_path));
         try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.metal));
+        try Probe.expectImageRemainsMapped(metal_bad_size_path);
         reg.clearDiscoveryFailuresForTest();
 
         const metal_bad_rc_src =
@@ -1443,6 +1454,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
         defer allocator.free(metal_bad_rc_path);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(metal_bad_rc_path));
         try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.metal));
+        try Probe.expectImageRemainsMapped(metal_bad_rc_path);
         reg.clearDiscoveryFailuresForTest();
     }
 
