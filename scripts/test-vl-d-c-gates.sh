@@ -9,7 +9,6 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/ci/test-lib.sh"
 
 FETCH_PINNED="$ROOT/scripts/ci/fetch-pinned.sh"
-PINS_TSV="$ROOT/scripts/ci/pins.tsv"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/vl-d-c-gates.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -38,12 +37,15 @@ printf '// mock metal_stdlib\n' > "$mock_inc/metal/metal_stdlib"
 
 cat > "$mock_dev/usr/bin/xcrun" <<SH
 #!/bin/sh
+STATE="$mock_state"
+tools="$mock_tools"
+[ -f "\$STATE/tools_dir" ] && tools="\$(cat "\$STATE/tools_dir")"
 if [ "\$1" = "-sdk" ] && [ "\$2" = "macosx" ]; then
   case "\$3" in
     --find|-f)
       case "\$4" in
-        metal) printf '%s\n' "\${MOCK_TOOLS:-$mock_tools}/metal"; exit 0 ;;
-        metallib) printf '%s\n' "\${MOCK_TOOLS:-$mock_tools}/metallib"; exit 0 ;;
+        metal) printf '%s\n' "\${tools}/metal"; exit 0 ;;
+        metallib) printf '%s\n' "\${tools}/metallib"; exit 0 ;;
       esac
       ;;
     --show-sdk-path) printf '%s\n' "$mock_sdk"; exit 0 ;;
@@ -59,10 +61,12 @@ cat > "$mock_tools/metal" <<SH
 #!/bin/sh
 STATE="$mock_state"
 if [ "\$1" = "--version" ]; then
-  v="\${MOCK_METAL_VER:-32023.921}"
-  p="\${MOCK_METAL_PATCH:-6}"
+  v="32023.921"; p="6"; tools="$mock_tools"
+  [ -f "\$STATE/metal_ver" ] && v="\$(cat "\$STATE/metal_ver")"
+  [ -f "\$STATE/metal_patch" ] && p="\$(cat "\$STATE/metal_patch")"
+  [ -f "\$STATE/tools_dir" ] && tools="\$(cat "\$STATE/tools_dir")"
   echo "Apple metal version \${v} (metalfe-\${v}.\${p})"
-  echo "InstalledDir: \${MOCK_TOOLS:-$mock_tools}"
+  echo "InstalledDir: \${tools}"
   exit 0
 fi
 if [ -f "\$STATE/argv_log_path" ]; then
@@ -90,41 +94,41 @@ fi
 exit 0
 SH
 
-cat > "$mock_tools/metallib" <<'EOF'
+cat > "$mock_tools/metallib" <<SH
 #!/bin/sh
-if [ "$1" = "--version" ]; then
-  v="${MOCK_METAL_VER:-32023.921}"
-  p="${MOCK_METAL_PATCH:-6}"
-  ov="${MOCK_METALLIB_VER:-}"
-  if [ -n "$ov" ]; then
-    echo "AIR-LLD ${ov%.*} (metalfe-${ov}) (compatible with legacy metallib linker)"
+STATE="$mock_state"
+if [ "\$1" = "--version" ]; then
+  v="32023.921"; p="6"; ov=""
+  [ -f "\$STATE/metal_ver" ] && v="\$(cat "\$STATE/metal_ver")"
+  [ -f "\$STATE/metal_patch" ] && p="\$(cat "\$STATE/metal_patch")"
+  [ -f "\$STATE/metallib_ver" ] && ov="\$(cat "\$STATE/metallib_ver")"
+  if [ -n "\$ov" ]; then
+    echo "AIR-LLD \${ov%.*} (metalfe-\${ov}) (compatible with legacy metallib linker)"
   else
-    echo "AIR-LLD ${v} (metalfe-${v}.${p}) (compatible with legacy metallib linker)"
+    echo "AIR-LLD \${v} (metalfe-\${v}.\${p}) (compatible with legacy metallib linker)"
   fi
   exit 0
 fi
 out=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -o) out="$2"; shift 2 ;;
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
     *) shift ;;
   esac
 done
-[ -n "$out" ] && printf 'MTLBmock' > "$out"
+[ -n "\$out" ] && printf 'MTLBmock' > "\$out"
 exit 0
-EOF
+SH
 
 for sib in metal-readobj metal-nm metal-objcopy; do
   cat > "$mock_tools/$sib" <<EOF
 #!/bin/sh
+STATE="$mock_state"
 if [ "\$1" = "--version" ]; then
-  v="\${MOCK_METAL_VER:-32023.921}"
-  p="\${MOCK_METAL_PATCH:-6}"
-  case "$sib" in
-    metal-readobj) ov="\${MOCK_READOBJ_VER:-}" ;;
-    metal-nm) ov="\${MOCK_NM_VER:-}" ;;
-    metal-objcopy) ov="\${MOCK_OBJCOPY_VER:-}" ;;
-  esac
+  v="32023.921"; p="6"; ov=""
+  [ -f "\$STATE/metal_ver" ] && v="\$(cat "\$STATE/metal_ver")"
+  [ -f "\$STATE/metal_patch" ] && p="\$(cat "\$STATE/metal_patch")"
+  [ -f "\$STATE/${sib}_ver" ] && ov="\$(cat "\$STATE/${sib}_ver")"
   if [ -n "\$ov" ]; then
     echo "Apple LLVM version \${ov}"
   else
@@ -150,25 +154,18 @@ cat > "$TMP/src/broken.metal" <<'MSL'
 this does not compile $$$
 MSL
 
-# Helper: run full 3-step pipeline (--identity -> --probe -> compile).
-run_3step() {
-  local work="$1" need_m4="$2" err_file="$3"
-  shift 3
-  mkdir -p "$work"
-  local id_f="$work/base_record.txt"
-  local pr_f="$work/probe_record.txt"
-  local out_d="$work/out"
-  "$QS_AOT" --identity "$id_f" "$FETCH_PINNED" >"$work/id.out" 2>"$err_file" || return $?
-  "$QS_AOT" --probe "$pr_f" "$id_f" "$PINS_TSV" "--need-metal4=$need_m4" >"$work/pr.out" 2>>"$err_file" || return $?
-  "$QS_AOT" "$out_d" --identity-file "$id_f" --probe-file "$pr_f" "$@" >"$work/aot.out" 2>>"$err_file" || return $?
-}
-
 # C06a: Broken shader fails closed with non-zero exit and zero partial output / temp dir.
+reset_mock_state() {
+  rm -f "$mock_state/metal_ver" "$mock_state/metal_patch" "$mock_state/tools_dir" \
+        "$mock_state/metallib_ver" "$mock_state/metal-readobj_ver" "$mock_state/metal-nm_ver" \
+        "$mock_state/metal-objcopy_ver" "$mock_state/argv_log_path"
+}
+reset_mock_state
 touch "$mock_state/allow_metal4"
 rc=0
-env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" PATH="$mock_dev/usr/bin:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
-  bash -c 'set -e; "$1" --identity "$2/id.txt" "$3"; "$1" --probe "$2/pr.txt" "$2/id.txt" "$4" --need-metal4=0; "$1" "$2/out" --identity-file "$2/id.txt" --probe-file "$2/pr.txt" --test-unit "good.metal:precise:metal3.2:$5" --test-unit "broken.metal:precise:metal3.2:$6"' _ \
-  "$QS_AOT" "$TMP/c06a" "$FETCH_PINNED" "$PINS_TSV" "$TMP/src/good.metal" "$TMP/src/broken.metal" \
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
+  bash -c 'set -e; "$1" --identity "$2/id.txt" "$3"; "$1" --probe "$2/pr.txt" "$2/id.txt" "$3" --need-metal4=0; "$1" "$2/out" --identity-file "$2/id.txt" --probe-file "$2/pr.txt" --test-unit "good.metal:precise:metal3.2:$4" --test-unit "broken.metal:precise:metal3.2:$5"' _ \
+  "$QS_AOT" "$TMP/c06a" "$FETCH_PINNED" "$TMP/src/good.metal" "$TMP/src/broken.metal" \
   >"$TMP/c06a.out" 2>"$TMP/c06a.err" || rc=$?
 if [ "$rc" -ne 0 ] && [ ! -e "$TMP/c06a/out/precompiled_metallibs.zig" ] && [ ! -d "$TMP/c06a/out/.qs_aot_tmp" ]; then
   pass "C06a broken shader fails closed with no partial output or temp dir"
@@ -178,14 +175,15 @@ fi
 
 # B-T5 / X03: Missing Metal toolchain fails closed (no silent stub; instructs -Dprecompile-metal=false).
 empty_bin="$TMP/empty-bin"
-mkdir -p "$empty_bin"
-cat > "$empty_bin/xcrun" <<'EOF'
+empty_dev="$TMP/empty-dev"
+mkdir -p "$empty_bin" "$empty_dev/usr/bin"
+cat > "$empty_dev/usr/bin/xcrun" <<'EOF'
 #!/bin/sh
 exit 1
 EOF
-chmod 755 "$empty_bin/xcrun"
+chmod 755 "$empty_dev/usr/bin/xcrun"
 rc=0
-env -u CI -u QS_REQUIRE_METAL_AOT -u DEVELOPER_DIR PATH="$empty_bin:/usr/bin:/bin" \
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$empty_dev" \
   "$QS_AOT" --identity "$TMP/c06b/id.txt" "$FETCH_PINNED" \
   >"$TMP/c06b.out" 2>"$TMP/c06b.err" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq -- "-Dprecompile-metal=false" "$TMP/c06b.err" \
@@ -196,11 +194,12 @@ else
 fi
 
 # C06f: Declared metal4.0 unit without Metal 4 SDK fails closed (no silent Metal 3.2 fallback).
+reset_mock_state
 rm -f "$mock_state/allow_metal4"
 rc=0
-env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" PATH="$mock_dev/usr/bin:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
-  bash -c 'set -e; "$1" --identity "$2/id.txt" "$3"; "$1" --probe "$2/pr.txt" "$2/id.txt" "$4" --need-metal4=1' _ \
-  "$QS_AOT" "$TMP/c06f" "$FETCH_PINNED" "$PINS_TSV" \
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
+  bash -c 'set -e; "$1" --identity "$2/id.txt" "$3"; "$1" --probe "$2/pr.txt" "$2/id.txt" "$3" --need-metal4=1' _ \
+  "$QS_AOT" "$TMP/c06f" "$FETCH_PINNED" \
   >"$TMP/c06f.out" 2>"$TMP/c06f.err" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq "refusing silent Metal 3.2 fallback" "$TMP/c06f.err" \
    && [ ! -e "$TMP/c06f/pr.txt" ]; then
@@ -209,14 +208,15 @@ else
   fail "C06f declared metal4.0 without Metal 4 SDK fails closed" "rc=$rc err=$(cat "$TMP/c06f.err" 2>/dev/null)"
 fi
 
-# B-T8: compileOptions passes exact JIT-matching macros & flags + -isysroot for precise, mlx_safe, fast.
+# B-T8: compileOptions passes exact JIT-matching macros & flags + -isysroot + -mmacosx-version-min for precise, mlx_safe, fast.
+reset_mock_state
 touch "$mock_state/allow_metal4"
 argv_log="$TMP/c06m.argv"
 printf '%s\n' "$argv_log" > "$mock_state/argv_log_path"
 rc=0
-env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" PATH="$mock_dev/usr/bin:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" \
-  bash -c 'set -e; "$1" --identity "$2/id.txt" "$3"; "$1" --probe "$2/pr.txt" "$2/id.txt" "$4" --need-metal4=1; "$1" "$2/out" --identity-file "$2/id.txt" --probe-file "$2/pr.txt" --test-unit "u_prec.metal:precise:metal3.2:$5" --test-unit "u_mlx.metal:mlx_safe:metal3.2:$5" --test-unit "u_fast.metal:fast:metal4.0:$5"' _ \
-  "$QS_AOT" "$TMP/c06m" "$FETCH_PINNED" "$PINS_TSV" "$TMP/src/good.metal" \
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
+  bash -c 'set -e; "$1" --identity "$2/id.txt" "$3"; "$1" --probe "$2/pr.txt" "$2/id.txt" "$3" --need-metal4=1; "$1" "$2/out" --identity-file "$2/id.txt" --probe-file "$2/pr.txt" --test-unit "u_prec.metal:precise:metal3.2:$4" --test-unit "u_mlx.metal:mlx_safe:metal3.2:$4" --test-unit "u_fast.metal:fast:metal4.0:$4"' _ \
+  "$QS_AOT" "$TMP/c06m" "$FETCH_PINNED" "$TMP/src/good.metal" \
   >"$TMP/c06m.out" 2>"$TMP/c06m.err" || rc=$?
 rm -f "$mock_state/argv_log_path"
 if [ "$rc" -eq 0 ] \
@@ -230,8 +230,10 @@ else
 fi
 
 # C06ak1..4: Pinned Metal toolchain security checks fail closed through qs-aot --identity + fetch-pinned.sh.
+reset_mock_state
+printf '32023.1' > "$mock_state/metal_ver"
 rc=0
-env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" PATH="$mock_dev/usr/bin:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL_VER="32023.1" \
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
   "$QS_AOT" --identity "$TMP/c06ak1/id.txt" "$FETCH_PINNED" \
   >"$TMP/c06ak1.out" 2>"$TMP/c06ak1.err" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq "not in admitted pins.tsv list" "$TMP/c06ak1.err" \
@@ -242,8 +244,11 @@ else
   fail "C06ak1 unadmitted Metal compiler version" "rc=$rc err=$(cat "$TMP/c06ak1.err" 2>/dev/null)"
 fi
 
+reset_mock_state
+printf '32023.921' > "$mock_state/metal_ver"
+printf '32023.922.4' > "$mock_state/metal-nm_ver"
 rc=0
-env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" PATH="$mock_dev/usr/bin:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL_VER="32023.921" MOCK_NM_VER="32023.922.4" \
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
   "$QS_AOT" --identity "$TMP/c06ak2/id.txt" "$FETCH_PINNED" \
   >"$TMP/c06ak2.out" 2>"$TMP/c06ak2.err" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq "does not match metal version" "$TMP/c06ak2.err" && [ ! -e "$TMP/c06ak2/id.txt" ]; then
@@ -252,11 +257,13 @@ else
   fail "C06ak2 mixed Metal sibling version" "rc=$rc err=$(cat "$TMP/c06ak2.err" 2>/dev/null)"
 fi
 
+reset_mock_state
 miss_sib_tools="$TMP/miss-sib-tools"
 mkdir -p "$miss_sib_tools"
 cp "$mock_tools/metal" "$mock_tools/metallib" "$mock_tools/metal-nm" "$mock_tools/metal-objcopy" "$miss_sib_tools/"
+printf '%s' "$miss_sib_tools" > "$mock_state/tools_dir"
 rc=0
-env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" PATH="$mock_dev/usr/bin:/usr/bin:/bin" MOCK_TOOLS="$miss_sib_tools" \
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
   "$QS_AOT" --identity "$TMP/c06ak3/id.txt" "$FETCH_PINNED" \
   >"$TMP/c06ak3.out" 2>"$TMP/c06ak3.err" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq "missing required sibling metal-readobj" "$TMP/c06ak3.err" && [ ! -e "$TMP/c06ak3/id.txt" ]; then
@@ -265,9 +272,15 @@ else
   fail "C06ak3 missing required Metal sibling" "rc=$rc err=$(cat "$TMP/c06ak3.err" 2>/dev/null)"
 fi
 
+reset_mock_state
+printf '32023.921' > "$mock_state/metal_ver"
+printf '6' > "$mock_state/metal_patch"
+printf '32023.921.7' > "$mock_state/metallib_ver"
+printf '32023.921.7' > "$mock_state/metal-readobj_ver"
+printf '32023.921.7' > "$mock_state/metal-nm_ver"
+printf '32023.921.7' > "$mock_state/metal-objcopy_ver"
 rc=0
-env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" PATH="$mock_dev/usr/bin:/usr/bin:/bin" MOCK_TOOLS="$mock_tools" MOCK_METAL_VER="32023.921" MOCK_METAL_PATCH="6" \
-  MOCK_METALLIB_VER="32023.921.7" MOCK_READOBJ_VER="32023.921.7" MOCK_NM_VER="32023.921.7" MOCK_OBJCOPY_VER="32023.921.7" \
+env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
   "$QS_AOT" --identity "$TMP/c06ak4/id.txt" "$FETCH_PINNED" \
   >"$TMP/c06ak4.out" 2>"$TMP/c06ak4.err" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq "metalfe version '32023.921.6' differs from sibling LLVM version '32023.921.7'" "$TMP/c06ak4.err" \
@@ -276,6 +289,7 @@ if [ "$rc" -ne 0 ] && grep -Fq "metalfe version '32023.921.6' differs from sibli
 else
   fail "C06ak4 metalfe vs sibling patch mismatch" "rc=$rc err=$(cat "$TMP/c06ak4.err" 2>/dev/null)"
 fi
+reset_mock_state
 
 # C06ab: relaxed mode under legacy_fast_math fallback fails closed (no mislabelled math_mode=2 entry).
 mkdir -p "$TMP/c06ab"

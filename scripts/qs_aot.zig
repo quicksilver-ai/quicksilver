@@ -42,6 +42,7 @@ const IdentityRecord = struct {
     sdk_path: []const u8,
     sdk_version: []const u8,
     sdk_build_version: []const u8,
+    metal_bin_sha256: []const u8,
     metallib_sha256: []const u8,
     installed_dir_manifest_sha256: []const u8,
     toolchain_include_dir: []const u8,
@@ -57,6 +58,7 @@ const IdentityRecord = struct {
         allocator.free(self.sdk_path);
         allocator.free(self.sdk_version);
         allocator.free(self.sdk_build_version);
+        allocator.free(self.metal_bin_sha256);
         allocator.free(self.metallib_sha256);
         allocator.free(self.installed_dir_manifest_sha256);
         allocator.free(self.toolchain_include_dir);
@@ -174,14 +176,20 @@ const HashCache = struct {
         }
 
         const base = std.fs.path.basename(path);
-        const tmp_name = std.fmt.allocPrint(self.allocator, ".{s}.tmp", .{base}) catch return;
+        const pid: i64 = if (@import("builtin").os.tag != .windows) @intCast(std.c.getpid()) else 0;
+        const tmp_name = std.fmt.allocPrint(self.allocator, ".{s}.{d}.tmp", .{ base, pid }) catch return;
         defer self.allocator.free(tmp_name);
         {
             var f = parent_dir.createFile(io, tmp_name, .{}) catch return;
             defer f.close(io);
-            f.writeStreamingAll(io, out.items) catch return;
+            f.writeStreamingAll(io, out.items) catch {
+                parent_dir.deleteFile(io, tmp_name) catch {};
+                return;
+            };
         }
-        parent_dir.rename(tmp_name, parent_dir, base, io) catch {};
+        parent_dir.rename(tmp_name, parent_dir, base, io) catch {
+            parent_dir.deleteFile(io, tmp_name) catch {};
+        };
     }
 
     fn hashFile(self: *HashCache, io: std.Io, path: []const u8) ![64]u8 {
@@ -660,12 +668,31 @@ fn collectFilesRecursive(
     }
 }
 
+fn isRegularFile(io: std.Io, path: []const u8) bool {
+    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    defer f.close(io);
+    const st = statOpenFile(io, f) catch return false;
+    return st.is_reg;
+}
+
 fn hashIncludeDirManifest(
     allocator: std.mem.Allocator,
     io: std.Io,
     hc: *HashCache,
     include_dir: []const u8,
 ) ![64]u8 {
+    // S4: Require metal/metal_stdlib inside the hashed include directory so a toolchain
+    // layout change cannot silently hash the wrong directory.
+    const stdlib_hdr = try std.fs.path.join(allocator, &.{ include_dir, "metal", "metal_stdlib" });
+    defer allocator.free(stdlib_hdr);
+    if (!isRegularFile(io, stdlib_hdr)) {
+        std.debug.print(
+            "[qs-aot] ERROR: toolchain include directory '{s}' is missing required header 'metal/metal_stdlib'\n",
+            .{include_dir},
+        );
+        return error.ToolchainIncludeInvalid;
+    }
+
     var rels: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
         for (rels.items) |r| allocator.free(r);
@@ -711,6 +738,7 @@ fn serializeIdentityRecord(allocator: std.mem.Allocator, rec: IdentityRecord) ![
             "sdk_path={s}\n" ++
             "sdk_version={s}\n" ++
             "sdk_build_version={s}\n" ++
+            "metal_bin_sha256={s}\n" ++
             "metallib_sha256={s}\n" ++
             "installed_dir_manifest_sha256={s}\n" ++
             "toolchain_include_dir={s}\n" ++
@@ -725,6 +753,7 @@ fn serializeIdentityRecord(allocator: std.mem.Allocator, rec: IdentityRecord) ![
             rec.sdk_path,
             rec.sdk_version,
             rec.sdk_build_version,
+            rec.metal_bin_sha256,
             rec.metallib_sha256,
             rec.installed_dir_manifest_sha256,
             rec.toolchain_include_dir,
@@ -744,6 +773,7 @@ fn parseIdentityRecord(allocator: std.mem.Allocator, content: []const u8) !Ident
     var sdk_path: ?[]const u8 = null;
     var sdk_version: ?[]const u8 = null;
     var sdk_build_version: ?[]const u8 = null;
+    var metal_bin_sha256: ?[]const u8 = null;
     var metallib_sha256: ?[]const u8 = null;
     var installed_dir_manifest_sha256: ?[]const u8 = null;
     var toolchain_include_dir: ?[]const u8 = null;
@@ -778,6 +808,8 @@ fn parseIdentityRecord(allocator: std.mem.Allocator, content: []const u8) !Ident
             sdk_version = val;
         } else if (std.mem.eql(u8, key, "sdk_build_version")) {
             sdk_build_version = val;
+        } else if (std.mem.eql(u8, key, "metal_bin_sha256")) {
+            metal_bin_sha256 = val;
         } else if (std.mem.eql(u8, key, "metallib_sha256")) {
             metallib_sha256 = val;
         } else if (std.mem.eql(u8, key, "installed_dir_manifest_sha256")) {
@@ -801,6 +833,7 @@ fn parseIdentityRecord(allocator: std.mem.Allocator, content: []const u8) !Ident
     const spath = sdk_path orelse return error.InvalidIdentityRecord;
     const sver = sdk_version orelse return error.InvalidIdentityRecord;
     const sbver = sdk_build_version orelse return error.InvalidIdentityRecord;
+    const mbsha = metal_bin_sha256 orelse return error.InvalidIdentityRecord;
     const msha = metallib_sha256 orelse return error.InvalidIdentityRecord;
     const idmsha = installed_dir_manifest_sha256 orelse return error.InvalidIdentityRecord;
     const tidir = toolchain_include_dir orelse return error.InvalidIdentityRecord;
@@ -812,7 +845,7 @@ fn parseIdentityRecord(allocator: std.mem.Allocator, content: []const u8) !Ident
     {
         return error.InvalidIdentityRecord;
     }
-    if (msha.len != 64 or idmsha.len != 64 or timsha.len != 64) return error.InvalidIdentityRecord;
+    if (mbsha.len != 64 or msha.len != 64 or idmsha.len != 64 or timsha.len != 64) return error.InvalidIdentityRecord;
 
     const dup_mb = try allocator.dupe(u8, mb);
     errdefer allocator.free(dup_mb);
@@ -832,6 +865,8 @@ fn parseIdentityRecord(allocator: std.mem.Allocator, content: []const u8) !Ident
     errdefer allocator.free(dup_sver);
     const dup_sbver = try allocator.dupe(u8, sbver);
     errdefer allocator.free(dup_sbver);
+    const dup_mbsha = try allocator.dupe(u8, mbsha);
+    errdefer allocator.free(dup_mbsha);
     const dup_msha = try allocator.dupe(u8, msha);
     errdefer allocator.free(dup_msha);
     const dup_idmsha = try allocator.dupe(u8, idmsha);
@@ -850,11 +885,72 @@ fn parseIdentityRecord(allocator: std.mem.Allocator, content: []const u8) !Ident
         .sdk_path = dup_spath,
         .sdk_version = dup_sver,
         .sdk_build_version = dup_sbver,
+        .metal_bin_sha256 = dup_mbsha,
         .metallib_sha256 = dup_msha,
         .installed_dir_manifest_sha256 = dup_idmsha,
         .toolchain_include_dir = dup_tidir,
         .toolchain_include_manifest_sha256 = dup_timsha,
     };
+}
+
+fn verifyMetalInCleanEnv(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    clean_env: *const std.process.Environ.Map,
+    metal_bin: []const u8,
+    expected_admitted: []const u8,
+    expected_installed_dir: []const u8,
+) !void {
+    const res = runProcess(gpa, io, &.{ metal_bin, "--version" }, clean_env) catch |err| {
+        std.debug.print("[qs-aot] ERROR: failed to re-check '{s} --version' under clean env: {}\n", .{ metal_bin, err });
+        return error.ReportedFailure;
+    };
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    const ok = switch (res.term) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    if (!ok) {
+        std.debug.print("[qs-aot] ERROR: '{s} --version' failed under clean env:\n{s}\n", .{ metal_bin, res.stderr });
+        return error.ReportedFailure;
+    }
+    const combined = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ res.stdout, res.stderr });
+    defer gpa.free(combined);
+
+    var found_ver = false;
+    var found_inst = false;
+    var lines = std.mem.splitScalar(u8, combined, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "Apple metal version ")) {
+            const rest = line["Apple metal version ".len..];
+            const end = std.mem.indexOfAny(u8, rest, " \t(") orelse rest.len;
+            const ver = rest[0..end];
+            if (!std.mem.eql(u8, ver, expected_admitted)) {
+                std.debug.print(
+                    "[qs-aot] ERROR: clean-env metal version '{s}' disagrees with verified '{s}'\n",
+                    .{ ver, expected_admitted },
+                );
+                return error.ReportedFailure;
+            }
+            found_ver = true;
+        } else if (std.mem.startsWith(u8, line, "InstalledDir: ")) {
+            const idir = line["InstalledDir: ".len..];
+            if (!std.mem.eql(u8, idir, expected_installed_dir)) {
+                std.debug.print(
+                    "[qs-aot] ERROR: clean-env InstalledDir '{s}' disagrees with verified '{s}'\n",
+                    .{ idir, expected_installed_dir },
+                );
+                return error.ReportedFailure;
+            }
+            found_inst = true;
+        }
+    }
+    if (!found_ver or !found_inst) {
+        std.debug.print("[qs-aot] ERROR: clean-env '{s} --version' missing version or InstalledDir\n", .{metal_bin});
+        return error.ReportedFailure;
+    }
 }
 
 fn runIdentityMode(
@@ -867,17 +963,7 @@ fn runIdentityMode(
 ) !void {
     errdefer deleteFileQuiet(io, record_out_path);
 
-    // 1. Fail-closed verification via fetch-pinned.sh --verify-only (inherits caller env for CI/DEVELOPER_DIR/PATH).
-    var caller_env = try init.environ_map.clone(gpa);
-    defer caller_env.deinit();
-    _ = caller_env.swapRemove("MACOSX_DEPLOYMENT_TARGET");
-
-    const verified = verifyToolchain(gpa, io, fetch_pinned_path, &caller_env) catch {
-        return error.ReportedFailure;
-    };
-    defer verified.deinit(gpa);
-
-    // 2. Fix DEVELOPER_DIR first and run all SDK queries under the strict allow-listed env.
+    // Prepare private temp dir FIRST so both --verify-only and SDK queries run with isolated TMPDIR.
     const parent_path = std.fs.path.dirname(record_out_path) orelse ".";
     try std.Io.Dir.cwd().createDirPath(io, parent_path);
     var parent_dir = try std.Io.Dir.cwd().openDir(io, parent_path, .{});
@@ -890,8 +976,27 @@ fn runIdentityMode(
     const tmp_abs = try std.fs.path.join(gpa, &.{ parent_path, tmp_rel });
     defer gpa.free(tmp_abs);
 
+    // 1. Fail-closed verification via fetch-pinned.sh --verify-only under strict allow-list env (B1):
+    //    never inherit caller PATH, TOOLCHAINS, SDKROOT, CPATH, CCC_OVERRIDE_OPTIONS, or TMPDIR.
+    var verify_env = std.process.Environ.Map.init(gpa);
+    defer verify_env.deinit();
+    try verify_env.put("PATH", "/usr/bin:/bin");
+    try verify_env.put("TMPDIR", tmp_abs);
+    try verify_env.put("HOME", tmp_abs);
+    if (init.environ_map.get("CI")) |v| try verify_env.put("CI", v);
+    if (init.environ_map.get("DEVELOPER_DIR")) |v| try verify_env.put("DEVELOPER_DIR", v);
+    if (init.environ_map.get("QS_REQUIRE_METAL_AOT")) |v| try verify_env.put("QS_REQUIRE_METAL_AOT", v);
+
+    const verified = verifyToolchain(gpa, io, fetch_pinned_path, &verify_env) catch {
+        return error.ReportedFailure;
+    };
+    defer verified.deinit(gpa);
+
+    // 2. Fix DEVELOPER_DIR from verified result and run all SDK queries + metal_bin re-check under clean_env.
     var clean_env = try buildAllowListedEnv(gpa, verified.developer_dir, tmp_abs, tmp_abs);
     defer clean_env.deinit();
+
+    try verifyMetalInCleanEnv(gpa, io, &clean_env, verified.metal_bin, verified.admitted, verified.installed_dir);
 
     const dev_xcrun = try std.fs.path.join(gpa, &.{ verified.developer_dir, "usr", "bin", "xcrun" });
     defer gpa.free(dev_xcrun);
@@ -916,6 +1021,10 @@ fn runIdentityMode(
         HashCache{ .allocator = gpa };
     defer hc.deinit();
 
+    const metal_bin_hex = hc.hashFile(io, verified.metal_bin) catch |err| {
+        std.debug.print("[qs-aot] ERROR: failed to hash metal '{s}': {}\n", .{ verified.metal_bin, err });
+        return error.ReportedFailure;
+    };
     const metallib_hex = hc.hashFile(io, verified.metallib_bin) catch |err| {
         std.debug.print("[qs-aot] ERROR: failed to hash metallib '{s}': {}\n", .{ verified.metallib_bin, err });
         return error.ReportedFailure;
@@ -945,6 +1054,7 @@ fn runIdentityMode(
         .sdk_path = sdk_path,
         .sdk_version = sdk_version,
         .sdk_build_version = sdk_build_version,
+        .metal_bin_sha256 = metal_bin_hex[0..],
         .metallib_sha256 = metallib_hex[0..],
         .installed_dir_manifest_sha256 = inst_manifest_hex[0..],
         .toolchain_include_dir = tc_include_dir,
@@ -960,65 +1070,64 @@ fn runIdentityMode(
 // Step 2: Probes (`--probe`)
 // ---------------------------------------------------------------------------
 
-fn loadKnownRejectsFromPins(
+// Single owner of pins.tsv parsing (S5): query fetch-pinned.sh --probe-rejects
+// (which enforces host filtering and format validation) instead of re-parsing pins.tsv.
+fn loadKnownRejectsFromFetchPinned(
     allocator: std.mem.Allocator,
     io: std.Io,
-    pins_tsv_path: []const u8,
+    clean_env: *const std.process.Environ.Map,
+    fetch_pinned_path: []const u8,
     admitted_version: []const u8,
 ) !std.ArrayListUnmanaged(KnownReject) {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, pins_tsv_path, allocator, .limited(1024 * 1024)) catch {
-        std.debug.print("[qs-aot] ERROR: cannot read pins.tsv '{s}'\n", .{pins_tsv_path});
+    const pin_name = try std.fmt.allocPrint(allocator, "metal-probe-rejects-{s}", .{admitted_version});
+    defer allocator.free(pin_name);
+
+    const res = runProcess(allocator, io, &.{ fetch_pinned_path, "--probe-rejects", pin_name }, clean_env) catch |err| {
+        std.debug.print("[qs-aot] ERROR: failed to spawn '{s} --probe-rejects {s}': {}\n", .{ fetch_pinned_path, pin_name, err });
         return error.ReportedFailure;
     };
-    defer allocator.free(bytes);
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+
+    const ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        std.debug.print(
+            "[qs-aot] ERROR: '{s} --probe-rejects {s}' failed:\n{s}\n",
+            .{ fetch_pinned_path, pin_name, res.stderr },
+        );
+        return error.ReportedFailure;
+    }
+
+    const pin = std.mem.trim(u8, res.stdout, " \t\r\n");
+    if (pin.len == 0) {
+        std.debug.print("[qs-aot] ERROR: empty probe-rejects list for '{s}'\n", .{pin_name});
+        return error.ReportedFailure;
+    }
 
     var out: std.ArrayListUnmanaged(KnownReject) = .empty;
     errdefer {
         for (out.items) |r| allocator.free(r.diag_class);
         out.deinit(allocator);
     }
-
-    var found_row = false;
-    var lines = std.mem.splitScalar(u8, bytes, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trimEnd(u8, raw, "\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        var cols = std.mem.splitScalar(u8, line, '\t');
-        _ = cols.next() orelse continue; // name
-        _ = cols.next() orelse continue; // host
-        const kind = cols.next() orelse continue;
-        const source = cols.next() orelse continue;
-        const pin = cols.next() orelse continue;
-        if (!std.mem.eql(u8, kind, "metal-probe-rejects")) continue;
-        if (!std.mem.eql(u8, source, admitted_version)) continue;
-
-        found_row = true;
-        var items = std.mem.splitScalar(u8, pin, ',');
-        while (items.next()) |item| {
-            const colon = std.mem.indexOfScalar(u8, item, ':') orelse {
-                std.debug.print("[qs-aot] ERROR: malformed metal-probe-rejects entry '{s}' in pins.tsv\n", .{item});
-                return error.ReportedFailure;
-            };
-            const rc_val = std.fmt.parseInt(u8, item[0..colon], 10) catch {
-                std.debug.print("[qs-aot] ERROR: invalid exit code in metal-probe-rejects '{s}'\n", .{item});
-                return error.ReportedFailure;
-            };
-            const cls = item[colon + 1 ..];
-            if (rc_val == 0 or cls.len == 0) return error.ReportedFailure;
-            try out.append(allocator, .{
-                .exit_code = rc_val,
-                .diag_class = try allocator.dupe(u8, cls),
-            });
-        }
-        break;
-    }
-
-    if (!found_row) {
-        std.debug.print(
-            "[qs-aot] ERROR: pins.tsv '{s}' has no metal-probe-rejects row for admitted version '{s}'\n",
-            .{ pins_tsv_path, admitted_version },
-        );
-        return error.ReportedFailure;
+    var items = std.mem.splitScalar(u8, pin, ',');
+    while (items.next()) |item| {
+        const colon = std.mem.indexOfScalar(u8, item, ':') orelse {
+            std.debug.print("[qs-aot] ERROR: malformed metal-probe-rejects entry '{s}'\n", .{item});
+            return error.ReportedFailure;
+        };
+        const rc_val = std.fmt.parseInt(u8, item[0..colon], 10) catch {
+            std.debug.print("[qs-aot] ERROR: invalid exit code in metal-probe-rejects '{s}'\n", .{item});
+            return error.ReportedFailure;
+        };
+        const cls = item[colon + 1 ..];
+        if (rc_val == 0 or cls.len == 0) return error.ReportedFailure;
+        try out.append(allocator, .{
+            .exit_code = rc_val,
+            .diag_class = try allocator.dupe(u8, cls),
+        });
     }
     return out;
 }
@@ -1227,7 +1336,7 @@ fn runProbeMode(
     io: std.Io,
     probe_out_path: []const u8,
     base_record_path: []const u8,
-    pins_tsv_path: []const u8,
+    fetch_pinned_path: []const u8,
     need_metal4: bool,
 ) !void {
     errdefer deleteFileQuiet(io, probe_out_path);
@@ -1242,12 +1351,6 @@ fn runProbeMode(
         return error.ReportedFailure;
     };
     defer id.deinit(gpa);
-
-    var rejects = try loadKnownRejectsFromPins(gpa, io, pins_tsv_path, id.admitted_version);
-    defer {
-        for (rejects.items) |r| gpa.free(r.diag_class);
-        rejects.deinit(gpa);
-    }
 
     const parent_path = std.fs.path.dirname(probe_out_path) orelse ".";
     try std.Io.Dir.cwd().createDirPath(io, parent_path);
@@ -1266,6 +1369,12 @@ fn runProbeMode(
     var clean_env = try buildAllowListedEnv(gpa, id.developer_dir, tmp_abs, tmp_abs);
     defer clean_env.deinit();
 
+    var rejects = try loadKnownRejectsFromFetchPinned(gpa, io, &clean_env, fetch_pinned_path, id.admitted_version);
+    defer {
+        for (rejects.items) |r| gpa.free(r.diag_class);
+        rejects.deinit(gpa);
+    }
+
     // Write probe32.metal
     {
         var f = try tmp_dir.createFile(io, "probe32.metal", .{});
@@ -1279,9 +1388,15 @@ fn runProbeMode(
     const p32_lib = try std.fs.path.join(gpa, &.{ tmp_abs, "probe32.metallib" });
     defer gpa.free(p32_lib);
 
-    // Probe 1: metal3.2 — prefer explicit -mmacosx-version-min=15.0 so -isysroot never leaks the
-    // host SDK's OS version (e.g. macosx27.2.0) into the Metal 3.2 deployment triple (air64_v27-apple-macosx15.0.0).
-    // Fall back to omitting -mmacosx-version-min only if rejected with an admitted pins.tsv class.
+    // Single owner for std and min-OS flags (S3: metal_units.MetalStd).
+    const m32_std = metal_units.MetalStd.metal3_2.stdFlag();
+    const m32_min_os = metal_units.MetalStd.metal3_2.minOsFlag();
+    const m40_std = metal_units.MetalStd.metal4_0.stdFlag();
+    const m40_min_os = metal_units.MetalStd.metal4_0.minOsFlag();
+
+    // Probe 1: metal3.2 — prefer explicit minOsFlag() so -isysroot pins SDK metadata without bumping
+    // the Metal 3.2 deployment triple above air64_v27-apple-macosx15.0.0 (matching main).
+    // Fall back to omitting minOsFlag() only if rejected with an admitted pins.tsv class.
     const r_m32_min = try runClassifiedProbe(
         gpa,
         io,
@@ -1292,7 +1407,7 @@ fn runProbeMode(
         p32_src,
         p32_air,
         p32_lib,
-        &.{ "-std=metal3.2", "-mmacosx-version-min=15.0" },
+        &.{ m32_std, m32_min_os },
     );
     var p32_tag: []u8 = r_m32_min.tag;
     defer gpa.free(p32_tag);
@@ -1309,12 +1424,12 @@ fn runProbeMode(
             p32_src,
             p32_air,
             p32_lib,
-            &.{"-std=metal3.2"},
+            &.{m32_std},
         );
         gpa.free(p32_tag);
         p32_tag = r_m32_base.tag;
         if (!r_m32_base.accepted) {
-            std.debug.print("[qs-aot] ERROR: Metal 3.2 probe rejected with and without -mmacosx-version-min=15.0 ({s})\n", .{p32_tag});
+            std.debug.print("[qs-aot] ERROR: Metal 3.2 probe rejected with and without {s} ({s})\n", .{ m32_min_os, p32_tag });
             return error.ReportedFailure;
         }
         metal32_needs_min_os = false;
@@ -1322,9 +1437,9 @@ fn runProbeMode(
 
     // Probe 2: math mode flag (-fmetal-math-mode=safe -> -fmath-mode=safe -> -fno-fast-math)
     const m32_fmetal: []const []const u8 = if (metal32_needs_min_os)
-        &.{ "-std=metal3.2", "-mmacosx-version-min=15.0", "-O2", "-fmetal-math-mode=safe" }
+        &.{ m32_std, m32_min_os, "-O2", "-fmetal-math-mode=safe" }
     else
-        &.{ "-std=metal3.2", "-O2", "-fmetal-math-mode=safe" };
+        &.{ m32_std, "-O2", "-fmetal-math-mode=safe" };
     const r_fmetal = try runClassifiedProbe(
         gpa,
         io,
@@ -1345,9 +1460,9 @@ fn runProbeMode(
 
     if (!r_fmetal.accepted) {
         const m32_fmath: []const []const u8 = if (metal32_needs_min_os)
-            &.{ "-std=metal3.2", "-mmacosx-version-min=15.0", "-O2", "-fmath-mode=safe" }
+            &.{ m32_std, m32_min_os, "-O2", "-fmath-mode=safe" }
         else
-            &.{ "-std=metal3.2", "-O2", "-fmath-mode=safe" };
+            &.{ m32_std, "-O2", "-fmath-mode=safe" };
         const r_fmath = try runClassifiedProbe(
             gpa,
             io,
@@ -1367,9 +1482,9 @@ fn runProbeMode(
             math_flag_kind = .fmath_mode;
         } else {
             const m32_legacy: []const []const u8 = if (metal32_needs_min_os)
-                &.{ "-std=metal3.2", "-mmacosx-version-min=15.0", "-O2", "-fno-fast-math" }
+                &.{ m32_std, m32_min_os, "-O2", "-fno-fast-math" }
             else
-                &.{ "-std=metal3.2", "-O2", "-fno-fast-math" };
+                &.{ m32_std, "-O2", "-fno-fast-math" };
             const r_legacy = try runClassifiedProbe(
                 gpa,
                 io,
@@ -1418,8 +1533,8 @@ fn runProbeMode(
         const p40_lib = try std.fs.path.join(gpa, &.{ tmp_abs, "probe40.metallib" });
         defer gpa.free(p40_lib);
 
-        // Prefer explicit -mmacosx-version-min=26.0 so -isysroot pins SDK metadata without bumping
-        // the Metal 4.0 deployment triple above air64_v28-apple-macosx26.0.0.
+        // Prefer explicit minOsFlag() so -isysroot pins SDK metadata without bumping
+        // the Metal 4.0 deployment triple above air64_v28-apple-macosx26.0.0 (matching main).
         const r_m4_min = try runClassifiedProbe(
             gpa,
             io,
@@ -1430,7 +1545,7 @@ fn runProbeMode(
             p40_src,
             p40_air,
             p40_lib,
-            &.{ "-std=metal4.0", "-mmacosx-version-min=26.0" },
+            &.{ m40_std, m40_min_os },
         );
         gpa.free(p4_minos_tag);
         p4_minos_tag = r_m4_min.tag;
@@ -1449,7 +1564,7 @@ fn runProbeMode(
                 p40_src,
                 p40_air,
                 p40_lib,
-                &.{"-std=metal4.0"},
+                &.{m40_std},
             );
             gpa.free(p4_base_tag);
             p4_base_tag = r_m4_base.tag;
@@ -1458,8 +1573,8 @@ fn runProbeMode(
                 metal4_needs_min_os = false;
             } else {
                 std.debug.print(
-                    "[qs-aot] ERROR: declared metal4.0 units require a Metal 4 SDK, but '{s}' rejected -std=metal4.0 (refusing silent Metal 3.2 fallback)\n",
-                    .{id.metal_bin},
+                    "[qs-aot] ERROR: declared metal4.0 units require a Metal 4 SDK, but '{s}' rejected {s} (refusing silent Metal 3.2 fallback)\n",
+                    .{ id.metal_bin, m40_std },
                 );
                 return error.ReportedFailure;
             }
@@ -1672,15 +1787,15 @@ fn runMain(init: std.process.Init) !void {
         return runIdentityMode(gpa, io, init, rec_out, fp_sh, hash_cache_path);
     }
 
-    // Step 2: --probe <probe_record_out> <base_record_in> <pins_tsv> [--need-metal4=0|1]
+    // Step 2: --probe <probe_record_out> <base_record_in> <fetch_pinned_sh> [--need-metal4=0|1]
     if (args.items.len >= 2 and std.mem.eql(u8, args.items[1], "--probe")) {
         if (args.items.len < 5) {
-            std.debug.print("usage: qs-aot --probe <probe_record_out> <base_record_in> <pins_tsv> [--need-metal4=0|1]\n", .{});
+            std.debug.print("usage: qs-aot --probe <probe_record_out> <base_record_in> <fetch_pinned_sh> [--need-metal4=0|1]\n", .{});
             return error.UsageFailure;
         }
         const probe_out = args.items[2];
         const base_in = args.items[3];
-        const pins_in = args.items[4];
+        const fetch_pinned_in = args.items[4];
         var need_m4 = tableNeedsMetal4();
         var ai: usize = 5;
         while (ai < args.items.len) : (ai += 1) {
@@ -1693,7 +1808,7 @@ fn runMain(init: std.process.Init) !void {
                 return error.UsageFailure;
             }
         }
-        return runProbeMode(gpa, io, probe_out, base_in, pins_in, need_m4);
+        return runProbeMode(gpa, io, probe_out, base_in, fetch_pinned_in, need_m4);
     }
 
     // Step 3: <out_dir> --identity-file <base_record> --probe-file <probe_record> [--test-unit ...]

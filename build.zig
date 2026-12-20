@@ -41,6 +41,7 @@ const CoreModules = struct {
     quickgroup_ops: *std.Build.Module,
     metal_units: *std.Build.Module,
     qs_aot_exe: ?*std.Build.Step.Compile,
+    precompile_step: ?*std.Build.Step,
     qs_metal_c: *std.Build.Module,
     precompiled_metallibs: *std.Build.Module,
 };
@@ -234,6 +235,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const qs_metal_c_mod = tc.createModule();
 
     var qs_aot_exe_opt: ?*std.Build.Step.Compile = null;
+    var precompile_step_opt: ?*std.Build.Step = null;
     const precompiled_mod = if (opts.precompile and opts.target.result.os.tag == .macos) blk: {
         const qs_aot_exe = createQsAotExe(b);
         qs_aot_exe_opt = qs_aot_exe;
@@ -249,13 +251,14 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         run_id.addFileInput(b.path("scripts/ci/pins.tsv"));
         run_id.addPrefixedDirectoryArg("--hash-cache-dir=", .cache_root);
 
-        // Step 2: compiler flag/std probes, cached on base_record.txt + pins.tsv.
+        // Step 2: compiler flag/std probes, cached on base_record.txt + fetch-pinned.sh + pins.tsv.
         const run_probe = b.addRunArtifact(qs_aot_exe);
         run_probe.setName("precompile-probes");
         run_probe.addArg("--probe");
         const probe_record = run_probe.addOutputFileArg("probe_record.txt");
         run_probe.addFileArg(base_record);
-        run_probe.addFileArg(b.path("scripts/ci/pins.tsv"));
+        run_probe.addFileArg(b.path("scripts/ci/fetch-pinned.sh"));
+        run_probe.addFileInput(b.path("scripts/ci/pins.tsv"));
 
         // Step 3: compile metallibs using ONLY base_record.txt + probe_record.txt (zero xcrun/PATH).
         const run_aot = b.addRunArtifact(qs_aot_exe);
@@ -265,6 +268,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         run_aot.addFileArg(base_record);
         run_aot.addArg("--probe-file");
         run_aot.addFileArg(probe_record);
+        precompile_step_opt = &run_aot.step;
         break :blk b.createModule(.{
             .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),
             .target = opts.target,
@@ -351,6 +355,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_ops = kg_ops_mod,
         .metal_units = metal_units_mod,
         .qs_aot_exe = qs_aot_exe_opt,
+        .precompile_step = precompile_step_opt,
         .qs_metal_c = qs_metal_c_mod,
         .precompiled_metallibs = precompiled_mod,
     };
@@ -1948,6 +1953,12 @@ pub fn build(b: *std.Build) void {
     const qs_aot_exe_shared = core.qs_aot_exe orelse createQsAotExe(b);
     const qs_aot_install = b.addInstallArtifact(qs_aot_exe_shared, .{});
     b.step("qs-aot-build", "Build the host AOT Metal precompiler CLI (qs-aot)").dependOn(&qs_aot_install.step);
+
+    // Direct 3-step Metal AOT precompiler step (identity -> probes -> metallibs), exercised by scripts/test-toolchain-identity.sh.
+    const precompile_metallibs_step = b.step("precompile-metallibs", "Run the 3-step Metal AOT precompiler (identity -> probes -> metallibs)");
+    if (core.precompile_step) |ps| {
+        precompile_metallibs_step.dependOn(ps);
+    }
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{

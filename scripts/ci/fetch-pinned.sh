@@ -5,6 +5,7 @@
 #   scripts/ci/fetch-pinned.sh --sha256 <name>
 #   scripts/ci/fetch-pinned.sh --verify <name>
 #   scripts/ci/fetch-pinned.sh --verify-only <name>
+#   scripts/ci/fetch-pinned.sh --probe-rejects <name>
 #   scripts/ci/fetch-pinned.sh --list
 # Always reads sibling scripts/ci/pins.tsv (no env-var override).
 set -euo pipefail
@@ -19,6 +20,7 @@ if [ "$#" -ge 1 ]; then
     --sha256) mode="sha256"; shift ;;
     --verify) mode="verify"; shift ;;
     --verify-only) mode="verify-only"; shift ;;
+    --probe-rejects) mode="probe-rejects"; shift ;;
     --list) mode="list"; shift ;;
   esac
 fi
@@ -39,7 +41,7 @@ case "$mode" in
     fi
     pin_name="$1"
     ;;
-  verify|verify-only)
+  verify|verify-only|probe-rejects)
     if [ "$#" -ne 1 ]; then
       echo "usage: $0 --${mode} <name>" >&2
       exit 2
@@ -382,12 +384,17 @@ parse_metallib_version() {
 # Returns: 0 = present & admitted, 3 = absent, 1 = present but unadmitted/incomplete/mismatched.
 verify_metal_toolchain() {
   local admitted="$1"
-  if ! command -v xcrun >/dev/null 2>&1; then
+  local xcrun_bin=""
+  if [ -n "${DEVELOPER_DIR:-}" ] && [ -x "${DEVELOPER_DIR}/usr/bin/xcrun" ]; then
+    xcrun_bin="${DEVELOPER_DIR}/usr/bin/xcrun"
+  elif command -v xcrun >/dev/null 2>&1; then
+    xcrun_bin="$(command -v xcrun)"
+  else
     echo "fetch-pinned: xcrun not found on PATH" >&2
     return 3
   fi
   local metal_bin=""
-  if ! metal_bin="$(xcrun -sdk macosx --find metal 2>/dev/null)" || [ -z "$metal_bin" ]; then
+  if ! metal_bin="$("$xcrun_bin" -sdk macosx --find metal 2>/dev/null)" || [ -z "$metal_bin" ]; then
     echo "fetch-pinned: Metal compiler not found via xcrun -sdk macosx --find metal" >&2
     return 3
   fi
@@ -568,6 +575,15 @@ if [ "$mode" = "verify" ] || [ "$mode" = "verify-only" ]; then
   exit $?
 fi
 
+if [ "$mode" = "probe-rejects" ]; then
+  if [ "$kind" != "metal-probe-rejects" ]; then
+    echo "fetch-pinned: --probe-rejects is only supported for metal-probe-rejects pins (got kind='${kind}' for '${pin_name}')" >&2
+    exit 2
+  fi
+  printf '%s\n' "$pin_val"
+  exit 0
+fi
+
 if [ "$mode" = "sha256" ]; then
   if [ "$kind" != "archive" ]; then
     echo "fetch-pinned: --sha256 is only supported for archive pins (got kind='${kind}' for '${pin_name}')" >&2
@@ -579,6 +595,11 @@ fi
 
 if [ "$kind" = "xcode-metal-toolchain" ]; then
   echo "fetch-pinned: xcode-metal-toolchain pin '${pin_name}' requires --verify" >&2
+  exit 2
+fi
+
+if [ "$kind" = "metal-probe-rejects" ]; then
+  echo "fetch-pinned: metal-probe-rejects pin '${pin_name}' requires --probe-rejects" >&2
   exit 2
 fi
 
