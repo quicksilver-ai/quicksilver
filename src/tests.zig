@@ -7289,9 +7289,15 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .linear => {
-                        // Named unmigrated launcher exception: Step.linear -> `ext.llm.quantLinear` ->
-                        // `ops.bf16GemmNt` / `ops.bf16GemmNn` / `ops.q4G64Gemm` (unmigrated in src/ops.zig; bfloat16 activations).
-                        try expectSubset(caps.dtypes, DTypeSet.only(.bfloat16));
+                        // Migrated launchers: Step.linear -> `ext.llm.quantLinear` (`quant_linear_contract`)
+                        // forwarding to `ops.bf16GemmNt` / `ops.bf16GemmNn` / `ops.q4G64Gemm`.
+                        try std.testing.expect(ext_llm.quant_linear_contract.kernels.get(.bf16_nt).len > 0);
+                        try std.testing.expect(ext_llm.quant_linear_contract.kernels.get(.bf16_nn).len > 0);
+                        try std.testing.expect(ext_llm.quant_linear_contract.kernels.get(.q4_g64_affine).len > 0);
+                        try expectSubset(caps.dtypes, ext_llm.quant_linear_contract.args.get(.x).dtypes);
+                        try expectSubset(caps.dtypes, qs.ops.bf16_gemm_nt_contract.args.get(.x).dtypes);
+                        try expectSubset(caps.dtypes, qs.ops.bf16_gemm_nn_contract.args.get(.x).dtypes);
+                        try expectSubset(caps.dtypes, qs.ops.q4_g64_gemm_contract.args.get(.x).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .gated => {

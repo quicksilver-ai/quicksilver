@@ -121,12 +121,16 @@ comptime {
 const ceilDiv = types.ceilDiv;
 
 /// Classify Apple Silicon SKU matching MLX `d.get_architecture().back()` (`'d'`, `'s'`, `'c'`, `'g'`).
-pub fn detectDeviceClass(dev: Device) DeviceClass {
-    const nm = dev.info.name();
+pub fn detectDeviceClassFromInfo(info: device.DeviceInfo) DeviceClass {
+    const nm = info.name();
     if (std.mem.indexOf(u8, nm, "Ultra") != null) return .ultra;
     if (std.mem.indexOf(u8, nm, "Max") != null) return .max;
     if (std.mem.indexOf(u8, nm, "Pro") != null) return .pro;
     return .base;
+}
+
+pub fn detectDeviceClass(dev: Device) DeviceClass {
+    return detectDeviceClassFromInfo(dev.info);
 }
 
 /// GPU core count matching MLX `metal::gpu_core_count()` (80 on M5 Ultra / M3 Ultra, 40 on Max, 20 on Pro, 10 on Base).
@@ -498,37 +502,480 @@ fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Err
     return cache.getOrCompileBundle(dev, bundle);
 }
 
-/// Create a non-owning sub-slice `Tensor` view inside caller-allocated `scratch` with
-/// overflow/bounds/alignment checks so `enc.setTensor` / `enc.setTensorReadOnly` properly
-/// track RAW/WAW/WAR dependencies in `ReplayGraph` (including patchable and arena tensors).
-fn sliceScratchView(scratch: Tensor, rel_offset: usize, byte_len: usize) Error!Tensor {
-    if (scratch.mtl_buf == null) return Error.InvalidShape;
-    if (!scratch.isRowContiguous()) return Error.InvalidShape;
-    if ((scratch.byte_offset & 15) != 0) return Error.InvalidShape;
-    const end = std.math.add(usize, rel_offset, byte_len) catch return Error.InvalidShape;
-    if (end > scratch.nbytes()) return Error.InvalidShape;
-    var view = scratch;
-    view.byte_offset = std.math.add(usize, scratch.byte_offset, rel_offset) catch return Error.InvalidShape;
-    if (view.patch_id != null) {
-        view.patch_rel_offset = std.math.add(usize, scratch.patch_rel_offset, rel_offset) catch return Error.InvalidShape;
+pub const Q4_QMV_QUAD_KERNELS = [_][:0]const u8{
+    "qs_q4_g64_mlx_qmv_quad_d64_bf16",
+    "qs_q4_g64_mlx_qmv_quad_d128_bf16",
+};
+pub const Q4_QMV_GENERAL_KERNELS = [_][:0]const u8{
+    "qs_q4_g64_mlx_qmv_general_bf16",
+};
+pub const Q4_QMV_FAST_KERNELS = [_][:0]const u8{
+    "qs_q4_g64_mlx_qmv_fast_bf16",
+};
+pub const Q4_QMV_WIDE_KERNELS = [_][:0]const u8{
+    "qs_q4_g64_mlx_qmv_wide_u32_nv8_bf16",
+    "qs_q4_g64_mlx_qmv_wide_vec_nv2_bf16",
+    "qs_q4_g64_mlx_qmv_wide_vec_nv3_bf16",
+    "qs_q4_g64_mlx_qmv_wide_vec_nv4_bf16",
+    "qs_q4_g64_mlx_qmv_wide_vec_nv5_bf16",
+    "qs_q4_g64_mlx_qmv_wide_vec_nv6_bf16",
+    "qs_q4_g64_mlx_qmv_wide_vec_nv7_bf16",
+    "qs_q4_g64_mlx_qmv_wide_vec_nv8_bf16",
+};
+pub const Q4_QMV_NAX_KERNELS = [_][:0]const u8{
+    "qs_q4_g64_mlx_qmv_nax_m8_bf16",
+    "qs_q4_g64_mlx_qmv_nax_bf16",
+};
+pub const Q4_QMM_INT_NAX_KERNELS = [_][:0]const u8{
+    "qs_q4_g64_mlx_quantize_rows_bf16",
+    "qs_q4_g64_mlx_qmm_t_int_nax_bf16",
+    "qs_q4_g64_mlx_qmm_t_int_nax_bm128_bf16",
+    "qs_q4_g64_mlx_qmm_t_int_nax_splitk_bf16",
+    "qs_mlx_qmm_splitk_accum_bf16_f32",
+};
+pub const Q4_QMM_SPLITK_NAX_KERNELS = [_][:0]const u8{
+    "qs_mlx_bf16_copy",
+    "qs_q4_g64_mlx_qmm_t_nax_staged_splitk_bf16",
+    "qs_mlx_qmm_splitk_accum_bf16_f32",
+};
+pub const Q4_QMM_NAX_STAGED_KERNELS = [_][:0]const u8{
+    "qs_mlx_bf16_copy",
+    "qs_q4_g64_mlx_qmm_t_nax_staged_bf16",
+};
+pub const Q4_QMM_NAX_TGP_KERNELS = [_][:0]const u8{
+    "qs_q4_g64_mlx_qmm_t_nax_tgp_bm32_aln1_bf16",
+    "qs_q4_g64_mlx_qmm_t_nax_tgp_bm32_aln0_bf16",
+    "qs_q4_g64_mlx_qmm_t_nax_tgp_bm64_aln1_bf16",
+    "qs_q4_g64_mlx_qmm_t_nax_tgp_bm64_aln0_bf16",
+};
+
+pub const Q4_ALL_MLX_KERNELS = Q4_QMV_QUAD_KERNELS ++
+    Q4_QMV_GENERAL_KERNELS ++
+    Q4_QMV_FAST_KERNELS ++
+    Q4_QMV_WIDE_KERNELS ++
+    Q4_QMV_NAX_KERNELS ++
+    Q4_QMM_INT_NAX_KERNELS ++
+    [_][:0]const u8{
+        "qs_mlx_bf16_copy",
+        "qs_q4_g64_mlx_qmm_t_nax_staged_splitk_bf16",
+        "qs_q4_g64_mlx_qmm_t_nax_staged_bf16",
+    } ++
+    Q4_QMM_NAX_TGP_KERNELS;
+
+pub const Q2_QMV_QUAD_KERNELS = [_][:0]const u8{
+    "qs_q2_g64_mlx_qmv_quad_d64_bf16",
+    "qs_q2_g64_mlx_qmv_quad_d128_bf16",
+};
+pub const Q2_QMV_GENERAL_KERNELS = [_][:0]const u8{
+    "qs_q2_g64_mlx_qmv_general_bf16",
+};
+pub const Q2_QMV_FAST_KERNELS = [_][:0]const u8{
+    "qs_q2_g64_mlx_qmv_fast_bf16",
+};
+pub const Q2_QMV_WIDE_KERNELS = [_][:0]const u8{
+    "qs_q2_g64_mlx_qmv_wide_u16_nv8_bf16",
+    "qs_q2_g64_mlx_qmv_wide_nv2_bf16",
+    "qs_q2_g64_mlx_qmv_wide_nv3_bf16",
+    "qs_q2_g64_mlx_qmv_wide_nv4_bf16",
+    "qs_q2_g64_mlx_qmv_wide_nv5_bf16",
+    "qs_q2_g64_mlx_qmv_wide_nv6_bf16",
+    "qs_q2_g64_mlx_qmv_wide_nv7_bf16",
+    "qs_q2_g64_mlx_qmv_wide_nv8_bf16",
+};
+pub const Q2_QMM_SPLITK_NAX_KERNELS = [_][:0]const u8{
+    "qs_mlx_bf16_copy",
+    "qs_q2_g64_mlx_qmm_t_nax_staged_splitk_bf16",
+    "qs_mlx_qmm_splitk_accum_bf16_f32",
+};
+pub const Q2_QMM_NAX_STAGED_KERNELS = [_][:0]const u8{
+    "qs_mlx_bf16_copy",
+    "qs_q2_g64_mlx_qmm_t_nax_staged_bf16",
+};
+pub const Q2_QMM_NAX_TGP_KERNELS = [_][:0]const u8{
+    "qs_q2_g64_mlx_qmm_t_nax_tgp_bm32_aln1_bf16",
+    "qs_q2_g64_mlx_qmm_t_nax_tgp_bm32_aln0_bf16",
+    "qs_q2_g64_mlx_qmm_t_nax_tgp_bm64_aln1_bf16",
+    "qs_q2_g64_mlx_qmm_t_nax_tgp_bm64_aln0_bf16",
+};
+
+pub const Q2_ALL_MLX_KERNELS = Q2_QMV_QUAD_KERNELS ++
+    Q2_QMV_GENERAL_KERNELS ++
+    Q2_QMV_FAST_KERNELS ++
+    Q2_QMV_WIDE_KERNELS ++
+    Q2_QMM_SPLITK_NAX_KERNELS ++
+    [_][:0]const u8{
+        "qs_q2_g64_mlx_qmm_t_nax_staged_bf16",
+    } ++
+    Q2_QMM_NAX_TGP_KERNELS;
+
+pub const MlxQmmArg = enum(u8) {
+    x = 0,
+    w_q = 1,
+    scales = 2,
+    biases = 3,
+    y = 4,
+    scratch = 5,
+};
+
+pub const Q4G64MlxRoute = enum(u8) {
+    qmv_quad = 0,
+    qmv_general = 1,
+    qmv_fast = 2,
+    qmv_wide = 3,
+    qmv_nax = 4,
+    qmm_int_nax = 5,
+    qmm_splitk_nax = 6,
+    qmm_nax_staged = 7,
+    qmm_nax_tgp = 8,
+};
+
+pub const Q2G64MlxRoute = enum(u8) {
+    qmv_quad = 0,
+    qmv_general = 1,
+    qmv_fast = 2,
+    qmv_wide = 3,
+    qmm_splitk_nax = 4,
+    qmm_nax_staged = 5,
+    qmm_nax_tgp = 6,
+};
+
+pub const MlxQmmScalars = struct {
+    M: u32,
+    N: u32,
+    K: u32,
+    mode: QmmDispatchMode,
+    dev_info: device.DeviceInfo,
+};
+
+pub const MlxQmmDims = struct {
+    M: u32,
+    N: u32,
+    K: u32,
+    split_k: u32,
+    copy_x: bool,
+    x_bytes: usize,
+    inter_off: usize,
+};
+
+fn mlxQmmDimsImpl(
+    comptime bits: u32,
+    facts: *const op_contract.Facts(MlxQmmArg),
+    s: MlxQmmScalars,
+) op_contract.Error!op_contract.Need(MlxQmmArg, MlxQmmDims) {
+    const xf = facts.get(.x) orelse return error.InvalidShape;
+    const wf = facts.get(.w_q) orelse return error.InvalidShape;
+    const sf = facts.get(.scales) orelse return error.InvalidShape;
+
+    if (s.K == 0 or (s.K % 64) != 0) return error.InvalidShape;
+    if (s.M > std.math.maxInt(i32) or s.N > std.math.maxInt(i32) or s.K > std.math.maxInt(i32)) {
+        return error.InvalidShape;
     }
-    if (view.host_ptr) |hp| {
-        view.host_ptr = hp + rel_offset;
+
+    const pack_factor: u64 = 32 / bits;
+    const exp_x = try op_contract.checkedMulU64(s.M, s.K);
+    const exp_w = try op_contract.checkedMulU64(s.N, @as(u64, s.K) / pack_factor);
+    const exp_sb = try op_contract.checkedMulU64(s.N, @as(u64, s.K) / 64);
+    const exp_y = try op_contract.checkedMulU64(s.M, s.N);
+
+    if (s.M == 0 or s.N == 0) {
+        return .{
+            .dims = .{
+                .M = s.M,
+                .N = s.N,
+                .K = s.K,
+                .split_k = 1,
+                .copy_x = false,
+                .x_bytes = 0,
+                .inter_off = 0,
+            },
+            .elems = .init(.{
+                .x = exp_x,
+                .w_q = exp_w,
+                .scales = exp_sb,
+                .biases = exp_sb,
+                .y = exp_y,
+                .scratch = 0,
+            }),
+        };
     }
-    return view;
+
+    const dev_class = detectDeviceClassFromInfo(s.dev_info);
+    const cores = gpuCoreCountForClass(dev_class);
+    const supports_nax = s.dev_info.supportsNax();
+    const x_off = op_contract.byteOffset(xf);
+    const w_off = op_contract.byteOffset(wf);
+    const s_off = op_contract.byteOffset(sf);
+    const details = selectDispatchPlanDetailsWithMode(
+        dev_class,
+        supports_nax,
+        cores,
+        x_off,
+        w_off,
+        s_off,
+        s.M,
+        s.N,
+        s.K,
+        bits,
+        s.mode,
+    );
+    const needed = scratchBytesNeededForWithMode(
+        dev_class,
+        supports_nax,
+        cores,
+        s.M,
+        s.N,
+        s.K,
+        bits,
+        x_off,
+        w_off,
+        s_off,
+        s.mode,
+    );
+
+    var scratch_need_elems: u64 = 0;
+    var x_bytes: usize = 0;
+    var inter_off: usize = 0;
+    if (needed > 0) {
+        const scf = facts.get(.scratch) orelse return error.InvalidShape;
+        if (scf.buffer_id == 0 or !op_contract.isByteOffsetAligned(scf, 16)) {
+            return error.InvalidShape;
+        }
+        const elem_b: u64 = @intCast(scf.dtype.byteSize());
+        const needed_u64: u64 = @intCast(needed);
+        scratch_need_elems = (try op_contract.checkedAddU64(needed_u64, elem_b - 1)) / elem_b;
+    }
+    if (details.copy_x) {
+        if (facts.get(.scratch) == null) return error.InvalidShape;
+        const xb_u64 = try op_contract.checkedMulU64(exp_x, 2);
+        x_bytes = std.math.cast(usize, xb_u64) orelse return error.InvalidShape;
+        inter_off = types.alignUpChecked(x_bytes, 256) orelse return error.InvalidShape;
+    }
+
+    return .{
+        .dims = .{
+            .M = s.M,
+            .N = s.N,
+            .K = s.K,
+            .split_k = details.split_k,
+            .copy_x = details.copy_x,
+            .x_bytes = x_bytes,
+            .inter_off = inter_off,
+        },
+        .elems = .init(.{
+            .x = exp_x,
+            .w_q = exp_w,
+            .scales = exp_sb,
+            .biases = exp_sb,
+            .y = exp_y,
+            .scratch = scratch_need_elems,
+        }),
+    };
+}
+
+fn q4G64MlxDims(
+    facts: *const op_contract.Facts(MlxQmmArg),
+    s: MlxQmmScalars,
+) op_contract.Error!op_contract.Need(MlxQmmArg, MlxQmmDims) {
+    return mlxQmmDimsImpl(4, facts, s);
+}
+
+fn q2G64MlxDims(
+    facts: *const op_contract.Facts(MlxQmmArg),
+    s: MlxQmmScalars,
+) op_contract.Error!op_contract.Need(MlxQmmArg, MlxQmmDims) {
+    return mlxQmmDimsImpl(2, facts, s);
+}
+
+fn makeQmmArgsContract(comptime Route: type) std.enums.EnumArray(MlxQmmArg, op_contract.ArgContract(Route)) {
+    const rc_all = op_contract.LayoutCap(Route).initFill(.row_contiguous);
+    return .init(.{
+        .x = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = rc_all,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .w_q = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.uint32),
+            .dtype_as = null,
+            .layout = rc_all,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .scales = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(MlxQmmArg.x),
+            .layout = rc_all,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .biases = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(MlxQmmArg.x),
+            .layout = rc_all,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .y = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(MlxQmmArg.x),
+            .layout = rc_all,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .scratch = .{
+            .role = .buffer_rw,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.any,
+            .dtype_as = null,
+            .layout = rc_all,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    });
+}
+
+pub const q4_g64_mlx_contract: op_contract.OpContract(
+    MlxQmmArg,
+    Q4G64MlxRoute,
+    MlxQmmScalars,
+    MlxQmmDims,
+) = .{
+    .args = makeQmmArgsContract(Q4G64MlxRoute),
+    .kernels = .init(.{
+        .qmv_quad = &Q4_QMV_QUAD_KERNELS,
+        .qmv_general = &Q4_QMV_GENERAL_KERNELS,
+        .qmv_fast = &Q4_QMV_FAST_KERNELS,
+        .qmv_wide = &Q4_QMV_WIDE_KERNELS,
+        .qmv_nax = &Q4_QMV_NAX_KERNELS,
+        .qmm_int_nax = &Q4_QMM_INT_NAX_KERNELS,
+        .qmm_splitk_nax = &Q4_QMM_SPLITK_NAX_KERNELS,
+        .qmm_nax_staged = &Q4_QMM_NAX_STAGED_KERNELS,
+        .qmm_nax_tgp = &Q4_QMM_NAX_TGP_KERNELS,
+    }),
+    .dims = q4G64MlxDims,
+};
+
+pub const q2_g64_mlx_contract: op_contract.OpContract(
+    MlxQmmArg,
+    Q2G64MlxRoute,
+    MlxQmmScalars,
+    MlxQmmDims,
+) = .{
+    .args = makeQmmArgsContract(Q2G64MlxRoute),
+    .kernels = .init(.{
+        .qmv_quad = &Q2_QMV_QUAD_KERNELS,
+        .qmv_general = &Q2_QMV_GENERAL_KERNELS,
+        .qmv_fast = &Q2_QMV_FAST_KERNELS,
+        .qmv_wide = &Q2_QMV_WIDE_KERNELS,
+        .qmm_splitk_nax = &Q2_QMM_SPLITK_NAX_KERNELS,
+        .qmm_nax_staged = &Q2_QMM_NAX_STAGED_KERNELS,
+        .qmm_nax_tgp = &Q2_QMM_NAX_TGP_KERNELS,
+    }),
+    .dims = q2G64MlxDims,
+};
+
+fn q4G64MlxRoute(
+    dev: Device,
+    x: Tensor,
+    w_q: Tensor,
+    scales: Tensor,
+    M: u32,
+    N: u32,
+    K: u32,
+    mode: QmmDispatchMode,
+) Error!Q4G64MlxRoute {
+    if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
+    if (M == 0 or N == 0 or K == 0 or (K % 64) != 0) return .qmv_general;
+    const details = selectDispatchPlanDetailsWithMode(
+        detectDeviceClass(dev),
+        dev.info.supportsNax(),
+        gpuCoreCount(dev),
+        op_contract.byteOffset(x.facts()),
+        op_contract.byteOffset(w_q.facts()),
+        op_contract.byteOffset(scales.facts()),
+        M,
+        N,
+        K,
+        4,
+        mode,
+    );
+    return switch (details.plan) {
+        .qmv_quad => .qmv_quad,
+        .qmv_general => .qmv_general,
+        .qmv_fast => .qmv_fast,
+        .qmv_wide => .qmv_wide,
+        .qmv_nax => .qmv_nax,
+        .qmm_int_nax => .qmm_int_nax,
+        .qmm_splitk_nax => .qmm_splitk_nax,
+        .qmm_nax_staged => .qmm_nax_staged,
+        .qmm_nax_tgp => .qmm_nax_tgp,
+    };
+}
+
+fn q2G64MlxRoute(
+    dev: Device,
+    x: Tensor,
+    w_q: Tensor,
+    scales: Tensor,
+    M: u32,
+    N: u32,
+    K: u32,
+) Error!Q2G64MlxRoute {
+    if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
+    if (M == 0 or N == 0 or K == 0 or (K % 64) != 0) return .qmv_general;
+    const details = selectDispatchPlanDetailsWithMode(
+        detectDeviceClass(dev),
+        dev.info.supportsNax(),
+        gpuCoreCount(dev),
+        op_contract.byteOffset(x.facts()),
+        op_contract.byteOffset(w_q.facts()),
+        op_contract.byteOffset(scales.facts()),
+        M,
+        N,
+        K,
+        2,
+        .bf16,
+    );
+    return switch (details.plan) {
+        .qmv_quad => .qmv_quad,
+        .qmv_general => .qmv_general,
+        .qmv_fast => .qmv_fast,
+        .qmv_wide, .qmv_nax => .qmv_wide,
+        .qmm_splitk_nax => .qmm_splitk_nax,
+        .qmm_nax_staged, .qmm_int_nax => .qmm_nax_staged,
+        .qmm_nax_tgp => .qmm_nax_tgp,
+    };
 }
 
 fn dispatchCopyXAligned(
+    comptime Route: type,
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
     x: Tensor,
     dst_view: Tensor,
-    M: u32,
-    K: u32,
+    v: op_contract.Validated(Route, MlxQmmDims),
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
-    const count = std.math.mul(usize, @as(usize, M), @as(usize, K)) catch return Error.InvalidShape;
+    const ticket = v.ticket();
+    const count = std.math.mul(usize, @as(usize, v.dims.M), @as(usize, v.dims.K)) catch return Error.InvalidShape;
     const count_u32 = std.math.cast(u32, count) orelse return Error.InvalidShape;
     const pso = try getPso(dev, cache, "qs_mlx_bf16_copy");
     const params: QsMlxCopyParams = .{ .count = count };
@@ -559,16 +1006,18 @@ fn getBlockDims2d(dim0: u32, dim1: u32, max_threads: u32) [3]u32 {
 }
 
 fn dispatchSplitKAccum(
+    comptime Route: type,
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
     inter_view: Tensor,
     y: Tensor,
-    M: u32,
-    N: u32,
-    split_k: u32,
+    v: op_contract.Validated(Route, MlxQmmDims),
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const split_k = v.dims.split_k;
+    const ticket = v.ticket();
     const accum_pso = try getPso(dev, cache, "qs_mlx_qmm_splitk_accum_bf16_f32");
     const accum_params: QsMlxQmmSplitKAccumParams = .{
         .k_partitions = @intCast(split_k),
@@ -585,6 +1034,7 @@ fn dispatchSplitKAccum(
 }
 
 fn dispatchQmvFast(
+    comptime Route: type,
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -593,12 +1043,14 @@ fn dispatchQmvFast(
     scales: Tensor,
     biases: Tensor,
     y: Tensor,
-    M: u32,
-    N: u32,
-    K: u32,
     comptime bits: u32,
+    v: op_contract.Validated(Route, MlxQmmDims),
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+    const ticket = v.ticket();
     const fn_name: [:0]const u8 = if (bits == 4)
         "qs_q4_g64_mlx_qmv_fast_bf16"
     else
@@ -616,6 +1068,7 @@ fn dispatchQmvFast(
 }
 
 fn dispatchQmvGeneral(
+    comptime Route: type,
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -624,12 +1077,14 @@ fn dispatchQmvGeneral(
     scales: Tensor,
     biases: Tensor,
     y: Tensor,
-    M: u32,
-    N: u32,
-    K: u32,
     comptime bits: u32,
+    v: op_contract.Validated(Route, MlxQmmDims),
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+    const ticket = v.ticket();
     const fn_name: [:0]const u8 = if (bits == 4)
         "qs_q4_g64_mlx_qmv_general_bf16"
     else
@@ -647,6 +1102,7 @@ fn dispatchQmvGeneral(
 }
 
 fn dispatchQmvQuad(
+    comptime Route: type,
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -655,12 +1111,14 @@ fn dispatchQmvQuad(
     scales: Tensor,
     biases: Tensor,
     y: Tensor,
-    M: u32,
-    N: u32,
-    K: u32,
     comptime bits: u32,
+    v: op_contract.Validated(Route, MlxQmmDims),
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+    const ticket = v.ticket();
     const fn_name: [:0]const u8 = if (bits == 4)
         (if (K == 64) "qs_q4_g64_mlx_qmv_quad_d64_bf16" else "qs_q4_g64_mlx_qmv_quad_d128_bf16")
     else
@@ -686,11 +1144,13 @@ fn dispatchQ4QmvNax(
     scales: Tensor,
     biases: Tensor,
     y: Tensor,
-    M: u32,
-    N: u32,
-    K: u32,
+    v: op_contract.Validated(Q4G64MlxRoute, MlxQmmDims),
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+    const ticket = v.ticket();
     const fn_name: [:0]const u8 = if (M <= 8) "qs_q4_g64_mlx_qmv_nax_m8_bf16" else "qs_q4_g64_mlx_qmv_nax_bf16";
     const pso = try getNaxOpsPso(dev, cache, fn_name);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K };
@@ -705,6 +1165,7 @@ fn dispatchQ4QmvNax(
 }
 
 fn dispatchQmvWide(
+    comptime Route: type,
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -713,13 +1174,15 @@ fn dispatchQmvWide(
     scales: Tensor,
     biases: Tensor,
     y: Tensor,
-    M: u32,
-    N: u32,
-    K: u32,
     comptime bits: u32,
+    v: op_contract.Validated(Route, MlxQmmDims),
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
-    const aligned16 = (x.byte_offset & 15) == 0;
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+    const ticket = v.ticket();
+    const aligned16 = op_contract.isByteOffsetAligned(x.facts(), 16);
     const n_tiles = ceilDiv(M, 8);
     const vecs_per_tg: u32 = if (aligned16) ceilDiv(M, n_tiles) else 8;
     const fn_name: [:0]const u8 = if (bits == 4) blk: {
@@ -757,7 +1220,24 @@ fn dispatchQmvWide(
     try enc.launchThreadgroups(ticket, .{ ceilDiv(M, vecs_per_tg), ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
 }
 
+fn prepareEffX(
+    comptime Route: type,
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    scratch_opt: ?Tensor,
+    v: op_contract.Validated(Route, MlxQmmDims),
+) Error!Tensor {
+    if (!v.dims.copy_x) return x;
+    const scratch = scratch_opt orelse return Error.InvalidShape;
+    const x_copy_view = try scratch.subviewBytes(0, v.dims.x_bytes);
+    try dispatchCopyXAligned(Route, dev, cache, enc, x, x_copy_view, v);
+    return x_copy_view;
+}
+
 fn dispatchQmmNaxStaged(
+    comptime Route: type,
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -766,12 +1246,16 @@ fn dispatchQmmNaxStaged(
     scales: Tensor,
     biases: Tensor,
     y: Tensor,
-    M: u32,
-    N: u32,
-    K: u32,
+    scratch_opt: ?Tensor,
     comptime bits: u32,
+    v: op_contract.Validated(Route, MlxQmmDims),
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+    const eff_x = try prepareEffX(Route, dev, cache, enc, x, scratch_opt, v);
+    const ticket = v.ticket();
     const fn_name: [:0]const u8 = if (bits == 4)
         "qs_q4_g64_mlx_qmm_t_nax_staged_bf16"
     else
@@ -790,13 +1274,14 @@ fn dispatchQmmNaxStaged(
     try enc.setTensorReadOnly(w_q, 0);
     try enc.setTensorReadOnly(scales, 1);
     try enc.setTensorReadOnly(biases, 2);
-    try enc.setTensorReadOnly(x, 3);
+    try enc.setTensorReadOnly(eff_x, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMlxQmmParams, &params, 5);
     try enc.launchThreadgroups(ticket, .{ tiles_n, tiles_m, 1 }, .{ 128, 1, 1 });
 }
 
 fn dispatchQmmNaxSplitK(
+    comptime Route: type,
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -805,19 +1290,22 @@ fn dispatchQmmNaxSplitK(
     scales: Tensor,
     biases: Tensor,
     y: Tensor,
-    scratch: Tensor,
-    inter_off: usize,
-    M: u32,
-    N: u32,
-    K: u32,
-    split_k: u32,
+    scratch_opt: ?Tensor,
     comptime bits: u32,
+    v: op_contract.Validated(Route, MlxQmmDims),
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    const split_k = v.dims.split_k;
+    if (M == 0 or N == 0) return;
+    const scratch = scratch_opt orelse return Error.InvalidShape;
+    const eff_x = try prepareEffX(Route, dev, cache, enc, x, scratch_opt, v);
+    const ticket = v.ticket();
     const mn = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
     const inter_elems = std.math.mul(usize, @as(usize, split_k), mn) catch return Error.InvalidShape;
     const inter_bytes = std.math.mul(usize, inter_elems, @sizeOf(f32)) catch return Error.InvalidShape;
-    const inter_view = try sliceScratchView(scratch, inter_off, inter_bytes);
+    const inter_view = try scratch.subviewBytes(v.dims.inter_off, inter_bytes);
 
     const fn_name: [:0]const u8 = if (bits == 4)
         "qs_q4_g64_mlx_qmm_t_nax_staged_splitk_bf16"
@@ -839,7 +1327,7 @@ fn dispatchQmmNaxSplitK(
     try enc.setTensorReadOnly(w_q, 0);
     try enc.setTensorReadOnly(scales, 1);
     try enc.setTensorReadOnly(biases, 2);
-    try enc.setTensorReadOnly(x, 3);
+    try enc.setTensorReadOnly(eff_x, 3);
     try enc.setTensor(inter_view, 4);
     try enc.setValue(QsMlxQmmParams, &params, 5);
     try enc.launchThreadgroups(ticket, .{ tiles_n, tiles_m, split_k }, .{ 128, 1, 1 });
@@ -847,10 +1335,11 @@ fn dispatchQmmNaxSplitK(
     // During ReplayGraph capture (`enc.recorder != null`), `replay.zig` tracks RAW dependency
     // on `inter_view` (written here, read-only in `dispatchSplitKAccum`) without a global fence.
     if (enc.recorder == null) enc.memoryBarrierBuffers();
-    try dispatchSplitKAccum(dev, cache, enc, inter_view, y, M, N, split_k);
+    try dispatchSplitKAccum(Route, dev, cache, enc, inter_view, y, v);
 }
 
 fn dispatchQmmNaxTgp(
+    comptime Route: type,
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -859,12 +1348,14 @@ fn dispatchQmmNaxTgp(
     scales: Tensor,
     biases: Tensor,
     y: Tensor,
-    M: u32,
-    N: u32,
-    K: u32,
     comptime bits: u32,
+    v: op_contract.Validated(Route, MlxQmmDims),
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+    const ticket = v.ticket();
     const bm: u32 = if (M <= 32) 32 else 64;
     const aligned_n = (N % 64) == 0;
     const fn_name: [:0]const u8 = if (bits == 4) (if (bm == 32)
@@ -904,14 +1395,17 @@ fn dispatchQ4IntNax(
     scales: Tensor,
     biases: Tensor,
     y: Tensor,
-    scratch: Tensor,
-    M: u32,
-    N: u32,
-    K: u32,
-    split_k: u32,
+    scratch_opt: ?Tensor,
     mode: QmmDispatchMode,
+    v: op_contract.Validated(Q4G64MlxRoute, MlxQmmDims),
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    const split_k = v.dims.split_k;
+    if (M == 0 or N == 0) return;
+    const scratch = scratch_opt orelse return Error.InvalidShape;
+    const ticket = v.ticket();
     const rows: usize = std.math.mul(usize, @as(usize, ceilDiv(M, 64)), 64) catch return Error.InvalidShape;
     const xq_raw = std.math.mul(usize, rows, @as(usize, K)) catch return Error.InvalidShape;
     const xq_bytes = types.alignUp(xq_raw, 256);
@@ -926,8 +1420,8 @@ fn dispatchQ4IntNax(
 
     const off_xs = xq_bytes;
     const off_inter = std.math.add(usize, xq_bytes, xs_bytes) catch return Error.InvalidShape;
-    const xq_view = try sliceScratchView(scratch, 0, xq_raw);
-    const xs_view = try sliceScratchView(scratch, off_xs, xs_raw);
+    const xq_view = try scratch.subviewBytes(0, xq_raw);
+    const xs_view = try scratch.subviewBytes(off_xs, xs_raw);
 
     // Stage 1: quantize BF16 activations to int8 + per-group float scales & BF16 hi/lo sums.
     const q_pso = try getPso(dev, cache, "qs_q4_g64_mlx_quantize_rows_bf16");
@@ -945,10 +1439,6 @@ fn dispatchQ4IntNax(
     // Stage 2: INT8 NAX QMM (`split_k == 1` writes BF16 `y` directly; `split_k > 1` writes f32 partials + accum).
     const tiles_n: u32 = N / 64;
     if (split_k == 1) {
-        // Use BM=128, WM=8 (256 threads/TG, identical 10.5 KB SMEM, 2x fewer Q4 weight/scale/bias reads)
-        // on wide N >= 8192 matrices (tiles_n >= 128, e.g. DFlash2 gate_up N=12288) where BM=128 fills
-        // 4.8-9.6 full waves on 80-core Ultra; keep BM=64 on narrow N=2048/2560 where 128-thread TGs
-        // maintain 2x wave count and avoid tail-wave stalls (strictly 0-ULP bit-identical).
         const tiles_m128: u32 = ceilDiv(M, 128);
         const use_bm128 = switch (mode) {
             .bf16 => unreachable,
@@ -979,7 +1469,7 @@ fn dispatchQ4IntNax(
 
     const tiles_m: u32 = ceilDiv(M, 64);
 
-    const inter_view = try sliceScratchView(scratch, off_inter, inter_raw);
+    const inter_view = try scratch.subviewBytes(off_inter, inter_raw);
     const pso = try getPso(dev, cache, "qs_q4_g64_mlx_qmm_t_int_nax_splitk_bf16");
     const params: QsMlxQmmParams = .{
         .K = @intCast(K),
@@ -1001,133 +1491,7 @@ fn dispatchQ4IntNax(
     try enc.launchThreadgroups(ticket, .{ tiles_n, tiles_m, split_k }, .{ 128, 1, 1 });
 
     if (enc.recorder == null) enc.memoryBarrierBuffers();
-    try dispatchSplitKAccum(dev, cache, enc, inter_view, y, M, N, split_k);
-}
-
-fn validateQmmInputs(
-    x: Tensor,
-    w_q: Tensor,
-    scales: Tensor,
-    biases: Tensor,
-    y: Tensor,
-    M: u32,
-    N: u32,
-    K: u32,
-    comptime bits: u32,
-) Error!void {
-    if (x.dtype != .bfloat16 or y.dtype != .bfloat16 or w_q.dtype != .uint32 or
-        scales.dtype != .bfloat16 or biases.dtype != .bfloat16) return Error.InvalidDType;
-    if (!x.isRowContiguous() or !w_q.isRowContiguous() or !scales.isRowContiguous() or
-        !biases.isRowContiguous() or !y.isRowContiguous()) return Error.InvalidShape;
-    if (K == 0 or (K % 64) != 0) return Error.InvalidShape;
-    if (M > std.math.maxInt(i32) or N > std.math.maxInt(i32) or K > std.math.maxInt(i32)) {
-        return Error.InvalidShape;
-    }
-    const pack_factor: usize = 32 / bits;
-    const exp_x = std.math.mul(usize, @as(usize, M), @as(usize, K)) catch return Error.InvalidShape;
-    const exp_w = std.math.mul(usize, @as(usize, N), @as(usize, K) / pack_factor) catch return Error.InvalidShape;
-    const exp_sb = std.math.mul(usize, @as(usize, N), @as(usize, K) / 64) catch return Error.InvalidShape;
-    const exp_y = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
-    if (x.elemCount() < exp_x or w_q.elemCount() < exp_w or
-        scales.elemCount() < exp_sb or biases.elemCount() < exp_sb or y.elemCount() < exp_y)
-    {
-        return Error.InvalidShape;
-    }
-}
-
-fn dispatchMlxQmmCommon(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    x: Tensor,
-    w_q: Tensor,
-    scales: Tensor,
-    biases: Tensor,
-    y: Tensor,
-    M: u32,
-    N: u32,
-    K: u32,
-    scratch_opt: ?Tensor,
-    mode: QmmDispatchMode,
-    comptime bits: u32,
-) Error!void {
-    try validateQmmInputs(x, w_q, scales, biases, y, M, N, K, bits);
-    if (M == 0 or N == 0) return;
-
-    const dev_class = detectDeviceClass(dev);
-    const cores = gpuCoreCount(dev);
-    const details = selectDispatchPlanDetailsWithMode(
-        dev_class,
-        dev.info.supportsNax(),
-        cores,
-        x.byte_offset,
-        w_q.byte_offset,
-        scales.byte_offset,
-        M,
-        N,
-        K,
-        bits,
-        mode,
-    );
-
-    const needed = scratchBytesNeededForWithMode(
-        dev_class,
-        dev.info.supportsNax(),
-        cores,
-        M,
-        N,
-        K,
-        bits,
-        x.byte_offset,
-        w_q.byte_offset,
-        scales.byte_offset,
-        mode,
-    );
-    if (needed > 0) {
-        const scratch = scratch_opt orelse return Error.InvalidShape;
-        if (scratch.mtl_buf == null or !scratch.isRowContiguous() or
-            (scratch.byte_offset & 15) != 0 or scratch.nbytes() < needed)
-        {
-            return Error.InvalidShape;
-        }
-    }
-
-    var eff_x = x;
-    var inter_off: usize = 0;
-    if (details.copy_x) {
-        const scratch = scratch_opt orelse return Error.InvalidShape;
-        const x_bytes = std.math.mul(usize, std.math.mul(usize, @as(usize, M), @as(usize, K)) catch return Error.InvalidShape, 2) catch return Error.InvalidShape;
-        const x_copy_view = try sliceScratchView(scratch, 0, x_bytes);
-        try dispatchCopyXAligned(dev, cache, enc, x, x_copy_view, M, K);
-        eff_x = x_copy_view;
-        inter_off = types.alignUp(x_bytes, 256);
-    }
-
-    switch (details.plan) {
-        .qmv_quad => return dispatchQmvQuad(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, bits),
-        .qmv_general => return dispatchQmvGeneral(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, bits),
-        .qmv_fast => return dispatchQmvFast(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, bits),
-        .qmv_wide => return dispatchQmvWide(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, bits),
-        .qmv_nax => {
-            if (bits == 4) {
-                return dispatchQ4QmvNax(dev, cache, enc, x, w_q, scales, biases, y, M, N, K);
-            }
-            return dispatchQmvWide(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, bits);
-        },
-        .qmm_int_nax => {
-            if (bits == 4) {
-                const scratch = scratch_opt orelse return Error.InvalidShape;
-                return dispatchQ4IntNax(dev, cache, enc, x, w_q, scales, biases, y, scratch, M, N, K, details.split_k, mode);
-            }
-            return dispatchQmmNaxStaged(dev, cache, enc, eff_x, w_q, scales, biases, y, M, N, K, bits);
-        },
-        .qmm_splitk_nax => {
-            const scratch = scratch_opt orelse return Error.InvalidShape;
-            return dispatchQmmNaxSplitK(dev, cache, enc, eff_x, w_q, scales, biases, y, scratch, inter_off, M, N, K, details.split_k, bits);
-        },
-        .qmm_nax_staged => return dispatchQmmNaxStaged(dev, cache, enc, eff_x, w_q, scales, biases, y, M, N, K, bits),
-        .qmm_nax_tgp => return dispatchQmmNaxTgp(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, bits),
-    }
+    try dispatchSplitKAccum(Q4G64MlxRoute, dev, cache, enc, inter_view, y, v);
 }
 
 /// Exact `MathOrder.mlx` Q4-G64 dispatcher for ALL `M >= 1` (`qmv_quad`, `qmv_general`,
@@ -1148,7 +1512,34 @@ pub fn q4G64Mlx(
     scratch_opt: ?Tensor,
     mode: QmmDispatchMode,
 ) Error!void {
-    return dispatchMlxQmmCommon(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, mode, 4);
+    const r = try q4G64MlxRoute(dev, x, w_q, scales, M, N, K, mode);
+    const facts: op_contract.Facts(MlxQmmArg) = .init(.{
+        .x = x.facts(),
+        .w_q = w_q.facts(),
+        .scales = scales.facts(),
+        .biases = biases.facts(),
+        .y = y.facts(),
+        .scratch = if (scratch_opt) |sc| sc.facts() else null,
+    });
+    const scalars: MlxQmmScalars = .{
+        .M = M,
+        .N = N,
+        .K = K,
+        .mode = mode,
+        .dev_info = dev.info,
+    };
+    const v = try op_contract.validate(&q4_g64_mlx_contract, r, &facts, scalars);
+    switch (v.route) {
+        .qmv_quad => try dispatchQmvQuad(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v),
+        .qmv_general => try dispatchQmvGeneral(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v),
+        .qmv_fast => try dispatchQmvFast(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v),
+        .qmv_wide => try dispatchQmvWide(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v),
+        .qmv_nax => try dispatchQ4QmvNax(dev, cache, enc, x, w_q, scales, biases, y, v),
+        .qmm_int_nax => try dispatchQ4IntNax(dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, mode, v),
+        .qmm_splitk_nax => try dispatchQmmNaxSplitK(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, 4, v),
+        .qmm_nax_staged => try dispatchQmmNaxStaged(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, 4, v),
+        .qmm_nax_tgp => try dispatchQmmNaxTgp(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v),
+    }
 }
 
 /// Exact `MathOrder.mlx` Q2-G64 dispatcher for ALL `M >= 1` (`qmv_quad`, `qmv_general`,
@@ -1168,7 +1559,32 @@ pub fn q2G64Mlx(
     K: u32,
     scratch_opt: ?Tensor,
 ) Error!void {
-    return dispatchMlxQmmCommon(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, .bf16, 2);
+    const r = try q2G64MlxRoute(dev, x, w_q, scales, M, N, K);
+    const facts: op_contract.Facts(MlxQmmArg) = .init(.{
+        .x = x.facts(),
+        .w_q = w_q.facts(),
+        .scales = scales.facts(),
+        .biases = biases.facts(),
+        .y = y.facts(),
+        .scratch = if (scratch_opt) |sc| sc.facts() else null,
+    });
+    const scalars: MlxQmmScalars = .{
+        .M = M,
+        .N = N,
+        .K = K,
+        .mode = .bf16,
+        .dev_info = dev.info,
+    };
+    const v = try op_contract.validate(&q2_g64_mlx_contract, r, &facts, scalars);
+    switch (v.route) {
+        .qmv_quad => try dispatchQmvQuad(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v),
+        .qmv_general => try dispatchQmvGeneral(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v),
+        .qmv_fast => try dispatchQmvFast(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v),
+        .qmv_wide => try dispatchQmvWide(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v),
+        .qmm_splitk_nax => try dispatchQmmNaxSplitK(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, 2, v),
+        .qmm_nax_staged => try dispatchQmmNaxStaged(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, 2, v),
+        .qmm_nax_tgp => try dispatchQmmNaxTgp(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v),
+    }
 }
 
 test "selectDispatchPlan matches MLX quantized.cpp on 80-core M5 Ultra" {

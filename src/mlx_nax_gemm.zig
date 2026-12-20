@@ -346,11 +346,15 @@ pub fn selectFusedTile(dev_class: DeviceClass, M: u32, N: u32, K: u32) FusedTile
 }
 
 /// Classify Apple Silicon SKU matching MLX `d.get_architecture().back()` (`'d'` vs `'s'/'c'` vs `'g'`).
-pub fn detectDeviceClass(dev: Device) DeviceClass {
-    const nm = dev.info.name();
+pub fn detectDeviceClassFromInfo(info: device.DeviceInfo) DeviceClass {
+    const nm = info.name();
     if (std.mem.indexOf(u8, nm, "Ultra") != null) return .ultra;
     if (std.mem.indexOf(u8, nm, "Max") != null or std.mem.indexOf(u8, nm, "Pro") != null) return .max_or_pro;
     return .base;
+}
+
+pub fn detectDeviceClass(dev: Device) DeviceClass {
+    return detectDeviceClassFromInfo(dev.info);
 }
 
 /// Exact MLX `matmul.cpp:995-1113` NAX GEMM dispatch selector for `M > 1`, `batch_size_out == 1`,
@@ -436,6 +440,413 @@ fn getBlockDims2d(dim0: u32, dim1: u32, max_threads: u32) [3]u32 {
     return .{ bx, by, 1 };
 }
 
+pub const THIN_KERNEL_NAMES = [_][:0]const u8{
+    "qs_mlx_gemm_thin_nax_nn_sn1_bf16",
+    "qs_mlx_gemm_thin_nax_nt_sn1_bf16",
+    "qs_mlx_gemm_thin_nax_nn_sn2_bf16",
+    "qs_mlx_gemm_thin_nax_nt_sn2_bf16",
+    "qs_mlx_gemm_thin_nax_nn_sn1_ank_bf16",
+    "qs_mlx_gemm_thin_nax_nt_sn1_ank_bf16",
+    "qs_mlx_gemm_thin_nax_nn_sn2_ank_bf16",
+    "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16",
+};
+
+pub const SPLITK_KERNEL_NAMES: [33][:0]const u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var names: [33][:0]const u8 = undefined;
+    var idx: usize = 0;
+    for (std.enums.values(SplitkTileCfg)) |cfg| {
+        for ([_]bool{ false, true }) |tb| {
+            for ([_]bool{ false, true }) |am| {
+                for ([_]bool{ false, true }) |an| {
+                    names[idx] = comptimeSplitkSpec(cfg, tb, am, an).fn_name_z;
+                    idx += 1;
+                }
+            }
+        }
+    }
+    names[idx] = "qs_mlx_gemm_splitk_accum_bf16_f32";
+    break :blk names;
+};
+
+pub const FUSED_KERNEL_NAMES: [40][:0]const u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var names: [40][:0]const u8 = undefined;
+    var idx: usize = 0;
+    for (std.enums.values(FusedTileCfg)) |cfg| {
+        for ([_]bool{ false, true }) |tb| {
+            for ([_]bool{ false, true }) |am| {
+                for ([_]bool{ false, true }) |an| {
+                    names[idx] = comptimeFusedSpec(cfg, tb, am, an).fn_name_z;
+                    idx += 1;
+                }
+            }
+        }
+    }
+    break :blk names;
+};
+
+pub const THIN_AND_FUSED_KERNEL_NAMES: [THIN_KERNEL_NAMES.len + FUSED_KERNEL_NAMES.len][:0]const u8 =
+    THIN_KERNEL_NAMES ++ FUSED_KERNEL_NAMES;
+
+pub const Bf16GemmMlxNaxArg = enum(u8) {
+    x = 0,
+    w = 1,
+    y = 2,
+    scratch = 3,
+};
+
+pub const Bf16GemmMlxNaxRoute = enum(u8) {
+    thin = 0,
+    splitk = 1,
+    fused = 2,
+};
+
+pub const Bf16GemmMlxNaxScalars = struct {
+    transpose_b: bool,
+    dev_info: device.DeviceInfo,
+    route: Bf16GemmMlxNaxRoute,
+};
+
+pub const Bf16GemmMlxNaxDims = struct {
+    M: u32,
+    N: u32,
+    K: u32,
+    ldb: u32,
+    part_size: u32,
+    partitions: u32,
+    expected_y: u32,
+};
+
+fn bf16GemmMlxNaxDims(
+    facts: *const op_contract.Facts(Bf16GemmMlxNaxArg),
+    s: Bf16GemmMlxNaxScalars,
+) op_contract.Error!op_contract.Need(Bf16GemmMlxNaxArg, Bf16GemmMlxNaxDims) {
+    const xf = facts.get(.x) orelse return error.InvalidShape;
+    const wf = facts.get(.w) orelse return error.InvalidShape;
+
+    const w0 = try op_contract.checkedDimU32(wf.shape[0]);
+    const w1 = try op_contract.checkedDimU32(wf.shape[1]);
+    const N: u32 = if (s.transpose_b) w0 else w1;
+    const K: u32 = if (s.transpose_b) w1 else w0;
+    if (K == 0) return error.InvalidShape;
+    if (xf.shape[xf.ndim - 1] != @as(i32, @intCast(K))) return error.InvalidShape;
+
+    const total_x = try op_contract.checkedElemCount(xf);
+    const total_w = try op_contract.checkedElemCount(wf);
+    const m_u64 = total_x / @as(u64, K);
+    if (m_u64 > std.math.maxInt(i32) or N > std.math.maxInt(i32) or K > std.math.maxInt(i32)) {
+        return error.InvalidShape;
+    }
+    const M: u32 = @intCast(m_u64);
+    const expected_y_u64 = try op_contract.checkedMulU64(M, N);
+    const ldb: u32 = if (s.transpose_b) K else N;
+
+    var part_size: u32 = 0;
+    var partitions: u32 = 0;
+    var expected_y_u32: u32 = 0;
+    var needed_scratch: u64 = 0;
+
+    if (s.route == .splitk and M > 0 and N > 0) {
+        if (facts.get(.scratch) == null) return error.InvalidShape;
+        if (expected_y_u64 > std.math.maxInt(i32)) return error.InvalidShape;
+        expected_y_u32 = @intCast(expected_y_u64);
+        const dev_class = detectDeviceClassFromInfo(s.dev_info);
+        part_size = splitKPartitionSize(dev_class, M, N, K);
+        partitions = ceilDiv(K, part_size);
+        needed_scratch = try op_contract.checkedMulU64(partitions, expected_y_u64);
+    }
+
+    return .{
+        .dims = .{
+            .M = M,
+            .N = N,
+            .K = K,
+            .ldb = ldb,
+            .part_size = part_size,
+            .partitions = partitions,
+            .expected_y = expected_y_u32,
+        },
+        .elems = .init(.{
+            .x = total_x,
+            .w = total_w,
+            .y = expected_y_u64,
+            .scratch = needed_scratch,
+        }),
+    };
+}
+
+pub const bf16_gemm_mlx_nax_contract: op_contract.OpContract(
+    Bf16GemmMlxNaxArg,
+    Bf16GemmMlxNaxRoute,
+    Bf16GemmMlxNaxScalars,
+    Bf16GemmMlxNaxDims,
+) = .{
+    .args = .init(.{
+        .x = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.range(2, op_contract.MAX_DIMS),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{
+                .thin = .row_contiguous,
+                .splitk = .row_contiguous,
+                .fused = .row_contiguous,
+            }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .w = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(2),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(Bf16GemmMlxNaxArg.x),
+            .layout = .init(.{
+                .thin = .row_contiguous,
+                .splitk = .row_contiguous,
+                .fused = .row_contiguous,
+            }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .y = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(Bf16GemmMlxNaxArg.x),
+            .layout = .init(.{
+                .thin = .row_contiguous,
+                .splitk = .row_contiguous,
+                .fused = .row_contiguous,
+            }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .scratch = .{
+            .role = .buffer_rw,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.float32),
+            .dtype_as = null,
+            .layout = .init(.{
+                .thin = .row_contiguous,
+                .splitk = .row_contiguous,
+                .fused = .row_contiguous,
+            }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .thin = &THIN_KERNEL_NAMES,
+        .splitk = &SPLITK_KERNEL_NAMES,
+        .fused = &FUSED_KERNEL_NAMES,
+    }),
+    .dims = bf16GemmMlxNaxDims,
+};
+
+fn bf16GemmMlxNaxRoute(dev: Device, x: Tensor, w: Tensor, transpose_b: bool) Error!Bf16GemmMlxNaxRoute {
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return Error.UnsupportedOperation;
+    if (x.ndim < 2 or w.ndim != 2) return .fused;
+    const wf = w.facts();
+    const w0 = op_contract.checkedDimU32(wf.shape[0]) catch return .fused;
+    const w1 = op_contract.checkedDimU32(wf.shape[1]) catch return .fused;
+    const N: u32 = if (transpose_b) w0 else w1;
+    const K: u32 = if (transpose_b) w1 else w0;
+    if (K == 0 or N == 0) return .fused;
+    const total_x = op_contract.checkedElemCount(x.facts()) catch return .fused;
+    const m_u64 = total_x / @as(u64, K);
+    if (m_u64 == 0 or m_u64 > std.math.maxInt(i32)) return .fused;
+    return switch (selectKind(@intCast(m_u64), N, K, transpose_b)) {
+        .thin => .thin,
+        .splitk => .splitk,
+        .fused => .fused,
+    };
+}
+
+fn dispatchBf16GemmMlxNaxThin(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w: Tensor,
+    y: Tensor,
+    transpose_b: bool,
+    v: op_contract.Validated(Bf16GemmMlxNaxRoute, Bf16GemmMlxNaxDims),
+) Error!void {
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+
+    const sn: u32 = if (M < 2048) 1 else 2;
+    const ks: u32 = 4 / sn;
+    const aligned_nk = (M >= 32) and ((N % (32 * sn)) == 0) and ((K % (64 * ks)) == 0);
+    const fn_name: [:0]const u8 = if (aligned_nk)
+        (if (sn == 1)
+            (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn1_ank_bf16" else "qs_mlx_gemm_thin_nax_nn_sn1_ank_bf16")
+        else
+            (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16" else "qs_mlx_gemm_thin_nax_nn_sn2_ank_bf16"))
+    else if (sn == 1)
+        (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn1_bf16" else "qs_mlx_gemm_thin_nax_nn_sn1_bf16")
+    else
+        (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn2_bf16" else "qs_mlx_gemm_thin_nax_nn_sn2_bf16");
+
+    const pso = try getPsoFrom(dev, cache, THIN_SOURCE, fn_name);
+    const tm = ceilDiv(M, 32);
+    const tn = ceilDiv(N, 32 * sn);
+    const k_iters = ceilDiv(ceilDiv(K, 64), ks);
+    const grid_x = std.math.mul(u32, tm, tn) catch return Error.InvalidShape;
+
+    const params: QsMlxGemmParams = .{
+        .M = @intCast(M),
+        .N = @intCast(N),
+        .K = @intCast(K),
+        .lda = @intCast(K),
+        .ldb = @intCast(v.dims.ldb),
+        .ldd = @intCast(N),
+        .tiles_n = @intCast(tn),
+        .tiles_m = @intCast(tm),
+        .swizzle_log = 0,
+        .gemm_k_iterations_aligned = @intCast(k_iters),
+    };
+
+    const t = v.ticket();
+    try enc.bindPipeline(t, pso);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(w, 1);
+    try enc.setTensor(y, 2);
+    try enc.setValue(QsMlxGemmParams, &params, 3);
+    try enc.launchThreadgroups(t, .{ grid_x, 1, 1 }, .{ 32 * sn * ks, 1, 1 });
+}
+
+fn dispatchBf16GemmMlxNaxSplitK(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w: Tensor,
+    y: Tensor,
+    scratch: Tensor,
+    transpose_b: bool,
+    v: op_contract.Validated(Bf16GemmMlxNaxRoute, Bf16GemmMlxNaxDims),
+) Error!void {
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+
+    const dev_class = detectDeviceClass(dev);
+    const part_size = v.dims.part_size;
+    const partitions = v.dims.partitions;
+    const expected_y = v.dims.expected_y;
+
+    const tile_info = selectSplitkTile(dev_class, M, N, K);
+    const bm = tile_info.bm;
+    const bn = tile_info.bn;
+    const bk = tile_info.bk;
+    const wm = tile_info.wm;
+    const wn = tile_info.wn;
+
+    const tn = ceilDiv(N, bn);
+    const tm = ceilDiv(M, bm);
+    const swizzle_log: u32 = if (dev_class == .ultra)
+        (if (M > N) 0 else 1)
+    else
+        (if (tm <= 3) 0 else 1);
+
+    const tile: u32 = @as(u32, 1) << @intCast(swizzle_log);
+    const tm_swizzled = ceilDiv(tm, tile);
+    const tn_swizzled = std.math.mul(u32, tn, tile) catch return Error.InvalidShape;
+    const tiles_per_part = std.math.mul(u32, tn_swizzled, tm_swizzled) catch return Error.InvalidShape;
+    const grid_x = std.math.mul(u32, tiles_per_part, partitions) catch return Error.InvalidShape;
+
+    const split_params: QsMlxSplitKParams = .{
+        .M = @intCast(M),
+        .N = @intCast(N),
+        .K = @intCast(K),
+        .lda = @intCast(K),
+        .ldb = @intCast(v.dims.ldb),
+        .ldc = @intCast(N),
+        .tiles_n = @intCast(tn),
+        .tiles_m = @intCast(tm),
+        .split_k_partitions = @intCast(partitions),
+        .split_k_partition_stride = @intCast(expected_y),
+        .split_k_partition_size = @intCast(part_size),
+        .swizzle_log = @intCast(swizzle_log),
+        .gemm_k_iterations_aligned = @intCast(part_size / bk),
+    };
+
+    const split_spec = selectSplitkSpec(tile_info.cfg, transpose_b, (M % bm) == 0, (N % bn) == 0);
+    const split_pso = try getPsoFrom(dev, cache, split_spec.source, split_spec.fn_name_z);
+    const t = v.ticket();
+
+    try enc.bindPipeline(t, split_pso);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(w, 1);
+    try enc.setTensor(scratch, 2);
+    try enc.setValue(QsMlxSplitKParams, &split_params, 3);
+    try enc.launchThreadgroups(t, .{ grid_x, 1, 1 }, .{ 32, wn, wm });
+
+    // Enforce RAW visibility of `scratch` on live concurrent encoders; during ReplayGraph
+    // capture (`enc.recorder != null`), `replay.zig` tracks the buffer-level RAW edge
+    // (pass 1 writes `scratch`, pass 2 reads `scratch`) without injecting a global fence.
+    if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+    const accum_pso = try getPsoFrom(dev, cache, SPLITK_ACCUM_SOURCE, "qs_mlx_gemm_splitk_accum_bf16_f32");
+    const accum_params: QsMlxSplitKAccumParams = .{
+        .k_partitions = @intCast(partitions),
+        .partition_stride = @intCast(expected_y),
+        .ldd = @intCast(N),
+        .M = @intCast(M),
+    };
+    const tg = getBlockDims2d(N, M, accum_pso.max_tg_threads);
+
+    try enc.bindPipeline(t, accum_pso);
+    try enc.setTensorReadOnly(scratch, 0);
+    try enc.setTensor(y, 1);
+    try enc.setValue(QsMlxSplitKAccumParams, &accum_params, 2);
+    try enc.launchThreads(t, .{ N, M, 1 }, tg);
+}
+
+fn dispatchBf16GemmMlxNaxFused(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w: Tensor,
+    y: Tensor,
+    transpose_b: bool,
+    v: op_contract.Validated(Bf16GemmMlxNaxRoute, Bf16GemmMlxNaxDims),
+) Error!void {
+    if (v.dims.M == 0 or v.dims.N == 0) return;
+    try dispatchFusedCore(
+        Bf16GemmMlxNaxRoute,
+        Bf16GemmMlxNaxDims,
+        dev,
+        cache,
+        enc,
+        x,
+        w,
+        y,
+        1,
+        v.dims.M,
+        v.dims.N,
+        v.dims.K,
+        @intCast(v.dims.K),
+        @intCast(v.dims.ldb),
+        @intCast(v.dims.N),
+        0,
+        0,
+        0,
+        transpose_b,
+        v,
+    );
+}
+
 /// Exact MLX NAX BF16 GEMM (`M > 1`, `MathOrder.mlx` 0-ULP bit-exact with Stock MLX `matmul.cpp`).
 ///
 /// - When `transpose_b == false` (NN): `x` is `[..., M, K]`, `w` is `[K, N]`, `y` is `[..., M, N]`.
@@ -452,180 +863,29 @@ pub fn bf16GemmMlxNax(
     scratch_opt: ?Tensor,
     transpose_b: bool,
 ) Error!void {
-    if (!dev.info.supportsNax()) return Error.UnsupportedOperation;
-    if (x.dtype != .bfloat16 or w.dtype != .bfloat16 or y.dtype != .bfloat16) return Error.InvalidDType;
-    if (x.ndim < 2 or w.ndim != 2) return Error.InvalidShape;
-    if (!x.isRowContiguous() or !w.isRowContiguous() or !y.isRowContiguous()) return Error.InvalidShape;
-
-    const w0 = w.shape[0];
-    const w1 = w.shape[1];
-    if (w0 < 0 or w1 < 0) return Error.InvalidShape;
-
-    const N: u32 = if (transpose_b) @intCast(w0) else @intCast(w1);
-    const K: u32 = if (transpose_b) @intCast(w1) else @intCast(w0);
-    if (K == 0) return Error.InvalidShape;
-    if (x.shape[x.ndim - 1] != @as(i32, @intCast(K))) return Error.InvalidShape;
-    if (N == 0) return;
-
-    const m_usize = x.elemCount() / @as(usize, K);
-    if (m_usize == 0) return;
-    if (m_usize > std.math.maxInt(i32) or N > std.math.maxInt(i32) or K > std.math.maxInt(i32)) {
-        return Error.InvalidShape;
-    }
-    const M: u32 = @intCast(m_usize);
-    const expected_y = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
-    if (y.elemCount() < expected_y) return Error.InvalidShape;
-
-    const ldb: u32 = if (transpose_b) K else N;
-    const t = op_contract.mintUnmigratedOpTicket();
-
-    switch (selectKind(M, N, K, transpose_b)) {
-        .thin => {
-            const sn: u32 = if (M < 2048) 1 else 2;
-            const ks: u32 = 4 / sn;
-            const aligned_nk = (M >= 32) and ((N % (32 * sn)) == 0) and ((K % (64 * ks)) == 0);
-            const fn_name: [:0]const u8 = if (aligned_nk)
-                (if (sn == 1)
-                    (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn1_ank_bf16" else "qs_mlx_gemm_thin_nax_nn_sn1_ank_bf16")
-                else
-                    (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16" else "qs_mlx_gemm_thin_nax_nn_sn2_ank_bf16"))
-            else if (sn == 1)
-                (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn1_bf16" else "qs_mlx_gemm_thin_nax_nn_sn1_bf16")
-            else
-                (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn2_bf16" else "qs_mlx_gemm_thin_nax_nn_sn2_bf16");
-
-            const pso = try getPsoFrom(dev, cache, THIN_SOURCE, fn_name);
-            const tm = ceilDiv(M, 32);
-            const tn = ceilDiv(N, 32 * sn);
-            const k_iters = ceilDiv(ceilDiv(K, 64), ks);
-            const grid_x = std.math.mul(u32, tm, tn) catch return Error.InvalidShape;
-
-            const params: QsMlxGemmParams = .{
-                .M = @intCast(M),
-                .N = @intCast(N),
-                .K = @intCast(K),
-                .lda = @intCast(K),
-                .ldb = @intCast(ldb),
-                .ldd = @intCast(N),
-                .tiles_n = @intCast(tn),
-                .tiles_m = @intCast(tm),
-                .swizzle_log = 0,
-                .gemm_k_iterations_aligned = @intCast(k_iters),
-            };
-
-            try enc.bindPipeline(t, pso);
-            try enc.setTensorReadOnly(x, 0);
-            try enc.setTensorReadOnly(w, 1);
-            try enc.setTensor(y, 2);
-            try enc.setValue(QsMlxGemmParams, &params, 3);
-            try enc.launchThreadgroups(t, .{ grid_x, 1, 1 }, .{ 32 * sn * ks, 1, 1 });
-        },
-
-        .splitk => {
-            const scratch = scratch_opt orelse return Error.InvalidShape;
-            if (scratch.dtype != .float32) return Error.InvalidDType;
-            if (!scratch.isRowContiguous()) return Error.InvalidShape;
-
-            const dev_class = detectDeviceClass(dev);
-            const part_size = splitKPartitionSize(dev_class, M, N, K);
-            const partitions = ceilDiv(K, part_size);
-
-            if (expected_y > std.math.maxInt(i32)) return Error.InvalidShape;
-            const needed = std.math.mul(usize, @as(usize, partitions), expected_y) catch return Error.InvalidShape;
-            if (scratch.elemCount() < needed) return Error.InvalidShape;
-
-            const tile_info = selectSplitkTile(dev_class, M, N, K);
-            const bm = tile_info.bm;
-            const bn = tile_info.bn;
-            const bk = tile_info.bk;
-            const wm = tile_info.wm;
-            const wn = tile_info.wn;
-
-            const tn = ceilDiv(N, bn);
-            const tm = ceilDiv(M, bm);
-            const swizzle_log: u32 = if (dev_class == .ultra)
-                (if (M > N) 0 else 1)
-            else
-                (if (tm <= 3) 0 else 1);
-
-            const tile: u32 = @as(u32, 1) << @intCast(swizzle_log);
-            const tm_swizzled = ceilDiv(tm, tile);
-            const tn_swizzled = std.math.mul(u32, tn, tile) catch return Error.InvalidShape;
-            const tiles_per_part = std.math.mul(u32, tn_swizzled, tm_swizzled) catch return Error.InvalidShape;
-            const grid_x = std.math.mul(u32, tiles_per_part, partitions) catch return Error.InvalidShape;
-
-            const split_params: QsMlxSplitKParams = .{
-                .M = @intCast(M),
-                .N = @intCast(N),
-                .K = @intCast(K),
-                .lda = @intCast(K),
-                .ldb = @intCast(ldb),
-                .ldc = @intCast(N),
-                .tiles_n = @intCast(tn),
-                .tiles_m = @intCast(tm),
-                .split_k_partitions = @intCast(partitions),
-                .split_k_partition_stride = @intCast(expected_y),
-                .split_k_partition_size = @intCast(part_size),
-                .swizzle_log = @intCast(swizzle_log),
-                .gemm_k_iterations_aligned = @intCast(part_size / bk),
-            };
-
-            const split_spec = selectSplitkSpec(tile_info.cfg, transpose_b, (M % bm) == 0, (N % bn) == 0);
-            const split_pso = try getPsoFrom(dev, cache, split_spec.source, split_spec.fn_name_z);
-
-            try enc.bindPipeline(t, split_pso);
-            try enc.setTensorReadOnly(x, 0);
-            try enc.setTensorReadOnly(w, 1);
-            try enc.setTensor(scratch, 2);
-            try enc.setValue(QsMlxSplitKParams, &split_params, 3);
-            try enc.launchThreadgroups(t, .{ grid_x, 1, 1 }, .{ 32, wn, wm });
-
-            // Enforce RAW visibility of `scratch` on live concurrent encoders; during ReplayGraph
-            // capture (`enc.recorder != null`), `replay.zig` tracks the buffer-level RAW edge
-            // (pass 1 writes `scratch`, pass 2 reads `scratch`) without injecting a global fence.
-            if (enc.recorder == null) enc.memoryBarrierBuffers();
-
-            const accum_pso = try getPsoFrom(dev, cache, SPLITK_ACCUM_SOURCE, "qs_mlx_gemm_splitk_accum_bf16_f32");
-            const accum_params: QsMlxSplitKAccumParams = .{
-                .k_partitions = @intCast(partitions),
-                .partition_stride = @intCast(expected_y),
-                .ldd = @intCast(N),
-                .M = @intCast(M),
-            };
-            const tg = getBlockDims2d(N, M, accum_pso.max_tg_threads);
-
-            try enc.bindPipeline(t, accum_pso);
-            try enc.setTensorReadOnly(scratch, 0);
-            try enc.setTensor(y, 1);
-            try enc.setValue(QsMlxSplitKAccumParams, &accum_params, 2);
-            try enc.launchThreads(t, .{ N, M, 1 }, tg);
-        },
-
-        .fused => {
-            try dispatchFusedCore(
-                dev,
-                cache,
-                enc,
-                x,
-                w,
-                y,
-                1,
-                M,
-                N,
-                K,
-                @intCast(K),
-                @intCast(ldb),
-                @intCast(N),
-                0,
-                0,
-                0,
-                transpose_b,
-            );
-        },
+    const r = try bf16GemmMlxNaxRoute(dev, x, w, transpose_b);
+    const facts: op_contract.Facts(Bf16GemmMlxNaxArg) = .init(.{
+        .x = x.facts(),
+        .w = w.facts(),
+        .y = y.facts(),
+        .scratch = if (r == .splitk) (if (scratch_opt) |sc| sc.facts() else null) else null,
+    });
+    const scalars: Bf16GemmMlxNaxScalars = .{
+        .transpose_b = transpose_b,
+        .dev_info = dev.info,
+        .route = r,
+    };
+    const v = try op_contract.validate(&bf16_gemm_mlx_nax_contract, r, &facts, scalars);
+    switch (v.route) {
+        .thin => try dispatchBf16GemmMlxNaxThin(dev, cache, enc, x, w, y, transpose_b, v),
+        .splitk => try dispatchBf16GemmMlxNaxSplitK(dev, cache, enc, x, w, y, scratch_opt.?, transpose_b, v),
+        .fused => try dispatchBf16GemmMlxNaxFused(dev, cache, enc, x, w, y, transpose_b, v),
     }
 }
 
 fn dispatchFusedCore(
+    comptime Route: type,
+    comptime Dims: type,
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -643,6 +903,7 @@ fn dispatchFusedCore(
     b_batch_stride: i64,
     d_batch_stride: i64,
     transpose_b: bool,
+    v: op_contract.Validated(Route, Dims),
 ) Error!void {
     const dev_class = detectDeviceClass(dev);
     const tile_info = selectFusedTile(dev_class, M, N, K);
@@ -684,13 +945,185 @@ fn dispatchFusedCore(
 
     const spec = selectFusedSpec(cfg, transpose_b, (M % bm) == 0, (N % bn) == 0);
     const pso = try getPsoFrom(dev, cache, spec.source, spec.fn_name_z);
-    const t = op_contract.mintUnmigratedOpTicket();
+    const t = v.ticket();
     try enc.bindPipeline(t, pso);
     try enc.setTensorReadOnly(a, 0);
     try enc.setTensorReadOnly(b, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsMlxGemmParams, &params, 3);
     try enc.launchThreadgroups(t, .{ grid_x, grid_y, batch }, .{ 32, wn, wm });
+}
+
+pub const MatmulFusedBatchedArg = enum(u8) {
+    a = 0,
+    b = 1,
+    out = 2,
+};
+
+pub const MatmulFusedBatchedRoute = enum(u8) {
+    metal_nax = 0,
+};
+
+pub const MatmulFusedBatchedScalars = struct {
+    batch: u32,
+    M: u32,
+    N: u32,
+    K: u32,
+    lda: i32,
+    ldb: i32,
+    ldd: i32,
+    a_batch_stride: i64,
+    b_batch_stride: i64,
+    d_batch_stride: i64,
+    transpose_b: bool,
+};
+
+pub const MatmulFusedBatchedDims = struct {
+    batch: u32,
+    M: u32,
+    N: u32,
+    K: u32,
+    lda: i32,
+    ldb: i32,
+    ldd: i32,
+};
+
+fn matmulFusedBatchedDims(
+    facts: *const op_contract.Facts(MatmulFusedBatchedArg),
+    s: MatmulFusedBatchedScalars,
+) op_contract.Error!op_contract.Need(MatmulFusedBatchedArg, MatmulFusedBatchedDims) {
+    const af = facts.get(.a) orelse return error.InvalidShape;
+    const bf = facts.get(.b) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+
+    if (s.K == 0 or s.lda <= 0 or s.ldb <= 0 or s.ldd <= 0) return error.InvalidShape;
+    if (s.M > std.math.maxInt(i32) or s.N > std.math.maxInt(i32) or s.K > std.math.maxInt(i32)) {
+        return error.InvalidShape;
+    }
+    if (s.batch == 0 or s.M == 0 or s.N == 0) {
+        return .{
+            .dims = .{ .batch = s.batch, .M = s.M, .N = s.N, .K = s.K, .lda = s.lda, .ldb = s.ldb, .ldd = s.ldd },
+            .elems = .init(.{ .a = 0, .b = 0, .out = 0 }),
+        };
+    }
+
+    const lda_u: u32 = @intCast(s.lda);
+    const ldb_u: u32 = @intCast(s.ldb);
+    const ldd_u: u32 = @intCast(s.ldd);
+    const b_rows: u32 = if (s.transpose_b) s.N else s.K;
+    const b_cols: u32 = if (s.transpose_b) s.K else s.N;
+
+    if (s.M > 1 and lda_u < s.K) return error.InvalidShape;
+    if (b_rows > 1 and ldb_u < b_cols) return error.InvalidShape;
+    if (s.M > 1 and ldd_u < s.N) return error.InvalidShape;
+
+    try op_contract.checkStridedAccess(af, s.batch, s.M, s.K, lda_u, s.a_batch_stride);
+    try op_contract.checkStridedAccess(bf, s.batch, b_rows, b_cols, ldb_u, s.b_batch_stride);
+    try op_contract.checkStridedAccess(of, s.batch, s.M, s.N, ldd_u, s.d_batch_stride);
+
+    return .{
+        .dims = .{
+            .batch = s.batch,
+            .M = s.M,
+            .N = s.N,
+            .K = s.K,
+            .lda = s.lda,
+            .ldb = s.ldb,
+            .ldd = s.ldd,
+        },
+        .elems = .init(.{
+            .a = try op_contract.checkedMulU64(s.M, s.K),
+            .b = try op_contract.checkedMulU64(b_rows, b_cols),
+            .out = try op_contract.checkedMulU64(s.M, s.N),
+        }),
+    };
+}
+
+pub const matmul_fused_batched_contract: op_contract.OpContract(
+    MatmulFusedBatchedArg,
+    MatmulFusedBatchedRoute,
+    MatmulFusedBatchedScalars,
+    MatmulFusedBatchedDims,
+) = .{
+    .args = .init(.{
+        .a = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_nax = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .b = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(MatmulFusedBatchedArg.a),
+            .layout = .init(.{ .metal_nax = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(MatmulFusedBatchedArg.a),
+            .layout = .init(.{ .metal_nax = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal_nax = &FUSED_KERNEL_NAMES,
+    }),
+    .dims = matmulFusedBatchedDims,
+};
+
+fn matmulFusedBatchedRoute(dev: Device) Error!MatmulFusedBatchedRoute {
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return Error.UnsupportedOperation;
+    return .metal_nax;
+}
+
+fn dispatchMatmulFusedBatched(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    a_batch_stride: i64,
+    b_batch_stride: i64,
+    d_batch_stride: i64,
+    transpose_b: bool,
+    v: op_contract.Validated(MatmulFusedBatchedRoute, MatmulFusedBatchedDims),
+) Error!void {
+    if (v.dims.batch == 0 or v.dims.M == 0 or v.dims.N == 0) return;
+    try dispatchFusedCore(
+        MatmulFusedBatchedRoute,
+        MatmulFusedBatchedDims,
+        dev,
+        cache,
+        enc,
+        a,
+        b,
+        out,
+        v.dims.batch,
+        v.dims.M,
+        v.dims.N,
+        v.dims.K,
+        v.dims.lda,
+        v.dims.ldb,
+        v.dims.ldd,
+        a_batch_stride,
+        b_batch_stride,
+        d_batch_stride,
+        transpose_b,
+        v,
+    );
 }
 
 /// Exact MLX batched NAX BF16 GEMM (`steel_matmul_regular_axpby_nax` with `grid.z = batch`).
@@ -715,32 +1148,41 @@ pub fn matmulFusedBatched(
     d_batch_stride: i64,
     transpose_b: bool,
 ) Error!void {
-    if (!dev.info.supportsNax()) return Error.UnsupportedOperation;
-    if (a.dtype != .bfloat16 or b.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
-    if (K == 0 or lda <= 0 or ldb <= 0 or ldd <= 0) return Error.InvalidShape;
-    if (batch == 0 or M == 0 or N == 0) return;
-    if (M > std.math.maxInt(i32) or N > std.math.maxInt(i32) or K > std.math.maxInt(i32)) {
-        return Error.InvalidShape;
+    const r = try matmulFusedBatchedRoute(dev);
+    const facts: op_contract.Facts(MatmulFusedBatchedArg) = .init(.{
+        .a = a.facts(),
+        .b = b.facts(),
+        .out = out.facts(),
+    });
+    const scalars: MatmulFusedBatchedScalars = .{
+        .batch = batch,
+        .M = M,
+        .N = N,
+        .K = K,
+        .lda = lda,
+        .ldb = ldb,
+        .ldd = ldd,
+        .a_batch_stride = a_batch_stride,
+        .b_batch_stride = b_batch_stride,
+        .d_batch_stride = d_batch_stride,
+        .transpose_b = transpose_b,
+    };
+    const v = try op_contract.validate(&matmul_fused_batched_contract, r, &facts, scalars);
+    switch (v.route) {
+        .metal_nax => try dispatchMatmulFusedBatched(
+            dev,
+            cache,
+            enc,
+            a,
+            b,
+            out,
+            a_batch_stride,
+            b_batch_stride,
+            d_batch_stride,
+            transpose_b,
+            v,
+        ),
     }
-    return dispatchFusedCore(
-        dev,
-        cache,
-        enc,
-        a,
-        b,
-        out,
-        batch,
-        M,
-        N,
-        K,
-        lda,
-        ldb,
-        ldd,
-        a_batch_stride,
-        b_batch_stride,
-        d_batch_stride,
-        transpose_b,
-    );
 }
 
 test "selectKind matches MLX matmul.cpp NAX dispatch thresholds" {
