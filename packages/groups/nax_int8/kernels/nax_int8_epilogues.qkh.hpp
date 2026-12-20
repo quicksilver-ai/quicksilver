@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Portable C++14 NAX Matmul epilogue hooks & X7 Split-K reduce loader for quickgroup-fusion.
-// Covers LIN-04 (WROW=0 plain BF16, WROW=1 row-scaled BF16, SPLIT>1 f32 partials + reduce) and
-// MOE-11 (fused SwiGLU + Splitmix64 sign + FWHT256 + per-256-block INT8 quantize).
+// Portable C++14 NAX INT8 Matmul epilogue hooks & X7 Split-K reduce loader for quickgroup-nax-int8.
+// Covers LIN-02/LIN-03/LIN-04 (WROW=0 plain BF16, WROW=1 row-scaled BF16, SPLIT>1 f32 partials +
+// reduce) and MOE-11 (fused SwiGLU + Splitmix64 sign + FWHT256 + per-256-block INT8 quantize).
 // Requires `qs_kernel.h` to be concatenated/included before this unit.
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -11,7 +11,7 @@
 
 namespace qs_hooks {
 
-/// Plain BF16 cooperative-tensor tile store (`LIN-04` WROW=0, SPLIT=1).
+/// Plain BF16 cooperative-tensor tile store (`LIN-02` / `LIN-03` / `LIN-04` WROW=0, SPLIT=1).
 struct NaxStoreBf16 {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
@@ -72,6 +72,57 @@ struct NaxStoreBf16 {
         }
         (void)rn_pack;
         (void)all_held;
+    }
+
+    template <qs_u32 CAP, typename C0, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_tile(
+        thread C0& ct_c,
+        const thread float (&acc)[CAP],
+        ulong hm,
+        bool all_held,
+        bool over,
+        QS_CONST_REF(Bindings) b,
+        int M,
+        int N,
+        int m0,
+        int n0
+    ) {
+        const bfloat qnan = bfloat(as_type<float>(0x7fc00000u));
+        device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
+        if (over) {
+            for (ushort i = 0, cap = ushort(ct_c.get_capacity()); i < cap; ++i) {
+                if (ct_c.is_valid_element(i)) {
+                    const auto ids = ct_c.get_multidimensional_index(i);
+                    const int m = m0 + (int)ids[1];
+                    const int n = n0 + (int)ids[0];
+                    if (m < M && n < N) {
+                        y_out[(size_t)m * (size_t)N + (size_t)n] = qnan;
+                    }
+                }
+            }
+        } else if (all_held) {
+#pragma clang loop unroll(full)
+            for (short i = 0; i < (short)CAP; ++i) {
+                const auto ids = ct_c.get_multidimensional_index(i);
+                const int m = m0 + (int)ids[1];
+                const int n = n0 + (int)ids[0];
+                if (m < M && n < N) {
+                    y_out[(size_t)m * (size_t)N + (size_t)n] = bfloat(acc[i]);
+                }
+            }
+        } else {
+#pragma clang loop unroll(full)
+            for (short i = 0; i < (short)CAP; ++i) {
+                if (((hm >> i) & 1ul) != 0ul) {
+                    const auto ids = ct_c.get_multidimensional_index(i);
+                    const int m = m0 + (int)ids[1];
+                    const int n = n0 + (int)ids[0];
+                    if (m < M && n < N) {
+                        y_out[(size_t)m * (size_t)N + (size_t)n] = bfloat(acc[i]);
+                    }
+                }
+            }
+        }
     }
 #endif
 };

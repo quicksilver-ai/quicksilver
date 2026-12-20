@@ -1,7 +1,6 @@
-// Quicksilver Complete Elementwise, Reduction, Sort, PRNG, Quant, Conv1D, RoPE,
-// GatherMM, and Masked SDPA Metal Kernels.
-// 100% deterministic (ZERO float atomics, deterministic reduction order).
-// Compatible with Apple7 (M1) through Apple10 (M5 Ultra) Metal 3.2 / 4.0.
+// SPDX-License-Identifier: Apache-2.0
+// quickgroup-elem Slice 5: RoPE, Conv1D, MatmulGen, Masked SDPA, FP8, GatedDelta, LayerNorm, IntervalMM/QQ Metal kernels.
+// Moved verbatim from src/metal/qs_elem_ops.metal.
 #include <metal_stdlib>
 #include <metal_math>
 

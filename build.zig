@@ -1847,9 +1847,9 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/map_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/rope_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/nax_k_fold_hooks.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/nax_gemm_epilogues.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/nax_matmul_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/drf04_hooks.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/fwht256_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/row_quant_core.qkh.hpp"));
@@ -2110,6 +2110,25 @@ pub fn build(b: *std.Build) void {
     const kg_ops_step = b.step("quickgroup-ops-test", "Run quickgroup-ops single-owner manifest and entry conformance tests");
     kg_ops_step.dependOn(&run_kg_ops.step);
     test_step.dependOn(kg_ops_step);
+    // Single-owner elementwise kernel group conformance tests.
+    const kg_elem_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/elem/test/conformance_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
+        },
+    });
+    const kg_elem_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-elem-test",
+        .root_module = kg_elem_test_mod,
+    });
+    const run_kg_elem = b.addRunArtifact(kg_elem_tests);
+    const kg_elem_step = b.step("quickgroup-elem-test", "Run quickgroup-elem single-owner manifest and entry conformance tests");
+    kg_elem_step.dependOn(&run_kg_elem.step);
+    test_step.dependOn(kg_elem_step);
+
     // Single-owner Metal 4.0 NAX kernel group conformance tests.
     const kg_nax_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/nax/test/conformance_tests.zig"),
@@ -2160,6 +2179,37 @@ pub fn build(b: *std.Build) void {
     if (core.precompile_step) |ps| {
         precompile_metallibs_step.dependOn(ps);
     }
+
+    // Composable Apple Metal 4.0 NAX INT8 MatmulCore, loaders, scale folds, and epilogues.
+    const kg_nax_int8_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_int8/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+        },
+    });
+    kg_nax_int8_mod.addAnonymousImport("nax_int8_matmul_core.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"),
+    });
+    kg_nax_int8_mod.addAnonymousImport("nax_int8_k_fold_hooks.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"),
+    });
+    kg_nax_int8_mod.addAnonymousImport("nax_int8_epilogues.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp"),
+    });
+    kg_nax_int8_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = b.path("packages/groups/nax_int8/backends.tsv"),
+    });
+    const kg_nax_int8_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-nax-int8-test",
+        .root_module = kg_nax_int8_mod,
+    });
+    const run_kg_nax_int8 = b.addRunArtifact(kg_nax_int8_tests);
+    const kg_nax_int8_step = b.step("quickgroup-nax-int8-test", "Run quickgroup-nax-int8 composable NAX INT8 contract and header tests");
+    kg_nax_int8_step.dependOn(&run_kg_nax_int8.step);
+    test_step.dependOn(kg_nax_int8_step);
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{

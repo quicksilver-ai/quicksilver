@@ -13,6 +13,7 @@ const adapter = @import("adapter.zig");
 const license = @import("license.zig");
 const toml = @import("toml.zig");
 const patcher = @import("patcher.zig");
+const patchsrc = @import("patchsrc.zig");
 const recipe = @import("recipe.zig");
 const activation = @import("activation.zig");
 const quickdevice = @import("quickdevice");
@@ -3971,7 +3972,7 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
         // `resolution.preflight` refuses the locked entry without a full commit SHA.
         try std.testing.expectError(
             error.UnpinnedLockEntry,
-            resolution.preflight(io, &lf_branch, &m_locked, "metal", sha64[0..64].*, false),
+            resolution.preflight(io, &lf_branch, &m_locked, "metal", sha64[0..64].*, false, &.{}),
         );
         // `fetcher.installDepWithOptions` refuses the bad locked entry instead of falling back to `rev: main`.
         try std.testing.expectError(
@@ -6372,33 +6373,33 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     defer lf.deinit();
 
     // Canonical prepareWithRecipeDigests() is order-independent across recipe orderings.
-    const d_ab = try resolution.prepareWithRecipeDigests(&m, &.{ la.sha256, lb.sha256 });
-    const d_ba = try resolution.prepareWithRecipeDigests(&m, &.{ lb.sha256, la.sha256 });
+    const d_ab = try resolution.prepareWithRecipeDigests(&m, &.{ la.sha256, lb.sha256 }, &.{});
+    const d_ba = try resolution.prepareWithRecipeDigests(&m, &.{ lb.sha256, la.sha256 }, &.{});
     try std.testing.expectEqualSlices(u8, &d_ab, &d_ba);
 
     // Canonical lock matches any recipe order via checkFingerprintWithRecipeDigests, and rejects drift.
     lf.resolution = try lf.fingerprint(&m, "cpu", "dev-a", false, d_ab);
-    const hit_ba = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", null, &.{ lb.sha256, la.sha256 }, "qpk verify");
+    const hit_ba = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", null, &.{ lb.sha256, la.sha256 }, &.{}, "qpk verify");
     try std.testing.expect(hit_ba.sort_recipes);
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-b", null, &.{ la.sha256, lb.sha256 }, "qpk verify"),
+        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-b", null, &.{ la.sha256, lb.sha256 }, &.{}, "qpk verify"),
     );
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", true, &.{ la.sha256, lb.sha256 }, "qpk"),
+        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", true, &.{ la.sha256, lb.sha256 }, &.{}, "qpk"),
     );
 
     // Legacy input-order lock (written before canonical recipe sorting) still matches unchanged inputs.
-    const legacy_ab = try resolution.prepareWithRecipeDigestsOrder(&m, &.{ la.sha256, lb.sha256 }, false);
+    const legacy_ab = try resolution.prepareWithRecipeDigestsOrder(&m, &.{ la.sha256, lb.sha256 }, &.{}, false);
     const non_canonical_order: [2][64]u8 = if (!std.mem.eql(u8, &legacy_ab, &d_ab))
         .{ la.sha256, lb.sha256 }
     else
         .{ lb.sha256, la.sha256 };
-    const non_canonical_inputs = try resolution.prepareWithRecipeDigestsOrder(&m, &non_canonical_order, false);
+    const non_canonical_inputs = try resolution.prepareWithRecipeDigestsOrder(&m, &non_canonical_order, &.{}, false);
     try std.testing.expect(!std.mem.eql(u8, &non_canonical_inputs, &d_ab));
     lf.resolution = try lf.fingerprint(&m, "cpu", "dev-a", false, non_canonical_inputs);
-    const hit_legacy = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", false, &non_canonical_order, "qpk");
+    const hit_legacy = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", false, &non_canonical_order, &.{}, "qpk");
     try std.testing.expect(!hit_legacy.sort_recipes);
 
     // Env target/recipe detection for verify (#412).
@@ -7438,7 +7439,7 @@ test "#348: loadFromFileWithDigest hashes exact parsed bytes and prepareWithReci
     );
     defer m.deinit();
 
-    const got = try resolution.prepareWithRecipeDigests(&m, &.{loaded.sha256});
+    const got = try resolution.prepareWithRecipeDigests(&m, &.{loaded.sha256}, &.{});
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(&expected_hex);
     var expected_digest: [32]u8 = undefined;
@@ -7453,6 +7454,7 @@ test {
     std.testing.refAllDecls(license);
     std.testing.refAllDecls(toml);
     std.testing.refAllDecls(patcher);
+    std.testing.refAllDecls(patchsrc);
     std.testing.refAllDecls(recipe);
     std.testing.refAllDecls(activation);
     std.testing.refAllDecls(golden_tests);

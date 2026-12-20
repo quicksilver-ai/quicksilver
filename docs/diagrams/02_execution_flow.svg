@@ -62,11 +62,11 @@
   <rect x="44" y="298" width="592" height="146" rx="10" fill="#272010" stroke="#f59e0b" stroke-width="1.6" />
   <circle cx="72" cy="326" r="14" fill="#f59e0b" />
   <text x="67" y="332" class="step-num">3</text>
-  <text x="98" y="332" class="box-title">Cold First Step: Execute &amp; Auto-Record ReplayGraph</text>
-  <text x="64" y="358" class="box-desc">Attach enc.attachRecorder(&amp;graph) and run layer loop against Arena.</text>
-  <text x="64" y="380" class="box-desc">Compile missing shaders into PipelineCache &amp; encode Step 1 onto GPU.</text>
+  <text x="98" y="332" class="box-title">Cold First Step: Record-Only ReplayGraph Capture</text>
+  <text x="64" y="358" class="box-desc">Attach rec_enc.attachRecorder(&amp;graph) (raw == null, live XOR recording).</text>
+  <text x="64" y="380" class="box-desc">Compile missing shaders into PipelineCache without touching live buffers.</text>
   <text x="64" y="402" class="box-desc">Auto-append each DispatchCmd (PSO, static Arena offsets, patch IDs).</text>
-  <text x="64" y="426" class="box-sub">Step 1 executes live AND records ReplayGraph in one pass</text>
+  <text x="64" y="426" class="box-sub">Record-only capture builds ReplayGraph cleanly, then replay runs on GPU</text>
 
   <!-- Step 4 (Warm Path) -->
   <rect x="764" y="298" width="592" height="146" rx="10" fill="#06281e" stroke="#34d399" stroke-width="2.0" />

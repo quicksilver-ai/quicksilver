@@ -2,12 +2,12 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const manifest = @import("manifest.zig");
 const patcher = @import("patcher.zig");
+const patchsrc = @import("patchsrc.zig");
 const fetcher = @import("fetcher.zig");
 const store = @import("store.zig");
 const eq = std.mem.eql;
 
-fn capture(a: std.mem.Allocator, io: std.Io, name: []const u8, target: []const u8, path: []const u8) !void {
-    _ = io;
+fn capture(a: std.mem.Allocator, name: []const u8, target: []const u8, path: []const u8) !void {
     const bytes = fsopen.readAlloc(a, fsopen.CWD, manifest.LOCK_FILE, .{
         .source = .project,
         .max_bytes = 4 * 1024 * 1024,
@@ -76,6 +76,7 @@ fn capture(a: std.mem.Allocator, io: std.Io, name: []const u8, target: []const u
 
 // Returns true only for manifest mutations. Neither the store nor upstream is edited.
 pub fn run(a: std.mem.Allocator, io: std.Io, m: *manifest.Manifest, args: []const []const u8) !bool {
+    _ = io;
     if (args.len < 2 or !manifest.isSafeName(args[1])) return error.InvalidArgs;
     const op = args[0];
     const name = args[1];
@@ -104,14 +105,11 @@ pub fn run(a: std.mem.Allocator, io: std.Io, m: *manifest.Manifest, args: []cons
     if (remove) return error.UnknownPatch;
     try patcher.validateTargetContained(a, ".", path);
     if (edit) {
-        try capture(a, io, name, args[2], path);
+        try capture(a, name, args[2], path);
         std.debug.print("Edit {s}, then run qpk install {s}\n", .{ path, name });
     } else {
-        var file = try fsopen.openFile(a, fsopen.CWD, path, .{
-            .source = .field,
-            .max_bytes = 16 * 1024 * 1024,
-        });
-        file.close();
+        var src = try patchsrc.read(a, fsopen.CWD, path, &.{});
+        src.deinit(a);
     }
     const owned = try a.dupe(u8, path);
     errdefer a.free(owned);
