@@ -8,6 +8,7 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const activation = @import("activation.zig");
 const approval = @import("approval.zig");
+const declaration = @import("declaration.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
@@ -23,7 +24,7 @@ pub const LIB_SUBDIR = "lib";
 pub const STATE_MARKER = ".qpk-runtime";
 
 pub fn quickpackHomeWithLookup(allocator: Allocator, lookup: tools.EnvLookup) ![]u8 {
-    if (lookup.get("QUICKPACK_HOME")) |h| {
+    if (lookup.get(declaration.QUICKPACK_HOME_VAR)) |h| {
         return allocator.dupe(u8, h);
     }
     const home = lookup.get("HOME") orelse return error.HomeNotSet;

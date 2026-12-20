@@ -27,8 +27,8 @@ BASE_HOME="$work/home"
 BASE_QPK_HOME="$work/qpk-home"
 
 case "$(uname -s)" in
-    Darwin) DEFAULT_EP=metal; ALT_EP=cpu ;;
-    *) DEFAULT_EP=cpu; ALT_EP=metal ;;
+    Darwin) DEFAULT_EP=metal ;;
+    *) DEFAULT_EP=cpu ;;
 esac
 
 pass_count=0
@@ -136,6 +136,8 @@ cat >"$work/apple10.yaml" <<'YAML'
 schema_version: 1
 device_id: m5-box
 vendor: apple
+arch: arm64
+os: macos
 gpu_family: apple10
 endpoints: [metal]
 features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
@@ -152,7 +154,8 @@ YAML
 
 cat >"$work/split-id.yaml" <<'YAML'
 schema_version: 1
-device: foo-dev
+name: foo-box
+chip: foo-chip
 device_id: bar-id
 vendor: nvidia
 endpoints: [cuda]
@@ -403,8 +406,8 @@ scripts:
 YAML
 if clean_run "$p" QPK_DEVICE_FILE="$work/m4.yaml" "$qpk" run --device spark-1 --recipe "$work/rec-m4.yaml" --recipe "$work/rec-spark-id.yaml" ci \
     && grep -Fq "DEV=spark-1 ID=spark-1 FILE=unset" "$p/env.txt" \
-    && grep -Fq "Active recipes: rec-spark-id" "$p/list.txt" \
-    && ! grep -Fq "rec-m4" "$p/list.txt"; then
+    && grep -Fxq "Active recipes: rec-spark-id" "$p/list.txt" \
+    && ! grep -Fq "applied recipe 'rec-m4'" "$p/list.txt"; then
     note_pass
 else
     note_fail "B12" "stale QPK_DEVICE_FILE leaked into child: env='$(cat "$p/env.txt" 2>/dev/null || true)' list='$(cat "$p/list.txt" 2>/dev/null || true)'"
@@ -859,8 +862,8 @@ else
 fi
 # D2: nested --device flag overrides inherited QPK_DEVICE_FILE cleanly
 if clean_run "$p" "$qpk" run --device "$work/m4.yaml" --recipe "$work/rec-spark-id.yaml" --recipe "$work/rec-m4.yaml" override_dev_flag \
-    && grep -Fq "Active recipes: rec-spark-id" "$p/list.txt" \
-    && ! grep -Fq "rec-m4" "$p/list.txt"; then
+    && grep -Fxq "Active recipes: rec-spark-id" "$p/list.txt" \
+    && ! grep -Fq "applied recipe 'rec-m4'" "$p/list.txt"; then
     note_pass
 else
     note_fail "D2-flag-overrides-env" "nested --device flag did not override inherited QPK_DEVICE_FILE: $(cat "$p/list.txt" 2>/dev/null || true)"

@@ -5,6 +5,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
+const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const scanner = @import("scanner.zig");
@@ -4685,7 +4686,11 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
     defer alloc.free(cuda_dump);
 
     try std.testing.expect(envHasLine(cuda_dump, "QPK_ENDPOINT=cuda"));
-    try std.testing.expect(envHasLine(cuda_dump, "QPK_DEVICE=test-cuda-gpu"));
+    try std.testing.expect(envHasLine(cuda_dump, "QPK_DEVICE_ID=test-cuda-gpu"));
+    try std.testing.expect(!envHasKey(cuda_dump, "QPK_DEVICE"));
+    const expected_df_line = try std.fmt.allocPrint(alloc, "QPK_DEVICE_FILE={s}", .{cuda_profile_path});
+    defer alloc.free(expected_df_line);
+    try std.testing.expect(envHasLine(cuda_dump, expected_df_line));
     try std.testing.expect(envHasKey(cuda_dump, "QPK_LIB_CUDALIB"));
     try std.testing.expect(envHasKey(cuda_dump, "QPK_ENTRY_CUDALIB_LIB"));
     try std.testing.expect(envHasKey(cuda_dump, "QPK_ENTRY_CUDALIB_SYMBOL"));
@@ -5569,16 +5574,17 @@ test "quickpack.env (ENV-D3 V8): QUICKSILVER_ENDPOINT wins over inherited QPK_EN
         try std.testing.expectEqualStrings("cuda", probe.endpoint);
     }
 
-    // Deleted endpoint alias QUICKSILVER_BACKEND is ignored by manifest.detectActiveEndpointAlloc
+    // Deleted endpoint alias QUICKSILVER_BACKEND is ignored by declaration.classify
     // and recipe.detectHostProbeAlloc.
     {
         var env = std.process.Environ.Map.init(alloc);
         defer env.deinit();
         try env.put("QUICKSILVER_BACKEND", "rdna4");
         try env.put("QPK_ENDPOINT", "cuda");
-        const ep = try manifest.detectActiveEndpointAlloc(alloc, null, &env);
-        defer alloc.free(ep);
-        try std.testing.expectEqualStrings(manifest.defaultHostEndpoint(), ep);
+        var decl = try declaration.classify(alloc, .{}, &env, "");
+        defer decl.deinit(alloc);
+        try std.testing.expect(decl.endpoint == null);
+        try std.testing.expectEqualStrings(manifest.defaultHostEndpoint(), decl.activeEndpoint());
 
         var probe = try recipe.detectHostProbeAlloc(alloc, null, null, &env);
         defer probe.deinit(alloc);
@@ -6042,7 +6048,19 @@ test "quickpack.recipe (#561): reserved qpk run output keys QPK_ENDPOINT and QPK
         \\
     , "bad-dev.yaml"));
 
-    // 5. Look-alike keys (prefix-sharing and lowercase) are allowed: exact-name match only.
+    // 5. QPK_DEVICE_FILE in profile overrides is refused (#695), while look-alike keys
+    // (prefix-sharing and lowercase) are allowed: exact-name match only.
+    {
+        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
+        defer probe.deinit(alloc);
+        try std.testing.expectError(error.ReservedOutputKey, recipe.parseDeviceProfileYaml(alloc,
+            \\schema_version: 1
+            \\endpoints: [metal]
+            \\overrides:
+            \\  QPK_DEVICE_FILE: /tmp/custom.yaml
+            \\
+        , &probe, true));
+    }
     {
         var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
         defer probe.deinit(alloc);
@@ -6050,11 +6068,11 @@ test "quickpack.recipe (#561): reserved qpk run output keys QPK_ENDPOINT and QPK
             \\schema_version: 1
             \\endpoints: [metal]
             \\overrides:
-            \\  QPK_DEVICE_FILE: /tmp/custom.yaml
+            \\  QPK_DEVICE_EXTRA: /tmp/custom.yaml
             \\  qpk_endpoint: custom
             \\
         , &probe, true);
-        try std.testing.expectEqualStrings("/tmp/custom.yaml", probe.overrides.get("QPK_DEVICE_FILE").?);
+        try std.testing.expectEqualStrings("/tmp/custom.yaml", probe.overrides.get("QPK_DEVICE_EXTRA").?);
         try std.testing.expectEqualStrings("custom", probe.overrides.get("qpk_endpoint").?);
     }
     {
@@ -6546,10 +6564,26 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
 
-    // Canonical prepareWithRecipeDigests() is order-independent across recipe orderings.
+    // Canonical prepareWithRecipeDigests() is order-independent across recipe orderings and CLI/env splits.
     const d_ab = try resolution.prepareWithRecipeDigests(&m, &.{ la.sha256, lb.sha256 }, &.{});
     const d_ba = try resolution.prepareWithRecipeDigests(&m, &.{ lb.sha256, la.sha256 }, &.{});
     try std.testing.expectEqualSlices(u8, &d_ab, &d_ba);
+    var env_split = std.process.Environ.Map.init(alloc);
+    defer env_split.deinit();
+    const env_ba = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ path_b, path_a });
+    defer alloc.free(env_ba);
+    try env_split.put(declaration.RECIPES_VAR, env_ba);
+    var env_decl = try declaration.classify(alloc, .{}, &env_split, "");
+    defer env_decl.deinit(alloc);
+    var env_digests: std.ArrayListUnmanaged([64]u8) = .empty;
+    defer env_digests.deinit(alloc);
+    for (env_decl.recipes.items) |rp| {
+        var loaded = try recipe.Recipe.loadFromFileWithDigest(alloc, io, rp);
+        defer loaded.recipe.deinit();
+        try env_digests.append(alloc, loaded.sha256);
+    }
+    const d_env = try resolution.prepareWithRecipeDigests(&m, env_digests.items, &.{});
+    try std.testing.expectEqualSlices(u8, &d_ab, &d_env);
 
     // Canonical lock matches any recipe order via checkFingerprintWithRecipeDigests, and rejects drift.
     lf.resolution = try lf.fingerprint(&m, "cpu", "dev-a", false, d_ab);
@@ -6576,14 +6610,26 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     const hit_legacy = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", false, &non_canonical_order, &.{}, "qpk");
     try std.testing.expect(!hit_legacy.sort_recipes);
 
-    // Env target/recipe detection for verify (#412).
+    // Env target/recipe detection for verify (#412/#695: single reader declaration.classify).
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
-    try std.testing.expect(!resolution.hasEnvTargetOrRecipes(&env));
+    {
+        var d0 = try declaration.classify(alloc, .{}, &env, "");
+        defer d0.deinit(alloc);
+        try std.testing.expect(!d0.hasAny());
+    }
     try env.put("QPK_RECIPES", " : , ");
-    try std.testing.expect(!resolution.hasEnvTargetOrRecipes(&env));
+    {
+        var d1 = try declaration.classify(alloc, .{}, &env, "");
+        defer d1.deinit(alloc);
+        try std.testing.expect(!d1.hasAny());
+    }
     try env.put("QPK_RECIPES", "recipes/a.yaml");
-    try std.testing.expect(resolution.hasEnvTargetOrRecipes(&env));
+    {
+        var d2 = try declaration.classify(alloc, .{}, &env, "");
+        defer d2.deinit(alloc);
+        try std.testing.expect(d2.hasAny());
+    }
 }
 
 test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field-by-field" {
@@ -8458,6 +8504,7 @@ test {
     std.testing.refAllDecls(@import("runtime.zig"));
     std.testing.refAllDecls(@import("tools.zig"));
     std.testing.refAllDecls(@import("cli_args.zig"));
+    std.testing.refAllDecls(declaration);
 }
 
 comptime {

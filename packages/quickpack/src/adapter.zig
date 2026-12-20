@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const devmatch = @import("quickdevice").devmatch;
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
+const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 const patchsrc = @import("patchsrc.zig");
 const semver = @import("semver.zig");
@@ -462,6 +463,10 @@ pub const AdapterOverlay = struct {
     }
 
     pub fn parseFromMap(a: Allocator, map: *const qsyaml.Map) !AdapterOverlay {
+        return parseFromMapAt(a, map, null);
+    }
+
+    pub fn parseFromMapAt(a: Allocator, map: *const qsyaml.Map, source_path_opt: ?[]const u8) !AdapterOverlay {
         map.expectOnly(&ADAPTER_KEYS, null) catch return error.InvalidAdapter;
         if (map.getOptionalInt(u32, "schema", null) catch return error.InvalidAdapter) |sv| {
             if (sv == 0 or sv > ADAPTER_SCHEMA_VERSION) {
@@ -516,6 +521,7 @@ pub const AdapterOverlay = struct {
                 while (env_it.next()) |kv| {
                     const k_raw = kv.key_ptr.*;
                     if (!manifest.isSafeCIdent(k_raw)) return error.InvalidAdapter;
+                    try declaration.checkNotReservedKey(k_raw, "adapter", source_path_opt);
                     const v_raw = kv.value_ptr.asString(k_raw, null) catch return error.InvalidAdapter;
                     if (!isSafeEnvValue(v_raw)) return error.InvalidAdapter;
                     const k_dup = try a.dupe(u8, k_raw);
@@ -563,6 +569,10 @@ pub const AdapterOverlay = struct {
     }
 
     pub fn parseFromYaml(a: Allocator, text: []const u8) !AdapterOverlay {
+        return parseFromYamlAt(a, text, null);
+    }
+
+    pub fn parseFromYamlAt(a: Allocator, text: []const u8, source_path_opt: ?[]const u8) !AdapterOverlay {
         var doc = qsyaml.parse(a, text, .{ .max_bytes = adapter_max_bytes }) catch |err| {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidAdapter;
         };
@@ -577,12 +587,12 @@ pub const AdapterOverlay = struct {
         if (root_map.get("adapter") != null) {
             root_map.expectOnly(&.{ "schema", "adapter" }, null) catch return error.InvalidAdapter;
             const nested = root_map.getMap("adapter", null) catch return error.InvalidAdapter;
-            return parseFromMap(a, nested);
+            return parseFromMapAt(a, nested, source_path_opt);
         }
         // A device recipe in the adapter slot must not silently opt into auto-build.
         if (root_map.get("target") != null or root_map.get("overrides") != null or
             root_map.get("recipe") != null) return error.InvalidAdapter;
-        return parseFromMap(a, root_map);
+        return parseFromMapAt(a, root_map, source_path_opt);
     }
 
     pub fn loadRecipeFileWithDirs(
@@ -596,7 +606,7 @@ pub const AdapterOverlay = struct {
             else => return error.InvalidAdapter,
         };
         defer src.deinit(a);
-        return parseFromYaml(a, src.bytes);
+        return parseFromYamlAt(a, src.bytes, recipe_path);
     }
 
     pub fn loadRecipeFile(a: Allocator, io: std.Io, recipe_path: []const u8) !AdapterOverlay {

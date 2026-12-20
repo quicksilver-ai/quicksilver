@@ -5,6 +5,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
+const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runner = @import("runner.zig");
@@ -88,51 +89,46 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
     };
 }
 
-const RecipeContext = struct {
+const AppliedTarget = struct {
     probe: recipe.OwnedHostProbe,
     applied: recipe.AppliedRecipes,
     recipe_digests: [][64]u8,
 
-    pub fn deinit(self: *RecipeContext, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *AppliedTarget, allocator: std.mem.Allocator) void {
         self.probe.deinit(allocator);
         self.applied.deinit();
         allocator.free(self.recipe_digests);
     }
 };
 
-fn collectAndApplyRecipes(
+const RecipeContext = struct {
+    decl: declaration.Declaration,
+    probe: recipe.OwnedHostProbe,
+    applied: recipe.AppliedRecipes,
+    recipe_digests: [][64]u8,
+
+    pub fn deinit(self: *RecipeContext, allocator: std.mem.Allocator) void {
+        self.decl.deinit(allocator);
+        self.probe.deinit(allocator);
+        self.applied.deinit();
+        allocator.free(self.recipe_digests);
+    }
+};
+
+fn applyClassifiedDeclaration(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env_map: *const std.process.Environ.Map,
+    decl: *const declaration.Declaration,
     m: *manifest.Manifest,
-    cli_recipes: []const []const u8,
-    explicit_ep: ?[]const u8,
-    explicit_device: ?[]const u8,
-) !RecipeContext {
-    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_device, env_map);
+) !AppliedTarget {
+    var probe = try recipe.resolveDeclarationWithIoAlloc(allocator, io, decl);
     errdefer probe.deinit(allocator);
 
     var applied = recipe.AppliedRecipes.init(allocator);
     errdefer applied.deinit();
     try applied.applyProfile(probe.asProbe());
 
-    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer paths.deinit(allocator);
-
-    // 1. Environment variable `QPK_RECIPES` (colon or comma separated).
-    if (env_map.get(recipe.RECIPES_ENV_VAR)) |env_val| {
-        var it = std.mem.tokenizeAny(u8, env_val, ":,");
-        while (it.next()) |raw| {
-            const p = std.mem.trim(u8, raw, " \t\r\n");
-            if (p.len > 0) try paths.append(allocator, p);
-        }
-    }
-    // 2. Explicit `--recipe <path>` CLI flags. Input order is ignored: the sealed fallback
-    //    chain decides application order (root to winner).
-    for (cli_recipes) |rp| {
-        if (rp.len > 0) try paths.append(allocator, rp);
-    }
-
+    const paths = decl.recipes.items;
     var loaded: std.ArrayListUnmanaged(recipe.Recipe) = .empty;
     defer {
         for (loaded.items) |*r| r.deinit();
@@ -140,7 +136,7 @@ fn collectAndApplyRecipes(
     }
     var recipe_digests: std.ArrayListUnmanaged([64]u8) = .empty;
     errdefer recipe_digests.deinit(allocator);
-    for (paths.items) |rp| {
+    for (paths) |rp| {
         const res = recipe.Recipe.loadFromFileWithDigest(allocator, io, rp) catch |err| {
             if (err == error.MissingTarget) {
                 std.debug.print("qpk: failed to load recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{rp});
@@ -172,7 +168,7 @@ fn collectAndApplyRecipes(
             const r = refs.items[ri];
             std.debug.print("qpk: applied recipe '{s}' ({s}) for endpoint={s}", .{
                 r.name,
-                paths.items[ri],
+                paths[ri],
                 probe.endpoint,
             });
             if (probe.device) |d| std.debug.print(", device={s}", .{d});
@@ -185,6 +181,33 @@ fn collectAndApplyRecipes(
         .probe = probe,
         .applied = applied,
         .recipe_digests = owned_digests,
+    };
+}
+
+fn collectAndApplyRecipes(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env_map: *const std.process.Environ.Map,
+    m: *manifest.Manifest,
+    cli_recipes: []const []const u8,
+    explicit_ep: ?[]const u8,
+    explicit_device: ?[]const u8,
+) !RecipeContext {
+    const cwd_path = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd_path);
+    var decl = try declaration.classify(allocator, .{
+        .endpoint = explicit_ep,
+        .device = explicit_device,
+        .recipes = cli_recipes,
+    }, env_map, cwd_path);
+    errdefer decl.deinit(allocator);
+
+    const res = try applyClassifiedDeclaration(allocator, io, &decl, m);
+    return .{
+        .decl = decl,
+        .probe = res.probe,
+        .applied = res.applied,
+        .recipe_digests = res.recipe_digests,
     };
 }
 
@@ -415,8 +438,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (lock.findEntry(dep_name) != null) {
         var rc = try collectAndApplyRecipes(allocator, io, env, &m, cli_recipes, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
-        const env_recipes = env.get(recipe.RECIPES_ENV_VAR) orelse "";
-        const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes);
+        const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", rc.decl.recipes.items);
         defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
         const inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests, recipe_dirs);
         _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
@@ -614,8 +636,7 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
             return error.UnsupportedEndpoint;
         }
     }
-    const env_recipes = env_map.get(recipe.RECIPES_ENV_VAR) orelse "";
-    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes);
+    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", rc.decl.recipes.items);
     defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
     var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
@@ -775,10 +796,16 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var lease = try fetcher.openReaderLease(allocator, io);
     defer lease.deinit();
 
-    var probe = recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, env_map) catch {
-        std.debug.print("qpk resolve: invalid endpoint or device profile\n", .{});
-        std.process.exit(1);
-    };
+    const cwd_path = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd_path);
+    var decl = try declaration.classify(allocator, .{
+        .endpoint = explicit_ep,
+        .device = explicit_dev,
+        .recipes = cli_recipes,
+    }, env_map, cwd_path);
+    defer decl.deinit(allocator);
+
+    var probe = try recipe.resolveDeclarationWithIoAlloc(allocator, io, &decl);
     defer probe.deinit(allocator);
     const active_endpoint = probe.endpoint;
 
@@ -804,7 +831,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             defer allocator.free(root_txt);
             var root_m = try manifest.Manifest.parseFromYaml(allocator, root_txt);
             defer root_m.deinit();
-            var rc = try collectAndApplyRecipes(allocator, io, env_map, &root_m, cli_recipes, explicit_ep, explicit_dev);
+            var rc = try applyClassifiedDeclaration(allocator, io, &decl, &root_m);
             defer rc.deinit(allocator);
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
@@ -855,7 +882,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             break :blk_rm try readManifest(allocator, io);
         };
         defer m.deinit();
-        var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes, explicit_ep, explicit_dev);
+        var rc = try applyClassifiedDeclaration(allocator, io, &decl, &m);
         defer rc.deinit(allocator);
         if (m.resolveEntrypoint(rc.probe.endpoint)) |root_ep| {
             resolved_opt = try root_ep.clone(allocator);
@@ -924,14 +951,22 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return error.EmptyLockfile;
     }
 
-    const env_recipes = env_map.get(recipe.RECIPES_ENV_VAR) orelse "";
-    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes);
+    const cwd_path = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd_path);
+    var decl = try declaration.classify(allocator, .{
+        .endpoint = explicit_ep,
+        .device = explicit_dev,
+        .recipes = cli_recipes,
+    }, env_map, cwd_path);
+    defer decl.deinit(allocator);
+
+    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", decl.recipes.items);
     defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
 
-    if (explicit_ep != null or explicit_dev != null or cli_recipes.len > 0 or resolution.hasEnvTargetOrRecipes(env_map)) {
+    if (decl.hasAny()) {
         var m = try readManifest(allocator, io);
         defer m.deinit();
-        var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes, explicit_ep, explicit_dev);
+        var rc = try applyClassifiedDeclaration(allocator, io, &decl, &m);
         defer rc.deinit(allocator);
         _ = try resolution.checkFingerprintWithRecipeDigests(
             &lf,
@@ -2714,17 +2749,16 @@ fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer m.deinit();
     var rc = try collectAndApplyRecipes(gpa, io, ctx.env, &m, cli_recipes, explicit_ep, explicit_dev);
     defer rc.deinit(gpa);
-    const exit_code = try runner.runScriptWithRecipes(
+    const exit_code = try runner.runScriptWithDeclaration(
         gpa,
         io,
         ctx.env,
         &m,
         script_name,
         parsed.passthrough.items,
-        explicit_ep,
-        explicit_dev,
+        &rc.decl,
+        &rc.probe,
         rc.recipe_digests,
-        cli_recipes,
         if (rc.applied.env.count() > 0) &rc.applied.env else null,
         if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
     );

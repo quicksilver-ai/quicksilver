@@ -55,6 +55,7 @@ pub const FetchError = error{
     DependencyVersionConflict,
     InvalidTransitiveManifest,
     InvalidAdapter,
+    ReservedOutputKey,
     LicenseCheckFailed,
     PatchFailed,
     CommandFailed,
@@ -2537,6 +2538,7 @@ pub fn installDepWithOptions(
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.GitMetadataPath => return FetchError.GitMetadataPath,
                 error.PathEscape => return FetchError.PathEscape,
+                error.ReservedOutputKey => return FetchError.ReservedOutputKey,
                 else => return FetchError.InvalidAdapter,
             };
             break :blk_rec &loaded_recipe_overlay.?;

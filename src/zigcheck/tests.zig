@@ -3888,3 +3888,32 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
         }
     }
 }
+
+test "live row QPK-BOUNDARY-1: strings_only_in_owners confines RESERVED_KEYS literals to declaration.zig" {
+    const a = std.testing.allocator;
+    var row_opt: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "QPK-BOUNDARY-1")) row_opt = row;
+    }
+    try std.testing.expect(row_opt != null);
+    const single = [_]zc.Row{row_opt.?};
+
+    const owner_src = "pub const ENDPOINT_VAR = \"QUICKSILVER_ENDPOINT\";\n";
+    // Owner passes; non-owner string literal (including hex-escaped) is caught.
+    var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st.deinit(a);
+    var r: zc.Report = .{};
+    defer r.deinit(a);
+    try zc.rules.checkBytes(a, "packages/quickpack/src/declaration.zig", owner_src, &single, NO_ALLOW, &st, &r);
+    try zc.rules.checkBytes(
+        a,
+        "packages/quickpack/src/runner.zig",
+        "pub fn bad() []const u8 { return \"\\x51PK_DEVICE\"; }\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try st.finalize(a, &single, NO_ALLOW, &r);
+    try expectSingleFinding(&r, "QPK-BOUNDARY-1", 1, 34, "bad");
+}
