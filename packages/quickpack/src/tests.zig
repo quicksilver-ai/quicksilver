@@ -8580,7 +8580,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     });
     try std.testing.expectError(
         error.LegacyLockfile,
-        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, null, null),
+        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null),
     );
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
 
@@ -8591,7 +8591,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     });
     try std.testing.expectError(
         error.LegacyLockfile,
-        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, null, null),
+        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null),
     );
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
 
@@ -8604,7 +8604,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     defer alloc.free(v3_yaml);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.LOCK_FILE, .data = v3_yaml });
     {
-        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, null, null);
+        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null);
         try std.testing.expectEqual(@as(u8, 0), rc);
         const out = try std.Io.Dir.cwd().readFileAlloc(io, "ran.txt", alloc, .limited(64));
         defer alloc.free(out);
@@ -8618,7 +8618,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
         .data = "version: 3\nresolution: null\npackages: {}\n",
     });
     {
-        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, null, null);
+        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null);
         try std.testing.expectEqual(@as(u8, 0), rc);
         const out = try std.Io.Dir.cwd().readFileAlloc(io, "ran.txt", alloc, .limited(64));
         defer alloc.free(out);

@@ -18,6 +18,7 @@ const runtime_mod = @import("runtime.zig");
 const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
+const patchsrc = @import("patchsrc.zig");
 const resolution = @import("resolution.zig");
 const tools = @import("tools.zig");
 
@@ -164,6 +165,7 @@ pub fn runScript(
 const LockCheck = struct {
     manifest: *manifest.Manifest,
     recipe_digests: []const [64]u8,
+    recipe_dirs: []const patchsrc.RecipeDirEntry,
 };
 
 /// Runs `script_name` with a pre-classified `Declaration` and declared-only resolved target,
@@ -179,6 +181,7 @@ pub fn runScriptWithDeclaration(
     decl: *const declaration.Declaration,
     target: *const recipe.OwnedHostProbe,
     recipe_digests: []const [64]u8,
+    recipe_dirs: []const patchsrc.RecipeDirEntry,
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
     recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
 ) !u8 {
@@ -194,7 +197,7 @@ pub fn runScriptWithDeclaration(
         target,
         recipe_env,
         recipe_settings,
-        .{ .manifest = m, .recipe_digests = recipe_digests },
+        .{ .manifest = m, .recipe_digests = recipe_digests, .recipe_dirs = recipe_dirs },
         defaultNaxObserver,
     );
 }
@@ -429,9 +432,6 @@ fn runScriptImpl(
         var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk run", true, "");
         defer lf.deinit();
         if (lf.isLegacy() or lf.entries.items.len > 0 or lf.resolution != null) {
-            const patchsrc = @import("patchsrc.zig");
-            const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", decl.recipes.items);
-            defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
             _ = try resolution.checkFingerprintWithRecipeDigests(
                 &lf,
                 lc.manifest,
@@ -439,7 +439,7 @@ fn runScriptImpl(
                 target.device,
                 null,
                 lc.recipe_digests,
-                recipe_dirs,
+                lc.recipe_dirs,
                 "qpk run",
             );
         }

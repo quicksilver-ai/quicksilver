@@ -20,6 +20,7 @@ const license = @import("license.zig");
 const approval = @import("approval.zig");
 const runtime_mod = @import("runtime.zig");
 const patcher = @import("patcher.zig");
+const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const tools = @import("tools.zig");
@@ -368,7 +369,7 @@ pub const InstallOptions = struct {
     /// Optional extra environment variables from active external device recipes (`--recipe`).
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8) = null,
     /// Normalized absolute recipe directories for lexical containment of absolute patch source paths.
-    recipe_dirs: []const []const u8 = &.{},
+    recipe_dirs: []const patchsrc.RecipeDirEntry = &.{},
     /// Parent-environment lookup forwarded to `tools.zig` (tests inject maps).
     tool_env: tools.EnvLookup = .{},
     /// Typed home/path settings resolved once at CLI startup via `qsenv` (for build permits).
@@ -2550,12 +2551,14 @@ pub fn installDepWithOptions(
         overlay_ptr,
     ) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
+        error.PathEscape => return FetchError.PathEscape,
         else => return FetchError.InvalidAdapter,
     };
     defer adapted.deinit(allocator);
 
-    // If the overlay specifies a local ABI shim file, open no-follow at every segment via
-    // `fsopen`, refuse git metadata segments, paranoid-scan, and write the opened bytes.
+    // If the overlay specifies a local ABI shim file, read it from the project dir through
+    // `patchsrc` (`.field`, no-follow at every segment), refuse git metadata segments,
+    // paranoid-scan, and write the opened bytes.
     var wrote_adapter_files = false;
     if (adapted.shim) |shim_src| {
         if (!manifest.isSafeRelPath(shim_src)) return FetchError.InvalidAdapter;
@@ -2563,21 +2566,13 @@ pub fn installDepWithOptions(
             std.debug.print("qpk: refusing adapter shim '{s}' for '{s}': git metadata path is not allowed\n", .{ shim_src, dep.name });
             return FetchError.GitMetadataPath;
         }
-        var shim_file = fsopen.openFile(allocator, fsopen.CWD, shim_src, .{
-            .source = .field,
-            .max_bytes = 4 * 1024 * 1024,
-        }) catch |err| return switch (err) {
-            fsopen.Error.OutOfMemory => FetchError.OutOfMemory,
-            fsopen.Error.NotFound => FetchError.InvalidAdapter,
-            fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape, fsopen.Error.NotRegular, fsopen.Error.Changed => FetchError.PathEscape,
+        var shim_res = patchsrc.readWithMax(allocator, fsopen.CWD, shim_src, &.{}, 4 * 1024 * 1024) catch |err| return switch (err) {
+            patchsrc.Error.OutOfMemory => FetchError.OutOfMemory,
+            patchsrc.Error.NotFound, patchsrc.Error.InvalidPatchPath => FetchError.InvalidAdapter,
+            patchsrc.Error.PathEscape, patchsrc.Error.NotRegular => FetchError.PathEscape,
             else => FetchError.IoFailed,
         };
-        defer shim_file.close();
-        const shim_bytes = fsopen.readFdAlloc(allocator, shim_file.fd, 4 * 1024 * 1024) catch |err| return switch (err) {
-            fsopen.Error.OutOfMemory => FetchError.OutOfMemory,
-            else => FetchError.IoFailed,
-        };
-        defer allocator.free(shim_bytes);
+        defer shim_res.deinit(allocator);
         try runParanoidScan(allocator, shim_src, dep.name);
 
         const shim_base = if (std.mem.lastIndexOfScalar(u8, shim_src, '/')) |i| shim_src[i + 1 ..] else shim_src;
@@ -2587,7 +2582,7 @@ pub fn installDepWithOptions(
         cwd.createDirPath(io, shim_dir) catch return FetchError.IoFailed;
         var shim_dir_h = fsopen.openDir(allocator, fsopen.CWD, shim_dir, .{ .source = .typed, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
         defer shim_dir_h.close();
-        fsopen.replaceFile(allocator, shim_dir_h.fd, shim_base, shim_bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
+        fsopen.replaceFile(allocator, shim_dir_h.fd, shim_base, shim_res.bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
         wrote_adapter_files = true;
     }
 
