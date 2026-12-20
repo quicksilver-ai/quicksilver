@@ -1560,7 +1560,9 @@ test "nax_bf16: composable NaxBf16MatmulCore NT and NN parity vs qs_bf16_gemm_na
     const Shape = struct { m: u32, n: u32, k: u32 };
     const shapes = [_]Shape{
         .{ .m = 64, .n = 128, .k = 256 },
-        .{ .m = 37, .n = 71, .k = 96 },
+        .{ .m = 129, .n = 71, .k = 96 }, // multi-tile M > 64 + N tail
+        .{ .m = 37, .n = 71, .k = 40 },  // K-tail (K % 32 != 0) + M/N tails
+        .{ .m = 65, .n = 129, .k = 19 }, // multi-tile M & N + single partial K-tile (K < 32)
         .{ .m = 1, .n = 64, .k = 128 },
     };
 
