@@ -15,8 +15,20 @@ const build_graph_audit = @import("scripts/build_graph_audit.zig");
 pub const DepRootOverride = build_graph_audit.DepRootOverride;
 pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
 pub const addGraphAuditStep = build_graph_audit.addConsumerGraphAudit;
+const fusion_units = @import("packages/groups/fusion/units.zig");
 const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
 const nax_int8_units = @import("packages/groups/nax_int8/units.zig");
+
+const KernelGroupUnits = struct {
+    name: []const u8,
+    units: []const []const u8,
+};
+
+const KERNEL_GROUPS = [_]KernelGroupUnits{
+    .{ .name = "fusion", .units = &fusion_units.KERNEL_UNITS },
+    .{ .name = "nax_int8", .units = &nax_int8_units.KERNEL_UNITS },
+    .{ .name = "nax_bf16", .units = &nax_bf16_units.KERNEL_UNITS },
+};
 
 const CoreModulesOpts = struct {
     target: std.Build.ResolvedTarget,
@@ -1406,29 +1418,6 @@ pub fn build(b: *std.Build) void {
         objc_no_env_step.dependOn(&run_grep.step);
     }
 
-    // Host-independent kernel-group `quickpack.yaml` dependency-coverage and acyclicity check (#905).
-    {
-        const kg_manifest_mod = b.createModule(.{
-            .root_source_file = b.path("packages/groups/manifest_deps_check.zig"),
-            .target = b.graph.host,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "fsopen", .module = core_host.fsopen },
-                .{ .name = "qsyaml", .module = core_host.qsyaml },
-            },
-        });
-        const kg_manifest_tests = b.addTest(.{
-            .name = "kernel-group-manifest-check",
-            .root_module = kg_manifest_mod,
-        });
-        const run_kg_manifest = b.addRunArtifact(kg_manifest_tests);
-        run_kg_manifest.setCwd(b.path("."));
-        run_kg_manifest.has_side_effects = true;
-        test_step.dependOn(&run_kg_manifest.step);
-        b.step("kernel-group-manifest-check", "Verify packages/groups/*/quickpack.yaml deps cover @import/.cpp_header/#include and are acyclic").dependOn(&run_kg_manifest.step);
-    }
-
     const zc_handles = addZigCheckHandles(b, test_step, optimize, core_host.metal_units, core_host.qsenv);
     const zc_step = zc_handles.step;
 
@@ -2397,6 +2386,56 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
         },
     });
+
+    // Unified host-independent kernel-group invariant checker (R1, R2, R2b, R3, R4).
+    {
+        const kg_check_mod = b.createModule(.{
+            .root_source_file = b.path("packages/groups/kernel_groups_check.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core_host.fsopen },
+                .{ .name = "qsyaml", .module = core_host.qsyaml },
+                .{ .name = "quickgroup_common_header", .module = core_host.quickgroup_common_header },
+                .{ .name = "metal_units", .module = core_host.metal_units },
+            },
+        });
+        const kg_check_exe = b.addExecutable(.{
+            .name = "kernel-groups-check",
+            .root_module = kg_check_mod,
+        });
+        const run_kg_check = b.addRunArtifact(kg_check_exe);
+        run_kg_check.has_side_effects = true;
+        run_kg_check.addArg("--repo");
+        run_kg_check.addDirectoryArg(b.path("."));
+        run_kg_check.addArg("--gen-dev");
+        run_kg_check.addDirectoryArg(gen_dev_dir);
+        inline for (KERNEL_GROUPS) |kg| {
+            run_kg_check.addArg("--group");
+            run_kg_check.addArg(kg.name);
+            comptime var csv: []const u8 = "";
+            inline for (kg.units, 0..) |u, ui| {
+                if (ui > 0) csv = csv ++ ",";
+                csv = csv ++ u;
+            }
+            run_kg_check.addArg(csv);
+        }
+        const kg_check_tests = b.addTest(.{
+            .name = "kernel-groups-check-unit-test",
+            .filters = filters,
+            .root_module = kg_check_mod,
+        });
+        const run_kg_check_tests = b.addRunArtifact(kg_check_tests);
+
+        const kg_check_step = b.step(
+            "kernel-groups-check",
+            "Verify kernel-group unit lists (R1), backends.tsv (R2), metal_units modes (R2b), endpoints (R3), and manifest deps/cycles (R4)",
+        );
+        kg_check_step.dependOn(&run_kg_check.step);
+        kg_check_step.dependOn(&run_kg_check_tests.step);
+        test_step.dependOn(kg_check_step);
+    }
     const kg_fusion_generated_test_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
         .target = target,

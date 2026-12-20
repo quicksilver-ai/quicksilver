@@ -918,3 +918,107 @@ test "gen_main: unitIncludeName resolves multi-package kernel group prefixes cle
     try std.testing.expectEqualStrings("nax_bf16/nax_bf16_matmul_core.qkh.hpp", hdrs.items[1].path);
     try std.testing.expect(hdrs.items[1].is_metal4);
 }
+
+test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header row list metal only" {
+    @setEvalBranchQuota(400_000);
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    // Collect every unique header referenced by DEVICE_SMOKE_GRAPHS and write minimal stub files
+    // under `<tmp_abs>/packages/groups/<pkg>/kernels/<base>` so emitDeviceMslBundle runs end-to-end.
+    var seen_names: std.ArrayList([]const u8) = .empty;
+    defer seen_names.deinit(a);
+    var stub_paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (stub_paths.items) |p| a.free(p);
+        stub_paths.deinit(a);
+    }
+
+    const addHeader = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            io_ctx: std.Io,
+            dir: std.Io.Dir,
+            base_abs: []const u8,
+            seen: *std.ArrayList([]const u8),
+            paths: *std.ArrayList([]u8),
+            hdr: []const u8,
+        ) !void {
+            for (seen.items) |prev| {
+                if (std.mem.eql(u8, prev, hdr)) return;
+            }
+            try seen.append(alloc, hdr);
+            const slash = std.mem.indexOfScalar(u8, hdr, '/') orelse return error.InvalidHeaderName;
+            const pkg = hdr[0..slash];
+            const fname = hdr[slash + 1 ..];
+            const rel_dir = try std.fmt.allocPrint(alloc, "packages/groups/{s}/kernels", .{pkg});
+            defer alloc.free(rel_dir);
+            try dir.createDirPath(io_ctx, rel_dir);
+            const rel_file = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ rel_dir, fname });
+            defer alloc.free(rel_file);
+            try dir.writeFile(io_ctx, .{ .sub_path = rel_file, .data = "// stub\n" });
+            const abs_file = try std.fs.path.join(alloc, &.{ base_abs, rel_file });
+            errdefer alloc.free(abs_file);
+            try paths.append(alloc, abs_file);
+        }
+    }.run;
+
+    inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+        switch (entry.graph) {
+            .single => |root| {
+                const hdrs = try codegen.collectUniqueHeaders(a, root);
+                defer a.free(hdrs);
+                for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+            },
+            .two_stage => |ts| {
+                const h1 = try codegen.collectUniqueHeaders(a, ts.stage1);
+                defer a.free(h1);
+                for (h1) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+                const h2 = try codegen.collectUniqueHeaders(a, ts.stage2);
+                defer a.free(h2);
+                for (h2) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+            },
+            .horizontal => |h| {
+                const hh = try codegen.collectUniqueHeadersForHorizontal(a, h);
+                defer a.free(hh);
+                for (hh) |hdr| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, hdr);
+            },
+        }
+    }
+
+    const out_dir = try std.fs.path.join(a, &.{ tmp_abs, "out_dev" });
+    defer a.free(out_dir);
+    try emitDeviceMslBundle(a, io, out_dir, stub_paths.items);
+
+    const manifest_bytes = try tmp.dir.readFileAlloc(io, "out_dev/manifest.tsv", a, .limited(4 * 1024 * 1024));
+    defer a.free(manifest_bytes);
+
+    var found_splitk2_s2 = false;
+    var found_epilogues_hdr = false;
+    var lines = std.mem.splitScalar(u8, manifest_bytes, '\n');
+    _ = lines.next(); // header
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const kind = cols.next() orelse continue;
+        const path = cols.next() orelse continue;
+        _ = cols.next() orelse continue; // graphs
+        const backends = cols.next() orelse continue;
+
+        if (std.mem.eql(u8, kind, "unit") and std.mem.eql(u8, path, "nax_gemm_i8_b256f_splitk2_s2_metal.metal")) {
+            found_splitk2_s2 = true;
+            try std.testing.expectEqualStrings("metal", backends);
+        }
+        if (std.mem.eql(u8, kind, "header") and std.mem.eql(u8, path, "nax_int8/nax_int8_epilogues.qkh.hpp")) {
+            found_epilogues_hdr = true;
+            try std.testing.expectEqualStrings("metal", backends);
+        }
+    }
+    try std.testing.expect(found_splitk2_s2);
+    try std.testing.expect(found_epilogues_hdr);
+}
