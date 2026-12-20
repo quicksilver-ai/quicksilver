@@ -23,6 +23,7 @@ const builtin = @import("builtin");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const kg_elem = @import("quickgroup_elem");
+pub const dtype_rules = @import("dtype_rules.zig");
 
 // ── Exact `mlx-c` ABI Types (matching `include/mlx/c/*.h`) ───────────────────
 
@@ -138,28 +139,6 @@ pub fn fromQsDType(dt: ext.DType) mlx_dtype {
 
 fn isFloatDType(dt: ext.DType) bool {
     return dt == .float16 or dt == .bfloat16 or dt == .float32;
-}
-
-fn promoteDType(a: ext.DType, b: ext.DType) ext.DType {
-    if (a == b) return a;
-    if (a == .float32 or b == .float32) return .float32;
-    if ((a == .float16 and b == .bfloat16) or (a == .bfloat16 and b == .float16)) return .float32;
-    if (a == .bfloat16 or b == .bfloat16) return .bfloat16;
-    if (a == .float16 or b == .float16) return .float16;
-    if (a == .bool_) return b;
-    if (b == .bool_) return a;
-    if (a == .int64 or b == .int64) return .int64;
-    if (a == .uint64 or b == .uint64) {
-        if (a == .int8 or a == .int16 or a == .int32 or b == .int8 or b == .int16 or b == .int32) return .float32;
-        return .uint64;
-    }
-    if ((a == .int32 and b == .uint32) or (a == .uint32 and b == .int32)) return .int64;
-    if (a == .int32 or b == .int32) return .int32;
-    if (a == .uint32 or b == .uint32) return .uint32;
-    if (a == .int16 or b == .int16) return .int16;
-    if (a == .uint16 or b == .uint16) return .uint16;
-    if (a == .int8 or b == .int8) return .int8;
-    return .uint8;
 }
 
 // ── Diagnostics, Error Latch & `kit.mlx` Helpers ─────────────────────────────
@@ -1816,9 +1795,7 @@ const Runtime = struct {
     }
 
     fn finishDestroyAfterQuiesce(self: *Runtime) void {
-        // 5. Dump `[qs-mem-diag]` once per Runtime after all handlers have drained.
-        root.lifecycle.hold.dumpMemDiagForRuntime();
-        // 6. Destroy stream, ring cores, MemPool core, and Context (owner teardown).
+        // 5. Destroy stream, ring cores, MemPool core, and Context (owner teardown).
         self.streams[0].deinit();
         if (self.med_ring) |mr| {
             mr.closeAndRelease(&self.ctx);
@@ -4147,12 +4124,11 @@ pub fn maxRecommendedWorkingSet() usize {
     return std.math.cast(usize, ctx.dev.info.recommended_working_set_bytes) orelse std.math.maxInt(usize);
 }
 
-/// Epoch-aware async flush: commits each stream's open command buffer with ZERO host wait
-/// ONLY if at least one array in `vec` was written in that stream's currently open CB.
-pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
-    if (tls_session != null) return 0;
-    const rt = g_rt orelse return 0;
-    const vb: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return 0));
+/// The highest pending write epoch per stream over the arrays in `vec`, or null when no array in
+/// `vec` has a GPU write (empty arrays and host-only arrays have none). One owner for `mlx_eval` and
+/// `mlx_async_eval`, which differ only in whether the host waits.
+fn vecWriteEpochs(vec: mlx_vector_array) ?EpochVec {
+    const vb: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return null));
     var max_we: EpochVec = ZERO_EPOCHS;
     var any: bool = false;
     for (vb.items.items) |a| {
@@ -4167,37 +4143,31 @@ pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
             }
         }
     }
-    if (!any) return 0;
-    rt.flushEpochs(max_we) catch |e| {
+    return if (any) max_we else null;
+}
+
+/// Stock MLX `eval`: returns only after every array in `vec` is computed. It commits the command
+/// buffers that write those arrays, then blocks until their epochs succeeded, and returns -1 if one
+/// failed or was aborted. `mlx_async_eval` is the non-blocking form.
+pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
+    if (tls_session != null) return 0;
+    const rt = g_rt orelse return 0;
+    const eps = vecWriteEpochs(vec) orelse return 0;
+    rt.waitForEpochs(eps) catch |e| {
         recordError(@errorName(e));
         return -1;
     };
     return 0;
 }
 
-/// Epoch-aware async flush: commits ONLY the stream(s) whose open command buffer wrote an array
-/// in `vec` (e.g. flushing Stream 1 after `kickAttentionSplit2` without disturbing Stream 0's
-/// concurrent `attn`/`gdn` encoding, and preserving `draft_overlap.dispatch` CB boundaries).
+/// Stock MLX `async_eval`: commits ONLY the stream(s) whose open command buffer wrote an array in
+/// `vec`, with no host wait (e.g. flushing Stream 1 after `kickAttentionSplit2` without disturbing
+/// Stream 0's concurrent `attn`/`gdn` encoding, and preserving `draft_overlap.dispatch` CB boundaries).
 pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
     if (tls_session != null) return 0;
     const rt = g_rt orelse return 0;
-    const vb: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return 0));
-    var max_we: EpochVec = ZERO_EPOCHS;
-    var any: bool = false;
-    for (vb.items.items) |a| {
-        const box = boxFromArr(a) orelse continue;
-        if (box.storage == .empty) continue;
-        const rb = box.rootBox();
-        inline for (0..MAX_GPU_STREAMS) |k| {
-            const we = rb.write_epochs[k].load(.acquire);
-            if (we > max_we[k]) {
-                max_we[k] = we;
-                any = true;
-            }
-        }
-    }
-    if (!any) return 0;
-    rt.flushEpochs(max_we) catch |e| {
+    const eps = vecWriteEpochs(vec) orelse return 0;
+    rt.flushEpochs(eps) catch |e| {
         recordError(@errorName(e));
         return -1;
     };
@@ -6271,7 +6241,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
     for (vec.items.items) |a| {
         const b = boxFromArr(a) orelse return -1;
         if (b.storage == .empty or b.tensor.ndim != nd) return -1;
-        out_dt = promoteDType(out_dt, b.tensor.dtype);
+        out_dt = dtype_rules.promote(out_dt, b.tensor.dtype);
         for (0..nd) |d| {
             if (d != ax and b.tensor.shape[d] != out_dims[d]) return -1;
         }
@@ -7280,7 +7250,7 @@ fn runBinaryOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float
     const bb_raw = boxFromArr(b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
 
-    var dt = promoteDType(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
+    var dt = dtype_rules.promote(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
     if (force_float and !isFloatDType(dt)) dt = .float32;
     checkBinaryOpDType(op, dt) catch {
         return failErr("mlx binary bitwise/shift op is unsupported for floating-point dtype");
@@ -7442,7 +7412,7 @@ fn runCompareOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32) c_int {
     const ab_raw = boxFromArr(a) orelse return -1;
     const bb_raw = boxFromArr(b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
-    var dt = promoteDType(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
+    var dt = dtype_rules.promote(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
     if (dt == .int8 or dt == .int16 or dt == .uint16) dt = .int32;
 
     const ab = castBox(ab_raw, dt) catch return -1;
@@ -7587,7 +7557,7 @@ pub fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_arr
     const yb_raw = boxFromArr(y) orelse return -1;
     if (cb_raw.storage == .empty or xb_raw.storage == .empty or yb_raw.storage == .empty) return -1;
 
-    const dt = promoteDType(xb_raw.tensor.dtype, yb_raw.tensor.dtype);
+    const dt = dtype_rules.promote(xb_raw.tensor.dtype, yb_raw.tensor.dtype);
     const cb = castBox(cb_raw, .bool_) catch return -1;
     defer cb.release();
     const xb = castBox(xb_raw, dt) catch return -1;
@@ -9298,7 +9268,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
     if (ab_raw.tensor.ndim < 2 or bb_raw.tensor.ndim < 2) return -1;
 
-    const dt = promoteDType(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
+    const dt = dtype_rules.promote(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
     const ab = castBox(ab_raw, dt) catch return -1;
     defer ab.release();
     const bb = castBox(bb_raw, dt) catch return -1;
@@ -9846,7 +9816,7 @@ pub fn mlx_addmm(res: *mlx_array, c: mlx_array, a: mlx_array, b: mlx_array, alph
 /// Result dtype of an affine quantized matmul, as stock computes it (ops.cpp
 /// validate_mode_with_type, then promote_types with x).
 fn affineQmmDType(x: ext.DType, scales: ext.DType, biases: ext.DType) ext.DType {
-    return promoteDType(x, promoteDType(scales, biases));
+    return dtype_rules.promote(x, dtype_rules.promote(scales, biases));
 }
 
 /// The one admission rule for the bf16 matmul kernels (quantized_matmul's fast paths and
@@ -9970,7 +9940,7 @@ pub fn mlx_gather_mm(
     const ab_raw = boxFromArr(a) orelse return -1;
     const bb_raw = boxFromArr(b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty or bb_raw.tensor.ndim != 3) return -1;
-    const out_dt = promoteDType(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
+    const out_dt = dtype_rules.promote(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
     if (!isFloatDType(out_dt)) return failErr("mlx_gather_mm: the result dtype must be a real floating type");
 
     const ab_c = ensureContiguousBox(ab_raw) catch return -1;
@@ -10202,13 +10172,17 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
     _ = s;
     const xb_raw = boxFromArr(x) orelse return -1;
     if (xb_raw.storage == .empty) return -1;
-    const xb = ensureContiguousBox(xb_raw) catch return -1;
+    const wb_raw: ?*ArrayBox = if (boxFromArr(weight)) |w| (if (w.storage == .empty) null else w) else null;
+    // Stock computes in result_type(x, weight) and casts both inputs to it.
+    const dt = if (wb_raw) |w| dtype_rules.promote(xb_raw.tensor.dtype, w.tensor.dtype) else xb_raw.tensor.dtype;
+    const xc = castBox(xb_raw, dt) catch return -1;
+    defer xc.release();
+    const xb = ensureContiguousBox(xc) catch return -1;
     defer xb.release();
-    const wb_raw = boxFromArr(weight);
     var wb_c: ?*ArrayBox = null;
     defer if (wb_c) |w| w.release();
-    if (wb_raw != null and wb_raw.?.storage != .empty) {
-        const wc = castBox(wb_raw.?, xb.tensor.dtype) catch return -1;
+    if (wb_raw) |w_raw| {
+        const wc = castBox(w_raw, dt) catch return -1;
         defer wc.release();
         wb_c = ensureContiguousBox(wc) catch return -1;
     }
@@ -11871,7 +11845,7 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
     for ([_]?*ArrayBox{ w, b }) |opt| {
         const param = opt orelse continue;
         if (param.tensor.ndim != 1 or param.tensor.shape[0] != shape[shape.len - 1]) return -1;
-        if (w != null) dtype = promoteDType(dtype, param.tensor.dtype);
+        if (w != null) dtype = dtype_rules.promote(dtype, param.tensor.dtype);
     }
     if (!isFloatDType(dtype)) return -1;
     const width: u32 = @intCast(shape[shape.len - 1]);
@@ -12081,7 +12055,7 @@ pub fn mlx_fast_gated_delta_update(out: *mlx_vector_array, q: mlx_array, k: mlx_
     if (!hasDims(bb, vs[0..3]) or (!hasDims(gb, vs[0..3]) and !hasDims(gb, &.{ vs[0], vs[1], hv, dk }))) return -1;
     if (init_box) |ib| if (!hasDims(ib, &state_shape)) return -1;
     if (mb) |m| if (!hasDims(m, vs[0..2])) return -1;
-    const promoted = promoteDType(qb.tensor.dtype, kb.tensor.dtype);
+    const promoted = dtype_rules.promote(qb.tensor.dtype, kb.tensor.dtype);
     const dtype: ext.DType = if (isFloatDType(promoted)) promoted else .float32;
     var inputs: [7]*ArrayBox = undefined;
     var used: usize = 0;
@@ -12148,7 +12122,7 @@ pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: m
     const l = getShape(a);
     const r = getShape(b);
     const ranges = getShape(segments);
-    const dt = promoteDType(x.tensor.dtype, w.tensor.dtype);
+    const dt = dtype_rules.promote(x.tensor.dtype, w.tensor.dtype);
     if (!isFloatDType(dt) or l.len != 2 or r.len != 2 or l[1] != r[0] or !integerIndex(idx)) return -1;
     if (ranges.len == 0 or ranges.len >= ext.types.MAX_DIMS or ranges[ranges.len - 1] != 2) return -1;
     var shape: MatrixShape = undefined;
@@ -12175,7 +12149,7 @@ pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c
     const x = optionalBox(a) orelse return -1;
     const w = optionalBox(b) orelse return -1;
     if (optionalBox(om) == null and optionalBox(lm) == null and optionalBox(rm) == null) return mlx_matmul(out, a, b, s);
-    const dt = promoteDType(x.tensor.dtype, w.tensor.dtype);
+    const dt = dtype_rules.promote(x.tensor.dtype, w.tensor.dtype);
     if ((block != 32 and block != 64) or !isFloatDType(dt)) return -1;
     const l = getShape(a);
     const r = getShape(b);
@@ -12680,6 +12654,18 @@ pub fn streamSubmittedEpochForTest() u64 {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const rt = g_rt orelse return 0;
     return rt.streams[0].submitted_epoch.load(.acquire);
+}
+
+/// Test-only helper: true when every GPU write to `arr` (its root box) is terminal on stream 0,
+/// read without waiting and without flushing.
+pub fn arrayWritesTerminalForTest(arr: mlx_array) bool {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const rt = g_rt orelse return true;
+    const box = boxFromArr(arr) orelse return true;
+    if (box.storage == .empty) return true;
+    const wes = box.rootBox().snapshotWriteEpochs();
+    if (wes[0] == EPOCH_NONE) return true;
+    return rt.streams[0].isEpochTerminal(wes[0]);
 }
 
 /// Test-only helper: returns the backing `Tensor` (with `mtl_buf` and `owner` hold) of `arr`.

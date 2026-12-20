@@ -34,17 +34,6 @@ typedef enum QsMetalBarrierMode {
 extern "C" {
 #endif
 
-typedef struct QsDeviceInfo {
-    char name[128];
-    uint64_t max_buffer_length;
-    uint64_t max_recommended_working_set_size;
-    uint32_t max_threadgroup_memory_length;
-    uint32_t max_threads_per_threadgroup;
-    uint32_t language_version; // major << 16 | minor
-    uint8_t has_unified_memory;
-    uint8_t supports_nax;      // macOS 26.2+ and observed MTLDevice.architecture.name gen >= 17 (>= 18 for 'p')
-} QsDeviceInfo;
-
 enum {
     QS_MATH_FAST = 0,
     QS_MATH_PRECISE = 1,
@@ -53,7 +42,6 @@ enum {
 };
 
 QS_HIDDEN const char* qs_metal_last_error(void);
-QS_HIDDEN uint8_t qs_metal_nax_eligible(uint8_t is_macos_26_2_plus, const char* arch_name);
 QS_HIDDEN int qs_metal_latch_eager_v2(int enabled);
 #ifdef QS_ENABLE_TEST_PROBES
 QS_HIDDEN void qs_metal_set_residency_refresh_ms_override(long ms);
@@ -63,7 +51,6 @@ QS_HIDDEN uint64_t qs_metal_eager_imp_hits(void);
 
 QS_HIDDEN void* qs_device_default(void);
 QS_HIDDEN void qs_device_release(void* dev);
-QS_HIDDEN int qs_device_info(void* dev, QsDeviceInfo* out_info);
 QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap);
 
 QS_HIDDEN void* qs_queue_create(void* dev);
@@ -72,7 +59,6 @@ QS_HIDDEN void qs_queue_make_resident(void* queue, void* buf);
 QS_HIDDEN void qs_queue_evict_resident(void* queue, void* buf);
 QS_HIDDEN void qs_queue_commit_residency(void* queue);
 #ifdef QS_ENABLE_TEST_PROBES
-QS_HIDDEN int qs_device_supports_residency_sets(void* dev);
 QS_HIDDEN int qs_queue_residency_stats(
     void* queue,
     uint32_t* out_refs,
@@ -103,6 +89,7 @@ QS_HIDDEN int qs_library_is_precompiled(
     void* dev,
     const char* source,
     size_t source_len,
+    uint32_t lang_ver,
     int math_mode);
 QS_HIDDEN int qs_precompiled_lang_ver_matches(uint32_t entry_lang_ver, uint32_t runtime_lang_ver);
 QS_HIDDEN uint64_t qs_library_record_precompiled_miss(void);
@@ -125,6 +112,7 @@ QS_HIDDEN void* qs_pipeline_compile(
     const char* source,
     size_t source_len,
     const char* fn_name,
+    uint32_t lang_ver,
     int math_mode,
     uint32_t jit_math_mode,
     uint32_t macro_mask,

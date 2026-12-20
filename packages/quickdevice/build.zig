@@ -12,9 +12,9 @@ const std = @import("std");
 /// Build-script-time access to the single-owner backend extension catalog (#787).
 pub const backend_catalog = @import("src/backend_catalog.zig");
 
-/// Single authoritative Objective-C compile flags shared across all `.m` translation units
-/// (`packages/quickdevice/src/c/qd_metal.m` and root `src/c/qs_metal.m`). Forces inclusion
-/// of `qs_no_env.h` to poison direct environment reads in Objective-C.
+/// Single authoritative Objective-C compile flags shared across `.m` translation units
+/// outside `qd_observe.m` (notably root `src/c/qs_metal.m`). Forces inclusion of
+/// `qs_no_env.h` (no direct env reads) and `qs_no_observe.h` (no direct capability observation).
 pub const OBJC_BASE_FLAGS = [_][]const u8{
     "-O2",
     "-fobjc-arc",
@@ -22,25 +22,40 @@ pub const OBJC_BASE_FLAGS = [_][]const u8{
     "-Wextra",
 };
 
-/// Build the shared Objective-C compile flags with `-include <qs_no_env.h>` resolved against
-/// `header_root` so Zig's C cache scanner and clang find the exact header in root, standalone
-/// package, and external consumer builds.
+/// Build Objective-C compile flags for the single hardware observer (`qd_observe.m`):
+/// forces `-include <qs_no_env.h>` only (without `qs_no_observe.h`).
+pub fn objcObserverFlags(
+    b: *std.Build,
+    header_root: std.Build.Cache.Path,
+) []const []const u8 {
+    const env_hdr = header_root.joinString(b.allocator, "src/c/qs_no_env.h") catch @panic("OOM");
+    return std.mem.concat(b.allocator, []const u8, &.{
+        &OBJC_BASE_FLAGS,
+        &.{ "-include", env_hdr },
+    }) catch @panic("OOM");
+}
+
+/// Build the shared Objective-C compile flags with `-include <qs_no_env.h>` and
+/// `-include <qs_no_observe.h>` resolved against `header_root` so Zig's C cache scanner
+/// and clang find the exact headers in root, standalone package, and external consumer builds.
 pub fn objcFlags(
     b: *std.Build,
     header_root: std.Build.Cache.Path,
     header_rel_path: []const u8,
     enable_test_probes: bool,
 ) []const []const u8 {
-    const hdr_path = header_root.joinString(b.allocator, header_rel_path) catch @panic("OOM");
+    const env_hdr = header_root.joinString(b.allocator, header_rel_path) catch @panic("OOM");
+    const obs_hdr = header_root.joinString(b.allocator, "src/c/qs_no_observe.h") catch @panic("OOM");
     const extra: []const []const u8 = if (enable_test_probes)
-        &.{ "-include", hdr_path, "-DQS_ENABLE_TEST_PROBES=1" }
+        &.{ "-include", env_hdr, "-include", obs_hdr, "-DQS_ENABLE_TEST_PROBES=1" }
     else
-        &.{ "-include", hdr_path };
+        &.{ "-include", env_hdr, "-include", obs_hdr };
     return std.mem.concat(b.allocator, []const u8, &.{ &OBJC_BASE_FLAGS, extra }) catch @panic("OOM");
 }
 
 /// Build the shared Objective-C compile flags from a `quickdevice` dependency, keeping the
-/// `src/c/qs_no_env.h` header path owned exclusively inside `packages/quickdevice/build.zig`.
+/// `src/c/qs_no_env.h` and `src/c/qs_no_observe.h` paths owned exclusively inside
+/// `packages/quickdevice/build.zig`.
 pub fn objcFlagsForDep(
     b: *std.Build,
     qdev_dep: *std.Build.Dependency,
@@ -49,7 +64,7 @@ pub fn objcFlagsForDep(
     return objcFlags(b, qdev_dep.builder.root, "src/c/qs_no_env.h", enable_test_probes);
 }
 
-pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+fn attachObserverMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     mod.addIncludePath(b.path("src/c"));
     if (target.result.os.tag == .macos) {
         if (b.graph.host.result.os.tag == .macos and !target.query.isNative()) {
@@ -63,8 +78,8 @@ pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.Reso
             mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "lib" }) });
         }
         mod.addCSourceFile(.{
-            .file = b.path("src/c/qd_metal.m"),
-            .flags = objcFlags(b, b.root, "src/c/qs_no_env.h", false),
+            .file = b.path("src/c/qd_observe.m"),
+            .flags = objcObserverFlags(b, b.root),
         });
         mod.linkFramework("Metal", .{});
         mod.linkFramework("Foundation", .{});
@@ -120,6 +135,34 @@ pub fn build(b: *std.Build) void {
     });
     const qsenv_mod = qsenv_dep.module("qsenv");
 
+    // Single-owner hardware observer module (`qd_observe`: layout-pinned against qd_observe.h).
+    const qd_observe_tc = b.addTranslateC(.{
+        .root_source_file = b.path("src/c/qd_observe.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const qd_observe_c_mod = qd_observe_tc.createModule();
+    const qd_observe_mod = b.addModule("qd_observe", .{
+        .root_source_file = b.path("src/observe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "qd_observe_c", .module = qd_observe_c_mod },
+        },
+    });
+    attachObserverMetal(b, qd_observe_mod, target);
+
+    // Pure-Zig (zero I/O, zero ObjC) single-owner hardware capability rule module.
+    const capability_mod = b.addModule("capability", .{
+        .root_source_file = b.path("src/capability.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "qd_observe", .module = qd_observe_mod },
+        },
+    });
+
     const qd_mod = b.addModule("quickdevice", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -128,12 +171,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "backend_catalog", .module = backend_catalog_mod },
+            .{ .name = "qd_observe", .module = qd_observe_mod },
+            .{ .name = "capability", .module = capability_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
         },
     });
-    attachMetal(b, qd_mod, target);
 
     const shared_lib = b.addLibrary(.{
         .name = "quickdevice",
@@ -224,6 +268,18 @@ pub fn build(b: *std.Build) void {
     });
     const run_devmatch_tests = b.addRunArtifact(devmatch_tests);
 
+    const qd_observe_tests = b.addTest(.{
+        .name = "qd-observe-unit-test",
+        .root_module = qd_observe_mod,
+    });
+    const run_qd_observe_tests = b.addRunArtifact(qd_observe_tests);
+
+    const capability_tests = b.addTest(.{
+        .name = "capability-unit-test",
+        .root_module = capability_mod,
+    });
+    const run_capability_tests = b.addRunArtifact(capability_tests);
+
     const cabi_audit_mod = b.addModule("quickdevice_cabi_audit", .{
         .root_source_file = b.path("src/cabi_audit_tool.zig"),
         .target = target,
@@ -248,6 +304,8 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run headless CPU unit tests for quickdevice");
     test_step.dependOn(&run_cabi_error_tests.step);
     test_step.dependOn(&run_devmatch_tests.step);
+    test_step.dependOn(&run_qd_observe_tests.step);
+    test_step.dependOn(&run_capability_tests.step);
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_suite_tests.step);
     test_step.dependOn(&run_cabi_audit.step);

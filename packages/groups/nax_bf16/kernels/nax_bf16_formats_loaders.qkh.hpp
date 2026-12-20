@@ -6,22 +6,7 @@
 //   - Mxfp4WeightLoader   (row-major [N, K/32] 17-byte OCP MXFP4 blocks with e8m0 == 0 exact bit-decode)
 // Requires `qs_kernel.h` to be concatenated/included before this unit.
 
-// ── Format-specific inline scalar/block decoders (GGUF Q4_0 / Q8_0 live in qs_kernel.h) ──
-
-// OCP FP8 E4M3FN (1 sign, 4 exp bias=7, 3 mant, no Inf, 0x7F/0xFF=NaN) -> f32.
-QS_FUNC QS_FORCEINLINE float qs_fmt_fp8_e4m3_to_f32(qs_u8 bits) {
-    const qs_u32 sign = ((qs_u32)(bits & 0x80u)) << 24u;
-    const qs_u32 exp = (qs_u32)((bits >> 3u) & 0x0Fu);
-    const qs_u32 mant = (qs_u32)(bits & 0x07u);
-    if (exp == 0x0Fu && mant == 0x07u) {
-        return qs_bits_to_f32(0x7fc00000u);
-    }
-    if (exp == 0u) {
-        const qs_u32 mag_bits = qs_f32_to_bits((float)mant * 0.001953125f);
-        return qs_bits_to_f32(sign | mag_bits);
-    }
-    return qs_bits_to_f32(sign | ((exp + 120u) << 23u) | (mant << 20u));
-}
+// ── Format-specific inline scalar/block decoders (FP8 E4M3FN / GGUF Q4_0 / Q8_0 live in qs_kernel.h) ──
 
 // OCP FP4 E2M1 nibble (bit 3 = sign, bits 0..2 = {0, 0.5, 1, 1.5, 2, 3, 4, 6}) -> f32.
 QS_FUNC QS_FORCEINLINE float qs_fmt_e2m1_to_f32(qs_u8 nib) {

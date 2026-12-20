@@ -106,6 +106,29 @@ fn expectQuantRefused(err_buf: []u8, call: anytype, args: anytype) !void {
     try std.testing.expect(msg.len > 0);
 }
 
+test "gpu: concatenate's result dtype is stock's promote_types on every pair of stored dtypes" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const zeros: [8]u8 = @splat(0);
+    const shape = [_]c_int{1};
+    for (std.enums.values(qs.ext.DType)) |a| for (std.enums.values(qs.ext.DType)) |b| {
+        const parts = [_]m.mlx_array{
+            m.mlx_array_new_data(@ptrCast(&zeros), &shape, 1, m.fromQsDType(a)),
+            m.mlx_array_new_data(@ptrCast(&zeros), &shape, 1, m.fromQsDType(b)),
+        };
+        defer for (parts) |p| {
+            _ = m.mlx_array_free(p);
+        };
+        const vec = m.mlx_vector_array_new_data(&parts, parts.len);
+        defer _ = m.mlx_vector_array_free(vec);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&out, vec, 0, s));
+        try std.testing.expectEqual(m.fromQsDType(m.dtype_rules.promote(a, b)), m.mlx_array_dtype(out));
+    };
+}
+
 test "gpu: #579 quantized_matmul refuses x whose last dim is not w.shape[-1] * 32 / bits" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -255,6 +278,34 @@ test "gpu: mlx_async_eval coalescing preserves exact host readback flush semanti
         const expected = qs.bf16ToF32(a_host[idx]) * 7.0;
         try std.testing.expectApproxEqAbs(expected, qs.bf16ToF32(got[idx]), 0.05);
     }
+}
+
+test "gpu: mlx_eval returns after its arrays are computed, as stock MLX eval does" {
+    // Stock MLX `eval` blocks until its outputs are computed; `async_eval` does not. Before this
+    // test, `mlx_eval` only committed the command buffer and returned, the same as `mlx_async_eval`.
+    // The chain below is large enough that it cannot finish between the commit and the return.
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const sh = [_]c_int{ 4096, 4096 };
+    var a = m.mlx_array_new();
+    defer _ = m.mlx_array_free(a);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh, 2, .bfloat16, s));
+    var cur = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&cur, a, a, s));
+    for (0..16) |_| {
+        var next = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&next, cur, a, s));
+        _ = m.mlx_array_free(cur);
+        cur = next;
+    }
+    defer _ = m.mlx_array_free(cur);
+    const v = m.mlx_vector_array_new_value(cur);
+    defer _ = m.mlx_vector_array_free(v);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_eval(v));
+    // Read the epoch state directly: a data access would wait by itself and hide the defect.
+    try std.testing.expect(m.arrayWritesTerminalForTest(cur));
+    try std.testing.expectEqual(qs.f32ToBf16(2.0), m.mlx_array_data_bfloat16(cur).?[0]);
 }
 
 test "gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vectorized fill + strided concat + full-overwrite slice_update" {

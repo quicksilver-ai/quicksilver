@@ -691,6 +691,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             ctx.dev.raw,
             chk.src.ptr,
             chk.src.len,
+            ctx.dev.info.api_version,
             @intFromEnum(chk.mode),
         ));
         checks_run += 1;
@@ -706,6 +707,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         core_b.msl_source.?.ptr,
         core_b.msl_source.?.len,
+        ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.precise),
     ));
     checks_run += 1;
@@ -716,6 +718,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         tr_b.msl_source.?.ptr,
         tr_b.msl_source.?.len,
+        ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.mlx_safe),
     ));
     checks_run += 1;
@@ -732,6 +735,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         fmt_msl.ptr,
         fmt_msl.len,
+        ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.precise),
     ));
     checks_run += 1;
@@ -747,6 +751,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         smoke_msl.ptr,
         smoke_msl.len,
+        ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.precise),
     ));
     checks_run += 1;
@@ -772,6 +777,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                     ctx.dev.raw,
                     chk.src.ptr,
                     chk.src.len,
+                    ctx.dev.info.api_version,
                     @intFromEnum(mode),
                 ));
                 checks_run += 1;
@@ -799,6 +805,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         inline_msl.ptr,
         inline_msl.len,
+        ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.precise),
     ));
     checks_run += 1;
@@ -834,6 +841,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
             ctx.dev.raw,
             kg_ops.MATMUL_MSL.ptr,
             kg_ops.MATMUL_MSL.len,
+            ctx.dev.info.api_version,
             @intFromEnum(tc.mode),
         ));
 
@@ -844,6 +852,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
+                ctx.dev.info.api_version,
                 @intFromEnum(tc.mode),
             ));
 
@@ -853,6 +862,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.mlx_nax_gemm.THIN_SOURCE.ptr,
                 qs.mlx_nax_gemm.THIN_SOURCE.len,
+                ctx.dev.info.api_version,
                 @intFromEnum(tc.mode),
             ));
 
@@ -862,6 +872,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.mlx_nax_qmm.SOURCE.ptr,
                 qs.mlx_nax_qmm.SOURCE.len,
+                ctx.dev.info.api_version,
                 @intFromEnum(tc.mode),
             ));
 
@@ -871,6 +882,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
+                ctx.dev.info.api_version,
                 @intFromEnum(tc.mode),
             ));
 
@@ -880,6 +892,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.mlx_nax_sdpa.SOURCE.ptr,
                 qs.mlx_nax_sdpa.SOURCE.len,
+                ctx.dev.info.api_version,
                 @intFromEnum(tc.mode),
             ));
         }

@@ -337,7 +337,6 @@ pub const HoldContext = struct {
         remove_fn: ?ResidencyMutFn,
         commit_fn: ?ResidencyCommitFn,
     ) Error!*HoldContext {
-        registerDiagAtexit();
         const hc = std.heap.c_allocator.create(HoldContext) catch return Error.OutOfMemory;
         hc.* = .{
             .owner_queue_raw = queue_raw,
@@ -354,7 +353,6 @@ pub const HoldContext = struct {
         comptime {
             if (!builtin.is_test) @compileError("HoldContext.create() without a queue is test-only; use createForQueue");
         }
-        registerDiagAtexit();
         const hc = std.heap.c_allocator.create(HoldContext) catch return Error.OutOfMemory;
         hc.* = .{};
         return hc;
@@ -389,8 +387,7 @@ pub const HoldContext = struct {
     }
 
     pub fn addInflightDeadBytes(self: *HoldContext, bytes: usize) void {
-        const cur = self.inflight_dead_bytes.fetchAdd(bytes, .acq_rel) + bytes;
-        _ = g_diag_dead_bytes_hwm.fetchMax(cur, .monotonic);
+        _ = self.inflight_dead_bytes.fetchAdd(bytes, .acq_rel);
     }
 
     pub fn subInflightDeadBytes(self: *HoldContext, bytes: usize) void {
@@ -548,11 +545,8 @@ pub const HoldContext = struct {
                 }
             }
         } else {
-            if (self.inflight_handlers > MAX_INFLIGHT_CBS) {
-                _ = g_diag_wait_cap_blocks.fetchAdd(1, .monotonic);
-                while (self.inflight_handlers > MAX_INFLIGHT_CBS) {
-                    _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
-                }
+            while (self.inflight_handlers > MAX_INFLIGHT_CBS) {
+                _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
             }
         }
     }
@@ -580,8 +574,6 @@ pub const HoldContext = struct {
         self.inflight_handlers += 1;
         const depth = self.inflight_handlers;
         _ = std.c.pthread_mutex_unlock(&self.mu);
-        _ = g_diag_committed_cbs.fetchAdd(1, .monotonic);
-        _ = g_diag_inflight_hwm.fetchMax(depth, .monotonic);
         return depth;
     }
 
@@ -874,48 +866,3 @@ pub const HoldList = struct {
         }
     }
 };
-
-// ── Lightweight process-wide `[qs-mem-diag]` high-water counters (zero new types, non-test only) ──
-
-extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
-
-var g_diag_atexit_registered: std.atomic.Value(bool) = .init(false);
-var g_diag_dead_bytes_hwm: std.atomic.Value(usize) = .init(0);
-var g_diag_inflight_hwm: std.atomic.Value(u32) = .init(0);
-var g_diag_committed_cbs: std.atomic.Value(u64) = .init(0);
-var g_diag_wait_cap_blocks: std.atomic.Value(u64) = .init(0);
-
-fn registerDiagAtexit() void {
-    if (comptime builtin.is_test) return;
-    if (!g_diag_atexit_registered.swap(true, .acq_rel)) {
-        _ = atexit(&dumpDiagOnceC);
-    }
-}
-
-fn dumpDiagOnceC() callconv(.c) void {
-    dumpMemDiagForRuntime();
-}
-
-/// Print MemPool dead-bytes high-water and in-flight CB depth counters for the current Runtime
-/// (called once per Runtime after `waitForInflightHandlers()`, and as an `atexit` fallback on
-/// abnormal exit without `mlx_shutdown`). Swaps counters to 0 so a re-initialized Runtime reports
-/// its own counters cleanly.
-pub fn dumpMemDiagForRuntime() void {
-    if (comptime builtin.is_test) return;
-    const cbs = g_diag_committed_cbs.swap(0, .monotonic);
-    const dead_hwm = g_diag_dead_bytes_hwm.swap(0, .monotonic);
-    const inflight_hwm = g_diag_inflight_hwm.swap(0, .monotonic);
-    const wait_cap = g_diag_wait_cap_blocks.swap(0, .monotonic);
-    if (cbs == 0 and dead_hwm == 0) return;
-    const dead_mib = @as(f64, @floatFromInt(dead_hwm)) / (1024.0 * 1024.0);
-    std.debug.print(
-        "[qs-mem-diag] MemPool: dead_pinned_hwm={d:.1} MiB ({d} B) | CBs: committed={d} inflight_hwm={d} wait_cap_blocks={d}\n",
-        .{
-            dead_mib,
-            dead_hwm,
-            cbs,
-            inflight_hwm,
-            wait_cap,
-        },
-    );
-}

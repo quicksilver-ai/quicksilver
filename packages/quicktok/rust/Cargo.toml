@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "quicktok"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "C-ABI runtime dylib binding pinned HuggingFace tokenizers (onig backend) for Quicksilver"
+
+[lib]
+name = "quicktok"
+crate-type = ["cdylib"]
+
+[features]
+default = ["onig"]
+onig = ["tokenizers/onig"]
+
+[dependencies]
+tokenizers = { version = "=0.22.1", default-features = false, features = ["onig"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "unwind"

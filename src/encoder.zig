@@ -167,7 +167,6 @@ fn runCompletionSequence(
         //    after `user_fn` with `inflight_handlers` already decremented.
         holds.releaseAllGpuDeferOwnerNotify(hc);
     }
-    payload_to_release.ready.store(0, .monotonic);
     g_payload_pool.release(payload_to_release);
 
     // 2. Run optional registered completion callback (e.g. `ActiveStream.onCmdBufCompleted`).
@@ -178,8 +177,9 @@ fn runCompletionSequence(
 
 fn onCmdBufCompletedTrampoline(ctx_raw: ?*anyopaque, status: c_int) callconv(.c) void {
     const payload: *HandlerPayload = @ptrCast(@alignCast(ctx_raw orelse return));
-    const r = payload.ready.load(.acquire);
-    std.debug.assert(r == 1);
+    // B18: enforce ready == 1 and single-fire atomically in ALL build modes (including ReleaseFast).
+    const r = payload.ready.swap(0, .acq_rel);
+    if (r != 1) @panic("quicksilver: completion trampoline fired before payload ready or twice");
     const hc = payload.hold_ctx;
     const user_fn = payload.user_fn;
     const user_ctx = payload.user_ctx;

@@ -43,6 +43,8 @@ const CoreModules = struct {
     quickformats: *std.Build.Module,
     cabi_error: *std.Build.Module,
     backend_catalog: *std.Build.Module,
+    qd_observe: *std.Build.Module,
+    capability: *std.Build.Module,
     op_contract: *std.Build.Module,
     lifecycle_handle: *std.Build.Module,
     qsyaml: *std.Build.Module,
@@ -85,6 +87,8 @@ const CoreModules = struct {
             self.quickformats,
             self.cabi_error,
             self.backend_catalog,
+            self.qd_observe,
+            self.capability,
             self.op_contract,
             self.lifecycle_handle,
             self.qsyaml,
@@ -135,6 +139,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     });
     const cabi_error_mod = qdev_dep.module("cabi_error");
     const backend_catalog_mod = qdev_dep.module("backend_catalog");
+    const qd_observe_mod = qdev_dep.module("qd_observe");
+    const capability_mod = qdev_dep.module("capability");
     const devmatch_mod = qdev_dep.module("devmatch");
     const qdev_mod = qdev_dep.module("quickdevice");
 
@@ -429,6 +435,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "backend_catalog", .module = backend_catalog_mod },
+            .{ .name = "qd_observe", .module = qd_observe_mod },
+            .{ .name = "capability", .module = capability_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
             .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
             .{ .name = "devmatch", .module = devmatch_mod },
@@ -487,6 +495,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickformats", .module = qf_mod },
                 .{ .name = "cabi_error", .module = cabi_error_mod },
                 .{ .name = "backend_catalog", .module = backend_catalog_mod },
+                .{ .name = "qd_observe", .module = qd_observe_mod },
+                .{ .name = "capability", .module = capability_mod },
                 .{ .name = "op_contract", .module = op_contract_mod },
                 .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
                 .{ .name = "devmatch", .module = devmatch_mod },
@@ -522,6 +532,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickformats = qf_mod,
         .cabi_error = cabi_error_mod,
         .backend_catalog = backend_catalog_mod,
+        .qd_observe = qd_observe_mod,
+        .capability = capability_mod,
         .op_contract = op_contract_mod,
         .lifecycle_handle = lifecycle_handle_mod,
         .qsyaml = qsyaml_mod,
@@ -1236,12 +1248,12 @@ pub fn build(b: *std.Build) void {
         },
     });
     const quickserve_exe = b.addExecutable(.{
-        .name = "qsr",
+        .name = "qsrv",
         .root_module = quickserve_exe_mod,
     });
     const install_quickserve = b.addInstallArtifact(quickserve_exe, .{});
-    b.step("qsr", "Build and install the qsr (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
-    b.step("quickserve", "Build and install the qsr (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
+    b.step("qsrv", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
+    b.step("quickserve", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
     const qdev_mod = core.quickdevice;
 
     // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickformats + quickquant + quickpack + quickstream + quickengine + quickdevice.
@@ -1253,6 +1265,19 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
     });
+    const mem_diag_probe_exe = b.addExecutable(.{
+        .name = "qs-mem-diag-exit-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mem_diag_exit_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        }),
+    });
+    const mem_diag_probe_opts = b.addOptions();
+    mem_diag_probe_opts.addOptionPath("probe_exe_path", mem_diag_probe_exe.getEmittedBin());
+    cpu_test_mod.addOptions("mem_diag_probe_opts", mem_diag_probe_opts);
     cpu_test_mod.addAnonymousImport("quicksilver_backend.h", .{ .root_source_file = b.path("include/quicksilver_backend.h") });
     cpu_test_mod.addAnonymousImport("quicksilver_ext.h", .{ .root_source_file = b.path("include/quicksilver_ext.h") });
     cpu_test_mod.addAnonymousImport("env_docs.md", .{ .root_source_file = b.path("docs/ENVIRONMENT.md") });
@@ -1340,6 +1365,29 @@ pub fn build(b: *std.Build) void {
             core_host.qs_metal_objc_flags);
         test_step.dependOn(&run_objc_no_env.step);
         objc_no_env_step.dependOn(&run_objc_no_env.step);
+    }
+
+    // Host-independent Objective-C source guard complementing qs_no_observe.h (N3):
+    // catches string-based ObjC dispatch and @available(macOS 26+) in any .m outside qd_observe.m.
+    {
+        const grep_mod = b.createModule(.{
+            .root_source_file = b.path("src/c/objc_observe_grep_check.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core_host.fsopen },
+            },
+        });
+        const grep_tests = b.addTest(.{
+            .name = "objc-observe-grep-check",
+            .root_module = grep_mod,
+        });
+        const run_grep = b.addRunArtifact(grep_tests);
+        run_grep.setCwd(b.path("."));
+        run_grep.has_side_effects = true;
+        test_step.dependOn(&run_grep.step);
+        objc_no_env_step.dependOn(&run_grep.step);
     }
 
     const zc_handles = addZigCheckHandles(b, test_step, optimize);
@@ -1928,12 +1976,106 @@ pub fn build(b: *std.Build) void {
     });
     b.step("quickserve-tsan-test", "Run quickserve concurrency tests under ThreadSanitizer").dependOn(&b.addRunArtifact(qs_serve_tsan_tests).step);
 
+    const quicktok_lib_opt = b.option([]const u8, "quicktok-lib", "Path to built libquicktok.{dylib,so} (required for quicktok-dylib-test / quicktok-dylib-tsan-test)");
+
+    const quicktok_mod = b.addModule("quicktok", .{
+        .root_source_file = b.path("packages/quicktok/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
+    });
+    const quicktok_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quicktok/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicktok", .module = quicktok_mod },
+        },
+    });
+    const quicktok_tests = b.addTest(.{
+        .name = "quicktok-test",
+        .root_module = quicktok_test_mod,
+    });
+    const quicktok_test_step = b.step("quicktok-test", "Run pure-Zig quicktok unit tests (no dylib required)");
+    quicktok_test_step.dependOn(&b.addRunArtifact(quicktok_tests).step);
+    test_step.dependOn(quicktok_test_step);
+
+    const quicktok_dylib_step = b.step("quicktok-dylib-test", "Run real libquicktok C-ABI FFI tests (requires -Dquicktok-lib)");
+    const quicktok_dylib_tsan_step = b.step("quicktok-dylib-tsan-test", "Run real libquicktok C-ABI FFI tests under Zig-side ThreadSanitizer (requires -Dquicktok-lib)");
+    if (quicktok_lib_opt) |lib_path| {
+        const quicktok_dylib_opts = b.addOptions();
+        quicktok_dylib_opts.addOption([]const u8, "quicktok_lib_path", lib_path);
+        const quicktok_dylib_opts_mod = quicktok_dylib_opts.createModule();
+
+        const quicktok_dylib_test_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quicktok/src/dylib_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quicktok", .module = quicktok_mod },
+                .{ .name = "quicktok_dylib_opts", .module = quicktok_dylib_opts_mod },
+            },
+        });
+        const quicktok_dylib_tests = b.addTest(.{
+            .name = "quicktok-dylib-test",
+            .root_module = quicktok_dylib_test_mod,
+        });
+        const run_quicktok_dylib = b.addRunArtifact(quicktok_dylib_tests);
+        run_quicktok_dylib.has_side_effects = true;
+        quicktok_dylib_step.dependOn(&run_quicktok_dylib.step);
+
+        const quicktok_tsan_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quicktok/src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core_tsan.fsopen },
+            },
+        });
+        const quicktok_dylib_tsan_test_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quicktok/src/dylib_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "quicktok", .module = quicktok_tsan_mod },
+                .{ .name = "quicktok_dylib_opts", .module = quicktok_dylib_opts_mod },
+            },
+        });
+        const quicktok_dylib_tsan_tests = b.addTest(.{
+            .name = "quicktok-dylib-tsan-test",
+            .root_module = quicktok_dylib_tsan_test_mod,
+        });
+        const run_quicktok_dylib_tsan = b.addRunArtifact(quicktok_dylib_tsan_tests);
+        run_quicktok_dylib_tsan.has_side_effects = true;
+        quicktok_dylib_tsan_step.dependOn(&run_quicktok_dylib_tsan.step);
+    } else {
+        quicktok_dylib_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-dylib-test").step);
+        quicktok_dylib_tsan_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-dylib-tsan-test").step);
+    }
+
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
     qdev_test_step.dependOn(&b.addRunArtifact(cabi_error_unit_tests).step);
     {
         const devmatch_unit_tests = b.addTest(.{
             .name = "devmatch-unit-test",
             .root_module = devmatch_mod,
+        });
+        const qd_observe_unit_tests = b.addTest(.{
+            .name = "qd-observe-unit-test",
+            .root_module = core.qd_observe,
+        });
+        const capability_unit_tests = b.addTest(.{
+            .name = "capability-unit-test",
+            .root_module = core.capability,
         });
         const qdev_unit_tests = b.addTest(.{
             .name = "quickdevice-unit-test",
@@ -1944,6 +2086,8 @@ pub fn build(b: *std.Build) void {
             .root_module = qdev_dep.module("quickdevice_tests"),
         });
         qdev_test_step.dependOn(&b.addRunArtifact(devmatch_unit_tests).step);
+        qdev_test_step.dependOn(&b.addRunArtifact(qd_observe_unit_tests).step);
+        qdev_test_step.dependOn(&b.addRunArtifact(capability_unit_tests).step);
         qdev_test_step.dependOn(&b.addRunArtifact(qdev_unit_tests).step);
         qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
     }
