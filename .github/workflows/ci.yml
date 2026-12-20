@@ -18,9 +18,9 @@ jobs:
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
-      require-darkbloom: true
+      require-darkbloom: false
       lanes: |
-        build-and-test-macos macos_arm64 macos-15
+        build-and-test-macos macos_arm64 xcode-27
 
   build-and-test-macos:
     needs: route

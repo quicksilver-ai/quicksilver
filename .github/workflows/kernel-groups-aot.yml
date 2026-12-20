@@ -64,9 +64,9 @@ jobs:
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
-      require-darkbloom: true
+      require-darkbloom: false
       lanes: |
-        aot-metal-msl macos_arm64 macos-15
+        aot-metal-msl macos_arm64 xcode-27
 
   aot-metal-msl:
     needs: route
