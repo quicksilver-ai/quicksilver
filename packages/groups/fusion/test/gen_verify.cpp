@@ -77,6 +77,7 @@ struct AppendKvEpilogue {
 #include "../kernels/smoke_bf16_hooks.qkh.hpp"
 #include "../../nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"
 #include "../../nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp"
+#include "../../nax_int8/kernels/nax_int8_q80_loader.qkh.hpp"
 #include "../../nax_int8/kernels/nax_int8_epilogues.qkh.hpp"
 #include "../../nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"
 #include "../kernels/drf04_hooks.qkh.hpp"

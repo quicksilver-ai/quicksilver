@@ -19,7 +19,7 @@ const ALL_BACKENDS: c.BackendImpls = .{
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .uint8, .uint32, .int32, .uint64 };
-const ALL_QUANTS = [_]c.QuantFormat{ .bf16, .fp16, .hint8_h256, .hint4l_g16_h256, .mlx_q4_g64 };
+const ALL_QUANTS = [_]c.QuantFormat{ .bf16, .fp16, .hint8_h256, .hint4l_g16_h256, .gguf_q8_0, .mlx_q4_g64 };
 
 const ALL_VT: c.ValueTypeSet = .{
     .dtypes = &ALL_DTYPES,
@@ -84,6 +84,7 @@ const VT_U64: c.ValueType = .{ .dtype = .uint64 };
 const VT_I32: c.ValueType = .{ .dtype = .int32 };
 const VT_HINT8: c.ValueType = .{ .quant = .hint8_h256 };
 const VT_HINT4L: c.ValueType = .{ .quant = .hint4l_g16_h256 };
+const VT_Q8_0: c.ValueType = .{ .quant = .gguf_q8_0 };
 
 const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .metal = .{ .entry_symbol = "qs_fusion_metal", .source_file = "fusion_metal.qk.hpp" },
@@ -96,6 +97,7 @@ const TILE_NAX_I8 = [_]c.TileShape{
     .{ .m = 64, .n = 128, .k = 256 },
     .{ .m = 128, .n = 64, .k = 256 },
     .{ .m = 64, .n = 64, .k = 256 },
+    .{ .m = 64, .n = 64, .k = 32 },
     .{ .m = 32, .n = 64, .k = 256 },
     .{ .m = 16, .n = 64, .k = 256 },
     .{ .m = 16, .n = 32, .k = 256 },
@@ -204,6 +206,22 @@ fn refHint8PackedTgpWeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
 
 fn refHint8InlineScaleFold(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("hint8_inline_scale_fold");
+}
+
+fn refGgufQ80Int8TgpWeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("gguf_q8_0_int8_tgp_weight_loader");
+}
+
+fn refGgufQ80InlineScaleFold(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("gguf_q8_0_inline_scale_fold");
+}
+
+fn refNaxResidualAddStoreBf16(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_residual_add_store_bf16");
+}
+
+fn refNaxBiasAddStoreBf16(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_bias_add_store_bf16");
 }
 
 fn refB256fScaleFold(ctx: *tree.CpuRefContext) anyerror!void {
@@ -1247,6 +1265,60 @@ pub const node_hint8_inline_scale_fold: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const node_gguf_q8_0_int8_tgp_weight_loader: tree.KernelNode = tree.KernelNode.init(
+    "gguf_q8_0_int8_tgp_weight_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_Q8_0, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_packed", .spec = .{ .buffer_ro = .{ .value_type = VT_Q8_0, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 64,
+        .block_k = 32,
+        .cpp_symbol = "GgufQ80Int8TgpWeightLoader",
+        .cpp_header = "nax_int8/nax_int8_q80_loader.qkh.hpp",
+    },
+    refGgufQ80Int8TgpWeightLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_gguf_q8_0_inline_scale_fold: tree.KernelNode = tree.KernelNode.init(
+    "gguf_q8_0_inline_scale_fold",
+    .{
+        .role = .k_fold,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .block_1d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_scale", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = false, .k_idx = false, .batch_idx = false, .group_idx = true, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 64,
+        .block_k = 32,
+        .cpp_symbol = "GgufQ80InlineScaleFold",
+        .cpp_header = "nax_int8/nax_int8_k_fold_hooks.qkh.hpp",
+    },
+    refGgufQ80InlineScaleFold,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 pub const node_b256f_scale_fold: tree.KernelNode = .{
     .id = "b256f_scale_fold",
     .contract = .{
@@ -1523,6 +1595,62 @@ pub const node_nax_row_scale_store_bf16: tree.KernelNode = .{
     .epilogue = null,
 };
 
+pub const node_nax_residual_add_store_bf16: tree.KernelNode = tree.KernelNode.init(
+    "nax_residual_add_store_bf16",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "residual", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 64,
+        .block_k = 256,
+        .cpp_symbol = "NaxResidualAddStoreBf16",
+        .cpp_header = "nax_int8/nax_int8_epilogues.qkh.hpp",
+    },
+    refNaxResidualAddStoreBf16,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_nax_bias_add_store_bf16: tree.KernelNode = tree.KernelNode.init(
+    "nax_bias_add_store_bf16",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "bias", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+            .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 64,
+        .block_k = 256,
+        .cpp_symbol = "NaxBiasAddStoreBf16",
+        .cpp_header = "nax_int8/nax_int8_epilogues.qkh.hpp",
+    },
+    refNaxBiasAddStoreBf16,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 pub const node_nax_store_splitk_partials: tree.KernelNode = .{
     .id = "nax_store_splitk_partials",
     .contract = .{
@@ -1655,6 +1783,7 @@ pub const NAX_MATMUL_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
             .{ .in = VT_I8, .out = VT_I8 },
             .{ .in = VT_HINT4L, .out = VT_I8 },
             .{ .in = VT_HINT8, .out = VT_I8 },
+            .{ .in = VT_Q8_0, .out = VT_I8 },
         },
         .accepted_width_ratio = RATIO_1_1,
         .accepted_transforms = c.TransformSet.only_none,
@@ -2370,6 +2499,119 @@ pub const graph_nax_int8_gemm_hint8_packed_bf16: tree.Graph = .{
                 .weight = &node_hint8_packed_tgp_weight_loader,
                 .k_fold = &node_hint8_inline_scale_fold,
                 .store = &node_nax_store_bf16,
+            },
+            NAX_MATMUL_SLOT_CONTRACTS,
+        ),
+    },
+};
+
+/// Composable NAX INT8 GEMM with swappable in-TGP native INT8 GGUF Q8_0 (FG=32) weight loader
+/// (64x64x32, NSG=4, 14 KiB SMEM). Stages raw 32-byte int8 payloads from 34-byte Q8_0 blocks into
+/// padded double-buffered threadgroup memory and folds inline f16 block scales via
+/// `GgufQ80InlineScaleFold`, reusing `NaxMatmulCore` and `NaxStoreBf16` unchanged.
+pub const graph_nax_int8_gemm_q8_0_bf16: tree.Graph = .{
+    .single = .{
+        .matmul = tree.MatmulCore.init(
+            "nax_int8_gemm_q8_0_bf16",
+            NAX_MATMUL_CORE_CONTRACT,
+            ROOT_OPERAND_CONSTRAINTS,
+            .{
+                .bm = 64,
+                .bn = 64,
+                .fg = 32,
+                .nsg = 4,
+                .sg_b = 4,
+                .mode2_pipe = false,
+                .paired_n = false,
+                .split_k = 1,
+                .swz = 2,
+                .comptime_n = 0,
+                .comptime_k = 0,
+                .bf16_layout = null,
+            },
+            null,
+            refNaxMatmulCore,
+            METAL_ONLY_BACKEND,
+            .{
+                .act_prepass = null,
+                .act = &node_int8_dense_act_loader,
+                .weight = &node_gguf_q8_0_int8_tgp_weight_loader,
+                .k_fold = &node_gguf_q8_0_inline_scale_fold,
+                .store = &node_nax_store_bf16,
+            },
+            NAX_MATMUL_SLOT_CONTRACTS,
+        ),
+    },
+};
+
+/// Composable NAX INT8 GEMM composing swappable in-TGP HINT4L_G16 weight loader with swappable
+/// `NaxResidualAddStoreBf16` epilogue (`y_out = bf16(acc + float(residual))`), zero new matmul loops.
+pub const graph_nax_int8_gemm_hint4l_g16_residual_bf16: tree.Graph = .{
+    .single = .{
+        .matmul = tree.MatmulCore.init(
+            "nax_int8_gemm_hint4l_g16_residual_bf16",
+            NAX_MATMUL_CORE_CONTRACT,
+            ROOT_OPERAND_CONSTRAINTS,
+            .{
+                .bm = 64,
+                .bn = 64,
+                .fg = 256,
+                .nsg = 4,
+                .sg_b = 4,
+                .mode2_pipe = false,
+                .paired_n = false,
+                .split_k = 1,
+                .swz = 2,
+                .comptime_n = 0,
+                .comptime_k = 0,
+                .bf16_layout = null,
+            },
+            null,
+            refNaxMatmulCore,
+            METAL_ONLY_BACKEND,
+            .{
+                .act_prepass = null,
+                .act = &node_int8_dense_act_loader,
+                .weight = &node_hint4l_g16_tgp_weight_loader,
+                .k_fold = &node_b256f_scale_fold,
+                .store = &node_nax_residual_add_store_bf16,
+            },
+            NAX_MATMUL_SLOT_CONTRACTS,
+        ),
+    },
+};
+
+/// Composable NAX INT8 GEMM composing direct B256f INT8 tile weight loader with swappable
+/// `NaxBiasAddStoreBf16` epilogue (`y_out = bf16(acc + float(bias[c]))`), zero new matmul loops.
+pub const graph_nax_int8_gemm_b256f_bias_bf16: tree.Graph = .{
+    .single = .{
+        .matmul = tree.MatmulCore.init(
+            "nax_int8_gemm_b256f_bias_bf16",
+            NAX_MATMUL_CORE_CONTRACT,
+            ROOT_OPERAND_CONSTRAINTS,
+            .{
+                .bm = 64,
+                .bn = 128,
+                .fg = 256,
+                .nsg = 8,
+                .sg_b = 8,
+                .mode2_pipe = true,
+                .paired_n = false,
+                .split_k = 1,
+                .swz = 2,
+                .comptime_n = 0,
+                .comptime_k = 0,
+                .bf16_layout = null,
+            },
+            null,
+            refNaxMatmulCore,
+            METAL_ONLY_BACKEND,
+            .{
+                .act_prepass = null,
+                .act = &node_int8_dense_act_loader,
+                .weight = &node_int8_tile_weight_loader,
+                .k_fold = &node_b256f_scale_fold,
+                .store = &node_nax_bias_add_store_bf16,
             },
             NAX_MATMUL_SLOT_CONTRACTS,
         ),
@@ -4039,6 +4281,9 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_nax_w8a16_b256f_bn32_ks4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_nax_int8_gemm_hint4l_g16_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemm_hint8_packed_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_gemm_q8_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_gemm_hint4l_g16_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_gemm_b256f_bias_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_drf04_swiglu, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_epi01_attn_gate_mul_rot, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_att04_row_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
@@ -4154,6 +4399,9 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_nax_w8a16_b256f_bn32_ks4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_nax_int8_gemm_hint4l_g16_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemm_hint8_packed_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_gemm_q8_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_gemm_hint4l_g16_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_gemm_b256f_bias_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_drf04_swiglu, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_epi01_attn_gate_mul_rot, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_att04_row_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
@@ -4312,6 +4560,9 @@ pub const NaxW8a16B256fBf16Params = params.HostParamsType(graph_nax_w8a16_b256f_
 pub const NaxW8a16B256fBn32Ks4Bf16Params = params.HostParamsType(graph_nax_w8a16_b256f_bn32_ks4_bf16.single);
 pub const NaxInt8GemmHint4lG16Bf16Params = params.HostParamsType(graph_nax_int8_gemm_hint4l_g16_bf16.single);
 pub const NaxInt8GemmHint8PackedBf16Params = params.HostParamsType(graph_nax_int8_gemm_hint8_packed_bf16.single);
+pub const NaxInt8GemmQ80Bf16Params = params.HostParamsType(graph_nax_int8_gemm_q8_0_bf16.single);
+pub const NaxInt8GemmHint4lG16ResidualBf16Params = params.HostParamsType(graph_nax_int8_gemm_hint4l_g16_residual_bf16.single);
+pub const NaxInt8GemmB256fBiasBf16Params = params.HostParamsType(graph_nax_int8_gemm_b256f_bias_bf16.single);
 pub const Drf04SwigluParams = params.HostParamsType(graph_drf04_swiglu.single);
 pub const Drf05QkvNormRopeParams = params.HostParamsType(graph_drf05_qkv_norm_rope.single);
 pub const Drf06KvNormRopeSplitParams = params.HostParamsType(graph_drf06_kv_norm_rope_split.single);

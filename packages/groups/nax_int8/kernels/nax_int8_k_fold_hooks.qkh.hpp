@@ -660,4 +660,85 @@ struct B256fBlkMajorDirectScaleFold {
 #endif
 };
 
+/// Companion K-block scale fold for `GgufQ80Int8TgpWeightLoader`: stages row-major per-32-element
+/// activation scales `x_scale [M, K/32]` and extracts inline 2-byte LE `f16` weight scales from
+/// bytes `[0..1]` of each 34-byte GGUF Q8_0 block in `w_packed [(n * (K/32) + g) * 34]`.
+struct GgufQ80InlineScaleFold {
+    QS_STATIC_CONSTEXPR bool uses_w_scales = true;
+    QS_STATIC_CONSTEXPR bool uses_smem = true;
+    QS_STATIC_CONSTEXPR bool is_paired = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float c_val, QS_CONST_REF(CtxT) ctx) {
+        return qs_fma(c_val, ctx.qs__op_x_scale[ctx.row_idx], 0.0f);
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <qs_u32 BM, qs_u32 BN, qs_u32 SG_B, qs_u32 NT, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void stage_scales_inline(
+        QS_CONST_REF(Bindings) b,
+        int M,
+        int N,
+        size_t nb_total,
+        threadgroup float* sx,
+        threadgroup float* sw,
+        int tid,
+        size_t kb0,
+        int g0,
+        int cnt,
+        int m0,
+        int n0
+    ) {
+        const qs_u32 total_m = (qs_u32)cnt * BM;
+        for (qs_u32 idx = (qs_u32)tid; idx < total_m; idx += NT) {
+            const qs_u32 blk = idx / BM;
+            const qs_u32 r = idx % BM;
+            const int rr = metal::min(m0 + (int)r, M - 1);
+            sx[idx] = b.qs__op_x_scale[(size_t)rr * nb_total + (kb0 + (size_t)(g0 + (int)blk))];
+        }
+        const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
+        const qs_u32 total_n = (qs_u32)cnt * BN;
+        for (qs_u32 idx = (qs_u32)tid; idx < total_n; idx += NT) {
+            const qs_u32 blk = idx / BN;
+            const qs_u32 col = idx % BN;
+            const int cc = metal::min(n0 + (int)col, N - 1);
+            const size_t blk_idx = (size_t)cc * nb_total + (kb0 + (size_t)(g0 + (int)blk));
+            qs_f16 d_f16;
+            d_f16.bits = *reinterpret_cast<const device qs_u16*>(base_u8 + blk_idx * 34ul);
+            sw[idx] = qs_f16_to_f32(d_f16);
+        }
+    }
+
+    template <qs_u32 BM, qs_u32 BN, qs_u32 SG_B, qs_u32 NT, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void stage_scales(
+        QS_CONST_REF(Bindings), int, int, threadgroup float*, threadgroup float*, int, size_t, int, int, int, int
+    ) {}
+
+    static QS_DEVICE QS_FORCEINLINE float fold_elem(
+        float acc,
+        float c_val,
+        const threadgroup float* sxb,
+        const threadgroup float* swb,
+        int r,
+        int n
+    ) {
+        return metal::fma(c_val, sxb[r] * swb[n], acc);
+    }
+
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE float load_scale_prod(
+        QS_CONST_REF(Bindings), QS_PARAM_REF(Params), int, int, size_t, size_t
+    ) {
+        return 0.0f;
+    }
+
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE float fold_direct(
+        float acc, float, QS_CONST_REF(Bindings), QS_PARAM_REF(Params), int, int, size_t, size_t
+    ) {
+        return acc;
+    }
+#endif
+};
+
 } // namespace qs_hooks

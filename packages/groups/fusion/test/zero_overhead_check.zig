@@ -460,9 +460,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len != 12) {
+    if (args.len != 13) {
         std.debug.print(
-            "usage: zero_overhead_check <zig_exe> <fetch_pinned_sh> <smoke_map_identity.metal> <smoke_map_scaled.metal> <smoke_rope_empty.metal> <nax_gemm_i8_b256f_bf16.metal> <nax_bf16_gemm_nt_bf16.metal> <nax_bf16_gemm_q4_g64_bf16.metal> <nax_int8_gemm_hint4l_g16_bf16.metal> <nax_bf16_gemm_q4_g64_residual_bf16.metal> <out_ok_path>\n",
+            "usage: zero_overhead_check <zig_exe> <fetch_pinned_sh> <smoke_map_identity.metal> <smoke_map_scaled.metal> <smoke_rope_empty.metal> <nax_gemm_i8_b256f_bf16.metal> <nax_bf16_gemm_nt_bf16.metal> <nax_bf16_gemm_q4_g64_bf16.metal> <nax_int8_gemm_hint4l_g16_bf16.metal> <nax_bf16_gemm_q4_g64_residual_bf16.metal> <nax_int8_gemm_q8_0_bf16.metal> <out_ok_path>\n",
             .{},
         );
         std.process.exit(2);
@@ -478,7 +478,8 @@ pub fn main(init: std.process.Init) !void {
     const nax_bf16_q4_path = args[8];
     const nax_hint4l_path = args[9];
     const nax_bf16_q4_res_path = args[10];
-    const out_ok_path = args[11];
+    const nax_q80_path = args[11];
+    const out_ok_path = args[12];
 
     const cwd = std.Io.Dir.cwd();
     const work_dir = std.fs.path.dirname(out_ok_path) orelse ".";
@@ -492,6 +493,7 @@ pub fn main(init: std.process.Init) !void {
     const nax_bf16_q4_mode = try mathModeForGraphId("nax_bf16_gemm_q4_g64_bf16");
     const nax_hint4l_mode = try mathModeForGraphId("nax_int8_gemm_hint4l_g16_bf16");
     const nax_bf16_q4_res_mode = try mathModeForGraphId("nax_bf16_gemm_q4_g64_residual_bf16");
+    const nax_q80_mode = try mathModeForGraphId("nax_int8_gemm_q8_0_bf16");
 
     const map_id_src = try cwd.readFileAlloc(io, map_id_path, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(map_id_src);
@@ -668,7 +670,8 @@ pub fn main(init: std.process.Init) !void {
                 try checkMetalFpContractPolicy(allocator, io, cwd, work_dir, metal_bin);
 
                 // Proofs 3+: Metal 4.0 NAX MatmulCore zero-overhead proofs (direct-tensor b256f,
-                // composable dense BF16 NT, and swappable in-TGP HINT4L_G16).
+                // composable dense BF16 NT, MLX affine Q4-G64, swappable in-TGP HINT4L_G16,
+                // Q4-G64 residual epilogue, and native INT8 GGUF Q8_0).
                 // Each entry compares generated `qs_fus__*` (full `InstBinding`/`Binding` template
                 // dispatch) against a minimal hand-written direct binding calling `::run` directly,
                 // plus a `+1.0f` mutant. Kept in one shared loop so all proofs share the same file-I/O
@@ -896,6 +899,48 @@ pub fn main(init: std.process.Init) !void {
                         .ll_gen = "zo_nax_bf16_q4_res_gen_air.ll",
                         .ll_dir = "zo_nax_bf16_q4_res_dir_air.ll",
                         .ll_mut = "zo_nax_bf16_q4_res_mut_air.ll",
+                    },
+                    .{
+                        .label = "metal4-air-nax-int8-q8-0",
+                        .src_path = nax_q80_path,
+                        .mode = nax_q80_mode,
+                        .k_marker = "QS_KERNEL qs_fus__nax_int8_gemm_q8_0_bf16(",
+                        .gen_fn = "qs_fus__nax_int8_gemm_q8_0_bf16",
+                        .dir_fn = "qs_direct__nax_int8_gemm_q8_0_bf16",
+                        .direct_tail =
+                        \\struct QsDirectNaxQ80Binding {
+                        \\    typedef ::qs_gen__nax_int8_gemm_q8_0_bf16__metal::Binding::Tile Tile;
+                        \\    typedef ::qs_hooks::Int8DenseActLoader act_t;
+                        \\    typedef ::qs_hooks::GgufQ80Int8TgpWeightLoader weight_t;
+                        \\    typedef ::qs_hooks::GgufQ80InlineScaleFold k_fold_t;
+                        \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
+                        \\};
+                        \\QS_KERNEL qs_direct__nax_int8_gemm_q8_0_bf16(
+                        \\    QS_BUF_IN(qs_i8, qs__op_x_q, 0),
+                        \\    QS_BUF_IN(qs_i8, qs__op_w_packed, 1),
+                        \\    QS_BUF_IN(float, qs__op_x_scale, 2),
+                        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 3),
+                        \\    QS_PARAM(::qs_gen__nax_int8_gemm_q8_0_bf16__metal::Params, p, 4)
+                        \\    QS_METAL_MIN_ATTRS
+                        \\) {
+                        \\    ::qs_gen__nax_int8_gemm_q8_0_bf16__metal::Bindings b;
+                        \\    b.qs__op_x_q = qs__op_x_q;
+                        \\    b.qs__op_w_packed = qs__op_w_packed;
+                        \\    b.qs__op_x_scale = qs__op_x_scale;
+                        \\    b.qs__op_y_out = qs__op_y_out;
+                        \\    threadgroup qs_u8 qs__tg_smem[qs_cores::NaxMatmulCore::smem_bytes<QsDirectNaxQ80Binding>()] __attribute__((aligned(16)));
+                        \\    ::qs_cores::NaxMatmulCore::run<QsDirectNaxQ80Binding>(b, p, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+                        \\}
+                        \\
+                        ,
+                        .mut_needle = "return metal::fma(c_val, sxb[r] * swb[n], acc);",
+                        .mut_replacement = "return metal::fma(c_val, sxb[r] * swb[n], acc) + 1.0f;",
+                        .file_gen = "zo_nax_q80_gen.metal",
+                        .file_dir = "zo_nax_q80_dir.metal",
+                        .file_mut = "zo_nax_q80_mut.metal",
+                        .ll_gen = "zo_nax_q80_gen_air.ll",
+                        .ll_dir = "zo_nax_q80_dir_air.ll",
+                        .ll_mut = "zo_nax_q80_mut_air.ll",
                     },
                 };
 
