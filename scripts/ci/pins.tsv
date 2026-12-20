@@ -8,6 +8,8 @@ mlx-metal	Darwin-arm64	archive	https://files.pythonhosted.org/packages/ca/61/cf1
 shellcheck	Darwin-arm64	archive	https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.darwin.aarch64.tar.xz	4ea9ce683eb2a3350fb87940161b0c2c15e5d98dff3f410860401c9c9664c11a
 shellcheck	Linux-x86_64	archive	https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz	28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
 shellcheck	Linux-aarch64	archive	https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.aarch64.tar.xz	ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491
-metal-toolchain	Darwin-arm64	xcode-metal-toolchain	/Applications/Xcode_27.2.app/Contents/Developer	32023.921,32023.922
+metal-toolchain	Darwin-arm64	xcode-metal-toolchain	/Applications	32023.921@27.2,32023.922@27.2
 metal-probe-rejects-32023.921	Darwin-arm64	metal-probe-rejects	32023.921	1:unknown_flag,1:unsupported_std,1:min_os_required
 metal-probe-rejects-32023.922	Darwin-arm64	metal-probe-rejects	32023.922	1:unknown_flag,1:unsupported_std,1:min_os_required
+darkbloom-macos-arm64	Darwin-arm64	runner-label	darkbloom-macos-arm64	50562626815:darkbloom-macos27/runner-2.338.2
+xcode-27	Darwin-arm64	runner-label	xcode-27	50562768517:xcode-27-arm64/20261216.0451.1

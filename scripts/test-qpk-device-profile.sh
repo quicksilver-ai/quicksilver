@@ -916,6 +916,62 @@ assert p.returncode != 0, ('existing_bad declare succeeded', p.stdout, p.stderr)
 with open(existing_bad) as fh:
     assert fh.read() == orig_bad_bytes, 'existing_bad was modified'
 
+# #415 (Guard Test 8): `quickdevice declare --file <existing>` must never flip any missing
+# field from missing to declared or fabricate unset keys (`""`, `0`, `unknown`, `[]`, `{}`).
+prov_profile = os.path.join(rt_dir, 'prov-415.yaml')
+with open(prov_profile, 'w') as fh:
+    fh.write(
+        'schema_version: 1\n'
+        'name: Prov Test\n'
+        'device_id: prov-test\n'
+        'chip: Test Chip\n'
+        'vendor: apple\n'
+        'arch: arm64\n'
+        'os: macos\n'
+        'gpu_family: apple10\n'
+        'endpoints: [metal]\n'
+    )
+p = subprocess.run(
+    [qd_bin, 'show', '--file', prov_profile, '--json'],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stderr)
+before = json.loads(p.stdout)
+missing_before = {k for k, v in before['provenance'].items() if v == 'missing'}
+assert {'os_version', 'driver_version', 'runtime_abi', 'gpu_cores', 'vram_gb', 'unified_memory'}.issubset(missing_before), before['provenance']
+
+p = subprocess.run(
+    [qd_bin, 'declare', '--file', prov_profile, '--no-metal'],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+with open(prov_profile, 'r') as fh:
+    prov_yaml = fh.read()
+for absent_key in ('os_version:', 'driver_version:', 'runtime_abi:', 'gpu_cores:', 'vram_gb:', 'unified_memory:', 'features:', 'tags:', 'overrides:'):
+    assert absent_key not in prov_yaml, (absent_key, prov_yaml)
+
+p = subprocess.run(
+    [qd_bin, 'show', '--file', prov_profile, '--json'],
+    cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode == 0, (p.returncode, p.stderr)
+after = json.loads(p.stdout)
+for k in missing_before:
+    assert after['provenance'][k] == 'missing', (k, after['provenance'])
+
+# #415 (D5): `quickdevice declare` refuses unset flag values naming the flag.
+for flag_args, flag_name in [
+    (['--gpu-cores', '0'], '--gpu-cores'),
+    (['--vram-gb', '0'], '--vram-gb'),
+    (['--chip', ''], '--chip'),
+    (['--chip', 'unknown'], '--chip'),
+]:
+    p = subprocess.run(
+        [qd_bin, 'declare', '--file', prov_profile, '--no-metal'] + flag_args,
+        cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    )
+    assert p.returncode != 0 and flag_name in (p.stdout + p.stderr), (flag_args, p.returncode, p.stdout, p.stderr)
+
 print('qpk/quickdevice parity checks passed')
 PY
 echo 'qpk device profile checks passed'

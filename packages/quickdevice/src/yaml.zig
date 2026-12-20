@@ -32,7 +32,9 @@ pub const YamlError = error{
 /// (`.user`, `.environment`, `.explicit`) may declare capability or identity fields.
 pub const UntrustedOverlayElevation = error{UntrustedOverlayElevation};
 
-pub const OverlayError = YamlError || UntrustedOverlayElevation;
+pub const InconsistentProfile = error{InconsistentProfile};
+
+pub const OverlayError = YamlError || UntrustedOverlayElevation || InconsistentProfile;
 
 /// Size limit for complete device profile files (`parseCompleteProfile`, `quickdevice show/check --file`,
 /// `qpk --device <file>`, `qs_device_load_file`).
@@ -539,6 +541,25 @@ fn parseOverlayYamlWithMode(
         }
     }
 
+    // Invariant 4: unset scalar values in YAML read back as absent (`null`), and empty
+    // lists / empty `overrides: {}` read back as absent so old-format files never clobber
+    // probed baselines when used as overlays.
+    inline for (std.enums.values(prof.ScalarField)) |f| {
+        const slot = &@field(ov, @tagName(f));
+        if (slot.*) |val| {
+            if (prof.isUnset(f, val)) {
+                if (prof.ScalarFieldType(f) == []const u8) {
+                    prof.freeStr(allocator, val);
+                }
+                slot.* = null;
+            }
+        }
+    }
+    if (ov.endpoints_set and ov.endpoints.len == 0) ov.endpoints_set = false;
+    if (ov.features_set and ov.features.len == 0) ov.features_set = false;
+    if (ov.tags_set and ov.tags.len == 0) ov.tags_set = false;
+    if (ov.overrides_set and ov.overrides.len == 0) ov.overrides_set = false;
+
     return ov;
 }
 
@@ -613,13 +634,10 @@ pub fn mergeDeclared(
 /// narrow the probed profile (`remove_features`, `remove_endpoints`, or a replacement list
 /// whose every entry is already probed) and set non-capability display fields such as `name`.
 fn projectOverlayElevates(probed: *const DeviceProfile, ov: *const ProfileOverlay) bool {
-    if (ov.device_id != null or ov.chip != null or ov.vendor != null or ov.arch != null or ov.os != null or
-        ov.gpu_family != null or ov.gpu_cores != null or ov.cpu_cores != null or ov.vram_gb != null or
-        ov.unified_memory != null or ov.memory_bandwidth_gbs != null or ov.shared_mem_kb != null or
-        ov.max_threads_per_group != null or ov.driver_version != null or ov.os_version != null or
-        ov.runtime_abi != null)
-    {
-        return true;
+    inline for (std.enums.values(prof.ScalarField)) |f| {
+        if (f != .name) {
+            if (@field(ov, @tagName(f)) != null) return true;
+        }
     }
     if (ov.add_endpoints.len > 0 or ov.add_features.len > 0 or ov.add_tags.len > 0) return true;
     for (ov.endpoints) |ep| {
@@ -643,30 +661,11 @@ pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *
     errdefer merged.deinit(allocator);
 
     if (declared.schema_version) |v| merged.schema_version = v;
-    inline for (@typeInfo(prof.Provenance).@"struct".field_names) |field| {
-        if (@field(declared, field) != null) @field(merged.provenance, field) = source;
+    inline for (std.enums.values(prof.ScalarField)) |f| {
+        if (@field(declared, @tagName(f))) |v| {
+            try merged.setField(allocator, f, v, source);
+        }
     }
-    if (declared.runtime_abi) |v| {
-        const dup = try prof.dupStr(allocator, v);
-        prof.freeStr(allocator, merged.runtime_abi);
-        merged.runtime_abi = dup;
-    }
-    if (declared.name) |v| try merged.setName(allocator, v);
-    if (declared.device_id) |v| try merged.setDeviceId(allocator, v);
-    if (declared.chip) |v| try merged.setChip(allocator, v);
-    if (declared.vendor) |v| merged.vendor = v;
-    if (declared.arch) |v| merged.arch = v;
-    if (declared.os) |v| merged.os = v;
-    if (declared.gpu_family) |v| try merged.setGpuFamily(allocator, v);
-    if (declared.gpu_cores) |v| merged.gpu_cores = v;
-    if (declared.cpu_cores) |v| merged.cpu_cores = v;
-    if (declared.vram_gb) |v| merged.vram_gb = v;
-    if (declared.unified_memory) |v| merged.unified_memory = v;
-    if (declared.memory_bandwidth_gbs) |v| merged.memory_bandwidth_gbs = v;
-    if (declared.shared_mem_kb) |v| merged.shared_mem_kb = v;
-    if (declared.max_threads_per_group) |v| merged.max_threads_per_group = v;
-    if (declared.driver_version) |v| try merged.setDriverVersion(allocator, v);
-    if (declared.os_version) |v| try merged.setOsVersion(allocator, v);
 
     if (declared.endpoints_set) {
         try merged.replaceEndpoints(allocator, &.{});
@@ -695,10 +694,11 @@ pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *
 
     // A project overlay may set a display name but may never derive a device identity from it.
     if (source != .project) {
-        if (merged.name.len > 0 or merged.device_id.len > 0 or merged.chip.len > 0) {
+        if (merged.present(.name) or merged.present(.device_id) or merged.present(.chip)) {
             try merged.normalizeIdentity(allocator);
         }
     }
+    try merged.checkPresence();
     return merged;
 }
 
@@ -721,10 +721,6 @@ fn writeYamlListField(
     items: []const []const u8,
 ) !void {
     try w.writeAll(key);
-    if (items.len == 0) {
-        try w.writeAll(": []\n");
-        return;
-    }
     try w.writeAll(":\n");
     for (items) |it| {
         try w.writeAll("  - ");
@@ -734,63 +730,41 @@ fn writeYamlListField(
 }
 
 /// Deterministic `quickdevice.yaml` serializer using the single repo-wide scalar
-/// quoting rule (`qsyaml.writeScalar`).
+/// quoting rule (`qsyaml.writeScalar`) and the single `Provenance` presence table.
 pub fn serializeYaml(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
+    try p.checkPresence();
+
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;
 
     try w.print("schema_version: {d}\n", .{p.schema_version});
 
-    try w.writeAll("name: ");
-    try qsyaml.writeScalar(w, p.name);
-    try w.writeByte('\n');
-
-    try w.writeAll("device_id: ");
-    try qsyaml.writeScalar(w, p.device_id);
-    try w.writeByte('\n');
-
-    try w.writeAll("chip: ");
-    try qsyaml.writeScalar(w, p.chip);
-    try w.writeByte('\n');
-
-    try w.print("vendor: {s}\n", .{p.vendor.asString()});
-    try w.print("arch: {s}\n", .{p.arch.asString()});
-    try w.print("os: {s}\n", .{p.os.asString()});
-
-    try w.writeAll("gpu_family: ");
-    try qsyaml.writeScalar(w, p.gpu_family);
-    try w.writeByte('\n');
-
-    try writeYamlListField(w, "endpoints", p.endpoints);
-
-    try w.print("gpu_cores: {d}\n", .{p.gpu_cores});
-    try w.print("cpu_cores: {d}\n", .{p.cpu_cores});
-    try w.print("vram_gb: {d}\n", .{p.vram_gb});
-    if (p.unified_memory or p.provenance.unified_memory != .missing) {
-        try w.print("unified_memory: {s}\n", .{if (p.unified_memory) "true" else "false"});
+    inline for (std.enums.values(prof.ScalarField)) |f| {
+        if (p.present(f)) {
+            const fname = @tagName(f);
+            const val = p.getField(f);
+            const T = prof.ScalarFieldType(f);
+            switch (T) {
+                []const u8 => {
+                    try w.writeAll(fname);
+                    try w.writeAll(": ");
+                    try qsyaml.writeScalar(w, val);
+                    try w.writeByte('\n');
+                },
+                Vendor, Arch, Os => try w.print("{s}: {s}\n", .{ fname, val.asString() }),
+                u32 => try w.print("{s}: {d}\n", .{ fname, val }),
+                bool => try w.print("{s}: {s}\n", .{ fname, if (val) "true" else "false" }),
+                else => @compileError("unsupported DeviceProfile scalar field type for " ++ fname),
+            }
+        }
     }
-    try w.print("memory_bandwidth_gbs: {d}\n", .{p.memory_bandwidth_gbs});
-    try w.print("shared_mem_kb: {d}\n", .{p.shared_mem_kb});
-    try w.print("max_threads_per_group: {d}\n", .{p.max_threads_per_group});
 
-    try w.writeAll("runtime_abi: ");
-    try qsyaml.writeScalar(w, p.runtime_abi);
-    try w.writeByte('\n');
-    try w.writeAll("driver_version: ");
-    try qsyaml.writeScalar(w, p.driver_version);
-    try w.writeByte('\n');
+    if (p.endpoints.len > 0) try writeYamlListField(w, "endpoints", p.endpoints);
+    if (p.features.len > 0) try writeYamlListField(w, "features", p.features);
+    if (p.tags.len > 0) try writeYamlListField(w, "tags", p.tags);
 
-    try w.writeAll("os_version: ");
-    try qsyaml.writeScalar(w, p.os_version);
-    try w.writeByte('\n');
-
-    try writeYamlListField(w, "features", p.features);
-    try writeYamlListField(w, "tags", p.tags);
-
-    if (p.overrides.len == 0) {
-        try w.writeAll("overrides: {}\n");
-    } else {
+    if (p.overrides.len > 0) {
         try w.writeAll("overrides:\n");
         for (p.overrides) |kv| {
             try w.writeAll("  ");
@@ -898,7 +872,7 @@ pub fn toJson(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     try appendFmt(&out, allocator, "  \"gpu_cores\": {d},\n", .{p.gpu_cores});
     try appendFmt(&out, allocator, "  \"cpu_cores\": {d},\n", .{p.cpu_cores});
     try appendFmt(&out, allocator, "  \"vram_gb\": {d},\n", .{p.vram_gb});
-    try appendFmt(&out, allocator, "  \"unified_memory\": {s},\n", .{if (p.unified_memory) "true" else if (p.provenance.unified_memory == .missing) "null" else "false"});
+    try appendFmt(&out, allocator, "  \"unified_memory\": {s},\n", .{if (!p.present(.unified_memory)) "null" else if (p.unified_memory) "true" else "false"});
     try appendFmt(&out, allocator, "  \"memory_bandwidth_gbs\": {d},\n", .{p.memory_bandwidth_gbs});
     try appendFmt(&out, allocator, "  \"shared_mem_kb\": {d},\n", .{p.shared_mem_kb});
     try appendFmt(&out, allocator, "  \"max_threads_per_group\": {d},\n", .{p.max_threads_per_group});
@@ -941,25 +915,26 @@ pub fn toJson(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
 
 test "serializeYaml: quotes typed scalars, indicator starts, and control bytes via qsyaml (#503)" {
     const alloc = std.testing.allocator;
-    var p: DeviceProfile = .{
+    var p = try prof.testProfile(alloc, .{
         .name = "ctrl\x08\x0cname",
         .device_id = "?q",
         .chip = "-x",
-        .vendor = .apple,
-        .arch = .arm64,
-        .os = .macos,
+        .vendor = Vendor.apple,
+        .arch = Arch.arm64,
+        .os = Os.macos,
         .gpu_family = "true",
-        .endpoints = &.{"metal"},
+        .endpoints = &[_][]const u8{"metal"},
         .runtime_abi = "0x10",
         .driver_version = "1e3",
         .os_version = "26.2",
-        .features = &.{ "26.2", "0x10", "-x" },
-        .tags = &.{ "1e3", "ctrl\x08tag" },
-        .overrides = &.{
+        .features = &[_][]const u8{ "26.2", "0x10", "-x" },
+        .tags = &[_][]const u8{ "1e3", "ctrl\x08tag" },
+        .overrides = &[_]KeyValue{
             .{ .key = "-k", .value = "26.2" },
             .{ .key = "0x10", .value = "ctrl\x0cval" },
         },
-    };
+    }, .declared);
+    defer p.deinit(alloc);
     const emitted = try serializeYaml(alloc, &p);
     defer alloc.free(emitted);
 
@@ -1001,7 +976,8 @@ test "serializeYaml: quotes typed scalars, indicator starts, and control bytes v
     // #530: forbidden C0 bytes (0x00, 0x01, DEL), C1, U+2028/U+2029, BOM, and invalid UTF-8
     // are refused by `serializeYaml` with `error.UnrepresentableScalar` instead of emitting unreadable YAML.
     for ([_][]const u8{ "a\x01b", "a\x00b", "a\x7fb", "a\xffb", "a\xc2\x85b", "a\xe2\x80\xa8b", "a\xef\xbb\xbfb" }) |bad| {
-        var p_bad: DeviceProfile = .{ .name = bad };
+        var p_bad = try prof.testProfile(alloc, .{ .name = bad }, .declared);
+        defer p_bad.deinit(alloc);
         try std.testing.expectError(error.UnrepresentableScalar, serializeYaml(alloc, &p_bad));
     }
 
@@ -1032,88 +1008,84 @@ test "serializeYaml: quotes typed scalars, indicator starts, and control bytes v
 
 test "#620 (Test 1): serializeYaml -> parseCompleteProfile round-trip preserves every field" {
     const alloc = std.testing.allocator;
-    const cases = [_]DeviceProfile{
-        .{
-            .schema_version = 1,
+    var cases = [_]DeviceProfile{
+        try prof.testProfile(alloc, .{
+            .schema_version = @as(u32, 1),
             .name = "Apple M5 Ultra (80c)",
             .device_id = "apple-m5-ultra-80c",
             .chip = "Apple M5 Ultra",
-            .vendor = .apple,
-            .arch = .arm64,
-            .os = .macos,
+            .vendor = Vendor.apple,
+            .arch = Arch.arm64,
+            .os = Os.macos,
             .gpu_family = "apple10",
-            .endpoints = &.{ "metal", "cpu" },
-            .gpu_cores = 80,
-            .cpu_cores = 32,
-            .vram_gb = 512,
+            .endpoints = &[_][]const u8{ "metal", "cpu" },
+            .gpu_cores = @as(u32, 80),
+            .cpu_cores = @as(u32, 32),
+            .vram_gb = @as(u32, 512),
             .unified_memory = true,
-            .memory_bandwidth_gbs = 819,
-            .shared_mem_kb = 32,
-            .max_threads_per_group = 1024,
+            .memory_bandwidth_gbs = @as(u32, 819),
+            .shared_mem_kb = @as(u32, 32),
+            .max_threads_per_group = @as(u32, 1024),
             .runtime_abi = "qs-1",
             .driver_version = "Metal 4.0",
             .os_version = "26.2",
-            .features = &.{ "metal4", "nax_int8", "nax_bf16" },
-            .tags = &.{ "qualification-host", "m5-ultra" },
-            .overrides = &.{
+            .features = &[_][]const u8{ "metal4", "nax_int8", "nax_bf16" },
+            .tags = &[_][]const u8{ "qualification-host", "m5-ultra" },
+            .overrides = &[_]KeyValue{
                 .{ .key = "TILE_SIZE", .value = "128" },
                 .{ .key = "QS_MODE", .value = "strict" },
             },
-        },
-        .{
-            .schema_version = 1,
+        }, .declared),
+        try prof.testProfile(alloc, .{
+            .schema_version = @as(u32, 1),
             .name = "unknown",
             .device_id = "unknown",
             .chip = "unknown",
-            .vendor = .unknown,
-            .arch = .unknown,
-            .os = .unknown,
+            .vendor = Vendor.unknown,
+            .arch = Arch.unknown,
+            .os = Os.unknown,
             .gpu_family = "unknown",
-            .endpoints = &.{},
-            .gpu_cores = 0,
-            .cpu_cores = 0,
-            .vram_gb = 0,
-            .unified_memory = false,
-            .memory_bandwidth_gbs = 0,
-            .shared_mem_kb = 0,
-            .max_threads_per_group = 0,
+            .gpu_cores = @as(u32, 0),
+            .cpu_cores = @as(u32, 0),
+            .vram_gb = @as(u32, 0),
+            .memory_bandwidth_gbs = @as(u32, 0),
+            .shared_mem_kb = @as(u32, 0),
+            .max_threads_per_group = @as(u32, 0),
             .runtime_abi = "",
             .driver_version = "",
             .os_version = "",
-            .features = &.{},
-            .tags = &.{},
-            .overrides = &.{},
-        },
-        .{
-            .schema_version = 1,
+        }, .declared),
+        try prof.testProfile(alloc, .{
+            .schema_version = @as(u32, 1),
             .name = "AMD Strix Halo",
             .device_id = "amd-strix-halo",
             .chip = "Radeon 8060S",
-            .vendor = .amd,
-            .arch = .x86_64,
-            .os = .linux,
+            .vendor = Vendor.amd,
+            .arch = Arch.x86_64,
+            .os = Os.linux,
             .gpu_family = "gfx1151",
-            .endpoints = &.{ "rdna4-gfx1201", "hip", "cpu" },
-            .gpu_cores = 40,
-            .cpu_cores = 16,
-            .vram_gb = 128,
+            .endpoints = &[_][]const u8{ "rdna4-gfx1201", "hip", "cpu" },
+            .gpu_cores = @as(u32, 40),
+            .cpu_cores = @as(u32, 16),
+            .vram_gb = @as(u32, 128),
             .unified_memory = true,
-            .memory_bandwidth_gbs = 256,
-            .shared_mem_kb = 64,
-            .max_threads_per_group = 1024,
+            .memory_bandwidth_gbs = @as(u32, 256),
+            .shared_mem_kb = @as(u32, 64),
+            .max_threads_per_group = @as(u32, 1024),
             .runtime_abi = "qs-1",
             .driver_version = "ROCm 6.10",
             .os_version = "6.14",
-            .features = &.{ "wmma", "bf16" },
-            .tags = &.{"halo"},
-            .overrides = &.{
+            .features = &[_][]const u8{ "wmma", "bf16" },
+            .tags = &[_][]const u8{"halo"},
+            .overrides = &[_]KeyValue{
                 .{ .key = "ROCM_PATH", .value = "/opt/rocm" },
             },
-        },
+        }, .declared),
     };
+    defer for (&cases) |*c| c.deinit(alloc);
 
-    for (cases) |orig| {
-        const yaml_out = try serializeYaml(alloc, &orig);
+    for (&cases) |*orig| {
+        const yaml_out = try serializeYaml(alloc, orig);
         defer alloc.free(yaml_out);
         var diag: ProfileDiagnostic = .{};
         var parsed = try parseCompleteProfile(alloc, yaml_out, &diag);
