@@ -108,26 +108,27 @@ fn parseManifestText(allocator: std.mem.Allocator, text: []const u8) !manifest.M
             std.debug.print("qpk: invalid 'patches:' entry in '{s}'\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidLimits) {
             std.debug.print("qpk: invalid 'limits:' entry in '{s}' (expected positive integer 'entries' and/or 'bytes')\n", .{manifest.MANIFEST_FILE});
+        } else {
+            std.debug.print("qpk: malformed '{s}': {s}\n", .{ manifest.MANIFEST_FILE, @errorName(err) });
         }
         return err;
     };
 }
 
-fn parseManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Generation) !manifest.Manifest {
-    if (gen.manifest_read_err) |err| {
+fn parseOptionalManifest(allocator: std.mem.Allocator, source: anytype) !?manifest.Manifest {
+    const text_opt = source.manifest() catch |err| {
         std.debug.print("qpk: failed to read '{s}': {s}\n", .{ manifest.MANIFEST_FILE, @errorName(err) });
         return err;
-    }
-    const text = gen.manifestBytes() orelse {
+    };
+    const text = text_opt orelse return null;
+    return try parseManifestText(allocator, text);
+}
+
+fn parseManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Generation) !manifest.Manifest {
+    return (try parseOptionalManifest(allocator, gen)) orelse {
         std.debug.print("qpk: '{s}' not found (run `qpk init` first)\n", .{manifest.MANIFEST_FILE});
         return error.ManifestNotFound;
     };
-    return parseManifestText(allocator, text);
-}
-
-fn parseOptionalManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Generation) ?manifest.Manifest {
-    const text = gen.manifestBytes() orelse return null;
-    return parseManifestText(allocator, text) catch null;
 }
 
 const AppliedTarget = struct {
@@ -747,7 +748,7 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
-    var root_m_opt: ?manifest.Manifest = parseOptionalManifestFromGen(allocator, &gen);
+    var root_m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (root_m_opt) |*rm| rm.deinit();
     const policy_opt: ?*const license.LicensePolicy = if (root_m_opt) |*rm|
         (if (rm.license_policy) |*lp| lp else null)
@@ -832,8 +833,8 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
         // First check root manifest entry (supports recipe overrides + consumer overrides + exact store kind).
         var found_via_manifest = false;
-        if (gen.manifestBytes()) |root_txt| {
-            var root_m = try manifest.Manifest.parseFromYaml(allocator, root_txt);
+        if (try parseOptionalManifest(allocator, &gen)) |root_m_val| {
+            var root_m = root_m_val;
             defer root_m.deinit();
             var rc = try applyClassifiedDeclaration(allocator, io, &decl, &root_m);
             defer rc.deinit(allocator);
@@ -1247,7 +1248,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
 
-    var m_opt: ?manifest.Manifest = parseOptionalManifestFromGen(allocator, &gen);
+    var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
     const policy_opt: ?*const license.LicensePolicy = if (m_opt) |*m|
         (if (m.license_policy) |*lp| lp else null)
@@ -1344,7 +1345,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
 
-    var m_opt: ?manifest.Manifest = parseOptionalManifestFromGen(allocator, &gen);
+    var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
     const resolution = @import("resolution.zig");
     var lf = try resolution.parseFromGeneration(allocator, &gen, "qpk notices", true, "");
@@ -2235,7 +2236,7 @@ fn cmdRuntimeApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var repo: []const u8 = manifest.DEFAULT_QS_REPO;
     var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
-    var m_opt: ?manifest.Manifest = parseOptionalManifestFromGen(allocator, &gen);
+    var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
     if (m_opt) |m| {
         if (m.toolchain) |tc| {
@@ -2259,7 +2260,7 @@ fn cmdRuntimeInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var repo: []const u8 = manifest.DEFAULT_QS_REPO;
     var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
-    var m_opt: ?manifest.Manifest = parseOptionalManifestFromGen(allocator, &gen);
+    var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
     if (m_opt) |m| {
         if (m.toolchain) |tc| {
@@ -2309,13 +2310,24 @@ fn findScanProjectRoot(allocator: std.mem.Allocator, cwd_real: []const u8) !Proj
     var cur: []const u8 = cwd_real;
     while (true) {
         if (!hasStoreDirSegment(cur)) {
-            const cand = try joinAbsPath(allocator, cur, manifest.MANIFEST_FILE);
-            defer allocator.free(cand);
-            if (fsopen.statNoFollow(allocator, fsopen.CWD, cand)) |st| {
-                if (st.kind == .file) {
-                    return .{ .root = try allocator.dupe(u8, cur), .found = true };
-                }
-            } else |_| {}
+            var anc = fsopen.openDir(allocator, fsopen.CWD, cur, .{
+                .source = .typed,
+                .max_bytes = 0,
+            }) catch |err| {
+                std.debug.print("qpk scan: cannot inspect directory '{s}': {s}\n", .{ cur, @errorName(err) });
+                return err;
+            };
+            defer anc.close();
+            const st_opt = fsopen.statOptional(allocator, anc.fd, manifest.MANIFEST_FILE, .{
+                .source = .project,
+                .max_bytes = 0,
+            }, .file) catch |err| {
+                std.debug.print("qpk scan: '{s}' at '{s}': {s}\n", .{ manifest.MANIFEST_FILE, cur, @errorName(err) });
+                return err;
+            };
+            if (st_opt != null) {
+                return .{ .root = try allocator.dupe(u8, cur), .found = true };
+            }
         }
         const parent = std.fs.path.dirname(cur) orelse break;
         if (std.mem.eql(u8, parent, cur)) break;
@@ -2378,14 +2390,14 @@ fn clearTrustedSet(allocator: std.mem.Allocator, set: *std.StringHashMapUnmanage
 }
 
 const ScanStoreTrust = struct {
-    gen: ?activation.Generation = null,
+    view: ?activation.ScanView = null,
     lockfile: ?manifest.Lockfile = null,
     trusted_files: std.StringHashMapUnmanaged(void) = .empty,
 
     fn deinit(self: *ScanStoreTrust, gpa: std.mem.Allocator) void {
         clearTrustedSet(gpa, &self.trusted_files);
         if (self.lockfile) |*lf| lf.deinit();
-        if (self.gen) |*g| g.deinit();
+        if (self.view) |*v| v.deinit();
     }
 };
 
@@ -2402,54 +2414,47 @@ fn verifyStoreTrusted(
 
 /// Single owner for `qpk scan` lockfile validation and verified-store native trust.
 /// Used identically for store-root (`qpk scan .quickpack`) and project-root (`qpk scan .`) targets:
-/// - A present but malformed, unreadable, or directory `quickpack.lock` always fails closed.
+/// - A present but malformed, unreadable, symlinked, or directory `quickpack.lock` always fails closed.
 /// - A missing `quickpack.lock` grants zero store trust and lets scanning continue.
-/// - Any store lease/read/verification failure (symlinked `.quickpack`, unreadable package file,
-///   hash mismatch, missing package, etc.) revokes store binary trust so the scanner still runs
-///   and reports all HIGH findings instead of aborting with zero findings.
+/// - Any live-store refusal (`view.live()` error) or store read/verification failure revokes store
+///   binary trust so the scanner still runs and reports all HIGH findings (#692).
 fn buildScanTrust(
     gpa: std.mem.Allocator,
     io: std.Io,
     store_root_path: []const u8,
-    shared_gen: ?*const activation.Generation,
+    shared_view: ?*const activation.ScanView,
 ) !ScanStoreTrust {
     const resolution = @import("resolution.zig");
 
     var out: ScanStoreTrust = .{};
     errdefer out.deinit(gpa);
 
-    var store_accessible = true;
-    const active_gen: ?*const activation.Generation = if (shared_gen) |sg| sg else blk_g: {
-        out.gen = fetcher.openGeneration(gpa, io) catch |err| switch (err) {
-            error.PathEscape, error.AccessDenied => {
-                std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
-                store_accessible = false;
-                break :blk_g null;
-            },
-            else => return err,
-        };
-        break :blk_g &out.gen.?;
+    const active_view: *const activation.ScanView = if (shared_view) |sv| sv else blk_v: {
+        out.view = try fetcher.openScanView(gpa, io);
+        break :blk_v &out.view.?;
     };
 
-    if (active_gen) |gen| {
-        if (gen.lockBytes() == null and gen.lock_read_err == null) {
-            std.debug.print("qpk scan: store verification skipped (no lockfile); trusting no store binaries\n", .{});
-            return out;
-        }
-        out.lockfile = try resolution.parseFromGeneration(gpa, gen, "qpk scan", false, "");
-    } else {
-        const lock_present = blk_lp: {
-            if (fsopen.statNoFollow(gpa, fsopen.CWD, manifest.LOCK_FILE)) |_| {
-                break :blk_lp true;
-            } else |err| switch (err) {
-                fsopen.Error.NotFound => break :blk_lp false,
-                fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                else => break :blk_lp true,
-            }
+    var store_accessible = true;
+    // #692: a refused store is reported as HIGH findings while trusting no store binaries.
+    _ = active_view.live() catch |err| {
+        const label = switch (err) {
+            fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape => "PathEscape",
+            else => @errorName(err),
         };
-        if (!lock_present) return out;
-        out.lockfile = try resolution.loadReader(gpa, io, manifest.LOCK_FILE, "qpk scan", false, "");
+        std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{label});
+        store_accessible = false;
+    };
+
+    const lock_opt = active_view.lock() catch {
+        // Delegate to `parseFromGeneration` so exact lock diagnostics and errors are emitted.
+        _ = try resolution.parseFromGeneration(gpa, active_view, "qpk scan", false, "");
+        unreachable;
+    };
+    if (lock_opt == null) {
+        std.debug.print("qpk scan: store verification skipped (no lockfile); trusting no store binaries\n", .{});
+        return out;
     }
+    out.lockfile = try resolution.parseFromGeneration(gpa, active_view, "qpk scan", false, "");
     if (!store_accessible) return out;
 
     const lf = &out.lockfile.?;
@@ -2503,16 +2508,13 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer gpa.free(proj_z);
     if (std.c.chdir(proj_z.ptr) != 0) return error.IoFailed;
 
-    var proj_gen_opt: ?activation.Generation = if (proj.found)
-        (fetcher.openGeneration(gpa, io) catch |err| switch (err) {
-            error.PathEscape, error.AccessDenied => null,
-            else => return err,
-        })
+    var proj_view_opt: ?activation.ScanView = if (proj.found)
+        try fetcher.openScanView(gpa, io)
     else
         null;
-    defer if (proj_gen_opt) |*pg| pg.deinit();
+    defer if (proj_view_opt) |*pv| pv.deinit();
 
-    var root_m_opt: ?manifest.Manifest = if (proj_gen_opt) |*pg| parseOptionalManifestFromGen(gpa, pg) else null;
+    var root_m_opt: ?manifest.Manifest = if (proj_view_opt) |*pv| try parseOptionalManifest(gpa, pv) else null;
     defer if (root_m_opt) |*rm| rm.deinit();
     const policy_opt: ?*const license.LicensePolicy = if (root_m_opt) |*rm|
         (if (rm.license_policy) |*lp| lp else null)
@@ -2532,7 +2534,7 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         const needs_trust = is_store_root or is_project_root;
 
         var scan_trust: ScanStoreTrust = if (needs_trust)
-            try buildScanTrust(gpa, io, store_root_path, if (proj_gen_opt) |*pg| pg else null)
+            try buildScanTrust(gpa, io, store_root_path, if (proj_view_opt) |*pv| pv else null)
         else
             .{};
         defer scan_trust.deinit(gpa);
@@ -2900,7 +2902,7 @@ pub fn main(init: std.process.Init) !void {
         var shorthand_gen = try fetcher.openGeneration(gpa, io);
         defer shorthand_gen.deinit();
         const is_script = blk_s: {
-            var m = parseOptionalManifestFromGen(gpa, &shorthand_gen) orelse break :blk_s false;
+            var m = (try parseOptionalManifest(gpa, &shorthand_gen)) orelse break :blk_s false;
             defer m.deinit();
             break :blk_s m.findScript(cmd) != null;
         };

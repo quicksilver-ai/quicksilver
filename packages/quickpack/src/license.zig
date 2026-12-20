@@ -543,7 +543,8 @@ fn fingerprintReferencedLicenseFile(
         return;
     };
     defer _ = std.c.close(fd);
-    const ltxt = store.readFdPrefixAlloc(allocator, fd, 64 * 1024) orelse {
+    const ltxt = store.readFdPrefixAlloc(allocator, fd, 64 * 1024) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         try recordManifestError(allocator, report, err_path, err_reason, manifest_path, "referenced license file could not be read (fail-closed)");
         return;
     };
@@ -893,7 +894,8 @@ fn scanSourceSpdxHeadersRec(
                 if (extractSpdxFromHeader(hdr)) |spdx| {
                     try report.addFinding(child_path, spdx, true);
                 }
-            } else {
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 try recordManifestError(
                     allocator,
                     report,
@@ -1002,6 +1004,8 @@ pub fn checkPackageLicense(
                     try report.addFinding(child, fp, false);
                     if (std.ascii.eqlIgnoreCase(fp, "MIT")) root_has_mit = true;
                     if (std.ascii.eqlIgnoreCase(fp, "Apache-2.0")) root_has_apache = true;
+                } else |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
                 }
                 continue;
             }
@@ -1208,37 +1212,37 @@ pub fn preserveMonorepoAttribution(
     const clean_dst = std.mem.trimEnd(u8, install_dir, "/");
     if (clean_root.len == 0 or clean_dst.len == 0) return;
 
-    var src_dir = store.Dir.openPath(allocator, clean_root) catch return;
+    var src_dir = try store.Dir.openPath(allocator, clean_root);
     defer src_dir.close();
-    var dst_dir = store.Dir.openPath(allocator, clean_dst) catch return;
+    var dst_dir = try store.Dir.openPath(allocator, clean_dst);
     defer dst_dir.close();
 
     _ = io;
     var dst_has_license = false;
     var dst_has_notice = false;
-    if (dst_dir.iterate()) |it_val| {
-        var dit = it_val;
+    {
+        var dit = try dst_dir.iterate();
         defer dit.deinit();
-        while (dit.next() catch null) |ent| {
+        while (try dit.next()) |ent| {
             const name = ent.name;
             if (isLicenseFileName(name)) dst_has_license = true;
             if (isNoticeFileName(name)) dst_has_notice = true;
         }
-    } else |_| {}
+    }
 
     if (dst_has_license and dst_has_notice) return;
 
-    var root_it = src_dir.iterate() catch return;
+    var root_it = try src_dir.iterate();
     defer root_it.deinit();
 
-    while (root_it.next() catch null) |ent| {
+    while (try root_it.next()) |ent| {
         const name = ent.name;
         const want = (!dst_has_license and isLicenseFileName(name)) or (!dst_has_notice and isNoticeFileName(name));
         if (!want) continue;
 
-        const data = src_dir.readRegular(name, 256 * 1024) catch |err| switch (err) {
-            error.NotInstalled, error.PathEscape => continue,
-            else => return err,
+        const data = src_dir.readRegular(name, 256 * 1024) catch |err| {
+            std.debug.print("qpk: failed to read monorepo attribution file '{s}/{s}': {s}\n", .{ clean_root, name, @errorName(err) });
+            return err;
         };
         defer allocator.free(data);
 
@@ -1458,12 +1462,16 @@ pub fn generateNotices(
             if (d.readRegularPrefix(fname, 64 * 1024)) |txt| {
                 defer allocator.free(txt);
                 try writeCopyrightLines(w, txt);
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
             }
         }
         for (notice_files.items) |fname| {
             if (d.readRegularPrefix(fname, 64 * 1024)) |txt| {
                 defer allocator.free(txt);
                 try writeCopyrightLines(w, txt);
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
             }
         }
 

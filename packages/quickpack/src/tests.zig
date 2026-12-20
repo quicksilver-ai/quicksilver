@@ -3485,8 +3485,10 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     };
 
     const cfg: activation.JournalConfig = .{
-        .history_dir = hist,
-        .live_dir = live_dir,
+        .anchor_fd = fsopen.CWD,
+        .anchor_path = ".",
+        .history_rel = hist,
+        .live_rel = live_dir,
         .marker_name = ".marker",
         .external_target = ext_lock,
         .manifest_target = manifest_path,
@@ -3507,7 +3509,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     {
         var g1 = try activation.Generation.open(alloc, io, cfg);
         defer g1.deinit();
-        try std.testing.expect(g1.lockBytes() == null);
+        try std.testing.expect((try g1.lock()) == null);
         const res = g1.publish(stage1, .{ .replace = .{ .bytes = "gen1" } });
         try std.testing.expectEqual(activation.Generation.Outcome.committed, res.outcome);
         try std.testing.expect(res.err == null);
@@ -3527,7 +3529,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     {
         var g2 = try activation.Generation.open(alloc, io, cfg);
         defer g2.deinit();
-        try std.testing.expectEqualStrings("gen1", g2.lockBytes().?);
+        try std.testing.expectEqualStrings("gen1", (try g2.lock()).?);
         const res = g2.publishWithHooks(stage2, .{ .replace = .{ .bytes = "gen2" } }, .{ .on_crash_pending = Helpers.abort });
         try std.testing.expectEqual(activation.Generation.Outcome.not_started, res.outcome);
         try std.testing.expectEqual(error.SimulatedCrash, res.err.?);
@@ -3536,7 +3538,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     {
         var rec = try activation.Generation.open(alloc, io, cfg);
         defer rec.deinit();
-        try std.testing.expectEqualStrings("gen1", rec.lockBytes().?);
+        try std.testing.expectEqualStrings("gen1", (try rec.lock()).?);
     }
     const got_b = try cwd.readFileAlloc(io, live_data, alloc, .limited(64));
     defer alloc.free(got_b);
@@ -3553,7 +3555,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     {
         var rec = try activation.Generation.open(alloc, io, cfg);
         defer rec.deinit();
-        try std.testing.expectEqualStrings("gen2", rec.lockBytes().?);
+        try std.testing.expectEqualStrings("gen2", (try rec.lock()).?);
     }
     const ext2 = try cwd.readFileAlloc(io, ext_lock, alloc, .limited(64));
     defer alloc.free(ext2);
@@ -3580,7 +3582,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     {
         var rec = try activation.Generation.open(alloc, io, cfg);
         defer rec.deinit();
-        try std.testing.expectEqualStrings("gen2", rec.lockBytes().?);
+        try std.testing.expectEqualStrings("gen2", (try rec.lock()).?);
     }
     const got_d = try cwd.readFileAlloc(io, live_data, alloc, .limited(64));
     defer alloc.free(got_d);
@@ -3606,7 +3608,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     {
         var rec = try activation.Generation.open(alloc, io, cfg);
         defer rec.deinit();
-        try std.testing.expectEqualStrings("gen4", rec.lockBytes().?);
+        try std.testing.expectEqualStrings("gen4", (try rec.lock()).?);
     }
     const got_e = try cwd.readFileAlloc(io, live_data, alloc, .limited(64));
     defer alloc.free(got_e);
@@ -3636,7 +3638,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     {
         var rec = try activation.Generation.open(alloc, io, cfg);
         defer rec.deinit();
-        try std.testing.expectEqualStrings("gen5", rec.lockBytes().?);
+        try std.testing.expectEqualStrings("gen5", (try rec.lock()).?);
     }
 
     // (g) P03 (.keep mode): failure between deleteFile(pending) and trailing syncParent() ->
@@ -3672,7 +3674,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     {
         var rec = try activation.Generation.open(alloc, io, cfg);
         defer rec.deinit();
-        try std.testing.expectEqualStrings("gen7", rec.lockBytes().?);
+        try std.testing.expectEqualStrings("gen7", (try rec.lock()).?);
     }
     const ext7 = try cwd.readFileAlloc(io, ext_lock, alloc, .limited(64));
     defer alloc.free(ext7);
@@ -3966,45 +3968,45 @@ test "quickpack.activation: hasPendingRecovery handles missing, regular, symlink
     defer alloc.free(root);
     const missing_hist = try std.fmt.allocPrint(alloc, "{s}/does-not-exist", .{root});
     defer alloc.free(missing_hist);
-    try std.testing.expect(!activation.hasPendingRecovery(io, missing_hist));
+    try std.testing.expect(!activation.hasPendingRecovery(alloc, fsopen.CWD, missing_hist));
 
-    // Non-directory history_dir -> false (NotDir).
+    // Non-directory history_rel -> true (ENOTDIR is refused, never absent).
     const file_hist = try std.fmt.allocPrint(alloc, "{s}/not-a-dir", .{root});
     defer alloc.free(file_hist);
     try cwd.writeFile(io, .{ .sub_path = file_hist, .data = "x" });
-    try std.testing.expect(!activation.hasPendingRecovery(io, file_hist));
+    try std.testing.expect(activation.hasPendingRecovery(alloc, fsopen.CWD, file_hist));
 
     // Empty history dir -> false.
     const hist = try std.fmt.allocPrint(alloc, "{s}/.qpk-history", .{root});
     defer alloc.free(hist);
     try cwd.createDirPath(io, hist);
-    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+    try std.testing.expect(!activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
 
-    // Symlinked history_dir -> true (fail closed so exclusive recovery refuses symlink).
+    // Symlinked history_rel -> true (fail closed so recovery/open refuses symlink).
     const sym_hist = try std.fmt.allocPrint(alloc, "{s}/sym-history", .{root});
     defer alloc.free(sym_hist);
     try cwd.symLink(io, ".qpk-history", sym_hist, .{});
-    try std.testing.expect(activation.hasPendingRecovery(io, sym_hist));
+    try std.testing.expect(activation.hasPendingRecovery(alloc, fsopen.CWD, sym_hist));
 
     // Regular pending file -> true, then removed -> false.
     const pending = try std.fmt.allocPrint(alloc, "{s}/pending", .{hist});
     defer alloc.free(pending);
     try cwd.writeFile(io, .{ .sub_path = pending, .data = "p" });
-    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try std.testing.expect(activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
     try cwd.deleteFile(io, pending);
-    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+    try std.testing.expect(!activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
 
     // Regular journal file -> true, then removed -> false.
     const journal = try std.fmt.allocPrint(alloc, "{s}/journal", .{hist});
     defer alloc.free(journal);
     try cwd.writeFile(io, .{ .sub_path = journal, .data = "j" });
-    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try std.testing.expect(activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
     try cwd.deleteFile(io, journal);
-    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+    try std.testing.expect(!activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
 
     // Dangling symlink pending -> true (no-follow stat sees the symlink itself).
     try cwd.symLink(io, "nonexistent-target", pending, .{});
-    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try std.testing.expect(activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
     try cwd.deleteFile(io, pending);
 
     // FIFO pending -> true without blocking.
@@ -4014,17 +4016,133 @@ test "quickpack.activation: hasPendingRecovery handles missing, regular, symlink
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
     try std.testing.expectEqual(@as(c_int, 0), c_fifo.mkfifo(pending_z.ptr, 0o600));
-    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try std.testing.expect(activation.hasPendingRecovery(alloc, fsopen.CWD, hist));
     try cwd.deleteFile(io, pending);
 
-    // Absolute history_dir path -> false when empty, true when journal exists (even dangling symlink).
-    const abs_hist = try cwd.realPathFileAlloc(io, hist, alloc);
-    defer alloc.free(abs_hist);
-    try std.testing.expect(!activation.hasPendingRecovery(io, abs_hist));
+    // Anchored history_rel below an opened root dir -> false when empty, true when journal exists (even dangling symlink).
+    var root_dir = try fsopen.openDir(alloc, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 });
+    defer root_dir.close();
+    try std.testing.expect(!activation.hasPendingRecovery(alloc, root_dir.fd, ".qpk-history"));
     try cwd.symLink(io, "missing-journal-target", journal, .{});
-    try std.testing.expect(activation.hasPendingRecovery(io, abs_hist));
+    try std.testing.expect(activation.hasPendingRecovery(alloc, root_dir.fd, ".qpk-history"));
     try cwd.deleteFile(io, journal);
-    try std.testing.expect(!activation.hasPendingRecovery(io, abs_hist));
+    try std.testing.expect(!activation.hasPendingRecovery(alloc, root_dir.fd, ".qpk-history"));
+}
+
+test "quickpack.activation: journalPathBelowHistory normalizes project, absolute runtime, and realpath forms and rejects escapes" {
+    const Dummy = struct {
+        fn verify(_: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8) anyerror!void {}
+    };
+    const proj_cfg: activation.JournalConfig = .{
+        .anchor_fd = fsopen.CWD,
+        .anchor_path = ".",
+        .history_rel = ".qpk-history",
+        .live_rel = ".quickpack",
+        .marker_name = ".qpk-lock",
+        .verify_fn = Dummy.verify,
+    };
+    try std.testing.expectEqualStrings("qpk-abc123/store", try activation.journalPathBelowHistory(proj_cfg, ".qpk-history/qpk-abc123/store"));
+    try std.testing.expectEqualStrings("qpk-abc123/lock", try activation.journalPathBelowHistory(proj_cfg, ".qpk-history/qpk-abc123/lock"));
+    try std.testing.expectError(error.InvalidJournal, activation.journalPathBelowHistory(proj_cfg, ".qpk-history/"));
+    try std.testing.expectError(error.InvalidJournal, activation.journalPathBelowHistory(proj_cfg, ".qpk-history/../etc/passwd"));
+    try std.testing.expectError(error.InvalidJournal, activation.journalPathBelowHistory(proj_cfg, "../other/store"));
+    try std.testing.expectError(error.InvalidJournal, activation.journalPathBelowHistory(proj_cfg, "/tmp/outside/store"));
+    try std.testing.expectError(error.InvalidJournal, activation.journalPathBelowHistory(proj_cfg, ""));
+
+    const rt_cfg: activation.JournalConfig = .{
+        .anchor_fd = fsopen.CWD,
+        .anchor_path = "/tmp/sym-home/.quickpack/toolchains/quicksilver",
+        .anchor_realpath = "/private/tmp/real-home/.quickpack/toolchains/quicksilver",
+        .history_rel = ".history/v1",
+        .live_rel = "v1",
+        .marker_name = ".qpk-runtime",
+        .verify_fn = Dummy.verify,
+    };
+    try std.testing.expectEqualStrings(
+        "qpk-xyz789",
+        try activation.journalPathBelowHistory(rt_cfg, "/tmp/sym-home/.quickpack/toolchains/quicksilver/.history/v1/qpk-xyz789"),
+    );
+    try std.testing.expectEqualStrings(
+        "qpk-xyz789",
+        try activation.journalPathBelowHistory(rt_cfg, "/private/tmp/real-home/.quickpack/toolchains/quicksilver/.history/v1/qpk-xyz789"),
+    );
+    try std.testing.expectEqualStrings(
+        "qpk-xyz789",
+        try activation.journalPathBelowHistory(rt_cfg, ".history/v1/qpk-xyz789"),
+    );
+    try std.testing.expectError(
+        error.InvalidJournal,
+        activation.journalPathBelowHistory(rt_cfg, "/tmp/sym-home/.quickpack/toolchains/quicksilver/.history/v2/qpk-xyz789"),
+    );
+    try std.testing.expectError(
+        error.InvalidJournal,
+        activation.journalPathBelowHistory(rt_cfg, "/tmp/other/.history/v1/qpk-xyz789"),
+    );
+}
+
+test "quickpack.activation: ScanView preserves refused live store while Generation.open fails and pending+refused returns RecoveryRequired (T3b/T3c)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const hist = try std.fmt.allocPrint(alloc, "{s}/.qpk-history", .{root});
+    defer alloc.free(hist);
+    const live_link = try std.fmt.allocPrint(alloc, "{s}/.quickpack", .{root});
+    defer alloc.free(live_link);
+    const target_dir = try std.fmt.allocPrint(alloc, "{s}/outside", .{root});
+    defer alloc.free(target_dir);
+    const manifest_path = try std.fmt.allocPrint(alloc, "{s}/quickpack.yaml", .{root});
+    defer alloc.free(manifest_path);
+    const lock_path = try std.fmt.allocPrint(alloc, "{s}/quickpack.lock", .{root});
+    defer alloc.free(lock_path);
+
+    try cwd.createDirPath(io, hist);
+    try cwd.createDirPath(io, target_dir);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = "package:\n  name: demo\n  version: 0.1.0\n" });
+    try cwd.symLink(io, "outside", live_link, .{});
+    try cwd.symLink(io, "dangling-lock-target", lock_path, .{});
+
+    const Dummy = struct {
+        fn verify(_: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8) anyerror!void {}
+    };
+    const cfg: activation.JournalConfig = .{
+        .anchor_fd = fsopen.CWD,
+        .anchor_path = ".",
+        .history_rel = hist,
+        .live_rel = live_link,
+        .marker_name = ".qpk-lock",
+        .external_target = lock_path,
+        .manifest_target = manifest_path,
+        .verify_fn = Dummy.verify,
+    };
+
+    // Without pending: Generation.open refuses symlinked live dir (T3b), while openScanView
+    // returns a read-only ScanView exposing live() -> IsSymlink, lock() -> IsSymlink (L01),
+    // and manifest() -> real bytes (T3).
+    try std.testing.expectError(error.PathEscape, activation.Generation.open(alloc, io, cfg));
+    {
+        var view = try activation.Generation.openScanView(alloc, io, cfg);
+        defer view.deinit();
+        try std.testing.expectError(fsopen.Error.IsSymlink, view.live());
+        try std.testing.expectError(fsopen.Error.IsSymlink, view.lock());
+        const m_bytes = (try view.manifest()).?;
+        try std.testing.expect(std.mem.indexOf(u8, m_bytes, "name: demo") != null);
+    }
+
+    // With pending present AND symlinked live dir (T3c): BOTH open and openScanView return
+    // RecoveryRequired without modifying pending.
+    const pending = try std.fmt.allocPrint(alloc, "{s}/pending", .{hist});
+    defer alloc.free(pending);
+    try cwd.writeFile(io, .{ .sub_path = pending, .data = "pending-keep" });
+    try std.testing.expectError(error.RecoveryRequired, activation.Generation.open(alloc, io, cfg));
+    try std.testing.expectError(error.RecoveryRequired, activation.Generation.openScanView(alloc, io, cfg));
+    const after_pending = try cwd.readFileAlloc(io, pending, alloc, .limited(64));
+    defer alloc.free(after_pending);
+    try std.testing.expectEqualStrings("pending-keep", after_pending);
 }
 test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned locks, and floating defaults" {
     const alloc = std.testing.allocator;

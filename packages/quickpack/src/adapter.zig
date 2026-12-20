@@ -104,36 +104,8 @@ fn isSafeLanguageName(s: []const u8) bool {
 
 const isSafeEnvValue = devmatch.isSafeEnvVal;
 
-fn fileInDirIsReg(allocator: Allocator, dir: []const u8, filename: []const u8) bool {
-    var d = fsopen.openDir(allocator, fsopen.CWD, dir, .{ .source = .typed, .max_bytes = 0 }) catch return false;
-    defer d.close();
-    const st = fsopen.statNoFollow(allocator, d.fd, filename) catch return false;
-    return st.kind == .file;
-}
-
-fn readRegularFileAlloc(allocator: Allocator, io: std.Io, path: []const u8) ?[]u8 {
-    _ = io;
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/');
-    if (slash) |idx| {
-        const parent = if (idx == 0) "/" else path[0..idx];
-        const leaf = path[idx + 1 ..];
-        var d = fsopen.openDir(allocator, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 }) catch return null;
-        defer d.close();
-        return fsopen.readAlloc(allocator, d.fd, leaf, .{
-            .source = .walk,
-            .max_bytes = 2 * 1024 * 1024,
-        }) catch null;
-    }
-    return fsopen.readAlloc(allocator, fsopen.CWD, path, .{
-        .source = .walk,
-        .max_bytes = 2 * 1024 * 1024,
-    }) catch null;
-}
-
-fn dirHasWeightFile(allocator: Allocator, dir_path: []const u8) bool {
-    var d = fsopen.openDir(allocator, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 }) catch return false;
-    defer d.close();
-    var it = fsopen.iterate(allocator, d.fd) catch return false;
+fn dirHasWeightFile(allocator: Allocator, dir_fd: fsopen.Fd) bool {
+    var it = fsopen.iterate(allocator, dir_fd) catch return false;
     defer it.deinit();
     while (it.next() catch null) |ent| {
         if (std.ascii.endsWithIgnoreCase(ent.name, ".safetensors") or std.ascii.endsWithIgnoreCase(ent.name, ".gguf")) {
@@ -141,6 +113,18 @@ fn dirHasWeightFile(allocator: Allocator, dir_path: []const u8) bool {
         }
     }
     return false;
+}
+
+fn hasRegularMarker(allocator: Allocator, dir_fd: fsopen.Fd, dir_display: []const u8, filename: []const u8) !bool {
+    const st_opt = fsopen.statOptional(allocator, dir_fd, filename, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .file) catch |err| {
+        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+        std.debug.print("qpk adapt: cannot inspect '{s}/{s}': {s}\n", .{ dir_display, filename, @errorName(err) });
+        return err;
+    };
+    return st_opt != null;
 }
 
 // ── Extra Synthetic Transitive Dependencies ──────────────────────────────────
@@ -1018,8 +1002,17 @@ pub fn detectAndSynthesize(
     const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
     if (clean_dir.len == 0) return error.InvalidAdapter;
 
-    // Tier 1: Native `quickpack.yaml` wins when no forced overlay was provided.
-    if (overlay_opt == null and fileInDirIsReg(allocator, clean_dir, manifest.MANIFEST_FILE)) {
+    var pkg_dir_h = fsopen.openDir(allocator, fsopen.CWD, clean_dir, .{
+        .source = .typed,
+        .max_bytes = 0,
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAdapter,
+    };
+    defer pkg_dir_h.close();
+
+    // Tier 1: Native `quickpack.yaml` wins when no forced overlay was provided (A01: refuse symlinks/dirs).
+    if (overlay_opt == null and try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, manifest.MANIFEST_FILE)) {
         return .{ .kind = .native_quickpack };
     }
 
@@ -1056,13 +1049,11 @@ pub fn detectAndSynthesize(
     const lib_ext = defaultSharedLibExt();
 
     if (acceptsMarker(overlay_opt, .cargo) and
-        fileInDirIsReg(allocator, clean_dir, "Cargo.toml")
+        try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "Cargo.toml")
     ) {
         detected_kind = .cargo;
-        const cargo_path = try std.fmt.allocPrint(allocator, "{s}/Cargo.toml", .{clean_dir});
-        defer allocator.free(cargo_path);
-        const cargo_txt = fsopen.readAlloc(allocator, fsopen.CWD, cargo_path, .{
-            .source = .typed,
+        const cargo_txt = fsopen.readAlloc(allocator, pkg_dir_h.fd, "Cargo.toml", .{
+            .source = .project,
             .max_bytes = manifest.manifest_max_bytes,
         }) catch |err| switch (err) {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
@@ -1088,14 +1079,19 @@ pub fn detectAndSynthesize(
         build_owned = try allocator.dupe(u8, "cargo build --release");
         lib_owned = try std.fmt.allocPrint(allocator, "target/release/lib{s}{s}", .{ crate_snake, ext });
     } else if (acceptsMarker(overlay_opt, .cmake) and
-        fileInDirIsReg(allocator, clean_dir, "CMakeLists.txt")
+        try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "CMakeLists.txt")
     ) {
         detected_kind = .cmake;
-        const cm_path = try std.fmt.allocPrint(allocator, "{s}/CMakeLists.txt", .{clean_dir});
-        defer allocator.free(cm_path);
         var cm: CmakeMeta = .{};
         defer cm.deinit(allocator);
-        if (readRegularFileAlloc(allocator, io, cm_path)) |cm_txt| {
+        const cm_txt_opt = fsopen.readOptional(allocator, pkg_dir_h.fd, "CMakeLists.txt", .{
+            .source = .project,
+            .max_bytes = manifest.manifest_max_bytes,
+        }) catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidAdapter,
+        };
+        if (cm_txt_opt) |cm_txt| {
             defer allocator.free(cm_txt);
             cm = try parseCmakeProject(allocator, cm_txt);
         }
@@ -1108,23 +1104,22 @@ pub fn detectAndSynthesize(
         build_owned = try allocator.dupe(u8, "cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build");
         lib_owned = try std.fmt.allocPrint(allocator, "build/lib{s}{s}", .{ snake, lib_ext });
     } else if (acceptsMarker(overlay_opt, .zig_pkg) and
-        (fileInDirIsReg(allocator, clean_dir, "build.zig") or fileInDirIsReg(allocator, clean_dir, "build.zig.zon"))
+        (try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "build.zig") or
+            try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "build.zig.zon"))
     ) {
         detected_kind = .zig_pkg;
-        const zon_path = try std.fmt.allocPrint(allocator, "{s}/build.zig.zon", .{clean_dir});
-        defer allocator.free(zon_path);
         var zm: ZigZonMeta = .{};
         defer zm.deinit(allocator);
-        if (fsopen.readAlloc(allocator, fsopen.CWD, zon_path, .{
-            .source = .typed,
+        const zon_txt_opt = fsopen.readOptional(allocator, pkg_dir_h.fd, "build.zig.zon", .{
+            .source = .project,
             .max_bytes = manifest.manifest_max_bytes,
-        })) |zon_txt| {
-            defer allocator.free(zon_txt);
-            zm = try parseZigZon(allocator, zon_txt);
-        } else |err| switch (err) {
-            fsopen.Error.NotFound => {},
+        }) catch |err| switch (err) {
             fsopen.Error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidAdapter,
+        };
+        if (zon_txt_opt) |zon_txt| {
+            defer allocator.free(zon_txt);
+            zm = try parseZigZon(allocator, zon_txt);
         }
         const raw_name = zm.name orelse fallback_base;
         const snake = try toSnakeLibNameAlloc(allocator, raw_name);
@@ -1135,7 +1130,8 @@ pub fn detectAndSynthesize(
         build_owned = try allocator.dupe(u8, "zig build -Doptimize=ReleaseFast");
         lib_owned = try std.fmt.allocPrint(allocator, "zig-out/lib/lib{s}{s}", .{ snake, lib_ext });
     } else if (acceptsMarker(overlay_opt, .make) and
-        (fileInDirIsReg(allocator, clean_dir, "Makefile") or fileInDirIsReg(allocator, clean_dir, "GNUmakefile"))
+        (try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "Makefile") or
+            try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "GNUmakefile"))
     ) {
         detected_kind = .make;
         const snake = try toSnakeLibNameAlloc(allocator, fallback_base);
@@ -1144,8 +1140,8 @@ pub fn detectAndSynthesize(
         build_owned = try allocator.dupe(u8, "make");
         lib_owned = try std.fmt.allocPrint(allocator, "lib{s}{s}", .{ snake, lib_ext });
     } else if (acceptsMarker(overlay_opt, .hf_model) and
-        fileInDirIsReg(allocator, clean_dir, "config.json") and
-        (fileInDirIsReg(allocator, clean_dir, "tokenizer.json") or dirHasWeightFile(allocator, clean_dir))
+        try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "config.json") and
+        (try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "tokenizer.json") or dirHasWeightFile(allocator, pkg_dir_h.fd))
     ) {
         detected_kind = .hf_model;
     }
@@ -1187,14 +1183,6 @@ pub fn detectAndSynthesize(
             shut_owned = d;
         }
         if (ov.include != null or ov.header != null) {
-            var pkg_dir_h = fsopen.openDir(allocator, fsopen.CWD, clean_dir, .{
-                .source = .typed,
-                .max_bytes = 0,
-            }) catch |err| switch (err) {
-                fsopen.Error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidAdapter,
-            };
-            defer pkg_dir_h.close();
             if (ov.include) |inc| {
                 if (!manifest.isSafeRelPath(inc)) return error.InvalidAdapter;
                 try AdapterOverlay.validateOverlayFieldDir(allocator, pkg_dir_h.fd, inc);

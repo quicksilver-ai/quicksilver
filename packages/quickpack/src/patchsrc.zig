@@ -318,31 +318,27 @@ pub fn resolveRecipeRelative(
 ) Error![]u8 {
     if (!manifest.isSafeRelPath(raw_rel)) return Error.InvalidPatchPath;
 
-    if (fsopen.openFile(allocator, dir_ctx.fd, raw_rel, .{
+    const st_opt = fsopen.statOptional(allocator, dir_ctx.fd, raw_rel, .{
         .source = .field,
-        .max_bytes = max_bytes,
-    })) |fh_val| {
-        var fh = fh_val;
-        fh.close();
-        if (std.mem.eql(u8, dir_ctx.canonical_dir, dir_ctx.canonical_cwd)) {
-            return allocator.dupe(u8, raw_rel) catch return Error.OutOfMemory;
-        }
-        if (dir_ctx.canonical_cwd.len > 1 and
-            dir_ctx.canonical_dir.len > dir_ctx.canonical_cwd.len and
-            std.mem.startsWith(u8, dir_ctx.canonical_dir, dir_ctx.canonical_cwd) and
-            dir_ctx.canonical_dir[dir_ctx.canonical_cwd.len] == '/')
-        {
-            const rel_dir = dir_ctx.canonical_dir[dir_ctx.canonical_cwd.len + 1 ..];
-            if (manifest.isSafeRelPath(rel_dir)) {
-                return std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_dir, raw_rel }) catch return Error.OutOfMemory;
-            }
-        }
-        if (dir_ctx.canonical_dir.len <= 1) return Error.RecipeRequired;
-        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_ctx.canonical_dir, raw_rel }) catch return Error.OutOfMemory;
-    } else |err| switch (err) {
-        fsopen.Error.NotFound => return allocator.dupe(u8, raw_rel) catch return Error.OutOfMemory,
-        else => return mapFsErr(err),
+        .max_bytes = 0,
+    }, .file) catch |err| return mapFsErr(err);
+    const st = st_opt orelse return allocator.dupe(u8, raw_rel) catch return Error.OutOfMemory;
+    if (st.size > max_bytes) return Error.TooLarge;
+    if (std.mem.eql(u8, dir_ctx.canonical_dir, dir_ctx.canonical_cwd)) {
+        return allocator.dupe(u8, raw_rel) catch return Error.OutOfMemory;
     }
+    if (dir_ctx.canonical_cwd.len > 1 and
+        dir_ctx.canonical_dir.len > dir_ctx.canonical_cwd.len and
+        std.mem.startsWith(u8, dir_ctx.canonical_dir, dir_ctx.canonical_cwd) and
+        dir_ctx.canonical_dir[dir_ctx.canonical_cwd.len] == '/')
+    {
+        const rel_dir = dir_ctx.canonical_dir[dir_ctx.canonical_cwd.len + 1 ..];
+        if (manifest.isSafeRelPath(rel_dir)) {
+            return std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_dir, raw_rel }) catch return Error.OutOfMemory;
+        }
+    }
+    if (dir_ctx.canonical_dir.len <= 1) return Error.RecipeRequired;
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_ctx.canonical_dir, raw_rel }) catch return Error.OutOfMemory;
 }
 
 /// Purely lexical containment check: returns the entry with the longest normalized

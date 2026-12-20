@@ -483,6 +483,165 @@ def property_single_process(root):
     print(f"PASS property-single-process ({cases} cases)", flush=True)
 
 
+def t6_optional_read_recovery(root):
+    """T6 (qpk-optional-read rev 2.2 §9): refused/malformed journal artifacts,
+    out-of-history stage=/prior= paths, missing prior= (H06), and runtime
+    absolute + symlinked-HOME realpath recovery."""
+    import hashlib
+
+    def expect_recovery_required(label, cmd, extra_env=None):
+        proc = start(cmd, extra_env=extra_env)
+        out, _ = proc.communicate(timeout=30)
+        require(proc.returncode != 0 and "RecoveryRequired" in out,
+                f"{label}: expected RecoveryRequired, got rc={proc.returncode}\n{out}")
+        return out
+
+    # 1. Journal chmod 000 after crash:exchanged -> RecoveryRequired, files intact;
+    #    after restoring permissions, recovery converges cleanly.
+    old = seed(root, "t6-journal-chmod000")
+    run(install, "crash:exchanged")
+    exchanged = live()
+    p_bytes = pending.read_bytes()
+    j_bytes = journal_meta.read_bytes()
+    os.chmod(journal_meta, 0o000)
+    try:
+        expect_recovery_required("t6-journal-chmod000", ("list",))
+        require(pending.read_bytes() == p_bytes, "t6-journal-chmod000: pending modified")
+        require(live() == exchanged, "t6-journal-chmod000: live modified")
+    finally:
+        os.chmod(journal_meta, 0o644)
+    require(journal_meta.read_bytes() == j_bytes, "t6-journal-chmod000: journal modified")
+    run(("list",))
+    consistent(exchanged)
+    print("PASS t6-journal-chmod000", flush=True)
+
+    # 2. Truncated journal -> RecoveryRequired, files intact.
+    seed(root, "t6-journal-truncated")
+    run(install, "crash:exchanged")
+    exchanged = live()
+    p_bytes = pending.read_bytes()
+    journal_meta.write_text("v1\nstage=")
+    expect_recovery_required("t6-journal-truncated", ("list",))
+    require(pending.read_bytes() == p_bytes, "t6-journal-truncated: pending modified")
+    require(live() == exchanged, "t6-journal-truncated: live modified")
+    print("PASS t6-journal-truncated", flush=True)
+
+    # 3. Live marker chmod 000 with legacy pending (no journal) -> RecoveryRequired, pending intact.
+    seed(root, "t6-live-marker-chmod000")
+    Path(".qpk-history").mkdir(exist_ok=True)
+    pending.write_bytes(b"legacy-pending\n")
+    marker = Path(".quickpack/.qpk-lock")
+    os.chmod(marker, 0o000)
+    try:
+        expect_recovery_required("t6-live-marker-chmod000", ("list",))
+        require(pending.read_bytes() == b"legacy-pending\n", "t6-live-marker-chmod000: pending deleted")
+    finally:
+        os.chmod(marker, 0o644)
+    print("PASS t6-live-marker-chmod000", flush=True)
+
+    # 4. Dangling symlink pending -> RecoveryRequired, journal intact.
+    seed(root, "t6-dangling-pending")
+    Path(".qpk-history").mkdir(exist_ok=True)
+    os.symlink("does-not-exist", pending)
+    journal_meta.write_text("v1\nstage=.qpk-history/fake\ninode=1\nprior=\n")
+    expect_recovery_required("t6-dangling-pending", ("list",))
+    require(pending.is_symlink() and journal_meta.exists(), "t6-dangling-pending: journal deleted")
+    print("PASS t6-dangling-pending", flush=True)
+
+    # 5. Out-of-history stage= and prior= (relative and absolute) -> RecoveryRequired.
+    bad_journals = (
+        ("rel-stage", "v1\nstage=../outside/store\ninode=1\nprior=\n"),
+        ("abs-stage", "v1\nstage=/tmp/outside/store\ninode=1\nprior=\n"),
+        ("dotdot-stage", "v1\nstage=.qpk-history/../outside/store\ninode=1\nprior=\n"),
+        ("rel-prior", "v1\nstage=.qpk-history/qpk-abc123/store\ninode=1\nprior=../outside/lock\n"),
+        ("abs-prior", "v1\nstage=.qpk-history/qpk-abc123/store\ninode=1\nprior=/tmp/outside/lock\n"),
+    )
+    for tag, body in bad_journals:
+        seed(root, f"t6-bad-{tag}")
+        Path(".qpk-history").mkdir(exist_ok=True)
+        pending.write_bytes(b"pending-stay\n")
+        journal_meta.write_text(body)
+        expect_recovery_required(f"t6-bad-{tag}", ("list",))
+        require(pending.read_bytes() == b"pending-stay\n", f"t6-bad-{tag}: pending modified")
+        print(f"PASS t6-bad-{tag}", flush=True)
+
+    # 6. H06 strict: journal names prior= inside history, but file is missing when live is corrupt -> RecoveryRequired.
+    seed(root, "t6-missing-prior")
+    run(install, "crash:exchanged")
+    (Path(".quickpack") / data).write_bytes(b"corrupted\n")
+    j_txt = journal_meta.read_text()
+    prior_line = [ln for ln in j_txt.splitlines() if ln.startswith("prior=")][0]
+    prior_path = Path(prior_line[len("prior="):])
+    require(prior_path.exists(), "expected prior= file to exist after crash:exchanged")
+    prior_path.unlink()
+    expect_recovery_required("t6-missing-prior", ("list",))
+    require(pending.exists() and journal_meta.exists(), "t6-missing-prior: journal/pending deleted")
+    print("PASS t6-missing-prior", flush=True)
+
+    # 7. Runtime journal recovery: absolute stage= under toolchainsRoot recovers;
+    #    symlinked HOME realpath form recovers; absolute stage= outside history gives RecoveryRequired.
+    rt_case = root / "t6-runtime-anchor"
+    rt_case.mkdir()
+    os.chdir(rt_case)
+    real_home = rt_case / "real-home"
+    sym_home = rt_case / "sym-home"
+    os.symlink(real_home, sym_home)
+    tc_real = real_home / ".quickpack/toolchains/quicksilver"
+    tc_sym = sym_home / ".quickpack/toolchains/quicksilver"
+    ver = "v1"
+    live_rt = tc_real / ver
+    hist_rt = tc_real / ".history" / ver
+    stage_rt = hist_rt / "qpk-stage1"
+    for d in (live_rt / "bin", live_rt / "lib", stage_rt / "bin", stage_rt / "lib"):
+        d.mkdir(parents=True)
+    bin_bytes = b"#!/bin/sh\necho rt-v1\n"
+    lib_bytes = b"lib-payload\n"
+    (live_rt / "bin/qpk").write_bytes(bin_bytes)
+    os.chmod(live_rt / "bin/qpk", 0o755)
+    (live_rt / "lib/libquicksilver.dylib").write_bytes(lib_bytes)
+
+    # Compute sha256File for bin/qpk and sha256Path (sha256-tree-v2 style? verifyRuntimePayload uses fetcher.sha256Path).
+    # For a stage-not-exchanged (stage inode == journal inode, live != stage), recovery cleans pending/journal
+    # without running verify_fn, proving both normalization and recovery end-to-end!
+    st_ino = os.lstat(stage_rt).st_ino
+    rt_env_sym = {"HOME": str(sym_home), "QUICKPACK_HOME": ""}
+
+    # 7a: absolute stage= using symlinked HOME path recovers cleanly.
+    (hist_rt / "pending").write_text("v1\nversion=v1\n")
+    (hist_rt / "journal").write_text(
+        f"v1\nstage={tc_sym}/.history/{ver}/qpk-stage1\ninode={st_ino}\nprior=\nkeep=1\n"
+    )
+    proc = start(("runtime", "use", ver), extra_env=rt_env_sym)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"t6-rt-abs-sym failed: rc={proc.returncode}\n{out}")
+    require(not (hist_rt / "pending").exists() and not (hist_rt / "journal").exists(),
+            "t6-rt-abs-sym: journal not cleaned after recovery")
+    print("PASS t6-rt-abs-sym", flush=True)
+
+    # 7b: absolute stage= written with realpath (resolved) recovers when invoked through symlinked HOME!
+    tc_canonical = tc_real.resolve()
+    (hist_rt / "pending").write_text("v1\nversion=v1\n")
+    (hist_rt / "journal").write_text(
+        f"v1\nstage={tc_canonical}/.history/{ver}/qpk-stage1\ninode={st_ino}\nprior=\nkeep=1\n"
+    )
+    proc = start(("runtime", "use", ver), extra_env=rt_env_sym)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"t6-rt-abs-realpath failed: rc={proc.returncode}\n{out}")
+    require(not (hist_rt / "pending").exists() and not (hist_rt / "journal").exists(),
+            "t6-rt-abs-realpath: journal not cleaned after recovery")
+    print("PASS t6-rt-abs-realpath", flush=True)
+
+    # 7c: runtime absolute stage= outside history gives RecoveryRequired!
+    (hist_rt / "pending").write_text("v1\nversion=v1\n")
+    (hist_rt / "journal").write_text(
+        f"v1\nstage=/tmp/outside-history/qpk-stage1\ninode={st_ino}\nprior=\nkeep=1\n"
+    )
+    expect_recovery_required("t6-rt-abs-outside", ("runtime", "use", ver), extra_env=rt_env_sym)
+    require((hist_rt / "pending").exists() and (hist_rt / "journal").exists(),
+            "t6-rt-abs-outside: recovery modified journal/pending")
+    print("PASS t6-rt-abs-outside", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
@@ -501,6 +660,7 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         p05_frozen_after_swap_keeps_previous(root)
         readers_recover_after_exchange(root)
         property_single_process(root)
+        t6_optional_read_recovery(root)
     finally:
         os.chdir(original)
 PY

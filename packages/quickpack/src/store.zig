@@ -159,17 +159,17 @@ pub fn readRegularAlloc(allocator: Allocator, dir_fd: Fd, name: []const u8, max_
 /// Reads at most `max_bytes` of a regular child file. Intended only for
 /// prefix/header inspection (e.g. SPDX/copyright header scans); whole-file
 /// reads must use `readRegularAlloc` / `readFdAlloc`.
-pub fn readRegularPrefixAlloc(allocator: Allocator, dir_fd: Fd, name: []const u8, max_bytes: usize) ?[]u8 {
+pub fn readRegularPrefixAlloc(allocator: Allocator, dir_fd: Fd, name: []const u8, max_bytes: usize) ReadError![]u8 {
     var f = fsopen.openFile(allocator, dir_fd, name, .{
         .source = .walk,
         .max_bytes = std.math.maxInt(usize),
-    }) catch return null;
+    }) catch |err| return mapFsReadErr(err);
     defer f.close();
-    return fsopen.readPrefix(allocator, &f, max_bytes) catch return null;
+    return fsopen.readPrefix(allocator, &f, max_bytes) catch |err| return mapFsReadErr(err);
 }
 
-pub fn readFdPrefixAlloc(allocator: Allocator, fd: Fd, max_bytes: usize) ?[]u8 {
-    return fsopen.readFdPrefix(allocator, fd, max_bytes) catch return null;
+pub fn readFdPrefixAlloc(allocator: Allocator, fd: Fd, max_bytes: usize) ReadError![]u8 {
+    return fsopen.readFdPrefix(allocator, fd, max_bytes) catch |err| return mapFsReadErr(err);
 }
 
 fn splitParent(a: Allocator, root_fd: Fd, rel: []const u8, final_name: *[]const u8, owns_parent: *bool) OpenError!Fd {
@@ -256,7 +256,7 @@ pub const Dir = struct {
         return readRegularAlloc(self.allocator, self.fd, name, max_bytes);
     }
 
-    pub fn readRegularPrefix(self: *const Dir, name: []const u8, max_bytes: usize) ?[]u8 {
+    pub fn readRegularPrefix(self: *const Dir, name: []const u8, max_bytes: usize) ReadError![]u8 {
         return readRegularPrefixAlloc(self.allocator, self.fd, name, max_bytes);
     }
 

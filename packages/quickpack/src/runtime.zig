@@ -10,6 +10,7 @@ const activation = @import("activation.zig");
 const approval = @import("approval.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
+const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
 
@@ -113,15 +114,49 @@ pub fn approveVersion(
     std.debug.print("qpk: approved runtime '{s}' from {s} at commit {s}\n", .{ version, repo_url, commit_sha });
 }
 
-fn runtimeJournalConfig(versions: []const u8, installed: []const u8) activation.JournalConfig {
+const RuntimeAnchor = struct {
+    dir: fsopen.Dir,
+    canonical_path: ?[]u8,
+
+    fn close(self: *RuntimeAnchor, allocator: Allocator) void {
+        self.dir.close();
+        if (self.canonical_path) |cp| allocator.free(cp);
+    }
+};
+
+/// Opens `toolchainsRoot` once with `.typed` so symlinked ancestors (such as a
+/// symlinked HOME) work, while every read below the returned fd uses no-follow policies.
+fn openRuntimeAnchor(allocator: Allocator, io: std.Io, root: []const u8) !RuntimeAnchor {
+    var dir = try fsopen.openDir(allocator, fsopen.CWD, root, .{
+        .source = .typed,
+        .max_bytes = 0,
+    });
+    errdefer dir.close();
+    const canonical = patchsrc.realPathOfDirFd(allocator, io, dir.fd, root) catch null;
     return .{
-        .history_dir = versions,
-        .live_dir = installed,
+        .dir = dir,
+        .canonical_path = canonical,
+    };
+}
+
+fn runtimeJournalConfig(
+    anchor: *const RuntimeAnchor,
+    root_path: []const u8,
+    history_rel: []const u8,
+    version: []const u8,
+    open_checkpoint: ?[]const u8,
+) activation.JournalConfig {
+    return .{
+        .anchor_fd = anchor.dir.fd,
+        .anchor_path = root_path,
+        .anchor_realpath = anchor.canonical_path,
+        .history_rel = history_rel,
+        .live_rel = version,
         .marker_name = STATE_MARKER,
         .external_target = null,
         .manifest_target = null,
         .verify_fn = verifyRuntimePayload,
-        .open_checkpoint = "crash:runtime-locked",
+        .open_checkpoint = open_checkpoint,
     };
 }
 
@@ -214,10 +249,18 @@ pub fn installVersion(
     errdefer allocator.free(result);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, root);
-    const versions = try std.fmt.allocPrint(allocator, "{s}/.history/{s}", .{ root, version });
+    const history_rel = try std.fmt.allocPrint(allocator, ".history/{s}", .{version});
+    defer allocator.free(history_rel);
+    const versions = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, history_rel });
     defer allocator.free(versions);
     try cwd.createDirPath(io, versions);
-    var gen = try activation.Generation.open(allocator, io, runtimeJournalConfig(versions, installed));
+    var anchor = try openRuntimeAnchor(allocator, io, root);
+    defer anchor.close(allocator);
+    var gen = try activation.Generation.open(
+        allocator,
+        io,
+        runtimeJournalConfig(&anchor, root, history_rel, version, "crash:runtime-locked"),
+    );
     defer gen.deinit();
     const dest = try activation.temporary(allocator, versions);
     defer allocator.free(dest);
@@ -352,10 +395,10 @@ pub fn installVersion(
     defer allocator.free(state_marker);
     try activation.writeFileDurable(allocator, io, state_marker, state_record);
 
-    const had_installed = if (cwd.statFile(io, installed, .{})) |_| true else |err| blk: {
-        if (err != error.FileNotFound) return err;
-        break :blk false;
-    };
+    const had_installed = (try fsopen.statOptional(allocator, anchor.dir.fd, version, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .directory)) != null;
     if (had_installed) {
         const digest = try fetcher.sha256Path(allocator, installed);
         const record = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ std.fs.path.basename(dest), digest });
@@ -387,33 +430,49 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
     if (!manifest.isSafeName(version) or version[0] == '.') return error.InvalidArgs;
     const root = try toolchainsRoot(allocator, home_env);
     defer allocator.free(root);
-    const versions = try std.fmt.allocPrint(allocator, "{s}/.history/{s}", .{ root, version });
-    defer allocator.free(versions);
+    const history_rel = try std.fmt.allocPrint(allocator, ".history/{s}", .{version});
+    defer allocator.free(history_rel);
     const target = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, version });
     defer allocator.free(target);
     const current_link = try activeRuntimeDir(allocator, home_env);
     defer allocator.free(current_link);
 
-    var rt_gen = try activation.Generation.open(allocator, io, .{
-        .history_dir = versions,
-        .live_dir = target,
-        .marker_name = STATE_MARKER,
-        .verify_fn = verifyRuntimePayload,
-    });
+    var anchor = openRuntimeAnchor(allocator, io, root) catch |err| switch (err) {
+        fsopen.Error.NotFound => return error.VersionNotInstalled,
+        else => return err,
+    };
+    defer anchor.close(allocator);
+
+    var rt_gen = try activation.Generation.open(
+        allocator,
+        io,
+        runtimeJournalConfig(&anchor, root, history_rel, version, null),
+    );
     defer rt_gen.deinit();
 
-    const cwd = std.Io.Dir.cwd();
-    _ = cwd.statFile(io, target, .{}) catch return error.VersionNotInstalled;
+    const ver_stat = try fsopen.statOptional(allocator, anchor.dir.fd, version, .{
+        .source = .walk,
+        .max_bytes = 0,
+    }, .directory);
+    if (ver_stat == null) return error.VersionNotInstalled;
+
     const home = try quickpackHome(allocator, home_env);
     defer allocator.free(home);
     try activation.link(allocator, io, home, target, current_link);
 
-    // Also pin `.quickpack/runtime` if `.quickpack` exists in cwd.
-    if (cwd.statFile(io, manifest.STORE_DIR, .{})) |_| {
+    // Also pin `.quickpack/runtime` if `.quickpack` exists in cwd (RT02: only NotFound skips pin).
+    const store_stat = fsopen.statOptional(allocator, fsopen.CWD, manifest.STORE_DIR, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .directory) catch |err| {
+        std.debug.print("qpk runtime use: cannot inspect '{s}': {s}\n", .{ manifest.STORE_DIR, @errorName(err) });
+        return err;
+    };
+    if (store_stat != null) {
         var proj_gen = try fetcher.openGeneration(allocator, io);
         defer proj_gen.deinit();
         try activation.link(allocator, io, manifest.STORE_DIR, target, manifest.STORE_DIR ++ "/runtime");
-    } else |_| {}
+    }
     std.debug.print("qpk: active Quicksilver runtime -> {s} ({s})\n", .{ version, target });
 }
 
@@ -450,31 +509,35 @@ pub fn rollbackVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, vers
     const cwd = std.Io.Dir.cwd();
     const root = try toolchainsRoot(a, home_env);
     try cwd.createDirPath(io, root);
-    const versions = try std.fmt.allocPrint(a, "{s}/.history/{s}", .{ root, version });
-    const installed = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, version }, 0);
-    var gen = try activation.Generation.open(a, io, runtimeJournalConfig(versions, installed));
+    const history_rel = try std.fmt.allocPrint(a, ".history/{s}", .{version});
+    const versions = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, history_rel });
+    var anchor = try openRuntimeAnchor(a, io, root);
+    defer anchor.close(a);
+    var gen = try activation.Generation.open(
+        a,
+        io,
+        runtimeJournalConfig(&anchor, root, history_rel, version, "crash:runtime-locked"),
+    );
     defer gen.deinit();
-    var inst_dir = try fsopen.openDir(a, fsopen.CWD, installed, .{ .source = .typed, .max_bytes = 0 });
+    var inst_dir = try fsopen.openDir(a, anchor.dir.fd, version, .{ .source = .project, .max_bytes = 0 });
     defer inst_dir.close();
     const record = try fsopen.readAlloc(a, inst_dir.fd, ".qpk-previous", .{
-        .source = .project,
+        .source = .walk,
         .max_bytes = 256,
     });
     const split = std.mem.indexOfScalar(u8, record, '\n') orelse return error.InvalidSnapshot;
     const id = record[0..split];
     if (!manifest.isSafeName(id) or !std.mem.startsWith(u8, id, "qpk-")) return error.InvalidSnapshot;
+    const previous_rel = try std.fmt.allocPrint(a, "{s}/{s}", .{ history_rel, id });
     const previous = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ versions, id }, 0);
     const digest = try fetcher.sha256Path(allocator, previous);
     if (!std.mem.eql(u8, &digest, record[split + 1 ..])) return error.HashMismatch;
-    var prev_dir = try fsopen.openDir(a, fsopen.CWD, previous, .{ .source = .typed, .max_bytes = 0 });
+    var prev_dir = try fsopen.openDir(a, anchor.dir.fd, previous_rel, .{ .source = .field, .max_bytes = 0 });
     defer prev_dir.close();
-    const prev_state = fsopen.readAlloc(a, prev_dir.fd, STATE_MARKER, .{
-        .source = .project,
+    const prev_state = try fsopen.readOptional(a, prev_dir.fd, STATE_MARKER, .{
+        .source = .walk,
         .max_bytes = 4096,
-    }) catch |err| switch (err) {
-        fsopen.Error.NotFound => null,
-        else => return err,
-    };
+    });
     try fetcher.checkpoint("crash:runtime-rollback-ready");
     const pub_res = gen.publishWithHooks(
         previous,

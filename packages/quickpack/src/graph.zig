@@ -20,12 +20,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
     if (!path and from_parent != null) return error.InvalidArgs;
     var gen = try fetcher.openGeneration(a, io);
     defer gen.deinit();
-    if (gen.lock_read_err) |rerr| switch (rerr) {
-        .is_dir => return error.IsDir,
-        .unexpected_type => return error.LockfileUnreadable,
-        .io => |err| return err,
-    };
-    const bytes = gen.lockBytes() orelse return error.FileNotFound;
+    const bytes = (try gen.lock()) orelse return error.LockfileNotFound;
     var lf = try manifest.Lockfile.parseFromYaml(a, bytes);
     defer lf.deinit();
     var pending: std.StringArrayHashMapUnmanaged(void) = .empty;

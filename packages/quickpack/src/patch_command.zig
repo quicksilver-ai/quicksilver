@@ -9,12 +9,12 @@ const store = @import("store.zig");
 const eq = std.mem.eql;
 
 fn capture(a: std.mem.Allocator, gen: *const activation.Generation, name: []const u8, target: []const u8, path: []const u8) !void {
-    if (gen.lock_read_err) |rerr| switch (rerr) {
-        .is_dir => return error.IsDir,
-        .unexpected_type => return error.LockfileUnreadable,
-        .io => |err| return err,
-    };
-    const bytes = gen.lockBytes() orelse return error.InstallDependencyFirst;
+    const bytes = (gen.lock() catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir, fsopen.Error.NotRegular => return error.InvalidPath,
+        fsopen.Error.TooLarge => return error.FileTooBig,
+        else => return error.IoFailed,
+    }) orelse return error.InstallDependencyFirst;
     var lock = try manifest.Lockfile.parseFromYaml(a, bytes);
     defer lock.deinit();
     const entry = lock.findEntry(name) orelse return error.InstallDependencyFirst;

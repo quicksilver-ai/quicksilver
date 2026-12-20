@@ -379,6 +379,8 @@ pub const InstallOptions = struct {
     git_listings: ?*GitListingCache = null,
     /// Optional per-run in-memory HF revision cache shared across restarts.
     hf_revisions: ?*HfRevisionCache = null,
+    /// Optional caller-owned Generation (when null, `installTransactional` opens one).
+    gen: ?*activation.Generation = null,
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -4943,8 +4945,10 @@ const history = ".qpk-history";
 const live = manifest.STORE_DIR;
 
 pub const pkg_journal_cfg: activation.JournalConfig = .{
-    .history_dir = history,
-    .live_dir = live,
+    .anchor_fd = fsopen.CWD,
+    .anchor_path = ".",
+    .history_rel = history,
+    .live_rel = live,
     .marker_name = ".qpk-lock",
     .external_target = manifest.LOCK_FILE,
     .manifest_target = manifest.MANIFEST_FILE,
@@ -4977,6 +4981,12 @@ fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: 
 /// then reads `quickpack.lock` and `quickpack.yaml` bytes.
 pub fn openGeneration(a: Allocator, io: std.Io) !activation.Generation {
     return activation.Generation.open(a, io, pkg_journal_cfg);
+}
+
+/// Opens a read-only `ScanView` for `qpk scan` (runs crash recovery first, refuses
+/// bad history, preserves a refused live store for HIGH finding reporting).
+pub fn openScanView(a: Allocator, io: std.Io) !activation.ScanView {
+    return activation.Generation.openScanView(a, io, pkg_journal_cfg);
 }
 
 pub fn checkpoint(comptime point: []const u8) !void {
@@ -5332,20 +5342,6 @@ fn resetStageClean(a: Allocator, io: std.Io, stage: [:0]const u8, live_runtime: 
         });
 }
 
-pub fn installTransactional(
-    allocator: Allocator,
-    io: std.Io,
-    m: *const manifest.Manifest,
-    lf: *manifest.Lockfile,
-    filter: []const []const u8,
-    endpoint: []const u8,
-    options: InstallOptions,
-) !usize {
-    var gen = try openGeneration(allocator, io);
-    defer gen.deinit();
-    return installTransactionalWithGen(allocator, io, &gen, m, lf, filter, endpoint, options);
-}
-
 pub fn installTransactionalWithGen(
     allocator: Allocator,
     io: std.Io,
@@ -5356,6 +5352,24 @@ pub fn installTransactionalWithGen(
     endpoint: []const u8,
     options: InstallOptions,
 ) !usize {
+    var opts = options;
+    opts.gen = gen;
+    return installTransactional(allocator, io, m, lf, filter, endpoint, opts);
+}
+
+pub fn installTransactional(
+    allocator: Allocator,
+    io: std.Io,
+    m: *const manifest.Manifest,
+    lf: *manifest.Lockfile,
+    filter: []const []const u8,
+    endpoint: []const u8,
+    options: InstallOptions,
+) !usize {
+    var owned_gen: ?activation.Generation = if (options.gen == null) try openGeneration(allocator, io) else null;
+    defer if (owned_gen) |*og| og.deinit();
+    const gen: *activation.Generation = options.gen orelse &owned_gen.?;
+
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -5370,7 +5384,7 @@ pub fn installTransactionalWithGen(
         else => return err,
     };
     ldir.close();
-    const old = gen.lockBytes();
+    const old = try gen.lock();
     try checkpoint("enospc:stage");
     const slot = try activation.temporary(a, history);
     const stage = try childPath(a, slot, "store");
@@ -5513,20 +5527,33 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     const a = scratch.allocator();
     var gen = try openGeneration(a, io);
     defer gen.deinit();
-    const id = readSmall(a, io, live ++ "/.qpk-previous") catch |err| switch (err) {
-        fsopen.Error.NotFound => return error.NoPreviousInstallation,
-        else => return err,
-    };
+    const id = (try fsopen.readOptional(a, fsopen.CWD, live ++ "/.qpk-previous", .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    })) orelse return error.NoPreviousInstallation;
     if (!manifest.isSafeName(id) or !std.mem.startsWith(u8, id, "qpk-")) return error.PathEscape;
     const slot = try childPath(a, history, id);
     const stage = try childPath(a, slot, "store");
-    if (statKindNoFollow(a, history) != .directory or statKindNoFollow(a, slot) != .directory or
-        statKindNoFollow(a, stage) != .directory) return error.PathEscape;
-    const bytes = readSmall(a, io, try childPath(a, slot, "lock")) catch |err| switch (err) {
-        fsopen.Error.NotFound => return error.NoPreviousInstallation,
+    var slot_dir = fsopen.openDir(a, fsopen.CWD, slot, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape, fsopen.Error.NotFound => return error.PathEscape,
         else => return err,
     };
-    const digest = try readSmall(a, io, try childPath(a, slot, "digest"));
+    defer slot_dir.close();
+    const stage_st = fsopen.statOptional(a, slot_dir.fd, "store", .{ .source = .walk, .max_bytes = 0 }, .directory) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape => return error.PathEscape,
+        else => return err,
+    };
+    if (stage_st == null) return error.PathEscape;
+    const bytes = (try fsopen.readOptional(a, slot_dir.fd, "lock", .{
+        .source = .walk,
+        .max_bytes = 4 * 1024 * 1024,
+    })) orelse return error.NoPreviousInstallation;
+    const digest = try fsopen.readAlloc(a, slot_dir.fd, "digest", .{
+        .source = .walk,
+        .max_bytes = 4 * 1024 * 1024,
+    });
     const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), id);
     const actual = try sha256Path(allocator, stage);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;

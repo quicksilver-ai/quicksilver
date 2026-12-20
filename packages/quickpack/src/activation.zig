@@ -32,42 +32,26 @@ fn checkpoint(point: []const u8) !void {
     if (@hasDecl(root, "inject")) try root.inject(point);
 }
 
-pub fn hasPendingRecovery(io: std.Io, history_dir: []const u8) bool {
-    _ = io;
-    var alloc_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
-    if (history_dir.len > 0 and history_dir[0] == '/') {
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        for ([_][]const u8{ "pending", "journal" }) |name| {
-            const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ history_dir, name }) catch return true;
-            var fba = std.heap.FixedBufferAllocator.init(&alloc_buf);
-            if (fsopen.statNoFollow(fba.allocator(), fsopen.CWD, path)) |_| {
-                return true;
-            } else |err| switch (err) {
-                fsopen.Error.NotFound, fsopen.Error.NotDir => {},
-                else => return true,
-            }
-        }
-        return false;
-    }
-
-    var fba = std.heap.FixedBufferAllocator.init(&alloc_buf);
-    var dir = fsopen.openDir(fba.allocator(), fsopen.CWD, history_dir, .{
+/// Returns true if `history_rel` below `anchor_fd` has a `pending` or `journal` file,
+/// or if inspecting `history_rel` / either file fails with a non-NotFound error
+/// (including `NotDir`, `IsSymlink`, `NotRegular`, `AccessDenied`).
+/// Only `fsopen.Error.NotFound` counts as absent.
+pub fn hasPendingRecovery(allocator: Allocator, anchor_fd: fsopen.Fd, history_rel: []const u8) bool {
+    var dir = fsopen.openDir(allocator, anchor_fd, history_rel, .{
         .source = .project,
         .max_bytes = 0,
     }) catch |err| switch (err) {
-        fsopen.Error.NotFound, fsopen.Error.NotDir => return false,
+        fsopen.Error.NotFound => return false,
         else => return true,
     };
     defer dir.close();
 
     for ([_][]const u8{ "pending", "journal" }) |name| {
-        fba.reset();
-        if (fsopen.statNoFollow(fba.allocator(), dir.fd, name)) |_| {
-            return true;
-        } else |err| switch (err) {
-            fsopen.Error.NotFound, fsopen.Error.NotDir => {},
-            else => return true,
-        }
+        const st = fsopen.statOptional(allocator, dir.fd, name, .{
+            .source = .walk,
+            .max_bytes = 0,
+        }, .file) catch return true;
+        if (st != null) return true;
     }
     return false;
 }
@@ -221,47 +205,85 @@ fn joinPathZ(a: Allocator, dir: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0);
 }
 
-fn readControlledFile(a: Allocator, path: []const u8, max_bytes: usize) fsopen.Error![]u8 {
-    if (path.len == 0) return fsopen.Error.PathEscape;
-    if (path[0] == '/') {
-        const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return fsopen.Error.PathEscape;
-        const parent = if (slash == 0) "/" else path[0..slash];
-        const leaf = path[slash + 1 ..];
-        var pdir = try fsopen.openDir(a, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 });
-        defer pdir.close();
-        return fsopen.readAlloc(a, pdir.fd, leaf, .{ .source = .project, .max_bytes = max_bytes });
+fn joinAnchorPathZ(a: Allocator, anchor_path: []const u8, rel: []const u8) ![:0]u8 {
+    const clean_anchor = std.mem.trimEnd(u8, anchor_path, "/");
+    if (clean_anchor.len == 0 or std.mem.eql(u8, clean_anchor, ".")) {
+        return a.dupeSentinel(u8, rel, 0);
     }
-    return fsopen.readAlloc(a, fsopen.CWD, path, .{ .source = .project, .max_bytes = max_bytes });
-}
-
-fn isContainedUnderDir(dir: []const u8, candidate: []const u8) bool {
-    const clean_dir = std.mem.trimEnd(u8, dir, "/");
-    if (clean_dir.len == 0 or candidate.len <= clean_dir.len + 1) return false;
-    if (!std.mem.startsWith(u8, candidate, clean_dir)) return false;
-    if (candidate[clean_dir.len] != '/') return false;
-    const rel = candidate[clean_dir.len + 1 ..];
-    var it = std.mem.splitScalar(u8, rel, '/');
-    while (it.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    if (std.mem.eql(u8, clean_anchor, "/")) {
+        return std.fmt.allocPrintSentinel(a, "/{s}", .{rel}, 0);
     }
-    return true;
+    return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ clean_anchor, rel }, 0);
 }
 
 pub const VerifyFn = *const fn (a: Allocator, io: std.Io, live_dir: []const u8, payload: []const u8) anyerror!void;
 
+/// Three-way result for an optional project file owned by `Generation` / `ScanView`.
+/// No caller can read the bytes while overlooking a refusal error.
+pub const FileRead = union(enum) {
+    absent,
+    present: []u8,
+    refused: fsopen.Error,
+
+    pub fn deinit(self: *FileRead, allocator: Allocator) void {
+        switch (self.*) {
+            .present => |b| allocator.free(b),
+            .absent, .refused => {},
+        }
+        self.* = .absent;
+    }
+
+    pub fn slice(self: *const FileRead) fsopen.Error!?[]const u8 {
+        return switch (self.*) {
+            .absent => null,
+            .present => |b| b,
+            .refused => |err| err,
+        };
+    }
+};
+
+pub const LiveState = union(enum) {
+    absent,
+    present,
+    refused: fsopen.Error,
+};
+
 pub const JournalConfig = struct {
-    history_dir: []const u8,
-    live_dir: []const u8,
+    /// Directory fd that `history_rel`, `live_rel`, `external_target`, and `manifest_target`
+    /// are relative to (`fsopen.CWD` for project generations, `toolchainsRoot` opened with
+    /// `.typed` for runtime generations).
+    anchor_fd: fsopen.Fd = fsopen.CWD,
+    /// Path string `anchor_fd` was opened from (`"."` for project, `toolchainsRoot` for runtime).
+    anchor_path: []const u8 = ".",
+    /// Optional realpath of `anchor_path` so runtime journals written across a symlinked
+    /// HOME/temp ancestor normalize identically.
+    anchor_realpath: ?[]const u8 = null,
+    /// History directory path relative to `anchor_fd` (e.g. `.qpk-history` or `.history/<v>`).
+    history_rel: []const u8,
+    /// Live directory path relative to `anchor_fd` (e.g. `.quickpack` or `<v>`).
+    live_rel: []const u8,
     /// Filename inside both `stage_dir` and `live_dir` holding the authoritative generation payload.
     marker_name: []const u8,
-    /// Optional external file atomically replaced from `pending` on commit (e.g. `quickpack.lock`).
+    /// Optional external file relative to `anchor_fd` atomically replaced from `pending` on commit (e.g. `quickpack.lock`).
     external_target: ?[]const u8 = null,
-    /// Optional manifest file read on `Generation.open` and written via `Generation.writeManifest`.
+    /// Optional manifest file relative to `anchor_fd` read on `Generation.open` and written via `Generation.writeManifest`.
     manifest_target: ?[]const u8 = null,
     /// Verification callback used during crash recovery.
     verify_fn: VerifyFn,
     /// Optional fault-injection checkpoint fired after crash recovery in `Generation.open`.
     open_checkpoint: ?[]const u8 = null,
+
+    pub fn historyPathAlloc(self: JournalConfig, a: Allocator) ![:0]u8 {
+        return joinAnchorPathZ(a, self.anchor_path, self.history_rel);
+    }
+
+    pub fn livePathAlloc(self: JournalConfig, a: Allocator) ![:0]u8 {
+        return joinAnchorPathZ(a, self.anchor_path, self.live_rel);
+    }
+
+    pub fn externalPathAlloc(self: JournalConfig, a: Allocator, ext: []const u8) ![:0]u8 {
+        return joinAnchorPathZ(a, self.anchor_path, ext);
+    }
 };
 
 pub const PublishHooks = struct {
@@ -344,12 +366,58 @@ fn parseJournalMeta(bytes: []const u8) !JournalMeta {
     };
 }
 
-fn readOptionalFile(a: Allocator, io: std.Io, path: []const u8) !?[]u8 {
-    _ = io;
-    return readControlledFile(a, path, 4 * 1024 * 1024) catch |err| switch (err) {
-        fsopen.Error.NotFound => null,
-        else => return err,
+fn stripAbsAnchorHistoryPrefix(value: []const u8, anchor: []const u8, hist: []const u8) ?[]const u8 {
+    const clean_anchor = std.mem.trimEnd(u8, anchor, "/");
+    if (clean_anchor.len == 0 or clean_anchor[0] != '/') return null;
+    if (!std.mem.startsWith(u8, value, clean_anchor)) return null;
+    var pos = clean_anchor.len;
+    if (!std.mem.eql(u8, clean_anchor, "/")) {
+        if (pos >= value.len or value[pos] != '/') return null;
+        pos += 1;
+    }
+    if (value.len <= pos + hist.len) return null;
+    if (!std.mem.startsWith(u8, value[pos..], hist)) return null;
+    if (value[pos + hist.len] != '/') return null;
+    return value[pos + hist.len + 1 ..];
+}
+
+/// Normalizes a journal `stage=` or `prior=` value to a clean relative path below the
+/// generation's history directory fd.
+/// Accepts:
+/// - `<history_rel>/<rest>` (project form), or
+/// - `<anchor_path>/<history_rel>/<rest>` or `<anchor_realpath>/<history_rel>/<rest>`
+///   (runtime / absolute form, including across symlinked HOME ancestors).
+/// Rejects empty, absolute-outside-history, trailing `/`, empty segments, `.`, `..`, `\`, or NUL.
+pub fn journalPathBelowHistory(cfg: JournalConfig, value: []const u8) ![]const u8 {
+    const hist = std.mem.trimEnd(u8, cfg.history_rel, "/");
+    if (hist.len == 0 or value.len == 0) return error.InvalidJournal;
+
+    const rest_opt: ?[]const u8 = blk: {
+        if (value[0] != '/') {
+            if (value.len > hist.len and std.mem.startsWith(u8, value, hist) and value[hist.len] == '/') {
+                break :blk value[hist.len + 1 ..];
+            }
+            break :blk null;
+        }
+        if (stripAbsAnchorHistoryPrefix(value, cfg.anchor_path, hist)) |r| break :blk r;
+        if (cfg.anchor_realpath) |rp| {
+            if (stripAbsAnchorHistoryPrefix(value, rp, hist)) |r| break :blk r;
+        }
+        break :blk null;
     };
+
+    const rest = rest_opt orelse return error.InvalidJournal;
+    if (rest.len == 0 or rest[0] == '/' or rest[rest.len - 1] == '/') return error.InvalidJournal;
+    var it = std.mem.splitScalar(u8, rest, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return error.InvalidJournal;
+        }
+        for (seg) |ch| {
+            if (ch == 0 or ch == '\\') return error.InvalidJournal;
+        }
+    }
+    return rest;
 }
 
 pub const DirInodeState = union(enum) {
@@ -358,34 +426,55 @@ pub const DirInodeState = union(enum) {
     unknown,
 };
 
-/// Test-only hook to simulate `lstat` returning `.unknown` (e.g. EIO/EACCES)
+/// Test-only hook to simulate `stat` returning `.unknown` (e.g. EIO/EACCES)
 /// after an exchange/move failure.
 pub var test_dir_inode_override: ?*const fn ([]const u8) ?DirInodeState = null;
 
-fn dirInodeStateNoFollow(a: Allocator, path: []const u8) DirInodeState {
+fn dirInodeState(
+    a: Allocator,
+    anchor_fd: fsopen.Fd,
+    rel: []const u8,
+    policy: fsopen.Policy,
+    hook_path: []const u8,
+) DirInodeState {
     if (test_dir_inode_override) |hook| {
-        if (hook(path)) |forced| return forced;
+        if (hook(hook_path)) |forced| return forced;
     }
-    const stat = fsopen.statNoFollow(a, fsopen.CWD, path) catch |err| switch (err) {
-        fsopen.Error.NotFound, fsopen.Error.NotDir => return .absent,
-        else => return .unknown,
-    };
-    if (stat.kind != .directory) return .absent;
-    return .{ .present = stat.ino };
+    const st_opt = fsopen.statOptional(a, anchor_fd, rel, policy, .directory) catch return .unknown;
+    const st = st_opt orelse return .absent;
+    return .{ .present = st.ino };
 }
 
-const PendingPresence = enum { present, absent, unknown };
+const FilePresence = enum { present, absent, unknown };
 
-fn checkPendingPresence(a: Allocator, pending: []const u8) PendingPresence {
-    _ = fsopen.statNoFollow(a, fsopen.CWD, pending) catch |err| switch (err) {
-        fsopen.Error.NotFound, fsopen.Error.NotDir => return .absent,
-        else => return .unknown,
-    };
-    return .present;
+fn checkFilePresence(a: Allocator, dir_fd: fsopen.Fd, name: []const u8) FilePresence {
+    const st_opt = fsopen.statOptional(a, dir_fd, name, .{
+        .source = .walk,
+        .max_bytes = 0,
+    }, .file) catch return .unknown;
+    return if (st_opt != null) .present else .absent;
 }
 
-fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_target: ?[]const u8) !void {
-    if (external_target) |ext| {
+fn mapDirOpenErr(err: fsopen.Error) anyerror {
+    return switch (err) {
+        fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape => error.PathEscape,
+        else => err,
+    };
+}
+
+fn reportRecoveryRequired(cfg: JournalConfig, hist_display: []const u8, file: []const u8, reason: []const u8) void {
+    const is_runtime = cfg.external_target == null and cfg.manifest_target == null;
+    const rebuild_cmd = if (is_runtime) "qpk runtime install <version>" else "qpk install";
+    std.debug.print(
+        "qpk: recovery required — cannot use '{s}' ({s}).\n" ++
+            "  Fix '{s}' (permissions or symlink) and re-run the command so recovery finishes,\n" ++
+            "  or move '{s}' aside and run `{s}` to rebuild from your manifest and lockfile.\n",
+        .{ file, reason, file, hist_display, rebuild_cmd },
+    );
+}
+
+fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_target_path: ?[]const u8) !void {
+    if (external_target_path) |ext| {
         const ext_z = try a.dupeSentinel(u8, ext, 0);
         defer a.free(ext_z);
         try moveDurable(a, pending_z, ext_z);
@@ -394,10 +483,12 @@ fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_ta
     }
 }
 
-/// Converges any interrupted transaction in `cfg.history_dir`.
+/// Converges any interrupted transaction below `cfg.anchor_fd` / `cfg.history_rel`.
 /// Verifies the exchanged live generation before committing `pending`; if the
 /// exchanged generation is missing, malformed, or fails verification, restores
 /// the displaced prior snapshot recorded in `journal`.
+/// Any refused or malformed journal artifact returns `error.RecoveryRequired`
+/// with a clear diagnostic before deleting or modifying anything.
 fn recoverTransaction(
     allocator: Allocator,
     io: std.Io,
@@ -407,53 +498,145 @@ fn recoverTransaction(
     defer arena.deinit();
     const a = arena.allocator();
 
-    const draft = try joinPathZ(a, cfg.history_dir, "draft");
-    const pending = try joinPathZ(a, cfg.history_dir, "pending");
-    const journal_tmp = try joinPathZ(a, cfg.history_dir, "journal.tmp");
-    const journal = try joinPathZ(a, cfg.history_dir, "journal");
-    const live_z = try a.dupeSentinel(u8, cfg.live_dir, 0);
+    const history_path = try cfg.historyPathAlloc(a);
+    const live_path = try cfg.livePathAlloc(a);
+    const draft = try joinPathZ(a, history_path, "draft");
+    const pending = try joinPathZ(a, history_path, "pending");
+    const journal_tmp = try joinPathZ(a, history_path, "journal.tmp");
+    const journal = try joinPathZ(a, history_path, "journal");
+    const external_path: ?[:0]u8 = if (cfg.external_target) |ext| try cfg.externalPathAlloc(a, ext) else null;
 
-    const pending_bytes = readControlledFile(a, pending, 4 * 1024 * 1024) catch |err| switch (err) {
-        fsopen.Error.NotFound => {
-            // `pending` already committed or absent; clean up stale journal artifacts.
-            if (checkPendingPresence(a, journal) == .present) {
-                try deleteFileDurable(a, io, journal);
-            }
-            deleteFileDurable(a, io, draft) catch {};
-            deleteFileDurable(a, io, journal_tmp) catch {};
-            return;
+    var hdir = fsopen.openDir(a, cfg.anchor_fd, cfg.history_rel, .{
+        .source = .project,
+        .max_bytes = 0,
+    }) catch |err| switch (err) {
+        fsopen.Error.NotFound => return,
+        else => {
+            reportRecoveryRequired(cfg, history_path, history_path, @errorName(err));
+            return error.RecoveryRequired;
         },
-        else => return err,
+    };
+    defer hdir.close();
+
+    const pending_opt = fsopen.readOptional(a, hdir.fd, "pending", .{
+        .source = .walk,
+        .max_bytes = 4 * 1024 * 1024,
+    }) catch |err| {
+        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+        reportRecoveryRequired(cfg, history_path, pending, @errorName(err));
+        return error.RecoveryRequired;
     };
 
-    const meta_opt: ?JournalMeta = if (try readOptionalFile(a, io, journal)) |jbytes|
-        parseJournalMeta(jbytes) catch null
-    else
-        null;
-
-    const live_marker_path = try joinPathZ(a, cfg.live_dir, cfg.marker_name);
-    const live_marker = try readOptionalFile(a, io, live_marker_path);
-
-    if (meta_opt) |meta| {
-        if (!isContainedUnderDir(cfg.history_dir, meta.stage_dir)) return error.InvalidJournal;
-        if (meta.prior_payload_path.len > 0 and !isContainedUnderDir(cfg.history_dir, meta.prior_payload_path)) {
-            return error.InvalidJournal;
-        }
-        const stage_z = try a.dupeSentinel(u8, meta.stage_dir, 0);
-        const live_state = dirInodeStateNoFollow(a, cfg.live_dir);
-        const stage_state = dirInodeStateNoFollow(a, meta.stage_dir);
-        if (live_state == .unknown or stage_state == .unknown) return error.RecoveryRequired;
-        const live_ino: ?u64 = switch (live_state) {
-            .present => |ino| ino,
-            .absent => null,
-            .unknown => unreachable,
+    const pending_bytes = pending_opt orelse {
+        // `pending` already committed or absent; clean up stale journal artifacts.
+        const jstat = fsopen.statOptional(a, hdir.fd, "journal", .{
+            .source = .walk,
+            .max_bytes = 0,
+        }, .file) catch |err| {
+            if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+            reportRecoveryRequired(cfg, history_path, journal, @errorName(err));
+            return error.RecoveryRequired;
         };
+        if (jstat != null) {
+            try deleteFileDurable(a, io, journal);
+        }
+        deleteFileDurable(a, io, draft) catch {};
+        deleteFileDurable(a, io, journal_tmp) catch {};
+        return;
+    };
+
+    // Read companion `journal`: missing -> legitimate legacy path; refused or malformed -> RecoveryRequired.
+    const jbytes_opt = fsopen.readOptional(a, hdir.fd, "journal", .{
+        .source = .walk,
+        .max_bytes = 4 * 1024 * 1024,
+    }) catch |err| {
+        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+        reportRecoveryRequired(cfg, history_path, journal, @errorName(err));
+        return error.RecoveryRequired;
+    };
+
+    const NormalizedMeta = struct {
+        meta: JournalMeta,
+        stage_rel: []const u8,
+        prior_rel: ?[]const u8,
+    };
+
+    const meta_opt: ?NormalizedMeta = if (jbytes_opt) |jbytes| blk_m: {
+        const parsed = parseJournalMeta(jbytes) catch |err| {
+            reportRecoveryRequired(cfg, history_path, journal, @errorName(err));
+            return error.RecoveryRequired;
+        };
+        const stage_rel = journalPathBelowHistory(cfg, parsed.stage_dir) catch {
+            reportRecoveryRequired(cfg, history_path, journal, "InvalidJournal (stage= outside history)");
+            return error.RecoveryRequired;
+        };
+        const prior_rel: ?[]const u8 = if (parsed.prior_payload_path.len > 0)
+            journalPathBelowHistory(cfg, parsed.prior_payload_path) catch {
+                reportRecoveryRequired(cfg, history_path, journal, "InvalidJournal (prior= outside history)");
+                return error.RecoveryRequired;
+            }
+        else
+            null;
+        break :blk_m .{
+            .meta = parsed,
+            .stage_rel = stage_rel,
+            .prior_rel = prior_rel,
+        };
+    } else null;
+
+    // Inspect live directory and read live marker without following symlinks.
+    const live_state = dirInodeState(a, cfg.anchor_fd, cfg.live_rel, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, live_path);
+    if (live_state == .unknown) {
+        reportRecoveryRequired(cfg, history_path, live_path, "live directory unusable");
+        return error.RecoveryRequired;
+    }
+    const live_ino: ?u64 = switch (live_state) {
+        .present => |ino| ino,
+        .absent => null,
+        .unknown => unreachable,
+    };
+
+    const live_marker: ?[]u8 = if (live_ino != null) blk_lm: {
+        var ldir = fsopen.openDir(a, cfg.anchor_fd, cfg.live_rel, .{
+            .source = .project,
+            .max_bytes = 0,
+        }) catch |err| {
+            if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+            reportRecoveryRequired(cfg, history_path, live_path, @errorName(err));
+            return error.RecoveryRequired;
+        };
+        defer ldir.close();
+        const lm_path = try joinPathZ(a, live_path, cfg.marker_name);
+        break :blk_lm fsopen.readOptional(a, ldir.fd, cfg.marker_name, .{
+            .source = .walk,
+            .max_bytes = 4 * 1024 * 1024,
+        }) catch |err| {
+            if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+            reportRecoveryRequired(cfg, history_path, lm_path, @errorName(err));
+            return error.RecoveryRequired;
+        };
+    } else null;
+
+    if (meta_opt) |nm| {
+        const meta = nm.meta;
+        const stage_z = try joinPathZ(a, history_path, nm.stage_rel);
+        const stage_state = dirInodeState(a, hdir.fd, nm.stage_rel, .{
+            .source = .field,
+            .max_bytes = 0,
+        }, stage_z);
+        if (stage_state == .unknown) {
+            reportRecoveryRequired(cfg, history_path, stage_z, "stage directory unusable");
+            return error.RecoveryRequired;
+        }
         const stage_ino: ?u64 = switch (stage_state) {
             .present => |ino| ino,
             .absent => null,
             .unknown => unreachable,
         };
-        const commit_target: ?[]const u8 = if (meta.keep_external) null else cfg.external_target;
+        const commit_target: ?[]const u8 = if (meta.keep_external) null else if (external_path) |ep| ep else null;
 
         // Exchange did not occur (crash:pending): stage still owns the staged inode.
         if (stage_ino != null and stage_ino.? == meta.stage_inode and (live_ino == null or live_ino.? != meta.stage_inode)) {
@@ -466,7 +649,7 @@ fn recoverTransaction(
 
         const exchanged = live_ino != null and live_ino.? == meta.stage_inode;
         const live_valid = live_marker != null and std.mem.eql(u8, live_marker.?, pending_bytes) and blk_v: {
-            cfg.verify_fn(allocator, io, cfg.live_dir, pending_bytes) catch break :blk_v false;
+            cfg.verify_fn(allocator, io, live_path, pending_bytes) catch break :blk_v false;
             break :blk_v true;
         };
         if (exchanged and live_valid) {
@@ -479,17 +662,41 @@ fn recoverTransaction(
 
         // Exchanged generation is corrupted or incomplete: restore displaced prior snapshot.
         if (exchanged) {
-            if (stage_ino == null) return error.RecoveryRequired;
-            const prior_bytes: ?[]u8 = if (meta.prior_payload_path.len > 0)
-                try readOptionalFile(a, io, meta.prior_payload_path)
-            else
-                null;
-            try exchangeDurable(a, stage_z, live_z);
-            if (commit_target) |ext| {
+            if (stage_ino == null) {
+                reportRecoveryRequired(cfg, history_path, stage_z, "displaced prior snapshot missing");
+                return error.RecoveryRequired;
+            }
+            // H06 strict: if journal names `prior=`, missing or refused prior payload is RecoveryRequired
+            // before swapping anything back.
+            const prior_bytes: ?[]u8 = if (nm.prior_rel) |prior_rel| blk_p: {
+                const prior_path = try joinPathZ(a, history_path, prior_rel);
+                const pb_opt = fsopen.readOptional(a, hdir.fd, prior_rel, .{
+                    .source = .field,
+                    .max_bytes = 4 * 1024 * 1024,
+                }) catch |err| {
+                    if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+                    reportRecoveryRequired(cfg, history_path, prior_path, @errorName(err));
+                    return error.RecoveryRequired;
+                };
+                break :blk_p pb_opt orelse {
+                    reportRecoveryRequired(cfg, history_path, prior_path, "prior payload file missing");
+                    return error.RecoveryRequired;
+                };
+            } else null;
+
+            try exchangeDurable(a, stage_z, live_path);
+            if (commit_target) |ext_path| {
                 if (prior_bytes) |pb| {
-                    const cur_ext = try readOptionalFile(a, io, ext);
+                    const ext_rel = cfg.external_target.?;
+                    const cur_ext: ?[]u8 = fsopen.readOptional(a, cfg.anchor_fd, ext_rel, .{
+                        .source = .project,
+                        .max_bytes = 4 * 1024 * 1024,
+                    }) catch null;
                     if (cur_ext == null or !std.mem.eql(u8, cur_ext.?, pb)) {
-                        try writeFileDurable(a, io, ext, pb);
+                        const restore_tmp = try joinPathZ(a, history_path, "restore.tmp");
+                        const ext_z = try a.dupeSentinel(u8, ext_path, 0);
+                        try writeFileDurable(a, io, restore_tmp, pb);
+                        try moveDurable(a, restore_tmp, ext_z);
                     }
                 }
             }
@@ -506,23 +713,175 @@ fn recoverTransaction(
             deleteFileDurable(a, io, journal) catch {};
             return;
         }
+        reportRecoveryRequired(cfg, history_path, journal, "neither live nor stage holds journaled inode");
         return error.RecoveryRequired;
     }
 
     // Legacy `pending` without companion `journal` metadata.
     const live_valid = live_marker != null and std.mem.eql(u8, live_marker.?, pending_bytes) and blk_leg: {
-        cfg.verify_fn(allocator, io, cfg.live_dir, pending_bytes) catch break :blk_leg false;
+        cfg.verify_fn(allocator, io, live_path, pending_bytes) catch break :blk_leg false;
         break :blk_leg true;
     };
     if (live_valid) {
-        try commitExternal(a, io, pending, cfg.external_target);
+        try commitExternal(a, io, pending, if (external_path) |ep| ep else null);
     } else {
         try deleteFileDurable(a, io, pending);
     }
 }
 
+const OpenedState = struct {
+    manifest_read: FileRead = .absent,
+    lock_read: FileRead = .absent,
+    live_state: LiveState = .absent,
+
+    fn deinit(self: *OpenedState, allocator: Allocator) void {
+        self.manifest_read.deinit(allocator);
+        self.lock_read.deinit(allocator);
+    }
+};
+
+fn openCommon(
+    allocator: Allocator,
+    io: std.Io,
+    cfg: JournalConfig,
+    allow_refused_live: bool,
+) !OpenedState {
+    const history_path = try cfg.historyPathAlloc(allocator);
+    defer allocator.free(history_path);
+    const live_path = try cfg.livePathAlloc(allocator);
+    defer allocator.free(live_path);
+
+    // 1. Validate history dir: absent (NotFound) is ok; any refusal fails for both open and openScanView.
+    const history_present = (fsopen.statOptional(allocator, cfg.anchor_fd, cfg.history_rel, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .directory) catch |err| {
+        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+        std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ history_path, @errorName(err) });
+        return mapDirOpenErr(err);
+    }) != null;
+
+    // 2. Check live dir without following symlinks.
+    var live_state: LiveState = if (fsopen.statOptional(allocator, cfg.anchor_fd, cfg.live_rel, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .directory)) |st_opt|
+        (if (st_opt != null) .present else .absent)
+    else |err| blk_ls: {
+        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+        break :blk_ls .{ .refused = err };
+    };
+
+    // 3. Run crash recovery if any journal/pending exists.
+    //    B1: if recovery is pending and the live dir is refused, return RecoveryRequired BEFORE
+    //    `recoverTransaction` runs so nothing in history or through a symlink is touched.
+    if (history_present and hasPendingRecovery(allocator, cfg.anchor_fd, cfg.history_rel)) {
+        switch (live_state) {
+            .refused => |err| {
+                reportRecoveryRequired(cfg, history_path, live_path, @errorName(err));
+                return error.RecoveryRequired;
+            },
+            .absent, .present => {},
+        }
+        try recoverTransaction(allocator, io, cfg);
+        live_state = if (fsopen.statOptional(allocator, cfg.anchor_fd, cfg.live_rel, .{
+            .source = .project,
+            .max_bytes = 0,
+        }, .directory)) |st_opt|
+            (if (st_opt != null) .present else .absent)
+        else |err| blk_ls2: {
+            if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+            break :blk_ls2 .{ .refused = err };
+        };
+    }
+
+    // 4. Writer / non-scan commands fail immediately on a refused live dir (T3b).
+    if (!allow_refused_live) {
+        switch (live_state) {
+            .refused => |err| {
+                std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_path, @errorName(err) });
+                return mapDirOpenErr(err);
+            },
+            .absent, .present => {},
+        }
+    }
+
+    if (cfg.open_checkpoint) |cp| {
+        try checkpoint(cp);
+    }
+
+    var state: OpenedState = .{
+        .live_state = live_state,
+    };
+    errdefer state.deinit(allocator);
+
+    // 5. Read lockfile with `.project` (no-follow, same rule as manifest; closes L01).
+    if (cfg.external_target) |ext| {
+        if (fsopen.readOptional(allocator, cfg.anchor_fd, ext, .{
+            .source = .project,
+            .max_bytes = 4 * 1024 * 1024,
+        })) |bytes_opt| {
+            state.lock_read = if (bytes_opt) |b| .{ .present = b } else .absent;
+        } else |err| {
+            if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+            state.lock_read = .{ .refused = err };
+        }
+    }
+
+    // 6. Read manifest with `.project` (no-follow).
+    if (cfg.manifest_target) |mpath| {
+        if (fsopen.readOptional(allocator, cfg.anchor_fd, mpath, .{
+            .source = .project,
+            .max_bytes = 4 * 1024 * 1024,
+        })) |bytes_opt| {
+            state.manifest_read = if (bytes_opt) |b| .{ .present = b } else .absent;
+        } else |err| {
+            if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+            state.manifest_read = .{ .refused = err };
+        }
+    }
+
+    return state;
+}
+
+/// Read-only view of a project generation used exclusively by `qpk scan`.
+/// `openScanView` runs the same crash recovery as `Generation.open`, then returns a
+/// `ScanView` that has zero write methods and allows `qpk scan` to observe a refused
+/// live store as HIGH findings (#692) while still preserving manifest/lock/history errors.
+pub const ScanView = struct {
+    allocator: Allocator,
+    cfg: JournalConfig,
+    manifest_read: FileRead = .absent,
+    lock_read: FileRead = .absent,
+    live_state: LiveState = .absent,
+
+    pub fn deinit(self: *ScanView) void {
+        self.manifest_read.deinit(self.allocator);
+        self.lock_read.deinit(self.allocator);
+    }
+
+    pub fn manifest(self: *const ScanView) fsopen.Error!?[]const u8 {
+        return self.manifest_read.slice();
+    }
+
+    pub fn lock(self: *const ScanView) fsopen.Error!?[]const u8 {
+        return self.lock_read.slice();
+    }
+
+    /// Returns `true` when the live store directory exists, `false` when absent (`NotFound`),
+    /// or the exact `fsopen.Error` when refused (symlink, wrong kind, unreadable).
+    pub fn live(self: *const ScanView) fsopen.Error!bool {
+        return switch (self.live_state) {
+            .absent => false,
+            .present => true,
+            .refused => |err| err,
+        };
+    }
+};
+
 /// Single owner of a project or runtime generation lifecycle:
 /// - `open` runs crash recovery before reading lock and manifest bytes.
+/// - `openScanView` runs crash recovery and returns a read-only `ScanView`.
 /// - `publish` returns a typed `Outcome` decided strictly from files on disk so
 ///   callers retain or delete history slots with one rule (`outcome == .not_started`).
 /// - `writeManifest` writes `quickpack.yaml` atomically (temp + rename) only
@@ -543,122 +902,68 @@ pub const Generation = struct {
         err: ?anyerror = null,
     };
 
-    pub const LockReadErr = union(enum) {
-        is_dir,
-        unexpected_type: std.Io.File.Kind,
-        io: anyerror,
-    };
-
     allocator: Allocator,
     io: std.Io,
     cfg: JournalConfig,
-    lock_bytes: ?[]u8 = null,
-    lock_read_err: ?LockReadErr = null,
-    manifest_bytes: ?[]u8 = null,
-    manifest_read_err: ?fsopen.Error = null,
+    manifest_read: FileRead = .absent,
+    lock_read: FileRead = .absent,
     publish_state: enum { idle, committed, failed } = .idle,
 
     /// Runs crash recovery if a journal or `pending` file exists, then reads
-    /// lock and manifest bytes. Refuses symlinked or non-directory `live_dir`
-    /// and `history_dir` with `error.PathEscape`.
+    /// lock and manifest bytes. Refuses symlinked, non-directory, or unreadable
+    /// `live_rel` and `history_rel`.
     pub fn open(allocator: Allocator, io: std.Io, cfg: JournalConfig) !Generation {
-        const cwd = std.Io.Dir.cwd();
-        if (cwd.statFile(io, cfg.live_dir, .{ .follow_symlinks = false })) |st| {
-            if (st.kind != .directory) return error.PathEscape;
-        } else |err| switch (err) {
-            error.FileNotFound, error.NotDir => {},
-            else => return err,
-        }
-        if (cwd.statFile(io, cfg.history_dir, .{ .follow_symlinks = false })) |st| {
-            if (st.kind != .directory) return error.PathEscape;
-        } else |err| switch (err) {
-            error.FileNotFound, error.NotDir => {},
-            else => return err,
-        }
-
-        if (hasPendingRecovery(io, cfg.history_dir)) {
-            try recoverTransaction(allocator, io, cfg);
-        }
-        if (cfg.open_checkpoint) |cp| {
-            try checkpoint(cp);
-        }
-
-        var gen = Generation{
+        const opened = try openCommon(allocator, io, cfg, false);
+        return .{
             .allocator = allocator,
             .io = io,
             .cfg = cfg,
+            .manifest_read = opened.manifest_read,
+            .lock_read = opened.lock_read,
         };
-        errdefer gen.deinit();
+    }
 
-        if (cfg.external_target) |ext| {
-            if (cwd.statFile(io, ext, .{})) |info| {
-                if (info.kind == .directory) {
-                    gen.lock_read_err = .is_dir;
-                } else if (info.kind != .file) {
-                    gen.lock_read_err = .{ .unexpected_type = info.kind };
-                } else {
-                    if (cwd.readFileAlloc(io, ext, allocator, .limited(4 * 1024 * 1024))) |bytes| {
-                        gen.lock_bytes = bytes;
-                    } else |err| {
-                        gen.lock_read_err = .{ .io = err };
-                    }
-                }
-            } else |err| switch (err) {
-                error.FileNotFound => {},
-                error.IsDir => gen.lock_read_err = .is_dir,
-                else => gen.lock_read_err = .{ .io = err },
-            }
-        }
-
-        if (cfg.manifest_target) |mpath| {
-            if (fsopen.readAlloc(allocator, fsopen.CWD, mpath, .{
-                .source = .project,
-                .max_bytes = 4 * 1024 * 1024,
-            })) |bytes| {
-                gen.manifest_bytes = bytes;
-            } else |err| switch (err) {
-                fsopen.Error.NotFound => {},
-                else => gen.manifest_read_err = err,
-            }
-        }
-
-        return gen;
+    /// Runs crash recovery if pending, refuses a bad `history_rel`, and returns a
+    /// read-only `ScanView` that preserves a refused `live_rel` for `qpk scan` (#692).
+    pub fn openScanView(allocator: Allocator, io: std.Io, cfg: JournalConfig) !ScanView {
+        const opened = try openCommon(allocator, io, cfg, true);
+        return .{
+            .allocator = allocator,
+            .cfg = cfg,
+            .manifest_read = opened.manifest_read,
+            .lock_read = opened.lock_read,
+            .live_state = opened.live_state,
+        };
     }
 
     pub fn deinit(self: *Generation) void {
-        if (self.lock_bytes) |b| {
-            self.allocator.free(b);
-            self.lock_bytes = null;
-        }
-        if (self.manifest_bytes) |b| {
-            self.allocator.free(b);
-            self.manifest_bytes = null;
-        }
+        self.lock_read.deinit(self.allocator);
+        self.manifest_read.deinit(self.allocator);
     }
 
-    pub fn lockBytes(self: *const Generation) ?[]const u8 {
-        return self.lock_bytes;
+    pub fn lock(self: *const Generation) fsopen.Error!?[]const u8 {
+        return self.lock_read.slice();
     }
 
-    pub fn manifestBytes(self: *const Generation) ?[]const u8 {
-        return self.manifest_bytes;
+    pub fn manifest(self: *const Generation) fsopen.Error!?[]const u8 {
+        return self.manifest_read.slice();
     }
 
-    /// Publishes `stage_dir` into `cfg.live_dir` and updates `cfg.external_target`
-    /// according to `lock`. Never returns a bare error: the returned `Outcome`
+    /// Publishes `stage_dir` into `cfg.live_rel` and updates `cfg.external_target`
+    /// according to `lock_change`. Never returns a bare error: the returned `Outcome`
     /// is derived from the files on disk so callers decide slot retention with
     /// one rule (`outcome != .not_started`).
-    pub fn publish(self: *Generation, stage_dir: [:0]const u8, lock: LockChange) PublishResult {
-        return self.publishWithHooks(stage_dir, lock, .{});
+    pub fn publish(self: *Generation, stage_dir: [:0]const u8, lock_change: LockChange) PublishResult {
+        return self.publishWithHooks(stage_dir, lock_change, .{});
     }
 
     pub fn publishWithHooks(
         self: *Generation,
         stage_dir: [:0]const u8,
-        lock: LockChange,
+        lock_change: LockChange,
         hooks: PublishHooks,
     ) PublishResult {
-        const res = self.publishImpl(stage_dir, lock, hooks);
+        const res = self.publishImpl(stage_dir, lock_change, hooks);
         self.publish_state = if (res.outcome == .committed and res.err == null) .committed else .failed;
         return res;
     }
@@ -666,18 +971,18 @@ pub const Generation = struct {
     fn publishImpl(
         self: *Generation,
         stage_dir: [:0]const u8,
-        lock: LockChange,
+        lock_change: LockChange,
         hooks: PublishHooks,
     ) PublishResult {
-        const payload: ?[]const u8 = switch (lock) {
+        const payload: ?[]const u8 = switch (lock_change) {
             .replace => |r| r.bytes,
             .keep => |p| p,
         };
-        const prior_payload_path: ?[]const u8 = switch (lock) {
+        const prior_payload_path: ?[]const u8 = switch (lock_change) {
             .replace => |r| r.prior_payload_path,
             .keep => null,
         };
-        const keep_external = switch (lock) {
+        const keep_external = switch (lock_change) {
             .replace => false,
             .keep => true,
         };
@@ -691,29 +996,49 @@ pub const Generation = struct {
         const a = arena.allocator();
         const io = self.io;
         const cfg = self.cfg;
-        const cwd = std.Io.Dir.cwd();
 
-        const stage_inode: u64 = switch (dirInodeStateNoFollow(a, stage_dir)) {
+        const history_path = cfg.historyPathAlloc(a) catch |err|
+            return .{ .outcome = .not_started, .err = err };
+        const live_z = cfg.livePathAlloc(a) catch |err|
+            return .{ .outcome = .not_started, .err = err };
+        const external_path: ?[:0]u8 = if (cfg.external_target) |ext|
+            cfg.externalPathAlloc(a, ext) catch |err|
+                return .{ .outcome = .not_started, .err = err }
+        else
+            null;
+
+        const stage_rel = journalPathBelowHistory(cfg, stage_dir) catch |err|
+            return .{ .outcome = .not_started, .err = err };
+        var hdir = fsopen.openDir(a, cfg.anchor_fd, cfg.history_rel, .{
+            .source = .project,
+            .max_bytes = 0,
+        }) catch |err| return .{ .outcome = .not_started, .err = mapDirOpenErr(err) };
+        defer hdir.close();
+
+        const stage_inode: u64 = switch (dirInodeState(a, hdir.fd, stage_rel, .{
+            .source = .field,
+            .max_bytes = 0,
+        }, stage_dir)) {
             .present => |ino| ino,
             .absent, .unknown => return .{ .outcome = .not_started, .err = error.StagingFailed },
         };
 
-        const live_exists: bool = if (cwd.statFile(io, cfg.live_dir, .{ .follow_symlinks = false })) |st| blk: {
-            if (st.kind != .directory) return .{ .outcome = .not_started, .err = error.PathEscape };
-            break :blk true;
-        } else |err| switch (err) {
-            error.FileNotFound => false,
-            else => return .{ .outcome = .not_started, .err = err },
-        };
-
-        const live_z = a.dupeSentinel(u8, cfg.live_dir, 0) catch |err|
-            return .{ .outcome = .not_started, .err = err };
+        const live_exists: bool = if (fsopen.statOptional(a, cfg.anchor_fd, cfg.live_rel, .{
+            .source = .project,
+            .max_bytes = 0,
+        }, .directory)) |st_opt|
+            st_opt != null
+        else |err|
+            return .{ .outcome = .not_started, .err = mapDirOpenErr(err) };
 
         // Payload-less publish (legacy runtime rollback without `.qpk-runtime`).
         if (payload == null) {
             if (live_exists) {
                 exchangeDurable(a, stage_dir, live_z) catch |err| {
-                    return switch (dirInodeStateNoFollow(a, cfg.live_dir)) {
+                    return switch (dirInodeState(a, cfg.anchor_fd, cfg.live_rel, .{
+                        .source = .project,
+                        .max_bytes = 0,
+                    }, live_z)) {
                         .present => |ino| if (ino == stage_inode)
                             .{ .outcome = .committed, .err = err }
                         else
@@ -725,7 +1050,10 @@ pub const Generation = struct {
             } else {
                 syncDir(stage_dir) catch |err| return .{ .outcome = .not_started, .err = err };
                 moveDurable(a, stage_dir, live_z) catch |err| {
-                    return switch (dirInodeStateNoFollow(a, cfg.live_dir)) {
+                    return switch (dirInodeState(a, cfg.anchor_fd, cfg.live_rel, .{
+                        .source = .project,
+                        .max_bytes = 0,
+                    }, live_z)) {
                         .present => |ino| if (ino == stage_inode)
                             .{ .outcome = .committed, .err = err }
                         else
@@ -738,18 +1066,18 @@ pub const Generation = struct {
             return .{ .outcome = .committed, .err = null };
         }
 
-        const draft = joinPathZ(a, cfg.history_dir, "draft") catch |err|
+        const draft = joinPathZ(a, history_path, "draft") catch |err|
             return .{ .outcome = .not_started, .err = err };
-        const pending = joinPathZ(a, cfg.history_dir, "pending") catch |err|
+        const pending = joinPathZ(a, history_path, "pending") catch |err|
             return .{ .outcome = .not_started, .err = err };
-        const journal_tmp = joinPathZ(a, cfg.history_dir, "journal.tmp") catch |err|
+        const journal_tmp = joinPathZ(a, history_path, "journal.tmp") catch |err|
             return .{ .outcome = .not_started, .err = err };
-        const journal = joinPathZ(a, cfg.history_dir, "journal") catch |err|
+        const journal = joinPathZ(a, history_path, "journal") catch |err|
             return .{ .outcome = .not_started, .err = err };
 
-        cwd.deleteFile(io, draft) catch |err| if (err != error.FileNotFound)
+        deleteFileDurable(a, io, draft) catch |err| if (err != error.FileNotFound)
             return .{ .outcome = .not_started, .err = err };
-        defer cwd.deleteFile(io, draft) catch {};
+        defer deleteFileDurable(a, io, draft) catch {};
 
         if (hooks.on_enospc_draft) |f| f() catch |err|
             return .{ .outcome = .not_started, .err = err };
@@ -766,7 +1094,7 @@ pub const Generation = struct {
             return .{ .outcome = .not_started, .err = err };
 
         moveDurable(a, draft, pending) catch |err| {
-            if (checkPendingPresence(a, pending) == .absent) {
+            if (checkFilePresence(a, hdir.fd, "pending") == .absent) {
                 deleteFileDurable(a, io, journal) catch {};
             }
             return .{ .outcome = .not_started, .err = err };
@@ -779,7 +1107,10 @@ pub const Generation = struct {
         // (.unknown), fail closed as `.recovery_required` and keep journal/pending/slot.
         if (live_exists) {
             exchangeDurable(a, stage_dir, live_z) catch |err| {
-                switch (dirInodeStateNoFollow(a, cfg.live_dir)) {
+                switch (dirInodeState(a, cfg.anchor_fd, cfg.live_rel, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                }, live_z)) {
                     .present => |ino| if (ino == stage_inode) {
                         return .{ .outcome = .recovery_required, .err = err };
                     },
@@ -797,7 +1128,10 @@ pub const Generation = struct {
                 return .{ .outcome = .not_started, .err = err };
             };
             moveDurable(a, stage_dir, live_z) catch |err| {
-                switch (dirInodeStateNoFollow(a, cfg.live_dir)) {
+                switch (dirInodeState(a, cfg.anchor_fd, cfg.live_rel, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                }, live_z)) {
                     .present => |ino| if (ino == stage_inode) {
                         return .{ .outcome = .recovery_required, .err = err };
                     },
@@ -812,7 +1146,7 @@ pub const Generation = struct {
         if (hooks.on_crash_exchanged) |f| f() catch |err|
             return .{ .outcome = .recovery_required, .err = err };
 
-        const commit_target: ?[]const u8 = if (keep_external) null else cfg.external_target;
+        const commit_target: ?[]const u8 = if (keep_external) null else if (external_path) |ep| ep else null;
         const commit_res: anyerror!void = blk: {
             if (hooks.on_enospc_publish) |f| f() catch |err| break :blk err;
             commitExternal(a, io, pending, commit_target) catch |err| break :blk err;
@@ -822,7 +1156,7 @@ pub const Generation = struct {
             // P03: decide from files whether the commit happened. If `pending` no
             // longer exists, the rename/unlink succeeded before the trailing fsync
             // error — do not swap back under a committed lock.
-            switch (checkPendingPresence(a, pending)) {
+            switch (checkFilePresence(a, hdir.fd, "pending")) {
                 .absent => {
                     deleteFileDurable(a, io, journal) catch {};
                     return .{ .outcome = .committed, .err = err };
@@ -858,7 +1192,7 @@ pub const Generation = struct {
     pub fn writeManifest(self: *const Generation, bytes: []const u8) !void {
         if (self.publish_state == .failed) return error.PublishNotCommitted;
         const mpath = self.cfg.manifest_target orelse return error.InvalidArgs;
-        try fsopen.replaceFile(self.allocator, fsopen.CWD, mpath, bytes, .{
+        try fsopen.replaceFile(self.allocator, self.cfg.anchor_fd, mpath, bytes, .{
             .source = .project,
             .max_bytes = 4 * 1024 * 1024,
         });
