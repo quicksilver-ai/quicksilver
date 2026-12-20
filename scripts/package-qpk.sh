@@ -4,9 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 zig=${ZIG:-zig}
 target=${1:?expected darwin-arm64, linux-arm64 or linux-x86_64}
+macos_min="15.0"
 case "$target" in
   darwin-arm64) [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 ]] || exit 2
-    triple=aarch64-macos.15.0 ;;
+    triple="aarch64-macos.${macos_min}" ;;
   linux-arm64) triple=aarch64-linux-gnu ;;
   linux-x86_64) triple=x86_64-linux-gnu ;;
   *) echo "Unsupported target $target" >&2; exit 2 ;;
@@ -70,8 +71,8 @@ if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 && "$target" == darwin-arm64 ]] 
   if [[ "$target" == darwin-arm64 ]]; then
     for cli in qpk quickdevice; do
       minos=$(otool -l "$stage/extracted/$cli" | awk '/cmd LC_BUILD_VERSION/,/ntools/ { if ($1 == "minos") { print $2; exit } }')
-      if [[ "$minos" != "15.0" ]]; then
-        echo "package-qpk: $cli minos is '${minos:-missing}', expected '15.0'" >&2
+      if [[ "$minos" != "$macos_min" ]]; then
+        echo "package-qpk: $cli minos is '${minos:-missing}', expected '$macos_min'" >&2
         exit 1
       fi
       echo "$cli: minos $minos"
