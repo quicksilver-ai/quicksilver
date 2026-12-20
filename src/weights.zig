@@ -215,7 +215,7 @@ pub const SafetensorsFile = struct {
     pub fn deinit(self: *SafetensorsFile, wraps: ?*buffer.WrapCache) void {
         if (wraps) |w| {
             if (self.data.len > 0) {
-                w.invalidateRange(@ptrCast(self.data.ptr), self.data.len);
+                w.invalidateRange(@ptrCast(self.data.ptr), self.data.len, w.hold_ctx.hasOwnerResidency());
             }
         }
         self.deinitEntriesOnly();
@@ -274,13 +274,15 @@ pub const SafetensorsFile = struct {
         if (abs_end <= chunk_end) {
             const chunk_ptr: *const anyopaque = @ptrCast(self.data.ptr + chunk_start);
             const view = try wraps.wrapExternal(dev, chunk_ptr, chunk_end - chunk_start);
-            return Tensor.initContiguous(
+            var t = try Tensor.initContiguous(
                 view.mtl_buf,
                 view.byte_offset + (abs_start - chunk_start),
                 @ptrCast(@constCast(raw_bytes.ptr)),
                 m.shape[0..m.ndim],
                 dt,
             );
+            t.owner = view.owner;
+            return t;
         }
 
         // Fallback for a tensor straddling a `max_buffer_bytes` chunk boundary.
@@ -847,6 +849,7 @@ pub const AlignedWeightArena = struct {
         out.mtl_buf = slab.buf.raw;
         out.byte_offset = target_off;
         out.host_ptr = @ptrCast(dst_ptr);
+        out.owner = slab.buf.ownerHold();
         return out;
     }
 
@@ -1058,6 +1061,7 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
             .max_buffer_bytes = 256 * 1024 * 1024 * 1024,
             .has_unified_memory = true,
         },
+        .env = try @import("config.zig").snapshot(),
     };
 
     const hdr0 =
@@ -1131,6 +1135,7 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
             .max_buffer_bytes = 32768,
             .has_unified_memory = true,
         },
+        .env = try @import("config.zig").snapshot(),
     };
 
     const big_bufs = [_][]align(std.heap.page_size_min) const u8{big_buf};
@@ -1293,6 +1298,7 @@ test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
             .backend = .metal,
             .has_unified_memory = true,
         },
+        .env = try @import("config.zig").snapshot(),
     };
 
     var arena = AlignedWeightArena.init(alloc);

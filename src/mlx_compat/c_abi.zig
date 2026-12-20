@@ -66,11 +66,6 @@ fn implInitBackend(backend_kind: c_int) AbiError!c_int {
                 Err.setFmtIfEmpty("qs_ext_init_backend({s}): {s}", .{ @tagName(kind), diag });
                 return error.Failed;
             }
-            Err.setFmtIfEmpty(
-                "qs_ext_init_backend({s}): invalid environment variable QS_EAGER_V2 (expected \"0\" or \"1\")",
-                .{@tagName(kind)},
-            );
-            return error.Failed;
         }
         Err.setFmtIfEmpty("qs_ext_init_backend({s}): {s}", .{ @tagName(kind), @errorName(err) });
         return error.Failed;
@@ -98,7 +93,12 @@ fn implBackendLoad(path_z: ?[*:0]const u8) AbiError!c_int {
     return 0;
 }
 
-fn implBackendDiscover() c_int {
+fn implBackendDiscover() AbiError!c_int {
+    _ = qs.config.backendSearchPath() catch {
+        const msg = qs.config.lastEnvError();
+        if (msg.len > 0) Err.set(msg) else Err.set("qs_backend_discover: InvalidEnvValue");
+        return error.Failed;
+    };
     return @intCast(qs.discoverBackends());
 }
 
@@ -122,13 +122,13 @@ fn implBackendName(kind_u: u8) AbiError![*:0]const u8 {
 }
 
 fn implShutdown() AbiError!c_int {
-    // Close the global registry FIRST so a Busy return leaves both the frozen registry and the
-    // active mlx runtime untouched (no use-after-free window for live op readers).
-    ext.shutdownGlobalRegistry() catch |err| {
+    // T01 unified shutdown sequence under `g_mu`: registry CAS (`Busy` leaves everything
+    // untouched) -> Runtime stream/handler quiesce -> plugin `deinit_fn` content teardown ->
+    // Runtime destroy, so no in-flight GPU CB can read plugin userdata freed by `deinit_fn`.
+    mlx.shutdownWithGlobalRegistry() catch |err| {
         Err.setFmtIfEmpty("qs_ext_shutdown: {s}", .{@errorName(err)});
         return error.Failed;
     };
-    mlx.shutdown();
     return 0;
 }
 
@@ -146,12 +146,12 @@ fn implSetMathOrder(math_order: c_int) AbiError!c_int {
 }
 
 fn implGetMathOrder() AbiError!c_int {
-    _ = qs.envConfig() catch {
+    const mo = qs.types.getMathOrder() catch {
         const msg = qs.config.lastEnvError();
         if (msg.len > 0) Err.set(msg) else Err.set("qs_ext_get_math_order: InvalidEnvValue");
         return error.Failed;
     };
-    return @intCast(@intFromEnum(qs.types.getMathOrder()));
+    return @intCast(@intFromEnum(mo));
 }
 
 fn implArenaCreate(capacity_bytes: usize) AbiError!*anyopaque {
@@ -181,9 +181,16 @@ fn implArenaDestroy(raw: ?*anyopaque) void {
     std.heap.c_allocator.destroy(a);
 }
 
-fn implArenaReset(raw: ?*anyopaque) void {
+fn implArenaReset(raw: ?*anyopaque) AbiError!void {
     const a: *ext.Arena = @ptrCast(@alignCast(raw orelse return));
-    a.reset();
+    a.reset() catch |err| {
+        switch (err) {
+            error.Busy => Err.set("qs_ext_arena_reset: arena is held by an uncommitted command buffer"),
+            error.CommandBufferExecutionFailed => Err.set("qs_ext_arena_reset: command buffer execution failed (context lost)"),
+            else => Err.setFmtIfEmpty("qs_ext_arena_reset: {s}", .{@errorName(err)}),
+        }
+        return error.Failed;
+    };
 }
 
 fn implArenaUsed(raw: ?*anyopaque) AbiError!usize {
@@ -308,6 +315,21 @@ fn implOpCount(out_count: ?*usize) AbiError!c_int {
     return 0;
 }
 
+fn implSetFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque, write_in_mask: u32) AbiError!c_int {
+    if (kernel_ctx == null) {
+        Err.set("qs_mlx_fast_metal_kernel_set_write_mask: null kernel_ctx");
+        return error.InvalidArg;
+    }
+    mlx.setFastMetalKernelWriteMask(kernel_ctx, write_in_mask) catch |err| {
+        Err.setFmt(
+            "qs_mlx_fast_metal_kernel_set_write_mask: invalid write_in_mask 0x{x} ({s})",
+            .{ write_in_mask, @errorName(err) },
+        );
+        return error.InvalidArg;
+    };
+    return 0;
+}
+
 // ── Always-Exported C ABI (`qs_*`, `qs_backend_*`, `qs_ext_*`) ───────────────
 
 pub export fn qs_abi_version() callconv(.c) u32 {
@@ -327,7 +349,7 @@ pub export fn qs_backend_load(path_z: ?[*:0]const u8) callconv(.c) c_int {
 }
 
 pub export fn qs_backend_discover() callconv(.c) c_int {
-    return Err.callValue(c_int, implBackendDiscover, .{});
+    return Err.callOrDefault(c_int, "qs_backend_discover", 0, implBackendDiscover, .{});
 }
 
 pub export fn qs_backend_is_loaded(kind_u: u8) callconv(.c) c_int {
@@ -363,7 +385,7 @@ pub export fn qs_ext_arena_destroy(raw: ?*anyopaque) callconv(.c) void {
 }
 
 pub export fn qs_ext_arena_reset(raw: ?*anyopaque) callconv(.c) void {
-    Err.callValue(void, implArenaReset, .{raw});
+    return Err.callOrDefault(void, "qs_ext_arena_reset", {}, implArenaReset, .{raw});
 }
 
 pub export fn qs_ext_arena_used(raw: ?*anyopaque) callconv(.c) usize {
@@ -415,6 +437,15 @@ pub export fn qs_ext_op_count(out_count: ?*usize) callconv(.c) c_int {
     return Err.callStatus("qs_ext_op_count", mapStatus, implOpCount, .{out_count});
 }
 
+pub export fn qs_mlx_fast_metal_kernel_set_write_mask(kernel_ctx: ?*anyopaque, write_in_mask: u32) callconv(.c) c_int {
+    return Err.callStatus(
+        "qs_mlx_fast_metal_kernel_set_write_mask",
+        mapStatus,
+        implSetFastMetalKernelWriteMask,
+        .{ kernel_ctx, write_in_mask },
+    );
+}
+
 /// Exhaustive list of always-exported C-ABI functions enforced by `cabi_error.auditExports`
 /// and the build-time `ext-cabi-audit` binary symbol check.
 pub const exported_symbols = [_][]const u8{
@@ -443,6 +474,7 @@ pub const exported_symbols = [_][]const u8{
     "qs_ext_invoke_op",
     "qs_ext_list_ops",
     "qs_ext_op_count",
+    "qs_mlx_fast_metal_kernel_set_write_mask",
 };
 
 /// Subset of `exported_symbols` declared with prefix `qs_ext_` in `include/quicksilver_ext.h`.
@@ -480,9 +512,7 @@ pub const backend_header_symbols = [_][]const u8{
 pub const infallible_symbols = [_][]const u8{
     "qs_abi_version",
     "qs_version_string",
-    "qs_backend_discover",
     "qs_ext_arena_destroy",
-    "qs_ext_arena_reset",
     "qs_ext_graph_destroy",
 };
 

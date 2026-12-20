@@ -189,6 +189,9 @@ pub const Step = struct {
 
     pub fn begin(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
         if (ctx.dev.vt != scratch.buf.vt) return error.UnsupportedOperation;
+        if (scratch.ownerHold()) |h| {
+            if (h.openCount() > 0) return error.Busy;
+        }
         var cmd = try ctx.beginCommandBuffer(false);
         errdefer cmd.release();
         return .{
@@ -246,22 +249,40 @@ pub const Step = struct {
         return self.cmd.wait();
     }
 
-    /// Cancels unsubmitted work. A submitted step must drain before arena reuse.
-    pub fn deinit(self: *Step) void {
+    /// Checked teardown: drains any submitted command buffer, ends/releases the step's
+    /// encoder and command buffer, and restores the scratch arena mark. Returns `Error.Busy`
+    /// (preserving `self.mark`) if another uncommitted command buffer still holds `scratch`.
+    pub fn finish(self: *Step) Error!void {
         self.pending = .none;
         if (self.cmd.phase() == .committed) _ = self.cmd.wait() catch {};
         self.enc.end();
         self.cmd.release();
         if (self.mark) |m| {
+            try self.scratch.restore(m);
             self.mark = null;
-            self.scratch.restore(m);
         }
+    }
+
+    /// Cancels unsubmitted work. A submitted step must drain before arena reuse.
+    /// Panics in safety builds only on `Error.Busy` (caller bug: restoring while an uncommitted
+    /// command buffer still holds `scratch`). Swallows `Error.CommandBufferExecutionFailed`
+    /// because teardown of a lost context is best-effort (call `finish()` when explicit error
+    /// reporting is needed).
+    pub fn deinit(self: *Step) void {
+        self.finish() catch |err| switch (err) {
+            error.Busy => {
+                if (std.debug.runtime_safety) {
+                    std.debug.panic("llm.Step.deinit: scratch Arena restore failed (Busy)", .{});
+                }
+            },
+            else => {},
+        };
     }
 
     fn check(self: *Step, op: Op, x: Tensor) Error!void {
         if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
         try dense(x);
-        if (firstUnsupported(self.ctx.dev.vt.kind, qs.getMathOrder(), &.{.{ .op = op, .dtype = x.dtype }}) != null) return error.UnsupportedOperation;
+        if (firstUnsupported(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), &.{.{ .op = op, .dtype = x.dtype }}) != null) return error.UnsupportedOperation;
     }
 
     /// Zero-copy strided view of a tensor recorded in this step (no device work).
@@ -291,7 +312,7 @@ pub const Step = struct {
         try self.check(.rms_norm, x);
         const sum_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
         const normed_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
-        switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, qs.getMathOrder(), x, residual, weight, sum_out, normed_out, eps, .map_chain)) {
+        switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), x, residual, weight, sum_out, normed_out, eps, .map_chain)) {
             .matched => |m| {
                 errdefer self.abortRecording();
                 try fused.rmsNormResidual(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, residual, weight, sum_out, normed_out, eps);
@@ -326,7 +347,7 @@ pub const Step = struct {
         // bit-exact with unfused `add` + `rmsNorm`.
         if (self.fusion_enabled and self.pending == .add and fusion.isSameView(self.pending.add.out, x)) {
             const p = self.pending.add;
-            switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, qs.getMathOrder(), p.a, p.b, weight, p.out, y, eps, .step_peephole)) {
+            switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), p.a, p.b, weight, p.out, y, eps, .step_peephole)) {
                 .matched => |m| {
                     self.pending = .none;
                     errdefer self.abortRecording();
@@ -415,7 +436,7 @@ pub const Step = struct {
         try self.check(.add, a);
         try same(a, b);
         const y = try self.scratch.allocTensor(a.shapeSlice(), a.dtype);
-        if (self.fusion_enabled and fusion.canDeferAdd(self.ctx.dev.vt.kind, qs.getMathOrder(), a, b)) {
+        if (self.fusion_enabled and fusion.canDeferAdd(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), a, b)) {
             self.pending = .{ .add = .{ .a = a, .b = b, .out = y } };
             return y;
         }

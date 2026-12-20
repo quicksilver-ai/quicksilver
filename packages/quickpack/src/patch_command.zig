@@ -1,13 +1,23 @@
 const std = @import("std");
+const fsopen = @import("fsopen");
 const manifest = @import("manifest.zig");
 const patcher = @import("patcher.zig");
+const patchsrc = @import("patchsrc.zig");
 const fetcher = @import("fetcher.zig");
 const store = @import("store.zig");
 const eq = std.mem.eql;
 
-fn capture(a: std.mem.Allocator, io: std.Io, name: []const u8, target: []const u8, path: []const u8) !void {
-    const cwd = std.Io.Dir.cwd();
-    const bytes = try cwd.readFileAlloc(io, manifest.LOCK_FILE, a, .limited(4 * 1024 * 1024));
+fn capture(a: std.mem.Allocator, name: []const u8, target: []const u8, path: []const u8) !void {
+    const bytes = fsopen.readAlloc(a, fsopen.CWD, manifest.LOCK_FILE, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.NotFound => return error.InstallDependencyFirst,
+        fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir, fsopen.Error.NotRegular => return error.InvalidPath,
+        fsopen.Error.TooLarge => return error.FileTooBig,
+        else => return error.IoFailed,
+    };
     defer a.free(bytes);
     var lock = try manifest.Lockfile.parseFromYaml(a, bytes);
     defer lock.deinit();
@@ -35,15 +45,38 @@ fn capture(a: std.mem.Allocator, io: std.Io, name: []const u8, target: []const u
     if (!std.ascii.eqlIgnoreCase(expected_hex, &hash)) return error.ModifiedInstallation;
     const content = try store.readFdAlloc(a, file_fd, 16 * 1024 * 1024);
     defer a.free(content);
-    try cwd.createDirPath(io, path[0..std.mem.lastIndexOfScalar(u8, path, '/').?]);
-    const f = try cwd.createFile(io, path, .{ .exclusive = true });
-    defer f.close(io);
-    errdefer cwd.deleteFile(io, path) catch {};
-    try f.writeStreamingAll(io, content);
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.InvalidPath;
+    const parent_rel = path[0..slash];
+    const leaf = path[slash + 1 ..];
+    var parent_dir = fsopen.makeDirBeneath(a, fsopen.CWD, parent_rel, .{
+        .source = .project,
+        .max_bytes = 0,
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir => return error.InvalidPath,
+        else => return error.IoFailed,
+    };
+    defer parent_dir.close();
+    if (fsopen.statNoFollow(a, parent_dir.fd, leaf)) |_| {
+        return error.PathAlreadyExists;
+    } else |err| switch (err) {
+        fsopen.Error.NotFound => {},
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPath,
+    }
+    fsopen.replaceFile(a, parent_dir.fd, leaf, content, .{
+        .source = .project,
+        .max_bytes = 0,
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir, fsopen.Error.NotRegular => return error.InvalidPath,
+        else => return error.IoFailed,
+    };
 }
 
 // Returns true only for manifest mutations. Neither the store nor upstream is edited.
 pub fn run(a: std.mem.Allocator, io: std.Io, m: *manifest.Manifest, args: []const []const u8) !bool {
+    _ = io;
     if (args.len < 2 or !manifest.isSafeName(args[1])) return error.InvalidArgs;
     const op = args[0];
     const name = args[1];
@@ -72,11 +105,11 @@ pub fn run(a: std.mem.Allocator, io: std.Io, m: *manifest.Manifest, args: []cons
     if (remove) return error.UnknownPatch;
     try patcher.validateTargetContained(a, ".", path);
     if (edit) {
-        try capture(a, io, name, args[2], path);
+        try capture(a, name, args[2], path);
         std.debug.print("Edit {s}, then run qpk install {s}\n", .{ path, name });
     } else {
-        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-        file.close(io);
+        var src = try patchsrc.read(a, fsopen.CWD, path, &.{});
+        src.deinit(a);
     }
     const owned = try a.dupe(u8, path);
     errdefer a.free(owned);

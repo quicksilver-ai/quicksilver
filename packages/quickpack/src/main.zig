@@ -15,6 +15,7 @@ const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
+const patchsrc = @import("patchsrc.zig");
 const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
@@ -103,10 +104,6 @@ const INIT_ENTRYPOINTS_COMMENT =
     \\
 ;
 
-fn printUnsupportedBackendMetal(prefix: []const u8) void {
-    std.debug.print("{s}: backend:metal is refused until the versioned backend vtable lands (PG-V3, #531); use the built-in Metal backend\n", .{prefix});
-}
-
 fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
     _ = io;
     const text = fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
@@ -126,8 +123,6 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
     return manifest.Manifest.parseFromYaml(allocator, text) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
             std.debug.print("qpk: AMD backends are excluded from this release\n", .{});
-        } else if (err == error.UnsupportedBackendMetal) {
-            printUnsupportedBackendMetal("qpk");
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk: invalid monorepo 'subdir' path in '{s}' (traversal, absolute path, backslash, NUL, or .git rejected)\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidVersion) {
@@ -148,10 +143,12 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
 const RecipeContext = struct {
     probe: recipe.OwnedHostProbe,
     applied: recipe.AppliedRecipes,
+    recipe_digests: [][64]u8,
 
     pub fn deinit(self: *RecipeContext, allocator: std.mem.Allocator) void {
         self.probe.deinit(allocator);
         self.applied.deinit();
+        allocator.free(self.recipe_digests);
     }
 };
 
@@ -230,8 +227,10 @@ fn collectAndApplyRecipes(
         for (loaded.items) |*r| r.deinit();
         loaded.deinit(allocator);
     }
+    var recipe_digests: std.ArrayListUnmanaged([64]u8) = .empty;
+    errdefer recipe_digests.deinit(allocator);
     for (paths.items) |rp| {
-        const r = recipe.Recipe.loadFromFile(allocator, io, rp) catch |err| {
+        const res = recipe.Recipe.loadFromFileWithDigest(allocator, io, rp) catch |err| {
             if (err == error.MissingTarget) {
                 std.debug.print("qpk: failed to load recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{rp});
             } else {
@@ -239,7 +238,8 @@ fn collectAndApplyRecipes(
             }
             return err;
         };
-        try loaded.append(allocator, r);
+        try loaded.append(allocator, res.recipe);
+        try recipe_digests.append(allocator, res.sha256);
     }
 
     if (loaded.items.len > 0) {
@@ -269,16 +269,22 @@ fn collectAndApplyRecipes(
         }
     }
 
+    const owned_digests = try recipe_digests.toOwnedSlice(allocator);
     return .{
         .probe = probe,
         .applied = applied,
+        .recipe_digests = owned_digests,
     };
 }
 
 fn writeManifest(allocator: std.mem.Allocator, io: std.Io, m: *const manifest.Manifest) !void {
+    _ = io;
     const out = try m.serialize(allocator);
     defer allocator.free(out);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = out });
+    try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, out, .{
+        .source = .project,
+        .max_bytes = 0,
+    });
 }
 
 fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -326,13 +332,22 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     defer allocator.free(base_yaml);
     const full_yaml = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_yaml, INIT_ENTRYPOINTS_COMMENT });
     defer allocator.free(full_yaml);
+    _ = io;
     try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, full_yaml, .{
         .source = .project,
-        .max_bytes = 4 * 1024 * 1024,
+        .max_bytes = 0,
     });
-    try std.Io.Dir.cwd().createDirPath(io, manifest.STORE_DIR ++ "/backends");
-    try std.Io.Dir.cwd().createDirPath(io, manifest.STORE_DIR ++ "/plugins");
-    try std.Io.Dir.cwd().createDirPath(io, manifest.STORE_DIR ++ "/bin");
+    for ([_][]const u8{
+        manifest.STORE_DIR ++ "/backends",
+        manifest.STORE_DIR ++ "/plugins",
+        manifest.STORE_DIR ++ "/bin",
+    }) |sub| {
+        var d = try fsopen.makeDirBeneath(allocator, fsopen.CWD, sub, .{
+            .source = .project,
+            .max_bytes = 0,
+        });
+        d.close();
+    }
     std.debug.print("qpk: initialized '{s}' and '{s}/'\n", .{ manifest.MANIFEST_FILE, manifest.STORE_DIR });
 }
 
@@ -404,8 +419,6 @@ fn cmdAdd(
     var dep = manifest.parseShorthandSpec(allocator, spec_str, explicit_name, explicit_kind) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
             std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
-        } else if (err == error.UnsupportedBackendMetal) {
-            printUnsupportedBackendMetal("qpk add");
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk add: invalid monorepo subdir in '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{spec_str});
         } else if (err == error.InvalidVersion) {
@@ -469,17 +482,29 @@ fn saveAndInstall(
     args: ?[]const []const u8,
     mode: InstallMode,
 ) !void {
-    const before = try std.Io.Dir.cwd().readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024));
+    const before = try fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    });
     defer allocator.free(before);
     const proposed = try m.serialize(allocator);
     defer allocator.free(proposed);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = proposed });
+    try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, proposed, .{
+        .source = .project,
+        .max_bytes = 0,
+    });
     errdefer {
         // Never overwrite edits made while a fetch was in progress.
-        if (std.Io.Dir.cwd().readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024))) |now| {
+        if (fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
+            .source = .project,
+            .max_bytes = 4 * 1024 * 1024,
+        })) |now| {
             defer allocator.free(now);
             if (std.mem.eql(u8, now, proposed)) {
-                std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = before }) catch
+                fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, before, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                }) catch
                     std.debug.print("qpk: failed to restore quickpack.yaml\n", .{});
             }
         } else |_| {}
@@ -537,21 +562,30 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, cli_env: CliEnv, args: []
     var lock = try resolution.load(allocator, io, false);
     defer lock.deinit();
     const observed_epoch = try activation.readEpoch(allocator, io, ".qpk-history");
-    const cwd = std.Io.Dir.cwd();
-    const before = try cwd.readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024));
+    const before = try fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    });
     defer allocator.free(before);
     try writeManifest(allocator, io, &m);
-    errdefer cwd.writeFile(io, .{ .sub_path = manifest.MANIFEST_FILE, .data = before }) catch {};
+    errdefer fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, before, .{
+        .source = .project,
+        .max_bytes = 0,
+    }) catch {};
     if (lock.findEntry(dep_name) != null) {
         const tenv = cli_env.targetEnv();
         var rc = try collectAndApplyRecipes(allocator, io, tenv, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
-        const inputs = try resolution.prepare(&m, tenv.recipes orelse "", cli_recipes.items);
+        const env_recipes = cli_env.targetEnv().recipes orelse "";
+        const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes.items);
+        defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
+        const inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests, recipe_dirs);
         _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
             .remove_root = dep_name,
             .device = rc.probe.device,
             .expected_epoch = observed_epoch,
             .recipe_digest = inputs,
+            .recipe_dirs = recipe_dirs,
             .tool_env = cli_env.toolEnv(),
             .home_env = cli_env.homeEnv(),
             .build_path = cli_env.buildPath(),
@@ -672,8 +706,6 @@ fn cmdInstallWithMode(
             var dep = manifest.parseShorthandSpec(allocator, spec, null, null) catch |err| {
                 if (err == error.UnsupportedBackendRdna) {
                     std.debug.print("qpk install: AMD backends are excluded from this release\n", .{});
-                } else if (err == error.UnsupportedBackendMetal) {
-                    printUnsupportedBackendMetal("qpk install");
                 }
                 return err;
             };
@@ -711,24 +743,26 @@ fn cmdInstallWithMode(
             return error.UnsupportedEndpoint;
         }
     }
-    const env_recipes = tenv.recipes orelse "";
+    const env_recipes = cli_env.targetEnv().recipes orelse "";
+    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes.items);
+    defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
     var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
     var sort_lists = true;
     if (locked_mode) {
-        const fm = try resolution.checkFingerprint(
+        const fm = try resolution.checkFingerprintWithRecipeDigests(
             &lf,
             &m,
             rc.probe.endpoint,
             rc.probe.device,
             allow_builds,
-            env_recipes,
-            cli_recipes.items,
+            rc.recipe_digests,
+            recipe_dirs,
             "qpk",
         );
         inputs = fm.inputs;
         sort_lists = fm.sort_lists;
-        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, fm.expected, offline)) {
+        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, fm.expected, offline, recipe_dirs)) {
             .warm => {
                 try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
                 std.debug.print("qpk: verified {d} locked packages from local store\n", .{lf.entries.items.len});
@@ -740,7 +774,7 @@ fn cmdInstallWithMode(
             },
         }
     } else {
-        inputs = try resolution.prepare(&m, env_recipes, cli_recipes.items);
+        inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests, recipe_dirs);
     }
 
     if (reader_lease) |*rl| {
@@ -766,6 +800,7 @@ fn cmdInstallWithMode(
             .expected_epoch = observed_epoch,
             .sort_lists = sort_lists,
             .recipe_env = if (rc.applied.env.count() > 0) &rc.applied.env else null,
+            .recipe_dirs = recipe_dirs,
             .tool_env = cli_env.toolEnv(),
             .home_env = cli_env.homeEnv(),
             .build_path = cli_env.buildPath(),
@@ -964,7 +999,14 @@ fn cmdResolve(
 
         // First check root manifest entry (supports recipe overrides + consumer overrides + exact store kind).
         var found_via_manifest = false;
-        if (std.Io.Dir.cwd().readFileAlloc(io, manifest.MANIFEST_FILE, allocator, .limited(4 * 1024 * 1024))) |root_txt| {
+        const root_txt_opt: ?[]u8 = fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
+            .source = .project,
+            .max_bytes = 4 * 1024 * 1024,
+        }) catch |err| switch (err) {
+            fsopen.Error.NotFound => null,
+            else => return err,
+        };
+        if (root_txt_opt) |root_txt| {
             defer allocator.free(root_txt);
             var root_m = try manifest.Manifest.parseFromYaml(allocator, root_txt);
             defer root_m.deinit();
@@ -988,7 +1030,7 @@ fn cmdResolve(
                     }
                 }
             }
-        } else |_| {}
+        }
 
         // If not in root manifest, probe `.quickpack/<kind>/<dep>/quickpack.yaml`.
         if (!found_via_manifest) {
@@ -1114,19 +1156,23 @@ fn cmdVerify(
     }
 
     const tenv = cli_env.targetEnv();
+    const env_recipes = tenv.recipes orelse "";
+    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes.items);
+    defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
+
     if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0 or resolution.hasEnvTargetOrRecipes(tenv)) {
         var m = try readManifest(allocator, io);
         defer m.deinit();
         var rc = try collectAndApplyRecipes(allocator, io, tenv, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
-        _ = try resolution.checkFingerprint(
+        _ = try resolution.checkFingerprintWithRecipeDigests(
             &lf,
             &m,
             rc.probe.endpoint,
             rc.probe.device,
             null,
-            tenv.recipes orelse "",
-            cli_recipes.items,
+            rc.recipe_digests,
+            recipe_dirs,
             "qpk verify",
         );
     }
@@ -1170,19 +1216,24 @@ fn cmdVerify(
             std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, pkg.path, e.sha256, got });
             return error.HashMismatch;
         }
-        // Verify every locked patch file bit-for-bit so tampered or missing patches fail closed!
+        // Verify every locked patch file bit-for-bit through the single patchsrc owner.
+        // Missing, unreadable, symlinked, oversize, and tampered patches all produce one
+        // unified L1 diagnostic without leaking on-disk hashes or existence.
         for (e.patches.items) |lp| {
-            if (!manifest.isSafePatchSourcePath(lp.path)) {
-                std.debug.print("qpk verify: FAIL {s}: unsafe locked patch path '{s}'\n", .{ e.name, lp.path });
-                return error.InvalidPath;
-            }
-            const patch_got = fetcher.sha256File(allocator, lp.path) catch {
-                std.debug.print("qpk verify: FAIL {s}: locked patch file '{s}' missing or unreadable\n", .{ e.name, lp.path });
-                return error.HashMismatch;
-            };
-            if (!std.ascii.eqlIgnoreCase(lp.sha256, &patch_got)) {
-                std.debug.print("qpk verify: FAIL {s}: tampered patch '{s}' (expected {s}, got {s})\n", .{ e.name, lp.path, lp.sha256, patch_got });
-                return error.HashMismatch;
+            const outcome = try patchsrc.verifyLockedPatch(allocator, fsopen.CWD, lp.path, lp.sha256, recipe_dirs);
+            switch (outcome) {
+                .ok => {},
+                .invalid_path => {
+                    std.debug.print("qpk verify: FAIL {s}: unsafe locked patch path '{s}'\n", .{ e.name, lp.path });
+                    return error.InvalidPath;
+                },
+                .mismatch, .recipe_required => {
+                    const prefix = try std.fmt.allocPrint(allocator, "qpk verify: FAIL {s}: ", .{e.name});
+                    defer allocator.free(prefix);
+                    patchsrc.printMismatch(prefix, lp.path, outcome == .recipe_required);
+                    std.debug.print("\n", .{});
+                    return error.HashMismatch;
+                },
             }
         }
         std.debug.print("qpk verify: OK   {s}{s} ({s}", .{
@@ -1288,7 +1339,7 @@ fn cmdRecipe(
 
     std.debug.print("Recipe: {s}@{d} ({s})\n", .{ r.name, r.version, recipe_path });
     if (r.description) |desc| std.debug.print("Description: {s}\n", .{desc});
-    if (r.fallback) |fb| std.debug.print("Fallback: {s}\n", .{fb});
+    if (r.fallback) |fb| std.debug.print("Fallback: {s} (pass every fallback in the chain to --recipe / QPK_RECIPES; recipe inspect evaluates one file only)\n", .{fb});
 
     std.debug.print("Host probe: endpoint={s}", .{probe.endpoint});
     if (probe.device_id orelse probe.device) |d| std.debug.print(", device={s}", .{d});
@@ -1828,9 +1879,32 @@ fn validatePublishPackage(
 ) !PublishValidation {
     const mpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.MANIFEST_FILE });
     defer allocator.free(mpath);
-    const mtext = std.Io.Dir.cwd().readFileAlloc(io, mpath, allocator, .limited(4 * 1024 * 1024)) catch {
-        std.debug.print("qpk publish: '{s}' not found\n", .{mpath});
-        return error.ManifestNotFound;
+    var pkg_dir_h = fsopen.openDir(allocator, fsopen.CWD, validate_dir, .{
+        .source = .typed,
+        .max_bytes = 0,
+    }) catch |err| switch (err) {
+        fsopen.Error.NotFound => {
+            std.debug.print("qpk publish: '{s}' not found\n", .{mpath});
+            return error.ManifestNotFound;
+        },
+        else => {
+            std.debug.print("qpk publish: cannot open '{s}': {s}\n", .{ validate_dir, @errorName(err) });
+            return err;
+        },
+    };
+    defer pkg_dir_h.close();
+    const mtext = fsopen.readAlloc(allocator, pkg_dir_h.fd, manifest.MANIFEST_FILE, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    }) catch |err| switch (err) {
+        fsopen.Error.NotFound => {
+            std.debug.print("qpk publish: '{s}' not found\n", .{mpath});
+            return error.ManifestNotFound;
+        },
+        else => {
+            std.debug.print("qpk publish: failed to read '{s}': {s}\n", .{ mpath, @errorName(err) });
+            return err;
+        },
     };
     defer allocator.free(mtext);
     if (!std.unicode.utf8ValidateSlice(mtext)) {
@@ -3038,8 +3112,17 @@ pub fn main(init: std.process.Init) !void {
             defer gpa.free(dst_dir);
             const dst_file = try std.fmt.allocPrint(gpa, "{s}/SKILL.md", .{dst_dir});
             defer gpa.free(dst_file);
-            try std.Io.Dir.cwd().createDirPath(io, dst_dir);
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst_file, .data = SKILL_MD });
+            if (local) {
+                try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, SKILL_MD, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                });
+            } else {
+                try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, SKILL_MD, .{
+                    .source = .typed,
+                    .max_bytes = 0,
+                });
+            }
             std.debug.print("qpk: installed agent skill to {s}\n", .{dst_file});
             return;
         }
@@ -3143,6 +3226,7 @@ pub fn main(init: std.process.Init) !void {
             extra_args.items,
             explicit_ep,
             explicit_dev,
+            rc.recipe_digests,
             cli_recipes.items,
             if (rc.applied.env.count() > 0) &rc.applied.env else null,
             if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
@@ -3202,6 +3286,7 @@ pub fn main(init: std.process.Init) !void {
                 extra_args.items,
                 explicit_ep,
                 explicit_dev,
+                rc.recipe_digests,
                 cli_recipes.items,
                 if (rc.applied.env.count() > 0) &rc.applied.env else null,
                 if (rc.applied.settings.count() > 0) &rc.applied.settings else null,

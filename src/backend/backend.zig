@@ -158,8 +158,16 @@ pub const Timing = struct {
     }
 };
 
+/// Command-buffer completion status indicating the backend could not prove the GPU stopped
+/// executing (e.g., completion thread/sync failure). Holds remain elevated, every touched
+/// `HoldContext` becomes permanently lost, and the user callback still runs with this status.
+/// Terminal GPU faults (such as Metal `MTLCommandBufferStatusError`) use other non-zero values
+/// (e.g. `-1`) and drop holds normally without marking the context lost.
+pub const CMD_STATUS_NOT_TERMINAL: c_int = -2;
+
 /// Command-buffer completion callback installed via `VTable.cmdAddCompletedHandler`.
-/// `status == 0` indicates successful GPU completion; any non-zero value indicates a GPU fault.
+/// `status == 0` indicates successful GPU completion; `CMD_STATUS_NOT_TERMINAL` (`-2`) indicates
+/// unproven completion (context lost); any other non-zero value indicates a terminal GPU fault.
 pub const CmdCompletedFn = *const fn (ctx: ?*anyopaque, status: c_int) callconv(.c) void;
 
 pub const BACKEND_CONFIG_FLAG_EAGER_V2: u32 = 1 << 0;
@@ -275,9 +283,12 @@ pub const VTable = struct {
     encLaunchBlocks: *const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void,
     encLaunchThreads: *const fn (enc: *anyopaque, grid: [3]u32, block: [3]u32) void,
     encEnd: *const fn (enc: *anyopaque) void,
-    cmdAddCompletedHandler: ?*const fn (cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void,
+    cmdAddCompletedHandler: *const fn (cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void,
     cmdCommitAsync: *const fn (cmd: *anyopaque) Error!void,
     cmdWait: *const fn (cmd: *anyopaque) Error!Timing,
+    /// Unused by the runtime (`CommandBuffer.commitAndWait` delegates to `commitAsync` + `wait`
+    /// so every committed command buffer completes through the mandatory completion hook).
+    /// Retained for C ABI v2 `QsBackendVTable` layout stability.
     cmdCommitAndWait: *const fn (cmd: *anyopaque) Error!Timing,
     cmdRelease: *const fn (cmd: *anyopaque) void,
 
@@ -318,7 +329,7 @@ pub fn defaultVTableChecked() Error!*const VTable {
         return getVTableChecked(.metal);
     }
     inline for (.{ .cuda, .rdna4_hsa, .hip }) |kind| {
-        if (registry.lookupRegistered(kind)) |vt| return vt;
+        if (try registry.lookupRegistered(kind)) |vt| return vt;
         if (registry.loadFailureError(kind)) |err| return err;
     }
     return &cuda.vtable;

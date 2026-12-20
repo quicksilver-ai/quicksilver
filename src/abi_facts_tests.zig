@@ -80,8 +80,16 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .exempt = "portable qs.llm kernel group package; no Zig/C package semver constant" },
     },
     .{
+        .manifest_rel = "packages/groups/nax_int8/quickpack.yaml",
+        .source = .{ .exempt = "composable Apple10 INT8 NAX kernel group package; no Zig/C package semver constant" },
+    },
+    .{
         .manifest_rel = "packages/groups/ops/quickpack.yaml",
         .source = .{ .exempt = "foundation ops kernel group package; no Zig/C package semver constant" },
+    },
+    .{
+        .manifest_rel = "packages/groups/nax/quickpack.yaml",
+        .source = .{ .exempt = "Metal 4.0 NAX kernel group package; no Zig/C package semver constant" },
     },
     .{ .manifest_rel = "packages/quickbatch/quickpack.yaml", .source = .quickbatch_live },
     .{
@@ -380,6 +388,9 @@ test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated
             reg.QS_BACKEND_BARRIER_ALL != c_backend.QS_BACKEND_BARRIER_ALL)
         {
             @compileError("QsBackendBarrierMode mismatch between registry.zig and quicksilver_backend.h");
+        }
+        if (hal.CMD_STATUS_NOT_TERMINAL != c_backend.QS_BACKEND_CMD_STATUS_NOT_TERMINAL) {
+            @compileError("QS_BACKEND_CMD_STATUS_NOT_TERMINAL mismatch between backend.zig and quicksilver_backend.h");
         }
     }
 

@@ -11,6 +11,42 @@ const Allocator = std.mem.Allocator;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
+/// Validates safe lowercase endpoint identifiers (`default`, `metal`, `rdna4`, `rdna4-gfx1201`,
+/// `cuda`, `hip`, `cpu`): non-empty, `<= 64` chars, lowercase ASCII `[a-z0-9_-]`, not starting with `-`.
+/// Single owner shared by `quickdevice` and `quickpack` (`devmatch` re-exports it).
+/// Note: `default` is accepted here because manifests use `default` as an entrypoint key;
+/// complete device profiles refuse `default` and `unknown` separately in `validateCompleteProfile`.
+pub fn isSafeEndpointName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    if (s[0] == '-') return false;
+    for (s) |c| {
+        const is_lower_alpha = c >= 'a' and c <= 'z';
+        const is_digit = c >= '0' and c <= '9';
+        if (!(is_lower_alpha or is_digit or c == '_' or c == '-')) return false;
+    }
+    return true;
+}
+
+/// Validates safe C symbol / environment variable identifiers (`[A-Za-z_][A-Za-z0-9_]*`, `<= 128` chars).
+/// Single owner shared by `quickdevice` and `quickpack`.
+pub fn isSafeCIdent(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
+    for (s[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+/// Validates safe environment variable / override values: refuses NUL, CR, and LF.
+/// Single owner shared by `quickdevice` and `quickpack`.
+pub fn isSafeEnvVal(s: []const u8) bool {
+    for (s) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return false;
+    }
+    return true;
+}
+
 pub const Vendor = enum(u8) {
     unknown = 0,
     apple = 1,
@@ -124,6 +160,147 @@ pub const Provenance = struct {
     runtime_abi: Origin = .missing,
     os_version: Origin = .missing,
 };
+
+/// Enum of the 17 scalar fields owned by `Provenance` (in `Provenance` declaration order).
+pub const ScalarField = std.meta.FieldEnum(Provenance);
+
+/// Field value type for a scalar field `f` in `DeviceProfile`.
+pub fn ScalarFieldType(comptime f: ScalarField) type {
+    return @FieldType(DeviceProfile, @tagName(f));
+}
+
+/// Single string-unset rule shared by `quickdevice`, `devmatch`, and `quickpack`:
+/// empty string `""` or `"unknown"` in any ASCII case means absent.
+pub fn isUnsetString(s: []const u8) bool {
+    return s.len == 0 or std.ascii.eqlIgnoreCase(s, "unknown");
+}
+
+/// Single scalar-unset rule for every field in `Provenance` (Invariant 2):
+/// - `[]const u8`: `""` or `"unknown"` (any case)
+/// - `u32`: `0`
+/// - `Vendor` / `Arch` / `Os`: `.unknown`
+/// - `bool` (`unified_memory`): no unset value (presence is provenance-only; missing holds `false`)
+pub fn isUnset(comptime f: ScalarField, value: ScalarFieldType(f)) bool {
+    const T = ScalarFieldType(f);
+    return switch (T) {
+        []const u8 => isUnsetString(value),
+        u32 => value == 0,
+        Vendor, Arch, Os => value == .unknown,
+        bool => false,
+        else => @compileError("unsupported DeviceProfile scalar field type for " ++ @tagName(f)),
+    };
+}
+
+/// Canonical stored value for a missing scalar field.
+pub fn canonicalUnset(comptime f: ScalarField) ScalarFieldType(f) {
+    const T = ScalarFieldType(f);
+    return switch (T) {
+        []const u8 => "",
+        u32 => 0,
+        Vendor, Arch, Os => .unknown,
+        bool => false,
+        else => @compileError("unsupported DeviceProfile scalar field type for " ++ @tagName(f)),
+    };
+}
+
+pub const DeclareFlags = struct {
+    name: ?[]const u8 = null,
+    device_id: ?[]const u8 = null,
+    chip: ?[]const u8 = null,
+    gpu_family: ?[]const u8 = null,
+    vram_gb: ?u32 = null,
+    gpu_cores: ?u32 = null,
+    tags: []const []const u8 = &.{},
+    features: []const []const u8 = &.{},
+    endpoints: []const []const u8 = &.{},
+    overrides: []const []const u8 = &.{},
+};
+
+pub const DeclareError = error{
+    UnsetFlagValue,
+    InvalidOverride,
+    InconsistentProfile,
+    OutOfMemory,
+};
+
+/// Applies `quickdevice declare` flags to `p`, stamping `.declared` provenance on all scalar
+/// fields, refusing unset scalar flag values (naming the offending flag in `bad_flag_out`),
+/// normalizing identity, and verifying `checkPresence`.
+pub fn applyDeclareFlags(
+    p: *DeviceProfile,
+    allocator: Allocator,
+    flags: DeclareFlags,
+    bad_flag_out: ?*[]const u8,
+) DeclareError!void {
+    const scalar_checks = .{
+        .{ ScalarField.name, flags.name, "--name" },
+        .{ ScalarField.device_id, flags.device_id, "--device-id" },
+        .{ ScalarField.chip, flags.chip, "--chip" },
+        .{ ScalarField.gpu_family, flags.gpu_family, "--gpu-family" },
+        .{ ScalarField.vram_gb, flags.vram_gb, "--vram-gb" },
+        .{ ScalarField.gpu_cores, flags.gpu_cores, "--gpu-cores" },
+    };
+    inline for (scalar_checks) |entry| {
+        if (entry[1]) |val| {
+            if (isUnset(entry[0], val)) {
+                if (bad_flag_out) |out| out.* = entry[2];
+                return error.UnsetFlagValue;
+            }
+        }
+    }
+    for (flags.overrides) |kv_raw| {
+        if (std.mem.indexOfScalar(u8, kv_raw, '=') == null) {
+            if (bad_flag_out) |out| out.* = kv_raw;
+            return error.InvalidOverride;
+        }
+    }
+
+    const prior_source = p.source;
+    p.source = .declared;
+    defer p.source = prior_source;
+
+    inline for (scalar_checks) |entry| {
+        if (entry[1]) |val| {
+            try p.setField(allocator, entry[0], val, .declared);
+        }
+    }
+    for (flags.tags) |t| try p.addTag(allocator, t);
+    for (flags.features) |f| try p.addFeature(allocator, f);
+    for (flags.endpoints) |e| try p.addEndpoint(allocator, e);
+    for (flags.overrides) |kv_raw| {
+        const eq = std.mem.indexOfScalar(u8, kv_raw, '=').?;
+        try p.setOverride(allocator, kv_raw[0..eq], kv_raw[eq + 1 ..]);
+    }
+    try p.normalizeIdentity(allocator);
+    try p.checkPresence();
+}
+
+/// Test helper: builds a consistent `DeviceProfile` by writing each supplied scalar field
+/// through `setField(..., origin)` and copying supplied lists and overrides.
+pub fn testProfile(allocator: Allocator, init_vals: anytype, origin: Origin) Allocator.Error!DeviceProfile {
+    var p: DeviceProfile = .{ .source = origin };
+    errdefer p.deinit(allocator);
+    inline for (@typeInfo(@TypeOf(init_vals)).@"struct".field_names) |fname| {
+        const val = @field(init_vals, fname);
+        if (comptime std.mem.eql(u8, fname, "schema_version")) {
+            p.schema_version = val;
+        } else if (comptime std.mem.eql(u8, fname, "endpoints")) {
+            for (val) |item| try p.addEndpoint(allocator, item);
+        } else if (comptime std.mem.eql(u8, fname, "features")) {
+            for (val) |item| try p.addFeature(allocator, item);
+        } else if (comptime std.mem.eql(u8, fname, "tags")) {
+            for (val) |item| try p.addTag(allocator, item);
+        } else if (comptime std.mem.eql(u8, fname, "overrides")) {
+            for (val) |kv| try p.setOverride(allocator, kv.key, kv.value);
+        } else if (comptime @hasField(Provenance, fname)) {
+            try p.setField(allocator, @field(ScalarField, fname), val, origin);
+        } else {
+            @compileError("testProfile: unknown field '" ++ fname ++ "'");
+        }
+    }
+    p.source = .declared;
+    return p;
+}
 
 pub const KeyValue = struct {
     origin: Origin = .declared,
@@ -332,46 +509,85 @@ pub const DeviceProfile = struct {
         return null;
     }
 
-    pub fn setName(self: *DeviceProfile, allocator: Allocator, val: []const u8) !void {
-        const dup = try dupStr(allocator, val);
-        freeStr(allocator, self.name);
-        self.name = dup;
-        self.provenance.name = self.source;
+    /// Returns the stored value for scalar field `f`.
+    pub fn getField(self: *const DeviceProfile, comptime f: ScalarField) ScalarFieldType(f) {
+        return @field(self, @tagName(f));
     }
 
-    pub fn setDeviceId(self: *DeviceProfile, allocator: Allocator, val: []const u8) !void {
-        const dup = try dupStr(allocator, val);
-        freeStr(allocator, self.device_id);
-        self.device_id = dup;
-        self.provenance.device_id = self.source;
+    /// Returns the provenance origin for scalar field `f`.
+    pub fn getOrigin(self: *const DeviceProfile, comptime f: ScalarField) Origin {
+        return @field(self.provenance, @tagName(f));
     }
 
-    pub fn setChip(self: *DeviceProfile, allocator: Allocator, val: []const u8) !void {
-        const dup = try dupStr(allocator, val);
-        freeStr(allocator, self.chip);
-        self.chip = dup;
-        self.provenance.chip = self.source;
+    /// Returns true iff scalar field `f` is present (`provenance.<f> != .missing`).
+    pub fn present(self: *const DeviceProfile, comptime f: ScalarField) bool {
+        return self.getOrigin(f) != .missing;
     }
 
-    pub fn setGpuFamily(self: *DeviceProfile, allocator: Allocator, val: []const u8) !void {
-        const dup = try dupStr(allocator, val);
-        freeStr(allocator, self.gpu_family);
-        self.gpu_family = dup;
-        self.provenance.gpu_family = self.source;
+    /// Single product writer for every scalar field in `Provenance`.
+    /// Duplicates strings and frees the previous value. An unset value (or `.missing` origin)
+    /// stores the canonical unset value and sets provenance to `.missing`; any other value
+    /// stores `value` and sets provenance to `origin`.
+    pub fn setField(
+        self: *DeviceProfile,
+        allocator: Allocator,
+        comptime f: ScalarField,
+        value: ScalarFieldType(f),
+        origin: Origin,
+    ) Allocator.Error!void {
+        const fname = @tagName(f);
+        const T = ScalarFieldType(f);
+        const slot = &@field(self, fname);
+        const prov_slot = &@field(self.provenance, fname);
+        if (origin == .missing or isUnset(f, value)) {
+            if (T == []const u8) {
+                freeStr(allocator, slot.*);
+            }
+            slot.* = canonicalUnset(f);
+            prov_slot.* = .missing;
+            return;
+        }
+        if (T == []const u8) {
+            const dup = try dupStr(allocator, value);
+            freeStr(allocator, slot.*);
+            slot.* = dup;
+        } else {
+            slot.* = value;
+        }
+        prov_slot.* = origin;
     }
 
-    pub fn setDriverVersion(self: *DeviceProfile, allocator: Allocator, val: []const u8) !void {
-        const dup = try dupStr(allocator, val);
-        freeStr(allocator, self.driver_version);
-        self.driver_version = dup;
-        self.provenance.driver_version = self.source;
-    }
-
-    pub fn setOsVersion(self: *DeviceProfile, allocator: Allocator, val: []const u8) !void {
-        const dup = try dupStr(allocator, val);
-        freeStr(allocator, self.os_version);
-        self.os_version = dup;
-        self.provenance.os_version = self.source;
+    /// Enforces Invariant 1 in both directions for every field in `Provenance`, in all build modes:
+    /// - A present field (`provenance.<f> != .missing`) never holds an unset value.
+    /// - A missing field (`provenance.<f> == .missing`) always holds its canonical unset value
+    ///   (`""`, `0`, `.unknown`, or `false` for `unified_memory`).
+    pub fn checkPresence(self: *const DeviceProfile) error{InconsistentProfile}!void {
+        inline for (std.enums.values(ScalarField)) |f| {
+            const fname = @tagName(f);
+            const prov = self.getOrigin(f);
+            const val = self.getField(f);
+            const T = ScalarFieldType(f);
+            if (T == bool) {
+                if (prov == .missing and val != false) {
+                    std.debug.print("quickdevice: inconsistent profile field '{s}': missing provenance with non-default value\n", .{fname});
+                    return error.InconsistentProfile;
+                }
+            } else {
+                const unset = isUnset(f, val);
+                if (prov != .missing and unset) {
+                    std.debug.print("quickdevice: inconsistent profile field '{s}': provenance '{s}' with unset value\n", .{ fname, @tagName(prov) });
+                    return error.InconsistentProfile;
+                }
+                if (prov == .missing and !unset) {
+                    std.debug.print("quickdevice: inconsistent profile field '{s}': missing provenance with non-unset value\n", .{fname});
+                    return error.InconsistentProfile;
+                }
+                if (T == []const u8 and prov == .missing and val.len != 0) {
+                    std.debug.print("quickdevice: inconsistent profile field '{s}': missing provenance with non-canonical string value\n", .{fname});
+                    return error.InconsistentProfile;
+                }
+            }
+        }
     }
 
     pub fn addEndpoint(self: *DeviceProfile, allocator: Allocator, endpoint: []const u8) !void {
@@ -411,6 +627,12 @@ pub const DeviceProfile = struct {
     pub fn removeFeature(self: *DeviceProfile, allocator: Allocator, feature: []const u8) !void {
         if (!self.hasFeature(feature)) return;
         try removeListItem(allocator, &self.features, &self.features_origins, feature);
+    }
+
+    /// Removes `tag` (case-insensitive) from the tag list and its origin entry.
+    pub fn removeTag(self: *DeviceProfile, allocator: Allocator, tag: []const u8) !void {
+        if (!self.hasTag(tag)) return;
+        try removeListItem(allocator, &self.tags, &self.tags_origins, tag);
     }
 
     pub fn replaceEndpoints(self: *DeviceProfile, allocator: Allocator, items: []const []const u8) !void {
@@ -476,27 +698,54 @@ pub const DeviceProfile = struct {
 
     /// Ensures `name` and `device_id` stay consistent when only one is populated.
     pub fn normalizeIdentity(self: *DeviceProfile, allocator: Allocator) !void {
-        const prior = self.source;
-        self.source = .derived;
-        defer self.source = prior;
-        if (self.name.len == 0 and self.device_id.len > 0) {
-            try self.setName(allocator, self.device_id);
-        } else if (self.device_id.len == 0 and self.name.len > 0) {
+        if (!self.present(.name) and self.present(.device_id)) {
+            try self.setField(allocator, .name, self.device_id, .derived);
+        } else if (!self.present(.device_id) and self.present(.name)) {
             const slug = try slugifyAlloc(allocator, self.name);
-            freeStr(allocator, self.device_id);
-            self.device_id = slug;
-            self.provenance.device_id = .derived;
-        } else if (self.device_id.len == 0 and self.chip.len > 0) {
+            defer allocator.free(slug);
+            try self.setField(allocator, .device_id, slug, .derived);
+        } else if (!self.present(.device_id) and self.present(.chip)) {
             const slug = try slugifyAlloc(allocator, self.chip);
-            freeStr(allocator, self.device_id);
-            self.device_id = slug;
-            self.provenance.device_id = .derived;
-            if (self.name.len == 0) {
-                try self.setName(allocator, self.device_id);
+            defer allocator.free(slug);
+            try self.setField(allocator, .device_id, slug, .derived);
+            if (!self.present(.name) and self.present(.device_id)) {
+                try self.setField(allocator, .name, self.device_id, .derived);
             }
         }
     }
 };
+
+comptime {
+    const non_scalar_fields = [_][]const u8{
+        "schema_version",
+        "provenance",
+        "source",
+        "endpoints_origins",
+        "endpoints",
+        "features_origins",
+        "features",
+        "tags_origins",
+        "tags",
+        "overrides",
+    };
+    for (@typeInfo(DeviceProfile).@"struct".field_names) |fname| {
+        var is_non_scalar = false;
+        for (non_scalar_fields) |ns| {
+            if (std.mem.eql(u8, fname, ns)) {
+                is_non_scalar = true;
+                break;
+            }
+        }
+        if (!is_non_scalar and !@hasField(Provenance, fname)) {
+            @compileError("DeviceProfile scalar field '" ++ fname ++ "' must have a matching field in Provenance");
+        }
+    }
+    for (@typeInfo(Provenance).@"struct".field_names) |fname| {
+        if (!@hasField(DeviceProfile, fname)) {
+            @compileError("Provenance field '" ++ fname ++ "' has no matching field in DeviceProfile");
+        }
+    }
+}
 
 fn removeListItem(
     allocator: Allocator,

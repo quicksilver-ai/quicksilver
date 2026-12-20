@@ -87,6 +87,15 @@ fn extractNormalizedFnAndAttrsIr(
     var norm_fn = try std.mem.replaceOwned(u8, allocator, raw_fn, sym_pat, "@__NORM_FN__");
     defer allocator.free(norm_fn);
 
+    // Normalize C++ mangled function-local static/threadgroup symbol prefixes (`@_ZZ<len><fn_name>`).
+    const local_pat = try std.fmt.allocPrint(allocator, "@_ZZ{d}{s}", .{ fn_name.len, fn_name });
+    defer allocator.free(local_pat);
+    if (std.mem.indexOf(u8, norm_fn, local_pat) != null) {
+        const next_local = try std.mem.replaceOwned(u8, allocator, norm_fn, local_pat, "@_ZZ__NORM_FN__");
+        allocator.free(norm_fn);
+        norm_fn = next_local;
+    }
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -338,6 +347,7 @@ fn compileMetalAir(
     allocator: std.mem.Allocator,
     io: std.Io,
     metal_bin: []const u8,
+    metal_std: []const u8,
     math_mode: fusion.contract.MathMode,
     emit_text_ir: bool,
     src_path: []const u8,
@@ -349,9 +359,11 @@ fn compileMetalAir(
         .precise, .mlx_safe => "-fmetal-math-mode=safe",
     };
     const emit_flags: []const []const u8 = if (emit_text_ir) &.{ "-S", "-emit-llvm" } else &.{"-c"};
+    const std_flag = try std.fmt.allocPrint(allocator, "-std={s}", .{metal_std});
+    defer allocator.free(std_flag);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
-    try argv.appendSlice(allocator, &.{ metal_bin, "-std=metal3.2", "-O2", mode_flag });
+    try argv.appendSlice(allocator, &.{ metal_bin, std_flag, "-O2", mode_flag });
     switch (math_mode) {
         .fast => try argv.append(allocator, "-DQS_FAST_MATH=1"),
         .relaxed => {},
@@ -408,8 +420,8 @@ fn checkMetalFpContractPolicy(
 
     try cwd.writeFile(io, .{ .sub_path = p_probe, .data = src_probe });
 
-    try compileMetalAir(allocator, io, metal_bin, mlx_safe_mode, true, p_probe, ll_mlx_safe);
-    try compileMetalAir(allocator, io, metal_bin, strict_mode, true, p_probe, ll_precise);
+    try compileMetalAir(allocator, io, metal_bin, "metal3.2", mlx_safe_mode, true, p_probe, ll_mlx_safe);
+    try compileMetalAir(allocator, io, metal_bin, "metal3.2", strict_mode, true, p_probe, ll_precise);
 
     const ir_safe_full = try cwd.readFileAlloc(io, ll_mlx_safe, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(ir_safe_full);
@@ -448,9 +460,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len != 7) {
+    if (args.len != 8) {
         std.debug.print(
-            "usage: zero_overhead_check <zig_exe> <fetch_pinned_sh> <smoke_map_identity.metal> <smoke_map_scaled.metal> <smoke_rope_empty.metal> <out_ok_path>\n",
+            "usage: zero_overhead_check <zig_exe> <fetch_pinned_sh> <smoke_map_identity.metal> <smoke_map_scaled.metal> <smoke_rope_empty.metal> <nax_gemm_i8_b256f_bf16.metal> <out_ok_path>\n",
             .{},
         );
         std.process.exit(2);
@@ -461,7 +473,8 @@ pub fn main(init: std.process.Init) !void {
     const map_id_path = args[3];
     const map_sc_path = args[4];
     const rope_empty_path = args[5];
-    const out_ok_path = args[6];
+    const nax_matmul_path = args[6];
+    const out_ok_path = args[7];
 
     const cwd = std.Io.Dir.cwd();
     const work_dir = std.fs.path.dirname(out_ok_path) orelse ".";
@@ -470,6 +483,7 @@ pub fn main(init: std.process.Init) !void {
     const map_id_mode = try mathModeForGraphId("smoke_map_identity");
     const map_sc_mode = try mathModeForGraphId("smoke_map_scaled");
     const rope_empty_mode = try mathModeForGraphId("smoke_rope_empty");
+    const nax_matmul_mode = try mathModeForGraphId("nax_gemm_i8_b256f_bf16");
 
     const map_id_src = try cwd.readFileAlloc(io, map_id_path, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(map_id_src);
@@ -587,9 +601,9 @@ pub fn main(init: std.process.Init) !void {
                 defer allocator.free(air_rope);
 
                 // AOT compile every `--device-msl` Metal row to `.air`.
-                try compileMetalAir(allocator, io, metal_bin, map_id_mode, false, map_id_path, air_map_id);
-                try compileMetalAir(allocator, io, metal_bin, map_sc_mode, false, map_sc_path, air_map_sc);
-                try compileMetalAir(allocator, io, metal_bin, rope_empty_mode, false, rope_empty_path, air_rope);
+                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_id_mode, false, map_id_path, air_map_id);
+                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_sc_mode, false, map_sc_path, air_map_sc);
+                try compileMetalAir(allocator, io, metal_bin, "metal3.2", rope_empty_mode, false, rope_empty_path, air_rope);
 
                 // Zero-overhead Metal AIR textual IR proofs (direct `metal -S -emit-llvm`, no `llvm-dis`).
                 const ll_map_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_gen_air.ll" });
@@ -598,9 +612,9 @@ pub fn main(init: std.process.Init) !void {
                 defer allocator.free(ll_map_dir);
                 const ll_map_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_mut_air.ll" });
                 defer allocator.free(ll_map_mut);
-                try compileMetalAir(allocator, io, metal_bin, map_id_mode, true, p_map_gen, ll_map_gen);
-                try compileMetalAir(allocator, io, metal_bin, map_id_mode, true, p_map_dir, ll_map_dir);
-                try compileMetalAir(allocator, io, metal_bin, map_id_mode, true, p_map_mut, ll_map_mut);
+                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_id_mode, true, p_map_gen, ll_map_gen);
+                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_id_mode, true, p_map_dir, ll_map_dir);
+                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_id_mode, true, p_map_mut, ll_map_mut);
                 {
                     const ir_g = try cwd.readFileAlloc(io, ll_map_gen, allocator, .limited(4 * 1024 * 1024));
                     defer allocator.free(ir_g);
@@ -623,9 +637,9 @@ pub fn main(init: std.process.Init) !void {
                 defer allocator.free(ll_rope_dir);
                 const ll_rope_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_mut_air.ll" });
                 defer allocator.free(ll_rope_mut);
-                try compileMetalAir(allocator, io, metal_bin, rope_empty_mode, true, p_rope_gen, ll_rope_gen);
-                try compileMetalAir(allocator, io, metal_bin, rope_empty_mode, true, p_rope_dir, ll_rope_dir);
-                try compileMetalAir(allocator, io, metal_bin, rope_empty_mode, true, p_rope_mut, ll_rope_mut);
+                try compileMetalAir(allocator, io, metal_bin, "metal3.2", rope_empty_mode, true, p_rope_gen, ll_rope_gen);
+                try compileMetalAir(allocator, io, metal_bin, "metal3.2", rope_empty_mode, true, p_rope_dir, ll_rope_dir);
+                try compileMetalAir(allocator, io, metal_bin, "metal3.2", rope_empty_mode, true, p_rope_mut, ll_rope_mut);
                 {
                     const ir_g = try cwd.readFileAlloc(io, ll_rope_gen, allocator, .limited(4 * 1024 * 1024));
                     defer allocator.free(ir_g);
@@ -644,6 +658,87 @@ pub fn main(init: std.process.Init) !void {
 
                 // Compiled Metal AIR proof for `.mlx_safe` (FMA + strict IEEE fdiv) vs `.precise` (separate fmul+fadd).
                 try checkMetalFpContractPolicy(allocator, io, cwd, work_dir, metal_bin);
+
+                // Proof 3: Metal 4.0 NAX MatmulCore zero-overhead proof (nax_gemm_i8_b256f_bf16).
+                // Compares generated `qs_fus__nax_gemm_i8_b256f_bf16` (full `InstBinding`/`Binding`
+                // template dispatch + empty `.act`/`.act_prepass` slots) against a minimal hand-written
+                // `QsDirectNaxBinding` calling `NaxMatmulCore::run` directly, plus a `+1.0f` mutant.
+                {
+                    const nax_src = try cwd.readFileAlloc(io, nax_matmul_path, allocator, .limited(4 * 1024 * 1024));
+                    defer allocator.free(nax_src);
+                    const k_marker = "QS_KERNEL qs_fus__nax_gemm_i8_b256f_bf16(";
+                    const k_pos = std.mem.indexOf(u8, nax_src, k_marker) orelse return error.MissingGeneratedKernelMarker;
+                    const direct_nax_tail =
+                        \\struct QsDirectNaxBinding {
+                        \\    typedef ::qs_gen__nax_gemm_i8_b256f_bf16__metal::Binding::Tile Tile;
+                        \\    typedef ::qs_hooks::Int8DenseActLoader act_t;
+                        \\    typedef ::qs_hooks::Int8TileWeightLoader weight_t;
+                        \\    typedef ::qs_hooks::B256fScaleFold k_fold_t;
+                        \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
+                        \\};
+                        \\QS_KERNEL qs_direct__nax_gemm_i8_b256f_bf16(
+                        \\    QS_BUF_IN(qs_i8, qs__op_x_q, 0),
+                        \\    QS_BUF_IN(qs_i8, qs__op_w_q, 1),
+                        \\    QS_BUF_IN(float, qs__op_x_s, 2),
+                        \\    QS_BUF_IN(float, qs__op_w_s, 3),
+                        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 4),
+                        \\    QS_PARAM(::qs_gen__nax_gemm_i8_b256f_bf16__metal::Params, p, 5)
+                        \\    QS_METAL_MIN_ATTRS
+                        \\) {
+                        \\    ::qs_gen__nax_gemm_i8_b256f_bf16__metal::Bindings b;
+                        \\    b.qs__op_x_q = qs__op_x_q;
+                        \\    b.qs__op_w_q = qs__op_w_q;
+                        \\    b.qs__op_x_s = qs__op_x_s;
+                        \\    b.qs__op_w_s = qs__op_w_s;
+                        \\    b.qs__op_y_out = qs__op_y_out;
+                        \\    threadgroup qs_u8 qs__tg_smem[qs_cores::NaxMatmulCore::smem_bytes<QsDirectNaxBinding>()] __attribute__((aligned(16)));
+                        \\    ::qs_cores::NaxMatmulCore::run<QsDirectNaxBinding>(b, p, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+                        \\}
+                        \\
+                    ;
+                    const nax_dir_src = try std.mem.concat(allocator, u8, &.{ nax_src[0..k_pos], direct_nax_tail });
+                    defer allocator.free(nax_dir_src);
+
+                    const fold_needle = "return metal::fma(c_val, sxb[r] * swb[n], acc);";
+                    const fold_mut = "return metal::fma(c_val, sxb[r] * swb[n], acc) + 1.0f;";
+                    if (std.mem.indexOf(u8, nax_src, fold_needle) == null) return error.NaxMutantTargetNotFound;
+                    const nax_mut_src = try std.mem.replaceOwned(u8, allocator, nax_src, fold_needle, fold_mut);
+                    defer allocator.free(nax_mut_src);
+
+                    const p_nax_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_nax_gen.metal" });
+                    defer allocator.free(p_nax_gen);
+                    const p_nax_dir = try std.fs.path.join(allocator, &.{ work_dir, "zo_nax_dir.metal" });
+                    defer allocator.free(p_nax_dir);
+                    const p_nax_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_nax_mut.metal" });
+                    defer allocator.free(p_nax_mut);
+                    try cwd.writeFile(io, .{ .sub_path = p_nax_gen, .data = nax_src });
+                    try cwd.writeFile(io, .{ .sub_path = p_nax_dir, .data = nax_dir_src });
+                    try cwd.writeFile(io, .{ .sub_path = p_nax_mut, .data = nax_mut_src });
+
+                    const ll_nax_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_nax_gen_air.ll" });
+                    defer allocator.free(ll_nax_gen);
+                    const ll_nax_dir = try std.fs.path.join(allocator, &.{ work_dir, "zo_nax_dir_air.ll" });
+                    defer allocator.free(ll_nax_dir);
+                    const ll_nax_mut = try std.fs.path.join(allocator, &.{ work_dir, "zo_nax_mut_air.ll" });
+                    defer allocator.free(ll_nax_mut);
+                    try compileMetalAir(allocator, io, metal_bin, "metal4.0", nax_matmul_mode, true, p_nax_gen, ll_nax_gen);
+                    try compileMetalAir(allocator, io, metal_bin, "metal4.0", nax_matmul_mode, true, p_nax_dir, ll_nax_dir);
+                    try compileMetalAir(allocator, io, metal_bin, "metal4.0", nax_matmul_mode, true, p_nax_mut, ll_nax_mut);
+
+                    const ir_g = try cwd.readFileAlloc(io, ll_nax_gen, allocator, .limited(8 * 1024 * 1024));
+                    defer allocator.free(ir_g);
+                    const ir_d = try cwd.readFileAlloc(io, ll_nax_dir, allocator, .limited(8 * 1024 * 1024));
+                    defer allocator.free(ir_d);
+                    const ir_m = try cwd.readFileAlloc(io, ll_nax_mut, allocator, .limited(8 * 1024 * 1024));
+                    defer allocator.free(ir_m);
+                    const ng = try extractNormalizedFnAndAttrsIr(allocator, ir_g, "qs_fus__nax_gemm_i8_b256f_bf16");
+                    defer allocator.free(ng);
+                    const nd = try extractNormalizedFnAndAttrsIr(allocator, ir_d, "qs_direct__nax_gemm_i8_b256f_bf16");
+                    defer allocator.free(nd);
+                    const nm = try extractNormalizedFnAndAttrsIr(allocator, ir_m, "qs_fus__nax_gemm_i8_b256f_bf16");
+                    defer allocator.free(nm);
+                    try checkPairAndMutant("metal4-air-nax-matmul-b256f", ng, nd, nm);
+                }
             },
             .absent => |info| {
                 defer allocator.free(info.stderr);

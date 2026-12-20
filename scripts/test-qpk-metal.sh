@@ -1,30 +1,100 @@
 #!/usr/bin/env bash
-# PG-0Q (#531): Metal plugins and the `backend:metal` shorthand are refused until the
-# versioned backend vtable lands (PG-V3 / PG-Q). Verify clean refusal and zero side effects.
+# SPDX-License-Identifier: Apache-2.0
+# Headless macOS CI guard for `qpk add backend:metal`:
+# 1. Verifies `backend:metal` derives its default revision from the host checkout (no static pin).
+# 2. Installs and builds `libquickmetal.dylib` offline from the declared `files:` layout via `qpk`.
+# 3. Loads the built plugin into the HEAD host via `metal-plugin-abi-guard` (zero GPU calls).
+# 4. Proves ABI-mismatch refusal by compiling a synthetic legacy ABI-1 Metal plugin.
 set -euo pipefail
+
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/ci/test-lib.sh
 source "$root/scripts/ci/test-lib.sh"
+
 qpk="$root/zig-out/bin/qpk"
+test -x "$qpk"
+
+host_head=$(git -C "$root" rev-parse HEAD)
+os_name=$(uname -s)
+if [ "$os_name" = "Darwin" ]; then
+  dylib_ext=".dylib"
+else
+  dylib_ext=".so"
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-export QUICKPACK_HOME="$tmp/home" GIT_TERMINAL_PROMPT=0
 
-if grep -Fq 'quickmetal' "$root/quickpack.yaml" || grep -Fq 'backend:metal' "$root/quickpack.yaml"; then
-  echo "root quickpack.yaml still declares quickmetal / backend:metal" >&2
-  exit 1
-fi
+(cd "$root" && zig build metal-plugin-abi-guard -Doptimize=ReleaseFast -Dprecompile-metal=false --prefix "$tmp/guard-out")
+guard="$tmp/guard-out/bin/metal-plugin-abi-guard"
+test -x "$guard"
 
+export QUICKPACK_HOME="$tmp/home"
+export GIT_TERMINAL_PROMPT=0
+export GIT_CONFIG_COUNT=1
+export GIT_ALLOW_PROTOCOL=file
+export GIT_CONFIG_KEY_0="url.file://$root.insteadOf"
+export GIT_CONFIG_VALUE_0="https://github.com/quicksilver-ai/quicksilver.git"
+
+# 1. Consumer project uses `backend:metal` with no explicit @rev; verify it resolves to host HEAD.
 mkdir "$tmp/consumer"
 cd "$tmp/consumer"
 "$qpk" init consumer
-cp quickpack.yaml quickpack.yaml.before
-if "$qpk" add backend:metal >log 2>&1; then
-  echo "expected backend:metal to be refused until PG-V3 (#531)" >&2
+"$qpk" add backend:metal --endpoint metal
+grep -Fq "rev: $host_head" quickpack.yaml
+grep -Fq "commit: $host_head" quickpack.lock
+
+"$qpk" resolve quickmetal --endpoint metal > plan 2>&1
+grep -Fq "libquickmetal.dylib" plan
+
+active_lib=".quickpack/backends/libquickmetal.dylib"
+if [ "$os_name" = "Darwin" ]; then
+  if bash "$root/scripts/ci/fetch-pinned.sh" --verify metal-toolchain >/dev/null 2>&1; then
+    # 2. Approve and build `libquickmetal.dylib` with AOT precompilation from the filtered `dep.files` subset.
+    "$qpk" approve quickmetal --endpoint metal
+    "$qpk" install --endpoint metal --allow-builds
+    "$qpk" verify
+
+    built_lib=".quickpack/backends/quickmetal/zig-out/lib/libquickmetal.dylib"
+    test -f "$built_lib"
+    test -f "$active_lib"
+    cmp "$built_lib" "$active_lib"
+
+    # 3. Load the qpk-built plugin into the HEAD host with zero GPU calls.
+    "$guard" "$PWD/$active_lib"
+  elif [ "${GITHUB_JOB:-}" = "build-and-test-macos" ]; then
+    echo "FAIL T10: pinned Metal toolchain missing in build-and-test-macos" >&2
+    exit 1
+  else
+    echo "SKIP T10 plugin build: pinned Metal toolchain absent"
+  fi
+fi
+
+# 4. Negative checks: an ABI-1 Metal plugin must be refused with PluginAbiMismatch,
+#    and `--expect-abi-mismatch` must reject other load errors (e.g. missing file).
+cat > "$tmp/fake_abi1_metal.c" <<'EOF'
+#include "quicksilver_backend.h"
+static QsBackendVTable g_vt = {
+    .struct_size = sizeof(QsBackendVTable),
+    .kind = QS_BACKEND_METAL,
+    .name = "fake_abi1_metal",
+    .version = "0.0.1",
+};
+int qs_backend_plugin_init(const QsBackendVTable **out_vtable, uint32_t *out_abi_version) {
+    *out_vtable = &g_vt;
+    *out_abi_version = 1;
+    return 0;
+}
+EOF
+cc -shared -fPIC -std=c11 -Wall -Wextra -Werror -I"$root/include" \
+  "$tmp/fake_abi1_metal.c" -o "$tmp/libfake_abi1_metal$dylib_ext"
+"$guard" --expect-abi-mismatch "$tmp/libfake_abi1_metal$dylib_ext"
+if "$guard" --expect-abi-mismatch "$tmp/does-not-exist$dylib_ext" >/dev/null 2>&1; then
+  echo "metal-plugin-abi-guard --expect-abi-mismatch accepted a non-PluginAbiMismatch error" >&2
   exit 1
 fi
-grep -Fq "UnsupportedBackendMetal" log
-cmp quickpack.yaml quickpack.yaml.before
-test ! -e quickpack.lock
-test ! -e .quickpack/backends/quickmetal
-echo "PASS PG-0Q backend:metal refused cleanly"
+
+# 5. Remove cleans the installed plugin copy.
+"$qpk" remove quickmetal
+test ! -e "$active_lib"
+
+echo "PASS test-qpk-metal (host_rev=$host_head, os=$os_name)"

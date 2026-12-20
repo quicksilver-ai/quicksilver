@@ -12,6 +12,10 @@
 # Modes: --zig-cuda | --metal | default (Linux CI Clang + NVRTC + AMDGPU COv6 + LLVM IR).
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/ci/test-lib.sh
+source "${ROOT_DIR}/scripts/ci/test-lib.sh"
+
 MODE="clang"
 FUSION_DIR=""
 while [ "$#" -gt 0 ]; do
@@ -46,9 +50,6 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-# shellcheck source=scripts/ci/test-lib.sh
-source "${ROOT_DIR}/scripts/ci/test-lib.sh"
 INC_DIR="${ROOT_DIR}/packages/groups/common/include"
 FUSION_HDR_INC_DIR="${ROOT_DIR}/packages/groups/fusion/kernels"
 ZIG_BIN="${ZIG_BIN:-zig}"
@@ -276,7 +277,24 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
                 UNIT_MSTDS+=("$metal_std_col")
                 ;;
             header)
-                full_hdr="${FUSION_HDR_INC_DIR}/${rel_path}"
+                case "$rel_path" in
+                    *..*|/*)
+                        echo "ERROR: unsafe manifest.tsv header path '${rel_path}' at row ${line_no}" >&2
+                        exit 1
+                        ;;
+                    */*)
+                        pkg_name="${rel_path%%/*}"
+                        hdr_base="${rel_path#*/}"
+                        if [ -z "$pkg_name" ] || [ -z "$hdr_base" ] || [[ "$hdr_base" == */* ]]; then
+                            echo "ERROR: malformed multi-package header path '${rel_path}' at row ${line_no}" >&2
+                            exit 1
+                        fi
+                        full_hdr="${ROOT_DIR}/packages/groups/${pkg_name}/kernels/${hdr_base}"
+                        ;;
+                    *)
+                        full_hdr="${FUSION_HDR_INC_DIR}/${rel_path}"
+                        ;;
+                esac
                 if [ ! -f "$full_hdr" ]; then
                     echo "ERROR: manifest.tsv lists missing header file: ${full_hdr}" >&2
                     exit 1
@@ -318,7 +336,7 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
         fi
     done < <(find "$FUSION_DIR" -maxdepth 1 -type f -name '*.metal' | sort)
 
-    # Fail closed if any .qkh.hpp header on disk is missing from manifest.tsv.
+    # Fail closed if any .qkh.hpp header on disk under packages/groups/ is missing from manifest.tsv.
     while IFS= read -r disk_hdr; do
         [ -z "$disk_hdr" ] && continue
         found=0
@@ -332,7 +350,7 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
             echo "ERROR: .qkh.hpp header missing from manifest.tsv: ${disk_hdr}" >&2
             exit 1
         fi
-    done < <(find "$FUSION_HDR_INC_DIR" -type f -name '*.qkh.hpp' | sort)
+    done < <(find "${ROOT_DIR}/packages/groups" -type f -name '*.qkh.hpp' | sort)
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qs_kg_aot.XXXXXX")"
@@ -547,9 +565,10 @@ EOF
         MSL_FILE="${TMP_DIR}/${QTAG}.metal"
         AIR_FILE="${TMP_DIR}/${QTAG}.air"
         LIB_FILE="${TMP_DIR}/${QTAG}.metallib"
+        QDIR="$(dirname "$QSRC")"
         make_qkh_wrapper "$QSRC" "$MSL_FILE"
         "$METAL_BIN" -std="$MSTD" -O2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 \
-            -I"$INC_DIR" -I"$FUSION_HDR_INC_DIR" -c "$MSL_FILE" -o "$AIR_FILE"
+            -I"$INC_DIR" -I"$FUSION_HDR_INC_DIR" -I"$QDIR" -c "$MSL_FILE" -o "$AIR_FILE"
         "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
         test -s "$LIB_FILE"
         METAL_QKH_COUNT=$((METAL_QKH_COUNT + 1))

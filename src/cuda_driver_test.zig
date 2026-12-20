@@ -1,23 +1,30 @@
 //! Opt-in hardware test. Requires the CUDA driver and NVRTC on the loader path.
+//! Under Residency rev 2.7 D3, built-in CUDA has no completion hook (#295): device init,
+//! buffer allocation, host/device copies, and NVRTC compilation keep working, while
+//! `commitAsync` / `commitAndWait` return `UnsupportedOperation` with 0 open holds,
+//! 0 in-flight handlers, and 0 leaked command-buffer state slots.
 const std = @import("std");
 const qs = @import("quicksilver");
 const Device = qs.Device;
 const Buffer = qs.Buffer;
 const Command = qs.CommandBuffer;
+const HoldContext = qs.HoldContext;
 const cuda = qs.backend.cuda;
 const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
 const expectError = std.testing.expectError;
 
-test "CUDA driver: deferred launches, argument snapshots and managed readback" {
+test "CUDA driver: allocations, copies, and NVRTC compile work; commits refuse cleanly with UnsupportedOperation (D3)" {
     errdefer std.debug.print("CUDA: {s}\n", .{cuda.vtable.lastError()});
     var dev = try Device.initBackend(.cuda);
     defer dev.deinit();
     std.debug.print("CUDA device: {s}\n", .{dev.info.name()});
     var stream = try dev.createStream();
     defer stream.deinit();
-    var pool = try qs.SlabPool.init(std.testing.allocator, dev, stream);
+    const hc = try HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit);
+    defer hc.destroy();
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
-    const epoch = pool.nextEpoch();
     try expectError(error.UnsupportedOperation, dev.compileKernel(.msl, "", "bad", .fast));
     try expectError(error.PipelineCompileFailed, dev.compileKernel(.cuda_c, "broken CUDA", "bad", .fast));
     const source =
@@ -40,86 +47,50 @@ test "CUDA driver: deferred launches, argument snapshots and managed readback" {
     @memset(host, -1);
     try expectError(error.InvalidShape, local.copyFromHost(stream, 5, std.mem.asBytes(&input)));
     try local.copyFromHost(stream, 4, std.mem.asBytes(&input));
-    var cmd = try Command.begin(stream, false);
-    defer cmd.release();
-    const tt = qs.op_contract.mintTestTicket();
-    var enc = try cmd.beginCompute();
-    try enc.bindPipeline(tt, pipeline);
-    try enc.setBuffer(local.raw, 4, 0);
-    try enc.setBuffer(shared.raw, 0, 1);
-    var scale: f32 = 2;
-    try enc.setValue(f32, &scale, 2);
-    try enc.setValue(u32, &n, 3);
-    try enc.launchThreads(tt, .{ n, 1, 1 }, .{ 128, 1, 1 });
-    scale = -3;
-    try enc.setBuffer(shared.raw, 0, 0);
-    try enc.setBuffer(local.raw, 4, 1);
-    try enc.setValue(f32, &scale, 2);
-    try enc.launchThreadgroups(tt, .{ 3, 1, 1 }, .{ 128, 1, 1 });
-    enc.end();
-    try expect(host[0] == -1);
-    try cmd.signalSharedEvent(pool.event, epoch);
-    try expect(pool.completedEpoch() == 0);
-    try cmd.commitAsync();
-    try expect(pool.completedEpoch() == epoch);
-    pool.event.signalCpu(0);
-    try expect(pool.completedEpoch() == epoch);
-    try expect(host[0] == 1);
-    _ = try cmd.wait();
-    var output: [n]f32 = undefined;
-    try local.copyToHost(stream, std.mem.asBytes(&output), 4);
-    for (input, host, output) |x, h, y| {
-        try expect(h == 2 * x + 1);
-        try expect(y == -3 * h + 1);
-    }
-    var other = try dev.createStream();
-    defer other.deinit();
-    var cross = try Command.begin(other, false);
-    defer cross.release();
-    try expectError(error.UnsupportedOperation, cross.waitSharedEvent(pool.event, epoch));
-    try expectError(error.UnsupportedOperation, cross.signalSharedEvent(pool.event, epoch + 1));
-    var bad = try Command.begin(stream, false);
-    defer bad.release();
-    try bad.waitSharedEvent(pool.event, epoch);
-    var incomplete = try bad.beginCompute();
-    try incomplete.bindPipeline(tt, pipeline);
-    try incomplete.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
-    incomplete.end();
-    try bad.signalSharedEvent(pool.event, epoch + 1);
-    try expectError(error.InvalidShape, bad.commitAndWait());
-    try expect(pool.completedEpoch() == epoch);
-}
+    var roundtrip: [n]f32 = undefined;
+    try local.copyToHost(stream, std.mem.asBytes(&roundtrip), 4);
+    for (input, roundtrip) |x, y| try expect(x == y);
 
-test "CUDA driver: synchronous dispatch retains encoded resources" {
-    var dev = try Device.initBackend(.cuda);
-    defer dev.deinit();
-    var stream = try dev.createStream();
-    defer stream.deinit();
-    var result = try Buffer.allocDomain(dev, 4, .unified_shared);
-    defer result.deinit();
-    var cmd = try Command.begin(stream, false);
-    defer cmd.release();
+    // D3: built-in CUDA refuses commitAsync and commitAndWait with UnsupportedOperation,
+    // leaving 0 open holds, 0 GPU holds, 0 in-flight handlers, and 0 leaked CmdState slots.
+    const slots_before = qs.encoder.cmdStatesLiveCountForTest();
+    const tt = qs.op_contract.mintTestTicket();
     {
-        var pipeline = try dev.compileKernel(.cuda_c,
-            \\extern "C" __global__ void copy_one(unsigned *out, const unsigned *in) {
-            \\    out[0] = in[0];
-            \\}
-        , "copy_one", .fast);
-        defer pipeline.deinit();
-        var input = try Buffer.allocDomain(dev, 4, .device_local);
-        defer input.deinit();
-        const value: u32 = 123456;
-        try input.copyFromHost(stream, 0, std.mem.asBytes(&value));
-        const tt = qs.op_contract.mintTestTicket();
+        var cmd = try Command.beginWithHoldContext(stream, false, hc);
+        defer cmd.release();
         var enc = try cmd.beginCompute();
         try enc.bindPipeline(tt, pipeline);
-        try enc.setBuffer(result.raw, 0, 0);
-        try enc.setBuffer(input.raw, 0, 1);
+        try enc.setBufferHeld(local.raw, local.ownerHold().?, 4, 0);
+        try enc.setBufferHeld(shared.raw, shared.ownerHold().?, 0, 1);
+        var scale: f32 = 2;
+        try enc.setValue(f32, &scale, 2);
+        try enc.setValue(u32, &n, 3);
+        try enc.launchThreads(tt, .{ n, 1, 1 }, .{ 128, 1, 1 });
+        enc.end();
+        try expectError(error.UnsupportedOperation, cmd.commitAsync());
+        try expect(std.mem.indexOf(u8, cuda.vtable.lastError(), "no completion hook (#295)") != null);
+        try expectEqual(@as(u32, 0), local.ownerHold().?.openCount());
+        try expectEqual(@as(u32, 0), local.ownerHold().?.gpuCount());
+        try expectEqual(@as(u32, 0), shared.ownerHold().?.openCount());
+        try expectEqual(@as(u32, 0), shared.ownerHold().?.gpuCount());
+        try expectEqual(@as(u32, 0), hc.inflightHandlers());
+    }
+    try expectEqual(slots_before, qs.encoder.cmdStatesLiveCountForTest());
+
+    {
+        var cmd = try Command.beginWithHoldContext(stream, false, hc);
+        defer cmd.release();
+        var enc = try cmd.beginCompute();
+        try enc.bindPipeline(tt, pipeline);
+        try enc.setBufferHeld(shared.raw, shared.ownerHold().?, 0, 0);
         try enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         enc.end();
+        try expectError(error.UnsupportedOperation, cmd.commitAndWait());
+        try expectEqual(@as(u32, 0), shared.ownerHold().?.openCount());
+        try expectEqual(@as(u32, 0), shared.ownerHold().?.gpuCount());
+        try expectEqual(@as(u32, 0), hc.inflightHandlers());
     }
-    _ = try cmd.commitAndWait();
-    try expect(result.sliceAs(u32, 1).?[0] == 123456);
+    try expectEqual(slots_before, qs.encoder.cmdStatesLiveCountForTest());
 }
 
 test "CUDA driver: CommandBuffer lifecycle K01-K05 parity" {
@@ -134,13 +105,12 @@ test "CUDA driver: CommandBuffer lifecycle K01-K05 parity" {
         defer cb.release();
         try expectError(error.CommandBufferExecutionFailed, cb.wait());
     }
-    // K02: second commit
+    // K02: second commit after hook-refused commitAsync
     {
         var cb = try Command.begin(stream, false);
         defer cb.release();
-        try cb.commitAsync();
+        try expectError(error.UnsupportedOperation, cb.commitAsync());
         try expectError(error.CommandBufferCommitFailed, cb.commitAsync());
-        _ = try cb.wait();
     }
     // K03: second encoder while one is open
     {

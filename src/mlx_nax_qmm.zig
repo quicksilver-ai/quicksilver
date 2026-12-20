@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const op_contract = @import("op_contract");
+const kg_nax = @import("quickgroup_nax");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -25,8 +26,8 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 
-pub const SOURCE: []const u8 = @embedFile("metal/qs_mlx_nax_qmm.metal");
-const NAX_OPS_SOURCE: []const u8 = @embedFile("metal/qs_nax_ops.metal");
+pub const SOURCE: []const u8 = kg_nax.QMM_MSL;
+const NAX_OPS_SOURCE: []const u8 = kg_nax.NAX_OPS_MSL;
 
 pub const DeviceClass = enum {
     ultra,
@@ -483,7 +484,7 @@ fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pip
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -492,7 +493,7 @@ fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Err
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_SOURCE,
-        .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }

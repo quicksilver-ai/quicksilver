@@ -168,6 +168,9 @@ const CountingMock = struct {
     fn cmdWait(_: *anyopaque) Error!hal.Timing {
         return .{};
     }
+    fn cmdAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
+        return Error.UnsupportedOperation;
+    }
     fn cmdCommitAndWait(_: *anyopaque) Error!hal.Timing {
         return .{};
     }
@@ -215,7 +218,7 @@ const CountingMock = struct {
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
-            .cmdAddCompletedHandler = null,
+            .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -236,10 +239,9 @@ fn makeStridedTensor(buf_addr: usize, offset: usize, dims: []const i32, strides:
 }
 
 test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden aliases with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
@@ -339,10 +341,9 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
 }
 
 test "op_contract E01 (A8 & single-clause table): every violated clause fails with typed error and zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
@@ -558,7 +559,7 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
     for ([_]hal.BackendKind{ .cuda, .hip, .rdna4_hsa }) |bk| {
         CountingMock.resetCounts();
         const bvt = CountingMock.makeVTable(bk);
-        const bdev: qs.Device = .{ .vt = &bvt, .raw = @ptrFromInt(0x1000), .info = .{} };
+        const bdev: qs.Device = .{ .vt = &bvt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
         try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.rmsNormResidual(bdev, &cache, &enc, x, residual, weight, x_out, normed, 1e-5));
         try testing.expectEqual(@as(usize, 0), CountingMock.compile_calls);
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -574,12 +575,11 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
     const normed = makeBufTensor(0x50000, 0, &.{ 2, 8 }, .bfloat16);
 
     for (std.enums.values(qs.ext.llm.RmsNormResidualRoute)) |route| {
-        _ = try qs.device.latchEagerV2FromEnv();
-        const bk: hal.BackendKind = switch (route) {
+            const bk: hal.BackendKind = switch (route) {
             .metal => .metal,
         };
         const vt = CountingMock.makeVTable(bk);
-        const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+        const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
         var cache = qs.PipelineCache.init(testing.allocator);
         defer cache.deinit();
@@ -608,10 +608,9 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
 }
 
 test "op_contract DispatchTicket: bindPipeline enforces route kernel IDs with zero vtable calls on refusal" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     var cb = try qs.CommandBuffer.begin(stream, true);
@@ -835,18 +834,17 @@ test "op_contract: Tensor.isRowContiguous agrees with op_contract.layoutOf acros
 }
 
 test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and bad backends with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
 
     const cuda_vt = CountingMock.makeVTable(.cuda);
-    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const hip_vt = CountingMock.makeVTable(.hip);
-    const hip_dev: qs.Device = .{ .vt = &hip_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const hip_dev: qs.Device = .{ .vt = &hip_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
 
     var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
@@ -1177,16 +1175,15 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 }
 
 test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-family pipelines with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
 
     const cuda_vt = CountingMock.makeVTable(.cuda);
-    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
 
     var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
@@ -1293,10 +1290,9 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
 }
 
 test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads via mintReplayTicket" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     const pso_compiled = try dev.compileKernel(.msl, "", "replay_k0", .precise);
@@ -1331,13 +1327,13 @@ test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads vi
 }
 
 test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and refuses unlisted pipelines with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
     const dev: qs.Device = .{
         .vt = &vt,
         .raw = @ptrFromInt(0x1000),
         .info = .{ .backend = .metal, .matrix_accel = .apple_nax },
+        .env = try qs.config.snapshot(),
     };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
@@ -1400,5 +1396,350 @@ test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and re
     try testing.expectEqual(@as(usize, 3), dispatched.len);
     for (dims_cases, 0..) |cs, idx| {
         try testing.expectEqualStrings(cs.name, dispatched[idx]);
+    }
+}
+
+fn expectAllInKernelList(dispatched: []const []const u8, allowed: []const [:0]const u8) !void {
+    try testing.expect(dispatched.len > 0);
+    for (dispatched) |name| {
+        var found = false;
+        for (allowed) |k| {
+            if (std.mem.eql(u8, name, k)) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
+}
+
+test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layout, alias, and forward checks" {
+    CountingMock.resetAll();
+    const vt = CountingMock.makeVTable(.metal);
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    const n_splits: u32 = 4;
+    const q = makeBufTensor(0x10000, 0, &.{ 1, 4, 2, 64 }, .bfloat16);
+    const k = makeBufTensor(0x20000, 0, &.{ 1, 2, 64, 64 }, .bfloat16);
+    const v = makeBufTensor(0x30000, 0, &.{ 1, 2, 64, 64 }, .bfloat16);
+    const pm = makeBufTensor(0x40000, 0, &.{ 4, 2, 4 }, .float32);
+    const pl = makeBufTensor(0x50000, 0, &.{ 4, 2, 4 }, .float32);
+    const po = makeBufTensor(0x60000, 0, &.{ 4, 2, 4, 64 }, .float32);
+    const out = makeBufTensor(0x70000, 0, &.{ 1, 4, 2, 64 }, .bfloat16);
+
+    // Ten single-clause k/v/out shape mismatches -> InvalidShape, 0 dispatches.
+    const shape_cases = .{
+        .{ makeBufTensor(0x20000, 0, &.{ 2, 2, 64, 64 }, .bfloat16), v, out },
+        .{ makeBufTensor(0x20000, 0, &.{ 1, 2, 64, 32 }, .bfloat16), v, out },
+        .{ k, makeBufTensor(0x30000, 0, &.{ 2, 2, 64, 64 }, .bfloat16), out },
+        .{ k, makeBufTensor(0x30000, 0, &.{ 1, 4, 64, 64 }, .bfloat16), out },
+        .{ k, makeBufTensor(0x30000, 0, &.{ 1, 2, 32, 64 }, .bfloat16), out },
+        .{ k, makeBufTensor(0x30000, 0, &.{ 1, 2, 64, 32 }, .bfloat16), out },
+        .{ k, v, makeBufTensor(0x70000, 0, &.{ 2, 4, 2, 64 }, .bfloat16) },
+        .{ k, v, makeBufTensor(0x70000, 0, &.{ 1, 2, 2, 64 }, .bfloat16) },
+        .{ k, v, makeBufTensor(0x70000, 0, &.{ 1, 4, 4, 64 }, .bfloat16) },
+        .{ k, v, makeBufTensor(0x70000, 0, &.{ 1, 4, 2, 32 }, .bfloat16) },
+    };
+    inline for (shape_cases) |sc| {
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, sc[0], sc[1], pm, pl, po, sc[2], 0.125, false, 0, n_splits));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // Wrong dtype on each of the 7 arguments -> InvalidDType, 0 dispatches.
+    const dtype_cases = .{
+        .{ makeBufTensor(0x10000, 0, &.{ 1, 4, 2, 64 }, .float32), k, v, pm, pl, po, out },
+        .{ q, makeBufTensor(0x20000, 0, &.{ 1, 2, 64, 64 }, .float32), v, pm, pl, po, out },
+        .{ q, k, makeBufTensor(0x30000, 0, &.{ 1, 2, 64, 64 }, .float32), pm, pl, po, out },
+        .{ q, k, v, makeBufTensor(0x40000, 0, &.{ 4, 2, 4 }, .bfloat16), pl, po, out },
+        .{ q, k, v, pm, makeBufTensor(0x50000, 0, &.{ 4, 2, 4 }, .bfloat16), po, out },
+        .{ q, k, v, pm, pl, makeBufTensor(0x60000, 0, &.{ 4, 2, 4, 64 }, .bfloat16), out },
+        .{ q, k, v, pm, pl, po, makeBufTensor(0x70000, 0, &.{ 1, 4, 2, 64 }, .float32) },
+    };
+    inline for (dtype_cases) |dc| {
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidDType, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, dc[0], dc[1], dc[2], dc[3], dc[4], dc[5], dc[6], 0.125, false, 0, n_splits));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // Strided refusals on row_contiguous args (q, partial_m, partial_l, partial_o, out) and non-inner-unit k/v -> InvalidShape, 0 dispatches.
+    const q_strided = makeStridedTensor(0x10000, 0, &.{ 1, 4, 2, 64 }, &.{ 1024, 256, 128, 1 }, .bfloat16);
+    const k_non_unit = makeStridedTensor(0x20000, 0, &.{ 1, 2, 64, 64 }, &.{ 16384, 8192, 128, 2 }, .bfloat16);
+    const v_neg = makeStridedTensor(0x30000, 4096, &.{ 1, 2, 64, 64 }, &.{ 8192, 4096, -64, 1 }, .bfloat16);
+    const pm_strided = makeStridedTensor(0x40000, 0, &.{ 4, 2, 4 }, &.{ 16, 8, 2 }, .float32);
+    const pl_strided = makeStridedTensor(0x50000, 0, &.{ 4, 2, 4 }, &.{ 16, 8, 2 }, .float32);
+    const po_strided = makeStridedTensor(0x60000, 0, &.{ 4, 2, 4, 64 }, &.{ 1024, 512, 128, 1 }, .float32);
+    const out_strided = makeStridedTensor(0x70000, 0, &.{ 1, 4, 2, 64 }, &.{ 1024, 256, 128, 1 }, .bfloat16);
+    const layout_cases = .{
+        .{ q_strided, k, v, pm, pl, po, out },
+        .{ q, k_non_unit, v, pm, pl, po, out },
+        .{ q, k, v_neg, pm, pl, po, out },
+        .{ q, k, v, pm_strided, pl, po, out },
+        .{ q, k, v, pm, pl_strided, po, out },
+        .{ q, k, v, pm, pl, po_strided, out },
+        .{ q, k, v, pm, pl, po, out_strided },
+    };
+    inline for (layout_cases) |lc| {
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, lc[0], lc[1], lc[2], lc[3], lc[4], lc[5], lc[6], 0.125, false, 0, n_splits));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // D == 256 stride alignment refusal, D > 256 refusal, HKV does not divide HQ, and forbidden aliases -> InvalidShape, 0 dispatches.
+    {
+        const q256 = makeBufTensor(0x10000, 0, &.{ 1, 2, 1, 256 }, .bfloat16);
+        const k256_unaligned = makeStridedTensor(0x20000, 0, &.{ 1, 1, 4, 256 }, &.{ 1028, 1028, 257, 1 }, .bfloat16);
+        const v256 = makeBufTensor(0x30000, 0, &.{ 1, 1, 4, 256 }, .bfloat16);
+        const pm256 = makeBufTensor(0x40000, 0, &.{ 2, 1, 4 }, .float32);
+        const pl256 = makeBufTensor(0x50000, 0, &.{ 2, 1, 4 }, .float32);
+        const po256 = makeBufTensor(0x60000, 0, &.{ 2, 1, 4, 256 }, .float32);
+        const o256 = makeBufTensor(0x70000, 0, &.{ 1, 2, 1, 256 }, .bfloat16);
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q256, k256_unaligned, v256, pm256, pl256, po256, o256, 0.0625, false, 0, n_splits));
+
+        // D == 257 (> 256)
+        const q257 = makeBufTensor(0x10000, 0, &.{ 1, 2, 1, 257 }, .bfloat16);
+        const k257 = makeBufTensor(0x20000, 0, &.{ 1, 1, 4, 257 }, .bfloat16);
+        const v257 = makeBufTensor(0x30000, 0, &.{ 1, 1, 4, 257 }, .bfloat16);
+        const po257 = makeBufTensor(0x60000, 0, &.{ 2, 1, 4, 257 }, .float32);
+        const o257 = makeBufTensor(0x70000, 0, &.{ 1, 2, 1, 257 }, .bfloat16);
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q257, k257, v257, pm256, pl256, po257, o257, 0.0625, false, 0, n_splits));
+
+        // HKV=3 does not divide HQ=4
+        const k_bad_hkv = makeBufTensor(0x20000, 0, &.{ 1, 3, 64, 64 }, .bfloat16);
+        const v_bad_hkv = makeBufTensor(0x30000, 0, &.{ 1, 3, 64, 64 }, .bfloat16);
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k_bad_hkv, v_bad_hkv, pm, pl, po, out, 0.125, false, 0, n_splits));
+
+        // Forbidden overlaps: out == q, partial_m == partial_l, partial_o overlaps out
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl, po, q, 0.125, false, 0, n_splits));
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pm, po, out, 0.125, false, 0, n_splits));
+        const po_on_out = makeBufTensor(0x70000, 0, &.{ 4, 2, 4, 64 }, .float32);
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl, po_on_out, out, 0.125, false, 0, n_splits));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // at_least extent checks (1 element short refused; exact and larger accepted).
+    {
+        const pm_short = makeBufTensor(0x40000, 0, &.{31}, .float32);
+        const pl_short = makeBufTensor(0x50000, 0, &.{31}, .float32);
+        const po_short = makeBufTensor(0x60000, 0, &.{ 4 * 2 * 4 * 64 - 1 }, .float32);
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm_short, pl, po, out, 0.125, false, 0, n_splits));
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl_short, po, out, 0.125, false, 0, n_splits));
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl, po_short, out, 0.125, false, 0, n_splits));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        const pm_big = makeBufTensor(0x40000, 0, &.{64}, .float32);
+        const pl_big = makeBufTensor(0x50000, 0, &.{64}, .float32);
+        const po_big = makeBufTensor(0x60000, 0, &.{ 4 * 2 * 4 * 64 + 128 }, .float32);
+        const k_inner_unit = makeStridedTensor(0x20000, 0, &.{ 1, 2, 64, 64 }, &.{ 16384, 8192, 64, 1 }, .bfloat16);
+        const v_inner_unit = makeStridedTensor(0x30000, 0, &.{ 1, 2, 64, 64 }, &.{ 16384, 8192, 64, 1 }, .bfloat16);
+        CountingMock.resetCounts();
+        try qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k_inner_unit, v_inner_unit, pm_big, pl_big, po_big, out, 0.125, false, 0, n_splits);
+        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.ops.dense_sdpa_splitk_bf16_contract.kernels.get(.metal));
+    }
+
+    // Guarded forward: n_splits <= 1 routes to denseSdpaBf16.
+    {
+        CountingMock.resetCounts();
+        try qs.ops.denseSdpaSplitKBf16(dev, &cache, &enc, q, k, v, pm, pl, po, out, 0.125, false, 0, 1);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try testing.expectEqualStrings("qs_dense_sdpa_mlx_bf16", CountingMock.dispatchedPipelines()[0]);
+    }
+
+    // Unsupported backends refused with 0 compiles and 0 dispatches.
+    for ([_]hal.BackendKind{ .cuda, .hip, .rdna4_hsa }) |bk| {
+        CountingMock.resetCounts();
+        const bvt = CountingMock.makeVTable(bk);
+        const bdev: qs.Device = .{ .vt = &bvt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+        try testing.expectError(Error.UnsupportedOperation, qs.ops.denseSdpaSplitKBf16(bdev, &cache, &enc, q, k, v, pm, pl, po, out, 0.125, false, 0, n_splits));
+        try testing.expectEqual(@as(usize, 0), CountingMock.compile_calls);
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+}
+
+test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf16, sdpa, and mlx_nax_sdpa route-to-kernel table" {
+    CountingMock.resetAll();
+    const vt = CountingMock.makeVTable(.metal);
+    const dev_non_nax: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const dev_nax: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal, .matrix_accel = .apple_nax }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. denseSdpaBf16
+    {
+        const q = makeBufTensor(0x10000, 0, &.{ 1, 4, 2, 64 }, .bfloat16);
+        const k = makeStridedTensor(0x20000, 0, &.{ 1, 2, 32, 64 }, &.{ 8192, 4096, 64, 1 }, .bfloat16);
+        const v = makeStridedTensor(0x30000, 0, &.{ 1, 2, 32, 64 }, &.{ 8192, 4096, 64, 1 }, .bfloat16);
+        const out = makeBufTensor(0x40000, 0, &.{ 1, 4, 2, 64 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaBf16(dev_non_nax, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 1, 4, 2, 64 }, &.{ 1024, 256, 128, 1 }, .bfloat16), k, v, out, 0.125, false, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaBf16(dev_non_nax, &cache, &enc, q, k, v, q, 0.125, false, 0));
+        try testing.expectError(Error.InvalidDType, qs.ops.denseSdpaBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 1, 4, 2, 64 }, .float32), 0.125, false, 0));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        CountingMock.resetCounts();
+        try qs.ops.denseSdpaBf16(dev_non_nax, &cache, &enc, q, k, v, out, 0.125, false, 0);
+        try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.ops.dense_sdpa_bf16_contract.kernels.get(.metal));
+    }
+
+    // 2. denseSdpaMlx2PassBf16 (at_least, wrong dtype, blocks==0, SQ==0 safe zero-dispatch, valid 2-stage)
+    {
+        const blocks: u32 = 4;
+        const q = makeBufTensor(0x10000, 0, &.{ 1, 4, 2, 64 }, .bfloat16);
+        const k = makeBufTensor(0x20000, 0, &.{ 1, 2, 64, 64 }, .bfloat16);
+        const v = makeBufTensor(0x30000, 0, &.{ 1, 2, 64, 64 }, .bfloat16);
+        const po = makeBufTensor(0x40000, 0, &.{ 4, 2, 4, 64 }, .bfloat16);
+        const pm = makeBufTensor(0x50000, 0, &.{ 4, 2, 4 }, .float32);
+        const pl = makeBufTensor(0x60000, 0, &.{ 4, 2, 4 }, .float32);
+        const out = makeBufTensor(0x70000, 0, &.{ 1, 4, 2, 64 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, pm, pl, out, 0.125, false, 0, 0));
+        try testing.expectError(Error.InvalidDType, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 4, 2, 4, 64 }, .float32), pm, pl, out, 0.125, false, 0, blocks));
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, makeBufTensor(0x40000, 0, &.{ 4 * 2 * 4 * 64 - 1 }, .bfloat16), pm, pl, out, 0.125, false, 0, blocks));
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, makeBufTensor(0x50000, 0, &.{31}, .float32), pl, out, 0.125, false, 0, blocks));
+        try testing.expectError(Error.InvalidShape, qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po, pm, pm, out, 0.125, false, 0, blocks));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // SQ == 0 early return must not divide by zero or dispatch.
+        const q_z = makeBufTensor(0x10000, 0, &.{ 1, 4, 0, 64 }, .bfloat16);
+        const o_z = makeBufTensor(0x70000, 0, &.{ 1, 4, 0, 64 }, .bfloat16);
+        CountingMock.resetCounts();
+        try qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q_z, k, v, po, pm, pl, o_z, 0.125, false, 0, blocks);
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // Valid larger partials (at_least) dispatch both stages.
+        const po_big = makeBufTensor(0x40000, 0, &.{ 4 * 2 * 4 * 64 + 32 }, .bfloat16);
+        CountingMock.resetCounts();
+        try qs.ops.denseSdpaMlx2PassBf16(dev_non_nax, &cache, &enc, q, k, v, po_big, pm, pl, out, 0.125, false, 0, blocks);
+        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.ops.dense_sdpa_mlx_2pass_bf16_contract.kernels.get(.metal));
+    }
+
+    // 3. flashSdpaPrefillBf16: every route binds only kernels in its route kernel list.
+    for (std.enums.values(qs.ops.FlashSdpaPrefillRoute)) |route| {
+        const q = makeBufTensor(0x10000, 0, &.{ 1, 4, 16, 64 }, .bfloat16);
+        const k = makeBufTensor(0x20000, 0, &.{ 1, 2, 32, 64 }, .bfloat16);
+        const v = makeBufTensor(0x30000, 0, &.{ 1, 2, 32, 64 }, .bfloat16);
+        const out = makeBufTensor(0x40000, 0, &.{ 1, 4, 16, 64 }, .bfloat16);
+        const target_dev = switch (route) {
+            .metal_nax => dev_nax,
+            .metal_portable => dev_non_nax,
+        };
+        CountingMock.resetCounts();
+        try qs.ops.flashSdpaPrefillBf16(target_dev, &cache, &enc, q, k, v, out, 0.125, true, 16);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.ops.flash_sdpa_prefill_bf16_contract.kernels.get(route));
+    }
+
+    // flashSdpaPrefillBf16 refusals (strided q, overflow causal_offset on metal_nax, alias).
+    {
+        const q = makeBufTensor(0x10000, 0, &.{ 1, 4, 16, 64 }, .bfloat16);
+        const k = makeBufTensor(0x20000, 0, &.{ 1, 2, 32, 64 }, .bfloat16);
+        const v = makeBufTensor(0x30000, 0, &.{ 1, 2, 32, 64 }, .bfloat16);
+        const out = makeBufTensor(0x40000, 0, &.{ 1, 4, 16, 64 }, .bfloat16);
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.flashSdpaPrefillBf16(dev_nax, &cache, &enc, q, k, v, out, 0.125, true, std.math.maxInt(u32)));
+        try testing.expectError(Error.InvalidShape, qs.ops.flashSdpaPrefillBf16(dev_nax, &cache, &enc, q, k, v, q, 0.125, true, 16));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // 4. sdpa: every route in SdpaRoute binds only kernels in sdpa_contract.kernels.get(route).
+    for (std.enums.values(qs.ops.SdpaRoute)) |route| {
+        const sq: i32 = switch (route) {
+            .metal_decode => 8,
+            .metal_prefill_nax, .metal_prefill_portable => 16,
+        };
+        const target_dev = switch (route) {
+            .metal_decode, .metal_prefill_portable => dev_non_nax,
+            .metal_prefill_nax => dev_nax,
+        };
+        const q = makeBufTensor(0x10000, 0, &.{ 1, 4, sq, 64 }, .bfloat16);
+        const k = makeBufTensor(0x20000, 0, &.{ 1, 2, 32, 64 }, .bfloat16);
+        const v = makeBufTensor(0x30000, 0, &.{ 1, 2, 32, 64 }, .bfloat16);
+        const out = makeBufTensor(0x40000, 0, &.{ 1, 4, sq, 64 }, .bfloat16);
+        CountingMock.resetCounts();
+        try qs.ops.sdpa(target_dev, &cache, &enc, q, k, v, out, 0.125, true, 16);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.ops.sdpa_contract.kernels.get(route));
+    }
+
+    // 5. mlx_nax_sdpa.fullSdpaMlxNax: inner_unit strided q/o accepted, non-unit/alias/non-NAX/unsupported D refused, all D variants match contract.
+    {
+        const q_iu = makeStridedTensor(0x10000, 0, &.{ 1, 8, 16, 64 }, &.{ 16384, 2048, 128, 1 }, .bfloat16);
+        const k_iu = makeStridedTensor(0x20000, 0, &.{ 1, 2, 32, 64 }, &.{ 8192, 4096, 128, 1 }, .bfloat16);
+        const v_iu = makeStridedTensor(0x30000, 0, &.{ 1, 2, 32, 64 }, &.{ 8192, 4096, 128, 1 }, .bfloat16);
+        const o_iu = makeStridedTensor(0x40000, 0, &.{ 1, 8, 16, 64 }, &.{ 16384, 2048, 128, 1 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_non_nax, &cache, &enc, q_iu, k_iu, v_iu, o_iu, 0.125, true));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k_iu, v_iu, q_iu, 0.125, true));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 1, 8, 16, 64 }, &.{ 32768, 4096, 256, 2 }, .bfloat16), k_iu, v_iu, o_iu, 0.125, true));
+        const q96 = makeBufTensor(0x10000, 0, &.{ 1, 8, 16, 96 }, .bfloat16);
+        const k96 = makeBufTensor(0x20000, 0, &.{ 1, 2, 32, 96 }, .bfloat16);
+        const v96 = makeBufTensor(0x30000, 0, &.{ 1, 2, 32, 96 }, .bfloat16);
+        const o96 = makeBufTensor(0x40000, 0, &.{ 1, 8, 16, 96 }, .bfloat16);
+        try testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q96, k96, v96, o96, 0.125, true));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        CountingMock.resetCounts();
+        try qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k_iu, v_iu, o_iu, 0.125, true);
+        try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.mlx_nax_sdpa.full_sdpa_nax_right_aligned_contract.kernels.get(.metal_nax));
+    }
+
+    // 6. mlx_nax_sdpa.splitSdpaMlxNax: single-clause, at_least extent, strided partials, alias, non-NAX, and all 3 D variants.
+    {
+        const sb = qs.mlx_nax_sdpa.splitNaxBlocks(dev_nax, 1, 16, 2, 4, 256);
+        const q_iu = makeStridedTensor(0x10000, 0, &.{ 1, 16, 4, 64 }, &.{ 8192, 512, 128, 1 }, .bfloat16);
+        const k = makeBufTensor(0x20000, 0, &.{ 1, 2, 256, 64 }, .bfloat16);
+        const v = makeBufTensor(0x30000, 0, &.{ 1, 2, 256, 64 }, .bfloat16);
+        const sm_elems: i32 = @intCast(1 * 16 * 4 * sb.blocks);
+        const p_elems: i32 = sm_elems * 64;
+        const partials = makeBufTensor(0x40000, 0, &.{p_elems}, .float32);
+        const sums = makeBufTensor(0x50000, 0, &.{sm_elems}, .float32);
+        const maxs = makeBufTensor(0x60000, 0, &.{sm_elems}, .float32);
+        const o_iu = makeStridedTensor(0x70000, 0, &.{ 1, 16, 4, 64 }, &.{ 8192, 512, 128, 1 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_non_nax, &cache, &enc, q_iu, k, v, partials, sums, maxs, o_iu, 0.125, true));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, makeBufTensor(0x40000, 0, &.{p_elems - 1}, .float32), sums, maxs, o_iu, 0.125, true));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, partials, makeBufTensor(0x50000, 0, &.{sm_elems - 1}, .float32), maxs, o_iu, 0.125, true));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, partials, sums, makeBufTensor(0x60000, 0, &.{sm_elems - 1}, .float32), o_iu, 0.125, true));
+        try testing.expectError(Error.InvalidDType, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, makeBufTensor(0x40000, 0, &.{p_elems}, .bfloat16), sums, maxs, o_iu, 0.125, true));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, makeStridedTensor(0x40000, 0, &.{p_elems}, &.{2}, .float32), sums, maxs, o_iu, 0.125, true));
+        try testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k, v, partials, sums, sums, o_iu, 0.125, true));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        for ([_]i32{ 64, 128, 256 }) |d| {
+            const qd = makeBufTensor(0x10000, 0, &.{ 1, 16, 4, d }, .bfloat16);
+            const kd = makeBufTensor(0x20000, 0, &.{ 1, 2, 256, d }, .bfloat16);
+            const vd = makeBufTensor(0x30000, 0, &.{ 1, 2, 256, d }, .bfloat16);
+            const pd = makeBufTensor(0x40000, 0, &.{ sm_elems * d + 16 }, .float32);
+            const sd = makeBufTensor(0x50000, 0, &.{sm_elems + 8}, .float32);
+            const md = makeBufTensor(0x60000, 0, &.{sm_elems + 8}, .float32);
+            const od = makeBufTensor(0x70000, 0, &.{ 1, 16, 4, d }, .bfloat16);
+            CountingMock.resetCounts();
+            try qs.mlx_nax_sdpa.splitSdpaMlxNax(dev_nax, &cache, &enc, qd, kd, vd, pd, sd, md, od, 0.125, true);
+            try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+            try expectAllInKernelList(CountingMock.dispatchedPipelines(), qs.mlx_nax_sdpa.split_sdpa_nax_contract.kernels.get(.metal_nax));
+        }
     }
 }

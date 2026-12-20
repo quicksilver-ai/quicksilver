@@ -325,6 +325,25 @@ fn emitFusionKernelsModule(
     return allocator.dupe(u8, zig_mod.written());
 }
 
+/// Derive the `<pkg>/<basename>` include name from a disk path such as
+/// `packages/groups/<pkg>/kernels/<file>.qkh.hpp`, falling back to `fusion/<basename>`
+/// when no `packages/groups/<pkg>/` prefix is present.
+/// In AOT `manifest.tsv`, `<pkg>/<basename>` resolves under `packages/groups/<pkg>/kernels/`.
+pub fn unitIncludeName(allocator: std.mem.Allocator, full_path: []const u8) ![]u8 {
+    const base = std.fs.path.basename(full_path);
+    const marker = "packages/groups/";
+    if (std.mem.lastIndexOf(u8, full_path, marker)) |pos| {
+        const rest = full_path[pos + marker.len ..];
+        if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+            const pkg = rest[0..slash];
+            if (pkg.len > 0) {
+                return std.fmt.allocPrint(allocator, "{s}/{s}", .{ pkg, base });
+            }
+        }
+    }
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ FUSION_INC_PREFIX, base });
+}
+
 fn loadFusionKernelFiles(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -340,8 +359,7 @@ fn loadFusionKernelFiles(
     }
 
     for (kernel_paths) |full| {
-        const base = std.fs.path.basename(full);
-        const unit_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ FUSION_INC_PREFIX, base });
+        const unit_name = try unitIncludeName(allocator, full);
         errdefer allocator.free(unit_name);
         for (list.items) |prev| {
             if (std.mem.eql(u8, prev.name, unit_name)) return error.DuplicateKernelFile;
@@ -786,7 +804,7 @@ test "gen_main: emitManifestTsv derives backends and metal_std from declared gra
         hdrs.deinit(a);
     }
     try recordHeaderManifest(a, &hdrs, "fusion/map_core.qkh.hpp", "smoke_map_identity", smoke_mask, false);
-    try recordHeaderManifest(a, &hdrs, "fusion/nax_matmul_core.qkh.hpp", "nax_gemm_i8_b256f_bf16", nax_mask, true);
+    try recordHeaderManifest(a, &hdrs, "nax_int8/nax_int8_matmul_core.qkh.hpp", "nax_gemm_i8_b256f_bf16", nax_mask, true);
 
     const units = [_]ManifestUnitEntry{
         .{ .path = "smoke_map_identity_metal.metal", .rid = "smoke_map_identity", .backends = smoke_mask, .metal_std = "metal3.2" },
@@ -799,5 +817,35 @@ test "gen_main: emitManifestTsv derives backends and metal_std from declared gra
     try std.testing.expect(std.mem.indexOf(u8, tsv, "unit\tsmoke_map_identity_metal.metal\tsmoke_map_identity\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, tsv, "unit\tnax_gemm_i8_b256f_bf16_metal.metal\tnax_gemm_i8_b256f_bf16\tmetal\tmetal4.0\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, tsv, "header\tmap_core.qkh.hpp\tsmoke_map_identity\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tsv, "header\tnax_matmul_core.qkh.hpp\tnax_gemm_i8_b256f_bf16\tmetal\tmetal4.0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "header\tnax_int8/nax_int8_matmul_core.qkh.hpp\tnax_gemm_i8_b256f_bf16\tmetal\tmetal4.0\n") != null);
+}
+
+test "gen_main: unitIncludeName resolves multi-package kernel group prefixes cleanly" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { path: []const u8, want: []const u8 }{
+        .{ .path = "packages/groups/fusion/kernels/map_core.qkh.hpp", .want = "fusion/map_core.qkh.hpp" },
+        .{ .path = "packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp", .want = "nax_bf16/nax_bf16_matmul_core.qkh.hpp" },
+        .{ .path = "packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp", .want = "nax_int8/nax_int8_matmul_core.qkh.hpp" },
+        .{ .path = "packages/groups/formats/kernels/qs_formats_primitives.qkh.hpp", .want = "formats/qs_formats_primitives.qkh.hpp" },
+        .{ .path = "/work/packages/groups/checkout/packages/groups/nax_bf16/kernels/core.qkh.hpp", .want = "nax_bf16/core.qkh.hpp" },
+        .{ .path = "/tmp/local/map_core.qkh.hpp", .want = "fusion/map_core.qkh.hpp" },
+    };
+    for (cases) |tc| {
+        const got = try unitIncludeName(a, tc.path);
+        defer a.free(got);
+        try std.testing.expectEqualStrings(tc.want, got);
+    }
+
+    // Verify recordHeaderManifest preserves non-fusion `<pkg>/<basename>` paths while stripping `fusion/`.
+    var hdrs: std.ArrayList(ManifestHeaderEntry) = .empty;
+    defer {
+        for (hdrs.items) |*e| e.deinit(a);
+        hdrs.deinit(a);
+    }
+    try recordHeaderManifest(a, &hdrs, "fusion/map_core.qkh.hpp", "smoke_map_identity", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, false);
+    try recordHeaderManifest(a, &hdrs, "nax_bf16/nax_bf16_matmul_core.qkh.hpp", "nax_bf16_gemm_nt", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, true);
+    try std.testing.expectEqual(@as(usize, 2), hdrs.items.len);
+    try std.testing.expectEqualStrings("map_core.qkh.hpp", hdrs.items[0].path);
+    try std.testing.expectEqualStrings("nax_bf16/nax_bf16_matmul_core.qkh.hpp", hdrs.items[1].path);
+    try std.testing.expect(hdrs.items[1].is_metal4);
 }

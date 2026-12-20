@@ -8,13 +8,55 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=scripts/ci/test-lib.sh
 source "$ROOT/scripts/ci/test-lib.sh"
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-package-qpk.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+MODE="unit"
+if [ "$#" -gt 0 ]; then
+  if [ "$#" -eq 1 ] && [ "$1" = "--native" ]; then
+    MODE="native"
+  else
+    echo "usage: scripts/ci/run-test scripts/test-package-qpk.sh [--native]" >&2
+    exit 2
+  fi
+fi
 
 PASS=0
 FAIL=0
 pass() { echo "PASS $1"; PASS=$((PASS + 1)); }
 fail() { echo "FAIL $1: $2" >&2; FAIL=$((FAIL + 1)); }
+
+HOST_KEY="$(uname -s)-$(uname -m)"
+if [ "$HOST_KEY" = "Linux-aarch64" ]; then
+  NATIVE_TARGET="linux-arm64"
+elif [ "$HOST_KEY" = "Linux-x86_64" ]; then
+  NATIVE_TARGET="linux-x86_64"
+elif [ "$HOST_KEY" = "Darwin-arm64" ]; then
+  NATIVE_TARGET="darwin-arm64"
+else
+  fail "host" "unsupported host $HOST_KEY"
+  NATIVE_TARGET=""
+fi
+
+if [ -z "$NATIVE_TARGET" ]; then
+  : # unsupported host already recorded FAIL above
+elif [ "$MODE" = "native" ]; then
+  VERSION="$(awk '/^  version: / {print $2; exit}' "$ROOT/packages/quickpack/quickpack.yaml")"
+  ver_re="${VERSION//./\\.}"
+  native_archive="$ROOT/zig-out/packages/qpk-${VERSION}-${NATIVE_TARGET}.tar.gz"
+  rm -f "$native_archive" "${native_archive}.sha256"
+  rc=0
+  out="$(bash "$ROOT/scripts/package-qpk.sh" "$NATIVE_TARGET" 2>&1)" || rc=$?
+  printf '%s\n' "$out"
+  if [ "$rc" -eq 0 ] \
+     && [ -f "$native_archive" ] \
+     && [ -f "${native_archive}.sha256" ] \
+     && grep -Eq "^[0-9a-f]{64}  qpk-${ver_re}-${NATIVE_TARGET}\.tar\.gz$" "${native_archive}.sha256" \
+     && grep -Eq "^qpk ${ver_re} " <<< "$out"; then
+    pass "N1 native package-qpk.sh ($NATIVE_TARGET) built archive, .sha256, and verified qpk $VERSION"
+  else
+    fail "N1 native package-qpk.sh ($NATIVE_TARGET)" "rc=$rc archive=$(test -f "$native_archive" && echo yes || echo no) sha=$(test -f "${native_archive}.sha256" && echo yes || echo no)"
+  fi
+else
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-package-qpk.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
 
 # Build a restricted PATH directory with POSIX/coreutils tools but NO `file` binary.
 NO_FILE_BIN="$TMP/no-file-bin"
@@ -98,28 +140,24 @@ chmod 755 "$prefix/bin/qpk" "$prefix/bin/quickdevice"
 SH
 chmod 755 "$FAKE_ZIG"
 
-HOST_KEY="$(uname -s)-$(uname -m)"
 # Choose cross targets that never trigger the host-native exec smoke check on synthetic fixtures.
 if [ "$HOST_KEY" = "Linux-aarch64" ]; then
   CROSS_TARGET="linux-x86_64"
   CROSS_GOOD="$FIXTURES/elf-x86_64"
   CROSS_WRONG_ARCH="$FIXTURES/elf-arm64"
   CROSS_EXPECT_LABEL="ELF 64-bit LSB x86_64"
-  NATIVE_TARGET="linux-arm64"
   NATIVE_BAD="$FIXTURES/elf-x86_64"
 elif [ "$HOST_KEY" = "Linux-x86_64" ]; then
   CROSS_TARGET="linux-arm64"
   CROSS_GOOD="$FIXTURES/elf-arm64"
   CROSS_WRONG_ARCH="$FIXTURES/elf-x86_64"
   CROSS_EXPECT_LABEL="ELF 64-bit LSB aarch64"
-  NATIVE_TARGET="linux-x86_64"
   NATIVE_BAD="$FIXTURES/elf-arm64"
 else
   CROSS_TARGET="linux-arm64"
   CROSS_GOOD="$FIXTURES/elf-arm64"
   CROSS_WRONG_ARCH="$FIXTURES/elf-x86_64"
   CROSS_EXPECT_LABEL="ELF 64-bit LSB aarch64"
-  NATIVE_TARGET="darwin-arm64"
   NATIVE_BAD="$FIXTURES/elf-arm64"
 fi
 
@@ -245,6 +283,7 @@ SH
   else
     fail "P8b package-qpk.sh darwin-arm64 must accept minos 15.0" "out=$out_ok"
   fi
+fi
 fi
 
 echo "package-qpk tests: ${PASS} passed, ${FAIL} failed"

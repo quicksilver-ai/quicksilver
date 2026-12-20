@@ -1,0 +1,4530 @@
+//! Headless + TSan unit tests for the resource hold-list lifecycle, reuse gate,
+//! mandatory completion-hook trampoline, debug `verify_graph`, D4 permanent context-lost,
+//! D5 in-flight command-buffer cap, and Residency rev 3.0 Option (v) MemPool timeline reuse (#528).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const qs = @import("quicksilver");
+const Hold = qs.Hold;
+const HoldContext = qs.HoldContext;
+const hal = qs.backend;
+const Error = qs.Error;
+
+extern "c" fn usleep(usec: c_uint) c_int;
+extern "c" fn pthread_create(
+    thread: *std.c.pthread_t,
+    attr: ?*const anyopaque,
+    start_routine: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    arg: ?*anyopaque,
+) c_int;
+extern "c" fn pthread_join(thread: std.c.pthread_t, retval: ?*?*anyopaque) c_int;
+
+// ── Fake Backend Harness (mandatory hook; supports manual or completion-thread firing) ───
+
+const FakeCb = struct {
+    queue_raw: ?*anyopaque = null,
+    committed: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    waited: std.atomic.Value(bool) = .init(false),
+    released: std.atomic.Value(bool) = .init(false),
+    handler_fn: ?hal.CmdCompletedFn = null,
+    handler_ctx: ?*anyopaque = null,
+    handler_status: c_int = 0,
+};
+
+const FakeQueue = struct {
+    alive: std.atomic.Value(bool) = .init(true),
+    evictions: std.atomic.Value(u32) = .init(0),
+};
+
+const FakeBackend = struct {
+    var g_fail_hook: std.atomic.Value(bool) = .init(false);
+    var g_fail_commit: std.atomic.Value(bool) = .init(false);
+    var g_fail_wait: std.atomic.Value(bool) = .init(false);
+    var g_fail_alloc: std.atomic.Value(bool) = .init(false);
+    var g_virtual_alloc: std.atomic.Value(bool) = .init(false);
+    var g_residency_order_seq: std.atomic.Value(u32) = .init(0);
+    var g_last_evict_seq: std.atomic.Value(u32) = .init(0);
+    var g_last_commit_seq: std.atomic.Value(u32) = .init(0);
+    var g_last_purge_seq: std.atomic.Value(u32) = .init(0);
+    var g_wait_delay_us: std.atomic.Value(u32) = .init(0);
+    var g_handler_status: std.atomic.Value(c_int) = .init(0);
+    var g_hook_calls: std.atomic.Value(u32) = .init(0);
+    var g_buf_releases: std.atomic.Value(u32) = .init(0);
+    var g_buf_purges: std.atomic.Value(u32) = .init(0);
+    var g_residency_adds: std.atomic.Value(u32) = .init(0);
+    var g_residency_removes: std.atomic.Value(u32) = .init(0);
+    var g_residency_commits: std.atomic.Value(u32) = .init(0);
+    var g_residency_dead_touches: std.atomic.Value(u32) = .init(0);
+    var g_tracked_queue: std.atomic.Value(?*FakeQueue) = .init(null);
+    var g_cmd_commits: std.atomic.Value(u32) = .init(0);
+    var g_cmd_waits: std.atomic.Value(u32) = .init(0);
+    var g_cmd_releases: std.atomic.Value(u32) = .init(0);
+    var g_last_cb: std.atomic.Value(?*FakeCb) = .init(null);
+    var g_event_val: std.atomic.Value(u64) = .init(0);
+    var g_worker_active: std.atomic.Value(bool) = .init(false);
+
+    var w_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+    var w_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER;
+    var w_stop: bool = false;
+    var w_queue: [256]*FakeCb = undefined;
+    var w_head: usize = 0;
+    var w_tail: usize = 0;
+
+    fn reset() void {
+        g_fail_hook.store(false, .release);
+        g_fail_commit.store(false, .release);
+        g_fail_wait.store(false, .release);
+        g_fail_alloc.store(false, .release);
+        g_virtual_alloc.store(false, .release);
+        g_residency_order_seq.store(0, .release);
+        g_last_evict_seq.store(0, .release);
+        g_last_commit_seq.store(0, .release);
+        g_last_purge_seq.store(0, .release);
+        g_wait_delay_us.store(0, .release);
+        g_handler_status.store(0, .release);
+        g_hook_calls.store(0, .release);
+        g_buf_releases.store(0, .release);
+        g_buf_purges.store(0, .release);
+        g_residency_adds.store(0, .release);
+        g_residency_removes.store(0, .release);
+        g_residency_commits.store(0, .release);
+        g_residency_dead_touches.store(0, .release);
+        g_tracked_queue.store(null, .release);
+        g_cmd_commits.store(0, .release);
+        g_cmd_waits.store(0, .release);
+        g_cmd_releases.store(0, .release);
+        g_last_cb.store(null, .release);
+        g_event_val.store(0, .release);
+        g_worker_active.store(false, .release);
+        w_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
+        w_cv = std.c.PTHREAD_COND_INITIALIZER;
+        w_stop = false;
+        w_head = 0;
+        w_tail = 0;
+    }
+
+    fn workerEntry(_: ?*anyopaque) callconv(.c) ?*anyopaque {
+        workerMain();
+        return null;
+    }
+
+    fn workerMain() void {
+        while (true) {
+            var cb_opt: ?*FakeCb = null;
+            {
+                _ = std.c.pthread_mutex_lock(&w_mu);
+                defer _ = std.c.pthread_mutex_unlock(&w_mu);
+                while (w_head == w_tail and !w_stop) {
+                    _ = std.c.pthread_cond_wait(&w_cv, &w_mu);
+                }
+                if (w_head < w_tail) {
+                    cb_opt = w_queue[w_head % w_queue.len];
+                    w_head += 1;
+                } else if (w_stop) {
+                    return;
+                }
+            }
+            if (cb_opt) |cb| {
+                const delay = g_wait_delay_us.load(.acquire);
+                if (delay > 0) _ = usleep(delay);
+                const st = g_handler_status.load(.acquire);
+                var hfn: ?hal.CmdCompletedFn = null;
+                var hctx: ?*anyopaque = null;
+                {
+                    _ = std.c.pthread_mutex_lock(&w_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&w_mu);
+                    hfn = cb.handler_fn;
+                    hctx = cb.handler_ctx;
+                    cb.handler_fn = null;
+                    cb.done.store(true, .release);
+                    _ = std.c.pthread_cond_broadcast(&w_cv);
+                }
+                // Never touch `cb` after invoking `hfn`: once `hfn` finishes `endHandler()`,
+                // the test may immediately destroy `cb`.
+                if (hfn) |f| {
+                    f(hctx, st);
+                }
+            }
+        }
+    }
+
+    fn startWorker() !std.c.pthread_t {
+        g_worker_active.store(true, .release);
+        var th: std.c.pthread_t = undefined;
+        if (pthread_create(&th, null, workerEntry, null) != 0) {
+            g_worker_active.store(false, .release);
+            return Error.OutOfMemory;
+        }
+        return th;
+    }
+
+    fn stopWorker(th: std.c.pthread_t) void {
+        _ = std.c.pthread_mutex_lock(&w_mu);
+        w_stop = true;
+        _ = std.c.pthread_cond_broadcast(&w_cv);
+        _ = std.c.pthread_mutex_unlock(&w_mu);
+        _ = pthread_join(th, null);
+        g_worker_active.store(false, .release);
+    }
+
+    fn fireCb(cb: *FakeCb, status: c_int) void {
+        if (cb.handler_fn) |hf| {
+            cb.handler_fn = null;
+            hf(cb.handler_ctx, status);
+        }
+    }
+
+    fn deviceInitDefault(_: hal.BackendConfig, _: *hal.DeviceInfo) Error!*anyopaque {
+        return @ptrFromInt(0x1000);
+    }
+    fn deviceRelease(_: *anyopaque) void {}
+    fn streamCreate(_: *anyopaque) Error!*anyopaque {
+        return @ptrFromInt(0x2000);
+    }
+    fn streamRelease(raw: *anyopaque) void {
+        if (g_tracked_queue.load(.acquire)) |fq| {
+            if (@as(*anyopaque, @ptrCast(fq)) == raw) {
+                fq.alive.store(false, .release);
+            }
+        }
+    }
+    fn residencyAdd(stream_raw: *anyopaque, _: *anyopaque) void {
+        if (g_tracked_queue.load(.acquire)) |fq| {
+            if (@as(*anyopaque, @ptrCast(fq)) == stream_raw) {
+                if (!fq.alive.load(.acquire)) {
+                    _ = g_residency_dead_touches.fetchAdd(1, .acq_rel);
+                }
+            }
+        }
+        _ = g_residency_adds.fetchAdd(1, .acq_rel);
+    }
+    fn residencyRemove(stream_raw: *anyopaque, _: *anyopaque) void {
+        if (g_tracked_queue.load(.acquire)) |fq| {
+            if (@as(*anyopaque, @ptrCast(fq)) == stream_raw) {
+                if (!fq.alive.load(.acquire)) {
+                    _ = g_residency_dead_touches.fetchAdd(1, .acq_rel);
+                }
+                _ = fq.evictions.fetchAdd(1, .acq_rel);
+            }
+        }
+        _ = g_residency_removes.fetchAdd(1, .acq_rel);
+        g_last_evict_seq.store(g_residency_order_seq.fetchAdd(1, .acq_rel) + 1, .release);
+    }
+    fn residencyCommit(stream_raw: *anyopaque) void {
+        if (g_tracked_queue.load(.acquire)) |fq| {
+            if (@as(*anyopaque, @ptrCast(fq)) == stream_raw) {
+                if (!fq.alive.load(.acquire)) {
+                    _ = g_residency_dead_touches.fetchAdd(1, .acq_rel);
+                }
+            }
+        }
+        _ = g_residency_commits.fetchAdd(1, .acq_rel);
+        g_last_commit_seq.store(g_residency_order_seq.fetchAdd(1, .acq_rel) + 1, .release);
+    }
+    fn bufferAlloc(_: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
+        if (g_fail_alloc.load(.acquire)) return Error.OutOfMemory;
+        const is_virt = g_virtual_alloc.load(.acquire);
+        const alloc_len: usize = if (is_virt) 64 else @max(len, 16);
+        const mem = std.heap.c_allocator.alloc(u8, alloc_len) catch return Error.OutOfMemory;
+        return .{ .raw = @ptrCast(mem.ptr), .host_ptr = if (is_virt) null else mem.ptr, .len = @max(len, 16), .domain = domain };
+    }
+    fn bufferWrap(_: *anyopaque, ptr: *anyopaque, _: usize) Error!*anyopaque {
+        return ptr;
+    }
+    fn bufferRetain(raw: *anyopaque) ?*anyopaque {
+        return raw;
+    }
+    fn bufferRelease(raw: *anyopaque) void {
+        _ = g_buf_releases.fetchAdd(1, .acq_rel);
+        _ = raw;
+    }
+    fn bufferPurge(_: *anyopaque) void {
+        _ = g_buf_purges.fetchAdd(1, .acq_rel);
+        g_last_purge_seq.store(g_residency_order_seq.fetchAdd(1, .acq_rel) + 1, .release);
+    }
+    fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!void {}
+    fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {}
+    fn kernelCompile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) Error!hal.CompiledKernel {
+        return .{ .raw = @ptrFromInt(0x3000), .max_threads_per_block = 256, .warp_size = 32 };
+    }
+    fn kernelRelease(_: *anyopaque) void {}
+    fn eventCreate(_: *anyopaque) Error!*anyopaque {
+        return @ptrFromInt(0x4000);
+    }
+    fn eventRelease(_: *anyopaque) void {}
+    fn eventValue(_: *anyopaque) u64 {
+        return g_event_val.load(.acquire);
+    }
+    fn eventSignalCpu(_: *anyopaque, v: u64) void {
+        _ = g_event_val.fetchMax(v, .acq_rel);
+    }
+    fn cmdBegin(stream_raw: *anyopaque, _: bool) Error!*anyopaque {
+        const cb = std.heap.c_allocator.create(FakeCb) catch return Error.OutOfMemory;
+        cb.* = .{ .queue_raw = stream_raw };
+        g_last_cb.store(cb, .release);
+        return @ptrCast(cb);
+    }
+    fn cmdWaitEvent(_: *anyopaque, _: *anyopaque, _: u64) Error!void {}
+    fn cmdSignalEvent(_: *anyopaque, _: *anyopaque, _: u64) Error!void {}
+    fn cmdBeginCompute(_: *anyopaque) Error!*anyopaque {
+        return @ptrFromInt(0x5000);
+    }
+    fn encSetKernel(_: *anyopaque, _: *anyopaque) void {}
+    fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+    fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+    fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+    fn encBarrier(_: *anyopaque) void {}
+    fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+    fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+    fn encEnd(_: *anyopaque) void {}
+    fn cmdCommitAsync(raw: *anyopaque) Error!void {
+        if (g_fail_commit.load(.acquire)) return Error.CommandBufferCommitFailed;
+        const cb: *FakeCb = @ptrCast(@alignCast(raw));
+        if (g_tracked_queue.load(.acquire)) |fq| {
+            if (cb.queue_raw) |qr| {
+                if (@as(*anyopaque, @ptrCast(fq)) == qr and !fq.alive.load(.acquire)) {
+                    _ = g_residency_dead_touches.fetchAdd(1, .acq_rel);
+                }
+            }
+        }
+        _ = g_cmd_commits.fetchAdd(1, .acq_rel);
+        cb.committed.store(true, .release);
+        if (g_worker_active.load(.acquire)) {
+            _ = std.c.pthread_mutex_lock(&w_mu);
+            w_queue[w_tail % w_queue.len] = cb;
+            w_tail += 1;
+            _ = std.c.pthread_cond_signal(&w_cv);
+            _ = std.c.pthread_mutex_unlock(&w_mu);
+        }
+    }
+    fn cmdWait(raw: *anyopaque) Error!hal.Timing {
+        const cb: *FakeCb = @ptrCast(@alignCast(raw));
+        if (g_worker_active.load(.acquire)) {
+            _ = std.c.pthread_mutex_lock(&w_mu);
+            while (!cb.done.load(.acquire)) {
+                _ = std.c.pthread_cond_wait(&w_cv, &w_mu);
+            }
+            _ = std.c.pthread_mutex_unlock(&w_mu);
+        } else {
+            const delay = g_wait_delay_us.load(.acquire);
+            if (delay > 0) _ = usleep(delay);
+        }
+        cb.waited.store(true, .release);
+        _ = g_cmd_waits.fetchAdd(1, .acq_rel);
+        if (g_fail_wait.load(.acquire) or g_handler_status.load(.acquire) != 0) {
+            return Error.CommandBufferExecutionFailed;
+        }
+        return .{ .start_s = 1.0, .end_s = 1.00125 };
+    }
+    fn cmdCommitAndWait(raw: *anyopaque) Error!hal.Timing {
+        try cmdCommitAsync(raw);
+        return cmdWait(raw);
+    }
+    fn cmdRelease(raw: *anyopaque) void {
+        const cb: *FakeCb = @ptrCast(@alignCast(raw));
+        cb.released.store(true, .release);
+        _ = g_cmd_releases.fetchAdd(1, .acq_rel);
+    }
+    fn cmdAddCompletedHandler(raw: *anyopaque, cb_fn: hal.CmdCompletedFn, ctx: ?*anyopaque) Error!void {
+        _ = g_hook_calls.fetchAdd(1, .acq_rel);
+        if (g_fail_hook.load(.acquire)) return Error.UnsupportedOperation;
+        const cb: *FakeCb = @ptrCast(@alignCast(raw));
+        cb.handler_fn = cb_fn;
+        cb.handler_ctx = ctx;
+    }
+    fn lastError() []const u8 {
+        return "";
+    }
+
+    const vt_with_handler: hal.VTable = .{
+        .kind = .metal,
+        .deviceInitDefault = deviceInitDefault,
+        .deviceRelease = deviceRelease,
+        .deviceArchName = null,
+        .streamCreate = streamCreate,
+        .streamRelease = streamRelease,
+        .residencyAdd = residencyAdd,
+        .residencyRemove = residencyRemove,
+        .residencyCommit = residencyCommit,
+        .bufferAlloc = bufferAlloc,
+        .bufferWrapHostNoCopy = bufferWrap,
+        .bufferRetain = bufferRetain,
+        .bufferRelease = bufferRelease,
+        .bufferPurge = bufferPurge,
+        .copyH2D = copyH2D,
+        .copyD2H = copyD2H,
+        .kernelCompile = kernelCompile,
+        .kernelRelease = kernelRelease,
+        .eventCreate = eventCreate,
+        .eventRelease = eventRelease,
+        .eventValue = eventValue,
+        .eventSignalCpu = eventSignalCpu,
+        .cmdBegin = cmdBegin,
+        .cmdWaitEvent = cmdWaitEvent,
+        .cmdSignalEvent = cmdSignalEvent,
+        .cmdBeginCompute = cmdBeginCompute,
+        .cmdBeginComputeConcurrent = null,
+        .encSetKernel = encSetKernel,
+        .encSetBuffer = encSetBuffer,
+        .encSetBuffers = null,
+        .encReplayBatch = null,
+        .encSetBytes = encSetBytes,
+        .encSetSharedMem = encSetSharedMem,
+        .encBarrier = encBarrier,
+        .encLaunchBlocks = encLaunchBlocks,
+        .encLaunchThreads = encLaunchThreads,
+        .encEnd = encEnd,
+        .cmdAddCompletedHandler = cmdAddCompletedHandler,
+        .cmdCommitAsync = cmdCommitAsync,
+        .cmdWait = cmdWait,
+        .cmdCommitAndWait = cmdCommitAndWait,
+        .cmdRelease = cmdRelease,
+        .lastError = lastError,
+    };
+};
+
+fn createFakeHc() !*HoldContext {
+    return HoldContext.createForQueue(
+        @ptrFromInt(0x2000),
+        FakeBackend.vt_with_handler.residencyAdd,
+        FakeBackend.vt_with_handler.residencyRemove,
+        FakeBackend.vt_with_handler.residencyCommit,
+    );
+}
+
+fn createQueueHc(stream: qs.Stream) !*HoldContext {
+    return HoldContext.createForQueue(
+        stream.raw,
+        stream.vt.residencyAdd,
+        stream.vt.residencyRemove,
+        stream.vt.residencyCommit,
+    );
+}
+
+// ── Test 1: Hold transitions & waitForReuse gate ─────────────────────────────
+
+test "residency #528: Hold open/gpu transitions, Busy refusal on open_holds, and blocking waitForReuse" {
+    const hc = try createFakeHc();
+    defer hc.destroy();
+
+    const Box = struct {
+        hold: Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+
+    var box = Box{ .hold = Hold.init(Box.onDrop, hc) };
+    try std.testing.expectEqual(@as(u32, 1), box.hold.refCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.gpuCount());
+
+    // Open hold refuses waitForReuse with Busy (prevents self-deadlock).
+    box.hold.acquireOpen();
+    try std.testing.expectEqual(@as(u32, 2), box.hold.refCount());
+    try std.testing.expectEqual(@as(u32, 1), box.hold.openCount());
+    try std.testing.expectError(Error.Busy, box.hold.waitForReuse());
+
+    // Promote open -> gpu.
+    box.hold.promoteOpenToGpu();
+    try std.testing.expectEqual(@as(u32, 0), box.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 1), box.hold.gpuCount());
+    try std.testing.expectEqual(@as(u32, 2), box.hold.refCount());
+
+    // Background thread releases the GPU hold after 15 ms; waitForReuse MUST block until done.
+    var released_flag: std.atomic.Value(bool) = .init(false);
+    const Worker = struct {
+        h: *Hold,
+        hc: *HoldContext,
+        flag: *std.atomic.Value(bool),
+        fn run(self: @This()) void {
+            _ = usleep(15_000);
+            self.flag.store(true, .release);
+            _ = self.h.releaseGpu();
+            self.hc.notifyDrops();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Worker.run, .{Worker{
+        .h = &box.hold,
+        .hc = hc,
+        .flag = &released_flag,
+    }});
+    try box.hold.waitForReuse();
+    // Assert BEFORE join to kill any mutant that makes waitForReuse return early.
+    try std.testing.expect(released_flag.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), box.hold.gpuCount());
+    try std.testing.expect(!box.dropped.load(.acquire));
+    t.join();
+
+    // Final CPU release invokes drop_fn exactly once.
+    box.hold.release();
+    try std.testing.expect(box.dropped.load(.acquire));
+}
+
+// ── Test 2: Bind-time auto-hold, dedup, and pre-commit release ───────────────
+
+test "residency #528: setTensor auto-holds at bind, deduplicates, and drops on pre-commit release" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+
+    const Res = struct {
+        hold: Hold,
+        drops: std.atomic.Value(u32) = .init(0),
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            _ = self.drops.fetchAdd(1, .acq_rel);
+        }
+    };
+    var res = Res{ .hold = Hold.init(Res.onDrop, hc) };
+    const buf_ptr: *anyopaque = @ptrFromInt(0x9000);
+    var t = try qs.Tensor.initContiguous(buf_ptr, 0, null, &.{16}, .float32);
+    t.owner = &res.hold;
+
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+    var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+
+    var enc = try cb.beginCompute();
+    try enc.setTensor(t, 0);
+    try enc.setTensorReadOnly(t, 1); // duplicate hold on same CB must deduplicate
+    try std.testing.expectEqual(@as(u32, 1), res.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 2), res.hold.refCount());
+    enc.end();
+
+    // Drop CPU ref while CB is still open: resource must stay alive.
+    res.hold.release();
+    try std.testing.expectEqual(@as(u32, 0), res.drops.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), res.hold.openCount());
+
+    // Release CB without committing: open hold drops and triggers Res.onDrop.
+    cb.release();
+    try std.testing.expectEqual(@as(u32, 1), res.drops.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
+}
+
+// ── Test 3: Single trampoline order + Context teardown drain (TSan-checked) ──
+
+test "residency #528: handler drops holds before user callback and Context waits on inflight_handlers" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+
+    const State = struct {
+        seq: std.atomic.Value(u32) = .init(0),
+        drop_seq: std.atomic.Value(u32) = .init(0),
+        user_seq: std.atomic.Value(u32) = .init(0),
+        handler_done: std.atomic.Value(bool) = .init(false),
+    };
+    var st = State{};
+
+    const Res = struct {
+        hold: Hold,
+        st: *State,
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            const s = self.st.seq.fetchAdd(1, .acq_rel) + 1;
+            self.st.drop_seq.store(s, .release);
+        }
+    };
+    var res = Res{ .hold = Hold.init(Res.onDrop, hc), .st = &st };
+
+    const onUser = struct {
+        fn cb(raw_ctx: ?*anyopaque, status: c_int) callconv(.c) void {
+            _ = status;
+            const s_ptr: *State = @ptrCast(@alignCast(raw_ctx.?));
+            const s = s_ptr.seq.fetchAdd(1, .acq_rel) + 1;
+            s_ptr.user_seq.store(s, .release);
+            // Delay slightly after user callback so teardown wait proves it waits for endHandler().
+            _ = usleep(10_000);
+            s_ptr.handler_done.store(true, .release);
+        }
+    }.cb;
+
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+    var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+
+    const buf_ptr: *anyopaque = @ptrFromInt(0x9100);
+    var t = try qs.Tensor.initContiguous(buf_ptr, 0, null, &.{8}, .float32);
+    t.owner = &res.hold;
+
+    var enc = try cb.beginCompute();
+    try enc.setTensor(t, 0);
+    enc.end();
+
+    try cb.addCompletedHandler(onUser, &st);
+    try cb.commitAsync();
+
+    try std.testing.expectEqual(@as(u32, 1), hc.inflightHandlers());
+    try std.testing.expectEqual(@as(u32, 0), res.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 1), res.hold.gpuCount());
+
+    // CPU drops its ref while CB is in flight; handler owns the last ref.
+    res.hold.release();
+    try std.testing.expectEqual(@as(u32, 0), st.drop_seq.load(.acquire));
+
+    // Fire Metal completion handler on a background thread.
+    const Fire = struct {
+        fcb: *FakeCb,
+        fn run(self: @This()) void {
+            _ = usleep(15_000);
+            FakeBackend.fireCb(self.fcb, 0);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Fire.run, .{Fire{ .fcb = raw_cb }});
+
+    // Context teardown waits on inflight_handlers == 0: MUST observe handler_done BEFORE th.join()!
+    hc.waitForInflightHandlers();
+    try std.testing.expect(st.handler_done.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), st.drop_seq.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), st.user_seq.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
+
+    th.join();
+    cb.release();
+}
+
+// ── Test 4: Commit / hook-install failure rollback ───────────────────────────
+
+test "residency #528: hook-install and commitAsync failures drop holds cleanly and decrement inflight_handlers" {
+    const hc = try createFakeHc();
+    defer hc.destroy();
+
+    const Res = struct {
+        hold: Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+
+    const onUser = struct {
+        fn cb(raw_ctx: ?*anyopaque, _: c_int) callconv(.c) void {
+            const calls: *std.atomic.Value(u32) = @ptrCast(@alignCast(raw_ctx.?));
+            _ = calls.fetchAdd(1, .acq_rel);
+        }
+    }.cb;
+
+    inline for (.{ true, false }) |fail_hook| {
+        FakeBackend.reset();
+        if (fail_hook) {
+            FakeBackend.g_fail_hook.store(true, .release);
+        } else {
+            FakeBackend.g_fail_commit.store(true, .release);
+        }
+        var res = Res{ .hold = Hold.init(Res.onDrop, hc) };
+        var t = try qs.Tensor.initContiguous(@ptrFromInt(0x9200), 0, null, &.{4}, .float32);
+        t.owner = &res.hold;
+        var user_cb_calls: std.atomic.Value(u32) = .init(0);
+
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+
+        var enc = try cb.beginCompute();
+        try enc.setTensor(t, 0);
+        enc.end();
+
+        try cb.addCompletedHandler(onUser, &user_cb_calls);
+
+        const want_err: Error = if (fail_hook) Error.UnsupportedOperation else Error.CommandBufferCommitFailed;
+        try std.testing.expectError(want_err, cb.commitAsync());
+        try std.testing.expectEqual(@as(u32, 0), user_cb_calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
+        try std.testing.expectEqual(@as(u32, 0), res.hold.gpuCount());
+        try std.testing.expectEqual(@as(u32, 0), res.hold.openCount());
+        try std.testing.expectEqual(@as(u32, 1), res.hold.refCount());
+
+        cb.release();
+        try std.testing.expectEqual(@as(u32, 0), user_cb_calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_cmd_waits.load(.acquire));
+        try std.testing.expect(!res.dropped.load(.acquire));
+        res.hold.release();
+        try std.testing.expect(res.dropped.load(.acquire));
+    }
+}
+
+// ── Test 5 (Residency rev 2.7 D3 Test 4): commitAndWait = commitAsync + wait ─
+
+test "residency #528 (D3 Test 4): commitAndWait routes through completion hook, drops holds, and matches hook status" {
+    const hc = try createFakeHc();
+    defer hc.destroy();
+
+    const Res = struct {
+        hold: Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    // Case A: success status (0) — commitAndWait returns backend timing, holds drop via the hook,
+    // reuse gate (`arena.reset()`) succeeds, inflight_handlers returns to 0, cmdWait called once.
+    {
+        FakeBackend.reset();
+        const th = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(th);
+
+        var arena = try qs.Arena.initWithHoldContext(dev, 4096, hc);
+        defer arena.deinit();
+        const ta = try arena.allocTensor(&.{8}, .float32);
+
+        var res = Res{ .hold = Hold.init(Res.onDrop, hc) };
+        var t = try qs.Tensor.initContiguous(@ptrFromInt(0x9300), 0, null, &.{4}, .float32);
+        t.owner = &res.hold;
+
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+
+        var enc = try cb.beginCompute();
+        try enc.setTensor(t, 0);
+        try enc.setTensor(ta, 1);
+        enc.end();
+
+        const timing = try cb.commitAndWait();
+        try std.testing.expectApproxEqAbs(@as(f64, 1.25), timing.elapsedMs(), 1e-6);
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_hook_calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_cmd_waits.load(.acquire));
+
+        // Reuse gate succeeds after hook drops holds (waits briefly if hook is still finishing endHandler).
+        try arena.reset();
+        try std.testing.expectEqual(@as(usize, 0), arena.used());
+        try res.hold.waitForReuse();
+        res.hold.release();
+        try std.testing.expect(res.dropped.load(.acquire));
+        hc.waitForInflightHandlers();
+        try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
+    }
+
+    // Case B: terminal GPU fault (-1) — commitAndWait returns CommandBufferExecutionFailed,
+    // holds still drop via the hook, context stays healthy, and reuse gate succeeds.
+    {
+        FakeBackend.reset();
+        FakeBackend.g_handler_status.store(-1, .release);
+        const th = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(th);
+
+        var arena = try qs.Arena.initWithHoldContext(dev, 4096, hc);
+        defer arena.deinit();
+        const ta = try arena.allocTensor(&.{8}, .float32);
+
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+
+        var enc = try cb.beginCompute();
+        try enc.setTensor(ta, 0);
+        enc.end();
+
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, cb.commitAndWait());
+        hc.waitForInflightHandlers();
+        try std.testing.expect(!hc.isFaulted());
+        try arena.reset();
+        try std.testing.expectEqual(@as(usize, 0), arena.used());
+    }
+}
+
+// ── Test 6: Debug verify_graph catches unheld buffers at commit ──────────────
+
+test "residency #528: Debug verify_graph refuses unheld buffer at commit and accepts held/graph-held buffers" {
+    if (comptime builtin.mode != .debug) return error.SkipZigTest;
+
+    FakeBackend.reset();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+    const hc = try createFakeHc();
+    defer {
+        hc.waitForInflightHandlers();
+        hc.destroy();
+    }
+
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    // 1. Unheld raw setBuffer -> commitAsync AND commitAndWait refuse with UnsupportedOperation.
+    {
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        var enc = try cb.beginCompute();
+        try enc.setBuffer(@ptrFromInt(0x9500), 0, 0);
+        enc.end();
+        try std.testing.expectError(Error.UnsupportedOperation, cb.commitAsync());
+        try std.testing.expectError(Error.UnsupportedOperation, cb.commitAndWait());
+        cb.release();
+    }
+
+    // 2. Unheld Tensor (owner == null) -> refused at commit.
+    {
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        const unowned = try qs.Tensor.initContiguous(@ptrFromInt(0x9510), 0, null, &.{4}, .float32);
+        var enc = try cb.beginCompute();
+        try enc.setTensor(unowned, 0);
+        enc.end();
+        try std.testing.expectError(Error.UnsupportedOperation, cb.commitAsync());
+        cb.release();
+    }
+
+    // 3. Raw eager setBuffer MUST STILL be refused even when addGraphHold is present on the CB!
+    {
+        const Noop = struct {
+            hold: Hold,
+            fn onDrop(_: *Hold) void {}
+        };
+        var g = Noop{ .hold = Hold.init(Noop.onDrop, hc) };
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        var enc = try cb.beginCompute();
+        try enc.addGraphHold(&g.hold);
+        try enc.setBuffer(@ptrFromInt(0x9520), 0, 0);
+        enc.end();
+        try std.testing.expectError(Error.UnsupportedOperation, cb.commitAsync());
+        cb.release();
+        g.hold.release();
+    }
+
+    // 4. Graph hold covers ONLY ReplayGraph's static .buffer bindings:
+    //    - replay with addGraphHold + held patch succeeds;
+    //    - adding an unheld eager setBuffer on the SAME CB is refused;
+    //    - replay with an unheld patch is refused even with addGraphHold;
+    //    - replay with static .buffer and NO addGraphHold is refused.
+    {
+        const Noop = struct {
+            hold: Hold,
+            fn onDrop(_: *Hold) void {}
+        };
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        const pso: qs.Pipeline = .{
+            .vt = &FakeBackend.vt_with_handler,
+            .raw = @ptrFromInt(0x7777),
+            .max_tg_threads = 256,
+            .simd_width = 32,
+            .math_mode = .fast,
+        };
+        var cmd = graph.beginCmd();
+        try cmd.bindBuffer(0, @ptrFromInt(0x9600), 0); // static graph buffer
+        try cmd.bindPatchSlot(1, 0); // dynamic patch slot 0
+        try cmd.finish(pso, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+
+        var g = Noop{ .hold = Hold.init(Noop.onDrop, hc) };
+        defer g.hold.release();
+        var patch_hold = Noop{ .hold = Hold.init(Noop.onDrop, hc) };
+        defer patch_hold.hold.release();
+
+        var held_patch = try qs.Tensor.initContiguous(@ptrFromInt(0x9610), 0, null, &.{4}, .float32);
+        held_patch.owner = &patch_hold.hold;
+        const unheld_patch = try qs.Tensor.initContiguous(@ptrFromInt(0x9620), 0, null, &.{4}, .float32);
+
+        // 4a: graph hold + held patch -> accepted.
+        {
+            var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+            const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+            defer std.heap.c_allocator.destroy(raw_cb);
+            var enc = try cb.beginCompute();
+            try enc.addGraphHold(&g.hold);
+            try graph.replayWithMode(&enc, &.{held_patch}, .none);
+            enc.end();
+            try cb.commitAsync();
+            cb.release();
+            hc.waitForInflightHandlers();
+        }
+        // 4b: graph hold + replay + unheld eager bind on same CB -> refused.
+        {
+            var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+            const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+            defer std.heap.c_allocator.destroy(raw_cb);
+            var enc = try cb.beginCompute();
+            try enc.addGraphHold(&g.hold);
+            try graph.replayWithMode(&enc, &.{held_patch}, .none);
+            try enc.setBuffer(@ptrFromInt(0x9630), 0, 2);
+            enc.end();
+            try std.testing.expectError(Error.UnsupportedOperation, cb.commitAsync());
+            cb.release();
+        }
+        // 4c: graph hold + replay with unheld patch -> refused.
+        {
+            var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+            const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+            defer std.heap.c_allocator.destroy(raw_cb);
+            var enc = try cb.beginCompute();
+            try enc.addGraphHold(&g.hold);
+            try graph.replayWithMode(&enc, &.{unheld_patch}, .none);
+            enc.end();
+            try std.testing.expectError(Error.UnsupportedOperation, cb.commitAsync());
+            cb.release();
+        }
+        // 4d: replay with static buffer and NO graph hold -> refused.
+        {
+            var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+            const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+            defer std.heap.c_allocator.destroy(raw_cb);
+            var enc = try cb.beginCompute();
+            try graph.replayWithMode(&enc, &.{held_patch}, .none);
+            enc.end();
+            try std.testing.expectError(Error.UnsupportedOperation, cb.commitAsync());
+            cb.release();
+        }
+    }
+}
+
+// ── Test 7: Arena reuse gate & non-blocking deinit under handler ─────────────
+
+test "residency #528: Arena reset/restore refuse Busy while open, wait while in-flight, and defer bufferRelease on deinit" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    var arena = try qs.Arena.initWithHoldContext(dev, 4096, hc);
+    const t = try arena.allocTensor(&.{16}, .float32);
+    try std.testing.expect(t.owner != null);
+    const used_before = arena.used();
+    const mark0 = arena.mark();
+
+    var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+
+    var enc = try cb.beginCompute();
+    try enc.setTensor(t, 0);
+    enc.end();
+
+    // While open: reset and restore MUST refuse Busy and preserve offset.
+    try std.testing.expectError(Error.Busy, arena.reset());
+    try std.testing.expectError(Error.Busy, arena.restore(mark0));
+    try std.testing.expectEqual(used_before, arena.used());
+
+    try cb.commitAsync();
+
+    // Background thread fires completion handler after 15 ms; reset waits until done.
+    var fired: std.atomic.Value(bool) = .init(false);
+    const Fire = struct {
+        fcb: *FakeCb,
+        flag: *std.atomic.Value(bool),
+        fn run(self: @This()) void {
+            _ = usleep(15_000);
+            self.flag.store(true, .release);
+            FakeBackend.fireCb(self.fcb, 0);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Fire.run, .{Fire{ .fcb = raw_cb, .flag = &fired }});
+    try arena.reset();
+    try std.testing.expect(fired.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), arena.used());
+    th.join();
+    cb.release();
+
+    // Non-blocking deinit while committed CB still holds the arena: bufferRelease runs ONLY in handler.
+    const t2 = try arena.allocTensor(&.{8}, .float32);
+    var cb2 = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+    const raw_cb2 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb2);
+    var enc2 = try cb2.beginCompute();
+    try enc2.setTensor(t2, 0);
+    enc2.end();
+    try cb2.commitAsync();
+
+    const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+    arena.deinit();
+    try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+
+    FakeBackend.fireCb(raw_cb2, 0);
+    try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+    cb2.release();
+}
+
+// ── Test 8: WrapCache hold survives invalidateRange & deinit until handler ───
+
+test "residency #528: WrapCache wrapped tensor stays live across invalidateRange and deinit until handler" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    var wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc);
+    var host_mem: [64]f32 align(16) = @splat(1.0);
+    const t = try wraps.wrapTensor(dev, @ptrCast(&host_mem), &.{64}, .float32);
+    try std.testing.expect(t.owner != null);
+
+    var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+    var enc = try cb.beginCompute();
+    try enc.setTensor(t, 0);
+    enc.end();
+    try cb.commitAsync();
+
+    const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+    wraps.invalidateRange(&host_mem, @sizeOf(@TypeOf(host_mem)), false);
+    wraps.deinit();
+    // Still held by in-flight CB: bufferRelease has NOT run yet!
+    try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+
+    FakeBackend.fireCb(raw_cb, 0);
+    try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+    cb.release();
+}
+
+// ── Test 9: Cross-context Arena reuse wake (one decider: Hold.ctx, no cap) ───
+
+test "residency #528: cross-context Arena.reset wakes cleanly across distinct HoldContexts (and >8 contexts)" {
+    FakeBackend.reset();
+    const hc_arena = try createFakeHc();
+    defer hc_arena.destroy();
+    const hc_cb = try createFakeHc();
+    defer hc_cb.destroy();
+
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    // 1. Arena owned by Context A (`hc_arena`), bound on CB owned by Context B (`hc_cb`).
+    var arena_a = try qs.Arena.initWithHoldContext(dev, 4096, hc_arena);
+    defer arena_a.deinit();
+    // 2. Standalone Arena.init (fallback HoldContext, like DoubleBufferedScheduler) bound on `hc_cb`.
+    var arena_fb = try qs.Arena.init(dev, 4096);
+    defer arena_fb.deinit();
+
+    // 3. Also bind 10 additional Arenas from 10 distinct HoldContexts in the SAME CB to prove
+    //    no fixed context-count cap silently drops notifications.
+    var extra_hcs: [10]*HoldContext = undefined;
+    var extra_arenas: [10]qs.Arena = undefined;
+    for (0..10) |i| {
+        extra_hcs[i] = try createFakeHc();
+        extra_arenas[i] = try qs.Arena.initWithHoldContext(dev, 4096, extra_hcs[i]);
+    }
+    defer {
+        for (0..10) |i| {
+            extra_arenas[i].deinit();
+            extra_hcs[i].destroy();
+        }
+    }
+
+    const t_a = try arena_a.allocTensor(&.{8}, .float32);
+    const t_fb = try arena_fb.allocTensor(&.{8}, .float32);
+
+    var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc_cb);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+    var enc = try cb.beginCompute();
+    try enc.setTensor(t_a, 0);
+    try enc.setTensor(t_fb, 1);
+    for (0..10) |i| {
+        const te = try extra_arenas[i].allocTensor(&.{4}, .float32);
+        try enc.setTensor(te, @intCast(2 + i));
+    }
+    enc.end();
+    try cb.commitAsync();
+
+    var fired: std.atomic.Value(bool) = .init(false);
+    const Waiter = struct {
+        ar: *qs.Arena,
+        done: *std.atomic.Value(bool),
+        fn run(self: @This()) void {
+            self.ar.reset() catch unreachable;
+            self.done.store(true, .release);
+        }
+    };
+    var done_a: std.atomic.Value(bool) = .init(false);
+    var done_fb: std.atomic.Value(bool) = .init(false);
+    var done_last: std.atomic.Value(bool) = .init(false);
+
+    const t1 = try std.Thread.spawn(.{}, Waiter.run, .{Waiter{ .ar = &arena_a, .done = &done_a }});
+    const t2 = try std.Thread.spawn(.{}, Waiter.run, .{Waiter{ .ar = &arena_fb, .done = &done_fb }});
+    const t3 = try std.Thread.spawn(.{}, Waiter.run, .{Waiter{ .ar = &extra_arenas[9], .done = &done_last }});
+
+    _ = usleep(15_000);
+    try std.testing.expect(!done_a.load(.acquire));
+    try std.testing.expect(!done_fb.load(.acquire));
+    try std.testing.expect(!done_last.load(.acquire));
+
+    fired.store(true, .release);
+    FakeBackend.fireCb(raw_cb, 0);
+
+    t1.join();
+    t2.join();
+    t3.join();
+    try std.testing.expect(fired.load(.acquire));
+    try std.testing.expect(done_a.load(.acquire));
+    try std.testing.expect(done_fb.load(.acquire));
+    try std.testing.expect(done_last.load(.acquire));
+    cb.release();
+}
+
+// ── Test 10: Context.deinit drains pending handler BEFORE any wrap/pipeline/queue/dev free ──
+
+test "residency #528: Context.deinit waits for pending handler before freeing wraps, pipelines, queue, or device" {
+    const OrderFake = struct {
+        var handler_done: std.atomic.Value(bool) = .init(false);
+        var freed_before_handler: std.atomic.Value(bool) = .init(false);
+        var buf_freed: std.atomic.Value(u32) = .init(0);
+        var kernel_freed: std.atomic.Value(u32) = .init(0);
+        var stream_freed: std.atomic.Value(u32) = .init(0);
+        var dev_freed: std.atomic.Value(u32) = .init(0);
+        var captured_cb: std.atomic.Value(?*FakeCb) = .init(null);
+
+        fn reset() void {
+            handler_done.store(false, .release);
+            freed_before_handler.store(false, .release);
+            buf_freed.store(0, .release);
+            kernel_freed.store(0, .release);
+            stream_freed.store(0, .release);
+            dev_freed.store(0, .release);
+            captured_cb.store(null, .release);
+        }
+
+        fn noteFree(counter: *std.atomic.Value(u32)) void {
+            if (!handler_done.load(.acquire)) {
+                freed_before_handler.store(true, .release);
+            }
+            _ = counter.fetchAdd(1, .acq_rel);
+        }
+
+        fn deviceRelease(_: *anyopaque) void {
+            noteFree(&dev_freed);
+        }
+        fn streamRelease(_: *anyopaque) void {
+            noteFree(&stream_freed);
+        }
+        fn bufferRelease(_: *anyopaque) void {
+            noteFree(&buf_freed);
+        }
+        fn kernelRelease(_: *anyopaque) void {
+            noteFree(&kernel_freed);
+        }
+        fn kernelCompile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.types.MathMode) Error!hal.CompiledKernel {
+            return .{ .raw = @ptrFromInt(0x7001), .max_threads_per_block = 256, .warp_size = 32 };
+        }
+        fn cmdBegin(_: *anyopaque, _: bool) Error!*anyopaque {
+            const fcb = std.heap.c_allocator.create(FakeCb) catch return Error.OutOfMemory;
+            fcb.* = .{};
+            captured_cb.store(fcb, .release);
+            return @ptrCast(fcb);
+        }
+        fn cmdAddCompletedHandler(raw: *anyopaque, cb_fn: hal.CmdCompletedFn, ctx: ?*anyopaque) Error!void {
+            const fcb: *FakeCb = @ptrCast(@alignCast(raw));
+            fcb.handler_fn = cb_fn;
+            fcb.handler_ctx = ctx;
+        }
+        fn cmdCommitAsync(raw: *anyopaque) Error!void {
+            const fcb: *FakeCb = @ptrCast(@alignCast(raw));
+            fcb.committed.store(true, .release);
+        }
+        fn onUserCb(raw: ?*anyopaque, _: c_int) callconv(.c) void {
+            _ = raw;
+            handler_done.store(true, .release);
+        }
+
+        const vt: hal.VTable = blk: {
+            var v = FakeBackend.vt_with_handler;
+            v.deviceRelease = deviceRelease;
+            v.streamRelease = streamRelease;
+            v.bufferRelease = bufferRelease;
+            v.kernelCompile = kernelCompile;
+            v.kernelRelease = kernelRelease;
+            v.cmdBegin = cmdBegin;
+            v.cmdAddCompletedHandler = cmdAddCompletedHandler;
+            v.cmdCommitAsync = cmdCommitAsync;
+            break :blk v;
+        };
+    };
+
+    OrderFake.reset();
+    const hc = try createFakeHc();
+    var ctx: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = .{ .vt = &OrderFake.vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
+        .queue = .{ .vt = &OrderFake.vt, .raw = @ptrFromInt(0x2000) },
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &OrderFake.vt, hc),
+        .hold_ctx = hc,
+    };
+
+    // Populate wraps AND pipelines so Context.deinit must free all four: wraps, pipelines, queue, dev.
+    var host_mem: [16]f32 align(16) = @splat(1.0);
+    const wrapped_t = try ctx.wraps.wrapTensor(ctx.dev, @ptrCast(&host_mem), &.{16}, .float32);
+    _ = try ctx.pipelines.getOrCompile(ctx.dev, "kernel void k() {}", "k", .precise);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    const raw_cb = OrderFake.captured_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+    try cb.addCompletedHandler(OrderFake.onUserCb, null);
+    var enc = try cb.beginCompute();
+    try enc.setTensor(wrapped_t, 0);
+    enc.end();
+    try cb.commitAsync();
+    cb.release();
+
+    // Background thread sleeps 15 ms before running the completion handler.
+    const th = try std.Thread.spawn(.{}, struct {
+        fn run(fcb: *FakeCb) void {
+            _ = usleep(15_000);
+            if (fcb.handler_fn) |f| f(fcb.handler_ctx, 0);
+        }
+    }.run, .{raw_cb});
+
+    // Context.deinit MUST block until handler_done is true BEFORE releasing wraps/pipelines/queue/dev!
+    ctx.deinit();
+
+    // Assert BEFORE th.join() so removing waitForInflightHandlers in Context.deinit is always caught.
+    try std.testing.expect(OrderFake.handler_done.load(.acquire));
+    try std.testing.expect(!OrderFake.freed_before_handler.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), OrderFake.buf_freed.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), OrderFake.kernel_freed.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), OrderFake.stream_freed.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), OrderFake.dev_freed.load(.acquire));
+    th.join();
+}
+
+// ── Test 11: Completion-thread hook wakes blocked waitForReuse across commitAndWait and commitAsync ──
+
+test "residency #528: commitAndWait and commitAsync wake blocked waitForReuse via completion hook" {
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    inline for (.{ true, false }) |use_commit_and_wait| {
+        FakeBackend.reset();
+        FakeBackend.g_wait_delay_us.store(30_000, .release);
+        const th = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(th);
+
+        const hc = try createFakeHc();
+        defer hc.destroy();
+
+        var arena = try qs.Arena.initWithHoldContext(dev, 4096, hc);
+        defer arena.deinit();
+        const t = try arena.allocTensor(&.{8}, .float32);
+
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        var enc = try cb.beginCompute();
+        try enc.setTensor(t, 0);
+        enc.end();
+
+        // Thread A runs commitAndWait / commitAsync while completion worker sleeps 30 ms;
+        // Thread B blocks in arena.reset() and MUST be woken when the hook drops holds.
+        const Committer = struct {
+            cb_ptr: *qs.CommandBuffer,
+            fn run(self: @This()) void {
+                if (use_commit_and_wait) {
+                    _ = self.cb_ptr.commitAndWait() catch unreachable;
+                } else {
+                    self.cb_ptr.commitAsync() catch unreachable;
+                }
+            }
+        };
+        const t_commit = try std.Thread.spawn(.{}, Committer.run, .{Committer{ .cb_ptr = &cb }});
+        while (arena.ownerHold().?.gpuCount() == 0 and !raw_cb.done.load(.acquire)) {
+            std.Thread.yield() catch {};
+        }
+        try arena.reset();
+        t_commit.join();
+        if (!use_commit_and_wait) cb.release();
+        hc.waitForInflightHandlers();
+        try std.testing.expectEqual(@as(usize, 0), arena.used());
+    }
+}
+
+// ── Test 12: NOT_TERMINAL completion leaves holds held, faults every touched HoldContext, and wakes sleepers ──
+
+test "residency #528: NOT_TERMINAL completion leaks holds safely, marks all touched HoldContexts faulted, and wakes sleeping waiters" {
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    inline for (.{ true, false }) |use_commit_and_wait| {
+        FakeBackend.reset();
+        FakeBackend.g_handler_status.store(hal.CMD_STATUS_NOT_TERMINAL, .release);
+        FakeBackend.g_wait_delay_us.store(30_000, .release);
+        const th = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(th);
+
+        const hc_arena = try createFakeHc();
+        defer hc_arena.destroy();
+        const hc_cb = try createFakeHc();
+        defer hc_cb.destroy();
+
+        var arena = try qs.Arena.initWithHoldContext(dev, 4096, hc_arena);
+        const hold = arena.ownerHold().?;
+        const t = try arena.allocTensor(&.{8}, .float32);
+
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc_cb);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        var enc = try cb.beginCompute();
+        try enc.setTensor(t, 0);
+        enc.end();
+
+        // Start committer on Thread A while completion worker delays 30 ms then fires NOT_TERMINAL.
+        var commit_err: ?Error = null;
+        const Committer = struct {
+            cb_ptr: *qs.CommandBuffer,
+            err_out: *?Error,
+            fn run(self: @This()) void {
+                if (use_commit_and_wait) {
+                    _ = self.cb_ptr.commitAndWait() catch |e| {
+                        self.err_out.* = e;
+                    };
+                } else {
+                    self.cb_ptr.commitAsync() catch |e| {
+                        self.err_out.* = e;
+                    };
+                }
+            }
+        };
+        const t_commit = try std.Thread.spawn(.{}, Committer.run, .{Committer{
+            .cb_ptr = &cb,
+            .err_out = &commit_err,
+        }});
+
+        // Wait until holds are promoted to GPU (open_holds == 0, gpu_holds == 1) so arena.reset()
+        // enters `waitGpuHoldsZero` and sleeps BEFORE NOT_TERMINAL fires!
+        while (hold.openCount() > 0 or hold.gpuCount() == 0) {
+            std.Thread.yield() catch {};
+        }
+
+        // Main thread sleeps in arena.reset() on hc_arena; NOT_TERMINAL MUST mark hc_arena faulted
+        // and broadcast hc_arena.cv so this wakes up with CommandBufferExecutionFailed!
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, arena.reset());
+        t_commit.join();
+        hc_cb.waitForInflightHandlers();
+
+        try std.testing.expect(hc_cb.isFaulted());
+        try std.testing.expect(hc_arena.isFaulted());
+        // Holds were NOT dropped (safe leak when GPU completion is unproven).
+        try std.testing.expectEqual(@as(u32, 1), hold.gpuCount());
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_buf_releases.load(.acquire));
+
+        if (use_commit_and_wait) {
+            try std.testing.expectEqual(@as(?Error, Error.CommandBufferExecutionFailed), commit_err);
+        } else {
+            try std.testing.expectEqual(@as(?Error, null), commit_err);
+            try std.testing.expectError(Error.CommandBufferExecutionFailed, cb.wait());
+            try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_cmd_waits.load(.acquire));
+        }
+
+        // Subsequent reuse attempts also immediately return CommandBufferExecutionFailed (no hang).
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, arena.reset());
+
+        // Drop CPU ref on arena: buffer still stays alive (held by faulted CB, zero UAF).
+        arena.deinit();
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_buf_releases.load(.acquire));
+    }
+}
+
+// ── Test 13: Hold keeps its HoldContext alive past Context.deinit (TSan-clean) ──
+
+test "residency #528: cross-context Hold keeps owner HoldContext alive past owner Context.deinit" {
+    FakeBackend.reset();
+    const hc_a = try createFakeHc();
+    const hc_b = try createFakeHc();
+    defer hc_b.destroy();
+
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    var ctx_a: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_a),
+        .hold_ctx = hc_a,
+    };
+
+    var arena_a = try ctx_a.createArena(4096);
+    const t_a = try arena_a.allocTensor(&.{8}, .float32);
+
+    // Bind ctx_a's arena into a CB owned by ctx_b (`hc_b`).
+    var cb_b = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc_b);
+    const raw_cb_b = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_b);
+    var enc_b = try cb_b.beginCompute();
+    try enc_b.setTensor(t_a, 0);
+    enc_b.end();
+    try cb_b.commitAsync();
+
+    // Drop BOTH `arena_a` and its owning `ctx_a` FIRST while `cb_b` is still in flight!
+    // `ctx_a.deinit()` waits only on `hc_a` (0 handlers) and unrefs `hc_a`.
+    // Because `arena_a`'s Hold retained `hc_a`, `hc_a` stays alive until `cb_b`'s handler finishes waking it.
+    arena_a.deinit();
+    ctx_a.deinit();
+    try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_buf_releases.load(.acquire));
+
+    // Now fire `cb_b`'s completion handler: drops `arena_a`, wakes `hc_a`, and frees `hc_a` last (zero UAF).
+    FakeBackend.fireCb(raw_cb_b, 0);
+    try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_buf_releases.load(.acquire));
+    cb_b.release();
+}
+
+// ── Test 14: Single completion sequence & duplicate addCompletedHandler refusal ──
+
+test "residency #528: duplicate addCompletedHandler is refused and commitAndWait/commitAsync run completion sequence via hook" {
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    const SeqState = struct {
+        hold_dropped: std.atomic.Value(bool) = .init(false),
+        cb_calls: std.atomic.Value(u32) = .init(0),
+        cb_ran: std.atomic.Value(bool) = .init(false),
+        cb_saw_drop: std.atomic.Value(bool) = .init(false),
+    };
+    const Res = struct {
+        hold: Hold,
+        st: *SeqState,
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.st.hold_dropped.store(true, .release);
+        }
+    };
+    const onCb = struct {
+        fn call(raw: ?*anyopaque, status: c_int) callconv(.c) void {
+            const st: *SeqState = @ptrCast(@alignCast(raw.?));
+            _ = st.cb_calls.fetchAdd(1, .acq_rel);
+            st.cb_saw_drop.store(st.hold_dropped.load(.acquire), .release);
+            st.cb_ran.store(true, .release);
+            std.debug.assert(status == 0);
+        }
+    }.call;
+
+    // 1. Duplicate addCompletedHandler on the same CB is refused with UnsupportedOperation,
+    //    and releasing an uncommitted CB never invokes the registered user callback.
+    {
+        FakeBackend.reset();
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        var st: SeqState = .{};
+        try cb.addCompletedHandler(onCb, &st);
+        try std.testing.expectError(Error.UnsupportedOperation, cb.addCompletedHandler(onCb, &st));
+        cb.release();
+        try std.testing.expectEqual(@as(u32, 0), st.cb_calls.load(.acquire));
+        try std.testing.expect(!st.cb_ran.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_hook_calls.load(.acquire));
+    }
+
+    // 2. Both commitAndWait and commitAsync run the single completion sequence via the hook:
+    //    holds drop strictly BEFORE the registered user callback runs!
+    inline for (.{ true, false }) |use_commit_and_wait| {
+        FakeBackend.reset();
+        const th = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(th);
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        _ = dev;
+
+        var st: SeqState = .{};
+        var res = Res{ .hold = Hold.init(Res.onDrop, hc), .st = &st };
+        var t = try qs.Tensor.initContiguous(@ptrFromInt(0x9700), 0, null, &.{4}, .float32);
+        t.owner = &res.hold;
+
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+
+        try cb.addCompletedHandler(onCb, &st);
+        var enc = try cb.beginCompute();
+        try enc.setTensor(t, 0);
+        enc.end();
+        // Drop CPU ref before commit so `releaseAllGpu` triggers `Res.onDrop` (last ref).
+        res.hold.release();
+
+        if (use_commit_and_wait) {
+            _ = try cb.commitAndWait();
+        } else {
+            try cb.commitAsync();
+            cb.release();
+        }
+        hc.waitForInflightHandlers();
+        try std.testing.expect(st.hold_dropped.load(.acquire));
+        try std.testing.expect(st.cb_ran.load(.acquire));
+        try std.testing.expect(st.cb_saw_drop.load(.acquire));
+    }
+}
+
+// ── Test 15: endHandler delay hook racing Context.deinit and Runtime.deinitInPlace (TSan) ──
+
+test "residency #528: endHandler delay between decrement and unlock races Context.deinit and Runtime.deinitInPlace cleanly under TSan" {
+    const delayHook = struct {
+        fn run() void {
+            _ = usleep(20_000);
+        }
+    }.run;
+
+    qs.lifecycle.hold.setTestEndHandlerHook(delayHook);
+    defer qs.lifecycle.hold.setTestEndHandlerHook(null);
+
+    // 1. Race Context.deinit against endHandler sleeping 20 ms between decrement+broadcast and unlock.
+    {
+        FakeBackend.reset();
+        const hc = try createFakeHc();
+        var ctx: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
+            .queue = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) },
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
+            .hold_ctx = hc,
+        };
+
+        var arena = try ctx.createArena(4096);
+        const t = try arena.allocTensor(&.{8}, .float32);
+        var cb = try ctx.beginCommandBuffer(true);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        var enc = try cb.beginCompute();
+        try enc.setTensor(t, 0);
+        enc.end();
+        try cb.commitAsync();
+        cb.release();
+        arena.deinit();
+
+        const th = try std.Thread.spawn(.{}, struct {
+            fn run(fcb: *FakeCb) void {
+                FakeBackend.fireCb(fcb, 0);
+            }
+        }.run, .{raw_cb});
+        // Wait briefly so handler is right inside the 20 ms window between dec+broadcast and unlock!
+        _ = usleep(5_000);
+        ctx.deinit();
+        th.join();
+    }
+
+    // 2. Race Runtime.deinitInPlace against an in-flight ActiveStream CB handler that fires a
+    //    FAILED status (-1) and pauses after `handler_mu` unlocks before `signalEventCpuOwner`,
+    //    plus inside `endHandler` between decrement+broadcast and unlock.
+    {
+        FakeBackend.reset();
+        const sa = qs.mlx.slice_a_test;
+        sa.setAfterHandlerUnlockHook(delayHook);
+        defer sa.setAfterHandlerUnlockHook(null);
+
+        const hc = try createFakeHc();
+        const ctx_val: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = try qs.config.snapshot() },
+            .queue = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) },
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
+            .hold_ctx = hc,
+        };
+        const rt = try std.heap.c_allocator.create(sa.TestRuntime);
+        defer std.heap.c_allocator.destroy(rt);
+        try sa.initRuntimeWithContext(rt, ctx_val);
+
+        const ep = try sa.runtimeOpenAndFlushStream0(rt);
+        try std.testing.expectEqual(@as(u64, 1), ep);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+
+        // Signal GPU event so syncAllStreamsTerminal returns immediately, leaving the handler
+        // thread racing Runtime.deinitInPlace inside completeEpoch (status = -1 -> signalEventCpuOwner)
+        // and endHandler!
+        FakeBackend.eventSignalCpu(@ptrFromInt(0x4000), ep);
+        const th = try std.Thread.spawn(.{}, struct {
+            fn run(fcb: *FakeCb) void {
+                _ = usleep(10_000);
+                FakeBackend.fireCb(fcb, -1);
+            }
+        }.run, .{raw_cb});
+
+        sa.deinitRuntime(rt);
+        th.join();
+    }
+}
+
+// ── Test 16: llm.Step checked Busy refusal (no silent mark leak) ─────────────
+
+test "residency #528: llm.Step.begin and Step.finish refuse Busy without leaking arena mark" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+    var ctx: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
+        .queue = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) },
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
+        .hold_ctx = hc,
+    };
+    defer {
+        ctx.wraps.deinit();
+        ctx.pipelines.deinit();
+    }
+
+    var scratch = try ctx.createArena(4096);
+    defer scratch.deinit();
+    const base_t = try scratch.allocTensor(&.{8}, .float32);
+    const base_used = scratch.used();
+
+    // 1. Another open CB holding `scratch` causes Step.begin to fail with Error.Busy.
+    {
+        var other_cb = try ctx.beginCommandBuffer(false);
+        const raw_other = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_other);
+        var other_enc = try other_cb.beginCompute();
+        try other_enc.setTensor(base_t, 0);
+        other_enc.end();
+        try std.testing.expectError(Error.Busy, qs.llm.Step.begin(&ctx, &scratch));
+        other_cb.release();
+    }
+
+    // 2. Step.finish refuses Error.Busy (preserving scratch.used() and step.mark) if a second
+    //    uncommitted CB grabs `scratch`, and succeeds once that second CB is released.
+    {
+        var step = try qs.llm.Step.begin(&ctx, &scratch);
+        const extra_t = try scratch.allocTensor(&.{8}, .float32);
+        try std.testing.expect(scratch.used() > base_used);
+
+        var other_cb = try ctx.beginCommandBuffer(false);
+        const raw_other = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_other);
+        var other_enc = try other_cb.beginCompute();
+        try other_enc.setTensor(extra_t, 0);
+        other_enc.end();
+
+        try std.testing.expectError(Error.Busy, step.finish());
+        try std.testing.expect(step.mark != null);
+        try std.testing.expect(scratch.used() > base_used);
+
+        other_cb.release();
+        try step.finish();
+        try std.testing.expect(step.mark == null);
+        try std.testing.expectEqual(base_used, scratch.used());
+    }
+}
+
+// ── Test 17: WrapCache.wrapExternal OOM ref balance & faulted error reporting ─
+
+test "residency #528: WrapCache.wrapExternal releases HoldContext ref on map.put OOM and faulted reset reports execution failure" {
+    // 1. WrapCache.wrapExternal OOM on map.put must release BOTH the wrapped buffer AND the
+    //    HoldContext ref taken by Hold.init (zero HoldContext ref leak).
+    {
+        FakeBackend.reset();
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        try std.testing.expectEqual(@as(u32, 1), hc.refs.load(.acquire));
+
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        var wraps = qs.WrapCache.initWithVTableAndHoldContext(failing.allocator(), &FakeBackend.vt_with_handler, hc);
+        defer wraps.deinit();
+
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        var data: [16]f32 align(64) = @splat(1.0);
+        try std.testing.expectError(Error.OutOfMemory, wraps.wrapExternal(dev, &data, @sizeOf(@TypeOf(data))));
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), hc.refs.load(.acquire));
+    }
+
+    // 2. After a NOT_TERMINAL completion leaves `arena` held with `hc` faulted (`gpu_holds > 0`, `hc.isFaulted`),
+    //    `llm.Step.finish()` returns `Error.CommandBufferExecutionFailed` (preserving `step.mark`).
+    {
+        FakeBackend.reset();
+        FakeBackend.g_handler_status.store(hal.CMD_STATUS_NOT_TERMINAL, .release);
+        const th = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(th);
+
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        var ctx: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
+            .queue = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) },
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
+            .hold_ctx = hc,
+        };
+        defer {
+            ctx.wraps.deinit();
+            ctx.pipelines.deinit();
+        }
+
+        var arena = try ctx.createArena(4096);
+        defer arena.deinit();
+        var step = try qs.llm.Step.begin(&ctx, &arena);
+        const t = try arena.allocTensor(&.{8}, .float32);
+
+        // Bind `arena` into a CB whose completion reports NOT_TERMINAL: hold stays at gpu_holds=1 and hc faults.
+        var bad_cb = try ctx.beginCommandBuffer(false);
+        const raw_bad = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_bad);
+        var enc = try bad_cb.beginCompute();
+        try enc.setTensor(t, 0);
+        enc.end();
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, bad_cb.commitAndWait());
+        hc.waitForInflightHandlers();
+
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, step.finish());
+        try std.testing.expect(step.mark != null);
+        // Best-effort teardown on a lost context: `Step.deinit()` must swallow
+        // `CommandBufferExecutionFailed` without panicking even in safety builds.
+        step.deinit();
+    }
+}
+
+// ── Test 18: In-flight command-buffer capacity bound keeps pool allocations bounded ──
+
+test "residency #528: commitAsync waitForCapacity bounds in-flight CBs to MAX_INFLIGHT_CBS+1 and bounds SlabPool fresh allocations" {
+    const SlowCb = struct {
+        handler_fn: ?hal.CmdCompletedFn = null,
+        handler_ctx: ?*anyopaque = null,
+    };
+    const SlowWorker = struct {
+        var mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+        var cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER;
+        var stop_flag: bool = false;
+        var queue: [256]*SlowCb = undefined;
+        var head: usize = 0;
+        var tail: usize = 0;
+        var hc_ptr: ?*HoldContext = null;
+        var fresh_allocs: std.atomic.Value(u32) = .init(0);
+        var max_inflight: std.atomic.Value(u32) = .init(0);
+        var next_buf_id: std.atomic.Value(usize) = .init(0x50000);
+
+        fn reset(hc: *HoldContext) void {
+            mu = std.c.PTHREAD_MUTEX_INITIALIZER;
+            cv = std.c.PTHREAD_COND_INITIALIZER;
+            stop_flag = false;
+            head = 0;
+            tail = 0;
+            hc_ptr = hc;
+            fresh_allocs.store(0, .release);
+            max_inflight.store(0, .release);
+        }
+
+        fn workerMain() void {
+            while (true) {
+                var item: ?*SlowCb = null;
+                {
+                    _ = std.c.pthread_mutex_lock(&mu);
+                    defer _ = std.c.pthread_mutex_unlock(&mu);
+                    while (head == tail and !stop_flag) {
+                        _ = std.c.pthread_cond_wait(&cv, &mu);
+                    }
+                    if (head != tail) {
+                        item = queue[head % queue.len];
+                        head += 1;
+                    } else if (stop_flag) {
+                        return;
+                    }
+                }
+                if (item) |cb| {
+                    // Simulate GPU work slower than CPU encoding (1.5 ms per CB).
+                    _ = usleep(1_500);
+                    if (cb.handler_fn) |f| {
+                        f(cb.handler_ctx, 0);
+                    }
+                    std.heap.c_allocator.destroy(cb);
+                }
+            }
+        }
+
+        fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) Error!hal.RawBuffer {
+            _ = fresh_allocs.fetchAdd(1, .acq_rel);
+            const id = next_buf_id.fetchAdd(0x1000, .monotonic);
+            return .{ .raw = @ptrFromInt(id), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufferRelease(_: *anyopaque) void {}
+        fn eventCreate(_: *anyopaque) Error!*anyopaque {
+            return @ptrFromInt(0x7000);
+        }
+        fn eventRelease(_: *anyopaque) void {}
+        fn eventValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn cmdBegin(_: *anyopaque, _: bool) Error!*anyopaque {
+            const cb = std.heap.c_allocator.create(SlowCb) catch return Error.OutOfMemory;
+            cb.* = .{};
+            return @ptrCast(cb);
+        }
+        fn cmdBeginCompute(_: *anyopaque) Error!*anyopaque {
+            return @ptrFromInt(0x8000);
+        }
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encEnd(_: *anyopaque) void {}
+        fn cmdAddCompletedHandler(raw: *anyopaque, cb_fn: hal.CmdCompletedFn, ctx: ?*anyopaque) Error!void {
+            const cb: *SlowCb = @ptrCast(@alignCast(raw));
+            cb.handler_fn = cb_fn;
+            cb.handler_ctx = ctx;
+        }
+        fn cmdCommitAsync(raw: *anyopaque) Error!void {
+            const cb: *SlowCb = @ptrCast(@alignCast(raw));
+            if (hc_ptr) |hc| {
+                const cur = hc.inflightHandlers();
+                _ = max_inflight.fetchMax(cur, .acq_rel);
+            }
+            _ = std.c.pthread_mutex_lock(&mu);
+            queue[tail % queue.len] = cb;
+            tail += 1;
+            _ = std.c.pthread_cond_signal(&cv);
+            _ = std.c.pthread_mutex_unlock(&mu);
+        }
+        fn cmdRelease(_: *anyopaque) void {}
+    };
+
+    var vt: hal.VTable = FakeBackend.vt_with_handler;
+    vt.bufferAlloc = SlowWorker.bufferAlloc;
+    vt.bufferRelease = SlowWorker.bufferRelease;
+    vt.eventCreate = SlowWorker.eventCreate;
+    vt.eventRelease = SlowWorker.eventRelease;
+    vt.eventValue = SlowWorker.eventValue;
+    vt.cmdBegin = SlowWorker.cmdBegin;
+    vt.cmdBeginCompute = SlowWorker.cmdBeginCompute;
+    vt.encSetBuffer = SlowWorker.encSetBuffer;
+    vt.encEnd = SlowWorker.encEnd;
+    vt.cmdAddCompletedHandler = SlowWorker.cmdAddCompletedHandler;
+    vt.cmdCommitAsync = SlowWorker.cmdCommitAsync;
+    vt.cmdRelease = SlowWorker.cmdRelease;
+
+    const hc = try createFakeHc();
+    defer hc.destroy();
+    SlowWorker.reset(hc);
+
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    defer pool.deinit();
+
+    const PoolBox = struct {
+        hold: Hold,
+        pool_ptr: *qs.pool.SlabPool,
+        pb: qs.pool.PooledBuf,
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.pool_ptr.release(self.pb);
+            std.heap.c_allocator.destroy(self);
+        }
+    };
+
+    const th = try std.Thread.spawn(.{}, SlowWorker.workerMain, .{});
+    defer {
+        _ = std.c.pthread_mutex_lock(&SlowWorker.mu);
+        SlowWorker.stop_flag = true;
+        _ = std.c.pthread_cond_broadcast(&SlowWorker.cv);
+        _ = std.c.pthread_mutex_unlock(&SlowWorker.mu);
+        th.join();
+    }
+
+    const total_commits: usize = 100;
+    for (0..total_commits) |_| {
+        const pb = try pool.acquireForGpu(65536);
+        const box = try std.heap.c_allocator.create(PoolBox);
+        box.* = .{
+            .hold = Hold.init(PoolBox.onDrop, hc),
+            .pool_ptr = &pool,
+            .pb = pb,
+        };
+        var t = try qs.Tensor.initContiguous(pb.buf.raw, 0, null, &.{16384}, .float32);
+        t.owner = &box.hold;
+
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        var enc = try cb.beginCompute();
+        try enc.setTensor(t, 0);
+        enc.end();
+        try cb.commitAsync();
+        cb.release();
+        // Drop CPU ref immediately so `pb` returns to `SlabPool` strictly via the GPU completion handler.
+        box.hold.release();
+    }
+
+    hc.waitForInflightHandlers();
+
+    const max_inf = SlowWorker.max_inflight.load(.acquire);
+    const allocs = SlowWorker.fresh_allocs.load(.acquire);
+    // In-flight handlers must never exceed MAX_INFLIGHT_CBS + 1 (the cap plus the commit that waits).
+    try std.testing.expect(max_inf <= HoldContext.MAX_INFLIGHT_CBS + 1);
+    try std.testing.expect(max_inf >= HoldContext.MAX_INFLIGHT_CBS);
+    // 100 sequential commits with slow GPU completion must reuse slabs rather than allocating 100.
+    try std.testing.expect(allocs <= 20);
+}
+
+// ── Test 19: Terminal fault drops holds (context healthy); NOT_TERMINAL loses context ──
+
+test "residency #528: terminal GPU fault drops holds and keeps context healthy; NOT_TERMINAL leaks holds, loses context, and runs callback" {
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+    const Res = struct {
+        hold: Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+    const CbRec = struct {
+        calls: std.atomic.Value(u32) = .init(0),
+        last_status: std.atomic.Value(c_int) = .init(99),
+        fn onDone(raw: ?*anyopaque, status: c_int) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.last_status.store(status, .release);
+            _ = self.calls.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    // Case A: terminal GPU fault (status = -1, e.g. Metal MTLCommandBufferStatusError).
+    // Holds drop normally, context stays healthy, callback runs with -1, reuse gate succeeds.
+    {
+        FakeBackend.reset();
+        const hc = try createFakeHc();
+        defer hc.destroy();
+
+        var res = Res{ .hold = Hold.init(Res.onDrop, hc) };
+        var t = try qs.Tensor.initContiguous(@ptrFromInt(0x9800), 0, null, &.{4}, .float32);
+        t.owner = &res.hold;
+
+        var rec: CbRec = .{};
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        try cb.addCompletedHandler(CbRec.onDone, &rec);
+        var enc = try cb.beginCompute();
+        try enc.setTensor(t, 0);
+        enc.end();
+        try cb.commitAsync();
+
+        FakeBackend.fireCb(raw_cb, -1);
+
+        try std.testing.expectEqual(@as(u32, 1), rec.calls.load(.acquire));
+        try std.testing.expectEqual(@as(c_int, -1), rec.last_status.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), res.hold.gpuCount());
+        try std.testing.expect(!hc.isFaulted());
+        try res.hold.waitForReuse();
+        res.hold.release();
+        try std.testing.expect(res.dropped.load(.acquire));
+        cb.release();
+    }
+
+    // Case B: CMD_STATUS_NOT_TERMINAL (-2).
+    // Holds stay elevated, every touched context becomes permanently lost, callback still runs
+    // once with -2, held resource reuse fails with CommandBufferExecutionFailed, while an unheld
+    // resource (gpu_holds == 0) on the same lost context still reuses normally.
+    {
+        FakeBackend.reset();
+        const hc_cb = try createFakeHc();
+        defer hc_cb.destroy();
+        const hc_res = try createFakeHc();
+        defer hc_res.destroy();
+
+        var held = Res{ .hold = Hold.init(Res.onDrop, hc_res) };
+        var idle = Res{ .hold = Hold.init(Res.onDrop, hc_res) };
+        var t = try qs.Tensor.initContiguous(@ptrFromInt(0x9810), 0, null, &.{4}, .float32);
+        t.owner = &held.hold;
+
+        var rec: CbRec = .{};
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc_cb);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        try cb.addCompletedHandler(CbRec.onDone, &rec);
+        var enc = try cb.beginCompute();
+        try enc.setTensor(t, 0);
+        enc.end();
+        try cb.commitAsync();
+
+        FakeBackend.fireCb(raw_cb, hal.CMD_STATUS_NOT_TERMINAL);
+
+        try std.testing.expectEqual(@as(u32, 1), rec.calls.load(.acquire));
+        try std.testing.expectEqual(hal.CMD_STATUS_NOT_TERMINAL, rec.last_status.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), held.hold.gpuCount());
+        try std.testing.expect(hc_cb.isFaulted());
+        try std.testing.expect(hc_res.isFaulted());
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, held.hold.waitForReuse());
+        // Unheld resource (gpu_holds == 0) on the same lost context reuses normally.
+        try idle.hold.waitForReuse();
+
+        idle.hold.release();
+        try std.testing.expect(idle.dropped.load(.acquire));
+        // Dropping CPU ref on `held` leaves it alive (safe leak; GPU hold still held).
+        held.hold.release();
+        try std.testing.expect(!held.dropped.load(.acquire));
+        cb.release();
+    }
+}
+
+// ── Test 20: Single-stream flush past MAX_INFLIGHT_CBS capacity drains without deadlock ──
+
+test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains without deadlock" {
+    const EventCb = struct {
+        wait_ev: ?*anyopaque = null,
+        wait_val: u64 = 0,
+        sig_ev: ?*anyopaque = null,
+        sig_val: u64 = 0,
+        handler_fn: ?hal.CmdCompletedFn = null,
+        handler_ctx: ?*anyopaque = null,
+    };
+    const EventWorker = struct {
+        var mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+        var cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER;
+        var stop_flag: bool = false;
+        var queue: [64]*EventCb = undefined;
+        var head: usize = 0;
+        var tail: usize = 0;
+        var next_ev_id: std.atomic.Value(usize) = .init(0x7000);
+        var ev_vals: [8]std.atomic.Value(u64) = @splat(.init(0));
+        var last_stream0_sig_committed: std.atomic.Value(u64) = .init(0);
+
+        fn reset() void {
+            mu = std.c.PTHREAD_MUTEX_INITIALIZER;
+            cv = std.c.PTHREAD_COND_INITIALIZER;
+            stop_flag = false;
+            head = 0;
+            tail = 0;
+            next_ev_id.store(0x7000, .release);
+            for (&ev_vals) |*v| v.store(0, .release);
+            last_stream0_sig_committed.store(0, .release);
+        }
+
+        fn evIndex(raw: *anyopaque) usize {
+            const addr = @intFromPtr(raw);
+            return ((addr - 0x7000) / 0x10) % ev_vals.len;
+        }
+
+        fn workerMain() void {
+            while (true) {
+                var item: ?*EventCb = null;
+                {
+                    _ = std.c.pthread_mutex_lock(&mu);
+                    defer _ = std.c.pthread_mutex_unlock(&mu);
+                    while (head == tail and !stop_flag) {
+                        _ = std.c.pthread_cond_wait(&cv, &mu);
+                    }
+                    if (head != tail) {
+                        item = queue[head % queue.len];
+                        head += 1;
+                    } else if (stop_flag) {
+                        return;
+                    }
+                }
+                if (item) |cb| {
+                    _ = usleep(2_000);
+                    if (cb.wait_ev) |wev| {
+                        // Producer MUST already have been signaled in FIFO order before consumer!
+                        const cur = ev_vals[evIndex(wev)].load(.acquire);
+                        std.debug.assert(cur >= cb.wait_val);
+                    }
+                    if (cb.sig_ev) |sev| {
+                        _ = ev_vals[evIndex(sev)].fetchMax(cb.sig_val, .acq_rel);
+                    }
+                    if (cb.handler_fn) |f| {
+                        f(cb.handler_ctx, 0);
+                    }
+                    std.heap.c_allocator.destroy(cb);
+                }
+            }
+        }
+
+        fn streamCreate(_: *anyopaque) Error!*anyopaque {
+            return @ptrFromInt(0x2010);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+        fn eventCreate(_: *anyopaque) Error!*anyopaque {
+            const id = next_ev_id.fetchAdd(0x10, .acq_rel);
+            return @ptrFromInt(id);
+        }
+        fn eventRelease(_: *anyopaque) void {}
+        fn eventValue(raw: *anyopaque) u64 {
+            return ev_vals[evIndex(raw)].load(.acquire);
+        }
+        fn eventSignalCpu(raw: *anyopaque, val: u64) void {
+            _ = ev_vals[evIndex(raw)].fetchMax(val, .acq_rel);
+        }
+        fn cmdBegin(_: *anyopaque, _: bool) Error!*anyopaque {
+            const cb = std.heap.c_allocator.create(EventCb) catch return Error.OutOfMemory;
+            cb.* = .{};
+            return @ptrCast(cb);
+        }
+        fn cmdWaitEvent(raw: *anyopaque, ev: *anyopaque, val: u64) Error!void {
+            const cb: *EventCb = @ptrCast(@alignCast(raw));
+            cb.wait_ev = ev;
+            cb.wait_val = val;
+        }
+        fn cmdSignalEvent(raw: *anyopaque, ev: *anyopaque, val: u64) Error!void {
+            const cb: *EventCb = @ptrCast(@alignCast(raw));
+            cb.sig_ev = ev;
+            cb.sig_val = val;
+        }
+        fn cmdBeginCompute(_: *anyopaque) Error!*anyopaque {
+            return @ptrFromInt(0x8000);
+        }
+        fn encEnd(_: *anyopaque) void {}
+        fn cmdAddCompletedHandler(raw: *anyopaque, cb_fn: hal.CmdCompletedFn, ctx: ?*anyopaque) Error!void {
+            const cb: *EventCb = @ptrCast(@alignCast(raw));
+            cb.handler_fn = cb_fn;
+            cb.handler_ctx = ctx;
+        }
+        fn cmdCommitAsync(raw: *anyopaque) Error!void {
+            const cb: *EventCb = @ptrCast(@alignCast(raw));
+            if (cb.sig_ev) |sev| {
+                if (evIndex(sev) == 0) {
+                    _ = last_stream0_sig_committed.fetchMax(cb.sig_val, .acq_rel);
+                }
+            }
+            _ = std.c.pthread_mutex_lock(&mu);
+            queue[tail % queue.len] = cb;
+            tail += 1;
+            _ = std.c.pthread_cond_signal(&cv);
+            _ = std.c.pthread_mutex_unlock(&mu);
+        }
+        fn cmdWait(_: *anyopaque) Error!hal.Timing {
+            return .{};
+        }
+        fn cmdRelease(_: *anyopaque) void {}
+    };
+
+    var vt: hal.VTable = FakeBackend.vt_with_handler;
+    vt.streamCreate = EventWorker.streamCreate;
+    vt.streamRelease = EventWorker.streamRelease;
+    vt.eventCreate = EventWorker.eventCreate;
+    vt.eventRelease = EventWorker.eventRelease;
+    vt.eventValue = EventWorker.eventValue;
+    vt.eventSignalCpu = EventWorker.eventSignalCpu;
+    vt.cmdBegin = EventWorker.cmdBegin;
+    vt.cmdWaitEvent = EventWorker.cmdWaitEvent;
+    vt.cmdSignalEvent = EventWorker.cmdSignalEvent;
+    vt.cmdBeginCompute = EventWorker.cmdBeginCompute;
+    vt.encEnd = EventWorker.encEnd;
+    vt.cmdAddCompletedHandler = EventWorker.cmdAddCompletedHandler;
+    vt.cmdCommitAsync = EventWorker.cmdCommitAsync;
+    vt.cmdWait = EventWorker.cmdWait;
+    vt.cmdRelease = EventWorker.cmdRelease;
+
+    EventWorker.reset();
+    const th = try std.Thread.spawn(.{}, EventWorker.workerMain, .{});
+    defer {
+        _ = std.c.pthread_mutex_lock(&EventWorker.mu);
+        EventWorker.stop_flag = true;
+        _ = std.c.pthread_cond_broadcast(&EventWorker.cv);
+        _ = std.c.pthread_mutex_unlock(&EventWorker.mu);
+        th.join();
+    }
+
+    const sa = qs.mlx.slice_a_test;
+    const hc = try createFakeHc();
+    const ctx_val: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = try qs.config.snapshot() },
+        .queue = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) },
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &vt, hc),
+        .hold_ctx = hc,
+    };
+    const rt = try std.heap.c_allocator.create(sa.TestRuntime);
+    defer std.heap.c_allocator.destroy(rt);
+    try sa.initRuntimeWithContext(rt, ctx_val);
+    defer sa.deinitRuntime(rt);
+
+    // Fill MAX_INFLIGHT_CBS (10) CBs in flight on stream 0.
+    for (0..HoldContext.MAX_INFLIGHT_CBS) |_| {
+        _ = try sa.runtimeOpenAndFlushStream0(rt);
+    }
+
+    // Open stream 0's epoch 11 while MAX_INFLIGHT_CBS (10) CBs are in flight, then flush it
+    // past the in-flight capacity cap — waits for an in-flight slot and completes cleanly.
+    const prod_ep = try sa.runtimeOpenStream0Unflushed(rt);
+    try std.testing.expectEqual(@as(u64, HoldContext.MAX_INFLIGHT_CBS + 1), prod_ep);
+    try sa.runtimeFlushStream0(rt);
+
+    try sa.runtimeSyncAll(rt);
+    try std.testing.expectEqual(prod_ep, EventWorker.last_stream0_sig_committed.load(.acquire));
+}
+
+// ── Test 21 (Residency rev 2.7 D3 Test 2 & Mutant 4): built-in CUDA/HIP/rdna4 hook refusal + zero-hold CB hook ──
+
+test "residency #528 (D3): built-in CUDA/HIP/rdna4 hooks refuse commits cleanly and zero-hold CBs still install the hook" {
+    const DummyCb = struct {
+        fn onDone(_: ?*anyopaque, _: c_int) callconv(.c) void {}
+    };
+
+    // Part A: built-in CUDA, HIP, and rdna4_hsa `cmdAddCompletedHandler` return UnsupportedOperation
+    // (CUDA records "no completion hook (#295)" in lastError), and committing via CommandBuffer
+    // leaves 0 open holds, 0 GPU holds, 0 inflight_handlers, and 0 leaked CmdState slots.
+    try std.testing.expectError(Error.UnsupportedOperation, hal.cuda.vtable.cmdAddCompletedHandler(@ptrFromInt(0x1), DummyCb.onDone, null));
+    try std.testing.expect(std.mem.indexOf(u8, hal.cuda.vtable.lastError(), "no completion hook (#295)") != null);
+    try std.testing.expectError(Error.UnsupportedOperation, hal.hip.vtable.cmdAddCompletedHandler(@ptrFromInt(0x1), DummyCb.onDone, null));
+    try std.testing.expectError(Error.UnsupportedOperation, hal.rdna4_hsa.vtable.cmdAddCompletedHandler(@ptrFromInt(0x1), DummyCb.onDone, null));
+
+    {
+        FakeBackend.reset();
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        const slots_before = qs.encoder.cmdStatesLiveCountForTest();
+
+        var cuda_like_vt = FakeBackend.vt_with_handler;
+        cuda_like_vt.kind = .cuda;
+        cuda_like_vt.cmdAddCompletedHandler = hal.cuda.vtable.cmdAddCompletedHandler;
+        const stream: qs.Stream = .{ .vt = &cuda_like_vt, .raw = @ptrFromInt(0x2000) };
+
+        const Res = struct {
+            hold: Hold,
+            dropped: std.atomic.Value(bool) = .init(false),
+            fn onDrop(h: *Hold) void {
+                const self: *@This() = @fieldParentPtr("hold", h);
+                self.dropped.store(true, .release);
+            }
+        };
+        var res = Res{ .hold = Hold.init(Res.onDrop, hc) };
+        var t = try qs.Tensor.initContiguous(@ptrFromInt(0x9900), 0, null, &.{4}, .float32);
+        t.owner = &res.hold;
+
+        // 1. commitAsync refuses with UnsupportedOperation; defer release cleans slot.
+        {
+            var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+            const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+            defer std.heap.c_allocator.destroy(raw_cb);
+            defer cb.release();
+
+            var enc = try cb.beginCompute();
+            try enc.setTensor(t, 0);
+            enc.end();
+            try std.testing.expectError(Error.UnsupportedOperation, cb.commitAsync());
+            try std.testing.expectEqual(@as(u32, 0), res.hold.openCount());
+            try std.testing.expectEqual(@as(u32, 0), res.hold.gpuCount());
+            try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
+        }
+        try std.testing.expectEqual(slots_before, qs.encoder.cmdStatesLiveCountForTest());
+
+        // 2. commitAndWait refuses with UnsupportedOperation and retires slot even without defer release.
+        {
+            var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+            const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+            defer std.heap.c_allocator.destroy(raw_cb);
+
+            var enc = try cb.beginCompute();
+            try enc.setTensor(t, 0);
+            enc.end();
+            try std.testing.expectError(Error.UnsupportedOperation, cb.commitAndWait());
+            try std.testing.expectEqual(@as(u32, 0), res.hold.openCount());
+            try std.testing.expectEqual(@as(u32, 0), res.hold.gpuCount());
+            try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
+        }
+        try std.testing.expectEqual(slots_before, qs.encoder.cmdStatesLiveCountForTest());
+        res.hold.release();
+        try std.testing.expect(res.dropped.load(.acquire));
+    }
+
+    // Part B (kills rev 2.7 Mutant 4): a CB with ZERO holds and ZERO user callback still installs
+    // the mandatory completion hook and increments `inflight_handlers`.
+    {
+        FakeBackend.reset();
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+
+        try cb.commitAsync();
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_hook_calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), hc.inflightHandlers());
+
+        FakeBackend.fireCb(raw_cb, hal.CMD_STATUS_NOT_TERMINAL);
+        try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
+        // Even a zero-hold CB reporting NOT_TERMINAL marks its HoldContext permanently lost.
+        try std.testing.expect(hc.isFaulted());
+        cb.release();
+    }
+}
+
+// ── Test 22 (D4 one-way invariant, kills M8b): status-0 CB never clears faulted ──
+
+test "residency #528 (D4): faulted is permanently one-way and is not cleared by a later status-0 CB" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+
+    const Res = struct {
+        hold: Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+    var res1 = Res{ .hold = Hold.init(Res.onDrop, hc) };
+    var res2 = Res{ .hold = Hold.init(Res.onDrop, hc) };
+    var t1 = try qs.Tensor.initContiguous(@ptrFromInt(0x9A00), 0, null, &.{4}, .float32);
+    t1.owner = &res1.hold;
+    var t2 = try qs.Tensor.initContiguous(@ptrFromInt(0x9A10), 0, null, &.{4}, .float32);
+    t2.owner = &res2.hold;
+
+    // 1. Fault `hc` with CMD_STATUS_NOT_TERMINAL on CB 1 holding `res1`.
+    var cb1 = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+    const raw_cb1 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb1);
+    {
+        var enc1 = try cb1.beginCompute();
+        try enc1.setTensor(t1, 0);
+        enc1.end();
+    }
+    try cb1.commitAsync();
+    FakeBackend.fireCb(raw_cb1, hal.CMD_STATUS_NOT_TERMINAL);
+    try std.testing.expect(hc.isFaulted());
+    try std.testing.expectEqual(@as(u32, 1), res1.hold.gpuCount());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, res1.hold.waitForReuse());
+
+    // 2. Commit and complete a status-0 CB 2 holding `res2` on the SAME `hc` (triggers `notifyDrops`).
+    var cb2 = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+    const raw_cb2 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb2);
+    {
+        var enc2 = try cb2.beginCompute();
+        try enc2.setTensor(t2, 0);
+        enc2.end();
+    }
+    try cb2.commitAsync();
+    FakeBackend.fireCb(raw_cb2, 0);
+    try std.testing.expectEqual(@as(u32, 0), res2.hold.gpuCount());
+    try res2.hold.waitForReuse();
+
+    // `hc.isFaulted()` MUST remain permanently true, and `res1.hold.waitForReuse()` MUST still fail!
+    try std.testing.expect(hc.isFaulted());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, res1.hold.waitForReuse());
+
+    res2.hold.release();
+    try std.testing.expect(res2.dropped.load(.acquire));
+    res1.hold.release();
+    try std.testing.expect(!res1.dropped.load(.acquire));
+    cb2.release();
+    cb1.release();
+}
+
+// ── Test 23 (D4 Context recovery): NOT_TERMINAL on Context A leaves fresh Context B healthy ──
+
+test "residency #528 (D4): Context.allocBuffer binds to Context hold_ctx so recreating Context recovers cleanly" {
+    FakeBackend.reset();
+    const fallback = qs.lifecycle.hold.fallbackContext();
+    try std.testing.expect(!fallback.isFaulted());
+
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    // 1. Context A allocates a buffer via `ctx_a.allocBuffer`, binds it into a CB, and suffers NOT_TERMINAL.
+    const hc_a = try createFakeHc();
+    var ctx_a: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_a),
+        .hold_ctx = hc_a,
+    };
+    var buf_a = try ctx_a.allocBuffer(4096);
+    const t_a = try buf_a.asTensor(&.{16}, .float32);
+
+    var cb_a = try ctx_a.beginCommandBuffer(false);
+    const raw_cb_a = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_a);
+    {
+        var enc_a = try cb_a.beginCompute();
+        try enc_a.setTensor(t_a, 0);
+        enc_a.end();
+    }
+    try cb_a.commitAsync();
+    FakeBackend.fireCb(raw_cb_a, hal.CMD_STATUS_NOT_TERMINAL);
+
+    try std.testing.expect(hc_a.isFaulted());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, buf_a.ownerHold().?.waitForReuse());
+    // Critical: `Context.allocBuffer` did NOT attach to the static process-wide fallback context!
+    try std.testing.expect(!fallback.isFaulted());
+
+    // Teardown of lost Context A is best-effort (`buf_a`'s leaked GPU hold keeps `hc_a` alive safely).
+    cb_a.release();
+    buf_a.deinit();
+    ctx_a.deinit();
+
+    // 2. Recreate a fresh Context B: its buffers are completely healthy and reuse/free normally.
+    const hc_b = try createFakeHc();
+    var ctx_b: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_b),
+        .hold_ctx = hc_b,
+    };
+    defer ctx_b.deinit();
+
+    var buf_b = try ctx_b.allocBuffer(4096);
+    const t_b = try buf_b.asTensor(&.{16}, .float32);
+    try std.testing.expect(!hc_b.isFaulted());
+    try std.testing.expect(!buf_b.ownerHold().?.ctx.isFaulted());
+
+    var cb_b = try ctx_b.beginCommandBuffer(false);
+    const raw_cb_b = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_b);
+    {
+        var enc_b = try cb_b.beginCompute();
+        try enc_b.setTensor(t_b, 0);
+        enc_b.end();
+    }
+    try cb_b.commitAsync();
+    FakeBackend.fireCb(raw_cb_b, 0);
+    cb_b.release();
+
+    try std.testing.expect(!hc_b.isFaulted());
+    try buf_b.ownerHold().?.waitForReuse();
+    const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+    buf_b.deinit();
+    try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+}
+
+// ── Test 24 (D4 markAllFaulted >8 contexts overflow): every distinct HoldContext is marked lost ──
+
+test "residency #528 (D4): NOT_TERMINAL marks every distinct HoldContext faulted even past the 8-context stack table" {
+    FakeBackend.reset();
+    const hc_cb = try createFakeHc();
+    defer hc_cb.destroy();
+
+    const Res = struct {
+        hold: Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+
+    // 1 CB HoldContext + 10 distinct resource HoldContexts = 11 total (> 8 `seen` stack slots,
+    // and > 8 `inline_items` hold slots so both inline and overflow hold loops hit the `else` path).
+    const N = 10;
+    var res_hcs: [N]*HoldContext = undefined;
+    var resources: [N]Res = undefined;
+    for (0..N) |i| {
+        res_hcs[i] = try createFakeHc();
+        resources[i] = .{ .hold = Hold.init(Res.onDrop, res_hcs[i]) };
+    }
+    defer {
+        for (0..N) |i| {
+            res_hcs[i].destroy();
+        }
+    }
+
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+    var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc_cb);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+
+    {
+        var enc = try cb.beginCompute();
+        for (0..N) |i| {
+            var t = try qs.Tensor.initContiguous(@ptrFromInt(0x9B00 + i * 0x10), 0, null, &.{4}, .float32);
+            t.owner = &resources[i].hold;
+            try enc.setTensor(t, @intCast(i));
+        }
+        enc.end();
+    }
+
+    try cb.commitAsync();
+    FakeBackend.fireCb(raw_cb, hal.CMD_STATUS_NOT_TERMINAL);
+
+    try std.testing.expect(hc_cb.isFaulted());
+    for (0..N) |i| {
+        try std.testing.expect(res_hcs[i].isFaulted());
+        try std.testing.expectEqual(@as(u32, 1), resources[i].hold.gpuCount());
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, resources[i].hold.waitForReuse());
+        resources[i].hold.release();
+        try std.testing.expect(!resources[i].dropped.load(.acquire));
+    }
+    cb.release();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Residency rev 3.0 (Option v — MemPool same-stream FIFO reuse + lifetime holds)
+// Tests in review order: T0, T1b, T2 (3 variants), T7, T7b, T3, T4, T5, T6, T8, T9, T10, T11, T12.
+// (Live Metal GPU T0, T1, T1b, T2/Rule 2, T5, and T13 live in src/gpu_tests.zig.)
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ── Test 25 (T0 / V10): Metal buffer allocation stays hazard-tracked, no MTLHeap ──
+
+test "residency rev3.0 T0 (V10): qs_buffer_alloc stays hazard-tracked with no Untracked option or MTLHeap" {
+    const src = @embedFile("c/qs_metal.m");
+    const fn_start = std.mem.indexOf(u8, src, "QS_HIDDEN void* qs_buffer_alloc(") orelse return error.MissingBufferAlloc;
+    const tail = src[fn_start..];
+    // Locate the end of `qs_buffer_alloc` (next `QS_HIDDEN ` function definition).
+    const fn_end = std.mem.indexOfPos(u8, tail, 1, "\nQS_HIDDEN ") orelse return error.MissingNextFunction;
+    const body = tail[0..fn_end];
+    try std.testing.expect(body.len < 1200);
+
+    try std.testing.expect(std.mem.indexOf(u8, body, "MTLResourceStorageModeShared") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "HazardTrackingModeUntracked") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "MTLResourceHazardTrackingModeUntracked") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "MTLHeap") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "newHeap") == null);
+}
+
+// ── Test 26 (T1b / B1): non-timeline (.idle) acquire never returns a timeline-bound slab ──
+
+test "residency rev3.0 T1b (B1): non-timeline acquire (.idle) skips timeline-bound slab while timeline acquire reuses it" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    defer pool.deinit();
+
+    // 1. Acquire slab X, bind into a timeline CB `e`, and commit `e` (in-flight on timeline).
+    const pb_x = try pool.acquireForGpuTimeline(4096);
+    const x_raw = pb_x.buf.raw;
+    const t_x = try pb_x.buf.asTensor(&.{16}, .float32);
+
+    var cb_e = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+    const raw_cb_e = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_e);
+    {
+        var enc = try cb_e.beginCompute();
+        try enc.setTensorReadOnly(t_x, 0);
+        enc.end();
+    }
+    try cb_e.commitAsync();
+    defer {
+        FakeBackend.fireCb(raw_cb_e, 0);
+        cb_e.release();
+    }
+    pool.release(pb_x);
+    try std.testing.expectEqual(@as(u32, 1), pb_x.buf.ownerHold().?.gpuCount());
+    try std.testing.expectEqual(@as(u32, 0), pb_x.buf.ownerHold().?.foreignCount());
+
+    // 2. Non-timeline `.idle` acquire (used by `mlx_empty` / `allocOutputBox`) MUST return a DIFFERENT slab!
+    const pb_idle = try pool.acquireForGpu(4096);
+    try std.testing.expect(pb_idle.buf.raw != x_raw);
+
+    // A foreign CB binding `pb_idle` and committing first never touches X.
+    var cb_foreign = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+    const raw_cb_f = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_f);
+    {
+        var enc_f = try cb_foreign.beginCompute();
+        try enc_f.setTensor(try pb_idle.buf.asTensor(&.{16}, .float32), 0);
+        enc_f.end();
+    }
+    try cb_foreign.commitAsync();
+    FakeBackend.fireCb(raw_cb_f, 0);
+    cb_foreign.release();
+    pool.release(pb_idle);
+
+    // 3. Meanwhile a timeline acquire CAN reuse X FIFO while `cb_e` is in flight!
+    const pb_tl = try pool.acquireForGpuTimeline(4096);
+    try std.testing.expectEqual(x_raw, pb_tl.buf.raw);
+    pool.release(pb_tl);
+}
+
+// ── Test 27 (T2 / G015, V-P05): foreign CBs (session, llm.Step, foreign Context) block timeline reuse ──
+
+test "residency rev3.0 T2 (G015, V-P05): foreign session CB, llm.Step, and foreign Context CB block timeline reuse" {
+    FakeBackend.reset();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    const hc_a = try createFakeHc();
+    defer hc_a.destroy();
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream_a, hc_a);
+    defer pool.deinit();
+
+    // Variant (a): foreign session CB binds X and stays open; CPU returns X -> timeline acquire MUST NOT return X.
+    {
+        const pb_x = try pool.acquireForGpuTimeline(4096);
+        const x_raw = pb_x.buf.raw;
+        const t_x = try pb_x.buf.asTensor(&.{16}, .float32);
+
+        var cb_sess = try qs.CommandBuffer.beginWithHoldContext(stream_a, false, hc_a);
+        const raw_sess = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_sess);
+        var enc = try cb_sess.beginCompute();
+        try enc.setTensor(t_x, 0);
+        pool.release(pb_x);
+
+        try std.testing.expectEqual(@as(u32, 1), pb_x.buf.ownerHold().?.foreignCount());
+        const pb_other = try pool.acquireForGpuTimeline(4096);
+        try std.testing.expect(pb_other.buf.raw != x_raw);
+        pool.release(pb_other);
+
+        // Commit & complete session CB -> foreign_holds drops to 0 and X becomes reusable again.
+        enc.end();
+        try cb_sess.commitAsync();
+        defer {
+            FakeBackend.fireCb(raw_sess, 0);
+            cb_sess.release();
+        }
+        const pb_still_inflight = try pool.acquireForGpuTimeline(4096);
+        try std.testing.expect(pb_still_inflight.buf.raw != x_raw);
+        pool.release(pb_still_inflight);
+
+        FakeBackend.fireCb(raw_sess, 0);
+        try std.testing.expectEqual(@as(u32, 0), pb_x.buf.ownerHold().?.foreignCount());
+
+        // Drain newer slab `pb_other` out or clear cache? Simply acquire twice: one of the 2 is X!
+        const a1 = try pool.acquireForGpuTimeline(4096);
+        const a2 = try pool.acquireForGpuTimeline(4096);
+        try std.testing.expect(a1.buf.raw == x_raw or a2.buf.raw == x_raw);
+        pool.release(a1);
+        pool.release(a2);
+    }
+
+    // Variant (b): `llm.Step` binds X (begin, bind, submit later) -> timeline acquire MUST NOT return X until finish.
+    {
+        var ctx_step: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = dev,
+            .queue = stream_a,
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_a),
+            .hold_ctx = hc_a,
+        };
+        defer {
+            ctx_step.hold_ctx = null; // owned by `hc_a` above
+            ctx_step.deinit();
+        }
+        var step_arena = try ctx_step.createArena(4096);
+        defer step_arena.deinit();
+
+        pool.clearCache();
+        const pb_x = try pool.acquireForGpuTimeline(4096);
+        const x_raw = pb_x.buf.raw;
+        const t_x = try pb_x.buf.asTensor(&.{16}, .float32);
+
+        var step = try qs.llm.Step.begin(&ctx_step, &step_arena);
+        const raw_step_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_step_cb);
+        try step.enc.setTensor(t_x, 0);
+        pool.release(pb_x);
+
+        try std.testing.expectEqual(@as(u32, 1), pb_x.buf.ownerHold().?.foreignCount());
+        const pb_other = try pool.acquireForGpuTimeline(4096);
+        try std.testing.expect(pb_other.buf.raw != x_raw);
+        pool.release(pb_other);
+
+        // Start completion worker so `step.finish()` waits and fires handler.
+        const worker = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(worker);
+        try step.finish();
+        try std.testing.expectEqual(@as(u32, 0), pb_x.buf.ownerHold().?.foreignCount());
+    }
+
+    // Variant (c) (V-P05): foreign Context B on a second queue binds Context A's MemPool slab X.
+    {
+        pool.clearCache();
+        const stream_b: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2008) };
+        const hc_b = try createQueueHc(stream_b);
+        defer hc_b.destroy();
+
+        const pb_x = try pool.acquireForGpuTimeline(4096);
+        const x_raw = pb_x.buf.raw;
+        const t_x = try pb_x.buf.asTensor(&.{16}, .float32);
+
+        var cb_b = try qs.CommandBuffer.beginWithHoldContext(stream_b, false, hc_b);
+        const raw_cb_b = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb_b);
+        {
+            var enc_b = try cb_b.beginCompute();
+            try enc_b.setTensor(t_x, 0);
+            enc_b.end();
+        }
+        try cb_b.commitAsync();
+        defer {
+            FakeBackend.fireCb(raw_cb_b, 0);
+            cb_b.release();
+        }
+        pool.release(pb_x);
+
+        try std.testing.expectEqual(@as(u32, 1), pb_x.buf.ownerHold().?.foreignCount());
+        const pb_other = try pool.acquireForGpuTimeline(4096);
+        defer pool.release(pb_other);
+        try std.testing.expect(pb_other.buf.raw != x_raw);
+
+        FakeBackend.fireCb(raw_cb_b, 0);
+        try std.testing.expectEqual(@as(u32, 0), pb_x.buf.ownerHold().?.foreignCount());
+    }
+}
+
+// ── Test 28 (T7 / G036, V-P14, V-P20): evict, clearCache, setCacheLimit, and >1 GiB unpooled defer free ──
+
+test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit, and >1 GiB unpooled release defer free and never purge busy slabs" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    defer pool.deinit();
+
+    // 1. Pooled slab evicted via `setCacheLimit(0)` while bound by an in-flight CB.
+    {
+        const pb = try pool.acquireForGpuTimeline(4096);
+        const cap = pb.capacity;
+        var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        {
+            var enc = try cb.beginCompute();
+            try enc.setTensor(try pb.buf.asTensor(&.{16}, .float32), 0);
+            enc.end();
+        }
+        try cb.commitAsync();
+        defer {
+            FakeBackend.fireCb(raw_cb, 0);
+            cb.release();
+        }
+
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
+        pool.release(pb);
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+
+        _ = pool.setCacheLimit(0);
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+        try std.testing.expectEqual(cap, hc.inflightDeadBytes());
+        try std.testing.expectEqual(cap, pool.inflightDeadBytes());
+
+        FakeBackend.fireCb(raw_cb, 0);
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
+    }
+
+    // 2. Pooled slab cleared via `clearCache()` while bound by an in-flight CB.
+    {
+        _ = pool.setCacheLimit(64 * 1024 * 1024);
+        const pb = try pool.acquireForGpuTimeline(8192);
+        const cap = pb.capacity;
+        var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        {
+            var enc = try cb.beginCompute();
+            try enc.setTensor(try pb.buf.asTensor(&.{16}, .float32), 0);
+            enc.end();
+        }
+        try cb.commitAsync();
+        defer {
+            FakeBackend.fireCb(raw_cb, 0);
+            cb.release();
+        }
+
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
+        pool.release(pb);
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+
+        pool.clearCache();
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+        try std.testing.expectEqual(cap, hc.inflightDeadBytes());
+
+        FakeBackend.fireCb(raw_cb, 0);
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
+    }
+
+    // 3. Unpooled >1 GiB release (V-P20) while bound by an in-flight CB.
+    {
+        FakeBackend.g_virtual_alloc.store(true, .release);
+        defer FakeBackend.g_virtual_alloc.store(false, .release);
+
+        const big_len: usize = (1024 * 1024 * 1024) + 4096;
+        const pb_big = try pool.acquireForGpuTimeline(big_len);
+        try std.testing.expectEqual(@as(u8, 255), pb_big.class_idx);
+        var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        {
+            var enc = try cb.beginCompute();
+            try enc.setTensor(try pb_big.buf.asTensor(&.{16}, .float32), 0);
+            enc.end();
+        }
+        try cb.commitAsync();
+        defer {
+            FakeBackend.fireCb(raw_cb, 0);
+            cb.release();
+        }
+
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
+        pool.release(pb_big);
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+        try std.testing.expectEqual(big_len, hc.inflightDeadBytes());
+
+        FakeBackend.fireCb(raw_cb, 0);
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
+    }
+}
+
+// ── Test 29 (T7b / S2, TSan): foreign Context CB drops Runtime slab across Runtime shutdown ──
+
+test "residency rev3.0 T7b (S2, TSan): foreign Context CB drops Runtime MemPool slab across shutdown without touching freed residency state" {
+    const ITERS: usize = 64;
+    for (0..ITERS) |_| {
+        FakeBackend.reset();
+        const worker = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(worker);
+
+        const fq = try std.heap.c_allocator.create(FakeQueue);
+        fq.* = .{};
+        defer std.heap.c_allocator.destroy(fq);
+        FakeBackend.g_tracked_queue.store(fq, .release);
+
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrCast(fq) };
+        const stream_b: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2008) };
+
+        const hc_a = try createQueueHc(stream_a);
+        var ctx_a: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = dev,
+            .queue = stream_a,
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_a),
+            .hold_ctx = hc_a,
+        };
+        var pool_a = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream_a, hc_a);
+
+        const hc_b = try createQueueHc(stream_b);
+        defer hc_b.destroy();
+
+        const pb = try pool_a.acquireForGpuTimeline(4096);
+        const t = try pb.buf.asTensor(&.{16}, .float32);
+
+        // Foreign Context B binds `pool_a`'s slab and commits on worker thread (races against Context A teardown).
+        FakeBackend.g_wait_delay_us.store(50, .release);
+        var cb_b = try qs.CommandBuffer.beginWithHoldContext(stream_b, false, hc_b);
+        const raw_cb_b = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb_b);
+        {
+            var enc_b = try cb_b.beginCompute();
+            try enc_b.setTensor(t, 0);
+            enc_b.end();
+        }
+        try cb_b.commitAsync();
+
+        // Return slab to `pool_a` and immediately tear down `pool_a` + `ctx_a` (`closeResidency` + `queue.deinit`)
+        // while `cb_b`'s completion handler is racing to drop the last `BufferHold` on another thread!
+        pool_a.release(pb);
+        pool_a.deinit();
+        ctx_a.deinit();
+
+        hc_b.waitForInflightHandlers();
+        cb_b.release();
+
+        // Zero post-shutdown touches on freed residency state!
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_residency_dead_touches.load(.acquire));
+    }
+}
+
+// ── Test 30 (T3 / V5): foreign CB promoted-not-yet-committed still blocks timeline reuse ──
+
+test "residency rev3.0 T3 (V5): foreign CB between promotion and cmdCommitAsync still holds foreign_holds and blocks timeline reuse" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    defer pool.deinit();
+
+    const pb_x = try pool.acquireForGpuTimeline(4096);
+    const x_raw = pb_x.buf.raw;
+    const x_hold = pb_x.buf.ownerHold().?;
+    const t_x = try pb_x.buf.asTensor(&.{16}, .float32);
+
+    const HookState = struct {
+        var g_pool: ?*qs.pool.SlabPool = null;
+        var g_x_raw: ?*anyopaque = null;
+        var g_x_hold: ?*Hold = null;
+        var g_hook_ran: bool = false;
+        var g_foreign_was_1: bool = false;
+        var g_reused_x: bool = false;
+
+        fn onAfterPromote() void {
+            g_hook_ran = true;
+            g_foreign_was_1 = (g_x_hold.?.foreignCount() == 1);
+            const p = g_pool.?;
+            const pb_probe = p.acquireForGpuTimeline(4096) catch return;
+            g_reused_x = (pb_probe.buf.raw == g_x_raw.?);
+            p.release(pb_probe);
+        }
+    };
+    HookState.g_pool = &pool;
+    HookState.g_x_raw = x_raw;
+    HookState.g_x_hold = x_hold;
+    HookState.g_hook_ran = false;
+    HookState.g_foreign_was_1 = false;
+    HookState.g_reused_x = false;
+
+    qs.encoder.setTestAfterPromoteHookForTest(HookState.onAfterPromote);
+    defer qs.encoder.setTestAfterPromoteHookForTest(null);
+
+    var cb_f = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+    const raw_cb_f = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_f);
+    {
+        var enc = try cb_f.beginCompute();
+        try enc.setTensor(t_x, 0);
+        enc.end();
+    }
+    pool.release(pb_x);
+    try cb_f.commitAsync();
+    defer {
+        FakeBackend.fireCb(raw_cb_f, 0);
+        cb_f.release();
+    }
+
+    try std.testing.expect(HookState.g_hook_ran);
+    try std.testing.expect(HookState.g_foreign_was_1);
+    try std.testing.expect(!HookState.g_reused_x);
+}
+
+// ── Test 31 (T4 / G016): open timeline CB binds X; user session (.idle) gets another slab ──
+
+test "residency rev3.0 T4 (G016): user session (.idle) acquiring X's class while timeline open CB binds X gets a different slab" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    defer pool.deinit();
+
+    const pb_x = try pool.acquireForGpuTimeline(4096);
+    const x_raw = pb_x.buf.raw;
+    const t_x = try pb_x.buf.asTensor(&.{16}, .float32);
+
+    // Open (uncommitted) timeline CB binds X (`open_holds == 1, foreign_holds == 0`).
+    var cb_tl = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+    const raw_cb_tl = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_tl);
+    var enc = try cb_tl.beginCompute();
+    try enc.setTensor(t_x, 0);
+    pool.release(pb_x);
+
+    try std.testing.expectEqual(@as(u32, 1), pb_x.buf.ownerHold().?.openCount());
+    try std.testing.expectEqual(@as(u32, 0), pb_x.buf.ownerHold().?.foreignCount());
+
+    // User session uses condition (b) (`.idle`: `acquireForGpu` / `acquireForGpuAvoiding`).
+    const pb_sess = try pool.acquireForGpu(4096);
+    try std.testing.expect(pb_sess.buf.raw != x_raw);
+    pool.release(pb_sess);
+
+    const pb_sess_av = try pool.acquireForGpuAvoiding(4096, &.{}, &.{});
+    try std.testing.expect(pb_sess_av.buf.raw != x_raw);
+    pool.release(pb_sess_av);
+
+    enc.end();
+    cb_tl.release();
+}
+
+// ── Test 32 (T5 / G020, G021, G023): non-pooled storage (managed_payload, const-ring) stays pinned until CB completion ──
+
+test "residency rev3.0 T5 (G020, G021, G023): non-pooled holds stay pinned at CPU 0 until timeline CB completes" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    const NonPooledRes = struct {
+        hold: Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+
+    var managed = NonPooledRes{ .hold = Hold.init(NonPooledRes.onDrop, hc) };
+    var const_slot = NonPooledRes{ .hold = Hold.init(NonPooledRes.onDrop, hc) };
+
+    var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+    {
+        var enc = try cb.beginCompute();
+        var t_m = try qs.Tensor.initContiguous(@ptrFromInt(0xA100), 0, null, &.{4}, .float32);
+        t_m.owner = &managed.hold;
+        try enc.setTensorReadOnly(t_m, 0);
+
+        var t_c = try qs.Tensor.initContiguous(@ptrFromInt(0xA200), 0, null, &.{4}, .float32);
+        t_c.owner = &const_slot.hold;
+        try enc.setTensorReadOnly(t_c, 1);
+        enc.end();
+    }
+    try cb.commitAsync();
+    defer {
+        FakeBackend.fireCb(raw_cb, 0);
+        cb.release();
+    }
+
+    // CPU drops its last references while timeline CB is in flight: NEITHER destructor may run yet!
+    managed.hold.release();
+    const_slot.hold.release();
+    try std.testing.expect(!managed.dropped.load(.acquire));
+    try std.testing.expect(!const_slot.dropped.load(.acquire));
+
+    FakeBackend.fireCb(raw_cb, 0);
+    try std.testing.expect(managed.dropped.load(.acquire));
+    try std.testing.expect(const_slot.dropped.load(.acquire));
+}
+
+// ── Test 33 (T6 / V6): CPU acquire never returns a slab with in-flight binds ──
+
+test "residency rev3.0 T6 (V6): CPU acquire never returns a slab with in-flight timeline binds" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    defer pool.deinit();
+
+    const pb_x = try pool.acquireForGpuTimeline(4096);
+    const x_raw = pb_x.buf.raw;
+    var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+    {
+        var enc = try cb.beginCompute();
+        try enc.setTensor(try pb_x.buf.asTensor(&.{16}, .float32), 0);
+        enc.end();
+    }
+    try cb.commitAsync();
+    defer {
+        FakeBackend.fireCb(raw_cb, 0);
+        cb.release();
+    }
+    pool.release(pb_x);
+
+    // CPU acquire (`acquire`, condition (b)) MUST NOT return X while `cb` is in flight!
+    const pb_cpu = try pool.acquire(4096);
+    defer pool.release(pb_cpu);
+    try std.testing.expect(pb_cpu.buf.raw != x_raw);
+
+    // After `cb` completes, X is GPU-idle and CPU `acquire` can reuse it.
+    FakeBackend.fireCb(raw_cb, 0);
+    const a1 = try pool.acquire(4096);
+    defer pool.release(a1);
+    const a2 = try pool.acquire(4096);
+    defer pool.release(a2);
+    try std.testing.expect(a1.buf.raw == x_raw or a2.buf.raw == x_raw);
+}
+
+// ── Test 34 (T8 / G037): host OOM on bucket append with busy slab defers free until CB completes ──
+
+test "residency rev3.0 T8 (G037): host OOM on bucket append with busy slab defers free until CB completes" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    // Fail the very first allocator request (the bucket ArrayList growth inside `pool.release`).
+    var fail_alloc = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var pool = try qs.pool.SlabPool.initWithHoldContext(fail_alloc.allocator(), dev, stream, hc);
+    defer pool.deinit();
+
+    const pb = try pool.acquireForGpuTimeline(4096);
+    const cap = pb.capacity;
+    var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+    {
+        var enc = try cb.beginCompute();
+        try enc.setTensor(try pb.buf.asTensor(&.{16}, .float32), 0);
+        enc.end();
+    }
+    try cb.commitAsync();
+    defer {
+        FakeBackend.fireCb(raw_cb, 0);
+        cb.release();
+    }
+
+    const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+    const purge_before = FakeBackend.g_buf_purges.load(.acquire);
+    // Bucket append OOMs -> MUST defer free to `cb` completion, never purge, and count dead bytes!
+    pool.release(pb);
+    try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+    try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+    try std.testing.expectEqual(cap, hc.inflightDeadBytes());
+
+    FakeBackend.fireCb(raw_cb, 0);
+    try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+    try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
+}
+
+// ── Test 35 (T9 / G038): NOT_TERMINAL refuses timeline reuse and deinit leaks busy slabs without purging ──
+
+test "residency rev3.0 T9 (G038): faulted context refuses timeline reuse and deinit leaks busy slabs with zero purges" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+
+    const pb_x = try pool.acquireForGpuTimeline(4096);
+    const x_raw = pb_x.buf.raw;
+    var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+    {
+        var enc = try cb.beginCompute();
+        try enc.setTensor(try pb_x.buf.asTensor(&.{16}, .float32), 0);
+        enc.end();
+    }
+    try cb.commitAsync();
+    pool.release(pb_x);
+
+    // Fire NOT_TERMINAL -> `hc.isFaulted() == true`, X has `gpu_holds == 1, foreign_holds == 0`.
+    FakeBackend.fireCb(raw_cb, hal.CMD_STATUS_NOT_TERMINAL);
+    try std.testing.expect(hc.isFaulted());
+    try std.testing.expectEqual(@as(u32, 0), pb_x.buf.ownerHold().?.foreignCount());
+    try std.testing.expectEqual(@as(u32, 1), pb_x.buf.ownerHold().?.gpuCount());
+
+    // Lost context MUST fall back to condition (b) (`.idle`) even on `.timeline` acquire!
+    const pb_fresh = try pool.acquireForGpuTimeline(4096);
+    try std.testing.expect(pb_fresh.buf.raw != x_raw);
+    // Drop `pb_fresh` cleanly via `setCacheLimit(0)` so ONLY busy `pb_x` remains for `deinit()`.
+    _ = pool.setCacheLimit(4096); // keep `pb_x` (4096) in bucket
+    const rel_before_fresh = FakeBackend.g_buf_releases.load(.acquire);
+    const purge_before_fresh = FakeBackend.g_buf_purges.load(.acquire);
+    const dead_before_deinit = hc.inflightDeadBytes();
+    try std.testing.expectEqual(@as(usize, 0), dead_before_deinit);
+    // Releasing `pb_fresh` evicts `pb_x` (busy -> 0 releases, 0 purges, +4096 dead bytes) and pools `pb_fresh`.
+    pool.release(pb_fresh);
+    try std.testing.expectEqual(rel_before_fresh, FakeBackend.g_buf_releases.load(.acquire));
+    try std.testing.expectEqual(purge_before_fresh, FakeBackend.g_buf_purges.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 4096), hc.inflightDeadBytes());
+
+    // Now re-acquire and leave a second busy slab `pb_y` in-flight under NOT_TERMINAL, then
+    // verify `pool.deinit()` frees the idle slab (`pb_fresh`) and purges ZERO busy slabs!
+    const rel_before_deinit = FakeBackend.g_buf_releases.load(.acquire);
+    const purge_before_deinit = FakeBackend.g_buf_purges.load(.acquire);
+    pool.deinit();
+    // `pb_fresh` was idle (+1 release, +1 purge); busy `pb_x` was NEVER released or purged.
+    try std.testing.expectEqual(rel_before_deinit + 1, FakeBackend.g_buf_releases.load(.acquire));
+    try std.testing.expectEqual(purge_before_deinit + 1, FakeBackend.g_buf_purges.load(.acquire));
+    cb.release();
+}
+
+// ── Test 36 (T10 / G039, V9): backpressure never waits on open uncommitted binds ──
+
+test "residency rev3.0 T10 (G039, V9): backpressure enters loop at >=16 MiB, waits only on committed CBs, never hangs on open CB" {
+    FakeBackend.reset();
+    FakeBackend.g_virtual_alloc.store(true, .release);
+    defer FakeBackend.g_virtual_alloc.store(false, .release);
+
+    const hc = try createFakeHc();
+    defer hc.destroy();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    defer pool.deinit();
+
+    const FlushProbe = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        fn flush(_: *anyopaque) void {
+            _ = calls.fetchAdd(1, .acq_rel);
+        }
+    };
+    FlushProbe.calls.store(0, .release);
+
+    const BIG: usize = 16 * 1024 * 1024; // >= BACKPRESSURE_MIN_ALLOC_BYTES (16 MiB)
+    var active_bytes = std.atomic.Value(usize).init(64 * 1024 * 1024);
+    var mem_limit = std.atomic.Value(usize).init(16 * 1024 * 1024); // Strictly over pressure!
+    var dummy_ctx: u8 = 0;
+    pool.setBackpressure(&active_bytes, &mem_limit, @ptrCast(&dummy_ctx), FlushProbe.flush);
+
+    // 10a. ONLY an open (uncommitted) CB holds a 16 MiB slab (`open_holds == 1, inflight_handlers == 0`).
+    //      A 16 MiB miss enters the backpressure loop, calls `flush_fn` once, sees `inflight_handlers == 0`,
+    //      and exits cleanly without waiting or hanging.
+    const pb_open = try pool.acquireForGpuTimeline(BIG);
+    var cb_open = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+    const raw_cb_open = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_open);
+    var enc_open = try cb_open.beginCompute();
+    try enc_open.setTensor(try pb_open.buf.asTensor(&.{16}, .float32), 0);
+    pool.release(pb_open);
+
+    FlushProbe.calls.store(0, .release);
+    const pb_a = try pool.acquireForGpu(BIG);
+    pool.release(pb_a);
+    try std.testing.expectEqual(@as(u32, 1), FlushProbe.calls.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), pool.backpressureWaitCount());
+
+    // 10b. With BOTH `cb_open` still open (`open_holds == 1`) AND a committed in-flight CB (`inflight_handlers == 1`),
+    //      a 16 MiB miss waits ONLY for the committed CB's drop and does NOT hang on `cb_open`!
+    pool.clearCache();
+    const worker = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(worker);
+    FakeBackend.g_wait_delay_us.store(10_000, .release);
+
+    const pb_inflight = try pool.acquireForGpuTimeline(BIG);
+    var cb_in = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+    const raw_cb_in = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_in);
+    {
+        var enc_in = try cb_in.beginCompute();
+        try enc_in.setTensor(try pb_inflight.buf.asTensor(&.{16}, .float32), 0);
+        enc_in.end();
+    }
+    try cb_in.commitAsync();
+    pool.release(pb_inflight);
+    pool.clearCache(); // drop into inflight_dead_bytes so acquireForGpu must miss & wait
+
+    const pb_b = try pool.acquireForGpu(BIG);
+    pool.release(pb_b);
+    try std.testing.expect(pool.backpressureWaitCount() >= 1);
+    try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
+    try std.testing.expectEqual(@as(u32, 1), pb_open.buf.ownerHold().?.openCount());
+
+    cb_in.release();
+    enc_open.end();
+    cb_open.release();
+}
+
+// ── Test 37 (T11 / V3): NOT_TERMINAL on Context A leaves Context B MemPool slabs healthy ──
+
+test "residency rev3.0 T11 (V3): NOT_TERMINAL on Context A MemPool leaves Context B MemPool healthy" {
+    FakeBackend.reset();
+    const fallback = qs.lifecycle.hold.fallbackContext();
+    try std.testing.expect(!fallback.isFaulted());
+
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    const hc_a = try createFakeHc();
+    defer hc_a.destroy();
+    var pool_a = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc_a);
+
+    const pb_a = try pool_a.acquireForGpuTimeline(4096);
+    var cb_a = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc_a);
+    const raw_cb_a = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_a);
+    {
+        var enc = try cb_a.beginCompute();
+        try enc.setTensor(try pb_a.buf.asTensor(&.{16}, .float32), 0);
+        enc.end();
+    }
+    try cb_a.commitAsync();
+    FakeBackend.fireCb(raw_cb_a, hal.CMD_STATUS_NOT_TERMINAL);
+
+    try std.testing.expect(hc_a.isFaulted());
+    // Critical (Rule 6 / V3): MemPool allocated slabs on `hc_a`, NOT the static process-wide fallback!
+    try std.testing.expect(!fallback.isFaulted());
+    pool_a.release(pb_a);
+    pool_a.deinit();
+    cb_a.release();
+
+    // Context B's MemPool is completely healthy and reuses slabs normally.
+    const hc_b = try createFakeHc();
+    defer hc_b.destroy();
+    var pool_b = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc_b);
+    defer pool_b.deinit();
+
+    const pb_b = try pool_b.acquireForGpuTimeline(4096);
+    const b_raw = pb_b.buf.raw;
+    try std.testing.expect(!pb_b.buf.ownerHold().?.ctx.isFaulted());
+    var cb_b = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc_b);
+    const raw_cb_b = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_b);
+    {
+        var enc = try cb_b.beginCompute();
+        try enc.setTensor(try pb_b.buf.asTensor(&.{16}, .float32), 0);
+        enc.end();
+    }
+    try cb_b.commitAsync();
+    defer {
+        FakeBackend.fireCb(raw_cb_b, 0);
+        cb_b.release();
+    }
+    pool_b.release(pb_b);
+
+    // Timeline reuse works on healthy Context B!
+    const pb_b2 = try pool_b.acquireForGpuTimeline(4096);
+    defer pool_b.release(pb_b2);
+    try std.testing.expectEqual(b_raw, pb_b2.buf.raw);
+}
+
+// ── Test 38 (T12 / V12): comptime assertion MAX_STREAMS == 1 ──
+
+test "residency rev3.0 T12 (V12): MemPool pins MAX_STREAMS == 1 at comptime" {
+    comptime {
+        std.debug.assert(qs.pool.MAX_STREAMS == 1);
+    }
+    try std.testing.expectEqual(@as(usize, 1), qs.pool.MAX_STREAMS);
+}
+
+// ── Test 39 (Rule 5a / kills mutants v6 & v6b): inflight_dead_bytes enforces both pressure check and pool budget ──
+
+test "residency rev3.0 Rule 5a: inflight_dead_bytes triggers backpressure wait on both memory_limit (v6) and pool budget (v6b)" {
+    const MiB: usize = 1024 * 1024;
+
+    // Subcase A (kills v6): `active_bytes + miss <= memory_limit`, pool budget is huge, ONLY
+    // `inflight_dead_bytes` pushes `active + dead + miss > memory_limit`. Backpressure MUST wait.
+    {
+        FakeBackend.reset();
+        FakeBackend.g_virtual_alloc.store(true, .release);
+        defer FakeBackend.g_virtual_alloc.store(false, .release);
+
+        const worker = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(worker);
+        FakeBackend.g_wait_delay_us.store(10_000, .release);
+
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+        var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+        defer pool.deinit();
+        _ = pool.setCacheLimit(512 * MiB); // Large budget so `live_pooled + dead <= target` is always false
+
+        var active_bytes = std.atomic.Value(usize).init(0);
+        var mem_limit = std.atomic.Value(usize).init(40 * MiB);
+        pool.setBackpressure(&active_bytes, &mem_limit, null, null);
+
+        // Pin a 32 MiB slab in an in-flight CB, then drop it from MemPool -> 32 MiB dead bytes, 0 pooled.
+        const pb_dead = try pool.acquireForGpuTimeline(32 * MiB);
+        var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        {
+            var enc = try cb.beginCompute();
+            try enc.setTensor(try pb_dead.buf.asTensor(&.{16}, .float32), 0);
+            enc.end();
+        }
+        try cb.commitAsync();
+        defer {
+            hc.waitForInflightHandlers();
+            cb.release();
+        }
+        pool.release(pb_dead);
+        pool.clearCache();
+        try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+        try std.testing.expectEqual(@as(usize, 32 * MiB), hc.inflightDeadBytes());
+
+        // 16 MiB miss: `0 + 16 MiB <= 40 MiB`, but `0 + 32 MiB + 16 MiB = 48 MiB > 40 MiB` -> MUST wait!
+        const pb_new = try pool.acquireForGpu(16 * MiB);
+        pool.release(pb_new);
+        try std.testing.expect(pool.backpressureWaitCount() >= 1);
+        try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
+    }
+
+    // Subcase B (kills v6b): `memory_limit == 0` (pressure check disabled), `live_pooled == 0 <= target`,
+    // ONLY `inflight_dead_bytes` pushes `live_pooled + dead > target`. Backpressure MUST wait.
+    {
+        FakeBackend.reset();
+        FakeBackend.g_virtual_alloc.store(true, .release);
+        defer FakeBackend.g_virtual_alloc.store(false, .release);
+
+        const worker = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(worker);
+        FakeBackend.g_wait_delay_us.store(10_000, .release);
+
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+        var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+        defer pool.deinit();
+        _ = pool.setCacheLimit(40 * MiB); // For a 16 MiB miss, target = 24 MiB
+
+        var active_bytes = std.atomic.Value(usize).init(0);
+        var mem_limit = std.atomic.Value(usize).init(0); // Pressure check disabled; isolates pool budget!
+        pool.setBackpressure(&active_bytes, &mem_limit, null, null);
+
+        const pb_dead = try pool.acquireForGpuTimeline(32 * MiB);
+        var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        {
+            var enc = try cb.beginCompute();
+            try enc.setTensor(try pb_dead.buf.asTensor(&.{16}, .float32), 0);
+            enc.end();
+        }
+        try cb.commitAsync();
+        defer {
+            hc.waitForInflightHandlers();
+            cb.release();
+        }
+        pool.release(pb_dead);
+        pool.clearCache();
+        try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+        try std.testing.expectEqual(@as(usize, 32 * MiB), hc.inflightDeadBytes());
+
+        // 16 MiB miss: `live_pooled (0) <= target (24 MiB)`, but `0 + 32 MiB > 24 MiB` -> MUST wait!
+        const pb_new = try pool.acquireForGpu(16 * MiB);
+        pool.release(pb_new);
+        try std.testing.expect(pool.backpressureWaitCount() >= 1);
+        try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
+    }
+}
+
+// ── Test 40 (Rule 2 / V2 headless, kills mutant v5 in CI): wrapPooledBox binds BufferHold, not box.hold ──
+
+test "residency rev3.0 Rule 2 (V2 headless): wrapPooledBox binds slab BufferHold so CPU release returns slab for FIFO reuse while CB holds buffer" {
+    FakeBackend.reset();
+    FakeBackend.g_virtual_alloc.store(true, .release);
+    defer FakeBackend.g_virtual_alloc.store(false, .release);
+
+    const hc = try createFakeHc();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    const ctx_val: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
+        .hold_ctx = hc,
+    };
+    const rt = try qs.mlx.slice_a_test.createHeadlessRuntimeForTest(ctx_val);
+    defer qs.mlx.slice_a_test.destroyHeadlessRuntimeForTest(rt);
+
+    const pool = qs.mlx.slice_a_test.runtimePoolForTest(rt);
+    pool.clearCache();
+    _ = pool.setCacheLimit(64 * 1024 * 1024);
+
+    const pb = try pool.acquireForGpuTimeline(4096);
+    const slab_raw = pb.buf.raw;
+    const slab_cap = pb.capacity;
+    const slab_hold = pb.buf.ownerHold().?;
+
+    var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+    var box: *@import("quicksilver").mlx.ArrayBox = undefined;
+    {
+        var enc = try cb.beginCompute();
+        box = try qs.mlx.slice_a_test.wrapPooledBoxAndBindForTest(rt, pb, &enc);
+        enc.end();
+    }
+    try cb.commitAsync();
+    defer {
+        FakeBackend.fireCb(raw_cb, 0);
+        cb.release();
+    }
+
+    // CPU refcount drops to 0 while `cb` is still in flight.
+    // Under Rule 2 (`tensor.owner = pb.buf.ownerHold()`): `ArrayBox.dropHold` fires immediately,
+    // returning `pb` to MemPool while `cb` still holds `slab_hold` (`gpuCount == 1`).
+    // Under mutant v5 (`tensor.owner = &box.hold`): `cb` pins `box.hold`, so `dropHold` does NOT
+    // run, `slab_hold.gpuCount() == 0`, `pool.pooledBytes() == 0`, and FIFO reuse misses!
+    qs.mlx.slice_a_test.releaseArrayBoxForTest(box);
+    try std.testing.expectEqual(@as(u32, 1), slab_hold.gpuCount());
+    try std.testing.expectEqual(slab_cap, pool.pooledBytes());
+
+    const pb_reused = try pool.acquireForGpuTimeline(4096);
+    defer pool.release(pb_reused);
+    try std.testing.expectEqual(slab_raw, pb_reused.buf.raw);
+
+    FakeBackend.fireCb(raw_cb, 0);
+    try std.testing.expectEqual(@as(u32, 0), slab_hold.gpuCount());
+}
+
+// ── Test 41 (B1 TSan/ASan stress): foreign CB completion racing evictToLimitLocked on the same slab ──
+
+test "residency rev3.0 B1 stress (TSan): foreign CB single-RMW release races MemPool eviction without UAF" {
+    FakeBackend.reset();
+    const worker = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(worker);
+
+    const hc = try createFakeHc();
+    defer hc.destroy();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
+    defer pool.deinit();
+
+    const ITERS: usize = 128;
+    for (0..ITERS) |_| {
+        _ = pool.setCacheLimit(64 * 1024 * 1024);
+        const pb = try pool.acquireForGpu(4096);
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+
+        // Foreign (non-timeline) CB binds `pb` (`foreign_holds == 1`, `refs == 2`).
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        {
+            var enc = try cb.beginCompute();
+            try enc.setTensor(try pb.buf.asTensor(&.{16}, .float32), 0);
+            enc.end();
+        }
+        try cb.commitAsync();
+        defer {
+            hc.waitForInflightHandlers();
+            cb.release();
+        }
+
+        // Return `pb` to MemPool and immediately race `setCacheLimit(0)` (`evictToLimitLocked ->
+        // isSlabSoleIdleForFree -> deinitSoleIdlePurge -> c_allocator.destroy`) against the
+        // worker thread's `releaseGpuWithKind(false)`. Single-RMW packed `Hold.state` guarantees
+        // zero touches on `Hold` after releasing the ref.
+        pool.release(pb);
+        _ = pool.setCacheLimit(0);
+        hc.waitForInflightHandlers();
+
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
+    }
+}
+
+// ── Test 42 (Fast-path & mutant regression suite: kills mutants 1..6 under Debug and ReleaseSafe QS_EAGER_V2=1) ──
+
+test "residency rev3.0 fast paths: foreign raise, deferred drop_epoch, depth cap, seen_holds collision, bloom dedup, foreign notify" {
+    // 1. Kills mutant 1 (foreign CB bind skipping foreign_holds raise on fast path).
+    {
+        FakeBackend.reset();
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+        var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
+        defer buf.deinit();
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        var enc = try cb.beginCompute();
+        try enc.setTensor(try buf.asTensor(&.{16}, .float32), 0);
+        try std.testing.expectEqual(@as(u32, 1), buf.ownerHold().?.foreignCount());
+        enc.end();
+        cb.release();
+        try std.testing.expectEqual(@as(u32, 0), buf.ownerHold().?.foreignCount());
+    }
+
+    // 2. Kills mutant 2 (deleting `drop_epoch += 1` in `endHandler` when owner notify is deferred).
+    {
+        FakeBackend.reset();
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+        var cb1 = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+        const raw1 = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw1);
+        try cb1.commitAsync();
+
+        var cb2 = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+        const raw2 = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw2);
+        try cb2.commitAsync();
+
+        const seen = hc.dropEpoch();
+        // Complete cb1 while cb2 stays in flight (`inflight_handlers == 1`).
+        FakeBackend.fireCb(raw1, 0);
+
+        // Fallback thread fires cb2 after 20 ms so a mutant that drops `drop_epoch += 1` exits
+        // `waitForDropAfter` cleanly with `false` instead of hanging.
+        const FireCtx = struct {
+            cb: *FakeCb,
+            fn run(ctx: *@This()) void {
+                _ = usleep(20_000);
+                FakeBackend.fireCb(ctx.cb, 0);
+            }
+        };
+        var fctx: FireCtx = .{ .cb = raw2 };
+        const th = try std.Thread.spawn(.{}, FireCtx.run, .{&fctx});
+        const dropped = hc.waitForDropAfter(seen);
+        th.join();
+        cb1.release();
+        cb2.release();
+        try std.testing.expect(dropped);
+    }
+
+    // 3. Kills mutant 3 (`depth > MAX_INFLIGHT_CBS + 1` off-by-one skip of `waitForCapacity`).
+    {
+        FakeBackend.reset();
+        const worker = try FakeBackend.startWorker();
+        defer FakeBackend.stopWorker(worker);
+        FakeBackend.g_wait_delay_us.store(2_000, .release);
+
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+        var raw_cbs: [14]*FakeCb = undefined;
+        var cbs: [14]qs.CommandBuffer = undefined;
+        var n_made: usize = 0;
+        defer {
+            hc.waitForInflightHandlers();
+            for (0..n_made) |k| {
+                cbs[k].release();
+                std.heap.c_allocator.destroy(raw_cbs[k]);
+            }
+        }
+        for (0..14) |k| {
+            cbs[k] = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+            raw_cbs[k] = FakeBackend.g_last_cb.load(.acquire).?;
+            n_made = k + 1;
+            try cbs[k].commitAsync();
+            try std.testing.expect(hc.inflightHandlers() <= HoldContext.MAX_INFLIGHT_CBS);
+        }
+    }
+
+    // 4. Kills mutant 4 (`seen_holds[slot] != null` false hit on hash collision; exercised in ReleaseSafe QS_EAGER_V2=1).
+    {
+        FakeBackend.reset();
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+        var bufs: [32]qs.Buffer = undefined;
+        for (0..32) |i| {
+            bufs[i] = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
+        }
+        defer for (&bufs) |*b| b.deinit();
+
+        const slotOf = struct {
+            fn f(h: *const Hold) usize {
+                const x = @intFromPtr(h);
+                return @intCast(((x >> 5) ^ (x >> 11)) & 15);
+            }
+        }.f;
+
+        var idx_a: usize = 0;
+        var idx_b: usize = 0;
+        var found_pair = false;
+        outer: for (0..32) |i| {
+            const sa = slotOf(bufs[i].ownerHold().?);
+            for (i + 1..32) |j| {
+                if (slotOf(bufs[j].ownerHold().?) == sa) {
+                    idx_a = i;
+                    idx_b = j;
+                    found_pair = true;
+                    break :outer;
+                }
+            }
+        }
+        try std.testing.expect(found_pair);
+
+        var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        var enc = try cb.beginCompute();
+        try enc.setTensor(try bufs[idx_a].asTensor(&.{16}, .float32), 0);
+        try enc.setTensor(try bufs[idx_b].asTensor(&.{16}, .float32), 1);
+        try std.testing.expectEqual(@as(u32, 1), bufs[idx_a].ownerHold().?.openCount());
+        try std.testing.expectEqual(@as(u32, 1), bufs[idx_b].ownerHold().?.openCount());
+        enc.end();
+        cb.release();
+    }
+
+    // 5. Kills mutant 5 (deleting `self.bloom |= mask` in `HoldList.appendOpen`).
+    {
+        FakeBackend.reset();
+        const hc = try createFakeHc();
+        defer hc.destroy();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+        var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
+        defer buf.deinit();
+        const h = buf.ownerHold().?;
+
+        var cb = try qs.CommandBuffer.beginTimelineWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        try cb.addHold(h);
+        try cb.addHold(h);
+        try std.testing.expectEqual(@as(u32, 1), h.openCount());
+        try std.testing.expectEqual(@as(u32, 2), h.refCount());
+        cb.release();
+        try std.testing.expectEqual(@as(u32, 0), h.openCount());
+        try std.testing.expectEqual(@as(u32, 1), h.refCount());
+    }
+
+    // 6. Kills mutant 6 (skipping foreign `HoldContext` retain & notify in `releaseAllGpuImpl`).
+    {
+        FakeBackend.reset();
+        const hc_a = try createFakeHc();
+        defer hc_a.destroy();
+        const hc_b = try createFakeHc();
+        defer hc_b.destroy();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+        var buf_b = try qs.Buffer.allocWithHoldContext(dev, 4096, hc_b);
+        defer buf_b.deinit();
+        const h_b = buf_b.ownerHold().?;
+
+        var cb_a = try qs.CommandBuffer.beginWithHoldContext(stream_a, false, hc_a);
+        const raw_a = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_a);
+        {
+            var enc = try cb_a.beginCompute();
+            try enc.setTensor(try buf_b.asTensor(&.{16}, .float32), 0);
+            enc.end();
+        }
+        try cb_a.commitAsync();
+        defer cb_a.release();
+
+        const WaitCtx = struct {
+            h: *const Hold,
+            done: std.atomic.Value(bool) = .init(false),
+            err: ?Error = null,
+            fn run(ctx: *@This()) void {
+                ctx.h.waitForReuse() catch |e| {
+                    ctx.err = e;
+                };
+                ctx.done.store(true, .release);
+            }
+        };
+        var wctx: WaitCtx = .{ .h = h_b };
+        const wth = try std.Thread.spawn(.{}, WaitCtx.run, .{&wctx});
+
+        // Give waiter time to enter `hc_b.waitGpuHoldsZero`, then fire CB on `hc_a`.
+        _ = usleep(10_000);
+        FakeBackend.fireCb(raw_a, 0);
+
+        // Watchdog: if `hc_b.notifyDrops()` was skipped (mutant 6), fail fast instead of hanging!
+        var waited_ms: usize = 0;
+        while (!wctx.done.load(.acquire) and waited_ms < 200) : (waited_ms += 5) {
+            _ = usleep(5_000);
+        }
+        const woke_cleanly = wctx.done.load(.acquire);
+        if (!woke_cleanly) {
+            hc_b.markFaulted(); // Unstick waiter thread so test fails cleanly
+        }
+        wth.join();
+        try std.testing.expect(woke_cleanly);
+        try std.testing.expect(wctx.err == null);
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Teardown Design r3 (One Owner Gate + Refcounted Cores + T01): H1 through H7
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ── Test 43 (H1 / P05): WrapEntry across foreign CB + invalidate + Context A teardown ──
+
+test "teardown r3 H1 (P05): WrapEntry evicts+commits while owner alive and skips dead queue after Context A deinit" {
+    // Part A: Context A stays alive across foreign CB B -> evictResident removes AND commits.
+    {
+        FakeBackend.reset();
+        const fq = try std.heap.c_allocator.create(FakeQueue);
+        fq.* = .{};
+        defer std.heap.c_allocator.destroy(fq);
+        FakeBackend.g_tracked_queue.store(fq, .release);
+
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrCast(fq) };
+        const stream_b: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2008) };
+
+        const hc_a = try createQueueHc(stream_a);
+        var ctx_a: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = dev,
+            .queue = stream_a,
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_a),
+            .hold_ctx = hc_a,
+        };
+        defer ctx_a.deinit();
+
+        const hc_b = try createQueueHc(stream_b);
+        defer hc_b.destroy();
+
+        var host_mem: [64]f32 align(16) = @splat(1.0);
+        const t = try ctx_a.wraps.wrapTensor(dev, @ptrCast(&host_mem), &.{64}, .float32);
+
+        var cb_b = try qs.CommandBuffer.beginWithHoldContext(stream_b, false, hc_b);
+        const raw_cb_b = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb_b);
+        {
+            var enc = try cb_b.beginCompute();
+            try enc.setTensor(t, 0);
+            enc.end();
+        }
+        try cb_b.commitAsync();
+
+        // Invalidate on Context A while foreign CB B still holds the WrapEntry.
+        ctx_a.invalidateExternalRange(&host_mem, @sizeOf(@TypeOf(host_mem)));
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_residency_removes.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_residency_commits.load(.acquire));
+
+        // Context B completes while Context A is alive -> WrapEntry.drop evicts AND commits!
+        FakeBackend.fireCb(raw_cb_b, 0);
+        cb_b.release();
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_removes.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_commits.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_residency_dead_touches.load(.acquire));
+    }
+
+    // Part B: Context A invalidates and deinits BEFORE foreign CB B completes -> zero dead-queue touch!
+    {
+        FakeBackend.reset();
+        const fq = try std.heap.c_allocator.create(FakeQueue);
+        fq.* = .{};
+        defer std.heap.c_allocator.destroy(fq);
+        FakeBackend.g_tracked_queue.store(fq, .release);
+
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrCast(fq) };
+        const stream_b: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2008) };
+
+        const hc_a = try createQueueHc(stream_a);
+        var ctx_a: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = dev,
+            .queue = stream_a,
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_a),
+            .hold_ctx = hc_a,
+        };
+
+        const hc_b = try createQueueHc(stream_b);
+        defer hc_b.destroy();
+
+        var host_mem: [64]f32 align(16) = @splat(2.0);
+        const t = try ctx_a.wraps.wrapTensor(dev, @ptrCast(&host_mem), &.{64}, .float32);
+
+        var cb_b = try qs.CommandBuffer.beginWithHoldContext(stream_b, false, hc_b);
+        const raw_cb_b = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb_b);
+        {
+            var enc = try cb_b.beginCompute();
+            try enc.setTensor(t, 0);
+            enc.end();
+        }
+        try cb_b.commitAsync();
+
+        // Context A invalidates and tears down completely (owner gate closed, `fq.alive = false`).
+        ctx_a.invalidateExternalRange(&host_mem, @sizeOf(@TypeOf(host_mem)));
+        ctx_a.deinit();
+        try std.testing.expect(!fq.alive.load(.acquire));
+
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        // Foreign CB B completes late -> WrapEntry.drop skips dead queue, frees buffer cleanly!
+        FakeBackend.fireCb(raw_cb_b, 0);
+        cb_b.release();
+
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_residency_removes.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_residency_dead_touches.load(.acquire));
+    }
+}
+
+// ── Test 44 (H2 / T01): plugin deinit_fn runs strictly after Runtime's last CB completes ──
+
+test "teardown r3 H2 (T01): shutdownWithGlobalRegistry runs plugin deinit_fn strictly after last Runtime CB completes" {
+    FakeBackend.reset();
+    const sa = qs.mlx.slice_a_test;
+
+    const Probe = struct {
+        var cb_completed: std.atomic.Value(bool) = .init(false);
+        var deinit_calls: std.atomic.Value(u32) = .init(0);
+        var cb_done_at_deinit: std.atomic.Value(bool) = .init(false);
+
+        fn noopInvoke(_: *qs.ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+        fn onPluginDeinit(_: ?*anyopaque) callconv(.c) void {
+            cb_done_at_deinit.store(cb_completed.load(.acquire), .release);
+            _ = deinit_calls.fetchAdd(1, .acq_rel);
+        }
+        fn onHoldDrop(h: *Hold) void {
+            _ = h;
+            cb_completed.store(true, .release);
+        }
+    };
+    Probe.cb_completed.store(false, .release);
+    Probe.deinit_calls.store(0, .release);
+    Probe.cb_done_at_deinit.store(false, .release);
+
+    const hc = try createFakeHc();
+    const ctx_val: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = try qs.config.snapshot() },
+        .queue = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) },
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
+        .hold_ctx = hc,
+    };
+    const rt = try sa.installGlobalHeadlessRuntimeForTest(ctx_val);
+
+    // Register a probe plugin op in the global registry and freeze it.
+    var dummy_ud: u8 = 0x42;
+    const reg = qs.ext.globalRegistry();
+    try reg.registerOp(.{
+        .abi_version = qs.ext.QS_PLUGIN_ABI_VERSION,
+        .backends_mask = qs.ext.QS_BACKEND_MASK_ALL,
+        .name = "teardown_h2_t01_probe",
+        .flags = 0,
+        .invoke = Probe.noopInvoke,
+        .deinit = Probe.onPluginDeinit,
+        .userdata = @ptrCast(&dummy_ud),
+    });
+    try reg.freeze();
+    defer qs.ext.resetGlobalRegistryForTest();
+
+    // Open and flush a CB on stream 0 holding a completion-order probe hold.
+    var probe_hold = Hold.init(Probe.onHoldDrop, hc);
+    const ep = try sa.runtimeOpenStream0Unflushed(rt);
+    try std.testing.expectEqual(@as(u64, 1), ep);
+    try sa.addHoldInOpenEager(&rt.streams[0], &probe_hold);
+    probe_hold.release(); // CB holds the last ref, so `onHoldDrop` runs when CB completes!
+    try sa.runtimeFlushStream0(rt);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+
+    const ShutCtx = struct {
+        err: ?Error = null,
+        fn run(self: *@This()) void {
+            qs.mlx.shutdownWithGlobalRegistry() catch |e| {
+                self.err = e;
+            };
+        }
+    };
+    var sctx: ShutCtx = .{};
+    const sth = try std.Thread.spawn(.{}, ShutCtx.run, .{&sctx});
+
+    // Give shutdown time to reach Runtime quiesce; `deinit_fn` MUST NOT run while CB is in flight!
+    _ = usleep(20_000);
+    const deinit_before_cb = Probe.deinit_calls.load(.acquire);
+    const completed_before_cb = Probe.cb_completed.load(.acquire);
+
+    // Complete the CB (fires `onHoldDrop` -> `cb_completed = true`, advances event & handler).
+    FakeBackend.g_event_val.store(1, .release);
+    FakeBackend.fireCb(raw_cb, 0);
+
+    sth.join();
+    try std.testing.expectEqual(@as(u32, 0), deinit_before_cb);
+    try std.testing.expect(!completed_before_cb);
+    try std.testing.expect(sctx.err == null);
+    try std.testing.expectEqual(@as(u32, 1), Probe.deinit_calls.load(.acquire));
+    try std.testing.expect(Probe.cb_done_at_deinit.load(.acquire));
+}
+
+// ── Test 45 (H3 / P16, C01): commit after Context.deinit is refused cleanly ──
+
+test "teardown r3 H3 (P16, C01): commitAsync after Context.deinit returns CommandBufferCommitFailed, stays recording, touches zero dead queue" {
+    FakeBackend.reset();
+    const fq = try std.heap.c_allocator.create(FakeQueue);
+    fq.* = .{};
+    defer std.heap.c_allocator.destroy(fq);
+    FakeBackend.g_tracked_queue.store(fq, .release);
+
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrCast(fq) };
+    const hc = try createQueueHc(stream);
+    var ctx: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
+        .hold_ctx = hc,
+    };
+
+    const Res = struct {
+        hold: Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+    var res = Res{ .hold = Hold.init(Res.onDrop, hc) };
+
+    var cb = try ctx.beginCommandBuffer(false);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb);
+    {
+        var enc = try cb.beginCompute();
+        try enc.addHold(&res.hold);
+        enc.end();
+    }
+    res.hold.release(); // CB holds the last open ref.
+
+    // Destroy Context while CB is still `.recording` (`CmdState` retains `hc`, `fq.alive = false`).
+    ctx.deinit();
+    try std.testing.expect(!fq.alive.load(.acquire));
+
+    // Commit MUST be refused before touching C/backend commit, keeping CB `.recording`.
+    try std.testing.expectError(Error.CommandBufferCommitFailed, cb.commitAsync());
+    try std.testing.expectEqual(qs.encoder.Phase.recording, cb.phase().?);
+    try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_cmd_commits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_residency_dead_touches.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), res.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 0), res.hold.gpuCount());
+    try std.testing.expect(!res.dropped.load(.acquire));
+
+    // Caller's `release()` drops the open hold cleanly and unrefs `CmdState`'s `hc` ref.
+    cb.release();
+    try std.testing.expect(res.dropped.load(.acquire));
+}
+
+// ── Test 46 (H4 / gate, T7b on real Runtime.deinitInPlace): pause inside withOwner blocks closeOwner ──
+
+test "teardown r3 H4 (gate / T7b): active withOwner blocks Runtime.deinitInPlace closeOwner and post-close drop skips dead queue" {
+    FakeBackend.reset();
+    const sa = qs.mlx.slice_a_test;
+
+    const GateHook = struct {
+        var armed: std.atomic.Value(bool) = .init(false);
+        var entered: std.atomic.Value(bool) = .init(false);
+        var allow_exit: std.atomic.Value(bool) = .init(false);
+
+        fn onEnter() void {
+            if (armed.swap(false, .acq_rel)) {
+                entered.store(true, .release);
+                while (!allow_exit.load(.acquire)) {
+                    _ = usleep(1_000);
+                }
+            }
+        }
+    };
+    GateHook.armed.store(false, .release);
+    GateHook.entered.store(false, .release);
+    GateHook.allow_exit.store(false, .release);
+    qs.lifecycle.hold.setTestWithOwnerHookForTest(GateHook.onEnter);
+    defer qs.lifecycle.hold.setTestWithOwnerHookForTest(null);
+
+    const fq = try std.heap.c_allocator.create(FakeQueue);
+    fq.* = .{};
+    defer std.heap.c_allocator.destroy(fq);
+    FakeBackend.g_tracked_queue.store(fq, .release);
+
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrCast(fq) };
+    const stream_b: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2008) };
+
+    const hc_a = try createQueueHc(stream_a);
+    const ctx_val: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream_a,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_a),
+        .hold_ctx = hc_a,
+    };
+    const rt = try sa.createHeadlessRuntimeForTest(ctx_val);
+    const pool_a = sa.runtimePoolForTest(rt);
+
+    const hc_b = try createQueueHc(stream_b);
+    defer hc_b.destroy();
+
+    // Slab 1: will pause inside `withOwner` during `Runtime.deinitInPlace`.
+    const pb1 = try pool_a.acquireForGpu(4096);
+    var cb_b1 = try qs.CommandBuffer.beginWithHoldContext(stream_b, false, hc_b);
+    const raw_cb1 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb1);
+    {
+        var enc = try cb_b1.beginCompute();
+        try enc.setTensor(try pb1.buf.asTensor(&.{16}, .float32), 0);
+        enc.end();
+    }
+    try cb_b1.commitAsync();
+
+    // Slab 2: will complete AFTER `Runtime.deinitInPlace` has already closed `hc_a` and freed `fq`.
+    const pb2 = try pool_a.acquireForGpu(4096);
+    var cb_b2 = try qs.CommandBuffer.beginWithHoldContext(stream_b, false, hc_b);
+    const raw_cb2 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer {
+        FakeBackend.fireCb(raw_cb2, 0);
+        cb_b2.release();
+        std.heap.c_allocator.destroy(raw_cb2);
+    }
+    {
+        var enc = try cb_b2.beginCompute();
+        try enc.setTensor(try pb2.buf.asTensor(&.{16}, .float32), 0);
+        enc.end();
+    }
+    try cb_b2.commitAsync();
+
+    // Drop MemPool's references on both slabs so `cb_b1` and `cb_b2` hold the final refs.
+    _ = pool_a.setCacheLimit(0);
+    pool_a.release(pb1);
+    pool_a.release(pb2);
+
+    // Arm pause hook and fire `cb_b1` on a helper thread -> pauses inside `hc_a.withOwner`!
+    GateHook.armed.store(true, .release);
+    const FireCtx = struct {
+        cb: *FakeCb,
+        fn run(self: @This()) void {
+            FakeBackend.fireCb(self.cb, 0);
+        }
+    };
+    const fire_th = try std.Thread.spawn(.{}, FireCtx.run, .{FireCtx{ .cb = raw_cb1 }});
+    var wait_enter_ms: usize = 0;
+    while (!GateHook.entered.load(.acquire) and wait_enter_ms < 250) : (wait_enter_ms += 1) {
+        _ = usleep(1_000);
+    }
+    if (!GateHook.entered.load(.acquire)) {
+        // `evictResident` bypassed `withOwner`! Clean up and fail fast.
+        GateHook.allow_exit.store(true, .release);
+        fire_th.join();
+        sa.destroyHeadlessRuntimeForTest(rt);
+        FakeBackend.fireCb(raw_cb2, 0);
+        cb_b1.release();
+        cb_b2.release();
+        return error.TestUnexpectedResult;
+    }
+
+    // Start real `Runtime.deinitInPlace` on a second thread -> MUST block in `closeOwner()`!
+    const DeinitCtx = struct {
+        rt_ptr: *sa.TestRuntime,
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            sa.destroyHeadlessRuntimeForTest(self.rt_ptr);
+            self.done.store(true, .release);
+        }
+    };
+    var dctx: DeinitCtx = .{ .rt_ptr = rt };
+    const deinit_th = try std.Thread.spawn(.{}, DeinitCtx.run, .{&dctx});
+
+    // Wait 20 ms: `closeOwner()` MUST still be holding `fq` alive (kills `closeOwner` no-wait mutant).
+    _ = usleep(20_000);
+    const alive_while_paused = fq.alive.load(.acquire);
+    const done_while_paused = dctx.done.load(.acquire);
+
+    // Release the paused `withOwner` section FIRST so both threads always join cleanly even on failure.
+    GateHook.allow_exit.store(true, .release);
+    fire_th.join();
+    deinit_th.join();
+    cb_b1.release();
+    try std.testing.expect(alive_while_paused);
+    try std.testing.expect(!done_while_paused);
+    try std.testing.expect(!fq.alive.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_residency_dead_touches.load(.acquire));
+
+    // Part B: Now fire `cb_b2` AFTER teardown -> `evictResident` sees `OWNER_CLOSED` and skips `fq`!
+    const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+    FakeBackend.fireCb(raw_cb2, 0);
+    cb_b2.release();
+    try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_residency_dead_touches.load(.acquire));
+}
+
+// ── Test 47 (H5 / T07, Clause 1c): mismatched queue/HoldContext refused at begin & pool init ──
+
+test "teardown r3 H5 (T07, 1c): beginWithHoldContext and SlabPool refuse mismatched queue and HoldContext" {
+    FakeBackend.reset();
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+    const stream_b: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2008) };
+
+    const hc_a = try createQueueHc(stream_a);
+    defer hc_a.destroy();
+    const hc_b = try createQueueHc(stream_b);
+    defer hc_b.destroy();
+
+    // Mismatched stream_a + hc_b is deterministically refused on all entry points!
+    try std.testing.expectError(Error.UnsupportedOperation, qs.CommandBuffer.beginWithHoldContext(stream_a, false, hc_b));
+    try std.testing.expectError(Error.UnsupportedOperation, qs.CommandBuffer.beginTimelineWithHoldContext(stream_a, false, hc_b));
+    try std.testing.expectError(Error.UnsupportedOperation, qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream_a, hc_b));
+    try std.testing.expectError(Error.UnsupportedOperation, qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream_a, hc_b));
+
+    // Matching stream_a + hc_a succeeds.
+    var cb = try qs.CommandBuffer.beginWithHoldContext(stream_a, false, hc_a);
+    const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+    cb.release();
+    std.heap.c_allocator.destroy(raw_cb);
+}
+
+// ── Test 48 (H6 / order): commit paused before beginHandler during Context.deinit is refused ──
+
+test "teardown r3 H6 (order): commit paused before beginHandler while Context.deinit closes owner gate is refused" {
+    FakeBackend.reset();
+    const PauseHook = struct {
+        var armed: std.atomic.Value(bool) = .init(false);
+        var paused: std.atomic.Value(bool) = .init(false);
+        var release_commit: std.atomic.Value(bool) = .init(false);
+
+        fn onBeforeBeginHandler() void {
+            if (armed.swap(false, .acq_rel)) {
+                paused.store(true, .release);
+                while (!release_commit.load(.acquire)) {
+                    _ = usleep(1_000);
+                }
+            }
+        }
+    };
+    PauseHook.armed.store(false, .release);
+    PauseHook.paused.store(false, .release);
+    PauseHook.release_commit.store(false, .release);
+    qs.encoder.setTestBeforeBeginHandlerHookForTest(PauseHook.onBeforeBeginHandler);
+    defer qs.encoder.setTestBeforeBeginHandlerHookForTest(null);
+
+    const fq = try std.heap.c_allocator.create(FakeQueue);
+    fq.* = .{};
+    defer std.heap.c_allocator.destroy(fq);
+    FakeBackend.g_tracked_queue.store(fq, .release);
+
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrCast(fq) };
+    const hc = try createQueueHc(stream);
+    var ctx: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
+        .hold_ctx = hc,
+    };
+
+    // CB 1 is already committed and in flight so `Context.deinit`'s `waitForInflightHandlers()` blocks.
+    // This guarantees we kill the mutant that puts `waitForInflightHandlers()` BEFORE `closeOwner()`!
+    var cb1 = try ctx.beginCommandBuffer(false);
+    const raw_cb1 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb1);
+    try cb1.commitAsync();
+
+    // CB 2 is ready to commit and will pause right BEFORE `hc.beginHandler()`.
+    var cb2 = try ctx.beginCommandBuffer(false);
+    const raw_cb2 = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb2);
+
+    const CommitCtx = struct {
+        cb: *qs.CommandBuffer,
+        err: ?Error = null,
+        fn run(self: *@This()) void {
+            self.cb.commitAsync() catch |e| {
+                self.err = e;
+            };
+        }
+    };
+    PauseHook.armed.store(true, .release);
+    var cctx: CommitCtx = .{ .cb = &cb2 };
+    const cth = try std.Thread.spawn(.{}, CommitCtx.run, .{&cctx});
+    var wait_pause_ms: usize = 0;
+    while (!PauseHook.paused.load(.acquire) and wait_pause_ms < 250) : (wait_pause_ms += 1) {
+        _ = usleep(1_000);
+    }
+    if (!PauseHook.paused.load(.acquire)) {
+        PauseHook.release_commit.store(true, .release);
+        cth.join();
+        FakeBackend.fireCb(raw_cb1, 0);
+        ctx.deinit();
+        cb1.release();
+        cb2.release();
+        return error.TestUnexpectedResult;
+    }
+
+    // Start `ctx.deinit()` on a thread: with correct order (`closeOwner()` BEFORE `waitForInflightHandlers()`),
+    // `OWNER_CLOSED` is set IMMEDIATELY while `deinit` waits on CB 1!
+    const DeinitCtx = struct {
+        ctx_ptr: *qs.Context,
+        fn run(self: *@This()) void {
+            self.ctx_ptr.deinit();
+        }
+    };
+    var dctx: DeinitCtx = .{ .ctx_ptr = &ctx };
+    const dth = try std.Thread.spawn(.{}, DeinitCtx.run, .{&dctx});
+
+    // Give `ctx.deinit()` time to close the owner gate and enter `waitForInflightHandlers()`.
+    _ = usleep(20_000);
+    // Release CB 2 WHILE CB 1 is still in flight -> CB 2 MUST be refused with `CommandBufferCommitFailed`!
+    PauseHook.release_commit.store(true, .release);
+    cth.join();
+
+    // Complete CB 1 (and CB 2 if a mutant let CB 2 commit!) so `ctx.deinit()` ALWAYS finishes cleanly.
+    FakeBackend.fireCb(raw_cb1, 0);
+    FakeBackend.fireCb(raw_cb2, 0);
+    dth.join();
+
+    cb1.release();
+    cb2.release();
+    try std.testing.expectEqual(Error.CommandBufferCommitFailed, cctx.err orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_cmd_commits.load(.acquire)); // Only CB 1!
+    try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_residency_dead_touches.load(.acquire));
+}
+
+// ── Test 49 (H7 / cores): pool core and ring core late release after close frees/poisons core ──
+
+test "teardown r3 H7 (cores): SlabPool core and ConstRingCore stay alive until last late release, then free and poison" {
+    // Part A: Heap SlabPool core.
+    {
+        FakeBackend.reset();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+        const hc = try createQueueHc(stream);
+        defer hc.destroy();
+
+        const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
+        const pb1 = try pool.acquireForGpu(4096);
+        const pb2 = try pool.acquireForGpu(4096);
+
+        // Close pool while 2 slabs are still checked out: core MUST remain alive (unpoisoned).
+        pool.closeAndRelease();
+        try std.testing.expect(!pool.isPoisonedForTest());
+
+        // First late release frees `pb1` immediately (not re-pooled); core stays alive for `pb2`.
+        const rel1 = FakeBackend.g_buf_releases.load(.acquire);
+        pool.release(pb1);
+        try std.testing.expectEqual(rel1 + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expect(!pool.isPoisonedForTest());
+
+        // Last late release frees `pb2` and destroys + poisons the heap core!
+        const rel2 = FakeBackend.g_buf_releases.load(.acquire);
+        pool.release(pb2);
+        try std.testing.expectEqual(rel2 + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expect(pool.isPoisonedForTest());
+    }
+
+    // Part B: Heap ConstRingCore.
+    {
+        FakeBackend.reset();
+        const sa = qs.mlx.slice_a_test;
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal, .has_unified_memory = true }, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+        const hc = try createQueueHc(stream);
+        var ctx: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = dev,
+            .queue = stream,
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
+            .hold_ctx = hc,
+        };
+        defer ctx.deinit();
+
+        const core = sa.createConstRingCoreForTest(&ctx, 256, 8) orelse return error.TestUnexpectedResult;
+        const s1 = sa.allocConstRingSlotForTest(core) orelse return error.TestUnexpectedResult;
+        const s2 = sa.allocConstRingSlotForTest(core) orelse return error.TestUnexpectedResult;
+
+        // Owner teardown evicts residency and marks `closed`, but MUST NOT free the ring buffer
+        // or destroy the core while slots s1/s2 remain live!
+        const rel_before_close = FakeBackend.g_buf_releases.load(.acquire);
+        const rem_before_close = FakeBackend.g_residency_removes.load(.acquire);
+        sa.closeConstRingCoreForTest(core, &ctx);
+        try std.testing.expectEqual(rem_before_close + 1, FakeBackend.g_residency_removes.load(.acquire));
+        try std.testing.expectEqual(rel_before_close, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expect(!core.isPoisonedForTest());
+
+        // First slot release: ring buffer and core still alive for s2.
+        sa.releaseConstRingSlotForTest(core, s1);
+        try std.testing.expectEqual(rel_before_close, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expect(!core.isPoisonedForTest());
+
+        // Last slot release: frees ring buffer AND destroys + poisons core!
+        sa.releaseConstRingSlotForTest(core, s2);
+        try std.testing.expectEqual(rel_before_close + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expect(core.isPoisonedForTest());
+    }
+}
+
+// ── Test 50 (Erratum r3.1): 32/10/12/10 packed Hold.state lane widths, >65536 refs, and refs boundary ──
+
+test "teardown r3.1: Hold.state 32/10/12/10 lanes support 70,000+ refs, lane isolation, and 2^31-1 boundary" {
+    FakeBackend.reset();
+    const hc = try createFakeHc();
+    defer hc.destroy();
+
+    const Box = struct {
+        hold: Hold,
+        dropped: std.atomic.Value(bool) = .init(false),
+        fn onDrop(h: *Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.dropped.store(true, .release);
+        }
+    };
+    var box = Box{ .hold = Hold.init(Box.onDrop, hc) };
+
+    // 1. 70,000 retains (crosses both old 16-bit 0x7FFF and 0xFFFF boundaries without panicking or carrying).
+    const n_views: u32 = 70_000;
+    for (0..n_views) |_| box.hold.retain();
+    try std.testing.expectEqual(@as(u32, 1 + n_views), box.hold.refCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.gpuCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.foreignCount());
+    try std.testing.expect(box.hold.isIdle());
+    try std.testing.expect(!box.hold.isSoleIdle());
+
+    // 2. While `refs > 65536`, verify open/gpu/foreign lane offsets and `waitForReuse` / `isIdle`!
+    box.hold.acquireOpen();
+    try std.testing.expectEqual(@as(u32, 2 + n_views), box.hold.refCount());
+    try std.testing.expectEqual(@as(u32, 1), box.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.gpuCount());
+    try std.testing.expectEqual(@as(u32, 1), box.hold.foreignCount());
+    try std.testing.expect(!box.hold.isIdle());
+    try std.testing.expectError(Error.Busy, box.hold.waitForReuse());
+
+    box.hold.promoteOpenToGpu();
+    try std.testing.expectEqual(@as(u32, 2 + n_views), box.hold.refCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 1), box.hold.gpuCount());
+    try std.testing.expectEqual(@as(u32, 1), box.hold.foreignCount());
+    try std.testing.expect(!box.hold.isIdle());
+
+    try std.testing.expect(box.hold.releaseGpu());
+    try std.testing.expectEqual(@as(u32, 1 + n_views), box.hold.refCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.gpuCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.foreignCount());
+    try std.testing.expect(box.hold.isIdle());
+    try box.hold.waitForReuse();
+
+    for (0..n_views) |_| box.hold.release();
+    try std.testing.expect(box.hold.isSoleIdle());
+
+    // 3. Exact 32-bit half-range boundary (`MAX_REFS = 2^31 - 1`): increment `2^31 - 2 -> 2^31 - 1`
+    //    succeeds with zero carry into `open_holds`, and `release` decrements cleanly back.
+    try std.testing.expectEqual(@as(u32, 0x7FFF_FFFF), Hold.MAX_REFS);
+    try std.testing.expectEqual(@as(u32, 511), Hold.MAX_OPEN);
+    try std.testing.expectEqual(@as(u32, 2047), Hold.MAX_GPU);
+    try std.testing.expectEqual(@as(u32, 511), Hold.MAX_FOREIGN);
+    box.hold.setRefsForTest(Hold.MAX_REFS - 1);
+    box.hold.retain();
+    try std.testing.expectEqual(Hold.MAX_REFS, box.hold.refCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.openCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.gpuCount());
+    try std.testing.expectEqual(@as(u32, 0), box.hold.foreignCount());
+    box.hold.release();
+    try std.testing.expectEqual(Hold.MAX_REFS - 1, box.hold.refCount());
+
+    // Restore to 1 and drop cleanly.
+    box.hold.setRefsForTest(1);
+    try std.testing.expect(box.hold.isSoleIdle());
+    box.hold.release();
+    try std.testing.expect(box.dropped.load(.acquire));
+}
+
+// ── Test 51 (Kills a4, a5, a6 + Item 5 skip-purge-on-closed-gate) ──
+
+test "teardown r3 review: failed alloc balances checked_out (a4), teardown evicts+commits before purge (a5), CmdState unrefs hc (a6), and closed gate skips purge" {
+    // 1. Kills mutant a4 (`SlabPool.acquireImpl` errdefer leaks `checked_out` on failed fresh alloc).
+    {
+        FakeBackend.reset();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+        const hc = try createQueueHc(stream);
+        defer hc.destroy();
+
+        const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
+        FakeBackend.g_fail_alloc.store(true, .release);
+        try std.testing.expectError(Error.OutOfMemory, pool.acquireForGpu(4096));
+        FakeBackend.g_fail_alloc.store(false, .release);
+
+        // `checked_out` MUST have rolled back to 0, so `closeAndRelease()` immediately destroys & poisons core!
+        pool.closeAndRelease();
+        try std.testing.expect(pool.isPoisonedForTest());
+    }
+
+    // 2. Kills mutant a5 (`SlabPool.closeAndRelease` / `deinitBucketSlabLocked` skips evict+commit before purge).
+    {
+        FakeBackend.reset();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+        const hc = try createQueueHc(stream);
+        defer hc.destroy();
+
+        const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
+        const pb = try pool.acquireForGpu(4096);
+        try std.testing.expect(pb.buf.isResident());
+        pool.release(pb); // sits resident and sole-idle in bucket
+
+        // Close owner gate first (exact Runtime.deinitInPlace order) and reset order counters.
+        hc.closeOwner();
+        FakeBackend.g_residency_removes.store(0, .release);
+        FakeBackend.g_residency_commits.store(0, .release);
+        FakeBackend.g_buf_purges.store(0, .release);
+        FakeBackend.g_residency_order_seq.store(0, .release);
+        FakeBackend.g_last_evict_seq.store(0, .release);
+        FakeBackend.g_last_commit_seq.store(0, .release);
+        FakeBackend.g_last_purge_seq.store(0, .release);
+
+        pool.closeAndRelease();
+        try std.testing.expect(pool.isPoisonedForTest());
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_removes.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_commits.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_buf_purges.load(.acquire));
+        const ev_seq = FakeBackend.g_last_evict_seq.load(.acquire);
+        const cm_seq = FakeBackend.g_last_commit_seq.load(.acquire);
+        const pg_seq = FakeBackend.g_last_purge_seq.load(.acquire);
+        try std.testing.expect(ev_seq > 0 and cm_seq > ev_seq and pg_seq > cm_seq);
+    }
+
+    // 3. Kills mutant a6 (`CmdState` release/wait drops its `hc.unref()`).
+    {
+        FakeBackend.reset();
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+        const hc = try createQueueHc(stream);
+        defer hc.destroy();
+
+        const base_refs = hc.refCountForTest();
+        // (a) Uncommitted `release()` returns `hc.refs` to baseline.
+        {
+            var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+            const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+            defer std.heap.c_allocator.destroy(raw_cb);
+            try std.testing.expectEqual(base_refs + 1, hc.refCountForTest());
+            cb.release();
+            try std.testing.expectEqual(base_refs, hc.refCountForTest());
+        }
+        // (b) Committed `commitAsync()` + completion + `wait()` returns `hc.refs` to baseline.
+        {
+            var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+            const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+            defer std.heap.c_allocator.destroy(raw_cb);
+            try std.testing.expectEqual(base_refs + 1, hc.refCountForTest());
+            try cb.commitAsync();
+            try std.testing.expectEqual(base_refs + 2, hc.refCountForTest()); // CmdState + beginHandler
+            FakeBackend.fireCb(raw_cb, 0);
+            try std.testing.expectEqual(base_refs + 1, hc.refCountForTest()); // CmdState only
+            _ = try cb.wait();
+            try std.testing.expectEqual(base_refs, hc.refCountForTest());
+        }
+    }
+
+    // 4. Item 5: when `closeOwner()` has already refused eviction (`evictResident() == false`),
+    //    `Buffer.deinitSoleIdlePurge()` skips `bufferPurge` while still releasing the buffer.
+    {
+        FakeBackend.reset();
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+        const hc = try createQueueHc(stream);
+        defer hc.destroy();
+
+        var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
+        buf.markResident();
+        hc.closeOwner();
+
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
+        buf.deinitSoleIdlePurge();
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
+    }
+}

@@ -253,6 +253,44 @@ else
   fail "T3e unexported guard var" "expected pass"
 fi
 
+# T3f: test-lib.sh refuses an exported guard variable (plain -x and readonly -rx).
+expect_fail "T3f1 env qs_run_test_shell=1 direct bash run refused by test-lib.sh" "must be sourced by a test script run through scripts/ci/run-test" \
+  env qs_run_test_shell=1 /bin/bash "$TMP/t2_child_ok.sh"
+
+expect_fail "T3f2 readonly+exported (-rx) qs_run_test_shell refused by test-lib.sh" "must be sourced by a test script run through scripts/ci/run-test" \
+  /bin/bash -c 'export qs_run_test_shell=1; readonly qs_run_test_shell; decl="$(declare -p qs_run_test_shell)"; case "$decl" in *" -rx "*|*" -xr "*) ;; *) echo "unexpected decl: $decl" >&2; exit 9 ;; esac; source "$1"' _ "$TEST_LIB"
+
+# T3g: test-lib.sh refuses to load twice in one shell (blocks sourcing another test from a body).
+cat > "$TMP/t3g_second.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+echo "SECOND-SHOULD-NOT-RUN"
+SH
+cat > "$TMP/t3g_source_other.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+source "$TMP/t3g_second.sh"
+SH
+expect_fail "T3g1 run-test body sourcing a second test is refused by load-once guard" "cannot load test-lib.sh more than once" \
+  /bin/bash "$RUN_TEST" "$TMP/t3g_source_other.sh"
+
+cat > "$TMP/t3g_subshell_dot.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+( . "$TMP/t3g_second.sh" )
+SH
+expect_fail "T3g2 subshell sourcing a second test via dot is refused by load-once guard" "cannot load test-lib.sh more than once" \
+  /bin/bash "$RUN_TEST" "$TMP/t3g_subshell_dot.sh"
+
+if env qs_test_lib_loaded=1 /bin/bash "$RUN_TEST" "$TMP/t2_child_ok.sh" >/dev/null 2>&1; then
+  pass "T3g3 run-test unsets inherited qs_test_lib_loaded so legitimate runs still pass"
+else
+  fail "T3g3 unset qs_test_lib_loaded" "expected pass"
+fi
+
 # T4: happy path ($0, args with spaces, stdin, cd + relative TMPDIR, symlink, shadowed names).
 cat > "$TMP/t4a_happy.sh" <<SH
 #!/usr/bin/env bash
@@ -865,21 +903,309 @@ fi
 expect_fail "T6c package-qpk.sh fails closed on invalid SemVer version under /bin/bash" "invalid version 'not-a-semver'" \
   /bin/bash "$TMP/pkg-repo/scripts/package-qpk.sh" "$target_arg"
 
-# T7: static check — no workflow or script starts a shell test script with plain bash or sh.
-t7_re='(^|[[:space:];|&(])((/bin/|/usr/bin/env[[:space:]]+)?(ba)?sh)[[:space:]]+["'\'']?([^[:space:]"'\'']*/)?(test-[^[:space:]"'\'']*\.sh|[^[:space:]"'\'']*_test\.sh|check-qpk-recovery\.sh|check-math-order\.sh)([[:space:]"'\'';|&]|$)'
-t7_rc=0
-t7_raw="$(git -C "$ROOT" grep -n -E "$t7_re" -- .github/workflows scripts 2>&1)" || t7_rc=$?
-if [ "$t7_rc" -eq 1 ]; then
-  t7_hits=""
-elif [ "$t7_rc" -eq 0 ]; then
-  t7_hits="$(grep -Ev '^[^:]+:[0-9]+:[[:space:]]*#' <<< "$t7_raw" || true)"
+# T6d: native package smoke runs package-qpk.sh and fails under run-test if an early exit 0 is injected after package-qpk.sh.
+PKG_SMOKE_REPO="$TMP/pkg-smoke-repo"
+PKG_SMOKE_CALLED="$TMP/pkg-smoke-called"
+mkdir -p "$PKG_SMOKE_REPO/scripts/ci" "$PKG_SMOKE_REPO/packages/quickpack"
+cp "$TEST_LIB" "$PKG_SMOKE_REPO/scripts/ci/test-lib.sh"
+cp "$ROOT/packages/quickpack/quickpack.yaml" "$PKG_SMOKE_REPO/packages/quickpack/quickpack.yaml"
+PKG_SMOKE_VER="$(awk '/^  version: / {print $2; exit}' "$PKG_SMOKE_REPO/packages/quickpack/quickpack.yaml")"
+cat > "$PKG_SMOKE_REPO/scripts/package-qpk.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+touch "$PKG_SMOKE_CALLED"
+target="\$1"
+out="$PKG_SMOKE_REPO/zig-out/packages"
+mkdir -p "\$out"
+archive="qpk-${PKG_SMOKE_VER}-\${target}.tar.gz"
+printf 'stub-archive\n' > "\$out/\$archive"
+printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "\$archive" > "\$out/\${archive}.sha256"
+echo "qpk ${PKG_SMOKE_VER} (stub)"
+SH
+chmod 755 "$PKG_SMOKE_REPO/scripts/package-qpk.sh"
+cp "$ROOT/scripts/test-package-qpk.sh" "$PKG_SMOKE_REPO/scripts/test-package-qpk.sh"
+rm -f "$PKG_SMOKE_CALLED"
+t6d_ok_rc=0
+t6d_ok_out="$(/bin/bash "$RUN_TEST" "$PKG_SMOKE_REPO/scripts/test-package-qpk.sh" --native 2>&1)" || t6d_ok_rc=$?
+awk '
+  { print }
+  /package-qpk\.sh" "\$NATIVE_TARGET"/ { print "  exit 0"; injected = 1 }
+  END { if (!injected) exit 9 }
+' "$ROOT/scripts/test-package-qpk.sh" > "$PKG_SMOKE_REPO/scripts/test-package-qpk.sh"
+rm -f "$PKG_SMOKE_CALLED"
+t6d_inj_rc=0
+t6d_inj_out="$(/bin/bash "$RUN_TEST" "$PKG_SMOKE_REPO/scripts/test-package-qpk.sh" --native 2>&1)" || t6d_inj_rc=$?
+if [ "$t6d_ok_rc" -eq 0 ] \
+   && grep -Fq "PASS N1 native package-qpk.sh" <<< "$t6d_ok_out" \
+   && [ "$t6d_inj_rc" -ne 0 ] \
+   && [ -f "$PKG_SMOKE_CALLED" ] \
+   && grep -Fq "exited 0 without reaching end of script" <<< "$t6d_inj_out"; then
+  pass "T6d test-package-qpk.sh --native runs package-qpk.sh and fails under run-test on early exit 0 after package-qpk.sh"
 else
-  t7_hits="git grep error (rc=$t7_rc): $t7_raw"
+  fail "T6d test-package-qpk.sh --native early exit 0" \
+       "ok_rc=$t6d_ok_rc inj_rc=$t6d_inj_rc called=$(test -f "$PKG_SMOKE_CALLED" && echo yes || echo no) ok_out=$t6d_ok_out inj_out=$t6d_inj_out"
 fi
-if [ -z "$t7_hits" ]; then
-  pass "T7 static check: zero plain bash/sh invocations of shell test scripts in .github/workflows and scripts"
+
+# T6e: --native removes any stale archive and .sha256 before running package-qpk.sh.
+PKG_STALE_REPO="$TMP/pkg-stale-repo"
+PKG_STALE_HOST="$(uname -s)-$(uname -m)"
+if [ "$PKG_STALE_HOST" = "Linux-aarch64" ]; then
+  PKG_STALE_TARGET="linux-arm64"
+elif [ "$PKG_STALE_HOST" = "Linux-x86_64" ]; then
+  PKG_STALE_TARGET="linux-x86_64"
 else
-  fail "T7 direct test invocation static check" "$t7_hits"
+  PKG_STALE_TARGET="darwin-arm64"
+fi
+mkdir -p "$PKG_STALE_REPO/scripts/ci" "$PKG_STALE_REPO/packages/quickpack" "$PKG_STALE_REPO/zig-out/packages"
+cp "$TEST_LIB" "$PKG_STALE_REPO/scripts/ci/test-lib.sh"
+cp "$ROOT/packages/quickpack/quickpack.yaml" "$PKG_STALE_REPO/packages/quickpack/quickpack.yaml"
+cp "$ROOT/scripts/test-package-qpk.sh" "$PKG_STALE_REPO/scripts/test-package-qpk.sh"
+stale_archive="qpk-${PKG_SMOKE_VER}-${PKG_STALE_TARGET}.tar.gz"
+printf 'stale-archive\n' > "$PKG_STALE_REPO/zig-out/packages/$stale_archive"
+printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$stale_archive" \
+  > "$PKG_STALE_REPO/zig-out/packages/${stale_archive}.sha256"
+cat > "$PKG_STALE_REPO/scripts/package-qpk.sh" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+echo "qpk ${PKG_SMOKE_VER} (no-build stub)"
+SH
+chmod 755 "$PKG_STALE_REPO/scripts/package-qpk.sh"
+t6e_rc=0
+t6e_out="$(/bin/bash "$RUN_TEST" "$PKG_STALE_REPO/scripts/test-package-qpk.sh" --native 2>&1)" || t6e_rc=$?
+if [ "$t6e_rc" -ne 0 ] \
+   && grep -Fq "FAIL N1 native package-qpk.sh" <<< "$t6e_out" \
+   && grep -Fq "archive=no" <<< "$t6e_out" \
+   && grep -Fq "sha=no" <<< "$t6e_out"; then
+  pass "T6e test-package-qpk.sh --native deletes stale archive/.sha256 before package-qpk.sh and fails N1 on no-build"
+else
+  fail "T6e test-package-qpk.sh --native stale archive" "rc=$t6e_rc out=$t6e_out"
+fi
+
+# T7: callee-owned file-level gate (T7 root-cause design rev 2, bash/awk, no Python).
+# Every tracked test-*/check-*/*_test .sh file (except scripts/ci/test-lib.sh) must contain
+# exactly one unconditional `source "$<VAR>/scripts/ci/test-lib.sh"` line, preceded ONLY by:
+#   1. line-1 shebang (`^#!`) — interpreter declaration;
+#   2. blank lines — whitespace only, cannot execute;
+#   3. comment lines (`^#`) — inert comments (including `# shellcheck source=`);
+#   4. `set -euo pipefail` — strict shell flags (required before source so a failed source cannot fall through);
+#   5. `<VAR>="$(cd "$(dirname "$0")/..[/..]" && pwd)"` (balanced or omitted outer quotes) — repo-root path bound to the source var;
+#   6. `cd "$(dirname "$0")/..[/..]"` — repo-root cwd (required before `source "$PWD/scripts/ci/test-lib.sh"`).
+# CRLF line endings are refused. Deny by default: no file exemptions.
+check_test_lib_gate() {
+  local repo_dir="$1"
+  local files_rc=0 files_out="" errs=""
+  files_out="$(git -C "$repo_dir" ls-files '*.sh' 2>&1)" || files_rc=$?
+  if [ "$files_rc" -ne 0 ]; then
+    echo "git ls-files failed (rc=$files_rc): $files_out"
+    return 1
+  fi
+  local targets=""
+  targets="$(grep -E '(^|/)(test-[^/]*|check-[^/]*|[^/]*_test)\.sh$' <<< "$files_out" | grep -v '^scripts/ci/test-lib\.sh$' | LC_ALL=C sort || true)"
+  if [ -z "$targets" ]; then
+    echo "no tracked test/check/*_test .sh files found in $repo_dir"
+    return 1
+  fi
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    local full="${repo_dir}/${rel}"
+    if [ ! -f "$full" ]; then
+      errs="${errs}${rel}: tracked file missing on disk"$'\n'
+      continue
+    fi
+    local file_err=""
+    file_err="$(awk -v rel="$rel" '
+      BEGIN { found = 0; bad_pre = 0; seen_strict = 0; seen_cd = 0; bad = "" }
+      {
+        if (index($0, "\r") > 0) {
+          bad = bad rel ":" NR ": CRLF carriage return disallowed\n"
+          next
+        }
+        if ($0 ~ /^source "\$(\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)\/scripts\/ci\/test-lib\.sh"$/) {
+          found++
+          if (found > 1) {
+            bad = bad rel ":" NR ": duplicate test-lib.sh source line\n"
+            next
+          }
+          if (seen_strict == 0) {
+            bad = bad rel ":" NR ": missing set -euo pipefail before test-lib.sh source\n"
+          }
+          var_expr = $0
+          sub(/^source "\$/, "", var_expr)
+          sub(/\/scripts\/ci\/test-lib\.sh"$/, "", var_expr)
+          gsub(/^[{}]|[{}]$/, "", var_expr)
+          if (var_expr == "PWD") {
+            if (seen_cd == 0) {
+              bad = bad rel ":" NR ": source uses $PWD without allowlisted cd root line in preamble\n"
+            }
+          } else if (!(var_expr in assigned)) {
+            bad = bad rel ":" NR ": source var $" var_expr " not assigned by allowlisted root line in preamble\n"
+          }
+          next
+        }
+        if (found == 0 && bad_pre == 0) {
+          # Allowlisted preamble lines (see comment above check_test_lib_gate):
+          if (NR == 1 && $0 ~ /^#!/) next
+          if ($0 ~ /^[ \t]*$/) next
+          if ($0 ~ /^[ \t]*#/) next
+          if ($0 == "set -euo pipefail") { seen_strict = 1; next }
+          if ($0 ~ /^[A-Za-z_][A-Za-z0-9_]*="\$\(cd "\$\(dirname "\$0"\)\/(\.\.\/)*\.\." && pwd\)"$/ \
+              || $0 ~ /^[A-Za-z_][A-Za-z0-9_]*=\$\(cd "\$\(dirname "\$0"\)\/(\.\.\/)*\.\." && pwd\)$/) {
+            lhs = substr($0, 1, index($0, "=") - 1)
+            assigned[lhs] = 1
+            next
+          }
+          if ($0 ~ /^cd "\$\(dirname "\$0"\)\/(\.\.\/)*\.\."$/) { seen_cd = 1; next }
+          bad = bad rel ":" NR ": disallowed line before test-lib.sh source: " $0 "\n"
+          bad_pre = 1
+        }
+      }
+      END {
+        if (found == 0) {
+          bad = bad rel ": missing unconditional source \"$<VAR>/scripts/ci/test-lib.sh\"\n"
+        }
+        printf "%s", bad
+      }
+    ' "$full")"
+    if [ -n "$file_err" ]; then
+      errs="${errs}${file_err}"
+    fi
+  done <<< "$targets"
+  if [ -n "$errs" ]; then
+    printf '%s' "$errs"
+    return 1
+  fi
+  return 0
+}
+
+t7_rc=0
+t7_out="$(check_test_lib_gate "$ROOT" 2>&1)" || t7_rc=$?
+if [ "$t7_rc" -eq 0 ] && [ -z "$t7_out" ]; then
+  pass "T7 file-level gate: every tracked test/check/*_test .sh unconditionally sources test-lib.sh with allowlisted preamble only"
+else
+  fail "T7 file-level test-lib.sh gate" "rc=$t7_rc out=$t7_out"
+fi
+
+# T7a: fixture self-tests for check_test_lib_gate (must-fail and must-pass cases).
+make_t7_fx() {
+  local dir="$1" rel="$2" content="$3"
+  rm -rf "$dir"
+  mkdir -p "$dir/$(dirname "$rel")"
+  git -C "$dir" init -q -b main
+  printf '%s' "$content" > "$dir/$rel"
+  git -C "$dir" add "$rel"
+}
+
+t7_fx_expect_fail() {
+  local label="$1" dir="$2" rel="$3" needle="$4" content="$5"
+  make_t7_fx "$dir" "$rel" "$content"
+  local rc=0 out=""
+  out="$(check_test_lib_gate "$dir" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -Fq "$needle" <<< "$out"; then
+    pass "$label"
+  else
+    fail "$label" "rc=$rc needle=$needle out=$out"
+  fi
+}
+
+t7_fx_expect_pass() {
+  local label="$1" dir="$2" rel="$3" content="$4"
+  make_t7_fx "$dir" "$rel" "$content"
+  local rc=0 out=""
+  out="$(check_test_lib_gate "$dir" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] && [ -z "$out" ]; then
+    pass "$label"
+  else
+    fail "$label" "rc=$rc out=$out"
+  fi
+}
+
+t7_fx_expect_fail "T7a1 gate refuses test file missing test-lib.sh source" \
+  "$TMP/t7-missing" "scripts/test-missing.sh" "missing unconditional source" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\necho hi\n'
+
+t7_fx_expect_fail "T7a2 gate refuses exit 0 before test-lib.sh source" \
+  "$TMP/t7-exit" "scripts/test-exit.sh" "disallowed line before test-lib.sh source" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nexit 0\nROOT="$(cd "$(dirname "$0")/.." && pwd)"\nsource "$ROOT/scripts/ci/test-lib.sh"\n'
+
+t7_fx_expect_fail "T7a3 gate refuses exec bash before test-lib.sh source" \
+  "$TMP/t7-exec" "scripts/check-exec.sh" "disallowed line before test-lib.sh source" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nexec bash x\ncd "$(dirname "$0")/.."\nsource "$PWD/scripts/ci/test-lib.sh"\n'
+
+t7_fx_expect_fail "T7a4 gate refuses source inside if block" \
+  "$TMP/t7-if" "scripts/test-if.sh" "disallowed line before test-lib.sh source" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nROOT="$(cd "$(dirname "$0")/.." && pwd)"\nif true; then\n  source "$ROOT/scripts/ci/test-lib.sh"\nfi\n'
+
+t7_fx_expect_fail "T7a5 gate refuses dot (.) instead of source" \
+  "$TMP/t7-dot" "packages/foo/x_test.sh" "disallowed line before test-lib.sh source" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nROOT="$(cd "$(dirname "$0")/../.." && pwd)"\n. "$ROOT/scripts/ci/test-lib.sh"\n'
+
+t7_fx_expect_pass "T7a6 gate accepts comment containing exit, set -euo pipefail, and var root form" \
+  "$TMP/t7-pass-var" "scripts/test-pass-var.sh" \
+  $'#!/usr/bin/env bash\n# comment mentioning exit 0 and return 0\n\nset -euo pipefail\nROOT="$(cd "$(dirname "$0")/.." && pwd)"\n# shellcheck source=scripts/ci/test-lib.sh\nsource "$ROOT/scripts/ci/test-lib.sh"\necho ok\n'
+
+t7_fx_expect_pass "T7a7 gate accepts cd root form and PWD source" \
+  "$TMP/t7-pass-cd" "scripts/check-pass-cd.sh" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\ncd "$(dirname "$0")/.."\n# shellcheck source=scripts/ci/test-lib.sh\nsource "$PWD/scripts/ci/test-lib.sh"\necho ok\n'
+
+t7_fx_expect_fail "T7a8 gate refuses missing set -euo pipefail before test-lib.sh source" \
+  "$TMP/t7-no-strict" "scripts/test-no-strict.sh" "missing set -euo pipefail" \
+  $'#!/usr/bin/env bash\nROOT="$(cd "$(dirname "$0")/.." && pwd)"\nsource "$ROOT/scripts/ci/test-lib.sh"\nexit 0\n'
+
+t7_fx_expect_fail "T7a9a gate refuses unset source var (never assigned in preamble)" \
+  "$TMP/t7-unset-var" "scripts/test-unset-var.sh" "not assigned by allowlisted root line" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nsource "$ROOT/scripts/ci/test-lib.sh"\nexit 0\n'
+
+t7_fx_expect_fail "T7a9b gate refuses unmatched source var (different from assigned root var)" \
+  "$TMP/t7-unmatched-var" "scripts/test-unmatched-var.sh" "not assigned by allowlisted root line" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nDIR="$(cd "$(dirname "$0")/.." && pwd)"\nsource "$ROOT/scripts/ci/test-lib.sh"\nexit 0\n'
+
+t7_fx_expect_fail "T7a10 gate refuses \$PWD source without allowlisted cd root line" \
+  "$TMP/t7-pwd-no-cd" "scripts/test-pwd-no-cd.sh" "source uses \$PWD without allowlisted cd root line" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nROOT="$(cd "$(dirname "$0")/.." && pwd)"\nsource "$PWD/scripts/ci/test-lib.sh"\nexit 0\n'
+
+t7_fx_expect_fail "T7a10b gate refuses PWD= root line followed by \$PWD source without cd" \
+  "$TMP/t7-pwd-assign" "scripts/test-pwd-assign.sh" "source uses \$PWD without allowlisted cd root line" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nPWD=$(cd "$(dirname "$0")/.." && pwd)\nsource "$PWD/scripts/ci/test-lib.sh"\nexit 0\n'
+
+t7_fx_expect_fail "T7a11a gate refuses unbalanced opening quote in root line" \
+  "$TMP/t7-unbal-open" "scripts/test-unbal-open.sh" "disallowed line before test-lib.sh source" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nROOT="$(cd "$(dirname "$0")/.." && pwd)\nsource "$ROOT/scripts/ci/test-lib.sh"\necho ok\n'
+
+t7_fx_expect_fail "T7a11b gate refuses unbalanced closing quote in root line" \
+  "$TMP/t7-unbal-close" "scripts/test-unbal-close.sh" "disallowed line before test-lib.sh source" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nROOT=$(cd "$(dirname "$0")/.." && pwd)"\nsource "$ROOT/scripts/ci/test-lib.sh"\necho ok\n'
+
+t7_fx_expect_fail "T7a12 gate refuses CRLF line endings" \
+  "$TMP/t7-crlf" "scripts/test-crlf.sh" "CRLF" \
+  $'#!/usr/bin/env bash\r\nset -euo pipefail\r\nROOT="$(cd "$(dirname "$0")/.." && pwd)"\r\nsource "$ROOT/scripts/ci/test-lib.sh"\r\necho ok\r\n'
+
+t7_fx_expect_fail "T7a13 gate refuses duplicate test-lib.sh source lines" \
+  "$TMP/t7-dup-src" "scripts/test-dup-src.sh" "duplicate test-lib.sh source" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nROOT="$(cd "$(dirname "$0")/.." && pwd)"\nsource "$ROOT/scripts/ci/test-lib.sh"\nsource "$ROOT/scripts/ci/test-lib.sh"\necho ok\n'
+
+# T7b: each converted / reordered script refuses a direct /bin/bash run.
+t7b_bad=""
+for rel in \
+  scripts/test-cuda-recipe.sh \
+  scripts/test-registry-asan.sh \
+  scripts/check-registry-lifecycle.sh \
+  scripts/test-qpk-runtime.sh \
+  scripts/check-kernel-groups-aot.sh; do
+  rc_dir=0
+  out_dir="$(env -u qs_run_test_shell /bin/bash "$ROOT/$rel" 2>&1)" || rc_dir=$?
+  if [ "$rc_dir" -eq 0 ] || ! grep -Fq "must be sourced by a test script run through scripts/ci/run-test" <<< "$out_dir"; then
+    t7b_bad="${t7b_bad}${rel}(rc=${rc_dir}) "
+  fi
+done
+rc_dir_opt=0
+out_dir_opt="$(env -u qs_run_test_shell /bin/bash "$ROOT/scripts/check-kernel-groups-aot.sh" --help 2>&1)" || rc_dir_opt=$?
+if [ "$rc_dir_opt" -eq 0 ] || ! grep -Fq "must be sourced by a test script run through scripts/ci/run-test" <<< "$out_dir_opt"; then
+  t7b_bad="${t7b_bad}check-kernel-groups-aot.sh(--help,rc=${rc_dir_opt}) "
+fi
+if [ -z "$t7b_bad" ]; then
+  pass "T7b converted and reordered scripts refuse direct /bin/bash invocation"
+else
+  fail "T7b converted scripts refuse direct /bin/bash invocation" "failed: $t7b_bad"
 fi
 
 echo "run-test suite: ${PASS} passed, ${FAIL} failed"

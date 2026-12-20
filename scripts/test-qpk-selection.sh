@@ -219,7 +219,9 @@ other_150=$(git -C scoped rev-parse 'other@1.5.0^{commit}')
 root_120=$(git -C scoped rev-parse 'v1.2.0^{commit}')
 
 # Local mirror of the quicksilver layout selected by backend:metal/cuda.
-mkdir -p qs/include qs/src qs/scripts qs/packages/backends/quickmetal/src
+mkdir -p qs/include qs/src qs/scripts/ci qs/packages/backends/quickmetal/src \
+  qs/packages/fsopen qs/packages/qsenv qs/packages/qsyaml \
+  qs/packages/quickdevice qs/packages/quickformats
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > qs/LICENSE
 cat > qs/quickpack.yaml <<'YAML'
 package:
@@ -231,6 +233,18 @@ echo '// fixture build root' > qs/build.zig
 echo '.{}' > qs/build.zig.zon
 echo '/* fixture header */' > qs/include/quicksilver.h
 echo 'pub const ok = true;' > qs/src/root.zig
+echo 'pub const ok = true;' > qs/packages/fsopen/mod.zig
+mkdir -p qs/packages/groups/common
+echo 'pub const ok = true;' > qs/packages/groups/common/header.zig
+echo 'pub const ok = true;' > qs/packages/qsenv/mod.zig
+echo 'pub const ok = true;' > qs/packages/qsyaml/mod.zig
+echo 'pub const ok = true;' > qs/packages/quickdevice/mod.zig
+echo 'pub const ok = true;' > qs/packages/quickformats/mod.zig
+echo 'pub const ok = true;' > qs/scripts/build_graph_audit.zig
+echo 'pub fn main() void {}' > qs/scripts/qs_aot.zig
+printf '#!/bin/sh\nexit 0\n' > qs/scripts/ci/fetch-pinned.sh
+chmod 755 qs/scripts/ci/fetch-pinned.sh
+printf '# pins\n' > qs/scripts/ci/pins.tsv
 echo 'notices' > qs/THIRD-PARTY-MLX.txt
 cat > qs/packages/backends/quickmetal/quickpack.yaml <<'YAML'
 package:
@@ -324,15 +338,8 @@ grep -Fq "git+https://github.com/fixture/scoped.git@$other_150" quickpack.lock
 if grep -Fq "$root_120" quickpack.lock; then echo "root tag selected over scoped tag" >&2; exit 1; fi
 "$qpk" verify
 
-# PG-0Q (#531): root quickpack.yaml must not declare quickmetal / backend:metal;
-# `qpk add backend:metal` and manifests using `backend:metal` must be refused with
-# UnsupportedBackendMetal leaving no files; `backend:cuda` remains unaffected.
-test -f "$root/quickpack.yaml"
-if grep -Fq 'quickmetal' "$root/quickpack.yaml" || grep -Fq 'backend:metal' "$root/quickpack.yaml"; then
-  echo "root quickpack.yaml still declares quickmetal / backend:metal" >&2
-  exit 1
-fi
-
+# backend:metal and backend:cuda shorthands require approval before a build,
+# and an approved build runs the declared command once into the store.
 mkdir -p "$tmp/fakebin"
 cat > "$tmp/fakebin/zig" <<EOF
 #!/bin/sh
@@ -343,6 +350,7 @@ case "\$(uname -s)" in
   *) suffix=so ;;
 esac
 case "\$2" in
+  quickmetal) lib=libquickmetal.dylib ;;
   quickcuda) lib="libquickcuda.\$suffix" ;;
   *) echo "unexpected zig build: \$*" >&2; exit 2 ;;
 esac
@@ -355,49 +363,21 @@ export PATH="$tmp/fakebin:$PATH" QUICKPACK_HOME="$tmp/home"
 mkdir "$tmp/backend-metal"
 cd "$tmp/backend-metal"
 "$qpk" init consumer
-cp quickpack.yaml quickpack.yaml.before
-if "$qpk" add backend:metal --endpoint metal > log 2>&1; then
-  echo "backend:metal shorthand was unexpectedly accepted" >&2
+"$qpk" add backend:metal@main --endpoint metal
+"$qpk" resolve quickmetal --endpoint metal > plan 2>&1
+grep -Fq libquickmetal.dylib plan
+if "$qpk" install --endpoint metal --allow-builds > log 2>&1; then
+  echo "unapproved backend:metal build was allowed" >&2
   exit 1
 fi
-grep -Fq "UnsupportedBackendMetal" log
-grep -Fq "backend:metal" log
-grep -Fq "#531" log
-cmp quickpack.yaml quickpack.yaml.before
-test ! -e quickpack.lock
-test ! -e .quickpack/backends/quickmetal
+grep -Fq "unapproved build for quickmetal" log
 test ! -e "$tmp/fakebin/invoked"
-
-if "$qpk" add backend:metal@main --endpoint metal > log 2>&1; then
-  echo "backend:metal@main shorthand was unexpectedly accepted" >&2
-  exit 1
-fi
-grep -Fq "UnsupportedBackendMetal" log
-cmp quickpack.yaml quickpack.yaml.before
-test ! -e quickpack.lock
-test ! -e .quickpack/backends/quickmetal
-
-mkdir "$tmp/backend-metal-manifest"
-cd "$tmp/backend-metal-manifest"
-cat > quickpack.yaml <<'YAML'
-package:
-  name: metal-consumer
-  version: 0.1.0
-  license: MIT
-backends:
-  quickmetal:
-    source: "backend:metal"
-    endpoints: [metal]
-YAML
-if "$qpk" install --endpoint metal > log 2>&1; then
-  echo "manifest with backend:metal was unexpectedly accepted" >&2
-  exit 1
-fi
-grep -Fq "UnsupportedBackendMetal" log
-grep -Fq "backend:metal" log
-test ! -e quickpack.lock
-test ! -e .quickpack/backends/quickmetal
-test ! -e "$tmp/fakebin/invoked"
+test ! -e .quickpack/backends/quickmetal/zig-out
+"$qpk" approve quickmetal --endpoint metal
+"$qpk" install --endpoint metal --allow-builds
+test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 1
+grep -Fq "build quickmetal -Doptimize=ReleaseFast" "$tmp/fakebin/invoked"
+"$qpk" verify
 
 mkdir "$tmp/backend-cuda"
 cd "$tmp/backend-cuda"
@@ -408,10 +388,10 @@ if "$qpk" install --endpoint cuda --allow-builds > log 2>&1; then
   exit 1
 fi
 grep -Fq "unapproved build for quickcuda" log
-test ! -e "$tmp/fakebin/invoked"
+test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 1
 "$qpk" approve quickcuda --endpoint cuda
 "$qpk" install --endpoint cuda --allow-builds
-test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 1
+test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 2
 grep -Fq "build quickcuda -Doptimize=ReleaseFast" "$tmp/fakebin/invoked"
 "$qpk" verify
 
@@ -895,4 +875,98 @@ if [ "$ls_cold_count" -ne 0 ]; then
   echo "expected 0 ls-remote calls during cold qpk install --frozen, got $ls_cold_count" >&2
   exit 1
 fi
+"$qpk" verify
+
+# 9. Exact-HEAD rule (qpk-tag-verify D1): unborn/missing remote HEAD MUST be refused at lock
+#    even if refs/tags/HEAD exists, for both omitted rev: and explicit rev: HEAD, leaving no
+#    lock or staging dirt. Explicit rev: refs/tags/HEAD still resolves as an explicit ref.
+cd "$tmp"
+mkdir -p unborn-head-repo
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > unborn-head-repo/LICENSE
+echo unborn-c1 > unborn-head-repo/data.txt
+git init -q unborn-head-repo
+git -C unborn-head-repo symbolic-ref HEAD refs/heads/main
+git -C unborn-head-repo add .
+git -C unborn-head-repo -c user.email=test@example.invalid -c user.name=fixture commit -qm c1
+unborn_c1=$(git -C unborn-head-repo rev-parse HEAD)
+git -C unborn-head-repo update-ref refs/tags/HEAD "$unborn_c1"
+git -C unborn-head-repo update-ref -d refs/heads/main
+# Confirm fixture precondition: ls-remote lists refs/tags/HEAD and has no HEAD line.
+ls_unborn=$(git ls-remote "file://$tmp/unborn-head-repo")
+grep -Fq "refs/tags/HEAD" <<< "$ls_unborn"
+if grep -Eq $'\tHEAD$' <<< "$ls_unborn"; then
+  echo "fixture error: unborn-head-repo unexpectedly advertised HEAD" >&2
+  exit 1
+fi
+
+export GIT_CONFIG_COUNT=6
+export GIT_CONFIG_KEY_5="url.file://$tmp/unborn-head-repo.insteadOf"
+export GIT_CONFIG_VALUE_5=https://github.com/fixture/unborn-head.git
+
+mkdir "$tmp/rt-unborn-omitted"
+cd "$tmp/rt-unborn-omitted"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: rt-unborn-omitted
+  version: 0.1.0
+libs:
+  unborn:
+    source: github
+    repo: fixture/unborn-head
+YAML
+if "$qpk" lock > unborn-omitted.log 2>&1; then
+  echo "D1: qpk lock with omitted rev: fell back to refs/tags/HEAD when remote HEAD was unborn" >&2
+  cat unborn-omitted.log >&2
+  exit 1
+fi
+grep -Fq "not found in HEAD" unborn-omitted.log
+test ! -e quickpack.lock
+test ! -e .quickpack/libs/unborn
+if [ -d .quickpack ] && [ -n "$(find .quickpack -name '*staging*' -o -name '*.tmp*' 2>/dev/null)" ]; then
+  echo "D1: unborn HEAD failure (omitted rev:) left staging dirt under .quickpack" >&2
+  find .quickpack >&2
+  exit 1
+fi
+
+mkdir "$tmp/rt-unborn-explicit-head"
+cd "$tmp/rt-unborn-explicit-head"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: rt-unborn-explicit-head
+  version: 0.1.0
+libs:
+  unborn:
+    source: github
+    repo: fixture/unborn-head
+    rev: HEAD
+YAML
+if "$qpk" lock > unborn-head.log 2>&1; then
+  echo "D1: qpk lock with rev: HEAD fell back to refs/tags/HEAD when remote HEAD was unborn" >&2
+  cat unborn-head.log >&2
+  exit 1
+fi
+grep -Fq "not found in HEAD" unborn-head.log
+test ! -e quickpack.lock
+test ! -e .quickpack/libs/unborn
+if [ -d .quickpack ] && [ -n "$(find .quickpack -name '*staging*' -o -name '*.tmp*' 2>/dev/null)" ]; then
+  echo "D1: unborn HEAD failure (rev: HEAD) left staging dirt under .quickpack" >&2
+  find .quickpack >&2
+  exit 1
+fi
+
+mkdir "$tmp/rt-unborn-explicit-tag"
+cd "$tmp/rt-unborn-explicit-tag"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: rt-unborn-explicit-tag
+  version: 0.1.0
+libs:
+  unborn:
+    source: github
+    repo: fixture/unborn-head
+    rev: refs/tags/HEAD
+YAML
+"$qpk" lock
+test "$(cat .quickpack/libs/unborn/data.txt)" = unborn-c1
+grep -Fq "git+https://github.com/fixture/unborn-head.git@$unborn_c1" quickpack.lock
 "$qpk" verify

@@ -11,6 +11,8 @@ set -euo pipefail
 # Requires `zig-out/lib/libquicksilver.{dylib,so}` (build with `zig build lib`).
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/ci/test-lib.sh
+source "$ROOT/scripts/ci/test-lib.sh"
 UNAME="$(uname -s)"
 if [[ "$UNAME" == "Darwin" ]]; then
     LIB_PATH="${QUICKSILVER_LIB:-$ROOT/zig-out/lib/libquicksilver.dylib}"

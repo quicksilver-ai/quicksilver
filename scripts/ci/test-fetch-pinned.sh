@@ -364,20 +364,20 @@ CACHE_CORRUPT_ROOT="$TMP/cache-corrupt"
 mkdir -p "$CACHE_CORRUPT_ROOT/qs-pinned/$GOOD_SHA"
 printf 'corrupt-cached-bytes\n' > "$CACHE_CORRUPT_ROOT/qs-pinned/$GOOD_SHA/good.bin"
 before_corrupt="$(python3 -c "import json; print(json.load(open('$COUNT_FILE'))['/good.bin'])")"
-if RUNNER_TOOL_CACHE="$CACHE_CORRUPT_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" \
-   bash "$TEST_FETCH" good "$OUT_DIR/repaired.bin" >"$TMP/t6c1.log" 2>&1 \
+rc_corrupt=0
+RUNNER_TOOL_CACHE="$CACHE_CORRUPT_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" \
+  bash "$TEST_FETCH" good "$OUT_DIR/corrupt-refused.bin" >"$TMP/t6c1.log" 2>&1 || rc_corrupt=$?
+if [ "$rc_corrupt" -ne 0 ] \
    && grep -Fq "corrupt cache entry" "$TMP/t6c1.log" \
-   && cmp -s "$PAYLOAD" "$OUT_DIR/repaired.bin" \
-   && cmp -s "$PAYLOAD" "$CACHE_CORRUPT_ROOT/qs-pinned/$GOOD_SHA/good.bin" \
-   && python3 -c "import json; assert json.load(open('$COUNT_FILE'))['/good.bin'] == $before_corrupt + 1" \
-   && RUNNER_TOOL_CACHE="$CACHE_CORRUPT_ROOT" PATH="$NO_CURL_BIN:$PATH" \
-      bash "$TEST_FETCH" good "$OUT_DIR/repaired-hit.bin" >"$TMP/t6c2.log" 2>&1 \
-   && cmp -s "$PAYLOAD" "$OUT_DIR/repaired-hit.bin" \
-   && [ ! -e "$NO_CURL_SENTINEL" ]; then
-  pass "F06c corrupt cache entry is deleted, never used, re-downloaded, and replaced"
+   && grep -Fq "refusing to use cached file" "$TMP/t6c1.log" \
+   && grep -Fq "Recovery: remove" "$TMP/t6c1.log" \
+   && grep -Fq "gh cache delete qs-pinned-good-${GOOD_SHA}" "$TMP/t6c1.log" \
+   && [ ! -e "$OUT_DIR/corrupt-refused.bin" ] \
+   && python3 -c "import json; assert json.load(open('$COUNT_FILE'))['/good.bin'] == $before_corrupt"; then
+  pass "F06c corrupt cache entry fails closed with recovery hint without downloading or writing OUT"
 else
-  fail "F06c corrupt cache entry is deleted, never used, re-downloaded, and replaced" \
-       "log1=$(cat "$TMP/t6c1.log" 2>/dev/null) log2=$(cat "$TMP/t6c2.log" 2>/dev/null)"
+  fail "F06c corrupt cache entry fails closed with recovery hint without downloading or writing OUT" \
+       "rc=$rc_corrupt log=$(cat "$TMP/t6c1.log" 2>/dev/null)"
 fi
 
 PARTIAL_CURL_BIN="$TMP/partial-curl-bin"
@@ -425,15 +425,220 @@ CACHE_SYM_ROOT="$TMP/cache-sym"
 mkdir -p "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA"
 printf 'OUTSIDE-KEEP' > "$TMP/cache-outside.txt"
 ln -s "$TMP/cache-outside.txt" "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin"
-if RUNNER_TOOL_CACHE="$CACHE_SYM_ROOT" CURL_CA_BUNDLE="$TMP/cert.pem" \
-   bash "$TEST_FETCH" good "$OUT_DIR/sym-cache.bin" >"$TMP/t6e.log" 2>&1 \
-   && [ ! -L "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin" ] \
-   && cmp -s "$PAYLOAD" "$CACHE_SYM_ROOT/qs-pinned/$GOOD_SHA/good.bin" \
-   && cmp -s "$PAYLOAD" "$OUT_DIR/sym-cache.bin" \
-   && [ "$(cat "$TMP/cache-outside.txt")" = "OUTSIDE-KEEP" ]; then
-  pass "F06e symlink cache entry is removed without touching target and replaced"
+rc_sym=0
+RUNNER_TOOL_CACHE="$CACHE_SYM_ROOT" PATH="$NO_CURL_BIN:$PATH" \
+  bash "$TEST_FETCH" good "$OUT_DIR/sym-cache.bin" >"$TMP/t6e.log" 2>&1 || rc_sym=$?
+
+CACHE_SYM_GOOD_ROOT="$TMP/cache-sym-good"
+mkdir -p "$CACHE_SYM_GOOD_ROOT/qs-pinned/$GOOD_SHA"
+cp "$PAYLOAD" "$TMP/cache-outside-good.bin"
+ln -s "$TMP/cache-outside-good.bin" "$CACHE_SYM_GOOD_ROOT/qs-pinned/$GOOD_SHA/good.bin"
+rc_sym_good=0
+RUNNER_TOOL_CACHE="$CACHE_SYM_GOOD_ROOT" PATH="$NO_CURL_BIN:$PATH" \
+  bash "$TEST_FETCH" good "$OUT_DIR/sym-good-cache.bin" >"$TMP/t6e-good.log" 2>&1 || rc_sym_good=$?
+
+if [ "$rc_sym" -ne 0 ] \
+   && grep -Fq "symlink, directory, or non-regular file" "$TMP/t6e.log" \
+   && [ ! -e "$OUT_DIR/sym-cache.bin" ] \
+   && [ "$(cat "$TMP/cache-outside.txt")" = "OUTSIDE-KEEP" ] \
+   && [ "$rc_sym_good" -ne 0 ] \
+   && grep -Fq "symlink, directory, or non-regular file" "$TMP/t6e-good.log" \
+   && [ ! -e "$OUT_DIR/sym-good-cache.bin" ] \
+   && cmp -s "$PAYLOAD" "$TMP/cache-outside-good.bin" \
+   && [ ! -e "$NO_CURL_SENTINEL" ]; then
+  pass "F06e symlink cache entry (wrong-hash and correct-hash) fails closed with symlink message without touching target or downloading"
 else
-  fail "F06e symlink cache entry is removed without touching target and replaced" "log=$(cat "$TMP/t6e.log" 2>/dev/null)"
+  fail "F06e symlink cache entry fails closed without touching target or downloading" \
+       "rc=$rc_sym rc_good=$rc_sym_good log=$(cat "$TMP/t6e.log" 2>/dev/null) log_good=$(cat "$TMP/t6e-good.log" 2>/dev/null)"
+fi
+
+# F06g: --cache-dir and fail-closed refusal of a corrupted cached stock MLX wheel (mlx-metal).
+rc_cd_unset=0
+env -u RUNNER_TOOL_CACHE bash "$TEST_FETCH" --cache-dir good >"$TMP/t6g-unset.log" 2>&1 || rc_cd_unset=$?
+rc_cd_rel=0
+RUNNER_TOOL_CACHE="rel/path" bash "$TEST_FETCH" --cache-dir good >"$TMP/t6g-rel.log" 2>&1 || rc_cd_rel=$?
+rc_cd_root=0
+RUNNER_TOOL_CACHE="/" bash "$TEST_FETCH" --cache-dir good >"$TMP/t6g-root.log" 2>&1 || rc_cd_root=$?
+cd_good="$(RUNNER_TOOL_CACHE="$TMP/cd-root///" bash "$TEST_FETCH" --cache-dir good)"
+cd_other="$(RUNNER_TOOL_CACHE="$TMP/cd-root///" bash "$TEST_FETCH" --cache-dir badsha)"
+if [ "$rc_cd_unset" -ne 0 ] && [ "$rc_cd_rel" -ne 0 ] && [ "$rc_cd_root" -ne 0 ] \
+   && [ "$cd_good" = "$TMP/cd-root/qs-pinned/$GOOD_SHA" ] \
+   && [ "$cd_other" = "$TMP/cd-root/qs-pinned/$BAD_SHA" ] \
+   && [ "$cd_good" != "$cd_other" ]; then
+  pass "F06g1 --cache-dir returns canonical qs-pinned/<sha256>, changes with pin, and refuses unset/relative/root RUNNER_TOOL_CACHE"
+else
+  fail "F06g1 --cache-dir validation" "unset=$rc_cd_unset rel=$rc_cd_rel root=$rc_cd_root got=$cd_good other=$cd_other"
+fi
+
+# F06g3: cache hit against an unreachable URL serves verified cached wheel with zero network traffic.
+FX_UNREACH="$TMP/fx-unreach"
+mkdir -p "$FX_UNREACH"
+cp "$FETCH" "$FX_UNREACH/fetch-pinned.sh"
+chmod 755 "$FX_UNREACH/fetch-pinned.sh"
+printf 'name\thost\tkind\tsource\tpin\nmlx-metal\t%s\tarchive\thttps://127.0.0.1:1/mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl\t%s\n' \
+  "$HOST_KEY" "$GOOD_SHA" > "$FX_UNREACH/pins.tsv"
+UNREACH_CACHE="$TMP/unreach-cache"
+unreach_cd="$(RUNNER_TOOL_CACHE="$UNREACH_CACHE" bash "$FX_UNREACH/fetch-pinned.sh" --cache-dir mlx-metal)"
+mkdir -p "$unreach_cd"
+cp "$PAYLOAD" "$unreach_cd/mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl"
+if RUNNER_TOOL_CACHE="$UNREACH_CACHE" bash "$FX_UNREACH/fetch-pinned.sh" mlx-metal "$OUT_DIR/unreach-hit.whl" >"$TMP/t6g3.log" 2>&1 \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/unreach-hit.whl"; then
+  pass "F06g3 cache hit serves verified wheel with unreachable URL (zero network request)"
+else
+  fail "F06g3 cache hit with unreachable URL" "log=$(cat "$TMP/t6g3.log" 2>/dev/null)"
+fi
+
+# F06h: --offline no-network mode and --host target-host archive lookup.
+OFFLINE_MISS_CACHE="$TMP/offline-miss-cache"
+rc_om=0
+RUNNER_TOOL_CACHE="$OFFLINE_MISS_CACHE" PATH="$NO_CURL_BIN:$PATH" \
+  bash "$TEST_FETCH" --offline good "$OUT_DIR/offline-miss.bin" >"$TMP/t6h1.log" 2>&1 || rc_om=$?
+if [ "$rc_om" -ne 0 ] \
+   && grep -Fq "offline cache miss" "$TMP/t6h1.log" \
+   && [ ! -e "$OUT_DIR/offline-miss.bin" ] \
+   && [ ! -e "$OFFLINE_MISS_CACHE" ] \
+   && [ ! -e "$NO_CURL_SENTINEL" ]; then
+  pass "F06h1 --offline on cache miss fails closed without curl, output, or creating cache dir"
+else
+  fail "F06h1 --offline on cache miss" "rc=$rc_om log=$(cat "$TMP/t6h1.log" 2>/dev/null)"
+fi
+
+OFFLINE_CORRUPT_CACHE="$TMP/offline-corrupt-cache"
+mkdir -p "$OFFLINE_CORRUPT_CACHE/qs-pinned/$GOOD_SHA"
+printf 'corrupt-offline-bytes\n' > "$OFFLINE_CORRUPT_CACHE/qs-pinned/$GOOD_SHA/good.bin"
+rc_oc=0
+RUNNER_TOOL_CACHE="$OFFLINE_CORRUPT_CACHE" PATH="$NO_CURL_BIN:$PATH" \
+  bash "$TEST_FETCH" --offline good "$OUT_DIR/offline-corrupt.bin" >"$TMP/t6h2a.log" 2>&1 || rc_oc=$?
+OFFLINE_SYM_CACHE="$TMP/offline-sym-cache"
+mkdir -p "$OFFLINE_SYM_CACHE/qs-pinned/$GOOD_SHA"
+ln -s "$PAYLOAD" "$OFFLINE_SYM_CACHE/qs-pinned/$GOOD_SHA/good.bin"
+rc_os=0
+RUNNER_TOOL_CACHE="$OFFLINE_SYM_CACHE" PATH="$NO_CURL_BIN:$PATH" \
+  bash "$TEST_FETCH" --offline good "$OUT_DIR/offline-sym.bin" >"$TMP/t6h2b.log" 2>&1 || rc_os=$?
+if [ "$rc_oc" -ne 0 ] \
+   && grep -Fq "corrupt cache entry" "$TMP/t6h2a.log" \
+   && grep -Fq "gh cache delete qs-pinned-good-${GOOD_SHA}" "$TMP/t6h2a.log" \
+   && [ ! -e "$OUT_DIR/offline-corrupt.bin" ] \
+   && [ "$rc_os" -ne 0 ] \
+   && grep -Fq "symlink, directory, or non-regular file" "$TMP/t6h2b.log" \
+   && [ ! -e "$OUT_DIR/offline-sym.bin" ] \
+   && [ ! -e "$NO_CURL_SENTINEL" ]; then
+  pass "F06h2 --offline on corrupt or symlink cache entry fails closed with recovery hint and zero curl"
+else
+  fail "F06h2 --offline on corrupt cache entry" "rc_oc=$rc_oc rc_os=$rc_os log1=$(cat "$TMP/t6h2a.log" 2>/dev/null) log2=$(cat "$TMP/t6h2b.log" 2>/dev/null)"
+fi
+
+if RUNNER_TOOL_CACHE="$UNREACH_CACHE" PATH="$NO_CURL_BIN:$PATH" \
+   bash "$FX_UNREACH/fetch-pinned.sh" --offline mlx-metal "$OUT_DIR/offline-hit.whl" >"$TMP/t6h3.log" 2>&1 \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/offline-hit.whl" \
+   && [ ! -e "$NO_CURL_SENTINEL" ]; then
+  pass "F06h3 --offline on verified cached entry passes with unreachable URL and zero curl"
+else
+  fail "F06h3 --offline on verified cached entry" "log=$(cat "$TMP/t6h3.log" 2>/dev/null)"
+fi
+
+rc_ou=0
+env -u RUNNER_TOOL_CACHE PATH="$NO_CURL_BIN:$PATH" \
+  bash "$TEST_FETCH" --offline good "$OUT_DIR/offline-unset.bin" >"$TMP/t6h4.log" 2>&1 || rc_ou=$?
+if [ "$rc_ou" -ne 0 ] \
+   && grep -Fq "RUNNER_TOOL_CACHE" "$TMP/t6h4.log" \
+   && [ ! -e "$OUT_DIR/offline-unset.bin" ] \
+   && [ ! -e "$NO_CURL_SENTINEL" ]; then
+  pass "F06h4 --offline with unset RUNNER_TOOL_CACHE fails closed without curl"
+else
+  fail "F06h4 --offline with unset RUNNER_TOOL_CACHE" "rc=$rc_ou log=$(cat "$TMP/t6h4.log" 2>/dev/null)"
+fi
+
+HOST_CACHE="$TMP/host-override-cache"
+h_sha="$(bash "$TEST_FETCH" --host OtherOS-unknown --sha256 otherhost 2>/dev/null || true)"
+h_cd="$(RUNNER_TOOL_CACHE="$HOST_CACHE" bash "$TEST_FETCH" --host OtherOS-unknown --cache-dir otherhost 2>/dev/null || true)"
+if [ "$h_sha" = "$GOOD_SHA" ] \
+   && [ "$h_cd" = "$HOST_CACHE/qs-pinned/$GOOD_SHA" ] \
+   && RUNNER_TOOL_CACHE="$HOST_CACHE" CURL_CA_BUNDLE="$TMP/cert.pem" \
+      bash "$TEST_FETCH" --host OtherOS-unknown otherhost "$OUT_DIR/otherhost.bin" >"$TMP/t6h5a.log" 2>&1 \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/otherhost.bin" \
+   && RUNNER_TOOL_CACHE="$HOST_CACHE" PATH="$NO_CURL_BIN:$PATH" \
+      bash "$TEST_FETCH" --host OtherOS-unknown --offline otherhost "$OUT_DIR/otherhost-off.bin" >"$TMP/t6h5b.log" 2>&1 \
+   && cmp -s "$PAYLOAD" "$OUT_DIR/otherhost-off.bin" \
+   && [ ! -e "$NO_CURL_SENTINEL" ]; then
+  pass "F06h5 --host resolves cross-host archive pin for --sha256, --cache-dir, fetch, and --offline"
+else
+  fail "F06h5 --host cross-host archive pin" "sha=$h_sha cd=$h_cd log1=$(cat "$TMP/t6h5a.log" 2>/dev/null) log2=$(cat "$TMP/t6h5b.log" 2>/dev/null)"
+fi
+
+expect_fetch_refused "F06h6 --host any refused" "$TEST_FETCH" "invalid --host" --host any --sha256 good
+expect_fetch_refused "F06h7 --host combined with --verify refused" "$FETCH" "only supported for archive" --host Darwin-arm64 --verify metal-toolchain
+expect_fetch_refused "F06h8 --offline combined with --sha256 refused" "$TEST_FETCH" "cannot be combined" --offline --sha256 good
+
+# F06i: scripts/abi/oracle.sh must pass --offline to fetch-pinned.sh when CI is set, and normal fetch locally.
+ORACLE_FX="$TMP/oracle-fx"
+mkdir -p "$ORACLE_FX/scripts/abi" "$ORACLE_FX/scripts/ci" "$ORACLE_FX/headers"
+cp "$ROOT/scripts/abi/oracle.sh" "$ORACLE_FX/scripts/abi/oracle.sh"
+cp "$ROOT/scripts/abi/oracle-profiles.tsv" "$ORACLE_FX/scripts/abi/oracle-profiles.tsv"
+cp -R "$ROOT/scripts/abi/mlx-c-patches" "$ORACLE_FX/scripts/abi/mlx-c-patches"
+cp "$ROOT/scripts/check-mlx-abi.sh" "$ORACLE_FX/scripts/check-mlx-abi.sh"
+ORACLE_LOG="$TMP/oracle-fetch.log"
+cat > "$ORACLE_FX/scripts/ci/fetch-pinned.sh" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$ORACLE_LOG"
+if [ "\$1" = "--sha256" ]; then
+  printf '%s\n' "$GOOD_SHA"
+  exit 0
+fi
+exit 42
+SH
+ORACLE_GIT_BIN="$TMP/oracle-git-bin"
+mkdir -p "$ORACLE_GIT_BIN"
+cat > "$ORACLE_GIT_BIN/git" <<'SH'
+#!/bin/sh
+if [ "$3" = "rev-parse" ] && [ "$4" = "HEAD" ]; then
+  echo "3a6834635226a4c3d72135ade8a5cbc8fd2cfd76"
+  exit 0
+fi
+if [ "$3" = "status" ] && [ "$4" = "--porcelain" ]; then
+  exit 0
+fi
+exit 1
+SH
+chmod 755 "$ORACLE_FX/scripts/ci/fetch-pinned.sh" "$ORACLE_GIT_BIN/git"
+: > "$ORACLE_LOG"
+rc_oci=0
+CI=true PATH="$ORACLE_GIT_BIN:$PATH" bash "$ORACLE_FX/scripts/abi/oracle.sh" "$ORACLE_FX/headers" "$TMP/oracle-stage-ci" >"$TMP/t6i-ci.log" 2>&1 || rc_oci=$?
+ci_fetch_line="$(tail -n 1 "$ORACLE_LOG")"
+: > "$ORACLE_LOG"
+rc_oloc=0
+env -u CI PATH="$ORACLE_GIT_BIN:$PATH" bash "$ORACLE_FX/scripts/abi/oracle.sh" "$ORACLE_FX/headers" "$TMP/oracle-stage-loc" >"$TMP/t6i-loc.log" 2>&1 || rc_oloc=$?
+loc_fetch_line="$(tail -n 1 "$ORACLE_LOG")"
+if [ "$rc_oci" -eq 42 ] && [[ "$ci_fetch_line" == "--offline mlx-metal "* ]] \
+   && [ "$rc_oloc" -eq 42 ] && [[ "$loc_fetch_line" == "mlx-metal "* ]]; then
+  pass "F06i oracle.sh uses fetch-pinned.sh --offline in CI and normal fetch locally"
+else
+  fail "F06i oracle.sh offline mode in CI" "rc_ci=$rc_oci ci_line=$ci_fetch_line rc_loc=$rc_oloc loc_line=$loc_fetch_line"
+fi
+
+if [ "$HOST_KEY" = "Darwin-arm64" ]; then
+  mlx_sha="$(bash "$FETCH" --sha256 mlx-metal)"
+  MLX_CACHE_ROOT="$TMP/mlx-wheel-cache"
+  mlx_cache_dir="$(RUNNER_TOOL_CACHE="$MLX_CACHE_ROOT" bash "$FETCH" --cache-dir mlx-metal)"
+  mlx_whl_name="mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl"
+  mkdir -p "$mlx_cache_dir"
+  printf 'corrupted-mlx-wheel-bytes\n' > "$mlx_cache_dir/$mlx_whl_name"
+  rc_mlx_bad=0
+  RUNNER_TOOL_CACHE="$MLX_CACHE_ROOT" PATH="$NO_CURL_BIN:$PATH" \
+    bash "$FETCH" mlx-metal "$OUT_DIR/corrupt-mlx.whl" >"$TMP/t6g-mlx.log" 2>&1 || rc_mlx_bad=$?
+  rc_cd_metal=0
+  RUNNER_TOOL_CACHE="$MLX_CACHE_ROOT" bash "$FETCH" --cache-dir metal-toolchain >"$TMP/t6g-mt.log" 2>&1 || rc_cd_metal=$?
+  if [ "$mlx_cache_dir" = "$MLX_CACHE_ROOT/qs-pinned/$mlx_sha" ] \
+     && [ "$rc_mlx_bad" -ne 0 ] \
+     && grep -Fq "corrupt cache entry for mlx-metal" "$TMP/t6g-mlx.log" \
+     && grep -Fq "$mlx_sha" "$TMP/t6g-mlx.log" \
+     && [ ! -e "$OUT_DIR/corrupt-mlx.whl" ] \
+     && [ ! -e "$NO_CURL_SENTINEL" ] \
+     && [ "$rc_cd_metal" -ne 0 ]; then
+    pass "F06g2 corrupted cached mlx-metal wheel fails closed without network and --cache-dir rejects toolchain pins"
+  else
+    fail "F06g2 corrupted cached mlx-metal wheel" "dir=$mlx_cache_dir rc_bad=$rc_mlx_bad rc_mt=$rc_cd_metal log=$(cat "$TMP/t6g-mlx.log" 2>/dev/null)"
+  fi
 fi
 
 CWD_UNSET="$TMP/cwd-unset"
@@ -553,8 +758,12 @@ check_wf_pass "F04a fetch-pinned.sh with Linux pin on ubuntu-24.04 passes" "$d_g
 
 # shellcheck disable=SC2016
 d_good_macos="$(wf_case fetch-ok-macos '          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
-          SHA=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)' macos-15)"
-check_wf_pass "F04b fetch-pinned.sh with macOS pin on macos-15 passes" "$d_good_macos"
+          SHA=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          CACHE_DIR=$(bash scripts/ci/fetch-pinned.sh --cache-dir mlx-metal)' macos-15)"
+check_wf_pass "F04b fetch-pinned.sh with macOS pin and --cache-dir on macos-15 passes" "$d_good_macos"
+
+d_bad_cd="$(wf_case fetch-bad-cache-dir '          bash scripts/ci/fetch-pinned.sh --cache-dir metal-toolchain' macos-15)"
+check_wf_fail "F04b2 fetch-pinned.sh --cache-dir on xcode-metal-toolchain refused" "$d_bad_cd" 'expected "archive"'
 
 FX_DARWIN_ONLY="$(make_pins_fixture darwin-only-archive)"
 printf 'name\thost\tkind\tsource\tpin\ndarwin-tool\tDarwin-arm64\tarchive\thttps://example.com/darwin-tool.tar.xz\t%s\n' "$GOOD_SHA" > "$FX_DARWIN_ONLY/pins.tsv"
@@ -596,6 +805,23 @@ check_wf_pass "F04l1 Darwin-only archive pin passes on macos-15" "$d_darwin_maco
 d_darwin_linux="$(wf_case fetch-darwin-linux '          bash scripts/ci/fetch-pinned.sh darwin-tool tool.tar.xz' ubuntu-24.04)"
 check_wf_fail "F04l2 Darwin-only archive pin refused on ubuntu-24.04" "$d_darwin_linux" 'has no pins.tsv entry for host "Linux-x86_64"' "$FX_DARWIN_ONLY/pins.tsv"
 
+# F04n: workflow checker argument validation for --host and --offline.
+# shellcheck disable=SC2016
+d_seed_ok="$(wf_case seed-mlx-ok '          SHA=$(bash scripts/ci/fetch-pinned.sh --host Darwin-arm64 --sha256 mlx-metal)
+          CACHE_DIR=$(bash scripts/ci/fetch-pinned.sh --host Darwin-arm64 --cache-dir mlx-metal)
+          bash scripts/ci/fetch-pinned.sh --host Darwin-arm64 mlx-metal "$RUNNER_TEMP/mlx_metal.whl"' ubuntu-24.04)"
+check_wf_pass "F04n1 --host Darwin-arm64 mlx-metal calls pass on ubuntu-24.04" "$d_seed_ok"
+
+# shellcheck disable=SC2016
+d_mac_off="$(wf_case macos-mlx-offline '          bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$RUNNER_TEMP/mlx_metal.whl"' macos-15)"
+check_wf_pass "F04n2 --offline mlx-metal verify passes on macos-15" "$d_mac_off"
+
+d_bad_host_ver="$(wf_case bad-host-verify '          bash scripts/ci/fetch-pinned.sh --host Darwin-arm64 --verify metal-toolchain' ubuntu-24.04)"
+check_wf_fail "F04n3 --host with --verify refused by workflow checker" "$d_bad_host_ver" 'only supported for archive'
+
+d_bad_off_sha="$(wf_case bad-offline-sha '          bash scripts/ci/fetch-pinned.sh --offline --sha256 mlx-metal' macos-15)"
+check_wf_fail "F04n4 --offline with --sha256 refused by workflow checker" "$d_bad_off_sha" 'cannot be combined'
+
 # --- Metal toolchain pin tests (xcode-metal-toolchain) ---
 FX_BAD_KIND="$(make_pins_fixture bad-kind)"
 printf 'name\thost\tkind\tsource\tpin\nfoo\t%s\tunknown-kind\t/Applications/Xcode_26.3.app/Contents/Developer\t32023.921\n' "$HOST_KEY" > "$FX_BAD_KIND/pins.tsv"
@@ -603,25 +829,46 @@ expect_fetch_refused "F07a1 unknown pin kind refused by fetch-pinned.sh" "$FX_BA
 check_wf_fail "F07a2 unknown pin kind refused by workflow checker" "$d_good_linux" "unknown pin kind" "$FX_BAD_KIND/pins.tsv"
 
 FX_BAD_MSRC="$(make_pins_fixture bad-metal-src)"
-printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications/Xcode_26.3.app/Contents/Developer#MetalToolchain\t32023.921\n' "$HOST_KEY" > "$FX_BAD_MSRC/pins.tsv"
-expect_fetch_refused "F07b1 sub-format # in xcode-metal-toolchain source refused" "$FX_BAD_MSRC/fetch-pinned.sh" "plain absolute developer dir" --list
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications/Xcode_26.3.app/Contents/Developer#MetalToolchain\t32023.921@27.2\n' "$HOST_KEY" > "$FX_BAD_MSRC/pins.tsv"
+expect_fetch_refused "F07b1 sub-format # in xcode-metal-toolchain source refused" "$FX_BAD_MSRC/fetch-pinned.sh" "plain absolute search dir" --list
+
+FX_BAD_MAPP="$(make_pins_fixture bad-metal-app-path)"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications/Xcode_27.2.app/Contents/Developer\t32023.921@27.2\n' "$HOST_KEY" > "$FX_BAD_MAPP/pins.tsv"
+expect_fetch_refused "F07b2 fixed .app bundle path in xcode-metal-toolchain source refused" "$FX_BAD_MAPP/fetch-pinned.sh" "plain absolute search dir" --list
 
 FX_BAD_MPIN1="$(make_pins_fixture bad-metal-pin-wild)"
-printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications/Xcode_26.3.app/Contents/Developer\t32023.9xx\n' "$HOST_KEY" > "$FX_BAD_MPIN1/pins.tsv"
-expect_fetch_refused "F07c1 prefix/wildcard in xcode-metal-toolchain pin refused" "$FX_BAD_MPIN1/fetch-pinned.sh" "exact N.M versions" --list
-check_wf_fail "F07c2 prefix/wildcard in xcode-metal-toolchain pin refused by checker" "$d_good_linux" "exact N.M versions" "$FX_BAD_MPIN1/pins.tsv"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications\t32023.9xx@27.2\n' "$HOST_KEY" > "$FX_BAD_MPIN1/pins.tsv"
+expect_fetch_refused "F07c1 prefix/wildcard in xcode-metal-toolchain pin refused" "$FX_BAD_MPIN1/fetch-pinned.sh" "exact N.M@S.T pairs" --list
+check_wf_fail "F07c2 prefix/wildcard in xcode-metal-toolchain pin refused by checker" "$d_good_linux" "exact N.M@S.T pairs" "$FX_BAD_MPIN1/pins.tsv"
 
 FX_BAD_MPIN2="$(make_pins_fixture bad-metal-pin-dup)"
-printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications/Xcode_26.3.app/Contents/Developer\t32023.921,32023.921\n' "$HOST_KEY" > "$FX_BAD_MPIN2/pins.tsv"
-expect_fetch_refused "F07c3 duplicate version in xcode-metal-toolchain pin refused" "$FX_BAD_MPIN2/fetch-pinned.sh" "exact N.M versions" --list
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications\t32023.921@27.2,32023.921@27.2\n' "$HOST_KEY" > "$FX_BAD_MPIN2/pins.tsv"
+expect_fetch_refused "F07c3 duplicate pair in xcode-metal-toolchain pin refused" "$FX_BAD_MPIN2/fetch-pinned.sh" "exact N.M@S.T pairs" --list
+
+FX_BAD_MPIN3="$(make_pins_fixture bad-metal-pin-nosdk)"
+printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t/Applications\t32023.921\n' "$HOST_KEY" > "$FX_BAD_MPIN3/pins.tsv"
+expect_fetch_refused "F07c4 bare version without @SDK in xcode-metal-toolchain pin refused" "$FX_BAD_MPIN3/fetch-pinned.sh" "exact N.M@S.T pairs" --list
+
+FX_BAD_RLABEL="$(make_pins_fixture bad-runner-label)"
+printf 'name\thost\tkind\tsource\tpin\nxcode-27\tDarwin-arm64\trunner-label\tother-label\t50562768517:xcode-27-arm64/20261216.0451.1\n' > "$FX_BAD_RLABEL/pins.tsv"
+expect_fetch_refused "P3b runner-label row with name != source refused by fetch-pinned.sh --list" "$FX_BAD_RLABEL/fetch-pinned.sh" "runner-label source must equal name" --list
+if [ "$HOST_KEY" = "Darwin-arm64" ]; then
+  expect_fetch_refused "P3c bare runner-label pin refused outside --list" "$FETCH" "only queryable via --list" xcode-27
+fi
 
 METAL_MOCK="$TMP/metal-mock"
 mkdir -p "$METAL_MOCK"
 cat > "$METAL_MOCK/xcrun" <<SH
 #!/bin/sh
-if [ "\$1" = "-sdk" ] && [ "\$2" = "macosx" ] && { [ "\$3" = "--find" ] || [ "\$3" = "-f" ]; }; then
-  if [ -n "\${MOCK_ABSENT:-}" ]; then exit 1; fi
-  if [ "\$4" = "metal" ]; then printf '%s\n' "\${MOCK_METAL_DIR:-$METAL_MOCK}/metal"; exit 0; fi
+if [ "\$1" = "-sdk" ] && [ "\$2" = "macosx" ]; then
+  if [ "\$3" = "--show-sdk-version" ]; then
+    printf '%s\n' "\${MOCK_SDK_VER:-27.2}"
+    exit 0
+  fi
+  if [ "\$3" = "--find" ] || [ "\$3" = "-f" ]; then
+    if [ -n "\${MOCK_ABSENT:-}" ]; then exit 1; fi
+    if [ "\$4" = "metal" ]; then printf '%s\n' "\${MOCK_METAL_DIR:-$METAL_MOCK}/metal"; exit 0; fi
+  fi
 fi
 exit 1
 SH
@@ -726,53 +973,194 @@ if [ "$HOST_KEY" = "Darwin-arm64" ]; then
     fail "F07h --verify metal-toolchain returns exit 3 when absent" "rc=$rc7h out=$out7h"
   fi
 
-  # Missing pinned Xcode developer dir in CI must fail closed via --verify even if default toolchain is admitted, and never invoke xcodebuild.
-  FX_MISSING_XCODE="$(make_pins_fixture missing-xcode)"
-  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s/no-such-xcode/Contents/Developer\t32023.921,32023.922\n' \
-    "$HOST_KEY" "$TMP" > "$FX_MISSING_XCODE/pins.tsv"
   XB_SENTINEL="$TMP/xcodebuild-called"
-  cat > "$METAL_MOCK/xcodebuild" <<SH
+  make_fake_xcode() {
+    local apps_dir="$1" app_name="$2" mver="$3" sver="$4"
+    local dev_dir="${apps_dir}/${app_name}/Contents/Developer"
+    local tdir="${dev_dir}/mock-tools"
+    mkdir -p "$tdir"
+    local tdir_real
+    tdir_real="$(cd "$tdir" && pwd -P)"
+    printf '%s\n' "$mver" > "${dev_dir}/mock_metal_ver"
+    printf '%s\n' "$sver" > "${dev_dir}/mock_sdk_ver"
+    cat > "${tdir}/metal" <<SH
 #!/bin/sh
-touch "$XB_SENTINEL"
+if [ "\$1" = "--version" ]; then
+  echo "Apple metal version ${mver} (metalfe-${mver}.6)"
+  echo "InstalledDir: ${tdir_real}"
+  exit 0
+fi
 exit 0
 SH
-  chmod 755 "$METAL_MOCK/xcodebuild"
-  rc7i=0
-  out7i="$(CI=true PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_METAL_VER="32023.620" bash "$FX_MISSING_XCODE/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || rc7i=$?
-  if [ "$rc7i" -eq 1 ] && grep -Fq "pinned Xcode developer dir missing in CI" <<< "$out7i" && grep -Fq "Darkbloom" <<< "$out7i" && [ ! -e "$XB_SENTINEL" ]; then
-    pass "F07i1 missing pinned Xcode dir in CI fails closed via --verify naming Darkbloom (unadmitted default, no xcodebuild)"
+    cat > "${tdir}/metallib" <<SH
+#!/bin/sh
+if [ "\$1" = "--version" ]; then
+  echo "AIR-LLD ${mver} (metalfe-${mver}.6) (compatible with legacy metallib linker)"
+  exit 0
+fi
+exit 0
+SH
+    for sib in metal-readobj metal-nm metal-objcopy; do
+      cat > "${tdir}/${sib}" <<SH
+#!/bin/sh
+if [ "\$1" = "--version" ]; then
+  echo "Apple LLVM version ${mver}.6"
+  exit 0
+fi
+exit 0
+SH
+      chmod 755 "${tdir}/${sib}"
+    done
+    chmod 755 "${tdir}/metal" "${tdir}/metallib"
+  }
+
+  DISC_BIN="$TMP/disc-bin"
+  mkdir -p "$DISC_BIN"
+  cat > "$DISC_BIN/xcrun" <<SH
+#!/bin/sh
+dev="\${DEVELOPER_DIR:-}"
+if [ -z "\$dev" ] || [ ! -d "\$dev" ]; then exit 1; fi
+if [ "\$1" = "-sdk" ] && [ "\$2" = "macosx" ]; then
+  if [ "\$3" = "--show-sdk-version" ]; then
+    [ -f "\$dev/mock_sdk_ver" ] || exit 1
+    cat "\$dev/mock_sdk_ver"
+    exit 0
+  fi
+  if [ "\$3" = "--find" ] || [ "\$3" = "-f" ]; then
+    if [ "\$4" = "metal" ] && [ -x "\$dev/mock-tools/metal" ]; then
+      printf '%s\n' "\$dev/mock-tools/metal"
+      exit 0
+    fi
+  fi
+fi
+exit 1
+SH
+  cat > "$DISC_BIN/xcodebuild" <<SH
+#!/bin/sh
+touch "$XB_SENTINEL"
+exit 1
+SH
+  chmod 755 "$DISC_BIN/xcrun" "$DISC_BIN/xcodebuild"
+
+  P1_APPS="$TMP/p1-apps"
+  mkdir -p "$P1_APPS"
+  make_fake_xcode "$P1_APPS" "Xcode_16.app" "32023.864" "27.2"
+  make_fake_xcode "$P1_APPS" "Xcode_X.app" "32023.921" "27.2"
+  P1_X_REAL="$(cd "$P1_APPS/Xcode_X.app/Contents/Developer" && pwd -P)"
+  FX_P1="$(make_pins_fixture p1-disc)"
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
+    "$HOST_KEY" "$P1_APPS" > "$FX_P1/pins.tsv"
+  P1_GH_ENV="$TMP/p1-gh-env"
+  : > "$P1_GH_ENV"
+  rm -f "$XB_SENTINEL"
+  p1_rc=0
+  p1_out="$(env -u DEVELOPER_DIR CI=true GITHUB_ENV="$P1_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P1/fetch-pinned.sh" --verify metal-toolchain 2>"$TMP/p1.err")" || p1_rc=$?
+  p1_exp="$(printf '%s/mock-tools/metal\t%s/mock-tools/metallib\t32023.921\t32023.921.6\t%s/mock-tools\t%s' "$P1_X_REAL" "$P1_X_REAL" "$P1_X_REAL" "$P1_X_REAL")"
+  if [ "$p1_rc" -eq 0 ] && [ "$p1_out" = "$p1_exp" ] && grep -Fqx "DEVELOPER_DIR=$P1_X_REAL" "$P1_GH_ENV" && [ ! -e "$XB_SENTINEL" ]; then
+    pass "P1 discovery selects Xcode_X.app matching admitted (32023.921, 27.2) pair and exports DEVELOPER_DIR under CI=true"
   else
-    fail "F07i1 missing pinned Xcode dir in CI fails closed" "rc=$rc7i sentinel=$(test -e "$XB_SENTINEL" && echo called || echo no) out=$out7i"
+    fail "P1 discovery picks admitted pair" "rc=$p1_rc out=$p1_out exp=$p1_exp env=$(cat "$P1_GH_ENV") err=$(cat "$TMP/p1.err" 2>/dev/null)"
   fi
 
-  rc7i2=0
-  out7i2="$(CI=true PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_METAL_VER="32023.921" bash "$FX_MISSING_XCODE/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || rc7i2=$?
-  if [ "$rc7i2" -eq 1 ] && grep -Fq "pinned Xcode developer dir missing in CI" <<< "$out7i2" && grep -Fq "Darkbloom" <<< "$out7i2" && [ ! -e "$XB_SENTINEL" ]; then
-    pass "F07i2 CI=true --verify with missing pinned Xcode dir and admitted default fails closed (no fallback)"
+  P2_APPS="$TMP/p2-apps"
+  mkdir -p "$P2_APPS"
+  make_fake_xcode "$P2_APPS" "Xcode_BadComp.app" "32023.864" "27.2"
+  make_fake_xcode "$P2_APPS" "Xcode_BadSdk.app" "32023.921" "26.0"
+  FX_P2="$(make_pins_fixture p2-disc)"
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
+    "$HOST_KEY" "$P2_APPS" > "$FX_P2/pins.tsv"
+  rm -f "$XB_SENTINEL"
+  p2_rc=0
+  p2_out="$(env -u DEVELOPER_DIR CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P2/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || p2_rc=$?
+  if [ "$p2_rc" -eq 1 ] && grep -Fq "32023.864@27.2" <<< "$p2_out" && grep -Fq "32023.921@26.0" <<< "$p2_out" && [ ! -e "$XB_SENTINEL" ]; then
+    pass "P2 discovery refuses unadmitted compiler and unadmitted SDK, listing both found pairs without calling xcodebuild"
   else
-    fail "F07i2 CI=true --verify missing pinned Xcode dir with admitted default" "rc=$rc7i2 sentinel=$(test -e "$XB_SENTINEL" && echo called || echo no) out=$out7i2"
+    fail "P2 discovery refuses unadmitted pairs and lists all found" "rc=$p2_rc sentinel=$(test -e "$XB_SENTINEL" && echo yes || echo no) out=$p2_out"
   fi
 
-  # Present pinned Xcode dir with an already-installed unadmitted version must fail closed WITHOUT running downloadComponent.
-  UNADM_XCODE_DEV="$TMP/unadm-xcode/Contents/Developer"
-  mkdir -p "$UNADM_XCODE_DEV"
-  FX_UNADM_XCODE="$(make_pins_fixture unadm-xcode)"
-  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921,32023.922\n' \
-    "$HOST_KEY" "$UNADM_XCODE_DEV" > "$FX_UNADM_XCODE/pins.tsv"
-  rc7i3=0
-  out7i3="$(CI=true PATH="$METAL_MOCK:/usr/bin:/bin" MOCK_METAL_VER="32023.864" bash "$FX_UNADM_XCODE/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || rc7i3=$?
-  if [ "$rc7i3" -eq 1 ] && grep -Fq "not in admitted pins.tsv list" <<< "$out7i3" && [ ! -e "$XB_SENTINEL" ]; then
-    pass "F07i3 present pinned Xcode dir with unadmitted version (32023.864) fails closed without calling downloadComponent"
+  P2B_APPS="$TMP/p2b-apps"
+  mkdir -p "$P2B_APPS/Xcode_AbsentBadSdk.app/Contents/Developer"
+  printf '26.0\n' > "$P2B_APPS/Xcode_AbsentBadSdk.app/Contents/Developer/mock_sdk_ver"
+  FX_P2B="$(make_pins_fixture p2b-disc)"
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
+    "$HOST_KEY" "$P2B_APPS" > "$FX_P2B/pins.tsv"
+  rm -f "$XB_SENTINEL"
+  p2b_rc=0
+  p2b_out="$(env -u DEVELOPER_DIR CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P2B/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || p2b_rc=$?
+  if [ "$p2b_rc" -eq 1 ] && grep -Fq "absent@26.0" <<< "$p2b_out" && [ ! -e "$XB_SENTINEL" ]; then
+    pass "P2b absent Metal toolchain on unadmitted SDK 26.0 is refused without calling xcodebuild"
   else
-    fail "F07i3 unadmitted version must not invoke downloadComponent" "rc=$rc7i3 sentinel=$(test -e "$XB_SENTINEL" && echo called || echo no) out=$out7i3"
+    fail "P2b absent toolchain on unadmitted SDK must not download" "rc=$p2b_rc sentinel=$(test -e "$XB_SENTINEL" && echo yes || echo no) out=$p2b_out"
   fi
 
-  # Present pinned Xcode developer dir with absent toolchain (rc 3) downloads MetalToolchain (stderr only), exports DEVELOPER_DIR to GITHUB_ENV, and prints 5-field TSV.
-  FAKE_XCODE_DEV="$TMP/fake-xcode-27.2/Contents/Developer"
+  P2C_APPS="$TMP/p2c-apps"
+  mkdir -p "$P2C_APPS"
+  make_fake_xcode "$P2C_APPS" "Xcode_BrokenSib.app" "32023.921" "27.2"
+  rm -f "$P2C_APPS/Xcode_BrokenSib.app/Contents/Developer/mock-tools/metal-objcopy"
+  FX_P2C="$(make_pins_fixture p2c-disc)"
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
+    "$HOST_KEY" "$P2C_APPS" > "$FX_P2C/pins.tsv"
+  p2c_rc=0
+  p2c_out="$(DEVELOPER_DIR="$P2_APPS/Xcode_BadSdk.app/Contents/Developer" CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P2C/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || p2c_rc=$?
+  if [ "$p2c_rc" -eq 1 ] && grep -Fq "missing required sibling metal-objcopy" <<< "$p2c_out" \
+     && grep -Fq "exported DEVELOPER_DIR" <<< "$p2c_out" && grep -Fq "32023.921@26.0" <<< "$p2c_out"; then
+    pass "P2c refusal preserves sibling failure reason and lists rejected exported DEVELOPER_DIR"
+  else
+    fail "P2c refusal diagnostics" "rc=$p2c_rc out=$p2c_out"
+  fi
+
+  P3_APPS="$TMP/p3-apps"
+  mkdir -p "$P3_APPS"
+  make_fake_xcode "$P3_APPS" "Xcode-beta.app" "32023.921" "27.2"
+  make_fake_xcode "$P3_APPS" "Xcode_27.2.app" "32023.922" "27.2"
+  ln -s "$P3_APPS/Xcode_27.2.app" "$P3_APPS/Xcode-a.app"
+  P3_WIN_REAL="$(cd "$P3_APPS/Xcode-beta.app/Contents/Developer" && pwd -P)"
+  FX_P3="$(make_pins_fixture p3-disc)"
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
+    "$HOST_KEY" "$P3_APPS" > "$FX_P3/pins.tsv"
+  P3_GH_ENV="$TMP/p3-gh-env"
+  P3_VO_GH_ENV="$TMP/p3-vo-gh-env"
+  : > "$P3_GH_ENV"
+  : > "$P3_VO_GH_ENV"
+  p3_v_out="$(env -u DEVELOPER_DIR LC_ALL=en_US.UTF-8 CI=true GITHUB_ENV="$P3_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify metal-toolchain 2>"$TMP/p3v.err")" || true
+  p3_vo_out="$(env -u DEVELOPER_DIR LC_ALL=en_US.UTF-8 CI=true GITHUB_ENV="$P3_VO_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3vo.err")" || true
+  p3_v_f6="$(printf '%s' "$p3_v_out" | awk -F'\t' '{print $6}')"
+  p3_vo_f6="$(printf '%s' "$p3_vo_out" | awk -F'\t' '{print $6}')"
+  if [ "$p3_v_f6" = "$P3_WIN_REAL" ] && [ "$p3_vo_f6" = "$p3_v_f6" ] && [ "$p3_vo_out" = "$p3_v_out" ] \
+     && grep -Fqx "DEVELOPER_DIR=$P3_WIN_REAL" "$P3_GH_ENV" && [ ! -s "$P3_VO_GH_ENV" ]; then
+    pass "P3 discovery deduplicates symlinks, sorts bytewise under LC_ALL=C, and --verify-only matches --verify without writing GITHUB_ENV"
+  else
+    fail "P3 discovery order and --verify-only parity" "v_f6=$p3_v_f6 vo_f6=$p3_vo_f6 want=$P3_WIN_REAL vo_env=$(cat "$P3_VO_GH_ENV") v_err=$(cat "$TMP/p3v.err" 2>/dev/null) vo_err=$(cat "$TMP/p3vo.err" 2>/dev/null)"
+  fi
+
+  # P3d (S3c): CI=true --verify-only keeps admitted DEVELOPER_DIR (Xcode_27.2.app) without writing GITHUB_ENV,
+  # and falls back to discovery when DEVELOPER_DIR has unadmitted compiler OR unadmitted SDK.
+  P3_ALT_REAL="$(cd "$P3_APPS/Xcode_27.2.app/Contents/Developer" && pwd -P)"
+  P3D_VO_GH_ENV="$TMP/p3d-vo-gh-env"
+  : > "$P3D_VO_GH_ENV"
+  p3d_keep_out="$(DEVELOPER_DIR="$P3_ALT_REAL" CI=true GITHUB_ENV="$P3D_VO_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3dk.err")" || true
+  p3d_keep_f6="$(printf '%s' "$p3d_keep_out" | awk -F'\t' '{print $6}')"
+  p3d_bad_comp="$P2_APPS/Xcode_BadComp.app/Contents/Developer"
+  p3d_fall_out="$(DEVELOPER_DIR="$p3d_bad_comp" CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3df.err")" || true
+  p3d_fall_f6="$(printf '%s' "$p3d_fall_out" | awk -F'\t' '{print $6}')"
+  p3d_bad_sdk="$P2_APPS/Xcode_BadSdk.app/Contents/Developer"
+  p3d_sdk_out="$(DEVELOPER_DIR="$p3d_bad_sdk" CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3ds.err")" || true
+  p3d_sdk_f6="$(printf '%s' "$p3d_sdk_out" | awk -F'\t' '{print $6}')"
+  if [ "$p3d_keep_f6" = "$P3_ALT_REAL" ] && [ ! -s "$P3D_VO_GH_ENV" ] && [ "$p3d_fall_f6" = "$P3_WIN_REAL" ] && [ "$p3d_sdk_f6" = "$P3_WIN_REAL" ] \
+     && grep -Fq "ignoring exported DEVELOPER_DIR" "$TMP/p3ds.err"; then
+    pass "P3d CI=true --verify-only keeps admitted DEVELOPER_DIR without writing GITHUB_ENV and discovers when compiler or SDK is unadmitted"
+  else
+    fail "P3d CI=true --verify-only DEVELOPER_DIR reuse" "keep=$p3d_keep_f6 (want $P3_ALT_REAL) vo_env=$(cat "$P3D_VO_GH_ENV") fall=$p3d_fall_f6 sdk=$p3d_sdk_f6 (want $P3_WIN_REAL) err=$(cat "$TMP/p3ds.err" 2>/dev/null)"
+  fi
+
+  # Present discovered Xcode with absent toolchain (rc 3) downloads MetalToolchain (stderr only), exports DEVELOPER_DIR to GITHUB_ENV, and prints 6-field TSV.
+  DL_APPS="$TMP/dl-apps"
+  FAKE_XCODE_DEV="$DL_APPS/Xcode_27.2.app/Contents/Developer"
   mkdir -p "$FAKE_XCODE_DEV"
+  FAKE_XCODE_DEV_REAL="$(cd "$FAKE_XCODE_DEV" && pwd -P)"
   FX_PRESENT_XCODE="$(make_pins_fixture present-xcode)"
-  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921,32023.922\n' \
-    "$HOST_KEY" "$FAKE_XCODE_DEV" > "$FX_PRESENT_XCODE/pins.tsv"
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
+    "$HOST_KEY" "$DL_APPS" > "$FX_PRESENT_XCODE/pins.tsv"
   DL_BIN="$TMP/metal-dl-bin"
   DL_STATE="$TMP/metal-dl-installed"
   GH_ENV_FILE="$TMP/github-env"
@@ -781,18 +1169,24 @@ SH
   cp "$METAL_MOCK/metal" "$METAL_MOCK/metallib" "$METAL_MOCK/metal-readobj" "$METAL_MOCK/metal-nm" "$METAL_MOCK/metal-objcopy" "$DL_BIN/"
   cat > "$DL_BIN/xcrun" <<SH
 #!/bin/sh
-if [ "\$1" = "-sdk" ] && [ "\$2" = "macosx" ] && { [ "\$3" = "--find" ] || [ "\$3" = "-f" ]; } && [ "\$4" = "metal" ]; then
-  if [ "\${DEVELOPER_DIR:-}" = "$FAKE_XCODE_DEV" ] && [ -f "$DL_STATE" ]; then
-    printf '%s\n' "$DL_BIN/metal"
+if [ "\$1" = "-sdk" ] && [ "\$2" = "macosx" ]; then
+  if [ "\$3" = "--show-sdk-version" ] && [ "\${DEVELOPER_DIR:-}" = "$FAKE_XCODE_DEV_REAL" ]; then
+    printf '27.2\n'
     exit 0
   fi
-  exit 1
+  if { [ "\$3" = "--find" ] || [ "\$3" = "-f" ]; } && [ "\$4" = "metal" ]; then
+    if [ "\${DEVELOPER_DIR:-}" = "$FAKE_XCODE_DEV_REAL" ] && [ -f "$DL_STATE" ]; then
+      printf '%s\n' "$DL_BIN/metal"
+      exit 0
+    fi
+    exit 1
+  fi
 fi
 exit 1
 SH
   cat > "$DL_BIN/xcodebuild" <<SH
 #!/bin/sh
-if [ "\${DEVELOPER_DIR:-}" = "$FAKE_XCODE_DEV" ] && [ "\$1" = "-downloadComponent" ] && [ "\$2" = "MetalToolchain" ]; then
+if [ "\${DEVELOPER_DIR:-}" = "$FAKE_XCODE_DEV_REAL" ] && [ "\$1" = "-downloadComponent" ] && [ "\$2" = "MetalToolchain" ]; then
   echo "Downloading MetalToolchain progress noise"
   touch "$DL_STATE"
   exit 0
@@ -800,9 +1194,9 @@ fi
 exit 1
 SH
   chmod 755 "$DL_BIN/xcrun" "$DL_BIN/xcodebuild"
-  out7j="$(CI=true GITHUB_ENV="$GH_ENV_FILE" PATH="$DL_BIN:/usr/bin:/bin" bash "$FX_PRESENT_XCODE/fetch-pinned.sh" --verify metal-toolchain 2>"$TMP/t7j.err")"
-  expected7j="$(printf '%s\t%s\t32023.921\t32023.921.6\t/mock/Metal.xctoolchain/usr/metal/current/bin\t%s' "$DL_BIN/metal" "$DL_BIN/metallib" "$FAKE_XCODE_DEV")"
-  if [ -f "$DL_STATE" ] && grep -Fqx "DEVELOPER_DIR=$FAKE_XCODE_DEV" "$GH_ENV_FILE" \
+  out7j="$(env -u DEVELOPER_DIR CI=true GITHUB_ENV="$GH_ENV_FILE" PATH="$DL_BIN:/usr/bin:/bin" bash "$FX_PRESENT_XCODE/fetch-pinned.sh" --verify metal-toolchain 2>"$TMP/t7j.err")" || true
+  expected7j="$(printf '%s\t%s\t32023.921\t32023.921.6\t/mock/Metal.xctoolchain/usr/metal/current/bin\t%s' "$DL_BIN/metal" "$DL_BIN/metallib" "$FAKE_XCODE_DEV_REAL")"
+  if [ -f "$DL_STATE" ] && grep -Fqx "DEVELOPER_DIR=$FAKE_XCODE_DEV_REAL" "$GH_ENV_FILE" \
      && [ "$out7j" = "$expected7j" ]; then
     pass "F07j CI=true --verify downloads MetalToolchain on rc=3 (stdout clean), exports DEVELOPER_DIR, and prints 6-field TSV"
   else
@@ -814,7 +1208,7 @@ SH
   GH_ENV_VO="$TMP/github-env-vo"
   : > "$GH_ENV_VO"
   rc7j2=0
-  out7j2="$(CI=true GITHUB_ENV="$GH_ENV_VO" PATH="$DL_BIN:/usr/bin:/bin" bash "$FX_PRESENT_XCODE/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/t7j2.err")" || rc7j2=$?
+  out7j2="$(env -u DEVELOPER_DIR CI=true GITHUB_ENV="$GH_ENV_VO" PATH="$DL_BIN:/usr/bin:/bin" bash "$FX_PRESENT_XCODE/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/t7j2.err")" || rc7j2=$?
   if [ "$rc7j2" -eq 3 ] && [ ! -f "$DL_STATE" ] && [ ! -s "$GH_ENV_VO" ] && [ -z "$out7j2" ]; then
     pass "F07j2 CI=true --verify-only fails closed (rc=3) without downloading or mutating GITHUB_ENV"
   else
@@ -823,7 +1217,7 @@ SH
 
   # Host with no xcode-metal-toolchain row must return exit 3 (absent), not exit 2.
   FX_OTHER_HOST="$(make_pins_fixture other-metal-host)"
-  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\tOtherOS-other\txcode-metal-toolchain\t/Applications/Xcode_27.2.app/Contents/Developer\t32023.921,32023.922\n' \
+  printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\tOtherOS-other\txcode-metal-toolchain\t/Applications\t32023.921@27.2,32023.922@27.2\n' \
     > "$FX_OTHER_HOST/pins.tsv"
   rc7l=0
   out7l="$(env -u CI PATH="$METAL_MOCK:/usr/bin:/bin" bash "$FX_OTHER_HOST/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || rc7l=$?

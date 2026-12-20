@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const config = @import("../config.zig");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
 
@@ -425,40 +426,6 @@ fn pluginIdentity(c_vt_opt: ?*const QsBackendVTable) struct {
     else
         "<unknown>";
     return .{ .name = name, .version = version, .struct_size = c_vt.struct_size };
-}
-
-/// Single owner of which backend kinds are refused from dynamic plugin loading and why.
-/// Lifting the refusal when the versioned backend plugin vtable lands is a one-line change here.
-pub fn isRefusedPluginKind(kind: BackendKind) bool {
-    return kind == .metal;
-}
-
-pub const REFUSED_PLUGIN_REASON =
-    "Metal backend plugins are refused until the versioned vtable lands; remove the plugin to use the built-in Metal backend";
-
-fn formatRefusedPluginDiag(
-    out: *[MAX_DISCOVERY_DIAG_BYTES]u8,
-    kind: BackendKind,
-    stage: []const u8,
-    id_opt: ?struct { name: []const u8, version: []const u8 },
-    path: []const u8,
-) []const u8 {
-    var pbuf: [320]u8 = undefined;
-    const prefix = if (id_opt) |id|
-        std.fmt.bufPrint(
-            &pbuf,
-            "{s} backend plugin refused {s} (PluginRefused, plugin={s} version={s} host_abi={d}; {s}): ",
-            .{ @tagName(kind), stage, id.name, id.version, QS_BACKEND_ABI_VERSION, REFUSED_PLUGIN_REASON },
-        ) catch "backend plugin refused (PluginRefused): "
-    else
-        std.fmt.bufPrint(
-            &pbuf,
-            "{s} backend plugin refused {s} (PluginRefused, host_abi={d}; {s}): ",
-            .{ @tagName(kind), stage, QS_BACKEND_ABI_VERSION, REFUSED_PLUGIN_REASON },
-        ) catch "backend plugin refused (PluginRefused): ";
-    const p_len = @min(prefix.len, MAX_DISCOVERY_DIAG_BYTES - 1);
-    @memcpy(out[0..p_len], prefix[0..p_len]);
-    return appendTruncatedPath(out, p_len, path);
 }
 
 /// Copy a failure diagnostic into a threadlocal buffer so callers can keep the slice
@@ -1173,28 +1140,14 @@ pub fn inferBackendKindFromPath(path: []const u8) ?BackendKind {
 /// Dynamically load a backend extension shared library (`.dylib` / `.so`) exporting
 /// `qs_backend_plugin_init` and register its `QsBackendVTable` into the active registry.
 ///
-/// A library with a Metal plugin filename (`libquickmetal.dylib` / `libquickmetal.so`)
-/// is refused with `Error.PluginRefused` before it is loaded; any other library that
-/// reports `.metal` kind is refused with `Error.PluginRefused` after
-/// `qs_backend_plugin_init` returns and is never registered. CUDA, HIP, and RDNA4
-/// plugins remain unaffected.
+/// Validates ABI version, `struct_size`, backend kind, and every mandatory `SLOT_MAP` entry
+/// for the plugin's kind (including all-or-none residency slots) before registering.
 pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     clearLastLoadDiag();
     fsopen.checkLoadable(std.heap.c_allocator, path_z, .{
         .source = .typed,
         .max_bytes = std.math.maxInt(usize),
     }) catch return Error.PluginLoadFailed;
-
-    // Refuse plugins whose filename identifies a refused backend kind BEFORE `dlopen` so
-    // their image constructors and `qs_backend_plugin_init` never execute.
-    if (inferBackendKindFromPath(path_z)) |inferred| {
-        if (isRefusedPluginKind(inferred)) {
-            const diag = formatRefusedPluginDiag(&tl_last_load_diag_buf, inferred, "before dlopen", null, path_z);
-            tl_last_load_diag_len = diag.len;
-            tl_last_load_kind = inferred;
-            return Error.PluginRefused;
-        }
-    }
 
     const handle = std.c.dlopen(path_z.ptr, if (comptime builtin.os.tag == .linux) .{ .LAZY = true } else .{ .LAZY = true, .LOCAL = true }) orelse {
         return Error.PluginLoadFailed;
@@ -1211,29 +1164,13 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     const host_size: u32 = @sizeOf(QsBackendVTable);
     const inferred_kind = inferBackendKindFromPath(path_z);
 
-    // Check refused kind BEFORE init_rc, abi_ver, and struct_size checks so any library
-    // reporting a refused kind returns `PluginRefused` (not `PluginAbiMismatch`) as soon as
-    // the vtable pointer is non-null and `struct_size` covers the header's `kind` field.
     // Never `dlclose` after `qs_backend_plugin_init` has run (process-lifetime residency invariant).
     const kind_header_min_size: u32 = @offsetOf(QsBackendVTable, "kind") + @sizeOf(u8);
-    if (c_vt_opt) |c_vt| {
-        if (c_vt.struct_size >= kind_header_min_size) {
-            if (std.enums.fromInt(BackendKind, c_vt.kind)) |reported_kind| {
-                if (isRefusedPluginKind(reported_kind)) {
-                    const diag = formatRefusedPluginDiag(
-                        &tl_last_load_diag_buf,
-                        reported_kind,
-                        "after init",
-                        .{ .name = id.name, .version = id.version },
-                        path_z,
-                    );
-                    tl_last_load_diag_len = diag.len;
-                    tl_last_load_kind = reported_kind;
-                    return Error.PluginRefused;
-                }
-            }
-        }
-    }
+    const reported_kind: ?BackendKind = if (c_vt_opt) |c_vt|
+        (if (c_vt.struct_size >= kind_header_min_size) std.enums.fromInt(BackendKind, c_vt.kind) else null)
+    else
+        null;
+    const diag_kind = reported_kind orelse inferred_kind;
 
     if (init_rc != 0) {
         var pbuf: [320]u8 = undefined;
@@ -1242,8 +1179,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             "backend plugin init failed (PluginAbiMismatch, plugin={s} version={s} rc={d} plugin_abi={d} host_abi={d}; rebuild plugin or remove it): ",
             .{ id.name, id.version, init_rc, abi_ver, QS_BACKEND_ABI_VERSION },
         ) catch "backend plugin init failed (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
-        _ = std.c.dlclose(handle);
+        _ = setLastLoadDiag(diag_kind, prefix, path_z);
         return Error.PluginAbiMismatch;
     }
     if (abi_ver != QS_BACKEND_ABI_VERSION) {
@@ -1254,8 +1190,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             "backend plugin ABI mismatch (PluginAbiMismatch, plugin={s} version={s} plugin_abi={d} host_abi={d} plugin_size={d} host_size={d}; rebuild plugin or remove it): ",
             .{ id.name, id.version, abi_ver, QS_BACKEND_ABI_VERSION, plugin_size, host_size },
         ) catch "backend plugin ABI mismatch (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
-        _ = std.c.dlclose(handle);
+        _ = setLastLoadDiag(diag_kind, prefix, path_z);
         return Error.PluginAbiMismatch;
     }
     const c_vt = c_vt_opt orelse {
@@ -1265,8 +1200,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             "backend plugin returned null vtable (PluginAbiMismatch, plugin_abi={d} host_abi={d} host_size={d}; rebuild plugin or remove it): ",
             .{ abi_ver, QS_BACKEND_ABI_VERSION, host_size },
         ) catch "backend plugin returned null vtable (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(inferred_kind, prefix, path_z);
-        _ = std.c.dlclose(handle);
+        _ = setLastLoadDiag(diag_kind, prefix, path_z);
         return Error.PluginAbiMismatch;
     };
     var vdiag: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
@@ -1274,12 +1208,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         const vmsg = std.mem.sliceTo(&vdiag, 0);
         var pbuf: [MAX_DISCOVERY_DIAG_BYTES]u8 = undefined;
         const prefix = std.fmt.bufPrint(&pbuf, "{s}: ", .{vmsg}) catch "backend plugin validation failed (PluginAbiMismatch): ";
-        const diag_kind = if (c_vt.struct_size >= kind_header_min_size)
-            std.enums.fromInt(BackendKind, c_vt.kind) orelse inferred_kind
-        else
-            inferred_kind;
         _ = setLastLoadDiag(diag_kind, prefix, path_z);
-        // Never `dlclose` after `qs_backend_plugin_init` has run (process-lifetime residency invariant).
         return err;
     };
 
@@ -1296,55 +1225,26 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     return kind;
 }
 
-var g_backend_search_path: ?[]const u8 = null;
-var g_backend_search_path_configured: bool = false;
-
-/// Sets the colon-separated plugin search path resolved by `src/config.zig` (`QUICKSILVER_BACKEND_PATH`).
-/// Keeps `src/backend/` completely decoupled from `qsenv` and `std.c.getenv` (ENV-1 / ENV-2).
-pub fn setBackendSearchPath(path: ?[]const u8) void {
-    _ = std.c.pthread_mutex_lock(&g_discover_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
-    g_backend_search_path = path;
-    g_backend_search_path_configured = true;
-}
-
-pub fn isBackendSearchPathConfigured() bool {
-    _ = std.c.pthread_mutex_lock(&g_discover_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
-    return g_backend_search_path_configured;
-}
-
-/// Test-only seam to exercise the unconfigured-search-path fail-closed guard.
-pub fn resetDiscoveryConfigForTest() void {
-    if (comptime !@import("builtin").is_test) @compileError("resetDiscoveryConfigForTest is test-only");
+/// Test-only seam to reset discovery state so a test can re-run discovery against a new
+/// test config installed via `config.setForTest(...)`.
+pub fn resetDiscoveryForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("resetDiscoveryForTest is test-only");
     _ = std.c.pthread_mutex_lock(&g_discover_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
     g_discovered = false;
-    g_backend_search_path = null;
-    g_backend_search_path_configured = false;
 }
 
-/// Records an environment configuration failure during `discoverBackends()` without
-/// proceeding to scan plugins under an unconfigured search path.
-pub fn recordDiscoveryConfigError(diag: []const u8) void {
-    const msg = if (diag.len > 0) diag else "invalid environment configuration (InvalidEnvValue)";
-    recordLoadFailureWithDiag(null, msg, Error.InvalidEnvValue);
-}
-
-/// Discover and load backend extensions from the configured search path (colon-separated dirs)
-/// and `.quickpack/backends/` (installed by `qpk`). Returns count of newly loaded backends.
+/// Discover and load backend extensions from `config.backendSearchPath()` (colon-separated dirs)
+/// and `.quickpack/backends/` (installed by `qpk`). Returns count of newly loaded backends,
+/// or `0` if loading the environment config failed.
 pub fn discoverBackends() usize {
-    _ = std.c.pthread_mutex_lock(&g_discover_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
-    return discoverLocked();
+    return discoverWithEnvCheck() catch 0;
 }
 
-/// Like `discoverBackends`, but returns the recorded load error when any discovered backend
-/// library failed to load instead of treating the run as clean.
+/// Like `discoverBackends`, but returns the environment error or the recorded plugin load error
+/// when discovery or any discovered backend library failed instead of treating the run as clean.
 pub fn discoverBackendsChecked() Error!usize {
-    _ = std.c.pthread_mutex_lock(&g_discover_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
-    const loaded = discoverLocked();
+    const loaded = try discoverWithEnvCheck();
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     if (g_discovery_failures > 0) {
@@ -1353,19 +1253,18 @@ pub fn discoverBackendsChecked() Error!usize {
     return loaded;
 }
 
-fn discoverLocked() usize {
+fn discoverWithEnvCheck() Error!usize {
+    _ = std.c.pthread_mutex_lock(&g_discover_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
+    return discoverLocked();
+}
+
+fn discoverLocked() Error!usize {
     if (g_discovered) return 0;
-    if (!g_backend_search_path_configured) {
-        recordLoadFailureWithDiag(
-            null,
-            "backend discovery invoked before config.envConfig() configured QUICKSILVER_BACKEND_PATH",
-            Error.InvalidEnvValue,
-        );
-        return 0;
-    }
+    const search_path = try config.backendSearchPath();
 
     var loaded: usize = 0;
-    if (g_backend_search_path) |span| {
+    if (search_path) |span| {
         var it = std.mem.splitScalar(u8, span, ':');
         while (it.next()) |dir| {
             if (dir.len > 0) loaded += scanBackendDir(dir, false);
@@ -1514,8 +1413,9 @@ pub fn registerCBridgeForTest(kind: BackendKind, c_vt: ?*const QsBackendVTable) 
     }
 }
 
-/// Clears recorded load-failure diagnostics between tests.
+/// Clears recorded load-failure diagnostics between tests (comptime-gated to test builds).
 pub fn clearDiscoveryFailuresForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("clearDiscoveryFailuresForTest is test-only");
     _ = std.c.pthread_mutex_lock(&g_discover_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
     _ = std.c.pthread_mutex_lock(&g_mu);
@@ -1535,11 +1435,12 @@ pub fn scanBackendDirForTest(dir_path: []const u8) usize {
 }
 
 /// Returns a dynamically registered backend VTable for `kind`, if one has been loaded.
+/// Propagates `Error.InvalidEnvValue` if loading the environment config failed.
 /// Returns null when no plugin for `kind` was registered or when its plugin failed to load,
 /// so callers that must not silently substitute a built-in backend (see `resolveVTable`)
 /// can tell the two cases apart via `hasLoadFailure(kind)`.
-pub fn lookupRegistered(kind: BackendKind) ?*const VTable {
-    _ = discoverBackends();
+pub fn lookupRegistered(kind: BackendKind) Error!?*const VTable {
+    _ = try discoverWithEnvCheck();
     const idx = @backingInt(kind);
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
@@ -1547,15 +1448,14 @@ pub fn lookupRegistered(kind: BackendKind) ?*const VTable {
     return g_registered_vtables[idx];
 }
 
-/// Resolve the VTable for `kind` without silent fallback: a plugin that failed to load
-/// returns its recorded error instead of resolving to the built-in backend.
+/// Resolve the VTable for `kind` without silent fallback: an environment error or a plugin
+/// that failed to load returns its error instead of resolving to the built-in backend.
 pub fn resolveVTable(kind: BackendKind) Error!*const VTable {
-    _ = discoverBackends();
+    _ = try discoverWithEnvCheck();
     const idx = @backingInt(kind);
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     if (g_kind_failures[idx]) |f| return f.err;
-    if (!g_backend_search_path_configured) return Error.InvalidEnvValue;
     if (g_registered_vtables[idx]) |vt| return vt;
     return switch (kind) {
         .metal => &hal.metal.vtable,
