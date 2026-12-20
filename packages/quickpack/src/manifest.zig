@@ -1359,15 +1359,28 @@ fn splitSubdir(raw: []const u8, start_pos: usize) !SplitSubdir {
     return .{ .base = raw, .subdir = null };
 }
 
+/// Single owner for validating `qpk_build_opts.host_metal_backend_rev` (`-Dhost-rev` or
+/// `qpk-host-rev`): must be `"main"` or a full 40- or 64-character hex commit SHA.
+pub fn isValidHostMetalBackendRev(rev: []const u8) bool {
+    return std.mem.eql(u8, rev, "main") or isFullCommitSha(rev);
+}
+
+comptime {
+    const rev = qpk_build_opts.host_metal_backend_rev;
+    if (!isValidHostMetalBackendRev(rev)) {
+        @compileError("invalid -Dhost-rev='" ++ rev ++ "': expected 'main' or a full 40- or 64-character hex commit SHA");
+    }
+}
+
 fn applyShorthandRef(a: Allocator, dep: *DepSpec, ref_opt: ?[]const u8, default_rev: []const u8) !void {
-    const ref_str = ref_opt orelse {
-        dep.rev = try a.dupe(u8, default_rev);
-        dep.ref_from_default = true;
-        return;
-    };
+    const is_default = (ref_opt == null);
+    const ref_str = ref_opt orelse default_rev;
     if (ref_str.len == 0) return error.InvalidSpec;
-    dep.ref_from_default = false;
     const kind = semver.classifyShorthandRef(a, ref_str) catch return error.InvalidVersion;
+    if (is_default and kind != .literal_ref) {
+        return error.InvalidSpec;
+    }
+    dep.ref_from_default = is_default;
     switch (kind) {
         .version_range => {
             dep.version = try a.dupe(u8, ref_str);

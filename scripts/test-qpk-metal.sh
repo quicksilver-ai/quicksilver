@@ -68,7 +68,14 @@ if [ "$os_name" = "Darwin" ]; then
     cmp "$built_lib" "$active_lib"
 
     # 3. Load the qpk-built plugin into the HEAD host with zero GPU calls.
-    env -u QUICKSILVER_BACKEND_PATH "$guard" "$PWD/$active_lib"
+    #    Running from the project root (with `.quickpack/backends/libquickmetal.dylib` present)
+    #    proves `isDynamicallyLoaded(.metal)` does not trigger ambient discovery (`AlreadyLoaded`).
+    guard_out="$(env -u QUICKSILVER_BACKEND_PATH "$guard" "$PWD/$active_lib" 2>&1)"
+    printf '%s\n' "$guard_out"
+    if printf '%s' "$guard_out" | grep -Fq "AlreadyLoaded"; then
+      echo "metal-plugin-abi-guard unexpectedly triggered ambient discovery: $guard_out" >&2
+      exit 1
+    fi
   elif [ "${GITHUB_JOB:-}" = "build-and-test-macos" ]; then
     echo "FAIL T10: pinned Metal toolchain missing in build-and-test-macos" >&2
     exit 1
@@ -96,16 +103,19 @@ EOF
 "$CC" -shared -fPIC -std=c11 -Wall -Wextra -Werror -I"$root/include" \
   "$tmp/fake_abi1_metal.c" -o "$tmp/libfake_abi1_metal$dylib_ext"
 env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch "$tmp/libfake_abi1_metal$dylib_ext"
+# Verify `--` end-of-options separator works (fails with exit 2 without `--` handling).
+env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch -- "$tmp/libfake_abi1_metal$dylib_ext"
 if env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch "$tmp/does-not-exist$dylib_ext" >/dev/null 2>&1; then
   echo "metal-plugin-abi-guard --expect-abi-mismatch accepted a non-PluginAbiMismatch error" >&2
   exit 1
 fi
+# Solo unknown flag must exit 2 (without strict flag parsing, it was treated as a path and exited 1).
 set +e
-env -u QUICKSILVER_BACKEND_PATH "$guard" --unknown-flag "$tmp/libfake_abi1_metal$dylib_ext" >/dev/null 2>&1
+unknown_err="$(env -u QUICKSILVER_BACKEND_PATH "$guard" --unknown-flag 2>&1 >/dev/null)"
 unknown_rc=$?
 set -e
-if [ "$unknown_rc" -ne 2 ]; then
-  echo "metal-plugin-abi-guard --unknown-flag exited $unknown_rc (want 2)" >&2
+if [ "$unknown_rc" -ne 2 ] || ! printf '%s' "$unknown_err" | grep -Fq "unknown option"; then
+  echo "metal-plugin-abi-guard --unknown-flag exited $unknown_rc (want 2 with 'unknown option'): $unknown_err" >&2
   exit 1
 fi
 

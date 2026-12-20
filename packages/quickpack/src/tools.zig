@@ -608,6 +608,9 @@ fn buildChildEnv(
             if (args.env_lookup.get("GIT_ALLOW_PROTOCOL")) |proto| {
                 try env.put("GIT_ALLOW_PROTOCOL", proto);
             }
+            if (args.env_lookup.get("DEVELOPER_DIR")) |dev_dir| {
+                if (dev_dir.len > 0) try env.put("DEVELOPER_DIR", dev_dir);
+            }
 
             // Collect allowlisted parent GIT_CONFIG_* entries first, refuse any GIT_CONFIG_*
             // key from extra_env (recipe/overlay), and append qpk's 4 hardening keys LAST.

@@ -12,40 +12,10 @@
 
 const std = @import("std");
 
-fn isHexChar(c: u8) bool {
-    return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
-}
-
-fn isValidExplicitHostRev(rev: []const u8) bool {
-    if (rev.len == 0) return false;
-    if (std.mem.eql(u8, rev, "main")) return true;
-    var all_hex = true;
-    for (rev) |c| {
-        if (!isHexChar(c)) {
-            all_hex = false;
-            break;
-        }
-    }
-    if (all_hex and rev.len >= 7) {
-        return rev.len == 40 or rev.len == 64;
-    }
-    if (rev[0] == '-' or rev[0] == '/' or rev[rev.len - 1] == '/' or rev[rev.len - 1] == '.') return false;
-    if (std.mem.indexOf(u8, rev, "..") != null) return false;
-    if (std.mem.indexOf(u8, rev, "@{") != null) return false;
-    if (std.mem.indexOf(u8, rev, "//") != null) return false;
-    for (rev) |c| {
-        if (c < 0x21 or c >= 0x7f) return false;
-        switch (c) {
-            '~', '^', ':', '?', '*', '[', '\\', '#', '"', '\'' => return false,
-            else => {},
-        }
-    }
-    return true;
-}
-
 /// Creates the `qpk_build_opts` module supplying `host_metal_backend_rev: []const u8` (R5).
-/// - When `-Dhost-rev=<rev>` is supplied, validates and uses that exact revision (failing closed
-///   on empty, whitespace-only, short-SHA, or malformed inputs).
+/// - When `-Dhost-rev=<rev>` is supplied, passes it directly into `qpk_build_opts` where
+///   `src/manifest.zig`'s comptime check (single owner) validates it and fails compilation closed
+///   on invalid inputs.
 /// - Otherwise runs `git -C <pkg_dir> rev-parse HEAD` as an uncached (`has_side_effects = true`)
 ///   build step so `git commit` / `git rebase` never leave a stale cached revision, falling back
 ///   to `"main"` when built from a non-git source archive.
@@ -55,16 +25,8 @@ fn createHostRevModule(
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
     if (b.option([]const u8, "host-rev", "Override default git revision for backend:metal shorthand")) |explicit| {
-        const trimmed = std.mem.trim(u8, explicit, " \t\r\n");
-        if (!isValidExplicitHostRev(trimmed)) {
-            std.log.err("invalid -Dhost-rev='{s}': expected 'main', a full 40/64-char hex commit SHA, or a safe literal git ref", .{explicit});
-            b.invalid_user_input = true;
-            const opts = b.addOptions();
-            opts.addOption([]const u8, "host_metal_backend_rev", "main");
-            return opts.createModule();
-        }
         const opts = b.addOptions();
-        opts.addOption([]const u8, "host_metal_backend_rev", trimmed);
+        opts.addOption([]const u8, "host_metal_backend_rev", explicit);
         return opts.createModule();
     }
     const gen = b.addSystemCommand(&.{

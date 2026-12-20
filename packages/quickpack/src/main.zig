@@ -124,7 +124,7 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk: invalid monorepo 'subdir' path in '{s}' (traversal, absolute path, backslash, NUL, or .git rejected)\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidKind) {
-            std.debug.print("qpk add: backend:* shorthand requires --kind backend\n", .{});
+            std.debug.print("qpk: backend:* shorthand in '{s}' requires kind: backend\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidVersion) {
             std.debug.print("qpk: invalid SemVer version range in '{s}'\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidAdapter) {

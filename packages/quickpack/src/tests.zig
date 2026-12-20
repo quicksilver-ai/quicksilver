@@ -8385,6 +8385,27 @@ test "#775: backend:* shorthands refuse non-backend kinds and allow YAML files/e
         try std.testing.expectEqualStrings("zig-out/lib/custom_metal.dylib", ep.library);
     }
 
+    // `endpoint_overrides:`-only override on `source: "backend:metal"` replaces the default `metal` entrypoint cleanly.
+    {
+        var m_eo = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: demo
+            \\  version: 0.1.0
+            \\backends:
+            \\  quickmetal:
+            \\    source: "backend:metal"
+            \\    endpoint_overrides:
+            \\      metal:
+            \\        library: zig-out/lib/override_metal.dylib
+            \\        symbol: qs_backend_plugin_init
+            \\
+        );
+        defer m_eo.deinit();
+        const dep = m_eo.deps.items[0];
+        const ep = dep.entrypoints.get("metal") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("zig-out/lib/override_metal.dylib", ep.library);
+    }
+
     // Duplicate `metal` across both `entrypoints:` and `endpoint_overrides:` still fails closed.
     try std.testing.expectError(error.DuplicateEndpoint, manifest.Manifest.parseFromYaml(alloc,
         \\package:
@@ -8403,6 +8424,21 @@ test "#775: backend:* shorthands refuse non-backend kinds and allow YAML files/e
         \\        symbol: qs_backend_plugin_init
         \\
     ));
+}
+
+test "manifest: isValidHostMetalBackendRev single owner accepts main and full SHAs only" {
+    try std.testing.expect(manifest.isValidHostMetalBackendRev("main"));
+    try std.testing.expect(manifest.isValidHostMetalBackendRev("0123456789abcdef0123456789abcdef01234567"));
+    try std.testing.expect(manifest.isValidHostMetalBackendRev("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!manifest.isValidHostMetalBackendRev(""));
+    try std.testing.expect(!manifest.isValidHostMetalBackendRev("   "));
+    try std.testing.expect(!manifest.isValidHostMetalBackendRev(" main "));
+    try std.testing.expect(!manifest.isValidHostMetalBackendRev("abcdef"));
+    try std.testing.expect(!manifest.isValidHostMetalBackendRev("abc1234"));
+    try std.testing.expect(!manifest.isValidHostMetalBackendRev("^0.1.0"));
+    try std.testing.expect(!manifest.isValidHostMetalBackendRev("--upload-pack=evil"));
+    try std.testing.expect(!manifest.isValidHostMetalBackendRev("foo bar"));
+    try std.testing.expect(manifest.isValidHostMetalBackendRev(manifest.defaultMetalBackendRev()));
 }
 
 test {
