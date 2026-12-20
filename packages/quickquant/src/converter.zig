@@ -19,11 +19,7 @@ pub const InspectSummary = struct {
     kept_non2d_bytes: u64 = 0,
 
     pub fn estimateBytes(self: InspectSummary, fmt: qf.QuantFormat) u64 {
-        const bs: u64 = @intCast(fmt.blockSize());
-        const bb: u64 = @intCast(fmt.blockBytes());
-        const blocks = (self.quantizable_2d_params +| (bs - 1)) / bs;
-        const q_bytes = blocks *| bb;
-        return self.kept_non2d_bytes +| q_bytes;
+        return self.kept_non2d_bytes +| recipes.estimateTensorBytes(fmt, self.quantizable_2d_params);
     }
 };
 

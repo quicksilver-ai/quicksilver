@@ -15,6 +15,7 @@ const std = @import("std");
 const op_contract = @import("op_contract");
 const kg_llm = @import("quickgroup_llm");
 const kg_elem = @import("quickgroup_elem");
+const metal_units = @import("metal_units");
 const types = @import("../types.zig");
 const device = @import("../device.zig");
 const encoder = @import("../encoder.zig");
@@ -30,10 +31,11 @@ const KernelBundle = device.KernelBundle;
 const gate_up_entry = "qs_llm_fused_gate_up_bf16";
 
 fn resolveGroupMathMode(kind: device.BackendKind, declared: kg_llm.UnitMathMode) types.MathMode {
-    return switch (declared) {
+    return switch (metal_units.llmUnitMathMode(kind == .metal, declared)) {
+        .fast => .fast,
         .precise => .precise,
-        // `MathMode.mlx_safe` is Metal-only (`MTLMathModeSafe` + `QS_FP_CONTRACT_ON=1`); non-Metal uses `.precise`.
-        .mlx_safe => if (kind == .metal) .mlx_safe else .precise,
+        .relaxed => .relaxed,
+        .mlx_safe => .mlx_safe,
     };
 }
 
@@ -2418,5 +2420,54 @@ pub fn denseGqaAttention(
     const val = try op_contract.validate(&dense_gqa_attn_contract, r, &facts, cfg);
     switch (val.route) {
         .metal => try dispatchDenseGqaAttnMetal(dev, cache, enc, q, k, v, out, cfg, val),
+    }
+}
+
+test "ext.llm: resolveGroupMathMode delegates to metal_units.llmUnitMathMode" {
+    try std.testing.expectEqual(types.MathMode.precise, resolveGroupMathMode(.metal, .precise));
+    try std.testing.expectEqual(types.MathMode.mlx_safe, resolveGroupMathMode(.metal, .mlx_safe));
+    try std.testing.expectEqual(types.MathMode.precise, resolveGroupMathMode(.cuda, .precise));
+    try std.testing.expectEqual(types.MathMode.precise, resolveGroupMathMode(.cuda, .mlx_safe));
+    try std.testing.expectEqual(types.MathMode.precise, resolveGroupMathMode(.hip, .mlx_safe));
+    try std.testing.expectEqual(types.MathMode.precise, resolveGroupMathMode(.rdna4_hsa, .mlx_safe));
+}
+
+test "ext.llm: every dispatched kernel literal matches quickgroup-llm or quickgroup-elem entries" {
+    const src: [:0]const u8 = @embedFile("llm.zig");
+    var known = std.StringHashMap(void).init(std.testing.allocator);
+    defer known.deinit();
+    for (kg_llm.CORE_ENTRIES) |e| try known.put(e, {});
+    for (kg_llm.TRANSCENDENTAL_ENTRIES) |e| try known.put(e, {});
+    for (kg_elem.INDEX_SORT_QUANT_ENTRIES) |e| try known.put(e, {});
+
+    var dispatched = std.StringHashMap(void).init(std.testing.allocator);
+    defer dispatched.deinit();
+    const prefix = "qs" ++ "_";
+    var tok = std.zig.Tokenizer.init(src);
+    while (true) {
+        const t = tok.next();
+        if (t.tag == .eof) break;
+        if (t.tag != .string_literal) continue;
+        const raw = src[t.loc.start..t.loc.end];
+        if (raw.len < 2 + prefix.len) continue;
+        const inner = raw[1 .. raw.len - 1];
+        if (!std.mem.startsWith(u8, inner, prefix)) continue;
+        if (!known.contains(inner)) {
+            std.debug.print("ext/llm.zig: unknown kernel literal '{s}'\n", .{inner});
+            return error.UnknownKernelLiteral;
+        }
+        try dispatched.put(inner, {});
+    }
+    for (kg_llm.CORE_ENTRIES) |e| {
+        if (!dispatched.contains(e)) {
+            std.debug.print("ext/llm.zig: unused quickgroup-llm core entry '{s}'\n", .{e});
+            return error.UnusedKernelEntry;
+        }
+    }
+    for (kg_llm.TRANSCENDENTAL_ENTRIES) |e| {
+        if (!dispatched.contains(e)) {
+            std.debug.print("ext/llm.zig: unused quickgroup-llm transcendental entry '{s}'\n", .{e});
+            return error.UnusedKernelEntry;
+        }
     }
 }

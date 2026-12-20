@@ -120,6 +120,29 @@ test "quickformats.gguf: invalid inputs and tensor sizing are rejected fail-clos
     try std.testing.expectEqual(qf.GgmlType.q8_0, qf.GgmlType.fromQuantFormat(.gguf_q8_0).?);
     try std.testing.expect(qf.GgmlType.q4_1.toQuantFormat() == null);
     try std.testing.expect(qf.GgmlType.fromQuantFormat(.nvfp4) == null);
+
+    // Exhaustive cross-check across all GgmlType and QuantFormat tags.
+    var mapped_count: usize = 0;
+    for (std.meta.tags(qf.GgmlType)) |gt| {
+        try std.testing.expect(gt.blockSize() > 0 and gt.blockBytes() > 0);
+        if (gt.toQuantFormat()) |fmt| {
+            mapped_count += 1;
+            try std.testing.expectEqual(gt, qf.GgmlType.fromQuantFormat(fmt).?);
+            try std.testing.expectEqual(fmt.blockSize(), gt.blockSize());
+            try std.testing.expectEqual(fmt.blockBytes(), gt.blockBytes());
+        }
+    }
+    var reverse_count: usize = 0;
+    for (std.meta.tags(qf.QuantFormat)) |fmt| {
+        if (qf.GgmlType.fromQuantFormat(fmt)) |gt| {
+            reverse_count += 1;
+            try std.testing.expectEqual(fmt, gt.toQuantFormat().?);
+            try std.testing.expectEqual(fmt.blockSize(), gt.blockSize());
+            try std.testing.expectEqual(fmt.blockBytes(), gt.blockBytes());
+        }
+    }
+    try std.testing.expectEqual(mapped_count, reverse_count);
+    try std.testing.expectEqual(@as(usize, 9), mapped_count);
 }
 
 test "quickformats.codecs: canonical BF16 RNE ties-to-even, signed zeros, Inf, and NaN" {

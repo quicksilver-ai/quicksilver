@@ -7542,3 +7542,49 @@ pub fn kvAppendPairBf16(
         .split => try dispatchKvAppendPairSplit(dev, cache, enc, k_src, v_src, k_dst, v_dst, v),
     }
 }
+
+test "ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-nax entries" {
+    const src: [:0]const u8 = @embedFile("ops.zig");
+    var known = std.StringHashMap(void).init(std.testing.allocator);
+    defer known.deinit();
+    const ops_tables = [_][]const [:0]const u8{
+        &kg_ops.COPY_ENTRIES,
+        &kg_ops.LAYOUT_ENTRIES,
+        &kg_ops.NORM_REDUCE_ENTRIES,
+        &kg_ops.MATMUL_MLX_ENTRIES,
+        &kg_ops.MATMUL_ENTRIES,
+        &kg_ops.SDPA_ENTRIES,
+    };
+    for (ops_tables) |tbl| {
+        for (tbl) |e| try known.put(e, {});
+    }
+    for (kg_nax.NAX_OPS_ENTRIES) |e| try known.put(e, {});
+    for (kg_nax.SDPA_ENTRIES) |e| try known.put(e, {});
+
+    var dispatched = std.StringHashMap(void).init(std.testing.allocator);
+    defer dispatched.deinit();
+    const prefix = "qs" ++ "_";
+    var tok = std.zig.Tokenizer.init(src);
+    while (true) {
+        const t = tok.next();
+        if (t.tag == .eof) break;
+        if (t.tag != .string_literal) continue;
+        const raw = src[t.loc.start..t.loc.end];
+        if (raw.len < 2 + prefix.len) continue;
+        const inner = raw[1 .. raw.len - 1];
+        if (!std.mem.startsWith(u8, inner, prefix)) continue;
+        if (!known.contains(inner)) {
+            std.debug.print("ops.zig: unknown kernel literal '{s}'\n", .{inner});
+            return error.UnknownKernelLiteral;
+        }
+        try dispatched.put(inner, {});
+    }
+    for (ops_tables) |tbl| {
+        for (tbl) |e| {
+            if (!dispatched.contains(e)) {
+                std.debug.print("ops.zig: unused quickgroup-ops entry '{s}'\n", .{e});
+                return error.UnusedKernelEntry;
+            }
+        }
+    }
+}
