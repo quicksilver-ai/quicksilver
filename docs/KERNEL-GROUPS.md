@@ -2,6 +2,8 @@
 
 Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `dac3fde4` on 2026-12-20. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
 
+Editing rule: this page never copies the members of a set that the code grows, such as cores, loaders, store hooks, graphs, weight formats or counts. It names the file that owns the set instead. Closed enums that the code defines, such as core kinds, slot names, rule tags and math-mode tags, may be listed.
+
 ## Summary
 
 A kernel group is a package that holds the GPU kernels for one family of operations, such as matmul, attention or format decode. Each group lives under `packages/groups/<name>/`.
