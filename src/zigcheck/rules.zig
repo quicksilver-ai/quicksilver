@@ -767,8 +767,8 @@ const Walker = struct {
             },
             .string_literal, .multiline_string_literal => {
                 if (self.has_string_rule) {
-                    if (try ast.decodeStringNode(self.scratch, tree, node)) |decoded| {
-                        defer self.scratch.free(decoded);
+                    if (try ast.decodeStringNode(self.allocator, tree, node)) |decoded| {
+                        defer self.allocator.free(decoded);
                         for (self.rows, 0..) |row, ri| {
                             if (!self.rowActiveHere(ri, self.in_test)) continue;
                             switch (row.rule) {

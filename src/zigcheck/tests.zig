@@ -4083,6 +4083,26 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "ENV-4"));
     }
+
+    // V6.11 (ENV-1a): Zig 0.17 std.Io.Threaded.environString and std.process.Environ.getPosix
+    // forbidden outside ENV-1a owners (e.g. quickpack runner.zig) and allowed inside qsenv.
+    {
+        const src_io_env = "const std = @import(\"std\");\npub fn f() ?[:0]const u8 { return std.Io.Threaded.global_single_threaded." ++ "env" ++ "ironString" ++ "(\"HOME\"); }\n";
+        try expectCleanParse(a, src_io_env);
+        var r_runner = try checkWithEnvRows(a, &env1a_only, "packages/quickpack/src/runner.zig", src_io_env);
+        defer r_runner.deinit(a);
+        try std.testing.expect(hasFindingId(&r_runner, "ENV-1a"));
+
+        var r_qsenv = try checkWithEnvRows(a, &env1a_only, "packages/qsenv/src/qsenv.zig", src_io_env);
+        defer r_qsenv.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_qsenv, "ENV-1a"));
+
+        const src_get_posix = "pub fn f(e: anytype) ?[:0]const u8 { return e." ++ "get" ++ "Posix" ++ "(\"HOME\"); }\n";
+        try expectCleanParse(a, src_get_posix);
+        var r_posix = try checkWithEnvRows(a, &env1a_only, "src/ops.zig", src_get_posix);
+        defer r_posix.deinit(a);
+        try std.testing.expect(hasFindingId(&r_posix, "ENV-1a"));
+    }
 }
 
 test "live row QPK-BOUNDARY-1: strings_only_in_owners confines RESERVED_KEYS literals to declaration.zig" {
