@@ -10,8 +10,9 @@
 # --stock   a stage from scripts/abi/oracle.sh: stock libmlxc over the pinned mlx-metal 0.33.0
 #           wheel. It is the self-check build: the same binding on stock mlx-c.
 # --dtype-rules  Quicksilver's committed dtype facts; default <repo>/src/mlx_compat/dtype_rules.tsv
-#           (placeholder until that file lands). The build makes dtype_rules.h from it and fails
-#           if it is missing: the binding carries no dtype table of its own.
+#           (until quicksilver PR #865 merges, pass its file read with git show). The build
+#           makes dtype_rules.h from it and fails if it is missing or malformed: the binding
+#           carries no dtype table of its own.
 # One extension is built and packaged once per backend given, into
 #   <out>/qs/mlx     (with mlx/lib/libquicksilver.dylib)
 #   <out>/stock/mlx  (with mlx/lib/libmlxc.dylib, libmlx.dylib, mlx.metallib)

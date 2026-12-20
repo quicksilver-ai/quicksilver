@@ -25,6 +25,17 @@ constexpr Dtype kDtypes[14] = {
     bool_, uint8, uint16, uint32, uint64, int8, int16, int32,
     int64, float16, float32, float64, bfloat16, complex64};
 
+// The table's kind section also records each dtype's size; it must match MLX's Dtype.
+constexpr bool sizes_match() {
+  for (int i = 0; i < 14; ++i) {
+    if (dtype_rules::kSize[i] != kDtypes[i].size()) {
+      return false;
+    }
+  }
+  return true;
+}
+static_assert(sizes_match(), "dtype_rules kind/size differs from MLX's Dtype sizes");
+
 int index_of(const Dtype& d) {
   return static_cast<int>(d.val());
 }
@@ -158,7 +169,7 @@ Dtype::Kind kindof(const Dtype& t) {
       return Dtype::Kind::V;
     default:
       throw std::runtime_error(
-          "[kindof] Quicksilver's dtype_rules has no kindof rows.");
+          "[kindof] dtype_rules.h holds no kind for this dtype.");
   }
 }
 
