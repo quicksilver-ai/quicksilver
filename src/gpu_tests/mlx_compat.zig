@@ -1,0 +1,970 @@
+//! quicksilver.mlx drop-in ABI parity (eval/async_eval, reshape views, remainder/bitwise, gather_mm/gather_qmm, result dtypes).
+//! New tests go in the matching src/gpu_tests/<area>.zig file.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const common = @import("common.zig");
+const lcgNext = common.lcgNext;
+
+test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-capture" {
+    const m = qs.mlx;
+    const ext = qs.ext;
+
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const shape_tbl = [_]c_int{ 16, 64 };
+    var tbl_data: [16 * 64]u16 = undefined;
+    for (&tbl_data, 0..) |*v, i| v.* = ext.f32ToBf16(@as(f32, @floatFromInt((i % 19) + 1)) * 0.25);
+    const tbl = m.mlx_array_new_data(@ptrCast(&tbl_data), &shape_tbl, 2, .bfloat16);
+    defer _ = m.mlx_array_free(tbl);
+
+    const id_vals = [_]i32{ 3, 7, 1, 15 };
+    const shape_ids = [_]c_int{4};
+    const ids = m.mlx_array_new_data(@ptrCast(&id_vals), &shape_ids, 1, .int32);
+    defer _ = m.mlx_array_free(ids);
+
+    var w_data: [64]u16 = undefined;
+    for (&w_data) |*v| v.* = ext.f32ToBf16(1.0);
+    const shape_w = [_]c_int{64};
+    const w = m.mlx_array_new_data(@ptrCast(&w_data), &shape_w, 1, .bfloat16);
+    defer _ = m.mlx_array_free(w);
+
+    // Eager drop-in mlx_* call chain: take_axis -> fast_rms_norm -> add
+    var emb = m.mlx_array_new();
+    defer _ = m.mlx_array_free(emb);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&emb, tbl, ids, 0, s));
+
+    var normed = m.mlx_array_new();
+    defer _ = m.mlx_array_free(normed);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&normed, emb, w, 1e-6, s));
+
+    var doubled = m.mlx_array_new();
+    defer _ = m.mlx_array_free(doubled);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&doubled, normed, normed, s));
+
+    const n_ptr = m.mlx_array_data_bfloat16(normed).?;
+    const d_ptr = m.mlx_array_data_bfloat16(doubled).?;
+    for (0..4 * 64) |i| {
+        const nv = ext.bf16ToF32(n_ptr[i]);
+        const dv = ext.bf16ToF32(d_ptr[i]);
+        try std.testing.expectApproxEqAbs(nv * 2.0, dv, 0.05);
+    }
+
+    // Record-only ReplayGraph capture (`live XOR recording`), then explicit replay vs direct execution!
+    const ctx = try m.getContext();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+    var graph = ext.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    var rec_enc: ext.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+    try rec_enc.attachRecorder(&graph);
+    var sess: m.ActiveSession = .{ .ctx = ctx, .arena = &arena, .enc = &rec_enc, .record_only = true };
+    const prev = m.beginSession(&sess);
+    var s_emb = m.mlx_array_new();
+    defer _ = m.mlx_array_free(s_emb);
+    var s_norm = m.mlx_array_new();
+    defer _ = m.mlx_array_free(s_norm);
+    var s_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(s_out);
+    {
+        defer m.endSession(prev);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&s_emb, tbl, ids, 0, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&s_norm, s_emb, w, 1e-6, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&s_out, s_norm, s_norm, s));
+    }
+    rec_enc.end();
+
+    try std.testing.expectEqual(@as(usize, 3), graph.cmdCount());
+
+    // Replay the captured graph into a live encoder (and verify attaching a recorder to a live
+    // encoder is refused under `live XOR recording`).
+    const NoopHold = struct {
+        fn drop(_: *ext.Hold) void {}
+    };
+    var graph_hold = ext.Hold.init(NoopHold.drop, ctx.hold_ctx.?);
+    defer graph_hold.release();
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    try std.testing.expectError(ext.Error.UnsupportedOperation, enc.attachRecorder(&graph));
+    try enc.addGraphHold(&graph_hold);
+    try graph.replay(&enc, &.{});
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const so_ptr = m.mlx_array_data_bfloat16(s_out).?;
+    try std.testing.expectEqualSlices(u16, d_ptr[0 .. 4 * 64], so_ptr[0 .. 4 * 64]);
+}
+
+/// Runs `call` and checks that it fails closed: rc -1 and a recorded diagnostic.
+fn expectQuantRefused(err_buf: []u8, call: anytype, args: anytype) !void {
+    const m = qs.mlx;
+    _ = m.takeError(err_buf);
+    try std.testing.expectEqual(@as(c_int, -1), @call(.auto, call, args));
+    const msg = m.takeError(err_buf) orelse return error.MissingDiagnostic;
+    try std.testing.expect(msg.len > 0);
+}
+
+test "gpu: #579 quantized_matmul refuses x whose last dim is not w.shape[-1] * 32 / bits" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    var err_buf: [512]u8 = undefined;
+    defer _ = m.takeError(&err_buf);
+
+    const K: c_int = 128;
+    const N: c_int = 8;
+    const x_host: [2 * 129]u16 = @splat(qs.f32ToBf16(0.5));
+    const xf_host: [2 * 129]f32 = @splat(0.5);
+    const w_host: [8 * 32]u32 = @splat(0x1357_9bdf);
+    const sb_host: [8 * 4]u16 = @splat(qs.f32ToBf16(0.25));
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+
+    // (bits, group_size): the gs64 fast path for 2 and 4 bits, the generic path otherwise.
+    for ([_][2]c_int{ .{ 4, 64 }, .{ 2, 64 }, .{ 8, 64 }, .{ 4, 32 } }) |c| {
+        const words = @divExact(K * c[0], 32);
+        const ng = @divExact(K, c[1]);
+        const w_sh = [_]c_int{ N, words };
+        const sb_sh = [_]c_int{ N, ng };
+        const w = m.mlx_array_new_data(@ptrCast(&w_host), &w_sh, 2, .uint32);
+        defer _ = m.mlx_array_free(w);
+        const sb = m.mlx_array_new_data(@ptrCast(&sb_host), &sb_sh, 2, .bfloat16);
+        defer _ = m.mlx_array_free(sb);
+        const gs = m.mlx_optional_int.some(c[1]);
+        const b = m.mlx_optional_int.some(c[0]);
+
+        for ([_]c_int{ K - 1, K + 1 }) |cols| {
+            const x_sh = [_]c_int{ 2, cols };
+            const x = m.mlx_array_new_data(@ptrCast(&x_host), &x_sh, 2, .bfloat16);
+            defer _ = m.mlx_array_free(x);
+            const xf = m.mlx_array_new_data(@ptrCast(&xf_host), &x_sh, 2, .float32);
+            defer _ = m.mlx_array_free(xf);
+            try expectQuantRefused(&err_buf, m.mlx_quantized_matmul, .{ &out, x, w, sb, sb, true, gs, b, "affine", s });
+            try expectQuantRefused(&err_buf, m.mlx_quantized_matmul, .{ &out, xf, w, sb, sb, true, gs, b, "affine", s });
+        }
+    }
+}
+
+test "gpu: #579 quantized_matmul 2/4/8-bit known answers on the gs64 fast path and the generic path" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const M = 3;
+    const N = 8;
+    const K = 128;
+    // (bits, group_size): 2/4-bit gs64 take the NAX fast path, the rest the generic kernel.
+    for ([_][2]u32{ .{ 2, 64 }, .{ 4, 64 }, .{ 8, 64 }, .{ 2, 32 }, .{ 4, 32 }, .{ 8, 128 } }) |c| {
+        const bits = c[0];
+        const group = c[1];
+        const pack = 32 / bits;
+        const ng = K / group;
+
+        // Dyadic values keep every product and partial sum exact in f32, and every dequantized
+        // weight (q - 2^(bits-1)) * scale exact in bf16, so the only rounding is the final one.
+        var rng: u64 = 0x579b_0000 + bits * 1000 + group;
+        var x_host: [M * K]u16 = undefined;
+        var x_f: [M * K]f32 = undefined;
+        for (&x_host, &x_f) |*h, *f| {
+            f.* = (@as(f32, @floatFromInt(lcgNext(&rng) % 5)) - 2.0) * 0.5;
+            h.* = qs.f32ToBf16(f.*);
+        }
+        var codes: [N * K]u32 = undefined;
+        for (&codes) |*q| q.* = lcgNext(&rng) % (@as(u32, 1) << @intCast(bits));
+        var w_host: [N * K / 4]u32 = @splat(0);
+        for (codes, 0..) |q, i| w_host[i / pack] |= q << @intCast((i % pack) * bits);
+        var sc_f: [N * 4]f32 = undefined;
+        var sc_host: [N * 4]u16 = undefined;
+        var bi_host: [N * 4]u16 = undefined;
+        const mid: f32 = @floatFromInt(@as(u32, 1) << @intCast(bits - 1));
+        for (0..N * ng) |i| {
+            sc_f[i] = ([_]f32{ 1.0, 0.5, 0.25 })[lcgNext(&rng) % 3];
+            sc_host[i] = qs.f32ToBf16(sc_f[i]);
+            bi_host[i] = qs.f32ToBf16(-mid * sc_f[i]);
+        }
+
+        const x_sh = [_]c_int{ M, K };
+        const w_sh = [_]c_int{ N, @intCast(K / pack) };
+        const sb_sh = [_]c_int{ N, @intCast(ng) };
+        const x = m.mlx_array_new_data(@ptrCast(&x_host), &x_sh, 2, .bfloat16);
+        defer _ = m.mlx_array_free(x);
+        const w = m.mlx_array_new_data(@ptrCast(&w_host), &w_sh, 2, .uint32);
+        defer _ = m.mlx_array_free(w);
+        const sc = m.mlx_array_new_data(@ptrCast(&sc_host), &sb_sh, 2, .bfloat16);
+        defer _ = m.mlx_array_free(sc);
+        const bi = m.mlx_array_new_data(@ptrCast(&bi_host), &sb_sh, 2, .bfloat16);
+        defer _ = m.mlx_array_free(bi);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(
+            &out,
+            x,
+            w,
+            sc,
+            bi,
+            true,
+            m.mlx_optional_int.some(@intCast(group)),
+            m.mlx_optional_int.some(@intCast(bits)),
+            "affine",
+            s,
+        ));
+        const got = m.mlx_array_data_bfloat16(out).?[0 .. M * N];
+        for (0..M) |row| {
+            for (0..N) |n| {
+                var acc: f32 = 0.0;
+                for (0..K) |k| {
+                    const g = n * ng + k / group;
+                    const wv = (@as(f32, @floatFromInt(codes[n * K + k])) - mid) * sc_f[g];
+                    acc += x_f[row * K + k] * wv;
+                }
+                try std.testing.expectEqual(qs.f32ToBf16(acc), got[row * N + n]);
+            }
+        }
+    }
+}
+
+test "gpu: mlx_async_eval coalescing preserves exact host readback flush semantics" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    const sh = [_]c_int{ 4, 64 };
+    var a_host: [4 * 64]u16 = undefined;
+    for (&a_host, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((idx % 13) + 1)) * 0.25);
+    const a_arr = m.mlx_array_new_data(@ptrCast(&a_host), &sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(a_arr);
+
+    var cur = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cur);
+    _ = m.mlx_array_set(&cur, a_arr);
+
+    // 6 dispatches (< default 32 threshold) with mlx_async_eval after every op:
+    // coalesced into open CB, then auto-flushed cleanly on host readback.
+    for (0..6) |_| {
+        var next = m.mlx_array_new();
+        defer _ = m.mlx_array_free(next);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&next, cur, a_arr, s));
+        const vec = m.mlx_vector_array_new_value(next);
+        defer _ = m.mlx_vector_array_free(vec);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_async_eval(vec));
+        _ = m.mlx_array_set(&cur, next);
+    }
+
+    const got = m.mlx_array_data_bfloat16(cur).?[0 .. 4 * 64];
+    for (0 .. 4 * 64) |idx| {
+        const expected = qs.bf16ToF32(a_host[idx]) * 7.0;
+        try std.testing.expectApproxEqAbs(expected, qs.bf16ToF32(got[idx]), 0.05);
+    }
+}
+
+test "gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vectorized fill + strided concat + full-overwrite slice_update" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 1. Scalar zeros/ones fast path (0-d) + materializedOwnedCopy pattern (`x + scalar_zero`).
+    var z0 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(z0);
+    var o0 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(o0);
+    const dummy_sh = [_]c_int{1};
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&z0, &dummy_sh, 0, .bfloat16, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&o0, &dummy_sh, 0, .bfloat16, s));
+    try std.testing.expectEqual(@as(u16, 0), m.mlx_array_data_bfloat16(z0).?[0]);
+    try std.testing.expectEqual(qs.f32ToBf16(1.0), m.mlx_array_data_bfloat16(o0).?[0]);
+
+    // 2. Vectorized 64-bit fill (`mlx_zeros` / `mlx_ones` >= 64 bytes) + epoch-aware `mlx_array_eval` / `mlx_eval`.
+    const sh2 = [_]c_int{ 4, 32 };
+    var z_big = m.mlx_array_new();
+    defer _ = m.mlx_array_free(z_big);
+    var o_big = m.mlx_array_new();
+    defer _ = m.mlx_array_free(o_big);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&z_big, &sh2, 2, .bfloat16, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&o_big, &sh2, 2, .bfloat16, s));
+    // Evaluating a static host scalar (write_epoch == 0) must not error or disturb pending GPU ops.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(z0));
+    const eval_vec = m.mlx_vector_array_new_value(o_big);
+    defer _ = m.mlx_vector_array_free(eval_vec);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_eval(eval_vec));
+    // Re-evaluating already-submitted/completed tensors is a clean no-op.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(z_big));
+    const zb_ptr = m.mlx_array_data_bfloat16(z_big).?;
+    const ob_ptr = m.mlx_array_data_bfloat16(o_big).?;
+    for (0 .. 4 * 32) |idx| {
+        try std.testing.expectEqual(@as(u16, 0), zb_ptr[idx]);
+        try std.testing.expectEqual(qs.f32ToBf16(1.0), ob_ptr[idx]);
+    }
+
+    // 3. Strided `mlx_concatenate_axis` batched single-encodeOp path (non-contiguous transposed views).
+    var t_a = m.mlx_array_new();
+    defer _ = m.mlx_array_free(t_a);
+    var t_b = m.mlx_array_new();
+    defer _ = m.mlx_array_free(t_b);
+    var h_a: [4 * 8]u16 = undefined;
+    var h_b: [4 * 8]u16 = undefined;
+    for (0 .. 4 * 8) |idx| {
+        h_a[idx] = qs.f32ToBf16(@as(f32, @floatFromInt(idx + 1)) * 0.25);
+        h_b[idx] = qs.f32ToBf16(@as(f32, @floatFromInt(idx + 100)) * 0.25);
+    }
+    const sh_ab = [_]c_int{ 4, 8 };
+    const a_raw = m.mlx_array_new_data(@ptrCast(&h_a), &sh_ab, 2, .bfloat16);
+    defer _ = m.mlx_array_free(a_raw);
+    const b_raw = m.mlx_array_new_data(@ptrCast(&h_b), &sh_ab, 2, .bfloat16);
+    defer _ = m.mlx_array_free(b_raw);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&t_a, a_raw, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&t_b, b_raw, s));
+
+    var parts = [_]m.mlx_array{ t_a, t_b };
+    const pvec = m.mlx_vector_array_new_data(&parts, 2);
+    defer _ = m.mlx_vector_array_free(pvec);
+    var cat_strided = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cat_strided);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&cat_strided, pvec, 1, s));
+    const cs_ptr = m.mlx_array_data_bfloat16(cat_strided).?;
+    for (0..8) |r| {
+        for (0..4) |c| {
+            try std.testing.expectEqual(h_a[c * 8 + r], cs_ptr[r * 8 + c]);
+            try std.testing.expectEqual(h_b[c * 8 + r], cs_ptr[r * 8 + (c + 4)]);
+        }
+    }
+
+    // 4. `mlx_slice_update` full-overwrite fast path + `mlx_slice_update_inplace` leading-1 dim promotion.
+    const st2 = [_]c_int{ 0, 0 };
+    const sp2 = [_]c_int{ 4, 8 };
+    const sr2 = [_]c_int{ 1, 1 };
+    var full_upd = m.mlx_array_new();
+    defer _ = m.mlx_array_free(full_upd);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&full_upd, a_raw, b_raw, &st2, 2, &sp2, 2, &sr2, 2, s));
+    try std.testing.expectEqualSlices(u16, &h_b, m.mlx_array_data_bfloat16(full_upd).?[0 .. 4 * 8]);
+
+    // 4D KV cache `[1, 2, 4, 16]` updated in-place by 3D `[2, 2, 16]` (leading size-1 dim promoted).
+    const kv_sh = [_]c_int{ 1, 2, 4, 16 };
+    var kv = m.mlx_array_new();
+    defer _ = m.mlx_array_free(kv);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&kv, &kv_sh, 4, .bfloat16, s));
+    var upd3_host: [2 * 2 * 16]u16 = undefined;
+    for (&upd3_host, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(idx + 1)) * 0.125);
+    const upd3_sh = [_]c_int{ 2, 2, 16 };
+    const upd3_arr = m.mlx_array_new_data(@ptrCast(&upd3_host), &upd3_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(upd3_arr);
+    const kv_st = [_]c_int{ 0, 0, 1, 0 };
+    const kv_sp = [_]c_int{ 1, 2, 3, 16 };
+    const kv_sr = [_]c_int{ 1, 1, 1, 1 };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(kv, upd3_arr, &kv_st, 4, &kv_sp, 4, &kv_sr, 4, s));
+    const kv_ptr = m.mlx_array_data_bfloat16(kv).?;
+    for (0..2) |h| {
+        for (0..4) |seq| {
+            for (0..16) |d_i| {
+                const got = kv_ptr[(h * 4 + seq) * 16 + d_i];
+                const want = if (seq >= 1 and seq < 3) upd3_host[(h * 2 + (seq - 1)) * 16 + d_i] else @as(u16, 0);
+                try std.testing.expectEqual(want, got);
+            }
+        }
+    }
+}
+
+test "gpu: Wave 16 zero-copy strided mlx_reshape view + cross-boundary fallback 0-ULP exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // Base tensor [1, 8, 24] bf16 (simulates joined_qkvi); slice [1, 8, 16] has stride [192, 24, 1].
+    var host_base: [1 * 8 * 24]u16 = undefined;
+    for (0..host_base.len) |i| host_base[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i % 97)) * 0.25 - 12.0);
+    const base_arr = m.mlx_array_new_data(&host_base, &[_]c_int{ 1, 8, 24 }, 3, .bfloat16);
+    defer _ = m.mlx_array_free(base_arr);
+
+    const st3 = [_]c_int{ 1, 1, 1 };
+    var sl = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sl);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl, base_arr, &[_]c_int{ 0, 0, 4 }, 3, &[_]c_int{ 1, 8, 20 }, 3, &st3, 3, s));
+
+    // 1) Zero-copy strided reshape [1, 8, 16] -> [1, 8, 4, 4]: must remain a non-contiguous view!
+    var view4 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(view4);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&view4, sl, &[_]c_int{ 1, 8, 4, 4 }, 4, s));
+    var is_rc = true;
+    try std.testing.expectEqual(@as(c_int, 0), m._mlx_array_is_row_contiguous(&is_rc, view4));
+    try std.testing.expect(!is_rc);
+
+    // Materialize view4 via mlx_copy and compare bit-for-bit against host reference.
+    var view4_c = m.mlx_array_new();
+    defer _ = m.mlx_array_free(view4_c);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&view4_c, view4, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(view4_c));
+    const got4 = m.mlx_array_data_bfloat16(view4_c).?;
+    for (0..8) |t| {
+        for (0..16) |c| {
+            try std.testing.expectEqual(host_base[t * 24 + 4 + c], got4[t * 16 + c]);
+        }
+    }
+
+    // 2) Cross-boundary reshape [1, 8, 16] -> [32, 4]: must fall back to contiguous copy & match bit-for-bit!
+    var cross2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cross2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&cross2, sl, &[_]c_int{ 32, 4 }, 2, s));
+    var cross_rc = false;
+    try std.testing.expectEqual(@as(c_int, 0), m._mlx_array_is_row_contiguous(&cross_rc, cross2));
+    try std.testing.expect(cross_rc);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cross2));
+    const got2 = m.mlx_array_data_bfloat16(cross2).?;
+    for (0..8) |t| {
+        for (0..16) |c| {
+            try std.testing.expectEqual(host_base[t * 24 + 4 + c], got2[t * 16 + c]);
+        }
+    }
+}
+
+test "gpu: #505 mlx_remainder int64 and uint64 floor-mod semantics" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 1. int64: all four sign combinations, exact multiple, zero numerator, 64-bit extremes,
+    //    INT64_MIN % -1 (no overflow UB), and divide-by-zero guard.
+    {
+        const a_vals = [_]i64{
+            7,
+            -7,
+            7,
+            -7,
+            -6,
+            0,
+            std.math.maxInt(i64),
+            std.math.minInt(i64),
+            std.math.minInt(i64),
+            7,
+        };
+        const b_vals = [_]i64{ 3, 3, -3, -3, 3, 5, 3, 3, -1, 0 };
+        const want = [_]i64{ 1, 2, -2, -1, 0, 0, 1, 1, 0, 0 };
+        const shape = [_]c_int{@intCast(a_vals.len)};
+
+        const a = m.mlx_array_new_data(@ptrCast(&a_vals), &shape, 1, .int64);
+        defer _ = m.mlx_array_free(a);
+        const b = m.mlx_array_new_data(@ptrCast(&b_vals), &shape, 1, .int64);
+        defer _ = m.mlx_array_free(b);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out, a, b, s));
+        const got = m.mlx_array_data_int64(out).?;
+        try std.testing.expectEqualSlices(i64, &want, got[0..want.len]);
+    }
+
+    // 2. uint64: standard values, > 32-bit values, UINT64_MAX, and divide-by-zero guard.
+    {
+        const a_vals = [_]u64{ 7, 10, 0, std.math.maxInt(u64), 1_000_000_000_007, 7 };
+        const b_vals = [_]u64{ 3, 5, 7, 10, 1_000_000_000_000, 0 };
+        const want = [_]u64{ 1, 0, 0, 5, 7, 0 };
+        const shape = [_]c_int{@intCast(a_vals.len)};
+
+        const a = m.mlx_array_new_data(@ptrCast(&a_vals), &shape, 1, .uint64);
+        defer _ = m.mlx_array_free(a);
+        const b = m.mlx_array_new_data(@ptrCast(&b_vals), &shape, 1, .uint64);
+        defer _ = m.mlx_array_free(b);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out, a, b, s));
+        const got = m.mlx_array_data_uint64(out).?;
+        try std.testing.expectEqualSlices(u64, &want, got[0..want.len]);
+    }
+
+    // 3. Broadcasted int64 control: [2, 2] % [2].
+    {
+        const a_vals = [_]i64{ 7, -7, 11, -11 };
+        const b_vals = [_]i64{ 3, 4 };
+        const want = [_]i64{ 1, 1, 2, 1 };
+        const a_shape = [_]c_int{ 2, 2 };
+        const b_shape = [_]c_int{2};
+
+        const a = m.mlx_array_new_data(@ptrCast(&a_vals), &a_shape, 2, .int64);
+        defer _ = m.mlx_array_free(a);
+        const b = m.mlx_array_new_data(@ptrCast(&b_vals), &b_shape, 1, .int64);
+        defer _ = m.mlx_array_free(b);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out, a, b, s));
+        const got = m.mlx_array_data_int64(out).?;
+        try std.testing.expectEqualSlices(i64, &want, got[0..want.len]);
+    }
+}
+
+test "gpu: #505 mlx bitwise and shift ops refuse float dtypes before dispatch" {
+    const m = qs.mlx;
+    const ext = qs.ext;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    var err_buf: [512]u8 = undefined;
+    _ = m.takeError(&err_buf);
+    defer _ = m.takeError(&err_buf);
+
+    const shape2 = [_]c_int{2};
+    const f32_a_vals = [_]f32{ 3.0, 5.0 };
+    const f32_b_vals = [_]f32{ 2.0, 1.0 };
+    const f32_a = m.mlx_array_new_data(@ptrCast(&f32_a_vals), &shape2, 1, .float32);
+    defer _ = m.mlx_array_free(f32_a);
+    const f32_b = m.mlx_array_new_data(@ptrCast(&f32_b_vals), &shape2, 1, .float32);
+    defer _ = m.mlx_array_free(f32_b);
+
+    const f16_a_vals = [_]f16{ 3.0, 5.0 };
+    const f16_b_vals = [_]f16{ 2.0, 1.0 };
+    const f16_a = m.mlx_array_new_data(@ptrCast(&f16_a_vals), &shape2, 1, .float16);
+    defer _ = m.mlx_array_free(f16_a);
+    const f16_b = m.mlx_array_new_data(@ptrCast(&f16_b_vals), &shape2, 1, .float16);
+    defer _ = m.mlx_array_free(f16_b);
+
+    const bf16_a_vals = [_]u16{ ext.f32ToBf16(3.0), ext.f32ToBf16(5.0) };
+    const bf16_b_vals = [_]u16{ ext.f32ToBf16(2.0), ext.f32ToBf16(1.0) };
+    const bf16_a = m.mlx_array_new_data(@ptrCast(&bf16_a_vals), &shape2, 1, .bfloat16);
+    defer _ = m.mlx_array_free(bf16_a);
+    const bf16_b = m.mlx_array_new_data(@ptrCast(&bf16_b_vals), &shape2, 1, .bfloat16);
+    defer _ = m.mlx_array_free(bf16_b);
+
+    const i32_a_vals = [_]i32{ 0b1100, 0b1010 };
+    const i32_b_vals = [_]i32{ 0b1010, 0b0011 };
+    const i32_a = m.mlx_array_new_data(@ptrCast(&i32_a_vals), &shape2, 1, .int32);
+    defer _ = m.mlx_array_free(i32_a);
+    const i32_b = m.mlx_array_new_data(@ptrCast(&i32_b_vals), &shape2, 1, .int32);
+    defer _ = m.mlx_array_free(i32_b);
+
+    const u64_vals = [_]u64{ 4, 8 };
+    const u64_a = m.mlx_array_new_data(@ptrCast(&u64_vals), &shape2, 1, .uint64);
+    defer _ = m.mlx_array_free(u64_a);
+
+    const shape0 = [_]c_int{0};
+    const f32_empty = m.mlx_array_new_data(@ptrCast(&f32_a_vals), &shape0, 1, .float32);
+    defer _ = m.mlx_array_free(f32_empty);
+
+    const BinFn = *const fn (*m.mlx_array, m.mlx_array, m.mlx_array, m.mlx_stream) callconv(.c) c_int;
+    const ops = [_]BinFn{
+        m.mlx_bitwise_and,
+        m.mlx_bitwise_xor,
+        m.mlx_left_shift,
+        m.mlx_right_shift,
+    };
+    const float_pairs = [_][2]m.mlx_array{
+        .{ f32_a, f32_b },
+        .{ f16_a, f16_b },
+        .{ bf16_a, bf16_b },
+        .{ f32_a, i32_b },
+        .{ u64_a, i32_b }, // promotes to float32
+        .{ f32_empty, f32_empty }, // refused before total == 0 fast return
+    };
+
+    for (ops) |op_fn| {
+        for (float_pairs) |pair| {
+            _ = m.takeError(&err_buf);
+            const ops_before = m.op_count.load(.acquire);
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+
+            try std.testing.expectEqual(@as(c_int, -1), op_fn(&out, pair[0], pair[1], s));
+            try std.testing.expectEqual(ops_before, m.op_count.load(.acquire));
+            try std.testing.expect(m.errorPending());
+            const msg = m.takeError(&err_buf) orelse return error.MissingDiagnostic;
+            try std.testing.expect(msg.len > 0);
+        }
+    }
+
+    // Positive integer control: bitwise and shift on int32 still succeed with exact results.
+    {
+        var out_and = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_and);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_bitwise_and(&out_and, i32_a, i32_b, s));
+        try std.testing.expectEqualSlices(i32, &[_]i32{ 0b1000, 0b0010 }, m.mlx_array_data_int32(out_and).?[0..2]);
+
+        var out_xor = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_xor);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_bitwise_xor(&out_xor, i32_a, i32_b, s));
+        try std.testing.expectEqualSlices(i32, &[_]i32{ 0b0110, 0b1001 }, m.mlx_array_data_int32(out_xor).?[0..2]);
+
+        const sh_vals = [_]i32{ 1, 2 };
+        const sh = m.mlx_array_new_data(@ptrCast(&sh_vals), &shape2, 1, .int32);
+        defer _ = m.mlx_array_free(sh);
+
+        var out_lsh = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_lsh);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_left_shift(&out_lsh, i32_a, sh, s));
+        try std.testing.expectEqualSlices(i32, &[_]i32{ 0b11000, 0b101000 }, m.mlx_array_data_int32(out_lsh).?[0..2]);
+
+        var out_rsh = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_rsh);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_right_shift(&out_rsh, i32_a, sh, s));
+        try std.testing.expectEqualSlices(i32, &[_]i32{ 0b0110, 0b0010 }, m.mlx_array_data_int32(out_rsh).?[0..2]);
+    }
+}
+
+const GatherCase = struct {
+    name: []const u8,
+    a_shape: []const c_int,
+    lhs: ?[]const u32 = null,
+    lhs_shape: []const c_int = &.{},
+    lhs_dtype: qs.mlx.mlx_dtype = .int32,
+    rhs: ?[]const u32 = null,
+    rhs_shape: []const c_int = &.{},
+    rhs_dtype: qs.mlx.mlx_dtype = .int32,
+    // Flattened broadcast indices and output shape stock produces; null when stock refuses the call.
+    want_lhs: ?[]const u32 = null,
+    want_rhs: []const u32 = &.{},
+    want_shape: []const c_int = &.{},
+    // gather_qmm hands this call to mlx_quantized_matmul, which has no bf16 path for a 3-D w and refuses it.
+    qmm_refused: bool = false,
+};
+
+/// The bit pattern of the int32 index -v, for the u32 case tables.
+fn neg(comptime v: i32) u32 {
+    return @bitCast(-v);
+}
+
+/// An index array of dtype `dt` holding `vals`: each entry is a u32 bit pattern, read as i32
+/// for signed dtypes (sign-extended to 64 bits) and as u32 otherwise.
+fn gatherIndexArray(vals: ?[]const u32, shape: []const c_int, dt: qs.mlx.mlx_dtype) qs.mlx.mlx_array {
+    const v = vals orelse return qs.mlx.mlx_array_new();
+    var buf: [16 * 8]u8 align(8) = undefined;
+    for (v, 0..) |bits, i| {
+        const sv: i32 = @bitCast(bits);
+        switch (dt) {
+            .int8 => std.mem.writeInt(i8, buf[i..][0..1], @intCast(sv), .little),
+            .uint8 => std.mem.writeInt(u8, buf[i..][0..1], @intCast(bits), .little),
+            .int16 => std.mem.writeInt(i16, buf[i * 2 ..][0..2], @intCast(sv), .little),
+            .uint16 => std.mem.writeInt(u16, buf[i * 2 ..][0..2], @intCast(bits), .little),
+            .int64 => std.mem.writeInt(i64, buf[i * 8 ..][0..8], sv, .little),
+            .uint64 => std.mem.writeInt(u64, buf[i * 8 ..][0..8], bits, .little),
+            .float32 => std.mem.writeInt(u32, buf[i * 4 ..][0..4], @bitCast(@as(f32, @floatFromInt(sv))), .little),
+            else => std.mem.writeInt(u32, buf[i * 4 ..][0..4], bits, .little),
+        }
+    }
+    return qs.mlx.mlx_array_new_data(@ptrCast(&buf), shape.ptr, @intCast(shape.len), dt);
+}
+
+test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock does" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const T = 4;
+    const E = 3;
+    const K = 128;
+    const N = 8;
+    const GS = 64;
+    const NG = K / GS;
+
+    const X_ROWS = 6;
+    var x_host: [X_ROWS * K]u16 = undefined;
+    for (0..X_ROWS) |t| for (0..K) |k| {
+        x_host[t * K + k] = qs.f32ToBf16(@floatFromInt(@as(i32, @intCast((t * 7 + k * 3) % 9)) - 4));
+    };
+    // 4-bit affine weights with dyadic scales and integer biases: every product and partial sum is exact
+    // in f32, so the only rounding is the final one to bf16. gather_mm gets the same weights dequantized.
+    var wq_host: [E * N * K / 8]u32 = @splat(0);
+    var sc_host: [E * N * NG]u16 = undefined;
+    var bi_host: [E * N * NG]u16 = undefined;
+    var deq: [E * N * K]f32 = undefined;
+    var w_dense: [E * K * N]u16 = undefined;
+    for (0..E) |e| for (0..N) |n| {
+        for (0..NG) |g| {
+            const half = (e + n + g) % 2 == 0;
+            sc_host[(e * N + n) * NG + g] = qs.f32ToBf16(if (half) 0.5 else 1.0);
+            bi_host[(e * N + n) * NG + g] = qs.f32ToBf16(if (half) -4.0 else -8.0);
+        }
+        for (0..K) |k| {
+            const i = (e * N + n) * K + k;
+            const code: u32 = @intCast((e * 5 + n * 3 + k * 7 + (k / 16) * e) % 16);
+            wq_host[i / 8] |= code << @intCast((k % 8) * 4);
+            const sg = (e * N + n) * NG + k / GS;
+            deq[i] = @as(f32, @floatFromInt(code)) * qs.bf16ToF32(sc_host[sg]) + qs.bf16ToF32(bi_host[sg]);
+            w_dense[(e * K + k) * N + n] = qs.f32ToBf16(deq[i]);
+        }
+    };
+    const w_dense_sh = [_]c_int{ E, K, N };
+    const wq_sh = [_]c_int{ E, N, K / 8 };
+    const sb_sh = [_]c_int{ E, N, NG };
+    const b_arr = m.mlx_array_new_data(@ptrCast(&w_dense), &w_dense_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(b_arr);
+    const wq = m.mlx_array_new_data(@ptrCast(&wq_host), &wq_sh, 3, .uint32);
+    defer _ = m.mlx_array_free(wq);
+    const sc = m.mlx_array_new_data(@ptrCast(&sc_host), &sb_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(sc);
+    const bi = m.mlx_array_new_data(@ptrCast(&bi_host), &sb_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(bi);
+    const no_scale = m.mlx_array_new();
+    defer _ = m.mlx_array_free(no_scale);
+
+    const rhs_tk = [_]u32{ 2, 0, 1, 2, 0, 0, 2, 1 };
+    const rhs_kt = [_]u32{ 2, 0, 1, 2, 0, 1, 2, 0 };
+    const cases = [_]GatherCase{
+        // The MoE call: a batch [T,1] against rhs [T,topk]; lhs defaults to arange(T).reshape(T,1).
+        .{ .name = "a [4,1,1,K], rhs [4,2]", .a_shape = &.{ T, 1, 1, K }, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 0, 0, 1, 1, 2, 2, 3, 3 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        // The default lhs has shape [4], which does not broadcast against [4,2].
+        .{ .name = "a [4,1,K], rhs [4,2]", .a_shape = &.{ T, 1, K }, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 } },
+        // a batch [1,T] against rhs [topk,T]: the default lhs is m % T, not m / topk.
+        .{ .name = "a [1,4,1,K], rhs [2,4]", .a_shape = &.{ 1, T, 1, K }, .rhs = &rhs_kt, .rhs_shape = &.{ 2, T }, .want_lhs = &.{ 0, 1, 2, 3, 0, 1, 2, 3 }, .want_rhs = &rhs_kt, .want_shape = &.{ 2, T, 1, N } },
+        // lhs [T,1] against rhs [T,topk]: lhs has fewer elements than the output batch.
+        .{ .name = "lhs [4,1] u32, rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ 2, 0, 3, 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .uint32, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 2, 2, 0, 0, 3, 3, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        // lhs given, rhs absent: rhs defaults to arange(E), and the output shape is the broadcast's.
+        .{ .name = "lhs [2,1], no rhs", .a_shape = &.{ T, 1, K }, .lhs = &.{ 3, 1 }, .lhs_shape = &.{ 2, 1 }, .want_lhs = &.{ 3, 3, 3, 1, 1, 1 }, .want_rhs = &.{ 0, 1, 2, 0, 1, 2 }, .want_shape = &.{ 2, E, 1, N } },
+        // Negative int32 indices wrap once, as qs_read_idx does on main: -1 is the last row or expert.
+        .{ .name = "negative i32 lhs [4,1], rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ neg(1), 0, neg(2), 1 }, .lhs_shape = &.{ T, 1 }, .rhs = &.{ neg(1), 0, 1, neg(1), 0, 0, 2, 1 }, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 3, 3, 0, 0, 2, 2, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        // 1-, 2- and 8-byte integer indices are converted to 32 bits before the kernel reads them.
+        .{ .name = "int8 lhs [4,1], int64 rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ neg(1), 0, neg(2), 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .int8, .rhs = &.{ neg(1), 0, 1, neg(1), 0, 0, 2, 1 }, .rhs_shape = &.{ T, 2 }, .rhs_dtype = .int64, .want_lhs = &.{ 3, 3, 0, 0, 2, 2, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        .{ .name = "uint16 lhs [4,1], uint64 rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ 2, 0, 3, 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .uint16, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .rhs_dtype = .uint64, .want_lhs = &.{ 2, 2, 0, 0, 3, 3, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        .{ .name = "int16 lhs [4,1], uint8 rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ 2, neg(4), 3, 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .int16, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .rhs_dtype = .uint8, .want_lhs = &.{ 2, 2, 0, 0, 3, 3, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        // lhs [1] broadcasts against the default rhs [3], so the dtype is the only reason to refuse.
+        .{ .name = "bool lhs [1]", .a_shape = &.{ T, 1, K }, .lhs = &.{1}, .lhs_shape = &.{1}, .lhs_dtype = .bool_ },
+        .{ .name = "float lhs [1]", .a_shape = &.{ T, 1, K }, .lhs = &.{1}, .lhs_shape = &.{1}, .lhs_dtype = .float32 },
+        // No indices: stock returns matmul / quantized_matmul instead of gathering.
+        .{ .name = "a [3,1,K], no indices", .a_shape = &.{ E, 1, K }, .want_lhs = &.{ 0, 1, 2 }, .want_rhs = &.{ 0, 1, 2 }, .want_shape = &.{ E, 1, N } },
+        .{ .name = "a [3,2,K], no indices", .a_shape = &.{ E, 2, K }, .want_lhs = &.{ 0, 1, 2, 3, 4, 5 }, .want_rhs = &.{ 0, 0, 1, 1, 2, 2 }, .want_shape = &.{ E, 2, N }, .qmm_refused = true },
+        .{ .name = "a [2,K], no indices", .a_shape = &.{ 2, K }, .want_lhs = &.{ 0, 1, 0, 1, 0, 1 }, .want_rhs = &.{ 0, 0, 1, 1, 2, 2 }, .want_shape = &.{ E, 2, N }, .qmm_refused = true },
+    };
+
+    var failed: usize = 0;
+    inline for (.{ false, true }) |quantized| {
+        cases: for (cases) |c| {
+            const a_arr = m.mlx_array_new_data(@ptrCast(&x_host), c.a_shape.ptr, @intCast(c.a_shape.len), .bfloat16);
+            defer _ = m.mlx_array_free(a_arr);
+            const lhs = gatherIndexArray(c.lhs, c.lhs_shape, c.lhs_dtype);
+            defer _ = m.mlx_array_free(lhs);
+            const rhs = gatherIndexArray(c.rhs, c.rhs_shape, c.rhs_dtype);
+            defer _ = m.mlx_array_free(rhs);
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const rc = if (quantized)
+                m.mlx_gather_qmm(&out, a_arr, wq, sc, bi, lhs, rhs, true, m.mlx_optional_int.some(GS), m.mlx_optional_int.some(4), "affine", no_scale, false, s)
+            else
+                m.mlx_gather_mm(&out, a_arr, b_arr, lhs, rhs, false, s);
+            const expected = if (quantized and c.qmm_refused) null else c.want_lhs;
+            const want_lhs = expected orelse {
+                if (rc == 0) {
+                    std.debug.print("[quicksilver] gather quantized={} '{s}': want an error, got rc=0\n", .{ quantized, c.name });
+                    failed += 1;
+                }
+                continue;
+            };
+            if (rc != 0) {
+                std.debug.print("[quicksilver] gather quantized={} '{s}': rc={d}\n", .{ quantized, c.name, rc });
+                failed += 1;
+                continue;
+            }
+            const got_shape = m.mlx_array_shape(out)[0..m.mlx_array_ndim(out)];
+            if (!std.mem.eql(c_int, c.want_shape, got_shape)) {
+                std.debug.print("[quicksilver] gather quantized={} '{s}': shape {any}, want {any}\n", .{ quantized, c.name, got_shape, c.want_shape });
+                failed += 1;
+                continue;
+            }
+            const got = m.mlx_array_data_bfloat16(out).?[0 .. want_lhs.len * N];
+            for (want_lhs, c.want_rhs, 0..) |xr, e, p| for (0..N) |n| {
+                var acc: f32 = 0;
+                for (0..K) |k| acc += qs.bf16ToF32(x_host[xr * K + k]) * deq[(e * N + n) * K + k];
+                const want = qs.f32ToBf16(acc);
+                if (got[p * N + n] != want) {
+                    std.debug.print("[quicksilver] gather quantized={} '{s}': row {d} col {d} got {d}, want {d}\n", .{ quantized, c.name, p, n, qs.bf16ToF32(got[p * N + n]), qs.bf16ToF32(want) });
+                    failed += 1;
+                    continue :cases;
+                }
+            };
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, not bf16" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const R = 2;
+    const E = 3;
+    const K = 32;
+    const N = 4;
+    const eps: f64 = 1.0 / 1024.0;
+    // Row r is (1 + p*eps), -1, (1 + q*eps), -1, then zeros. With p, q < 4 the eps terms vanish
+    // when x is rounded to bf16, so a bf16 answer is 0 where the true one is a multiple of eps,
+    // far more than 1 bf16 ULP away. Weights are 0 or 1, so every partial sum is exact in f16.
+    const pq = [R][2]f64{ .{ 1, 3 }, .{ 3, 1 } };
+    var x64: [R * K]f64 = @splat(0);
+    for (0..R) |r| {
+        x64[r * K + 0] = 1 + pq[r][0] * eps;
+        x64[r * K + 1] = -1;
+        x64[r * K + 2] = 1 + pq[r][1] * eps;
+        x64[r * K + 3] = -1;
+    }
+    const patterns = [4][4]u32{ .{ 1, 0, 0, 1 }, .{ 0, 0, 1, 1 }, .{ 1, 1, 1, 1 }, .{ 1, 0, 1, 0 } };
+    var w64: [E * K * N]f64 = undefined; // [e][k][n]
+    for (0..E) |e| for (0..K) |k| for (0..N) |n| {
+        w64[(e * K + k) * N + n] = if (k < 4) @floatFromInt(patterns[(n + e) % 4][k]) else 1;
+    };
+    // -1 wraps to expert E - 1, as the bf16 kernel's qs_read_idx wraps it.
+    const rhs_host = [_]i32{ -1, 0 };
+
+    var x_f32: [R * K]f32 = undefined;
+    var x_f16: [R * K]f16 = undefined;
+    var x_bf16: [R * K]u16 = undefined;
+    var x64_bf16: [R * K]f64 = undefined;
+    for (x64, &x_f32, &x_f16, &x_bf16, &x64_bf16) |v, *a, *b, *c, *d| {
+        a.* = @floatCast(v);
+        b.* = @floatCast(v);
+        c.* = qs.f32ToBf16(@floatCast(v));
+        d.* = qs.bf16ToF32(c.*);
+    }
+    var b_f32: [E * K * N]f32 = undefined;
+    var b_f16: [E * K * N]f16 = undefined;
+    var b_bf16: [E * K * N]u16 = undefined;
+    for (w64, &b_f32, &b_f16, &b_bf16) |v, *a, *b, *c| {
+        a.* = @floatCast(v);
+        b.* = @floatCast(v);
+        c.* = qs.f32ToBf16(@floatCast(v));
+    }
+    // Expert 0 as 4-bit affine with scale 1 and bias -1: code w + 1 dequantizes to w exactly.
+    var wq_host: [N * K / 8]u32 = @splat(0);
+    for (0..N) |n| for (0..K) |k| {
+        const code: u32 = @intFromFloat(w64[k * N + n] + 1);
+        const i = n * K + k;
+        wq_host[i / 8] |= code << @intCast((i % 8) * 4);
+    };
+    const sc_f32: [N]f32 = @splat(1);
+    const bi_f32: [N]f32 = @splat(-1);
+    const sc_bf16: [N]u16 = @splat(qs.f32ToBf16(1));
+    const bi_bf16: [N]u16 = @splat(qs.f32ToBf16(-1));
+
+    const x_sh = [_]c_int{ R, 1, K };
+    const b_sh = [_]c_int{ E, K, N };
+    const rhs_sh = [_]c_int{R};
+    const xa_f32 = m.mlx_array_new_data(@ptrCast(&x_f32), &x_sh, 3, .float32);
+    defer _ = m.mlx_array_free(xa_f32);
+    const xa_f16 = m.mlx_array_new_data(@ptrCast(&x_f16), &x_sh, 3, .float16);
+    defer _ = m.mlx_array_free(xa_f16);
+    const xa_bf16 = m.mlx_array_new_data(@ptrCast(&x_bf16), &x_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(xa_bf16);
+    const wq0_sh = [_]c_int{ N, K / 8 };
+    const sb0_sh = [_]c_int{ N, 1 };
+    const wq0 = m.mlx_array_new_data(@ptrCast(&wq_host), &wq0_sh, 2, .uint32);
+    defer _ = m.mlx_array_free(wq0);
+    const sc0_f32 = m.mlx_array_new_data(@ptrCast(&sc_f32), &sb0_sh, 2, .float32);
+    defer _ = m.mlx_array_free(sc0_f32);
+    const bi0_f32 = m.mlx_array_new_data(@ptrCast(&bi_f32), &sb0_sh, 2, .float32);
+    defer _ = m.mlx_array_free(bi0_f32);
+    const sc0_bf16 = m.mlx_array_new_data(@ptrCast(&sc_bf16), &sb0_sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(sc0_bf16);
+    const bi0_bf16 = m.mlx_array_new_data(@ptrCast(&bi_bf16), &sb0_sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(bi0_bf16);
+    const ba_f32 = m.mlx_array_new_data(@ptrCast(&b_f32), &b_sh, 3, .float32);
+    defer _ = m.mlx_array_free(ba_f32);
+    const ba_f16 = m.mlx_array_new_data(@ptrCast(&b_f16), &b_sh, 3, .float16);
+    defer _ = m.mlx_array_free(ba_f16);
+    const ba_bf16 = m.mlx_array_new_data(@ptrCast(&b_bf16), &b_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(ba_bf16);
+    const rhs = m.mlx_array_new_data(@ptrCast(&rhs_host), &rhs_sh, 1, .int32);
+    defer _ = m.mlx_array_free(rhs);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+
+    const Op = enum { gather_mm, quantized_matmul };
+    const Case = struct { name: []const u8, op: Op, x: m.mlx_array, x_vals: []const f64, w: m.mlx_array, scales: [2]m.mlx_array, want_dt: m.mlx_dtype };
+    const cases = [_]Case{
+        .{ .name = "gather_mm f32 x f32", .op = .gather_mm, .x = xa_f32, .x_vals = &x64, .w = ba_f32, .scales = .{ none, none }, .want_dt = .float32 },
+        .{ .name = "gather_mm f16 x f16", .op = .gather_mm, .x = xa_f16, .x_vals = &x64, .w = ba_f16, .scales = .{ none, none }, .want_dt = .float16 },
+        .{ .name = "gather_mm f32 x bf16", .op = .gather_mm, .x = xa_f32, .x_vals = &x64, .w = ba_bf16, .scales = .{ none, none }, .want_dt = .float32 },
+        .{ .name = "quantized_matmul f32, f32 scales", .op = .quantized_matmul, .x = xa_f32, .x_vals = &x64, .w = wq0, .scales = .{ sc0_f32, bi0_f32 }, .want_dt = .float32 },
+        .{ .name = "quantized_matmul f16, bf16 scales", .op = .quantized_matmul, .x = xa_f16, .x_vals = &x64, .w = wq0, .scales = .{ sc0_bf16, bi0_bf16 }, .want_dt = .float32 },
+        .{ .name = "quantized_matmul bf16, f32 scales", .op = .quantized_matmul, .x = xa_bf16, .x_vals = &x64_bf16, .w = wq0, .scales = .{ sc0_f32, bi0_f32 }, .want_dt = .float32 },
+    };
+
+    var failed: usize = 0;
+    cases: for (cases) |c| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const gs = m.mlx_optional_int.some(K);
+        const bits = m.mlx_optional_int.some(4);
+        const rc = switch (c.op) {
+            .gather_mm => m.mlx_gather_mm(&out, c.x, c.w, none, rhs, false, s),
+            .quantized_matmul => m.mlx_quantized_matmul(&out, c.x, c.w, c.scales[0], c.scales[1], true, gs, bits, "affine", s),
+        };
+        if (rc != 0) {
+            std.debug.print("[quicksilver] '{s}': rc={d}\n", .{ c.name, rc });
+            failed += 1;
+            continue;
+        }
+        if (m.mlx_array_dtype(out) != c.want_dt) {
+            std.debug.print("[quicksilver] '{s}': dtype {t}, want {t}\n", .{ c.name, m.mlx_array_dtype(out), c.want_dt });
+            failed += 1;
+            continue;
+        }
+        for (0..R) |r| for (0..N) |n| {
+            const e: usize = if (c.op == .quantized_matmul) 0 else @intCast(@mod(rhs_host[r], E));
+            var want: f64 = 0;
+            for (0..K) |k| want += c.x_vals[r * K + k] * w64[(e * K + k) * N + n];
+            const got: f64 = switch (c.want_dt) {
+                .float16 => m.mlx_array_data_float16(out).?[r * N + n],
+                else => m.mlx_array_data_float32(out).?[r * N + n],
+            };
+            if (got != want) {
+                std.debug.print("[quicksilver] '{s}': row {d} col {d} got {d}, want {d}\n", .{ c.name, r, n, got, want });
+                failed += 1;
+                continue :cases;
+            }
+        };
+    }
+
+    // gather_mm on the non-bf16 path with a.dtype != out dtype, a permuting lhs and a 2-D rhs.
+    // Each a row is a permutation of 1..4 and each b entry is 1 + c*eps with c < 4, so every
+    // output is 10 + t*eps with t < 32: exact in f32, and rounds to 10 in bf16.
+    {
+        const B = 4;
+        var a2_host: [B * K]u16 = @splat(qs.f32ToBf16(0));
+        var a2_64: [B * K]f64 = @splat(0);
+        for (0..B) |i| for (0..4) |k| {
+            a2_64[i * K + k] = @floatFromInt((i + k) % 4 + 1);
+            a2_host[i * K + k] = qs.f32ToBf16(@floatCast(a2_64[i * K + k]));
+        };
+        var b2_host: [E * K * N]f32 = @splat(0);
+        for (0..E) |e| for (0..4) |k| for (0..N) |n| {
+            b2_host[(e * K + k) * N + n] = @floatCast(1 + @as(f64, @floatFromInt((e * 7 + k * 3 + n) % 4)) * eps);
+        };
+        const lhs2_host = [_]i32{ 2, 0, 3, 1 };
+        const rhs2_host = [_]i32{ 1, 2, 0, 1, 2, 2, -1, 0 };
+        const a2_sh = [_]c_int{ B, 1, K };
+        const lhs2_sh = [_]c_int{ B, 1 };
+        const rhs2_sh = [_]c_int{ B, 2 };
+        const a2 = m.mlx_array_new_data(@ptrCast(&a2_host), &a2_sh, 3, .bfloat16);
+        defer _ = m.mlx_array_free(a2);
+        const b2 = m.mlx_array_new_data(@ptrCast(&b2_host), &b_sh, 3, .float32);
+        defer _ = m.mlx_array_free(b2);
+        const lhs2 = m.mlx_array_new_data(@ptrCast(&lhs2_host), &lhs2_sh, 2, .int32);
+        defer _ = m.mlx_array_free(lhs2);
+        const rhs2 = m.mlx_array_new_data(@ptrCast(&rhs2_host), &rhs2_sh, 2, .int32);
+        defer _ = m.mlx_array_free(rhs2);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const name = "gather_mm bf16 x f32, lhs [4,1] permuted, rhs [4,2]";
+        const want_shape = [_]c_int{ B, 2, 1, N };
+        const rc = m.mlx_gather_mm(&out, a2, b2, lhs2, rhs2, false, s);
+        if (rc != 0) {
+            std.debug.print("[quicksilver] '{s}': rc={d}\n", .{ name, rc });
+            failed += 1;
+        } else if (m.mlx_array_dtype(out) != .float32) {
+            std.debug.print("[quicksilver] '{s}': dtype {t}, want float32\n", .{ name, m.mlx_array_dtype(out) });
+            failed += 1;
+        } else if (!std.mem.eql(c_int, &want_shape, m.mlx_array_shape(out)[0..m.mlx_array_ndim(out)])) {
+            std.debug.print("[quicksilver] '{s}': shape {any}, want {any}\n", .{ name, m.mlx_array_shape(out)[0..m.mlx_array_ndim(out)], want_shape });
+            failed += 1;
+        } else {
+            const got = m.mlx_array_data_float32(out).?;
+            check: for (0..B) |i| for (0..2) |j| for (0..N) |n| {
+                const row: usize = @intCast(lhs2_host[i]);
+                const e: usize = @intCast(@mod(rhs2_host[i * 2 + j], E));
+                var want: f64 = 0;
+                for (0..K) |k| want += a2_64[row * K + k] * b2_host[(e * K + k) * N + n];
+                if (got[(i * 2 + j) * N + n] != want) {
+                    std.debug.print("[quicksilver] '{s}': [{d},{d},0,{d}] got {d}, want {d}\n", .{ name, i, j, n, got[(i * 2 + j) * N + n], want });
+                    failed += 1;
+                    break :check;
+                }
+            };
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}

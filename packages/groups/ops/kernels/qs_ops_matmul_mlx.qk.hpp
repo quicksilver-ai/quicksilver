@@ -388,7 +388,6 @@ template <int VECS_PER_TG, int K_LANES>
     }
 }
 
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv2_kl16_bf16", qs_bf16_mlx_gemv_wide_impl, 2, 16)
 QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv3_kl16_bf16", qs_bf16_mlx_gemv_wide_impl, 3, 16)
 QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv4_kl16_bf16", qs_bf16_mlx_gemv_wide_impl, 4, 16)
 QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_wide_nv5_kl16_bf16", qs_bf16_mlx_gemv_wide_impl, 5, 16)
@@ -602,7 +601,6 @@ QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4", qs_bf16_mlx_gemv
 QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4", qs_bf16_mlx_gemv_impl, 1, 8, 1, 32, 1, 4)
 QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4", qs_bf16_mlx_gemv_impl, 1, 1, 8, 4, 4, 4)
 QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4", qs_bf16_mlx_gemv_impl, 1, 1, 8, 4, 1, 4)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm1_tn4", qs_bf16_mlx_gemv_impl, 4, 1, 1, 32, 1, 4)
 QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4", qs_bf16_mlx_gemv_impl, 4, 1, 1, 32, 4, 4)
 QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4", qs_bf16_mlx_gemv_impl, 8, 1, 1, 32, 4, 4)
 

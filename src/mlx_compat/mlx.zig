@@ -5252,13 +5252,6 @@ const QsBitonicParams = extern struct {
     dtype: u32,
 };
 
-const QsQuantParams = extern struct {
-    rows: u32,
-    K: u32,
-    group_size: u32,
-    bits: u32,
-};
-
 const QsRandomParams = extern struct {
     total: u32,
     mode: u32,
@@ -5323,8 +5316,6 @@ const QsMatmulGenParams = extern struct {
     has_c: u32 = 0,
     _pad: u32 = 0,
 };
-
-const QsGatherMmParams = ext.llm.QsGatherMmParams;
 
 const QsMaskedSdpaParams = extern struct {
     B: u32,
@@ -8767,6 +8758,364 @@ pub fn mlx_topk(res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) callconv
 
 // ── Quantize, Dequantize, Matmul, AddMM, QMM, GatherMM, GatherQMM, Conv1D ────
 
+const QuantOp = enum { quantize, dequantize, quantized_matmul, gather_qmm };
+
+/// One quantized call's arguments, as the C ABI passes them to quantAdmit.
+const QuantArgs = struct {
+    op: QuantOp,
+    w: mlx_array,
+    scales: mlx_array = .{ .ctx = null },
+    biases: mlx_array = .{ .ctx = null },
+    x: mlx_array = .{ .ctx = null },
+    group_size: mlx_optional_int,
+    bits: mlx_optional_int,
+    mode: ?[*:0]const u8,
+    transpose: bool = true,
+    dtype: mlx_optional_dtype = mlx_optional_dtype.none(),
+    has_indices: bool = false,
+};
+
+/// An admitted quantized call. Every kernel param and output dim of the call comes from here;
+/// gather M comes from gatherBroadcastIndices. quantAdmit admits a call only when every dim fits
+/// i32, and stores each in the type its consumers use: `*_len` and `*_rows` as u32 kernel params,
+/// `*_dim` as i32 shape entries. Nothing outside quantAdmit casts or derives them (zigcheck QA-2).
+const QuantDims = struct {
+    bits: u32,
+    group_size: u32,
+    /// Unpacked length of the group axis: w.shape[-1] for quantize, w.shape[-1] * 32 / bits otherwise.
+    k_len: u32,
+    k_dim: i32,
+    /// quantize's packed w.shape[-1]: K * bits / 32.
+    packed_dim: i32,
+    /// scales.shape[-1]: K / group_size.
+    groups_dim: i32,
+    /// Product of w.shape[:-1].
+    w_rows: u32,
+    /// w.shape[-2] for quantized_matmul and gather_qmm, `w_rows` otherwise.
+    n_len: u32,
+    n_dim: i32,
+    /// w.shape[0] for gather_qmm, 1 otherwise.
+    e_len: u32,
+    /// Product of x.shape[:-1] for quantized_matmul and gather_qmm, 0 otherwise.
+    x_rows: u32,
+    x_rows_dim: i32,
+    /// The dtype the call computes in, by stock's rule for the op: f32 for quantize, the scales
+    /// dtype for dequantize. quantized_matmul and gather_qmm dequantize w in f32 and round it
+    /// once to the result dtype, as stock's qmm loaders do (bf16 keeps the bf16 kernel), until the
+    /// stock kernel port (gather-materialize G6) owns their rounding. Each compute dtype runs its
+    /// own kernel.
+    compute_dtype: ext.DType,
+    /// The result dtype. A route computes in compute_dtype and casts only its result to this.
+    out_dtype: ext.DType,
+
+    /// The dims of `experts` gather_qmm experts taken out of w: experts * N rows to dequantize.
+    /// experts < E, so the product stays within w_rows.
+    fn expertRows(qd: QuantDims, experts: u32) QuantDims {
+        var d = qd;
+        d.e_len = experts;
+        d.w_rows = experts * qd.n_len;
+        return d;
+    }
+};
+
+/// A derived quantized dim, admitted only when it fits the i32 that shapes and kernel offsets use.
+fn quantDim(v: u64) ?i32 {
+    return std.math.cast(i32, v);
+}
+
+/// Rows QuantKernel.dequantize has dequantized in this process. Tests read it to see how many
+/// experts gather_qmm's non-bf16 path dequantized.
+pub var quant_dequantized_rows: std.atomic.Value(u64) = .init(0);
+
+fn quantRefuse(op: QuantOp, msg: []const u8) ?QuantDims {
+    var buf: [256]u8 = undefined;
+    recordError(std.fmt.bufPrint(&buf, "mlx_{t}: {s}", .{ op, msg }) catch msg);
+    return null;
+}
+
+/// The one admission rule for affine quantized calls (quantize, dequantize, quantized_matmul,
+/// gather_qmm). It checks every argument before any cast or dispatch. Stricter than stock in
+/// three places: scales and biases must have the exact shape w.shape[:-1] + [K / group_size],
+/// the group axis must be nonzero, and quantize packs only 2, 4 and 8 bits.
+fn quantAdmit(a: QuantArgs) ?QuantDims {
+    if (a.mode) |m| {
+        if (!std.mem.eql(u8, std.mem.span(m), "affine")) return quantRefuse(a.op, "only mode \"affine\" is supported");
+    }
+    const gs_c: c_int = if (a.group_size.has_value) a.group_size.value else 64;
+    const bits_c: c_int = if (a.bits.has_value) a.bits.value else 4;
+    if (gs_c != 32 and gs_c != 64 and gs_c != 128) return quantRefuse(a.op, "group_size must be 32, 64 or 128");
+    if (a.op == .quantize) {
+        if (bits_c != 2 and bits_c != 4 and bits_c != 8) return quantRefuse(a.op, "bits must be 2, 4 or 8");
+    } else switch (bits_c) {
+        2, 3, 4, 5, 6, 8 => {},
+        else => return quantRefuse(a.op, "bits must be 2, 3, 4, 5, 6 or 8"),
+    }
+    const gs: u32 = @intCast(gs_c);
+    const bits: u32 = @intCast(bits_c);
+
+    const wb = optionalBox(a.w) orelse return quantRefuse(a.op, "w is missing");
+    const wt = wb.tensor;
+    switch (a.op) {
+        .quantize, .dequantize => if (wt.ndim < 2) return quantRefuse(a.op, "w must have at least 2 dims"),
+        .quantized_matmul => if (wt.ndim != 2) return quantRefuse(a.op, "w must be 2-D"),
+        .gather_qmm => if (wt.ndim != 3) return quantRefuse(a.op, "w must be 3-D"),
+    }
+    const w_last: u64 = std.math.cast(u64, wt.shape[wt.ndim - 1]) orelse 0;
+    if (w_last == 0) return quantRefuse(a.op, "w.shape[-1] must be positive");
+    const rows = quantDim(@as(u64, wt.elemCount()) / w_last) orelse return quantRefuse(a.op, "w.size / w.shape[-1] must fit i32");
+
+    // The unpacked group axis, in u64 so no product below can overflow before its range check.
+    const K: u64 = if (a.op == .quantize) w_last else w_last * 32 / bits;
+    if (a.op == .quantize) {
+        if (!isFloatDType(wt.dtype)) return quantRefuse(a.op, "w must be floating");
+        if (K % gs != 0) return quantRefuse(a.op, "w.shape[-1] must be a multiple of group_size");
+    } else {
+        if (wt.dtype != .uint32) return quantRefuse(a.op, "w must be uint32");
+        if (w_last * 32 % (bits * gs) != 0) return quantRefuse(a.op, "w.shape[-1] * 32 / bits must be a multiple of group_size");
+    }
+    // One bound covers every i32 shape slot and every u32 product in the kernels (k * bits). It is
+    // stricter than stock, whose int arithmetic overflows from w.shape[-1] = 2^26 on.
+    if (quantDim(K * bits) == null) return quantRefuse(a.op, "K * bits must fit i32");
+    const k_dim = quantDim(K) orelse return quantRefuse(a.op, "the group axis (w.shape[-1] * 32 / bits) must fit i32");
+    var qd: QuantDims = .{
+        .bits = bits,
+        .group_size = gs,
+        .k_len = @intCast(k_dim),
+        .k_dim = k_dim,
+        .packed_dim = quantDim(K * bits / 32) orelse return quantRefuse(a.op, "the packed width (w.shape[-1] * bits / 32) must fit i32"),
+        .groups_dim = quantDim(K / gs) orelse return quantRefuse(a.op, "K / group_size must fit i32"),
+        .w_rows = @intCast(rows),
+        .n_len = @intCast(rows),
+        .n_dim = rows,
+        .e_len = 1,
+        .x_rows = 0,
+        .x_rows_dim = 0,
+        .compute_dtype = .float32,
+        .out_dtype = .float32,
+    };
+
+    if (a.op == .quantize) {
+        // Stock reads w as float, computes in f32 and stores scales and biases in w.dtype.
+        qd.out_dtype = wt.dtype;
+        return qd;
+    }
+
+    const sb = optionalBox(a.scales) orelse return quantRefuse(a.op, "scales are missing");
+    const bb = optionalBox(a.biases) orelse return quantRefuse(a.op, "biases are missing");
+    if (!isFloatDType(sb.tensor.dtype) or !isFloatDType(bb.tensor.dtype)) return quantRefuse(a.op, "scales and biases must be floating");
+    var want_sb = wt.shape;
+    want_sb[wt.ndim - 1] = qd.groups_dim;
+    if (!std.mem.eql(i32, sb.tensor.shape[0..sb.tensor.ndim], want_sb[0..wt.ndim])) return quantRefuse(a.op, "scales must have shape w.shape[:-1] + [w.shape[-1] * 32 / bits / group_size]");
+    if (!std.mem.eql(i32, bb.tensor.shape[0..bb.tensor.ndim], want_sb[0..wt.ndim])) return quantRefuse(a.op, "biases must have the shape of scales");
+
+    if (a.op == .dequantize) {
+        // Stock binds the biases buffer as scales.dtype without a cast, so mixed dtypes read garbage.
+        if (bb.tensor.dtype != sb.tensor.dtype) return quantRefuse(a.op, "biases must have the dtype of scales");
+        qd.compute_dtype = sb.tensor.dtype;
+        qd.out_dtype = if (a.dtype.has_value) (toQsDType(a.dtype.value) catch return quantRefuse(a.op, "unknown dtype")) else qd.compute_dtype;
+        if (!isFloatDType(qd.out_dtype)) return quantRefuse(a.op, "the output dtype must be floating");
+        return qd;
+    }
+
+    qd.n_dim = wt.shape[wt.ndim - 2];
+    qd.n_len = @intCast(qd.n_dim);
+    if (a.op == .gather_qmm) {
+        if (wt.shape[0] == 0) return quantRefuse(a.op, "w.shape[0] must be positive");
+        qd.e_len = @intCast(wt.shape[0]);
+    }
+    const xb = optionalBox(a.x) orelse return quantRefuse(a.op, "x is missing");
+    const xt = xb.tensor;
+    if (xt.ndim < 2) return quantRefuse(a.op, "x must have at least 2 dims");
+    if (a.transpose) {
+        if (xt.shape[xt.ndim - 1] != qd.k_dim) return quantRefuse(a.op, "x.shape[-1] must equal w.shape[-1] * 32 / bits");
+    } else {
+        if (a.op == .gather_qmm) return quantRefuse(a.op, "transpose=false is unsupported");
+        if (xt.shape[xt.ndim - 1] != qd.n_dim) return quantRefuse(a.op, "x.shape[-1] must equal w.shape[-2]");
+    }
+    if (a.op == .gather_qmm and xt.shape[xt.ndim - 2] != 1) {
+        return quantRefuse(a.op, if (a.has_indices) "indexed gather_qmm requires x.shape[-2] == 1" else "gather_qmm without indices requires x.shape[-2] == 1 (batched w is unsupported)");
+    }
+    var x_rows: u64 = 1;
+    for (xt.shape[0 .. xt.ndim - 1]) |d| {
+        x_rows = std.math.mul(u64, x_rows, @intCast(d)) catch return quantRefuse(a.op, "x.size / x.shape[-1] must fit i32");
+    }
+    qd.x_rows_dim = quantDim(x_rows) orelse return quantRefuse(a.op, "x.size / x.shape[-1] must fit i32");
+    qd.x_rows = @intCast(qd.x_rows_dim);
+    qd.out_dtype = affineQmmDType(xt.dtype, sb.tensor.dtype, bb.tensor.dtype);
+    qd.compute_dtype = if (qd.out_dtype == .bfloat16) .bfloat16 else .float32;
+    return qd;
+}
+
+/// The one builder of quantized kernel params (zigcheck QA-1): every param comes from a QuantDims,
+/// and for gather from the index owner.
+const QuantKernel = struct {
+    const QsQuantParams = extern struct {
+        rows: u32,
+        K: u32,
+        group_size: u32,
+        bits: u32,
+    };
+    const QsGatherMmParams = ext.llm.QsGatherMmParams;
+
+    fn quantParams(qd: QuantDims) QsQuantParams {
+        return .{ .rows = qd.w_rows, .K = qd.k_len, .group_size = qd.group_size, .bits = qd.bits };
+    }
+
+    fn gatherParams(qd: QuantDims, M: u32, gi: ?GatherIndices) QsGatherMmParams {
+        return .{
+            .M = M,
+            .N = qd.n_len,
+            .K = qd.k_len,
+            .E = qd.e_len,
+            .lhs_rows = qd.x_rows,
+            .has_lhs_idx = @intFromBool(gi != null),
+            .has_rhs_idx = @intFromBool(gi != null),
+            .transpose_w = 1,
+            .group_size = qd.group_size,
+            .bits = qd.bits,
+            .lhs_is_u32 = if (gi) |g| @intFromBool(g.lhs.tensor.dtype == .uint32) else 0,
+            .rhs_is_u32 = if (gi) |g| @intFromBool(g.rhs.tensor.dtype == .uint32) else 0,
+        };
+    }
+
+    /// Returns w_q, scales and biases, allocated as `specs` gives them.
+    fn quantize(qd: QuantDims, wb: *ArrayBox, specs: [3]OutputSpec) ext.Error![3]*ArrayBox {
+        if (qd.w_rows == 0) {
+            const wq = try allocOutputBox(specs[0].dims, specs[0].dt);
+            errdefer wq.release();
+            const sc = try allocOutputBox(specs[1].dims, specs[1].dt);
+            errdefer sc.release();
+            return .{ wq, sc, try allocOutputBox(specs[2].dims, specs[2].dt) };
+        }
+        if (wb.tensor.dtype != .float32) return ext.Error.InvalidDType;
+        const Runner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, os: []const *ArrayBox, wt: ext.Tensor, p: QsQuantParams) ext.Error!void {
+                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_quantize_affine_f32");
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(wt, 0);
+                try enc.setTensor(os[0].tensor, 1);
+                try enc.setTensor(os[1].tensor, 2);
+                try enc.setTensor(os[2].tensor, 3);
+                try enc.setValue(QsQuantParams, &p, 4);
+                const ng_v = p.K / p.group_size;
+                try enc.dispatchThreads(.{ ng_v, p.rows, 1 }, .{ @min(ng_v, 64), 1, 1 });
+            }
+        };
+        return encodeOpAllocN(3, &.{wb}, specs, Runner.run, .{ wb.tensor, quantParams(qd) });
+    }
+
+    fn dequantize(qd: QuantDims, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!*ArrayBox {
+        if (qd.w_rows == 0) return allocOutputBox(spec.dims, spec.dt);
+        _ = quant_dequantized_rows.fetchAdd(qd.w_rows, .monotonic);
+        const fn_name: [:0]const u8 = switch (spec.dt) {
+            .bfloat16 => "qs_dequantize_affine_bf16",
+            .float16 => "qs_dequantize_affine_f16",
+            .float32 => "qs_dequantize_affine_f32",
+            else => return ext.Error.InvalidDType,
+        };
+        const Runner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, p: QsQuantParams, nm: [:0]const u8) ext.Error!void {
+                const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(qt, 0);
+                try enc.setTensorReadOnly(st, 1);
+                try enc.setTensorReadOnly(bt, 2);
+                try enc.setTensor(outs[0].tensor, 3);
+                try enc.setValue(QsQuantParams, &p, 4);
+                try enc.dispatchThreads(.{ p.K, p.rows, 1 }, .{ @min(p.K, 256), 1, 1 });
+            }
+        };
+        return encodeOpAlloc1(&.{ wb, sb, bb }, spec, Runner.run, .{ wb.tensor, sb.tensor, bb.tensor, quantParams(qd), fn_name });
+    }
+
+    /// Generic bf16 quantized matmul with transpose: x [M, K] times w [N, K]^T.
+    fn qmmGeneric(qd: QuantDims, xb: *ArrayBox, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!*ArrayBox {
+        if (qd.x_rows == 0 or qd.n_len == 0) return allocOutputBox(spec.dims, spec.dt);
+        const Runner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, p: QsGatherMmParams) ext.Error!void {
+                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_qmm_affine_gen_bf16");
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(xt, 0);
+                try enc.setTensorReadOnly(wt, 1);
+                try enc.setTensorReadOnly(st, 2);
+                try enc.setTensorReadOnly(bt, 3);
+                try enc.setTensor(outs[0].tensor, 4);
+                try enc.setValue(QsGatherMmParams, &p, 5);
+                try enc.dispatchThreadgroups(.{ p.M, ceilDiv(p.N, 8), 1 }, .{ 64, 1, 1 });
+            }
+        };
+        return encodeOpAlloc1(&.{ xb, wb, sb, bb }, spec, Runner.run, .{ xb.tensor, wb.tensor, sb.tensor, bb.tensor, gatherParams(qd, qd.x_rows, null) });
+    }
+
+    /// bf16 gather_qmm: row m of out is x[gi.lhs[m]] times w[gi.rhs[m]]^T.
+    fn gatherQmm(qd: QuantDims, gi: GatherIndices, xb: *ArrayBox, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!*ArrayBox {
+        if (gi.count == 0 or qd.n_len == 0) return allocOutputBox(spec.dims, spec.dt);
+        const Runner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, l_t: ext.Tensor, r_t: ext.Tensor, p: QsGatherMmParams) ext.Error!void {
+                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_gather_qmm_affine_bf16");
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(xt, 0);
+                try enc.setTensorReadOnly(wt, 1);
+                try enc.setTensorReadOnly(st, 2);
+                try enc.setTensorReadOnly(bt, 3);
+                try enc.setTensorReadOnly(l_t, 4);
+                try enc.setTensorReadOnly(r_t, 5);
+                try enc.setTensor(outs[0].tensor, 6);
+                try enc.setValue(QsGatherMmParams, &p, 7);
+                try enc.dispatchThreadgroups(.{ p.M, ceilDiv(p.N, 8), 1 }, .{ 64, 1, 1 });
+            }
+        };
+        return encodeOpAlloc1(&.{ xb, wb, sb, bb, gi.lhs, gi.rhs }, spec, Runner.run, .{ xb.tensor, wb.tensor, sb.tensor, bb.tensor, gi.lhs.tensor, gi.rhs.tensor, gatherParams(qd, gi.count, gi) });
+    }
+};
+
+/// Dequantizes an admitted w with qd.compute_dtype's own kernel, then casts the result to
+/// qd.out_dtype. Scales and biases are only ever widened to the compute dtype.
+fn dequantizeAdmitted(qd: QuantDims, w: mlx_array, scales: mlx_array, biases: mlx_array) ext.Error!*ArrayBox {
+    const work_dt = qd.compute_dtype;
+    const wb = try ensureContiguousBox(boxFromArr(w).?);
+    defer wb.release();
+    const sb_c = try ensureContiguousBox(boxFromArr(scales).?);
+    defer sb_c.release();
+    const sb = try castBox(sb_c, work_dt);
+    defer sb.release();
+    const bb_c = try ensureContiguousBox(boxFromArr(biases).?);
+    defer bb_c.release();
+    const bb = try castBox(bb_c, work_dt);
+    defer bb.release();
+
+    var out_dims = wb.tensor.shape;
+    out_dims[wb.tensor.ndim - 1] = qd.k_dim;
+    const out = try QuantKernel.dequantize(qd, wb, sb, bb, .{ .dims = out_dims[0..wb.tensor.ndim], .dt = work_dt });
+    defer out.release();
+    return castBox(out, qd.out_dtype);
+}
+
+/// The experts gather_qmm's non-bf16 path dequantizes: the selected ones when fewer than E are
+/// selected (decode), every expert once otherwise (prefill), so the peak is min(count, E) * N * K.
+/// `b_sel` gets the selected experts' weights, gi.shape + [K, N], in qd.out_dtype.
+fn gatherDequantizeSelected(qd: QuantDims, gi: GatherIndices, w: mlx_array, scales: mlx_array, biases: mlx_array, b_sel: *mlx_array, s: mlx_stream) c_int {
+    const rhs = arrFromBox(gi.rhs);
+    var wd_t = mlx_array_new();
+    defer _ = mlx_array_free(wd_t);
+    if (gi.count < qd.e_len) {
+        var parts = [3]mlx_array{ mlx_array_new(), mlx_array_new(), mlx_array_new() };
+        defer for (parts) |p| {
+            _ = mlx_array_free(p);
+        };
+        for ([3]mlx_array{ w, scales, biases }, &parts) |src, *dst| {
+            if (mlx_take_axis(dst, src, rhs, 0, s) != 0) return -1;
+        }
+        const wd = dequantizeAdmitted(qd.expertRows(gi.count), parts[0], parts[1], parts[2]) catch return -1;
+        defer wd.release();
+        return mlx_swapaxes(b_sel, arrFromBox(wd), -1, -2, s);
+    }
+    const wd = dequantizeAdmitted(qd, w, scales, biases) catch return -1;
+    defer wd.release();
+    if (mlx_swapaxes(&wd_t, arrFromBox(wd), -1, -2, s) != 0) return -1;
+    return mlx_take_axis(b_sel, wd_t, rhs, 0, s);
+}
+
 pub fn mlx_quantize(
     res: *mlx_vector_array,
     w: mlx_array,
@@ -8779,75 +9128,36 @@ pub fn mlx_quantize(
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_quantize: global_scale is unsupported");
     }
-    if (mode) |m| {
-        if (!std.mem.eql(u8, std.mem.span(m), "affine")) return -1;
-    }
-    const gs: u32 = @intCast(if (group_size.has_value) group_size.value else 64);
-    const b: u32 = @intCast(if (bits.has_value) bits.value else 4);
-    if ((b != 2 and b != 4 and b != 8) or gs == 0 or (gs % (32 / b)) != 0) return -1;
+    const qd = quantAdmit(.{ .op = .quantize, .w = w, .group_size = group_size, .bits = bits, .mode = mode }) orelse return -1;
 
-    const wb_raw = boxFromArr(w) orelse return -1;
-    if (wb_raw.storage == .empty or wb_raw.tensor.ndim == 0) return -1;
-    const wb_c = ensureContiguousBox(wb_raw) catch return -1;
+    const wb_c = ensureContiguousBox(boxFromArr(w).?) catch return -1;
     defer wb_c.release();
-    const work_dt: ext.DType = if (wb_c.tensor.dtype == .float32) .float32 else .bfloat16;
-    const wb = castBox(wb_c, work_dt) catch return -1;
+    const wb = castBox(wb_c, qd.compute_dtype) catch return -1;
     defer wb.release();
 
     const nd = wb.tensor.ndim;
-    const K: u32 = @intCast(wb.tensor.shape[nd - 1]);
-    if (K == 0 or (K % gs) != 0) return -1;
-    const rows: u32 = @intCast(wb.tensor.elemCount() / K);
-    const pack: u32 = 32 / b;
-    const ng: u32 = K / gs;
-
     var q_dims = wb.tensor.shape;
-    q_dims[nd - 1] = @intCast(K / pack);
+    q_dims[nd - 1] = qd.packed_dim;
     var sb_dims = wb.tensor.shape;
-    sb_dims[nd - 1] = @intCast(ng);
+    sb_dims[nd - 1] = qd.groups_dim;
 
-    const outs: [3]*ArrayBox = if (rows > 0) blk: {
-        const fn_name: [:0]const u8 = if (work_dt == .bfloat16) "qs_quantize_affine_bf16" else "qs_quantize_affine_f32";
-        const params: QsQuantParams = .{ .rows = rows, .K = K, .group_size = gs, .bits = b };
-        const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, os: []const *ArrayBox, wt: ext.Tensor, p: QsQuantParams, nm: [:0]const u8) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
-                enc.setPipeline(pso);
-                try enc.setTensorReadOnly(wt, 0);
-                try enc.setTensor(os[0].tensor, 1);
-                try enc.setTensor(os[1].tensor, 2);
-                try enc.setTensor(os[2].tensor, 3);
-                try enc.setValue(QsQuantParams, &p, 4);
-                const ng_v = p.K / p.group_size;
-                try enc.dispatchThreads(.{ ng_v, p.rows, 1 }, .{ @min(ng_v, 64), 1, 1 });
-            }
-        };
-        break :blk encodeOpAllocN(3, &.{wb}, .{
-            .{ .dims = q_dims[0..nd], .dt = .uint32 },
-            .{ .dims = sb_dims[0..nd], .dt = work_dt },
-            .{ .dims = sb_dims[0..nd], .dt = work_dt },
-        }, Runner.run, .{ wb.tensor, params, fn_name }) catch return -1;
-    } else blk: {
-        const wq_e = allocOutputBox(q_dims[0..nd], .uint32) catch return -1;
-        const sc_e = allocOutputBox(sb_dims[0..nd], work_dt) catch {
-            wq_e.release();
-            return -1;
-        };
-        const bi_e = allocOutputBox(sb_dims[0..nd], work_dt) catch {
-            wq_e.release();
-            sc_e.release();
-            return -1;
-        };
-        break :blk .{ wq_e, sc_e, bi_e };
-    };
+    const outs = QuantKernel.quantize(qd, wb, .{
+        .{ .dims = q_dims[0..nd], .dt = .uint32 },
+        .{ .dims = sb_dims[0..nd], .dt = qd.compute_dtype },
+        .{ .dims = sb_dims[0..nd], .dt = qd.compute_dtype },
+    }) catch return -1;
     const wq = outs[0];
-    const sc = outs[1];
-    const bi = outs[2];
+    const sc_c = outs[1];
+    const bi_c = outs[2];
     defer {
         wq.release();
-        sc.release();
-        bi.release();
+        sc_c.release();
+        bi_c.release();
     }
+    const sc = castBox(sc_c, qd.out_dtype) catch return -1;
+    defer sc.release();
+    const bi = castBox(bi_c, qd.out_dtype) catch return -1;
+    defer bi.release();
 
     const out_arrs = [_]mlx_array{ arrFromBox(wq), arrFromBox(sc), arrFromBox(bi) };
     const out_vec = mlx_vector_array_new_data(&out_arrs, 3);
@@ -8872,64 +9182,9 @@ pub fn mlx_dequantize(
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_dequantize: global_scale is unsupported");
     }
-    if (mode) |m| {
-        if (!std.mem.eql(u8, std.mem.span(m), "affine")) return -1;
-    }
-    const gs: u32 = @intCast(if (group_size.has_value) group_size.value else 64);
-    const b: u32 = @intCast(if (bits.has_value) bits.value else 4);
-    if ((b != 2 and b != 4 and b != 8) or gs == 0) return -1;
-
-    const wb_raw = boxFromArr(w) orelse return -1;
-    const sb_raw = boxFromArr(scales) orelse return -1;
-    const bb_raw = boxFromArr(biases) orelse return -1;
-    if (wb_raw.storage == .empty or sb_raw.storage == .empty or bb_raw.storage == .empty) return -1;
-
-    const wb = ensureContiguousBox(wb_raw) catch return -1;
-    defer wb.release();
-    const out_dt: ext.DType = if (dtype.has_value) (toQsDType(dtype.value) catch return -1) else sb_raw.tensor.dtype;
-    const work_dt: ext.DType = if (out_dt == .bfloat16) .bfloat16 else .float32;
-    const sb = castBox(sb_raw, work_dt) catch return -1;
-    defer sb.release();
-    const sb_c = ensureContiguousBox(sb) catch return -1;
-    defer sb_c.release();
-    const bb = castBox(bb_raw, work_dt) catch return -1;
-    defer bb.release();
-    const bb_c = ensureContiguousBox(bb) catch return -1;
-    defer bb_c.release();
-
-    const nd = wb.tensor.ndim;
-    if (nd == 0) return -1;
-    const pack: u32 = 32 / b;
-    const K: u32 = @as(u32, @intCast(wb.tensor.shape[nd - 1])) * pack;
-    const rows: u32 = @intCast(wb.tensor.elemCount() / @max(@as(u32, @intCast(wb.tensor.shape[nd - 1])), 1));
-    var out_dims = wb.tensor.shape;
-    out_dims[nd - 1] = @intCast(K);
-
-    const out: *ArrayBox = if (rows > 0 and K > 0) blk: {
-        const fn_name: [:0]const u8 = if (work_dt == .bfloat16) "qs_dequantize_affine_bf16" else "qs_dequantize_affine_f32";
-        const params: QsQuantParams = .{ .rows = rows, .K = K, .group_size = gs, .bits = b };
-        const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, p: QsQuantParams, nm: [:0]const u8) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
-                enc.setPipeline(pso);
-                try enc.setTensorReadOnly(qt, 0);
-                try enc.setTensorReadOnly(st, 1);
-                try enc.setTensorReadOnly(bt, 2);
-                try enc.setTensor(outs[0].tensor, 3);
-                try enc.setValue(QsQuantParams, &p, 4);
-                try enc.dispatchThreads(.{ p.K, p.rows, 1 }, .{ @min(p.K, 256), 1, 1 });
-            }
-        };
-        break :blk encodeOpAlloc1(&.{ wb, sb_c, bb_c }, .{ .dims = out_dims[0..nd], .dt = work_dt }, Runner.run, .{ wb.tensor, sb_c.tensor, bb_c.tensor, params, fn_name }) catch return -1;
-    } else allocOutputBox(out_dims[0..nd], work_dt) catch return -1;
-    defer out.release();
-
-    if (work_dt != out_dt) {
-        const casted = castBox(out, out_dt) catch return -1;
-        assignResult(res, casted);
-        return 0;
-    }
-    assignRetained(res, out);
+    const qd = quantAdmit(.{ .op = .dequantize, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .dtype = dtype }) orelse return -1;
+    const out = dequantizeAdmitted(qd, w, scales, biases) catch return -1;
+    assignResult(res, out);
     return 0;
 }
 
@@ -8945,45 +9200,27 @@ pub fn mlx_quantized_matmul(
     mode: ?[*:0]const u8,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    if (mode) |m_str| {
-        if (!std.mem.eql(u8, std.mem.span(m_str), "affine")) return -1;
-    }
-    const gs: c_int = if (group_size.has_value) group_size.value else 64;
-    const b: c_int = if (bits.has_value) bits.value else 4;
-    if (!transpose) {
-        var wd = mlx_array_new();
+    const qd = quantAdmit(.{ .op = .quantized_matmul, .x = x, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .transpose = transpose }) orelse return -1;
+    if (!transpose or !bf16KernelAdmits(qd.out_dtype)) {
+        const wd_box = dequantizeAdmitted(qd, w, scales, biases) catch return -1;
+        const wd = arrFromBox(wd_box);
         defer _ = mlx_array_free(wd);
-        if (mlx_dequantize(&wd, w, scales, biases, group_size, bits, mode, .{ .ctx = null }, mlx_optional_dtype.none(), s) != 0) return -1;
+        if (transpose) {
+            var wd_t = mlx_array_new();
+            defer _ = mlx_array_free(wd_t);
+            if (mlx_swapaxes(&wd_t, wd, -1, -2, s) != 0) return -1;
+            return mlx_matmul(res, x, wd_t, s);
+        }
         return mlx_matmul(res, x, wd, s);
     }
 
-    const xb_raw = boxFromArr(x) orelse return -1;
-    const wb_raw = boxFromArr(w) orelse return -1;
-    const sb_raw = boxFromArr(scales) orelse return -1;
-    const bb_raw = boxFromArr(biases) orelse return -1;
-    if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty or bb_raw.storage == .empty) return -1;
-    if (xb_raw.tensor.ndim < 2 or wb_raw.tensor.ndim != 2) return -1;
-
-    const out_dt = affineQmmDType(xb_raw.tensor.dtype, sb_raw.tensor.dtype, bb_raw.tensor.dtype);
-    if (!isFloatDType(out_dt)) return failErr("mlx_quantized_matmul: the result dtype must be a real floating type");
-    if (!bf16KernelAdmits(out_dt)) {
-        var wd = mlx_array_new();
-        defer _ = mlx_array_free(wd);
-        const target_dt_opt = mlx_optional_dtype.some(fromQsDType(out_dt));
-        if (mlx_dequantize(&wd, w, scales, biases, group_size, bits, mode, .{ .ctx = null }, target_dt_opt, s) != 0) return -1;
-        var wd_t = mlx_array_new();
-        defer _ = mlx_array_free(wd_t);
-        if (mlx_swapaxes(&wd_t, wd, -1, -2, s) != 0) return -1;
-        return mlx_matmul(res, x, wd_t, s);
-    }
-
-    const xb = ensureContiguousBox(xb_raw) catch return -1;
+    const xb = ensureContiguousBox(boxFromArr(x).?) catch return -1;
     defer xb.release();
-    const wb = ensureContiguousBox(wb_raw) catch return -1;
+    const wb = ensureContiguousBox(boxFromArr(w).?) catch return -1;
     defer wb.release();
-    const sb = ensureContiguousBox(sb_raw) catch return -1;
+    const sb = ensureContiguousBox(boxFromArr(scales).?) catch return -1;
     defer sb.release();
-    const bb = ensureContiguousBox(bb_raw) catch return -1;
+    const bb = ensureContiguousBox(boxFromArr(biases).?) catch return -1;
     defer bb.release();
 
     const x_bf = castBox(xb, .bfloat16) catch return -1;
@@ -8994,27 +9231,22 @@ pub fn mlx_quantized_matmul(
     defer b_bf.release();
 
     var out_dims: [ext.types.MAX_DIMS]i32 = x_bf.tensor.shape;
-    out_dims[x_bf.tensor.ndim - 1] = wb.tensor.shape[0];
+    out_dims[x_bf.tensor.ndim - 1] = qd.n_dim;
     const out_spec: OutputSpec = .{ .dims = out_dims[0..x_bf.tensor.ndim], .dt = .bfloat16 };
 
-    const out: *ArrayBox = if (gs == 64 and (b == 4 or b == 2)) blk_qmm: {
-        const bits_u: u32 = @intCast(b);
-        const pack_u: u32 = 32 / bits_u;
-        const N_u: u32 = @intCast(wb.tensor.shape[0]);
-        const K_u: u32 = @as(u32, @intCast(wb.tensor.shape[1])) * pack_u;
-        const M_u: u32 = if (K_u > 0) @intCast(x_bf.tensor.elemCount() / K_u) else 0;
+    const out: *ArrayBox = if (qd.group_size == 64 and (qd.bits == 4 or qd.bits == 2)) blk_qmm: {
         const ctx_q = getContext() catch return -1;
         const scratch_bytes = root.mlx_nax_qmm.scratchBytesNeeded(
             ctx_q.dev,
-            M_u,
-            N_u,
-            K_u,
-            bits_u,
+            qd.x_rows,
+            qd.n_len,
+            qd.k_len,
+            qd.bits,
             x_bf.tensor.byte_offset,
             wb.tensor.byte_offset,
             s_bf.tensor.byte_offset,
         );
-        if (b == 4) {
+        if (qd.bits == 4) {
             const Runner = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor) ext.Error!void {
                     const ot = if (outs.len == 2) outs[1].tensor else outs[0].tensor;
@@ -9053,43 +9285,7 @@ pub fn mlx_quantized_matmul(
             }
             break :blk_qmm encodeOpAlloc1(&.{ x_bf, wb, s_bf, b_bf }, out_spec, RunnerQ2.run, .{ x_bf.tensor, wb.tensor, s_bf.tensor, b_bf.tensor }) catch return -1;
         }
-    } else blk_gen: {
-        const pack: u32 = 32 / @as(u32, @intCast(b));
-        const N: u32 = @intCast(wb.tensor.shape[0]);
-        const K: u32 = @as(u32, @intCast(wb.tensor.shape[1])) * pack;
-        const M: u32 = @intCast(x_bf.tensor.elemCount() / K);
-        if (M > 0 and N > 0) {
-            const params: QsGatherMmParams = .{
-                .M = M,
-                .N = N,
-                .K = K,
-                .E = 1,
-                .lhs_rows = M,
-                .has_lhs_idx = 0,
-                .has_rhs_idx = 0,
-                .transpose_w = 1,
-                .group_size = @intCast(gs),
-                .bits = @intCast(b),
-                .lhs_is_u32 = 0,
-                .rhs_is_u32 = 0,
-            };
-            const RunnerGen = struct {
-                fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, p: QsGatherMmParams) ext.Error!void {
-                    const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_qmm_affine_gen_bf16");
-                    enc.setPipeline(pso);
-                    try enc.setTensorReadOnly(xt, 0);
-                    try enc.setTensorReadOnly(wt, 1);
-                    try enc.setTensorReadOnly(st, 2);
-                    try enc.setTensorReadOnly(bt, 3);
-                    try enc.setTensor(outs[0].tensor, 4);
-                    try enc.setValue(QsGatherMmParams, &p, 5);
-                    try enc.dispatchThreadgroups(.{ p.M, ceilDiv(p.N, 8), 1 }, .{ 64, 1, 1 });
-                }
-            };
-            break :blk_gen encodeOpAlloc1(&.{ x_bf, wb, s_bf, b_bf }, out_spec, RunnerGen.run, .{ x_bf.tensor, wb.tensor, s_bf.tensor, b_bf.tensor, params }) catch return -1;
-        }
-        break :blk_gen allocOutputBox(out_spec.dims, out_spec.dt) catch return -1;
-    };
+    } else QuantKernel.qmmGeneric(qd, x_bf, wb, s_bf, b_bf, out_spec) catch return -1;
     defer out.release();
 
     assignRetained(res, out);
@@ -9751,11 +9947,11 @@ fn gatherBroadcastIndices(lhs: ?*ArrayBox, rhs: ?*ArrayBox, a_batch: []const i32
 }
 
 /// Output dims of a gather matmul with one row per batch entry: gi.shape + [1, N].
-fn gatherOutDims(gi: GatherIndices, N: u32) ?[ext.types.MAX_DIMS]i32 {
+fn gatherOutDims(gi: GatherIndices, n_dim: i32) ?[ext.types.MAX_DIMS]i32 {
     if (gi.ndim + 2 > ext.types.MAX_DIMS) return null;
     var dims = gi.shape;
     dims[gi.ndim] = 1;
-    dims[gi.ndim + 1] = @intCast(N);
+    dims[gi.ndim + 1] = n_dim;
     return dims;
 }
 
@@ -9797,7 +9993,7 @@ pub fn mlx_gather_mm(
         return failErr("mlx_gather_mm: indices must be integer and broadcast together");
     };
     defer gi.release();
-    const out_dims = gatherOutDims(gi, N) orelse return failErr("mlx_gather_mm: output ndim exceeds MAX_DIMS");
+    const out_dims = gatherOutDims(gi, bb.tensor.shape[2]) orelse return failErr("mlx_gather_mm: output ndim exceeds MAX_DIMS");
 
     if (!bf16KernelAdmits(out_dt) and gi.count > 0 and N > 0) {
         if (lhs_rows == 0) return -1;
@@ -9813,6 +10009,7 @@ pub fn mlx_gather_mm(
 
     const out: *ArrayBox = if (gi.count > 0 and N > 0) blk: {
         if (lhs_rows == 0) return -1;
+        const QsGatherMmParams = QuantKernel.QsGatherMmParams;
         const params: QsGatherMmParams = .{
             .M = gi.count,
             .N = N,
@@ -9868,97 +10065,55 @@ pub fn mlx_gather_qmm(
         if (gs_box.storage != .empty) return failErr("mlx_gather_qmm: global_scale is unsupported");
     }
     _ = sorted_indices;
-    if (!transpose_w) return -1;
-    if (mode) |m| {
-        if (!std.mem.eql(u8, std.mem.span(m), "affine")) return -1;
-    }
-    const gs: u32 = @intCast(if (group_size.has_value) group_size.value else 64);
-    const b: u32 = @intCast(if (bits.has_value) bits.value else 4);
-    if (b != 2 and b != 4 and b != 8) return -1;
+    const qd = quantAdmit(.{
+        .op = .gather_qmm,
+        .x = x,
+        .w = w,
+        .scales = scales,
+        .biases = biases,
+        .group_size = group_size,
+        .bits = bits,
+        .mode = mode,
+        .transpose = transpose_w,
+        .has_indices = optionalBox(lhs_indices) != null or optionalBox(rhs_indices) != null,
+    }) orelse return -1;
 
-    const xb_raw = boxFromArr(x) orelse return -1;
-    const wb_raw = boxFromArr(w) orelse return -1;
-    const sb_raw = boxFromArr(scales) orelse return -1;
-    const bb_raw = boxFromArr(biases) orelse return -1;
-    if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty or bb_raw.storage == .empty) return -1;
-    if (wb_raw.tensor.ndim != 3) return -1;
-
-    const xb_c = ensureContiguousBox(xb_raw) catch return -1;
+    const xb_c = ensureContiguousBox(boxFromArr(x).?) catch return -1;
     defer xb_c.release();
-    const xb = castBox(xb_c, .bfloat16) catch return -1;
+    const xb = castBox(xb_c, qd.out_dtype) catch return -1;
     defer xb.release();
-    const wb = ensureContiguousBox(wb_raw) catch return -1;
-    defer wb.release();
-    const sb_c = ensureContiguousBox(sb_raw) catch return -1;
-    defer sb_c.release();
-    const sb = castBox(sb_c, .bfloat16) catch return -1;
-    defer sb.release();
-    const bb_c = ensureContiguousBox(bb_raw) catch return -1;
-    defer bb_c.release();
-    const bb = castBox(bb_c, .bfloat16) catch return -1;
-    defer bb.release();
 
-    const pack: u32 = 32 / b;
-    const E: u32 = @intCast(wb.tensor.shape[0]);
-    const N: u32 = @intCast(wb.tensor.shape[1]);
-    const K: u32 = @as(u32, @intCast(wb.tensor.shape[2])) * pack;
-    if (K == 0 or E == 0 or xb.tensor.ndim < 2 or xb.tensor.shape[xb.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
-    if (xb.tensor.shape[xb.tensor.ndim - 2] != 1) {
-        // Stock answers a call with no indices with quantized_matmul; for rows == 1 the gather
-        // kernel below gives the same result.
-        if (optionalBox(lhs_indices) == null and optionalBox(rhs_indices) == null) {
-            return mlx_quantized_matmul(res, x, w, scales, biases, transpose_w, group_size, bits, mode, s);
-        }
-        return failErr("mlx_gather_qmm: indexed gather_qmm requires x.shape[-2] == 1");
-    }
-    const lhs_rows: u32 = @intCast(xb.tensor.elemCount() / K);
-
-    const gi = gatherBroadcastIndices(optionalBox(lhs_indices), optionalBox(rhs_indices), xb.tensor.shape[0 .. xb.tensor.ndim - 2], wb.tensor.shape[0..1]) catch {
+    const wt = boxFromArr(w).?.tensor;
+    const gi = gatherBroadcastIndices(optionalBox(lhs_indices), optionalBox(rhs_indices), xb.tensor.shape[0 .. xb.tensor.ndim - 2], wt.shape[0..1]) catch {
         return failErr("mlx_gather_qmm: indices must be integer and broadcast together");
     };
     defer gi.release();
-    const out_dims = gatherOutDims(gi, N) orelse return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
+    const out_dims = gatherOutDims(gi, qd.n_dim) orelse return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
+    if (gi.count > 0 and qd.n_len > 0 and qd.x_rows == 0) return failErr("mlx_gather_qmm: indices select rows of an empty x");
 
-    const out: *ArrayBox = if (gi.count > 0 and N > 0) blk: {
-        if (lhs_rows == 0) return -1;
-        const params: QsGatherMmParams = .{
-            .M = gi.count,
-            .N = N,
-            .K = K,
-            .E = E,
-            .lhs_rows = lhs_rows,
-            .has_lhs_idx = 1,
-            .has_rhs_idx = 1,
-            .transpose_w = 1,
-            .group_size = gs,
-            .bits = b,
-            .lhs_is_u32 = @intFromBool(gi.lhs.tensor.dtype == .uint32),
-            .rhs_is_u32 = @intFromBool(gi.rhs.tensor.dtype == .uint32),
-        };
-        const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, l_t: ext.Tensor, r_t: ext.Tensor, p: QsGatherMmParams) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_gather_qmm_affine_bf16");
-                enc.setPipeline(pso);
-                try enc.setTensorReadOnly(xt, 0);
-                try enc.setTensorReadOnly(wt, 1);
-                try enc.setTensorReadOnly(st, 2);
-                try enc.setTensorReadOnly(bt, 3);
-                try enc.setTensorReadOnly(l_t, 4);
-                try enc.setTensorReadOnly(r_t, 5);
-                try enc.setTensor(outs[0].tensor, 6);
-                try enc.setValue(QsGatherMmParams, &p, 7);
-                try enc.dispatchThreadgroups(.{ p.M, ceilDiv(p.N, 8), 1 }, .{ 64, 1, 1 });
-            }
-        };
-        break :blk encodeOpAlloc1(&.{ xb, wb, sb, bb, gi.lhs, gi.rhs }, .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = .bfloat16 }, Runner.run, .{ xb.tensor, wb.tensor, sb.tensor, bb.tensor, gi.lhs.tensor, gi.rhs.tensor, params }) catch return -1;
-    } else allocOutputBox(out_dims[0 .. gi.ndim + 2], .bfloat16) catch return -1;
-    defer out.release();
-
-    if (xb_raw.tensor.dtype != .bfloat16) {
-        const casted = castBox(out, xb_raw.tensor.dtype) catch return -1;
-        assignResult(res, casted);
-        return 0;
+    if (!bf16KernelAdmits(qd.out_dtype) and gi.count > 0 and qd.n_len > 0) {
+        var b_sel = mlx_array_new();
+        defer _ = mlx_array_free(b_sel);
+        if (gatherDequantizeSelected(qd, gi, w, scales, biases, &b_sel, s) != 0) return -1;
+        const rows_sh = [_]c_int{ qd.x_rows_dim, 1, qd.k_dim };
+        var a_rows = mlx_array_new();
+        defer _ = mlx_array_free(a_rows);
+        if (mlx_reshape(&a_rows, arrFromBox(xb), &rows_sh, rows_sh.len, s) != 0) return -1;
+        return gatherMatmulRows(res, a_rows, b_sel, gi, s);
     }
+
+    const wb = ensureContiguousBox(boxFromArr(w).?) catch return -1;
+    defer wb.release();
+    const sb_c = ensureContiguousBox(boxFromArr(scales).?) catch return -1;
+    defer sb_c.release();
+    const sb = castBox(sb_c, .bfloat16) catch return -1;
+    defer sb.release();
+    const bb_c = ensureContiguousBox(boxFromArr(biases).?) catch return -1;
+    defer bb_c.release();
+    const bb = castBox(bb_c, .bfloat16) catch return -1;
+    defer bb.release();
+    const out = QuantKernel.gatherQmm(qd, gi, xb, wb, sb, bb, .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = qd.out_dtype }) catch return -1;
+    defer out.release();
     assignRetained(res, out);
     return 0;
 }

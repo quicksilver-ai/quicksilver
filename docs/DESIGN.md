@@ -153,7 +153,7 @@ Six gaps separate today's Phase 1 runtime from production serving across Apple, 
 <details>
 <summary>1. Extended M5 Ultra Baseline Table and Run Log IDs</summary>
 
-Additional 2026-12-14 baselines measured on `qualification-host-1` (80-core Apple M5 Ultra, 512 GB):
+Additional 2026-12-14 baselines measured on an 80-core Apple M5 Ultra (512 GB):
 
 | Comparable Workload | Control (`oMLX 0.8.5 · oQ4e-mtp`) | Current Patched Target (`PR 1785`) | Quicksilver Target | Source Run IDs |
 |---|---|---|---|---|
@@ -163,8 +163,6 @@ Additional 2026-12-14 baselines measured on `qualification-host-1` (80-core Appl
 | **1M (`1,032,192`) Prefill (Greedy)** | 5,734 tok/s | 12,764 tok/s | >= 12,764 tok/s | `000000874`, `000000882` |
 | **1M (`1,032,192`) Decode (Greedy)** | 83.8 tok/s | 223.9 tok/s | >= 223.9 tok/s | `000000874`, `000000882` |
 | **GPU Compute Util (`B=64`)** | Not measured | 99.04% (`xctrace`) | >= 99.0% | `qwen4_hint4l.env` |
-
-Queued Phase 1 remote M5 Ultra test job: `boxq` job `000000901-quicksilver-phase1-gputest`.
 
 </details>
 
@@ -200,7 +198,7 @@ Apple Metal shim safety rules (`src/c/qs_metal.h`, `src/c/qs_metal.m`):
 | `src/types.zig` | Scalar `DType` (packed formats travel as raw `uint32`/`uint8`/`int8` buffers), `Tensor` (`patch_id`, `patch_rel_offset`), and IEEE-754 round-to-nearest-even conversion between float32 and bfloat16. |
 | `src/device.zig`, `src/buffer.zig`, `src/arena.zig`, `src/encoder.zig` | `Device`, `Stream`, `Event`, `PipelineCache` (length-prefixed Wyhash), `Buffer` (`copyFromHost`/`copyToHost`), `WrapCache` (`wrapTensor`, `wrapReadOnlyInline`, draining `invalidateRange`), `Arena`, and `Encoder` (with `attachRecorder`). |
 | `src/custom_kernel.zig`, `src/ops.zig`, `src/replay.zig` | MLX-compatible MSL wrapper (`dispatchWithInit`), 18 typed `ops` wrappers over `KernelBundle`, and zero-allocation `ReplayGraph`. |
-| `src/tests.zig`, `src/gpu_tests.zig` | Headless CPU unit suite and live Apple Silicon Metal + NAX + `quicksilver.mlx` parity suite. |
+| `src/tests.zig`, `src/gpu_tests.zig`, `src/gpu_tests/*.zig` | Headless CPU unit suite and live Apple Silicon Metal + NAX + `quicksilver.mlx` parity suite. New GPU tests go in the matching `src/gpu_tests/<area>.zig` file. |
 
 </details>
 
@@ -244,4 +242,4 @@ Apple Metal shim safety rules (`src/c/qs_metal.h`, `src/c/qs_metal.m`):
 - `qwen4_hint8` plugin (`opt-wave23-stacked` & `feat/quicksilver-metal`): `plugins/qwen4_hint8/` in a local Quicksilver checkout
 - `turbonax` kernel library (`opt-gdn-inplace`): a local `turbonax` checkout on the `opt-gdn-inplace` branch
 - Precedent Obj-C Metal shim in CI: `plugins/turboexl3_glm53f/build.zig` and `plugins/turboexl3_glm53f/src/csrc/glm53f_gpu_warm.m`
-- M5 Ultra 512 GB baseline config and runs (`qualification-host-1`, 2026-12-14): `qwen4_hint4l.env` and `qualification-host-1:~/qwen4-work/final-bench/results/` (`000000870`, `000000874`, `000000875`, `000000877`, `000000878`, `000000882`, `000000883`)
+- M5 Ultra 512 GB baseline runs (2026-12-14): external benchmark receipts (not committed in this repository)
