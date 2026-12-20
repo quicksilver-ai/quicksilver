@@ -1780,3 +1780,217 @@ test "gpu: managed_payload residency is lazy on CPU use and registers > 8 GiB on
     _ = m.mlx_array_free(cpu_table);
     try std.testing.expectEqual(@as(u32, 1), owner.freed.load(.acquire));
 }
+
+test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    {
+        var clear_eb: [256]u8 = undefined;
+        _ = m.takeError(&clear_eb);
+    }
+    defer {
+        var eb: [256]u8 = undefined;
+        _ = m.takeError(&eb);
+    }
+    defer m.shutdown();
+    defer qs.types.setStrictCowForCustomWrites(null);
+
+    // Must exceed `MED_CONST_MAX_BYTES` (4096 B) so `mlx_array_new_data` allocates `.pooled_buf`.
+    const N: usize = 2048;
+    const sh = [_]c_int{@intCast(N)};
+    const out_sh = [_]c_int{1};
+
+    // Custom kernel that mutates input 0 (`dst`) in place with an explicitly declared mask (`0b0001`).
+    const in_names = [_][*:0]const u8{"dst"};
+    const out_names = [_][*:0]const u8{"dummy"};
+    const in_vec_names = m.mlx_vector_string_new_data(&in_names, in_names.len);
+    defer _ = m.mlx_vector_string_free(in_vec_names);
+    const out_vec_names = m.mlx_vector_string_new_data(&out_names, out_names.len);
+    defer _ = m.mlx_vector_string_free(out_vec_names);
+
+    const inplace_k = m.mlx_fast_metal_kernel_new(
+        "guard813_inc_dst",
+        in_vec_names,
+        out_vec_names,
+        \\uint i = thread_position_in_grid.x;
+        \\if (i < dst_shape[0]) {
+        \\    ((device float*)dst)[i] = dst[i] + 1.0f;
+        \\}
+        \\if (i == 0u) dummy[0] = 0.0f;
+    ,
+        "",
+        true,
+        false,
+    );
+    defer _ = m.mlx_fast_metal_kernel_free(inplace_k);
+    try m.setFastMetalKernelWriteMask(inplace_k.ctx, 0b0001);
+    try std.testing.expectEqual(@as(u32, 0b0001), try m.getFastMetalKernelWriteMask(inplace_k.ctx));
+
+    const cfg = m.mlx_fast_metal_kernel_config_new();
+    defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(N), 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_sh, 1, .float32));
+
+    // 1a. `.managed_payload` weight buffer MUST fail closed with `ImmutableBuffer` on declared write
+    //     even with strict COW off.
+    const weight_buf = try std.testing.allocator.alignedAlloc(f32, std.mem.Alignment.fromByteUnits(4096), N);
+    defer std.testing.allocator.free(weight_buf);
+    @memset(weight_buf, 42.0);
+    const managed_w = m.mlx_array_new_data_managed_payload(
+        weight_buf.ptr,
+        &sh,
+        1,
+        .float32,
+        null,
+        null,
+    );
+    defer _ = m.mlx_array_free(managed_w);
+    {
+        const in_v = m.mlx_vector_array_new_value(managed_w);
+        defer _ = m.mlx_vector_array_free(in_v);
+        var outs = m.mlx_vector_array_new();
+        defer if (outs.ctx != null) { _ = m.mlx_vector_array_free(outs); };
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, cfg, gs));
+        var ebuf: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("ImmutableBuffer", m.takeError(&ebuf) orelse "");
+        try std.testing.expectEqual(@as(f32, 42.0), weight_buf[0]);
+    }
+
+    // 1b. Undeclared kernel reading a `.managed_payload` input through a `(device float*)` cast
+    //     MUST still dispatch (guards apply strictly to declared write masks per #875).
+    {
+        const ro_cast_k = m.mlx_fast_metal_kernel_new(
+            "guard813_undeclared_ro_cast",
+            in_vec_names,
+            out_vec_names,
+            \\uint i = thread_position_in_grid.x;
+            \\if (i == 0u) {
+            \\    float v = ((device float*)dst)[0];
+            \\    dummy[0] = v;
+            \\}
+        ,
+            "",
+            true,
+            false,
+        );
+        defer _ = m.mlx_fast_metal_kernel_free(ro_cast_k);
+        const in_v = m.mlx_vector_array_new_value(managed_w);
+        defer _ = m.mlx_vector_array_free(in_v);
+        var outs = m.mlx_vector_array_new();
+        defer if (outs.ctx != null) { _ = m.mlx_vector_array_free(outs); };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs, ro_cast_k, in_v, cfg, gs));
+        var out0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&out0, outs, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out0));
+        try std.testing.expectApproxEqAbs(@as(f32, 42.0), m.mlx_array_data_float32(out0).?[0], 1e-5);
+    }
+
+    // 2. Small eager `.tiny_const` (`<= 4096 B`) is immutable under #875 and MUST fail closed with
+    //    `ImmutableBuffer` on a declared write mask.
+    {
+        const tiny_n: usize = 16;
+        const tiny_sh = [_]c_int{@intCast(tiny_n)};
+        const tiny_cfg = m.mlx_fast_metal_kernel_config_new();
+        defer _ = m.mlx_fast_metal_kernel_config_free(tiny_cfg);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(tiny_cfg, @intCast(tiny_n), 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(tiny_cfg, @intCast(tiny_n), 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(tiny_cfg, &out_sh, 1, .float32));
+
+        const tiny_vals: [tiny_n]f32 = @splat(5.0);
+        const tiny_arr = m.mlx_array_new_data(&tiny_vals, &tiny_sh, 1, .float32);
+        defer _ = m.mlx_array_free(tiny_arr);
+        try std.testing.expect(m.tinyConstSlotIdxForTest(tiny_arr) != null);
+
+        const in_v = m.mlx_vector_array_new_value(tiny_arr);
+        defer _ = m.mlx_vector_array_free(in_v);
+        var outs = m.mlx_vector_array_new();
+        defer if (outs.ctx != null) { _ = m.mlx_vector_array_free(outs); };
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, tiny_cfg, gs));
+        var ebuf: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("ImmutableBuffer", m.takeError(&ebuf) orelse "");
+        try std.testing.expectApproxEqAbs(@as(f32, 5.0), m.mlx_array_data_float32(tiny_arr).?[0], 1e-5);
+    }
+
+    // 3. `QUICKSILVER_STRICT_COW`: sole-owner `.pooled_buf` succeeds; aliased `.pooled_buf` and
+    //    aliased `.view_of` fail closed with `SharedBufferAlias`.
+    const dst_vals = try std.testing.allocator.alloc(f32, N);
+    defer std.testing.allocator.free(dst_vals);
+    @memset(dst_vals, 10.0);
+    const dst = m.mlx_array_new_data(dst_vals.ptr, &sh, 1, .float32);
+    defer _ = m.mlx_array_free(dst);
+
+    qs.types.setStrictCowForCustomWrites(true);
+    {
+        // Sole owner succeeds and increments in place.
+        const in_v = m.mlx_vector_array_new_value(dst);
+        defer _ = m.mlx_vector_array_free(in_v);
+        var outs = m.mlx_vector_array_new();
+        defer if (outs.ctx != null) { _ = m.mlx_vector_array_free(outs); };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, cfg, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(dst));
+        try std.testing.expectApproxEqAbs(@as(f32, 11.0), m.mlx_array_data_float32(dst).?[0], 1e-5);
+    }
+    {
+        // Adding a second CPU owner (`alias`) triggers `SharedBufferAlias`.
+        var alias = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_set(&alias, dst));
+        defer _ = m.mlx_array_free(alias);
+
+        const in_v = m.mlx_vector_array_new_value(dst);
+        defer _ = m.mlx_vector_array_free(in_v);
+        var outs = m.mlx_vector_array_new();
+        defer if (outs.ctx != null) { _ = m.mlx_vector_array_free(outs); };
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, cfg, gs));
+        var ebuf: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("SharedBufferAlias", m.takeError(&ebuf) orelse "");
+    }
+    {
+        // `.view_of` child while parent is still alive triggers `SharedBufferAlias`; once parent
+        // is freed, the sole-owning view passes validation cleanly.
+        const parent = m.mlx_array_new_data(dst_vals.ptr, &sh, 1, .float32);
+        var parent_freed = false;
+        defer if (!parent_freed) { _ = m.mlx_array_free(parent); };
+
+        var view = m.mlx_array_new();
+        const reshape_sh = [_]c_int{ 1, @intCast(N) };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&view, parent, &reshape_sh, 2, gs));
+        defer _ = m.mlx_array_free(view);
+
+        try std.testing.expectError(
+            qs.Error.SharedBufferAlias,
+            m.validateCustomWriteInputsForTest(&.{view}, 0b0001, false),
+        );
+        _ = m.mlx_array_free(parent);
+        parent_freed = true;
+        try m.validateCustomWriteInputsForTest(&.{view}, 0b0001, false);
+    }
+
+    // 4. `NativeGraph` replay MUST enforce `ImmutableBuffer` when a dynamic slot captured as a
+    //    declared custom-kernel write is bound to `.managed_payload` at replay time.
+    {
+        var ng = m.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        try ng.beginCapture(1024 * 1024, 64 * 1024);
+        const dyn_dst = try ng.bindDynamic(dst);
+        defer _ = m.mlx_array_free(dyn_dst);
+        const in_v = m.mlx_vector_array_new_value(dyn_dst);
+        defer _ = m.mlx_vector_array_free(in_v);
+        var outs = m.mlx_vector_array_new();
+        defer if (outs.ctx != null) { _ = m.mlx_vector_array_free(outs); };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, cfg, gs));
+        var dummy_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(dummy_out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&dummy_out, outs, 0));
+        try ng.finalizeCapture(&.{dummy_out});
+
+        var replay_outs = [_]m.mlx_array{m.mlx_array_new()};
+        defer _ = m.mlx_array_free(replay_outs[0]);
+        try std.testing.expectError(
+            qs.Error.ImmutableBuffer,
+            ng.replayIntoOpenStream(&.{managed_w}, &replay_outs),
+        );
+        try std.testing.expectEqual(@as(f32, 42.0), weight_buf[0]);
+    }
+}

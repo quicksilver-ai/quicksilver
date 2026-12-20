@@ -9034,3 +9034,41 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
     try std.testing.expect(pool.backpressureWaitCount() >= 1);
     pool.release(pb_big);
 }
+
+test "config + Hold: QUICKSILVER_STRICT_COW single-owner routing and Hold.cpuRefCount (#813)" {
+    defer qs.config.resetForTest();
+    defer qs.types.setStrictCowForCustomWrites(null);
+
+    try qs.config.setForTest(.{});
+    try std.testing.expectEqual(false, try qs.config.strictCowCustomWrites());
+    try std.testing.expectEqual(false, try qs.types.isStrictCowForCustomWrites());
+
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.strict_cow, true));
+    try std.testing.expectEqual(true, try qs.config.strictCowCustomWrites());
+    try std.testing.expectEqual(true, try qs.types.isStrictCowForCustomWrites());
+
+    // Runtime override supersedes snapshotted env default and resets cleanly with `null`.
+    qs.types.setStrictCowForCustomWrites(false);
+    try std.testing.expectEqual(false, qs.types.resolveStrictCowForCustomWrites(true));
+    try std.testing.expectEqual(false, try qs.types.isStrictCowForCustomWrites());
+    qs.types.setStrictCowForCustomWrites(null);
+    try std.testing.expectEqual(true, try qs.types.isStrictCowForCustomWrites());
+
+    // Tear-free `Hold.cpuRefCount()` subtracts open and GPU holds cleanly.
+    const NoopDrop = struct {
+        fn drop(_: *qs.Hold) void {}
+    };
+    var h = qs.Hold.initFallback(NoopDrop.drop);
+    try std.testing.expectEqual(@as(u32, 1), h.cpuRefCount());
+    h.retain();
+    try std.testing.expectEqual(@as(u32, 2), h.cpuRefCount());
+    h.acquireOpen();
+    try std.testing.expectEqual(@as(u32, 2), h.cpuRefCount());
+    h.promoteOpenToGpu();
+    try std.testing.expectEqual(@as(u32, 2), h.cpuRefCount());
+    _ = h.releaseGpu();
+    try std.testing.expectEqual(@as(u32, 2), h.cpuRefCount());
+    _ = h.release();
+    try std.testing.expectEqual(@as(u32, 1), h.cpuRefCount());
+    _ = h.release();
+}
