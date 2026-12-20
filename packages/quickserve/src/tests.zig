@@ -58,6 +58,7 @@ const FakeEngineState = struct {
     last_bias_count: usize = 0,
     last_eos_count: usize = 0,
     last_max_tokens: u32 = 0,
+    last_render_json: ?[]u8 = null,
     cancel_count: std.atomic.Value(u32) = .init(0),
     running_cancel_observed: std.atomic.Value(u32) = .init(0),
     finished_count: std.atomic.Value(u32) = .init(0),
@@ -299,6 +300,10 @@ fn fakeClose(e: *anyopaque) callconv(.c) void {
     if (st.worker) |w| {
         w.join();
         st.worker = null;
+    }
+    if (st.last_render_json) |buf| {
+        st.gpa.free(buf);
+        st.last_render_json = null;
     }
     st.jobs.deinit(st.gpa);
 }
@@ -1481,5 +1486,307 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
         defer r_big.deinit(gpa);
         try testing.expectEqual(@as(u16, 400), r_big.status);
         try testing.expect(std.mem.indexOf(u8, r_big.body, "context_length_exceeded") != null);
+    }
+}
+
+fn fakeRender(e: *anyopaque, chat_json: qe.Str, out: [*]u32, cap: usize) callconv(.c) usize {
+    const st: *FakeEngineState = @ptrCast(@alignCast(e));
+    const slice = qe.items(u8, chat_json);
+
+    // Record the exact JSON delivered to `Engine.render` under mutex.
+    st.mu.lockUncancelable(st.io);
+    if (st.last_render_json) |prev| st.gpa.free(prev);
+    st.last_render_json = st.gpa.dupe(u8, slice) catch null;
+    st.mu.unlock(st.io);
+
+    // Strictly validate the `Engine.render` ABI contract:
+    // {"messages":[{"role":"...","content":"..."|null,...},...],"add_generation_prompt":true,"tools"?:...,"chat_template_kwargs"?:...}
+    // Reject raw request fields or un-normalized text-part arrays.
+    var arena_state = std.heap.ArenaAllocator.init(st.gpa);
+    defer arena_state.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, arena_state.allocator(), slice, .{}) catch return 0;
+    const root = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return 0,
+    };
+    const agp = root.get("add_generation_prompt") orelse return 0;
+    if (agp != .bool or !agp.bool) return 0;
+    const forbidden_keys = [_][]const u8{
+        "model",
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "max_tokens",
+        "max_completion_tokens",
+        "stream",
+        "logit_bias",
+        "seed",
+        "stop",
+        "logprobs",
+    };
+    for (forbidden_keys) |k| {
+        if (root.contains(k)) return 0;
+    }
+    const msgs = root.get("messages") orelse return 0;
+    const arr = switch (msgs) {
+        .array => |a| a,
+        else => return 0,
+    };
+    if (arr.items.len == 0) return 0;
+    for (arr.items) |m| {
+        const mobj = switch (m) {
+            .object => |o| o,
+            else => return 0,
+        };
+        const role = mobj.get("role") orelse return 0;
+        if (role != .string or role.string.len == 0) return 0;
+        const content = mobj.get("content") orelse return 0;
+        if (content != .string and content != .null) return 0;
+    }
+
+    if (std.mem.indexOf(u8, slice, "__FAIL_RENDER__") != null) return 0;
+    if (std.mem.indexOf(u8, slice, "__OVERFLOW_RENDER__") != null) return 70_000;
+    const toks = [_]u32{ 10, 20, 30 };
+    if (cap < toks.len) return toks.len;
+    @memcpy(out[0..toks.len], &toks);
+    return toks.len;
+}
+
+const fake_engine_table_with_render: qe.Engine = blk: {
+    var t = fake_engine_table;
+    t.render = fakeRender;
+    break :blk t;
+};
+
+test "http: /v1/chat/completions delegates to Caps.owns_template (normalized render JSON, sampling, SSE, non-streaming stop/overflow/fail, 501 fail-closed)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // 1. Caps.owns_template == false fails closed with 501 template_engine_unavailable.
+    {
+        var fake_no_tmpl: FakeEngineState = .{
+            .gpa = gpa,
+            .io = io,
+            .mode = .normal,
+            .caps = .{ .owns_tokenizer = true, .owns_template = false },
+        };
+        g_fake_state = &fake_no_tmpl;
+        defer g_fake_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "no-tmpl-model",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = try qs.Tokenizer.init(&host);
+        defer tok.deinit();
+
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"no-tmpl-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 501), r.status);
+        try testing.expect(std.mem.indexOf(u8, r.body, "template_engine_unavailable") != null);
+    }
+
+    // 2. Caps.owns_template == true with render hook serves full OpenAI /v1/chat/completions.
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .normal,
+        .context_window = 128,
+        .vocab_size = 512,
+        .caps = .{
+            .penalties = true,
+            .logit_bias = true,
+            .logprobs = true,
+            .owns_tokenizer = true,
+            .owns_template = true,
+        },
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table_with_render, .{
+        .model_dir = "m",
+        .served_model_name = "chat-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // 2a. Non-streaming chat completion: asserts normalized render JSON (joined text-part array,
+    // defaulted empty content, add_generation_prompt, tools, chat_template_kwargs, no raw request fields),
+    // max_completion_tokens precedence over max_tokens, and ALL forwarded sampling parameters.
+    {
+        const req_json =
+            \\{"model":"chat-model","messages":[{"role":"user","content":[{"type":"text","text":"Hi"},{"type":"text","text":" there"}]},{"role":"assistant"}],"tools":[{"type":"function","function":{"name":"ping"}}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":50,"max_completion_tokens":10,"temperature":0.4,"top_p":0.85,"top_k":32,"min_p":0.05,"presence_penalty":0.3,"frequency_penalty":-0.2,"repetition_penalty":1.15,"logit_bias":{"65":1.5},"seed":18446744073709551615,"logprobs":true,"top_logprobs":1}
+        ;
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_json, null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"object\":\"chat.completion\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"role\":\"assistant\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"content\":\"Hello, world!\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"prompt_tokens\":3") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"completion_tokens\":4") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[{\"token\":\"Hello\"") != null);
+
+        // Verify normalized JSON passed to `Engine.render`
+        fake.mu.lockUncancelable(io);
+        defer fake.mu.unlock(io);
+        const render_json = fake.last_render_json orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"add_generation_prompt\":true") != null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"content\":\"Hi there\"") != null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"content\":\"\"") != null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"tools\":[{\"type\":\"function\"") != null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"chat_template_kwargs\":{\"enable_thinking\":false}") != null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"temperature\"") == null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"max_tokens\"") == null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"logit_bias\"") == null);
+
+        // Verify max_completion_tokens precedence & ALL sampling parameters forwarded to `qe.Request`
+        try testing.expectEqual(@as(u32, 10), fake.last_max_tokens);
+        try testing.expectApproxEqAbs(@as(f32, 0.4), fake.last_temp, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 0.85), fake.last_top_p, 1e-5);
+        try testing.expectEqual(@as(u32, 32), fake.last_top_k);
+        try testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
+        try testing.expect(fake.last_seeded);
+        try testing.expectEqual(std.math.maxInt(u64), fake.last_seed);
+        try testing.expectApproxEqAbs(@as(f32, 0.3), fake.last_pres_penalty, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, -0.2), fake.last_freq_penalty, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 1.15), fake.last_repeat_penalty, 1e-5);
+        try testing.expectEqual(@as(usize, 1), fake.last_bias_count);
+        try testing.expectEqual(@as(usize, 1), fake.last_eos_count);
+    }
+
+    // 2b. SSE streaming chat completion with initial role delta, logprobs, stream_options.include_usage, [DONE]
+    {
+        const req_json =
+            \\{"model":"chat-model","messages":[{"role":"user","content":"go"}],"stream":true,"stream_options":{"include_usage":true},"logprobs":true,"top_logprobs":1}
+        ;
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_json, null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expect(containsIgnoreCase(r.headers, "text/event-stream"));
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"object\":\"chat.completion.chunk\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"delta\":{\"role\":\"assistant\",\"content\":\"\"}") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"content\":\"Hello\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
+    }
+
+    // 2c. Stop sequence halts BOTH SSE AND non-streaming chat cleanly, omits tail, and cancels engine
+    fake.mode = .stop_seq;
+    {
+        const cancel_before_sse = fake.running_cancel_observed.load(.acquire);
+        const req_sse =
+            \\{"model":"chat-model","messages":[{"role":"user","content":"go"}],"stream":true,"stop":["END"]}
+        ;
+        var r_sse = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_sse, null);
+        defer r_sse.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r_sse.status);
+        try testing.expect(std.mem.indexOf(u8, r_sse.body, "Hello") != null);
+        try testing.expect(std.mem.indexOf(u8, r_sse.body, "END") == null);
+        try testing.expect(std.mem.indexOf(u8, r_sse.body, "TAIL") == null);
+        try testing.expect(std.mem.indexOf(u8, r_sse.body, "\"finish_reason\":\"stop\"") != null);
+        try testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before_sse);
+
+        const cancel_before_ns = fake.running_cancel_observed.load(.acquire);
+        const req_ns =
+            \\{"model":"chat-model","messages":[{"role":"user","content":"go"}],"stream":false,"stop":["END"]}
+        ;
+        var r_ns = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_ns, null);
+        defer r_ns.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r_ns.status);
+        try testing.expect(std.mem.indexOf(u8, r_ns.body, "\"content\":\"Hello, \"") != null);
+        try testing.expect(std.mem.indexOf(u8, r_ns.body, "END") == null);
+        try testing.expect(std.mem.indexOf(u8, r_ns.body, "TAIL") == null);
+        try testing.expect(std.mem.indexOf(u8, r_ns.body, "\"finish_reason\":\"stop\"") != null);
+        try testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before_ns);
+    }
+
+    // 2d. Ring overflow fails closed: non-streaming -> 500 stream_overflow, SSE -> finish_reason:"error"
+    fake.mode = .overflow_burst;
+    {
+        var r_ovf_ns = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}", null);
+        defer r_ovf_ns.deinit(gpa);
+        try testing.expectEqual(@as(u16, 500), r_ovf_ns.status);
+        try testing.expect(std.mem.indexOf(u8, r_ovf_ns.body, "stream_overflow") != null);
+
+        var r_ovf_sse = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"stream\":true}", null);
+        defer r_ovf_sse.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r_ovf_sse.status);
+        try testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "\"finish_reason\":\"error\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "\"finish_reason\":\"stop\"") == null);
+        try testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "data: [DONE]\n\n") != null);
+    }
+
+    // 2e. Midstream engine failure fails closed: non-streaming -> 500 engine_failed
+    fake.mode = .fail_midstream;
+    {
+        var r_fail = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}", null);
+        defer r_fail.deinit(gpa);
+        try testing.expectEqual(@as(u16, 500), r_fail.status);
+        try testing.expect(std.mem.indexOf(u8, r_fail.body, "engine_failed") != null);
+    }
+
+    // 2f. Validation & fail-closed error paths
+    fake.mode = .normal;
+    {
+        // Multimodal content part rejected with 400 unsupported_content_part
+        var r1 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.com/a.png\"}}]}]}", null);
+        defer r1.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r1.status);
+        try testing.expect(std.mem.indexOf(u8, r1.body, "unsupported_content_part") != null);
+
+        // top_logprobs without logprobs:true -> 400
+        var r2 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_logprobs\":2}", null);
+        defer r2.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r2.status);
+
+        // Shared parameter bounds match /v1/completions (top_k > vocab_size, repetition_penalty > 100)
+        var r_tk = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_k\":513}", null);
+        defer r_tk.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_tk.status);
+
+        var r_rp = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"repetition_penalty\":100.5}", null);
+        defer r_rp.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_rp.status);
+
+        // Engine render returning 0 tokens -> 400
+        var r3 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"__FAIL_RENDER__\"}]}", null);
+        defer r3.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r3.status);
+
+        // Engine render overflowing max token cap -> 400 context_length_exceeded
+        var r4 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"__OVERFLOW_RENDER__\"}]}", null);
+        defer r4.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r4.status);
+        try testing.expect(std.mem.indexOf(u8, r4.body, "context_length_exceeded") != null);
+
+        // Structured response_format -> 400 unsupported_capability
+        var r5 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":{\"type\":\"json_object\"}}", null);
+        defer r5.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r5.status);
+        try testing.expect(std.mem.indexOf(u8, r5.body, "unsupported_capability") != null);
     }
 }

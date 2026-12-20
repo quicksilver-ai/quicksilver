@@ -8,6 +8,7 @@ pub const engine_host = @import("engine_host.zig");
 pub const stream_bridge = @import("stream_bridge.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const openai = @import("openai.zig");
+pub const chat_completions = @import("chat_completions.zig");
 pub const http_server = @import("http_server.zig");
 pub const cli = @import("cli.zig");
 

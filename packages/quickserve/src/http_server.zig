@@ -14,6 +14,7 @@ const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
 const tokenizer = @import("tokenizer.zig");
 const openai = @import("openai.zig");
+const chat_completions = @import("chat_completions.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -375,31 +376,12 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            const body = readBodyBounded(req, arena, content_length, self.config.max_body_bytes) catch |err| {
-                switch (err) {
-                    error.PayloadTooLarge => openai.respondError(req, arena, .{
-                        .status = .payload_too_large,
-                        .message = "request body exceeds max_body_bytes limit",
-                        .err_type = "invalid_request_error",
-                    }),
-                    error.ExpectationFailed => openai.respondError(req, arena, .{
-                        .status = .expectation_failed,
-                        .message = "unsupported Expect header",
-                        .err_type = "invalid_request_error",
-                    }),
-                    else => openai.respondError(req, arena, .{
-                        .status = .bad_request,
-                        .message = "failed to read request body",
-                        .err_type = "invalid_request_error",
-                    }),
-                }
-                return;
-            };
+            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
             openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.tracker());
             return;
         }
 
-        // POST /v1/chat/completions (enabled in QS-4; fail closed in QS-1)
+        // POST /v1/chat/completions (delegates to engine when Caps.owns_template; fails closed with 501 otherwise)
         if (std.mem.eql(u8, path, "/v1/chat/completions")) {
             if (method != .POST) {
                 openai.respondError(req, arena, .{
@@ -409,12 +391,17 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            openai.respondError(req, arena, .{
-                .status = .not_implemented,
-                .message = "/v1/chat/completions is not yet enabled in this build",
-                .err_type = "invalid_request_error",
-                .code = "not_implemented",
-            });
+            if (!self.host.ownsTemplate()) {
+                openai.respondError(req, arena, .{
+                    .status = .not_implemented,
+                    .message = "engine does not own a chat template renderer (Caps.owns_template=false); use /v1/completions",
+                    .err_type = "invalid_request_error",
+                    .code = "template_engine_unavailable",
+                });
+                return;
+            }
+            const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
+            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.tracker());
             return;
         }
 
@@ -454,6 +441,39 @@ const BodyReadError = error{
     ReadFailed,
     OutOfMemory,
 };
+
+fn readBodyOrRespond(
+    req: *std.http.Server.Request,
+    arena: Allocator,
+    content_length: ?u64,
+    max_body_bytes: usize,
+) ?[]u8 {
+    return readBodyBounded(req, arena, content_length, max_body_bytes) catch |err| {
+        switch (err) {
+            error.PayloadTooLarge => openai.respondError(req, arena, .{
+                .status = .payload_too_large,
+                .message = "request body exceeds max_body_bytes limit",
+                .err_type = "invalid_request_error",
+            }),
+            error.ExpectationFailed => openai.respondError(req, arena, .{
+                .status = .expectation_failed,
+                .message = "unsupported Expect header",
+                .err_type = "invalid_request_error",
+            }),
+            error.OutOfMemory => openai.respondError(req, arena, .{
+                .status = .internal_server_error,
+                .message = "out of memory reading request body",
+                .err_type = "server_error",
+            }),
+            error.ReadFailed => openai.respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "failed to read request body",
+                .err_type = "invalid_request_error",
+            }),
+        }
+        return null;
+    };
+}
 
 fn readBodyBounded(
     req: *std.http.Server.Request,
