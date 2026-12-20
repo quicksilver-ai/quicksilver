@@ -3391,8 +3391,8 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
         }
     }
     // Shrink-only exact pin on temporary `"routed in a follow-up"` entries across FS-1/FS-2/FS-D/FS-N:
-    // 6 OUT-W writer entries (#369).
-    try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
+    // 6 OUT-W writer entries (#369) + 8 production raw path-op FS-N entries (#909).
+    try std.testing.expectEqual(@as(usize, 14), temp_follow_up_count);
 
     // store.zig and license.zig must carry zero raw FS-1 / FS-2 / FS-N allow entries.
     for ([_]zc.Row{ fs1_live, fs2_live, fsn_live }) |row| {
@@ -3754,6 +3754,8 @@ test "FS-N std_path_gate: deny-by-default std paths, N1-N3, B1/B2, O2, and rev 2
         "const std = @import(\"std\");\npub fn f() void { _ = @FieldType(std.Io, \"vtable\"); }\n",
         "const std = @import(\"std\");\npub fn f() void { _ = @TypeOf(std.posix); }\n",
         "const std = @import(\"std\");\npub fn f() void { _ = std.newRoot.x(); }\n",
+        "const std = @import(\"std\");\npub fn f(b: *std.crypto.Certificate.Bundle) void { _ = b; }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.crypto.Certificate.Bundle.addCertsFromFilePathAbsolute; }\n",
         "const std = @import(\"std\");\npub fn f() void { _ = std.testing.tmpDir(.{}); }\n",
         "const std = @import(\"std\");\npub fn f(t: *std.testing.TmpDir) void { _ = t; }\n",
         // @hasDecl on denied std member
@@ -3768,8 +3770,12 @@ test "FS-N std_path_gate: deny-by-default std paths, N1-N3, B1/B2, O2, and rev 2
         "const std = @import(\"std\");\nconst lock = std.c.pthread_mutex_lock;\npub fn f() void { _ = lock; }\n",
         "const std = @import(\"std\");\nconst IoPtr = *std.Io;\npub fn f() void { _ = IoPtr; }\n",
         "const std = @import(\"std\");\nconst IoErr = anyerror!std.Io;\npub fn f() void { _ = IoErr; }\n",
+        // Denied path as struct-init field value and array-init element value
+        "const std = @import(\"std\");\npub fn f() void { _ = .{ .f = std.c.mkdir }; }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = .{ std.c.mkdir }; }\n",
         // Denied type in annotation and struct-init without an allow_type row
         "const std = @import(\"std\");\npub fn f(d: std.Io.Dir) void { _ = d; }\n",
+        "const std = @import(\"std\");\npub fn f() void { const x: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 80 } }; _ = x; }\n",
         "const std = @import(\"std\");\npub fn f() void { _ = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 80 } }; }\n",
     };
 
@@ -3841,6 +3847,27 @@ test "FS-N std_path_gate: deny-by-default std paths, N1-N3, B1/B2, O2, and rev 2
                 .remover = "none: test",
             },
             .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "retRowed" },
+                .name = "std.c.mkdir",
+                .count = 1,
+                .reason = "test callee row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "structFieldVal" },
+                .name = "std.c.mkdir",
+                .count = 1,
+                .reason = "test callee row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "arrayElemVal" },
+                .name = "std.c.mkdir",
+                .count = 1,
+                .reason = "test callee row",
+                .remover = "none: test",
+            },
+            .{
                 .site = .{ .path = "src/b2_test.zig", .decl = "dirParamNoType" },
                 .name = "std.Io.Dir",
                 .count = 1,
@@ -3864,6 +3891,9 @@ test "FS-N std_path_gate: deny-by-default std paths, N1-N3, B1/B2, O2, and rev 2
             "const std = @import(\"std\");\npub const mk = std.c.mkdir;\n",
             "const std = @import(\"std\");\npub fn passArg(g: anytype) void { g(std.c.mkdir); }\n",
             "const std = @import(\"std\");\npub fn atCall() void { _ = @call(.auto, std.c.mkdir, .{ \"a\", 0o700 }); }\n",
+            "const std = @import(\"std\");\npub fn retRowed() @TypeOf(std.c.mkdir) { return std.c.mkdir; }\n",
+            "const std = @import(\"std\");\npub fn structFieldVal() void { _ = .{ .f = std.c.mkdir }; }\n",
+            "const std = @import(\"std\");\npub fn arrayElemVal() void { _ = .{ std.c.mkdir }; }\n",
             "const std = @import(\"std\");\npub fn dirParamNoType(d: std.Io.Dir) void { _ = d; }\n",
             "const std = @import(\"std\");\npub const ipBind = std.Io.net.IpAddress;\n",
         };
@@ -3872,6 +3902,30 @@ test "FS-N std_path_gate: deny-by-default std paths, N1-N3, B1/B2, O2, and rev 2
             var r = try runFsRowFixture(a, fsn_b2, "src/b2_test.zig", src);
             defer r.deinit(a);
             try std.testing.expect(hasFindingId(&r, "FS-N"));
+        }
+
+        // Nameless FS-N allow rows must never absorb N1, N2, or N3 findings (and fail ZC-STALE).
+        {
+            const nameless = [_]zc.Allow{.{
+                .site = .{ .path = "src/nameless.zig", .decl = "bad" },
+                .name = null,
+                .count = 1,
+                .reason = "synthetic nameless row",
+                .remover = "none: test",
+            }};
+            var fsn_nl = fsn_live;
+            fsn_nl.allow = &nameless;
+            for ([_][]const u8{
+                "const std = @import(\"std\");\npub fn bad() void { const s = std; _ = s; }\n",
+                "const std = @import(\"std\");\npub fn bad() void { const f = std.c.close; _ = f; }\n",
+                "const std = @import(\"std\");\npub fn bad() void { _ = std.c.chmod(\"a\", 0o700); }\n",
+            }) |src| {
+                try expectCleanParse(a, src);
+                var r = try runFsRowFixture(a, fsn_nl, "src/nameless.zig", src);
+                defer r.deinit(a);
+                try std.testing.expect(hasFindingId(&r, "FS-N"));
+                try std.testing.expect(hasFindingId(&r, "ZC-STALE"));
+            }
         }
 
         // Green with matching callee row + matching allow_type=true rows (both annotation and struct-init).

@@ -507,6 +507,17 @@ const Walker = struct {
         return false;
     }
 
+    fn emitUnallowableHit(
+        self: *Walker,
+        row_i: usize,
+        tok: Ast.TokenIndex,
+        cur_decl: []const u8,
+        msg: []const u8,
+    ) !void {
+        const lc = tokenLineCol(self.tree, tok);
+        try self.report.addFinding(self.allocator, self.rel_path, lc.line, lc.col, self.rows[row_i].id, msg, cur_decl);
+    }
+
     fn consumeStdPathAllow(
         self: *Walker,
         row_i: usize,
@@ -1237,16 +1248,15 @@ const Walker = struct {
             );
             for (std_aliases.escaped_imports) |esc| {
                 const cur_decl = self.tokDecl(esc.tok);
-                try self.emitRowHitAtDecl(ri, esc.tok, cur_decl, null, esc.reason);
+                try self.emitUnallowableHit(ri, esc.tok, cur_decl, esc.reason);
             }
             for (std_aliases.direct_import_nodes) |din| {
                 const tok = self.tree.nodeMainToken(din);
                 const cur_decl = self.tokDecl(tok);
-                try self.emitRowHitAtDecl(
+                try self.emitUnallowableHit(
                     ri,
                     tok,
                     cur_decl,
-                    null,
                     "inline @import(\"std\") access is forbidden; bind container-level `const std = @import(\"std\");`",
                 );
             }
@@ -1258,7 +1268,7 @@ const Walker = struct {
                     .{sh.name},
                 );
                 defer self.allocator.free(msg);
-                try self.emitRowHitAtDecl(ri, sh.tok, cur_decl, null, msg);
+                try self.emitUnallowableHit(ri, sh.tok, cur_decl, msg);
             }
             const Ctx = struct {
                 walker: *Walker,
@@ -1293,15 +1303,14 @@ const Walker = struct {
                                             .{nm},
                                         );
                                         defer ctx.walker.allocator.free(msg);
-                                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, name_tok, cur_decl, null, msg);
+                                        try ctx.walker.emitUnallowableHit(ctx.row_i, name_tok, cur_decl, msg);
                                     } else {
                                         const parent_opt = ctx.pm.parents[@backingInt(node)].unwrap();
                                         if (parent_opt == null or !isContainerNodeTag(tree.nodeTag(parent_opt.?))) {
-                                            try ctx.walker.emitRowHitAtDecl(
+                                            try ctx.walker.emitUnallowableHit(
                                                 ctx.row_i,
                                                 name_tok,
                                                 cur_decl,
-                                                null,
                                                 "`const std = @import(\"std\");` must be a container-level declaration",
                                             );
                                         }
@@ -1314,11 +1323,10 @@ const Walker = struct {
                             if (!std.mem.eql(u8, nm, "std")) return true;
                             if (!isStdChainContinuation(tree, ctx.pm, node)) {
                                 const cur_decl = ctx.walker.tokDecl(main_tok);
-                                try ctx.walker.emitRowHitAtDecl(
+                                try ctx.walker.emitUnallowableHit(
                                     ctx.row_i,
                                     main_tok,
                                     cur_decl,
-                                    null,
                                     "'std' may not be used as a value outside fsopen",
                                 );
                             }
@@ -1332,11 +1340,10 @@ const Walker = struct {
                             const chain = (try extractStdPathChain(ctx.walker.scratch, tree, node)) orelse return true;
                             const cur_decl = ctx.walker.tokDecl(chain.tok);
                             if (chain.non_literal_field) {
-                                try ctx.walker.emitRowHitAtDecl(
+                                try ctx.walker.emitUnallowableHit(
                                     ctx.row_i,
                                     chain.tok,
                                     cur_decl,
-                                    null,
                                     "non-literal @field on std path is forbidden (fail-closed)",
                                 );
                                 return true;
@@ -1377,7 +1384,7 @@ const Walker = struct {
                                             .{full_with_std},
                                         );
                                         defer ctx.walker.allocator.free(msg);
-                                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, chain.tok, cur_decl, null, msg);
+                                        try ctx.walker.emitUnallowableHit(ctx.row_i, chain.tok, cur_decl, msg);
                                         return true;
                                     },
                                     .type => {
@@ -1388,7 +1395,7 @@ const Walker = struct {
                                             .{full_with_std},
                                         );
                                         defer ctx.walker.allocator.free(msg);
-                                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, chain.tok, cur_decl, null, msg);
+                                        try ctx.walker.emitUnallowableHit(ctx.row_i, chain.tok, cur_decl, msg);
                                         return true;
                                     },
                                     .owned => {
@@ -1405,7 +1412,7 @@ const Walker = struct {
                                                 .{full_with_std},
                                             );
                                             defer ctx.walker.allocator.free(msg);
-                                            try ctx.walker.emitRowHitAtDecl(ctx.row_i, chain.tok, cur_decl, null, msg);
+                                            try ctx.walker.emitUnallowableHit(ctx.row_i, chain.tok, cur_decl, msg);
                                             return true;
                                         }
                                         const owner_id = entry.owner_row_id orelse {
@@ -1415,7 +1422,7 @@ const Walker = struct {
                                                 .{full_with_std},
                                             );
                                             defer ctx.walker.allocator.free(msg);
-                                            try ctx.walker.emitRowHitAtDecl(ctx.row_i, chain.tok, cur_decl, null, msg);
+                                            try ctx.walker.emitUnallowableHit(ctx.row_i, chain.tok, cur_decl, msg);
                                             return true;
                                         };
                                         const target_ri = ctx.walker.findRowIndexById(owner_id) orelse {
@@ -1425,7 +1432,7 @@ const Walker = struct {
                                                 .{ full_with_std, owner_id },
                                             );
                                             defer ctx.walker.allocator.free(msg);
-                                            try ctx.walker.emitRowHitAtDecl(ctx.row_i, chain.tok, cur_decl, null, msg);
+                                            try ctx.walker.emitUnallowableHit(ctx.row_i, chain.tok, cur_decl, msg);
                                             return true;
                                         };
                                         const target_row = ctx.walker.rows[target_ri];

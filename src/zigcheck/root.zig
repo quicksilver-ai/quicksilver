@@ -151,11 +151,16 @@ pub const StdPathEntry = struct {
     kind: StdPathKind,
     /// For `.owned` only: target zigcheck row ID (e.g. `"ENV-1a"`, `"ENV-1b"`, `"PLG-DLOPEN"`).
     owner_row_id: ?[]const u8 = null,
-    /// For `.owned` only: optional allow-row name override (defaults to last segment of `path`).
+    /// For `.owned` only: optional allow-row / owner-name override when the owning row keys on
+    /// an ancestor segment rather than the last segment of `path` (e.g. `"DynLib"` for
+    /// `DynLib.open`, `"Environ"` for `process.Environ.Map` / `Map.init` / `createMap`).
+    /// Defaults to the last dot-separated segment of `path`.
     allow_name: ?[]const u8 = null,
     /// For `.owned` only: when true, only type positions are permitted.
     type_only: bool = false,
-    /// For `.owned` only: when true, value positions are permitted (for global vars like `std.c.environ`).
+    /// For `.owned` only: when true, value positions are permitted. Needed solely for global
+    /// environment variables (`std.c.environ`, `std.os.environ`, `std.testing.environ`) that are
+    /// read as values rather than called or referenced as types.
     allow_value: bool = false,
 };
 
