@@ -1076,6 +1076,21 @@ QS_FUNC QS_FORCEINLINE float qs_fmt_f16_bits_to_f32(qs_u16 bits) {
 #endif
 }
 
+// Single-owner OCP FP8 E4M3FN (1 sign, 4 exp bias=7, 3 mant, no Inf, 0x7F/0xFF=NaN) -> f32.
+QS_FUNC QS_FORCEINLINE float qs_fmt_fp8_e4m3_to_f32(qs_u8 bits) {
+    const qs_u32 sign = ((qs_u32)(bits & 0x80u)) << 24u;
+    const qs_u32 exp = (qs_u32)((bits >> 3u) & 0x0Fu);
+    const qs_u32 mant = (qs_u32)(bits & 0x07u);
+    if (exp == 0x0Fu && mant == 0x07u) {
+        return qs_bits_to_f32(0x7fc00000u);
+    }
+    if (exp == 0u) {
+        const qs_u32 mag_bits = qs_f32_to_bits((float)mant * 0.001953125f);
+        return qs_bits_to_f32(sign | mag_bits);
+    }
+    return qs_bits_to_f32(sign | ((exp + 120u) << 23u) | (mant << 20u));
+}
+
 // Single-owner GGUF Q4_0 (18-byte block: f16 d + 16B split-half nibbles) decode primitives.
 struct QsGgufQ40Pair {
     float lo;
