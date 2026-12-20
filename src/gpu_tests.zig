@@ -4,6 +4,110 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 
+const RequireNaxMode = enum { optional, required };
+
+fn parseRequireNaxValue(raw: ?[]const u8) !RequireNaxMode {
+    const val = raw orelse return .optional;
+    if (val.len == 0) return .optional;
+    const enabled = qs.qsenv.parseBool01(val) catch |err| {
+        std.debug.print("[quicksilver] invalid QS_REQUIRE_NAX='{s}' (expected '0' or '1')\n", .{val});
+        return err;
+    };
+    return if (enabled) .required else .optional;
+}
+
+fn requireNaxFromEnv() !RequireNaxMode {
+    const raw = if (std.c.getenv("QS_REQUIRE_NAX")) |p| std.mem.span(p) else null;
+    return parseRequireNaxValue(raw);
+}
+
+fn checkOptionalNaxSectionWithMode(supports_nax: bool, mode: RequireNaxMode, test_label: []const u8) !bool {
+    if (supports_nax) return true;
+    switch (mode) {
+        .required => {
+            std.debug.print("[quicksilver] FAIL {s}: QS_REQUIRE_NAX=1 requires Metal 4.0 NAX support, but device reports supportsNax()=false\n", .{test_label});
+            return error.NaxRequired;
+        },
+        .optional => {
+            std.debug.print("[quicksilver] Skipping NAX section of {s} (Metal 4.0 NAX unavailable)\n", .{test_label});
+            return false;
+        },
+    }
+}
+
+fn checkOptionalNaxSection(info: qs.backend.DeviceInfo, test_label: []const u8) !bool {
+    const mode = try requireNaxFromEnv();
+    return checkOptionalNaxSectionWithMode(info.supportsNax(), mode, test_label);
+}
+
+fn requireNax(info: qs.backend.DeviceInfo, test_label: []const u8) !void {
+    if (!try checkOptionalNaxSection(info, test_label)) {
+        return error.SkipZigTest;
+    }
+}
+
+fn handleMissingDeviceWithMode(err: anyerror, mode: RequireNaxMode) anyerror {
+    return switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => switch (mode) {
+            .required => err,
+            .optional => error.SkipZigTest,
+        },
+        else => err,
+    };
+}
+
+fn handleMissingDevice(err: anyerror) anyerror {
+    const mode = requireNaxFromEnv() catch |env_err| return env_err;
+    return handleMissingDeviceWithMode(err, mode);
+}
+
+test "gpu: QS_REQUIRE_NAX policy fails closed on missing NAX or device and refuses invalid values" {
+    try std.testing.expectEqual(RequireNaxMode.optional, try parseRequireNaxValue(null));
+    try std.testing.expectEqual(RequireNaxMode.optional, try parseRequireNaxValue(""));
+    try std.testing.expectEqual(RequireNaxMode.optional, try parseRequireNaxValue("0"));
+    try std.testing.expectEqual(RequireNaxMode.required, try parseRequireNaxValue("1"));
+    try std.testing.expectError(error.InvalidEnvValue, parseRequireNaxValue("true"));
+    try std.testing.expectError(error.InvalidEnvValue, parseRequireNaxValue("yes"));
+    try std.testing.expectError(error.InvalidEnvValue, parseRequireNaxValue("2"));
+
+    const non_nax: qs.backend.DeviceInfo = .{ .matrix_accel = .none };
+    const nax_dev: qs.backend.DeviceInfo = .{ .matrix_accel = .apple_nax };
+
+    try std.testing.expectEqual(true, try checkOptionalNaxSectionWithMode(nax_dev.supportsNax(), .optional, "policy-sec"));
+    try std.testing.expectEqual(true, try checkOptionalNaxSectionWithMode(nax_dev.supportsNax(), .required, "policy-sec"));
+    try std.testing.expectEqual(false, try checkOptionalNaxSectionWithMode(non_nax.supportsNax(), .optional, "policy-sec"));
+    try std.testing.expectError(error.NaxRequired, checkOptionalNaxSectionWithMode(non_nax.supportsNax(), .required, "policy-sec"));
+
+    try std.testing.expectEqual(error.SkipZigTest, handleMissingDeviceWithMode(error.NoMetalDevice, .optional));
+    try std.testing.expectEqual(error.SkipZigTest, handleMissingDeviceWithMode(error.BackendUnavailable, .optional));
+    try std.testing.expectEqual(error.NoMetalDevice, handleMissingDeviceWithMode(error.NoMetalDevice, .required));
+    try std.testing.expectEqual(error.BackendUnavailable, handleMissingDeviceWithMode(error.BackendUnavailable, .required));
+    try std.testing.expectEqual(error.OutOfMemory, handleMissingDeviceWithMode(error.OutOfMemory, .optional));
+    try std.testing.expectEqual(error.OutOfMemory, handleMissingDeviceWithMode(error.OutOfMemory, .required));
+}
+
+test "gpu: QS_REQUIRE_NAX env integration obeys process environment" {
+    const raw = if (std.c.getenv("QS_REQUIRE_NAX")) |p| std.mem.span(p) else null;
+    const mode = try requireNaxFromEnv();
+    const non_nax: qs.backend.DeviceInfo = .{ .matrix_accel = .none };
+    const nax_dev: qs.backend.DeviceInfo = .{ .matrix_accel = .apple_nax };
+
+    try requireNax(nax_dev, "env-probe-nax");
+    try std.testing.expectEqual(true, try checkOptionalNaxSection(nax_dev, "env-probe-nax"));
+
+    if (raw != null and std.mem.eql(u8, raw.?, "1")) {
+        try std.testing.expectEqual(RequireNaxMode.required, mode);
+        try std.testing.expectError(error.NaxRequired, requireNax(non_nax, "env-probe-non-nax"));
+        try std.testing.expectError(error.NaxRequired, checkOptionalNaxSection(non_nax, "env-probe-non-nax"));
+        try std.testing.expectEqual(error.NoMetalDevice, handleMissingDevice(error.NoMetalDevice));
+    } else {
+        try std.testing.expectEqual(RequireNaxMode.optional, mode);
+        try std.testing.expectError(error.SkipZigTest, requireNax(non_nax, "env-probe-non-nax"));
+        try std.testing.expectEqual(false, try checkOptionalNaxSection(non_nax, "env-probe-non-nax"));
+        try std.testing.expectEqual(error.SkipZigTest, handleMissingDevice(error.NoMetalDevice));
+    }
+}
+
 fn lcgNext(state: *u64) u32 {
     state.* = state.* *% 6364136223846793005 +% 1442695040888963407;
     return @intCast(state.* >> 32);
@@ -32,6 +136,7 @@ test "gpu: device info & Metal 4.0 NAX capability" {
     );
     try std.testing.expect(ctx.dev.info.has_unified_memory);
     try std.testing.expect(ctx.dev.info.max_buffer_bytes >= 1024 * 1024 * 1024);
+    _ = try checkOptionalNaxSection(ctx.dev.info, "device info & Metal 4.0 NAX capability");
 }
 
 test "gpu: embedTake & fused embedTakeTile (Qwen4 Seg-0 hc=4) 0-ULP bit-exact" {
@@ -455,10 +560,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
 test "gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) {
-        std.debug.print("[quicksilver] Skipping NAX MPP test (macOS 26.2+ / Apple GPU gen 17+ unavailable)\n", .{});
-        return;
-    }
+    try requireNax(ctx.dev.info, "NAX MPP matmul2d");
 
     var arena = try ctx.createArena(4 * 1024 * 1024);
     defer arena.deinit();
@@ -2772,7 +2874,7 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
 test "gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return;
+    try requireNax(ctx.dev.info, "NAX bf16->fp32 accumulator boundary");
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -2830,7 +2932,7 @@ test "gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)" {
 test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return;
+    try requireNax(ctx.dev.info, "NAX int8->int32 Q4-G64 accumulator boundary");
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -3481,7 +3583,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    if (ctx.dev.info.supportsNax()) {
+    if (try checkOptionalNaxSection(ctx.dev.info, "Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX")) {
         var arena = try ctx.createArena(64 * 1024 * 1024);
         defer arena.deinit();
 
@@ -3621,7 +3723,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
 test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determinism & accuracy" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return;
+    try requireNax(ctx.dev.info, "Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA");
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -5344,7 +5446,7 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const metallib = qs.backend.metal.precompiledMetallibBytes("qs_ops.metal") orelse {
+    const metallib = qs.backend.metal.precompiledMetallibBytes("qs_mlx_nax_qmm.metal") orelse {
         return error.MissingPrecompiledMetallib;
     };
     try std.testing.expect(std.mem.startsWith(u8, metallib, "MTLB"));
@@ -5359,68 +5461,43 @@ test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verif
 
     // Compile strictly from raw prebuilt `.metallib` bytes (no `.msl_source`), dispatch, and check output.
     const bundle: qs.KernelBundle = .{
-        .fn_name_z = "qs_embed_take_f32",
+        .fn_name_z = "qs_mlx_bf16_copy",
         .metallib_binary = metallib,
         .math_mode = .fast,
     };
     var pipe = try ctx.dev.compileBundle(bundle);
     defer pipe.deinit();
 
-    const EmbedParams = extern struct {
-        M: u32,
-        H: u32,
-        V: u32,
-        tile_copies: u32,
+    const CopyParams = extern struct {
+        count: u64,
     };
     var arena = try ctx.createArena(1024 * 1024);
     defer arena.deinit();
 
-    const v_rows: usize = 4;
-    const h_cols: usize = 8;
-    const m_ids: usize = 3;
-    const table = try arena.allocTensor(&.{ @intCast(v_rows), @intCast(h_cols) }, .float32);
-    const ids = try arena.allocTensor(&.{@intCast(m_ids)}, .int32);
-    const out = try arena.allocTensor(&.{ @intCast(m_ids), @intCast(h_cols) }, .float32);
+    const n: usize = 8;
+    const src = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
+    const dst = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
 
-    const table_s = table.hostSlice(f32).?;
-    for (0..v_rows) |r| {
-        for (0..h_cols) |c| {
-            table_s[r * h_cols + c] = @as(f32, @floatFromInt(r)) * 10.0 + @as(f32, @floatFromInt(c)) + 0.5;
-        }
-    }
-    const ids_s = ids.hostSlice(i32).?;
-    ids_s[0] = 2;
-    ids_s[1] = -1; // wraps to V - 1 = 3
-    ids_s[2] = 0;
-    @memset(out.hostSlice(f32).?, -999.0);
+    const expected_bf16 = [_]u16{ 0x3f80, 0x4000, 0xc040, 0x3f00, 0x0000, 0x8000, 0x7f80, 0x4120 };
+    @memcpy(src.hostSlice(u16).?, &expected_bf16);
+    @memset(dst.hostSlice(u16).?, 0xdead);
 
-    const params: EmbedParams = .{
-        .M = @intCast(m_ids),
-        .H = @intCast(h_cols),
-        .V = @intCast(v_rows),
-        .tile_copies = 1,
-    };
+    const params: CopyParams = .{ .count = n };
 
     const tt = qs.op_contract.mintTestTicket();
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
     try enc.bindPipeline(tt, pipe);
-    try enc.setTensorReadOnly(table, 0);
-    try enc.setTensorReadOnly(ids, 1);
-    try enc.setTensor(out, 2);
-    try enc.setValue(EmbedParams, &params, 3);
-    try enc.launchThreads(tt, .{ @intCast(h_cols), @intCast(m_ids), 1 }, .{ @intCast(h_cols), @intCast(m_ids), 1 });
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(CopyParams, &params, 2);
+    try enc.launchThreads(tt, .{ @intCast(n), 1, 1 }, .{ @intCast(n), 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
-    const expected_rows = [_]usize{ 2, 3, 0 };
-    const out_s = out.hostSlice(f32).?;
-    for (expected_rows, 0..) |src_row, m| {
-        for (0..h_cols) |c| {
-            const expected = table_s[src_row * h_cols + c];
-            const got = out_s[m * h_cols + c];
-            try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(got)));
-        }
+    const dst_s = dst.hostSlice(u16).?;
+    for (expected_bf16, 0..) |exp, i| {
+        try std.testing.expectEqual(exp, dst_s[i]);
     }
 }
 
@@ -6294,10 +6371,6 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
         std.debug.print("T-P0-RSET-LOCK skipped: Metal residency sets require macOS 15+\n", .{});
         return error.SkipZigTest;
     }
-    if (comptime !qs.backend.metal.c.has_test_probes) {
-        std.debug.print("T-P0-RSET-LOCK skipped: QS_ENABLE_TEST_PROBES not compiled in\n", .{});
-        return error.SkipZigTest;
-    }
     if (qs.BackendRegistry.isDynamicallyLoaded(.metal)) {
         std.debug.print("T-P0-RSET-LOCK skipped: dynamic Metal plugin does not expose internal test probes\n", .{});
         return error.SkipZigTest;
@@ -6504,9 +6577,7 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
     const addend: u32 = if (eager_v2) 42 else 7;
 
     qs.encoder.resetVerifyLiveStatsForTest();
-    if (qs.backend.metal.eagerImpHitsForTest() != null) {
-        qs.backend.metal.resetEagerImpHitsForTest();
-    }
+    qs.backend.metal.resetEagerImpHitsForTest();
 
     const tt = qs.op_contract.mintTestTicket();
     var cb = try qs.CommandBuffer.begin(ctx.queue, false);
@@ -6533,15 +6604,14 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
         try std.testing.expect(vstats.locked_hits > 0);
     }
 
-    // Metal C eager IMP cache proof (Debug builds with QS_ENABLE_TEST_PROBES=1).
-    if (qs.backend.metal.eagerImpHitsForTest()) |hits| {
-        if (eager_v2) {
-            // setPipeline (1, 2nd deduped) + setBuffer + setBytes + barrier + dispatch = 5 eager IMP hits.
-            // A mutant dropping `isEagerV2Enabled()` in `Encoder.setPipeline` produces hits == 6 and fails.
-            try std.testing.expectEqual(@as(u64, 5), hits);
-        } else {
-            try std.testing.expectEqual(@as(u64, 0), hits);
-        }
+    // Metal C eager IMP cache proof (enabled on all test artifacts regardless of optimize mode).
+    const hits = qs.backend.metal.eagerImpHitsForTest() orelse return error.SkipZigTest;
+    if (eager_v2) {
+        // setPipeline (1, 2nd deduped) + setBuffer + setBytes + barrier + dispatch = 5 eager IMP hits.
+        // A mutant dropping `isEagerV2Enabled()` in `Encoder.setPipeline` produces hits == 6 and fails.
+        try std.testing.expectEqual(@as(u64, 5), hits);
+    } else {
+        try std.testing.expectEqual(@as(u64, 0), hits);
     }
 }
 
@@ -6746,10 +6816,7 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) {
-        std.debug.print("[quicksilver] Skipping quickgroup-fusion NAX GEMM test (Metal 4.0 NAX unavailable)\n", .{});
-        return error.SkipZigTest;
-    }
+    try requireNax(ctx.dev.info, "quickgroup-fusion NAX fused GEMMs");
 
     const pso_b256f = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = fusion_gen.nax_gemm_i8_b256f_bf16_metal_fn,
@@ -7366,7 +7433,7 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
     //    native `ops.sdpa` routes through `mlx_nax_sdpa.fullSdpaMlxNaxWithOffset` with the
     //    caller's `MathOrder` math mode and matches `mlx_nax_sdpa.fullSdpaMlxNax` bit-for-bit
     //    under the same `MathOrder` (`.fast_lossless` -> `.fast`; `.mlx` -> `.precise`).
-    if (ctx.dev.info.supportsNax()) {
+    if (try checkOptionalNaxSection(ctx.dev.info, "#568 ops.sdpa NAX prefill")) {
         for ([_]struct { sq: i32, sk: i32, d: i32, off: u32 }{
             .{ .sq = 512, .sk = 512, .d = 256, .off = 0 },
             .{ .sq = 64, .sk = 128, .d = 256, .off = 64 },
@@ -8016,6 +8083,109 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
                     );
                 }
             }
+        }
+
+        // KvRingStore OOB guard regression: matches served RingCopyCore mode 3 (`qs_ring_dst_pos`).
+        {
+            const guard_elems: usize = 512;
+            const ring_elems: usize = 2 * hkv * ring_cap * d_dim;
+            var b_kvr_g = try qs.Buffer.alloc(ctx.dev, (ring_elems + guard_elems) * 2);
+            defer b_kvr_g.deinit();
+            const g_slice = b_kvr_g.sliceAs(u16, ring_elems + guard_elems).?;
+
+            // Case A: ring_head = -1, seq_len = 4, ring_cap = 8 -> row 0 (pos = -1) is skipped,
+            // rows 1..3 wrap to positions 0..2 bit-identically to got_u, slots 3..7 and trailing guard stay 0xBEEF.
+            @memset(g_slice, 0xBEEF);
+            const rmeta_g = b_rmeta.sliceAs(i32, 3).?;
+            rmeta_g[0] = -1;
+            rmeta_g[1] = @intCast(seq_len);
+            rmeta_g[2] = @intCast(ring_cap);
+            var cb_neg = try ctx.beginCommandBuffer(true);
+            var enc_neg = try cb_neg.beginCompute();
+            enc_neg.setPipeline(pso_kv_r);
+            try enc_neg.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
+            try enc_neg.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
+            try enc_neg.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(seq_len)}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
+            try enc_neg.setTensorReadOnly(try b_in.asTensor(&.{@intCast(seq_len * 2 * hkv * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "packed_in"));
+            try enc_neg.setTensorReadOnly(try b_rmeta.asTensor(&.{3}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
+            try enc_neg.setTensor(try b_kvr_g.asTensor(&.{@intCast(ring_elems + guard_elems)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
+            try enc_neg.setValue(g.Drf06KvNormRopeRingParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_ring.single));
+            try enc_neg.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
+            enc_neg.end();
+            _ = try cb_neg.commitAndWait();
+            for (0..2 * hkv) |gh| {
+                for (1..seq_len) |t| {
+                    const rpos = t - 1;
+                    for (0..d_dim) |d| {
+                        try std.testing.expectEqual(
+                            got_u[(gh * seq_len + t) * d_dim + d],
+                            g_slice[(gh * ring_cap + rpos) * d_dim + d],
+                        );
+                    }
+                }
+                for (seq_len - 1..ring_cap) |rpos| {
+                    for (0..d_dim) |d| {
+                        try std.testing.expectEqual(@as(u16, 0xBEEF), g_slice[(gh * ring_cap + rpos) * d_dim + d]);
+                    }
+                }
+            }
+            for (g_slice[ring_elems..]) |v| try std.testing.expectEqual(@as(u16, 0xBEEF), v);
+
+            // Case B: ring_head = 2*ring_cap - 1 (15) -> row 0 lands at slot 7; rows 1..3 overflow past
+            // ring_cap and must not touch trailing guard sentinels or the next head's leading slots.
+            @memset(g_slice, 0xBEEF);
+            rmeta_g[0] = @intCast(2 * ring_cap - 1);
+            rmeta_g[1] = @intCast(seq_len);
+            rmeta_g[2] = @intCast(ring_cap);
+            var cb_ov = try ctx.beginCommandBuffer(true);
+            var enc_ov = try cb_ov.beginCompute();
+            enc_ov.setPipeline(pso_kv_r);
+            try enc_ov.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
+            try enc_ov.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
+            try enc_ov.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(seq_len)}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
+            try enc_ov.setTensorReadOnly(try b_in.asTensor(&.{@intCast(seq_len * 2 * hkv * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "packed_in"));
+            try enc_ov.setTensorReadOnly(try b_rmeta.asTensor(&.{3}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
+            try enc_ov.setTensor(try b_kvr_g.asTensor(&.{@intCast(ring_elems + guard_elems)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
+            try enc_ov.setValue(g.Drf06KvNormRopeRingParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_ring.single));
+            try enc_ov.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
+            enc_ov.end();
+            _ = try cb_ov.commitAndWait();
+            for (0..2 * hkv) |gh| {
+                // Slots 0..ring_cap-2 must remain untouched sentinel (catches head gh-1 overflowing into head gh slots 0..2).
+                for (0..ring_cap - 1) |rpos| {
+                    for (0..d_dim) |d| {
+                        try std.testing.expectEqual(@as(u16, 0xBEEF), g_slice[(gh * ring_cap + rpos) * d_dim + d]);
+                    }
+                }
+                // Row 0 wraps once from 15 to slot 7.
+                for (0..d_dim) |d| {
+                    try std.testing.expectEqual(
+                        got_u[(gh * seq_len + 0) * d_dim + d],
+                        g_slice[(gh * ring_cap + (ring_cap - 1)) * d_dim + d],
+                    );
+                }
+            }
+            for (g_slice[ring_elems..]) |v| try std.testing.expectEqual(@as(u16, 0xBEEF), v);
+
+            // Case C: ring_cap = 0 -> must write nothing anywhere.
+            @memset(g_slice, 0xBEEF);
+            rmeta_g[0] = 0;
+            rmeta_g[1] = @intCast(seq_len);
+            rmeta_g[2] = 0;
+            var cb_z = try ctx.beginCommandBuffer(true);
+            var enc_z = try cb_z.beginCompute();
+            enc_z.setPipeline(pso_kv_r);
+            try enc_z.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
+            try enc_z.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
+            try enc_z.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(seq_len)}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
+            try enc_z.setTensorReadOnly(try b_in.asTensor(&.{@intCast(seq_len * 2 * hkv * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "packed_in"));
+            try enc_z.setTensorReadOnly(try b_rmeta.asTensor(&.{3}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
+            try enc_z.setTensor(try b_kvr_g.asTensor(&.{@intCast(ring_elems + guard_elems)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
+            try enc_z.setValue(g.Drf06KvNormRopeRingParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_ring.single));
+            try enc_z.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
+            enc_z.end();
+            _ = try cb_z.commitAndWait();
+            for (g_slice) |v| try std.testing.expectEqual(@as(u16, 0xBEEF), v);
         }
     }
 
@@ -8762,6 +8932,435 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
     }
 }
 
+test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqaAttention, denseGqaAttention)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| {
+        return handleMissingDevice(err);
+    };
+    defer ctx.deinit();
+
+    var arena = try qs.Arena.init(ctx.dev, 128 * 1024 * 1024);
+    defer arena.deinit();
+    var rng: u64 = 0x5153_0004;
+
+    // 9. rmsNormResidual covering all 3 paths: vec8 H<=2048 (weighted + in-place), vec8 H>2048 (weighted + unweighted),
+    //    and scalar H%8!=0 (weighted + unweighted), compared against `qs.llm_ref.rmsNormResidual`.
+    inline for (.{
+        .{ .M = 4, .H = 1024, .has_w = true, .in_place = false },
+        .{ .M = 4, .H = 1024, .has_w = true, .in_place = true },
+        .{ .M = 2, .H = 2560, .has_w = true, .in_place = false },
+        .{ .M = 2, .H = 2560, .has_w = false, .in_place = false },
+        .{ .M = 3, .H = 300, .has_w = true, .in_place = false },
+        .{ .M = 3, .H = 300, .has_w = false, .in_place = false },
+    }) |cfg| {
+        try arena.reset();
+        const M: usize = cfg.M;
+        const H: usize = cfg.H;
+        const eps: f32 = 1e-5;
+        const x = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const residual = try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const weight: ?qs.Tensor = if (cfg.has_w) try arena.allocTensor(&.{H}, .bfloat16) else null;
+        const x_out = if (cfg.in_place) x else try arena.allocTensor(&.{ M, H }, .bfloat16);
+        const normed = try arena.allocTensor(&.{ M, H }, .bfloat16);
+
+        const x_orig = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(x_orig);
+        for (x.hostSlice(u16).?, x_orig) |*v, *orig| {
+            const bf = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+            v.* = bf;
+            orig.* = bf;
+        }
+        for (residual.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+        if (weight) |w_t| {
+            for (w_t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+        }
+
+        const ref_xout = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(ref_xout);
+        const ref_normed = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(ref_normed);
+        try qs.llm_ref.rmsNormResidual(
+            x_orig,
+            residual.hostSlice(u16).?,
+            if (weight) |w_t| w_t.hostSlice(u16).? else null,
+            ref_xout,
+            ref_normed,
+            M,
+            H,
+            eps,
+        );
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x, residual, weight, x_out, normed, eps);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // Residual sum is exact BF16 addition.
+        try std.testing.expectEqualSlices(u16, ref_xout, x_out.hostSlice(u16).?);
+        for (ref_normed, normed.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 2e-2);
+        }
+
+        // Repeat determinism.
+        const first_normed = try std.testing.allocator.dupe(u16, normed.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_normed);
+        if (cfg.in_place) @memcpy(x.hostSlice(u16).?, x_orig);
+        @memset(normed.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc2, x, residual, weight, x_out, normed, eps);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        try std.testing.expectEqualSlices(u16, first_normed, normed.hostSlice(u16).?);
+    }
+
+    // 10. pagedGqaAttention (B=2, SQ=3, HQ=4, HKV=2, D=64, causal + sliding window + active softcap + seq_len=0): parity + repeat determinism.
+    {
+        try arena.reset();
+        const B: usize = 2;
+        const SQ: usize = 3;
+        const HQ: usize = 4;
+        const HKV: usize = 2;
+        const D: usize = 64;
+        const page_size: usize = 4;
+        const num_pages: usize = 6;
+        const max_pages: usize = 4;
+
+        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
+        const kc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
+        const vc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
+        const bt = try arena.allocTensor(&.{ @intCast(B), @intCast(max_pages) }, .int32);
+        const sl = try arena.allocTensor(&.{@intCast(B)}, .int32);
+        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
+
+        for (q.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.5, 2.5));
+        for (kc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.5, 2.5));
+        for (vc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        @memcpy(bt.hostSlice(i32).?, &[_]i32{ 3, 1, 5, 0, 2, 4, -1, -1 });
+        @memcpy(sl.hostSlice(i32).?, &[_]i32{ 10, 0 });
+
+        const ref_out = try std.testing.allocator.alloc(u16, B * SQ * HQ * D);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.pagedGqaAttention(
+            q.hostSlice(u16).?,
+            kc.hostSlice(u16).?,
+            vc.hostSlice(u16).?,
+            bt.hostSlice(i32).?,
+            sl.hostSlice(i32).?,
+            ref_out,
+            B,
+            SQ,
+            HQ,
+            HKV,
+            D,
+            num_pages,
+            max_pages,
+            .{ .page_size = page_size, .scale = 0.5, .is_causal = true, .window_size = 5, .softcap = 1.5 },
+        );
+
+        const cfg_pa: qs.ext.llm.PagedAttnConfig = .{
+            .page_size = page_size,
+            .scale = 0.5,
+            .is_causal = true,
+            .window_size = 5,
+            .softcap = 1.5,
+        };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, kc, vc, bt, sl, out, cfg_pa);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        for (ref_out, out.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
+        }
+        // Batch 1 (seq_len == 0) must be exact 0.0.
+        for (out.hostSlice(u16).?[SQ * HQ * D ..]) |g| try std.testing.expectEqual(qs.f32ToBf16(0.0), g);
+
+        const first_pa = try std.testing.allocator.dupe(u16, out.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_pa);
+        @memset(out.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc2, q, kc, vc, bt, sl, out, cfg_pa);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        try std.testing.expectEqualSlices(u16, first_pa, out.hostSlice(u16).?);
+    }
+
+    // 11. denseGqaAttention (B=2, HQ=4, HKV=2, SQ=3, SK=9, D=64, causal_offset=4, sliding window=4, active softcap=1.5): parity + repeat determinism.
+    {
+        try arena.reset();
+        const B: usize = 2;
+        const HQ: usize = 4;
+        const HKV: usize = 2;
+        const SQ: usize = 3;
+        const SK: usize = 9;
+        const D: usize = 64;
+
+        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(SK), @intCast(D) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(SK), @intCast(D) }, .bfloat16);
+        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+
+        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -2.5, 2.5));
+        for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -2.5, 2.5));
+        for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+
+        const ref_out = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.attention(
+            q.hostSlice(u16).?,
+            k.hostSlice(u16).?,
+            v.hostSlice(u16).?,
+            ref_out,
+            B,
+            HQ,
+            HKV,
+            SQ,
+            SK,
+            D,
+            .{ .scale = 0.5, .causal = true, .causal_offset = 4, .window_size = 4, .softcap = 1.5 },
+        );
+
+        const cfg_da: qs.ext.llm.DenseAttnConfig = .{
+            .scale = 0.5,
+            .is_causal = true,
+            .causal_offset = 4,
+            .window_size = 4,
+            .softcap = 1.5,
+        };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, k, v, out, cfg_da);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        for (ref_out, out.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
+        }
+
+        const first_da = try std.testing.allocator.dupe(u16, out.hostSlice(u16).?);
+        defer std.testing.allocator.free(first_da);
+        @memset(out.hostSlice(u16).?, 0);
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc2, q, k, v, out, cfg_da);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        try std.testing.expectEqualSlices(u16, first_da, out.hostSlice(u16).?);
+    }
+
+    // 12. rmsNormResidual misaligned input branch (`vec8 == true`, `inputs_aligned16 == false`):
+    //     offset x/residual by 2 bytes so `(xr & 15) != 0` while outputs/w stay 16-byte aligned;
+    //     must be 0-ULP bit-identical to aligned rmsNormResidual.
+    {
+        try arena.reset();
+        const M: usize = 3;
+        const H: usize = 64;
+        const x_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const r_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const w = try arena.allocTensor(&.{@intCast(H)}, .bfloat16);
+        const xout_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const norm_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const xout_mis = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        const norm_mis = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+
+        var bx_pad = try qs.Buffer.alloc(ctx.dev, (M * H + 8) * 2);
+        defer bx_pad.deinit();
+        var br_pad = try qs.Buffer.alloc(ctx.dev, (M * H + 8) * 2);
+        defer br_pad.deinit();
+
+        const x_al_s = x_al.hostSlice(u16).?;
+        const r_al_s = r_al.hostSlice(u16).?;
+        const bx_s = bx_pad.sliceAs(u16, M * H + 8).?;
+        const br_s = br_pad.sliceAs(u16, M * H + 8).?;
+        for (0..M * H) |i| {
+            const xv = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+            const rv = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+            x_al_s[i] = xv;
+            r_al_s[i] = rv;
+            bx_s[i + 1] = xv; // +2 byte offset -> misaligned for uint4
+            br_s[i + 1] = rv;
+        }
+        for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+
+        var x_mis = try bx_pad.asTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        x_mis.byte_offset = 2;
+        var r_mis = try br_pad.asTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        r_mis.byte_offset = 2;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_al, r_al, w, xout_al, norm_al, 1e-6);
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_mis, r_mis, w, xout_mis, norm_mis, 1e-6);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, xout_al.hostSlice(u16).?, xout_mis.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, norm_al.hostSlice(u16).?, norm_mis.hostSlice(u16).?);
+    }
+
+    // 13. pagedGqaAttention at served head dim D=128 with multi-batch distinct block_tables + OOB page_idx guard.
+    {
+        try arena.reset();
+        const B: usize = 3;
+        const SQ: usize = 2;
+        const HQ: usize = 4;
+        const HKV: usize = 2;
+        const D: usize = 128;
+        const page_size: usize = 4;
+        const num_pages: usize = 5;
+        const max_pages: usize = 3;
+
+        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
+        const kc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
+        const vc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
+        const bt = try arena.allocTensor(&.{ @intCast(B), @intCast(max_pages) }, .int32);
+        const sl = try arena.allocTensor(&.{@intCast(B)}, .int32);
+        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
+
+        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        for (kc.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        // Give each physical page a distinct V offset so reading another batch's block table is immediately caught.
+        const vc_s = vc.hostSlice(u16).?;
+        const page_elems = page_size * HKV * D;
+        for (0..num_pages) |pg| {
+            const bias: f32 = (@as(f32, @floatFromInt(pg)) - 2.0) * 1.5;
+            for (0..page_elems) |k| {
+                vc_s[pg * page_elems + k] = qs.f32ToBf16(bias + randUniform(&rng, -0.3, 0.3));
+            }
+        }
+        // Batch 0: valid non-monotonic pages {4, 1, 3} with seq_len=10 (spans 3 pages).
+        // Batch 1: valid distinct pages {0, 2, 1} with seq_len=7 (spans 2 pages) -> pins block_tables batch axis.
+        // Batch 2: invalid/OOB mid-sequence page entry {2, -1, 99} with seq_len=9 -> kernel must skip OOB pages safely.
+        @memcpy(bt.hostSlice(i32).?, &[_]i32{ 4, 1, 3, 0, 2, 1, 2, -1, 99 });
+        @memcpy(sl.hostSlice(i32).?, &[_]i32{ 10, 7, 9 });
+
+        const ref_out = try std.testing.allocator.alloc(u16, B * SQ * HQ * D);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.pagedGqaAttention(
+            q.hostSlice(u16).?,
+            kc.hostSlice(u16).?,
+            vc.hostSlice(u16).?,
+            bt.hostSlice(i32).?,
+            sl.hostSlice(i32).?,
+            ref_out,
+            B,
+            SQ,
+            HQ,
+            HKV,
+            D,
+            num_pages,
+            max_pages,
+            .{ .page_size = page_size, .scale = 0.08838835, .is_causal = true, .window_size = 0, .softcap = 0.0 },
+        );
+
+        const cfg_pa: qs.ext.llm.PagedAttnConfig = .{
+            .page_size = page_size,
+            .scale = 0.08838835,
+            .is_causal = true,
+            .window_size = 0,
+            .softcap = 0.0,
+        };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, kc, vc, bt, sl, out, cfg_pa);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const b01_elems = 2 * SQ * HQ * D;
+        for (ref_out[0..b01_elems], out.hostSlice(u16).?[0..b01_elems]) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
+        }
+        // Batch 2 (with mid-sequence invalid pages) must produce finite outputs without faulting.
+        for (out.hostSlice(u16).?[b01_elems..]) |g| {
+            try std.testing.expect(std.math.isFinite(qs.bf16ToF32(g)));
+        }
+    }
+
+    // 14. denseGqaAttention at served head dim D=128 with strided K/V (`SK_alloc=16`, logical `SK=9`).
+    {
+        try arena.reset();
+        const B: usize = 2;
+        const HQ: usize = 4;
+        const HKV: usize = 2;
+        const SQ: usize = 3;
+        const SK: usize = 9;
+        const SK_ALLOC: usize = 16;
+        const D: usize = 128;
+
+        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+        const k_full = try arena.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(SK_ALLOC), @intCast(D) }, .bfloat16);
+        const v_full = try arena.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(SK_ALLOC), @intCast(D) }, .bfloat16);
+        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+
+        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        // Poison unused tail slots [SK..SK_ALLOC) with large values so any stride bug immediately explodes output.
+        for (k_full.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(100.0);
+        for (v_full.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(100.0);
+
+        const k_packed = try std.testing.allocator.alloc(u16, B * HKV * SK * D);
+        defer std.testing.allocator.free(k_packed);
+        const v_packed = try std.testing.allocator.alloc(u16, B * HKV * SK * D);
+        defer std.testing.allocator.free(v_packed);
+        const kf_s = k_full.hostSlice(u16).?;
+        const vf_s = v_full.hostSlice(u16).?;
+        for (0..B) |bi| {
+            for (0..HKV) |hi| {
+                for (0..SK) |ki| {
+                    for (0..D) |di| {
+                        const kv = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+                        const vv = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+                        kf_s[(((bi * HKV + hi) * SK_ALLOC + ki) * D + di)] = kv;
+                        vf_s[(((bi * HKV + hi) * SK_ALLOC + ki) * D + di)] = vv;
+                        k_packed[(((bi * HKV + hi) * SK + ki) * D + di)] = kv;
+                        v_packed[(((bi * HKV + hi) * SK + ki) * D + di)] = vv;
+                    }
+                }
+            }
+        }
+
+        // Strided view over [B, HKV, SK, D] keeping SK_ALLOC stride on axis 1 (head) and axis 0 (batch).
+        var k_strided = k_full;
+        k_strided.shape[2] = @intCast(SK);
+        var v_strided = v_full;
+        v_strided.shape[2] = @intCast(SK);
+
+        const ref_out = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.attention(
+            q.hostSlice(u16).?,
+            k_packed,
+            v_packed,
+            ref_out,
+            B,
+            HQ,
+            HKV,
+            SQ,
+            SK,
+            D,
+            .{ .scale = 0.08838835, .causal = true, .causal_offset = 4, .window_size = 0, .softcap = 0.0 },
+        );
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, k_strided, v_strided, out, .{
+            .scale = 0.08838835,
+            .is_causal = true,
+            .causal_offset = 4,
+            .window_size = 0,
+            .softcap = 0.0,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        for (ref_out, out.hostSlice(u16).?) |e, g| {
+            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
+        }
+    }
+}
+
 test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bit-exact vs unfused add+rmsNorm" {
     defer qs.types.setMathOrder(null);
     qs.types.setMathOrder(.fast_lossless);
@@ -9184,9 +9783,11 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    // 1. X1: Declared SplitMix64 sign + single-owner FWHT-256 + served absmax scale (`inv = 1/sv`, qNaN on non-finite) + RNE int8 store.
+    // 1. X1: Declared SplitMix64 sign (`(blk % blocks_per_row) * 256 + k_idx`) + single-owner FWHT-256 + served absmax scale (`inv = 1/sv`, qNaN on non-finite) + RNE int8 store.
     {
-        const n_blocks: usize = 3; // blocks 0-1 finite; block 2 has +Inf to prove served non-finite qNaN scale policy.
+        const blocks_per_row: usize = 2;
+        const row_stride: usize = blocks_per_row * 256; // 2 identical rows (blocks 0..1 == blocks 2..3) + 1 non-finite block 4.
+        const n_blocks: usize = 5;
         const n: usize = n_blocks * 256;
         const floor_s: f32 = 1e-6;
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -9202,15 +9803,20 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         defer bo.deinit();
 
         const x_h = bx.sliceAs(u16, n).?;
-        var ref_f32: [2 * 256]f32 = undefined;
-        for (0..2 * 256) |i| {
-            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.25;
-            x_h[i] = qs.f32ToBf16(v);
-            ref_f32[i] = qs.bf16ToF32(x_h[i]);
+        var ref_f32: [4 * 256]f32 = undefined;
+        for (0..row_stride) |c_idx| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(c_idx % 29)) - 14)) * 0.25;
+            const bf = qs.f32ToBf16(v);
+            // Row 0 and Row 1 carry identical input values; with column-within-row sign indexing
+            // (`col_idx % row_stride`), both rows must produce 0-ULP bit-identical output codes & scales.
+            x_h[c_idx] = bf;
+            x_h[row_stride + c_idx] = bf;
+            ref_f32[c_idx] = qs.bf16ToF32(bf);
+            ref_f32[row_stride + c_idx] = qs.bf16ToF32(bf);
         }
-        // Block 2: finite elements except one +Inf (bf16 0x7F80) -> served policy must emit qNaN scale.
-        for (2 * 256..n) |i| x_h[i] = qs.f32ToBf16(1.0);
-        x_h[2 * 256 + 137] = 0x7F80;
+        // Block 4: finite elements except one +Inf (bf16 0x7F80) -> served policy must emit qNaN scale.
+        for (4 * 256..n) |i| x_h[i] = qs.f32ToBf16(1.0);
+        x_h[4 * 256 + 137] = 0x7F80;
 
         var ref_ctx: kg_fusion.tree.CpuRefContext = .{
             .trace = null,
@@ -9219,7 +9825,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
             .aux = &.{},
             .weights = &.{},
             .rows = 2,
-            .cols = 256,
+            .cols = row_stride,
             .math_order = .fast_lossless,
         };
         try kg_fusion.tree.runComposedCpuRef(g.graph_x1_fwht256_quant_i8, &ref_ctx);
@@ -9228,7 +9834,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         const s_h = bs.sliceAs(f32, n_blocks).?;
         for (s_h) |*sv_slot| sv_slot.* = 0.0;
 
-        const p: g.X1Fwht256QuantI8Params = .{ .total_elems = n, .floor_s = floor_s };
+        const p: g.X1Fwht256QuantI8Params = .{ .total_elems = n, .floor_s = floor_s, .blocks_per_row = blocks_per_row };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
@@ -9242,7 +9848,7 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
 
         // Check BOTH GPU-computed `out_scales` and served `inv = 1/sv`, `clamp(rint(v * inv), -127, 127)` bit-for-bit.
         const o_h = bo.sliceAs(i8, n).?;
-        for (0..2) |b| {
+        for (0..4) |b| {
             var amax: f32 = 0.0;
             for (0..256) |j| amax = @max(amax, @abs(ref_f32[b * 256 + j]));
             const want_s: f32 = @max(amax / 127.0, floor_s);
@@ -9258,8 +9864,12 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
                 try std.testing.expectEqual(want_q, o_h[b * 256 + j]);
             }
         }
-        // Block 2 non-finite row must produce qNaN scale (`0x7fc00000`).
-        try std.testing.expect(std.math.isNan(s_h[2]));
+        // Row 1 (blocks 2..3) must be 0-ULP bit-identical to Row 0 (blocks 0..1) — catches flat-index sign regression.
+        try std.testing.expectEqualSlices(i8, o_h[0..row_stride], o_h[row_stride .. 2 * row_stride]);
+        try std.testing.expectEqual(@as(u32, @bitCast(s_h[0])), @as(u32, @bitCast(s_h[2])));
+        try std.testing.expectEqual(@as(u32, @bitCast(s_h[1])), @as(u32, @bitCast(s_h[3])));
+        // Block 4 non-finite row must produce qNaN scale (`0x7fc00000`).
+        try std.testing.expect(std.math.isNan(s_h[4]));
     }
 
     // 2. X2: O(row_len) 256-thread (8x32) warp-tree RMSNorm prepass on wide rows (4 rows x 2048 cols).
@@ -10709,4 +11319,341 @@ test "gpu: teardown r3.1: mlx_split(x, 40000) creates 40,000 live views without 
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&last, splits, N - 1));
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), m.mlx_array_data_float32(first).?[0], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(N - 1)), m.mlx_array_data_float32(last).?[0], 1e-5);
+}
+
+test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-group units (G01-G04)" {
+    const allocator = std.testing.allocator;
+    const kg_common = @import("quickgroup_common");
+    const kg_formats = @import("quickgroup_formats");
+    const kg_ops = @import("quickgroup_ops");
+    const precompiled_metallibs = @import("precompiled_metallibs");
+
+    // Skip explicitly ONLY when built with -Dprecompile-metal=false; never silently pass on missing metallibs.
+    if (!precompiled_metallibs.precompile_enabled) return error.SkipZigTest;
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    // Every declared unit must have non-null embedded metallib bytes (single-owner table walk).
+    for (qs.metal_units.units) |u| {
+        if (u.aot != .precompiled) continue;
+        try std.testing.expect(qs.backend.metal.precompiledMetallibBytes(u.name) != null);
+    }
+
+    var checks_run: usize = 0;
+
+    // 1. quickgroup-ops units (6 units replacing deleted qs_ops.metal) + remaining Metal 3.2 legacy units.
+    const ops_checks = [_]struct { src: []const u8, fn_z: [:0]const u8 }{
+        .{ .src = kg_ops.COPY_MSL, .fn_z = "qs_embed_take_bf16" },
+        .{ .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16" },
+        .{ .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16" },
+        .{ .src = kg_ops.MATMUL_MLX_MSL, .fn_z = "qs_bf16_mlx_gemv_nt_m1_bf16" },
+        .{ .src = kg_ops.MATMUL_MSL, .fn_z = "qs_bf16_gemm_nt" },
+        .{ .src = kg_ops.SDPA_MSL, .fn_z = "qs_dense_sdpa_mlx_bf16" },
+    };
+    for (ops_checks) |chk| {
+        _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = chk.fn_z,
+            .msl_source = chk.src,
+            .math_mode = .precise,
+        });
+        try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+            ctx.dev.raw,
+            chk.src.ptr,
+            chk.src.len,
+            @intFromEnum(qs.metal_units.MathMode.precise),
+        ));
+        checks_run += 1;
+    }
+    const reg_count = qs.backend.metal.c.qs_library_precompiled_count();
+    try std.testing.expectEqual(@as(c_int, @intCast(qs.metal_units.expectedPrecompiledEntryCount())), reg_count);
+
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_elem_rope_bf16",
+        .msl_source = qs.mlx.ELEM_OPS_MSL,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        qs.mlx.ELEM_OPS_MSL.ptr,
+        qs.mlx.ELEM_OPS_MSL.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
+
+    // 2. Kernel-group LLM units through production bundle helpers (G01 precise, G02 mlx_safe).
+    const core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, core_b);
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        core_b.msl_source.?.ptr,
+        core_b.msl_source.?.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
+
+    const tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, tr_b);
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        tr_b.msl_source.?.ptr,
+        tr_b.msl_source.?.len,
+        @intFromEnum(qs.metal_units.MathMode.mlx_safe),
+    ));
+    checks_run += 1;
+
+    // 3. Kernel-group formats (G03) and common smoke (G04) via runtime assemble* helpers.
+    const fmt_msl = try kg_formats.assembleFormatsMsl(allocator);
+    defer allocator.free(fmt_msl);
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fmt_decode_fp8_e5m2_bf16",
+        .msl_source = fmt_msl,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        fmt_msl.ptr,
+        fmt_msl.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
+
+    const smoke_msl = try kg_common.assembleSmokeMsl(allocator);
+    defer allocator.free(smoke_msl);
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_common_smoke_bf16",
+        .msl_source = smoke_msl,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        smoke_msl.ptr,
+        smoke_msl.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
+
+    // 4. Metal 4 NAX units (L03/L04, L08, L09, L10, B-T6: metal4.0 hits on >= 4.0 runtimes).
+    var expected_checks: usize = ops_checks.len + 5 + 1;
+    if (try checkOptionalNaxSection(ctx.dev.info, "metal_units precompiled Metal 4 NAX metallibs")) {
+        const nax_checks = [_]struct { src: []const u8, fn_z: [:0]const u8 }{
+            .{ .src = qs.ops.NAX_OPS_MSL, .fn_z = "qs_bf16_gemm_nt_nax" },
+            .{ .src = qs.mlx_nax_qmm.SOURCE, .fn_z = "qs_q4_g64_mlx_qmv_fast_bf16" },
+            .{ .src = qs.mlx_nax_sdpa.SOURCE, .fn_z = "qs_mlx_attn_split_nax_bf16_d256" },
+            .{ .src = qs.mlx_nax_gemm.THIN_SOURCE, .fn_z = "qs_mlx_gemm_thin_nax_nt_sn1_bf16" },
+        };
+        expected_checks += nax_checks.len;
+        for (nax_checks) |chk| {
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+                .fn_name_z = chk.fn_z,
+                .msl_source = chk.src,
+                .math_mode = .precise,
+            });
+            try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+                ctx.dev.raw,
+                chk.src.ptr,
+                chk.src.len,
+                @intFromEnum(qs.metal_units.MathMode.precise),
+            ));
+            checks_run += 1;
+        }
+    }
+
+    // 5. Negative control: uncataloged inline MSL must report JIT (0), not precompiled (1).
+    const inline_msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_precompile_neg_ctrl_noop(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+        \\    if (i == 0) x[0] = x[0];
+        \\}
+    ;
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_precompile_neg_ctrl_noop",
+        .msl_source = inline_msl,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 0), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        inline_msl.ptr,
+        inline_msl.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
+
+    // Anti-vacuous gate: prove every declared unit + negative control actually executed.
+    try std.testing.expectEqual(expected_checks, checks_run);
+}
+
+const GatherCase = struct {
+    name: []const u8,
+    a_shape: []const c_int,
+    lhs: ?[]const u32 = null,
+    lhs_shape: []const c_int = &.{},
+    lhs_dtype: qs.mlx.mlx_dtype = .int32,
+    rhs: ?[]const u32 = null,
+    rhs_shape: []const c_int = &.{},
+    rhs_dtype: qs.mlx.mlx_dtype = .int32,
+    // Flattened broadcast indices and output shape stock produces; null when stock refuses the call.
+    want_lhs: ?[]const u32 = null,
+    want_rhs: []const u32 = &.{},
+    want_shape: []const c_int = &.{},
+    // gather_qmm hands this call to mlx_quantized_matmul, which has no bf16 path for a 3-D w and refuses it.
+    qmm_refused: bool = false,
+};
+
+/// The bit pattern of the int32 index -v, for the u32 case tables.
+fn neg(comptime v: i32) u32 {
+    return @bitCast(-v);
+}
+
+/// An index array of dtype `dt` holding `vals`: each entry is a u32 bit pattern, read as i32
+/// for signed dtypes (sign-extended to 64 bits) and as u32 otherwise.
+fn gatherIndexArray(vals: ?[]const u32, shape: []const c_int, dt: qs.mlx.mlx_dtype) qs.mlx.mlx_array {
+    const v = vals orelse return qs.mlx.mlx_array_new();
+    var buf: [16 * 8]u8 align(8) = undefined;
+    for (v, 0..) |bits, i| {
+        const sv: i32 = @bitCast(bits);
+        switch (dt) {
+            .int8 => std.mem.writeInt(i8, buf[i..][0..1], @intCast(sv), .little),
+            .uint8 => std.mem.writeInt(u8, buf[i..][0..1], @intCast(bits), .little),
+            .int16 => std.mem.writeInt(i16, buf[i * 2 ..][0..2], @intCast(sv), .little),
+            .uint16 => std.mem.writeInt(u16, buf[i * 2 ..][0..2], @intCast(bits), .little),
+            .int64 => std.mem.writeInt(i64, buf[i * 8 ..][0..8], sv, .little),
+            .uint64 => std.mem.writeInt(u64, buf[i * 8 ..][0..8], bits, .little),
+            .float32 => std.mem.writeInt(u32, buf[i * 4 ..][0..4], @bitCast(@as(f32, @floatFromInt(sv))), .little),
+            else => std.mem.writeInt(u32, buf[i * 4 ..][0..4], bits, .little),
+        }
+    }
+    return qs.mlx.mlx_array_new_data(@ptrCast(&buf), shape.ptr, @intCast(shape.len), dt);
+}
+
+test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock does" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const T = 4;
+    const E = 3;
+    const K = 128;
+    const N = 8;
+    const GS = 64;
+    const NG = K / GS;
+
+    const X_ROWS = 6;
+    var x_host: [X_ROWS * K]u16 = undefined;
+    for (0..X_ROWS) |t| for (0..K) |k| {
+        x_host[t * K + k] = qs.f32ToBf16(@floatFromInt(@as(i32, @intCast((t * 7 + k * 3) % 9)) - 4));
+    };
+    // 4-bit affine weights with dyadic scales and integer biases: every product and partial sum is exact
+    // in f32, so the only rounding is the final one to bf16. gather_mm gets the same weights dequantized.
+    var wq_host: [E * N * K / 8]u32 = @splat(0);
+    var sc_host: [E * N * NG]u16 = undefined;
+    var bi_host: [E * N * NG]u16 = undefined;
+    var deq: [E * N * K]f32 = undefined;
+    var w_dense: [E * K * N]u16 = undefined;
+    for (0..E) |e| for (0..N) |n| {
+        for (0..NG) |g| {
+            const half = (e + n + g) % 2 == 0;
+            sc_host[(e * N + n) * NG + g] = qs.f32ToBf16(if (half) 0.5 else 1.0);
+            bi_host[(e * N + n) * NG + g] = qs.f32ToBf16(if (half) -4.0 else -8.0);
+        }
+        for (0..K) |k| {
+            const i = (e * N + n) * K + k;
+            const code: u32 = @intCast((e * 5 + n * 3 + k * 7 + (k / 16) * e) % 16);
+            wq_host[i / 8] |= code << @intCast((k % 8) * 4);
+            const sg = (e * N + n) * NG + k / GS;
+            deq[i] = @as(f32, @floatFromInt(code)) * qs.bf16ToF32(sc_host[sg]) + qs.bf16ToF32(bi_host[sg]);
+            w_dense[(e * K + k) * N + n] = qs.f32ToBf16(deq[i]);
+        }
+    };
+    const w_dense_sh = [_]c_int{ E, K, N };
+    const wq_sh = [_]c_int{ E, N, K / 8 };
+    const sb_sh = [_]c_int{ E, N, NG };
+    const b_arr = m.mlx_array_new_data(@ptrCast(&w_dense), &w_dense_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(b_arr);
+    const wq = m.mlx_array_new_data(@ptrCast(&wq_host), &wq_sh, 3, .uint32);
+    defer _ = m.mlx_array_free(wq);
+    const sc = m.mlx_array_new_data(@ptrCast(&sc_host), &sb_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(sc);
+    const bi = m.mlx_array_new_data(@ptrCast(&bi_host), &sb_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(bi);
+    const no_scale = m.mlx_array_new();
+    defer _ = m.mlx_array_free(no_scale);
+
+    const rhs_tk = [_]u32{ 2, 0, 1, 2, 0, 0, 2, 1 };
+    const rhs_kt = [_]u32{ 2, 0, 1, 2, 0, 1, 2, 0 };
+    const cases = [_]GatherCase{
+        // The MoE call: a batch [T,1] against rhs [T,topk]; lhs defaults to arange(T).reshape(T,1).
+        .{ .name = "a [4,1,1,K], rhs [4,2]", .a_shape = &.{ T, 1, 1, K }, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 0, 0, 1, 1, 2, 2, 3, 3 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        // The default lhs has shape [4], which does not broadcast against [4,2].
+        .{ .name = "a [4,1,K], rhs [4,2]", .a_shape = &.{ T, 1, K }, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 } },
+        // a batch [1,T] against rhs [topk,T]: the default lhs is m % T, not m / topk.
+        .{ .name = "a [1,4,1,K], rhs [2,4]", .a_shape = &.{ 1, T, 1, K }, .rhs = &rhs_kt, .rhs_shape = &.{ 2, T }, .want_lhs = &.{ 0, 1, 2, 3, 0, 1, 2, 3 }, .want_rhs = &rhs_kt, .want_shape = &.{ 2, T, 1, N } },
+        // lhs [T,1] against rhs [T,topk]: lhs has fewer elements than the output batch.
+        .{ .name = "lhs [4,1] u32, rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ 2, 0, 3, 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .uint32, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 2, 2, 0, 0, 3, 3, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        // lhs given, rhs absent: rhs defaults to arange(E), and the output shape is the broadcast's.
+        .{ .name = "lhs [2,1], no rhs", .a_shape = &.{ T, 1, K }, .lhs = &.{ 3, 1 }, .lhs_shape = &.{ 2, 1 }, .want_lhs = &.{ 3, 3, 3, 1, 1, 1 }, .want_rhs = &.{ 0, 1, 2, 0, 1, 2 }, .want_shape = &.{ 2, E, 1, N } },
+        // Negative int32 indices wrap once, as qs_read_idx does on main: -1 is the last row or expert.
+        .{ .name = "negative i32 lhs [4,1], rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ neg(1), 0, neg(2), 1 }, .lhs_shape = &.{ T, 1 }, .rhs = &.{ neg(1), 0, 1, neg(1), 0, 0, 2, 1 }, .rhs_shape = &.{ T, 2 }, .want_lhs = &.{ 3, 3, 0, 0, 2, 2, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        // 1-, 2- and 8-byte integer indices are converted to 32 bits before the kernel reads them.
+        .{ .name = "int8 lhs [4,1], int64 rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ neg(1), 0, neg(2), 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .int8, .rhs = &.{ neg(1), 0, 1, neg(1), 0, 0, 2, 1 }, .rhs_shape = &.{ T, 2 }, .rhs_dtype = .int64, .want_lhs = &.{ 3, 3, 0, 0, 2, 2, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        .{ .name = "uint16 lhs [4,1], uint64 rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ 2, 0, 3, 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .uint16, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .rhs_dtype = .uint64, .want_lhs = &.{ 2, 2, 0, 0, 3, 3, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        .{ .name = "int16 lhs [4,1], uint8 rhs [4,2]", .a_shape = &.{ T, 1, K }, .lhs = &.{ 2, neg(4), 3, 1 }, .lhs_shape = &.{ T, 1 }, .lhs_dtype = .int16, .rhs = &rhs_tk, .rhs_shape = &.{ T, 2 }, .rhs_dtype = .uint8, .want_lhs = &.{ 2, 2, 0, 0, 3, 3, 1, 1 }, .want_rhs = &rhs_tk, .want_shape = &.{ T, 2, 1, N } },
+        // lhs [1] broadcasts against the default rhs [3], so the dtype is the only reason to refuse.
+        .{ .name = "bool lhs [1]", .a_shape = &.{ T, 1, K }, .lhs = &.{1}, .lhs_shape = &.{1}, .lhs_dtype = .bool_ },
+        .{ .name = "float lhs [1]", .a_shape = &.{ T, 1, K }, .lhs = &.{1}, .lhs_shape = &.{1}, .lhs_dtype = .float32 },
+        // No indices: stock returns matmul / quantized_matmul instead of gathering.
+        .{ .name = "a [3,1,K], no indices", .a_shape = &.{ E, 1, K }, .want_lhs = &.{ 0, 1, 2 }, .want_rhs = &.{ 0, 1, 2 }, .want_shape = &.{ E, 1, N } },
+        .{ .name = "a [3,2,K], no indices", .a_shape = &.{ E, 2, K }, .want_lhs = &.{ 0, 1, 2, 3, 4, 5 }, .want_rhs = &.{ 0, 0, 1, 1, 2, 2 }, .want_shape = &.{ E, 2, N }, .qmm_refused = true },
+        .{ .name = "a [2,K], no indices", .a_shape = &.{ 2, K }, .want_lhs = &.{ 0, 1, 0, 1, 0, 1 }, .want_rhs = &.{ 0, 0, 1, 1, 2, 2 }, .want_shape = &.{ E, 2, N }, .qmm_refused = true },
+    };
+
+    var failed: usize = 0;
+    inline for (.{ false, true }) |quantized| {
+        cases: for (cases) |c| {
+            const a_arr = m.mlx_array_new_data(@ptrCast(&x_host), c.a_shape.ptr, @intCast(c.a_shape.len), .bfloat16);
+            defer _ = m.mlx_array_free(a_arr);
+            const lhs = gatherIndexArray(c.lhs, c.lhs_shape, c.lhs_dtype);
+            defer _ = m.mlx_array_free(lhs);
+            const rhs = gatherIndexArray(c.rhs, c.rhs_shape, c.rhs_dtype);
+            defer _ = m.mlx_array_free(rhs);
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const rc = if (quantized)
+                m.mlx_gather_qmm(&out, a_arr, wq, sc, bi, lhs, rhs, true, m.mlx_optional_int.some(GS), m.mlx_optional_int.some(4), "affine", no_scale, false, s)
+            else
+                m.mlx_gather_mm(&out, a_arr, b_arr, lhs, rhs, false, s);
+            const expected = if (quantized and c.qmm_refused) null else c.want_lhs;
+            const want_lhs = expected orelse {
+                if (rc == 0) {
+                    std.debug.print("[quicksilver] gather quantized={} '{s}': want an error, got rc=0\n", .{ quantized, c.name });
+                    failed += 1;
+                }
+                continue;
+            };
+            if (rc != 0) {
+                std.debug.print("[quicksilver] gather quantized={} '{s}': rc={d}\n", .{ quantized, c.name, rc });
+                failed += 1;
+                continue;
+            }
+            const got_shape = m.mlx_array_shape(out)[0..m.mlx_array_ndim(out)];
+            if (!std.mem.eql(c_int, c.want_shape, got_shape)) {
+                std.debug.print("[quicksilver] gather quantized={} '{s}': shape {any}, want {any}\n", .{ quantized, c.name, got_shape, c.want_shape });
+                failed += 1;
+                continue;
+            }
+            const got = m.mlx_array_data_bfloat16(out).?[0 .. want_lhs.len * N];
+            for (want_lhs, c.want_rhs, 0..) |xr, e, p| for (0..N) |n| {
+                var acc: f32 = 0;
+                for (0..K) |k| acc += qs.bf16ToF32(x_host[xr * K + k]) * deq[(e * N + n) * K + k];
+                const want = qs.f32ToBf16(acc);
+                if (got[p * N + n] != want) {
+                    std.debug.print("[quicksilver] gather quantized={} '{s}': row {d} col {d} got {d}, want {d}\n", .{ quantized, c.name, p, n, qs.bf16ToF32(got[p * N + n]), qs.bf16ToF32(want) });
+                    failed += 1;
+                    continue :cases;
+                }
+            };
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
 }

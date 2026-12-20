@@ -161,7 +161,7 @@ test "validate_cli: CLI exit codes 0, 1, 2, 3 and stdout/stderr separation" {
         try tmp.dir.createDirPath(io, "hostile/scripts/ci");
         const hostile_abs = try tmp.dir.realPathFileAlloc(io, "hostile", allocator);
         defer allocator.free(hostile_abs);
-        const planted_body = try std.fmt.allocPrint(allocator, "#!/bin/sh\ntouch '{s}/planted_ran'\nprintf '{s}/m\\t{s}/ml\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ hostile_abs, hostile_abs, hostile_abs, hostile_abs });
+        const planted_body = try std.fmt.allocPrint(allocator, "#!/bin/sh\ntouch '{s}/planted_ran'\nprintf '{s}/m\\t{s}/ml\\t32023.921\\t32023.921.6\\t{s}\\t/dev\\n'\n", .{ hostile_abs, hostile_abs, hostile_abs, hostile_abs });
         defer allocator.free(planted_body);
         try tmp.dir.writeFile(io, .{ .sub_path = "hostile/scripts/ci/fetch-pinned.sh", .data = planted_body, .flags = .{ .permissions = .executable_file } });
         const cli_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, cli_path, allocator);

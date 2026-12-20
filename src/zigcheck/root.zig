@@ -91,6 +91,39 @@ pub const NoSelfAfterRmw = struct {
     drop_guard_var: []const u8 = "prev_refs",
 };
 
+/// Enforces an allowlist of git subcommands on untrusted-git tool calls (`.git_untrusted_meta`
+/// and `.git_untrusted_fetch`), confining `rev-parse` to `verifyCheckout`, `ls-remote` to the
+/// listing owner, and `clone` to `fetchCheckout` targeting the staging directory identifier.
+pub const UntrustedGitSubcommands = struct {
+    tool_rows: []const []const u8,
+    allowed_subcommands: []const []const u8,
+    verify_owners: []const Site,
+    verify_subcommands: []const []const u8,
+    listing_owners: []const Site,
+    listing_subcommands: []const []const u8,
+    clone_owners: []const Site,
+    clone_target_ident: []const u8,
+    allowed_leading_flags: []const []const u8 = &.{"--literal-pathspecs"},
+    excluded_sites: []const Site = &.{},
+};
+
+/// Derives a forbidden string-literal set from string literals inside `owners` whose decoded
+/// values end with any suffix in `derive_suffixes` (via `ast.decodeStringNode`), plus optional
+/// `extra` literals. Any occurrence of a derived string outside `owners` within `scope` fails.
+/// When `forbid_alias_roots_from` is set (e.g. `"src/root.zig"`), any `.zig` path literal
+/// outside `owners` whose target file relatively `@import`s a file in the root's transitive
+/// relative-import closure also fails (catches hand-built alias roots).
+pub const StringsOnlyInOwners = struct {
+    derive_suffixes: []const []const u8,
+    extra: []const []const u8 = &.{},
+    /// When true, follows `dep.module("<name>")` calls inside `owners` to the matching
+    /// `b.addModule("<name>", .{ .root_source_file = b.path(...) })` declarations in walked
+    /// package `build.zig` files, so every package-owned leaf root path is also derived and
+    /// forbidden outside its package owner.
+    derive_dep_modules: bool = false,
+    forbid_alias_roots_from: ?[]const u8 = null,
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
@@ -99,6 +132,8 @@ pub const Rule = union(enum) {
     fn_requires: FnRequires,
     forbid_names_in_decls: ForbidNamesInDecls,
     no_self_after_rmw: NoSelfAfterRmw,
+    untrusted_git_subcommands: UntrustedGitSubcommands,
+    strings_only_in_owners: StringsOnlyInOwners,
 };
 
 /// One owner-rule row in `table.zig`.
@@ -243,6 +278,8 @@ pub fn checkTreeWithOptions(
 
     var state = try rules.RunState.init(allocator, rows, computed_allow);
     defer state.deinit(allocator);
+    state.root_dir = root_dir;
+    state.io = io;
 
     for (files.items) |f| {
         try rules.checkBytes(allocator, f.rel_path, f.bytes, rows, computed_allow, &state, &report);

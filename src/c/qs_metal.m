@@ -600,7 +600,7 @@ QS_HIDDEN size_t qs_buffer_length(void* buf) {
 
 typedef struct QsPrecompiledLibEntry {
     uint8_t sha[CC_SHA256_DIGEST_LENGTH];
-    uint32_t lang_ver; // 0 = language-version agnostic (Metal 3.2), else exact MTLLanguageVersion required
+    uint32_t lang_ver; // 0 = language-version agnostic (Metal 3.2), else minimum MTLLanguageVersion (e.g. 0x00040000)
     int32_t math_mode;
     const void* bytes;
     size_t len;
@@ -610,6 +610,10 @@ typedef struct QsPrecompiledLibEntry {
 static pthread_mutex_t g_precompiled_mu = PTHREAD_MUTEX_INITIALIZER;
 static QsPrecompiledLibEntry g_precompiled_libs[QS_PRECOMPILED_LIB_CAP];
 static int g_precompiled_lib_count = 0;
+
+QS_HIDDEN int qs_precompiled_lang_ver_matches(uint32_t entry_lang_ver, uint32_t runtime_lang_ver) {
+    return (entry_lang_ver == 0u || entry_lang_ver <= runtime_lang_ver) ? 1 : 0;
+}
 
 QS_HIDDEN int qs_library_register_precompiled(
     const uint8_t source_sha256[32],
@@ -761,6 +765,32 @@ static void compute_source_sha256(const char* source, size_t source_len, uint8_t
     CC_SHA256_Final(out_digest, &ctx);
 }
 
+#ifdef QS_ENABLE_TEST_PROBES
+QS_HIDDEN int qs_library_is_precompiled(
+    void* dev,
+    const char* source,
+    size_t source_len,
+    int math_mode) {
+    if (dev == NULL || source == NULL || source_len == 0) return -1;
+    MTLLanguageVersion lang_ver = detect_metal_version();
+    uint8_t src_sha[CC_SHA256_DIGEST_LENGTH];
+    compute_source_sha256(source, source_len, src_sha);
+    int res = -1;
+    pthread_mutex_lock(&g_lib_cache_mu);
+    for (int i = 0; i < g_lib_cache_count; ++i) {
+        if (g_lib_cache[i].dev == dev &&
+            g_lib_cache[i].lang_ver == (uint32_t)lang_ver &&
+            g_lib_cache[i].math_mode == (int32_t)math_mode &&
+            memcmp(g_lib_cache[i].sha, src_sha, CC_SHA256_DIGEST_LENGTH) == 0) {
+            res = g_lib_cache[i].is_precompiled ? 1 : 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lib_cache_mu);
+    return res;
+}
+#endif
+
 QS_HIDDEN void* qs_pipeline_compile(
     void* dev,
     const char* source,
@@ -803,8 +833,7 @@ QS_HIDDEN void* qs_pipeline_compile(
             size_t pre_len = 0;
             pthread_mutex_lock(&g_precompiled_mu);
             for (int i = 0; i < g_precompiled_lib_count; ++i) {
-                if ((g_precompiled_libs[i].lang_ver == 0u ||
-                     g_precompiled_libs[i].lang_ver == (uint32_t)lang_ver) &&
+                if (qs_precompiled_lang_ver_matches(g_precompiled_libs[i].lang_ver, (uint32_t)lang_ver) &&
                     g_precompiled_libs[i].math_mode == (int32_t)math_mode &&
                     memcmp(g_precompiled_libs[i].sha, src_sha, CC_SHA256_DIGEST_LENGTH) == 0) {
                     pre_bytes = g_precompiled_libs[i].bytes;

@@ -525,9 +525,20 @@ def main() -> int:
         "--baseline-rev",
         help="explicit git rev override (only for re-checking ops already moved before merge-base)",
     )
-    ap.add_argument("--baseline-file", help="optional baseline qs_llm.metal file override")
-    ap.add_argument("--repo-root", default=".", help="repository root containing packages/groups/{common,llm} and src/ext/llm.zig")
-    ap.add_argument("--kernels", nargs="+", required=True, help="unit:kernel_name pairs (unit is core or transcendental)")
+    ap.add_argument(
+        "--baseline-path",
+        default="src/metal/qs_llm.metal",
+        help="repo-relative baseline Metal shader path in git (default: src/metal/qs_llm.metal)",
+    )
+    ap.add_argument("--baseline-file", help="optional baseline Metal file override")
+    ap.add_argument(
+        "--unit",
+        action="append",
+        default=[],
+        help="repeatable unit=repo_rel_path override (default: quickgroup-llm core & transcendental)",
+    )
+    ap.add_argument("--repo-root", default=".", help="repository root containing packages/groups and src/")
+    ap.add_argument("--kernels", nargs="+", required=True, help="unit:kernel_name pairs")
     ap.add_argument("--skip-negative", action="store_true", help="skip negative fixtures")
     args = ap.parse_args()
 
@@ -545,8 +556,8 @@ def main() -> int:
         baseline_msl = read_text(args.baseline_file)
         msl_source_desc = args.baseline_file
     else:
-        baseline_msl = git_show(args.repo_root, baseline_sha, "src/metal/qs_llm.metal")
-        msl_source_desc = f"{baseline_sha[:12]}:src/metal/qs_llm.metal"
+        baseline_msl = git_show(args.repo_root, baseline_sha, args.baseline_path)
+        msl_source_desc = f"{baseline_sha[:12]}:{args.baseline_path}"
 
     base_host_zig = git_show(args.repo_root, baseline_sha, "src/ext/llm.zig")
     cand_host_zig = read_text(os.path.join(args.repo_root, "src/ext/llm.zig"))
@@ -555,10 +566,18 @@ def main() -> int:
     cand_manifest_modes = load_manifest_math_modes(args.repo_root)
 
     hdr_src = read_text(os.path.join(args.repo_root, "packages/groups/common/include/qs_kernel.h"))
-    unit_paths = {
-        "core": os.path.join(args.repo_root, "packages/groups/llm/kernels/qs_llm_core.qk.hpp"),
-        "transcendental": os.path.join(args.repo_root, "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp"),
-    }
+    if args.unit:
+        unit_paths: dict[str, str] = {}
+        for u_spec in args.unit:
+            if "=" not in u_spec:
+                ap.error(f"invalid --unit {u_spec!r}; expected name=path")
+            u_name, u_rel = u_spec.split("=", 1)
+            unit_paths[u_name] = u_rel if os.path.isabs(u_rel) else os.path.join(args.repo_root, u_rel)
+    else:
+        unit_paths = {
+            "core": os.path.join(args.repo_root, "packages/groups/llm/kernels/qs_llm_core.qk.hpp"),
+            "transcendental": os.path.join(args.repo_root, "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp"),
+        }
 
     print(f"metal_compiler: {metal_compiler_version()}")
     print(f"baseline_sha: {baseline_desc}")
@@ -588,7 +607,8 @@ def main() -> int:
             unit_key = (unit, tuple(cand_defines))
             for std in ("metal3.2", "metal4.0"):
                 if (unit_key, std) not in compiled_units:
-                    msl = assemble_portable(hdr_src, read_text(unit_paths[unit]))
+                    unit_src = read_text(unit_paths[unit])
+                    msl = assemble_portable(hdr_src, unit_src) if '#include "qs_kernel.h"' in unit_src else unit_src
                     compiled_units[(unit_key, std)] = compile_to_air_ll(
                         msl, tmp, f"{unit}_{len(cand_defines)}", std=std, extra_defines=cand_defines
                     )

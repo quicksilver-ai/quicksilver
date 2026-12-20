@@ -25,8 +25,21 @@ else
   quickdevice_bin=$work/qd-out/bin/quickdevice
 fi
 [[ -x $quickdevice_bin ]] || { echo "Missing executable $quickdevice_bin" >&2; exit 1; }
+if [[ -n ${QPK_FAULT_CLI:-} ]]; then
+  fault_cli_bin=$QPK_FAULT_CLI
+elif [[ -x $repo/zig-out/bin/qpk-fault-cli ]]; then
+  fault_cli_bin=$repo/zig-out/bin/qpk-fault-cli
+elif [[ -x $repo/packages/quickpack/zig-out/bin/qpk-fault-cli ]]; then
+  fault_cli_bin=$repo/packages/quickpack/zig-out/bin/qpk-fault-cli
+else
+  (cd "$repo/packages/quickpack" && zig build fault-cli --prefix "$work/fault-out")
+  fault_cli_bin=$work/fault-out/bin/qpk-fault-cli
+fi
+[[ -x $fault_cli_bin ]] || { echo "Missing executable $fault_cli_bin" >&2; exit 1; }
 cd "$work"
-mkdir home
+mkdir home shipped-bin fault-bin
+ln -sf "$qpk" "$work/shipped-bin/qpk"
+ln -sf "$fault_cli_bin" "$work/fault-bin/qpk"
 run_qpk() {
   env -i HOME="$work/home" PATH="$PATH" "$qpk" "$@"
 }
@@ -176,13 +189,232 @@ package:
   name: nax-consumer
   version: 1.0.0
 scripts:
-  show: 'echo "$QPK_SETTING_NAX" > nax.out'
+  show: 'echo "${QPK_SETTING_NAX-unset}" > nax.out'
+  serve: 'qpk run engine'
+  engine: 'echo "${QPK_SETTING_NAX-unset}" > nax.out'
 YAML
+
+# Probe live host facts once so Tests 1, 2, 4, 5 know the host's live vendor and NAX status.
+probe_facts=$(env -i HOME="$work/home" PATH="$PATH" "$quickdevice_bin" probe --no-overlay --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+vendor = d.get("vendor", "")
+prov = d.get("provenance", {})
+feats = d.get("features", [])
+fprov = prov.get("features", [])
+def has_obs(name):
+    for idx, feat in enumerate(feats):
+        if feat.lower() == name.lower():
+            return idx < len(fprov) and fprov[idx] in ("metal", "host")
+    return False
+has_nax = (
+    prov.get("gpu_family") == "metal"
+    and str(d.get("gpu_family", "")).lower() == "apple10"
+    and has_obs("metal4")
+    and has_obs("nax_int8")
+    and has_obs("nax_bf16")
+)
+print(f"{vendor} {1 if has_nax else 0}")
+')
+read -r live_vendor live_has_nax <<< "$probe_facts"
+case "$(uname -s)" in
+  Darwin) default_ep=metal ;;
+  *) default_ep=cpu ;;
+esac
+
+# Proof Test 1 (R02/R03/R04): live host facts never choose recipes without a declared device.
+if [[ "$live_vendor" != "apple" ]]; then
+  echo "skipped: live probe vendor is not apple"
+else
+  mkdir -p obs-t1/dep-orig obs-t1/dep-override
+  echo "orig" > obs-t1/dep-orig/file.txt
+  echo "override" > obs-t1/dep-override/file.txt
+  cat > obs-t1/quickpack.yaml <<'YAML'
+package:
+  name: obs-t1-app
+  version: 0.1.0
+licenses:
+  check: false
+libs:
+  demo:
+    source: path
+    path: dep-orig
+YAML
+  cat > obs-t1/apple-override.yaml <<'YAML'
+recipe:
+  name: apple-override
+target:
+  vendor: apple
+overrides:
+  libs:
+    demo:
+      path: dep-override
+YAML
+  (cd obs-t1 && env -i HOME="$work/home" PATH="$PATH" \
+    QPK_RECIPES="$work/obs-t1/apple-override.yaml" \
+    "$qpk" lock >t1-lock.log 2>&1) || { cat obs-t1/t1-lock.log >&2; exit 1; }
+  test -f obs-t1/quickpack.lock
+  if grep -Fq "recipe:" obs-t1/quickpack.lock; then
+    echo "Test 1 failed: observed vendor matched a recipe in quickpack.lock" >&2
+    cat obs-t1/quickpack.lock >&2
+    exit 1
+  fi
+  grep -Fq "resolved: path:dep-orig" obs-t1/quickpack.lock || { cat obs-t1/quickpack.lock >&2; exit 1; }
+  if grep -Fq "dep-override" obs-t1/quickpack.lock; then
+    echo "Test 1 failed: lock dep path was overridden without a declared device" >&2
+    cat obs-t1/quickpack.lock >&2
+    exit 1
+  fi
+fi
+
+# Proof Test 2 (R05/R09/R12): no declared device -> QPK_DEVICE is unset and QPK_ENDPOINT is build default.
+mkdir -p obs-t2
+cat > obs-t2/quickpack.yaml <<'YAML'
+package:
+  name: obs-t2-app
+  version: 0.1.0
+scripts:
+  envcheck: 'printf "%s %s\n" "${QPK_DEVICE-unset}" "$QPK_ENDPOINT" > out.txt'
+YAML
+(cd obs-t2 && env -i HOME="$work/home" PATH="$PATH" "$qpk" run envcheck >t2.log 2>&1) || { cat obs-t2/t2.log >&2; exit 1; }
+test "$(cat obs-t2/out.txt)" = "unset $default_ep" || {
+  echo "Test 2 failed: expected 'unset $default_ep', got '$(cat obs-t2/out.txt)'" >&2
+  exit 1
+}
+
+# Proof Test 3 (R09/R11/R13): top-level `qpk lock`, then `qpk run ci` running nested `qpk install --frozen` passes.
+mkdir -p obs-t3/dep
+echo "payload" > obs-t3/dep/data.txt
+cat > obs-t3/quickpack.yaml <<'YAML'
+package:
+  name: obs-t3-app
+  version: 0.1.0
+licenses:
+  check: false
+libs:
+  demo:
+    source: path
+    path: dep
+scripts:
+  ci: 'qpk install --frozen'
+YAML
+(cd obs-t3 && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" "$qpk" lock >t3-lock.log 2>&1) || { cat obs-t3/t3-lock.log >&2; exit 1; }
+(cd obs-t3 && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" "$qpk" run ci >t3-ci.log 2>&1) || { cat obs-t3/t3-ci.log >&2; exit 1; }
+
+# Proof Test 4 (#340 gate + Invariant 3 + D2(a)):
 for order in "$qd/recipes/apple-nax.yaml,$qd/recipes/apple-metal.yaml" "$qd/recipes/apple-metal.yaml,$qd/recipes/apple-nax.yaml"; do
   rm -f nax/nax.out
-  (cd nax && env -i HOME="$work/home" PATH="$PATH" QPK_RECIPES="$order" "$qpk" run --device "$fixtures/apple10.yaml" show)
+  # Planning/selection (`qpk list`) still accepts declared `--device apple10.yaml`.
+  (cd nax && env -i HOME="$work/home" PATH="$PATH" QPK_RECIPES="$order" "$qpk" list --device "$fixtures/apple10.yaml" >nax-list.log 2>&1)
+  grep -Fq "applied recipe 'apple-metal'" nax/nax-list.log
+  grep -Fq "applied recipe 'apple-nax'" nax/nax-list.log
+  # Runtime export (`qpk run`) refuses QPK_SETTING_NAX=1 when live NAX observer returns false.
+  if (cd nax && env -i HOME="$work/home" PATH="$work/fault-bin:$PATH" \
+      QPK_TEST_OBSERVE_NAX=0 QPK_RECIPES="$order" \
+      "$fault_cli_bin" run --device "$fixtures/apple10.yaml" show >nax-run-false.log 2>&1); then
+    echo "expected qpk run to refuse NAX export when observer returns false" >&2
+    cat nax/nax-run-false.log >&2
+    exit 1
+  fi
+  grep -Fq "UnobservedHardwareFeature" nax/nax-run-false.log
+  grep -Fq "QPK_SETTING_NAX" nax/nax-run-false.log
+  test ! -e nax/nax.out
+  # D2(a): when declared file selects apple-nax AND observer returns true, QPK_SETTING_NAX=1 is exported.
+  (cd nax && env -i HOME="$work/home" PATH="$work/fault-bin:$PATH" \
+    QPK_TEST_OBSERVE_NAX=1 QPK_RECIPES="$order" \
+    "$fault_cli_bin" run --device "$fixtures/apple10.yaml" show >nax-run-true.log 2>&1) || { cat nax/nax-run-true.log >&2; exit 1; }
   test "$(cat nax/nax.out)" = "1"
 done
+# #340 negative control: spoofing env vars (QPK_FEATURES, QPK_GPU_FAMILY, QPK_VENDOR, QPK_SETTING_NAX)
+# on a non-Apple10 / non-Metal-4 profile must never select apple-nax or export QPK_SETTING_NAX=1.
+rm -f nax/nax.out
+(cd nax && env -i HOME="$work/home" PATH="$PATH" \
+  QPK_VENDOR=apple QPK_GPU_FAMILY=apple10 QPK_ENDPOINT=metal \
+  QPK_FEATURES="metal4,nax_int8,nax_bf16,simdgroup_matrix" \
+  QPK_SETTING_NAX=1 \
+  QPK_RECIPES="$qd/recipes/apple-metal.yaml,$qd/recipes/apple-nax.yaml" \
+  "$qpk" run --device "$fixtures/apple9.yaml" show >nax-spoof.log 2>&1)
+if grep -Fq "applied recipe 'apple-nax'" nax/nax-spoof.log; then
+  echo "env spoof unexpectedly selected apple-nax" >&2
+  cat nax/nax-spoof.log >&2
+  exit 1
+fi
+test "$(cat nax/nax.out)" = "0"
+# Invariant 3: inherited QPK_SETTING_NAX=1 with no NAX recipe is unconditionally stripped from child env
+# (both with a declared device and without one, and even when the NAX observer returns true).
+rm -f nax/nax.out
+(cd nax && env -i HOME="$work/home" PATH="$PATH" \
+  QPK_SETTING_NAX=1 \
+  "$qpk" run --device "$fixtures/apple9.yaml" show >nax-strip-dev.log 2>&1)
+test "$(cat nax/nax.out)" = "unset"
+rm -f nax/nax.out
+(cd nax && env -i HOME="$work/home" PATH="$work/fault-bin:$PATH" \
+  QPK_TEST_OBSERVE_NAX=1 QPK_SETTING_NAX=1 \
+  "$fault_cli_bin" run show >nax-strip-nodev.log 2>&1)
+test "$(cat nax/nax.out)" = "unset"
+
+# Proof Test 5 (nested NAX with QPK_DEVICE_FILE + shipped qpk ignores stub env var):
+rm -f nax/nax.out
+(cd nax && env -i HOME="$work/home" PATH="$work/fault-bin:$PATH" \
+  QPK_DEVICE_FILE="$fixtures/apple10.yaml" \
+  QPK_RECIPES="$qd/recipes/apple-metal.yaml:$qd/recipes/apple-nax.yaml" \
+  QPK_TEST_OBSERVE_NAX=1 \
+  "$work/fault-bin/qpk" run serve >nax-nested-true.log 2>&1) || { cat nax/nax-nested-true.log >&2; exit 1; }
+test "$(cat nax/nax.out)" = "1"
+
+rm -f nax/nax.out
+if (cd nax && env -i HOME="$work/home" PATH="$work/fault-bin:$PATH" \
+    QPK_DEVICE_FILE="$fixtures/apple10.yaml" \
+    QPK_RECIPES="$qd/recipes/apple-metal.yaml:$qd/recipes/apple-nax.yaml" \
+    QPK_TEST_OBSERVE_NAX=0 \
+    "$work/fault-bin/qpk" run serve >nax-nested-false.log 2>&1); then
+  echo "Test 5 failed: nested NAX run should be refused when observer is false" >&2
+  cat nax/nax-nested-false.log >&2
+  exit 1
+fi
+grep -Fq "UnobservedHardwareFeature" nax/nax-nested-false.log
+test ! -e nax/nax.out
+
+# Shipped `qpk` binary must completely ignore `QPK_TEST_OBSERVE_NAX` (no env-var stub compiled in).
+rm -f nax/nax.out
+if [[ "$live_has_nax" = "1" ]]; then
+  (cd nax && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" \
+    QPK_DEVICE_FILE="$fixtures/apple10.yaml" \
+    QPK_RECIPES="$qd/recipes/apple-metal.yaml:$qd/recipes/apple-nax.yaml" \
+    QPK_TEST_OBSERVE_NAX=0 \
+    "$work/shipped-bin/qpk" run serve >nax-shipped-ignore.log 2>&1) || { cat nax/nax-shipped-ignore.log >&2; exit 1; }
+  test "$(cat nax/nax.out)" = "1"
+  rm -f nax/nax.out
+  (cd nax && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" \
+    QPK_DEVICE_FILE="$fixtures/apple10.yaml" \
+    QPK_RECIPES="$qd/recipes/apple-metal.yaml:$qd/recipes/apple-nax.yaml" \
+    QPK_TEST_OBSERVE_NAX=invalid \
+    "$work/shipped-bin/qpk" run serve >nax-shipped-invalid.log 2>&1) || { cat nax/nax-shipped-invalid.log >&2; exit 1; }
+  test "$(cat nax/nax.out)" = "1"
+else
+  if (cd nax && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" \
+      QPK_DEVICE_FILE="$fixtures/apple10.yaml" \
+      QPK_RECIPES="$qd/recipes/apple-metal.yaml:$qd/recipes/apple-nax.yaml" \
+      QPK_TEST_OBSERVE_NAX=1 \
+      "$work/shipped-bin/qpk" run serve >nax-shipped-ignore.log 2>&1); then
+    echo "shipped qpk unexpectedly honored QPK_TEST_OBSERVE_NAX=1" >&2
+    cat nax/nax-shipped-ignore.log >&2
+    exit 1
+  fi
+  grep -Fq "UnobservedHardwareFeature" nax/nax-shipped-ignore.log
+  test ! -e nax/nax.out
+  if (cd nax && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" \
+      QPK_DEVICE_FILE="$fixtures/apple10.yaml" \
+      QPK_RECIPES="$qd/recipes/apple-metal.yaml:$qd/recipes/apple-nax.yaml" \
+      QPK_TEST_OBSERVE_NAX=invalid \
+      "$work/shipped-bin/qpk" run serve >nax-shipped-invalid.log 2>&1); then
+    echo "shipped qpk unexpectedly succeeded with QPK_TEST_OBSERVE_NAX=invalid" >&2
+    cat nax/nax-shipped-invalid.log >&2
+    exit 1
+  fi
+  grep -Fq "UnobservedHardwareFeature" nax/nax-shipped-invalid.log
+  test ! -e nax/nax.out
+fi
 # Parity: qpk and quickdevice check must agree on the same profile + recipe set.
 python3 - "$qpk" "$quickdevice_bin" "$work" "$qd" "$repo" <<'PY'
 import json, os, subprocess, sys
@@ -218,12 +450,11 @@ def run_quickdevice(profile, endpoint, recipes):
 
 
 def run_qpk(profile, endpoint, recipes):
-    args = [qpk, 'run', '--device', profile]
+    args = [qpk, 'list', '--device', profile]
     if endpoint:
         args += ['--endpoint', endpoint]
     for r in recipes:
         args += ['--recipe', r]
-    args += ['report']
     p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=work, env=env)
     err = p.stderr.decode()
     applied = []
@@ -513,6 +744,139 @@ p = subprocess.run(
 )
 assert p.returncode != 0 and 'UnrepresentableScalar' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
 assert not os.path.exists(unrep_profile), 'unrepresentable declare must not create output file'
+
+# ── #620: Single complete-profile reader parity (`quickdevice` vs `qpk`) ──────
+import re
+p620_dir = os.path.join(rt_dir, 'p620')
+os.makedirs(p620_dir, exist_ok=True)
+key_re = re.compile(r"\(key '([^']+)'\):\s*([^\n]+)")
+
+# Cross-tool refusal cases: (slug, yaml_text, expected_diag_key, required_msg_tokens)
+# Files are named neutrally (r00.yaml, ...) so paths can never match key or message tokens.
+refusal_cases = [
+    # Group 1 aliases (must name both alias key and canonical key in message)
+    ('alias_id', 'id: apple-m5\nendpoints: [metal]\n', 'id', ['device_id']),
+    ('alias_model', 'model: "Apple M5"\nendpoints: [metal]\n', 'model', ['chip']),
+    ('alias_family', 'family: apple10\nendpoints: [metal]\n', 'family', ['gpu_family']),
+    ('alias_cores', 'cores: 40\nendpoints: [metal]\n', 'cores', ['gpu_cores']),
+    ('alias_memory_gb', 'memory_gb: 64\nendpoints: [metal]\n', 'memory_gb', ['vram_gb']),
+    ('alias_vram_gib', 'vram_gib: 64\nendpoints: [metal]\n', 'vram_gib', ['vram_gb']),
+    ('alias_memory_gib', 'memory_gib: 64\nendpoints: [metal]\n', 'memory_gib', ['vram_gb']),
+    ('alias_total_gb', 'total_gb: 64\nendpoints: [metal]\n', 'total_gb', ['vram_gb']),
+    ('alias_supported_endpoints', 'supported_endpoints: [metal]\n', 'supported_endpoints', ['endpoints']),
+    ('alias_endpoint', 'endpoint: metal\nendpoints: [metal]\n', 'endpoint', ['endpoints']),
+    ('alias_default_endpoint', 'default_endpoint: metal\nendpoints: [metal]\n', 'default_endpoint', ['endpoints']),
+    # Group 2 map forms
+    ('map_endpoints', 'endpoints:\n  metal: true\n', 'endpoints', ['list']),
+    ('map_features', 'endpoints: [metal]\nfeatures:\n  nax: true\n', 'features', ['list']),
+    ('map_tags', 'endpoints: [metal]\ntags:\n  fast: true\n', 'tags', ['list']),
+    # Group 3 nested sections & bad device wrapper
+    ('sec_host', 'host:\n  os: macos\n', 'host', ['flat']),
+    ('sec_hardware', 'hardware:\n  vram_gb: 64\n', 'hardware', ['flat']),
+    ('sec_gpu', 'gpu:\n  gpu_cores: 40\n', 'gpu', ['flat']),
+    ('sec_memory', 'memory:\n  vram_gb: 64\n', 'memory', ['flat']),
+    ('device_siblings', 'device:\n  vendor: apple\nvendor: apple\n', 'device', ['sibling']),
+    ('device_scalar', 'device: apple-m5\n', 'device', ['device_id']),
+    # Group 4 validation
+    ('bad_vendor', 'vendor: bogus\nendpoints: [metal]\n', 'vendor', ['vendor']),
+    ('bad_arch', 'arch: riscv64\nendpoints: [metal]\n', 'arch', ['arch']),
+    ('bad_os', 'os: plan9\nendpoints: [metal]\n', 'os', ['os']),
+    ('bad_ep_dash', 'endpoints: ["-metal"]\n', 'endpoints', ['endpoint']),
+    ('bad_ep_default', 'endpoints: [default]\n', 'endpoints', ['default']),
+    ('bad_ep_unknown', 'endpoints: [unknown]\n', 'endpoints', ['unknown']),
+    ('bad_ov_key', 'endpoints: [metal]\noverrides:\n  BAD-KEY: "1"\n', 'BAD-KEY', ['C identifier']),
+    ('bad_ov_val_nl', 'endpoints: [metal]\noverrides:\n  GOOD_KEY: "a\\nb"\n', 'GOOD_KEY', ['override']),
+    # Group 5 complete-mode rules
+    ('ov_add_ep', 'add_endpoints: [metal]\n', 'add_endpoints', ['overlay']),
+    ('ov_rem_ep', 'remove_endpoints: [metal]\n', 'remove_endpoints', ['overlay']),
+    ('ov_add_feat', 'add_features: [metal4]\n', 'add_features', ['overlay']),
+    ('ov_rem_feat', 'remove_features: [metal4]\n', 'remove_features', ['overlay']),
+    ('ov_add_tags', 'add_tags: [t1]\n', 'add_tags', ['overlay']),
+    ('ov_rem_tags', 'remove_tags: [t1]\n', 'remove_tags', ['overlay']),
+    ('empty_doc', '# only a comment\n', '<document>', ['empty']),
+    ('quoted_int', 'vram_gb: "64"\nendpoints: [metal]\n', 'vram_gb', ['integer']),
+    ('bad_schema', 'schema_version: 2\nendpoints: [metal]\n', 'schema_version', ['schema_version']),
+    ('capabilities', 'capabilities: [metal4]\nendpoints: [metal]\n', 'capabilities', ['features']),
+]
+
+for idx, (slug, text, want_key, want_msg_tokens) in enumerate(refusal_cases):
+    fpath = os.path.join(p620_dir, f'r{idx:02d}.yaml')
+    with open(fpath, 'w') as fh:
+        fh.write(text)
+    p_qd = subprocess.run([qd_bin, 'show', '--file', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+    p_qpk = subprocess.run([qpk, 'recipe', 'inspect', any_recipe, '--device', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+    out_qd = p_qd.stdout + p_qd.stderr
+    out_qpk = p_qpk.stdout + p_qpk.stderr
+    assert p_qd.returncode != 0, (slug, 'quickdevice accepted', out_qd)
+    assert p_qpk.returncode != 0, (slug, 'qpk accepted', out_qpk)
+    m_qd = key_re.search(out_qd)
+    m_qpk = key_re.search(out_qpk)
+    assert m_qd is not None, (slug, 'quickdevice missing (key ...)', out_qd)
+    assert m_qpk is not None, (slug, 'qpk missing (key ...)', out_qpk)
+    assert m_qd.group(1) == m_qpk.group(1) == want_key, (slug, m_qd.group(1), m_qpk.group(1), want_key)
+    for tok in want_msg_tokens:
+        assert tok in m_qd.group(2), (slug, 'quickdevice msg missing token', tok, m_qd.group(2))
+        assert tok in m_qpk.group(2), (slug, 'qpk msg missing token', tok, m_qpk.group(2))
+
+# Cross-tool acceptance parity: overrides: null, unknown scalar key, sole device: wrapper.
+# Verify both exit 0 and parsed fields match between `quickdevice show --file --json` and `qpk recipe inspect`.
+match_apple_recipe = os.path.join(p620_dir, 'match-apple.yaml')
+with open(match_apple_recipe, 'w') as fh:
+    fh.write(
+        'schema: 1\n'
+        'recipe:\n'
+        '  name: match-apple\n'
+        '  version: 1\n'
+        'target:\n'
+        '  vendor: apple\n'
+        '  endpoint: metal\n'
+        '  device_id: parity-dev\n'
+        'env:\n'
+        '  PARITY_HIT: "1"\n'
+    )
+for idx, (slug, text) in enumerate([
+    ('overrides_null', 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nendpoints: [metal]\noverrides: null\n'),
+    ('unknown_scalar', 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nendpoints: [metal]\nslc_exclusive_bytes: 67108864\n'),
+    ('device_wrapper', 'device:\n  schema_version: 1\n  device_id: parity-dev\n  vendor: apple\n  endpoints: [metal]\n'),
+]):
+    fpath = os.path.join(p620_dir, f'a{idx:02d}.yaml')
+    with open(fpath, 'w') as fh:
+        fh.write(text)
+    p_qd = subprocess.run([qd_bin, 'show', '--file', fpath, '--json'], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+    p_qpk = subprocess.run([qpk, 'recipe', 'inspect', match_apple_recipe, '--device', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+    assert p_qd.returncode == 0, (slug, 'quickdevice failed', p_qd.stdout, p_qd.stderr)
+    assert p_qpk.returncode == 0, (slug, 'qpk failed', p_qpk.stdout, p_qpk.stderr)
+    qd_obj = json.loads(p_qd.stdout)
+    assert qd_obj['device_id'] == 'parity-dev' and qd_obj['vendor'] == 'apple' and qd_obj['endpoints'] == ['metal'], (slug, qd_obj)
+    assert 'endpoint=metal, device=parity-dev, vendor=apple' in (p_qpk.stdout + p_qpk.stderr) and 'Matches current host: YES' in (p_qpk.stdout + p_qpk.stderr), (slug, p_qpk.stdout, p_qpk.stderr)
+
+# #620 Test 5: `quickdevice declare` refuses invalid endpoints/override keys before writing.
+for slug, extra_args in [
+    ('decl_bad_ep_slash', ['--endpoint', 'bad/ep']),
+    ('decl_bad_ep_default', ['--endpoint', 'default']),
+    ('decl_bad_ep_unknown', ['--endpoint', 'unknown']),
+    ('decl_bad_ov_key', ['--override', '123BAD=1']),
+]:
+    out_p = os.path.join(p620_dir, f'{slug}.yaml')
+    p = subprocess.run(
+        [qd_bin, 'declare', '--file', out_p, '--no-metal'] + extra_args,
+        cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+    )
+    assert p.returncode != 0, (slug, p.stdout, p.stderr)
+    assert not os.path.exists(out_p), (slug, 'declare wrote invalid profile')
+
+# Pre-existing file with invalid endpoint must also be refused before writing.
+existing_bad = os.path.join(p620_dir, 'existing-bad.yaml')
+orig_bad_bytes = 'schema_version: 1\nvendor: apple\nendpoints: ["-bad"]\n'
+with open(existing_bad, 'w') as fh:
+    fh.write(orig_bad_bytes)
+p = subprocess.run(
+    [qd_bin, 'declare', '--file', existing_bad, '--no-metal', '--tag', 't1'],
+    cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5,
+)
+assert p.returncode != 0, ('existing_bad declare succeeded', p.stdout, p.stderr)
+with open(existing_bad) as fh:
+    assert fh.read() == orig_bad_bytes, 'existing_bad was modified'
 
 print('qpk/quickdevice parity checks passed')
 PY

@@ -231,8 +231,6 @@ echo '// fixture build root' > qs/build.zig
 echo '.{}' > qs/build.zig.zon
 echo '/* fixture header */' > qs/include/quicksilver.h
 echo 'pub const ok = true;' > qs/src/root.zig
-printf '#!/bin/sh\nexit 0\n' > qs/scripts/precompile_metallibs.sh
-chmod 755 qs/scripts/precompile_metallibs.sh
 echo 'notices' > qs/THIRD-PARTY-MLX.txt
 cat > qs/packages/backends/quickmetal/quickpack.yaml <<'YAML'
 package:
@@ -415,4 +413,486 @@ test ! -e "$tmp/fakebin/invoked"
 "$qpk" install --endpoint cuda --allow-builds
 test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 1
 grep -Fq "build quickcuda -Doptimize=ReleaseFast" "$tmp/fakebin/invoked"
+"$qpk" verify
+
+# qpk-tag-verify route table + per-run ls-remote listing cache:
+# (a) Every fetch shape x variant x ref kind (moved and unmoved) goes through the single
+#     `fetchCheckout -> verifyCheckout` exit: moved refs fail closed with RefMoved (leaving
+#     quickpack.lock and .quickpack untouched); unmoved refs lock to the listed peeled commit.
+#     Plus locked replay per shape, R19 shared-listing move, full-SHA rev:, annotated-tag-OID
+#     RevNotCommit, D1 refusals (short SHA, refs/pull/*), and git rule-order (tags before heads).
+# (b) Two SemVer deps on the same git URL invoke ls-remote at most once during `qpk lock` and 0 times during `qpk install --frozen`.
+cd "$tmp"
+mkdir -p m13-repo/sub m13-repo/sub2
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > m13-repo/LICENSE
+cp m13-repo/LICENSE m13-repo/sub/LICENSE
+cp m13-repo/LICENSE m13-repo/sub2/LICENSE
+echo v1 > m13-repo/data.txt
+echo v1 > m13-repo/sub/data.txt
+echo v1 > m13-repo/sub2/data.txt
+git init -q m13-repo
+git -C m13-repo symbolic-ref HEAD refs/heads/main
+git -C m13-repo add .
+git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qm v1
+m13_v1_sha=$(git -C m13-repo rev-parse HEAD)
+git -C m13-repo tag v1.0.0
+echo v1.3 > m13-repo/data.txt
+echo v1.3 > m13-repo/sub/data.txt
+echo v1.3 > m13-repo/sub2/data.txt
+git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qam v1.3
+git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture tag -a v1.3.0 -m "release v1.3.0"
+git -C m13-repo tag v1.3.1
+m13_v130_sha=$(git -C m13-repo rev-parse 'v1.3.0^{commit}')
+m13_v130_tag_oid=$(git -C m13-repo rev-parse refs/tags/v1.3.0)
+test "$m13_v130_tag_oid" != "$m13_v130_sha"
+git -C m13-repo update-ref refs/pull/1/head "$m13_v130_sha"
+echo moved-payload > m13-repo/data.txt
+echo moved-payload > m13-repo/sub/data.txt
+echo moved-payload > m13-repo/sub2/data.txt
+git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qam moved
+m13_moved_sha=$(git -C m13-repo rev-parse HEAD)
+git -C m13-repo update-ref refs/heads/moved-src "$m13_moved_sha"
+git -C m13-repo update-ref refs/heads/main "$m13_v130_sha"
+
+export GIT_CONFIG_COUNT=5
+export GIT_CONFIG_KEY_4="url.file://$tmp/m13-repo.insteadOf"
+export GIT_CONFIG_VALUE_4=https://github.com/fixture/m13.git
+
+mkdir -p "$tmp/m13-bin"
+cat > "$tmp/m13-bin/git" <<EOF
+#!/bin/sh
+set -eu
+is_ls_remote=0
+is_fetch=0
+is_clone=0
+is_checkout=0
+has_depth=0
+has_filter=0
+has_unshallow=0
+for arg in "\$@"; do
+  case "\$arg" in
+    ls-remote) is_ls_remote=1 ;;
+    fetch) is_fetch=1 ;;
+    clone) is_clone=1 ;;
+    checkout) is_checkout=1 ;;
+    --depth) has_depth=1 ;;
+    --filter=blob:none) has_filter=1 ;;
+    --unshallow) has_unshallow=1 ;;
+  esac
+done
+if [ "\$is_clone" -eq 1 ] && [ "\$has_filter" -eq 1 ] && [ -f "$tmp/m13-fail-sparse-clone" ]; then
+  exit 1
+fi
+if [ "\$is_fetch" -eq 1 ] && [ "\$has_depth" -eq 1 ] && [ -f "$tmp/m13-fail-depth1-fetch" ]; then
+  exit 1
+fi
+if [ "\$is_checkout" -eq 1 ] && [ -f "$tmp/m13-fail-sparse-checkout" ]; then
+  rm -f "$tmp/m13-fail-sparse-checkout"
+  printf 'sparse-co-fail\n' >> "$tmp/m13-sparse-co-fail.count"
+  exit 1
+fi
+if [ "\$is_fetch" -eq 1 ] && [ "\$has_unshallow" -eq 1 ]; then
+  printf 'unshallow\n' >> "$tmp/m13-unshallow.count"
+fi
+if [ "\$is_ls_remote" -eq 1 ]; then
+  printf 'ls-remote\n' >> "$tmp/m13-ls.count"
+  rc=0
+  "$real_git" "\$@" || rc=\$?
+  if [ -f "$tmp/m13-arm" ]; then
+    rm -f "$tmp/m13-arm"
+    "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "moved v1.3.0" "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" tag -f v1.3.1 "$m13_moved_sha"
+  fi
+  if [ -f "$tmp/m13-arm-branch" ]; then
+    rm -f "$tmp/m13-arm-branch"
+    "$real_git" -C "$tmp/m13-repo" update-ref refs/heads/main "$m13_moved_sha"
+  fi
+  if [ -f "$tmp/m13-arm-head" ]; then
+    rm -f "$tmp/m13-arm-head"
+    "$real_git" -C "$tmp/m13-repo" update-ref refs/heads/main "$m13_moved_sha"
+  fi
+  exit "\$rc"
+fi
+if [ "\$is_fetch" -eq 1 ] && [ -f "$tmp/m13-arm-second-fetch" ]; then
+  rc=0
+  "$real_git" "\$@" || rc=\$?
+  if [ "\$rc" -eq 0 ]; then
+    rm -f "$tmp/m13-arm-second-fetch"
+    "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "moved v1.3.0" "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" tag -f v1.3.1 "$m13_moved_sha"
+  fi
+  exit "\$rc"
+fi
+exec "$real_git" "\$@"
+EOF
+chmod +x "$tmp/m13-bin/git"
+
+m13_reset() {
+  git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "release v1.3.0" "$m13_v130_sha"
+  git -C "$tmp/m13-repo" tag -f v1.3.1 "$m13_v130_sha"
+  git -C "$tmp/m13-repo" update-ref refs/heads/main "$m13_v130_sha"
+  rm -f \
+    "$tmp/m13-arm" \
+    "$tmp/m13-arm-branch" \
+    "$tmp/m13-arm-head" \
+    "$tmp/m13-arm-second-fetch" \
+    "$tmp/m13-fail-depth1-fetch" \
+    "$tmp/m13-fail-sparse-clone" \
+    "$tmp/m13-fail-sparse-checkout"
+  : > "$tmp/m13-ls.count"
+  : > "$tmp/m13-unshallow.count"
+  : > "$tmp/m13-sparse-co-fail.count"
+}
+
+run_route_cell() {
+  local shape="$1" variant="$2" ref_kind="$3"
+  local cell="${shape}-${variant}-${ref_kind}"
+  local proj="$tmp/rt-${cell}"
+  mkdir -p "$proj"
+  cd "$proj"
+
+  local shape_yaml="" lock_sub=""
+  case "$shape" in
+    full) ;;
+    subdir-sparse|subdir-nonsparse) shape_yaml="    subdir: sub"; lock_sub="//sub" ;;
+    files) shape_yaml="    files: [data.txt]" ;;
+    *) echo "unknown shape $shape" >&2; exit 1 ;;
+  esac
+
+  local ref_yaml="" arm_flag=""
+  case "$ref_kind" in
+    ann) ref_yaml='    version: "=1.3.0"'; arm_flag="m13-arm" ;;
+    lw) ref_yaml='    version: "=1.3.1"'; arm_flag="m13-arm" ;;
+    branch) ref_yaml='    rev: main'; arm_flag="m13-arm-branch" ;;
+    head) ref_yaml=''; arm_flag="m13-arm-head" ;;
+    *) echo "unknown ref_kind $ref_kind" >&2; exit 1 ;;
+  esac
+
+  # Seed project at v1.0.0 so we prove RefMoved leaves lock & .quickpack untouched.
+  m13_reset
+  cat > quickpack.yaml <<YAML
+package:
+  name: rt-consumer
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    version: "=1.0.0"
+${shape_yaml}
+YAML
+  "$qpk" lock
+  cp quickpack.lock lock.before
+  test "$(cat .quickpack/libs/m13/data.txt)" = v1
+
+  cat > quickpack.yaml <<YAML
+package:
+  name: rt-consumer
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+${shape_yaml}
+${ref_yaml}
+YAML
+
+  # (1) Moved ref: must exit non-zero with RefMoved, leaving quickpack.lock & .quickpack unchanged.
+  m13_reset
+  touch "$tmp/$arm_flag"
+  [ "$shape" = "subdir-nonsparse" ] && touch "$tmp/m13-fail-sparse-clone"
+  [ "$variant" = "unshallow" ] && touch "$tmp/m13-fail-depth1-fetch"
+  [ "$variant" = "sparse-co-fail" ] && touch "$tmp/m13-fail-sparse-checkout"
+  if PATH="$tmp/m13-bin:$PATH" "$qpk" lock > moved.log 2>&1; then
+    echo "route-table [$cell] moved: qpk lock silently installed moved ref" >&2
+    cat moved.log >&2
+    exit 1
+  fi
+  grep -Fq "RefMoved" moved.log || { echo "route-table [$cell] moved: missing RefMoved" >&2; cat moved.log >&2; exit 1; }
+  cmp lock.before quickpack.lock
+  test "$(cat .quickpack/libs/m13/data.txt)" = v1
+  if [ "$variant" = "unshallow" ]; then
+    test "$(wc -l < "$tmp/m13-unshallow.count" | tr -d ' ')" -ge 1
+  fi
+  if [ "$variant" = "sparse-co-fail" ]; then
+    test "$(wc -l < "$tmp/m13-sparse-co-fail.count" | tr -d ' ')" -eq 1
+  fi
+
+  # (2) Unmoved ref: must exit 0 and lock to the listed peeled commit SHA.
+  m13_reset
+  [ "$shape" = "subdir-nonsparse" ] && touch "$tmp/m13-fail-sparse-clone"
+  [ "$variant" = "unshallow" ] && touch "$tmp/m13-fail-depth1-fetch"
+  [ "$variant" = "sparse-co-fail" ] && touch "$tmp/m13-fail-sparse-checkout"
+  PATH="$tmp/m13-bin:$PATH" "$qpk" lock
+  test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
+  grep -Fq "git+https://github.com/fixture/m13.git${lock_sub}@$m13_v130_sha" quickpack.lock
+  if [ "$variant" = "unshallow" ]; then
+    test "$(wc -l < "$tmp/m13-unshallow.count" | tr -d ' ')" -ge 1
+  fi
+  if [ "$variant" = "sparse-co-fail" ]; then
+    test "$(wc -l < "$tmp/m13-sparse-co-fail.count" | tr -d ' ')" -eq 1
+  fi
+  "$qpk" verify
+}
+
+# Real cells only:
+# 1. full: depth1 & unshallow (ann, lw, branch); head (no depth-1 fetch).
+for ref_kind in ann lw branch; do
+  run_route_cell full depth1 "$ref_kind"
+  run_route_cell full unshallow "$ref_kind"
+done
+run_route_cell full head head
+
+# 2. subdir sparse: depth1, unshallow, sparse-co-fail (:1204 -> non-sparse) for ann/lw/branch; head + sparse-co-fail head.
+for ref_kind in ann lw branch; do
+  run_route_cell subdir-sparse depth1 "$ref_kind"
+  run_route_cell subdir-sparse unshallow "$ref_kind"
+  run_route_cell subdir-sparse sparse-co-fail "$ref_kind"
+done
+run_route_cell subdir-sparse head head
+run_route_cell subdir-sparse sparse-co-fail head
+
+# 3. subdir non-sparse: depth1 & unshallow (ann, lw, branch); head.
+for ref_kind in ann lw branch; do
+  run_route_cell subdir-nonsparse depth1 "$ref_kind"
+  run_route_cell subdir-nonsparse unshallow "$ref_kind"
+done
+run_route_cell subdir-nonsparse head head
+
+# 4. files: single fetch (no unshallow fallback) for ann, lw, branch, head.
+for ref_kind in ann lw branch head; do
+  run_route_cell files single "$ref_kind"
+done
+
+# 5. Locked replay per shape (closes R16): after locking v1.3.0, moving the tag on the remote
+#    still replays the locked commit with 0 ls-remote calls and passes `qpk verify`.
+for shape in full subdir-sparse subdir-nonsparse files; do
+  proj="$tmp/rt-replay-${shape}"
+  mkdir -p "$proj"
+  cd "$proj"
+  shape_yaml=""
+  case "$shape" in
+    full) ;;
+    subdir-sparse|subdir-nonsparse) shape_yaml="    subdir: sub" ;;
+    files) shape_yaml="    files: [data.txt]" ;;
+  esac
+  cat > quickpack.yaml <<YAML
+package:
+  name: rt-replay
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    version: "=1.3.0"
+${shape_yaml}
+YAML
+  m13_reset
+  [ "$shape" = "subdir-nonsparse" ] && touch "$tmp/m13-fail-sparse-clone"
+  PATH="$tmp/m13-bin:$PATH" "$qpk" lock
+  rm -rf .quickpack
+  m13_reset
+  git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "moved after lock" "$m13_moved_sha"
+  [ "$shape" = "subdir-nonsparse" ] && touch "$tmp/m13-fail-sparse-clone"
+  PATH="$tmp/m13-bin:$PATH" "$qpk" install --frozen
+  test "$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')" -eq 0
+  test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
+  "$qpk" verify
+done
+
+# 6. R19: two dependencies share one ls-remote listing; tag moves before the second fetch -> RefMoved.
+mkdir "$tmp/rt-r19"
+cd "$tmp/rt-r19"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: rt-r19
+  version: 0.1.0
+libs:
+  m13a:
+    source: github
+    repo: fixture/m13
+    subdir: sub
+    version: "=1.0.0"
+  m13b:
+    source: github
+    repo: fixture/m13
+    subdir: sub2
+    version: "=1.0.0"
+YAML
+m13_reset
+"$qpk" lock
+cp quickpack.lock lock.before
+cat > quickpack.yaml <<'YAML'
+package:
+  name: rt-r19
+  version: 0.1.0
+libs:
+  m13a:
+    source: github
+    repo: fixture/m13
+    subdir: sub
+    version: "^1.3.0"
+  m13b:
+    source: github
+    repo: fixture/m13
+    subdir: sub2
+    version: "^1.3.0"
+YAML
+m13_reset
+touch "$tmp/m13-arm-second-fetch"
+if PATH="$tmp/m13-bin:$PATH" "$qpk" lock > r19.log 2>&1; then
+  echo "R19: qpk lock accepted tag moved between two deps sharing one listing" >&2
+  exit 1
+fi
+grep -Fq "RefMoved" r19.log
+test "$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')" -eq 1
+cmp lock.before quickpack.lock
+test "$(cat .quickpack/libs/m13a/data.txt)" = v1
+test "$(cat .quickpack/libs/m13b/data.txt)" = v1
+
+# 7. Full-SHA rev: succeeds with 0 ls-remote calls; full-SHA rev: naming an annotated tag object
+#    is refused at lock with RevNotCommit; short SHA and refs/pull/* are refused loudly at lock (D1).
+mkdir "$tmp/rt-rev-rules"
+cd "$tmp/rt-rev-rules"
+cat > quickpack.yaml <<YAML
+package:
+  name: rt-rev-rules
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    rev: "$m13_v130_sha"
+YAML
+m13_reset
+PATH="$tmp/m13-bin:$PATH" "$qpk" lock
+test "$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')" -eq 0
+test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
+grep -Fq "git+https://github.com/fixture/m13.git@$m13_v130_sha" quickpack.lock
+"$qpk" verify
+cp quickpack.lock lock.before
+
+# Full-SHA rev naming annotated tag object -> refused with RevNotCommit, lock unchanged.
+cat > quickpack.yaml <<YAML
+package:
+  name: rt-rev-rules
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    rev: "$m13_v130_tag_oid"
+YAML
+m13_reset
+if PATH="$tmp/m13-bin:$PATH" "$qpk" lock > rev-not-commit.log 2>&1; then
+  echo "D1: qpk lock accepted annotated tag object OID as rev:" >&2
+  exit 1
+fi
+grep -Fq "RevNotCommit" rev-not-commit.log
+cmp lock.before quickpack.lock
+
+# Short-SHA rev -> refused loudly at lock, lock unchanged.
+cat > quickpack.yaml <<YAML
+package:
+  name: rt-rev-rules
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    rev: "$(printf '%s' "$m13_v130_sha" | cut -c1-12)"
+YAML
+m13_reset
+if PATH="$tmp/m13-bin:$PATH" "$qpk" lock > short-sha.log 2>&1; then
+  echo "D1: qpk lock accepted short SHA rev:" >&2
+  exit 1
+fi
+grep -Fq "short commit SHA" short-sha.log
+cmp lock.before quickpack.lock
+
+# Ref outside refs/heads/* and refs/tags/* (even when present on remote) -> refused loudly at lock.
+cat > quickpack.yaml <<'YAML'
+package:
+  name: rt-rev-rules
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    rev: refs/pull/1/head
+YAML
+m13_reset
+if PATH="$tmp/m13-bin:$PATH" "$qpk" lock > refs-pull.log 2>&1; then
+  echo "D1: qpk lock accepted refs/pull/1/head" >&2
+  exit 1
+fi
+grep -Fq "refs outside refs/heads/* and refs/tags/*" refs-pull.log
+cmp lock.before quickpack.lock
+
+# 8. Git rule-order check (kills heads-before-tags mutant): when both refs/tags/main (v1)
+#    and refs/heads/main (v1.3) exist, `rev: main` MUST resolve to refs/tags/main (v1).
+mkdir "$tmp/rt-rule-order"
+cd "$tmp/rt-rule-order"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: rt-rule-order
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    rev: main
+YAML
+m13_reset
+git -C "$tmp/m13-repo" tag -f main "$m13_v1_sha"
+PATH="$tmp/m13-bin:$PATH" "$qpk" lock
+git -C "$tmp/m13-repo" tag -d main >/dev/null
+test "$(cat .quickpack/libs/m13/data.txt)" = v1
+grep -Fq "git+https://github.com/fixture/m13.git@$m13_v1_sha" quickpack.lock
+"$qpk" verify
+m13_reset
+
+# (b) Two SemVer deps referencing the same git URL invoke ls-remote at most once on lock, and 0 times on frozen install.
+mkdir "$tmp/ls-cache-proj"
+cd "$tmp/ls-cache-proj"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: ls-cache-consumer
+  version: 0.1.0
+libs:
+  lib:
+    source: github
+    repo: fixture/scoped
+    version: "^1.0.0"
+  other:
+    source: github
+    repo: fixture/scoped
+    version: "^1.0.0"
+YAML
+: > "$tmp/m13-ls.count"
+PATH="$tmp/m13-bin:$PATH" "$qpk" lock
+ls_lock_count=$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')
+if [ "$ls_lock_count" -ne 1 ]; then
+  echo "expected 1 ls-remote call for two deps on same URL during qpk lock, got $ls_lock_count" >&2
+  exit 1
+fi
+grep -Fxq scoped-1-2-0 .quickpack/libs/lib/lib.txt
+grep -Fxq other-1-5-0 .quickpack/libs/other/lib.txt
+
+: > "$tmp/m13-ls.count"
+PATH="$tmp/m13-bin:$PATH" "$qpk" install --frozen
+ls_warm_count=$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')
+if [ "$ls_warm_count" -ne 0 ]; then
+  echo "expected 0 ls-remote calls during warm qpk install --frozen, got $ls_warm_count" >&2
+  exit 1
+fi
+
+rm -rf .quickpack
+: > "$tmp/m13-ls.count"
+PATH="$tmp/m13-bin:$PATH" "$qpk" install --frozen
+ls_cold_count=$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')
+if [ "$ls_cold_count" -ne 0 ]; then
+  echo "expected 0 ls-remote calls during cold qpk install --frozen, got $ls_cold_count" >&2
+  exit 1
+fi
 "$qpk" verify

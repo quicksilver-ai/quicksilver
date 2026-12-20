@@ -2542,3 +2542,658 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
         try std.testing.expectEqualStrings("OG-4", r.findings.items[2].row_id);
     }
 }
+
+test "QPK-1: untrusted-git subcommand allowlist enforces single commit reader, listing owner, and staging clone" {
+    const a = std.testing.allocator;
+    var qpk_row: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "QPK-1")) qpk_row = row;
+    }
+    const qpk = qpk_row orelse return error.MissingQpkRow;
+    const rows = [_]zc.Row{qpk};
+
+    const runWithFetcher = struct {
+        fn check(alloc: std.mem.Allocator, fetcher_src: []const u8, extra_path: ?[]const u8, extra_src: ?[]const u8, row_slice: []const zc.Row) !zc.Report {
+            var st = try zc.rules.RunState.init(alloc, row_slice, NO_ALLOW);
+            defer st.deinit(alloc);
+            var rep: zc.Report = .{};
+            errdefer rep.deinit(alloc);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/tools.zig", "pub const Tool = enum { git_untrusted_meta, git_untrusted_fetch };\n", row_slice, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/runtime.zig", "pub fn f(t: anytype) void { t.run(.git_untrusted_meta, .{ .git_args = &.{\"rev-parse\", \"HEAD\"} }); }\n", row_slice, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/fetcher.zig", fetcher_src, row_slice, NO_ALLOW, &st, &rep);
+            if (extra_path) |ep| {
+                try zc.rules.checkBytes(alloc, ep, extra_src.?, row_slice, NO_ALLOW, &st, &rep);
+            }
+            try st.finalize(alloc, row_slice, NO_ALLOW, &rep);
+            return rep;
+        }
+    }.check;
+
+    // 1. Clean baseline: verifyCheckout uses rev-parse, GitListingCache uses ls-remote,
+    //    fetchCheckout clones into stage_dir, stageSelection uses dynamic checkout with --literal-pathspecs,
+    //    main.zig uses .git_publish rev-parse (different tool row), runtime.zig excluded per D3.
+    const clean_fetcher =
+        \\pub const GitListingCache = struct {
+        \\    pub fn fetchListing(t: anytype, url: []const u8) void {
+        \\        t.run(.git_untrusted_meta, .{ .git_args = &.{ "ls-remote", "--", url } });
+        \\    }
+        \\};
+        \\fn verifyCheckout(t: anytype) void {
+        \\    t.run(.git_untrusted_meta, .{ .git_args = &.{ "rev-parse", "HEAD^{commit}" } });
+        \\}
+        \\fn fetchCheckout(t: anytype, url: []const u8, stage_dir: []const u8) void {
+        \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", url, stage_dir } });
+        \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = &.{ "fetch", "--depth", "1", "origin" } });
+        \\    t.runVoid(.git_untrusted_meta, .{ .git_args = &.{ "update-ref", "--no-deref", "HEAD", "FETCH_HEAD^{commit}" } });
+        \\    t.runVoid(.git_untrusted_meta, .{ .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD" } });
+        \\}
+        \\fn stageSelection(t: anytype, alloc: anytype) !void {
+        \\    var args: @TypeOf(alloc) = .empty;
+        \\    defer args.deinit(alloc);
+        \\    try args.appendSlice(alloc, &.{ "--literal-pathspecs", "checkout", "HEAD", "--" });
+        \\    try args.append(alloc, "a.txt");
+        \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = args.items });
+        \\}
+        \\
+    ;
+    const clean_main =
+        \\fn runPublishGit(t: anytype) void {
+        \\    t.run(.git_publish, .{ .git_args = &.{ "rev-parse", "HEAD" } });
+        \\}
+        \\
+    ;
+    {
+        var r = try runWithFetcher(a, clean_fetcher, "packages/quickpack/src/main.zig", clean_main, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 2. Mutant: route reads commit with its own rev-parse outside verifyCheckout -> QPK-1.
+    {
+        const bad = clean_fetcher ++
+            \\fn rogueRoute(t: anytype) void {
+            \\    t.run(.git_untrusted_meta, .{ .git_args = &.{ "rev-parse", "FETCH_HEAD^{commit}" } });
+            \\}
+            \\
+        ;
+        var r = try runWithFetcher(a, bad, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("rogueRoute", r.findings.items[0].decl);
+    }
+
+    // 3. Mutant: route reads commit with `log --format=%H` or `show-ref` -> QPK-1.
+    for ([_][]const u8{
+        "fn rogueLog(t: anytype) void { t.run(.git_untrusted_meta, .{ .git_args = &.{ \"log\", \"--format=%H\" } }); }\n",
+        "fn rogueShowRef(t: anytype) void { t.run(.git_untrusted_meta, .{ .git_args = &.{ \"show-ref\", \"HEAD\" } }); }\n",
+    }) |snippet| {
+        const bad = try std.fmt.allocPrint(a, "{s}{s}", .{ clean_fetcher, snippet });
+        defer a.free(bad);
+        var r = try runWithFetcher(a, bad, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 4. Mutant: ls-remote outside GitListingCache -> QPK-1.
+    {
+        const bad = clean_fetcher ++
+            \\fn rogueList(t: anytype, url: []const u8) void {
+            \\    t.run(.git_untrusted_meta, .{ .git_args = &.{ "ls-remote", "--", url } });
+            \\}
+            \\
+        ;
+        var r = try runWithFetcher(a, bad, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 5. Mutant: full route clones into install_rel instead of stage_dir -> QPK-1.
+    {
+        const bad_clone_dst =
+            \\pub const GitListingCache = struct {};
+            \\fn verifyCheckout() void {}
+            \\fn fetchCheckout(t: anytype, url: []const u8, install_rel: []const u8) void {
+            \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", url, install_rel } });
+            \\}
+            \\
+        ;
+        var r = try runWithFetcher(a, bad_clone_dst, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 6. Mutant: clone outside fetchCheckout -> QPK-1.
+    {
+        const bad = clean_fetcher ++
+            \\fn rogueClone(t: anytype, url: []const u8, stage_dir: []const u8) void {
+            \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = &.{ "clone", "--", url, stage_dir } });
+            \\}
+            \\
+        ;
+        var r = try runWithFetcher(a, bad, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 7. Fail-closed: aliased tool row, non-enum-literal spellings (field access, @field), or computed subcommand -> QPK-1.
+    for ([_][]const u8{
+        "fn aliasRow() void { const r = .git_untrusted_meta; _ = r; }\n",
+        "fn dynSub(t: anytype, sub: []const u8) void { t.run(.git_untrusted_meta, .{ .git_args = &.{ sub, \"HEAD\" } }); }\n",
+        "fn fieldAccessRow(t: anytype) void { t.run(t.Purpose.git_untrusted_meta, .{ .git_args = &.{ \"rev-parse\", \"HEAD\" } }); }\n",
+        "fn fieldAccessEscaped(t: anytype) void { t.run(t.Purpose.@\"git_untrusted_fetch\", .{ .git_args = &.{ \"fetch\", \"origin\" } }); }\n",
+        "fn atFieldRow(t: anytype) void { t.run(@field(t.Purpose, \"git_untrusted_meta\"), .{ .git_args = &.{ \"rev-parse\", \"HEAD\" } }); }\n",
+        "fn atFieldFetchRow(t: anytype) void { t.runVoid(@field(t.Purpose, \"git_untrusted_fetch\"), .{ .git_args = &.{ \"fetch\", \"origin\" } }); }\n",
+    }) |snippet| {
+        const bad = try std.fmt.allocPrint(a, "{s}{s}", .{ clean_fetcher, snippet });
+        defer a.free(bad);
+        var r = try runWithFetcher(a, bad, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 8. Missing owner declaration (e.g. verifyCheckout renamed) -> ZC-SCOPE.
+    {
+        const missing_owner =
+            \\pub const GitListingCache = struct {};
+            \\fn fetchCheckout() void {}
+            \\
+        ;
+        var r = try runWithFetcher(a, missing_owner, null, null, &rows);
+        defer r.deinit(a);
+        try std.testing.expect(hasFindingId(&r, "ZC-SCOPE"));
+    }
+}
+
+test "live rows QPK-2 and QPK-3: forbid probeHost in quickpack and confine observeHostNax to runner defaultNaxObserver" {
+    const a = std.testing.allocator;
+
+    var qpk_2: ?zc.Row = null;
+    var qpk_3: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "QPK-2")) qpk_2 = row;
+        if (std.mem.eql(u8, row.id, "QPK-3")) qpk_3 = row;
+    }
+    try std.testing.expect(qpk_2 != null);
+    try std.testing.expect(qpk_3 != null);
+
+    // 1. QPK-2 forbids probeHost anywhere in packages/quickpack/src/ (ignores comments and strings).
+    {
+        const single = [_]zc.Row{qpk_2.?};
+        const bad = "pub fn detect() !void { _ = try quickdevice.probeHost(a, .{}); }\n";
+        var r_bad = try zc.checkSource(a, "packages/quickpack/src/recipe.zig", bad, &single, NO_ALLOW);
+        defer r_bad.deinit(a);
+        try expectSingleFinding(&r_bad, "QPK-2", 1, 45, "detect");
+
+        const clean =
+            \\// quickdevice.probeHost is mentioned in a comment only
+            \\pub const msg = "quickdevice.probeHost did not observe NAX";
+            \\pub fn ok() void {}
+            \\
+        ;
+        var r_clean = try zc.checkSource(a, "packages/quickpack/src/runner.zig", clean, &single, NO_ALLOW);
+        defer r_clean.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_clean.findings.items.len);
+    }
+
+    // 2. QPK-3 allows observeHostNax ONLY in packages/quickpack/src/runner.zig:defaultNaxObserver.
+    {
+        const single = [_]zc.Row{qpk_3.?};
+        const runner_ok =
+            \\fn defaultNaxObserver(a: anytype) !bool { return quickdevice.observeHostNax(a); }
+            \\pub fn other() void {}
+            \\
+        ;
+        var r_ok = try zc.checkSource(a, "packages/quickpack/src/runner.zig", runner_ok, &single, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+
+        // Unauthorized caller in recipe.zig is caught.
+        {
+            var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+            defer st.deinit(a);
+            var r: zc.Report = .{};
+            defer r.deinit(a);
+            try zc.rules.checkBytes(a, "packages/quickpack/src/runner.zig", runner_ok, &single, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(
+                a,
+                "packages/quickpack/src/recipe.zig",
+                "pub fn bad(a: anytype) !bool { return quickdevice.observeHostNax(a); }\n",
+                &single,
+                NO_ALLOW,
+                &st,
+                &r,
+            );
+            try st.finalize(a, &single, NO_ALLOW, &r);
+            try expectSingleFinding(&r, "QPK-3", 1, 51, "bad");
+        }
+
+        // Unauthorized caller in a DIFFERENT function inside runner.zig is also caught.
+        {
+            const runner_bad =
+                \\fn defaultNaxObserver(a: anytype) !bool { return quickdevice.observeHostNax(a); }
+                \\pub fn rogue(a: anytype) !bool { return quickdevice.observeHostNax(a); }
+                \\
+            ;
+            var r_bad = try zc.checkSource(a, "packages/quickpack/src/runner.zig", runner_bad, &single, NO_ALLOW);
+            defer r_bad.deinit(a);
+            try expectSingleFinding(&r_bad, "QPK-3", 2, 53, "rogue");
+        }
+    }
+}
+
+// ── Test 16: `strings_only_in_owners` rule kind and MG-1 owner-pin tests ──
+
+test "MG-1: strings_only_in_owners derives forbidden literals from owner, catches multiline/traversal/alias roots, allows non-graph roots" {
+    const a = std.testing.allocator;
+
+    // 1. Pin MG-1 row invariants in table.zig (kills owner-widening or scope-narrowing mutants).
+    var mg1_opt: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "MG-1")) {
+            mg1_opt = row;
+            break;
+        }
+    }
+    try std.testing.expect(mg1_opt != null);
+    const mg1 = mg1_opt.?;
+    try std.testing.expectEqual(@as(usize, 3), mg1.owners.len);
+    try std.testing.expectEqualStrings("build.zig", mg1.owners[0].path);
+    try std.testing.expect(mg1.owners[0].decl != null);
+    try std.testing.expectEqualStrings("quicksilverModules", mg1.owners[0].decl.?);
+    try std.testing.expectEqualStrings("packages/quickdevice/build.zig", mg1.owners[1].path);
+    try std.testing.expectEqualStrings("objcFlagsForDep", mg1.owners[1].decl.?);
+    try std.testing.expectEqualStrings("packages/quickdevice/build.zig", mg1.owners[2].path);
+    try std.testing.expectEqualStrings("attachMetal", mg1.owners[2].decl.?);
+    try std.testing.expectEqual(@as(usize, 2), mg1.scope.len);
+    try std.testing.expectEqualStrings("build.zig", mg1.scope[0]);
+    try std.testing.expectEqualStrings("packages/", mg1.scope[1]);
+    try std.testing.expectEqual(@as(usize, 0), mg1.allow.len);
+    try std.testing.expect(mg1.rule == .strings_only_in_owners);
+    const mg1_spec = mg1.rule.strings_only_in_owners;
+    try std.testing.expect(mg1_spec.derive_dep_modules);
+    try std.testing.expect(mg1_spec.forbid_alias_roots_from != null);
+    try std.testing.expectEqualStrings("src/root.zig", mg1_spec.forbid_alias_roots_from.?);
+    try std.testing.expectEqual(@as(usize, 3), mg1_spec.derive_suffixes.len);
+
+    const test_row = [_]zc.Row{.{
+        .id = "MG-1",
+        .added_by = "plugin-modgraph",
+        .scope = &.{ "build.zig", "packages/" },
+        .owners = &.{.{ .path = "build.zig", .decl = "quicksilverModules" }},
+        .include_tests = false,
+        .rule = .{
+            .strings_only_in_owners = .{
+                .derive_suffixes = &.{ ".zig", ".m", ".h" },
+                .extra = &.{"extra/forbidden.txt"},
+                .forbid_alias_roots_from = "src/root.zig",
+            },
+        },
+    }};
+
+    const core_root_src =
+        \\pub const types = @import("types.zig");
+        \\pub const backend = @import("backend/metal.zig");
+        \\
+    ;
+    const owner_build =
+        \\fn quicksilverModules() void {
+        \\    _ = "src/root.zig";
+        \\    _ = "src/op_contract/root.zig";
+        \\    _ = "packages/quickformats/src/root.zig";
+        \\    _ = "packages/groups/llm/root.zig";
+        \\    _ = "src/c/qs_metal.m";
+        \\    _ = "src/c/qs_metal.h";
+        \\    _ = "non_derived.txt";
+        \\}
+        \\pub fn build() void {
+        \\    _ = "packages/quickdraft/src/root.zig";
+        \\    _ = "packages/quickbatch/src/root.zig";
+        \\    _ = "packages/qsenv/src/tests.zig";
+        \\    _ = "src/gpu_tests.zig";
+        \\    _ = "non_derived.txt";
+        \\}
+        \\
+    ;
+
+    // 2. Clean graph + legitimate non-graph roots + subpackage local `src/root.zig` pass cleanly.
+    {
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", owner_build, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/root.zig", core_root_src, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/types.zig", "pub const DType = u8;\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/rms_reference.zig", "pub const ref = 1;\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/gpu_tests.zig", "const ref = @import(\"rms_reference.zig\");\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/sub/src/root.zig", "pub const x = 1;\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/sub/build.zig", "pub fn build() void { _ = \"src/root.zig\"; }\n", &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 3. Derived literal (`src/root.zig`, `src/c/qs_metal.m`, `packages/groups/llm/root.zig`, multiline) outside owner fails.
+    {
+        const bad_build =
+            \\fn quicksilverModules() void {
+            \\    _ = "src/root.zig";
+            \\    _ = "src/c/qs_metal.m";
+            \\    _ = "packages/groups/llm/root.zig";
+            \\}
+            \\pub fn rogueGraph() void {
+            \\    _ = "src/root.zig";
+            \\    _ = "src/c/qs_metal.m";
+            \\    _ = "packages/groups/llm/root.zig";
+            \\    _ =
+            \\        \\src/root.zig
+            \\    ;
+            \\}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", bad_build, &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try std.testing.expectEqual(@as(usize, 4), r.findings.items.len);
+        for (r.findings.items) |f| {
+            try std.testing.expectEqualStrings("MG-1", f.row_id);
+            try std.testing.expectEqualStrings("rogueGraph", f.decl);
+        }
+    }
+
+    // 4. Relative traversal `../../src/root.zig` from subpackage fails.
+    {
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", owner_build, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "packages/sub/build.zig", "pub fn build() void { _ = \"../../src/root.zig\"; }\n", &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MG-1", 1, 27, "build");
+    }
+
+    // 5. Alias root (`src/cuda_ops_test.zig` relatively importing `types.zig`) wired in build.zig fails.
+    {
+        const alias_build =
+            \\fn quicksilverModules() void {
+            \\    _ = "src/root.zig";
+            \\}
+            \\pub fn build() void {
+            \\    _ = "src/cuda_ops_test.zig";
+            \\}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", alias_build, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/root.zig", core_root_src, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/types.zig", "pub const DType = u8;\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/cuda_ops_test.zig", "const types = @import(\"types.zig\");\n", &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MG-1", 5, 9, "build");
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "src/cuda_ops_test.zig") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "src/types.zig") != null);
+    }
+
+    // 6. Owner with zero matching literals fails closed with ZC-SCOPE.
+    {
+        const empty_owner_build =
+            \\fn quicksilverModules() void {}
+            \\pub fn build() void {}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", empty_owner_build, &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try std.testing.expect(hasFindingId(&r, "ZC-SCOPE"));
+    }
+
+    // 7. Stale allow entry in `strings_only_in_owners` fails closed with ZC-STALE.
+    {
+        const allow_arr = [_]zc.Allow{.{
+            .site = .{ .path = "build.zig", .decl = "build" },
+            .name = "src/c/qs_metal.h",
+            .count = 1,
+            .reason = "test allow",
+            .remover = "PR X",
+        }};
+        var row_with_allow = test_row[0];
+        row_with_allow.allow = &allow_arr;
+        const single = [_]zc.Row{row_with_allow};
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", owner_build, &single, NO_ALLOW, &st, &r);
+        try st.finalize(a, &single, NO_ALLOW, &r);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-STALE", r.findings.items[0].row_id);
+    }
+
+    // 8. Explicit `extra` literal outside owner fails with MG-1.
+    {
+        const extra_build =
+            \\fn quicksilverModules() void {
+            \\    _ = "src/root.zig";
+            \\}
+            \\pub fn build() void {
+            \\    _ = "extra/forbidden.txt";
+            \\}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", extra_build, &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MG-1", 5, 9, "build");
+    }
+
+    // 9. Transitive alias root (`src/alias_trans.zig` -> `src/mid.zig` -> `src/types.zig`) fails.
+    {
+        const trans_build =
+            \\fn quicksilverModules() void {
+            \\    _ = "src/root.zig";
+            \\}
+            \\pub fn build() void {
+            \\    _ = "src/alias_trans.zig";
+            \\}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", trans_build, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/root.zig", core_root_src, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/types.zig", "pub const DType = u8;\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/mid.zig", "pub const types = @import(\"types.zig\");\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/alias_trans.zig", "const mid = @import(\"mid.zig\");\n", &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MG-1", 5, 9, "build");
+    }
+
+    // 10. Alias root whose relative core import sits ONLY inside a `test {}` block fails.
+    {
+        const test_alias_build =
+            \\fn quicksilverModules() void {
+            \\    _ = "src/root.zig";
+            \\}
+            \\pub fn build() void {
+            \\    _ = "src/test_only_alias.zig";
+            \\}
+            \\
+        ;
+        const test_only_alias_src =
+            \\test "sneaky core import" {
+            \\    _ = @import("types.zig");
+            \\}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &test_row, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", test_alias_build, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/root.zig", core_root_src, &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/types.zig", "pub const DType = u8;\n", &test_row, NO_ALLOW, &st, &r);
+        try zc.rules.checkBytes(a, "src/test_only_alias.zig", test_only_alias_src, &test_row, NO_ALLOW, &st, &r);
+        try st.finalize(a, &test_row, NO_ALLOW, &r);
+        try expectSingleFinding(&r, "MG-1", 5, 9, "build");
+    }
+
+    // 11. Package-owned leaves (`derive_dep_modules`) and co-owner headers (`qs_no_env.h`):
+    // clean package ownership passes; hand-declaring qsenv, quickgroup_common_header, devmatch,
+    // or qs_no_env.h outside its owner fails MG-1; missing addModule provider fails ZC-SCOPE.
+    {
+        const dep_row = [_]zc.Row{.{
+            .id = "MG-1",
+            .added_by = "plugin-modgraph",
+            .scope = &.{ "build.zig", "packages/" },
+            .owners = &.{
+                .{ .path = "build.zig", .decl = "quicksilverModules" },
+                .{ .path = "packages/quickdevice/build.zig", .decl = "objcFlagsForDep" },
+            },
+            .include_tests = false,
+            .rule = .{
+                .strings_only_in_owners = .{
+                    .derive_suffixes = &.{ ".zig", ".m", ".h" },
+                    .derive_dep_modules = true,
+                    .forbid_alias_roots_from = "src/root.zig",
+                },
+            },
+        }};
+        const qsenv_pkg_build =
+            \\pub fn build(b: anytype) void {
+            \\    _ = b.addModule("qsenv", .{ .root_source_file = b.path("src/qsenv.zig") });
+            \\    _ = b.createModule(.{ .root_source_file = b.path("src/tests.zig") });
+            \\}
+            \\
+        ;
+        const common_pkg_build =
+            \\pub fn build(b: anytype) void {
+            \\    _ = b.addModule("quickgroup_common_header", .{ .root_source_file = b.path("header.zig") });
+            \\}
+            \\
+        ;
+        const qdev_pkg_build_clean =
+            \\pub fn objcFlagsForDep() void {
+            \\    _ = "src/c/qs_no_env.h";
+            \\}
+            \\pub fn build(b: anytype) void {
+            \\    _ = b.addModule("devmatch", .{ .root_source_file = b.path("src/devmatch.zig") });
+            \\}
+            \\
+        ;
+        const root_clean =
+            \\fn quicksilverModules(b: anytype) void {
+            \\    _ = "src/root.zig";
+            \\    _ = b.dependency("qsenv", .{}).module("qsenv");
+            \\    _ = b.dependency("quickgroup_common", .{}).module("quickgroup_common_header");
+            \\    _ = b.dependency("quickdevice", .{}).module("devmatch");
+            \\}
+            \\pub fn build() void {
+            \\    _ = "packages/qsenv/src/tests.zig";
+            \\}
+            \\
+        ;
+
+        // 11a. Clean package ownership passes with 0 findings.
+        {
+            var st = try zc.rules.RunState.init(a, &dep_row, NO_ALLOW);
+            defer st.deinit(a);
+            var r: zc.Report = .{};
+            defer r.deinit(a);
+            try zc.rules.checkBytes(a, "build.zig", root_clean, &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/qsenv/build.zig", qsenv_pkg_build, &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/qsenv/src/qsenv.zig", "pub const x = 1;\n", &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/groups/common/build.zig", common_pkg_build, &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/groups/common/header.zig", "pub const h = 1;\n", &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/quickdevice/build.zig", qdev_pkg_build_clean, &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/quickdevice/src/devmatch.zig", "pub const d = 1;\n", &dep_row, NO_ALLOW, &st, &r);
+            try st.finalize(a, &dep_row, NO_ALLOW, &r);
+            try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+        }
+
+        // 11b. Hand-declaring qsenv, header, devmatch, or qs_no_env.h outside its owner fails MG-1.
+        {
+            const root_bad =
+                \\fn quicksilverModules(b: anytype) void {
+                \\    _ = "src/root.zig";
+                \\    _ = b.dependency("qsenv", .{}).module("qsenv");
+                \\    _ = b.dependency("quickgroup_common", .{}).module("quickgroup_common_header");
+                \\    _ = b.dependency("quickdevice", .{}).module("devmatch");
+                \\}
+                \\pub fn build() void {
+                \\    _ = "packages/qsenv/src/qsenv.zig";
+                \\    _ = "packages/groups/common/header.zig";
+                \\    _ = "packages/quickdevice/src/devmatch.zig";
+                \\    _ = "packages/quickdevice/src/c/qs_no_env.h";
+                \\}
+                \\
+            ;
+            const qdev_bad =
+                \\pub fn objcFlagsForDep() void {
+                \\    _ = "src/c/qs_no_env.h";
+                \\}
+                \\pub fn build(b: anytype) void {
+                \\    _ = b.addModule("devmatch", .{ .root_source_file = b.path("src/devmatch.zig") });
+                \\    _ = "../qsenv/src/qsenv.zig";
+                \\    _ = "src/c/qs_no_env.h";
+                \\}
+                \\
+            ;
+            var st = try zc.rules.RunState.init(a, &dep_row, NO_ALLOW);
+            defer st.deinit(a);
+            var r: zc.Report = .{};
+            defer r.deinit(a);
+            try zc.rules.checkBytes(a, "build.zig", root_bad, &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/qsenv/build.zig", qsenv_pkg_build, &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/qsenv/src/qsenv.zig", "pub const x = 1;\n", &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/groups/common/build.zig", common_pkg_build, &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/groups/common/header.zig", "pub const h = 1;\n", &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/quickdevice/build.zig", qdev_bad, &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/quickdevice/src/devmatch.zig", "pub const d = 1;\n", &dep_row, NO_ALLOW, &st, &r);
+            try st.finalize(a, &dep_row, NO_ALLOW, &r);
+            try std.testing.expectEqual(@as(usize, 6), r.findings.items.len);
+            for (r.findings.items) |f| {
+                try std.testing.expectEqualStrings("MG-1", f.row_id);
+            }
+        }
+
+        // 11c. Requesting a dependency module with no matching addModule provider fails closed (ZC-SCOPE).
+        {
+            const root_missing =
+                \\fn quicksilverModules(b: anytype) void {
+                \\    _ = "src/root.zig";
+                \\    _ = b.dependency("ghost", .{}).module("ghost_mod");
+                \\}
+                \\pub fn build() void {}
+                \\
+            ;
+            var st = try zc.rules.RunState.init(a, &dep_row, NO_ALLOW);
+            defer st.deinit(a);
+            var r: zc.Report = .{};
+            defer r.deinit(a);
+            try zc.rules.checkBytes(a, "build.zig", root_missing, &dep_row, NO_ALLOW, &st, &r);
+            try zc.rules.checkBytes(a, "packages/quickdevice/build.zig", qdev_pkg_build_clean, &dep_row, NO_ALLOW, &st, &r);
+            try st.finalize(a, &dep_row, NO_ALLOW, &r);
+            try std.testing.expect(hasFindingId(&r, "ZC-SCOPE"));
+        }
+    }
+}

@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs_metal_c = @import("qs_metal_c");
+const metal_units = @import("metal_units");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
 const precompiled_metallibs = @import("precompiled_metallibs");
@@ -26,7 +27,7 @@ const c_impl = struct {
 
     pub extern "c" fn qs_metal_last_error() ?[*:0]const u8;
     pub extern "c" fn qs_metal_latch_eager_v2(enabled: c_int) c_int;
-    pub const has_test_probes = builtin.is_test and @hasDecl(qs_metal_c, "qs_queue_residency_stats");
+    pub const has_test_probes = builtin.is_test;
     pub const test_probes = if (has_test_probes) struct {
         pub extern "c" fn qs_metal_set_residency_refresh_ms_override(ms: c_long) void;
         pub extern "c" fn qs_metal_reset_eager_imp_hits() void;
@@ -43,6 +44,12 @@ const c_impl = struct {
             buf: ?*anyopaque,
             out_is_untracked: ?*c_int,
             out_has_heap: ?*c_int,
+        ) c_int;
+        pub extern "c" fn qs_library_is_precompiled(
+            dev: ?*anyopaque,
+            source: [*]const u8,
+            source_len: usize,
+            math_mode: c_int,
         ) c_int;
     } else struct {};
 
@@ -73,6 +80,7 @@ const c_impl = struct {
         metallib_len: usize,
     ) c_int;
     pub extern "c" fn qs_library_precompiled_count() c_int;
+    pub extern "c" fn qs_precompiled_lang_ver_matches(entry_lang_ver: u32, runtime_lang_ver: u32) c_int;
 
     pub extern "c" fn qs_pipeline_compile(
         dev: ?*anyopaque,
@@ -576,8 +584,26 @@ comptime {
     {
         @compileError("QsMetalBarrierMode mismatch with QsBackendBarrierMode");
     }
+    if (qs_metal_c.QS_MATH_FAST != @intFromEnum(types.MathMode.fast) or
+        qs_metal_c.QS_MATH_PRECISE != @intFromEnum(types.MathMode.precise) or
+        qs_metal_c.QS_MATH_RELAXED != @intFromEnum(types.MathMode.relaxed) or
+        qs_metal_c.QS_MATH_MLX_SAFE != @intFromEnum(types.MathMode.mlx_safe) or
+        qs_metal_c.QS_MATH_FAST != @intFromEnum(metal_units.MathMode.fast) or
+        qs_metal_c.QS_MATH_PRECISE != @intFromEnum(metal_units.MathMode.precise) or
+        qs_metal_c.QS_MATH_RELAXED != @intFromEnum(metal_units.MathMode.relaxed) or
+        qs_metal_c.QS_MATH_MLX_SAFE != @intFromEnum(metal_units.MathMode.mlx_safe))
+    {
+        @compileError("QS_MATH_* mismatch with types.MathMode / metal_units.MathMode");
+    }
 
     for (@typeInfo(qs_metal_c).@"struct".decl_names) |dname| {
+        if (std.mem.startsWith(u8, dname, "QS_MATH_")) {
+            const known = std.mem.eql(u8, dname, "QS_MATH_FAST") or
+                std.mem.eql(u8, dname, "QS_MATH_PRECISE") or
+                std.mem.eql(u8, dname, "QS_MATH_RELAXED") or
+                std.mem.eql(u8, dname, "QS_MATH_MLX_SAFE");
+            if (!known) @compileError("unmapped QS_MATH_* enumerator in qs_metal.h: " ++ dname);
+        }
         if (std.mem.startsWith(u8, dname, "QS_METAL_RC_")) {
             const known = std.mem.eql(u8, dname, "QS_METAL_RC_OK") or
                 std.mem.eql(u8, dname, "QS_METAL_RC_BAD_ARG") or

@@ -509,3 +509,76 @@ test "store (#586): runtimeLibraries write and verify modes preserve exact flat 
     // Read-verify mode must also succeed against the flat copies.
     try fetcher.runtimeLibraries(a, store_root, &lf, null);
 }
+
+test "store (#589): verifyGenerationKinds filters by kind and verifyRuntimeLibrariesTrusted records exact real paths" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const store_root = try std.fmt.allocPrint(a, "{s}/.quickpack", .{root});
+    defer a.free(store_root);
+
+    const be_lib = "libwired" ++ suffix;
+    try tmp.dir.createDirPath(io, ".quickpack/backends/be_one");
+    try tmp.dir.createDirPath(io, ".quickpack/libs/lib_one");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/backends/be_one/" ++ be_lib, .data = "WIRED_LIB\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/libs/lib_one/a.txt", .data = "ORIG\n" });
+
+    const be_dir = try std.fmt.allocPrint(a, "{s}/backends/be_one", .{store_root});
+    defer a.free(be_dir);
+    const be_sha = try fetcher.sha256Path(a, be_dir);
+    const lib_dir = try std.fmt.allocPrint(a, "{s}/libs/lib_one", .{store_root});
+    defer a.free(lib_dir);
+    const lib_sha = try fetcher.sha256Path(a, lib_dir);
+
+    var lf = manifest.Lockfile.init(a);
+    defer lf.deinit();
+    try lf.entries.append(a, .{
+        .name = try a.dupe(u8, "be_one"),
+        .kind = .backend,
+        .source = .path,
+        .resolved = try a.dupe(u8, "path:be"),
+        .sha256 = try manifest.formatTreeDigestV2(a, &be_sha),
+    });
+    try lf.entries.append(a, .{
+        .name = try a.dupe(u8, "lib_one"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try a.dupe(u8, "path:lib"),
+        .sha256 = try manifest.formatTreeDigestV2(a, &lib_sha),
+    });
+
+    try fetcher.runtimeLibraries(a, store_root, &lf, io);
+
+    // Mutate only the `.lib` entry: full verifyGeneration fails, but backend/kernel filter still passes.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/libs/lib_one/a.txt", .data = "CHANGED\n" });
+    try std.testing.expectError(error.HashMismatch, fetcher.verifyGeneration(a, store_root, &lf));
+    const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
+    try fetcher.verifyGenerationKinds(a, store_root, &lf, &wired_kinds);
+
+    var trusted: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var kit = trusted.keyIterator();
+        while (kit.next()) |k| a.free(k.*);
+        trusted.deinit(a);
+    }
+    try fetcher.verifyRuntimeLibrariesTrusted(a, store_root, &lf, &trusted);
+    try std.testing.expectEqual(@as(usize, 2), trusted.count());
+
+    const real_store = try fetcher.realpathAlloc(a, store_root);
+    defer a.free(real_store);
+    const flat_real = try std.fmt.allocPrint(a, "{s}/backends/{s}", .{ real_store, be_lib });
+    defer a.free(flat_real);
+    const src_real = try std.fmt.allocPrint(a, "{s}/backends/be_one/{s}", .{ real_store, be_lib });
+    defer a.free(src_real);
+    try std.testing.expect(trusted.contains(flat_real));
+    try std.testing.expect(trusted.contains(src_real));
+
+    // Mutating the backend package fails verifyGenerationKinds too.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/backends/be_one/extra.txt", .data = "TAMPER\n" });
+    try std.testing.expectError(error.HashMismatch, fetcher.verifyGenerationKinds(a, store_root, &lf, &wired_kinds));
+}
