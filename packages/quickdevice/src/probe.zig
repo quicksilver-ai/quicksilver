@@ -1195,3 +1195,15 @@ pub fn probeHost(allocator: Allocator, options: ProbeOptions) !DeviceProfile {
 
     return profile;
 }
+
+/// Probes live host hardware (without overlays) and answers one question for runtime
+/// NAX export gating: did this host directly observe Apple10 + Metal 4 + NAX provenance?
+/// Callers never receive the probed `DeviceProfile`, keeping observed facts out of resolution.
+pub fn observeHostNax(allocator: Allocator) !bool {
+    var profile = try probeHost(allocator, .{
+        .query_metal = true,
+        .load_overlays = false,
+    });
+    defer profile.deinit(allocator);
+    return profile.hasObservedNaxProvenance();
+}

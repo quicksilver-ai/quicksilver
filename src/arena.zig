@@ -5,9 +5,12 @@ const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const buffer = @import("buffer.zig");
+const hold_mod = @import("lifecycle/hold.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const DType = types.DType;
+const Hold = hold_mod.Hold;
+const HoldContext = hold_mod.HoldContext;
 
 /// 256-byte sub-allocation alignment satisfies Metal, CUDA, and HIP buffer alignment,
 /// cacheline boundaries, and 16-byte SIMD vector load requirements simultaneously.
@@ -17,19 +20,57 @@ pub const ArenaMark = struct {
     offset: usize,
 };
 
+/// Refcounted heap core backing an `Arena` so GPU command buffers can hold the arena's
+/// underlying `Buffer` alive past `Arena.deinit()`, and in-place reuse (`reset`/`restore`)
+/// goes through the single `Hold.waitForReuse` gate (refuses `open_holds > 0`, waits for
+/// `gpu_holds == 0`).
+pub const ArenaCore = struct {
+    hold: Hold,
+    buf: buffer.Buffer,
+
+    fn drop(h: *Hold) void {
+        const self: *ArenaCore = @fieldParentPtr("hold", h);
+        self.buf.deinit();
+        std.heap.c_allocator.destroy(self);
+    }
+};
+
 pub const Arena = struct {
     buf: buffer.Buffer,
+    core: ?*ArenaCore = null,
     offset: usize = 0,
     high_water: usize = 0,
 
     pub fn init(dev: device.Device, capacity_bytes: usize) Error!Arena {
+        return initWithHoldContext(dev, capacity_bytes, hold_mod.fallbackContext());
+    }
+
+    pub fn initWithHoldContext(dev: device.Device, capacity_bytes: usize, hold_ctx: *HoldContext) Error!Arena {
         const cap = types.alignUpChecked(@max(capacity_bytes, types.APPLE_PAGE_SIZE), types.APPLE_PAGE_SIZE) orelse return Error.InvalidShape;
-        const buf = try buffer.Buffer.alloc(dev, cap);
-        return .{ .buf = buf };
+        var buf = try buffer.Buffer.alloc(dev, cap);
+        errdefer buf.deinit();
+        const core = std.heap.c_allocator.create(ArenaCore) catch return Error.OutOfMemory;
+        core.* = .{
+            .hold = Hold.init(ArenaCore.drop, hold_ctx),
+            .buf = buf,
+        };
+        return .{ .buf = buf, .core = core };
+    }
+
+    pub fn ownerHold(self: *const Arena) ?*Hold {
+        const c = self.core orelse return null;
+        return &c.hold;
     }
 
     pub fn deinit(self: *Arena) void {
-        self.buf.deinit();
+        // Drop the CPU reference; if GPU CBs still hold this arena, `ArenaCore.drop` runs in
+        // the last completed handler without blocking the caller.
+        if (self.core) |c| {
+            self.core = null;
+            c.hold.release();
+        }
+        self.buf.len = 0;
+        self.buf.ptr = null;
         self.offset = 0;
     }
 
@@ -45,12 +86,21 @@ pub const Arena = struct {
         return .{ .offset = self.offset };
     }
 
-    pub fn restore(self: *Arena, m: ArenaMark) void {
+    /// Checked reuse gate: refuses with `Error.Busy` if an uncommitted command buffer holds this
+    /// arena (`open_holds > 0`), otherwise waits until all committed GPU work finishes (`gpu_holds == 0`).
+    /// Returns `Error.CommandBufferExecutionFailed` if the owning `HoldContext` was permanently
+    /// lost while `gpu_holds > 0`; recreate the `Context` to recover.
+    pub fn restore(self: *Arena, m: ArenaMark) Error!void {
+        if (self.core) |c| try c.hold.waitForReuse();
         std.debug.assert(m.offset <= self.offset);
         self.offset = m.offset;
     }
 
-    pub fn reset(self: *Arena) void {
+    /// Checked reuse gate for full arena reset.
+    /// Returns `Error.CommandBufferExecutionFailed` if the owning `HoldContext` was permanently
+    /// lost while `gpu_holds > 0`; recreate the `Context` to recover.
+    pub fn reset(self: *Arena) Error!void {
+        if (self.core) |c| try c.hold.waitForReuse();
         self.offset = 0;
     }
 
@@ -72,6 +122,7 @@ pub const Arena = struct {
         const slice = try self.allocBytes(t.nbytes());
         t.byte_offset = slice.byte_offset;
         t.host_ptr = slice.host_ptr;
+        t.owner = self.ownerHold();
         return t;
     }
 };

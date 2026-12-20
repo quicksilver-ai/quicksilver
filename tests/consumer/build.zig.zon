@@ -1,0 +1,16 @@
+.{
+    .name = .quicksilver_consumer_fixture,
+    .version = "0.1.0",
+    .fingerprint = 0x1171e81767203874,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "main.zig",
+    },
+    .dependencies = .{
+        .quicksilver = .{
+            .path = "../..",
+        },
+    },
+}

@@ -8,11 +8,10 @@
 //   int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi_version);
 // Returning 0 registers the backend's VTable into Quicksilver's BackendRegistry.
 //
-// Metal backend plugins remain refused with PluginRefused until host-direct
-// Metal call sites finish migrating onto the versioned vtable:
-// a library with a Metal plugin filename (libquickmetal.dylib / libquickmetal.so)
-// is refused before it is loaded; any other library that reports QS_BACKEND_METAL
-// is refused after qs_backend_plugin_init returns and is never registered.
+// All backend kinds (Metal, CUDA, RDNA4, HIP) load under QS_BACKEND_ABI_VERSION
+// when struct_size matches and every mandatory vtable slot for that kind is non-null.
+// Plugins built for an older ABI or missing mandatory slots fail closed with
+// PluginAbiMismatch and never fall back silently to a built-in backend.
 
 #ifndef QUICKSILVER_BACKEND_H
 #define QUICKSILVER_BACKEND_H
@@ -151,8 +150,26 @@ typedef struct QsBackendReplayPatchTensor {
     size_t byte_offset;
 } QsBackendReplayPatchTensor;
 
+// Command-buffer completion status indicating the backend could not prove the GPU stopped
+// executing (e.g. a completion-thread or sync failure). Holds remain elevated (safe leak),
+// every touched HoldContext becomes permanently lost (reuse waits on holds with gpu_holds > 0
+// return CommandBufferExecutionFailed; recreate the Context to recover), and the callback still
+// runs with this status so stream epochs never hang.
+// Terminal GPU faults (such as Metal MTLCommandBufferStatusError) use other non-zero values
+// (e.g. -1) and drop holds normally without marking the context lost.
+#define QS_BACKEND_CMD_STATUS_NOT_TERMINAL (-2)
+
 // Command-buffer completion callback installed via `cmd_add_completed_handler`.
-// `status == 0` indicates successful GPU completion; non-zero indicates a GPU fault.
+// `status == 0` indicates successful GPU completion; `QS_BACKEND_CMD_STATUS_NOT_TERMINAL` (-2)
+// indicates unproven completion (context lost); any other non-zero value indicates a terminal GPU fault.
+//
+// Invocation contract (required for every backend plugin):
+// - If `cmd_add_completed_handler` returned 0 AND `cmd_commit_async` returned 0, the backend MUST
+//   invoke `fn(ctx, status)` EXACTLY ONCE, on any thread (possibly before `cmd_commit_async` returns).
+// - If `cmd_commit_async` returned non-zero (failed commit) or the command buffer is released
+//   uncommitted via `cmd_release`, the backend MUST NEVER invoke `fn`. The runtime frees `ctx`
+//   immediately on commit failure and on uncommitted release; invoking a pending handler on either
+//   path causes a use-after-free and double-completes the stream epoch.
 typedef void (*QsBackendCmdCompletedFn)(void* ctx, int status);
 
 typedef struct QsBackendVTable {
@@ -240,7 +257,10 @@ typedef struct QsBackendVTable {
     void (*enc_launch_blocks)(void* enc, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz);
     void (*enc_launch_threads)(void* enc, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz);
     void (*enc_end)(void* enc);
-    // Optional (mandatory for QS_BACKEND_METAL, NULL if unused).
+    // Mandatory for all backend kinds (NULL is refused at plugin load with PluginAbiMismatch).
+    // Returns 0 on success; see `QsBackendCmdCompletedFn` for the exact-once invocation contract
+    // (runs once per CB whose `cmd_commit_async` returned 0, possibly before commit returns, on any
+    // thread; never runs on a failed `cmd_commit_async` or uncommitted `cmd_release`).
     int (*cmd_add_completed_handler)(void* cmd, QsBackendCmdCompletedFn fn, void* ctx);
     int (*cmd_commit_async)(void* cmd);
     int (*cmd_wait)(void* cmd, QsBackendTiming* out_timing);

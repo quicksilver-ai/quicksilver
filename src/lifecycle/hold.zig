@@ -1,0 +1,921 @@
+//! Single-owner GPU resource lifetime (`Hold`) and in-place reuse gate (`HoldContext`).
+//!
+//! Lifetime model:
+//! - Every GPU-bound resource (`ArrayBox`, `Arena`, `WrapCache` entry, `Buffer`, `NativeGraph`
+//!   resources, `Readback`, `KvPool` page) embeds a `Hold` with:
+//!   - `refs`: atomic total reference count (CPU owners + open CB binds + in-flight GPU CBs).
+//!     When `refs` drops from 1 to 0, `drop_fn(hold)` frees or returns the resource under leaf
+//!     locks only (never `ActiveStream.mu`, never waiting on the GPU or a gate), then releases
+//!     the `Hold`'s reference on `ctx`.
+//!   - `open_holds`: atomic count of currently-recording/encoding `CommandBuffer`s holding this
+//!     resource. In-place reuse (`Arena.reset`, host writes into live arrays, etc.) is refused
+//!     with `Error.Busy` while `open_holds > 0`, preventing self-deadlock.
+//!   - `gpu_holds`: atomic count of committed, not-yet-completed GPU `CommandBuffer`s holding
+//!     this resource. In-place reuse waits on `self.ctx.cv` until `gpu_holds == 0` (or fails
+//!     immediately with `Error.CommandBufferExecutionFailed` if `self.ctx` is faulted).
+//!   - `ctx`: non-optional `*HoldContext` (the sole decider for waking reuse waiters). `Hold.init`
+//!     retains a reference on `ctx` so `ctx` can never be freed while any hold referencing it
+//!     remains alive or is being woken.
+//! - `HoldContext` (one refcounted, pointer-stable owner per `Context`):
+//!   - `inflight_handlers`: plain `u32` read and written EXCLUSIVELY under `mu` (zero lock-free
+//!     fast paths anywhere). `beginHandler` retains `HoldContext` and increments under `mu`;
+//!     `endHandler` decrements, broadcasts, unlocks `mu`, and drops its ref as its very last
+//!     statement — making mutex destroy-while-held impossible by construction.
+//!   - `faulted`: permanent, one-way "context lost" state set ONLY when a completion reports
+//!     `CMD_STATUS_NOT_TERMINAL` (`-2`), meaning the backend could not prove the GPU stopped.
+//!     Terminal GPU faults (including Metal `MTLCommandBufferStatusError`) drop holds normally
+//!     and never set `faulted`. While lost, reuse waits on holds with `gpu_holds > 0` return
+//!     `Error.CommandBufferExecutionFailed` (`gpu_holds == 0` reuses normally), pool
+//!     backpressure stops waiting, and recovery requires destroying and recreating the `Context`.
+//!   - `waitForCapacity()`: bounds in-flight command buffers to `MAX_INFLIGHT_CBS` (10) using
+//!     the same locked `inflight_handlers` counter and `cv`.
+//!   - `Context.deinit` and `Runtime.deinitInPlace` call `waitForInflightHandlers()` before
+//!     destroying streams, rings, pool, wraps, pipelines, queue, or device, then `unref()`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const types = @import("../types.zig");
+const Error = types.Error;
+
+pub const DropFn = *const fn (*Hold) void;
+pub const TestEndHandlerHook = *const fn () void;
+pub const TestWithOwnerHook = *const fn () void;
+pub const ResidencyMutFn = *const fn (*anyopaque, *anyopaque) void;
+pub const ResidencyCommitFn = *const fn (*anyopaque) void;
+
+// Test-only hook invoked inside `HoldContext.endHandler` strictly between decrement+broadcast
+// and `pthread_mutex_unlock`, to verify teardown waits never race a still-locked mutex under TSan.
+var g_test_end_handler_hook: if (builtin.is_test) std.atomic.Value(?TestEndHandlerHook) else void =
+    if (builtin.is_test) .init(null) else {};
+
+pub fn setTestEndHandlerHook(hook: ?TestEndHandlerHook) void {
+    comptime {
+        if (!builtin.is_test) @compileError("setTestEndHandlerHook is test-only");
+    }
+    g_test_end_handler_hook.store(hook, .release);
+}
+
+// Test-only hook invoked inside `HoldContext.withOwner` strictly after acquiring the reader
+// count and before calling `f(ctx)` (for H4 deterministic pause during `closeOwner`).
+var g_test_with_owner_hook: if (builtin.is_test) std.atomic.Value(?TestWithOwnerHook) else void =
+    if (builtin.is_test) .init(null) else {};
+
+pub fn setTestWithOwnerHookForTest(hook: ?TestWithOwnerHook) void {
+    comptime {
+        if (!builtin.is_test) @compileError("setTestWithOwnerHookForTest is test-only");
+    }
+    g_test_with_owner_hook.store(hook, .release);
+}
+
+threadlocal var tls_in_owner_section: u32 = 0;
+
+/// Intrusive atomic reference count and GPU in-use gate embedded in every GPU-visible resource.
+pub const Hold = struct {
+    // Erratum r3.1 lane layout (32 + 10 + 12 + 10 = 64 bits):
+    // - bits  0..31: `refs`          (32-bit, half-range panic at 2^31 -> MAX_REFS = 2^31 - 1)
+    // - bits 32..41: `open_holds`    (10-bit, half-range panic at 512  -> MAX_OPEN = 511)
+    // - bits 42..53: `gpu_holds`     (12-bit, half-range panic at 2048 -> MAX_GPU = 2047; extra bits cover D4 leaks)
+    // - bits 54..63: `foreign_holds` (10-bit, half-range panic at 512  -> MAX_FOREIGN = 511)
+    const OPEN_SHIFT: u6 = 32;
+    const GPU_SHIFT: u6 = 42;
+    const FOREIGN_SHIFT: u6 = 54;
+
+    const OPEN_MASK: u32 = 0x3FF; // 10 bits
+    const GPU_MASK: u32 = 0xFFF; // 12 bits
+    const FOREIGN_MASK: u32 = 0x3FF; // 10 bits
+
+    const REF_ONE: u64 = 1;
+    const OPEN_ONE: u64 = @as(u64, 1) << OPEN_SHIFT;
+    const GPU_ONE: u64 = @as(u64, 1) << GPU_SHIFT;
+    const FOREIGN_ONE: u64 = @as(u64, 1) << FOREIGN_SHIFT;
+    /// Bitmask covering `open_holds` (bits 32..41) and `gpu_holds` (bits 42..53), excluding `foreign_holds`.
+    const ACTIVE_MASK: u64 = (@as(u64, OPEN_MASK) << OPEN_SHIFT) | (@as(u64, GPU_MASK) << GPU_SHIFT);
+
+    /// Hard half-range guards across all build modes (including `ReleaseFast`) so no lane can
+    /// carry into an adjacent lane or wrap to 0.
+    pub const MAX_REFS: u32 = 0x7FFF_FFFF; // panics at 2^31
+    pub const MAX_OPEN: u32 = 0x1FF; // 511; panics at 512
+    pub const MAX_GPU: u32 = 0x7FF; // 2047; panics at 2048
+    pub const MAX_FOREIGN: u32 = 0x1FF; // 511; panics at 512
+
+    comptime {
+        std.debug.assert(OPEN_SHIFT == 32);
+        std.debug.assert(GPU_SHIFT == OPEN_SHIFT + 10);
+        std.debug.assert(FOREIGN_SHIFT == GPU_SHIFT + 12);
+        std.debug.assert(@as(u32, FOREIGN_SHIFT) + 10 == 64);
+    }
+
+    /// Packs ALL FOUR counters into one 64-bit atomic (32/10/12/10).
+    ///
+    /// Structural lifetime invariant (Clause 3 / zigcheck `OG-4`): every Hold release (`release`,
+    /// `releaseOpenWithKind`, `releaseGpuWithKind`) executes ONE single atomic RMW over every
+    /// counter it changes, and NOTHING reads or writes `self` after that RMW except the sole
+    /// drop owner (`prev_refs == 1`).
+    state: std.atomic.Value(u64) = .init(REF_ONE),
+    /// Set by MemPool before dropping its pool reference on a busy slab; `BufferHold.drop`
+    /// subtracts `len` from `ctx.inflight_dead_bytes` iff this flag is set.
+    counted: std.atomic.Value(bool) = .init(false),
+    drop_fn: DropFn,
+    /// Owning `HoldContext` (the sole decider for waking reuse waiters when `gpu_holds` reaches 0).
+    /// Retained by `Hold.init` and released as the last touch on drop.
+    ctx: *HoldContext,
+
+    pub fn init(drop_fn: DropFn, ctx: *HoldContext) Hold {
+        ctx.retain();
+        return .{
+            .state = .init(REF_ONE),
+            .counted = .init(false),
+            .drop_fn = drop_fn,
+            .ctx = ctx,
+        };
+    }
+
+    /// Comptime-usable initializer bound to the static fallback `HoldContext` (which is never freed).
+    pub fn initFallback(drop_fn: DropFn) Hold {
+        return .{
+            .state = .init(REF_ONE),
+            .counted = .init(false),
+            .drop_fn = drop_fn,
+            .ctx = &g_fallback_hold_ctx,
+        };
+    }
+
+    /// Test-only helper to position the 32-bit `refs` lane near `MAX_REFS` without 2^31 iterations.
+    pub fn setRefsForTest(self: *Hold, new_refs: u32) void {
+        comptime {
+            if (!builtin.is_test) @compileError("setRefsForTest is test-only");
+        }
+        const upper = self.state.load(.acquire) & ~@as(u64, 0xFFFF_FFFF);
+        self.state.store(upper | @as(u64, new_refs), .release);
+    }
+
+    /// Increment total reference count (CPU or command-buffer ownership).
+    pub fn retain(self: *Hold) void {
+        const prev = self.state.fetchAdd(REF_ONE, .monotonic);
+        const prev_refs: u32 = @truncate(prev);
+        if (prev_refs == 0 or prev_refs >= MAX_REFS) {
+            @branchHint(.unlikely);
+            @panic("Hold.retain: refcount zero or overflow");
+        }
+    }
+
+    /// Decrement total reference count; invokes `drop_fn(self)` on the 1 -> 0 transition and
+    /// releases this hold's reference on `self.ctx` strictly afterwards.
+    pub fn release(self: *Hold) void {
+        const prev = self.state.fetchSub(REF_ONE, .acq_rel);
+        const prev_refs: u32 = @truncate(prev);
+        if (prev_refs == 0) {
+            @branchHint(.unlikely);
+            @panic("Hold.release: refcount underflow");
+        }
+        if (prev_refs == 1) {
+            const hc = self.ctx;
+            self.drop_fn(self);
+            hc.unref();
+        }
+    }
+
+    pub fn refCount(self: *const Hold) u32 {
+        return @as(u32, @truncate(self.state.load(.acquire)));
+    }
+
+    pub fn openCount(self: *const Hold) u32 {
+        return @as(u32, @truncate(self.state.load(.acquire) >> OPEN_SHIFT)) & OPEN_MASK;
+    }
+
+    pub fn gpuCount(self: *const Hold) u32 {
+        return @as(u32, @truncate(self.state.load(.acquire) >> GPU_SHIFT)) & GPU_MASK;
+    }
+
+    pub fn foreignCount(self: *const Hold) u32 {
+        return @as(u32, @truncate(self.state.load(.acquire) >> FOREIGN_SHIFT)) & FOREIGN_MASK;
+    }
+
+    pub fn isIdle(self: *const Hold) bool {
+        return (self.state.load(.acquire) & ACTIVE_MASK) == 0;
+    }
+
+    /// Single-load consistent snapshot: `refs == 1 and open == 0 and gpu == 0 and foreign == 0`.
+    pub fn isSoleIdle(self: *const Hold) bool {
+        return self.state.load(.acquire) == REF_ONE;
+    }
+
+    /// Called by `HoldList` when a resource is first added to a recording/encoding CB.
+    /// Foreign (non-timeline) CBs also raise `foreign_holds` in the same atomic RMW.
+    /// Private so external callers cannot pass a literal `true` to bypass `MP-2`.
+    fn acquireOpenWithKind(self: *Hold, is_timeline: bool) void {
+        const prev = if (is_timeline)
+            self.state.fetchAdd(REF_ONE + OPEN_ONE, .monotonic)
+        else
+            self.state.fetchAdd(REF_ONE + OPEN_ONE + FOREIGN_ONE, .release);
+        const prev_refs: u32 = @truncate(prev);
+        const prev_open: u32 = @as(u32, @truncate(prev >> OPEN_SHIFT)) & OPEN_MASK;
+        const prev_foreign: u32 = @as(u32, @truncate(prev >> FOREIGN_SHIFT)) & FOREIGN_MASK;
+        if (prev_refs == 0 or prev_refs >= MAX_REFS or prev_open >= MAX_OPEN or (!is_timeline and prev_foreign >= MAX_FOREIGN)) {
+            @branchHint(.unlikely);
+            @panic("Hold.acquireOpenWithKind: counter zero or overflow");
+        }
+    }
+
+    pub fn acquireOpen(self: *Hold) void {
+        self.acquireOpenWithKind(false);
+    }
+
+    /// Called by `HoldList.releaseAllOpen` when an uncommitted CB is discarded.
+    /// Single RMW over `(refs, open_holds, foreign_holds)`; never touches `self` afterwards
+    /// unless `prev_refs == 1`.
+    fn releaseOpenWithKind(self: *Hold, is_timeline: bool) void {
+        const delta: u64 = if (is_timeline) (REF_ONE + OPEN_ONE) else (REF_ONE + OPEN_ONE + FOREIGN_ONE);
+        const prev = self.state.fetchSub(delta, .acq_rel);
+        const prev_refs: u32 = @truncate(prev);
+        const prev_open: u32 = @as(u32, @truncate(prev >> OPEN_SHIFT)) & OPEN_MASK;
+        const prev_foreign: u32 = @as(u32, @truncate(prev >> FOREIGN_SHIFT)) & FOREIGN_MASK;
+        if (prev_refs == 0 or prev_open == 0 or (!is_timeline and prev_foreign == 0)) {
+            @branchHint(.unlikely);
+            @panic("Hold.releaseOpenWithKind: counter underflow");
+        }
+        if (prev_refs == 1) {
+            const hc = self.ctx;
+            self.drop_fn(self);
+            hc.unref();
+        }
+    }
+
+    pub fn releaseOpen(self: *Hold) void {
+        self.releaseOpenWithKind(false);
+    }
+
+    /// Called by `CommandBuffer.commitAsync` to transfer an open hold into an
+    /// in-flight GPU hold in one atomic RMW (keeps `refs` and `foreign_holds` unchanged).
+    pub fn promoteOpenToGpu(self: *Hold) void {
+        const prev = self.state.fetchAdd(GPU_ONE - OPEN_ONE, .release);
+        const prev_open: u32 = @as(u32, @truncate(prev >> OPEN_SHIFT)) & OPEN_MASK;
+        const prev_gpu: u32 = @as(u32, @truncate(prev >> GPU_SHIFT)) & GPU_MASK;
+        if (prev_open == 0 or prev_gpu >= MAX_GPU) {
+            @branchHint(.unlikely);
+            @panic("Hold.promoteOpenToGpu: open underflow or gpu overflow");
+        }
+    }
+
+    /// Called by the completion trampoline after a terminal GPU completion (`status != CMD_STATUS_NOT_TERMINAL`).
+    /// Single RMW over `(refs, gpu_holds, foreign_holds)`; returns `true` if `gpu_holds` reached 0.
+    /// Nothing reads or writes `self` after the RMW unless `prev_refs == 1` (sole drop owner).
+    fn releaseGpuWithKind(self: *Hold, is_timeline: bool) bool {
+        const delta: u64 = if (is_timeline) (REF_ONE + GPU_ONE) else (REF_ONE + GPU_ONE + FOREIGN_ONE);
+        const prev = self.state.fetchSub(delta, .acq_rel);
+        const prev_refs: u32 = @truncate(prev);
+        const prev_gpu: u32 = @as(u32, @truncate(prev >> GPU_SHIFT)) & GPU_MASK;
+        const prev_foreign: u32 = @as(u32, @truncate(prev >> FOREIGN_SHIFT)) & FOREIGN_MASK;
+        if (prev_refs == 0 or prev_gpu == 0 or (!is_timeline and prev_foreign == 0)) {
+            @branchHint(.unlikely);
+            @panic("Hold.releaseGpuWithKind: counter underflow");
+        }
+        const hit_zero = (prev_gpu == 1);
+        if (prev_refs == 1) {
+            const hc = self.ctx;
+            self.drop_fn(self);
+            hc.unref();
+        }
+        return hit_zero;
+    }
+
+    pub fn releaseGpu(self: *Hold) bool {
+        return self.releaseGpuWithKind(false);
+    }
+
+    /// Core in-place reuse gate:
+    /// - Refuses with `Error.Busy` if any open (uncommitted) CB holds this resource (`open_holds > 0`),
+    ///   preventing a thread from deadlocking waiting on its own uncommitted encoder.
+    /// - Otherwise waits on `self.ctx` until all committed GPU CBs holding this resource finish
+    ///   (`gpu_holds == 0`), or returns `Error.CommandBufferExecutionFailed` if `self.ctx` is faulted.
+    pub fn waitForReuse(self: *const Hold) Error!void {
+        const s = self.state.load(.acquire);
+        if ((@as(u32, @truncate(s >> OPEN_SHIFT)) & OPEN_MASK) > 0) return Error.Busy;
+        if ((@as(u32, @truncate(s >> GPU_SHIFT)) & GPU_MASK) == 0) return;
+        try self.ctx.waitGpuHoldsZero(self);
+        if (self.openCount() > 0) return Error.Busy;
+    }
+};
+
+/// Refcounted, pointer-stable per-`Context` synchronization hub for completed handlers,
+/// in-place reuse gates, pool backpressure waiters, and teardown handler drain.
+///
+/// `HoldContext` is the single owner of "handlers in flight": `inflight_handlers` is a plain
+/// `u32` accessed exclusively under `mu` with zero lock-free fast paths.
+pub const HoldContext = struct {
+    const OWNER_CLOSED: u32 = @as(u32, 1) << 31;
+    const OWNER_COUNT_MASK: u32 = ~OWNER_CLOSED;
+
+    /// Killable-reader owner gate (own cache line): MSB `OWNER_CLOSED` + 31-bit active reader count.
+    /// `withOwner` increments via CAS while CLOSED is clear; `closeOwner` sets CLOSED and waits
+    /// under `mu` until readers hit 0. Replaces `residency_mu` / `residency_open`.
+    owner_users: std.atomic.Value(u32) align(64) = .init(0),
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    refs: std.atomic.Value(u32) = .init(1),
+    is_static: bool = false,
+    inflight_handlers: u32 = 0,
+    drop_epoch: u64 = 0,
+    /// One-way monotonic flag: written ONLY under `mu` in `markFaulted()` (`.release`), read
+    /// lock-free via `isFaulted()` (`.acquire`) so MemPool's hot acquire path never locks `hc.mu`.
+    faulted: std.atomic.Value(bool) = .init(false),
+    /// Bytes of MemPool-evicted/unpooled slabs still kept alive by in-flight CB holds
+    /// (added before pool drop when `Hold.counted` is set, subtracted in `BufferHold.drop`).
+    inflight_dead_bytes: std.atomic.Value(usize) = .init(0),
+    /// Owner queue handle & residency callbacks recorded once at `createForQueue` (Teardown Clause 1a).
+    /// Static fallback has `owner_queue_raw == null`.
+    owner_queue_raw: ?*anyopaque = null,
+    owner_residency_add: ?ResidencyMutFn = null,
+    owner_residency_remove: ?ResidencyMutFn = null,
+    owner_residency_commit: ?ResidencyCommitFn = null,
+
+    /// Production constructor binding this `HoldContext` to its single owning queue and residency
+    /// callbacks (Teardown Clause 1a/1c).
+    pub fn createForQueue(
+        queue_raw: *anyopaque,
+        add_fn: ?ResidencyMutFn,
+        remove_fn: ?ResidencyMutFn,
+        commit_fn: ?ResidencyCommitFn,
+    ) Error!*HoldContext {
+        registerDiagAtexit();
+        const hc = std.heap.c_allocator.create(HoldContext) catch return Error.OutOfMemory;
+        hc.* = .{
+            .owner_queue_raw = queue_raw,
+            .owner_residency_add = add_fn,
+            .owner_residency_remove = remove_fn,
+            .owner_residency_commit = commit_fn,
+        };
+        return hc;
+    }
+
+    /// Test-only constructor without an owner queue (unit tests that do not begin CBs or bind
+    /// queue residency). Production code MUST use `createForQueue`.
+    pub fn create() Error!*HoldContext {
+        comptime {
+            if (!builtin.is_test) @compileError("HoldContext.create() without a queue is test-only; use createForQueue");
+        }
+        registerDiagAtexit();
+        const hc = std.heap.c_allocator.create(HoldContext) catch return Error.OutOfMemory;
+        hc.* = .{};
+        return hc;
+    }
+
+    pub fn matchesQueue(self: *const HoldContext, queue_raw: *anyopaque) bool {
+        return self.owner_queue_raw != null and self.owner_queue_raw.? == queue_raw;
+    }
+
+    pub fn hasOwnerResidency(self: *const HoldContext) bool {
+        return self.owner_queue_raw != null and
+            self.owner_residency_add != null and
+            self.owner_residency_remove != null and
+            self.owner_residency_commit != null;
+    }
+
+    pub fn retain(self: *HoldContext) void {
+        if (self.is_static) return;
+        const prev = self.refs.fetchAdd(1, .monotonic);
+        std.debug.assert(prev > 0);
+    }
+
+    pub fn unref(self: *HoldContext) void {
+        if (self.is_static) return;
+        const prev = self.refs.fetchSub(1, .acq_rel);
+        std.debug.assert(prev > 0);
+        if (prev == 1) {
+            _ = std.c.pthread_cond_destroy(&self.cv);
+            _ = std.c.pthread_mutex_destroy(&self.mu);
+            std.heap.c_allocator.destroy(self);
+        }
+    }
+
+    pub fn addInflightDeadBytes(self: *HoldContext, bytes: usize) void {
+        const cur = self.inflight_dead_bytes.fetchAdd(bytes, .acq_rel) + bytes;
+        _ = g_diag_dead_bytes_hwm.fetchMax(cur, .monotonic);
+    }
+
+    pub fn subInflightDeadBytes(self: *HoldContext, bytes: usize) void {
+        const prev = self.inflight_dead_bytes.fetchSub(bytes, .acq_rel);
+        std.debug.assert(prev >= bytes);
+    }
+
+    pub fn inflightDeadBytes(self: *const HoldContext) usize {
+        return self.inflight_dead_bytes.load(.acquire);
+    }
+
+    /// Sole entry gate for late paths touching owner state (Teardown Clause 1b, OG-1).
+    /// Increments `owner_users` via CAS while `OWNER_CLOSED` is clear, runs `f(ctx)`, and
+    /// decrements (waking `closeOwner` if closing and count hits 0). Returns `false` if closed.
+    /// Owner sections MUST NOT block on GPU, take `g_mu`, or invoke host callbacks (`dtor`/`deinit_fn`).
+    pub fn withOwner(self: *HoldContext, ctx: anytype, comptime f: fn (@TypeOf(ctx)) void) bool {
+        var cur = self.owner_users.load(.acquire);
+        while (true) {
+            if ((cur & OWNER_CLOSED) != 0) return false;
+            std.debug.assert((cur & OWNER_COUNT_MASK) < OWNER_COUNT_MASK);
+            if (self.owner_users.cmpxchgWeak(cur, cur + 1, .acquire, .acquire)) |observed| {
+                cur = observed;
+                continue;
+            }
+            break;
+        }
+        if (comptime builtin.mode == .debug) {
+            tls_in_owner_section += 1;
+        }
+        defer {
+            if (comptime builtin.mode == .debug) {
+                tls_in_owner_section -= 1;
+            }
+            const prev = self.owner_users.fetchSub(1, .acq_rel);
+            if ((prev & OWNER_CLOSED) != 0 and (prev & OWNER_COUNT_MASK) == 1) {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                _ = std.c.pthread_cond_broadcast(&self.cv);
+                _ = std.c.pthread_mutex_unlock(&self.mu);
+            }
+        }
+        if (comptime builtin.is_test) {
+            if (g_test_with_owner_hook.load(.acquire)) |hook| hook();
+        }
+        f(ctx);
+        return true;
+    }
+
+    /// Idempotently closes the owner gate and blocks under `hc.mu` until all active `withOwner`
+    /// readers exit. Must NOT be called from inside a `withOwner` section (OG-1).
+    pub fn closeOwner(self: *HoldContext) void {
+        if (comptime builtin.mode == .debug) {
+            std.debug.assert(tls_in_owner_section == 0);
+        }
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        _ = self.owner_users.fetchOr(OWNER_CLOSED, .acq_rel);
+        while ((self.owner_users.load(.acquire) & OWNER_COUNT_MASK) > 0) {
+            _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+        }
+    }
+
+    pub fn isOwnerClosed(self: *const HoldContext) bool {
+        comptime {
+            if (!builtin.is_test) @compileError("isOwnerClosed is test-only");
+        }
+        return (self.owner_users.load(.acquire) & OWNER_CLOSED) != 0;
+    }
+
+    /// Test-only helper exposing the HoldContext's own reference count (kills mutant a6).
+    pub fn refCountForTest(self: *const HoldContext) u32 {
+        comptime {
+            if (!builtin.is_test) @compileError("refCountForTest is test-only");
+        }
+        return self.refs.load(.acquire);
+    }
+
+    /// Late residency add gated by `withOwner` (Teardown Clause 1a/1b).
+    /// Returns `true` iff the owner gate was open and the queue supports residency.
+    /// Does not commit residency (caller batches via `commitResident()` or the next CB commit).
+    pub fn addResident(self: *HoldContext, buf_raw: *anyopaque) bool {
+        if (!self.hasOwnerResidency()) return false;
+        const AddArgs = struct { hc: *HoldContext, buf: *anyopaque };
+        return self.withOwner(AddArgs{ .hc = self, .buf = buf_raw }, struct {
+            fn run(a: AddArgs) void {
+                const q = a.hc.owner_queue_raw.?;
+                a.hc.owner_residency_add.?(q, a.buf);
+            }
+        }.run);
+    }
+
+    /// Late residency commit gated by `withOwner` (Teardown Clause 1a/1b).
+    pub fn commitResident(self: *HoldContext) void {
+        if (!self.hasOwnerResidency()) return;
+        const CommitArgs = struct { hc: *HoldContext };
+        _ = self.withOwner(CommitArgs{ .hc = self }, struct {
+            fn run(a: CommitArgs) void {
+                const q = a.hc.owner_queue_raw.?;
+                a.hc.owner_residency_commit.?(q);
+            }
+        }.run);
+    }
+
+    /// Late residency remove + commit gated by `withOwner` (Teardown Clause 1a/1b).
+    /// Returns `true` if no residency eviction was needed or eviction ran while the owner gate was
+    /// open; returns `false` if the owner gate was already `OWNER_CLOSED` (so callers like
+    /// `Buffer.deinitSoleIdlePurge` skip `bufferPurge` rather than purging a still-resident buffer).
+    pub fn evictResident(self: *HoldContext, buf_raw: *anyopaque) bool {
+        if (!self.hasOwnerResidency()) return true;
+        const EvictArgs = struct { hc: *HoldContext, buf: *anyopaque };
+        return self.withOwner(EvictArgs{ .hc = self, .buf = buf_raw }, struct {
+            fn run(a: EvictArgs) void {
+                const q = a.hc.owner_queue_raw.?;
+                a.hc.owner_residency_remove.?(q, a.buf);
+                a.hc.owner_residency_commit.?(q);
+            }
+        }.run);
+    }
+
+    pub fn destroy(self: *HoldContext) void {
+        self.closeOwner();
+        self.waitForInflightHandlers();
+        self.unref();
+    }
+
+    pub const MAX_INFLIGHT_CBS: u32 = 10;
+
+    pub fn inflightHandlers(self: *HoldContext) u32 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.inflight_handlers;
+    }
+
+    /// Block while more than `MAX_INFLIGHT_CBS` command-buffer completion handlers are in flight.
+    /// Called from `CommandBuffer.commitAsync` after a successful backend commit so fast CPU
+    /// encoders cannot pile up unbounded intermediate buffers ahead of a slower GPU.
+    /// In test builds (`builtin.is_test`), uses a 30 s timed wait so a missing completion
+    /// handler panics loudly instead of hanging indefinitely.
+    pub fn waitForCapacity(self: *HoldContext) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (comptime builtin.is_test) {
+            if (self.inflight_handlers <= MAX_INFLIGHT_CBS) return;
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts);
+            ts.sec += 30;
+            while (self.inflight_handlers > MAX_INFLIGHT_CBS) {
+                const rc = std.c.pthread_cond_timedwait(&self.cv, &self.mu, &ts);
+                if (rc == .TIMEDOUT and self.inflight_handlers > MAX_INFLIGHT_CBS) {
+                    const count = self.inflight_handlers;
+                    _ = std.c.pthread_mutex_unlock(&self.mu);
+                    std.debug.panic(
+                        "HoldContext.waitForCapacity timed out after 30s: inflight_handlers={d} > cap={d} (ctx=0x{x})",
+                        .{ count, MAX_INFLIGHT_CBS, @intFromPtr(self) },
+                    );
+                }
+            }
+        } else {
+            if (self.inflight_handlers > MAX_INFLIGHT_CBS) {
+                _ = g_diag_wait_cap_blocks.fetchAdd(1, .monotonic);
+                while (self.inflight_handlers > MAX_INFLIGHT_CBS) {
+                    _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+                }
+            }
+        }
+    }
+
+    pub fn dropEpoch(self: *HoldContext) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.drop_epoch;
+    }
+
+    pub fn isFaulted(self: *const HoldContext) bool {
+        return self.faulted.load(.acquire);
+    }
+
+    /// Admit a new in-flight completion handler under `hc.mu`.
+    /// Returns `null` if the owner gate is already `OWNER_CLOSED` (refusing late commits after
+    /// teardown begins, Teardown Clause 1b/1c — zero extra lock or atomic on the hot path).
+    pub fn beginHandler(self: *HoldContext) ?u32 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        if ((self.owner_users.load(.acquire) & OWNER_CLOSED) != 0) {
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            return null;
+        }
+        self.retain();
+        self.inflight_handlers += 1;
+        const depth = self.inflight_handlers;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        _ = g_diag_committed_cbs.fetchAdd(1, .monotonic);
+        _ = g_diag_inflight_hwm.fetchMax(depth, .monotonic);
+        return depth;
+    }
+
+    /// Notify reuse/backpressure waiters after a batch of holds has been dropped.
+    pub fn notifyDrops(self: *HoldContext) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.drop_epoch += 1;
+        _ = std.c.pthread_cond_broadcast(&self.cv);
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    /// Marks this context faulted under `mu` and broadcasts `cv` so any current or future
+    /// waiter in `waitGpuHoldsZero` / `waitForDropAfter` wakes immediately instead of hanging.
+    pub fn markFaulted(self: *HoldContext) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.faulted.store(true, .release);
+        self.drop_epoch += 1;
+        _ = std.c.pthread_cond_broadcast(&self.cv);
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    /// Very last action of every completed handler: decrements `inflight_handlers` under `mu`,
+    /// broadcasts waiters, unlocks `mu`, and releases `beginHandler`'s ref strictly AFTER unlock.
+    pub fn endHandler(self: *HoldContext) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        std.debug.assert(self.inflight_handlers > 0);
+        self.inflight_handlers -= 1;
+        self.drop_epoch += 1;
+        _ = std.c.pthread_cond_broadcast(&self.cv);
+        if (comptime builtin.is_test) {
+            if (g_test_end_handler_hook.load(.acquire)) |hook| hook();
+        }
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.unref();
+    }
+
+    /// Blocks until `hold.gpu_holds == 0` (used by `Hold.waitForReuse`).
+    /// Re-checks `self.faulted` before sleeping and on every wakeup so a waiter already asleep
+    /// when a wait fails wakes up and returns `Error.CommandBufferExecutionFailed`.
+    pub fn waitGpuHoldsZero(self: *HoldContext, hold: *const Hold) Error!void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        while (hold.gpuCount() > 0) {
+            if (self.faulted.load(.acquire)) return Error.CommandBufferExecutionFailed;
+            _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+        }
+    }
+
+    /// Blocks until at least one drop advances `drop_epoch` past `seen_epoch`, OR no handlers
+    /// remain in flight / context is faulted (used by `SlabPool` backpressure).
+    pub fn waitForDropAfter(self: *HoldContext, seen_epoch: u64) bool {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        while (self.drop_epoch == seen_epoch and self.inflight_handlers > 0 and !self.faulted.load(.acquire)) {
+            _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+        }
+        return self.drop_epoch != seen_epoch;
+    }
+
+    /// Blocks under `mu` until every in-flight completion handler on this `Context` has finished
+    /// its locked decrement and broadcast (`inflight_handlers == 0`). Zero lock-free fast path.
+    pub fn waitForInflightHandlers(self: *HoldContext) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        while (self.inflight_handlers > 0) {
+            _ = std.c.pthread_cond_wait(&self.cv, &self.mu);
+        }
+    }
+};
+
+/// Permanently valid static fallback `HoldContext` for callers without a `Context`
+/// (never destroyed or freed).
+var g_fallback_hold_ctx: HoldContext = .{ .is_static = true };
+
+pub fn fallbackContext() *HoldContext {
+    return &g_fallback_hold_ctx;
+}
+
+/// Inline-fast, heap-spilling deduplicated list of `*Hold` owned by a `CommandBuffer`.
+/// Typical decode command buffers hold <= 64 unique resources with zero heap allocation; larger CBs
+/// spill cleanly to `c_allocator`. A 64-bit 2-bit bloom filter skips linear scans on distinct adds.
+pub const HoldList = struct {
+    pub const INLINE_CAP: usize = 64;
+
+    inline_items: [INLINE_CAP]*Hold = undefined,
+    len: usize = 0,
+    bloom: u64 = 0,
+    overflow: std.ArrayListUnmanaged(*Hold) = .empty,
+    /// True iff this CB was begun on `ActiveStream`'s timeline (`beginTimelineWithHoldContext`).
+    /// Foreign CBs (`false`) raise/lower `Hold.foreign_holds` from first bind to completion/abort.
+    is_timeline: bool = false,
+
+    inline fn bloomMask(h: *const Hold) u64 {
+        const x = @intFromPtr(h);
+        const b1: u6 = @truncate((x >> 5) ^ (x >> 13));
+        const b2: u6 = @truncate((x >> 9) ^ (x >> 19));
+        return (@as(u64, 1) << b1) | (@as(u64, 1) << b2);
+    }
+
+    pub fn count(self: *const HoldList) usize {
+        return self.len + self.overflow.items.len;
+    }
+
+    pub fn contains(self: *const HoldList, h: *Hold) bool {
+        const mask = bloomMask(h);
+        if ((self.bloom & mask) != mask) return false;
+        for (self.inline_items[0..self.len]) |it| {
+            if (it == h) return true;
+        }
+        for (self.overflow.items) |it| {
+            if (it == h) return true;
+        }
+        return false;
+    }
+
+    /// Deduplicated append; calls `h.acquireOpenWithKind(self.is_timeline)` only on first insertion.
+    pub fn appendOpen(self: *HoldList, h: *Hold) Error!void {
+        const mask = bloomMask(h);
+        if ((self.bloom & mask) == mask) {
+            for (self.inline_items[0..self.len]) |it| {
+                if (it == h) return;
+            }
+            for (self.overflow.items) |it| {
+                if (it == h) return;
+            }
+        }
+        if (self.len < INLINE_CAP) {
+            self.inline_items[self.len] = h;
+            self.len += 1;
+        } else {
+            self.overflow.append(std.heap.c_allocator, h) catch return Error.OutOfMemory;
+        }
+        self.bloom |= mask;
+        h.acquireOpenWithKind(self.is_timeline);
+    }
+
+    /// Move populated entries (`0..len`) into `dst` without copying unused inline slots.
+    pub fn moveInto(self: *HoldList, dst: *HoldList) void {
+        if (self.len > 0) {
+            @memcpy(dst.inline_items[0..self.len], self.inline_items[0..self.len]);
+        }
+        dst.len = self.len;
+        dst.bloom = self.bloom;
+        dst.overflow = self.overflow;
+        dst.is_timeline = self.is_timeline;
+        self.len = 0;
+        self.bloom = 0;
+        self.overflow = .empty;
+        self.is_timeline = false;
+    }
+
+    pub fn promoteAllOpenToGpu(self: *HoldList) void {
+        for (self.inline_items[0..self.len]) |h| h.promoteOpenToGpu();
+        for (self.overflow.items) |h| h.promoteOpenToGpu();
+    }
+
+    /// Drop all open (uncommitted) holds and free any overflow storage.
+    pub fn releaseAllOpen(self: *HoldList) void {
+        for (self.inline_items[0..self.len]) |h| h.releaseOpenWithKind(self.is_timeline);
+        for (self.overflow.items) |h| h.releaseOpenWithKind(self.is_timeline);
+        self.len = 0;
+        self.bloom = 0;
+        self.overflow.deinit(std.heap.c_allocator);
+        self.overflow = .empty;
+    }
+
+    /// Drop all committed GPU holds and free any overflow storage, notifying `hc` and every
+    /// foreign touched `HoldContext`.
+    pub fn releaseAllGpu(self: *HoldList, hc: *HoldContext) void {
+        self.releaseAllGpuImpl(hc, true);
+    }
+
+    /// Completion-trampoline variant: drops all committed GPU holds and notifies any *foreign*
+    /// `HoldContext` (`hctx != hc`), while deferring `hc`'s own wake to `hc.endHandler()` (which
+    /// runs immediately after and wakes waiters ONCE with `inflight_handlers` already decremented,
+    /// avoiding a guaranteed spurious wakeup on `waitForCapacity()`).
+    pub fn releaseAllGpuDeferOwnerNotify(self: *HoldList, hc: *HoldContext) void {
+        self.releaseAllGpuImpl(hc, false);
+    }
+
+    fn releaseAllGpuImpl(self: *HoldList, hc: *HoldContext, notify_owner: bool) void {
+        const had_any = (self.len > 0 or self.overflow.items.len > 0);
+        const is_tl = self.is_timeline;
+        var seen: [8]*HoldContext = undefined;
+        var n_seen: usize = 0;
+
+        if (had_any and notify_owner) {
+            hc.retain();
+            seen[0] = hc;
+            n_seen = 1;
+        }
+
+        for (self.inline_items[0..self.len]) |h| {
+            const hctx = h.ctx;
+            if (hctx == hc) {
+                // `hc` is already retained by caller (`beginHandler` or `commitAsync`); skip
+                // redundant retain/unref atomics on the dominant same-context decode path.
+                _ = h.releaseGpuWithKind(is_tl);
+            } else {
+                hctx.retain();
+                if (h.releaseGpuWithKind(is_tl)) {
+                    recordOrNotifyAndUnref(&seen, &n_seen, hctx);
+                } else {
+                    hctx.unref();
+                }
+            }
+        }
+        for (self.overflow.items) |h| {
+            const hctx = h.ctx;
+            if (hctx == hc) {
+                _ = h.releaseGpuWithKind(is_tl);
+            } else {
+                hctx.retain();
+                if (h.releaseGpuWithKind(is_tl)) {
+                    recordOrNotifyAndUnref(&seen, &n_seen, hctx);
+                } else {
+                    hctx.unref();
+                }
+            }
+        }
+        self.len = 0;
+        self.bloom = 0;
+        self.overflow.deinit(std.heap.c_allocator);
+        self.overflow = .empty;
+
+        for (seen[0..n_seen]) |ctx| {
+            ctx.notifyDrops();
+            ctx.unref();
+        }
+    }
+
+    /// Called ONLY from the completion trampoline on `CMD_STATUS_NOT_TERMINAL` (`-2`): leaves
+    /// every hold's `refs` and `gpu_holds` untouched (deliberate safe leak because GPU completion
+    /// is unproven), marks `faulted = true` and broadcasts `cv` on `hc` and every distinct
+    /// `h.ctx` in the hold list (unbounded, no cap), then frees only the overflow list buffer.
+    pub fn markAllFaulted(self: *HoldList, hc: *HoldContext) void {
+        if (self.len == 0 and self.overflow.items.len == 0) {
+            hc.markFaulted();
+            return;
+        }
+        var seen: [8]*HoldContext = undefined;
+        var n_seen: usize = 1;
+        seen[0] = hc;
+
+        for (self.inline_items[0..self.len]) |h| {
+            recordOrMarkFaulted(&seen, &n_seen, h.ctx);
+        }
+        for (self.overflow.items) |h| {
+            recordOrMarkFaulted(&seen, &n_seen, h.ctx);
+        }
+
+        // Discard only our pointer list without dropping the holds themselves.
+        self.len = 0;
+        self.bloom = 0;
+        self.overflow.deinit(std.heap.c_allocator);
+        self.overflow = .empty;
+
+        for (seen[0..n_seen]) |ctx| {
+            ctx.markFaulted();
+        }
+    }
+
+    /// Transfers one retained ref on `ctx` into `buf`, drops it if duplicate, or immediately
+    /// notifies and unrefs on overflow so no context is ever skipped.
+    fn recordOrNotifyAndUnref(buf: *[8]*HoldContext, len: *usize, ctx: *HoldContext) void {
+        for (buf[0..len.*]) |existing| {
+            if (existing == ctx) {
+                ctx.unref();
+                return;
+            }
+        }
+        if (len.* < buf.len) {
+            buf[len.*] = ctx;
+            len.* += 1;
+        } else {
+            ctx.notifyDrops();
+            ctx.unref();
+        }
+    }
+
+    fn recordOrMarkFaulted(buf: *[8]*HoldContext, len: *usize, ctx: *HoldContext) void {
+        for (buf[0..len.*]) |existing| {
+            if (existing == ctx) return;
+        }
+        if (len.* < buf.len) {
+            buf[len.*] = ctx;
+            len.* += 1;
+        } else {
+            ctx.markFaulted();
+        }
+    }
+};
+
+// ── Lightweight process-wide `[qs-mem-diag]` high-water counters (zero new types, non-test only) ──
+
+extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
+
+var g_diag_atexit_registered: std.atomic.Value(bool) = .init(false);
+var g_diag_dead_bytes_hwm: std.atomic.Value(usize) = .init(0);
+var g_diag_inflight_hwm: std.atomic.Value(u32) = .init(0);
+var g_diag_committed_cbs: std.atomic.Value(u64) = .init(0);
+var g_diag_wait_cap_blocks: std.atomic.Value(u64) = .init(0);
+
+fn registerDiagAtexit() void {
+    if (comptime builtin.is_test) return;
+    if (!g_diag_atexit_registered.swap(true, .acq_rel)) {
+        _ = atexit(&dumpDiagOnceC);
+    }
+}
+
+fn dumpDiagOnceC() callconv(.c) void {
+    dumpMemDiagForRuntime();
+}
+
+/// Print MemPool dead-bytes high-water and in-flight CB depth counters for the current Runtime
+/// (called once per Runtime after `waitForInflightHandlers()`, and as an `atexit` fallback on
+/// abnormal exit without `mlx_shutdown`). Swaps counters to 0 so a re-initialized Runtime reports
+/// its own counters cleanly.
+pub fn dumpMemDiagForRuntime() void {
+    if (comptime builtin.is_test) return;
+    const cbs = g_diag_committed_cbs.swap(0, .monotonic);
+    const dead_hwm = g_diag_dead_bytes_hwm.swap(0, .monotonic);
+    const inflight_hwm = g_diag_inflight_hwm.swap(0, .monotonic);
+    const wait_cap = g_diag_wait_cap_blocks.swap(0, .monotonic);
+    if (cbs == 0 and dead_hwm == 0) return;
+    const dead_mib = @as(f64, @floatFromInt(dead_hwm)) / (1024.0 * 1024.0);
+    std.debug.print(
+        "[qs-mem-diag] MemPool: dead_pinned_hwm={d:.1} MiB ({d} B) | CBs: committed={d} inflight_hwm={d} wait_cap_blocks={d}\n",
+        .{
+            dead_mib,
+            dead_hwm,
+            cbs,
+            inflight_hwm,
+            wait_cap,
+        },
+    );
+}

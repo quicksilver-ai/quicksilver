@@ -286,6 +286,24 @@ pub fn SlotTable(comptime T: type) type {
             return .retired;
         }
 
+        pub const RetireTakeIfResult = union(enum) {
+            stale,
+            rejected,
+            retired: T,
+        };
+
+        /// Atomically inspect `T` under the table lock, snapshot it, and retire `handle` iff `pred(value)` holds.
+        pub fn retireTakeIf(self: *Self, handle: Handle, comptime pred: fn (T) bool) RetireTakeIfResult {
+            if (!handle.isValid()) return .stale;
+            self.mu.lock();
+            defer self.mu.unlock();
+            const slot = self.lookupLiveLocked(handle) orelse return .stale;
+            if (!pred(slot.value)) return .rejected;
+            const snapshot = slot.value;
+            self.retireLocked(slot, handle);
+            return .{ .retired = snapshot };
+        }
+
         /// Execute `func(&slot.value, ctx)` atomically under the table lock iff `handle` is live.
         /// Returns `null` if `handle` is invalid/stale/retired; otherwise returns `func`'s result.
         pub fn withLocked(
@@ -313,6 +331,16 @@ pub fn SlotTable(comptime T: type) type {
             const slot = self.lookupLiveLocked(handle).?;
             slot.meta.store(packMeta(new_gen, .live), .release);
             return .{ .slot = handle.slot, .generation = new_gen };
+        }
+
+        /// Test-only snapshot of live slots in this table.
+        pub fn liveCountForTest(self: *Self) usize {
+            comptime {
+                if (!builtin.is_test) @compileError("liveCountForTest is test-only");
+            }
+            self.mu.lock();
+            defer self.mu.unlock();
+            return self.live_count;
         }
 
         /// Test-only teardown to release slabs allocated against `std.testing.allocator`.

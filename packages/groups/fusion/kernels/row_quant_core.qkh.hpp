@@ -14,9 +14,17 @@ struct RowQuantCore {
         QS_METAL_ATTRS
     ) {
         const qs_u32 sg_per_tg = QS_BLOCK_DIM_X() >> 5u;
+#if defined(__METAL_VERSION__)
         const qs_u32 id = QS_BLOCK_IDX_X() * sg_per_tg + QS_HW_WARP_ID();
         if (id >= p.qs__op_num_rows) return;
         const qs_u32 lane = QS_HW_LANE_ID();
+#else
+        // Non-Metal backends (incl. Wave64 under QS_FAST_MATH) always use fixed 32-lane sub-groups.
+        const qs_u32 sg_id = QS_SUBGROUP32_ID();
+        const qs_u32 id = QS_BLOCK_IDX_X() * sg_per_tg + sg_id;
+        if (id >= p.qs__op_num_rows) return;
+        const qs_u32 lane = QS_SUBGROUP32_LANE();
+#endif
         const qs_u32 col0 = lane << 2u;
 
         float v[4];
@@ -32,7 +40,11 @@ struct RowQuantCore {
             coord.batch_idx = 0u;
             coord.group_idx = 0u;
             coord.lane_idx = lane;
+#if defined(__METAL_VERSION__)
             coord.warp_idx = QS_HW_WARP_ID();
+#else
+            coord.warp_idx = sg_id;
+#endif
             coord.row_len = 128u;
             coord.head_idx = 0u;
             const float val = Binding::eval_in(b, p, coord);
@@ -40,7 +52,11 @@ struct RowQuantCore {
             amax = qs_fmax(amax, qs_fabs(val));
         }
 
+#if defined(__METAL_VERSION__)
         amax = qs_simd_max_fast(amax);
+#else
+        amax = qs_simd32_max_precise(amax);
+#endif
         const float sc = qs_fmax(amax, p.qs__op_eps) / 127.0f;
 
         if (Binding::store_t::kUseDivideOnly || p.qs__op_use_divide != 0u) {
@@ -55,7 +71,11 @@ struct RowQuantCore {
                 coord.batch_idx = 0u;
                 coord.group_idx = 0u;
                 coord.lane_idx = lane;
+#if defined(__METAL_VERSION__)
                 coord.warp_idx = QS_HW_WARP_ID();
+#else
+                coord.warp_idx = sg_id;
+#endif
                 coord.row_len = 128u;
                 coord.head_idx = 0u;
                 (void)Binding::eval_store(v[e] / sc, b, p, coord);
@@ -73,7 +93,11 @@ struct RowQuantCore {
                 coord.batch_idx = 0u;
                 coord.group_idx = 0u;
                 coord.lane_idx = lane;
+#if defined(__METAL_VERSION__)
                 coord.warp_idx = QS_HW_WARP_ID();
+#else
+                coord.warp_idx = sg_id;
+#endif
                 coord.row_len = 128u;
                 coord.head_idx = 0u;
                 (void)Binding::eval_store(v[e] * inv, b, p, coord);

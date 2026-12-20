@@ -104,6 +104,15 @@ pub const MXFP_LAYOUT: common.CodecLayout = .{
     .transform = .none,
 };
 
+pub const SPLIT_RULE: common.SplitLayoutSpec = .{
+    .group_size = .{ .fixed = MXFP_LAYOUT.group_size },
+    .block_m = .{ .fixed = 1 },
+    .scale_layout = .per_group,
+    .scale_dtype = .{ .fixed = MXFP_LAYOUT.scale_dtype },
+    .zero_point = MXFP_LAYOUT.zero_point,
+    .transform = MXFP_LAYOUT.transform,
+};
+
 pub const NVFP4_LAYOUT: common.CodecLayout = .{
     .group_size = 256,
     .scale_dtype = .fp8_e4m3,

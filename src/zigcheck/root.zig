@@ -13,6 +13,7 @@ pub const walk = @import("walk.zig");
 pub const ast = @import("ast.zig");
 pub const rules = @import("rules.zig");
 pub const table = @import("table.zig");
+pub const resolved_graph = @import("resolved_graph.zig");
 
 /// Identifies a file and optional dotted declaration path (e.g. `"Ledger.complete"`).
 pub const Site = struct {
@@ -73,12 +74,107 @@ pub const FnRequires = struct {
     forbid_vt_kind_after: bool = true,
 };
 
+/// Forbids listed name tokens anywhere inside the specified dotted declarations (and their
+/// nested declarations), e.g. forbidding `*Runtime` in late-path structs (`OG-2b`) or host
+/// callback names / `g_mu` inside `withOwner` sections (`OG-1b`).
+pub const ForbidNamesInDecls = struct {
+    decls: []const []const u8,
+    names: []const NameMatcher,
+};
+
+/// Enforces Teardown Clause 3 (`OG-4`): inside each listed release function, no statement after
+/// the atomic release RMW (`rmw_method` on `receiver`) may reference `receiver` except inside
+/// the sole-drop branch `if (<drop_guard_var> == 1) { ... }`.
+pub const NoSelfAfterRmw = struct {
+    decls: []const []const u8,
+    rmw_method: []const u8 = "fetchSub",
+    receiver: []const u8 = "self",
+    drop_guard_var: []const u8 = "prev_refs",
+};
+
+/// Enforces an allowlist of git subcommands on untrusted-git tool calls (`.git_untrusted_meta`
+/// and `.git_untrusted_fetch`), confining `rev-parse` to `verifyCheckout`, `ls-remote` to the
+/// listing owner, and `clone` to `fetchCheckout` targeting the staging directory identifier.
+pub const UntrustedGitSubcommands = struct {
+    tool_rows: []const []const u8,
+    allowed_subcommands: []const []const u8,
+    verify_owners: []const Site,
+    verify_subcommands: []const []const u8,
+    listing_owners: []const Site,
+    listing_subcommands: []const []const u8,
+    clone_owners: []const Site,
+    clone_target_ident: []const u8,
+    allowed_leading_flags: []const []const u8 = &.{"--literal-pathspecs"},
+    excluded_sites: []const Site = &.{},
+};
+
+
+/// Receiver-aware call and qualified-member rule for colliding names that cannot be matched
+/// by bare identifier without colliding with safe APIs (e.g. `fsopen.openFile`, `GgufFile.open`,
+/// `ent.stat.mode`, `ast.walk`, `store_dir.iterate`).
+pub const ReceiverAwareCalls = struct {
+    /// Module name whose `@import("<module>")` aliases are allowed as direct receivers of
+    /// `owner_module_methods` (e.g. `"fsopen"`).
+    allowed_import_module: []const u8,
+    /// Method/function names allowed ONLY when accessed directly on an unshadowed tracked
+    /// `@import(allowed_import_module)` alias (or direct `@import(allowed_import_module)`).
+    /// Any other `.name`, bare `name`, or `@field(recv, "name")` outside owners is a hit.
+    owner_module_methods: []const []const u8 = &.{},
+    /// Qualified two-segment dotted suffixes `"A.B"` (e.g. `"posix.open"`, `"c.stat"`, `"Io.Dir"`,
+    /// `"fs.cwd"`). Matches `<any>.A.B` or `A.B` (and same-file `std` namespace aliases) in
+    /// `.field_access` or `@field(..., "B")` form.
+    qualified_names: []const []const u8 = &.{},
+    /// Syscall wrapper callee names (e.g. `"syscall"`, `"syscall1"`..`"syscall6"`).
+    syscall_callees: []const []const u8 = &.{},
+    /// Forbidden syscall number names in arg 0 of any `syscall_callees` call.
+    /// Non-literal / dynamic arg 0 fails closed as a hit.
+    syscall_arg0_names: []const []const u8 = &.{},
+    /// Extern C/ABI symbol names forbidden in `extern fn <name>(...)` / `extern var/const <name>`
+    /// declarations (top-level or container-nested) and `@extern(..., .{ .name = "<name>" })`
+    /// outside owners. When non-empty, non-literal or malformed `@extern` `.name` fails closed.
+    extern_symbols: []const []const u8 = &.{},
+};
+
+/// One callee checked by `LiteralArg` (0-based argument index of the required struct literal).
+pub const LiteralArgCallee = struct {
+    name: []const u8,
+    arg_index: usize,
+};
+
+/// Requires every call to listed `<alias>.<callee>(...)` (where `<alias>` is bound to
+/// `@import(import_module)`) to pass a literal struct initializer at `arg_index` with a literal
+/// enum tag for `tag_field`. Fails closed if `@import(import_module)` escapes, is shadowed,
+/// or if `<alias>.<callee>` is taken as a function value or accessed via `@field`.
+/// Tags in `audited_tags` emit allowlistable hits keyed by the tag name.
+pub const LiteralArg = struct {
+    import_module: []const u8,
+    callees: []const LiteralArgCallee,
+    tag_field: []const u8 = "source",
+    /// Optional struct type name accepted in typed struct literals (e.g. `"Policy"` for
+    /// `fsopen.Policy{ ... }`). Anonymous `.{ ... }` is always accepted.
+    struct_type_name: ?[]const u8 = null,
+    /// Enum tag names that require an allowlist entry (keyed by the tag name).
+    audited_tags: []const []const u8 = &.{},
+    /// Enum tag names permitted without an allowlist entry. When non-empty, any tag not in
+    /// `audited_tags` or `allowed_tags` fails closed.
+    allowed_tags: []const []const u8 = &.{},
+    /// Module member names (e.g. `"statFollow"`) that unconditionally follow symlinks without
+    /// taking a `Policy` argument. Every direct call requires an allowlist entry keyed by the
+    /// callee name; taking one as a function value or escaping via `@field` fails closed.
+    audited_callees: []const []const u8 = &.{},
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
     names_only_in_owners: NamesOnlyInOwners,
     no_binop_on_field: NoBinopOnField,
     fn_requires: FnRequires,
+    forbid_names_in_decls: ForbidNamesInDecls,
+    no_self_after_rmw: NoSelfAfterRmw,
+    untrusted_git_subcommands: UntrustedGitSubcommands,
+    receiver_aware_calls: ReceiverAwareCalls,
+    literal_arg: LiteralArg,
 };
 
 /// One owner-rule row in `table.zig`.

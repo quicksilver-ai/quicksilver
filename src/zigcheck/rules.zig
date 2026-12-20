@@ -17,10 +17,40 @@ const ast = @import("ast.zig");
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
 
-/// Mutable cross-file state tracking matched scopes, seen owners, and allowlist hit counts.
+fn ruleTargetDecls(rule: root.Rule) []const []const u8 {
+    return switch (rule) {
+        .forbid_names_in_decls => |s| s.decls,
+        .no_self_after_rmw => |s| s.decls,
+        else => &.{},
+    };
+}
+
+fn rowExtraOwnerCount(row: root.Row) usize {
+    return switch (row.rule) {
+        .untrusted_git_subcommands => |spec| spec.verify_owners.len + spec.listing_owners.len + spec.clone_owners.len + spec.excluded_sites.len,
+        else => 0,
+    };
+}
+
+fn rowExtraOwnerAt(row: root.Row, idx: usize) root.Site {
+    const spec = row.rule.untrusted_git_subcommands;
+    var i = idx;
+    if (i < spec.verify_owners.len) return spec.verify_owners[i];
+    i -= spec.verify_owners.len;
+    if (i < spec.listing_owners.len) return spec.listing_owners[i];
+    i -= spec.listing_owners.len;
+    if (i < spec.clone_owners.len) return spec.clone_owners[i];
+    i -= spec.clone_owners.len;
+    return spec.excluded_sites[i];
+}
+
+/// Mutable cross-file state tracking matched scopes, seen owners, seen rule target decls,
+/// and allowlist hit counts.
 pub const RunState = struct {
     row_file_hits: []usize,
     owner_seen: [][]bool,
+    rule_decl_seen: [][]bool,
+    extra_owner_seen: [][]bool,
     allow_hits: [][]u32,
     computed_hits: []u32,
 
@@ -43,6 +73,27 @@ pub const RunState = struct {
             init_owners += 1;
         }
 
+        const rule_decl_seen = try allocator.alloc([]bool, rows.len);
+        errdefer allocator.free(rule_decl_seen);
+        var init_rule_decls: usize = 0;
+        errdefer for (rule_decl_seen[0..init_rule_decls]) |s| allocator.free(s);
+        for (rows, 0..) |row, i| {
+            const decls = ruleTargetDecls(row.rule);
+            rule_decl_seen[i] = try allocator.alloc(bool, decls.len);
+            @memset(rule_decl_seen[i], false);
+            init_rule_decls += 1;
+        }
+
+        const extra_owner_seen = try allocator.alloc([]bool, rows.len);
+        errdefer allocator.free(extra_owner_seen);
+        var init_extra: usize = 0;
+        errdefer for (extra_owner_seen[0..init_extra]) |s| allocator.free(s);
+        for (rows, 0..) |row, i| {
+            extra_owner_seen[i] = try allocator.alloc(bool, rowExtraOwnerCount(row));
+            @memset(extra_owner_seen[i], false);
+            init_extra += 1;
+        }
+
         const allow_hits = try allocator.alloc([]u32, rows.len);
         errdefer allocator.free(allow_hits);
         var init_allows: usize = 0;
@@ -60,6 +111,8 @@ pub const RunState = struct {
         return .{
             .row_file_hits = row_file_hits,
             .owner_seen = owner_seen,
+            .rule_decl_seen = rule_decl_seen,
+            .extra_owner_seen = extra_owner_seen,
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
         };
@@ -69,13 +122,18 @@ pub const RunState = struct {
         allocator.free(self.row_file_hits);
         for (self.owner_seen) |s| allocator.free(s);
         allocator.free(self.owner_seen);
+        for (self.rule_decl_seen) |s| allocator.free(s);
+        allocator.free(self.rule_decl_seen);
+        for (self.extra_owner_seen) |s| allocator.free(s);
+        allocator.free(self.extra_owner_seen);
         for (self.allow_hits) |s| allocator.free(s);
         allocator.free(self.allow_hits);
         allocator.free(self.computed_hits);
     }
 
-    /// Emits `ZC-SCOPE` for empty scopes or unseen owners, and `ZC-STALE` for allowlist
-    /// entries whose hit count fell below their configured `count`.
+    /// Emits `ZC-SCOPE` for empty scopes, unseen owners, or unseen rule target decls
+    /// (preventing `forbid_names_in_decls` and `no_self_after_rmw` from failing open on
+    /// renames), and `ZC-STALE` for allowlist entries whose hit count fell below `count`.
     pub fn finalize(
         self: *const RunState,
         allocator: std.mem.Allocator,
@@ -84,14 +142,36 @@ pub const RunState = struct {
         report: *root.Report,
     ) !void {
         for (rows, 0..) |row, ri| {
+            const scope_path = if (row.scope.len > 0 and row.scope[0].len > 0) row.scope[0] else ".";
             if (self.row_file_hits[ri] == 0) {
                 const msg = try std.fmt.allocPrint(allocator, "row '{s}' scope matched zero files", .{row.id});
                 defer allocator.free(msg);
-                const scope_path = if (row.scope.len > 0 and row.scope[0].len > 0) row.scope[0] else ".";
                 try report.addFinding(allocator, scope_path, 1, 1, "ZC-SCOPE", msg, "");
             }
             for (row.owners, 0..) |owner, oi| {
                 if (!self.owner_seen[ri][oi]) {
+                    const msg = if (owner.decl) |d|
+                        try std.fmt.allocPrint(allocator, "row '{s}' owner declaration '{s}' not found", .{ row.id, d })
+                    else
+                        try std.fmt.allocPrint(allocator, "row '{s}' owner path not found", .{row.id});
+                    defer allocator.free(msg);
+                    try report.addFinding(allocator, owner.path, 1, 1, "ZC-SCOPE", msg, owner.decl orelse "");
+                }
+            }
+            for (ruleTargetDecls(row.rule), 0..) |target_decl, di| {
+                if (!self.rule_decl_seen[ri][di]) {
+                    const msg = try std.fmt.allocPrint(
+                        allocator,
+                        "row '{s}' target declaration '{s}' not found",
+                        .{ row.id, target_decl },
+                    );
+                    defer allocator.free(msg);
+                    try report.addFinding(allocator, scope_path, 1, 1, "ZC-SCOPE", msg, target_decl);
+                }
+            }
+            for (0..rowExtraOwnerCount(row)) |ei| {
+                if (!self.extra_owner_seen[ri][ei]) {
+                    const owner = rowExtraOwnerAt(row, ei);
                     const msg = if (owner.decl) |d|
                         try std.fmt.allocPrint(allocator, "row '{s}' owner declaration '{s}' not found", .{ row.id, d })
                     else
@@ -261,20 +341,40 @@ const Walker = struct {
     has_name_rule: bool = false,
     has_position_rule: bool = false,
     has_fn_requires_rule: bool = false,
+    has_no_self_after_rmw_rule: bool = false,
+    has_untrusted_git_rule: bool = false,
+    has_receiver_calls_rule: bool = false,
+    has_literal_arg_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
     in_test: bool = false,
-    // Per-token context tables populated only when `has_name_rule == true`.
+    // Per-token context tables populated when `needsTokenTables() == true`.
     decl_names: std.ArrayListUnmanaged([]const u8) = .empty,
     tok_decl_id: []u32 = &.{},
     tok_in_test: []bool = &.{},
     // Collected for `fn_requires` when `has_fn_requires_rule == true`.
     type_aliases: std.ArrayListUnmanaged(TypeAliasDecl) = .empty,
     pub_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
+    // Collected for `no_self_after_rmw` when `has_no_self_after_rmw_rule == true`.
+    all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
+
+    fn needsTokenTables(self: *const Walker) bool {
+        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule;
+    }
+
+    fn tokInTest(self: *const Walker, tok: Ast.TokenIndex) bool {
+        const idx: usize = @intCast(tok);
+        return if (idx < self.tok_in_test.len) self.tok_in_test[idx] else false;
+    }
+
+    fn tokDecl(self: *const Walker, tok: Ast.TokenIndex) []const u8 {
+        const idx: usize = @intCast(tok);
+        return if (idx < self.tok_decl_id.len) self.decl_names.items[self.tok_decl_id[idx]] else "";
+    }
 
     fn initTokenTables(self: *Walker) !void {
-        if (!self.has_name_rule) return;
+        if (!self.needsTokenTables()) return;
         try self.decl_names.append(self.scratch, "");
         self.tok_decl_id = try self.scratch.alloc(u32, self.tree.tokens.len);
         @memset(self.tok_decl_id, 0);
@@ -288,6 +388,7 @@ const Walker = struct {
         self.decl_names.deinit(self.scratch);
         self.type_aliases.deinit(self.scratch);
         self.pub_fns.deinit(self.scratch);
+        self.all_fns.deinit(self.scratch);
     }
 
     fn currentDeclAlloc(self: *const Walker) ![]u8 {
@@ -296,7 +397,7 @@ const Walker = struct {
     }
 
     fn stampTokenSpan(self: *Walker, node: Ast.Node.Index, mark_test: bool, mark_decl: bool) !void {
-        if (!self.has_name_rule or self.tree.tokens.len == 0) return;
+        if (!self.needsTokenTables() or self.tree.tokens.len == 0) return;
         const first: usize = @intCast(self.tree.firstToken(node));
         const last_raw: usize = @intCast(self.tree.lastToken(node));
         if (first >= self.tree.tokens.len) return;
@@ -340,6 +441,29 @@ const Walker = struct {
                     }
                 } else if (sitePathMatches(self.rel_path, owner.path)) {
                     self.state.owner_seen[ri][oi] = true;
+                }
+            }
+            if (self.rowActiveHere(ri, self.in_test)) {
+                switch (row.rule) {
+                    .forbid_names_in_decls => |spec| {
+                        for (spec.decls, 0..) |d, di| {
+                            if (!self.state.rule_decl_seen[ri][di] and std.mem.eql(u8, cur_decl, d)) {
+                                self.state.rule_decl_seen[ri][di] = true;
+                            }
+                        }
+                    },
+                    else => {},
+                }
+            }
+            for (0..rowExtraOwnerCount(row)) |ei| {
+                if (self.state.extra_owner_seen[ri][ei]) continue;
+                const owner = rowExtraOwnerAt(row, ei);
+                if (owner.decl) |d| {
+                    if (sitePathMatches(self.rel_path, owner.path) and std.mem.eql(u8, cur_decl, d)) {
+                        self.state.extra_owner_seen[ri][ei] = true;
+                    }
+                } else if (sitePathMatches(self.rel_path, owner.path)) {
+                    self.state.extra_owner_seen[ri][ei] = true;
                 }
             }
         }
@@ -518,6 +642,18 @@ const Walker = struct {
                             .in_test = self.in_test,
                         });
                     }
+                    if (self.has_no_self_after_rmw_rule) {
+                        const decl_path = try std.mem.join(self.scratch, ".", self.decl_stack.items);
+                        try self.all_fns.append(self.scratch, .{
+                            .proto_node = pair[0],
+                            .body_node = pair[1],
+                            .name_tok = ntok,
+                            .fn_name = try self.scratch.dupe(u8, fn_name),
+                            .decl_path = decl_path,
+                            .is_file_scope = is_file_scope,
+                            .in_test = self.in_test,
+                        });
+                    }
                 }
             },
             .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
@@ -581,7 +717,7 @@ const Walker = struct {
                                     try self.emitRowHit(ri, main_tok, bname, msg);
                                 }
                             },
-                            .names_only_in_owners, .no_binop_on_field, .fn_requires => {},
+                            .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
                         }
                     }
                 }
@@ -641,24 +777,14 @@ const Walker = struct {
         if (action.restore_in_test) |prev| self.in_test = prev;
     }
 
-    fn evalNameRules(self: *Walker) !void {
+    fn evalNameRules(self: *Walker, pm_opt: ?*const ast.ParentMap) !void {
         if (!self.has_name_rule) return;
         var tokens = try ast.collectNameTokens(self.scratch, self.tree);
         defer tokens.deinit(self.scratch);
 
-        var pm_opt: ?ast.ParentMap = if (self.has_position_rule)
-            try ast.buildParents(self.scratch, self.tree)
-        else
-            null;
-        defer if (pm_opt) |*pm| pm.deinit(self.scratch);
-
         for (tokens.items) |nt| {
-            const tok_idx: usize = @intCast(nt.tok);
-            const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
-            const cur_decl = if (tok_idx < self.tok_decl_id.len)
-                self.decl_names.items[self.tok_decl_id[tok_idx]]
-            else
-                "";
+            const in_test = self.tokInTest(nt.tok);
+            const cur_decl = self.tokDecl(nt.tok);
 
             for (self.rows, 0..) |row, ri| {
                 if (!self.rowActiveHere(ri, in_test)) continue;
@@ -672,7 +798,7 @@ const Walker = struct {
                     },
                     .no_binop_on_field => |spec| {
                         if (listContains(spec.fields, nt.name)) {
-                            const pos = ast.tokenPosition(self.tree, &pm_opt.?, nt.tok);
+                            const pos = ast.tokenPosition(self.tree, pm_opt.?, nt.tok);
                             if (!positionInList(spec.passing_positions, pos)) {
                                 const msg = try std.fmt.allocPrint(
                                     self.allocator,
@@ -684,9 +810,726 @@ const Walker = struct {
                             }
                         }
                     },
-                    .no_builtin, .fn_requires => {},
+                    .forbid_names_in_decls => |spec| {
+                        var in_target_decl = false;
+                        for (spec.decls) |target_decl| {
+                            if (declMatches(cur_decl, target_decl)) {
+                                in_target_decl = true;
+                                break;
+                            }
+                        }
+                        if (in_target_decl and matchersMatch(spec.names, nt.name)) {
+                            const msg = try std.fmt.allocPrint(
+                                self.allocator,
+                                "forbidden name '{s}' inside restricted declaration '{s}'",
+                                .{ nt.name, cur_decl },
+                            );
+                            defer self.allocator.free(msg);
+                            try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
+                        }
+                    },
+                    .no_builtin, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
                 }
             }
+        }
+    }
+
+    fn evalNoSelfAfterRmwRules(self: *Walker) !void {
+        if (!self.has_no_self_after_rmw_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            const spec = switch (row.rule) {
+                .no_self_after_rmw => |s| s,
+                else => continue,
+            };
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+            if (!row.include_tests and self.is_test_file) continue;
+
+            for (self.all_fns.items) |f| {
+                if (!row.include_tests and f.in_test) continue;
+                const matched_idx: ?usize = for (spec.decls, 0..) |d, di| {
+                    if (std.mem.eql(u8, f.decl_path, d)) break di;
+                } else null;
+                const di = matched_idx orelse continue;
+                const body = f.body_node orelse continue;
+                self.state.rule_decl_seen[ri][di] = true;
+
+                var sbuf: [2]Ast.Node.Index = undefined;
+                const stmts = self.tree.blockStatements(&sbuf, body) orelse continue;
+
+                var rmw_idx: ?usize = null;
+                for (stmts, 0..) |stmt, si| {
+                    if (subtreeContainsMethodAccess(self.tree, stmt, spec.rmw_method)) {
+                        rmw_idx = si;
+                        break;
+                    }
+                }
+                const rmw_si = rmw_idx orelse {
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "release function '{s}' missing atomic RMW '{s}'",
+                        .{ f.decl_path, spec.rmw_method },
+                    );
+                    defer self.allocator.free(msg);
+                    try self.emitRowHitAtDecl(ri, f.name_tok, f.decl_path, spec.rmw_method, msg);
+                    continue;
+                };
+
+                // Pre-RMW tightening: forbid `defer`/`errdefer` capturing `self` (which would run
+                // after the RMW!) and forbid aliasing `self` (`const h = self`).
+                for (stmts[0..rmw_si]) |pre_stmt| {
+                    const tag = self.tree.nodeTag(pre_stmt);
+                    if (tag == .@"defer" or tag == .@"errdefer") {
+                        if (findFirstIdentInSubtree(self.tree, pre_stmt, spec.receiver)) |bad_tok| {
+                            const msg = try std.fmt.allocPrint(
+                                self.allocator,
+                                "forbidden defer/errdefer referencing '{s}' before release RMW",
+                                .{spec.receiver},
+                            );
+                            defer self.allocator.free(msg);
+                            try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                        }
+                    } else if (self.tree.fullVarDecl(pre_stmt)) |vd| {
+                        if (vd.ast.init_node.unwrap()) |init_n| {
+                            if (self.tree.nodeTag(init_n) == .identifier and
+                                std.mem.eql(u8, self.tree.tokenSlice(self.tree.nodeMainToken(init_n)), spec.receiver))
+                            {
+                                const msg = try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "forbidden alias of '{s}' before release RMW",
+                                    .{spec.receiver},
+                                );
+                                defer self.allocator.free(msg);
+                                try self.emitRowHitAtDecl(ri, self.tree.nodeMainToken(init_n), f.decl_path, spec.receiver, msg);
+                            }
+                        }
+                    }
+                }
+
+                const start_after = rmw_si + 1;
+
+                for (stmts[start_after..]) |stmt| {
+                    if (self.tree.fullIf(stmt)) |full_if| {
+                        if (isDropGuardCondition(self.tree, full_if.ast.cond_expr, spec.drop_guard_var)) {
+                            // Sole-drop branch (`if (prev_refs == 1) { ... }`): allow `then_expr`
+                            // ONLY up to the `drop_fn` call (nothing may touch `self` after `drop_fn`
+                            // frees the Hold!), and still forbid `self` in `cond_expr` / `else_expr`.
+                            if (findFirstIdentInSubtree(self.tree, full_if.ast.cond_expr, spec.receiver)) |bad_tok| {
+                                const msg = try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "forbidden '{s}' access in post-RMW condition",
+                                    .{spec.receiver},
+                                );
+                                defer self.allocator.free(msg);
+                                try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                            }
+                            var drop_sbuf: [2]Ast.Node.Index = undefined;
+                            if (self.tree.blockStatements(&drop_sbuf, full_if.ast.then_expr)) |then_stmts| {
+                                var saw_drop = false;
+                                for (then_stmts) |ts| {
+                                    if (saw_drop) {
+                                        if (findFirstIdentInSubtree(self.tree, ts, spec.receiver)) |bad_tok| {
+                                            const msg = try std.fmt.allocPrint(
+                                                self.allocator,
+                                                "forbidden '{s}' access after drop_fn inside sole-drop branch",
+                                                .{spec.receiver},
+                                            );
+                                            defer self.allocator.free(msg);
+                                            try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                                        }
+                                    } else if (subtreeContainsMethodAccess(self.tree, ts, "drop_fn")) {
+                                        saw_drop = true;
+                                    }
+                                }
+                            }
+                            if (full_if.ast.else_expr.unwrap()) |else_node| {
+                                if (findFirstIdentInSubtree(self.tree, else_node, spec.receiver)) |bad_tok| {
+                                    const msg = try std.fmt.allocPrint(
+                                        self.allocator,
+                                        "forbidden '{s}' access in post-RMW else branch",
+                                        .{spec.receiver},
+                                    );
+                                    defer self.allocator.free(msg);
+                                    try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    if (findFirstIdentInSubtree(self.tree, stmt, spec.receiver)) |bad_tok| {
+                        const msg = try std.fmt.allocPrint(
+                            self.allocator,
+                            "forbidden '{s}' access after release RMW outside '{s} == 1' drop branch",
+                            .{ spec.receiver, spec.drop_guard_var },
+                        );
+                        defer self.allocator.free(msg);
+                        try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                    }
+                }
+            }
+        }
+    }
+
+    fn evalReceiverAwareCallsRules(self: *Walker, pm: *const ast.ParentMap) !void {
+        if (!self.has_receiver_calls_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            const spec = switch (row.rule) {
+                .receiver_aware_calls => |s| s,
+                else => continue,
+            };
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+            if (!row.include_tests and self.is_test_file) continue;
+
+            const mod_aliases = try analyzeImportAliases(
+                self.scratch,
+                self.tree,
+                pm,
+                self.tok_in_test,
+                row.include_tests,
+                spec.allowed_import_module,
+            );
+            const std_ns_aliases = try analyzeStdNamespaceAliases(
+                self.scratch,
+                self.tree,
+                pm,
+                self.tok_in_test,
+                row.include_tests,
+            );
+
+            const Ctx = struct {
+                walker: *Walker,
+                row_i: usize,
+                include_tests: bool,
+                spec: root.ReceiverAwareCalls,
+                mod_aliases: *const ImportAliases,
+                std_ns_aliases: []const NamespaceAlias,
+            };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    const main_tok = tree.nodeMainToken(node);
+                    if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
+
+                    switch (tree.nodeTag(node)) {
+                        .field_access => {
+                            const pair = tree.nodeData(node).node_and_token;
+                            const field_tok = pair[1];
+                            const field_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(field_tok));
+                            const cur_decl = ctx.walker.tokDecl(field_tok);
+
+                            if (listContains(ctx.spec.owner_module_methods, field_name)) {
+                                if (!try isTrustedImportReceiver(ctx.walker.scratch, tree, pair[0], ctx.mod_aliases, ctx.spec.allowed_import_module)) {
+                                    const msg = try std.fmt.allocPrint(
+                                        ctx.walker.allocator,
+                                        "forbidden raw filesystem call/member '.{s}' outside owner",
+                                        .{field_name},
+                                    );
+                                    defer ctx.walker.allocator.free(msg);
+                                    try ctx.walker.emitRowHitAtDecl(ctx.row_i, field_tok, cur_decl, field_name, msg);
+                                }
+                            }
+
+                            if (ctx.spec.qualified_names.len > 0) {
+                                if (try extractBaseSegment(ctx.walker.scratch, tree, pair[0], ctx.std_ns_aliases)) |base_seg| {
+                                    if (matchQualifiedName(ctx.spec.qualified_names, base_seg, field_name)) |qname| {
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "forbidden qualified filesystem reference '{s}' outside owner",
+                                            .{qname},
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, field_tok, cur_decl, qname, msg);
+                                    }
+                                }
+                            }
+                        },
+                        .identifier => {
+                            const ident_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(main_tok));
+                            if (listContains(ctx.spec.owner_module_methods, ident_name)) {
+                                const cur_decl = ctx.walker.tokDecl(main_tok);
+                                const msg = try std.fmt.allocPrint(
+                                    ctx.walker.allocator,
+                                    "forbidden bare filesystem call/reference '{s}' outside owner",
+                                    .{ident_name},
+                                );
+                                defer ctx.walker.allocator.free(msg);
+                                try ctx.walker.emitRowHitAtDecl(ctx.row_i, main_tok, cur_decl, ident_name, msg);
+                            }
+                        },
+                        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                            const bname = tree.tokenSlice(main_tok);
+                            var pbuf: [2]Ast.Node.Index = undefined;
+                            const params = tree.builtinCallParams(&pbuf, node) orelse &.{};
+                            if (std.mem.eql(u8, bname, "@field") and params.len >= 2) {
+                                const name_node = ast.unwrapNameExpr(tree, params[1]);
+                                if (try ast.decodeStringNode(ctx.walker.scratch, tree, name_node)) |field_name| {
+                                    const tok = tree.nodeMainToken(name_node);
+                                    const cur_decl = ctx.walker.tokDecl(tok);
+                                    if (listContains(ctx.spec.owner_module_methods, field_name)) {
+                                        if (!try isTrustedImportReceiver(ctx.walker.scratch, tree, params[0], ctx.mod_aliases, ctx.spec.allowed_import_module)) {
+                                            const msg = try std.fmt.allocPrint(
+                                                ctx.walker.allocator,
+                                                "forbidden raw filesystem @field(..., \"{s}\") outside owner",
+                                                .{field_name},
+                                            );
+                                            defer ctx.walker.allocator.free(msg);
+                                            try ctx.walker.emitRowHitAtDecl(ctx.row_i, tok, cur_decl, field_name, msg);
+                                        }
+                                    }
+                                    if (ctx.spec.qualified_names.len > 0) {
+                                        if (try extractBaseSegment(ctx.walker.scratch, tree, params[0], ctx.std_ns_aliases)) |base_seg| {
+                                            if (matchQualifiedName(ctx.spec.qualified_names, base_seg, field_name)) |qname| {
+                                                const msg = try std.fmt.allocPrint(
+                                                    ctx.walker.allocator,
+                                                    "forbidden qualified filesystem @field '{s}' outside owner",
+                                                    .{qname},
+                                                );
+                                                defer ctx.walker.allocator.free(msg);
+                                                try ctx.walker.emitRowHitAtDecl(ctx.row_i, tok, cur_decl, qname, msg);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (std.mem.eql(u8, bname, "@call") and params.len >= 2 and ctx.spec.syscall_callees.len > 0) {
+                                if (try extractCalleeLastName(ctx.walker.scratch, tree, params[1])) |callee| {
+                                    if (listContains(ctx.spec.syscall_callees, callee.name)) {
+                                        const cur_decl = ctx.walker.tokDecl(main_tok);
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "forbidden @call to '{s}' outside owner",
+                                            .{callee.name},
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, main_tok, cur_decl, callee.name, msg);
+                                    }
+                                }
+                            } else if (std.mem.eql(u8, bname, "@extern") and ctx.spec.extern_symbols.len > 0) {
+                                const cur_decl = ctx.walker.tokDecl(main_tok);
+                                if (params.len < 2) {
+                                    try ctx.walker.emitRowHitAtDecl(
+                                        ctx.row_i,
+                                        main_tok,
+                                        cur_decl,
+                                        "@extern",
+                                        "malformed @extern missing options argument outside owner (fail-closed)",
+                                    );
+                                    return true;
+                                }
+                                switch (try extractExternName(ctx.walker.scratch, tree, params[1])) {
+                                    .literal => |lit| {
+                                        if (listContains(ctx.spec.extern_symbols, lit.name)) {
+                                            const msg = try std.fmt.allocPrint(
+                                                ctx.walker.allocator,
+                                                "forbidden @extern filesystem symbol '{s}' outside owner",
+                                                .{lit.name},
+                                            );
+                                            defer ctx.walker.allocator.free(msg);
+                                            try ctx.walker.emitRowHitAtDecl(ctx.row_i, lit.tok, cur_decl, lit.name, msg);
+                                        }
+                                    },
+                                    .non_literal => |tok| {
+                                        try ctx.walker.emitRowHitAtDecl(
+                                            ctx.row_i,
+                                            tok,
+                                            cur_decl,
+                                            "@extern",
+                                            "non-literal @extern .name outside owner (fail-closed)",
+                                        );
+                                    },
+                                }
+                            }
+                        },
+                        .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
+                            if (ctx.spec.extern_symbols.len == 0) return true;
+                            var pbuf: [1]Ast.Node.Index = undefined;
+                            const fp = tree.fullFnProto(&pbuf, node) orelse return true;
+                            const ext_tok = fp.extern_export_inline_token orelse return true;
+                            if (tree.tokenTag(ext_tok) != .keyword_extern) return true;
+                            const name_tok = fp.name_token orelse return true;
+                            const sym_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(name_tok));
+                            if (listContains(ctx.spec.extern_symbols, sym_name)) {
+                                const cur_decl = ctx.walker.tokDecl(name_tok);
+                                const msg = try std.fmt.allocPrint(
+                                    ctx.walker.allocator,
+                                    "forbidden extern filesystem declaration '{s}' outside owner",
+                                    .{sym_name},
+                                );
+                                defer ctx.walker.allocator.free(msg);
+                                try ctx.walker.emitRowHitAtDecl(ctx.row_i, name_tok, cur_decl, sym_name, msg);
+                            }
+                        },
+                        .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                            if (ctx.spec.extern_symbols.len == 0) return true;
+                            const vd = tree.fullVarDecl(node) orelse return true;
+                            const ext_tok = vd.extern_export_token orelse return true;
+                            if (tree.tokenTag(ext_tok) != .keyword_extern) return true;
+                            const name_tok = vd.ast.mut_token + 1;
+                            const sym_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(name_tok));
+                            if (listContains(ctx.spec.extern_symbols, sym_name)) {
+                                const cur_decl = ctx.walker.tokDecl(name_tok);
+                                const msg = try std.fmt.allocPrint(
+                                    ctx.walker.allocator,
+                                    "forbidden extern filesystem symbol '{s}' outside owner",
+                                    .{sym_name},
+                                );
+                                defer ctx.walker.allocator.free(msg);
+                                try ctx.walker.emitRowHitAtDecl(ctx.row_i, name_tok, cur_decl, sym_name, msg);
+                            }
+                        },
+                        .call, .call_comma, .call_one, .call_one_comma => {
+                            if (ctx.spec.syscall_callees.len == 0) return true;
+                            var cbuf: [1]Ast.Node.Index = undefined;
+                            const call = tree.fullCall(&cbuf, node).?;
+                            const callee = (try extractCalleeLastName(ctx.walker.scratch, tree, call.ast.fn_expr)) orelse return true;
+                            if (!listContains(ctx.spec.syscall_callees, callee.name)) return true;
+
+                            const cur_decl = ctx.walker.tokDecl(callee.tok);
+                            if (call.ast.params.len == 0) {
+                                const msg = try std.fmt.allocPrint(
+                                    ctx.walker.allocator,
+                                    "missing syscall number argument in '{s}' outside owner",
+                                    .{callee.name},
+                                );
+                                defer ctx.walker.allocator.free(msg);
+                                try ctx.walker.emitRowHitAtDecl(ctx.row_i, callee.tok, cur_decl, callee.name, msg);
+                                return true;
+                            }
+
+                            const arg0 = call.ast.params[0];
+                            const arg0_res = try extractSyscallArg0(ctx.walker.scratch, tree, arg0, ctx.spec.syscall_arg0_names);
+                            switch (arg0_res) {
+                                .known_name => |kn| {
+                                    if (listContains(ctx.spec.syscall_arg0_names, kn.name)) {
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "forbidden filesystem syscall '{s}(.{s}, ...)' outside owner",
+                                            .{ callee.name, kn.name },
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, kn.tok, cur_decl, kn.name, msg);
+                                    }
+                                },
+                                .non_literal => |tok| {
+                                    const msg = try std.fmt.allocPrint(
+                                        ctx.walker.allocator,
+                                        "non-literal syscall number in '{s}' outside owner (fail-closed)",
+                                        .{callee.name},
+                                    );
+                                    defer ctx.walker.allocator.free(msg);
+                                    try ctx.walker.emitRowHitAtDecl(ctx.row_i, tok, cur_decl, callee.name, msg);
+                                },
+                            }
+                        },
+                        else => {},
+                    }
+                    return true;
+                }
+            };
+
+            var cctx: Ctx = .{
+                .walker = self,
+                .row_i = ri,
+                .include_tests = row.include_tests,
+                .spec = spec,
+                .mod_aliases = &mod_aliases,
+                .std_ns_aliases = std_ns_aliases,
+            };
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
+    fn evalLiteralArgRules(self: *Walker, pm: *const ast.ParentMap) !void {
+        if (!self.has_literal_arg_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            const spec = switch (row.rule) {
+                .literal_arg => |s| s,
+                else => continue,
+            };
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+            if (!row.include_tests and self.is_test_file) continue;
+
+            const mod_aliases = try analyzeImportAliases(
+                self.scratch,
+                self.tree,
+                pm,
+                self.tok_in_test,
+                row.include_tests,
+                spec.import_module,
+            );
+
+            // 1. Fail closed on escaped `@import(spec.import_module)` (pub re-export, var, passed/returned).
+            for (mod_aliases.escaped_imports) |esc| {
+                const cur_decl = self.tokDecl(esc.tok);
+                try self.emitRowHitAtDecl(ri, esc.tok, cur_decl, null, esc.reason);
+            }
+
+            // 2. Fail closed on shadowed `@import(spec.import_module)` aliases.
+            for (mod_aliases.shadowed_sites) |sh| {
+                const cur_decl = self.tokDecl(sh.tok);
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "import alias '{s}' for '{s}' is shadowed (fail-closed)",
+                    .{ sh.name, spec.import_module },
+                );
+                defer self.allocator.free(msg);
+                try self.emitRowHitAtDecl(ri, sh.tok, cur_decl, null, msg);
+            }
+
+            if (mod_aliases.alias_names.len == 0 and mod_aliases.direct_import_nodes.len == 0) continue;
+
+            // 3. Walk AST in source order: check every use of tracked aliases and direct `@import` nodes.
+            const Ctx = struct {
+                walker: *Walker,
+                pm: *const ast.ParentMap,
+                row_i: usize,
+                include_tests: bool,
+                spec: root.LiteralArg,
+                mod_aliases: *const ImportAliases,
+            };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    const main_tok = tree.nodeMainToken(node);
+                    if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
+
+                    var is_tracked_ref = false;
+                    var is_direct_import = false;
+                    switch (tree.nodeTag(node)) {
+                        .identifier => {
+                            const nm = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(main_tok));
+                            if (ctx.mod_aliases.isTrustedAlias(nm)) {
+                                is_tracked_ref = true;
+                            }
+                        },
+                        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                            if (nodeInSlice(ctx.mod_aliases.direct_import_nodes, node)) {
+                                is_tracked_ref = true;
+                                is_direct_import = true;
+                            }
+                        },
+                        else => {},
+                    }
+                    if (!is_tracked_ref) return true;
+
+                    const parent_step = parentStripping(tree, ctx.pm, node, is_direct_import) orelse {
+                        const cur_decl = ctx.walker.tokDecl(main_tok);
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "import alias for '{s}' cannot escape direct member access",
+                            .{ctx.spec.import_module},
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, main_tok, cur_decl, null, msg);
+                        return true;
+                    };
+
+                    if (tree.nodeTag(parent_step.parent) != .field_access or
+                        tree.nodeData(parent_step.parent).node_and_token[0] != parent_step.child)
+                    {
+                        const cur_decl = ctx.walker.tokDecl(main_tok);
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "import alias for '{s}' cannot escape direct member access or be used with @field",
+                            .{ctx.spec.import_module},
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, main_tok, cur_decl, null, msg);
+                        return true;
+                    }
+
+                    const fa_node = parent_step.parent;
+                    const member_tok = tree.nodeData(fa_node).node_and_token[1];
+                    const member_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(member_tok));
+                    const is_audited_callee = listContains(ctx.spec.audited_callees, member_name);
+                    const callee_spec_opt = findLiteralArgCallee(ctx.spec.callees, member_name);
+                    if (!is_audited_callee and callee_spec_opt == null) return true;
+
+                    // Checked callee MUST be the direct `fn_expr` of a call (never taken as a function value).
+                    const call_step = parentStripping(tree, ctx.pm, fa_node, false) orelse {
+                        const cur_decl = ctx.walker.tokDecl(member_tok);
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "'{s}.{s}' cannot be taken as a function value",
+                            .{ ctx.spec.import_module, member_name },
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, member_tok, cur_decl, null, msg);
+                        return true;
+                    };
+                    if (!isCallTag(tree.nodeTag(call_step.parent))) {
+                        const cur_decl = ctx.walker.tokDecl(member_tok);
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "'{s}.{s}' cannot be taken as a function value or passed to @call",
+                            .{ ctx.spec.import_module, member_name },
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, member_tok, cur_decl, null, msg);
+                        return true;
+                    }
+                    var cbuf: [1]Ast.Node.Index = undefined;
+                    const call = tree.fullCall(&cbuf, call_step.parent).?;
+                    if (call.ast.fn_expr != call_step.child) {
+                        const cur_decl = ctx.walker.tokDecl(member_tok);
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "'{s}.{s}' cannot be passed as a function value argument",
+                            .{ ctx.spec.import_module, member_name },
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, member_tok, cur_decl, null, msg);
+                        return true;
+                    }
+
+                    if (is_audited_callee) {
+                        const cur_decl = ctx.walker.tokDecl(member_tok);
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "audited link-following call '{s}.{s}' requires allowlist entry",
+                            .{ ctx.spec.import_module, member_name },
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, member_tok, cur_decl, member_name, msg);
+                        return true;
+                    }
+
+                    const callee_spec = callee_spec_opt.?;
+
+                    // Validate the required struct-literal argument at `callee_spec.arg_index`.
+                    if (callee_spec.arg_index >= call.ast.params.len) {
+                        const cur_decl = ctx.walker.tokDecl(member_tok);
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "call to '{s}.{s}' missing required literal argument at index {d}",
+                            .{ ctx.spec.import_module, member_name, callee_spec.arg_index },
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, member_tok, cur_decl, null, msg);
+                        return true;
+                    }
+
+                    const arg_node = ast.unwrapParens(tree, call.ast.params[callee_spec.arg_index]);
+                    const arg_tok = tree.nodeMainToken(arg_node);
+                    const cur_decl = ctx.walker.tokDecl(arg_tok);
+
+                    var sbuf: [2]Ast.Node.Index = undefined;
+                    const si = tree.fullStructInit(&sbuf, arg_node) orelse {
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "argument {d} of '{s}.{s}' must be a literal struct initializer",
+                            .{ callee_spec.arg_index, ctx.spec.import_module, member_name },
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, arg_tok, cur_decl, null, msg);
+                        return true;
+                    };
+
+                    if (si.ast.type_expr.unwrap()) |type_expr| {
+                        if (ctx.spec.struct_type_name) |want_type| {
+                            if (!try isAllowedPolicyTypeExpr(
+                                ctx.walker.scratch,
+                                tree,
+                                type_expr,
+                                ctx.mod_aliases,
+                                ctx.spec.import_module,
+                                want_type,
+                            )) {
+                                const msg = try std.fmt.allocPrint(
+                                    ctx.walker.allocator,
+                                    "struct literal type for '{s}.{s}' must be anonymous or '{s}'",
+                                    .{ ctx.spec.import_module, member_name, want_type },
+                                );
+                                defer ctx.walker.allocator.free(msg);
+                                try ctx.walker.emitRowHitAtDecl(ctx.row_i, arg_tok, cur_decl, null, msg);
+                                return true;
+                            }
+                        }
+                    }
+
+                    var tag_field_count: usize = 0;
+                    var tag_val_node: Ast.Node.Index = undefined;
+                    for (si.ast.fields) |val_node| {
+                        const val_first = tree.firstToken(val_node);
+                        if (val_first < 3) continue;
+                        if (tree.tokenTag(val_first - 1) != .equal) continue;
+                        if (tree.tokenTag(val_first - 2) != .identifier) continue;
+                        if (tree.tokenTag(val_first - 3) != .period) continue;
+                        const fname = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(val_first - 2));
+                        if (std.mem.eql(u8, fname, ctx.spec.tag_field)) {
+                            tag_field_count += 1;
+                            tag_val_node = val_node;
+                        }
+                    }
+
+                    if (tag_field_count == 0) {
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "struct literal for '{s}.{s}' missing required '.{s}' field",
+                            .{ ctx.spec.import_module, member_name, ctx.spec.tag_field },
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, arg_tok, cur_decl, null, msg);
+                        return true;
+                    }
+                    if (tag_field_count > 1) {
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "struct literal for '{s}.{s}' specifies duplicate '.{s}' field",
+                            .{ ctx.spec.import_module, member_name, ctx.spec.tag_field },
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, arg_tok, cur_decl, null, msg);
+                        return true;
+                    }
+
+                    const tv = ast.unwrapParens(tree, tag_val_node);
+                    if (tree.nodeTag(tv) != .enum_literal) {
+                        const tv_tok = tree.nodeMainToken(tv);
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "'.{s}' in '{s}.{s}' policy must be a literal enum tag",
+                            .{ ctx.spec.tag_field, ctx.spec.import_module, member_name },
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, tv_tok, cur_decl, null, msg);
+                        return true;
+                    }
+
+                    const tag_tok = tree.nodeMainToken(tv);
+                    const tag_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(tag_tok));
+                    if (listContains(ctx.spec.audited_tags, tag_name)) {
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "audited '{s}.{s}' source '.{s}' requires allowlist entry",
+                            .{ ctx.spec.import_module, member_name, tag_name },
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, tag_tok, cur_decl, tag_name, msg);
+                    } else if (ctx.spec.allowed_tags.len > 0 and !listContains(ctx.spec.allowed_tags, tag_name)) {
+                        const msg = try std.fmt.allocPrint(
+                            ctx.walker.allocator,
+                            "unrecognized '{s}.{s}' source '.{s}'",
+                            .{ ctx.spec.import_module, member_name, tag_name },
+                        );
+                        defer ctx.walker.allocator.free(msg);
+                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, tag_tok, cur_decl, null, msg);
+                    }
+                    return true;
+                }
+            };
+
+            var cctx: Ctx = .{
+                .walker = self,
+                .pm = pm,
+                .row_i = ri,
+                .include_tests = row.include_tests,
+                .spec = spec,
+                .mod_aliases = &mod_aliases,
+            };
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
         }
     }
 
@@ -830,7 +1673,1053 @@ const Walker = struct {
             }
         }
     }
+
+    fn evalUntrustedGitRules(self: *Walker) !void {
+        if (!self.has_untrusted_git_rule) return;
+
+        var pm = try ast.buildParents(self.scratch, self.tree);
+        defer pm.deinit(self.scratch);
+
+        var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+        defer stack.deinit(self.scratch);
+        var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+        defer child_buf.deinit(self.scratch);
+
+        try stack.append(self.scratch, .root);
+        while (stack.pop()) |n| {
+            switch (self.tree.nodeTag(n)) {
+                .enum_literal => {
+                    const tok = self.tree.nodeMainToken(n);
+                    const lit_name = try ast.decodeIdent(self.scratch, self.tree.tokenSlice(tok));
+                    const tok_idx: usize = @intCast(tok);
+                    const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+                    const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                        self.decl_names.items[self.tok_decl_id[tok_idx]]
+                    else
+                        "";
+
+                    for (self.rows, 0..) |row, ri| {
+                        const spec = switch (row.rule) {
+                            .untrusted_git_subcommands => |s| s,
+                            else => continue,
+                        };
+                        if (!self.rowActiveHere(ri, in_test)) continue;
+                        if (!listContains(spec.tool_rows, lit_name)) continue;
+                        if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
+
+                        if (try checkUntrustedGitEnumLiteral(self.scratch, self.tree, &pm, n, self.rel_path, cur_decl, spec)) |fail_msg| {
+                            try self.emitRowHitAtDecl(ri, tok, cur_decl, lit_name, fail_msg);
+                        }
+                    }
+                },
+                .field_access => {
+                    const ftok = self.tree.nodeData(n).node_and_token[1];
+                    const field_name = try ast.decodeIdent(self.scratch, self.tree.tokenSlice(ftok));
+                    const tok_idx: usize = @intCast(ftok);
+                    const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+                    const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                        self.decl_names.items[self.tok_decl_id[tok_idx]]
+                    else
+                        "";
+
+                    for (self.rows, 0..) |row, ri| {
+                        const spec = switch (row.rule) {
+                            .untrusted_git_subcommands => |s| s,
+                            else => continue,
+                        };
+                        if (!self.rowActiveHere(ri, in_test)) continue;
+                        if (!listContains(spec.tool_rows, field_name)) continue;
+                        if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
+
+                        try self.emitRowHitAtDecl(
+                            ri,
+                            ftok,
+                            cur_decl,
+                            field_name,
+                            "untrusted git tool row must use a direct enum literal (field access spelling is forbidden)",
+                        );
+                    }
+                },
+                .identifier => {
+                    const tok = self.tree.nodeMainToken(n);
+                    const ident_name = try ast.decodeIdent(self.scratch, self.tree.tokenSlice(tok));
+                    const tok_idx: usize = @intCast(tok);
+                    const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+                    const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                        self.decl_names.items[self.tok_decl_id[tok_idx]]
+                    else
+                        "";
+
+                    for (self.rows, 0..) |row, ri| {
+                        const spec = switch (row.rule) {
+                            .untrusted_git_subcommands => |s| s,
+                            else => continue,
+                        };
+                        if (!self.rowActiveHere(ri, in_test)) continue;
+                        if (!listContains(spec.tool_rows, ident_name)) continue;
+                        if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
+
+                        try self.emitRowHitAtDecl(
+                            ri,
+                            tok,
+                            cur_decl,
+                            ident_name,
+                            "untrusted git tool row must use a direct enum literal (bare identifier spelling is forbidden)",
+                        );
+                    }
+                },
+                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                    const btok = self.tree.nodeMainToken(n);
+                    const bname = self.tree.tokenSlice(btok);
+                    if (std.mem.eql(u8, bname, "@field")) {
+                        var pbuf: [2]Ast.Node.Index = undefined;
+                        const params = self.tree.builtinCallParams(&pbuf, n) orelse &.{};
+                        if (params.len >= 2) {
+                            const inner = ast.unwrapNameExpr(self.tree, params[1]);
+                            if (try ast.decodeStringNode(self.scratch, self.tree, inner)) |field_name| {
+                                const tok_idx: usize = @intCast(btok);
+                                const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+                                const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                                    self.decl_names.items[self.tok_decl_id[tok_idx]]
+                                else
+                                    "";
+
+                                for (self.rows, 0..) |row, ri| {
+                                    const spec = switch (row.rule) {
+                                        .untrusted_git_subcommands => |s| s,
+                                        else => continue,
+                                    };
+                                    if (!self.rowActiveHere(ri, in_test)) continue;
+                                    if (!listContains(spec.tool_rows, field_name)) continue;
+                                    if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
+
+                                    try self.emitRowHitAtDecl(
+                                        ri,
+                                        btok,
+                                        cur_decl,
+                                        field_name,
+                                        "untrusted git tool row must use a direct enum literal (@field spelling is forbidden)",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+
+            const kids = try ast.children(self.tree, n, &child_buf, self.scratch);
+            var ci: usize = kids.len;
+            while (ci > 0) {
+                ci -= 1;
+                try stack.append(self.scratch, kids[ci]);
+            }
+        }
+    }
 };
+
+fn siteListMatches(rel_path: []const u8, cur_decl: []const u8, sites: []const root.Site) bool {
+    for (sites) |site| {
+        if (siteMatches(rel_path, cur_decl, site)) return true;
+    }
+    return false;
+}
+
+const ParentStep = struct {
+    child: Ast.Node.Index,
+    parent: Ast.Node.Index,
+};
+
+fn parentStripping(
+    tree: *const Ast,
+    pm: *const ast.ParentMap,
+    node: Ast.Node.Index,
+    strip_comptime: bool,
+) ?ParentStep {
+    var child = node;
+    var parent = pm.parents[@backingInt(child)].unwrap() orelse return null;
+    while (true) {
+        const ptag = tree.nodeTag(parent);
+        const strip = ptag == .grouped_expression or
+            (strip_comptime and (ptag == .@"comptime" or ptag == .@"nosuspend"));
+        if (!strip) break;
+        child = parent;
+        parent = pm.parents[@backingInt(child)].unwrap() orelse return null;
+    }
+    return .{ .child = child, .parent = parent };
+}
+
+fn isVarDeclTag(tag: Ast.Node.Tag) bool {
+    return switch (tag) {
+        .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => true,
+        else => false,
+    };
+}
+
+fn isCallTag(tag: Ast.Node.Tag) bool {
+    return switch (tag) {
+        .call, .call_comma, .call_one, .call_one_comma => true,
+        else => false,
+    };
+}
+
+fn isBuiltinCallTag(tag: Ast.Node.Tag) bool {
+    return switch (tag) {
+        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => true,
+        else => false,
+    };
+}
+
+fn nodeInSlice(slice: []const Ast.Node.Index, target: Ast.Node.Index) bool {
+    for (slice) |n| {
+        if (n == target) return true;
+    }
+    return false;
+}
+
+const GitArgsSlice = struct {
+    elements: []const Ast.Node.Index,
+    is_dynamic: bool,
+};
+
+fn findFieldInitValue(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    opts_node: Ast.Node.Index,
+    want_field: []const u8,
+) !?Ast.Node.Index {
+    const unwrapped = ast.unwrapParens(tree, opts_node);
+    var sbuf: [2]Ast.Node.Index = undefined;
+    const si = tree.fullStructInit(&sbuf, unwrapped) orelse return null;
+    for (si.ast.fields) |val_node| {
+        const val_first = tree.firstToken(val_node);
+        if (val_first < 2) continue;
+        if (tree.tokenTag(val_first - 1) != .equal) continue;
+        const field_tok = val_first - 2;
+        if (tree.tokenTag(field_tok) != .identifier) continue;
+        const field_name = try ast.decodeIdent(scratch, tree.tokenSlice(field_tok));
+        if (std.mem.eql(u8, field_name, want_field)) return val_node;
+    }
+    return null;
+}
+
+fn importModuleName(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) !?[]const u8 {
+    if (!isBuiltinCallTag(tree.nodeTag(node))) return null;
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return null;
+    var pbuf: [2]Ast.Node.Index = undefined;
+    const params = tree.builtinCallParams(&pbuf, node) orelse return null;
+    if (params.len < 1) return null;
+    const arg0 = ast.unwrapNameExpr(tree, params[0]);
+    return try ast.decodeStringNode(scratch, tree, arg0);
+}
+
+const EscapeSite = struct {
+    tok: Ast.TokenIndex,
+    reason: []const u8,
+};
+
+const BindingSite = struct {
+    name: []const u8,
+    tok: Ast.TokenIndex,
+};
+
+const ImportAliases = struct {
+    alias_names: []const []const u8,
+    shadowed_names: []const []const u8,
+    shadowed_sites: []const BindingSite,
+    direct_import_nodes: []const Ast.Node.Index,
+    escaped_imports: []const EscapeSite,
+
+    fn isTrustedAlias(self: *const ImportAliases, name: []const u8) bool {
+        return listContains(self.alias_names, name) and !listContains(self.shadowed_names, name);
+    }
+};
+
+fn collectCaptureTokens(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    start_tok: Ast.TokenIndex,
+    out: *std.ArrayListUnmanaged(BindingSite),
+) !void {
+    var ti: usize = @intCast(start_tok);
+    if (ti < tree.tokens.len and tree.tokenTag(@intCast(ti)) == .pipe) ti += 1;
+    while (ti < tree.tokens.len) : (ti += 1) {
+        const tok: Ast.TokenIndex = @intCast(ti);
+        const tt = tree.tokenTag(tok);
+        if (tt == .pipe) break;
+        if (tt == .asterisk or tt == .comma) continue;
+        if (tt == .identifier) {
+            const decoded = try ast.decodeIdent(scratch, tree.tokenSlice(tok));
+            if (!std.mem.eql(u8, decoded, "_")) {
+                try out.append(scratch, .{ .name = decoded, .tok = tok });
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+fn analyzeImportAliases(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    pm: *const ast.ParentMap,
+    tok_in_test: []const bool,
+    include_tests: bool,
+    module_name: []const u8,
+) !ImportAliases {
+    const VarDeclRec = struct {
+        node: Ast.Node.Index,
+        name: []const u8,
+        tok: Ast.TokenIndex,
+    };
+
+    var alias_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    var alias_decl_nodes: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+    var direct_import_nodes: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+    var escaped_imports: std.ArrayListUnmanaged(EscapeSite) = .empty;
+    var var_decls: std.ArrayListUnmanaged(VarDeclRec) = .empty;
+    var non_var_bindings: std.ArrayListUnmanaged(BindingSite) = .empty;
+
+    const Ctx = struct {
+        scratch: std.mem.Allocator,
+        tree: *const Ast,
+        pm: *const ast.ParentMap,
+        tok_in_test: []const bool,
+        include_tests: bool,
+        module_name: []const u8,
+        alias_names: *std.ArrayListUnmanaged([]const u8),
+        alias_decl_nodes: *std.ArrayListUnmanaged(Ast.Node.Index),
+        direct_import_nodes: *std.ArrayListUnmanaged(Ast.Node.Index),
+        escaped_imports: *std.ArrayListUnmanaged(EscapeSite),
+        var_decls: *std.ArrayListUnmanaged(VarDeclRec),
+        non_var_bindings: *std.ArrayListUnmanaged(BindingSite),
+    };
+    const Hooks = struct {
+        pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+            const tr = ctx.tree;
+            const main_tok = tr.nodeMainToken(node);
+            const tok_idx: usize = @intCast(main_tok);
+            if (!ctx.include_tests and tok_idx < ctx.tok_in_test.len and ctx.tok_in_test[tok_idx]) {
+                return true;
+            }
+
+            switch (tr.nodeTag(node)) {
+                .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                    const vd = tr.fullVarDecl(node).?;
+                    const name_tok = vd.ast.mut_token + 1;
+                    const nm = try ast.decodeIdent(ctx.scratch, tr.tokenSlice(name_tok));
+                    if (!std.mem.eql(u8, nm, "_")) {
+                        try ctx.var_decls.append(ctx.scratch, .{ .node = node, .name = nm, .tok = name_tok });
+                    }
+                },
+                .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
+                    var pbuf: [1]Ast.Node.Index = undefined;
+                    const fp = tr.fullFnProto(&pbuf, node).?;
+                    var it = fp.iterate(tr);
+                    while (it.next()) |param| {
+                        if (param.name_token) |ptok| {
+                            const nm = try ast.decodeIdent(ctx.scratch, tr.tokenSlice(ptok));
+                            if (!std.mem.eql(u8, nm, "_")) {
+                                try ctx.non_var_bindings.append(ctx.scratch, .{ .name = nm, .tok = ptok });
+                            }
+                        }
+                    }
+                },
+                .if_simple, .@"if" => {
+                    const fi = tr.fullIf(node).?;
+                    if (fi.payload_token) |pt| try collectCaptureTokens(ctx.scratch, tr, pt, ctx.non_var_bindings);
+                    if (fi.error_token) |et| try collectCaptureTokens(ctx.scratch, tr, et, ctx.non_var_bindings);
+                },
+                .while_simple, .while_cont, .@"while" => {
+                    const w = tr.fullWhile(node).?;
+                    if (w.payload_token) |pt| try collectCaptureTokens(ctx.scratch, tr, pt, ctx.non_var_bindings);
+                    if (w.error_token) |et| try collectCaptureTokens(ctx.scratch, tr, et, ctx.non_var_bindings);
+                },
+                .for_simple, .@"for" => {
+                    const f = tr.fullFor(node).?;
+                    try collectCaptureTokens(ctx.scratch, tr, f.payload_token, ctx.non_var_bindings);
+                },
+                .switch_case_one, .switch_case_inline_one, .switch_case, .switch_case_inline => {
+                    const sc = tr.fullSwitchCase(node).?;
+                    if (sc.payload_token) |pt| try collectCaptureTokens(ctx.scratch, tr, pt, ctx.non_var_bindings);
+                },
+                .@"catch", .@"errdefer" => {
+                    const next_idx: usize = @as(usize, @intCast(main_tok)) + 1;
+                    if (next_idx < tr.tokens.len and tr.tokenTag(@intCast(next_idx)) == .pipe) {
+                        try collectCaptureTokens(ctx.scratch, tr, @intCast(next_idx), ctx.non_var_bindings);
+                    }
+                },
+                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                    const mod = (try importModuleName(ctx.scratch, tr, node)) orelse return true;
+                    if (!std.mem.eql(u8, mod, ctx.module_name)) return true;
+
+                    const step = parentStripping(tr, ctx.pm, node, true) orelse {
+                        const msg = try std.fmt.allocPrint(ctx.scratch, "@import(\"{s}\") escapes local non-pub const binding", .{ctx.module_name});
+                        try ctx.escaped_imports.append(ctx.scratch, .{ .tok = main_tok, .reason = msg });
+                        return true;
+                    };
+                    const ptag = tr.nodeTag(step.parent);
+                    if (isVarDeclTag(ptag)) {
+                        const vd = tr.fullVarDecl(step.parent).?;
+                        if (vd.ast.init_node.unwrap() == step.child) {
+                            if (vd.visib_token != null) {
+                                const msg = try std.fmt.allocPrint(ctx.scratch, "@import(\"{s}\") cannot be re-exported with 'pub'", .{ctx.module_name});
+                                try ctx.escaped_imports.append(ctx.scratch, .{ .tok = main_tok, .reason = msg });
+                            } else if (tr.tokenTag(vd.ast.mut_token) != .keyword_const) {
+                                const msg = try std.fmt.allocPrint(ctx.scratch, "@import(\"{s}\") must be bound with non-pub 'const'", .{ctx.module_name});
+                                try ctx.escaped_imports.append(ctx.scratch, .{ .tok = main_tok, .reason = msg });
+                            } else {
+                                const name_tok = vd.ast.mut_token + 1;
+                                const nm = try ast.decodeIdent(ctx.scratch, tr.tokenSlice(name_tok));
+                                try ctx.alias_decl_nodes.append(ctx.scratch, step.parent);
+                                if (!listContains(ctx.alias_names.items, nm)) {
+                                    try ctx.alias_names.append(ctx.scratch, nm);
+                                }
+                            }
+                            return true;
+                        }
+                    } else if (ptag == .field_access and tr.nodeData(step.parent).node_and_token[0] == step.child) {
+                        try ctx.direct_import_nodes.append(ctx.scratch, node);
+                        return true;
+                    }
+
+                    const msg = try std.fmt.allocPrint(ctx.scratch, "@import(\"{s}\") escapes local non-pub const binding", .{ctx.module_name});
+                    try ctx.escaped_imports.append(ctx.scratch, .{ .tok = main_tok, .reason = msg });
+                },
+                else => {},
+            }
+            return true;
+        }
+    };
+
+    var ctx: Ctx = .{
+        .scratch = scratch,
+        .tree = tree,
+        .pm = pm,
+        .tok_in_test = tok_in_test,
+        .include_tests = include_tests,
+        .module_name = module_name,
+        .alias_names = &alias_names,
+        .alias_decl_nodes = &alias_decl_nodes,
+        .direct_import_nodes = &direct_import_nodes,
+        .escaped_imports = &escaped_imports,
+        .var_decls = &var_decls,
+        .non_var_bindings = &non_var_bindings,
+    };
+    try ast.walk(scratch, tree, &ctx, Hooks);
+
+    var shadowed_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    var shadowed_sites: std.ArrayListUnmanaged(BindingSite) = .empty;
+
+    if (alias_names.items.len > 0) {
+        for (var_decls.items) |vd| {
+            if (nodeInSlice(alias_decl_nodes.items, vd.node)) continue;
+            if (listContains(alias_names.items, vd.name)) {
+                if (!listContains(shadowed_names.items, vd.name)) {
+                    try shadowed_names.append(scratch, vd.name);
+                }
+                try shadowed_sites.append(scratch, .{ .name = vd.name, .tok = vd.tok });
+            }
+        }
+        for (non_var_bindings.items) |b| {
+            if (listContains(alias_names.items, b.name)) {
+                if (!listContains(shadowed_names.items, b.name)) {
+                    try shadowed_names.append(scratch, b.name);
+                }
+                try shadowed_sites.append(scratch, b);
+            }
+        }
+    }
+
+    return .{
+        .alias_names = alias_names.items,
+        .shadowed_names = shadowed_names.items,
+        .shadowed_sites = shadowed_sites.items,
+        .direct_import_nodes = direct_import_nodes.items,
+        .escaped_imports = escaped_imports.items,
+    };
+}
+
+const NamespaceAlias = struct {
+    alias: []const u8,
+    target_segment: []const u8,
+};
+
+fn lookupNamespaceAlias(aliases: []const NamespaceAlias, name: []const u8) ?[]const u8 {
+    for (aliases) |a| {
+        if (std.mem.eql(u8, a.alias, name)) return a.target_segment;
+    }
+    return null;
+}
+
+fn extractDynamicArrayListInitialSlice(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    pm: *const ast.ParentMap,
+    call_node: Ast.Node.Index,
+    var_name: []const u8,
+) !?[]const Ast.Node.Index {
+    // Walk up to the enclosing fn_decl body.
+    var cur = call_node;
+    var fn_body: ?Ast.Node.Index = null;
+    while (pm.parents[@intFromEnum(cur)].unwrap()) |p| {
+        if (tree.nodeTag(p) == .fn_decl) {
+            fn_body = tree.nodeData(p).node_and_node[1];
+            break;
+        }
+        cur = p;
+    }
+    const body = fn_body orelse return null;
+    const call_tok = tree.firstToken(call_node);
+
+    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+    defer stack.deinit(scratch);
+    var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+    defer child_buf.deinit(scratch);
+
+    var saw_empty_decl = false;
+    var first_slice_tok: ?Ast.TokenIndex = null;
+    var first_slice_elems: ?[]const Ast.Node.Index = null;
+
+    try stack.append(scratch, body);
+    while (stack.pop()) |n| {
+        const n_first = tree.firstToken(n);
+        if (n_first >= call_tok) continue;
+
+        switch (tree.nodeTag(n)) {
+            .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                const vd = tree.fullVarDecl(n).?;
+                const vname = try ast.decodeIdent(scratch, tree.tokenSlice(vd.ast.mut_token + 1));
+                if (std.mem.eql(u8, vname, var_name)) {
+                    const init_n = vd.ast.init_node.unwrap() orelse return null;
+                    const unwrapped = ast.unwrapParens(tree, init_n);
+                    if (tree.nodeTag(unwrapped) == .enum_literal) {
+                        const ename = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(unwrapped)));
+                        if (std.mem.eql(u8, ename, "empty")) saw_empty_decl = true;
+                    }
+                }
+            },
+            .assign => {
+                const pair = tree.nodeData(n).node_and_node;
+                const lhs = ast.unwrapParens(tree, pair[0]);
+                if (tree.nodeTag(lhs) == .identifier) {
+                    const lname = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(lhs)));
+                    if (std.mem.eql(u8, lname, var_name)) return null;
+                }
+            },
+            .call, .call_comma, .call_one, .call_one_comma => {
+                var cbuf: [1]Ast.Node.Index = undefined;
+                const c = tree.fullCall(&cbuf, n).?;
+                const callee = ast.unwrapParens(tree, c.ast.fn_expr);
+                if (tree.nodeTag(callee) == .field_access) {
+                    const pair = tree.nodeData(callee).node_and_token;
+                    const base = ast.unwrapParens(tree, pair[0]);
+                    if (tree.nodeTag(base) == .identifier) {
+                        const bname = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(base)));
+                        if (std.mem.eql(u8, bname, var_name)) {
+                            const mname = try ast.decodeIdent(scratch, tree.tokenSlice(pair[1]));
+                            if (std.mem.eql(u8, mname, "deinit")) {
+                                // ignore defer var.deinit(...)
+                            } else if (std.mem.eql(u8, mname, "appendSlice")) {
+                                if (first_slice_tok == null or n_first < first_slice_tok.?) {
+                                    if (c.ast.params.len == 0) return null;
+                                    const slice_arg = ast.unwrapNameSlice(tree, c.ast.params[c.ast.params.len - 1]);
+                                    var abuf: [2]Ast.Node.Index = undefined;
+                                    const ai = tree.fullArrayInit(&abuf, slice_arg) orelse return null;
+                                    const elems_copy = try scratch.dupe(Ast.Node.Index, ai.ast.elements);
+                                    first_slice_tok = n_first;
+                                    first_slice_elems = elems_copy;
+                                }
+                            } else if (std.mem.eql(u8, mname, "append")) {
+                                // Only allowed strictly after the proven leading appendSlice.
+                                if (first_slice_tok == null or n_first < first_slice_tok.?) return null;
+                            } else {
+                                // Any mutating/clearing method fails closed.
+                                return null;
+                            }
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+
+        const kids = try ast.children(tree, n, &child_buf, scratch);
+        var ci: usize = kids.len;
+        while (ci > 0) {
+            ci -= 1;
+            try stack.append(scratch, kids[ci]);
+        }
+    }
+
+    if (!saw_empty_decl) return null;
+    return first_slice_elems;
+}
+
+fn checkUntrustedGitEnumLiteral(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    pm: *const ast.ParentMap,
+    lit_node: Ast.Node.Index,
+    rel_path: []const u8,
+    cur_decl: []const u8,
+    spec: root.UntrustedGitSubcommands,
+) !?[]const u8 {
+    // Climb past grouped_expression to find direct enclosing call.
+    var arg_node = lit_node;
+    while (pm.parents[@intFromEnum(arg_node)].unwrap()) |p| {
+        if (tree.nodeTag(p) == .grouped_expression) {
+            arg_node = p;
+        } else break;
+    }
+    const call_node = pm.parents[@intFromEnum(arg_node)].unwrap() orelse
+        return "untrusted git tool row must be passed directly to tools.run/runVoid with a literal options struct";
+
+    var cbuf: [1]Ast.Node.Index = undefined;
+    const call = tree.fullCall(&cbuf, call_node) orelse
+        return "untrusted git tool row must be passed directly to tools.run/runVoid with a literal options struct";
+
+    var arg_idx: ?usize = null;
+    for (call.ast.params, 0..) |param, idx| {
+        if (param == arg_node) {
+            arg_idx = idx;
+            break;
+        }
+    }
+    const row_idx = arg_idx orelse
+        return "untrusted git tool row must be passed directly as a call argument";
+    if (row_idx + 1 >= call.ast.params.len) {
+        return "untrusted git call missing options struct argument";
+    }
+
+    const opts_node = call.ast.params[row_idx + 1];
+    const git_args_val = (try findFieldInitValue(scratch, tree, opts_node, "git_args")) orelse
+        return "untrusted git call options must be a literal struct init with .git_args";
+
+    const unwrapped_args = ast.unwrapNameSlice(tree, git_args_val);
+    var abuf: [2]Ast.Node.Index = undefined;
+    const parsed_args: GitArgsSlice = if (tree.fullArrayInit(&abuf, unwrapped_args)) |ai|
+        .{ .elements = try scratch.dupe(Ast.Node.Index, ai.ast.elements), .is_dynamic = false }
+    else if (tree.nodeTag(unwrapped_args) == .field_access) blk_dyn: {
+        const pair = tree.nodeData(unwrapped_args).node_and_token;
+        const base = ast.unwrapParens(tree, pair[0]);
+        const field = try ast.decodeIdent(scratch, tree.tokenSlice(pair[1]));
+        if (tree.nodeTag(base) != .identifier or !std.mem.eql(u8, field, "items")) {
+            return "untrusted git .git_args must be a literal tuple/array or proven ArrayList.items";
+        }
+        const vname = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(base)));
+        const elems = (try extractDynamicArrayListInitialSlice(scratch, tree, pm, call_node, vname)) orelse
+            return "cannot statically prove untrusted git subcommand from dynamic .git_args";
+        break :blk_dyn .{ .elements = elems, .is_dynamic = true };
+    } else {
+        return "untrusted git .git_args must be a literal tuple/array or proven ArrayList.items";
+    };
+
+    var subcmd_opt: ?[]const u8 = null;
+    for (parsed_args.elements) |elem| {
+        const inner = ast.unwrapNameExpr(tree, elem);
+        const s = (try ast.decodeStringNode(scratch, tree, inner)) orelse
+            return "untrusted git subcommand must be a string literal";
+        if (listContains(spec.allowed_leading_flags, s)) continue;
+        subcmd_opt = s;
+        break;
+    }
+    const subcmd = subcmd_opt orelse return "empty untrusted git .git_args";
+
+    if (listContains(spec.verify_subcommands, subcmd)) {
+        if (!siteListMatches(rel_path, cur_decl, spec.verify_owners)) {
+            return try std.fmt.allocPrint(scratch, "untrusted git subcommand '{s}' is only allowed in verifyCheckout", .{subcmd});
+        }
+        return null;
+    }
+    if (listContains(spec.listing_subcommands, subcmd)) {
+        if (!siteListMatches(rel_path, cur_decl, spec.listing_owners)) {
+            return try std.fmt.allocPrint(scratch, "untrusted git subcommand '{s}' is only allowed in GitListingCache", .{subcmd});
+        }
+        return null;
+    }
+    if (std.mem.eql(u8, subcmd, "clone")) {
+        if (!siteListMatches(rel_path, cur_decl, spec.clone_owners)) {
+            return "untrusted git 'clone' is only allowed in fetchCheckout";
+        }
+        if (parsed_args.is_dynamic or parsed_args.elements.len < 2) {
+            return "untrusted git 'clone' must use a literal .git_args targeting staging";
+        }
+        const dst = ast.unwrapParens(tree, parsed_args.elements[parsed_args.elements.len - 1]);
+        if (tree.nodeTag(dst) != .identifier) {
+            return try std.fmt.allocPrint(scratch, "untrusted git 'clone' must target staging identifier '{s}'", .{spec.clone_target_ident});
+        }
+        const dst_name = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(dst)));
+        if (!std.mem.eql(u8, dst_name, spec.clone_target_ident)) {
+            return try std.fmt.allocPrint(scratch, "untrusted git 'clone' must target staging identifier '{s}', not '{s}'", .{ spec.clone_target_ident, dst_name });
+        }
+        return null;
+    }
+    if (listContains(spec.allowed_subcommands, subcmd)) {
+        return null;
+    }
+    return try std.fmt.allocPrint(scratch, "untrusted git subcommand '{s}' is not in the allowlist", .{subcmd});
+}
+
+/// Resolves same-file `const p = std.posix;`, `const l = std.os.linux;`, etc. so aliased
+/// std namespaces cannot bypass qualified-name checks in `receiver_aware_calls`.
+fn analyzeStdNamespaceAliases(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    pm: *const ast.ParentMap,
+    tok_in_test: []const bool,
+    include_tests: bool,
+) ![]const NamespaceAlias {
+    const std_aliases = try analyzeImportAliases(scratch, tree, pm, tok_in_test, include_tests, "std");
+
+    const ConstCandidate = struct {
+        name: []const u8,
+        rhs: Ast.Node.Index,
+    };
+    var candidates: std.ArrayListUnmanaged(ConstCandidate) = .empty;
+    var all_binding_counts = std.StringHashMapUnmanaged(u32).empty;
+
+    const Ctx = struct {
+        scratch: std.mem.Allocator,
+        tree: *const Ast,
+        tok_in_test: []const bool,
+        include_tests: bool,
+        candidates: *std.ArrayListUnmanaged(ConstCandidate),
+        all_binding_counts: *std.StringHashMapUnmanaged(u32),
+    };
+    const Hooks = struct {
+        pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+            const tr = ctx.tree;
+            const main_tok = tr.nodeMainToken(node);
+            const tok_idx: usize = @intCast(main_tok);
+            if (!ctx.include_tests and tok_idx < ctx.tok_in_test.len and ctx.tok_in_test[tok_idx]) {
+                return true;
+            }
+            if (isVarDeclTag(tr.nodeTag(node))) {
+                const vd = tr.fullVarDecl(node).?;
+                const nm = try ast.decodeIdent(ctx.scratch, tr.tokenSlice(vd.ast.mut_token + 1));
+                const gop = try ctx.all_binding_counts.getOrPut(ctx.scratch, nm);
+                if (!gop.found_existing) gop.value_ptr.* = 0;
+                gop.value_ptr.* += 1;
+                if (tr.tokenTag(vd.ast.mut_token) == .keyword_const) {
+                    if (vd.ast.init_node.unwrap()) |init_n| {
+                        try ctx.candidates.append(ctx.scratch, .{ .name = nm, .rhs = init_n });
+                    }
+                }
+            }
+            return true;
+        }
+    };
+    var cctx: Ctx = .{
+        .scratch = scratch,
+        .tree = tree,
+        .tok_in_test = tok_in_test,
+        .include_tests = include_tests,
+        .candidates = &candidates,
+        .all_binding_counts = &all_binding_counts,
+    };
+    try ast.walk(scratch, tree, &cctx, Hooks);
+
+    var resolved: std.ArrayListUnmanaged(NamespaceAlias) = .empty;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (candidates.items) |cand| {
+            if (lookupNamespaceAlias(resolved.items, cand.name) != null) continue;
+            if ((all_binding_counts.get(cand.name) orelse 0) != 1) continue;
+            if (try resolveStdChainLastSegment(scratch, tree, cand.rhs, &std_aliases, resolved.items)) |seg| {
+                try resolved.append(scratch, .{ .alias = cand.name, .target_segment = seg });
+                changed = true;
+            }
+        }
+    }
+    return resolved.items;
+}
+
+fn resolveStdChainLastSegment(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    std_aliases: *const ImportAliases,
+    resolved: []const NamespaceAlias,
+) !?[]const u8 {
+    var cur = ast.unwrapNameExpr(tree, node);
+    var last_seg: ?[]const u8 = null;
+    while (true) {
+        cur = ast.unwrapNameExpr(tree, cur);
+        switch (tree.nodeTag(cur)) {
+            .field_access => {
+                const pair = tree.nodeData(cur).node_and_token;
+                if (last_seg == null) {
+                    last_seg = try ast.decodeIdent(scratch, tree.tokenSlice(pair[1]));
+                }
+                cur = pair[0];
+            },
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                const bname = tree.tokenSlice(tree.nodeMainToken(cur));
+                if (std.mem.eql(u8, bname, "@field")) {
+                    var pbuf: [2]Ast.Node.Index = undefined;
+                    const params = tree.builtinCallParams(&pbuf, cur) orelse return null;
+                    if (params.len < 2) return null;
+                    const fname = (try ast.decodeStringNode(scratch, tree, ast.unwrapNameExpr(tree, params[1]))) orelse return null;
+                    if (last_seg == null) last_seg = fname;
+                    cur = params[0];
+                } else if (std.mem.eql(u8, bname, "@import")) {
+                    const mod = (try importModuleName(scratch, tree, cur)) orelse return null;
+                    if (std.mem.eql(u8, mod, "std")) return last_seg;
+                    return null;
+                } else {
+                    return null;
+                }
+            },
+            .identifier => {
+                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(cur)));
+                if (std_aliases.isTrustedAlias(nm)) return last_seg;
+                if (lookupNamespaceAlias(resolved, nm)) |mapped| {
+                    return last_seg orelse mapped;
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+}
+
+fn isTrustedImportReceiver(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    recv_node: Ast.Node.Index,
+    mod_aliases: *const ImportAliases,
+    module_name: []const u8,
+) !bool {
+    const u = ast.unwrapParens(tree, recv_node);
+    switch (tree.nodeTag(u)) {
+        .identifier => {
+            const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(u)));
+            return mod_aliases.isTrustedAlias(nm);
+        },
+        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+            const mod = (try importModuleName(scratch, tree, u)) orelse return false;
+            return std.mem.eql(u8, mod, module_name);
+        },
+        else => return false,
+    }
+}
+
+fn extractBaseSegment(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    base_node: Ast.Node.Index,
+    std_ns_aliases: []const NamespaceAlias,
+) !?[]const u8 {
+    const u = ast.unwrapNameExpr(tree, base_node);
+    switch (tree.nodeTag(u)) {
+        .identifier => {
+            const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(u)));
+            return lookupNamespaceAlias(std_ns_aliases, nm) orelse nm;
+        },
+        .field_access => {
+            const pair = tree.nodeData(u).node_and_token;
+            return try ast.decodeIdent(scratch, tree.tokenSlice(pair[1]));
+        },
+        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+            const bname = tree.tokenSlice(tree.nodeMainToken(u));
+            if (std.mem.eql(u8, bname, "@field")) {
+                var pbuf: [2]Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&pbuf, u) orelse return null;
+                if (params.len >= 2) {
+                    return try ast.decodeStringNode(scratch, tree, ast.unwrapNameExpr(tree, params[1]));
+                }
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
+fn matchQualifiedName(qualified_names: []const []const u8, base_seg: []const u8, field_name: []const u8) ?[]const u8 {
+    for (qualified_names) |qn| {
+        const dot = std.mem.indexOfScalar(u8, qn, '.') orelse continue;
+        const want_base = qn[0..dot];
+        const want_field = qn[dot + 1 ..];
+        if (std.mem.eql(u8, base_seg, want_base) and std.mem.eql(u8, field_name, want_field)) {
+            return qn;
+        }
+    }
+    return null;
+}
+
+const CalleeLastName = struct {
+    name: []const u8,
+    tok: Ast.TokenIndex,
+};
+
+fn extractCalleeLastName(scratch: std.mem.Allocator, tree: *const Ast, expr_node: Ast.Node.Index) !?CalleeLastName {
+    const u = ast.unwrapParens(tree, expr_node);
+    switch (tree.nodeTag(u)) {
+        .identifier => {
+            const tok = tree.nodeMainToken(u);
+            return .{ .name = try ast.decodeIdent(scratch, tree.tokenSlice(tok)), .tok = tok };
+        },
+        .field_access => {
+            const tok = tree.nodeData(u).node_and_token[1];
+            return .{ .name = try ast.decodeIdent(scratch, tree.tokenSlice(tok)), .tok = tok };
+        },
+        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+            const bname = tree.tokenSlice(tree.nodeMainToken(u));
+            if (std.mem.eql(u8, bname, "@field")) {
+                var pbuf: [2]Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&pbuf, u) orelse return null;
+                if (params.len >= 2) {
+                    const name_node = ast.unwrapNameExpr(tree, params[1]);
+                    if (try ast.decodeStringNode(scratch, tree, name_node)) |decoded| {
+                        return .{ .name = decoded, .tok = tree.nodeMainToken(name_node) };
+                    }
+                }
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
+const SyscallArg0Result = union(enum) {
+    known_name: CalleeLastName,
+    non_literal: Ast.TokenIndex,
+};
+
+fn extractSyscallArg0(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    arg_node: Ast.Node.Index,
+    syscall_arg0_names: []const []const u8,
+) !SyscallArg0Result {
+    var cur = arg_node;
+    while (true) {
+        cur = ast.unwrapNameExpr(tree, cur);
+        if (isBuiltinCallTag(tree.nodeTag(cur))) {
+            const bname = tree.tokenSlice(tree.nodeMainToken(cur));
+            var pbuf: [2]Ast.Node.Index = undefined;
+            const params = tree.builtinCallParams(&pbuf, cur) orelse break;
+            if (std.mem.eql(u8, bname, "@intFromEnum") and params.len >= 1) {
+                cur = params[0];
+                continue;
+            }
+            if (std.mem.eql(u8, bname, "@as") and params.len >= 2) {
+                cur = params[1];
+                continue;
+            }
+        }
+        break;
+    }
+
+    switch (tree.nodeTag(cur)) {
+        .enum_literal => {
+            const tok = tree.nodeMainToken(cur);
+            return .{ .known_name = .{ .name = try ast.decodeIdent(scratch, tree.tokenSlice(tok)), .tok = tok } };
+        },
+        .field_access => {
+            const tok = tree.nodeData(cur).node_and_token[1];
+            return .{ .known_name = .{ .name = try ast.decodeIdent(scratch, tree.tokenSlice(tok)), .tok = tok } };
+        },
+        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+            const bname = tree.tokenSlice(tree.nodeMainToken(cur));
+            if (std.mem.eql(u8, bname, "@field")) {
+                var pbuf: [2]Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&pbuf, cur) orelse return .{ .non_literal = tree.nodeMainToken(cur) };
+                if (params.len >= 2) {
+                    const name_node = ast.unwrapNameExpr(tree, params[1]);
+                    if (try ast.decodeStringNode(scratch, tree, name_node)) |decoded| {
+                        return .{ .known_name = .{ .name = decoded, .tok = tree.nodeMainToken(name_node) } };
+                    }
+                }
+            }
+            return .{ .non_literal = tree.nodeMainToken(cur) };
+        },
+        .identifier => {
+            const tok = tree.nodeMainToken(cur);
+            const id = try ast.decodeIdent(scratch, tree.tokenSlice(tok));
+            if (listContains(syscall_arg0_names, id)) {
+                return .{ .known_name = .{ .name = id, .tok = tok } };
+            }
+            if (std.mem.startsWith(u8, id, "SYS_") and listContains(syscall_arg0_names, id[4..])) {
+                return .{ .known_name = .{ .name = id[4..], .tok = tok } };
+            }
+            return .{ .non_literal = tok };
+        },
+        else => return .{ .non_literal = tree.nodeMainToken(cur) },
+    }
+}
+
+const ExternNameResult = union(enum) {
+    literal: CalleeLastName,
+    non_literal: Ast.TokenIndex,
+};
+
+fn extractExternName(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    opts_node: Ast.Node.Index,
+) !ExternNameResult {
+    const unwrapped = ast.unwrapNameExpr(tree, opts_node);
+    var sbuf: [2]Ast.Node.Index = undefined;
+    const si = tree.fullStructInit(&sbuf, unwrapped) orelse {
+        return .{ .non_literal = tree.nodeMainToken(unwrapped) };
+    };
+    var name_count: usize = 0;
+    var name_val_node: Ast.Node.Index = undefined;
+    for (si.ast.fields) |val_node| {
+        const val_first = tree.firstToken(val_node);
+        if (val_first < 3) continue;
+        if (tree.tokenTag(val_first - 1) != .equal) continue;
+        if (tree.tokenTag(val_first - 2) != .identifier) continue;
+        if (tree.tokenTag(val_first - 3) != .period) continue;
+        const fname = try ast.decodeIdent(scratch, tree.tokenSlice(val_first - 2));
+        if (std.mem.eql(u8, fname, "name")) {
+            name_count += 1;
+            name_val_node = val_node;
+        }
+    }
+    if (name_count != 1) {
+        return .{ .non_literal = tree.nodeMainToken(unwrapped) };
+    }
+    const inner = ast.unwrapNameExpr(tree, name_val_node);
+    if (try ast.decodeStringNode(scratch, tree, inner)) |decoded| {
+        return .{ .literal = .{ .name = decoded, .tok = tree.nodeMainToken(inner) } };
+    }
+    return .{ .non_literal = tree.nodeMainToken(inner) };
+}
+
+fn findLiteralArgCallee(callees: []const root.LiteralArgCallee, name: []const u8) ?root.LiteralArgCallee {
+    for (callees) |c| {
+        if (std.mem.eql(u8, c.name, name)) return c;
+    }
+    return null;
+}
+
+fn isAllowedPolicyTypeExpr(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    type_expr: Ast.Node.Index,
+    mod_aliases: *const ImportAliases,
+    module_name: []const u8,
+    want_type: []const u8,
+) !bool {
+    const u = ast.unwrapParens(tree, type_expr);
+    switch (tree.nodeTag(u)) {
+        .identifier => {
+            const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(u)));
+            return std.mem.eql(u8, nm, want_type);
+        },
+        .field_access => {
+            const pair = tree.nodeData(u).node_and_token;
+            const field = try ast.decodeIdent(scratch, tree.tokenSlice(pair[1]));
+            if (!std.mem.eql(u8, field, want_type)) return false;
+            return try isTrustedImportReceiver(scratch, tree, pair[0], mod_aliases, module_name);
+        },
+        else => return false,
+    }
+}
 
 fn findFileScopePubFn(pub_fns: []const Walker.PubFnDecl, name: []const u8) ?usize {
     for (pub_fns, 0..) |pfn, idx| {
@@ -1365,6 +3254,12 @@ pub fn checkBytes(
                 state.owner_seen[ri][oi] = true;
             }
         }
+        for (0..rowExtraOwnerCount(row)) |ei| {
+            const owner = rowExtraOwnerAt(row, ei);
+            if (owner.decl == null and sitePathMatches(rel_path, owner.path)) {
+                state.extra_owner_seen[ri][ei] = true;
+            }
+        }
     }
 
     const source_z = try allocator.allocSentinel(u8, bytes.len, 0);
@@ -1451,9 +3346,17 @@ pub fn checkBytes(
     var has_name_rule = false;
     var has_position_rule = false;
     var has_fn_requires_rule = false;
+    var has_no_self_after_rmw_rule = false;
+    var has_untrusted_git_rule = false;
+    var has_receiver_calls_rule = false;
+    var has_literal_arg_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
         for (row.owners) |owner| {
+            if (owner.decl != null and sitePathMatches(rel_path, owner.path)) has_decl_owners = true;
+        }
+        for (0..rowExtraOwnerCount(row)) |ei| {
+            const owner = rowExtraOwnerAt(row, ei);
             if (owner.decl != null and sitePathMatches(rel_path, owner.path)) has_decl_owners = true;
         }
         if (!pathInScope(rel_path, row.scope)) continue;
@@ -1461,15 +3364,23 @@ pub fn checkBytes(
         switch (row.rule) {
             .no_builtin => has_builtin_rule = true,
             .names_only_in_owners => has_name_rule = true,
+            .forbid_names_in_decls => {
+                has_name_rule = true;
+                has_decl_owners = true;
+            },
             .no_binop_on_field => {
                 has_name_rule = true;
                 has_position_rule = true;
             },
             .fn_requires => has_fn_requires_rule = true,
+            .no_self_after_rmw => has_no_self_after_rmw_rule = true,
+            .untrusted_git_subcommands => has_untrusted_git_rule = true,
+            .receiver_aware_calls => has_receiver_calls_rule = true,
+            .literal_arg => has_literal_arg_rule = true,
         }
     }
 
-    // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then name/position/fn_requires rules.
+    // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then name/position/receiver/literal/fn_requires/rmw/untrusted_git rules.
     var walker: Walker = .{
         .allocator = allocator,
         .scratch = scratch,
@@ -1484,12 +3395,73 @@ pub fn checkBytes(
         .has_name_rule = has_name_rule,
         .has_position_rule = has_position_rule,
         .has_fn_requires_rule = has_fn_requires_rule,
+        .has_no_self_after_rmw_rule = has_no_self_after_rmw_rule,
+        .has_untrusted_git_rule = has_untrusted_git_rule,
+        .has_receiver_calls_rule = has_receiver_calls_rule,
+        .has_literal_arg_rule = has_literal_arg_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();
 
     try walker.initTokenTables();
     try ast.walk(scratch, &tree, &walker, Walker);
-    try walker.evalNameRules();
+
+    var pm_opt: ?ast.ParentMap = if (has_position_rule or has_receiver_calls_rule or has_literal_arg_rule)
+        try ast.buildParents(scratch, &tree)
+    else
+        null;
+    defer if (pm_opt) |*pm| pm.deinit(scratch);
+
+    try walker.evalNameRules(if (pm_opt) |*pm| pm else null);
+    if (pm_opt) |*pm| {
+        try walker.evalReceiverAwareCallsRules(pm);
+        try walker.evalLiteralArgRules(pm);
+    }
     try walker.evalFnRequiresRules();
+    try walker.evalNoSelfAfterRmwRules();
+    try walker.evalUntrustedGitRules();
+}
+
+fn subtreeContainsMethodAccess(tree: *const Ast, node: Ast.Node.Index, method_name: []const u8) bool {
+    const first: usize = @intCast(tree.firstToken(node));
+    const last: usize = @intCast(tree.lastToken(node));
+    if (first >= tree.tokens.len) return false;
+    const end = @min(last + 1, tree.tokens.len);
+    var ti: usize = first;
+    while (ti + 1 < end) : (ti += 1) {
+        if (tree.tokenTag(@intCast(ti)) == .period and tree.tokenTag(@intCast(ti + 1)) == .identifier) {
+            if (std.mem.eql(u8, tree.tokenSlice(@intCast(ti + 1)), method_name)) return true;
+        }
+    }
+    return false;
+}
+
+fn findFirstIdentInSubtree(tree: *const Ast, node: Ast.Node.Index, ident_name: []const u8) ?Ast.TokenIndex {
+    const first: usize = @intCast(tree.firstToken(node));
+    const last: usize = @intCast(tree.lastToken(node));
+    if (first >= tree.tokens.len) return null;
+    const end = @min(last + 1, tree.tokens.len);
+    var ti: usize = first;
+    while (ti < end) : (ti += 1) {
+        const tok: Ast.TokenIndex = @intCast(ti);
+        if (tree.tokenTag(tok) == .identifier) {
+            // Skip `.field` names (`x.self`) — only match standalone identifier references.
+            if (ti > 0 and tree.tokenTag(@intCast(ti - 1)) == .period) continue;
+            if (std.mem.eql(u8, tree.tokenSlice(tok), ident_name)) return tok;
+        }
+    }
+    return null;
+}
+
+fn isDropGuardCondition(tree: *const Ast, cond: Ast.Node.Index, var_name: []const u8) bool {
+    if (tree.nodeTag(cond) != .equal_equal) return false;
+    const pair = tree.nodeData(cond).node_and_node;
+    const lhs = pair[0];
+    const rhs = pair[1];
+    const lhs_var = tree.nodeTag(lhs) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), var_name);
+    const rhs_one = tree.nodeTag(rhs) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "1");
+    if (lhs_var and rhs_one) return true;
+    const rhs_var = tree.nodeTag(rhs) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), var_name);
+    const lhs_one = tree.nodeTag(lhs) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "1");
+    return rhs_var and lhs_one;
 }
