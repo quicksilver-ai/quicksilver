@@ -271,11 +271,18 @@ pub const SafetensorsFile = struct {
         self.entries = .empty;
     }
 
-    /// Evict any `WrapCache` entries referencing this mapping (when `wraps != null`) and `munmap`.
-    pub fn deinit(self: *SafetensorsFile, wraps: ?*buffer.WrapCache) void {
+    /// Evict any `WrapCache` entries referencing this mapping (evicting & committing Metal
+    /// residency before `bufferRelease` when `evict_fn != null`) and `munmap`.
+    pub fn deinitWithResidency(
+        self: *SafetensorsFile,
+        wraps: ?*buffer.WrapCache,
+        evict_ctx: ?*anyopaque,
+        evict_fn: ?*const fn (*anyopaque, *anyopaque) void,
+        commit_fn: ?*const fn (*anyopaque) void,
+    ) void {
         if (wraps) |w| {
             if (self.data.len > 0) {
-                w.invalidateRange(@ptrCast(self.data.ptr), self.data.len);
+                w.invalidateRangeWithResidency(@ptrCast(self.data.ptr), self.data.len, evict_ctx, evict_fn, commit_fn);
             }
         }
         self.deinitEntriesOnly();
@@ -284,6 +291,11 @@ pub const SafetensorsFile = struct {
         }
         self.data = &.{};
         self.is_mmap = false;
+    }
+
+    /// Evict any `WrapCache` entries referencing this mapping (when `wraps != null`) and `munmap`.
+    pub fn deinit(self: *SafetensorsFile, wraps: ?*buffer.WrapCache) void {
+        self.deinitWithResidency(wraps, null, null, null);
     }
 
     pub fn tensorCount(self: *const SafetensorsFile) usize {
@@ -353,8 +365,9 @@ pub const SafetensorsFile = struct {
     }
 
     /// Wraps this shard's entire mapped region into `WrapCache` (in `<= max_buffer_bytes`
-    /// page-aligned chunks) and registers each wrapped buffer with `make_resident_fn`.
-    /// Returns the number of wrapped buffer allocations registered.
+    /// page-aligned chunks). Registers each *newly inserted* wrapper with `make_resident_fn`
+    /// (idempotent across repeat calls so refcounts never leak; note that callers following
+    /// MLX's `MetalAllocator::make_buffer` rule pass `null` for file-backed `mmap` shards).
     pub fn makeResident(
         self: *const SafetensorsFile,
         dev: device.Device,
@@ -370,10 +383,7 @@ pub const SafetensorsFile = struct {
         while (off < self.data.len) {
             const chunk_len = @min(chunk_limit, self.data.len - off);
             const chunk_ptr: *const anyopaque = @ptrCast(self.data.ptr + off);
-            const view = try wraps.wrapExternal(dev, chunk_ptr, chunk_len);
-            if (make_resident_fn) |fn_ptr| {
-                fn_ptr(queue_raw, view.mtl_buf);
-            }
+            _ = try wraps.wrapExternalResident(dev, chunk_ptr, chunk_len, queue_raw, make_resident_fn);
             wrapped_count += 1;
             off += chunk_len;
         }
@@ -388,10 +398,7 @@ pub const SafetensorsFile = struct {
                 const abs_end = self.data_base_offset + m.data_end;
                 if ((abs_start / chunk_limit) != ((abs_end - 1) / chunk_limit)) {
                     const ptr: *const anyopaque = @ptrCast(self.data.ptr + abs_start);
-                    const view = try wraps.wrapExternal(dev, ptr, abs_end - abs_start);
-                    if (make_resident_fn) |fn_ptr| {
-                        fn_ptr(queue_raw, view.mtl_buf);
-                    }
+                    _ = try wraps.wrapExternalResident(dev, ptr, abs_end - abs_start, queue_raw, make_resident_fn);
                     wrapped_count += 1;
                 }
             }
@@ -694,18 +701,30 @@ pub const ShardedSafetensors = struct {
         self.deinitWithWraps(null);
     }
 
-    /// Evict cached `WrapCache` entries referencing any shard mapping (when `wraps != null`),
-    /// then unmap all shards and free all owned memory (idempotent).
-    pub fn deinitWithWraps(self: *ShardedSafetensors, wraps: ?*buffer.WrapCache) void {
+    /// Evict cached `WrapCache` entries and Metal residency (strictly before `bufferRelease` and
+    /// `munmap`), then unmap all shards and free all owned memory (idempotent).
+    pub fn deinitWithResidency(
+        self: *ShardedSafetensors,
+        wraps: ?*buffer.WrapCache,
+        evict_ctx: ?*anyopaque,
+        evict_fn: ?*const fn (*anyopaque, *anyopaque) void,
+        commit_fn: ?*const fn (*anyopaque) void,
+    ) void {
         self.index.deinit(self.allocator);
         self.index = .empty;
         for (self.shards) |*s| {
-            s.deinit(wraps);
+            s.deinitWithResidency(wraps, evict_ctx, evict_fn, commit_fn);
         }
         if (self.shards.len > 0) {
             self.allocator.free(self.shards);
         }
         self.shards = &.{};
+    }
+
+    /// Evict cached `WrapCache` entries referencing any shard mapping (when `wraps != null`),
+    /// then unmap all shards and free all owned memory (idempotent).
+    pub fn deinitWithWraps(self: *ShardedSafetensors, wraps: ?*buffer.WrapCache) void {
+        self.deinitWithResidency(wraps, null, null, null);
     }
 
     pub fn count(self: *const ShardedSafetensors) usize {
@@ -874,32 +893,35 @@ pub const AlignedWeightArena = struct {
         if (self.slabs.items.len > 0) {
             const last_idx = self.slabs.items.len - 1;
             const last_slab = &self.slabs.items[last_idx];
-            const off = types.alignUp(last_slab.used, align_v);
-            if (off <= last_slab.buf.len and src.len <= last_slab.buf.len - off) {
-                target_slab_idx = last_idx;
-                target_off = off;
+            if (types.alignUpChecked(last_slab.used, align_v)) |off| {
+                if (off <= last_slab.buf.len and src.len <= last_slab.buf.len - off) {
+                    target_slab_idx = last_idx;
+                    target_off = off;
+                }
             }
         }
 
         if (target_slab_idx == null) {
-            const needed = types.alignUp(src.len, types.APPLE_PAGE_SIZE);
+            const needed = types.alignUpChecked(src.len, types.APPLE_PAGE_SIZE) orelse return Error.BufferAllocFailed;
             const slab_len = @max(self.next_slab_bytes, needed);
             var buf = try buffer.Buffer.alloc(dev, slab_len);
             errdefer buf.deinit();
             if (buf.ptr == null) return Error.UnsupportedOperation;
+            if (src.len > buf.len) return Error.BufferAllocFailed;
             self.slabs.append(self.allocator, .{ .buf = buf, .used = 0 }) catch return Error.OutOfMemory;
             if (make_resident_fn) |fn_ptr| {
                 fn_ptr(queue_raw, buf.raw);
                 self.residency_dirty = true;
             }
             if (self.next_slab_bytes < self.max_slab_bytes) {
-                self.next_slab_bytes = @min(self.max_slab_bytes, self.next_slab_bytes * 2);
+                self.next_slab_bytes = @min(self.max_slab_bytes, self.next_slab_bytes *| 2);
             }
             target_slab_idx = self.slabs.items.len - 1;
             target_off = 0;
         }
 
         const slab = &self.slabs.items[target_slab_idx.?];
+        if (target_off > slab.buf.len or src.len > slab.buf.len - target_off) return Error.BufferAllocFailed;
         const dst_ptr = slab.buf.ptr.? + target_off;
         @memcpy(dst_ptr[0..src.len], src);
         slab.used = target_off + src.len;
@@ -943,6 +965,7 @@ pub const AlignedWeightArena = struct {
         self.slabs = .empty;
         self.total_copied_bytes = 0;
         self.copied_tensor_count = 0;
+        self.next_slab_bytes = INITIAL_SLAB_BYTES;
         self.residency_dirty = false;
     }
 };

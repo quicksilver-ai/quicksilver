@@ -80,7 +80,7 @@ fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pip
         .msl_source = SOURCE,
         .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileStaticBundle(dev, bundle);
 }
 
 /// Matches upstream `scaled_dot_product_attention.cpp:1024,1041-1043`:
@@ -301,6 +301,7 @@ pub fn splitSdpaMlxNax(
     const bq: u32 = 16;
     const gqa_factor: u32 = dims.HQ / dims.HKV;
     const gqa_sq = std.math.mul(u32, gqa_factor, dims.SQ) catch return Error.InvalidShape;
+    if (gqa_sq > std.math.maxInt(i32) - (bq - 1)) return Error.InvalidShape;
     const row_groups: u32 = ceilDiv(gqa_sq, bq);
     const nk: u32 = ceilDiv(dims.SK, bk);
     const nk_aligned: u32 = dims.SK / bk;

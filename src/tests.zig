@@ -664,10 +664,10 @@ test "pool: parseWarmPoolEnv handles null, zero, valid MB, whitespace, invalid, 
     try std.testing.expectEqual(std.math.maxInt(usize), qs.pool.parseWarmPoolEnv("999999999999999999999999999999"));
 }
 
-test "pool: half-step sizeClassFor (4 KiB..1 GiB) & unpooled >1 GiB exactness" {
+test "pool: half-step sizeClassFor (4 KiB..2 GiB) & unpooled >2 GiB exactness" {
     const MiB: usize = 1024 * 1024;
-    // Strictly ascending & exact self-mapping across all 37 classes.
-    try std.testing.expectEqual(@as(usize, 37), qs.pool.NUM_CLASSES);
+    // Strictly ascending & exact self-mapping across all 39 classes.
+    try std.testing.expectEqual(@as(usize, 39), qs.pool.NUM_CLASSES);
     for (qs.pool.CLASS_SIZES, 0..) |sz, i| {
         if (i > 0) try std.testing.expect(sz > qs.pool.CLASS_SIZES[i - 1]);
         try std.testing.expectEqual(@as(?u8, @intCast(i)), qs.pool.sizeClassFor(sz));
@@ -676,9 +676,10 @@ test "pool: half-step sizeClassFor (4 KiB..1 GiB) & unpooled >1 GiB exactness" {
         }
     }
     try std.testing.expectEqual(@as(?usize, 768 * MiB), qs.pool.classSize(qs.pool.sizeClassFor(576 * MiB).?));
-    try std.testing.expectEqual(@as(?usize, 1024 * MiB), qs.pool.classSize(qs.pool.sizeClassFor(1024 * MiB).?));
-    // >1 GiB bypasses pooling with exact allocation.
-    try std.testing.expectEqual(@as(?u8, null), qs.pool.sizeClassFor(1024 * MiB + 1));
+    try std.testing.expectEqual(@as(?usize, 1536 * MiB), qs.pool.classSize(qs.pool.sizeClassFor(1100 * MiB).?));
+    try std.testing.expectEqual(@as(?usize, 2048 * MiB), qs.pool.classSize(qs.pool.sizeClassFor(2048 * MiB).?));
+    // >2 GiB bypasses pooling with exact allocation.
+    try std.testing.expectEqual(@as(?u8, null), qs.pool.sizeClassFor(2048 * MiB + 1));
 }
 
 test "custom_kernel: computeShapeInfosWithHeader ignores inactive #if branches & comments (31-buffer QSA)" {

@@ -365,7 +365,8 @@ pub fn selectKind(M: u32, N: u32, K: u32, transpose_b: bool) DispatchKind {
     // Case 3: split-K NAX (`matmul.cpp:1050-1052`)
     const max_mn: u64 = @max(M, N);
     const k64: u64 = K;
-    if (k64 >= 3 * max_mn or (max_mn <= 1024 and k64 > 2 * max_mn)) {
+    const mn_fits_i32 = (@as(u64, M) * @as(u64, N)) <= std.math.maxInt(i32);
+    if (mn_fits_i32 and (k64 >= 3 * max_mn or (max_mn <= 1024 and k64 > 2 * max_mn))) {
         return .splitk;
     }
 
@@ -415,7 +416,7 @@ fn getPsoFrom(dev: Device, cache: *PipelineCache, src: []const u8, fn_name_z: [:
         .msl_source = src,
         .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileStaticBundle(dev, bundle);
 }
 
 /// Port of MLX `get_block_dims_common(dim0, dim1, 1, 10)` clamped to `max_threads`.
@@ -521,6 +522,27 @@ pub fn bf16GemmMlxNax(
         },
 
         .splitk => {
+            if (expected_y > std.math.maxInt(i32)) {
+                return dispatchFusedCore(
+                    dev,
+                    cache,
+                    enc,
+                    x,
+                    w,
+                    y,
+                    1,
+                    M,
+                    N,
+                    K,
+                    @intCast(K),
+                    @intCast(ldb),
+                    @intCast(N),
+                    0,
+                    0,
+                    0,
+                    transpose_b,
+                );
+            }
             const scratch = scratch_opt orelse return Error.InvalidShape;
             if (scratch.dtype != .float32) return Error.InvalidDType;
             if (!scratch.isRowContiguous()) return Error.InvalidShape;
@@ -529,7 +551,6 @@ pub fn bf16GemmMlxNax(
             const part_size = splitKPartitionSize(dev_class, M, N, K);
             const partitions = ceilDiv(K, part_size);
 
-            if (expected_y > std.math.maxInt(i32)) return Error.InvalidShape;
             const needed = std.math.mul(usize, @as(usize, partitions), expected_y) catch return Error.InvalidShape;
             if (scratch.elemCount() < needed) return Error.InvalidShape;
 

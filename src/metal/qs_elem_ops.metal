@@ -31,6 +31,14 @@ inline float qs_safe_sigmoid(float x) {
     return ex / (1.0f + ex);
 }
 
+inline float qs_nan_max(float a, float b) {
+    return (metal::isnan(a) || metal::isnan(b)) ? NAN : metal::fmax(a, b);
+}
+
+inline float qs_nan_min(float a, float b) {
+    return (metal::isnan(a) || metal::isnan(b)) ? NAN : metal::fmin(a, b);
+}
+
 // Matches Stock MLX `utils.h:55-70, 315-325` (`Limits<T>::max == infinity()`) + `binary_ops.h:129-141` (`LogAddExp<float>`) bit-for-bit.
 inline float qs_log1p(float x) {
     const float xp1 = 1.0f + x;
@@ -617,9 +625,10 @@ kernel void qs_bin_i64(
         case 0u: r = x + y; break;
         case 1u: r = x - y; break;
         case 2u: r = x * y; break;
-        case 3u: r = (y != 0) ? (x / y) : 0; break;
+        case 3u: r = (y == 0) ? 0 : ((x == (-9223372036854775807L - 1L) && y == -1) ? (-9223372036854775807L - 1L) : (x / y)); break;
         case 4u: {
             if (y == 0) { r = 0; break; }
+            if (x == (-9223372036854775807L - 1L) && y == -1) { r = (-9223372036854775807L - 1L); break; }
             int64_t q = x / y;
             int64_t rem = x % y;
             if (rem != 0 && ((rem < 0) != (y < 0))) q -= 1;
@@ -628,6 +637,13 @@ kernel void qs_bin_i64(
         }
         case 5u: r = (x > y) ? x : y; break;
         case 6u: r = (x < y) ? x : y; break;
+        case 9u: {
+            if (y == 0 || (x == (-9223372036854775807L - 1L) && y == -1)) { r = 0; break; }
+            int64_t rem = x % y;
+            if (rem != 0 && ((rem < 0) != (y < 0))) rem += y;
+            r = rem;
+            break;
+        }
         case 10u: r = x & y; break;
         case 11u: r = x ^ y; break;
         case 12u: r = x << (uint(y) & 63u); break;
@@ -655,9 +671,10 @@ kernel void qs_bin_u64(
         case 1u: r = x - y; break;
         case 2u: r = x * y; break;
         case 3u:
-        case 4u: r = (y != 0) ? (x / y) : 0; break;
+        case 4u: r = (y != 0ul) ? (x / y) : 0ul; break;
         case 5u: r = (x > y) ? x : y; break;
         case 6u: r = (x < y) ? x : y; break;
+        case 9u: r = (y != 0ul) ? (x % y) : 0ul; break;
         case 10u: r = x & y; break;
         case 11u: r = x ^ y; break;
         case 12u: r = x << (uint(y) & 63u); break;
@@ -1106,8 +1123,10 @@ inline bool qs_pad_coord(uint tid, constant QsPadParams& p, thread int64_t& in_o
     in_off = 0;
     for (int d = int(p.ndim) - 1; d >= 0; --d) {
         const uint dim = uint(p.out_shape[d]);
+        if (dim == 0u) return false;
         const int idx = int(rem % dim);
         rem /= dim;
+        if (p.in_shape[d] <= 0) return false;
         int src_i = idx - p.low_pad[d];
         if (src_i < 0 || src_i >= p.in_shape[d]) {
             if (p.mode == 1u) {
@@ -1288,6 +1307,41 @@ kernel void qs_copy_into_slice_u16(const device ushort* src [[buffer(0)]], devic
     qs_copy_slice_coords(tid, p, io, oo);
     dst[oo] = src[io];
 }
+// Vectorized 128-bit (8 x ushort) strided slice copy when inner dim is contiguous and 8-aligned:
+// `p.in_strides[ndim-1] == 1`, `p.out_strides[ndim-1] == 1`, `(p.in_shape[ndim-1] & 7) == 0`,
+// `(p.axis != ndim-1 || (p.axis_offset & 7) == 0)`, and `p.total == total_elems >> 3`.
+kernel void qs_copy_into_slice_u16x8(const device ushort* src [[buffer(0)]], device ushort* dst [[buffer(1)]], constant QsCopySliceParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    if (tid >= p.total) return;
+    const uint last = p.ndim - 1u;
+    const uint inner_v8 = uint(p.in_shape[last]) >> 3;
+    const uint c8 = tid % inner_v8;
+    uint rem = tid / inner_v8;
+    const uint c_elem = c8 << 3;
+    int64_t io = int64_t(c_elem);
+    int64_t oo = int64_t((p.axis == last) ? (c_elem + p.axis_offset) : c_elem);
+    for (int d = int(last) - 1; d >= 0; --d) {
+        const uint dim = uint(p.in_shape[d]);
+        const uint idx = rem % dim;
+        rem /= dim;
+        io += int64_t(idx) * p.in_strides[d];
+        const uint o_idx = (uint(d) == p.axis) ? (idx + p.axis_offset) : idx;
+        oo += int64_t(o_idx) * p.out_strides[d];
+    }
+    const device ushort* sp = src + io;
+    device ushort* dp = dst + oo;
+    if (((reinterpret_cast<ulong>(sp) & 15ul) == 0ul) &&
+        ((reinterpret_cast<ulong>(dp) & 15ul) == 0ul)) {
+        *(device uint4*)dp = *(const device uint4*)sp;
+    } else if (((reinterpret_cast<ulong>(sp) & 7ul) == 0ul) &&
+               ((reinterpret_cast<ulong>(dp) & 7ul) == 0ul)) {
+        const device uint2* sp2 = (const device uint2*)sp;
+        device uint2* dp2 = (device uint2*)dp;
+        dp2[0] = sp2[0];
+        dp2[1] = sp2[1];
+    } else {
+        for (uint i = 0; i < 8; ++i) dp[i] = sp[i];
+    }
+}
 // Vectorized 64-bit (4 x ushort) strided slice copy when inner dim is contiguous and 4-aligned:
 // `p.in_strides[ndim-1] == 1`, `p.out_strides[ndim-1] == 1`, `(p.in_shape[ndim-1] & 3) == 0`,
 // `(p.axis != ndim-1 || (p.axis_offset & 3) == 0)`, and `p.total == total_elems >> 2`.
@@ -1446,13 +1500,18 @@ kernel void qs_elem_reduce_axis_f32(
         }
     } else if (p.op == 2u || p.op == 4u) {
         float m = -INFINITY;
-        for (uint k = tid; k < p.axis_len; k += 256u) m = metal::fmax(m, x[base + size_t(k) * stride]);
-        const float sm = simd_max(m);
+        bool has_nan = false;
+        for (uint k = tid; k < p.axis_len; k += 256u) {
+            const float v = x[base + size_t(k) * stride];
+            if (metal::isnan(v)) has_nan = true;
+            m = metal::fmax(m, v);
+        }
+        const float sm = simd_any(has_nan) ? NAN : simd_max(m);
         if (lane == 0u) sg_buf[sgi] = sm;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
             float gm = sg_buf[0];
-            for (uint i = 1u; i < 8u; ++i) gm = metal::fmax(gm, sg_buf[i]);
+            for (uint i = 1u; i < 8u; ++i) gm = qs_nan_max(gm, sg_buf[i]);
             sg_buf[0] = gm;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1460,9 +1519,13 @@ kernel void qs_elem_reduce_axis_f32(
         if (p.op == 2u) {
             if (tid == 0u) out[tgid] = max_v;
         } else {
+            if (metal::isnan(max_v) || metal::isinf(max_v)) {
+                if (tid == 0u) out[tgid] = max_v;
+                return;
+            }
             float acc = 0.0f;
             for (uint k = tid; k < p.axis_len; k += 256u) {
-                acc += metal::isinf(max_v) ? 0.0f : metal::exp(x[base + size_t(k) * stride] - max_v);
+                acc += metal::exp(x[base + size_t(k) * stride] - max_v);
             }
             const float s = simd_sum(acc);
             if (lane == 0u) sg_buf[sgi] = s;
@@ -1470,18 +1533,23 @@ kernel void qs_elem_reduce_axis_f32(
             if (tid == 0u) {
                 float tot = 0.0f;
                 for (uint i = 0u; i < 8u; ++i) tot += sg_buf[i];
-                out[tgid] = metal::isinf(max_v) ? max_v : (max_v + metal::log(tot));
+                out[tgid] = max_v + metal::log(tot);
             }
         }
     } else if (p.op == 3u) {
         float m = INFINITY;
-        for (uint k = tid; k < p.axis_len; k += 256u) m = metal::fmin(m, x[base + size_t(k) * stride]);
-        const float sm = simd_min(m);
+        bool has_nan = false;
+        for (uint k = tid; k < p.axis_len; k += 256u) {
+            const float v = x[base + size_t(k) * stride];
+            if (metal::isnan(v)) has_nan = true;
+            m = metal::fmin(m, v);
+        }
+        const float sm = simd_any(has_nan) ? NAN : simd_min(m);
         if (lane == 0u) sg_buf[sgi] = sm;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
             float gm = sg_buf[0];
-            for (uint i = 1u; i < 8u; ++i) gm = metal::fmin(gm, sg_buf[i]);
+            for (uint i = 1u; i < 8u; ++i) gm = qs_nan_min(gm, sg_buf[i]);
             out[tgid] = gm;
         }
     }
@@ -1516,13 +1584,18 @@ kernel void qs_elem_reduce_axis_bf16(
         }
     } else if (p.op == 2u || p.op == 4u) {
         float m = -INFINITY;
-        for (uint k = tid; k < p.axis_len; k += 256u) m = metal::fmax(m, float(x[base + size_t(k) * stride]));
-        const float sm = simd_max(m);
+        bool has_nan = false;
+        for (uint k = tid; k < p.axis_len; k += 256u) {
+            const float v = float(x[base + size_t(k) * stride]);
+            if (metal::isnan(v)) has_nan = true;
+            m = metal::fmax(m, v);
+        }
+        const float sm = simd_any(has_nan) ? NAN : simd_max(m);
         if (lane == 0u) sg_buf[sgi] = sm;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
             float gm = sg_buf[0];
-            for (uint i = 1u; i < 8u; ++i) gm = metal::fmax(gm, sg_buf[i]);
+            for (uint i = 1u; i < 8u; ++i) gm = qs_nan_max(gm, sg_buf[i]);
             sg_buf[0] = gm;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1530,9 +1603,13 @@ kernel void qs_elem_reduce_axis_bf16(
         if (p.op == 2u) {
             if (tid == 0u) out[tgid] = bfloat16_t(max_v);
         } else {
+            if (metal::isnan(max_v) || metal::isinf(max_v)) {
+                if (tid == 0u) out[tgid] = bfloat16_t(max_v);
+                return;
+            }
             float acc = 0.0f;
             for (uint k = tid; k < p.axis_len; k += 256u) {
-                acc += metal::isinf(max_v) ? 0.0f : metal::exp(float(x[base + size_t(k) * stride]) - max_v);
+                acc += metal::exp(float(x[base + size_t(k) * stride]) - max_v);
             }
             const float s = simd_sum(acc);
             if (lane == 0u) sg_buf[sgi] = s;
@@ -1540,18 +1617,23 @@ kernel void qs_elem_reduce_axis_bf16(
             if (tid == 0u) {
                 float tot = 0.0f;
                 for (uint i = 0u; i < 8u; ++i) tot += sg_buf[i];
-                out[tgid] = bfloat16_t(metal::isinf(max_v) ? max_v : (max_v + metal::log(tot)));
+                out[tgid] = bfloat16_t(max_v + metal::log(tot));
             }
         }
     } else if (p.op == 3u) {
         float m = INFINITY;
-        for (uint k = tid; k < p.axis_len; k += 256u) m = metal::fmin(m, float(x[base + size_t(k) * stride]));
-        const float sm = simd_min(m);
+        bool has_nan = false;
+        for (uint k = tid; k < p.axis_len; k += 256u) {
+            const float v = float(x[base + size_t(k) * stride]);
+            if (metal::isnan(v)) has_nan = true;
+            m = metal::fmin(m, v);
+        }
+        const float sm = simd_any(has_nan) ? NAN : simd_min(m);
         if (lane == 0u) sg_buf[sgi] = sm;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
             float gm = sg_buf[0];
-            for (uint i = 1u; i < 8u; ++i) gm = metal::fmin(gm, sg_buf[i]);
+            for (uint i = 1u; i < 8u; ++i) gm = qs_nan_min(gm, sg_buf[i]);
             out[tgid] = bfloat16_t(gm);
         }
     }
@@ -1652,6 +1734,17 @@ kernel void qs_reduce_axis_bool(
     }
 }
 
+// Strict total order for deterministic ArgMax across 1-stage and 2-stage chunked reductions:
+// NaN > any finite/Inf value (matching NumPy/PyTorch/MLX), with ties broken by lowest index.
+inline bool qs_argmax_better(float cand_v, uint cand_i, float cur_v, uint cur_i) {
+    if (cur_i == 0xFFFFFFFFu) return true;
+    const bool cand_nan = metal::isnan(cand_v);
+    const bool cur_nan = metal::isnan(cur_v);
+    if (cand_nan != cur_nan) return cand_nan;
+    if (cand_nan) return cand_i < cur_i;
+    return (cand_v > cur_v) || (cand_v == cur_v && cand_i < cur_i);
+}
+
 // Deterministic ArgMax returning uint32 (tie-break: lowest index wins!)
 kernel void qs_argmax_axis_f32(
     const device float* x      [[buffer(0)]],
@@ -1672,7 +1765,7 @@ kernel void qs_argmax_axis_f32(
     uint best_i = 0xFFFFFFFFu;
     for (uint k = tid; k < p.axis_len; k += 256u) {
         const float v = x[base + size_t(k) * stride];
-        if (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && k < best_i)) {
+        if (qs_argmax_better(v, k, best_v, best_i)) {
             best_v = v;
             best_i = k;
         }
@@ -1685,7 +1778,7 @@ kernel void qs_argmax_axis_f32(
             const float ov = tg_val[tid + step];
             const uint oi = tg_idx[tid + step];
             if (oi != 0xFFFFFFFFu) {
-                if (tg_idx[tid] == 0xFFFFFFFFu || ov > tg_val[tid] || (ov == tg_val[tid] && oi < tg_idx[tid])) {
+                if (qs_argmax_better(ov, oi, tg_val[tid], tg_idx[tid])) {
                     tg_val[tid] = ov;
                     tg_idx[tid] = oi;
                 }
@@ -1694,6 +1787,153 @@ kernel void qs_argmax_axis_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) out[tgid] = (tg_idx[0] == 0xFFFFFFFFu) ? 0u : tg_idx[0];
+}
+
+// 2-stage parallel ArgMax for large inner==1 rows (e.g. [6, 129280] logits during decode accept).
+// Stage 1: Grid = (chunks, outer, 1), TG = (256, 1, 1); writes partial (val, idx) per chunk.
+// Stage 2: Grid = (outer, 1, 1), TG = (32, 1, 1); deterministic lowest-index tie-break across chunks.
+kernel void qs_argmax_axis_f32_s1(
+    const device float* x      [[buffer(0)]],
+    device float* part_val     [[buffer(1)]],
+    device uint* part_idx      [[buffer(2)]],
+    constant QsReduceParams& p [[buffer(3)]], // p.inner = chunks
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]]) {
+    const uint c = tgid.x;
+    const uint o = tgid.y;
+    const uint chunks = p.inner;
+    if (o >= p.outer || c >= chunks) return;
+    const uint chunk_len = (p.axis_len + chunks - 1u) / chunks;
+    const uint k0 = c * chunk_len;
+    const uint k1 = min(p.axis_len, k0 + chunk_len);
+    const device float* row = x + size_t(o) * size_t(p.axis_len);
+
+    threadgroup float tg_val[256];
+    threadgroup uint tg_idx[256];
+    float best_v = -INFINITY;
+    uint best_i = 0xFFFFFFFFu;
+    for (uint k = k0 + tid; k < k1; k += 256u) {
+        const float v = row[k];
+        if (qs_argmax_better(v, k, best_v, best_i)) {
+            best_v = v;
+            best_i = k;
+        }
+    }
+    tg_val[tid] = best_v;
+    tg_idx[tid] = best_i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint step = 128u; step > 0u; step >>= 1) {
+        if (tid < step) {
+            const float ov = tg_val[tid + step];
+            const uint oi = tg_idx[tid + step];
+            if (oi != 0xFFFFFFFFu) {
+                if (qs_argmax_better(ov, oi, tg_val[tid], tg_idx[tid])) {
+                    tg_val[tid] = ov;
+                    tg_idx[tid] = oi;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        const size_t slot = size_t(o) * size_t(chunks) + size_t(c);
+        part_val[slot] = tg_val[0];
+        part_idx[slot] = tg_idx[0];
+    }
+}
+
+kernel void qs_argmax_axis_bf16_s1(
+    const device bfloat16_t* x [[buffer(0)]],
+    device float* part_val     [[buffer(1)]],
+    device uint* part_idx      [[buffer(2)]],
+    constant QsReduceParams& p [[buffer(3)]], // p.inner = chunks
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]]) {
+    const uint c = tgid.x;
+    const uint o = tgid.y;
+    const uint chunks = p.inner;
+    if (o >= p.outer || c >= chunks) return;
+    const uint chunk_len = (p.axis_len + chunks - 1u) / chunks;
+    const uint k0 = c * chunk_len;
+    const uint k1 = min(p.axis_len, k0 + chunk_len);
+    const device bfloat16_t* row = x + size_t(o) * size_t(p.axis_len);
+
+    threadgroup float tg_val[256];
+    threadgroup uint tg_idx[256];
+    float best_v = -INFINITY;
+    uint best_i = 0xFFFFFFFFu;
+    for (uint k = k0 + tid; k < k1; k += 256u) {
+        const float v = float(row[k]);
+        if (qs_argmax_better(v, k, best_v, best_i)) {
+            best_v = v;
+            best_i = k;
+        }
+    }
+    tg_val[tid] = best_v;
+    tg_idx[tid] = best_i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint step = 128u; step > 0u; step >>= 1) {
+        if (tid < step) {
+            const float ov = tg_val[tid + step];
+            const uint oi = tg_idx[tid + step];
+            if (oi != 0xFFFFFFFFu) {
+                if (qs_argmax_better(ov, oi, tg_val[tid], tg_idx[tid])) {
+                    tg_val[tid] = ov;
+                    tg_idx[tid] = oi;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        const size_t slot = size_t(o) * size_t(chunks) + size_t(c);
+        part_val[slot] = tg_val[0];
+        part_idx[slot] = tg_idx[0];
+    }
+}
+
+kernel void qs_argmax_axis_s2(
+    const device float* part_val [[buffer(0)]],
+    const device uint* part_idx  [[buffer(1)]],
+    device uint* out             [[buffer(2)]],
+    constant QsReduceParams& p   [[buffer(3)]], // p.inner = chunks
+    uint tgid                    [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]]) {
+    const uint o = tgid;
+    const uint chunks = p.inner;
+    if (o >= p.outer) return;
+    threadgroup float tg_val[32];
+    threadgroup uint tg_idx[32];
+    float best_v = -INFINITY;
+    uint best_i = 0xFFFFFFFFu;
+    const size_t base = size_t(o) * size_t(chunks);
+    for (uint c = tid; c < chunks; c += 32u) {
+        const uint idx = part_idx[base + c];
+        if (idx != 0xFFFFFFFFu) {
+            const float v = part_val[base + c];
+            if (qs_argmax_better(v, idx, best_v, best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+    }
+    tg_val[tid] = best_v;
+    tg_idx[tid] = best_i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint step = 16u; step > 0u; step >>= 1) {
+        if (tid < step) {
+            const float ov = tg_val[tid + step];
+            const uint oi = tg_idx[tid + step];
+            if (oi != 0xFFFFFFFFu) {
+                if (qs_argmax_better(ov, oi, tg_val[tid], tg_idx[tid])) {
+                    tg_val[tid] = ov;
+                    tg_idx[tid] = oi;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) out[o] = (tg_idx[0] == 0xFFFFFFFFu) ? 0u : tg_idx[0];
 }
 
 kernel void qs_argmax_axis_bf16(
@@ -1715,7 +1955,7 @@ kernel void qs_argmax_axis_bf16(
     uint best_i = 0xFFFFFFFFu;
     for (uint k = tid; k < p.axis_len; k += 256u) {
         const float v = float(x[base + size_t(k) * stride]);
-        if (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && k < best_i)) {
+        if (qs_argmax_better(v, k, best_v, best_i)) {
             best_v = v;
             best_i = k;
         }
@@ -1728,7 +1968,7 @@ kernel void qs_argmax_axis_bf16(
             const float ov = tg_val[tid + step];
             const uint oi = tg_idx[tid + step];
             if (oi != 0xFFFFFFFFu) {
-                if (tg_idx[tid] == 0xFFFFFFFFu || ov > tg_val[tid] || (ov == tg_val[tid] && oi < tg_idx[tid])) {
+                if (qs_argmax_better(ov, oi, tg_val[tid], tg_idx[tid])) {
                     tg_val[tid] = ov;
                     tg_idx[tid] = oi;
                 }
@@ -1807,13 +2047,18 @@ kernel void qs_elem_softmax_axis_f32(
     threadgroup float sg_buf[8];
 
     float m = -INFINITY;
-    for (uint k = tid; k < p.axis_len; k += 256u) m = metal::fmax(m, x[base + size_t(k) * stride]);
-    const float sm = simd_max(m);
+    bool has_nan = false;
+    for (uint k = tid; k < p.axis_len; k += 256u) {
+        const float v = x[base + size_t(k) * stride];
+        if (metal::isnan(v)) has_nan = true;
+        m = metal::fmax(m, v);
+    }
+    const float sm = simd_any(has_nan) ? NAN : simd_max(m);
     if (lane == 0u) sg_buf[sgi] = sm;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         float gm = sg_buf[0];
-        for (uint i = 1u; i < 8u; ++i) gm = metal::fmax(gm, sg_buf[i]);
+        for (uint i = 1u; i < 8u; ++i) gm = qs_nan_max(gm, sg_buf[i]);
         sg_buf[0] = gm;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1857,13 +2102,18 @@ kernel void qs_elem_softmax_axis_bf16(
     threadgroup float sg_buf[8];
 
     float m = -INFINITY;
-    for (uint k = tid; k < p.axis_len; k += 256u) m = metal::fmax(m, float(x[base + size_t(k) * stride]));
-    const float sm = simd_max(m);
+    bool has_nan = false;
+    for (uint k = tid; k < p.axis_len; k += 256u) {
+        const float v = float(x[base + size_t(k) * stride]);
+        if (metal::isnan(v)) has_nan = true;
+        m = metal::fmax(m, v);
+    }
+    const float sm = simd_any(has_nan) ? NAN : simd_max(m);
     if (lane == 0u) sg_buf[sgi] = sm;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         float gm = sg_buf[0];
-        for (uint i = 1u; i < 8u; ++i) gm = metal::fmax(gm, sg_buf[i]);
+        for (uint i = 1u; i < 8u; ++i) gm = qs_nan_max(gm, sg_buf[i]);
         sg_buf[0] = gm;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1931,7 +2181,7 @@ kernel void qs_cum_axis_f32(
             const float prev = (tid >= off) ? scratch[tid - off] : ident;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid >= off) {
-                scratch[tid] = is_max ? metal::fmax(scratch[tid], prev) : (scratch[tid] + prev);
+                scratch[tid] = is_max ? qs_nan_max(scratch[tid], prev) : (scratch[tid] + prev);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -1939,15 +2189,15 @@ kernel void qs_cum_axis_f32(
         if (active) {
             float val;
             if (incl) {
-                val = is_max ? metal::fmax(carry, scratch[tid]) : (carry + scratch[tid]);
+                val = is_max ? qs_nan_max(carry, scratch[tid]) : (carry + scratch[tid]);
             } else {
                 const float excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
-                val = is_max ? metal::fmax(carry, excl_local) : (carry + excl_local);
+                val = is_max ? qs_nan_max(carry, excl_local) : (carry + excl_local);
             }
             out[base + size_t(k) * stride] = val;
         }
         const float blk_tot = scratch[255];
-        carry = is_max ? metal::fmax(carry, blk_tot) : (carry + blk_tot);
+        carry = is_max ? qs_nan_max(carry, blk_tot) : (carry + blk_tot);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
@@ -1983,7 +2233,7 @@ kernel void qs_cum_axis_bf16(
             const float prev = (tid >= off) ? scratch[tid - off] : ident;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid >= off) {
-                scratch[tid] = is_max ? metal::fmax(scratch[tid], prev) : (scratch[tid] + prev);
+                scratch[tid] = is_max ? qs_nan_max(scratch[tid], prev) : (scratch[tid] + prev);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -1991,14 +2241,14 @@ kernel void qs_cum_axis_bf16(
         if (active) {
             float val;
             if (incl) {
-                val = is_max ? metal::fmax(carry, scratch[tid]) : (carry + scratch[tid]);
+                val = is_max ? qs_nan_max(carry, scratch[tid]) : (carry + scratch[tid]);
             } else {
                 const float excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
-                val = is_max ? metal::fmax(carry, excl_local) : (carry + excl_local);
+                val = is_max ? qs_nan_max(carry, excl_local) : (carry + excl_local);
             }
             out[base + size_t(k) * stride] = bfloat16_t(val);
         }
-        carry = is_max ? metal::fmax(carry, scratch[255]) : (carry + scratch[255]);
+        carry = is_max ? qs_nan_max(carry, scratch[255]) : (carry + scratch[255]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
@@ -2067,7 +2317,8 @@ struct QsTakeAxisParams {
     uint idx_is_u32;
 };
 
-inline uint qs_read_idx(const device uint* idx_buf, uint pos, uint axis_len, uint is_u32) {
+inline uint qs_read_idx(const device uint* idx_buf, size_t pos, uint axis_len, uint is_u32) {
+    if (axis_len == 0u) return 0u;
     if (is_u32 != 0u) {
         const uint v = idx_buf[pos];
         return (v < axis_len) ? v : 0u;
@@ -2079,39 +2330,39 @@ inline uint qs_read_idx(const device uint* idx_buf, uint pos, uint axis_len, uin
 }
 
 kernel void qs_take_axis_u8(const device uchar* src [[buffer(0)]], const device uint* idx [[buffer(1)]], device uchar* out [[buffer(2)]], constant QsTakeAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
+    if (tid >= p.total || p.axis_len == 0u || p.inner == 0u || p.idx_len == 0u) return;
     const uint inn = tid % p.inner;
     const uint rem = tid / p.inner;
     const uint i_pos = rem % p.idx_len;
     const uint o = rem / p.idx_len;
-    const uint ax = qs_read_idx(idx, i_pos, p.axis_len, p.idx_is_u32);
+    const uint ax = qs_read_idx(idx, size_t(i_pos), p.axis_len, p.idx_is_u32);
     out[tid] = src[(size_t(o) * size_t(p.axis_len) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
 }
 kernel void qs_take_axis_u16(const device ushort* src [[buffer(0)]], const device uint* idx [[buffer(1)]], device ushort* out [[buffer(2)]], constant QsTakeAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
+    if (tid >= p.total || p.axis_len == 0u || p.inner == 0u || p.idx_len == 0u) return;
     const uint inn = tid % p.inner;
     const uint rem = tid / p.inner;
     const uint i_pos = rem % p.idx_len;
     const uint o = rem / p.idx_len;
-    const uint ax = qs_read_idx(idx, i_pos, p.axis_len, p.idx_is_u32);
+    const uint ax = qs_read_idx(idx, size_t(i_pos), p.axis_len, p.idx_is_u32);
     out[tid] = src[(size_t(o) * size_t(p.axis_len) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
 }
 kernel void qs_take_axis_u32(const device uint* src [[buffer(0)]], const device uint* idx [[buffer(1)]], device uint* out [[buffer(2)]], constant QsTakeAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
+    if (tid >= p.total || p.axis_len == 0u || p.inner == 0u || p.idx_len == 0u) return;
     const uint inn = tid % p.inner;
     const uint rem = tid / p.inner;
     const uint i_pos = rem % p.idx_len;
     const uint o = rem / p.idx_len;
-    const uint ax = qs_read_idx(idx, i_pos, p.axis_len, p.idx_is_u32);
+    const uint ax = qs_read_idx(idx, size_t(i_pos), p.axis_len, p.idx_is_u32);
     out[tid] = src[(size_t(o) * size_t(p.axis_len) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
 }
 kernel void qs_take_axis_u64(const device uint64_t* src [[buffer(0)]], const device uint* idx [[buffer(1)]], device uint64_t* out [[buffer(2)]], constant QsTakeAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
+    if (tid >= p.total || p.axis_len == 0u || p.inner == 0u || p.idx_len == 0u) return;
     const uint inn = tid % p.inner;
     const uint rem = tid / p.inner;
     const uint i_pos = rem % p.idx_len;
     const uint o = rem / p.idx_len;
-    const uint ax = qs_read_idx(idx, i_pos, p.axis_len, p.idx_is_u32);
+    const uint ax = qs_read_idx(idx, size_t(i_pos), p.axis_len, p.idx_is_u32);
     out[tid] = src[(size_t(o) * size_t(p.axis_len) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
 }
 
@@ -2125,75 +2376,82 @@ struct QsAlongAxisParams {
 };
 
 kernel void qs_take_along_u8(const device uchar* src [[buffer(0)]], const device uint* idx [[buffer(1)]], device uchar* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint total = p.outer * p.idx_axis * p.inner;
-    if (tid >= total) return;
+    if (p.src_axis == 0u || p.inner == 0u || p.idx_axis == 0u) return;
+    const size_t total = size_t(p.outer) * size_t(p.idx_axis) * size_t(p.inner);
+    if (size_t(tid) >= total) return;
     const uint inn = tid % p.inner;
     const uint rem = tid / p.inner;
     const uint o = rem / p.idx_axis;
-    const uint ax = qs_read_idx(idx, tid, p.src_axis, p.idx_is_u32);
+    const uint ax = qs_read_idx(idx, size_t(tid), p.src_axis, p.idx_is_u32);
     out[tid] = src[(size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
 }
 kernel void qs_take_along_u16(const device ushort* src [[buffer(0)]], const device uint* idx [[buffer(1)]], device ushort* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint total = p.outer * p.idx_axis * p.inner;
-    if (tid >= total) return;
+    if (p.src_axis == 0u || p.inner == 0u || p.idx_axis == 0u) return;
+    const size_t total = size_t(p.outer) * size_t(p.idx_axis) * size_t(p.inner);
+    if (size_t(tid) >= total) return;
     const uint inn = tid % p.inner;
     const uint rem = tid / p.inner;
     const uint o = rem / p.idx_axis;
-    const uint ax = qs_read_idx(idx, tid, p.src_axis, p.idx_is_u32);
+    const uint ax = qs_read_idx(idx, size_t(tid), p.src_axis, p.idx_is_u32);
     out[tid] = src[(size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
 }
 kernel void qs_take_along_u32(const device uint* src [[buffer(0)]], const device uint* idx [[buffer(1)]], device uint* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint total = p.outer * p.idx_axis * p.inner;
-    if (tid >= total) return;
+    if (p.src_axis == 0u || p.inner == 0u || p.idx_axis == 0u) return;
+    const size_t total = size_t(p.outer) * size_t(p.idx_axis) * size_t(p.inner);
+    if (size_t(tid) >= total) return;
     const uint inn = tid % p.inner;
     const uint rem = tid / p.inner;
     const uint o = rem / p.idx_axis;
-    const uint ax = qs_read_idx(idx, tid, p.src_axis, p.idx_is_u32);
+    const uint ax = qs_read_idx(idx, size_t(tid), p.src_axis, p.idx_is_u32);
     out[tid] = src[(size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
 }
 kernel void qs_take_along_u64(const device uint64_t* src [[buffer(0)]], const device uint* idx [[buffer(1)]], device uint64_t* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint total = p.outer * p.idx_axis * p.inner;
-    if (tid >= total) return;
+    if (p.src_axis == 0u || p.inner == 0u || p.idx_axis == 0u) return;
+    const size_t total = size_t(p.outer) * size_t(p.idx_axis) * size_t(p.inner);
+    if (size_t(tid) >= total) return;
     const uint inn = tid % p.inner;
     const uint rem = tid / p.inner;
     const uint o = rem / p.idx_axis;
-    const uint ax = qs_read_idx(idx, tid, p.src_axis, p.idx_is_u32);
+    const uint ax = qs_read_idx(idx, size_t(tid), p.src_axis, p.idx_is_u32);
     out[tid] = src[(size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
 }
 
 // Deterministic Put Along Axis: 1 thread per (outer, inner) lane processes k = 0..idx_axis-1 in order.
 kernel void qs_put_along_u8(const device uint* idx [[buffer(0)]], const device uchar* vals [[buffer(1)]], device uchar* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint lanes = p.outer * p.inner;
-    if (tid >= lanes) return;
+    if (p.src_axis == 0u || p.inner == 0u) return;
+    const size_t lanes = size_t(p.outer) * size_t(p.inner);
+    if (size_t(tid) >= lanes) return;
     const uint o = tid / p.inner;
     const uint inn = tid - o * p.inner;
     for (uint k = 0u; k < p.idx_axis; ++k) {
         const size_t i_off = (size_t(o) * size_t(p.idx_axis) + size_t(k)) * size_t(p.inner) + size_t(inn);
-        const uint ax = qs_read_idx(idx, uint(i_off), p.src_axis, p.idx_is_u32);
+        const uint ax = qs_read_idx(idx, i_off, p.src_axis, p.idx_is_u32);
         const size_t o_off = (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn);
         out[o_off] = (p.val_is_scalar != 0u) ? vals[0] : vals[i_off];
     }
 }
 kernel void qs_put_along_u16(const device uint* idx [[buffer(0)]], const device ushort* vals [[buffer(1)]], device ushort* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint lanes = p.outer * p.inner;
-    if (tid >= lanes) return;
+    if (p.src_axis == 0u || p.inner == 0u) return;
+    const size_t lanes = size_t(p.outer) * size_t(p.inner);
+    if (size_t(tid) >= lanes) return;
     const uint o = tid / p.inner;
     const uint inn = tid - o * p.inner;
     for (uint k = 0u; k < p.idx_axis; ++k) {
         const size_t i_off = (size_t(o) * size_t(p.idx_axis) + size_t(k)) * size_t(p.inner) + size_t(inn);
-        const uint ax = qs_read_idx(idx, uint(i_off), p.src_axis, p.idx_is_u32);
+        const uint ax = qs_read_idx(idx, i_off, p.src_axis, p.idx_is_u32);
         const size_t o_off = (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn);
         out[o_off] = (p.val_is_scalar != 0u) ? vals[0] : vals[i_off];
     }
 }
 kernel void qs_put_along_u32(const device uint* idx [[buffer(0)]], const device uint* vals [[buffer(1)]], device uint* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint lanes = p.outer * p.inner;
-    if (tid >= lanes) return;
+    if (p.src_axis == 0u || p.inner == 0u) return;
+    const size_t lanes = size_t(p.outer) * size_t(p.inner);
+    if (size_t(tid) >= lanes) return;
     const uint o = tid / p.inner;
     const uint inn = tid - o * p.inner;
     for (uint k = 0u; k < p.idx_axis; ++k) {
         const size_t i_off = (size_t(o) * size_t(p.idx_axis) + size_t(k)) * size_t(p.inner) + size_t(inn);
-        const uint ax = qs_read_idx(idx, uint(i_off), p.src_axis, p.idx_is_u32);
+        const uint ax = qs_read_idx(idx, i_off, p.src_axis, p.idx_is_u32);
         const size_t o_off = (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn);
         out[o_off] = (p.val_is_scalar != 0u) ? vals[0] : vals[i_off];
     }
@@ -2201,37 +2459,40 @@ kernel void qs_put_along_u32(const device uint* idx [[buffer(0)]], const device 
 
 // Deterministic Scatter-Add Along Axis (ZERO float atomics!)
 kernel void qs_scatter_add_f32(const device uint* idx [[buffer(0)]], const device float* vals [[buffer(1)]], device float* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint lanes = p.outer * p.inner;
-    if (tid >= lanes) return;
+    if (p.src_axis == 0u || p.inner == 0u) return;
+    const size_t lanes = size_t(p.outer) * size_t(p.inner);
+    if (size_t(tid) >= lanes) return;
     const uint o = tid / p.inner;
     const uint inn = tid - o * p.inner;
     for (uint k = 0u; k < p.idx_axis; ++k) {
         const size_t i_off = (size_t(o) * size_t(p.idx_axis) + size_t(k)) * size_t(p.inner) + size_t(inn);
-        const uint ax = qs_read_idx(idx, uint(i_off), p.src_axis, p.idx_is_u32);
+        const uint ax = qs_read_idx(idx, i_off, p.src_axis, p.idx_is_u32);
         const size_t o_off = (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn);
         out[o_off] += (p.val_is_scalar != 0u) ? vals[0] : vals[i_off];
     }
 }
 kernel void qs_scatter_add_bf16(const device uint* idx [[buffer(0)]], const device bfloat16_t* vals [[buffer(1)]], device bfloat16_t* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint lanes = p.outer * p.inner;
-    if (tid >= lanes) return;
+    if (p.src_axis == 0u || p.inner == 0u) return;
+    const size_t lanes = size_t(p.outer) * size_t(p.inner);
+    if (size_t(tid) >= lanes) return;
     const uint o = tid / p.inner;
     const uint inn = tid - o * p.inner;
     for (uint k = 0u; k < p.idx_axis; ++k) {
         const size_t i_off = (size_t(o) * size_t(p.idx_axis) + size_t(k)) * size_t(p.inner) + size_t(inn);
-        const uint ax = qs_read_idx(idx, uint(i_off), p.src_axis, p.idx_is_u32);
+        const uint ax = qs_read_idx(idx, i_off, p.src_axis, p.idx_is_u32);
         const size_t o_off = (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn);
         out[o_off] = bfloat16_t(float(out[o_off]) + float((p.val_is_scalar != 0u) ? vals[0] : vals[i_off]));
     }
 }
 kernel void qs_scatter_add_i32(const device uint* idx [[buffer(0)]], const device int* vals [[buffer(1)]], device int* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint lanes = p.outer * p.inner;
-    if (tid >= lanes) return;
+    if (p.src_axis == 0u || p.inner == 0u) return;
+    const size_t lanes = size_t(p.outer) * size_t(p.inner);
+    if (size_t(tid) >= lanes) return;
     const uint o = tid / p.inner;
     const uint inn = tid - o * p.inner;
     for (uint k = 0u; k < p.idx_axis; ++k) {
         const size_t i_off = (size_t(o) * size_t(p.idx_axis) + size_t(k)) * size_t(p.inner) + size_t(inn);
-        const uint ax = qs_read_idx(idx, uint(i_off), p.src_axis, p.idx_is_u32);
+        const uint ax = qs_read_idx(idx, i_off, p.src_axis, p.idx_is_u32);
         const size_t o_off = (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn);
         out[o_off] += (p.val_is_scalar != 0u) ? vals[0] : vals[i_off];
     }
@@ -2244,6 +2505,7 @@ kernel void qs_scatter_add_i32(const device uint* idx [[buffer(0)]], const devic
 // ---------------------------------------------------------------------------
 inline uint qs_float_to_sort_key(float v) {
     if (metal::isnan(v)) return 0xFFFFFFFFu;
+    if (v == 0.0f) return 0x80000000u; // canonicalize -0.0 and +0.0 for stable tie-breaking
     const uint u = as_type<uint>(v);
     const uint mask = ((u & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
     return u ^ mask;
@@ -2444,6 +2706,160 @@ kernel void qs_bitonic_extract(
 }
 
 // ---------------------------------------------------------------------------
+// 8b. Deterministic Stable 4-Bit GPU LSD Radix ArgSort (n > 4096, zero host sync)
+//     8 passes x (hist, scan, scatter) = 24 tiny dispatches, ZERO global atomics,
+//     100% stable tie-breaking by lowest original index.
+// ---------------------------------------------------------------------------
+struct QsRadixParams {
+    uint n_rows;
+    uint n;
+    uint num_blocks;
+    uint shift;      // 0, 4, 8, 12, 16, 20, 24, 28
+    uint dtype;      // 0=f32, 1=bf16, 2=f16, 3=i32, 4=u32 (used when shift == 0)
+    uint write_keys; // 1 for passes 0..6, 0 for final pass (shift == 28)
+};
+
+kernel void qs_radix_hist(
+    const device uchar* src_raw [[buffer(0)]],
+    const device uint* keys_in  [[buffer(1)]],
+    device uint* hist           [[buffer(2)]],
+    constant QsRadixParams& p   [[buffer(3)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]]) {
+    const uint bid = tgid.x;
+    const uint row = tgid.y;
+    if (row >= p.n_rows || bid >= p.num_blocks) return;
+
+    threadgroup atomic_uint tg_hist[16];
+    if (tid < 16u) {
+        atomic_store_explicit(&tg_hist[tid], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const size_t row_base = size_t(row) * size_t(p.n);
+    const uint base = bid * 1024u + tid * 4u;
+    if (base < p.n) {
+        const uint cnt = metal::min(4u, p.n - base);
+        for (uint k = 0u; k < cnt; ++k) {
+            const uint key = (p.shift == 0u)
+                ? qs_load_sort_key(src_raw, row_base + size_t(base + k), p.dtype)
+                : keys_in[row_base + size_t(base + k)];
+            const uint d = (key >> p.shift) & 15u;
+            atomic_fetch_add_explicit(&tg_hist[d], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 16u) {
+        const size_t h_off = (size_t(row) * 16ul + size_t(tid)) * size_t(p.num_blocks) + size_t(bid);
+        hist[h_off] = atomic_load_explicit(&tg_hist[tid], memory_order_relaxed);
+    }
+}
+
+kernel void qs_radix_scan(
+    device uint* hist         [[buffer(0)]],
+    constant QsRadixParams& p [[buffer(1)]],
+    uint2 tgid                [[threadgroup_position_in_grid]],
+    uint lane                 [[thread_index_in_simdgroup]]) {
+    const uint row = tgid.y;
+    if (row >= p.n_rows) return;
+
+    uint sum = 0u;
+    const size_t base = (size_t(row) * 16ul + size_t(lane)) * size_t(p.num_blocks);
+    if (lane < 16u) {
+        for (uint b = 0u; b < p.num_blocks; ++b) {
+            const uint c = hist[base + size_t(b)];
+            hist[base + size_t(b)] = sum;
+            sum += c;
+        }
+    }
+    const uint bin_base = simd_prefix_exclusive_sum(lane < 16u ? sum : 0u);
+    if (lane < 16u) {
+        for (uint b = 0u; b < p.num_blocks; ++b) {
+            hist[base + size_t(b)] += bin_base;
+        }
+    }
+}
+
+kernel void qs_radix_scatter(
+    const device uchar* src_raw [[buffer(0)]],
+    const device uint* keys_in  [[buffer(1)]],
+    const device uint* idxs_in  [[buffer(2)]],
+    const device uint* hist     [[buffer(3)]],
+    device uint* keys_out       [[buffer(4)]],
+    device uint* idxs_out       [[buffer(5)]],
+    constant QsRadixParams& p   [[buffer(6)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint sgi                    [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]) {
+    const uint bid = tgid.x;
+    const uint row = tgid.y;
+    if (row >= p.n_rows || bid >= p.num_blocks) return;
+
+    threadgroup uint tg_glob[16];
+    threadgroup ushort tg_c[16][256];
+
+    if (tid < 16u) {
+        tg_glob[tid] = hist[(size_t(row) * 16ul + size_t(tid)) * size_t(p.num_blocks) + size_t(bid)];
+    }
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < 16u; ++b) {
+        tg_c[b][tid] = 0u;
+    }
+
+    const size_t row_base = size_t(row) * size_t(p.n);
+    const uint base = bid * 1024u + tid * 4u;
+    uint my_k[4];
+    uint my_i[4];
+    uint my_d[4];
+    uint cnt = 0u;
+    if (base < p.n) {
+        cnt = metal::min(4u, p.n - base);
+        for (uint k = 0u; k < cnt; ++k) {
+            const uint pos = base + k;
+            const uint key = (p.shift == 0u)
+                ? qs_load_sort_key(src_raw, row_base + size_t(pos), p.dtype)
+                : keys_in[row_base + size_t(pos)];
+            const uint idx = (p.shift == 0u) ? pos : idxs_in[row_base + size_t(pos)];
+            const uint d = (key >> p.shift) & 15u;
+            my_k[k] = key;
+            my_i[k] = idx;
+            my_d[k] = d;
+            tg_c[d][tid] += 1u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 8 simdgroups x 2 bins = all 16 bins scanned in parallel (exact exclusive prefix over tid 0..255)
+    for (uint sub = 0u; sub < 2u; ++sub) {
+        const uint b = sgi * 2u + sub;
+        ushort running = 0u;
+        for (uint chunk = 0u; chunk < 8u; ++chunk) {
+            const uint t = chunk * 32u + lane;
+            const ushort v = tg_c[b][t];
+            const ushort ex = simd_prefix_exclusive_sum(v);
+            tg_c[b][t] = running + ex;
+            running += simd_sum(v);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k = 0u; k < cnt; ++k) {
+        const uint d = my_d[k];
+        uint rank_in_thread = 0u;
+        for (uint prev = 0u; prev < k; ++prev) {
+            if (my_d[prev] == d) rank_in_thread += 1u;
+        }
+        const uint dst = tg_glob[d] + uint(tg_c[d][tid]) + rank_in_thread;
+        idxs_out[row_base + size_t(dst)] = my_i[k];
+        if (p.write_keys != 0u) {
+            keys_out[row_base + size_t(dst)] = my_k[k];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 9. Affine Quantize & Dequantize (exact MLX bit-for-bit affine format)
 //    group_size in {32, 64, 128}, bits in {2, 4, 8}.
 // ---------------------------------------------------------------------------
@@ -2486,7 +2902,8 @@ kernel void qs_quantize_affine_bf16(
         // Match Stock MLX affine_quantize (quantized.h): snap 0.0f onto the
         // integer grid, anchor at the dominant outlier edge, and quantize with
         // FP32 scale/bias using round-half-away-from-zero before storing BF16.
-        scale = metal::max((w_max - w_min) / n_bins, eps);
+        const float span = w_max - w_min;
+        scale = metal::max(metal::isfinite(span) ? (span / n_bins) : ((w_max / n_bins) - (w_min / n_bins)), eps);
         const bool side = metal::abs(w_min) > metal::abs(w_max);
         scale = side ? scale : -scale;
         const float edge = side ? w_min : w_max;
@@ -2500,20 +2917,41 @@ kernel void qs_quantize_affine_bf16(
     scales[sb_off] = bfloat16_t(scale);
     biases[sb_off] = bfloat16_t(bias);
 
-    const uint pack = 32u / p.bits;
-    const uint words_per_group = p.group_size / pack;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_group = (p.group_size * p.bits) / 32u;
+    const uint words_per_row = (p.K * p.bits) / 32u;
     const uint mask = (1u << p.bits) - 1u;
     const size_t q_base = size_t(r) * size_t(words_per_row) + size_t(g) * size_t(words_per_group);
 
-    for (uint w_i = 0u; w_i < words_per_group; ++w_i) {
-        uint packed = 0u;
-        for (uint j = 0u; j < pack; ++j) {
-            const float v = float(w[w_base + w_i * pack + j]);
-            const float qf = metal::clamp(metal::round((v - bias) / scale), 0.0f, n_bins);
-            packed |= (uint(qf) & mask) << (j * p.bits);
+    if ((32u % p.bits) == 0u) {
+        const uint pack = 32u / p.bits;
+        for (uint w_i = 0u; w_i < words_per_group; ++w_i) {
+            uint packed = 0u;
+            for (uint j = 0u; j < pack; ++j) {
+                const float v = float(w[w_base + w_i * pack + j]);
+                const float diff = v - bias;
+                const float q_raw = metal::isfinite(diff) ? (diff / scale) : ((v / scale) - (bias / scale));
+                const float qf = metal::clamp(metal::round(q_raw), 0.0f, n_bins);
+                packed |= (uint(qf) & mask) << (j * p.bits);
+            }
+            w_q[q_base + w_i] = packed;
         }
-        w_q[q_base + w_i] = packed;
+    } else {
+        for (uint w_i = 0u; w_i < words_per_group; ++w_i) {
+            w_q[q_base + w_i] = 0u;
+        }
+        for (uint i = 0u; i < p.group_size; ++i) {
+            const float v = float(w[w_base + i]);
+            const float diff = v - bias;
+            const float q_raw = metal::isfinite(diff) ? (diff / scale) : ((v / scale) - (bias / scale));
+            const uint qv = uint(metal::clamp(metal::round(q_raw), 0.0f, n_bins)) & mask;
+            const uint bit = i * p.bits;
+            const uint wi = bit >> 5;
+            const uint sh = bit & 31u;
+            w_q[q_base + wi] |= (qv << sh);
+            if (sh + p.bits > 32u) {
+                w_q[q_base + wi + 1u] |= (qv >> (32u - sh));
+            }
+        }
     }
 }
 
@@ -2546,7 +2984,8 @@ kernel void qs_quantize_affine_f32(
         scale = metal::max(w_max - w_min, eps);
         bias = w_min;
     } else {
-        scale = metal::max((w_max - w_min) / n_bins, eps);
+        const float span = w_max - w_min;
+        scale = metal::max(metal::isfinite(span) ? (span / n_bins) : ((w_max / n_bins) - (w_min / n_bins)), eps);
         const bool side = metal::abs(w_min) > metal::abs(w_max);
         scale = side ? scale : -scale;
         const float edge = side ? w_min : w_max;
@@ -2560,20 +2999,41 @@ kernel void qs_quantize_affine_f32(
     scales[sb_off] = scale;
     biases[sb_off] = bias;
 
-    const uint pack = 32u / p.bits;
-    const uint words_per_group = p.group_size / pack;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_group = (p.group_size * p.bits) / 32u;
+    const uint words_per_row = (p.K * p.bits) / 32u;
     const uint mask = (1u << p.bits) - 1u;
     const size_t q_base = size_t(r) * size_t(words_per_row) + size_t(g) * size_t(words_per_group);
 
-    for (uint w_i = 0u; w_i < words_per_group; ++w_i) {
-        uint packed = 0u;
-        for (uint j = 0u; j < pack; ++j) {
-            const float v = w[w_base + w_i * pack + j];
-            const float qf = metal::clamp(metal::round((v - bias) / scale), 0.0f, n_bins);
-            packed |= (uint(qf) & mask) << (j * p.bits);
+    if ((32u % p.bits) == 0u) {
+        const uint pack = 32u / p.bits;
+        for (uint w_i = 0u; w_i < words_per_group; ++w_i) {
+            uint packed = 0u;
+            for (uint j = 0u; j < pack; ++j) {
+                const float v = w[w_base + w_i * pack + j];
+                const float diff = v - bias;
+                const float q_raw = metal::isfinite(diff) ? (diff / scale) : ((v / scale) - (bias / scale));
+                const float qf = metal::clamp(metal::round(q_raw), 0.0f, n_bins);
+                packed |= (uint(qf) & mask) << (j * p.bits);
+            }
+            w_q[q_base + w_i] = packed;
         }
-        w_q[q_base + w_i] = packed;
+    } else {
+        for (uint w_i = 0u; w_i < words_per_group; ++w_i) {
+            w_q[q_base + w_i] = 0u;
+        }
+        for (uint i = 0u; i < p.group_size; ++i) {
+            const float v = w[w_base + i];
+            const float diff = v - bias;
+            const float q_raw = metal::isfinite(diff) ? (diff / scale) : ((v / scale) - (bias / scale));
+            const uint qv = uint(metal::clamp(metal::round(q_raw), 0.0f, n_bins)) & mask;
+            const uint bit = i * p.bits;
+            const uint wi = bit >> 5;
+            const uint sh = bit & 31u;
+            w_q[q_base + wi] |= (qv << sh);
+            if (sh + p.bits > 32u) {
+                w_q[q_base + wi + 1u] |= (qv >> (32u - sh));
+            }
+        }
     }
 }
 
@@ -2587,13 +3047,18 @@ kernel void qs_dequantize_affine_bf16(
     const uint k = gid.x;
     const uint r = gid.y;
     if (r >= p.rows || k >= p.K) return;
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) / 32u;
     const uint ng = p.K / p.group_size;
     const uint g = k / p.group_size;
-    const uint word = w_q[size_t(r) * size_t(words_per_row) + size_t(k / pack)];
-    const uint shift = (k % pack) * p.bits;
-    const uint q = (word >> shift) & ((1u << p.bits) - 1u);
+    const size_t row_base = size_t(r) * size_t(words_per_row);
+    const uint bit = k * p.bits;
+    const uint wi = bit >> 5;
+    const uint sh = bit & 31u;
+    uint raw = w_q[row_base + size_t(wi)] >> sh;
+    if (sh + p.bits > 32u) {
+        raw |= w_q[row_base + size_t(wi) + 1u] << (32u - sh);
+    }
+    const uint q = raw & ((1u << p.bits) - 1u);
     const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
     out[size_t(r) * size_t(p.K) + size_t(k)] = scales[sb_off] * bfloat16_t(q) + biases[sb_off];
 }
@@ -2608,13 +3073,18 @@ kernel void qs_dequantize_affine_f32(
     const uint k = gid.x;
     const uint r = gid.y;
     if (r >= p.rows || k >= p.K) return;
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) / 32u;
     const uint ng = p.K / p.group_size;
     const uint g = k / p.group_size;
-    const uint word = w_q[size_t(r) * size_t(words_per_row) + size_t(k / pack)];
-    const uint shift = (k % pack) * p.bits;
-    const uint q = (word >> shift) & ((1u << p.bits) - 1u);
+    const size_t row_base = size_t(r) * size_t(words_per_row);
+    const uint bit = k * p.bits;
+    const uint wi = bit >> 5;
+    const uint sh = bit & 31u;
+    uint raw = w_q[row_base + size_t(wi)] >> sh;
+    if (sh + p.bits > 32u) {
+        raw |= w_q[row_base + size_t(wi) + 1u] << (32u - sh);
+    }
+    const uint q = raw & ((1u << p.bits) - 1u);
     const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
     out[size_t(r) * size_t(p.K) + size_t(k)] = float(q) * scales[sb_off] + biases[sb_off];
 }
@@ -2622,24 +3092,26 @@ kernel void qs_dequantize_affine_f32(
 // ---------------------------------------------------------------------------
 // Threefry2x32-20. The two halves of a buffer share the same counter pair.
 constant uint qs_rotations[8]={13,15,26,6,17,29,16,24};
-inline uint qs_word(uint2 key, uint index, uint count) {
-    uint split=count/2+count%2;
-    uint i=index%split;
-    uint x=i+key.x, y=(i<count/2?i+split:0)+key.y;
-    uint ks[3]={key.x,key.y,key.x^key.y^0x1bd11bdau};
-    for(uint round=0;round<20;round++) {
-        x+=y;
-        y=rotate(y,qs_rotations[round%8])^x;
-        if(round%4==3) {
-            uint inject=round/4+1;
-            x+=ks[inject%3];
-            y+=ks[(inject+1)%3]+inject;
+inline uint qs_word(uint2 key, size_t index, size_t count) {
+    if (count == 0ul) return 0u;
+    const size_t split = count / 2ul + (count & 1ul);
+    const size_t i = index % split;
+    uint x = uint(i) + key.x;
+    uint y = uint(i < count / 2ul ? (i + split) : 0ul) + key.y;
+    uint ks[3] = { key.x, key.y, key.x ^ key.y ^ 0x1bd11bdau };
+    for (uint round = 0u; round < 20u; round++) {
+        x += y;
+        y = rotate(y, qs_rotations[round & 7u]) ^ x;
+        if ((round & 3u) == 3u) {
+            const uint inject = round / 4u + 1u;
+            x += ks[inject % 3u];
+            y += ks[(inject + 1u) % 3u] + inject;
         }
     }
-    return index<split?x:y;
+    return index < split ? x : y;
 }
-inline float qs_unit(uint2 key, uint i, uint count) {
-    return min(float(qs_word(key,i,count))*0x1p-32f,0x1.fffffep-1f);
+inline float qs_unit(uint2 key, size_t i, size_t count) {
+    return min(float(qs_word(key, i, count)) * 0x1p-32f, 0x1.fffffep-1f);
 }
 
 // MLX erf.h, covered by the license above.
@@ -2744,12 +3216,14 @@ kernel void qs_random_categorical(
     constant QsCatParams& p        [[buffer(3)]],
     uint tgid                      [[threadgroup_position_in_grid]],
     uint tid                       [[thread_index_in_threadgroup]]) {
-    const uint total_lanes = p.outer * p.inner;
-    if (tgid >= total_lanes) return;
+    if (p.inner == 0u || p.axis_len == 0u) return;
+    const size_t total_lanes = size_t(p.outer) * size_t(p.inner);
+    if (size_t(tgid) >= total_lanes) return;
     const uint o = tgid / p.inner;
     const uint inn = tgid - o * p.inner;
     const size_t base = size_t(o) * size_t(p.axis_len) * size_t(p.inner) + size_t(inn);
     const size_t stride = size_t(p.inner);
+    const size_t total_elems = total_lanes * size_t(p.axis_len);
     const uint2 key = uint2(key_buf[0], key_buf[1]);
 
     threadgroup float tg_val[256];
@@ -2762,7 +3236,8 @@ kernel void qs_random_categorical(
         const float logit = (p.is_bf16 != 0u)
             ? float((reinterpret_cast<const device bfloat16_t*>(logits_raw))[idx])
             : (reinterpret_cast<const device float*>(logits_raw))[idx];
-        const float u = qs_unit(key,uint(idx),p.outer*p.inner*p.axis_len);
+        const uint w = qs_word(key, idx, total_elems);
+        const float u = min(float(w | 1u) * 0x1p-32f, 0x1.fffffep-1f);
         const float gumbel = -metal::precise::log(-metal::precise::log(u));
         const float score = logit + gumbel;
         if (best_i == 0xFFFFFFFFu || score > best_v || (score == best_v && k < best_i)) {
@@ -3025,6 +3500,138 @@ kernel void qs_matmul_gen_bf16(
         float res = acc * p.alpha;
         if (p.has_c != 0u) res += p.beta * float(c[o_idx]);
         out[o_idx] = bfloat16_t(res);
+    }
+}
+
+// Fast vectorized float4 multi-row F32 NT GEMV (reads B once per up to 8 rows of A).
+// Requirements: a_sk == 1, b_sk == 1, K % 4 == 0, 16-byte aligned a/b, a_sm/b_sn/a_sb/b_sb % 4 == 0, alpha == 1, has_c == 0.
+// Grid: (ceilDiv(M, 8), ceilDiv(N, 2), batch), TG: (64, 1, 1) (2 simdgroups, 1 output col per simdgroup, 32 k-lanes).
+// 100% deterministic & 0-ULP row-invariant across M.
+kernel void qs_matmul_f32_nt_vec4(
+    const device float* a         [[buffer(0)]],
+    const device float* b         [[buffer(1)]],
+    device float* out             [[buffer(2)]],
+    constant QsMatmulGenParams& p [[buffer(3)]],
+    uint3 tgid                    [[threadgroup_position_in_grid]],
+    uint sgi                      [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]]) {
+    const uint b_idx = tgid.z;
+    const uint m0 = tgid.x * 8u;
+    const uint n = tgid.y * 2u + sgi;
+    if (b_idx >= p.batch || m0 >= p.M || n >= p.N) return;
+
+    const uint m_rem = min(8u, p.M - m0);
+    const uint K4 = p.K >> 2;
+    const int64_t a_sm4 = (p.M > 1u) ? (p.a_sm >> 2) : 0;
+    const device float4* a4 = reinterpret_cast<const device float4*>(
+        a + int64_t(b_idx) * p.a_sb + int64_t(m0) * p.a_sm);
+    const device float4* b4 = reinterpret_cast<const device float4*>(
+        b + int64_t(b_idx) * p.b_sb + int64_t(n) * p.b_sn);
+
+    float4 acc[8];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 8u; ++r) acc[r] = float4(0.0f);
+
+    if (m_rem == 1u) {
+        float4 a0 = float4(0.0f);
+        for (uint k4 = lane; k4 < K4; k4 += 32u) {
+            a0 = metal::fma(a4[k4], b4[k4], a0);
+        }
+        acc[0] = a0;
+    } else if (m_rem == 6u) {
+        const device float4* r0 = a4;
+        const device float4* r1 = a4 + a_sm4;
+        const device float4* r2 = a4 + a_sm4 * 2;
+        const device float4* r3 = a4 + a_sm4 * 3;
+        const device float4* r4 = a4 + a_sm4 * 4;
+        const device float4* r5 = a4 + a_sm4 * 5;
+        float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f);
+        float4 a3 = float4(0.0f), a4v = float4(0.0f), a5 = float4(0.0f);
+        for (uint k4 = lane; k4 < K4; k4 += 32u) {
+            const float4 bv = b4[k4];
+            a0 = metal::fma(r0[k4], bv, a0);
+            a1 = metal::fma(r1[k4], bv, a1);
+            a2 = metal::fma(r2[k4], bv, a2);
+            a3 = metal::fma(r3[k4], bv, a3);
+            a4v = metal::fma(r4[k4], bv, a4v);
+            a5 = metal::fma(r5[k4], bv, a5);
+        }
+        acc[0] = a0; acc[1] = a1; acc[2] = a2;
+        acc[3] = a3; acc[4] = a4v; acc[5] = a5;
+    } else {
+        for (uint k4 = lane; k4 < K4; k4 += 32u) {
+            const float4 bv = b4[k4];
+            for (uint r = 0u; r < m_rem; ++r) {
+                acc[r] = metal::fma(a4[int64_t(r) * a_sm4 + int64_t(k4)], bv, acc[r]);
+            }
+        }
+    }
+
+    for (uint r = 0u; r < m_rem; ++r) {
+        const float4 v = acc[r];
+        float s = (v.x + v.y) + (v.z + v.w);
+        s = simd_sum(s);
+        if (lane == 0u) {
+            out[(size_t(b_idx) * size_t(p.M) + size_t(m0 + r)) * size_t(p.N) + size_t(n)] = s;
+        }
+    }
+}
+
+// Fast vectorized float4 multi-row F32 NN GEMM (coalesced float4 loads along N, reads B once per up to 4 rows of A).
+// Accelerates DSpark drafter P @ V ([B=5, M=64, K=W+5] @ [K=W+5, N=192]) even for odd K.
+// Requirements: a_sk == 1, b_sn == 1, N % 4 == 0, 16-byte aligned b & out, b_sk/b_sb % 4 == 0, alpha == 1, has_c == 0.
+// Grid: (ceilDiv(M, 4), ceilDiv(N / 4, 64), batch), TG: (64, 1, 1).
+// 100% deterministic & 0-ULP row-invariant across M.
+kernel void qs_matmul_f32_nn_vec4(
+    const device float* a         [[buffer(0)]],
+    const device float* b         [[buffer(1)]],
+    device float* out             [[buffer(2)]],
+    constant QsMatmulGenParams& p [[buffer(3)]],
+    uint3 tgid                    [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]]) {
+    const uint b_idx = tgid.z;
+    const uint m0 = tgid.x * 4u;
+    const uint n4 = tgid.y * 64u + tid;
+    const uint N4 = p.N >> 2;
+    if (b_idx >= p.batch || m0 >= p.M || n4 >= N4) return;
+
+    const uint m_rem = min(4u, p.M - m0);
+    const int64_t b_sk4 = (p.K > 1u) ? (p.b_sk >> 2) : 0;
+    const device float4* b4 = reinterpret_cast<const device float4*>(
+        b + int64_t(b_idx) * p.b_sb) + n4;
+    const device float* a0 = a + int64_t(b_idx) * p.a_sb + int64_t(m0) * p.a_sm;
+
+    if (m_rem == 4u) {
+        const device float* a1 = a0 + p.a_sm;
+        const device float* a2 = a0 + p.a_sm * 2;
+        const device float* a3 = a0 + p.a_sm * 3;
+        float4 c0 = float4(0.0f), c1 = float4(0.0f), c2 = float4(0.0f), c3 = float4(0.0f);
+        for (uint k = 0u; k < p.K; ++k) {
+            const float4 bv = b4[int64_t(k) * b_sk4];
+            c0 = metal::fma(float4(a0[k]), bv, c0);
+            c1 = metal::fma(float4(a1[k]), bv, c1);
+            c2 = metal::fma(float4(a2[k]), bv, c2);
+            c3 = metal::fma(float4(a3[k]), bv, c3);
+        }
+        device float4* out4 = reinterpret_cast<device float4*>(out);
+        const size_t base4 = (size_t(b_idx) * size_t(p.M) + size_t(m0)) * size_t(N4) + size_t(n4);
+        out4[base4 + 0u * size_t(N4)] = c0;
+        out4[base4 + 1u * size_t(N4)] = c1;
+        out4[base4 + 2u * size_t(N4)] = c2;
+        out4[base4 + 3u * size_t(N4)] = c3;
+    } else {
+        float4 acc[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
+        for (uint k = 0u; k < p.K; ++k) {
+            const float4 bv = b4[int64_t(k) * b_sk4];
+            for (uint r = 0u; r < m_rem; ++r) {
+                acc[r] = metal::fma(float4(a0[int64_t(r) * p.a_sm + int64_t(k)]), bv, acc[r]);
+            }
+        }
+        device float4* out4 = reinterpret_cast<device float4*>(out);
+        const size_t base4 = (size_t(b_idx) * size_t(p.M) + size_t(m0)) * size_t(N4) + size_t(n4);
+        for (uint r = 0u; r < m_rem; ++r) {
+            out4[base4 + size_t(r) * size_t(N4)] = acc[r];
+        }
     }
 }
 
@@ -3411,7 +4018,7 @@ struct QsMaskedSdpaParams {
     uint mask_kind; // 0=none, 1=causal, 2=bool_array, 3=f32_array, 4=bf16_array
     uint has_sinks;
     float scale;
-    uint causal_offset;
+    int causal_offset;
     uint n_splits;
     uint window_size;
     int64_t k_sb;
@@ -3525,9 +4132,9 @@ kernel void qs_sdpa_masked_bf16(
                     const float4 vv1 = float4(as_type<vec<bfloat16_t, 4>>(vu.zw));
                     float dot = metal::dot(q0, kv0) + metal::dot(q1, kv1);
                     dot = simd_sum(dot) + bias;
-                    const float m_new = metal::fmax(m_run, dot);
+                    const float m_new = qs_nan_max(m_run, dot);
                     const float alpha = (m_run == -INFINITY) ? 0.0f : metal::exp(m_run - m_new);
-                    const float p_w = metal::exp(dot - m_new);
+                    const float p_w = (dot == -INFINITY && m_new == -INFINITY) ? 0.0f : metal::exp(dot - m_new);
                     l_run = l_run * alpha + p_w;
                     o0 = metal::fma(float4(p_w), vv0, o0 * alpha);
                     o1 = metal::fma(float4(p_w), vv1, o1 * alpha);
@@ -3562,9 +4169,9 @@ kernel void qs_sdpa_masked_bf16(
                 const float4 vv1 = float4(v4[lane + 32u]);
                 float dot = metal::dot(q0, kv0) + metal::dot(q1, kv1);
                 dot = simd_sum(dot) + bias;
-                const float m_new = metal::fmax(m_run, dot);
+                const float m_new = qs_nan_max(m_run, dot);
                 const float alpha = (m_run == -INFINITY) ? 0.0f : metal::exp(m_run - m_new);
-                const float p_w = metal::exp(dot - m_new);
+                const float p_w = (dot == -INFINITY && m_new == -INFINITY) ? 0.0f : metal::exp(dot - m_new);
                 l_run = l_run * alpha + p_w;
                 o0 = metal::fma(float4(p_w), vv0, o0 * alpha);
                 o1 = metal::fma(float4(p_w), vv1, o1 * alpha);
@@ -3593,9 +4200,9 @@ kernel void qs_sdpa_masked_bf16(
                 const float4 kv0 = float4(k4_base[int64_t(sk) * k_ss4 + int64_t(lane)]);
                 const float4 vv0 = float4(v4_base[int64_t(sk) * v_ss4 + int64_t(lane)]);
                 const float dot = simd_sum(metal::dot(q0, kv0)) + bias;
-                const float m_new = metal::fmax(m_run, dot);
+                const float m_new = qs_nan_max(m_run, dot);
                 const float alpha = (m_run == -INFINITY) ? 0.0f : metal::exp(m_run - m_new);
-                const float p_w = metal::exp(dot - m_new);
+                const float p_w = (dot == -INFINITY && m_new == -INFINITY) ? 0.0f : metal::exp(dot - m_new);
                 l_run = l_run * alpha + p_w;
                 o0 = metal::fma(float4(p_w), vv0, o0 * alpha);
                 m_run = m_new;
@@ -3631,9 +4238,9 @@ kernel void qs_sdpa_masked_bf16(
             const float4 vv1 = has1 ? float4(v4[lane + 32u]) : float4(0.0f);
             float dot = metal::dot(q0, kv0) + metal::dot(q1, kv1);
             dot = simd_sum(dot) + bias;
-            const float m_new = metal::fmax(m_run, dot);
+            const float m_new = qs_nan_max(m_run, dot);
             const float alpha = (m_run == -INFINITY) ? 0.0f : metal::exp(m_run - m_new);
-            const float p_w = metal::exp(dot - m_new);
+            const float p_w = (dot == -INFINITY && m_new == -INFINITY) ? 0.0f : metal::exp(dot - m_new);
             l_run = l_run * alpha + p_w;
             if (has0) o0 = metal::fma(float4(p_w), vv0, o0 * alpha);
             if (has1) o1 = metal::fma(float4(p_w), vv1, o1 * alpha);
@@ -3669,9 +4276,9 @@ kernel void qs_sdpa_masked_bf16(
             if (d < p.D) dot = metal::fma(q_reg[i], float(k_row[d]), dot);
         }
         dot = simd_sum(dot) + bias;
-        const float m_new = metal::fmax(m_run, dot);
+        const float m_new = qs_nan_max(m_run, dot);
         const float alpha = (m_run == -INFINITY) ? 0.0f : metal::exp(m_run - m_new);
-        const float p_w = metal::exp(dot - m_new);
+        const float p_w = (dot == -INFINITY && m_new == -INFINITY) ? 0.0f : metal::exp(dot - m_new);
         l_run = l_run * alpha + p_w;
         for (uint i = 0u; i < d_iters; ++i) {
             const uint d = lane + i * 32u;
@@ -3745,9 +4352,9 @@ kernel void qs_sdpa_masked_f32(
             if (d < p.D) dot = metal::fma(q_reg[i], k_row[d], dot);
         }
         dot = simd_sum(dot) + bias;
-        const float m_new = metal::fmax(m_run, dot);
+        const float m_new = qs_nan_max(m_run, dot);
         const float alpha = (m_run == -INFINITY) ? 0.0f : metal::exp(m_run - m_new);
-        const float p_w = metal::exp(dot - m_new);
+        const float p_w = (dot == -INFINITY && m_new == -INFINITY) ? 0.0f : metal::exp(dot - m_new);
         l_run = l_run * alpha + p_w;
         for (uint i = 0u; i < d_iters; ++i) {
             const uint d = lane + i * 32u;
@@ -4150,11 +4757,17 @@ inline float qs_unpack_e4(uchar byte) {
     return as_type<float>(sign | bits);
 }
 kernel void qs_encode_fp8(device const float* x [[buffer(0)]], device uchar* y [[buffer(1)]],
-                         constant uint* p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+                         constant uint* p [[buffer(2)]], uint i [[thread_position_in_grid]],
+                         uint count [[threads_per_grid]]) {
+    (void)p;
+    if (i >= count) return;
     y[i] = qs_pack_e4(x[i]);
 }
 kernel void qs_decode_fp8(device const uchar* x [[buffer(0)]], device float* y [[buffer(1)]],
-                         constant uint* p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+                         constant uint* p [[buffer(2)]], uint i [[thread_position_in_grid]],
+                         uint count [[threads_per_grid]]) {
+    (void)p;
+    if (i >= count) return;
     y[i] = qs_unpack_e4(x[i]);
 }
 
@@ -4163,28 +4776,39 @@ kernel void qs_gated_delta(device const float* q [[buffer(0)]], device const flo
     device const float* v [[buffer(2)]], device const float* g [[buffer(3)]],
     device const float* beta [[buffer(4)]], device const float* initial [[buffer(5)]],
     device const float* mask [[buffer(6)]], device float* y [[buffer(7)]],
-    device float* state [[buffer(8)]], constant uint* p [[buffer(9)]], uint row [[thread_position_in_grid]]) {
+    device float* state [[buffer(8)]], constant uint* p [[buffer(9)]],
+    uint row [[thread_position_in_grid]], uint count [[threads_per_grid]]) {
     // MLX's unfused path materializes each product before the sum or state update.
     #pragma clang fp contract(off)
-    uint T=p[0], hk=p[1], dk=p[2], hv=p[3], dv=p[4];
-    uint batch=row/dv/hv, head=row/dv%hv, col=row%dv;
-    device float* h=state+row*dk;
-    for (uint j=0; j<dk; ++j) h[j]=p[6] ? initial[row*dk+j] : 0.f;
-    for (uint t=0; t<T; ++t) {
-        uint bt=batch*T+t, bi=bt*hv+head, vi=bi*dv+col;
-        if (p[7] && mask[bt]==0.f) { y[vi]=0.f; continue; }
-        uint qi=(bt*hk+head/(hv/hk))*dk;
-        float kv=0.f;
-        for (uint j=0; j<dk; ++j) {
-            h[j] *= g[p[5] ? bi*dk+j : bi];
-            kv += h[j]*k[qi+j];
+    if (row >= count) return;
+    const uint T = p[0], hk = p[1], dk = p[2], hv = p[3], dv = p[4];
+    if (hk == 0u || dk == 0u || hv == 0u || dv == 0u) return;
+    const uint gqa = hv / hk;
+    if (gqa == 0u) return;
+    const uint batch = row / dv / hv;
+    const uint head = (row / dv) % hv;
+    const uint col = row % dv;
+    const size_t state_off = size_t(row) * size_t(dk);
+    device float* h = state + state_off;
+    for (uint j = 0u; j < dk; ++j) h[j] = p[6] ? initial[state_off + size_t(j)] : 0.f;
+    for (uint t = 0u; t < T; ++t) {
+        const size_t bt = size_t(batch) * size_t(T) + size_t(t);
+        const size_t bi = bt * size_t(hv) + size_t(head);
+        const size_t vi = bi * size_t(dv) + size_t(col);
+        if (p[7] && mask[bt] == 0.f) { y[vi] = 0.f; continue; }
+        const size_t qi = (bt * size_t(hk) + size_t(head / gqa)) * size_t(dk);
+        float kv = 0.f;
+        for (uint j = 0u; j < dk; ++j) {
+            h[j] *= g[p[5] ? (bi * size_t(dk) + size_t(j)) : bi];
+            kv += h[j] * k[qi + size_t(j)];
         }
-        float delta=(v[vi]-kv)*beta[bi], result=0.f;
-        for (uint j=0; j<dk; ++j) {
-            h[j] += k[qi+j]*delta;
-            result += h[j]*q[qi+j];
+        const float delta = (v[vi] - kv) * beta[bi];
+        float result = 0.f;
+        for (uint j = 0u; j < dk; ++j) {
+            h[j] += k[qi + size_t(j)] * delta;
+            result += h[j] * q[qi + size_t(j)];
         }
-        y[vi]=result;
+        y[vi] = result;
     }
 }
 
@@ -4250,34 +4874,54 @@ QS_LN(qs_ln_bf16, bfloat16_t)
 // One output per lane. K is traversed in increasing order in all three paths.
 kernel void qs_interval_mm(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]],
     device const uint* ranges [[buffer(2)]], device float* y [[buffer(3)]],
-    constant uint* p [[buffer(4)]], uint id [[thread_position_in_grid]]) {
-    uint m=p[0], n=p[1], k=p[2], group=id/n/m, row=id/n%m, col=id%n;
-    uint start=ranges[2*group], end=min(k,ranges[2*group+1]);
-    float acc=0.f;
-    for (uint j=start; j<end; ++j) acc += a[row*k+j]*b[j*n+col];
-    y[id]=acc;
+    constant uint* p [[buffer(4)]], uint id [[thread_position_in_grid]],
+    uint count [[threads_per_grid]]) {
+    if (id >= count) return;
+    const uint m = p[0], n = p[1], k = p[2];
+    if (m == 0u || n == 0u) return;
+    const uint group = id / n / m;
+    const uint row = (id / n) % m;
+    const uint col = id % n;
+    const uint start = ranges[size_t(group) * 2ul];
+    const uint end = min(k, ranges[size_t(group) * 2ul + 1ul]);
+    const size_t a_row = size_t(row) * size_t(k);
+    float acc = 0.f;
+    for (uint j = start; j < end; ++j) acc += a[a_row + size_t(j)] * b[size_t(j) * size_t(n) + size_t(col)];
+    y[id] = acc;
 }
 
 kernel void qs_mask_mm(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]],
     device const float* outmask [[buffer(2)]], device const float* left [[buffer(3)]],
     device const float* right [[buffer(4)]], device float* y [[buffer(5)]],
-    constant uint* p [[buffer(6)]], uint id [[thread_position_in_grid]]) {
-    uint m=p[0], n=p[1], k=p[2], bs=p[3], group=id/n/m, row=id/n%m, col=id%n;
-    uint rm=group*((m+bs-1)/bs)+row/bs, cn=(n+bs-1)/bs, ck=(k+bs-1)/bs;
-    float om=p[4]?outmask[rm*cn+col/bs]:1.f;
-    float acc=0.f;
-    if (om!=0.f) {
-        for (uint j=0;j<k;++j) {
-            float l=p[5]?left[rm*ck+j/bs]:1.f;
-            float r=p[6]?right[(group*ck+j/bs)*cn+col/bs]:1.f;
-            if (l!=0.f && r!=0.f) acc += (a[(group*m+row)*k+j]*l)*(b[(group*k+j)*n+col]*r);
+    constant uint* p [[buffer(6)]], uint id [[thread_position_in_grid]],
+    uint count [[threads_per_grid]]) {
+    if (id >= count) return;
+    const uint m = p[0], n = p[1], k = p[2], bs = p[3];
+    if (m == 0u || n == 0u || bs == 0u) return;
+    const uint group = id / n / m;
+    const uint row = (id / n) % m;
+    const uint col = id % n;
+    const size_t cm = size_t((m + bs - 1u) / bs);
+    const size_t cn = size_t((n + bs - 1u) / bs);
+    const size_t ck = size_t((k + bs - 1u) / bs);
+    const size_t rm = size_t(group) * cm + size_t(row / bs);
+    const float om = p[4] ? outmask[rm * cn + size_t(col / bs)] : 1.f;
+    float acc = 0.f;
+    if (om != 0.f) {
+        const size_t a_row = (size_t(group) * size_t(m) + size_t(row)) * size_t(k);
+        const size_t b_grp = size_t(group) * size_t(k);
+        for (uint j = 0u; j < k; ++j) {
+            const float l = p[5] ? left[rm * ck + size_t(j / bs)] : 1.f;
+            const float r = p[6] ? right[(size_t(group) * ck + size_t(j / bs)) * cn + size_t(col / bs)] : 1.f;
+            if (l != 0.f && r != 0.f) acc += (a[a_row + size_t(j)] * l) * (b[(b_grp + size_t(j)) * size_t(n) + size_t(col)] * r);
         }
     }
-    y[id]=acc*om;
+    y[id] = acc * om;
 }
 
 constant float qs_levels[8]={0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f};
 inline float qs_round4(float x) {
+    if (metal::isnan(x)) return NAN;
     float a=abs(x);
     for (uint i=0; i<7; ++i) {
         float mid=(qs_levels[i]+qs_levels[i+1])*.5f;
@@ -4287,43 +4931,73 @@ inline float qs_round4(float x) {
 }
 kernel void qs_qq_groups(device const uint* data [[buffer(0)]], device const uchar* scales [[buffer(1)]],
     device const float* global [[buffer(2)]], device float* dst [[buffer(3)]],
-    constant uint* p [[buffer(4)]], uint id [[thread_position_in_grid]]) {
-    uint size=p[0], bits=p[1], base=id*size;
-    float enc=p[3]?2688.f/global[0]:1.f;
-    bool nv=size==16;
-    float scale=0.f;
+    constant uint* p [[buffer(4)]], uint id [[thread_position_in_grid]],
+    uint count [[threads_per_grid]]) {
+    if (id >= count) return;
+    const uint size = p[0], bits = p[1];
+    if (size == 0u || bits == 0u || (32u / bits) == 0u) return;
+    const size_t base = size_t(id) * size_t(size);
+    const float g0 = p[3] ? global[0] : 1.f;
+    const bool zero_global = (p[3] != 0u && g0 == 0.f);
+    const float enc = (p[3] != 0u && !zero_global) ? (2688.f / g0) : 1.f;
+    const bool nv = (size == 16u);
+    float scale = 0.f;
+    bool has_nan = false;
     if (p[2]) {
-        scale=nv?qs_unpack_e4(scales[id]):(scales[id]==255?NAN:exp2(float(scales[id])-127.f));
+        scale = nv ? qs_unpack_e4(scales[id]) : (scales[id] == 255u ? NAN : exp2(float(scales[id]) - 127.f));
+    } else if (zero_global) {
+        for (uint i = 0u; i < size; ++i) {
+            if (metal::isnan(as_type<float>(data[base + size_t(i)]))) has_nan = true;
+        }
+        scale = has_nan ? NAN : 0.f;
     } else {
-        float mx=0.f;
-        for (uint i=0;i<size;++i) mx=max(mx,abs(as_type<float>(data[base+i])));
-        float raw=(mx/(bits==4?6.f:448.f))*enc;
-        scale=nv?qs_unpack_e4(qs_pack_e4(raw)):exp2(clamp(ceil(log2(raw)),-127.f,127.f));
+        float mx = 0.f;
+        for (uint i = 0u; i < size; ++i) {
+            const float dv = as_type<float>(data[base + size_t(i)]);
+            if (metal::isnan(dv)) has_nan = true;
+            mx = max(mx, abs(dv));
+        }
+        if (has_nan) {
+            scale = NAN;
+        } else {
+            const float raw = (mx / (bits == 4u ? 6.f : 448.f)) * enc;
+            scale = nv ? qs_unpack_e4(qs_pack_e4(raw)) : exp2(clamp(ceil(log2(raw)), -127.f, 127.f));
+        }
     }
-    float decoded=scale/enc;
-    if (p[2]) decoded=p[3]?scale*(global[0]/2688.f):scale;
-    for (uint i=0;i<size;++i) {
-        uint pos=base+i;
+    float decoded = zero_global ? (has_nan ? NAN : 0.f) : (scale / enc);
+    if (p[2]) decoded = p[3] ? (scale * (g0 / 2688.f)) : scale;
+    const size_t per_word = size_t(32u / bits);
+    const uint mask = (1u << bits) - 1u;
+    for (uint i = 0u; i < size; ++i) {
+        const size_t pos = base + size_t(i);
         float val;
         if (p[2]) {
-            uint code=(data[pos/(32/bits)] >> ((pos%(32/bits))*bits)) & ((1u<<bits)-1);
-            val=bits==4?qs_levels[code&7]*(code&8?-1.f:1.f):qs_unpack_e4(uchar(code));
+            const uint code = (data[pos / per_word] >> (uint(pos % per_word) * bits)) & mask;
+            val = (bits == 4u) ? (qs_levels[code & 7u] * ((code & 8u) ? -1.f : 1.f)) : qs_unpack_e4(uchar(code));
+        } else if (zero_global) {
+            val = has_nan ? NAN : 0.f;
         } else {
-            float x=scale==0.f?0.f:as_type<float>(data[pos])*(enc/scale);
-            val=bits==4?qs_round4(x):qs_unpack_e4(qs_pack_e4(x));
+            const float x = (scale == 0.f) ? 0.f : (as_type<float>(data[pos]) * (enc / scale));
+            val = (bits == 4u) ? qs_round4(x) : qs_unpack_e4(qs_pack_e4(x));
         }
-        float v=decoded*val;
-        dst[pos]=p[4]==9?float(half(v)):p[4]==11?float(bfloat16_t(v)):v;
+        const float v = decoded * val;
+        dst[pos] = (p[4] == 9u) ? float(half(v)) : ((p[4] == 11u) ? float(bfloat16_t(v)) : v);
     }
 }
 kernel void qs_qq_dot(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
     device const uint* lhs [[buffer(2)]], device const uint* rhs [[buffer(3)]],
-    device float* y [[buffer(4)]], constant uint* p [[buffer(5)]], uint id [[thread_position_in_grid]]) {
-    uint m=p[0], n=p[1], k=p[2], group=id/n/m;
-    uint l=p[3]?lhs[group]:0, r=p[3]?rhs[group]:0;
-    if (l>=p[4] || r>=p[5]) { y[id]=NAN; return; }
-    uint a=(l*m+id/n%m)*k, b=(r*n+id%n)*k;
-    float acc=0.f;
-    for (uint j=0;j<k;++j) acc += x[a+j]*w[b+j];
-    y[id]=acc;
+    device float* y [[buffer(4)]], constant uint* p [[buffer(5)]],
+    uint id [[thread_position_in_grid]], uint count [[threads_per_grid]]) {
+    if (id >= count) return;
+    const uint m = p[0], n = p[1], k = p[2];
+    if (m == 0u || n == 0u) return;
+    const uint group = id / n / m;
+    const uint l = p[3] ? lhs[group] : 0u;
+    const uint r = p[3] ? rhs[group] : 0u;
+    if (l >= p[4] || r >= p[5]) { y[id] = NAN; return; }
+    const size_t a = (size_t(l) * size_t(m) + size_t((id / n) % m)) * size_t(k);
+    const size_t b = (size_t(r) * size_t(n) + size_t(id % n)) * size_t(k);
+    float acc = 0.f;
+    for (uint j = 0u; j < k; ++j) acc += x[a + size_t(j)] * w[b + size_t(j)];
+    y[id] = acc;
 }

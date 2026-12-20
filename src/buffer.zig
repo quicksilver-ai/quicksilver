@@ -93,7 +93,7 @@ pub const Buffer = struct {
         data_ptr: *const anyopaque,
         nbytes: usize,
     ) Error!WrappedView {
-        const bounds = WrapCache.computePageBounds(@intFromPtr(data_ptr), nbytes);
+        const bounds = try WrapCache.computePageBoundsChecked(@intFromPtr(data_ptr), nbytes);
         const wrapped = try dev.vt.bufferWrapHostNoCopy(
             dev.raw,
             @ptrFromInt(bounds.base),
@@ -116,10 +116,18 @@ pub const WrappedView = struct {
 /// Thread-safe zero-copy cache wrapping external unified-memory allocations (e.g., MLX weight tensors,
 /// KV pools, mmap safetensors tables) into 16 KB page-aligned backend buffers.
 pub const WrapCache = struct {
+    const WrapEntry = struct {
+        mtl_buf: *anyopaque,
+        resident: bool = false,
+    };
+
     allocator: std.mem.Allocator,
     vt: *const hal.VTable,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    map: std.AutoHashMapUnmanaged(WrapKey, *anyopaque) = .{},
+    map: std.AutoHashMapUnmanaged(WrapKey, WrapEntry) = .{},
+    res_evict_ctx: ?*anyopaque = null,
+    res_evict_fn: ?*const fn (*anyopaque, *anyopaque) void = null,
+    res_commit_fn: ?*const fn (*anyopaque) void = null,
 
     pub fn init(allocator: std.mem.Allocator) WrapCache {
         return initWithVTable(allocator, hal.defaultVTable());
@@ -129,22 +137,86 @@ pub const WrapCache = struct {
         return .{ .allocator = allocator, .vt = vt };
     }
 
+    /// Construct a `WrapCache` with residency eviction hooks already configured, without touching
+    /// `self.mu` (leaving `PTHREAD_MUTEX_INITIALIZER` uninitialized/movable until in place).
+    pub fn initWithVTableAndResidency(
+        allocator: std.mem.Allocator,
+        vt: *const hal.VTable,
+        evict_ctx: ?*anyopaque,
+        evict_fn: ?*const fn (*anyopaque, *anyopaque) void,
+        commit_fn: ?*const fn (*anyopaque) void,
+    ) WrapCache {
+        return .{
+            .allocator = allocator,
+            .vt = vt,
+            .res_evict_ctx = evict_ctx,
+            .res_evict_fn = evict_fn,
+            .res_commit_fn = commit_fn,
+        };
+    }
+
+    /// Configure default residency eviction hooks so `deinit()` and `invalidateRange*()`
+    /// automatically evict any `resident == true` entries before `bufferRelease`.
+    pub fn setResidencyEvictHooks(
+        self: *WrapCache,
+        evict_ctx: ?*anyopaque,
+        evict_fn: ?*const fn (*anyopaque, *anyopaque) void,
+        commit_fn: ?*const fn (*anyopaque) void,
+    ) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.res_evict_ctx = evict_ctx;
+        self.res_evict_fn = evict_fn;
+        self.res_commit_fn = commit_fn;
+    }
+
     pub fn deinit(self: *WrapCache) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
+        var any_evicted = false;
+        const ec = self.res_evict_ctx;
+        const ef = self.res_evict_fn;
+        const cf = self.res_commit_fn;
         var it = self.map.valueIterator();
-        while (it.next()) |buf_ptr| {
-            self.vt.bufferRelease(buf_ptr.*);
+        while (it.next()) |ent| {
+            if (ent.resident) {
+                if (ef) |f| {
+                    if (ec) |c| {
+                        f(c, ent.mtl_buf);
+                        any_evicted = true;
+                    }
+                }
+            }
+        }
+        if (any_evicted) {
+            if (cf) |f| {
+                if (ec) |c| f(c);
+            }
+        }
+        var it2 = self.map.valueIterator();
+        while (it2.next()) |ent| {
+            self.vt.bufferRelease(ent.mtl_buf);
         }
         self.map.deinit(self.allocator);
         _ = std.c.pthread_mutex_unlock(&self.mu);
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
-    pub fn computePageBounds(ptr_addr: usize, nbytes: usize) struct { base: usize, off: usize, len: usize } {
+    pub const PageBounds = struct { base: usize, off: usize, len: usize };
+
+    pub fn computePageBoundsChecked(ptr_addr: usize, nbytes: usize) Error!PageBounds {
         const base = types.alignDown(ptr_addr, types.APPLE_PAGE_SIZE);
         const off = ptr_addr - base;
-        const end = types.alignUp(ptr_addr + @max(nbytes, 1), types.APPLE_PAGE_SIZE);
+        const end_raw = std.math.add(usize, ptr_addr, @max(nbytes, 1)) catch return Error.InvalidShape;
+        const end = types.alignUpChecked(end_raw, types.APPLE_PAGE_SIZE) orelse return Error.InvalidShape;
         return .{ .base = base, .off = off, .len = end - base };
+    }
+
+    pub fn computePageBounds(ptr_addr: usize, nbytes: usize) PageBounds {
+        return computePageBoundsChecked(ptr_addr, nbytes) catch .{
+            .base = types.alignDown(ptr_addr, types.APPLE_PAGE_SIZE),
+            .off = ptr_addr - types.alignDown(ptr_addr, types.APPLE_PAGE_SIZE),
+            .len = types.APPLE_PAGE_SIZE,
+        };
     }
 
     pub fn lookupExternal(
@@ -152,14 +224,93 @@ pub const WrapCache = struct {
         data_ptr: *const anyopaque,
         nbytes: usize,
     ) ?WrappedView {
-        const bounds = computePageBounds(@intFromPtr(data_ptr), nbytes);
+        const bounds = computePageBoundsChecked(@intFromPtr(data_ptr), nbytes) catch return null;
         const key: WrapKey = .{ .page_base = bounds.base, .page_len = bounds.len };
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.map.get(key)) |existing| {
-            return .{ .mtl_buf = existing, .byte_offset = bounds.off };
+            return .{ .mtl_buf = existing.mtl_buf, .byte_offset = bounds.off };
         }
         return null;
+    }
+
+    pub const WrappedViewEx = struct {
+        mtl_buf: *anyopaque,
+        byte_offset: usize,
+        was_inserted: bool,
+        became_resident: bool = false,
+    };
+
+    /// Wraps a page-exclusive external mapping into `WrapCache` and optionally registers residency
+    /// atomically under `self.mu` (preventing UAF or add/evict reordering against concurrent
+    /// `invalidateRangeWithResidency`). Lock order is strictly `WrapCache.mu -> queue.mu` (acyclic).
+    pub fn wrapExternalResident(
+        self: *WrapCache,
+        dev: device.Device,
+        data_ptr: *const anyopaque,
+        nbytes: usize,
+        res_ctx: ?*anyopaque,
+        add_fn: ?*const fn (?*anyopaque, *anyopaque) void,
+    ) Error!WrappedViewEx {
+        if (dev.vt != self.vt) return Error.UnsupportedOperation;
+        const bounds = try computePageBoundsChecked(@intFromPtr(data_ptr), nbytes);
+        const key: WrapKey = .{ .page_base = bounds.base, .page_len = bounds.len };
+
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+
+        if (self.map.getPtr(key)) |existing| {
+            var became_res = false;
+            if (!existing.resident) {
+                if (add_fn) |af| {
+                    af(res_ctx, existing.mtl_buf);
+                    existing.resident = true;
+                    became_res = true;
+                }
+            }
+            return .{
+                .mtl_buf = existing.mtl_buf,
+                .byte_offset = bounds.off,
+                .was_inserted = false,
+                .became_resident = became_res,
+            };
+        }
+        const wrapped = try dev.vt.bufferWrapHostNoCopy(
+            dev.raw,
+            @ptrFromInt(bounds.base),
+            bounds.len,
+        );
+        const entry: WrapEntry = .{ .mtl_buf = wrapped, .resident = false };
+        self.map.put(self.allocator, key, entry) catch {
+            dev.vt.bufferRelease(wrapped);
+            return Error.OutOfMemory;
+        };
+        var became_res = false;
+        if (add_fn) |af| {
+            af(res_ctx, wrapped);
+            if (self.map.getPtr(key)) |inserted| {
+                inserted.resident = true;
+            }
+            became_res = true;
+        }
+        return .{
+            .mtl_buf = wrapped,
+            .byte_offset = bounds.off,
+            .was_inserted = true,
+            .became_resident = became_res,
+        };
+    }
+
+    /// Wraps a page-exclusive external mapping into `WrapCache` (idempotent by page span).
+    /// Callers MUST ensure two independently-freed allocations do not share a 16 KiB page in
+    /// `WrapCache` (use `mmap`/page-aligned mappings, or one-shot `Buffer.wrapExternalNoCopy`).
+    pub fn wrapExternalEx(
+        self: *WrapCache,
+        dev: device.Device,
+        data_ptr: *const anyopaque,
+        nbytes: usize,
+    ) Error!WrappedViewEx {
+        return self.wrapExternalResident(dev, data_ptr, nbytes, null, null);
     }
 
     pub fn wrapExternal(
@@ -168,26 +319,8 @@ pub const WrapCache = struct {
         data_ptr: *const anyopaque,
         nbytes: usize,
     ) Error!WrappedView {
-        if (dev.vt != self.vt) return Error.UnsupportedOperation;
-        const bounds = computePageBounds(@intFromPtr(data_ptr), nbytes);
-        const key: WrapKey = .{ .page_base = bounds.base, .page_len = bounds.len };
-
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-
-        if (self.map.get(key)) |existing| {
-            return .{ .mtl_buf = existing, .byte_offset = bounds.off };
-        }
-        const wrapped = try dev.vt.bufferWrapHostNoCopy(
-            dev.raw,
-            @ptrFromInt(bounds.base),
-            bounds.len,
-        );
-        self.map.put(self.allocator, key, wrapped) catch {
-            dev.vt.bufferRelease(wrapped);
-            return Error.OutOfMemory;
-        };
-        return .{ .mtl_buf = wrapped, .byte_offset = bounds.off };
+        const res = try self.wrapExternalEx(dev, data_ptr, nbytes);
+        return .{ .mtl_buf = res.mtl_buf, .byte_offset = res.byte_offset };
     }
 
     /// Wrap an external contiguous tensor as a real backend `MTLBuffer` (safe for both GPU reads AND GPU writes).
@@ -231,7 +364,77 @@ pub const WrapCache = struct {
     }
 
     /// Evict and release EVERY cached wrapper whose page span overlaps `[ptr, ptr + nbytes)`.
-    /// Drains completely (no 64-entry cap) so multi-page dynamic KV pools never leave stale wrappers.
+    /// Evicts resident entries under `self.mu` (serializing strictly with `wrapExternalResident`
+    /// via acyclic `WrapCache.mu -> queue.mu` ordering), unlocks `self.mu`, commits residency, and
+    /// releases detached `MTLBuffer`s strictly AFTER eviction (preventing residency UAF/leaks).
+    pub fn invalidateRangeWithResidency(
+        self: *WrapCache,
+        ptr: *const anyopaque,
+        nbytes: usize,
+        evict_ctx: ?*anyopaque,
+        evict_fn: ?*const fn (*anyopaque, *anyopaque) void,
+        commit_fn: ?*const fn (*anyopaque) void,
+    ) void {
+        const range_start = @intFromPtr(ptr);
+        const range_end = range_start +| @max(nbytes, 1);
+        while (true) {
+            var detached: [64]*anyopaque = undefined;
+            var n_det: usize = 0;
+            var any_evicted = false;
+            var done = false;
+            var eff_ctx: ?*anyopaque = evict_ctx;
+            var eff_commit: ?*const fn (*anyopaque) void = commit_fn;
+            {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                defer _ = std.c.pthread_mutex_unlock(&self.mu);
+                const eff_evict = evict_fn orelse self.res_evict_fn;
+                if (evict_fn == null) {
+                    eff_ctx = self.res_evict_ctx;
+                    eff_commit = commit_fn orelse self.res_commit_fn;
+                } else {
+                    eff_ctx = evict_ctx orelse self.res_evict_ctx;
+                }
+                var to_remove: [64]WrapKey = undefined;
+                var n_rem: usize = 0;
+                var it = self.map.iterator();
+                while (it.next()) |ent| {
+                    const k = ent.key_ptr.*;
+                    const k_end = k.page_base +| k.page_len;
+                    if (k.page_base < range_end and k_end > range_start) {
+                        to_remove[n_rem] = k;
+                        n_rem += 1;
+                        if (n_rem == to_remove.len) break;
+                    }
+                }
+                done = (n_rem < to_remove.len);
+                for (to_remove[0..n_rem]) |k| {
+                    if (self.map.fetchRemove(k)) |kv| {
+                        if (kv.value.resident) {
+                            if (eff_evict) |ef| {
+                                if (eff_ctx) |ec| {
+                                    ef(ec, kv.value.mtl_buf);
+                                    any_evicted = true;
+                                }
+                            }
+                        }
+                        detached[n_det] = kv.value.mtl_buf;
+                        n_det += 1;
+                    }
+                }
+            }
+            if (n_det == 0) break;
+            if (any_evicted) {
+                if (eff_commit) |cf| {
+                    if (eff_ctx) |ec| cf(ec);
+                }
+            }
+            for (detached[0..n_det]) |buf_raw| {
+                self.vt.bufferRelease(buf_raw);
+            }
+            if (done) break;
+        }
+    }
+
     pub fn invalidateRangeWithCallback(
         self: *WrapCache,
         ptr: *const anyopaque,
@@ -239,33 +442,7 @@ pub const WrapCache = struct {
         evict_ctx: ?*anyopaque,
         evict_fn: ?*const fn (*anyopaque, *anyopaque) void,
     ) void {
-        const range_start = @intFromPtr(ptr);
-        const range_end = range_start +| @max(nbytes, 1);
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        while (true) {
-            var to_remove: [64]WrapKey = undefined;
-            var n_rem: usize = 0;
-            var it = self.map.iterator();
-            while (it.next()) |ent| {
-                const k = ent.key_ptr.*;
-                const k_end = k.page_base +| k.page_len;
-                if (k.page_base < range_end and k_end > range_start) {
-                    to_remove[n_rem] = k;
-                    n_rem += 1;
-                    if (n_rem == to_remove.len) break;
-                }
-            }
-            if (n_rem == 0) break;
-            for (to_remove[0..n_rem]) |k| {
-                if (self.map.fetchRemove(k)) |kv| {
-                    if (evict_fn) |ef| {
-                        if (evict_ctx) |ec| ef(ec, kv.value);
-                    }
-                    self.vt.bufferRelease(kv.value);
-                }
-            }
-        }
+        self.invalidateRangeWithResidency(ptr, nbytes, evict_ctx, evict_fn, null);
     }
 
     pub fn invalidateRange(self: *WrapCache, ptr: *const anyopaque, nbytes: usize) void {

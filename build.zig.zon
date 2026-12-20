@@ -7,6 +7,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "scripts",
         "packages/quicklean",
         "docs",
         "README.md",

@@ -19,6 +19,7 @@ pub const precompiled_metal_shaders = [_][]const u8{
     "src/metal/qs_mlx_nax_qmm.metal",
     "src/metal/qs_mlx_nax_sdpa.metal",
     "src/metal/qs_mlx_nax_gemm_thin.metal",
+    "src/metal/qs_mxfp.metal",
 };
 
 pub fn attachPrecompiledMetallibs(
@@ -77,20 +78,26 @@ pub fn attachMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.Reso
     }
 }
 
-pub fn createModule(
-    b: *std.Build,
-    dep: *std.Build.Dependency,
+pub const CreateModuleOptions = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    /// Override AOT Metal shader precompilation (defaults to `target.result.os.tag == .macos`).
+    precompile_metal: ?bool = null,
+};
+
+pub fn createModuleWithOptions(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    options: CreateModuleOptions,
 ) *std.Build.Module {
     const mod = b.createModule(.{
         .root_source_file = dep.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
+        .target = options.target,
+        .optimize = options.optimize,
         .link_libc = true,
     });
     mod.addIncludePath(dep.path("src/c"));
-    if (target.result.os.tag == .macos) {
+    if (options.target.result.os.tag == .macos) {
         mod.addCSourceFile(.{
             .file = dep.path("src/c/qs_metal.m"),
             .flags = &.{ "-O2", "-fobjc-arc", "-Wall", "-Wextra" },
@@ -98,8 +105,21 @@ pub fn createModule(
         mod.linkFramework("Metal", .{});
         mod.linkFramework("Foundation", .{});
     }
-    attachPrecompiledMetallibs(b, mod, dep.path(""), target, optimize, target.result.os.tag == .macos);
+    const precompile_metal = options.precompile_metal orelse (options.target.result.os.tag == .macos);
+    attachPrecompiledMetallibs(b, mod, dep.path(""), options.target, options.optimize, precompile_metal);
     return mod;
+}
+
+pub fn createModule(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    return createModuleWithOptions(b, dep, .{
+        .target = target,
+        .optimize = optimize,
+    });
 }
 
 pub fn build(b: *std.Build) void {
@@ -188,8 +208,17 @@ pub fn build(b: *std.Build) void {
         .root_module = cpu_test_mod,
     });
     const run_cpu = b.addRunArtifact(cpu_tests);
+    const qs_unit_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quicksilver-unit-test",
+        .root_module = qs_mod,
+    });
+    const run_qs_unit = b.addRunArtifact(qs_unit_tests);
     test_step.dependOn(&run_cpu.step);
-    b.step("qs-test", "Run Quicksilver headless tests").dependOn(&run_cpu.step);
+    test_step.dependOn(&run_qs_unit.step);
+    const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
+    qs_test_step.dependOn(&run_cpu.step);
+    qs_test_step.dependOn(&run_qs_unit.step);
 
     const qd_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickdraft/src/tests.zig"),

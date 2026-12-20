@@ -74,20 +74,24 @@ kernel void qs_probe32() {}
 EOF
 
 METAL32_STD=""
-if "$METAL_BIN" -std=metal3.2 -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe32.air" >/dev/null 2>&1 \
-   && "$METALLIB_BIN" "${TMP_DIR}/probe32.air" -o "${TMP_DIR}/probe32.metallib" >/dev/null 2>&1; then
-    METAL32_STD="-std=metal3.2"
-elif "$METAL_BIN" -std=metal3.2 -mmacosx-version-min=15.0 -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe32.air" >/dev/null 2>&1 \
+if "$METAL_BIN" -std=metal3.2 -mmacosx-version-min=15.0 -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe32.air" >/dev/null 2>&1 \
    && "$METALLIB_BIN" "${TMP_DIR}/probe32.air" -o "${TMP_DIR}/probe32.metallib" >/dev/null 2>&1; then
     METAL32_STD="-std=metal3.2 -mmacosx-version-min=15.0"
+elif "$METAL_BIN" -std=metal3.2 -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe32.air" >/dev/null 2>&1 \
+   && "$METALLIB_BIN" "${TMP_DIR}/probe32.air" -o "${TMP_DIR}/probe32.metallib" >/dev/null 2>&1; then
+    METAL32_STD="-std=metal3.2"
 else
     write_stub
     exit 0
 fi
 
-# Probe 2: prefer -fmetal-math-mode=safe / -fmetal-math-mode=fast (exact match to MTLMathModeSafe/Fast),
-# falling back to -fmath-mode=safe / -fno-fast-math on older toolchains. Always pass -O2.
-if "$METAL_BIN" $METAL32_STD -O2 -fmetal-math-mode=safe -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe_safe.air" >/dev/null 2>&1 \
+# Probe 2: prefer -fmetal-math-mode=safe + -fmetal-math-fp32-functions=fast (exact 0-ULP
+# match to Apple MLX's MTLMathModeSafe + default MTLMathFloatingPointFunctionsFast), falling back cleanly.
+if "$METAL_BIN" $METAL32_STD -O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=fast -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe_safe.air" >/dev/null 2>&1 \
+   && "$METAL_BIN" $METAL32_STD -O2 -fmetal-math-mode=fast -fmetal-math-fp32-functions=fast -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe_fast.air" >/dev/null 2>&1; then
+    PRECISE_FLAG="-O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=fast"
+    FAST_FLAG="-O2 -fmetal-math-mode=fast -fmetal-math-fp32-functions=fast"
+elif "$METAL_BIN" $METAL32_STD -O2 -fmetal-math-mode=safe -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe_safe.air" >/dev/null 2>&1 \
    && "$METAL_BIN" $METAL32_STD -O2 -fmetal-math-mode=fast -c "${TMP_DIR}/probe32.metal" -o "${TMP_DIR}/probe_fast.air" >/dev/null 2>&1; then
     PRECISE_FLAG="-O2 -fmetal-math-mode=safe"
     FAST_FLAG="-O2 -fmetal-math-mode=fast"
@@ -100,9 +104,9 @@ else
     FAST_FLAG="-O2 -ffast-math"
 fi
 
-# Probe 3: check Metal 4.1 / 4.0 + MPP (<metal_tensor> + MetalPerformancePrimitives.h) support.
-# Prefer the exact highest Metal 4.x version supported by the build host toolchain and tag each
-# Metal 4 .metallib with its MTLLanguageVersion so runtime never loads a mismatched MPP ABI.
+# Probe 3: independently check Metal 4.0 and Metal 4.1 + MPP (<metal_tensor> + MetalPerformancePrimitives.h)
+# support. Emit BOTH 4.0 (0x00040000) and 4.1 (0x00040001) when supported so binaries match detect_metal_version()
+# on both macOS 26 and macOS 27 without MPP ABI mismatch.
 cat > "${TMP_DIR}/probe40.metal" <<'EOF'
 #include <metal_stdlib>
 #include <metal_tensor>
@@ -111,29 +115,28 @@ using namespace metal;
 kernel void qs_probe40() {}
 EOF
 
-HAS_METAL4=0
-METAL4_STD=""
-METAL4_LANG_VER="0"
-if "$METAL_BIN" -std=metal4.1 -c "${TMP_DIR}/probe40.metal" -o "${TMP_DIR}/probe40.air" >/dev/null 2>&1 \
+HAS_METAL40=0
+METAL40_STD=""
+if "$METAL_BIN" -std=metal4.0 -mmacosx-version-min=26.0 -c "${TMP_DIR}/probe40.metal" -o "${TMP_DIR}/probe40.air" >/dev/null 2>&1 \
    && "$METALLIB_BIN" "${TMP_DIR}/probe40.air" -o "${TMP_DIR}/probe40.metallib" >/dev/null 2>&1; then
-    HAS_METAL4=1
-    METAL4_STD="-std=metal4.1"
-    METAL4_LANG_VER="0x00040001"
-elif "$METAL_BIN" -std=metal4.1 -mmacosx-version-min=27.0 -c "${TMP_DIR}/probe40.metal" -o "${TMP_DIR}/probe40.air" >/dev/null 2>&1 \
-   && "$METALLIB_BIN" "${TMP_DIR}/probe40.air" -o "${TMP_DIR}/probe40.metallib" >/dev/null 2>&1; then
-    HAS_METAL4=1
-    METAL4_STD="-std=metal4.1 -mmacosx-version-min=27.0"
-    METAL4_LANG_VER="0x00040001"
+    HAS_METAL40=1
+    METAL40_STD="-std=metal4.0 -mmacosx-version-min=26.0"
 elif "$METAL_BIN" -std=metal4.0 -c "${TMP_DIR}/probe40.metal" -o "${TMP_DIR}/probe40.air" >/dev/null 2>&1 \
    && "$METALLIB_BIN" "${TMP_DIR}/probe40.air" -o "${TMP_DIR}/probe40.metallib" >/dev/null 2>&1; then
-    HAS_METAL4=1
-    METAL4_STD="-std=metal4.0"
-    METAL4_LANG_VER="0x00040000"
-elif "$METAL_BIN" -std=metal4.0 -mmacosx-version-min=26.0 -c "${TMP_DIR}/probe40.metal" -o "${TMP_DIR}/probe40.air" >/dev/null 2>&1 \
-   && "$METALLIB_BIN" "${TMP_DIR}/probe40.air" -o "${TMP_DIR}/probe40.metallib" >/dev/null 2>&1; then
-    HAS_METAL4=1
-    METAL4_STD="-std=metal4.0 -mmacosx-version-min=26.0"
-    METAL4_LANG_VER="0x00040000"
+    HAS_METAL40=1
+    METAL40_STD="-std=metal4.0"
+fi
+
+HAS_METAL41=0
+METAL41_STD=""
+if "$METAL_BIN" -std=metal4.1 -mmacosx-version-min=27.0 -c "${TMP_DIR}/probe40.metal" -o "${TMP_DIR}/probe41.air" >/dev/null 2>&1 \
+   && "$METALLIB_BIN" "${TMP_DIR}/probe41.air" -o "${TMP_DIR}/probe41.metallib" >/dev/null 2>&1; then
+    HAS_METAL41=1
+    METAL41_STD="-std=metal4.1 -mmacosx-version-min=27.0"
+elif "$METAL_BIN" -std=metal4.1 -c "${TMP_DIR}/probe40.metal" -o "${TMP_DIR}/probe41.air" >/dev/null 2>&1 \
+   && "$METALLIB_BIN" "${TMP_DIR}/probe41.air" -o "${TMP_DIR}/probe41.metallib" >/dev/null 2>&1; then
+    HAS_METAL41=1
+    METAL41_STD="-std=metal4.1"
 fi
 
 compute_sha256_hex() {
@@ -152,10 +155,36 @@ hex_to_zig_bytes() {
 JOB_SRCS=()
 JOB_NAMES=()
 JOB_STEMS=()
+JOB_VER_TAGS=()
 JOB_MODES=()
 JOB_MODE_INTS=()
 JOB_STD_FLAGS=()
 JOB_LANG_VERS=()
+
+add_shader_jobs() {
+    local src="$1"
+    local base="$2"
+    local stem="$3"
+    local ver_tag="$4"
+    local std_flags="$5"
+    local lang_ver="$6"
+    local modes="$7"
+    local mode
+    for mode in $modes; do
+        local mode_int=1
+        if [ "$mode" = "fast" ]; then
+            mode_int=0
+        fi
+        JOB_SRCS+=("$src")
+        JOB_NAMES+=("$base")
+        JOB_STEMS+=("$stem")
+        JOB_VER_TAGS+=("$ver_tag")
+        JOB_MODES+=("$mode")
+        JOB_MODE_INTS+=("$mode_int")
+        JOB_STD_FLAGS+=("$std_flags")
+        JOB_LANG_VERS+=("$lang_ver")
+    done
+}
 
 for src in "$@"; do
     if [ ! -f "$src" ]; then
@@ -179,7 +208,7 @@ for src in "$@"; do
             std_kind="4.0"
             modes="fast precise"
             ;;
-        qs_mlx_nax_qmm.metal|qs_mlx_nax_sdpa.metal|qs_mlx_nax_gemm_thin.metal)
+        qs_mlx_nax_qmm.metal|qs_mlx_nax_sdpa.metal|qs_mlx_nax_gemm_thin.metal|qs_mxfp.metal)
             std_kind="4.0"
             modes="fast precise"
             ;;
@@ -190,29 +219,15 @@ for src in "$@"; do
     esac
 
     if [ "$std_kind" = "4.0" ]; then
-        if [ "$HAS_METAL4" -ne 1 ]; then
-            continue
+        if [ "$HAS_METAL40" -eq 1 ]; then
+            add_shader_jobs "$src" "$base" "$stem" "m40" "$METAL40_STD" "0x00040000" "$modes"
         fi
-        std_flags="$METAL4_STD"
-        lang_ver="$METAL4_LANG_VER"
+        if [ "$HAS_METAL41" -eq 1 ]; then
+            add_shader_jobs "$src" "$base" "$stem" "m41" "$METAL41_STD" "0x00040001" "$modes"
+        fi
     else
-        std_flags="$METAL32_STD"
-        lang_ver="0"
+        add_shader_jobs "$src" "$base" "$stem" "m32" "$METAL32_STD" "0x00030002" "$modes"
     fi
-
-    for mode in $modes; do
-        mode_int=1
-        if [ "$mode" = "fast" ]; then
-            mode_int=0
-        fi
-        JOB_SRCS+=("$src")
-        JOB_NAMES+=("$base")
-        JOB_STEMS+=("$stem")
-        JOB_MODES+=("$mode")
-        JOB_MODE_INTS+=("$mode_int")
-        JOB_STD_FLAGS+=("$std_flags")
-        JOB_LANG_VERS+=("$lang_ver")
-    done
 done
 
 NUM_JOBS="${#JOB_SRCS[@]}"
@@ -221,11 +236,12 @@ if [ "$NUM_JOBS" -eq 0 ]; then
     exit 0
 fi
 
-# Compile all (shader, math_mode) targets in parallel.
+# Compile all (shader, version, math_mode) targets in parallel.
 i=0
 while [ "$i" -lt "$NUM_JOBS" ]; do
     src="${JOB_SRCS[$i]}"
     stem="${JOB_STEMS[$i]}"
+    ver_tag="${JOB_VER_TAGS[$i]}"
     mode="${JOB_MODES[$i]}"
     std_flags="${JOB_STD_FLAGS[$i]}"
     if [ "$mode" = "fast" ]; then
@@ -234,10 +250,11 @@ while [ "$i" -lt "$NUM_JOBS" ]; do
         mflag="$PRECISE_FLAG"
     fi
     inc_dir="$(dirname "$src")"
-    air_path="${TMP_DIR}/${stem}_${mode}.air"
-    lib_path="${OUT_DIR}/${stem}_${mode}.metallib"
-    err_path="${TMP_DIR}/${stem}_${mode}.err"
-    ok_path="${TMP_DIR}/${stem}_${mode}.ok"
+    tag="${stem}_${ver_tag}_${mode}"
+    air_path="${TMP_DIR}/${tag}.air"
+    lib_path="${OUT_DIR}/${tag}.metallib"
+    err_path="${TMP_DIR}/${tag}.err"
+    ok_path="${TMP_DIR}/${tag}.ok"
     (
         if "$METAL_BIN" $std_flags $mflag -I "$inc_dir" -c "$src" -o "$air_path" 2>"$err_path" \
            && "$METALLIB_BIN" "$air_path" -o "$lib_path" 2>>"$err_path" \
@@ -245,7 +262,7 @@ while [ "$i" -lt "$NUM_JOBS" ]; do
             touch "$ok_path"
         else
             rm -f "$lib_path"
-            echo "[quicksilver] warning: AOT precompile skipped for $(basename "$src") ($mode):" >&2
+            echo "[quicksilver] warning: AOT precompile skipped for $(basename "$src") (${ver_tag}/${mode}):" >&2
             head -n 5 "$err_path" >&2 || true
         fi
     ) &
@@ -273,11 +290,13 @@ EOF
         src="${JOB_SRCS[$i]}"
         base="${JOB_NAMES[$i]}"
         stem="${JOB_STEMS[$i]}"
+        ver_tag="${JOB_VER_TAGS[$i]}"
         mode="${JOB_MODES[$i]}"
         mode_int="${JOB_MODE_INTS[$i]}"
         lang_ver="${JOB_LANG_VERS[$i]}"
-        ok_path="${TMP_DIR}/${stem}_${mode}.ok"
-        lib_file="${stem}_${mode}.metallib"
+        tag="${stem}_${ver_tag}_${mode}"
+        ok_path="${TMP_DIR}/${tag}.ok"
+        lib_file="${tag}.metallib"
         if [ -f "$ok_path" ] && [ -s "${OUT_DIR}/${lib_file}" ]; then
             sha_hex="$(compute_sha256_hex "$src")"
             sha_bytes="$(hex_to_zig_bytes "$sha_hex")"

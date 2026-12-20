@@ -35,7 +35,7 @@ fn getLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!
         .cuda_source = if (std.mem.eql(u8, fn_name_z, gate_up_entry)) @embedFile("../cuda/fused_gate_up.cu") else null,
         .math_mode = .precise,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileStaticBundle(dev, bundle);
 }
 
 const QsRmsResParams = extern struct {
@@ -562,7 +562,7 @@ pub fn dispatchGrouped(dev: Device, cache: *PipelineCache, enc: *Encoder, x: Ten
         .lhs_is_u32 = 0,
         .rhs_is_u32 = 0,
     };
-    const pipe = try cache.getOrCompileBundle(dev, .{
+    const pipe = try cache.getOrCompileStaticBundle(dev, .{
         .msl_source = @embedFile("../metal/qs_elem_ops.metal"),
         .fn_name_z = if (q4) "qs_gather_qmm_affine_bf16" else "qs_gather_mm_bf16",
         .math_mode = .precise,

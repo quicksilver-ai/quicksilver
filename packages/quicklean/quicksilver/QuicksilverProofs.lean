@@ -9,6 +9,7 @@ import QuicksilverProofs.HwPrimitives
 import QuicksilverProofs.Layout
 import QuicksilverProofs.MatmulDispatch
 import QuicksilverProofs.QmmDispatch
+import QuicksilverProofs.MxfpDispatch
 import QuicksilverProofs.SdpaDispatch
 import QuicksilverProofs.HomologousKernels
 import QuicksilverProofs.BarrierSoundness

@@ -462,7 +462,7 @@ fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pip
         .msl_source = SOURCE,
         .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileStaticBundle(dev, bundle);
 }
 
 fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
@@ -471,7 +471,7 @@ fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Err
         .msl_source = NAX_OPS_SOURCE,
         .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileStaticBundle(dev, bundle);
 }
 
 /// Create a non-owning sub-slice `Tensor` view inside caller-allocated `scratch` with

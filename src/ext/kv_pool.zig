@@ -30,6 +30,8 @@ pub const KvPool = struct {
     free_stack: []u32,
     in_use: []bool,
     free_top: usize,
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    released: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, dev: device.Device, cfg: KvPoolConfig) Error!KvPool {
         if (cfg.num_layers == 0 or cfg.num_pages == 0 or cfg.page_size == 0 or cfg.num_kv_heads == 0 or cfg.head_dim == 0) {
@@ -46,6 +48,7 @@ pub const KvPool = struct {
             return Error.InvalidShape;
         }
         const elems_per_layer = std.math.mul(usize, @intCast(total_slots_u64), std.math.mul(usize, cfg.num_kv_heads, cfg.head_dim) catch return Error.InvalidShape) catch return Error.InvalidShape;
+        if (elems_per_layer > std.math.maxInt(i64)) return Error.InvalidShape;
         const bytes_per_layer = std.math.mul(usize, elems_per_layer, cfg.dtype.byteSize()) catch return Error.InvalidShape;
 
         const k_bufs = allocator.alloc(Buffer, cfg.num_layers) catch return Error.OutOfMemory;
@@ -87,25 +90,59 @@ pub const KvPool = struct {
         };
     }
 
-    pub fn deinit(self: *KvPool) void {
-        for (self.k_bufs) |*b| b.deinit();
-        for (self.v_bufs) |*b| b.deinit();
-        self.allocator.free(self.k_bufs);
-        self.allocator.free(self.v_bufs);
-        self.allocator.free(self.free_stack);
-        self.allocator.free(self.in_use);
+    pub fn makeResident(
+        self: *const KvPool,
+        queue_raw: ?*anyopaque,
+        make_resident_fn: ?*const fn (?*anyopaque, *anyopaque) void,
+    ) void {
+        const fn_ptr = make_resident_fn orelse return;
+        for (self.k_bufs) |b| fn_ptr(queue_raw, b.raw);
+        for (self.v_bufs) |b| fn_ptr(queue_raw, b.raw);
     }
 
-    pub fn freePageCount(self: KvPool) usize {
+    pub fn evictFromResidency(
+        self: *const KvPool,
+        queue_raw: ?*anyopaque,
+        evict_resident_fn: ?*const fn (?*anyopaque, *anyopaque) void,
+    ) void {
+        const fn_ptr = evict_resident_fn orelse return;
+        for (self.k_bufs) |b| fn_ptr(queue_raw, b.raw);
+        for (self.v_bufs) |b| fn_ptr(queue_raw, b.raw);
+    }
+
+    pub fn deinit(self: *KvPool) void {
+        if (self.released) return;
+        self.released = true;
+        for (self.k_bufs) |*b| b.deinit();
+        for (self.v_bufs) |*b| b.deinit();
+        if (self.k_bufs.len > 0) self.allocator.free(self.k_bufs);
+        if (self.v_bufs.len > 0) self.allocator.free(self.v_bufs);
+        if (self.free_stack.len > 0) self.allocator.free(self.free_stack);
+        if (self.in_use.len > 0) self.allocator.free(self.in_use);
+        self.k_bufs = &.{};
+        self.v_bufs = &.{};
+        self.free_stack = &.{};
+        self.in_use = &.{};
+        self.free_top = 0;
+        _ = std.c.pthread_mutex_destroy(&self.mu);
+    }
+
+    pub fn freePageCount(self: *KvPool) usize {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.free_top;
     }
 
-    pub fn isPageAllocated(self: KvPool, page_id: u32) bool {
-        if (page_id >= self.cfg.num_pages) return false;
+    pub fn isPageAllocated(self: *KvPool, page_id: u32) bool {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (page_id >= self.in_use.len) return false;
         return self.in_use[page_id];
     }
 
     pub fn allocPage(self: *KvPool) Error!u32 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.free_top == 0) return Error.ArenaOutOfMemory;
         self.free_top -= 1;
         const id = self.free_stack[self.free_top];
@@ -113,12 +150,14 @@ pub const KvPool = struct {
         return id;
     }
 
-    /// Runtime-checked page release: rejects out-of-range IDs and double-frees cleanly
+    /// Runtime-checked thread-safe page release: rejects out-of-range IDs and double-frees cleanly
     /// instead of corrupting `free_stack`.
     pub fn freePage(self: *KvPool, page_id: u32) Error!void {
-        if (page_id >= self.cfg.num_pages) return Error.InvalidShape;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (page_id >= self.in_use.len) return Error.InvalidShape;
         if (!self.in_use[page_id]) return Error.UnsupportedOperation;
-        if (self.free_top >= self.cfg.num_pages) return Error.UnsupportedOperation;
+        if (self.free_top >= self.free_stack.len) return Error.UnsupportedOperation;
         self.in_use[page_id] = false;
         self.free_stack[self.free_top] = page_id;
         self.free_top += 1;

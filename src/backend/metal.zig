@@ -36,6 +36,12 @@ pub const c = struct {
     pub extern "c" fn qs_queue_make_resident(queue: ?*anyopaque, buf: ?*anyopaque) void;
     pub extern "c" fn qs_queue_evict_resident(queue: ?*anyopaque, buf: ?*anyopaque) void;
     pub extern "c" fn qs_queue_commit_residency(queue: ?*anyopaque) void;
+    pub extern "c" fn qs_queue_prepare_commit(queue: ?*anyopaque) void;
+    pub extern "c" fn qs_queue_set_wired_limit(queue: ?*anyopaque, limit_bytes: u64, out_prev_bytes: ?*u64) c_int;
+    pub extern "c" fn qs_queue_resident_bytes(queue: ?*anyopaque) u64;
+    pub extern "c" fn qs_queue_wired_limit_bytes(queue: ?*anyopaque) u64;
+    pub extern "c" fn qs_queue_residency_set_count(queue: ?*anyopaque) u32;
+    pub extern "c" fn qs_queue_set_max_bytes_per_set_for_test(queue: ?*anyopaque, max_bytes_per_set: u64) void;
 
     pub extern "c" fn qs_buffer_alloc(dev: ?*anyopaque, length: usize) ?*anyopaque;
     pub extern "c" fn qs_buffer_wrap_nocopy(dev: ?*anyopaque, page_aligned_ptr: ?*anyopaque, page_aligned_len: usize) ?*anyopaque;
@@ -306,6 +312,63 @@ pub fn commitResidency(stream_raw: *anyopaque) void {
     if (comptime is_macos) {
         c.qs_queue_commit_residency(stream_raw);
     }
+}
+
+pub fn prepareCommit(stream_raw: *anyopaque) void {
+    if (comptime is_macos) {
+        c.qs_queue_prepare_commit(stream_raw);
+    }
+}
+
+pub fn releaseBufferRaw(buf_raw: *anyopaque) void {
+    if (comptime is_macos) {
+        c.qs_buffer_release(buf_raw);
+    }
+}
+
+pub fn setWiredLimit(stream_raw: *anyopaque, limit_bytes: u64) Error!u64 {
+    if (comptime is_macos) {
+        var prev: u64 = 0;
+        if (c.qs_queue_set_wired_limit(stream_raw, limit_bytes, &prev) != 0) {
+            return Error.InvalidShape;
+        }
+        return prev;
+    }
+    return 0;
+}
+
+pub fn residentBytes(stream_raw: *anyopaque) u64 {
+    if (comptime is_macos) {
+        return c.qs_queue_resident_bytes(stream_raw);
+    }
+    return 0;
+}
+
+pub fn wiredLimitBytes(stream_raw: *anyopaque) u64 {
+    if (comptime is_macos) {
+        return c.qs_queue_wired_limit_bytes(stream_raw);
+    }
+    return 0;
+}
+
+pub fn residencySetCount(stream_raw: *anyopaque) u32 {
+    if (comptime is_macos) {
+        return c.qs_queue_residency_set_count(stream_raw);
+    }
+    return 0;
+}
+
+pub fn setMaxBytesPerSetForTest(stream_raw: *anyopaque, max_bytes_per_set: u64) void {
+    if (comptime is_macos) {
+        c.qs_queue_set_max_bytes_per_set_for_test(stream_raw, max_bytes_per_set);
+    }
+}
+
+pub fn bufferLength(buf_raw: *anyopaque) usize {
+    if (comptime is_macos) {
+        return c.qs_buffer_length(buf_raw);
+    }
+    return 0;
 }
 
 fn streamRelease(stream: *anyopaque) void {

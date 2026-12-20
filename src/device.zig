@@ -103,6 +103,7 @@ pub const Device = struct {
 pub const Stream = struct {
     vt: *const hal.VTable,
     raw: *anyopaque,
+    is_secondary: bool = false,
 
     pub fn deinit(self: *Stream) void {
         self.vt.streamRelease(self.raw);
@@ -159,20 +160,74 @@ pub const Pipeline = struct {
     }
 };
 
-/// Thread-safe in-memory kernel/PSO cache with a lock-free 2-way set-associative fast table.
-/// - Built-in `@embedFile` / `KernelBundle` shaders use `getOrCompileStatic` / `getOrCompileBundle`,
-///   keyed by `(backend, lang, math_mode, source.ptr, source.len, fn_name)` (~40 bytes hashed instead
-///   of 45-215 KiB per op) with lock-free atomic fast-table hits (~3-5 ns, zero mutex lock).
-/// - Dynamic / heap-allocated shader sources (`getOrCompile` / `getOrCompileLang`, e.g. `custom_kernel`)
-///   hash full source bytes via `hashKey` so freed/reused heap buffers never alias, while still
-///   benefiting from lock-free fast-table hits.
+var g_next_pipeline_cache_id: std.atomic.Value(u64) = .init(1);
+
+/// Thread-safe in-memory kernel/PSO cache with a lock-free 2-way set-associative fast table,
+/// full structural key equality (collision-safe across 64-bit hash collisions), and per-key
+/// single-flight compile serialization.
+/// - `getOrCompile` / `getOrCompileLang` / `getOrCompileBundle` hash full source bytes into a
+///   128-bit digest + source length so freed/reused heap buffers never alias.
+/// - Explicit `getOrCompileStatic` is keyed by `(dev_raw, backend, lang, math_mode, source.ptr,
+///   source.len, fn_name)` for immutable `@embedFile` shader sources whose address never changes.
 pub const PipelineCache = struct {
     const FAST_SETS: usize = 512;
     const FAST_MASK: usize = FAST_SETS - 1;
 
+    const LookupKey = struct {
+        hash: u64,
+        dev_raw: usize,
+        kind: BackendKind,
+        lang: KernelLanguage,
+        math_mode: MathMode,
+        is_static: bool,
+        source_len: usize,
+        source_hash_128: [2]u64,
+        fn_name: []const u8,
+
+        inline fn eqlEntry(self: LookupKey, entry: *const CacheEntry) bool {
+            return self.hash == entry.hash and
+                self.dev_raw == entry.dev_raw and
+                self.kind == entry.kind and
+                self.lang == entry.lang and
+                self.math_mode == entry.math_mode and
+                self.is_static == entry.is_static and
+                self.source_len == entry.source_len and
+                self.source_hash_128[0] == entry.source_hash_128[0] and
+                self.source_hash_128[1] == entry.source_hash_128[1] and
+                std.mem.eql(u8, self.fn_name, entry.fn_name);
+        }
+
+        inline fn eqlKey(self: LookupKey, other: LookupKey) bool {
+            return self.hash == other.hash and
+                self.dev_raw == other.dev_raw and
+                self.kind == other.kind and
+                self.lang == other.lang and
+                self.math_mode == other.math_mode and
+                self.is_static == other.is_static and
+                self.source_len == other.source_len and
+                self.source_hash_128[0] == other.source_hash_128[0] and
+                self.source_hash_128[1] == other.source_hash_128[1] and
+                std.mem.eql(u8, self.fn_name, other.fn_name);
+        }
+    };
+
     const CacheEntry = struct {
-        key: u64,
+        hash: u64,
+        dev_raw: usize,
+        kind: BackendKind,
+        lang: KernelLanguage,
+        math_mode: MathMode,
+        is_static: bool,
+        source_len: usize,
+        source_hash_128: [2]u64,
+        fn_name: []u8,
         pipe: Pipeline,
+        next: ?*CacheEntry = null, // guarded exclusively by `PipelineCache.mu`
+    };
+
+    const InFlight = struct {
+        key: LookupKey,
+        next: ?*InFlight = null,
     };
 
     const FastSet = struct {
@@ -181,13 +236,20 @@ pub const PipelineCache = struct {
     };
 
     allocator: std.mem.Allocator,
+    instance_id: u64,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    cond: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
     map: std.AutoHashMapUnmanaged(u64, *CacheEntry) = .{},
+    entry_count: usize = 0,
+    in_flight_head: ?*InFlight = null,
     fast_sets: [FAST_SETS]FastSet = @splat(.{}),
 
     pub fn init(allocator: std.mem.Allocator) PipelineCache {
         hal.metal.registerPrecompiledLibraries();
-        return .{ .allocator = allocator };
+        return .{
+            .allocator = allocator,
+            .instance_id = g_next_pipeline_cache_id.fetchAdd(1, .monotonic),
+        };
     }
 
     pub fn deinit(self: *PipelineCache) void {
@@ -197,70 +259,157 @@ pub const PipelineCache = struct {
             set.w1.store(0, .monotonic);
         }
         var it = self.map.valueIterator();
-        while (it.next()) |entry_ptr| {
-            const entry = entry_ptr.*;
-            entry.pipe.deinit();
-            self.allocator.destroy(entry);
+        while (it.next()) |head_ptr| {
+            var cur: ?*CacheEntry = head_ptr.*;
+            while (cur) |entry| {
+                const nxt = entry.next;
+                entry.pipe.deinit();
+                self.allocator.free(entry.fn_name);
+                self.allocator.destroy(entry);
+                cur = nxt;
+            }
         }
         self.map.deinit(self.allocator);
+        self.entry_count = 0;
+        self.in_flight_head = null;
         _ = std.c.pthread_mutex_unlock(&self.mu);
+        _ = std.c.pthread_cond_destroy(&self.cond);
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
-    pub fn hashKey(kind: BackendKind, lang: KernelLanguage, source: []const u8, fn_name: []const u8, math_mode: MathMode) u64 {
-        var h = std.hash.Wyhash.init(0x5153_5053_4f32_0001); // "QSPSO2"
-        h.update(&.{ @intFromEnum(kind), @intFromEnum(lang), @intCast(@intFromEnum(math_mode)) });
-        const src_len: u64 = source.len;
-        h.update(std.mem.asBytes(&src_len));
-        h.update(source);
+    fn computeSourceHash128(source: []const u8) [2]u64 {
+        var h0 = std.hash.Wyhash.init(0x5153_5053_4f32_0001); // "QSPSO2"
+        h0.update(source);
+        var h1 = std.hash.Wyhash.init(0x9e37_79b9_7f4a_7c15);
+        h1.update(source);
+        return .{ h0.final(), h1.final() };
+    }
+
+    fn hashFromSourceHash(
+        dev_raw: usize,
+        kind: BackendKind,
+        lang: KernelLanguage,
+        is_static: bool,
+        source_len: usize,
+        source_hash_128: [2]u64,
+        fn_name: []const u8,
+        math_mode: MathMode,
+    ) u64 {
+        const seed: u64 = if (is_static) 0x5153_5053_4f53_0001 else 0x5153_5053_4f32_0001;
+        var h = std.hash.Wyhash.init(seed);
+        const dev_id: u64 = @intCast(dev_raw);
+        h.update(std.mem.asBytes(&dev_id));
+        const meta: [4]u8 = .{
+            @intFromEnum(kind),
+            @intFromEnum(lang),
+            @intCast(@intFromEnum(math_mode)),
+            if (is_static) 1 else 0,
+        };
+        h.update(&meta);
+        const slen: u64 = source_len;
+        h.update(std.mem.asBytes(&slen));
+        h.update(std.mem.asBytes(&source_hash_128));
         const fn_len: u64 = fn_name.len;
         h.update(std.mem.asBytes(&fn_len));
         h.update(fn_name);
         return h.final();
     }
 
-    /// Fast O(fn_name.len) key for immutable static / `@embedFile` shader sources.
-    /// Hashes `(kind, lang, math_mode, source.ptr, source.len, fn_name)` instead of scanning
-    /// 45-215 KiB of shader text on every op dispatch.
-    pub fn hashStaticKey(
+    pub fn hashKey(
+        dev_raw: usize,
         kind: BackendKind,
         lang: KernelLanguage,
         source: []const u8,
         fn_name: []const u8,
         math_mode: MathMode,
     ) u64 {
-        var h = std.hash.Wyhash.init(0x5153_5053_4f53_0001); // "QSPSOS" (disjoint from "QSPSO2")
-        const meta: [3]u8 = .{ @intFromEnum(kind), @intFromEnum(lang), @intCast(@intFromEnum(math_mode)) };
-        h.update(&meta);
+        const src_h = computeSourceHash128(source);
+        return hashFromSourceHash(dev_raw, kind, lang, false, source.len, src_h, fn_name, math_mode);
+    }
+
+    /// Fast O(fn_name.len) key for immutable static / `@embedFile` shader sources.
+    /// Hashes `(dev_raw, kind, lang, math_mode, source.ptr, source.len, fn_name)` instead of
+    /// scanning 45-215 KiB of shader text on every op dispatch.
+    pub fn hashStaticKey(
+        dev_raw: usize,
+        kind: BackendKind,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name: []const u8,
+        math_mode: MathMode,
+    ) u64 {
         const src_id: [2]u64 = .{
             @as(u64, @intFromPtr(source.ptr)),
             @as(u64, source.len),
         };
-        h.update(std.mem.asBytes(&src_id));
-        const fn_len: u64 = fn_name.len;
-        h.update(std.mem.asBytes(&fn_len));
-        h.update(fn_name);
-        return h.final();
+        return hashFromSourceHash(dev_raw, kind, lang, true, source.len, src_id, fn_name, math_mode);
     }
 
-    inline fn fastLookup(self: *const PipelineCache, key: u64) ?Pipeline {
-        const set_idx: usize = @intCast(key & FAST_MASK);
+    fn makeContentKey(
+        dev_raw: usize,
+        kind: BackendKind,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name: []const u8,
+        math_mode: MathMode,
+    ) LookupKey {
+        const src_h = computeSourceHash128(source);
+        return .{
+            .hash = hashFromSourceHash(dev_raw, kind, lang, false, source.len, src_h, fn_name, math_mode),
+            .dev_raw = dev_raw,
+            .kind = kind,
+            .lang = lang,
+            .math_mode = math_mode,
+            .is_static = false,
+            .source_len = source.len,
+            .source_hash_128 = src_h,
+            .fn_name = fn_name,
+        };
+    }
+
+    fn makeStaticKey(
+        dev_raw: usize,
+        kind: BackendKind,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name: []const u8,
+        math_mode: MathMode,
+    ) LookupKey {
+        const src_id: [2]u64 = .{
+            @as(u64, @intFromPtr(source.ptr)),
+            @as(u64, source.len),
+        };
+        return .{
+            .hash = hashFromSourceHash(dev_raw, kind, lang, true, source.len, src_id, fn_name, math_mode),
+            .dev_raw = dev_raw,
+            .kind = kind,
+            .lang = lang,
+            .math_mode = math_mode,
+            .is_static = true,
+            .source_len = source.len,
+            .source_hash_128 = src_id,
+            .fn_name = fn_name,
+        };
+    }
+
+    inline fn fastLookup(self: *const PipelineCache, lkey: LookupKey) ?Pipeline {
+        const set_idx: usize = @intCast(lkey.hash & FAST_MASK);
         const set = &self.fast_sets[set_idx];
         const p0 = set.w0.load(.acquire);
         if (p0 != 0) {
             const e0: *const CacheEntry = @ptrFromInt(p0);
-            if (e0.key == key) return e0.pipe;
+            if (lkey.eqlEntry(e0)) return e0.pipe;
         }
         const p1 = set.w1.load(.acquire);
         if (p1 != 0) {
             const e1: *const CacheEntry = @ptrFromInt(p1);
-            if (e1.key == key) return e1.pipe;
+            if (lkey.eqlEntry(e1)) return e1.pipe;
         }
         return null;
     }
 
-    inline fn fastInsertLocked(self: *PipelineCache, key: u64, entry: *const CacheEntry) void {
-        const set_idx: usize = @intCast(key & FAST_MASK);
+    inline fn fastInsertLocked(self: *PipelineCache, entry: *const CacheEntry) void {
+        const set_idx: usize = @intCast(entry.hash & FAST_MASK);
         const set = &self.fast_sets[set_idx];
         const addr = @intFromPtr(entry);
         const cur0 = set.w0.load(.monotonic);
@@ -276,51 +425,130 @@ pub const PipelineCache = struct {
             return;
         }
         // Shift way 0 -> way 1 before updating way 0 so concurrent readers searching for cur0
-        // still hit in way 1 if they race with the way 0 store. Entries remain immutable until deinit.
+        // still hit in way 1 if they race with the way 0 store. Entry payloads remain immutable until deinit.
         set.w1.store(cur0, .release);
         set.w0.store(addr, .release);
+    }
+
+    fn findLocked(self: *const PipelineCache, lkey: LookupKey) ?*CacheEntry {
+        var cur = self.map.get(lkey.hash);
+        while (cur) |entry| {
+            if (lkey.eqlEntry(entry)) return entry;
+            cur = entry.next;
+        }
+        return null;
+    }
+
+    fn hasInFlightLocked(self: *const PipelineCache, lkey: LookupKey) bool {
+        var cur = self.in_flight_head;
+        while (cur) |node| {
+            if (lkey.eqlKey(node.key)) return true;
+            cur = node.next;
+        }
+        return false;
+    }
+
+    fn removeInFlightLocked(self: *PipelineCache, target: *InFlight) void {
+        var link: *?*InFlight = &self.in_flight_head;
+        while (link.*) |node| {
+            if (node == target) {
+                link.* = node.next;
+                node.next = null;
+                return;
+            }
+            link = &node.next;
+        }
     }
 
     fn getOrCompileByKey(
         self: *PipelineCache,
         dev: Device,
-        key: u64,
+        lkey: LookupKey,
         lang: KernelLanguage,
         source: []const u8,
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
     ) Error!Pipeline {
-        if (self.fastLookup(key)) |cached| return cached;
+        if (self.fastLookup(lkey)) |cached| return cached;
+
+        var flight: InFlight = .{ .key = lkey };
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
-            if (self.map.get(key)) |entry| {
-                self.fastInsertLocked(key, entry);
-                return entry.pipe;
+            while (true) {
+                if (self.findLocked(lkey)) |entry| {
+                    self.fastInsertLocked(entry);
+                    return entry.pipe;
+                }
+                if (self.hasInFlightLocked(lkey)) {
+                    _ = std.c.pthread_cond_wait(&self.cond, &self.mu);
+                    continue;
+                }
+                flight.next = self.in_flight_head;
+                self.in_flight_head = &flight;
+                break;
             }
         }
-        var compiled = try dev.compileKernel(lang, source, fn_name_z, math_mode);
+
+        // Compile outside `self.mu` so unrelated shaders compile concurrently while
+        // duplicate requests for the same key wait on `self.cond` (single-flight).
+        var compiled = dev.compileKernel(lang, source, fn_name_z, math_mode) catch |err| {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            self.removeInFlightLocked(&flight);
+            _ = std.c.pthread_cond_broadcast(&self.cond);
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            return err;
+        };
+
         _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        if (self.map.get(key)) |existing| {
+        defer {
+            self.removeInFlightLocked(&flight);
+            _ = std.c.pthread_cond_broadcast(&self.cond);
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+        }
+
+        if (self.findLocked(lkey)) |existing| {
             compiled.deinit();
-            self.fastInsertLocked(key, existing);
+            self.fastInsertLocked(existing);
             return existing.pipe;
         }
+
+        const fn_copy = self.allocator.dupe(u8, fn_name_z) catch {
+            compiled.deinit();
+            return Error.OutOfMemory;
+        };
         const entry = self.allocator.create(CacheEntry) catch {
+            self.allocator.free(fn_copy);
             compiled.deinit();
             return Error.OutOfMemory;
         };
         entry.* = .{
-            .key = key,
+            .hash = lkey.hash,
+            .dev_raw = lkey.dev_raw,
+            .kind = lkey.kind,
+            .lang = lkey.lang,
+            .math_mode = lkey.math_mode,
+            .is_static = lkey.is_static,
+            .source_len = lkey.source_len,
+            .source_hash_128 = lkey.source_hash_128,
+            .fn_name = fn_copy,
             .pipe = compiled,
+            .next = null,
         };
-        self.map.put(self.allocator, key, entry) catch {
+        const gop = self.map.getOrPut(self.allocator, lkey.hash) catch {
             self.allocator.destroy(entry);
+            self.allocator.free(fn_copy);
             compiled.deinit();
             return Error.OutOfMemory;
         };
-        self.fastInsertLocked(key, entry);
+        if (gop.found_existing) {
+            entry.next = gop.value_ptr.*;
+            gop.value_ptr.* = entry;
+        } else {
+            gop.value_ptr.* = entry;
+        }
+        self.entry_count += 1;
+        self.fastInsertLocked(entry);
         return compiled;
     }
 
@@ -332,8 +560,8 @@ pub const PipelineCache = struct {
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
     ) Error!Pipeline {
-        const key = hashKey(dev.vt.kind, lang, source, fn_name_z, math_mode);
-        return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode);
+        const lkey = makeContentKey(@intFromPtr(dev.raw), dev.vt.kind, lang, source, fn_name_z, math_mode);
+        return self.getOrCompileByKey(dev, lkey, lang, source, fn_name_z, math_mode);
     }
 
     /// Zero-full-source-hash lookup/compile for immutable static / `@embedFile` shader sources.
@@ -347,11 +575,21 @@ pub const PipelineCache = struct {
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
     ) Error!Pipeline {
-        const key = hashStaticKey(dev.vt.kind, lang, source, fn_name_z, math_mode);
-        return self.getOrCompileByKey(dev, key, lang, source, fn_name_z, math_mode);
+        const lkey = makeStaticKey(@intFromPtr(dev.raw), dev.vt.kind, lang, source, fn_name_z, math_mode);
+        return self.getOrCompileByKey(dev, lkey, lang, source, fn_name_z, math_mode);
     }
 
     pub fn getOrCompileBundle(
+        self: *PipelineCache,
+        dev: Device,
+        bundle: KernelBundle,
+    ) Error!Pipeline {
+        const target = bundle.sourceFor(dev.vt.kind) orelse return Error.UnsupportedOperation;
+        return self.getOrCompileLang(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode);
+    }
+
+    /// Zero-full-source-hash bundle lookup/compile for immutable static / `@embedFile` bundles.
+    pub fn getOrCompileStaticBundle(
         self: *PipelineCache,
         dev: Device,
         bundle: KernelBundle,
@@ -374,6 +612,6 @@ pub const PipelineCache = struct {
     pub fn count(self: *PipelineCache) usize {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        return self.map.count();
+        return self.entry_count;
     }
 };

@@ -182,11 +182,14 @@ pub const ReplayGraph = struct {
     pub const CmdBuilder = struct {
         graph: *ReplayGraph,
         binding_start: u32,
+        bytes_pool_start: usize = 0,
         binding_count: u8 = 0,
         tgmem_len: usize = 0,
         tgmem_idx: u32 = 0,
+        overflowed: bool = false,
 
         pub fn bindBuffer(self: *CmdBuilder, slot: u8, buf_handle: *anyopaque, offset: usize) Error!void {
+            if (self.overflowed) return Error.OutOfMemory;
             if (slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
             if (self.binding_count == std.math.maxInt(u8)) return Error.BufferSlotOverflow;
             self.graph.bindings.append(self.graph.allocator, .{
@@ -199,14 +202,19 @@ pub const ReplayGraph = struct {
         }
 
         pub fn bindBytes(self: *CmdBuilder, slot: u8, data: []const u8) Error!void {
+            if (self.overflowed) return Error.OutOfMemory;
             if (slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
             if (self.binding_count == std.math.maxInt(u8)) return Error.BufferSlotOverflow;
             if (data.len == 0 or data.len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
-            const pool_off: u32 = @intCast(self.graph.bytes_pool.items.len);
+            if (self.graph.bytes_pool.items.len > std.math.maxInt(u32)) return Error.OutOfMemory;
+            const prev_pool_len = self.graph.bytes_pool.items.len;
+            const pool_off: u32 = @intCast(prev_pool_len);
             self.graph.bytes_pool.appendSlice(self.graph.allocator, data) catch return Error.OutOfMemory;
+            errdefer self.graph.bytes_pool.items.len = prev_pool_len;
             self.graph.bindings.append(self.graph.allocator, .{
                 .slot = slot,
                 .kind = .inline_bytes,
+                .is_write = false,
                 .offset_or_len = data.len,
                 .bytes_pool_off = pool_off,
             }) catch return Error.OutOfMemory;
@@ -226,6 +234,7 @@ pub const ReplayGraph = struct {
         }
 
         pub fn bindPatchSlotOffset(self: *CmdBuilder, slot: u8, patch_id: u16, rel_offset: usize) Error!void {
+            if (self.overflowed) return Error.OutOfMemory;
             if (slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
             if (self.binding_count == std.math.maxInt(u8)) return Error.BufferSlotOverflow;
             self.graph.bindings.append(self.graph.allocator, .{
@@ -254,6 +263,7 @@ pub const ReplayGraph = struct {
             use_threadgroups: bool,
             barrier_before: bool,
         ) Error!void {
+            if (self.overflowed) return Error.OutOfMemory;
             self.graph.cmds.append(self.graph.allocator, .{
                 .pso = pso,
                 .binding_start = self.binding_start,
@@ -264,15 +274,22 @@ pub const ReplayGraph = struct {
                 .tg = tg,
                 .tgmem_len = self.tgmem_len,
                 .tgmem_idx = self.tgmem_idx,
-            }) catch return Error.OutOfMemory;
+            }) catch {
+                self.graph.bindings.items.len = @min(self.graph.bindings.items.len, @as(usize, self.binding_start));
+                self.graph.bytes_pool.items.len = @min(self.graph.bytes_pool.items.len, self.bytes_pool_start);
+                return Error.OutOfMemory;
+            };
         }
     };
 
     pub fn beginCmd(self: *ReplayGraph) CmdBuilder {
         self.baked_valid = false;
+        const start_opt = std.math.cast(u32, self.bindings.items.len);
         return .{
             .graph = self,
-            .binding_start = @intCast(self.bindings.items.len),
+            .binding_start = start_opt orelse std.math.maxInt(u32),
+            .bytes_pool_start = self.bytes_pool.items.len,
+            .overflowed = (start_opt == null),
         };
     }
 
@@ -316,6 +333,9 @@ pub const ReplayGraph = struct {
                 c_patches[i] = .{ .mtl_buf = pt.mtl_buf, .byte_offset = pt.byte_offset };
             }
             if (all_buf_patches) {
+                if (barrier_mode == .every_cmd and self.cmds.items.len > 0 and self.cmds.items[0].barrier_before) {
+                    enc.memoryBarrierBuffers();
+                }
                 const replay_batch_fn = enc.vt.encReplayBatch.?;
                 const mode_u8: u8 = switch (barrier_mode) {
                     .scheduled => 0,
@@ -346,7 +366,7 @@ pub const ReplayGraph = struct {
             const do_barrier = switch (barrier_mode) {
                 .scheduled => cmd.barrier_before,
                 .none => false,
-                .every_cmd => ci > 0,
+                .every_cmd => ci > 0 or cmd.barrier_before,
             };
             if (do_barrier) enc.memoryBarrierBuffers();
             if (last_pso_raw != cmd.pso.raw) {
@@ -356,8 +376,9 @@ pub const ReplayGraph = struct {
             if (cmd.tgmem_len > 0) {
                 enc.setThreadgroupMemory(cmd.tgmem_len, cmd.tgmem_idx);
             }
-            const start = cmd.binding_start;
-            const end = start + cmd.binding_count;
+            const start: usize = cmd.binding_start;
+            const end = std.math.add(usize, start, cmd.binding_count) catch return Error.InvalidShape;
+            if (end > self.bindings.items.len) return Error.InvalidShape;
             if (enc.raw != null and enc.recorder == null and enc.vt.encSetBuffers != null) {
                 const raw_enc = enc.raw.?;
                 const set_bufs_fn = enc.vt.encSetBuffers.?;
@@ -371,7 +392,7 @@ pub const ReplayGraph = struct {
                     var resolved_off: usize = 0;
                     switch (b.kind) {
                         .buffer => {
-                            resolved_buf = b.mtl_buf.?;
+                            resolved_buf = b.mtl_buf orelse return Error.InvalidShape;
                             resolved_off = b.offset_or_len;
                         },
                         .inline_bytes => {
@@ -380,7 +401,10 @@ pub const ReplayGraph = struct {
                                 run_len = 0;
                             }
                             if (b.slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
-                            const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
+                            const pool_start: usize = b.bytes_pool_off;
+                            const pool_end = std.math.add(usize, pool_start, b.offset_or_len) catch return Error.InvalidShape;
+                            if (pool_end > self.bytes_pool.items.len) return Error.InvalidShape;
+                            const slice = self.bytes_pool.items[pool_start..pool_end];
                             if (slice.len == 0 or slice.len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
                             enc.vt.encSetBytes(raw_enc, slice.ptr, slice.len, b.slot);
                             continue;
@@ -390,10 +414,10 @@ pub const ReplayGraph = struct {
                             var pt = patch_tensors[b.patch_id];
                             if (b.offset_or_len > 0) {
                                 if (pt.mtl_buf != null) {
-                                    pt.byte_offset += b.offset_or_len;
-                                } else if (pt.inline_ptr) |ip| {
-                                    const p: [*]const u8 = @ptrCast(ip);
-                                    pt.inline_ptr = @ptrCast(p + b.offset_or_len);
+                                    pt.byte_offset = std.math.add(usize, pt.byte_offset, b.offset_or_len) catch return Error.InvalidShape;
+                                } else {
+                                    // Sliced inline patch tensors cannot be safely re-bound without slice byte length.
+                                    return Error.UnsupportedOperation;
                                 }
                             }
                             if (pt.mtl_buf) |mb| {
@@ -404,7 +428,7 @@ pub const ReplayGraph = struct {
                                     set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
                                     run_len = 0;
                                 }
-                                try enc.setTensor(pt, b.slot);
+                                try enc.setTensorAccess(pt, b.slot, b.is_write);
                                 continue;
                             }
                         },
@@ -430,9 +454,12 @@ pub const ReplayGraph = struct {
             } else {
                 for (self.bindings.items[start..end]) |b| {
                     switch (b.kind) {
-                        .buffer => try enc.setBuffer(b.mtl_buf.?, b.offset_or_len, b.slot),
+                        .buffer => try enc.setBufferAccess(b.mtl_buf orelse return Error.InvalidShape, b.offset_or_len, b.slot, b.is_write),
                         .inline_bytes => {
-                            const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
+                            const pool_start: usize = b.bytes_pool_off;
+                            const pool_end = std.math.add(usize, pool_start, b.offset_or_len) catch return Error.InvalidShape;
+                            if (pool_end > self.bytes_pool.items.len) return Error.InvalidShape;
+                            const slice = self.bytes_pool.items[pool_start..pool_end];
                             try enc.setBytes(slice.ptr, slice.len, b.slot);
                         },
                         .patch_tensor => {
@@ -440,13 +467,15 @@ pub const ReplayGraph = struct {
                             var pt = patch_tensors[b.patch_id];
                             if (b.offset_or_len > 0) {
                                 if (pt.mtl_buf != null) {
-                                    pt.byte_offset += b.offset_or_len;
-                                } else if (pt.inline_ptr) |ip| {
-                                    const p: [*]const u8 = @ptrCast(ip);
-                                    pt.inline_ptr = @ptrCast(p + b.offset_or_len);
+                                    pt.byte_offset = std.math.add(usize, pt.byte_offset, b.offset_or_len) catch return Error.InvalidShape;
+                                    if (pt.patch_id != null) {
+                                        pt.patch_rel_offset = std.math.add(usize, pt.patch_rel_offset, b.offset_or_len) catch return Error.InvalidShape;
+                                    }
+                                } else {
+                                    return Error.UnsupportedOperation;
                                 }
                             }
-                            try enc.setTensor(pt, b.slot);
+                            try enc.setTensorAccess(pt, b.slot, b.is_write);
                         },
                     }
                 }
@@ -491,10 +520,11 @@ pub const ReplayGraph = struct {
         errdefer a_mem.free(cmd_waves);
         if (n_cmds == 0) return .{ .cmd_waves = cmd_waves, .n_waves = 0 };
 
+        const initial_barrier = self.cmds.items[0].barrier_before;
         if (!enable_concurrent) {
             for (0..n_cmds) |ci| {
                 cmd_waves[ci] = @intCast(ci);
-                self.cmds.items[ci].barrier_before = (ci > 0);
+                self.cmds.items[ci].barrier_before = if (ci == 0) initial_barrier else true;
             }
             return .{ .cmd_waves = cmd_waves, .n_waves = @intCast(n_cmds) };
         }
@@ -573,13 +603,15 @@ pub const ReplayGraph = struct {
         defer a_mem.free(orig_lvl);
 
         var max_lvl_so_far: i32 = -1;
+        var min_fence_lvl: i32 = 0;
         for (self.cmds.items, 0..) |cmd, ci| {
-            var lvl: i32 = 0;
             if (cmd.barrier_before and max_lvl_so_far >= 0) {
-                lvl = @max(lvl, max_lvl_so_far + 1);
+                min_fence_lvl = @max(min_fence_lvl, max_lvl_so_far + 1);
             }
-            const start = cmd.binding_start;
-            const end = start + cmd.binding_count;
+            var lvl: i32 = min_fence_lvl;
+            const start: usize = cmd.binding_start;
+            const end = std.math.add(usize, start, cmd.binding_count) catch return Error.InvalidShape;
+            if (end > self.bindings.items.len) return Error.InvalidShape;
             for (self.bindings.items[start..end]) |b| {
                 var res_id: usize = undefined;
                 var is_w: bool = true;
@@ -671,7 +703,7 @@ pub const ReplayGraph = struct {
         for (perm, 0..) |orig_i, k| {
             var c = self.cmds.items[orig_i];
             const w: u32 = @intCast(orig_lvl[orig_i]);
-            c.barrier_before = (k > 0 and orig_lvl[orig_i] > orig_lvl[perm[k - 1]]);
+            c.barrier_before = if (k == 0) initial_barrier else (orig_lvl[orig_i] > orig_lvl[perm[k - 1]]);
             sorted_cmds[k] = c;
             cmd_waves[k] = w;
             if (w > max_wave) max_wave = w;
@@ -694,11 +726,19 @@ pub const ReplayGraph = struct {
     ) Error!usize {
         if (cmd_waves.len < self.cmds.items.len) return Error.InvalidShape;
         const a_mem = self.allocator;
+        // Reset liveness fields on `allocs` in case caller reuses the slice.
+        for (allocs) |*al| {
+            al.used = false;
+            al.first_cmd = std.math.maxInt(u32);
+            al.last_cmd = 0;
+            al.new_off = 0;
+        }
         // 1. Compute exact [first_wave, last_wave] liveness interval for every allocation in `cap_raw`.
         for (self.cmds.items, 0..) |cmd, ci| {
             const w_u32: u32 = cmd_waves[ci];
-            const start = cmd.binding_start;
-            const end = start + cmd.binding_count;
+            const start: usize = cmd.binding_start;
+            const end = std.math.add(usize, start, cmd.binding_count) catch return Error.InvalidShape;
+            if (end > self.bindings.items.len) return Error.InvalidShape;
             for (self.bindings.items[start..end]) |b| {
                 if (b.kind == .buffer and b.mtl_buf == cap_raw) {
                     const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return Error.InvalidShape;
@@ -742,8 +782,10 @@ pub const ReplayGraph = struct {
         var active: std.ArrayListUnmanaged(LiveBlock) = .empty;
         defer active.deinit(a_mem);
 
+        const base_off = types.alignUpChecked(target_arena.offset, arena_mod.ARENA_ALIGN) orelse return Error.ArenaOutOfMemory;
         const target_cap = target_arena.capacity();
-        var compacted_hw: usize = 0;
+        if (base_off > target_cap) return Error.ArenaOutOfMemory;
+        var compacted_hw: usize = base_off;
         for (order.items) |ai| {
             const cur = &allocs[ai];
             // Expire any block strictly dead BEFORE `cur.first_cmd` (strict `<` prevents aliasing
@@ -757,8 +799,8 @@ pub const ReplayGraph = struct {
             }
             active.items.len = w_idx;
 
-            // Find lowest 256-byte-aligned gap `[cand, cand + cur.size)` (active is kept sorted by `start`).
-            var cand: usize = 0;
+            // Find lowest 256-byte-aligned gap `[cand, cand + cur.size)` above `base_off`.
+            var cand: usize = base_off;
             var insert_pos: usize = active.items.len;
             for (active.items, 0..) |blk, bi| {
                 const check_end = std.math.add(usize, cand, cur.size) catch return Error.ArenaOutOfMemory;
@@ -767,7 +809,7 @@ pub const ReplayGraph = struct {
                     break;
                 }
                 if (blk.end > cand) {
-                    cand = types.alignUp(blk.end, arena_mod.ARENA_ALIGN);
+                    cand = types.alignUpChecked(blk.end, arena_mod.ARENA_ALIGN) orelse return Error.ArenaOutOfMemory;
                 }
             }
             const cand_end = std.math.add(usize, cand, cur.size) catch return Error.ArenaOutOfMemory;
@@ -781,27 +823,34 @@ pub const ReplayGraph = struct {
             }) catch return Error.OutOfMemory;
         }
 
-        // 3. Remap every ReplayGraph binding + out_spec from `cap_raw` -> `target_arena.buf.raw`.
+        // 3. Remap every live command binding + out_spec from `cap_raw` -> `target_arena.buf.raw`
+        //    (all indices already validated in Step 1, so mutations are atomic with zero partial state).
         self.baked_valid = false;
         const dst_raw = target_arena.buf.raw;
         const dst_ptr = target_arena.buf.ptr;
-        for (self.bindings.items) |*b| {
-            if (b.kind == .buffer and b.mtl_buf == cap_raw) {
-                const ai = findArenaAlloc(allocs, b.offset_or_len) orelse return Error.InvalidShape;
-                const delta = b.offset_or_len - allocs[ai].old_off;
-                b.mtl_buf = dst_raw;
-                b.offset_or_len = allocs[ai].new_off + delta;
+        for (self.cmds.items) |cmd| {
+            const start: usize = cmd.binding_start;
+            const end = start + cmd.binding_count;
+            for (self.bindings.items[start..end]) |*b| {
+                if (b.kind == .buffer and b.mtl_buf == cap_raw) {
+                    const ai = findArenaAlloc(allocs, b.offset_or_len).?;
+                    const delta = b.offset_or_len - allocs[ai].old_off;
+                    b.mtl_buf = dst_raw;
+                    b.offset_or_len = allocs[ai].new_off + delta;
+                }
             }
         }
         for (out_specs) |*os| {
             if (os.mtl_buf == cap_raw) {
-                const ai = findArenaAlloc(allocs, os.byte_offset) orelse return Error.InvalidShape;
+                const ai = findArenaAlloc(allocs, os.byte_offset).?;
                 const delta = os.byte_offset - allocs[ai].old_off;
                 os.mtl_buf = dst_raw;
                 os.byte_offset = allocs[ai].new_off + delta;
                 os.host_ptr = if (dst_ptr) |p| p + os.byte_offset else null;
             }
         }
+        target_arena.offset = compacted_hw;
+        if (compacted_hw > target_arena.high_water) target_arena.high_water = compacted_hw;
         return compacted_hw;
     }
 };

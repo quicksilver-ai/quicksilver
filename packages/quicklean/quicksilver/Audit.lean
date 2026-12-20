@@ -90,7 +90,15 @@ run_cmd do
                `QuicksilverProofs.SchedulerTrace.vertical_slice_reset_recovery_accepted,
                `QuicksilverProofs.SchedulerTrace.vertical_slice_overflow_rejected,
                `QuicksilverProofs.SchedulerTrace.vertical_slice_double_commit_rejected,
-               `QuicksilverProofs.SchedulerTrace.vertical_slice_stale_ticket_rejected]
+               `QuicksilverProofs.SchedulerTrace.vertical_slice_stale_ticket_rejected,
+               `QuicksilverProofs.MxfpDispatch.mxfp8_bk64_requires_k_mult64,
+               `QuicksilverProofs.MxfpDispatch.mxfp8_decode_stays_row_invariant,
+               `QuicksilverProofs.MxfpDispatch.swizzle_decode_encode,
+               `QuicksilverProofs.MxfpDispatch.swizzle_encode_decode,
+               `QuicksilverProofs.MxfpDispatch.swizzle_grid_bounds,
+               `QuicksilverProofs.MxfpDispatch.widen_kblk_nonzero_is_tile_bk,
+               `QuicksilverProofs.MxfpDispatch.argMaxCombine_assoc,
+               `QuicksilverProofs.MxfpDispatch.argMax_foldl_append]
   if (← IO.getEnv "QL_INPUT").isSome && (← IO.getEnv "MLX_SRC").getD "" != "" then
     required := `QuicksilverProofs.MathOrder.stock_rms_order :: required
   for name in required do

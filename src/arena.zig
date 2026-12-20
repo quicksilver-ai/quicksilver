@@ -15,22 +15,29 @@ pub const ARENA_ALIGN: usize = 256;
 
 pub const ArenaMark = struct {
     offset: usize,
+    reset_gen: u64 = 0,
 };
 
 pub const Arena = struct {
     buf: buffer.Buffer,
     offset: usize = 0,
     high_water: usize = 0,
+    reset_gen: u64 = 0,
+    released: bool = false,
 
     pub fn init(dev: device.Device, capacity_bytes: usize) Error!Arena {
-        const cap = types.alignUp(@max(capacity_bytes, types.APPLE_PAGE_SIZE), types.APPLE_PAGE_SIZE);
+        const cap = types.alignUpChecked(@max(capacity_bytes, types.APPLE_PAGE_SIZE), types.APPLE_PAGE_SIZE) orelse
+            return Error.BufferAllocFailed;
         const buf = try buffer.Buffer.alloc(dev, cap);
         return .{ .buf = buf };
     }
 
     pub fn deinit(self: *Arena) void {
+        if (self.released) return;
+        self.released = true;
         self.buf.deinit();
         self.offset = 0;
+        self.reset_gen +%= 1;
     }
 
     pub fn capacity(self: Arena) usize {
@@ -42,20 +49,21 @@ pub const Arena = struct {
     }
 
     pub fn mark(self: Arena) ArenaMark {
-        return .{ .offset = self.offset };
+        return .{ .offset = self.offset, .reset_gen = self.reset_gen };
     }
 
     pub fn restore(self: *Arena, m: ArenaMark) void {
-        std.debug.assert(m.offset <= self.offset);
+        if (m.reset_gen != self.reset_gen or m.offset > self.offset) return;
         self.offset = m.offset;
     }
 
     pub fn reset(self: *Arena) void {
         self.offset = 0;
+        self.reset_gen +%= 1;
     }
 
     pub fn allocBytes(self: *Arena, nbytes: usize) Error!struct { byte_offset: usize, host_ptr: ?[*]u8 } {
-        const start = types.alignUp(self.offset, ARENA_ALIGN);
+        const start = types.alignUpChecked(self.offset, ARENA_ALIGN) orelse return Error.ArenaOutOfMemory;
         const size = @max(nbytes, 16);
         const end = std.math.add(usize, start, size) catch return Error.ArenaOutOfMemory;
         if (end > self.buf.len) return Error.ArenaOutOfMemory;

@@ -237,6 +237,17 @@ pub fn takeError(buf: []u8) ?[]const u8 {
     return buf[0..n];
 }
 
+pub fn takeErrorIf(needle: []const u8) bool {
+    if (!g_err_latched.load(.acquire)) return false;
+    _ = std.c.pthread_mutex_lock(&g_err_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_err_mu);
+    if (!g_err_latched.load(.acquire)) return false;
+    if (std.mem.indexOf(u8, g_err_buf[0..g_err_len], needle) == null) return false;
+    g_err_len = 0;
+    g_err_latched.store(false, .release);
+    return true;
+}
+
 pub fn dropLatchedErrorUnless(had_error: bool) void {
     if (!had_error and errorPending()) {
         var tmp: [512]u8 = undefined;
@@ -276,13 +287,13 @@ pub fn check(ret: c_int) !void {
 
 const DEFAULT_CB_DISPATCHES: u32 = 48;
 const DEFAULT_GRAPH_CB_DISPATCHES: u32 = 2048;
-const DEFAULT_PREFILL_EARLY_KICK_DISPATCHES: u32 = 64;
+const DEFAULT_PREFILL_EARLY_KICK_DISPATCHES: u32 = 8;
 const DEFAULT_PREFILL_CB_DISPATCHES: u32 = 4096;
 // True prefill threshold (>= 4M elems, e.g. 2048 tokens * 2048 hidden) so eager decode/commit/draft
 // tensors (GDN state_out 524K elems, DFlash2 attn split partials 704K elems) keep 48-dispatch CBs,
 // while precompiled NativeGraph decode CBs coalesce up to DEFAULT_GRAPH_CB_DISPATCHES.
 const HEAVY_OP_ELEM_THRESHOLD: usize = 4 * 1024 * 1024;
-const DEFAULT_ASYNC_EVAL_MIN_DISPATCHES: u32 = 4096;
+const DEFAULT_ASYNC_EVAL_MIN_DISPATCHES: u32 = 48;
 const DEFAULT_DIRECT_EARLY_KICK: u32 = 64;
 const BARRIER_TRACK_CAP: usize = 512;
 const INFLIGHT_RING_LEN: usize = 128;
@@ -347,6 +358,7 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
                 root.backend.metal.makeBufferResident(ctx.queue.raw, b.raw);
                 root.backend.metal.commitResidency(ctx.queue.raw);
             }
+            noteAllocBytes(b.len);
             self.buf = b;
         }
 
@@ -359,6 +371,7 @@ fn ConstRing(comptime slot_bytes: usize, comptime num_slots: usize) type {
                         root.backend.metal.commitResidency(qr);
                     }
                 }
+                noteFreeBytes(b.len);
                 b.deinit();
                 self.buf = null;
             }
@@ -497,7 +510,11 @@ var g_multi_stream_env: std.atomic.Value(i8) = .init(-1);
 var g_untracked_env: std.atomic.Value(i8) = .init(-1);
 var g_unretained_cb_env: std.atomic.Value(i8) = .init(-1);
 
-const WEIGHT_RESIDENCY_MAX_BYTES: usize = 8 * 1024 * 1024 * 1024; // 8 GiB cap (wires GPU weights/shards, never 38 GiB CPU tables)
+// Weight residency follows Apple MLX (`MetalAllocator::make_buffer` + `ResidencySets`):
+// - Caller-owned `newBufferWithBytesNoCopy` (`mmap` file-backed) buffers are NEVER wired into
+//   `MTLResidencySet` automatically (wiring a file-backed mapping would force-read the whole file).
+// - GPU-allocated `.owned_buf` and `SlabPool` buffers are tracked in multi-set 5%-sharded
+//   `MTLResidencySet`s bounded by `wired_limit_bytes <= recommendedMaxWorkingSetSize`.
 
 fn isUntrackedBuffersEnabled() bool {
     const cached = g_untracked_env.load(.acquire);
@@ -605,6 +622,7 @@ var g_cb_dispatch_override: std.atomic.Value(u32) = .init(0);
 /// independent dispatches overlap across GPU cores while preserving 0-ULP bit-for-bit determinism.
 pub const ConcurrentBarrierTracker = struct {
     enabled: bool = false,
+    force_next_barrier: bool = false,
     dirty_writes: [BARRIER_TRACK_CAP]*anyopaque = undefined,
     dirty_len: u16 = 0,
     recent_reads: [BARRIER_TRACK_CAP]*anyopaque = undefined,
@@ -614,6 +632,7 @@ pub const ConcurrentBarrierTracker = struct {
     barrier_count: u32 = 0,
 
     pub fn reset(self: *ConcurrentBarrierTracker) void {
+        self.force_next_barrier = false;
         self.dirty_len = 0;
         self.reads_len = 0;
         self.dirty_has_managed = false;
@@ -647,7 +666,7 @@ pub const ConcurrentBarrierTracker = struct {
     ) void {
         if (!self.enabled) return;
 
-        var need_barrier = false;
+        var need_barrier = self.force_next_barrier;
         const dirty_slice = self.dirty_writes[0..self.dirty_len];
         const reads_slice = self.recent_reads[0..self.reads_len];
 
@@ -750,16 +769,22 @@ pub const ConcurrentBarrierTracker = struct {
                     continue;
                 }
                 if (is_managed) self.read_any_managed = true;
-                _ = addUnique(&self.recent_reads, &self.reads_len, mb);
+                if (!addUnique(&self.recent_reads, &self.reads_len, mb)) {
+                    self.force_next_barrier = true;
+                }
                 if (is_in_write) {
                     if (is_managed) self.dirty_has_managed = true;
-                    _ = addUnique(&self.dirty_writes, &self.dirty_len, mb);
+                    if (!addUnique(&self.dirty_writes, &self.dirty_len, mb)) {
+                        self.force_next_barrier = true;
+                    }
                 }
             }
             for (outputs) |ob| {
                 const mb = ob.tensor.mtl_buf orelse continue;
                 if (ob.rootBox().storage == .managed_payload) self.dirty_has_managed = true;
-                _ = addUnique(&self.dirty_writes, &self.dirty_len, mb);
+                if (!addUnique(&self.dirty_writes, &self.dirty_len, mb)) {
+                    self.force_next_barrier = true;
+                }
             }
         }
     }
@@ -782,9 +807,9 @@ pub const ConcurrentBarrierTracker = struct {
         ext_write_has_managed: bool,
     ) void {
         if (!self.enabled) return;
-        if (self.dirty_len == 0 and self.reads_len == 0 and !self.dirty_has_managed and !self.read_any_managed) return;
+        if (!self.force_next_barrier and self.dirty_len == 0 and self.reads_len == 0 and !self.dirty_has_managed and !self.read_any_managed) return;
 
-        var need_barrier = false;
+        var need_barrier = self.force_next_barrier;
         const dirty_slice = self.dirty_writes[0..self.dirty_len];
         const reads_slice = self.recent_reads[0..self.reads_len];
 
@@ -974,12 +999,14 @@ const ActiveStream = struct {
     prefill_dispatches_per_cb: u32 = DEFAULT_PREFILL_CB_DISPATCHES,
     async_eval_min_dispatches: u32 = DEFAULT_ASYNC_EVAL_MIN_DISPATCHES,
     waited_epochs: EpochVec = ZERO_EPOCHS,
+    open_waited_epochs: EpochVec = ZERO_EPOCHS,
     barrier_tracker: ConcurrentBarrierTracker = .{},
     inflight: [INFLIGHT_RING_LEN]InflightCb = @splat(.{}),
     completed_epoch: std.atomic.Value(u64) = .init(0),
     submitted_epoch: std.atomic.Value(u64) = .init(0),
     reaped_epoch: u64 = 0,
     open_epoch_atomic: std.atomic.Value(u64) = .init(0),
+    direct_epoch_atomic: std.atomic.Value(u64) = .init(0),
     has_open_cb: std.atomic.Value(bool) = .init(false),
 
     fn initInPlace(
@@ -1022,15 +1049,16 @@ const ActiveStream = struct {
         self.prefill_early_kick_dispatches = @min(resolvePrefillEarlyKickThreshold(), self.prefill_dispatches_per_cb);
         self.async_eval_min_dispatches = resolveAsyncEvalMinDispatches();
         self.waited_epochs = ZERO_EPOCHS;
+        self.open_waited_epochs = ZERO_EPOCHS;
         self.barrier_tracker.enabled = false;
-        self.barrier_tracker.dirty_len = 0;
-        self.barrier_tracker.reads_len = 0;
+        self.barrier_tracker.reset();
         self.barrier_tracker.barrier_count = 0;
         @memset(&self.inflight, .{});
         self.completed_epoch = .init(0);
         self.submitted_epoch = .init(0);
         self.reaped_epoch = 0;
         self.open_epoch_atomic = .init(0);
+        self.direct_epoch_atomic = .init(0);
         self.has_open_cb = .init(false);
     }
 
@@ -1065,13 +1093,38 @@ const ActiveStream = struct {
     fn isEpochCompleted(self: *ActiveStream, target_epoch: u64) bool {
         if (target_epoch == 0) return true;
         if (target_epoch <= self.completed_epoch.load(.acquire)) return true;
-        // Fast-return false for arrays written in the still-open (unsubmitted) CB without
-        // paying an Obj-C `[MTLSharedEvent signaledValue]` call (e.g. `round_writes.put`).
+        // Fast-return false for arrays written in the still-open (unsubmitted) CB or an active
+        // NativeDirectSession without paying an Obj-C `[MTLSharedEvent signaledValue]` call.
         const open_ep = self.open_epoch_atomic.load(.acquire);
         if (open_ep != 0 and target_epoch >= open_ep) return false;
+        const dir_ep = self.direct_epoch_atomic.load(.acquire);
+        if (dir_ep != 0 and target_epoch >= dir_ep) return false;
         const hw = self.event.signaledValue();
         if (hw > 0) self.advanceCompletedEpoch(hw);
         return target_epoch <= hw;
+    }
+
+    fn clearDirectEpoch(self: *ActiveStream, ep: u64) void {
+        if (ep == 0) return;
+        _ = self.direct_epoch_atomic.cmpxchgStrong(ep, 0, .acq_rel, .acquire);
+    }
+
+    fn waitForEventCpu(self: *ActiveStream, target_epoch: u64) void {
+        if (target_epoch == 0) return;
+        var spins: u32 = 0;
+        while (true) {
+            if (target_epoch <= self.completed_epoch.load(.acquire)) return;
+            const hw = self.event.signaledValue();
+            if (hw > 0) self.advanceCompletedEpoch(hw);
+            if (hw >= target_epoch) return;
+            if (spins < 64) {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            } else {
+                const ts: std.c.timespec = .{ .sec = 0, .nsec = 50_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
     }
 
     fn advanceCompletedEpoch(self: *ActiveStream, ep: u64) void {
@@ -1123,6 +1176,7 @@ const ActiveStream = struct {
         else
             try cb.beginCompute();
         self.waitPrevFenceLocked(&enc);
+        self.open_waited_epochs = ZERO_EPOCHS;
         self.open_cb = cb;
         self.open_enc = enc;
         self.open_epoch = self.nextEpoch();
@@ -1143,7 +1197,11 @@ const ActiveStream = struct {
         var eff_waits: EpochVec = ZERO_EPOCHS;
         var need_any = false;
         inline for (0..MAX_GPU_STREAMS) |k| {
-            if (k != self.stream_id and waits[k] > self.waited_epochs[k]) {
+            const covered = if (self.open_cb != null)
+                @max(self.waited_epochs[k], self.open_waited_epochs[k])
+            else
+                self.waited_epochs[k];
+            if (k != self.stream_id and waits[k] > covered) {
                 if (k == 0 or rt.stream_ready[k].load(.acquire)) {
                     if (!rt.streams[k].isEpochCompleted(waits[k])) {
                         eff_waits[k] = waits[k];
@@ -1160,11 +1218,11 @@ const ActiveStream = struct {
         }
         var cb = try ext.CommandBuffer.begin(self.queue, isUnretainedCbEnabled());
         errdefer cb.release();
-        var next_waited = self.waited_epochs;
+        var pending_waited: EpochVec = ZERO_EPOCHS;
         inline for (0..MAX_GPU_STREAMS) |k| {
             if (eff_waits[k] > 0) {
                 try cb.waitSharedEvent(rt.streams[k].event, eff_waits[k]);
-                next_waited[k] = eff_waits[k];
+                pending_waited[k] = eff_waits[k];
             }
         }
         const use_concurrent = isConcurrentEncoderEnabled();
@@ -1173,7 +1231,7 @@ const ActiveStream = struct {
         else
             try cb.beginCompute();
         self.waitPrevFenceLocked(&enc);
-        self.waited_epochs = next_waited;
+        self.open_waited_epochs = pending_waited;
         self.open_cb = cb;
         self.open_enc = enc;
         self.open_epoch = self.nextEpoch();
@@ -1186,17 +1244,42 @@ const ActiveStream = struct {
         self.has_open_cb.store(true, .release);
     }
 
-    inline fn currentCbLimit(self: *const ActiveStream) u32 {
+    inline fn currentCbLimit(self: *ActiveStream) u32 {
         if (self.cb_has_heavy_op) {
-            if (!self.prefill_early_kicked and self.prefill_early_kick_dispatches > 0) {
-                return self.prefill_early_kick_dispatches;
+            if (self.prefill_early_kick_dispatches > 0) {
+                if (!self.prefill_early_kicked) {
+                    return self.prefill_early_kick_dispatches;
+                }
+                // If the GPU is idle or down to its last in-flight CB mid-prefill (e.g. Layer 0
+                // right after the first early kick or after a synchronous eval/probe), kick early
+                // so the GPU stays fed while CPU encodes the rest of the layer.
+                if (self.pending_dispatches >= self.prefill_early_kick_dispatches) {
+                    const sub = self.submitted_epoch.load(.acquire);
+                    const done = self.effectiveCompletedEpoch();
+                    if (sub <= done +| 1) {
+                        return self.prefill_early_kick_dispatches;
+                    }
+                }
             }
             return self.prefill_dispatches_per_cb;
         }
-        if (self.cb_has_graph_replay) {
-            return self.graph_dispatches_per_cb;
+        const base_limit: u32 = if (self.cb_has_graph_replay)
+            self.graph_dispatches_per_cb
+        else
+            self.max_dispatches_per_cb;
+        // When the GPU is idle OR down to its last in-flight CB (e.g. `engAheadLaunch` with
+        // ~0.32 ms remaining after `draftGraph` completes, or start of a plain 1-token step),
+        // kick the first small batch (8 dispatches, ~0.06 ms CPU) immediately — including for
+        // compiled `Region` graph replays (`cb_has_graph_replay == true`) — so it reaches the
+        // GPU before the in-flight CB drains, avoiding the ~0.32-0.45 ms GPU sleep/wake bubble.
+        if (self.pending_dispatches >= 8 and base_limit > 8) {
+            const sub = self.submitted_epoch.load(.acquire);
+            const done = self.effectiveCompletedEpoch();
+            if (sub <= done +| 1) {
+                return 8;
+            }
         }
-        return self.max_dispatches_per_cb;
+        return base_limit;
     }
 
     fn commitAndTrackLocked(self: *ActiveStream, cb_ptr: *ext.CommandBuffer, ep: u64) ext.Error!void {
@@ -1221,6 +1304,7 @@ const ActiveStream = struct {
             self.inflight[slot_idx] = .{};
             if (!self.isEpochCompleted(old_ep)) {
                 _ = old_cb.wait() catch |e| {
+                    self.advanceCompletedEpoch(old_ep);
                     cb.release();
                     return e;
                 };
@@ -1263,6 +1347,8 @@ const ActiveStream = struct {
         self.open_epoch_atomic.store(0, .release);
         self.has_open_cb.store(false, .release);
         const ep = self.open_epoch;
+        const cb_waited = self.open_waited_epochs;
+        self.open_waited_epochs = ZERO_EPOCHS;
         const was_heavy = self.cb_has_heavy_op;
         self.pending_dispatches = 0;
         self.cb_has_heavy_op = false;
@@ -1273,21 +1359,46 @@ const ActiveStream = struct {
         self.barrier_tracker.reset();
         self.barrier_tracker.barrier_count = 0;
         try self.commitAndTrackLocked(&cb, ep);
+        inline for (0..MAX_GPU_STREAMS) |k| {
+            if (cb_waited[k] > self.waited_epochs[k]) {
+                self.waited_epochs[k] = cb_waited[k];
+            }
+        }
     }
 
-    fn submitExternalAsync(self: *ActiveStream, cb_ptr: *ext.CommandBuffer, ep: u64) ext.Error!void {
+    fn submitExternalAsync(self: *ActiveStream, cb_ptr: *ext.CommandBuffer, ep: u64) ext.Error!u64 {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        try self.commitAndTrackLocked(cb_ptr, ep);
+        self.flushAsyncLocked() catch |e| {
+            self.clearDirectEpoch(ep);
+            var cb_drop = cb_ptr.*;
+            cb_ptr.raw = null;
+            cb_drop.release();
+            return e;
+        };
+        const sub = self.submitted_epoch.load(.monotonic);
+        const sig_ep = if (ep <= sub) self.nextEpoch() else ep;
+        self.clearDirectEpoch(ep);
+        try self.commitAndTrackLocked(cb_ptr, sig_ep);
+        return sig_ep;
     }
 
     fn submitExternalAndWait(self: *ActiveStream, cb_ptr: *ext.CommandBuffer, ep: u64) ext.Error!ext.GpuTiming {
         var cb = cb_ptr.*;
         cb_ptr.raw = null;
+        var sig_ep: u64 = ep;
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
-            cb.signalSharedEvent(self.event, ep) catch |e| {
+            self.flushAsyncLocked() catch |e| {
+                self.clearDirectEpoch(ep);
+                cb.release();
+                return e;
+            };
+            const sub = self.submitted_epoch.load(.monotonic);
+            sig_ep = if (ep <= sub) self.nextEpoch() else ep;
+            self.clearDirectEpoch(ep);
+            cb.signalSharedEvent(self.event, sig_ep) catch |e| {
                 cb.release();
                 return e;
             };
@@ -1300,18 +1411,28 @@ const ActiveStream = struct {
                 cb.release();
                 return e;
             };
-            _ = self.submitted_epoch.fetchMax(ep, .release);
+            _ = self.submitted_epoch.fetchMax(sig_ep, .release);
             if (self.fence != null) {
                 self.has_prev_fence = true;
             }
         }
-        const timing = try cb.wait();
+        const timing = cb.wait() catch |e| {
+            // Advance lock-free `completed_epoch` BEFORE taking `self.mu` so concurrent
+            // `waitForEventCpu` waiters unblock immediately even on GPU CB error.
+            self.advanceCompletedEpoch(sig_ep);
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            self.prefill_early_kicked = false;
+            self.reapCompletedSlotsLocked(sig_ep);
+            if (sig_ep > self.reaped_epoch) self.reaped_epoch = sig_ep;
+            return e;
+        };
+        self.advanceCompletedEpoch(sig_ep);
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.prefill_early_kicked = false;
-        self.advanceCompletedEpoch(ep);
-        self.reapCompletedSlotsLocked(ep);
-        if (ep > self.reaped_epoch) self.reaped_epoch = ep;
+        self.reapCompletedSlotsLocked(sig_ep);
+        if (sig_ep > self.reaped_epoch) self.reaped_epoch = sig_ep;
         return timing;
     }
 
@@ -1331,18 +1452,36 @@ const ActiveStream = struct {
             const ep = self.inflight[idx].epoch;
             self.inflight[idx] = .{};
             _ = wait_cb.wait() catch |e| {
+                self.advanceCompletedEpoch(ep);
                 if (first_err == null) first_err = e;
                 continue;
             };
             self.advanceCompletedEpoch(ep);
         }
+        if (first_err == null) {
+            const sub = self.submitted_epoch.load(.acquire);
+            if (sub > 0 and !self.isEpochCompleted(sub)) {
+                _ = std.c.pthread_mutex_unlock(&self.mu);
+                self.waitForEventCpu(sub);
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                const done = self.effectiveCompletedEpoch();
+                self.advanceCompletedEpoch(done);
+                if (done > self.reaped_epoch) self.reaped_epoch = done;
+            }
+        }
         if (first_err) |e| return e;
     }
 
     fn syncLocked(self: *ActiveStream) ext.Error!void {
-        try self.flushAsyncLocked();
+        var first_err: ?ext.Error = null;
+        self.flushAsyncLocked() catch |e| {
+            first_err = e;
+        };
         self.prefill_early_kicked = false;
-        try self.drainAllInflightLocked();
+        self.drainAllInflightLocked() catch |e| {
+            if (first_err == null) first_err = e;
+        };
+        if (first_err) |e| return e;
     }
 
     fn flushAsync(self: *ActiveStream) ext.Error!void {
@@ -1354,12 +1493,37 @@ const ActiveStream = struct {
 
     fn flushAsyncIfEpoch(self: *ActiveStream, target_epoch: u64) ext.Error!void {
         if (target_epoch == 0) return;
-        if (!self.has_open_cb.load(.acquire)) return;
-        if (self.isEpochCompleted(target_epoch)) return;
+        if (target_epoch <= self.submitted_epoch.load(.acquire)) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (target_epoch <= self.submitted_epoch.load(.acquire)) return;
         if (self.open_cb != null and target_epoch >= self.open_epoch) {
             try self.flushAsyncLocked();
+        }
+    }
+
+    /// Coalesced flush for `mlx_async_eval`: always kicks immediately when the GPU queue is idle,
+    /// on secondary streams (`sid > 0`), or when the open CB holds a heavy prefill op (preserving
+    /// CPU/GPU overlap such as `engramPass` and `wideLayer` async tail), while batching light
+    /// per-layer decode `mlx_async_eval` calls up to `async_eval_min_dispatches` so a 40-layer
+    /// decode step commits ~6-8 CBs instead of 40 tiny per-layer CBs.
+    fn flushAsyncForEval(self: *ActiveStream, target_epoch: u64) ext.Error!void {
+        if (target_epoch == 0) return;
+        if (target_epoch <= self.submitted_epoch.load(.acquire)) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const sub = self.submitted_epoch.load(.acquire);
+        if (target_epoch <= sub) return;
+        if (self.open_cb != null and target_epoch >= self.open_epoch) {
+            const gpu_idle = (sub == 0) or (sub <= self.effectiveCompletedEpoch());
+            const should_flush = (self.stream_id > 0) or
+                self.cb_has_heavy_op or
+                self.async_eval_min_dispatches == 0 or
+                self.pending_dispatches >= self.async_eval_min_dispatches or
+                gpu_idle;
+            if (should_flush) {
+                try self.flushAsyncLocked();
+            }
         }
     }
 
@@ -1385,7 +1549,18 @@ const ActiveStream = struct {
 
     fn waitForEpoch(self: *ActiveStream, target_epoch: u64) ext.Error!void {
         if (target_epoch == 0) return;
-        if (self.isEpochCompleted(target_epoch)) return;
+        if (self.isEpochCompleted(target_epoch)) {
+            // Even when `target_epoch` already completed, if `open_cb` holds queued follow-up work
+            // (e.g. `engAheadLaunch`) and the GPU has gone idle, kick it immediately so it executes
+            // while the host processes the completed result.
+            if (self.has_open_cb.load(.acquire)) {
+                const sub = self.submitted_epoch.load(.acquire);
+                if (sub == 0 or sub <= self.completed_epoch.load(.acquire)) {
+                    try self.flushAsync();
+                }
+            }
+            return;
+        }
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.isEpochCompleted(target_epoch)) return;
@@ -1405,7 +1580,12 @@ const ActiveStream = struct {
         if (self.inflight[slot_idx].cb != null and self.inflight[slot_idx].epoch == target_epoch) {
             var wait_cb = self.inflight[slot_idx].cb.?;
             self.inflight[slot_idx] = .{};
-            _ = try wait_cb.wait();
+            _ = wait_cb.wait() catch |e| {
+                self.advanceCompletedEpoch(target_epoch);
+                self.reapCompletedSlotsLocked(target_epoch);
+                if (target_epoch > self.reaped_epoch) self.reaped_epoch = target_epoch;
+                return e;
+            };
             self.prefill_early_kicked = false;
             self.advanceCompletedEpoch(target_epoch);
             self.reapCompletedSlotsLocked(target_epoch);
@@ -1425,11 +1605,27 @@ const ActiveStream = struct {
         if (best_idx) |idx| {
             var wait_cb = self.inflight[idx].cb.?;
             self.inflight[idx] = .{};
-            _ = try wait_cb.wait();
+            _ = wait_cb.wait() catch |e| {
+                self.advanceCompletedEpoch(best_ep);
+                self.reapCompletedSlotsLocked(best_ep);
+                if (best_ep > self.reaped_epoch) self.reaped_epoch = best_ep;
+                return e;
+            };
             self.prefill_early_kicked = false;
             self.advanceCompletedEpoch(best_ep);
             self.reapCompletedSlotsLocked(best_ep);
             if (best_ep > self.reaped_epoch) self.reaped_epoch = best_ep;
+        } else if (target_epoch <= self.submitted_epoch.load(.acquire) and self.event.signaledValue() < target_epoch) {
+            // `submitExternalAndWait()` commits outside `inflight[]`: unlock `self.mu` while
+            // waiting on `self.event` so any concurrent error handler can advance completion cleanly.
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            self.waitForEventCpu(target_epoch);
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            self.prefill_early_kicked = false;
+            const done = self.effectiveCompletedEpoch();
+            self.advanceCompletedEpoch(done);
+            self.reapCompletedSlotsLocked(done);
+            if (done > self.reaped_epoch) self.reaped_epoch = done;
         }
     }
 
@@ -1455,12 +1651,10 @@ const ActiveStream = struct {
                 if (target_epoch > self.reaped_epoch) self.reaped_epoch = target_epoch;
             } else |e| {
                 recordError(@errorName(e));
-                const hw = self.event.signaledValue();
-                if (hw > 0) {
-                    self.advanceCompletedEpoch(hw);
-                    self.reapCompletedSlotsLocked(hw);
-                    if (hw > self.reaped_epoch) self.reaped_epoch = hw;
-                }
+                const done_ep = @max(target_epoch, self.event.signaledValue());
+                self.advanceCompletedEpoch(done_ep);
+                self.reapCompletedSlotsLocked(done_ep);
+                if (done_ep > self.reaped_epoch) self.reaped_epoch = done_ep;
             }
             return;
         }
@@ -1481,13 +1675,19 @@ const ActiveStream = struct {
                 if (best_ep > self.reaped_epoch) self.reaped_epoch = best_ep;
             } else |e| {
                 recordError(@errorName(e));
-                const hw = self.event.signaledValue();
-                if (hw > 0) {
-                    self.advanceCompletedEpoch(hw);
-                    self.reapCompletedSlotsLocked(hw);
-                    if (hw > self.reaped_epoch) self.reaped_epoch = hw;
-                }
+                const done_ep = @max(best_ep, self.event.signaledValue());
+                self.advanceCompletedEpoch(done_ep);
+                self.reapCompletedSlotsLocked(done_ep);
+                if (done_ep > self.reaped_epoch) self.reaped_epoch = done_ep;
             }
+        } else if (target_epoch <= self.submitted_epoch.load(.acquire) and self.event.signaledValue() < target_epoch) {
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            self.waitForEventCpu(target_epoch);
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            const done = self.effectiveCompletedEpoch();
+            self.advanceCompletedEpoch(done);
+            self.reapCompletedSlotsLocked(done);
+            if (done > self.reaped_epoch) self.reaped_epoch = done;
         }
     }
 };
@@ -1506,6 +1706,7 @@ const DeferredFree = struct {
     wrapped_raw: ?*anyopaque = null,
     vt: ?*const ext.backend.VTable = null,
     owned_buf: ext.Buffer = undefined,
+    tracked_bytes: usize = 0,
     evict_residency: bool = false,
     payload: ?*anyopaque = null,
     dtor: ?*const fn (?*anyopaque) callconv(.c) void = null,
@@ -1518,6 +1719,7 @@ fn onDeferredEventNotify(ctx: ?*anyopaque) callconv(.c) void {
 }
 
 const Runtime = struct {
+    gen: u64,
     ctx: root.Context,
     pool: root.pool.SlabPool,
     tiny_ring: TinyConstRing,
@@ -1526,6 +1728,7 @@ const Runtime = struct {
     stream_ready: [MAX_GPU_STREAMS]std.atomic.Value(bool),
     any_secondary_active: std.atomic.Value(bool),
     stream_init_mu: std.c.pthread_mutex_t,
+    reap_exec_mu: std.c.pthread_mutex_t,
     deferred_mu: std.c.pthread_mutex_t,
     deferred_frees: std.ArrayListUnmanaged(DeferredFree),
     deferred_next_id: u64,
@@ -1534,16 +1737,28 @@ const Runtime = struct {
     shutting_down: std.atomic.Value(bool),
 
     fn initInPlace(self: *Runtime, ctx_val: root.Context) ext.Error!void {
+        self.gen = g_next_rt_gen.fetchAdd(1, .monotonic);
         self.ctx = ctx_val;
         errdefer self.ctx.deinit();
         self.pool = try root.pool.SlabPool.init(std.heap.c_allocator, self.ctx.dev, self.ctx.queue);
         errdefer self.pool.deinit();
+        self.pool.setActiveBytesPtr(&g_active_bytes);
+        // Apply any pre-init mlx_set_memory_limit / mlx_set_cache_limit calls before prewarming.
+        const pend_mem = g_pending_memory_limit.load(.acquire);
+        if (pend_mem != std.math.maxInt(usize)) {
+            _ = self.pool.setMemoryLimit(pend_mem);
+        }
+        const pend_cache = g_pending_cache_limit.load(.acquire);
+        if (pend_cache != std.math.maxInt(usize)) {
+            _ = self.pool.setCacheLimit(pend_cache);
+        }
         _ = self.pool.warmBufferPool(root.pool.resolveDefaultWarmPoolBytes());
         self.tiny_ring.initInPlace(&self.ctx);
         errdefer self.tiny_ring.deinit();
         self.med_ring.initInPlace(&self.ctx);
         errdefer self.med_ring.deinit();
         self.stream_init_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
+        self.reap_exec_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.deferred_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.deferred_frees = .empty;
         self.deferred_next_id = 0;
@@ -1618,6 +1833,7 @@ const Runtime = struct {
         self.reapDeferredFrees(true);
         self.deferred_frees.deinit(std.heap.c_allocator);
         _ = std.c.pthread_mutex_destroy(&self.deferred_mu);
+        _ = std.c.pthread_mutex_destroy(&self.reap_exec_mu);
 
         // 4. Tear down secondary queues BEFORE primary queue & shared MTLResidencySet.
         inline for (1..MAX_GPU_STREAMS) |k| {
@@ -1652,6 +1868,7 @@ const Runtime = struct {
     fn executeDeferredFree(self: *Runtime, ent: DeferredFree) void {
         switch (ent.kind) {
             .managed_payload => {
+                if (ent.tracked_bytes > 0) noteFreeBytes(ent.tracked_bytes);
                 if (ent.wrapped_raw) |raw| {
                     if (ent.evict_residency) {
                         self.ctx.evictBufferResident(raw);
@@ -1674,6 +1891,18 @@ const Runtime = struct {
     }
 
     fn reapDeferredFrees(self: *Runtime, force_all: bool) void {
+        // Guard against re-entrant calls from inside a custom `.managed_payload` destructor
+        // (e.g. a dtor invoking `mlx_synchronize`/`mlx_clear_cache`) which would otherwise
+        // self-deadlock on the non-recursive `reap_exec_mu`.
+        if (tls_in_reap_dtor) return;
+        // Serialize reaping & destructor execution (`reap_exec_mu -> deferred_mu`; `deferFreeAsync`
+        // only acquires `deferred_mu`, so lock order is strictly acyclic). This guarantees
+        // `mlx_synchronize -> reapDeferredFrees(false)` NEVER returns while `onDeferredEventNotify`
+        // is still mid-`executeDeferredFree` on a popped entry.
+        _ = std.c.pthread_mutex_lock(&self.reap_exec_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.reap_exec_mu);
+        tls_in_reap_dtor = true;
+        defer tls_in_reap_dtor = false;
         while (true) {
             // 1. Drain all completed deferred frees in bounded stack batches without re-arming.
             while (true) {
@@ -1763,6 +1992,7 @@ const Runtime = struct {
                 }
             }
             if (any_handoff) {
+                var failed_mask: u8 = 0;
                 inline for (0..MAX_GPU_STREAMS) |k| {
                     if (handoff_eps[k] > 0) {
                         if (!root.backend.metal.notifySharedEvent(
@@ -1772,6 +2002,19 @@ const Runtime = struct {
                             @ptrCast(self),
                         )) {
                             _ = self.pending_notifies.fetchSub(1, .acq_rel);
+                            failed_mask |= (@as(u8, 1) << @as(u3, @intCast(k)));
+                        }
+                    }
+                }
+                if (failed_mask != 0) {
+                    _ = std.c.pthread_mutex_lock(&self.deferred_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&self.deferred_mu);
+                    for (self.deferred_frees.items) |*ent| {
+                        if (ent.armed_sid < MAX_GPU_STREAMS and
+                            ((failed_mask >> @as(u3, @intCast(ent.armed_sid))) & 1) != 0 and
+                            ent.armed_ep <= handoff_eps[ent.armed_sid])
+                        {
+                            ent.armed_ep = 0;
                         }
                     }
                 }
@@ -1860,7 +2103,7 @@ const Runtime = struct {
         }
         var q: ext.Stream = if (self.ctx.dev.info.backend == .metal) blk: {
             const raw_q = try root.backend.metal.streamCreateSharingResidency(self.ctx.dev.raw, self.ctx.queue.raw);
-            break :blk .{ .vt = self.ctx.dev.vt, .raw = raw_q };
+            break :blk .{ .vt = self.ctx.dev.vt, .raw = raw_q, .is_secondary = true };
         } else try self.ctx.dev.createStream();
         errdefer q.deinit();
 
@@ -1879,8 +2122,8 @@ const Runtime = struct {
         );
         self.pool.registerStreamEvent(sid, ev);
         self.pool.registerStreamSubmittedEpoch(sid, &self.streams[sid].submitted_epoch);
-        self.stream_ready[sid].store(true, .release);
         self.any_secondary_active.store(true, .release);
+        self.stream_ready[sid].store(true, .release);
         return &self.streams[sid];
     }
 
@@ -1936,6 +2179,19 @@ const Runtime = struct {
         }
     }
 
+    fn flushEpochsForAsyncEval(self: *Runtime, eps: EpochVec) ext.Error!void {
+        if (eps[0] > 0) {
+            try self.streams[0].flushAsyncForEval(eps[0]);
+        }
+        if (self.any_secondary_active.load(.acquire)) {
+            inline for (1..MAX_GPU_STREAMS) |k| {
+                if (eps[k] > 0 and self.stream_ready[k].load(.acquire)) {
+                    try self.streams[k].flushAsyncForEval(eps[k]);
+                }
+            }
+        }
+    }
+
     fn completedEpochs(self: *const Runtime, refresh_hw: bool) EpochVec {
         var res: EpochVec = ZERO_EPOCHS;
         res[0] = if (refresh_hw)
@@ -1957,7 +2213,10 @@ const Runtime = struct {
 };
 
 var g_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_rt: ?*Runtime = null;
+var g_rt: std.atomic.Value(?*Runtime) = .init(null);
+var g_next_rt_gen: std.atomic.Value(u64) = .init(1);
+var g_pending_cache_limit: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+var g_pending_memory_limit: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
 var g_gpu_stream_token: u8 = 1;
 var g_cpu_stream_token: u8 = 2;
 var g_secondary_stream_tokens: [MAX_GPU_STREAMS - 1]u8 = .{ 11, 12, 13 };
@@ -1970,6 +2229,7 @@ var g_peak_bytes: std.atomic.Value(usize) = .init(0);
 var g_rng_seed: std.atomic.Value(u64) = .init(0);
 
 threadlocal var tls_op_stream_id: u8 = 0;
+threadlocal var tls_in_reap_dtor: bool = false;
 
 inline fn streamIdFromMlxStream(s: mlx_stream) u8 {
     const p = s.ctx orelse return 0;
@@ -2011,6 +2271,7 @@ pub const ActiveSession = struct {
     direct_session: ?*NativeDirectSession = null,
     capture_allocs: ?*std.ArrayListUnmanaged(ext.replay.ArenaAlloc) = null,
     capture_retained: ?*std.ArrayListUnmanaged(*ArrayBox) = null,
+    capture_retained_set: ?*std.AutoHashMapUnmanaged(*ArrayBox, void) = null,
     capture_saw_managed_read: bool = false,
     capture_saw_managed_write: bool = false,
     capture_allocator: std.mem.Allocator = std.heap.c_allocator,
@@ -2028,6 +2289,12 @@ pub fn endSession(prev: ?*ActiveSession) void {
     tls_session = prev;
 }
 
+pub fn endSessionChecked(expected: *ActiveSession, prev: ?*ActiveSession) void {
+    if (tls_session == expected) {
+        tls_session = prev;
+    }
+}
+
 pub fn currentSession() ?*ActiveSession {
     return tls_session;
 }
@@ -2036,14 +2303,14 @@ pub fn currentSession() ?*ActiveSession {
 /// newer queued command buffers (e.g. overlapped next-round draft CB at `target_epoch + 1`).
 pub fn waitForEpoch(target_epoch: u64) ext.Error!void {
     if (target_epoch == 0) return;
-    if (g_rt) |rt| {
+    if (g_rt.load(.acquire)) |rt| {
         try rt.streams[0].waitForEpoch(target_epoch);
     }
 }
 
 /// Flush any open command buffer and drain ALL inflight command buffers on every active GPU stream.
 pub fn syncAll() ext.Error!void {
-    if (g_rt) |rt| {
+    if (g_rt.load(.acquire)) |rt| {
         try rt.syncAllStreams();
     }
 }
@@ -2055,15 +2322,15 @@ pub fn arrayWriteEpoch(arr: mlx_array) u64 {
 }
 
 fn getRuntime() ext.Error!*Runtime {
-    if (g_rt) |r| return r;
+    if (g_rt.load(.acquire)) |r| return r;
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    if (g_rt) |r| return r;
+    if (g_rt.load(.monotonic)) |r| return r;
     const rt = std.heap.c_allocator.create(Runtime) catch return ext.Error.OutOfMemory;
     errdefer std.heap.c_allocator.destroy(rt);
     const ctx_val = try root.Context.init(std.heap.c_allocator);
     try rt.initInPlace(ctx_val);
-    g_rt = rt;
+    g_rt.store(rt, .release);
     return rt;
 }
 
@@ -2074,14 +2341,15 @@ pub fn getContext() ext.Error!*root.Context {
 }
 
 pub fn initBackend(kind: ext.BackendKind) ext.Error!void {
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    const next = std.heap.c_allocator.create(Runtime) catch return ext.Error.OutOfMemory;
-    errdefer std.heap.c_allocator.destroy(next);
-    const ctx_val = try root.Context.initBackend(std.heap.c_allocator, kind);
-    try next.initInPlace(ctx_val);
-    const old_opt = g_rt;
-    g_rt = next;
+    const old_opt: ?*Runtime = blk: {
+        _ = std.c.pthread_mutex_lock(&g_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_mu);
+        const next = std.heap.c_allocator.create(Runtime) catch return ext.Error.OutOfMemory;
+        errdefer std.heap.c_allocator.destroy(next);
+        const ctx_val = try root.Context.initBackend(std.heap.c_allocator, kind);
+        try next.initInPlace(ctx_val);
+        break :blk g_rt.swap(next, .acq_rel);
+    };
     if (old_opt) |old| {
         old.deinitInPlace();
         std.heap.c_allocator.destroy(old);
@@ -2089,10 +2357,12 @@ pub fn initBackend(kind: ext.BackendKind) ext.Error!void {
 }
 
 pub fn shutdown() void {
-    _ = std.c.pthread_mutex_lock(&g_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    if (g_rt) |old| {
-        g_rt = null;
+    const old_opt: ?*Runtime = blk: {
+        _ = std.c.pthread_mutex_lock(&g_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_mu);
+        break :blk g_rt.swap(null, .acq_rel);
+    };
+    if (old_opt) |old| {
         old.deinitInPlace();
         std.heap.c_allocator.destroy(old);
     }
@@ -2129,6 +2399,7 @@ const Storage = union(enum) {
         wrapped_raw: ?*anyopaque,
         vt: *const ext.backend.VTable,
         rt: ?*Runtime,
+        tracked_bytes: usize = 0,
     },
 };
 
@@ -2181,27 +2452,28 @@ pub const ArrayBox = struct {
         return false;
     }
 
-    /// Lazily wires `.managed_payload` (mmap'd model weights) and `.owned_buf` buffers into
-    /// the queue's `MTLResidencySet` on first GPU touch (zero per-CB IOGPU re-wiring, zero
-    /// wiring of CPU-only mmap tables like PLE n-gram). Single atomic load on subsequent hits.
+    /// Lazily wires `.owned_buf` (Quicksilver GPU-allocated `newBufferWithLength`) and owned
+    /// `.managed_payload` (`mlx_array_new_data_managed_payload` `newBufferWithBytesNoCopy`, e.g.
+    /// held Engram tables) buffers into the queue's multi-set `MTLResidencySet`s on first GPU
+    /// touch (bounded by `wired_limit_bytes <= recommendedMaxWorkingSetSize`, mirroring Apple MLX).
+    /// Shared/host-only `mmap` views (`m.wrapped_raw == null`) are never auto-wired.
     fn ensureGpuResident(self: *ArrayBox) void {
         if (self.resident_rt.load(.acquire) != null) return;
         if (!isWeightResidencyEnabled()) return;
         switch (self.storage) {
-            .managed_payload => |m| {
-                const raw = m.wrapped_raw orelse return;
-                const rt = m.rt orelse return;
-                if (g_rt == null or g_rt.? != rt) return;
-                if (self.tensor.nbytes() == 0 or self.tensor.nbytes() > WEIGHT_RESIDENCY_MAX_BYTES) return;
-                if (self.resident_rt.cmpxchgStrong(null, rt, .acq_rel, .acquire) == null) {
-                    rt.ctx.makeBufferResident(raw);
-                }
-            },
             .owned_buf => |b| {
-                const rt = g_rt orelse return;
-                if (b.len == 0 or b.len > WEIGHT_RESIDENCY_MAX_BYTES) return;
+                const rt = g_rt.load(.acquire) orelse return;
+                if (b.len == 0) return;
                 if (self.resident_rt.cmpxchgStrong(null, rt, .acq_rel, .acquire) == null) {
                     rt.ctx.makeBufferResident(b.raw);
+                }
+            },
+            .managed_payload => |m| {
+                const raw = m.wrapped_raw orelse return;
+                const rt = g_rt.load(.acquire) orelse return;
+                if (m.rt != null and m.rt.? != rt) return;
+                if (self.resident_rt.cmpxchgStrong(null, rt, .acq_rel, .acquire) == null) {
+                    rt.ctx.makeBufferResident(raw);
                 }
             },
             else => {},
@@ -2253,31 +2525,45 @@ pub const ArrayBox = struct {
                 .empty, .arena_ref => {},
                 .view_of => |parent| parent.release(),
                 .pooled_buf => |p| {
-                    noteFreeBytes(p.pb.capacity);
-                    p.rt.pool.releaseMulti(p.pb, eps);
+                    if (p.pb.class_idx != root.pool.WIDE_RESERVE_CLASS) {
+                        noteFreeBytes(p.pb.capacity);
+                    }
+                    if (g_rt.load(.acquire) == p.rt) {
+                        p.rt.pool.releaseMulti(p.pb, eps);
+                    } else {
+                        var b = p.pb.buf;
+                        b.deinit();
+                    }
                 },
                 .tiny_const => |tc| {
-                    if (tc.tier == 1) {
-                        tc.rt.med_ring.releaseSlot(tc.slot_idx, eps);
-                    } else {
-                        tc.rt.tiny_ring.releaseSlot(tc.slot_idx, eps);
+                    if (g_rt.load(.acquire) == tc.rt) {
+                        if (tc.tier == 1) {
+                            tc.rt.med_ring.releaseSlot(tc.slot_idx, eps);
+                        } else {
+                            tc.rt.tiny_ring.releaseSlot(tc.slot_idx, eps);
+                        }
                     }
                 },
                 .owned_buf => |*b| {
+                    const cur_rt = g_rt.load(.acquire);
                     const res_rt = self.resident_rt.load(.acquire);
-                    const has_res = (res_rt != null and g_rt != null and g_rt.? == res_rt.?);
-                    const live_rt: ?*Runtime = if (has_res) res_rt.? else g_rt;
+                    const has_res = (res_rt != null and cur_rt != null and cur_rt.? == res_rt.?);
+                    const live_rt: ?*Runtime = if (has_res) res_rt.? else cur_rt;
                     if (self.hasAnyUseEpoch()) {
                         if (live_rt) |rt| {
                             if (!rt.areEpochsCompleted(eps)) {
+                                var can_defer = (tls_session == null);
                                 if (tls_session) |sess| {
                                     if (sess.direct_session) |ds| {
                                         if (eps[0] >= ds.epoch and ds.epoch > 0) {
                                             ds.flushAndWaitInSession() catch {};
                                         }
+                                    } else if (sess.epoch > 0) {
+                                        // Custom beginSession with uncommitted epoch: defer until session CB signals.
+                                        can_defer = true;
                                     }
                                 }
-                                if (tls_session == null and rt.deferFreeAsync(.{
+                                if (can_defer and rt.deferFreeAsync(.{
                                     .eps = eps,
                                     .kind = .owned_buf,
                                     .owned_buf = b.*,
@@ -2298,23 +2584,28 @@ pub const ArrayBox = struct {
                     b.deinit();
                 },
                 .managed_payload => |m| {
+                    const cur_rt = g_rt.load(.acquire);
                     const res_rt = self.resident_rt.load(.acquire);
-                    const has_res = (res_rt != null and g_rt != null and g_rt.? == res_rt.?);
+                    const has_res = (res_rt != null and cur_rt != null and cur_rt.? == res_rt.?);
                     if (self.hasAnyUseEpoch()) {
                         if (m.rt) |rt| {
-                            if (g_rt != null and g_rt.? == rt and !rt.areEpochsCompleted(eps)) {
+                            if (cur_rt != null and cur_rt.? == rt and !rt.areEpochsCompleted(eps)) {
+                                var can_defer = (tls_session == null);
                                 if (tls_session) |sess| {
                                     if (sess.direct_session) |ds| {
                                         if (eps[0] >= ds.epoch and ds.epoch > 0) {
                                             ds.flushAndWaitInSession() catch {};
                                         }
+                                    } else if (sess.epoch > 0) {
+                                        can_defer = true;
                                     }
                                 }
-                                if (tls_session == null and rt.deferFreeAsync(.{
+                                if (can_defer and rt.deferFreeAsync(.{
                                     .eps = eps,
                                     .kind = .managed_payload,
                                     .wrapped_raw = m.wrapped_raw,
                                     .vt = m.vt,
+                                    .tracked_bytes = m.tracked_bytes,
                                     .evict_residency = has_res,
                                     .payload = m.payload,
                                     .dtor = m.dtor,
@@ -2326,6 +2617,7 @@ pub const ArrayBox = struct {
                             }
                         }
                     }
+                    if (m.tracked_bytes > 0) noteFreeBytes(m.tracked_bytes);
                     if (m.wrapped_raw) |raw| {
                         if (has_res) {
                             res_rt.?.ctx.evictBufferResident(raw);
@@ -2368,7 +2660,7 @@ fn ensureHostReadable(box: *ArrayBox) void {
                 };
             }
         }
-        if (g_rt) |rt| {
+        if (g_rt.load(.acquire)) |rt| {
             rt.waitForEpochs(wes) catch |e| {
                 recordError(@errorName(e));
             };
@@ -2376,8 +2668,44 @@ fn ensureHostReadable(box: *ArrayBox) void {
         return;
     }
     const wes = rb.snapshotWriteEpochs();
-    if (g_rt) |rt| {
+    if (g_rt.load(.acquire)) |rt| {
         rt.waitForEpochs(wes) catch |e| {
+            recordError(@errorName(e));
+        };
+    }
+}
+
+fn ensureHostWritable(box: *ArrayBox) void {
+    const rb = box.rootBox();
+    var eps: EpochVec = rb.snapshotWriteEpochs();
+    const ues = rb.snapshotUseEpochs();
+    inline for (0..MAX_GPU_STREAMS) |k| {
+        if (ues[k] > eps[k]) eps[k] = ues[k];
+    }
+    if (tls_session) |sess| {
+        if (sess.record_only) {
+            const in_cap_arena = if (sess.arena) |ar| (rb.tensor.mtl_buf == ar.buf.raw) else false;
+            if (in_cap_arena or rb.tensor.patch_id != null or rb.hasAnyWriteEpoch() or rb.hasAnyUseEpoch()) {
+                sess.non_recordable = true;
+            }
+            return;
+        }
+        if (sess.direct_session) |ds| {
+            if (eps[0] >= ds.epoch and ds.epoch > 0) {
+                ds.flushAndWaitInSession() catch |e| {
+                    recordError(@errorName(e));
+                };
+            }
+        }
+        if (g_rt.load(.acquire)) |rt| {
+            rt.waitForEpochs(eps) catch |e| {
+                recordError(@errorName(e));
+            };
+        }
+        return;
+    }
+    if (g_rt.load(.acquire)) |rt| {
+        rt.waitForEpochs(eps) catch |e| {
             recordError(@errorName(e));
         };
     }
@@ -2409,7 +2737,9 @@ fn allocFreshPooledBoxWithAvoid(
     const pb = try rt.pool.acquireForGpuOnStream(need_bytes, sid, avoid_dirty, avoid_reads);
     errdefer rt.pool.releaseMulti(pb, pb.retired_epochs);
     const t = try pb.buf.asTensor(dims, dt);
-    noteAllocBytes(pb.capacity);
+    if (pb.class_idx != root.pool.WIDE_RESERVE_CLASS) {
+        noteAllocBytes(pb.capacity);
+    }
     box.* = .{
         .tensor = t,
         .storage = .{ .pooled_buf = .{ .pb = pb, .rt = rt } },
@@ -2475,13 +2805,28 @@ fn allocFreshPooledBoxOnStream(rt: *Runtime, dims: []const i32, dt: ext.DType, g
     };
     errdefer rt.pool.releaseMulti(pb, pb.retired_epochs);
     const t = try pb.buf.asTensor(dims, dt);
-    noteAllocBytes(pb.capacity);
     box.* = .{
         .tensor = t,
         .storage = .{ .pooled_buf = .{ .pb = pb, .rt = rt } },
     };
     // Preserve any cross-stream retirement fence carried by a reused slab so `encodeOp*`
     // emits an exact GPU `encodeWaitForEvent` before writing to this buffer.
+    // Inside a live `ActiveSession` (where an encoder is already open and cannot insert
+    // `cb.waitSharedEvent` mid-encoder), wait on any uncompleted secondary-stream retirement
+    // epochs immediately so Stream 0 never overwrites a slab still read on a secondary stream.
+    if (tls_session) |sess| {
+        if (!sess.record_only and rt.any_secondary_active.load(.acquire)) {
+            inline for (1..MAX_GPU_STREAMS) |k| {
+                const rep = pb.retired_epochs[k];
+                if (rep > 0 and rt.stream_ready[k].load(.acquire) and !rt.streams[k].isEpochCompleted(rep)) {
+                    try rt.streams[k].waitForEpoch(rep);
+                }
+            }
+        }
+    }
+    if (pb.class_idx != root.pool.WIDE_RESERVE_CLASS) {
+        noteAllocBytes(pb.capacity);
+    }
     inline for (0..MAX_GPU_STREAMS) |k| {
         if (pb.retired_epochs[k] > 0) {
             box.use_epochs[k].store(pb.retired_epochs[k], .release);
@@ -2515,32 +2860,44 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
 
 fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox, write_mask: u32) void {
     const ret_list = sess.capture_retained orelse return;
+    const ret_set = sess.capture_retained_set;
     for (boxes, 0..) |b, idx| {
         if (b.tensor.patch_id != null) continue;
         const rb = b.rootBox();
         rb.ensureGpuResident();
         switch (rb.storage) {
-            .tiny_const, .pooled_buf, .owned_buf => {
+            .tiny_const, .pooled_buf, .owned_buf, .managed_payload => {
+                if (rb.storage == .managed_payload) {
+                    sess.capture_saw_managed_read = true;
+                    if (isWriteInputSlot(write_mask, idx)) {
+                        sess.capture_saw_managed_write = true;
+                    }
+                }
                 var exists = false;
-                for (ret_list.items) |existing| {
-                    if (existing == rb) {
-                        exists = true;
-                        break;
+                if (ret_set) |set| {
+                    exists = set.contains(rb);
+                } else {
+                    for (ret_list.items) |existing| {
+                        if (existing == rb) {
+                            exists = true;
+                            break;
+                        }
                     }
                 }
                 if (!exists) {
+                    if (ret_set) |set| {
+                        set.put(sess.capture_allocator, rb, {}) catch {
+                            sess.non_recordable = true;
+                            return;
+                        };
+                    }
                     rb.retain();
                     ret_list.append(sess.capture_allocator, rb) catch {
+                        if (ret_set) |set| _ = set.remove(rb);
                         rb.release();
                         sess.non_recordable = true;
                         return;
                     };
-                }
-            },
-            .managed_payload => {
-                sess.capture_saw_managed_read = true;
-                if (isWriteInputSlot(write_mask, idx)) {
-                    sess.capture_saw_managed_write = true;
                 }
             },
             .empty, .arena_ref, .view_of => {},
@@ -2554,6 +2911,41 @@ fn allocOutputBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
 
 fn allocHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
     return allocBoxWithPolicy(dims, dt, false);
+}
+
+/// Allocates an exact-sized `.owned_buf` (bypassing `SlabPool` power-of-two/half-step rounding)
+/// for large long-lived weight banks built via CPU `mlx_stack_axis` (e.g. DeepSeek-V4.1's 120 ×
+/// 960 MiB routed expert banks, avoiding ~20 GiB of slab rounding waste). Lazily wired into the
+/// bounded multi-set `MTLResidencySet` on first GPU touch via `ArrayBox.ensureGpuResident()`.
+fn allocExactOwnedBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
+    const rt = try getRuntime();
+    const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
+    errdefer std.heap.c_allocator.destroy(box);
+    const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
+    const need_bytes = @max(tmp_t.nbytes(), 16);
+    var buf = (if (rt.ctx.dev.info.backend == .cuda)
+        ext.Buffer.allocDomain(rt.ctx.dev, need_bytes, .unified_shared)
+    else
+        ext.Buffer.alloc(rt.ctx.dev, need_bytes)) catch |err| blk: {
+        if (err == ext.Error.BufferAllocFailed) {
+            rt.reapDeferredFrees(false);
+            rt.pool.clearCache();
+            break :blk if (rt.ctx.dev.info.backend == .cuda)
+                try ext.Buffer.allocDomain(rt.ctx.dev, need_bytes, .unified_shared)
+            else
+                try ext.Buffer.alloc(rt.ctx.dev, need_bytes);
+        }
+        return err;
+    };
+    errdefer buf.deinit();
+    const t = try buf.asTensor(dims, dt);
+    noteAllocBytes(buf.len);
+    box.* = .{
+        .tensor = t,
+        .storage = .{ .owned_buf = buf },
+    };
+    box.syncStridesU();
+    return box;
 }
 
 fn makeViewBox(parent: *ArrayBox, t: ext.Tensor) ext.Error!*ArrayBox {
@@ -2578,6 +2970,58 @@ fn assignRetained(res: *mlx_array, out_box: *ArrayBox) void {
     res.* = arrFromBox(out_box);
 }
 
+inline fn isTrackedWriteInput(write_in_mask: u32, idx: usize, is_managed: bool) bool {
+    if (!isWriteInputSlot(write_in_mask, idx)) return false;
+    // Only exempt `.managed_payload` when `write_in_mask == 0xFFFF_FFFF` (unknown fallback).
+    // When a specific input bit is set, mark writes and track cross-stream WAR waits even on managed payloads.
+    return write_in_mask != 0xFFFF_FFFF or !is_managed;
+}
+
+/// Ensures any uncompleted secondary-stream (`k >= 1`) dependencies on `inputs` / `outputs`
+/// have completed before encoding into an already-open Stream-0 `ActiveSession` encoder
+/// (where `cb.waitSharedEvent` cannot be injected mid-encoder). Single atomic no-op when
+/// no secondary stream has been initialized.
+fn syncSecondaryDepsForSession(
+    inputs: []const *ArrayBox,
+    outputs: []const *ArrayBox,
+    write_in_mask: u32,
+) ext.Error!void {
+    const rt = g_rt.load(.acquire) orelse return;
+    if (!rt.any_secondary_active.load(.acquire)) return;
+    var waits: EpochVec = ZERO_EPOCHS;
+    var any = false;
+    for (inputs, 0..) |ib, idx| {
+        const rb = ib.rootBox();
+        const is_in_write = isTrackedWriteInput(write_in_mask, idx, rb.storage == .managed_payload);
+        inline for (1..MAX_GPU_STREAMS) |k| {
+            const dep = if (is_in_write)
+                rb.use_epochs[k].load(.acquire)
+            else
+                rb.write_epochs[k].load(.acquire);
+            if (dep > waits[k]) {
+                waits[k] = dep;
+                any = true;
+            }
+        }
+    }
+    for (outputs) |ob| {
+        const rb = ob.rootBox();
+        inline for (1..MAX_GPU_STREAMS) |k| {
+            const dep = rb.use_epochs[k].load(.acquire);
+            if (dep > waits[k]) {
+                waits[k] = dep;
+                any = true;
+            }
+        }
+    }
+    if (!any) return;
+    inline for (1..MAX_GPU_STREAMS) |k| {
+        if (waits[k] > 0 and rt.stream_ready[k].load(.acquire) and !rt.streams[k].isEpochCompleted(waits[k])) {
+            try rt.streams[k].waitForEpoch(waits[k]);
+        }
+    }
+}
+
 /// Scans `inputs` and `outputs` for cross-stream RAW/WAW/WAR dependencies relative to
 /// `target_sid` and asynchronously flushes any producer stream whose open CB contains the
 /// required epoch — strictly BEFORE `rt.streams[target_sid].mu` is locked (zero nested locks,
@@ -2594,8 +3038,7 @@ fn collectAndFlushCrossStreamWaits(
     var waits: EpochVec = ZERO_EPOCHS;
     for (inputs, 0..) |ib, idx| {
         const rb = ib.rootBox();
-        const is_in_write = isWriteInputSlot(write_in_mask, idx) and
-            rb.storage != .managed_payload;
+        const is_in_write = isTrackedWriteInput(write_in_mask, idx, rb.storage == .managed_payload);
         inline for (0..MAX_GPU_STREAMS) |k| {
             if (k != target_sid) {
                 const dep = if (is_in_write)
@@ -2656,8 +3099,11 @@ fn encodeOpImpl(
         if (sess.record_only) {
             recordCapturedExternalBoxes(sess, inputs, 0);
             recordCapturedExternalBoxes(sess, outputs, 0xFFFF_FFFF);
-        } else if (sess.barrier_tracker) |bt| {
-            bt.prepareOp(sess.enc, inputs, outputs, 0);
+        } else {
+            try syncSecondaryDepsForSession(inputs, outputs, 0);
+            if (sess.barrier_tracker) |bt| {
+                bt.prepareOp(sess.enc, inputs, outputs, 0);
+            }
         }
         if (sess.epoch != 0) {
             for (inputs) |ib| ib.markUsedOn(0, sess.epoch);
@@ -2716,14 +3162,16 @@ fn encodeCustomOp(
         if (sess.record_only) {
             recordCapturedExternalBoxes(sess, inputs, write_in_mask);
             recordCapturedExternalBoxes(sess, outputs, 0xFFFF_FFFF);
-        } else if (sess.barrier_tracker) |bt| {
-            bt.prepareOp(sess.enc, inputs, outputs, write_in_mask);
+        } else {
+            try syncSecondaryDepsForSession(inputs, outputs, write_in_mask);
+            if (sess.barrier_tracker) |bt| {
+                bt.prepareOp(sess.enc, inputs, outputs, write_in_mask);
+            }
         }
         if (sess.epoch != 0) {
             for (inputs, 0..) |ib, idx| {
-                const is_in_write = isWriteInputSlot(write_in_mask, idx);
                 const rb = ib.rootBox();
-                if (is_in_write and rb.storage != .managed_payload) {
+                if (isTrackedWriteInput(write_in_mask, idx, rb.storage == .managed_payload)) {
                     ib.markWrittenOn(0, sess.epoch);
                 } else {
                     ib.markUsedOn(0, sess.epoch);
@@ -2748,9 +3196,8 @@ fn encodeCustomOp(
     try st.ensureOpenWithWaitsLocked(rt, waits);
     const ep = st.open_epoch;
     for (inputs, 0..) |ib, idx| {
-        const is_in_write = isWriteInputSlot(write_in_mask, idx);
         const rb = ib.rootBox();
-        if (is_in_write and rb.storage != .managed_payload) {
+        if (isTrackedWriteInput(write_in_mask, idx, rb.storage == .managed_payload)) {
             ib.markWrittenOn(sid, ep);
         } else {
             ib.markUsedOn(sid, ep);
@@ -2806,19 +3253,26 @@ pub const NativeDirectSession = struct {
     /// it on the current thread. Pass `arena = null` to allocate refcounted `SlabPool` outputs
     /// (safe to outlive the session), or pass a scratch `*ext.Arena` for zero-pool-alloc mode.
     pub fn begin(self: *NativeDirectSession, arena: ?*ext.Arena) ext.Error!void {
-        if (self.active) return ext.Error.UnsupportedOperation;
+        if (self.active or tls_session != null) return ext.Error.UnsupportedOperation;
         const rt = try getRuntime();
         try rt.syncSecondaryStreams();
-        try rt.streams[0].flushAsync();
-        const ep = rt.streams[0].nextEpoch();
         var cb = try rt.ctx.beginCommandBuffer(isUnretainedCbEnabled());
         errdefer cb.release();
         const use_concurrent = isConcurrentEncoderEnabled();
-        const enc = if (use_concurrent)
+        var enc = if (use_concurrent)
             try cb.beginComputeConcurrent()
         else
             try cb.beginCompute();
-        rt.streams[0].waitPrevFence(&enc);
+        errdefer enc.end();
+        const ep: u64 = blk_ep: {
+            _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
+            defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
+            try rt.streams[0].flushAsyncLocked();
+            rt.streams[0].waitPrevFenceLocked(&enc);
+            const allocated = rt.streams[0].nextEpoch();
+            rt.streams[0].direct_epoch_atomic.store(allocated, .release);
+            break :blk_ep allocated;
+        };
 
         self.rt = rt;
         self.cb = cb;
@@ -2846,14 +3300,22 @@ pub const NativeDirectSession = struct {
 
     fn openReplacementCb(self: *NativeDirectSession) ext.Error!void {
         const rt = self.rt orelse return ext.Error.CommandBufferBeginFailed;
-        const next_ep = rt.streams[0].nextEpoch();
         var next_cb = try rt.ctx.beginCommandBuffer(isUnretainedCbEnabled());
         errdefer next_cb.release();
-        const next_enc = if (self.use_concurrent)
+        var next_enc = if (self.use_concurrent)
             try next_cb.beginComputeConcurrent()
         else
             try next_cb.beginCompute();
-        rt.streams[0].waitPrevFence(&next_enc);
+        errdefer next_enc.end();
+        const next_ep: u64 = blk_ep: {
+            _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
+            defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
+            try rt.streams[0].flushAsyncLocked();
+            rt.streams[0].waitPrevFenceLocked(&next_enc);
+            const allocated = rt.streams[0].nextEpoch();
+            rt.streams[0].direct_epoch_atomic.store(allocated, .release);
+            break :blk_ep allocated;
+        };
         self.cb = next_cb;
         self.enc = next_enc;
         self.epoch = next_ep;
@@ -2867,6 +3329,12 @@ pub const NativeDirectSession = struct {
         const cur_enc = self.enc orelse return;
         if (cur_enc.dispatch_count < self.early_kick_dispatches) return;
         self.early_kicked = true;
+        errdefer {
+            endSessionChecked(&self.session, self.prev_session);
+            self.prev_session = null;
+            self.active = false;
+            if (self.rt) |rt_u| rt_u.streams[0].clearDirectEpoch(self.epoch);
+        }
         if (self.enc) |*enc_ref| {
             self.total_dispatches += enc_ref.dispatch_count;
             self.rt.?.streams[0].updateFenceOnEncoder(enc_ref);
@@ -2875,12 +3343,18 @@ pub const NativeDirectSession = struct {
         }
         var cur_cb = self.cb orelse return ext.Error.CommandBufferCommitFailed;
         self.cb = null;
-        try self.rt.?.streams[0].submitExternalAsync(&cur_cb, self.epoch);
+        _ = try self.rt.?.streams[0].submitExternalAsync(&cur_cb, self.epoch);
         try self.openReplacementCb();
     }
 
     fn flushAndWaitInSession(self: *NativeDirectSession) ext.Error!void {
         if (!self.active) return;
+        errdefer {
+            endSessionChecked(&self.session, self.prev_session);
+            self.prev_session = null;
+            self.active = false;
+            if (self.rt) |rt_u| rt_u.streams[0].clearDirectEpoch(self.epoch);
+        }
         if (self.enc) |*enc_ref| {
             self.total_dispatches += enc_ref.dispatch_count;
             self.rt.?.streams[0].updateFenceOnEncoder(enc_ref);
@@ -2907,7 +3381,7 @@ pub const NativeDirectSession = struct {
     /// `ActiveStream`'s inflight ring (ZERO host wait), and return the submitted epoch.
     pub fn commitAsync(self: *NativeDirectSession) ext.Error!u64 {
         if (!self.active) return ext.Error.CommandBufferCommitFailed;
-        endSession(self.prev_session);
+        endSessionChecked(&self.session, self.prev_session);
         self.prev_session = null;
         self.active = false;
         if (self.enc) |*enc| {
@@ -2916,17 +3390,19 @@ pub const NativeDirectSession = struct {
             enc.end();
             self.enc = null;
         }
-        var cb = self.cb orelse return ext.Error.CommandBufferCommitFailed;
+        var cb = self.cb orelse {
+            if (self.rt) |rt_u| rt_u.streams[0].clearDirectEpoch(self.epoch);
+            return ext.Error.CommandBufferCommitFailed;
+        };
         self.cb = null;
         const ep = self.epoch;
-        try self.rt.?.streams[0].submitExternalAsync(&cb, ep);
-        return ep;
+        return try self.rt.?.streams[0].submitExternalAsync(&cb, ep);
     }
 
     /// End encoding, signal the timeline event, commit residency, submit, and wait for completion.
     pub fn commitAndWait(self: *NativeDirectSession) ext.Error!ext.GpuTiming {
         if (!self.active) return ext.Error.CommandBufferCommitFailed;
-        endSession(self.prev_session);
+        endSessionChecked(&self.session, self.prev_session);
         self.prev_session = null;
         self.active = false;
         if (self.enc) |*enc| {
@@ -2935,7 +3411,10 @@ pub const NativeDirectSession = struct {
             enc.end();
             self.enc = null;
         }
-        var cb = self.cb orelse return ext.Error.CommandBufferCommitFailed;
+        var cb = self.cb orelse {
+            if (self.rt) |rt_u| rt_u.streams[0].clearDirectEpoch(self.epoch);
+            return ext.Error.CommandBufferCommitFailed;
+        };
         self.cb = null;
         return self.rt.?.streams[0].submitExternalAndWait(&cb, self.epoch);
     }
@@ -2943,9 +3422,12 @@ pub const NativeDirectSession = struct {
     /// Abort/cleanup if returning early before commit (restores prior session and releases CB).
     pub fn deinit(self: *NativeDirectSession) void {
         if (self.active) {
-            endSession(self.prev_session);
+            endSessionChecked(&self.session, self.prev_session);
             self.prev_session = null;
             self.active = false;
+        }
+        if (self.rt) |rt_u| {
+            rt_u.streams[0].clearDirectEpoch(self.epoch);
         }
         if (self.enc) |*enc| {
             enc.end();
@@ -2968,9 +3450,11 @@ pub const NativeGraph = struct {
     const CaptureState = struct {
         cap_arena: ext.Arena,
         rec_enc: ext.Encoder,
+        owner_thread: std.Thread.Id,
         allocs: std.ArrayListUnmanaged(ext.replay.ArenaAlloc) = .empty,
         in_bufs: std.ArrayListUnmanaged(?*anyopaque) = .empty,
         retained: std.ArrayListUnmanaged(*ArrayBox) = .empty,
+        retained_set: std.AutoHashMapUnmanaged(*ArrayBox, void) = .empty,
         session: ActiveSession = undefined,
         prev_session: ?*ActiveSession = null,
     };
@@ -2978,12 +3462,16 @@ pub const NativeGraph = struct {
     const InputSpec = struct {
         dtype: ext.DType,
         ndim: u8,
+        req_align: u8 = 1,
+        had_mtl_buf: bool = false,
         shape: [ext.types.MAX_DIMS]i32,
         strides: [ext.types.MAX_DIMS]i64,
     };
 
     allocator: std.mem.Allocator,
     rt: ?*Runtime = null,
+    rt_gen: u64 = 0,
+    replay_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     graph: ext.ReplayGraph,
     const_arena: ?ext.Arena = null,
     exec_arena: ?ext.Arena = null,
@@ -3041,11 +3529,49 @@ pub const NativeGraph = struct {
         self.retained_is_write.clearRetainingCapacity();
     }
 
+    fn liveRuntime(self: *const NativeGraph) ?*Runtime {
+        const rt = self.rt orelse return null;
+        const cur = g_rt.load(.acquire) orelse return null;
+        if (cur != rt or cur.gen != self.rt_gen) return null;
+        return rt;
+    }
+
+    fn releaseGraphArenas(self: *NativeGraph) void {
+        const live_rt = self.liveRuntime();
+        var evicted = false;
+        if (self.exec_arena) |*ea| {
+            if (live_rt) |rt| {
+                rt.ctx.evictBufferResident(ea.buf.raw);
+                evicted = true;
+            }
+        }
+        if (self.const_arena) |*ca| {
+            if (live_rt) |rt| {
+                rt.ctx.evictBufferResident(ca.buf.raw);
+                evicted = true;
+            }
+        }
+        if (evicted) {
+            if (live_rt) |rt| rt.ctx.commitResidency();
+        }
+        if (self.exec_arena) |*ea| {
+            noteFreeBytes(ea.buf.len);
+            ea.deinit();
+            self.exec_arena = null;
+        }
+        if (self.const_arena) |*ca| {
+            noteFreeBytes(ca.buf.len);
+            ca.deinit();
+            self.const_arena = null;
+        }
+    }
+
     pub fn deinit(self: *NativeGraph) void {
         self.abortCapture();
+        const live_rt = self.liveRuntime();
         const last_ep = self.last_replay_epoch.load(.acquire);
         if (last_ep > 0) {
-            if (self.rt) |rt| {
+            if (live_rt) |rt| {
                 rt.streams[0].waitForEpoch(last_ep) catch {};
             }
             self.last_replay_epoch.store(0, .release);
@@ -3054,26 +3580,7 @@ pub const NativeGraph = struct {
         self.retained_boxes.deinit(self.allocator);
         self.retained_is_write.deinit(self.allocator);
         self.mutable_retained_bufs.deinit(self.allocator);
-        var evicted = false;
-        if (self.exec_arena) |*ea| {
-            if (self.rt) |rt| {
-                rt.ctx.evictBufferResident(ea.buf.raw);
-                evicted = true;
-            }
-            ea.deinit();
-            self.exec_arena = null;
-        }
-        if (self.const_arena) |*ca| {
-            if (self.rt) |rt| {
-                rt.ctx.evictBufferResident(ca.buf.raw);
-                evicted = true;
-            }
-            ca.deinit();
-            self.const_arena = null;
-        }
-        if (evicted) {
-            if (self.rt) |rt| rt.ctx.commitResidency();
-        }
+        self.releaseGraphArenas();
         self.input_is_write.deinit(self.allocator);
         self.in_alias_id.deinit(self.allocator);
         self.in_cap_ext_buf.deinit(self.allocator);
@@ -3083,6 +3590,7 @@ pub const NativeGraph = struct {
         self.out_direct_patch_ids.deinit(self.allocator);
         self.ext_write_bufs.deinit(self.allocator);
         self.graph.deinit();
+        _ = std.c.pthread_mutex_destroy(&self.replay_mu);
     }
 
     pub fn cmdCount(self: *const NativeGraph) usize {
@@ -3110,9 +3618,10 @@ pub const NativeGraph = struct {
         cap_arena_bytes: usize,
         const_arena_bytes: usize,
     ) ext.Error!void {
-        if (self.cap_state != null or self.finalized) return ext.Error.UnsupportedOperation;
+        if (self.cap_state != null or self.finalized or tls_session != null) return ext.Error.UnsupportedOperation;
         const rt = try getRuntime();
         self.rt = rt;
+        self.rt_gen = rt.gen;
         self.graph.clear();
         self.in_count = 0;
         self.direct_out_count = 0;
@@ -3127,14 +3636,12 @@ pub const NativeGraph = struct {
         self.out_patch_ids.clearRetainingCapacity();
         self.out_direct_patch_ids.clearRetainingCapacity();
         self.ext_write_bufs.clearRetainingCapacity();
+        self.mutable_retained_bufs.clearRetainingCapacity();
+        self.has_managed_retained = false;
+        self.ext_write_has_managed = false;
         self.releaseRetainedBoxes(0);
 
-        if (self.const_arena) |*old_ca| {
-            rt.ctx.evictBufferResident(old_ca.buf.raw);
-            rt.ctx.commitResidency();
-            old_ca.deinit();
-            self.const_arena = null;
-        }
+        self.releaseGraphArenas();
 
         var const_ar = try rt.ctx.createArena(const_arena_bytes);
         errdefer const_ar.deinit();
@@ -3144,10 +3651,12 @@ pub const NativeGraph = struct {
         cs.* = .{
             .cap_arena = try rt.ctx.createArena(cap_arena_bytes),
             .rec_enc = .{ .vt = rt.ctx.dev.vt, .raw = null },
+            .owner_thread = std.Thread.getCurrentId(),
         };
         cs.rec_enc.attachRecorder(&self.graph);
 
         rt.ctx.makeBufferResident(const_ar.buf.raw);
+        noteAllocBytes(const_ar.buf.len);
         self.const_arena = const_ar;
 
         const const_ar_ptr: *ext.Arena = if (self.const_arena) |*ca_ref| ca_ref else unreachable;
@@ -3161,6 +3670,7 @@ pub const NativeGraph = struct {
             .non_recordable = false,
             .capture_allocs = &cs.allocs,
             .capture_retained = &cs.retained,
+            .capture_retained_set = &cs.retained_set,
             .capture_allocator = self.allocator,
         };
         cs.prev_session = beginSession(&cs.session);
@@ -3174,12 +3684,29 @@ pub const NativeGraph = struct {
         const cs = self.cap_state orelse return ext.Error.UnsupportedOperation;
         const src = boxFromArr(template) orelse return ext.Error.InvalidShape;
         if (src.storage == .empty) return ext.Error.InvalidShape;
+        if (src.tensor.patch_id != null) return ext.Error.InvalidShape;
+        if (src.tensor.mtl_buf) |mb| {
+            if (mb == cs.cap_arena.buf.raw) return ext.Error.InvalidShape;
+            if (self.const_arena) |ca| {
+                if (mb == ca.buf.raw) return ext.Error.InvalidShape;
+            }
+        }
         const pid: u16 = std.math.cast(u16, self.in_count) orelse return ext.Error.BufferSlotOverflow;
+
+        const dt_align: u8 = @intCast(@max(src.tensor.dtype.byteSize(), 1));
+        const req_align: u8 = if ((src.tensor.byte_offset & 15) == 0)
+            16
+        else if ((src.tensor.byte_offset & 7) == 0)
+            @max(@as(u8, 8), dt_align)
+        else
+            dt_align;
 
         cs.in_bufs.append(self.allocator, src.tensor.mtl_buf) catch return ext.Error.OutOfMemory;
         self.in_specs.append(self.allocator, .{
             .dtype = src.tensor.dtype,
             .ndim = src.tensor.ndim,
+            .req_align = req_align,
+            .had_mtl_buf = (src.tensor.mtl_buf != null),
             .shape = src.tensor.shape,
             .strides = src.tensor.strides,
         }) catch {
@@ -3205,9 +3732,12 @@ pub const NativeGraph = struct {
     pub fn abortCapture(self: *NativeGraph) void {
         const cs = self.cap_state orelse return;
         self.cap_state = null;
-        endSession(cs.prev_session);
+        if (std.Thread.getCurrentId() == cs.owner_thread) {
+            endSessionChecked(&cs.session, cs.prev_session);
+        }
         for (cs.retained.items) |rb| rb.release();
         cs.retained.deinit(self.allocator);
+        cs.retained_set.deinit(self.allocator);
         cs.in_bufs.deinit(self.allocator);
         cs.allocs.deinit(self.allocator);
         cs.cap_arena.deinit();
@@ -3224,14 +3754,7 @@ pub const NativeGraph = struct {
         self.has_managed_retained = false;
         self.ext_write_has_managed = false;
         self.retained_is_write.clearRetainingCapacity();
-        if (self.const_arena) |*ca| {
-            if (self.rt) |rt| {
-                rt.ctx.evictBufferResident(ca.buf.raw);
-                rt.ctx.commitResidency();
-            }
-            ca.deinit();
-            self.const_arena = null;
-        }
+        self.releaseGraphArenas();
     }
 
     /// Finalize record-only capture: runs `scheduleConcurrentGraphWithPatchBufs()` +
@@ -3240,11 +3763,13 @@ pub const NativeGraph = struct {
     /// non-recordable so callers cleanly fall back to `NativeDirectSession`.
     pub fn finalizeCapture(self: *NativeGraph, outputs: []const mlx_array) ext.Error!void {
         const cs = self.cap_state orelse return ext.Error.UnsupportedOperation;
+        if (std.Thread.getCurrentId() != cs.owner_thread) return ext.Error.UnsupportedOperation;
         self.cap_state = null;
-        endSession(cs.prev_session);
+        endSessionChecked(&cs.session, cs.prev_session);
         defer {
             for (cs.retained.items) |rb| rb.release();
             cs.retained.deinit(self.allocator);
+            cs.retained_set.deinit(self.allocator);
             cs.in_bufs.deinit(self.allocator);
             cs.allocs.deinit(self.allocator);
             cs.cap_arena.deinit();
@@ -3267,30 +3792,45 @@ pub const NativeGraph = struct {
             self.in_cap_ext_buf.clearRetainingCapacity();
             self.in_specs.clearRetainingCapacity();
             self.releaseRetainedBoxes(0);
-            if (self.const_arena) |*ca| {
-                if (self.rt) |rt| {
-                    rt.ctx.evictBufferResident(ca.buf.raw);
-                    rt.ctx.commitResidency();
-                }
-                ca.deinit();
-                self.const_arena = null;
-            }
+            self.releaseGraphArenas();
         }
 
         if (cs.session.non_recordable or self.graph.cmdCount() == 0) {
+            if (std.c.getenv("QUICKSILVER_GRAPH_DEBUG") != null) {
+                std.debug.print("[qs-graph-dbg] finalize fail: non_recordable={} cmds={d}\n", .{ cs.session.non_recordable, self.graph.cmdCount() });
+            }
             return ext.Error.UnsupportedOperation;
         }
 
-        const rt = self.rt orelse return ext.Error.UnsupportedOperation;
+        const rt = self.liveRuntime() orelse return ext.Error.UnsupportedOperation;
         const cap_raw = cs.cap_arena.buf.raw;
+        const const_raw_opt: ?*anyopaque = if (self.const_arena) |ca| ca.buf.raw else null;
+        if (const_raw_opt) |cr| {
+            for (self.graph.bindings.items, 0..) |b, bi| {
+                if (b.kind == .buffer and b.is_write and b.mtl_buf == cr) {
+                    if (std.c.getenv("QUICKSILVER_GRAPH_DEBUG") != null) {
+                        std.debug.print("[qs-graph-dbg] finalize fail: const_arena written at binding {d} slot={d}\n", .{ bi, b.slot });
+                    }
+                    return ext.Error.UnsupportedOperation;
+                }
+            }
+        }
 
         self.out_specs.ensureTotalCapacity(self.allocator, outputs.len) catch return ext.Error.OutOfMemory;
         self.out_patch_ids.ensureTotalCapacity(self.allocator, outputs.len) catch return ext.Error.OutOfMemory;
         for (outputs) |out_arr| {
             const ob = boxFromArr(out_arr) orelse return ext.Error.InvalidShape;
             if (ob.storage == .empty) return ext.Error.InvalidShape;
+            if (ob.tensor.patch_id) |pid| {
+                if (pid >= self.in_count) return ext.Error.InvalidShape;
+            } else if (ob.tensor.mtl_buf != cap_raw) {
+                recordCapturedExternalBoxes(&cs.session, &.{ob}, 0);
+            }
             self.out_specs.appendAssumeCapacity(ob.tensor);
             self.out_patch_ids.appendAssumeCapacity(ob.tensor.patch_id);
+        }
+        if (cs.session.non_recordable) {
+            return ext.Error.UnsupportedOperation;
         }
 
         var sched = try self.graph.scheduleConcurrentGraphWithPatchBufs(
@@ -3419,6 +3959,7 @@ pub const NativeGraph = struct {
             const exec_ar = try rt.ctx.createArena(compacted_hw);
             rt.ctx.makeBufferResident(exec_ar.buf.raw);
             rt.ctx.commitResidency();
+            noteAllocBytes(exec_ar.buf.len);
             const real_raw = exec_ar.buf.raw;
             const real_ptr = exec_ar.buf.ptr;
             for (self.graph.bindings.items) |*b| {
@@ -3562,6 +4103,10 @@ pub const NativeGraph = struct {
                 const spec = self.in_specs.items[i];
                 if (b.tensor.dtype != spec.dtype) return ext.Error.InvalidShape;
                 if (b.tensor.ndim != spec.ndim) return ext.Error.InvalidShape;
+                if (spec.had_mtl_buf and b.tensor.mtl_buf == null) return ext.Error.InvalidShape;
+                if (spec.req_align > 1 and (b.tensor.byte_offset & (@as(usize, spec.req_align) - 1)) != 0) {
+                    return ext.Error.InvalidShape;
+                }
                 for (0..spec.ndim) |d| {
                     if (b.tensor.shape[d] != spec.shape[d]) return ext.Error.InvalidShape;
                     if (spec.shape[d] > 1 and b.tensor.strides[d] != spec.strides[d]) {
@@ -3578,27 +4123,45 @@ pub const NativeGraph = struct {
     fn hasUnmodeledReplayAlias(self: *const NativeGraph, pts: []const ext.Tensor) bool {
         const n_in = self.in_count;
         if (n_in == 0) return false;
+        const exec_raw_opt: ?*anyopaque = if (self.exec_arena) |ea| ea.buf.raw else null;
+        const const_raw_opt: ?*anyopaque = if (self.const_arena) |ca| ca.buf.raw else null;
+        const dbg = (std.c.getenv("QUICKSILVER_GRAPH_DEBUG") != null);
         for (0..n_in) |i| {
             const bi = pts[i].mtl_buf orelse continue;
             const wi = self.input_is_write.items[i];
+            if (exec_raw_opt) |er| {
+                if (bi == er) {
+                    if (dbg) std.debug.print("[qs-graph-dbg] alias: in[{d}] == exec_arena\n", .{i});
+                    return true;
+                }
+            }
+            if (const_raw_opt) |cr| {
+                if (bi == cr and wi) {
+                    if (dbg) std.debug.print("[qs-graph-dbg] alias: in[{d}] == const_arena (wi=true)\n", .{i});
+                    return true;
+                }
+            }
             for (i + 1..n_in) |j| {
                 const bj = pts[j].mtl_buf orelse continue;
                 if (bi == bj and (wi or self.input_is_write.items[j]) and
                     self.in_alias_id.items[i] != self.in_alias_id.items[j])
                 {
+                    if (dbg) std.debug.print("[qs-graph-dbg] alias: in[{d}](w={}) == in[{d}](w={})\n", .{ i, wi, j, self.input_is_write.items[j] });
                     return true;
                 }
             }
             const cap_ext = if (i < self.in_cap_ext_buf.items.len) self.in_cap_ext_buf.items[i] else null;
-            for (self.ext_write_bufs.items) |eb| {
+            for (self.ext_write_bufs.items, 0..) |eb, ei| {
                 if (bi == eb and cap_ext != bi) {
+                    if (dbg) std.debug.print("[qs-graph-dbg] alias: in[{d}] == ext_write[{d}]\n", .{ i, ei });
                     return true;
                 }
             }
             if (wi) {
-                for (self.retained_boxes.items) |rb| {
+                for (self.retained_boxes.items, 0..) |rb, ri| {
                     const rb_buf = rb.tensor.mtl_buf orelse continue;
                     if (bi == rb_buf and cap_ext != bi) {
+                        if (dbg) std.debug.print("[qs-graph-dbg] alias: in[{d}](w=true) == retained[{d}]\n", .{ i, ri });
                         return true;
                     }
                 }
@@ -3612,6 +4175,7 @@ pub const NativeGraph = struct {
         enc: *ext.Encoder,
         dynamic_inputs: []const mlx_array,
     ) ext.Error!void {
+        if (self.liveRuntime() == null) return ext.Error.UnsupportedOperation;
         if (self.direct_out_count > 0) return ext.Error.UnsupportedOperation;
         var stack_pts: [128]ext.Tensor = undefined;
         var heap_pts: ?[]ext.Tensor = null;
@@ -3642,11 +4206,13 @@ pub const NativeGraph = struct {
         dynamic_inputs: []const mlx_array,
         out_arrays: []mlx_array,
     ) ext.Error!u64 {
+        _ = std.c.pthread_mutex_lock(&self.replay_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.replay_mu);
         if (!self.finalized) return ext.Error.UnsupportedOperation;
         if (tls_session != null) return ext.Error.UnsupportedOperation;
         const n_outs = self.out_specs.items.len;
         if (out_arrays.len != n_outs) return ext.Error.InvalidShape;
-        const rt = self.rt orelse return ext.Error.UnsupportedOperation;
+        const rt = self.liveRuntime() orelse return ext.Error.UnsupportedOperation;
 
         var stack_pts: [128]ext.Tensor = undefined;
         var heap_pts: ?[]ext.Tensor = null;
@@ -3657,6 +4223,7 @@ pub const NativeGraph = struct {
         const resolved = try self.resolvePatchTensors(dynamic_inputs, &stack_pts, &heap_pts, &stack_boxes, &heap_boxes);
         const pts = resolved.pts;
         const in_boxes = resolved.in_boxes;
+        for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
         if (self.enable_concurrent and self.hasUnmodeledReplayAlias(pts)) {
             return ext.Error.UnsupportedOperation;
         }
@@ -3811,7 +4378,14 @@ pub const NativeGraph = struct {
             else
                 .scheduled;
 
+            _ = self.last_replay_epoch.fetchMax(ep, .acq_rel);
+            rt.streams[0].cb_has_graph_replay = true;
             const before = enc.dispatch_count;
+            var accounted = false;
+            defer if (!accounted) {
+                const added_part = enc.dispatch_count -| before;
+                if (added_part > 0) rt.streams[0].pending_dispatches += added_part;
+            };
             self.graph.replayWithMode(enc, pts, barrier_mode) catch |e| {
                 if (bt_enabled) {
                     enc.memoryBarrierBuffers();
@@ -3859,27 +4433,27 @@ pub const NativeGraph = struct {
                 self.has_managed_retained,
                 self.ext_write_has_managed,
             );
-            _ = self.last_replay_epoch.fetchMax(ep, .acq_rel);
 
             const added = enc.dispatch_count -| before;
             rt.streams[0].pending_dispatches += @max(added, 1);
-            rt.streams[0].cb_has_graph_replay = true;
+            accounted = true;
             const limit = rt.streams[0].currentCbLimit();
             if (rt.streams[0].pending_dispatches >= limit) {
                 try rt.streams[0].flushAsyncLocked();
             }
         }
 
-        // Assign results outside `rt.stream.mu` so releasing any previous `out_arrays[i]` box
-        // can never deadlock if it is a `.managed_payload` that calls `waitForEpoch`.
+        // Build all pass-through view boxes BEFORE mutating `out_arrays` so overlapping
+        // `out_arrays` / `dynamic_inputs` never UAF `in_boxes[pid]` and OOM never leaves
+        // partially overwritten outputs (`defer` releases every box in `fresh_outs` on error).
         for (self.out_specs.items, 0..) |os, i| {
             if (self.out_patch_ids.items[i]) |pid| {
                 const in_box = in_boxes[pid];
                 var t = os;
                 t.mtl_buf = in_box.tensor.mtl_buf;
-                t.byte_offset = in_box.tensor.byte_offset + os.patch_rel_offset;
+                t.byte_offset = std.math.add(usize, in_box.tensor.byte_offset, os.patch_rel_offset) catch return ext.Error.InvalidShape;
                 t.host_ptr = if (in_box.tensor.host_ptr) |hp| hp + os.patch_rel_offset else null;
-                t.inline_ptr = in_box.tensor.inline_ptr;
+                t.inline_ptr = if (in_box.tensor.inline_ptr) |ip| @ptrCast(@as([*]const u8, @ptrCast(ip)) + os.patch_rel_offset) else null;
                 t.patch_id = null;
                 t.patch_rel_offset = 0;
                 const view = try makeViewBox(in_box, t);
@@ -3888,12 +4462,15 @@ pub const NativeGraph = struct {
                 } else {
                     view.markUsed(ep);
                 }
-                assignResult(&out_arrays[i], view);
-            } else {
-                const fb = fresh_outs[i].?;
-                fresh_outs[i] = null;
-                assignResult(&out_arrays[i], fb);
+                fresh_outs[i] = view;
             }
+        }
+        // Assign results outside `rt.stream.mu` so releasing any previous `out_arrays[i]` box
+        // can never deadlock if it is a `.managed_payload` that calls `waitForEpoch`.
+        for (0..n_outs) |i| {
+            const out_box = fresh_outs[i].?;
+            fresh_outs[i] = null;
+            assignResult(&out_arrays[i], out_box);
         }
         return ep;
     }
@@ -3906,7 +4483,7 @@ pub const NativeGraph = struct {
         out_arrays: []mlx_array,
     ) ext.Error!u64 {
         const ep = try self.replayIntoOpenStream(dynamic_inputs, out_arrays);
-        if (self.rt) |rt| {
+        if (self.liveRuntime()) |rt| {
             try rt.streams[0].flushAsyncIfEpoch(ep);
         }
         return ep;
@@ -3918,14 +4495,15 @@ pub const NativeGraph = struct {
         out_arrays: []mlx_array,
         comptime wait: bool,
     ) ext.Error!(if (wait) ext.GpuTiming else u64) {
+        _ = std.c.pthread_mutex_lock(&self.replay_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.replay_mu);
         if (!self.finalized) return ext.Error.UnsupportedOperation;
         // Reject standalone CB submission while a NativeDirectSession owns an open CB
         // so graph work can never overtake unsubmitted session dispatches.
         if (tls_session != null) return ext.Error.UnsupportedOperation;
         const n_outs = self.out_specs.items.len;
         if (out_arrays.len != n_outs) return ext.Error.InvalidShape;
-        const rt = self.rt orelse return ext.Error.UnsupportedOperation;
-        try rt.syncSecondaryStreams();
+        const rt = self.liveRuntime() orelse return ext.Error.UnsupportedOperation;
         try rt.streams[0].flushAsync();
 
         var stack_pts: [128]ext.Tensor = undefined;
@@ -3937,6 +4515,7 @@ pub const NativeGraph = struct {
         const resolved = try self.resolvePatchTensors(dynamic_inputs, &stack_pts, &heap_pts, &stack_boxes, &heap_boxes);
         const pts = resolved.pts;
         const in_boxes = resolved.in_boxes;
+        for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
         if (self.enable_concurrent and self.hasUnmodeledReplayAlias(pts)) {
             return ext.Error.UnsupportedOperation;
         }
@@ -3980,11 +4559,55 @@ pub const NativeGraph = struct {
             }
         }
 
+        // Collect & flush cross-stream waits for dynamic inputs, retained boxes, and reused output slabs.
+        var waits: EpochVec = ZERO_EPOCHS;
+        if (rt.any_secondary_active.load(.acquire)) {
+            for (in_boxes, 0..) |ib, i| {
+                const rb = ib.rootBox();
+                inline for (1..MAX_GPU_STREAMS) |k| {
+                    const dep = if (self.input_is_write.items[i])
+                        rb.use_epochs[k].load(.acquire)
+                    else
+                        rb.write_epochs[k].load(.acquire);
+                    if (dep > waits[k]) waits[k] = dep;
+                }
+            }
+            for (self.retained_boxes.items, 0..) |rb, i| {
+                const is_w = i < self.retained_is_write.items.len and self.retained_is_write.items[i];
+                inline for (1..MAX_GPU_STREAMS) |k| {
+                    const dep = if (is_w) rb.use_epochs[k].load(.acquire) else rb.write_epochs[k].load(.acquire);
+                    if (dep > waits[k]) waits[k] = dep;
+                }
+            }
+            for (fresh_outs) |opt_fb| {
+                if (opt_fb) |fb| {
+                    inline for (1..MAX_GPU_STREAMS) |k| {
+                        const dep = fb.use_epochs[k].load(.acquire);
+                        if (dep > waits[k]) waits[k] = dep;
+                    }
+                }
+            }
+            inline for (1..MAX_GPU_STREAMS) |k| {
+                if (waits[k] > 0) {
+                    if (!rt.stream_ready[k].load(.acquire) or rt.streams[k].isEpochCompleted(waits[k])) {
+                        waits[k] = 0;
+                    } else {
+                        try rt.streams[k].flushAsyncIfEpoch(waits[k]);
+                        if (rt.streams[k].isEpochCompleted(waits[k])) waits[k] = 0;
+                    }
+                }
+            }
+        }
+
         const use_concurrent = self.enable_concurrent and isConcurrentEncoderEnabled();
         const untracked_active = (rt.streams[0].fence != null);
-        const ep = rt.streams[0].nextEpoch();
         var cb = try rt.ctx.beginCommandBuffer(isUnretainedCbEnabled());
         errdefer cb.release();
+        inline for (1..MAX_GPU_STREAMS) |k| {
+            if (waits[k] > 0) {
+                try cb.waitSharedEvent(rt.streams[k].event, waits[k]);
+            }
+        }
         var enc = if (use_concurrent)
             try cb.beginComputeConcurrent()
         else
@@ -4020,43 +4643,85 @@ pub const NativeGraph = struct {
         enc.end();
 
         // Ensure first-touch dynamic inputs are registered in MTLResidencySet BEFORE
-        // submitExternal* calls commitResidency() and commits the command buffer.
+        // commitResidency() and committing the command buffer.
         for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
 
-        const submit_res = if (wait)
-            try rt.streams[0].submitExternalAndWait(&cb, ep)
-        else blk: {
-            try rt.streams[0].submitExternalAsync(&cb, ep);
-            break :blk ep;
-        };
+        // Serialize Stream-0 epoch allocation, box stamping, event signal, and commitAsync under
+        // `rt.streams[0].mu` so epochs are strictly monotonic with GPU commit order and all box
+        // epochs are visible BEFORE `commitAsync` launches the CB.
+        var ep: u64 = 0;
+        var wait_cb: ext.CommandBuffer = undefined;
+        {
+            _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
+            defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
+            try rt.streams[0].flushAsyncLocked();
+            ep = rt.streams[0].nextEpoch();
+            for (in_boxes, 0..) |ib, i| {
+                if (self.input_is_write.items[i]) {
+                    ib.markWrittenOn(0, ep);
+                } else {
+                    ib.markUsedOn(0, ep);
+                }
+            }
+            for (self.retained_boxes.items, 0..) |rb, i| {
+                if (i < self.retained_is_write.items.len and self.retained_is_write.items[i]) {
+                    rb.markWrittenOn(0, ep);
+                } else {
+                    rb.markUsedOn(0, ep);
+                }
+            }
+            for (fresh_outs) |opt_fb| {
+                if (opt_fb) |fb| fb.markWrittenOn(0, ep);
+            }
+            _ = self.last_replay_epoch.fetchMax(ep, .acq_rel);
 
-        for (in_boxes, 0..) |ib, i| {
-            if (self.input_is_write.items[i]) {
-                ib.markWritten(ep);
+            if (wait) {
+                try cb.signalSharedEvent(rt.streams[0].event, ep);
+                if (rt.streams[0].is_metal) {
+                    if (rt.streams[0].residency_queue_raw) |rq| {
+                        root.backend.metal.commitResidency(rq);
+                    }
+                }
+                try cb.commitAsync();
+                _ = rt.streams[0].submitted_epoch.fetchMax(ep, .release);
+                if (rt.streams[0].fence != null) {
+                    rt.streams[0].has_prev_fence = true;
+                }
+                wait_cb = cb;
+                cb.raw = null;
             } else {
-                ib.markUsed(ep);
+                try rt.streams[0].commitAndTrackLocked(&cb, ep);
             }
         }
-        for (self.retained_boxes.items, 0..) |rb, i| {
-            if (i < self.retained_is_write.items.len and self.retained_is_write.items[i]) {
-                rb.markWritten(ep);
-            } else {
-                rb.markUsed(ep);
-            }
-        }
-        for (fresh_outs) |opt_fb| {
-            if (opt_fb) |fb| fb.markWritten(ep);
-        }
-        _ = self.last_replay_epoch.fetchMax(ep, .acq_rel);
 
+        const submit_res = if (wait) blk_wait: {
+            const timing = wait_cb.wait() catch |e| {
+                rt.streams[0].advanceCompletedEpoch(ep);
+                _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
+                defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
+                rt.streams[0].prefill_early_kicked = false;
+                rt.streams[0].reapCompletedSlotsLocked(ep);
+                if (ep > rt.streams[0].reaped_epoch) rt.streams[0].reaped_epoch = ep;
+                return e;
+            };
+            rt.streams[0].advanceCompletedEpoch(ep);
+            _ = std.c.pthread_mutex_lock(&rt.streams[0].mu);
+            defer _ = std.c.pthread_mutex_unlock(&rt.streams[0].mu);
+            rt.streams[0].prefill_early_kicked = false;
+            rt.streams[0].reapCompletedSlotsLocked(ep);
+            if (ep > rt.streams[0].reaped_epoch) rt.streams[0].reaped_epoch = ep;
+            break :blk_wait timing;
+        } else ep;
+
+        // Build all pass-through view boxes BEFORE mutating `out_arrays`.
         for (self.out_specs.items, 0..) |os, i| {
             if (self.out_patch_ids.items[i]) |pid| {
                 const in_box = in_boxes[pid];
                 var t = os;
                 t.mtl_buf = in_box.tensor.mtl_buf;
-                t.byte_offset = in_box.tensor.byte_offset + os.patch_rel_offset;
+                t.byte_offset = std.math.add(usize, in_box.tensor.byte_offset, os.patch_rel_offset) catch return ext.Error.InvalidShape;
                 t.host_ptr = if (in_box.tensor.host_ptr) |hp| hp + os.patch_rel_offset else null;
-                t.inline_ptr = in_box.tensor.inline_ptr;
+                t.inline_ptr = if (in_box.tensor.inline_ptr) |ip| @ptrCast(@as([*]const u8, @ptrCast(ip)) + os.patch_rel_offset) else null;
                 t.patch_id = null;
                 t.patch_rel_offset = 0;
                 const view = try makeViewBox(in_box, t);
@@ -4065,12 +4730,13 @@ pub const NativeGraph = struct {
                 } else {
                     view.markUsed(ep);
                 }
-                assignResult(&out_arrays[i], view);
-            } else {
-                const fb = fresh_outs[i].?;
-                fresh_outs[i] = null;
-                assignResult(&out_arrays[i], fb);
+                fresh_outs[i] = view;
             }
+        }
+        for (0..n_outs) |i| {
+            const out_box = fresh_outs[i].?;
+            fresh_outs[i] = null;
+            assignResult(&out_arrays[i], out_box);
         }
         return submit_res;
     }
@@ -4102,7 +4768,7 @@ fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u
         .msl_source = ELEM_OPS_MSL,
         .math_mode = .precise,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileStaticBundle(dev, bundle);
 }
 
 // ── Device, DeviceInfo, Stream, Memory & Cache API ───────────────────────────
@@ -4184,9 +4850,9 @@ pub fn mlx_device_info_free(info: mlx_device_info) callconv(.c) c_int {
 
 pub fn mlx_device_info_get(info: *mlx_device_info, dev: mlx_device) callconv(.c) c_int {
     _ = dev;
+    const ctx = getContext() catch return -1;
     if (info.ctx == null) info.* = mlx_device_info_new();
     const b: *DeviceInfoBox = @ptrCast(@alignCast(info.ctx orelse return -1));
-    const ctx = getContext() catch return -1;
     var tmp_arch: [128]u8 = @splat(0);
     const arch = ctx.deviceArchName(&tmp_arch);
     const alen = @min(arch.len, b.arch_buf.len - 1);
@@ -4322,7 +4988,7 @@ pub fn maxRecommendedWorkingSet() usize {
 /// ONLY if at least one array in `vec` was written in that stream's currently open CB.
 pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
     if (tls_session != null) return 0;
-    const rt = g_rt orelse return 0;
+    const rt = g_rt.load(.acquire) orelse return 0;
     const vb: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return 0));
     var max_we: EpochVec = ZERO_EPOCHS;
     var any: bool = false;
@@ -4351,13 +5017,16 @@ pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
 /// concurrent `attn`/`gdn` encoding, and preserving `draft_overlap.dispatch` CB boundaries).
 pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
     if (tls_session != null) return 0;
-    const rt = g_rt orelse return 0;
+    const rt = g_rt.load(.acquire) orelse return 0;
     const vb: *VecArrayBox = @ptrCast(@alignCast(vec.ctx orelse return 0));
     var max_we: EpochVec = ZERO_EPOCHS;
     var any: bool = false;
+    var max_elem_count: usize = 0;
     for (vb.items.items) |a| {
         const box = boxFromArr(a) orelse continue;
         if (box.storage == .empty) continue;
+        const ec = box.tensor.elemCount();
+        if (ec > max_elem_count) max_elem_count = ec;
         const rb = box.rootBox();
         inline for (0..MAX_GPU_STREAMS) |k| {
             const we = rb.write_epochs[k].load(.acquire);
@@ -4368,7 +5037,17 @@ pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
         }
     }
     if (!any) return 0;
-    rt.flushEpochs(max_we) catch |e| {
+    // Small-tensor `mlx_async_eval` calls (speculative-decode accept/token scalars, draft token
+    // vectors `<= 256` elements, or compact async-ahead bursts like `engAheadLaunch` `<= 2` arrays
+    // of `<= 131072` elements) mark explicit GPU overlap boundaries and commit immediately.
+    // Large multi-array per-layer decode `mlx_async_eval` calls use `flushEpochsForAsyncEval` coalescing.
+    const immediate_flush = (max_elem_count <= 256) or
+        (vb.items.items.len <= 2 and max_elem_count <= 131_072);
+    const flush_res = if (immediate_flush)
+        rt.flushEpochs(max_we)
+    else
+        rt.flushEpochsForAsyncEval(max_we);
+    flush_res catch |e| {
         recordError(@errorName(e));
         return -1;
     };
@@ -4377,7 +5056,7 @@ pub fn mlx_async_eval(vec: mlx_vector_array) callconv(.c) c_int {
 
 pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
     if (tls_session != null) return 0;
-    const rt = g_rt orelse return 0;
+    const rt = g_rt.load(.acquire) orelse return 0;
     const box = boxFromArr(arr) orelse return 0;
     if (box.storage == .empty) return 0;
     const wes = box.rootBox().snapshotWriteEpochs();
@@ -4396,8 +5075,37 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
 /// GPU synchronization: flushes open CB and waits for committed CBs on the target stream
 /// (or all active GPU streams when `s.ctx == null`).
 pub fn mlx_synchronize(s: mlx_stream) callconv(.c) c_int {
-    if (tls_session != null) return 0;
-    if (g_rt) |rt| {
+    if (tls_session) |sess| {
+        if (sess.record_only) {
+            sess.non_recordable = true;
+            return 0;
+        }
+        if (sess.direct_session) |ds| {
+            ds.flushAndWaitInSession() catch |e| {
+                recordError(@errorName(e));
+                return -1;
+            };
+        }
+        if (g_rt.load(.acquire)) |rt| {
+            if (s.ctx == null) {
+                rt.syncSecondaryStreams() catch |e| {
+                    recordError(@errorName(e));
+                    return -1;
+                };
+            } else {
+                const sid = streamIdFromMlxStream(s);
+                if (sid > 0 and rt.stream_ready[sid].load(.acquire)) {
+                    rt.streams[sid].sync() catch |e| {
+                        recordError(@errorName(e));
+                        return -1;
+                    };
+                }
+            }
+            rt.reapDeferredFrees(false);
+        }
+        return 0;
+    }
+    if (g_rt.load(.acquire)) |rt| {
         if (s.ctx == null) {
             rt.syncAllStreams() catch |e| {
                 recordError(@errorName(e));
@@ -4412,33 +5120,50 @@ pub fn mlx_synchronize(s: mlx_stream) callconv(.c) c_int {
                 };
             }
         }
+        rt.reapDeferredFrees(false);
     }
     return 0;
 }
 
 pub fn mlx_clear_cache() callconv(.c) c_int {
-    if (g_rt) |rt| {
+    if (g_rt.load(.acquire)) |rt| {
+        rt.reapDeferredFrees(false);
         rt.pool.clearCache();
     }
     return 0;
 }
 
 pub fn mlx_set_cache_limit(res: *usize, limit: usize) callconv(.c) c_int {
-    if (g_rt) |rt| {
+    const prev_pend = g_pending_cache_limit.swap(limit, .acq_rel);
+    if (g_rt.load(.acquire)) |rt| {
         res.* = rt.pool.setCacheLimit(limit);
     } else {
-        res.* = root.pool.DEFAULT_MAX_POOL_BYTES;
+        res.* = if (prev_pend != std.math.maxInt(usize)) prev_pend else root.pool.DEFAULT_MAX_POOL_BYTES;
     }
     return 0;
 }
 
 pub fn mlx_set_memory_limit(res: *usize, limit: usize) callconv(.c) c_int {
-    res.* = limit;
+    const prev_pend = g_pending_memory_limit.swap(limit, .acq_rel);
+    if (g_rt.load(.acquire)) |rt| {
+        res.* = rt.pool.setMemoryLimit(limit);
+    } else {
+        res.* = prev_pend;
+    }
     return 0;
 }
 
 pub fn mlx_set_wired_limit(res: *usize, limit: usize) callconv(.c) c_int {
-    res.* = limit;
+    const rt = getRuntime() catch |e| {
+        recordError(@errorName(e));
+        res.* = 0;
+        return -1;
+    };
+    const prev = rt.ctx.setWiredLimit(@intCast(limit)) catch |e| {
+        recordError(@errorName(e));
+        return -1;
+    };
+    res.* = @intCast(prev);
     return 0;
 }
 
@@ -4448,7 +5173,7 @@ pub fn mlx_get_active_memory(res: *usize) callconv(.c) c_int {
 }
 
 pub fn mlx_get_cache_memory(res: *usize) callconv(.c) c_int {
-    res.* = if (g_rt) |rt| rt.pool.pooledBytes() else 0;
+    res.* = if (g_rt.load(.acquire)) |rt| rt.pool.pooledBytes() else 0;
     return 0;
 }
 
@@ -4470,6 +5195,49 @@ pub fn prewarmPool(budget_bytes: usize) usize {
     if (budget_bytes == 0) return 0;
     const rt = getRuntime() catch return 0;
     return rt.pool.warmBufferPool(budget_bytes);
+}
+
+/// Arm or disarm Quicksilver's dedicated wide-buffer reserve (`PF_KEEP_WIDE` /
+/// `mlx_metal_wide_reserve` semantics). Reserve bytes count as active memory from arming until
+/// disarm, survive `mlx_clear_cache` and `mlx_set_cache_limit(0)`, and serve `>= min_bytes`
+/// allocations from the smallest idle resident buffer.
+pub fn qsWideReserve(min_bytes: usize, sizes: ?[*]const usize, n: usize) callconv(.c) c_int {
+    if (min_bytes == 0 or sizes == null or n == 0) {
+        if (g_rt.load(.acquire)) |rt| {
+            const res = rt.pool.wideReserveSet(0, &.{});
+            if (res.freed_bytes > 0) noteFreeBytes(res.freed_bytes);
+        }
+        return 0;
+    }
+    const rt = getRuntime() catch |e| {
+        recordError(@errorName(e));
+        return -1;
+    };
+    const res = rt.pool.wideReserveSet(min_bytes, sizes.?[0..n]);
+    if (res.freed_bytes > 0) noteFreeBytes(res.freed_bytes);
+    if (res.armed_bytes > 0) noteAllocBytes(res.armed_bytes);
+    return res.rc;
+}
+
+/// Read Quicksilver's wide-buffer reserve counters (`mlx_metal_wide_reserve_stats` layout):
+/// `[floor, buffers, bytes, idle, hits, misses, missed_bytes]`.
+pub fn qsWideReserveStats(out: [*]usize, n: usize) callconv(.c) void {
+    const rt = g_rt.load(.acquire) orelse {
+        for (0..n) |i| out[i] = 0;
+        return;
+    };
+    const st = rt.pool.wideReserveStats();
+    const vals = [_]usize{ st.floor, st.buffers, st.bytes, st.idle, st.hits, st.misses, st.missed_bytes };
+    for (0..n) |i| {
+        out[i] = if (i < vals.len) vals[i] else 0;
+    }
+}
+
+/// Test-only planted control (`mlx_metal_wide_reserve_plant`): when `alias != 0`, every reserve
+/// hit shares one buffer so live arrays alias.
+pub fn qsWideReservePlant(alias: c_int) callconv(.c) void {
+    const rt = getRuntime() catch return;
+    rt.pool.wideReservePlant(alias != 0);
 }
 
 /// Pre-allocate, page-fault, and register residency for custom `WarmSpec` slab classes in
@@ -4509,7 +5277,7 @@ pub fn makeArrayResident(arr: mlx_array) void {
 /// model load ensures the periodic residency refresh timer keeps all loaded weights, aligned
 /// weight slabs, and prewarmed pool slabs wired across idle/cool gaps before Request #1.
 pub fn commitResidency() void {
-    if (g_rt) |rt| {
+    if (g_rt.load(.acquire)) |rt| {
         rt.ctx.commitResidency();
     }
 }
@@ -4528,7 +5296,7 @@ pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
     const clamped: u32 = if (max_dispatches == 0) 0 else std.math.clamp(max_dispatches, 1, 8192);
     const prev_ovr = g_cb_dispatch_override.swap(clamped, .acq_rel);
     const next_eff: u32 = if (clamped == 0) resolveCbDispatchThreshold() else clamped;
-    const rt = g_rt orelse return if (prev_ovr != 0) prev_ovr else resolveCbDispatchThreshold();
+    const rt = g_rt.load(.acquire) orelse return if (prev_ovr != 0) prev_ovr else resolveCbDispatchThreshold();
     const st = &rt.streams[0];
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
@@ -4689,7 +5457,13 @@ pub fn mlx_array_new_data(
         } else |_| {}
     }
 
-    const box = allocHostBox(dims[0..nd], dt) catch return .{ .ctx = null };
+    // Route medium/large host-data copies (>= 64 KiB, e.g. dense model weights, scales, tables)
+    // to exact-sized `.owned_buf` instead of `SlabPool` to avoid 1.0x/1.5x slab rounding bloat
+    // (~10 GB on DeepSeek-V4.1) and avoid polluting the inference slab cache.
+    const box = (if (nb >= 64 * 1024)
+        allocExactOwnedBox(dims[0..nd], dt)
+    else
+        allocHostBox(dims[0..nd], dt)) catch return .{ .ctx = null };
     if (nb > 0) {
         const src_bytes = src_ptr.?;
         if (box.tensor.host_ptr) |hp| {
@@ -4704,6 +5478,31 @@ pub fn mlx_array_new_data(
                 return .{ .ctx = null };
             };
         }
+    }
+    return arrFromBox(box);
+}
+
+/// Allocates an uninitialized host-writable `mlx_array` backed by a pooled Metal `MTLBuffer`
+/// (already synchronized against retired GPU epochs), allowing CPU decoders such as Engram
+/// `hint4xlRows` to write directly into the destination buffer without an intermediate `mmap`
+/// allocation + `@memcpy` + `munmap`.
+pub fn qsArrayAllocUninitialized(
+    shape: ?[*]const c_int,
+    dim: c_int,
+    dtype: mlx_dtype,
+) mlx_array {
+    if (dim < 0 or dim > ext.types.MAX_DIMS) return .{ .ctx = null };
+    const dt = toQsDType(dtype) catch return .{ .ctx = null };
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    const nd: usize = @intCast(dim);
+    if (nd > 0) {
+        const sp = shape orelse return .{ .ctx = null };
+        for (0..nd) |i| dims[i] = @intCast(sp[i]);
+    }
+    const box = allocHostBox(dims[0..nd], dt) catch return .{ .ctx = null };
+    if (box.tensor.nbytes() > 0 and box.tensor.host_ptr == null) {
+        box.release();
+        return .{ .ctx = null };
     }
     return arrFromBox(box);
 }
@@ -4747,7 +5546,8 @@ pub fn mlx_array_new_data_managed_payload(
     const rt = getRuntime() catch return .{ .ctx = null };
     const ctx = &rt.ctx;
     var t = ext.Tensor.initContiguous(null, 0, @ptrCast(dp), dims[0..nd], dt) catch return .{ .ctx = null };
-    const bounds = ext.WrapCache.computePageBounds(@intFromPtr(dp), t.nbytes());
+    const nb = t.nbytes();
+    const bounds = ext.WrapCache.computePageBoundsChecked(@intFromPtr(dp), nb) catch return .{ .ctx = null };
     const raw = ctx.dev.vt.bufferWrapHostNoCopy(ctx.dev.raw, @ptrFromInt(bounds.base), bounds.len) catch return .{ .ctx = null };
     t.mtl_buf = raw;
     t.byte_offset = bounds.off;
@@ -4758,7 +5558,141 @@ pub fn mlx_array_new_data_managed_payload(
     };
     box.* = .{
         .tensor = t,
-        .storage = .{ .managed_payload = .{ .payload = payload, .dtor = dtor, .wrapped_raw = raw, .vt = ctx.dev.vt, .rt = rt } },
+        .storage = .{ .managed_payload = .{
+            .payload = payload,
+            .dtor = dtor,
+            .wrapped_raw = raw,
+            .vt = ctx.dev.vt,
+            .rt = rt,
+            .tracked_bytes = nb,
+        } },
+    };
+    if (nb > 0) noteAllocBytes(nb);
+    box.syncStridesU();
+    return arrFromBox(box);
+}
+
+/// Wraps a whole page-aligned host mapping (`mmap` shard) into one Metal `MTLBuffer`
+/// (avoiding O(N_tensors) Metal buffer objects). Follows Apple MLX `MetalAllocator::make_buffer`:
+/// does NOT wire file-backed `mmap` buffers into `MTLResidencySet`.
+pub fn qsWrapHostBuffer(base: ?*anyopaque, len: usize) ?*anyopaque {
+    const bp = base orelse return null;
+    if (len == 0) return null;
+    const rt = getRuntime() catch return null;
+    const ctx = &rt.ctx;
+    const bounds = ext.WrapCache.computePageBoundsChecked(@intFromPtr(bp), len) catch return null;
+    return ctx.dev.vt.bufferWrapHostNoCopy(ctx.dev.raw, @ptrFromInt(bounds.base), bounds.len) catch return null;
+}
+
+/// Releases a shared shard `MTLBuffer` created by `qsWrapHostBuffer`.
+/// Safe even during or after `shutdown()` / `initBackend()` because it releases directly through
+/// the Metal backend without depending on `g_rt`.
+pub fn qsReleaseHostBuffer(raw_opt: ?*anyopaque) void {
+    const raw = raw_opt orelse return;
+    if (g_rt.load(.acquire)) |rt| {
+        rt.ctx.dev.vt.bufferRelease(raw);
+    } else {
+        root.backend.metal.releaseBufferRaw(raw);
+    }
+}
+
+/// Creates a zero-copy `mlx_array` viewing `byte_offset` inside a shared shard `MTLBuffer`
+/// created by `qsWrapHostBuffer`. Individual array frees do NOT release `raw_buf` — only the
+/// caller's `dtor(payload)` releases it once the shard's refcount drops to 0.
+pub fn qsArrayFromSharedBuffer(
+    raw_buf: *anyopaque,
+    data: ?*anyopaque,
+    byte_offset: usize,
+    shape: ?[*]const c_int,
+    dim: c_int,
+    dtype: mlx_dtype,
+    payload: ?*anyopaque,
+    dtor: ?*const fn (?*anyopaque) callconv(.c) void,
+) mlx_array {
+    if (dim < 0 or dim > ext.types.MAX_DIMS) return .{ .ctx = null };
+    const dp = data orelse return .{ .ctx = null };
+    const dt = toQsDType(dtype) catch return .{ .ctx = null };
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    const nd: usize = @intCast(dim);
+    if (nd > 0) {
+        const sp = shape orelse return .{ .ctx = null };
+        for (0..nd) |i| dims[i] = @intCast(sp[i]);
+    }
+    const rt = getRuntime() catch return .{ .ctx = null };
+    const ctx = &rt.ctx;
+    var t = ext.Tensor.initContiguous(raw_buf, byte_offset, @ptrCast(dp), dims[0..nd], dt) catch return .{ .ctx = null };
+    t.mtl_buf = raw_buf;
+    t.byte_offset = byte_offset;
+    const nb = t.nbytes();
+
+    const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
+    box.* = .{
+        .tensor = t,
+        .storage = .{ .managed_payload = .{
+            .payload = payload,
+            .dtor = dtor,
+            .wrapped_raw = null,
+            .vt = ctx.dev.vt,
+            .rt = rt,
+            .tracked_bytes = nb,
+        } },
+    };
+    if (nb > 0) noteAllocBytes(nb);
+    box.syncStridesU();
+    return arrFromBox(box);
+}
+
+fn adviseDontNeedInteriorPages(ptr: [*]const u8, len: usize) void {
+    const page: usize = std.heap.pageSize();
+    if (page == 0 or len < page) return;
+    const start_addr = @intFromPtr(ptr);
+    const end_addr = start_addr + len;
+    const p0 = std.mem.alignForward(usize, start_addr, page);
+    const p1 = std.mem.alignBackward(usize, end_addr, page);
+    if (p1 > p0) {
+        _ = std.c.madvise(@ptrFromInt(p0), p1 - p0, std.c.MADV.DONTNEED);
+    }
+}
+
+/// Creates a zero-MTLBuffer host-only `mmap` view backed by `dtor(payload)`.
+/// Intended for temporary weight shards (e.g. 90k routed expert tensors) stacked via
+/// `mlx_stack_axis(axis=0)`: avoids creating persistent `newBufferWithBytesNoCopy` Metal buffers
+/// that prevent macOS from reclaiming faulted `File-backed pages`, and lets `mlx_stack_axis`
+/// copy directly from `mmap` into a single 256B-aligned GPU bank + `MADV_DONTNEED`.
+pub fn qsArrayFromHostMmap(
+    data: ?*anyopaque,
+    shape: ?[*]const c_int,
+    dim: c_int,
+    dtype: mlx_dtype,
+    payload: ?*anyopaque,
+    dtor: ?*const fn (?*anyopaque) callconv(.c) void,
+) mlx_array {
+    if (dim < 0 or dim > ext.types.MAX_DIMS) return .{ .ctx = null };
+    const dp = data orelse return .{ .ctx = null };
+    const dt = toQsDType(dtype) catch return .{ .ctx = null };
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    const nd: usize = @intCast(dim);
+    if (nd > 0) {
+        const sp = shape orelse return .{ .ctx = null };
+        for (0..nd) |i| dims[i] = @intCast(sp[i]);
+    }
+    const rt = getRuntime() catch return .{ .ctx = null };
+    const ctx = &rt.ctx;
+    var t = ext.Tensor.initContiguous(null, 0, @ptrCast(dp), dims[0..nd], dt) catch return .{ .ctx = null };
+    t.mtl_buf = null;
+    t.byte_offset = 0;
+
+    const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
+    box.* = .{
+        .tensor = t,
+        .storage = .{ .managed_payload = .{
+            .payload = payload,
+            .dtor = dtor,
+            .wrapped_raw = null,
+            .vt = ctx.dev.vt,
+            .rt = rt,
+            .tracked_bytes = 0,
+        } },
     };
     box.syncStridesU();
     return arrFromBox(box);
@@ -4825,7 +5759,7 @@ pub fn _mlx_array_is_available(res: *bool, arr: mlx_array) callconv(.c) c_int {
         res.* = true;
         return 0;
     }
-    if (g_rt) |rt| {
+    if (g_rt.load(.acquire)) |rt| {
         var avail = true;
         inline for (0..MAX_GPU_STREAMS) |k| {
             if (wes[k] > 0) {
@@ -4854,32 +5788,43 @@ pub fn arrayStridesIfAvailable(arr: mlx_array) ?[*]const usize {
 pub fn mlx_array_data_raw(arr: mlx_array) callconv(.c) ?[*]u8 {
     const box = boxFromArr(arr) orelse return null;
     if (box.storage == .empty) return null;
+    ensureHostWritable(box);
+    return box.tensor.host_ptr;
+}
+
+/// Read-only host data access: waits ONLY for `write_epochs` (`ensureHostReadable`), NEVER for
+/// subsequent read-only GPU dispatches (`last_use_epochs`). Critical for speculative decode
+/// overlap (`syncRound` reading `acc`/`next` while `draftGraph` reads `next` on the GPU, and
+/// `dsparkDraftCollect` reading `draft_ids` while `engAheadLaunch` reads `draft_ids` on the GPU).
+inline fn mlxArrayDataConst(arr: mlx_array) ?[*]const u8 {
+    const box = boxFromArr(arr) orelse return null;
+    if (box.storage == .empty) return null;
     ensureHostReadable(box);
     return box.tensor.host_ptr;
 }
 
 pub fn mlx_array_data_bool(arr: mlx_array) callconv(.c) ?[*]const bool {
-    const p = mlx_array_data_raw(arr) orelse return null;
+    const p = mlxArrayDataConst(arr) orelse return null;
     return @ptrCast(p);
 }
 
 pub fn mlx_array_data_float32(arr: mlx_array) callconv(.c) ?[*]const f32 {
-    const p = mlx_array_data_raw(arr) orelse return null;
+    const p = mlxArrayDataConst(arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
 pub fn mlx_array_data_float16(arr: mlx_array) callconv(.c) ?[*]const f16 {
-    const p = mlx_array_data_raw(arr) orelse return null;
+    const p = mlxArrayDataConst(arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
 pub fn mlx_array_data_int32(arr: mlx_array) callconv(.c) ?[*]const i32 {
-    const p = mlx_array_data_raw(arr) orelse return null;
+    const p = mlxArrayDataConst(arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
 pub fn mlx_array_data_int64(arr: mlx_array) callconv(.c) ?[*]const i64 {
-    const p = mlx_array_data_raw(arr) orelse return null;
+    const p = mlxArrayDataConst(arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
@@ -4893,7 +5838,7 @@ pub fn _mlx_array_is_row_contiguous(res: *bool, arr: mlx_array) callconv(.c) c_i
 }
 
 pub fn mlx_array_data_uint16(arr: mlx_array) callconv(.c) ?[*]const u16 {
-    const p = mlx_array_data_raw(arr) orelse return null;
+    const p = mlxArrayDataConst(arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
@@ -4902,21 +5847,21 @@ pub fn mlx_array_data_bfloat16(arr: mlx_array) callconv(.c) ?[*]const u16 {
 }
 
 pub fn mlx_array_data_int8(arr: mlx_array) callconv(.c) ?[*]const i8 {
-    const p = mlx_array_data_raw(arr) orelse return null;
+    const p = mlxArrayDataConst(arr) orelse return null;
     return @ptrCast(p);
 }
 
 pub fn mlx_array_data_uint8(arr: mlx_array) callconv(.c) ?[*]const u8 {
-    return mlx_array_data_raw(arr);
+    return mlxArrayDataConst(arr);
 }
 
 pub fn mlx_array_data_uint32(arr: mlx_array) callconv(.c) ?[*]const u32 {
-    const p = mlx_array_data_raw(arr) orelse return null;
+    const p = mlxArrayDataConst(arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
 pub fn mlx_array_data_uint64(arr: mlx_array) callconv(.c) ?[*]const u64 {
-    const p = mlx_array_data_raw(arr) orelse return null;
+    const p = mlxArrayDataConst(arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
@@ -5203,6 +6148,8 @@ pub fn mlx_map_string_to_array_insert(map: mlx_map_string_to_array, key: [*:0]co
     };
     if (boxFromArr(value)) |b| b.retain();
     m.entries.put(std.heap.c_allocator, k_dup, value) catch {
+        _ = m.keys_z.pop();
+        std.heap.c_allocator.free(k_dup);
         if (boxFromArr(value)) |b| b.release();
         return -1;
     };
@@ -5229,6 +6176,271 @@ pub fn mlx_map_string_to_string_free(map: mlx_map_string_to_string) callconv(.c)
     for (m.keys_z.items) |k| std.heap.c_allocator.free(k);
     m.keys_z.deinit(std.heap.c_allocator);
     std.heap.c_allocator.destroy(m);
+    return 0;
+}
+
+pub fn mlx_map_string_to_string_insert(map: mlx_map_string_to_string, key: [*:0]const u8, value: [*:0]const u8) callconv(.c) c_int {
+    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse return -1));
+    const k_slice = std.mem.span(key);
+    const v_dup = std.heap.c_allocator.dupeSentinel(u8, std.mem.span(value), 0) catch return -1;
+    if (m.entries.getPtr(k_slice)) |existing| {
+        std.heap.c_allocator.free(existing.*);
+        existing.* = v_dup;
+        return 0;
+    }
+    const k_dup = std.heap.c_allocator.dupeSentinel(u8, k_slice, 0) catch {
+        std.heap.c_allocator.free(v_dup);
+        return -1;
+    };
+    m.keys_z.append(std.heap.c_allocator, k_dup) catch {
+        std.heap.c_allocator.free(k_dup);
+        std.heap.c_allocator.free(v_dup);
+        return -1;
+    };
+    m.entries.put(std.heap.c_allocator, k_dup, v_dup) catch {
+        _ = m.keys_z.pop();
+        std.heap.c_allocator.free(k_dup);
+        std.heap.c_allocator.free(v_dup);
+        return -1;
+    };
+    return 0;
+}
+
+pub fn mlx_map_string_to_string_get(value: *[*:0]const u8, map: mlx_map_string_to_string, key: [*:0]const u8) callconv(.c) c_int {
+    const m: *MapStrStrBox = @ptrCast(@alignCast(map.ctx orelse return -1));
+    const found = m.entries.get(std.mem.span(key)) orelse return -1;
+    value.* = found.ptr;
+    return 0;
+}
+
+fn safetensorsDTypeName(dt: ext.DType) []const u8 {
+    return switch (dt) {
+        .bool_ => "BOOL",
+        .uint8 => "U8",
+        .uint16 => "U16",
+        .uint32 => "U32",
+        .uint64 => "U64",
+        .int8 => "I8",
+        .int16 => "I16",
+        .int32 => "I32",
+        .int64 => "I64",
+        .float16 => "F16",
+        .float32 => "F32",
+        .bfloat16 => "BF16",
+    };
+}
+
+fn appendJsonEscaped(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), text: []const u8) !void {
+    const hex = "0123456789abcdef";
+    try out.append(alloc, '"');
+    for (text) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(alloc, "\\\""),
+            '\\' => try out.appendSlice(alloc, "\\\\"),
+            0x08 => try out.appendSlice(alloc, "\\b"),
+            0x0c => try out.appendSlice(alloc, "\\f"),
+            '\n' => try out.appendSlice(alloc, "\\n"),
+            '\r' => try out.appendSlice(alloc, "\\r"),
+            '\t' => try out.appendSlice(alloc, "\\t"),
+            0x00...0x07, 0x0b, 0x0e...0x1f => {
+                const esc = [6]u8{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0x0f] };
+                try out.appendSlice(alloc, &esc);
+            },
+            else => try out.append(alloc, ch),
+        }
+    }
+    try out.append(alloc, '"');
+}
+
+fn appendDecI32(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), val: i32) !void {
+    var num_buf: [16]u8 = undefined;
+    const s = std.fmt.bufPrint(&num_buf, "{d}", .{val}) catch unreachable;
+    try out.appendSlice(alloc, s);
+}
+
+fn appendDecU64(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), val: u64) !void {
+    var num_buf: [24]u8 = undefined;
+    const s = std.fmt.bufPrint(&num_buf, "{d}", .{val}) catch unreachable;
+    try out.appendSlice(alloc, s);
+}
+
+fn writeAllCFile(f: *std.c.FILE, bytes: [*]const u8, len: usize) bool {
+    const max_chunk: usize = 64 * 1024 * 1024;
+    var off: usize = 0;
+    while (off < len) {
+        const chunk = @min(len - off, max_chunk);
+        const wrote = std.c.fwrite(bytes + off, 1, chunk, f);
+        if (wrote != chunk) return false;
+        off += chunk;
+    }
+    return true;
+}
+
+const SafetensorsTensorEntry = struct {
+    key: []const u8,
+    arr: mlx_array,
+    cbox: ?*ArrayBox = null,
+    start: u64 = 0,
+    end: u64 = 0,
+
+    fn lessThan(_: void, a: SafetensorsTensorEntry, b: SafetensorsTensorEntry) bool {
+        return std.mem.lessThan(u8, a.key, b.key);
+    }
+};
+
+const SafetensorsMetaEntry = struct {
+    key: []const u8,
+    val: []const u8,
+
+    fn lessThan(_: void, a: SafetensorsMetaEntry, b: SafetensorsMetaEntry) bool {
+        return std.mem.lessThan(u8, a.key, b.key);
+    }
+};
+
+fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: ?*MapStrStrBox) !void {
+    if (file[0] == 0) return error.InvalidPath;
+    const alloc = std.heap.c_allocator;
+
+    const n_tensors = pm.entries.count();
+    const tensors = try alloc.alloc(SafetensorsTensorEntry, n_tensors);
+    for (tensors) |*t| t.* = .{ .key = "", .arr = .{ .ctx = null } };
+    defer {
+        for (tensors) |t| {
+            if (t.cbox) |cb| cb.release();
+        }
+        alloc.free(tensors);
+    }
+
+    var t_idx: usize = 0;
+    var t_it = pm.entries.iterator();
+    while (t_it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) return error.ReservedTensorName;
+        tensors[t_idx] = .{
+            .key = kv.key_ptr.*,
+            .arr = kv.value_ptr.*,
+        };
+        t_idx += 1;
+    }
+    std.mem.sort(SafetensorsTensorEntry, tensors, {}, SafetensorsTensorEntry.lessThan);
+
+    const n_meta: usize = if (mm) |m| m.entries.count() else 0;
+    var empty_metas: [0]SafetensorsMetaEntry = .{};
+    const metas: []SafetensorsMetaEntry = if (n_meta > 0) try alloc.alloc(SafetensorsMetaEntry, n_meta) else &empty_metas;
+    defer if (metas.len > 0) alloc.free(metas);
+
+    if (mm) |m| {
+        if (n_meta > 0) {
+            var m_idx: usize = 0;
+            var m_it = m.entries.iterator();
+            while (m_it.next()) |kv| {
+                metas[m_idx] = .{
+                    .key = kv.key_ptr.*,
+                    .val = kv.value_ptr.*,
+                };
+                m_idx += 1;
+            }
+            std.mem.sort(SafetensorsMetaEntry, metas, {}, SafetensorsMetaEntry.lessThan);
+        }
+    }
+
+    // Batch contiguous materialization before host sync so non-contiguous copies coalesce.
+    for (tensors) |*t| {
+        const box = boxFromArr(t.arr) orelse return error.InvalidArray;
+        if (box.storage == .empty) return error.InvalidArray;
+        t.cbox = try ensureContiguousBox(box);
+    }
+
+    var cur_off: u64 = 0;
+    for (tensors) |*t| {
+        const cb = t.cbox.?;
+        ensureHostReadable(cb);
+        const nb = cb.tensor.nbytes();
+        if (nb > 0 and cb.tensor.host_ptr == null and cb.tensor.inline_ptr == null) {
+            return error.UnreadableBuffer;
+        }
+        const next_off = std.math.add(u64, cur_off, @as(u64, @intCast(nb))) catch return error.SizeOverflow;
+        t.start = cur_off;
+        t.end = next_off;
+        cur_off = next_off;
+    }
+
+    var hdr: std.ArrayListUnmanaged(u8) = .empty;
+    defer hdr.deinit(alloc);
+
+    try hdr.append(alloc, '{');
+    var first = true;
+    if (metas.len > 0) {
+        try hdr.appendSlice(alloc, "\"__metadata__\":{");
+        for (metas, 0..) |m_entry, i| {
+            if (i > 0) try hdr.append(alloc, ',');
+            try appendJsonEscaped(alloc, &hdr, m_entry.key);
+            try hdr.append(alloc, ':');
+            try appendJsonEscaped(alloc, &hdr, m_entry.val);
+        }
+        try hdr.append(alloc, '}');
+        first = false;
+    }
+
+    for (tensors) |t| {
+        const cb = t.cbox.?;
+        if (!first) try hdr.append(alloc, ',');
+        first = false;
+        try appendJsonEscaped(alloc, &hdr, t.key);
+        try hdr.appendSlice(alloc, ":{\"dtype\":\"");
+        try hdr.appendSlice(alloc, safetensorsDTypeName(cb.tensor.dtype));
+        try hdr.appendSlice(alloc, "\",\"shape\":[");
+        for (0..cb.tensor.ndim) |d| {
+            if (d > 0) try hdr.append(alloc, ',');
+            try appendDecI32(alloc, &hdr, cb.tensor.shape[d]);
+        }
+        try hdr.appendSlice(alloc, "],\"data_offsets\":[");
+        try appendDecU64(alloc, &hdr, t.start);
+        try hdr.append(alloc, ',');
+        try appendDecU64(alloc, &hdr, t.end);
+        try hdr.appendSlice(alloc, "]}");
+    }
+    try hdr.append(alloc, '}');
+
+    // Space-pad JSON header to 8-byte alignment so mmap'd tensor payload starts 8-byte aligned.
+    while ((hdr.items.len & 7) != 0) {
+        try hdr.append(alloc, ' ');
+    }
+
+    const f = std.c.fopen(file, "wb") orelse return error.OpenFailed;
+    var closed = false;
+    defer if (!closed) {
+        _ = std.c.fclose(f);
+    };
+
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, @intCast(hdr.items.len), .little);
+    if (!writeAllCFile(f, &len_buf, 8)) return error.WriteFailed;
+    if (!writeAllCFile(f, hdr.items.ptr, hdr.items.len)) return error.WriteFailed;
+
+    for (tensors) |t| {
+        const cb = t.cbox.?;
+        const nb = cb.tensor.nbytes();
+        if (nb == 0) continue;
+        const ptr: [*]const u8 = cb.tensor.host_ptr orelse @ptrCast(cb.tensor.inline_ptr.?);
+        if (!writeAllCFile(f, ptr, nb)) return error.WriteFailed;
+    }
+
+    closed = true;
+    if (std.c.fclose(f) != 0) return error.CloseFailed;
+}
+
+pub fn mlx_save_safetensors(
+    file: [*:0]const u8,
+    param: mlx_map_string_to_array,
+    metadata: mlx_map_string_to_string,
+) callconv(.c) c_int {
+    const pm: *MapStrArrBox = @ptrCast(@alignCast(param.ctx orelse return failErr("mlx_save_safetensors: null param map")));
+    const mm: ?*MapStrStrBox = if (metadata.ctx) |p| @ptrCast(@alignCast(p)) else null;
+    saveSafetensorsImpl(file, pm, mm) catch |err| {
+        var msg_buf: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "mlx_save_safetensors: {s}", .{@errorName(err)}) catch "mlx_save_safetensors failed";
+        return failErr(msg);
+    };
     return 0;
 }
 
@@ -5412,6 +6624,15 @@ const QsBitonicParams = extern struct {
     dtype: u32,
 };
 
+const QsRadixParams = extern struct {
+    n_rows: u32,
+    n: u32,
+    num_blocks: u32,
+    shift: u32,
+    dtype: u32,
+    write_keys: u32,
+};
+
 const QsQuantParams = extern struct {
     rows: u32,
     K: u32,
@@ -5496,7 +6717,7 @@ const QsMaskedSdpaParams = extern struct {
     mask_kind: u32,
     has_sinks: u32,
     scale: f32,
-    causal_offset: u32,
+    causal_offset: i32,
     n_splits: u32 = 0,
     window_size: u32 = 0,
     k_sb: i64,
@@ -5674,7 +6895,9 @@ fn computeBroadcast2(a: ext.Tensor, b: ext.Tensor) ext.Error!BcastInfo2 {
 
 // ── Shape, View & Movement Ops ───────────────────────────────────────────────
 
-pub fn mlx_reshape(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_reshape(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty or shape_num > ext.types.MAX_DIMS) return -1;
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
@@ -5846,34 +7069,42 @@ pub fn mlx_as_strided(
     strides: ?[*]const i64,
     strides_num: usize,
     offset: usize,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty or shape_num > ext.types.MAX_DIMS or strides_num != shape_num) return -1;
-    const base_box = ensureContiguousBox(src) catch return -1;
-    defer base_box.release();
-    var t = base_box.tensor;
-    const delta_bytes = offset * t.dtype.byteSize();
-    if (t.mtl_buf != null) t.byte_offset += delta_bytes;
-    if (t.patch_id != null) t.patch_rel_offset += delta_bytes;
-    if (t.host_ptr) |hp| t.host_ptr = hp + delta_bytes;
-    t.ndim = @intCast(shape_num);
-    t.shape = @splat(0);
-    t.strides = @splat(0);
+    var parsed_shape: [ext.types.MAX_DIMS]i32 = @splat(0);
+    var parsed_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
     if (shape_num > 0) {
         const sp = shape orelse return -1;
         const stp = strides orelse return -1;
         for (0..shape_num) |i| {
-            t.shape[i] = @intCast(sp[i]);
-            t.strides[i] = stp[i];
+            if (sp[i] < 0) return -1;
+            parsed_shape[i] = std.math.cast(i32, sp[i]) orelse return -1;
+            parsed_strides[i] = stp[i];
         }
     }
+    const delta_bytes = std.math.mul(usize, offset, src.tensor.dtype.byteSize()) catch return -1;
+    const base_box = ensureContiguousBox(src) catch return -1;
+    defer base_box.release();
+    var t = base_box.tensor;
+    if (t.mtl_buf != null) t.byte_offset = std.math.add(usize, t.byte_offset, delta_bytes) catch return -1;
+    if (t.patch_id != null) t.patch_rel_offset = std.math.add(usize, t.patch_rel_offset, delta_bytes) catch return -1;
+    if (t.host_ptr) |hp| t.host_ptr = hp + delta_bytes;
+    if (t.inline_ptr) |ip| t.inline_ptr = @ptrCast(@as([*]const u8, @ptrCast(ip)) + delta_bytes);
+    t.ndim = @intCast(shape_num);
+    t.shape = parsed_shape;
+    t.strides = parsed_strides;
     const view = makeViewBox(base_box, t) catch return -1;
     assignResult(res, view);
     return 0;
 }
 
-pub fn mlx_view(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_view(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
     const new_dt = toQsDType(dtype) catch return -1;
@@ -5968,8 +7199,10 @@ pub fn mlx_slice(
     stop_num: usize,
     strides: ?[*]const c_int,
     strides_num: usize,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
     const nd: usize = src.tensor.ndim;
@@ -6020,10 +7253,12 @@ pub fn mlx_slice(
 
     if (!is_empty) {
         if (elem_off < 0) return -1;
-        const byte_delta: usize = @as(usize, @intCast(elem_off)) * t.dtype.byteSize();
-        if (t.mtl_buf != null) t.byte_offset += byte_delta;
-        if (t.patch_id != null) t.patch_rel_offset += byte_delta;
+        const elem_off_u = std.math.cast(usize, elem_off) orelse return -1;
+        const byte_delta = std.math.mul(usize, elem_off_u, t.dtype.byteSize()) catch return -1;
+        if (t.mtl_buf != null) t.byte_offset = std.math.add(usize, t.byte_offset, byte_delta) catch return -1;
+        if (t.patch_id != null) t.patch_rel_offset = std.math.add(usize, t.patch_rel_offset, byte_delta) catch return -1;
         if (t.host_ptr) |hp| t.host_ptr = hp + byte_delta;
+        if (t.inline_ptr) |ip| t.inline_ptr = @ptrCast(@as([*]const u8, @ptrCast(ip)) + byte_delta);
     }
 
     const view = makeViewBox(src, t) catch return -1;
@@ -6047,8 +7282,10 @@ pub fn mlx_slice_update(
     stop_num: usize,
     strides: ?[*]const c_int,
     strides_num: usize,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src = boxFromArr(src_arr) orelse return -1;
     const upd_raw = boxFromArr(update_arr) orelse return -1;
     if (src.storage == .empty or upd_raw.storage == .empty) return -1;
@@ -6224,8 +7461,10 @@ pub fn mlx_slice_update_inplace(
     stop_num: usize,
     strides: [*]const c_int,
     strides_num: usize,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const dst_box = boxFromArr(dst) orelse return -1;
     const upd_raw = boxFromArr(update) orelse return -1;
     if (dst_box.storage == .empty or upd_raw.storage == .empty) return -1;
@@ -6353,6 +7592,49 @@ pub fn mlx_slice_update_inplace(
     return 0;
 }
 
+/// Safe copy-on-write / buffer-donating slice update (mirrors Stock MLX's in-place buffer donation):
+/// when `src_arr` has `refcount == 1` (sole owner), owns a mutable GPU buffer (`.pooled_buf` or
+/// `.owned_buf`), and is row-contiguous, updates `[start..stop]` in-place with zero full-tensor
+/// allocation or copy and retains `src_arr` into `res`. Otherwise falls back to copy-out
+/// `mlx_slice_update` so any snapshot/rollback reference (e.g., verify `.win = ref(l.win.buf)`) is
+/// preserved untouched.
+pub fn qsSliceUpdateDonate(
+    res: *mlx_array,
+    src_arr: mlx_array,
+    update_arr: mlx_array,
+    start: ?[*]const c_int,
+    start_num: usize,
+    stop: ?[*]const c_int,
+    stop_num: usize,
+    strides: ?[*]const c_int,
+    strides_num: usize,
+    s: mlx_stream,
+) callconv(.c) c_int {
+    if (boxFromArr(src_arr)) |src| {
+        const is_unique_mutable = (src.refcount.load(.acquire) == 1) and
+            (src.storage == .pooled_buf or src.storage == .owned_buf) and
+            src.tensor.isRowContiguous();
+        if (is_unique_mutable and start != null and stop != null and strides != null) {
+            const rc = mlx_slice_update_inplace(
+                src_arr,
+                update_arr,
+                start.?,
+                start_num,
+                stop.?,
+                stop_num,
+                strides.?,
+                strides_num,
+                s,
+            );
+            if (rc == 0) {
+                assignRetained(res, src);
+                return 0;
+            }
+        }
+    }
+    return mlx_slice_update(res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s);
+}
+
 pub fn mlx_slice_update_dynamic(
     res: *mlx_array,
     src_arr: mlx_array,
@@ -6360,14 +7642,18 @@ pub fn mlx_slice_update_dynamic(
     start_arr: mlx_array,
     axes: ?[*]const c_int,
     axes_num: usize,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src = boxFromArr(src_arr) orelse return -1;
     const upd_raw = boxFromArr(update_arr) orelse return -1;
     const st_raw = boxFromArr(start_arr) orelse return -1;
     if (src.storage == .empty or upd_raw.storage == .empty or st_raw.storage == .empty) return -1;
     const nd: usize = src.tensor.ndim;
     if (nd == 0 or axes_num > nd) return -1;
+    if (st_raw.tensor.elemCount() != axes_num) return -1;
+    if (upd_raw.tensor.ndim > nd) return -1;
 
     const upd = castBox(upd_raw, src.tensor.dtype) catch return -1;
     defer upd.release();
@@ -6387,10 +7673,6 @@ pub fn mlx_slice_update_dynamic(
         .out_shape = out.tensor.shape,
         .out_strides = out.tensor.strides,
     };
-    if (params.total == 0) {
-        assignRetained(res, out);
-        return 0;
-    }
     if (axes_num > 0) {
         const ap = axes orelse {
             return -1;
@@ -6399,6 +7681,7 @@ pub fn mlx_slice_update_dynamic(
             const ax = normAxis(ap[i], nd) orelse {
                 return -1;
             };
+            if (params.axes_map[ax] != -1) return -1;
             params.axes_map[ax] = @intCast(i);
         }
     }
@@ -6411,6 +7694,11 @@ pub fn mlx_slice_update_dynamic(
             params.upd_shape[d] = 1;
             params.upd_strides[d] = 0;
         }
+        if (params.upd_shape[d] > out.tensor.shape[d]) return -1;
+    }
+    if (params.total == 0) {
+        assignRetained(res, out);
+        return 0;
     }
 
     const fn_name: [:0]const u8 = switch (src.tensor.dtype.byteSize()) {
@@ -6440,7 +7728,9 @@ pub fn mlx_slice_update_dynamic(
     return 0;
 }
 
-pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const vec: *VecArrayBox = @ptrCast(@alignCast(arrays.ctx orelse return -1));
     if (vec.items.items.len == 0) return -1;
     const first = boxFromArr(vec.items.items[0]) orelse return -1;
@@ -6462,7 +7752,22 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
     }
     out_dims[ax] = std.math.cast(i32, sum_ax) orelse return -1;
 
-    const out = allocOutputBox(out_dims[0..nd], out_dt) catch return -1;
+    var all_owned_weights = true;
+    for (vec.items.items) |a| {
+        const b = boxFromArr(a).?.rootBox();
+        if (b.storage != .owned_buf) {
+            all_owned_weights = false;
+            break;
+        }
+    }
+    const est_t = ext.Tensor.initContiguous(null, 0, null, out_dims[0..nd], out_dt) catch return -1;
+    // Static weight fusions (e.g. DeepSeek-V4.1 `fuseRows` concatenating 2x 960 MiB routed expert
+    // banks -> 1920 MiB across 40 layers) have all inputs as `.owned_buf`. Allocate exact-sized
+    // `.owned_buf` instead of `SlabPool` to avoid +5-6 GB of permanent 1.0x/1.5x slab rounding.
+    const out = (if (all_owned_weights and est_t.nbytes() >= 64 * 1024)
+        allocExactOwnedBox(out_dims[0..nd], out_dt)
+    else
+        allocOutputBox(out_dims[0..nd], out_dt)) catch return -1;
     defer out.release();
     if (out.tensor.elemCount() == 0) {
         assignRetained(res, out);
@@ -6540,17 +7845,21 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
             fn run(ctx: *root.Context, enc: *ext.Encoder, ins: []const ext.Tensor, ot: ext.Tensor, nd_u: usize, ax_u: usize, is_u16_b: bool, out_inner_c: bool, nm: [:0]const u8) ext.Error!void {
                 var pso_scalar: ?ext.Pipeline = null;
                 var pso_v4: ?ext.Pipeline = null;
+                var pso_v8: ?ext.Pipeline = null;
                 var cur_mode: u8 = 0;
                 var ax_off_b: u32 = 0;
                 for (ins) |st| {
                     const raw_tot = st.elemCount();
-                    const use_u16x4 = is_u16_b and
-                        out_inner_c and
-                        st.strides[nd_u - 1] == 1 and
+                    const inner_ok = is_u16_b and out_inner_c and st.strides[nd_u - 1] == 1;
+                    const use_u16x8 = inner_ok and
+                        st.shape[nd_u - 1] >= 8 and
+                        (@as(u32, @intCast(st.shape[nd_u - 1])) & 7) == 0 and
+                        (ax_u != nd_u - 1 or (ax_off_b & 7) == 0);
+                    const use_u16x4 = !use_u16x8 and inner_ok and
                         st.shape[nd_u - 1] >= 4 and
                         (@as(u32, @intCast(st.shape[nd_u - 1])) & 3) == 0 and
                         (ax_u != nd_u - 1 or (ax_off_b & 3) == 0);
-                    const tot_b: u32 = @intCast(if (use_u16x4) (raw_tot >> 2) else raw_tot);
+                    const tot_b: u32 = @intCast(if (use_u16x8) (raw_tot >> 3) else if (use_u16x4) (raw_tot >> 2) else raw_tot);
                     const p: QsCopySliceParams = .{
                         .total = tot_b,
                         .ndim = @intCast(nd_u),
@@ -6562,7 +7871,13 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                     };
                     ax_off_b += @intCast(st.shape[ax_u]);
                     if (tot_b == 0) continue;
-                    if (use_u16x4) {
+                    if (use_u16x8) {
+                        if (cur_mode != 3) {
+                            if (pso_v8 == null) pso_v8 = try getElemPso(ctx.dev, &ctx.pipelines, "qs_copy_into_slice_u16x8");
+                            enc.setPipeline(pso_v8.?);
+                            cur_mode = 3;
+                        }
+                    } else if (use_u16x4) {
                         if (cur_mode != 2) {
                             if (pso_v4 == null) pso_v4 = try getElemPso(ctx.dev, &ctx.pipelines, "qs_copy_into_slice_u16x4");
                             enc.setPipeline(pso_v4.?);
@@ -6648,6 +7963,97 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
 pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
     const vec: *VecArrayBox = @ptrCast(@alignCast(arrays.ctx orelse return -1));
     if (vec.items.items.len == 0) return -1;
+
+    // Fast CPU host-memcpy path for `axis == 0` outside graph capture when all inputs are
+    // contiguous, host-readable, same-shape, and have no pending GPU writes (e.g. stacking
+    // 256 routed experts from `qsArrayFromHostMmap` into one 3D GPU bank). Avoids GPU
+    // dispatches and immediately releases faulted `mmap` file pages via `MADV_DONTNEED`.
+    if (axis == 0 and tls_session == null) blk_fast: {
+        const first = boxFromArr(vec.items.items[0]) orelse break :blk_fast;
+        if (first.storage == .empty) break :blk_fast;
+        const nd: usize = first.tensor.ndim;
+        if (nd + 1 > ext.types.MAX_DIMS) break :blk_fast;
+        const dt = first.tensor.dtype;
+        const part_bytes = first.tensor.nbytes();
+        var any_host_mmap = false;
+        for (vec.items.items) |a| {
+            const b = boxFromArr(a) orelse break :blk_fast;
+            if (b.storage == .empty or b.tensor.dtype != dt or b.tensor.ndim != nd) break :blk_fast;
+            if (!b.tensor.isRowContiguous() or b.tensor.host_ptr == null) break :blk_fast;
+            if (b.rootBox().hasAnyWriteEpoch()) break :blk_fast;
+            for (0..nd) |d| {
+                if (b.tensor.shape[d] != first.tensor.shape[d]) break :blk_fast;
+            }
+            if (b.rootBox().storage == .managed_payload and b.tensor.mtl_buf == null) {
+                any_host_mmap = true;
+            }
+        }
+        const total_bytes = std.math.mul(usize, vec.items.items.len, part_bytes) catch break :blk_fast;
+        if (!any_host_mmap and total_bytes < 16 * 1024 * 1024) break :blk_fast;
+
+        var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+        out_dims[0] = std.math.cast(i32, vec.items.items.len) orelse return -1;
+        for (0..nd) |d| out_dims[d + 1] = first.tensor.shape[d];
+
+        // Use exact-sized `.owned_buf` for large host-mmap weight banks (>= 1 MiB) and >= 64 MiB
+        // stacked tensors to avoid `SlabPool` rounding (e.g. 960 MiB -> 1024 MiB across 120+ banks),
+        // and `allocHostBox` (waits for retired GPU epochs on pooled slabs) for smaller stacks.
+        const use_exact_owned = (total_bytes >= 1024 * 1024 and (any_host_mmap or total_bytes >= 64 * 1024 * 1024));
+        const out = if (use_exact_owned)
+            allocExactOwnedBox(out_dims[0 .. nd + 1], dt) catch return -1
+        else
+            allocHostBox(out_dims[0 .. nd + 1], dt) catch return -1;
+        defer out.release();
+        if (use_exact_owned) {
+            out.ensureGpuResident();
+        }
+        const dst_ptr = out.tensor.host_ptr orelse break :blk_fast;
+        if (part_bytes > 0) {
+            const items = vec.items.items;
+            if (total_bytes >= 32 * 1024 * 1024 and items.len >= 8) {
+                const CopyCtx = struct {
+                    items: []const mlx_array,
+                    dst: [*]u8,
+                    part_bytes: usize,
+                    next: std.atomic.Value(usize) = .init(0),
+                    fn worker(c: *@This()) void {
+                        while (true) {
+                            const idx = c.next.fetchAdd(1, .monotonic);
+                            if (idx >= c.items.len) return;
+                            const b = boxFromArr(c.items[idx]).?;
+                            const src_ptr = b.tensor.host_ptr.?;
+                            @memcpy(c.dst[idx * c.part_bytes ..][0..c.part_bytes], src_ptr[0..c.part_bytes]);
+                            if (b.rootBox().storage == .managed_payload and b.tensor.mtl_buf == null) {
+                                adviseDontNeedInteriorPages(src_ptr, c.part_bytes);
+                            }
+                        }
+                    }
+                };
+                var cctx: CopyCtx = .{ .items = items, .dst = dst_ptr, .part_bytes = part_bytes };
+                const n_workers = @min(@as(usize, 16), items.len);
+                var threads: [16]?std.Thread = @splat(null);
+                for (threads[1..n_workers]) |*th| {
+                    th.* = std.Thread.spawn(.{}, CopyCtx.worker, .{&cctx}) catch null;
+                }
+                cctx.worker();
+                for (threads[1..n_workers]) |th| {
+                    if (th) |t| t.join();
+                }
+            } else {
+                for (items, 0..) |a, idx| {
+                    const b = boxFromArr(a).?;
+                    const src_ptr = b.tensor.host_ptr.?;
+                    @memcpy(dst_ptr[idx * part_bytes ..][0..part_bytes], src_ptr[0..part_bytes]);
+                    if (b.rootBox().storage == .managed_payload and b.tensor.mtl_buf == null) {
+                        adviseDontNeedInteriorPages(src_ptr, part_bytes);
+                    }
+                }
+            }
+        }
+        assignRetained(res, out);
+        return 0;
+    }
+
     const expanded = mlx_vector_array_new();
     if (expanded.ctx == null) return -1;
     defer _ = mlx_vector_array_free(expanded);
@@ -6697,11 +8103,13 @@ pub fn mlx_split(res: *mlx_vector_array, a: mlx_array, num_splits: c_int, axis: 
     return 0;
 }
 
-pub fn mlx_tile(res: *mlx_array, arr: mlx_array, reps: ?[*]const c_int, reps_num: usize, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_tile(res: *mlx_array, arr: mlx_array, reps: ?[*]const c_int, reps_num: usize, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src = boxFromArr(arr) orelse return -1;
     if (src.storage == .empty or reps_num > ext.types.MAX_DIMS) return -1;
     const out_nd: usize = @max(@as(usize, src.tensor.ndim), reps_num);
-    if (out_nd == 0) return mlx_copy(res, arr, mlx_default_gpu_stream_new());
+    if (out_nd == 0) return mlx_copy(res, arr, s);
     if (out_nd > ext.types.MAX_DIMS) return -1;
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(1);
@@ -6838,7 +8246,7 @@ pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_
     if (mlx_broadcast_to(&bcast, exp_arr, &b_shape, nd + 1, s) != 0) return -1;
     var out_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
     for (0..nd) |i| out_shape[i] = @intCast(src.tensor.shape[i]);
-    out_shape[ax] *= repeats;
+    out_shape[ax] = std.math.mul(c_int, out_shape[ax], repeats) catch return -1;
     return mlx_reshape(res, bcast, &out_shape, nd, s);
 }
 
@@ -6989,7 +8397,10 @@ pub fn mlx_zeros(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtyp
     }
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const sp = shape orelse return -1;
-    for (0..shape_num) |i| dims[i] = @intCast(sp[i]);
+    for (0..shape_num) |i| {
+        if (sp[i] < 0) return -1;
+        dims[i] = std.math.cast(i32, sp[i]) orelse return -1;
+    }
     const out = allocOutputBox(dims[0..shape_num], dt) catch return -1;
     fillBoxConstant(out, 0.0, 0) catch {
         out.release();
@@ -7022,7 +8433,10 @@ pub fn mlx_ones(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype
     }
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const sp = shape orelse return -1;
-    for (0..shape_num) |i| dims[i] = @intCast(sp[i]);
+    for (0..shape_num) |i| {
+        if (sp[i] < 0) return -1;
+        dims[i] = std.math.cast(i32, sp[i]) orelse return -1;
+    }
     const out = allocOutputBox(dims[0..shape_num], dt) catch return -1;
     fillBoxConstant(out, 1.0, null) catch {
         out.release();
@@ -7136,7 +8550,10 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     if (shape_num > 0) {
         const sp = shape orelse return -1;
-        for (0..shape_num) |i| dims[i] = @intCast(sp[i]);
+        for (0..shape_num) |i| {
+            if (sp[i] < 0) return -1;
+            dims[i] = std.math.cast(i32, sp[i]) orelse return -1;
+        }
     }
     const can_cpu_scalar = (vb.tensor.elemCount() == 1 and vb.tensor.host_ptr != null and
         !(if (tls_session) |sess| (sess.record_only and isDynamicInRecordOnlySession(vb, sess)) else false));
@@ -7155,18 +8572,21 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
     defer v_cast.release();
     var bcast = mlx_array_new();
     defer _ = mlx_array_free(bcast);
-    if (mlx_broadcast_to(&bcast, arrFromBox(v_cast), shape, shape_num, mlx_default_gpu_stream_new()) != 0) return -1;
-    return mlx_copy(res, bcast, mlx_default_gpu_stream_new());
+    if (mlx_broadcast_to(&bcast, arrFromBox(v_cast), shape, shape_num, s) != 0) return -1;
+    return mlx_copy(res, bcast, s);
 }
 
-pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_dtype, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     if (!std.math.isFinite(start) or !std.math.isFinite(stop) or !std.math.isFinite(step) or step == 0.0) return -1;
     const dt = toQsDType(dtype) catch return -1;
     const diff = (stop - start) / step;
     if (!std.math.isFinite(diff)) return -1;
     const n_i64: i64 = if (diff <= 0.0) 0 else safeFloatToInt(i64, @ceil(diff));
     const count: u32 = std.math.cast(u32, n_i64) orelse return -1;
-    const dims = [_]i32{@intCast(count)};
+    const count_i32: i32 = std.math.cast(i32, count) orelse return -1;
+    const dims = [_]i32{count_i32};
     const out = allocOutputBox(&dims, dt) catch return -1;
     if (count == 0) {
         assignResult(res, out);
@@ -7218,8 +8638,10 @@ pub fn mlx_pad(
     high_pad_num: usize,
     pad_value: mlx_array,
     mode: ?[*:0]const u8,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
     const nd: usize = src.tensor.ndim;
@@ -7233,17 +8655,22 @@ pub fn mlx_pad(
 
     var out_dims = src.tensor.shape;
     var low_arr: [ext.types.MAX_DIMS]i32 = @splat(0);
+    var seen_axis: [ext.types.MAX_DIMS]bool = @splat(false);
     if (axes_num > 0) {
         const ap = axes orelse return -1;
         const lp = low_pad orelse return -1;
         const hp = high_pad orelse return -1;
         for (0..axes_num) |i| {
             const ax = normAxis(ap[i], nd) orelse return -1;
-            const lo: i32 = @intCast(lp[i]);
-            const hi: i32 = @intCast(hp[i]);
+            if (seen_axis[ax]) return -1;
+            seen_axis[ax] = true;
+            const lo = std.math.cast(i32, lp[i]) orelse return -1;
+            const hi = std.math.cast(i32, hp[i]) orelse return -1;
             if (lo < 0 or hi < 0) return -1;
+            if (mode_id == 1 and src.tensor.shape[ax] == 0 and (lo > 0 or hi > 0)) return -1;
+            const pad_sum = std.math.add(i32, lo, hi) catch return -1;
+            out_dims[ax] = std.math.add(i32, src.tensor.shape[ax], pad_sum) catch return -1;
             low_arr[ax] = lo;
-            out_dims[ax] = src.tensor.shape[ax] + lo + hi;
         }
     }
 
@@ -7453,7 +8880,9 @@ pub fn mlx_sigmoid(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_
     return runUnaryOp(res, a, 17, 0, 0, true);
 }
 
-pub fn mlx_isfinite(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_isfinite(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const ab = boxFromArr(a) orelse return -1;
     if (ab.storage == .empty) return -1;
     const out = allocOutputBox(ab.tensor.shapeSlice(), .bool_) catch return -1;
@@ -7755,13 +9184,21 @@ fn runCompareOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32) c_int {
     return 0;
 }
 
-pub fn mlx_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp(res, a, b, 0); }
-pub fn mlx_greater(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp(res, a, b, 1); }
-pub fn mlx_greater_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp(res, a, b, 2); }
-pub fn mlx_less(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp(res, a, b, 3); }
-pub fn mlx_less_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp(res, a, b, 4); }
+fn runCompareOpOnStream(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, s: mlx_stream) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
+    return runCompareOp(res, a, b, op);
+}
+
+pub fn mlx_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runCompareOpOnStream(res, a, b, 0, s); }
+pub fn mlx_greater(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runCompareOpOnStream(res, a, b, 1, s); }
+pub fn mlx_greater_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runCompareOpOnStream(res, a, b, 2, s); }
+pub fn mlx_less(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runCompareOpOnStream(res, a, b, 3, s); }
+pub fn mlx_less_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runCompareOpOnStream(res, a, b, 4, s); }
 
 pub fn mlx_array_equal(res: *mlx_array, a: mlx_array, b: mlx_array, equal_nan: bool, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const ab = boxFromArr(a) orelse return -1;
     const bb = boxFromArr(b) orelse return -1;
     if (ab.storage == .empty or bb.storage == .empty) return -1;
@@ -7832,10 +9269,18 @@ fn runLogicalOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32) c_int {
     return 0;
 }
 
-pub fn mlx_logical_and(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runLogicalOp(res, a, b, 0); }
-pub fn mlx_logical_or(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runLogicalOp(res, a, b, 1); }
+fn runLogicalOpOnStream(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, s: mlx_stream) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
+    return runLogicalOp(res, a, b, op);
+}
 
-pub fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_logical_and(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runLogicalOpOnStream(res, a, b, 0, s); }
+pub fn mlx_logical_or(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runLogicalOpOnStream(res, a, b, 1, s); }
+
+pub fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const cb_raw = boxFromArr(condition) orelse return -1;
     const xb_raw = boxFromArr(x) orelse return -1;
     const yb_raw = boxFromArr(y) orelse return -1;
@@ -7860,12 +9305,20 @@ pub fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_arr
         const dc: i32 = if (i + cb.tensor.ndim >= out_nd) cb.tensor.shape[i + cb.tensor.ndim - out_nd] else 1;
         const da: i32 = if (i + xb.tensor.ndim >= out_nd) xb.tensor.shape[i + xb.tensor.ndim - out_nd] else 1;
         const db: i32 = if (i + yb.tensor.ndim >= out_nd) yb.tensor.shape[i + yb.tensor.ndim - out_nd] else 1;
-        const od = @max(dc, @max(da, db));
-        if ((dc != 1 and dc != od) or (da != 1 and da != od) or (db != 1 and db != od)) return -1;
+        var od: i32 = 1;
+        if (dc != 1) od = dc;
+        if (da != 1) {
+            if (od != 1 and od != da) return -1;
+            od = da;
+        }
+        if (db != 1) {
+            if (od != 1 and od != db) return -1;
+            od = db;
+        }
         out_dims[i] = od;
-        c_st[i] = if (i + cb.tensor.ndim >= out_nd and dc == od) cb.tensor.strides[i + cb.tensor.ndim - out_nd] else 0;
-        a_st[i] = if (i + xb.tensor.ndim >= out_nd and da == od) xb.tensor.strides[i + xb.tensor.ndim - out_nd] else 0;
-        b_st[i] = if (i + yb.tensor.ndim >= out_nd and db == od) yb.tensor.strides[i + yb.tensor.ndim - out_nd] else 0;
+        c_st[i] = if (i + cb.tensor.ndim >= out_nd and dc == od and dc > 1) cb.tensor.strides[i + cb.tensor.ndim - out_nd] else 0;
+        a_st[i] = if (i + xb.tensor.ndim >= out_nd and da == od and da > 1) xb.tensor.strides[i + xb.tensor.ndim - out_nd] else 0;
+        b_st[i] = if (i + yb.tensor.ndim >= out_nd and db == od and db > 1) yb.tensor.strides[i + yb.tensor.ndim - out_nd] else 0;
     }
 
     const out = allocOutputBox(out_dims[0..out_nd], dt) catch return -1;
@@ -7951,12 +9404,18 @@ pub fn mlx_clip(res: *mlx_array, a: mlx_array, a_min: mlx_array, a_max: mlx_arra
 
 // ── Reductions, Softmax, ArgMax, CumSum & CumMax ─────────────────────────────
 
-fn computeOuterAxisInner(shape: []const i32, ax: usize) struct { outer: u32, axis_len: u32, inner: u32 } {
+fn computeOuterAxisInner(shape: []const i32, ax: usize) ext.Error!struct { outer: u32, axis_len: u32, inner: u32 } {
     var outer: u32 = 1;
-    for (0..ax) |i| outer *= @intCast(shape[i]);
-    const axis_len: u32 = @intCast(shape[ax]);
+    for (0..ax) |i| {
+        const d = std.math.cast(u32, shape[i]) orelse return ext.Error.InvalidShape;
+        outer = std.math.mul(u32, outer, d) catch return ext.Error.InvalidShape;
+    }
+    const axis_len = std.math.cast(u32, shape[ax]) orelse return ext.Error.InvalidShape;
     var inner: u32 = 1;
-    for (ax + 1..shape.len) |i| inner *= @intCast(shape[i]);
+    for (ax + 1..shape.len) |i| {
+        const d = std.math.cast(u32, shape[i]) orelse return ext.Error.InvalidShape;
+        inner = std.math.mul(u32, inner, d) catch return ext.Error.InvalidShape;
+    }
     return .{ .outer = outer, .axis_len = axis_len, .inner = inner };
 }
 
@@ -7991,7 +9450,7 @@ fn runReduceAxis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, op:
         return mlx_copy(res, arrFromBox(src_c), mlx_default_gpu_stream_new());
     }
     const ax = normAxis(axis, nd) orelse return -1;
-    const oai = computeOuterAxisInner(src_c.tensor.shapeSlice(), ax);
+    const oai = computeOuterAxisInner(src_c.tensor.shapeSlice(), ax) catch return -1;
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const out_nd = reduceOutputShape(src_c.tensor.shapeSlice(), ax, keepdims, &out_dims);
@@ -8023,9 +9482,38 @@ fn runReduceAxis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, op:
 
     const out = allocOutputBox(out_dims[0..out_nd], work_dt) catch return -1;
     defer out.release();
-    const lanes = oai.outer * oai.inner;
+    const lanes = std.math.mul(u32, oai.outer, oai.inner) catch return -1;
     if (lanes == 0 or oai.axis_len == 0) {
-        if (lanes > 0) fillBoxConstant(out, if (op == 5) 1.0 else 0.0, null) catch {};
+        if (lanes > 0) {
+            // op: 0=sum, 1=mean, 2=max, 3=min, 4=logsumexp, 5=all, 6=any
+            switch (op) {
+                0, 6 => fillBoxConstant(out, 0.0, 0) catch return -1,
+                1 => fillBoxConstant(out, std.math.nan(f64), null) catch return -1,
+                2 => switch (out_dt) {
+                    .float32, .bfloat16, .float16 => fillBoxConstant(out, -std.math.inf(f64), null) catch return -1,
+                    .int8 => fillBoxConstant(out, 0.0, @as(u32, @bitCast(@as(i32, std.math.minInt(i8))))) catch return -1,
+                    .int16 => fillBoxConstant(out, 0.0, @as(u32, @bitCast(@as(i32, std.math.minInt(i16))))) catch return -1,
+                    .int32 => fillBoxConstant(out, 0.0, @as(u32, @bitCast(@as(i32, std.math.minInt(i32))))) catch return -1,
+                    .int64 => fillBoxConstant(out, 0.0, @bitCast(@as(i64, std.math.minInt(i64)))) catch return -1,
+                    .bool_, .uint8, .uint16, .uint32, .uint64 => fillBoxConstant(out, 0.0, 0) catch return -1,
+                },
+                3 => switch (out_dt) {
+                    .float32, .bfloat16, .float16 => fillBoxConstant(out, std.math.inf(f64), null) catch return -1,
+                    .bool_ => fillBoxConstant(out, 0.0, 1) catch return -1,
+                    .int8 => fillBoxConstant(out, 0.0, @as(u32, @bitCast(@as(i32, std.math.maxInt(i8))))) catch return -1,
+                    .int16 => fillBoxConstant(out, 0.0, @as(u32, @bitCast(@as(i32, std.math.maxInt(i16))))) catch return -1,
+                    .int32 => fillBoxConstant(out, 0.0, @as(u32, @bitCast(@as(i32, std.math.maxInt(i32))))) catch return -1,
+                    .int64 => fillBoxConstant(out, 0.0, @bitCast(@as(i64, std.math.maxInt(i64)))) catch return -1,
+                    .uint8 => fillBoxConstant(out, 0.0, std.math.maxInt(u8)) catch return -1,
+                    .uint16 => fillBoxConstant(out, 0.0, std.math.maxInt(u16)) catch return -1,
+                    .uint32 => fillBoxConstant(out, 0.0, std.math.maxInt(u32)) catch return -1,
+                    .uint64 => fillBoxConstant(out, 0.0, std.math.maxInt(u64)) catch return -1,
+                },
+                4 => fillBoxConstant(out, -std.math.inf(f64), null) catch return -1,
+                5 => fillBoxConstant(out, 1.0, 1) catch return -1,
+                else => return -1,
+            }
+        }
         if (work_dt != out_dt) {
             const final_out = castBox(out, out_dt) catch return -1;
             assignResult(res, final_out);
@@ -8092,10 +9580,12 @@ fn runReduceAxis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, op:
 }
 
 fn runReduceAll(res: *mlx_array, a: mlx_array, keepdims: bool, op: u32, s: mlx_stream) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
-    const total = src.tensor.elemCount();
-    const flat_sh = [_]c_int{@intCast(total)};
+    const total_c = std.math.cast(c_int, src.tensor.elemCount()) orelse return -1;
+    const flat_sh = [_]c_int{total_c};
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
     if (mlx_reshape(&flat, a, &flat_sh, 1, s) != 0) return -1;
@@ -8126,6 +9616,8 @@ pub fn mlx_max(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) cal
 pub fn mlx_all(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return runReduceAll(res, a, keepdims, 5, s); }
 
 pub fn mlx_mean_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
     const out_dt: ext.DType = if (isFloatDType(src.tensor.dtype)) src.tensor.dtype else .float32;
@@ -8227,16 +9719,22 @@ pub fn mlx_mean_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_
 }
 
 pub fn mlx_any_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
     if (axes_num == 0) return mlx_astype(res, a, .bool_, s);
     const ap = axes orelse return -1;
     const nd: usize = src.tensor.ndim;
+    if (axes_num > nd) return -1;
     var norm: [ext.types.MAX_DIMS]usize = @splat(0);
     for (0..axes_num) |i| norm[i] = normAxis(ap[i], nd) orelse return -1;
     std.sort.insertion(usize, norm[0..axes_num], {}, struct {
         fn gt(_: void, lhs: usize, rhs: usize) bool { return lhs > rhs; }
     }.gt);
+    for (1..axes_num) |i| {
+        if (norm[i] == norm[i - 1]) return -1;
+    }
     var cur = mlx_array_new();
     defer _ = mlx_array_free(cur);
     if (mlx_array_set(&cur, a) != 0) return -1;
@@ -8249,7 +9747,9 @@ pub fn mlx_any_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_n
     return mlx_array_set(res, cur);
 }
 
-pub fn mlx_softmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, precise: bool, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_softmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, precise: bool, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src_raw = boxFromArr(a) orelse return -1;
     if (src_raw.storage == .empty) return -1;
     const src_c = ensureContiguousBox(src_raw) catch return -1;
@@ -8263,8 +9763,9 @@ pub fn mlx_softmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, precise: boo
     const out = allocOutputBox(src.tensor.shapeSlice(), work_dt) catch return -1;
     defer out.release();
 
-    const oai = computeOuterAxisInner(src.tensor.shapeSlice(), ax);
-    if (oai.outer * oai.inner == 0 or oai.axis_len == 0) {
+    const oai = computeOuterAxisInner(src.tensor.shapeSlice(), ax) catch return -1;
+    const lanes = std.math.mul(u32, oai.outer, oai.inner) catch return -1;
+    if (lanes == 0 or oai.axis_len == 0) {
         assignRetained(res, out);
         return 0;
     }
@@ -8286,14 +9787,18 @@ pub fn mlx_softmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, precise: boo
     return 0;
 }
 
-pub fn mlx_argmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_argmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src_raw = boxFromArr(a) orelse return -1;
     if (src_raw.storage == .empty) return -1;
     const src_c = ensureContiguousBox(src_raw) catch return -1;
     defer src_c.release();
     const nd: usize = src_c.tensor.ndim;
     const ax = normAxis(axis, nd) orelse return -1;
-    const oai = computeOuterAxisInner(src_c.tensor.shapeSlice(), ax);
+    const oai = computeOuterAxisInner(src_c.tensor.shapeSlice(), ax) catch return -1;
+    if (oai.axis_len == 0) return -1;
+    const lanes = std.math.mul(u32, oai.outer, oai.inner) catch return -1;
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const out_nd = reduceOutputShape(src_c.tensor.shapeSlice(), ax, keepdims, &out_dims);
@@ -8309,7 +9814,42 @@ pub fn mlx_argmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: boo
 
     const out = allocOutputBox(out_dims[0..out_nd], .uint32) catch return -1;
     defer out.release();
-    if (oai.outer * oai.inner == 0 or oai.axis_len == 0) {
+    if (lanes == 0) {
+        assignRetained(res, out);
+        return 0;
+    }
+    if (oai.inner == 1 and oai.axis_len >= 8192 and oai.outer <= 32 and (work_dt == .float32 or work_dt == .bfloat16)) {
+        const chunks: u32 = 16;
+        const part_len: i32 = @intCast(oai.outer * chunks);
+        const part_val = allocOutputBox(&.{part_len}, .float32) catch return -1;
+        defer part_val.release();
+        const part_idx = allocOutputBox(&.{part_len}, .uint32) catch return -1;
+        defer part_idx.release();
+        const s1_name: [:0]const u8 = if (work_dt == .bfloat16) "qs_argmax_axis_bf16_s1" else "qs_argmax_axis_f32_s1";
+        const p2: QsReduceParams = .{ .outer = oai.outer, .axis_len = oai.axis_len, .inner = chunks, .op = 7 };
+        const Runner2 = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, st: ext.Tensor, pvt: ext.Tensor, pit: ext.Tensor, ot: ext.Tensor, p: QsReduceParams, nm1: [:0]const u8) ext.Error!void {
+                const pso1 = try getElemPso(ctx.dev, &ctx.pipelines, nm1);
+                enc.setPipeline(pso1);
+                try enc.setTensorReadOnly(st, 0);
+                try enc.setTensor(pvt, 1);
+                try enc.setTensor(pit, 2);
+                try enc.setValue(QsReduceParams, &p, 3);
+                try enc.dispatchThreadgroups(.{ p.inner, p.outer, 1 }, .{ 256, 1, 1 });
+
+                enc.memoryBarrierBuffers();
+                const pso2 = try getElemPso(ctx.dev, &ctx.pipelines, "qs_argmax_axis_s2");
+                enc.setPipeline(pso2);
+                try enc.setTensorReadOnly(pvt, 0);
+                try enc.setTensorReadOnly(pit, 1);
+                try enc.setTensor(ot, 2);
+                try enc.setValue(QsReduceParams, &p, 3);
+                try enc.dispatchThreadgroups(.{ p.outer, 1, 1 }, .{ 32, 1, 1 });
+            }
+        };
+        encodeOp(&.{src}, &.{ part_val, part_idx, out }, Runner2.run, .{ src.tensor, part_val.tensor, part_idx.tensor, out.tensor, p2, s1_name }) catch {
+            return -1;
+        };
         assignRetained(res, out);
         return 0;
     }
@@ -8344,7 +9884,8 @@ fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusi
     defer src_c.release();
     const nd: usize = src_c.tensor.ndim;
     const ax = normAxis(axis, nd) orelse return -1;
-    const oai = computeOuterAxisInner(src_c.tensor.shapeSlice(), ax);
+    const oai = computeOuterAxisInner(src_c.tensor.shapeSlice(), ax) catch return -1;
+    const lanes = std.math.mul(u32, oai.outer, oai.inner) catch return -1;
 
     const target_dt: ext.DType = if (out_dt_opt.has_value) (toQsDType(out_dt_opt.value) catch return -1) else src_c.tensor.dtype;
     const work_dt: ext.DType = switch (target_dt) {
@@ -8358,7 +9899,7 @@ fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusi
     defer src.release();
     const out = allocOutputBox(src.tensor.shapeSlice(), work_dt) catch return -1;
     defer out.release();
-    if (oai.outer * oai.inner == 0 or oai.axis_len == 0) {
+    if (lanes == 0 or oai.axis_len == 0) {
         assignRetained(res, out);
         return 0;
     }
@@ -8396,22 +9937,29 @@ fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusi
     return 0;
 }
 
-pub fn mlx_cumsum_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_cumsum_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     return runCumAxis(res, a, axis, reverse, inclusive, false, dtype);
 }
 
-pub fn mlx_cummax_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_cummax_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     return runCumAxis(res, a, axis, reverse, inclusive, true, mlx_optional_dtype.none());
 }
 
 // ── Gather / Scatter Axis Ops (`take`, `take_along`, `put_along`, `scatter_add`) ─
 
-pub fn mlx_take_axis(res: *mlx_array, table: mlx_array, ids: mlx_array, axis: c_int, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_take_axis(res: *mlx_array, table: mlx_array, ids: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const t_raw = boxFromArr(table) orelse return -1;
     const id_raw = boxFromArr(ids) orelse return -1;
     if (t_raw.storage == .empty or id_raw.storage == .empty) return -1;
     const nd: usize = t_raw.tensor.ndim;
     const ax = normAxis(axis, nd) orelse return -1;
+    if (t_raw.tensor.shape[ax] == 0 and id_raw.tensor.elemCount() > 0) return -1;
 
     // Fast path 1: vectorized 32B/thread (16 BF16 = 2x uint4) row gather along axis 0
     // Covers embedding lookup [V, 2048] and multi-dim PLE gathers [V, L, D] for int32/uint32 ids.
@@ -8505,7 +10053,8 @@ pub fn mlx_take_axis(res: *mlx_array, table: mlx_array, ids: mlx_array, axis: c_
         return 0;
     }
 
-    const oai = computeOuterAxisInner(tbl.tensor.shapeSlice(), ax);
+    const oai = computeOuterAxisInner(tbl.tensor.shapeSlice(), ax) catch return -1;
+    if (oai.axis_len == 0 and id_c.tensor.elemCount() > 0) return -1;
     // Vectorized axis-0 BF16 gather after index cast / contiguity normalization (e.g. int64 ids).
     if (ax == 0 and nd >= 2 and tbl.tensor.dtype == .bfloat16 and tbl.tensor.mtl_buf != null and
         oai.inner >= 16 and (oai.inner & 15) == 0)
@@ -8566,13 +10115,16 @@ pub fn mlx_embed_take_tile(
     tile_copies: c_int,
     out_dims_ptr: [*]const c_int,
     out_ndim: usize,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     if (tile_copies < 1 or out_ndim == 0 or out_ndim > ext.types.MAX_DIMS) return -1;
     const t_raw = boxFromArr(table) orelse return -1;
     const id_raw = boxFromArr(ids) orelse return -1;
     if (t_raw.storage == .empty or id_raw.storage == .empty) return -1;
     if (t_raw.tensor.ndim != 2 or !t_raw.tensor.isRowContiguous()) return -1;
+    if (t_raw.tensor.shape[0] == 0 and id_raw.tensor.elemCount() > 0) return -1;
     if (t_raw.tensor.dtype != .bfloat16 and t_raw.tensor.dtype != .float32) return -1;
     if (id_raw.tensor.dtype != .int32) return -1;
 
@@ -8617,40 +10169,69 @@ pub fn mlx_embed_take_tile(
 }
 
 pub fn mlx_take(res: *mlx_array, a: mlx_array, indices: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const ab = boxFromArr(a) orelse return -1;
     if (ab.storage == .empty) return -1;
-    const flat_sh = [_]c_int{@intCast(ab.tensor.elemCount())};
+    const flat_c = std.math.cast(c_int, ab.tensor.elemCount()) orelse return -1;
+    const flat_sh = [_]c_int{flat_c};
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
     if (mlx_reshape(&flat, a, &flat_sh, 1, s) != 0) return -1;
     return mlx_take_axis(res, flat, indices, 0, s);
 }
 
-pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src_raw = boxFromArr(a) orelse return -1;
     const idx_raw = boxFromArr(indices) orelse return -1;
     if (src_raw.storage == .empty or idx_raw.storage == .empty) return -1;
-    const src = ensureContiguousBox(src_raw) catch return -1;
-    defer src.release();
-    const nd: usize = src.tensor.ndim;
+    const nd: usize = src_raw.tensor.ndim;
+    if (idx_raw.tensor.ndim != nd) return -1;
     const ax = normAxis(axis, nd) orelse return -1;
 
     const idx_dt: ext.DType = if (idx_raw.tensor.dtype == .uint32) .uint32 else .int32;
     const idx_cast = castBox(idx_raw, idx_dt) catch return -1;
     defer idx_cast.release();
 
-    // Broadcast indices to match src on non-axis dims
+    // Validate & compute broadcast shape across non-axis dims (preserving `src.shape[ax]` for `src`
+    // and `idx.shape[ax]` for `indices`), broadcasting `src` whenever any non-axis dim has `sd == 1 < id`.
     var idx_target_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
+    var src_target_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
+    var need_src_bcast = false;
     for (0..nd) |d| {
-        const sd = src.tensor.shape[d];
-        const id = if (d + idx_cast.tensor.ndim >= nd) idx_cast.tensor.shape[d + idx_cast.tensor.ndim - nd] else 1;
-        idx_target_shape[d] = if (d == ax) @intCast(id) else @intCast(@max(sd, id));
+        const sd = src_raw.tensor.shape[d];
+        const id = idx_cast.tensor.shape[d];
+        if (d == ax) {
+            idx_target_shape[d] = @intCast(id);
+            src_target_shape[d] = @intCast(sd);
+        } else {
+            if (sd != id and sd != 1 and id != 1) return -1;
+            const od: i32 = if (sd == 0 or id == 0) 0 else @max(sd, id);
+            idx_target_shape[d] = @intCast(od);
+            src_target_shape[d] = @intCast(od);
+            if (sd != od) need_src_bcast = true;
+        }
     }
+
+    var src_bcast_arr = mlx_array_new();
+    defer _ = mlx_array_free(src_bcast_arr);
+    const src: *ArrayBox = if (need_src_bcast) blk_sb: {
+        if (mlx_broadcast_to(&src_bcast_arr, a, &src_target_shape, nd, s) != 0) return -1;
+        break :blk_sb ensureContiguousBox(boxFromArr(src_bcast_arr).?) catch return -1;
+    } else (ensureContiguousBox(src_raw) catch return -1);
+    defer src.release();
+
     var idx_bcast = mlx_array_new();
     defer _ = mlx_array_free(idx_bcast);
-    if (mlx_broadcast_to(&idx_bcast, arrFromBox(idx_cast), &idx_target_shape, nd, mlx_default_gpu_stream_new()) != 0) return -1;
+    if (mlx_broadcast_to(&idx_bcast, arrFromBox(idx_cast), &idx_target_shape, nd, s) != 0) return -1;
     const idx_c = ensureContiguousBox(boxFromArr(idx_bcast).?) catch return -1;
     defer idx_c.release();
+
+    const oai = computeOuterAxisInner(src.tensor.shapeSlice(), ax) catch return -1;
+    const idx_axis = std.math.cast(u32, idx_c.tensor.shape[ax]) orelse return -1;
+    if (oai.axis_len == 0 and idx_axis > 0) return -1;
 
     const out = allocOutputBox(idx_c.tensor.shapeSlice(), src.tensor.dtype) catch return -1;
     defer out.release();
@@ -8662,11 +10243,10 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
         return 0;
     }
 
-    const oai = computeOuterAxisInner(src.tensor.shapeSlice(), ax);
     const params: QsAlongAxisParams = .{
         .outer = oai.outer,
         .src_axis = oai.axis_len,
-        .idx_axis = @intCast(idx_c.tensor.shape[ax]),
+        .idx_axis = idx_axis,
         .inner = oai.inner,
         .idx_is_u32 = if (idx_dt == .uint32) 1 else 0,
         .val_is_scalar = 0,
@@ -8698,7 +10278,9 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
     return 0;
 }
 
-fn runPutOrScatterAlongAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values: mlx_array, axis: c_int, is_add: bool) c_int {
+fn runPutOrScatterAlongAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values: mlx_array, axis: c_int, is_add: bool, s: mlx_stream) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src_raw = boxFromArr(a) orelse return -1;
     const idx_raw = boxFromArr(indices) orelse return -1;
     const val_raw = boxFromArr(values) orelse return -1;
@@ -8723,7 +10305,7 @@ fn runPutOrScatterAlongAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, v
     }
     var idx_bcast = mlx_array_new();
     defer _ = mlx_array_free(idx_bcast);
-    if (mlx_broadcast_to(&idx_bcast, arrFromBox(idx_cast), &idx_target_shape, nd, mlx_default_gpu_stream_new()) != 0) {
+    if (mlx_broadcast_to(&idx_bcast, arrFromBox(idx_cast), &idx_target_shape, nd, s) != 0) {
         return -1;
     }
     const idx_c = ensureContiguousBox(boxFromArr(idx_bcast).?) catch {
@@ -8744,7 +10326,7 @@ fn runPutOrScatterAlongAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, v
     } else {
         var vb_arr = mlx_array_new();
         defer _ = mlx_array_free(vb_arr);
-        if (mlx_broadcast_to(&vb_arr, arrFromBox(val_cast), &idx_target_shape, nd, mlx_default_gpu_stream_new()) != 0) {
+        if (mlx_broadcast_to(&vb_arr, arrFromBox(val_cast), &idx_target_shape, nd, s) != 0) {
             return -1;
         }
         val_box = ensureContiguousBox(boxFromArr(vb_arr).?) catch {
@@ -8753,9 +10335,10 @@ fn runPutOrScatterAlongAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, v
     }
     defer val_box.release();
 
-    const oai = computeOuterAxisInner(out.tensor.shapeSlice(), ax);
-    const lanes = oai.outer * oai.inner;
-    const idx_axis: u32 = @intCast(idx_c.tensor.shape[ax]);
+    const oai = computeOuterAxisInner(out.tensor.shapeSlice(), ax) catch return -1;
+    const lanes = std.math.mul(u32, oai.outer, oai.inner) catch return -1;
+    const idx_axis = std.math.cast(u32, idx_c.tensor.shape[ax]) orelse return -1;
+    if (oai.axis_len == 0 and idx_axis > 0) return -1;
     if (lanes == 0 or idx_axis == 0) {
         assignRetained(res, out);
         return 0;
@@ -8802,12 +10385,12 @@ fn runPutOrScatterAlongAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, v
     return 0;
 }
 
-pub fn mlx_put_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, values: mlx_array, axis: c_int, _: mlx_stream) callconv(.c) c_int {
-    return runPutOrScatterAlongAxis(res, a, indices, values, axis, false);
+pub fn mlx_put_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, values: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
+    return runPutOrScatterAlongAxis(res, a, indices, values, axis, false, s);
 }
 
-pub fn mlx_scatter_add_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, values: mlx_array, axis: c_int, _: mlx_stream) callconv(.c) c_int {
-    return runPutOrScatterAlongAxis(res, a, indices, values, axis, true);
+pub fn mlx_scatter_add_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, values: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
+    return runPutOrScatterAlongAxis(res, a, indices, values, axis, true, s);
 }
 
 // ── Deterministic Sort, ArgSort, ArgPartition & TopK ─────────────────────────
@@ -8821,6 +10404,7 @@ fn nextPow2(n: u32) u32 {
 
 fn floatToSortKey(v: f32) u32 {
     if (std.math.isNan(v)) return 0xFFFF_FFFF;
+    if (v == 0.0) return 0x8000_0000;
     const u: u32 = @bitCast(v);
     const mask: u32 = if ((u & 0x8000_0000) != 0) 0xFFFF_FFFF else 0x8000_0000;
     return u ^ mask;
@@ -8846,8 +10430,9 @@ fn argsortLastAxisBox(src: *ArrayBox, kth_opt: ?u32) ext.Error!*ArrayBox {
     const nd = src.tensor.ndim;
     const n: u32 = @intCast(src.tensor.shape[nd - 1]);
     const n_rows: u32 = @intCast(src.tensor.elemCount() / @max(n, 1));
-    const gpu_bitonic_max: u32 = 524288;
-    const out = if (n > gpu_bitonic_max)
+    const gpu_bitonic_max: u32 = 4096;
+    const gpu_radix_max: u32 = 4_194_304;
+    const out = if (n > gpu_radix_max)
         try allocHostBox(src.tensor.shapeSlice(), .uint32)
     else
         try allocOutputBox(src.tensor.shapeSlice(), .uint32);
@@ -8905,7 +10490,7 @@ fn argsortLastAxisBox(src: *ArrayBox, kth_opt: ?u32) ext.Error!*ArrayBox {
                 try enc.setTensor(it, 2);
                 try enc.setValue(QsBitonicParams, &p, 3);
                 try enc.dispatchThreads(.{ pv, rows, 1 }, .{ @min(pv, 256), 1, 1 });
-                if (enc.recorder == null) enc.memoryBarrierBuffers();
+                enc.memoryBarrierBuffers();
 
                 // Initial local sort for blocks of 512 (k=2..512 in 1 dispatch!)
                 enc.setPipeline(pso_loc);
@@ -8913,7 +10498,7 @@ fn argsortLastAxisBox(src: *ArrayBox, kth_opt: ?u32) ext.Error!*ArrayBox {
                 try enc.setTensor(it, 1);
                 try enc.setValue(QsBitonicParams, &p, 2);
                 try enc.dispatchThreadgroups(.{ pv / 512, rows, 1 }, .{ 256, 1, 1 });
-                if (enc.recorder == null) enc.memoryBarrierBuffers();
+                enc.memoryBarrierBuffers();
 
                 var k: u32 = 1024;
                 while (k <= pv) : (k <<= 1) {
@@ -8926,7 +10511,7 @@ fn argsortLastAxisBox(src: *ArrayBox, kth_opt: ?u32) ext.Error!*ArrayBox {
                         try enc.setTensor(it, 1);
                         try enc.setValue(QsBitonicParams, &p, 2);
                         try enc.dispatchThreads(.{ pv, rows, 1 }, .{ @min(pv, 256), 1, 1 });
-                        if (enc.recorder == null) enc.memoryBarrierBuffers();
+                        enc.memoryBarrierBuffers();
                     }
                     // Finish j=256..1 locally in ONE dispatch
                     p.k = k;
@@ -8936,7 +10521,7 @@ fn argsortLastAxisBox(src: *ArrayBox, kth_opt: ?u32) ext.Error!*ArrayBox {
                     try enc.setTensor(it, 1);
                     try enc.setValue(QsBitonicParams, &p, 2);
                     try enc.dispatchThreadgroups(.{ pv / 512, rows, 1 }, .{ 256, 1, 1 });
-                    if (enc.recorder == null) enc.memoryBarrierBuffers();
+                    enc.memoryBarrierBuffers();
                 }
 
                 enc.setPipeline(pso_ext);
@@ -8947,6 +10532,94 @@ fn argsortLastAxisBox(src: *ArrayBox, kth_opt: ?u32) ext.Error!*ArrayBox {
             }
         };
         try encodeOp(&.{src}, &.{ keys_box, idxs_box, out }, RunnerBig.run, .{ src.tensor, keys_box.tensor, idxs_box.tensor, out.tensor, n_rows, n, p2, dt_code });
+        return out;
+    }
+
+    // GPU deterministic stable 4-bit LSD radix sort (4096 < n <= 4,194,304, zero host sync, 24 dispatches!)
+    if (n <= gpu_radix_max) {
+        const num_blocks: u32 = (n + 1023) / 1024;
+        const pair_dims = [_]i32{ @intCast(n_rows), @intCast(n) };
+        const hist_dims = [_]i32{ @intCast(n_rows), 16, @intCast(num_blocks) };
+        const keys_a = try allocOutputBox(&pair_dims, .uint32);
+        defer keys_a.release();
+        const keys_b = try allocOutputBox(&pair_dims, .uint32);
+        defer keys_b.release();
+        const idxs_a = try allocOutputBox(&pair_dims, .uint32);
+        defer idxs_a.release();
+        const idxs_b = try allocOutputBox(&pair_dims, .uint32);
+        defer idxs_b.release();
+        const hist_box = try allocOutputBox(&hist_dims, .uint32);
+        defer hist_box.release();
+
+        const RunnerRadix = struct {
+            fn run(
+                ctx: *root.Context,
+                enc: *ext.Encoder,
+                st: ext.Tensor,
+                ka: ext.Tensor,
+                kb: ext.Tensor,
+                ia: ext.Tensor,
+                ib: ext.Tensor,
+                ht: ext.Tensor,
+                ot: ext.Tensor,
+                rows: u32,
+                nv: u32,
+                nblk: u32,
+                dtc: u32,
+            ) ext.Error!void {
+                const pso_hist = try getElemPso(ctx.dev, &ctx.pipelines, "qs_radix_hist");
+                const pso_scan = try getElemPso(ctx.dev, &ctx.pipelines, "qs_radix_scan");
+                const pso_scat = try getElemPso(ctx.dev, &ctx.pipelines, "qs_radix_scatter");
+
+                inline for (0..8) |pass| {
+                    const shift: u32 = @intCast(pass * 4);
+                    const in_from_b = (pass % 2 == 1);
+                    const k_in = if (in_from_b) kb else ka;
+                    const i_in = if (in_from_b) ib else ia;
+                    const k_out = if (in_from_b) ka else kb;
+                    const i_out = if (pass == 7) ot else (if (in_from_b) ia else ib);
+                    const p: QsRadixParams = .{
+                        .n_rows = rows,
+                        .n = nv,
+                        .num_blocks = nblk,
+                        .shift = shift,
+                        .dtype = dtc,
+                        .write_keys = if (pass == 7) 0 else 1,
+                    };
+
+                    enc.setPipeline(pso_hist);
+                    try enc.setTensorReadOnly(st, 0);
+                    try enc.setTensorReadOnly(k_in, 1);
+                    try enc.setTensor(ht, 2);
+                    try enc.setValue(QsRadixParams, &p, 3);
+                    try enc.dispatchThreadgroups(.{ nblk, rows, 1 }, .{ 256, 1, 1 });
+                    enc.memoryBarrierBuffers();
+
+                    enc.setPipeline(pso_scan);
+                    try enc.setTensor(ht, 0);
+                    try enc.setValue(QsRadixParams, &p, 1);
+                    try enc.dispatchThreadgroups(.{ 1, rows, 1 }, .{ 32, 1, 1 });
+                    enc.memoryBarrierBuffers();
+
+                    enc.setPipeline(pso_scat);
+                    try enc.setTensorReadOnly(st, 0);
+                    try enc.setTensorReadOnly(k_in, 1);
+                    try enc.setTensorReadOnly(i_in, 2);
+                    try enc.setTensorReadOnly(ht, 3);
+                    try enc.setTensor(k_out, 4);
+                    try enc.setTensor(i_out, 5);
+                    try enc.setValue(QsRadixParams, &p, 6);
+                    try enc.dispatchThreadgroups(.{ nblk, rows, 1 }, .{ 256, 1, 1 });
+                    if (pass < 7) enc.memoryBarrierBuffers();
+                }
+            }
+        };
+        try encodeOp(
+            &.{src},
+            &.{ keys_a, keys_b, idxs_a, idxs_b, hist_box, out },
+            RunnerRadix.run,
+            .{ src.tensor, keys_a.tensor, keys_b.tensor, idxs_a.tensor, idxs_b.tensor, hist_box.tensor, out.tensor, n_rows, n, num_blocks, dt_code },
+        );
         return out;
     }
 
@@ -8981,6 +10654,8 @@ fn argsortLastAxisBox(src: *ArrayBox, kth_opt: ?u32) ext.Error!*ArrayBox {
 }
 
 fn runArgsortAnyAxis(res: *mlx_array, a: mlx_array, axis: c_int, kth_opt: ?c_int, s: mlx_stream) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const src_raw = boxFromArr(a) orelse return -1;
     if (src_raw.storage == .empty) return -1;
     const nd: usize = src_raw.tensor.ndim;
@@ -9062,17 +10737,23 @@ pub fn mlx_quantize(
     bits: mlx_optional_int,
     mode: ?[*:0]const u8,
     global_scale: mlx_array,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
+    if (mode) |m| {
+        const m_span = std.mem.span(m);
+        if (root.mlx_mxfp.Mode.parse(m_span)) |fp_mode| {
+            return mxfpQuantize(res, w, group_size, bits, fp_mode, global_scale, s);
+        }
+        if (!std.mem.eql(u8, m_span, "affine")) return -1;
+    }
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_quantize: global_scale is unsupported");
     }
-    if (mode) |m| {
-        if (!std.mem.eql(u8, std.mem.span(m), "affine")) return -1;
-    }
-    const gs: u32 = @intCast(if (group_size.has_value) group_size.value else 64);
-    const b: u32 = @intCast(if (bits.has_value) bits.value else 4);
-    if ((b != 2 and b != 4 and b != 8) or gs == 0 or (gs % (32 / b)) != 0) return -1;
+    const gs: u32 = std.math.cast(u32, if (group_size.has_value) group_size.value else 64) orelse return -1;
+    const b: u32 = std.math.cast(u32, if (bits.has_value) bits.value else 4) orelse return -1;
+    if ((b != 2 and b != 3 and b != 4 and b != 5 and b != 6 and b != 8) or gs == 0 or ((gs * b) % 32) != 0) return -1;
 
     const wb_raw = boxFromArr(w) orelse return -1;
     if (wb_raw.storage == .empty or wb_raw.tensor.ndim == 0) return -1;
@@ -9083,16 +10764,16 @@ pub fn mlx_quantize(
     defer wb.release();
 
     const nd = wb.tensor.ndim;
-    const K: u32 = @intCast(wb.tensor.shape[nd - 1]);
+    const K: u32 = std.math.cast(u32, wb.tensor.shape[nd - 1]) orelse return -1;
     if (K == 0 or (K % gs) != 0) return -1;
-    const rows: u32 = @intCast(wb.tensor.elemCount() / K);
-    const pack: u32 = 32 / b;
+    const rows: u32 = std.math.cast(u32, wb.tensor.elemCount() / K) orelse return -1;
     const ng: u32 = K / gs;
+    const words_per_row: u32 = @intCast((@as(u64, K) * @as(u64, b)) / 32);
 
     var q_dims = wb.tensor.shape;
-    q_dims[nd - 1] = @intCast(K / pack);
+    q_dims[nd - 1] = std.math.cast(i32, words_per_row) orelse return -1;
     var sb_dims = wb.tensor.shape;
-    sb_dims[nd - 1] = @intCast(ng);
+    sb_dims[nd - 1] = std.math.cast(i32, ng) orelse return -1;
 
     const wq = allocOutputBox(q_dims[0..nd], .uint32) catch return -1;
     defer wq.release();
@@ -9138,22 +10819,40 @@ pub fn mlx_dequantize(
     mode: ?[*:0]const u8,
     global_scale: mlx_array,
     dtype: mlx_optional_dtype,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
+    if (mode) |m| {
+        const m_span = std.mem.span(m);
+        if (root.mlx_mxfp.Mode.parse(m_span)) |fp_mode| {
+            return mxfpDequantize(res, w, scales, group_size, bits, fp_mode, global_scale, dtype, s);
+        }
+        if (!std.mem.eql(u8, m_span, "affine")) return -1;
+    }
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_dequantize: global_scale is unsupported");
     }
-    if (mode) |m| {
-        if (!std.mem.eql(u8, std.mem.span(m), "affine")) return -1;
-    }
-    const gs: u32 = @intCast(if (group_size.has_value) group_size.value else 64);
-    const b: u32 = @intCast(if (bits.has_value) bits.value else 4);
-    if ((b != 2 and b != 4 and b != 8) or gs == 0) return -1;
+    const gs: u32 = std.math.cast(u32, if (group_size.has_value) group_size.value else 64) orelse return -1;
+    const b: u32 = std.math.cast(u32, if (bits.has_value) bits.value else 4) orelse return -1;
+    if ((b != 2 and b != 3 and b != 4 and b != 5 and b != 6 and b != 8) or gs == 0 or ((gs * b) % 32) != 0) return -1;
 
     const wb_raw = boxFromArr(w) orelse return -1;
     const sb_raw = boxFromArr(scales) orelse return -1;
     const bb_raw = boxFromArr(biases) orelse return -1;
     if (wb_raw.storage == .empty or sb_raw.storage == .empty or bb_raw.storage == .empty) return -1;
+    if (wb_raw.tensor.dtype != .uint32 or wb_raw.tensor.ndim == 0) return -1;
+
+    const nd = wb_raw.tensor.ndim;
+    const w_last: u32 = std.math.cast(u32, wb_raw.tensor.shape[nd - 1]) orelse return -1;
+    const total_bits: u64 = @as(u64, w_last) * 32;
+    if ((total_bits % b) != 0) return -1;
+    const K: u32 = std.math.cast(u32, total_bits / b) orelse return -1;
+    if (K == 0 or (K % gs) != 0) return -1;
+    const rows: u32 = std.math.cast(u32, wb_raw.tensor.elemCount() / w_last) orelse return -1;
+    const ng: u32 = K / gs;
+    const expected_sb: usize = std.math.mul(usize, rows, ng) catch return -1;
+    if (sb_raw.tensor.elemCount() != expected_sb or bb_raw.tensor.elemCount() != expected_sb) return -1;
 
     const wb = ensureContiguousBox(wb_raw) catch return -1;
     defer wb.release();
@@ -9168,13 +10867,8 @@ pub fn mlx_dequantize(
     const bb_c = ensureContiguousBox(bb) catch return -1;
     defer bb_c.release();
 
-    const nd = wb.tensor.ndim;
-    if (nd == 0) return -1;
-    const pack: u32 = 32 / b;
-    const K: u32 = @as(u32, @intCast(wb.tensor.shape[nd - 1])) * pack;
-    const rows: u32 = @intCast(wb.tensor.elemCount() / @max(@as(u32, @intCast(wb.tensor.shape[nd - 1])), 1));
     var out_dims = wb.tensor.shape;
-    out_dims[nd - 1] = @intCast(K);
+    out_dims[nd - 1] = std.math.cast(i32, K) orelse return -1;
 
     const out = allocOutputBox(out_dims[0..nd], work_dt) catch return -1;
     defer out.release();
@@ -9220,10 +10914,17 @@ pub fn mlx_quantized_matmul(
     const scope = ScopedOpStream.enter(s);
     defer scope.exit();
     if (mode) |m_str| {
-        if (!std.mem.eql(u8, std.mem.span(m_str), "affine")) return -1;
+        const m_span = std.mem.span(m_str);
+        if (root.mlx_mxfp.Mode.parse(m_span)) |fp_mode| {
+            return mxfpQuantizedMatmul(res, x, w, scales, transpose, group_size, bits, fp_mode, s);
+        }
+        if (!std.mem.eql(u8, m_span, "affine")) return -1;
     }
     const gs: c_int = if (group_size.has_value) group_size.value else 64;
     const b: c_int = if (bits.has_value) bits.value else 4;
+    const gs_u: u32 = std.math.cast(u32, gs) orelse return -1;
+    const b_u: u32 = std.math.cast(u32, b) orelse return -1;
+    if ((b_u != 2 and b_u != 4 and b_u != 8) or gs_u == 0 or (gs_u % (32 / b_u)) != 0) return -1;
     if (!transpose) {
         var wd = mlx_array_new();
         defer _ = mlx_array_free(wd);
@@ -9236,7 +10937,18 @@ pub fn mlx_quantized_matmul(
     const sb_raw = boxFromArr(scales) orelse return -1;
     const bb_raw = boxFromArr(biases) orelse return -1;
     if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty or bb_raw.storage == .empty) return -1;
-    if (xb_raw.tensor.ndim < 2 or wb_raw.tensor.ndim != 2) return -1;
+    if (xb_raw.tensor.ndim < 2 or wb_raw.tensor.ndim != 2 or wb_raw.tensor.dtype != .uint32) return -1;
+
+    const pack_u: u32 = 32 / b_u;
+    const N_u: u32 = std.math.cast(u32, wb_raw.tensor.shape[0]) orelse return -1;
+    const w_cols: u32 = std.math.cast(u32, wb_raw.tensor.shape[1]) orelse return -1;
+    const K_u: u32 = std.math.mul(u32, w_cols, pack_u) catch return -1;
+    if (K_u == 0 or (K_u % gs_u) != 0) return -1;
+    const x_k: u32 = std.math.cast(u32, xb_raw.tensor.shape[xb_raw.tensor.ndim - 1]) orelse return -1;
+    if (x_k != K_u) return -1;
+    const ng_u: u32 = K_u / gs_u;
+    const expected_sb: usize = std.math.mul(usize, N_u, ng_u) catch return -1;
+    if (sb_raw.tensor.elemCount() != expected_sb or bb_raw.tensor.elemCount() != expected_sb) return -1;
 
     // Avoid silent precision-loss downcast of f32/f16 inputs to bf16: only use BF16 QMM fast paths
     // when x, scales, and biases are all BF16; otherwise dequantize in x's dtype and matmul.
@@ -9268,24 +10980,20 @@ pub fn mlx_quantized_matmul(
     const b_bf = castBox(bb, .bfloat16) catch return -1;
     defer b_bf.release();
 
+    const M_u: u32 = std.math.cast(u32, x_bf.tensor.elemCount() / K_u) orelse return -1;
     var out_dims: [ext.types.MAX_DIMS]i32 = x_bf.tensor.shape;
     out_dims[x_bf.tensor.ndim - 1] = wb.tensor.shape[0];
     const out = allocOutputBox(out_dims[0..x_bf.tensor.ndim], .bfloat16) catch return -1;
     defer out.release();
 
-    if (gs == 64 and (b == 4 or b == 2)) {
-        const bits_u: u32 = @intCast(b);
-        const pack_u: u32 = 32 / bits_u;
-        const N_u: u32 = @intCast(wb.tensor.shape[0]);
-        const K_u: u32 = @as(u32, @intCast(wb.tensor.shape[1])) * pack_u;
-        const M_u: u32 = if (K_u > 0) @intCast(x_bf.tensor.elemCount() / K_u) else 0;
+    if (gs_u == 64 and (b_u == 4 or b_u == 2)) {
         const ctx_q = getContext() catch return -1;
         const scratch_bytes = root.mlx_nax_qmm.scratchBytesNeeded(
             ctx_q.dev,
             M_u,
             N_u,
             K_u,
-            bits_u,
+            b_u,
             x_bf.tensor.byte_offset,
             wb.tensor.byte_offset,
             s_bf.tensor.byte_offset,
@@ -9297,7 +11005,7 @@ pub fn mlx_quantized_matmul(
             scratch_box = allocOutputBox(&.{s_len}, .uint8) catch return -1;
         }
         const scratch_opt: ?ext.Tensor = if (scratch_box) |sb_box| sb_box.tensor else null;
-        if (b == 4) {
+        if (b_u == 4) {
             const Runner = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, ot: ext.Tensor, sc: ?ext.Tensor) ext.Error!void {
                     return ext.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, enc, xt, wt, st, bt, ot, sc);
@@ -9321,22 +11029,18 @@ pub fn mlx_quantized_matmul(
             }
         }
     } else {
-        const pack: u32 = 32 / @as(u32, @intCast(b));
-        const N: u32 = @intCast(wb.tensor.shape[0]);
-        const K: u32 = @as(u32, @intCast(wb.tensor.shape[1])) * pack;
-        const M: u32 = @intCast(x_bf.tensor.elemCount() / K);
-        if (M > 0 and N > 0) {
+        if (M_u > 0 and N_u > 0) {
             const params: QsGatherMmParams = .{
-                .M = M,
-                .N = N,
-                .K = K,
+                .M = M_u,
+                .N = N_u,
+                .K = K_u,
                 .E = 1,
-                .lhs_rows = M,
+                .lhs_rows = M_u,
                 .has_lhs_idx = 0,
                 .has_rhs_idx = 0,
                 .transpose_w = 1,
-                .group_size = @intCast(gs),
-                .bits = @intCast(b),
+                .group_size = gs_u,
+                .bits = b_u,
                 .lhs_is_u32 = 0,
                 .rhs_is_u32 = 0,
             };
@@ -9380,10 +11084,10 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
 
     const a_nd = ab.tensor.ndim;
     const b_nd = bb.tensor.ndim;
-    const M: u32 = @intCast(ab.tensor.shape[a_nd - 2]);
-    const K: u32 = @intCast(ab.tensor.shape[a_nd - 1]);
-    const bK: u32 = @intCast(bb.tensor.shape[b_nd - 2]);
-    const N: u32 = @intCast(bb.tensor.shape[b_nd - 1]);
+    const M: u32 = std.math.cast(u32, ab.tensor.shape[a_nd - 2]) orelse return -1;
+    const K: u32 = std.math.cast(u32, ab.tensor.shape[a_nd - 1]) orelse return -1;
+    const bK: u32 = std.math.cast(u32, bb.tensor.shape[b_nd - 2]) orelse return -1;
+    const N: u32 = std.math.cast(u32, bb.tensor.shape[b_nd - 1]) orelse return -1;
     if (K != bK) return -1;
 
     // Fast path: 2D or unit-batch weight `b` (e.g. [K, N], [1, K, N], or zero-copy transposed view of [..., N, K]) -> NAX!
@@ -9422,7 +11126,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                 defer ab_fast.release();
 
                 const rt = getRuntime() catch return -1;
-                const total_m: u32 = @intCast(ab_fast.tensor.elemCount() / K);
+                const total_m: u32 = std.math.cast(u32, ab_fast.tensor.elemCount() / K) orelse return -1;
                 if (total_m == 0 or N == 0) {
                     const empty_out = allocOutputBox(fast_out_dims[0..out_nd_fast], .bfloat16) catch return -1;
                     assignResult(res, empty_out);
@@ -9568,8 +11272,10 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
         const da: i32 = if (i + a_batch_nd >= out_batch_nd) ab.tensor.shape[i + a_batch_nd - out_batch_nd] else 1;
         const db: i32 = if (i + b_batch_nd >= out_batch_nd) bb.tensor.shape[i + b_batch_nd - out_batch_nd] else 1;
         if (da != db and da != 1 and db != 1) return -1;
-        out_dims[i] = @max(da, db);
-        batch *= @intCast(out_dims[i]);
+        const od: i32 = if (da == 0 or db == 0) 0 else @max(da, db);
+        out_dims[i] = od;
+        const od_u32 = std.math.cast(u32, od) orelse return -1;
+        batch = std.math.mul(u32, batch, od_u32) catch return -1;
     }
     out_dims[out_batch_nd] = @intCast(M);
     out_dims[out_batch_nd + 1] = @intCast(N);
@@ -9747,8 +11453,8 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
             if (b_sb != 0) b_sb = @as(i64, @intCast(K)) * @as(i64, @intCast(N));
         }
 
-        const a_ld_u: u32 = @intCast(if (a_nt) a_sk else if (M == 1) @as(i64, @intCast(K)) else a_sm);
-        const b_ld_u: u32 = @intCast(if (b_nt) b_sn else if (K == 1) @as(i64, @intCast(N)) else b_sk);
+        const a_ld_u: u32 = std.math.cast(u32, if (a_nt) a_sk else if (M == 1) @as(i64, @intCast(K)) else a_sm) orelse return -1;
+        const b_ld_u: u32 = std.math.cast(u32, if (b_nt) b_sn else if (K == 1) @as(i64, @intCast(N)) else b_sk) orelse return -1;
         const d_sb: i64 = @as(i64, @intCast(M)) * @as(i64, @intCast(N));
 
         if (M == 1 and N == 1 and batch == 1) {
@@ -9887,25 +11593,110 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
         }
     }
 
+    const a_t = a_work.tensor;
+    const b_t = b_work.tensor;
+    const a_sm_g = a_t.strides[a_t.ndim - 2];
+    const a_sk_g = a_t.strides[a_t.ndim - 1];
+    const b_sk_g = b_t.strides[b_t.ndim - 2];
+    const b_sn_g = b_t.strides[b_t.ndim - 1];
+
+    // Fast vectorized float4 multi-row F32 NT GEMV (e.g. MoE router [M, 2048] @ [256, 2048]^T in decode):
+    // reads B once across up to 8 rows of A instead of reloading B M times with scalar stride-8 loads.
+    if (dt == .float32 and c_box == null and alpha == 1.0 and beta == 0.0 and
+        K > 0 and (K % 4) == 0 and a_sk_g == 1 and b_sk_g == 1 and
+        (a_t.byte_offset & 15) == 0 and (b_t.byte_offset & 15) == 0 and
+        (M == 1 or (a_sm_g >= 0 and @rem(a_sm_g, 4) == 0)) and
+        (N == 1 or (b_sn_g >= 0 and @rem(b_sn_g, 4) == 0)) and
+        (batch == 1 or (a_sb >= 0 and @rem(a_sb, 4) == 0 and b_sb >= 0 and @rem(b_sb, 4) == 0)))
+    {
+        const params_v4: QsMatmulGenParams = .{
+            .batch = batch,
+            .M = M,
+            .N = N,
+            .K = K,
+            .a_sb = a_sb,
+            .a_sm = a_sm_g,
+            .a_sk = 1,
+            .b_sb = b_sb,
+            .b_sk = 1,
+            .b_sn = b_sn_g,
+            .alpha = 1.0,
+            .beta = 0.0,
+            .has_c = 0,
+        };
+        const RunnerF32Nt = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, at: ext.Tensor, bt: ext.Tensor, ot: ext.Tensor, p: QsMatmulGenParams) ext.Error!void {
+                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_matmul_f32_nt_vec4");
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(at, 0);
+                try enc.setTensorReadOnly(bt, 1);
+                try enc.setTensor(ot, 2);
+                try enc.setValue(QsMatmulGenParams, &p, 3);
+                try enc.dispatchThreadgroups(.{ ceilDiv(p.M, 8), ceilDiv(p.N, 2), p.batch }, .{ 64, 1, 1 });
+            }
+        };
+        encodeOp(&.{ a_work, b_work }, &.{out}, RunnerF32Nt.run, .{ a_t, b_t, out.tensor, params_v4 }) catch return -1;
+        assignRetained(res, out);
+        return 0;
+    }
+
+    // Fast vectorized float4 multi-row F32 NN GEMM (e.g. DSpark drafter P @ V [5, 64, W+5] @ [W+5, 192]):
+    // coalesced float4 loads along N reused across 4 rows of A, works for any K (including odd K).
+    if (dt == .float32 and c_box == null and alpha == 1.0 and beta == 0.0 and
+        K > 0 and N >= 4 and (N % 4) == 0 and a_sk_g == 1 and b_sn_g == 1 and
+        (b_t.byte_offset & 15) == 0 and (out.tensor.byte_offset & 15) == 0 and
+        (M == 1 or a_sm_g >= 0) and
+        (K == 1 or (b_sk_g >= 0 and @rem(b_sk_g, 4) == 0)) and
+        (batch == 1 or (a_sb >= 0 and b_sb >= 0 and @rem(b_sb, 4) == 0)))
+    {
+        const params_nn4: QsMatmulGenParams = .{
+            .batch = batch,
+            .M = M,
+            .N = N,
+            .K = K,
+            .a_sb = a_sb,
+            .a_sm = a_sm_g,
+            .a_sk = 1,
+            .b_sb = b_sb,
+            .b_sk = b_sk_g,
+            .b_sn = 1,
+            .alpha = 1.0,
+            .beta = 0.0,
+            .has_c = 0,
+        };
+        const RunnerF32Nn = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, at: ext.Tensor, bt: ext.Tensor, ot: ext.Tensor, p: QsMatmulGenParams) ext.Error!void {
+                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_matmul_f32_nn_vec4");
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(at, 0);
+                try enc.setTensorReadOnly(bt, 1);
+                try enc.setTensor(ot, 2);
+                try enc.setValue(QsMatmulGenParams, &p, 3);
+                try enc.dispatchThreadgroups(.{ ceilDiv(p.M, 4), ceilDiv(p.N >> 2, 64), p.batch }, .{ 64, 1, 1 });
+            }
+        };
+        encodeOp(&.{ a_work, b_work }, &.{out}, RunnerF32Nn.run, .{ a_t, b_t, out.tensor, params_nn4 }) catch return -1;
+        assignRetained(res, out);
+        return 0;
+    }
+
     const fn_name: [:0]const u8 = switch (dt) {
         .bfloat16 => "qs_matmul_gen_bf16",
         .float32 => "qs_matmul_gen_f32",
         .float16 => "qs_matmul_gen_f16",
         else => return -1,
     };
-    const a_t = a_work.tensor;
-    const b_t = b_work.tensor;
     const params: QsMatmulGenParams = .{
         .batch = batch,
         .M = M,
         .N = N,
         .K = K,
         .a_sb = a_sb,
-        .a_sm = a_t.strides[a_t.ndim - 2],
-        .a_sk = a_t.strides[a_t.ndim - 1],
+        .a_sm = a_sm_g,
+        .a_sk = a_sk_g,
         .b_sb = b_sb,
-        .b_sk = b_t.strides[b_t.ndim - 2],
-        .b_sn = b_t.strides[b_t.ndim - 1],
+        .b_sk = b_sk_g,
+        .b_sn = b_sn_g,
         .alpha = alpha,
         .beta = beta,
         .has_c = if (c_box != null) 1 else 0,
@@ -9944,6 +11735,65 @@ pub fn mlx_addmm(res: *mlx_array, c: mlx_array, a: mlx_array, b: mlx_array, alph
     return runMatmulImpl(res, a, b, c, alpha, beta);
 }
 
+fn normalizeGatherIndexBox(raw: *ArrayBox) ext.Error!*ArrayBox {
+    const dt = raw.tensor.dtype;
+    if (isFloatDType(dt)) return ext.Error.InvalidDType;
+    const target_dt: ext.DType = switch (dt) {
+        .uint8, .uint16, .uint32, .uint64 => .uint32,
+        .int8, .int16, .int32, .int64, .bool_ => .int32,
+        else => return ext.Error.InvalidDType,
+    };
+    if (dt == target_dt) {
+        return ensureContiguousBox(raw);
+    }
+    const casted = try castBox(raw, target_dt);
+    defer casted.release();
+    return ensureContiguousBox(casted);
+}
+
+fn prepareGatherIndices(
+    lhs_raw_opt: ?*ArrayBox,
+    rhs_raw_opt: ?*ArrayBox,
+    s: mlx_stream,
+) ext.Error!struct { lhs: ?*ArrayBox, rhs: ?*ArrayBox } {
+    var lhs_c: ?*ArrayBox = null;
+    errdefer if (lhs_c) |l| l.release();
+    var rhs_c: ?*ArrayBox = null;
+    errdefer if (rhs_c) |r| r.release();
+
+    if (lhs_raw_opt) |lr| {
+        if (lr.storage != .empty) lhs_c = try normalizeGatherIndexBox(lr);
+    }
+    if (rhs_raw_opt) |rr| {
+        if (rr.storage != .empty) rhs_c = try normalizeGatherIndexBox(rr);
+    }
+
+    if (lhs_c != null and rhs_c != null) {
+        const lc = lhs_c.?;
+        const rc = rhs_c.?;
+        const bc = try computeBroadcast2(lc.tensor, rc.tensor);
+        var bsh: [ext.types.MAX_DIMS]c_int = @splat(0);
+        for (0..bc.ndim) |i| bsh[i] = @intCast(bc.shape[i]);
+        if (lc.tensor.ndim != bc.ndim or !std.mem.eql(i32, lc.tensor.shapeSlice(), bc.shape[0..bc.ndim])) {
+            var l_bc = mlx_array_new();
+            defer _ = mlx_array_free(l_bc);
+            if (mlx_broadcast_to(&l_bc, arrFromBox(lc), &bsh, bc.ndim, s) != 0) return ext.Error.InvalidShape;
+            const l_new = try ensureContiguousBox(boxFromArr(l_bc).?);
+            lc.release();
+            lhs_c = l_new;
+        }
+        if (rc.tensor.ndim != bc.ndim or !std.mem.eql(i32, rc.tensor.shapeSlice(), bc.shape[0..bc.ndim])) {
+            var r_bc = mlx_array_new();
+            defer _ = mlx_array_free(r_bc);
+            if (mlx_broadcast_to(&r_bc, arrFromBox(rc), &bsh, bc.ndim, s) != 0) return ext.Error.InvalidShape;
+            const r_new = try ensureContiguousBox(boxFromArr(r_bc).?);
+            rc.release();
+            rhs_c = r_new;
+        }
+    }
+    return .{ .lhs = lhs_c, .rhs = rhs_c };
+}
+
 pub fn mlx_gather_mm(
     res: *mlx_array,
     a: mlx_array,
@@ -9969,11 +11819,11 @@ pub fn mlx_gather_mm(
     const bb = castBox(bb_c, .bfloat16) catch return -1;
     defer bb.release();
 
-    const E: u32 = @intCast(bb.tensor.shape[0]);
-    const K: u32 = @intCast(bb.tensor.shape[1]);
-    const N: u32 = @intCast(bb.tensor.shape[2]);
+    const E: u32 = std.math.cast(u32, bb.tensor.shape[0]) orelse return -1;
+    const K: u32 = std.math.cast(u32, bb.tensor.shape[1]) orelse return -1;
+    const N: u32 = std.math.cast(u32, bb.tensor.shape[2]) orelse return -1;
     if (K == 0 or E == 0 or ab.tensor.ndim < 2 or ab.tensor.shape[ab.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
-    const lhs_rows: u32 = @intCast(ab.tensor.elemCount() / K);
+    const lhs_rows: u32 = std.math.cast(u32, ab.tensor.elemCount() / K) orelse return -1;
 
     const lhs_b_raw = boxFromArr(lhs_indices);
     const rhs_b_raw = boxFromArr(rhs_indices);
@@ -9983,24 +11833,24 @@ pub fn mlx_gather_mm(
         return failErr("mlx_gather_mm: indexed gather_mm requires a.shape[-2] == 1");
     }
 
-    var lhs_c: ?*ArrayBox = null;
+    const prep_idx = prepareGatherIndices(lhs_b_raw, rhs_b_raw, s) catch return -1;
+    const lhs_c = prep_idx.lhs;
     defer if (lhs_c) |l| l.release();
-    var rhs_c: ?*ArrayBox = null;
+    const rhs_c = prep_idx.rhs;
     defer if (rhs_c) |r| r.release();
-    if (has_lhs) lhs_c = ensureContiguousBox(lhs_b_raw.?) catch return -1;
-    if (has_rhs) rhs_c = ensureContiguousBox(rhs_b_raw.?) catch return -1;
 
-    const M: u32 = if (rhs_c) |rc| @intCast(rc.tensor.elemCount()) else if (lhs_c) |lc| @intCast(lc.tensor.elemCount()) else lhs_rows;
+    const idx_ref = rhs_c orelse lhs_c;
+    const M: u32 = if (idx_ref) |ir| (std.math.cast(u32, ir.tensor.elemCount()) orelse return -1) else lhs_rows;
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var out_nd: usize = 0;
-    if (rhs_c) |rc| {
-        if (@as(usize, rc.tensor.ndim) + 2 > ext.types.MAX_DIMS) {
+    if (idx_ref) |ir| {
+        if (@as(usize, ir.tensor.ndim) + 2 > ext.types.MAX_DIMS) {
             return failErr("mlx_gather_mm: output ndim exceeds MAX_DIMS");
         }
-        for (0..rc.tensor.ndim) |i| out_dims[i] = rc.tensor.shape[i];
-        out_dims[rc.tensor.ndim] = ab.tensor.shape[ab.tensor.ndim - 2];
-        out_dims[rc.tensor.ndim + 1] = @intCast(N);
-        out_nd = @as(usize, rc.tensor.ndim) + 2;
+        for (0..ir.tensor.ndim) |i| out_dims[i] = ir.tensor.shape[i];
+        out_dims[ir.tensor.ndim] = ab.tensor.shape[ab.tensor.ndim - 2];
+        out_dims[ir.tensor.ndim + 1] = @intCast(N);
+        out_nd = @as(usize, ir.tensor.ndim) + 2;
     } else {
         out_dims = ab.tensor.shape;
         out_dims[ab.tensor.ndim - 1] = @intCast(N);
@@ -10017,7 +11867,7 @@ pub fn mlx_gather_mm(
             .K = K,
             .E = E,
             .lhs_rows = lhs_rows,
-            .has_lhs_idx = if (has_lhs) 1 else 0,
+            .has_lhs_idx = if (has_lhs) 1 else if (M > lhs_rows and (M % lhs_rows) == 0) 2 else 0,
             .has_rhs_idx = if (has_rhs) 1 else 0,
             .transpose_w = 0,
             .group_size = 0,
@@ -10072,26 +11922,43 @@ pub fn mlx_gather_qmm(
     mode: ?[*:0]const u8,
     global_scale: mlx_array,
     sorted_indices: bool,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
+    _ = sorted_indices;
+    if (mode) |m| {
+        const m_span = std.mem.span(m);
+        if (root.mlx_mxfp.Mode.parse(m_span)) |fp_mode| {
+            return mxfpGatherQmm(res, x, w, scales, lhs_indices, rhs_indices, transpose_w, group_size, bits, fp_mode, global_scale, s);
+        }
+        if (!std.mem.eql(u8, m_span, "affine")) return -1;
+    }
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_gather_qmm: global_scale is unsupported");
     }
-    _ = sorted_indices;
     if (!transpose_w) return -1;
-    if (mode) |m| {
-        if (!std.mem.eql(u8, std.mem.span(m), "affine")) return -1;
-    }
-    const gs: u32 = @intCast(if (group_size.has_value) group_size.value else 64);
-    const b: u32 = @intCast(if (bits.has_value) bits.value else 4);
-    if (b != 2 and b != 4 and b != 8) return -1;
+    const gs: u32 = std.math.cast(u32, if (group_size.has_value) group_size.value else 64) orelse return -1;
+    const b: u32 = std.math.cast(u32, if (bits.has_value) bits.value else 4) orelse return -1;
+    if ((b != 2 and b != 4 and b != 8) or gs == 0 or (gs % (32 / b)) != 0) return -1;
 
     const xb_raw = boxFromArr(x) orelse return -1;
     const wb_raw = boxFromArr(w) orelse return -1;
     const sb_raw = boxFromArr(scales) orelse return -1;
     const bb_raw = boxFromArr(biases) orelse return -1;
     if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty or bb_raw.storage == .empty) return -1;
-    if (wb_raw.tensor.ndim != 3) return -1;
+    if (wb_raw.tensor.ndim != 3 or wb_raw.tensor.dtype != .uint32) return -1;
+
+    const pack: u32 = 32 / b;
+    const E: u32 = std.math.cast(u32, wb_raw.tensor.shape[0]) orelse return -1;
+    const N: u32 = std.math.cast(u32, wb_raw.tensor.shape[1]) orelse return -1;
+    const w_cols: u32 = std.math.cast(u32, wb_raw.tensor.shape[2]) orelse return -1;
+    const K: u32 = std.math.mul(u32, w_cols, pack) catch return -1;
+    if (K == 0 or E == 0 or (K % gs) != 0 or xb_raw.tensor.ndim < 2 or xb_raw.tensor.shape[xb_raw.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
+    const ng_q: u32 = K / gs;
+    const en_q: usize = std.math.mul(usize, E, N) catch return -1;
+    const expected_sb: usize = std.math.mul(usize, en_q, ng_q) catch return -1;
+    if (sb_raw.tensor.elemCount() != expected_sb or bb_raw.tensor.elemCount() != expected_sb) return -1;
 
     const xb_c = ensureContiguousBox(xb_raw) catch return -1;
     defer xb_c.release();
@@ -10108,12 +11975,7 @@ pub fn mlx_gather_qmm(
     const bb = castBox(bb_c, .bfloat16) catch return -1;
     defer bb.release();
 
-    const pack: u32 = 32 / b;
-    const E: u32 = @intCast(wb.tensor.shape[0]);
-    const N: u32 = @intCast(wb.tensor.shape[1]);
-    const K: u32 = @as(u32, @intCast(wb.tensor.shape[2])) * pack;
-    if (K == 0 or E == 0 or xb.tensor.ndim < 2 or xb.tensor.shape[xb.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
-    const lhs_rows: u32 = @intCast(xb.tensor.elemCount() / K);
+    const lhs_rows: u32 = std.math.cast(u32, xb.tensor.elemCount() / K) orelse return -1;
 
     const lhs_b_raw = boxFromArr(lhs_indices);
     const rhs_b_raw = boxFromArr(rhs_indices);
@@ -10123,24 +11985,24 @@ pub fn mlx_gather_qmm(
         return failErr("mlx_gather_qmm: indexed gather_qmm requires x.shape[-2] == 1");
     }
 
-    var lhs_c: ?*ArrayBox = null;
+    const prep_idx = prepareGatherIndices(lhs_b_raw, rhs_b_raw, s) catch return -1;
+    const lhs_c = prep_idx.lhs;
     defer if (lhs_c) |l| l.release();
-    var rhs_c: ?*ArrayBox = null;
+    const rhs_c = prep_idx.rhs;
     defer if (rhs_c) |r| r.release();
-    if (has_lhs) lhs_c = ensureContiguousBox(lhs_b_raw.?) catch return -1;
-    if (has_rhs) rhs_c = ensureContiguousBox(rhs_b_raw.?) catch return -1;
 
-    const M: u32 = if (rhs_c) |rc| @intCast(rc.tensor.elemCount()) else if (lhs_c) |lc| @intCast(lc.tensor.elemCount()) else lhs_rows;
+    const idx_ref = rhs_c orelse lhs_c;
+    const M: u32 = if (idx_ref) |ir| (std.math.cast(u32, ir.tensor.elemCount()) orelse return -1) else lhs_rows;
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var out_nd: usize = 0;
-    if (rhs_c) |rc| {
-        if (@as(usize, rc.tensor.ndim) + 2 > ext.types.MAX_DIMS) {
+    if (idx_ref) |ir| {
+        if (@as(usize, ir.tensor.ndim) + 2 > ext.types.MAX_DIMS) {
             return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
         }
-        for (0..rc.tensor.ndim) |i| out_dims[i] = rc.tensor.shape[i];
-        out_dims[rc.tensor.ndim] = xb.tensor.shape[xb.tensor.ndim - 2];
-        out_dims[rc.tensor.ndim + 1] = @intCast(N);
-        out_nd = @as(usize, rc.tensor.ndim) + 2;
+        for (0..ir.tensor.ndim) |i| out_dims[i] = ir.tensor.shape[i];
+        out_dims[ir.tensor.ndim] = xb.tensor.shape[xb.tensor.ndim - 2];
+        out_dims[ir.tensor.ndim + 1] = @intCast(N);
+        out_nd = @as(usize, ir.tensor.ndim) + 2;
     } else {
         out_dims = xb.tensor.shape;
         out_dims[xb.tensor.ndim - 1] = @intCast(N);
@@ -10157,7 +12019,7 @@ pub fn mlx_gather_qmm(
             .K = K,
             .E = E,
             .lhs_rows = lhs_rows,
-            .has_lhs_idx = if (has_lhs) 1 else 0,
+            .has_lhs_idx = if (has_lhs) 1 else if (M > lhs_rows and (M % lhs_rows) == 0) 2 else 0,
             .has_rhs_idx = if (has_rhs) 1 else 0,
             .transpose_w = 1,
             .group_size = gs,
@@ -10210,8 +12072,10 @@ pub fn mlx_conv1d(
     padding: c_int,
     dilation: c_int,
     groups: c_int,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     if (stride <= 0 or dilation <= 0 or groups <= 0) return failErr("mlx_conv1d: stride, dilation, and groups must be positive");
     const xb_raw = boxFromArr(input) orelse return -1;
     const wb_raw = boxFromArr(weight) orelse return -1;
@@ -10288,35 +12152,42 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
     defer scope.exit();
     const xb_raw = boxFromArr(x) orelse return -1;
     if (xb_raw.storage == .empty) return -1;
-    const xb = ensureContiguousBox(xb_raw) catch return -1;
-    defer xb.release();
     const wb_raw = boxFromArr(weight);
+    const has_w = (wb_raw != null and wb_raw.?.storage != .empty);
+    const out_dt = if (has_w) promoteDType(xb_raw.tensor.dtype, wb_raw.?.tensor.dtype) else xb_raw.tensor.dtype;
+    const work_dt: ext.DType = if (out_dt == .bfloat16) .bfloat16 else .float32;
+
+    const xb_cast = castBox(xb_raw, work_dt) catch return -1;
+    defer xb_cast.release();
+    const xb = ensureContiguousBox(xb_cast) catch return -1;
+    defer xb.release();
+
     var wb_c: ?*ArrayBox = null;
     defer if (wb_c) |w| w.release();
-    if (wb_raw != null and wb_raw.?.storage != .empty) {
-        const wc = castBox(wb_raw.?, xb.tensor.dtype) catch return -1;
+    if (has_w) {
+        const wc = castBox(wb_raw.?, work_dt) catch return -1;
         defer wc.release();
         wb_c = ensureContiguousBox(wc) catch return -1;
     }
     const w_tensor: ?ext.Tensor = if (wb_c) |w| w.tensor else null;
-    const out = allocOutputBox(xb.tensor.shapeSlice(), xb.tensor.dtype) catch return -1;
+    const out = allocOutputBox(xb.tensor.shapeSlice(), work_dt) catch return -1;
+    defer out.release();
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, xt: ext.Tensor, wt: ?ext.Tensor, ot: ext.Tensor, e: f32) ext.Error!void {
             return ext.ops.rmsNorm(ctx.dev, &ctx.pipelines, enc, xt, wt, ot, e);
         }
     };
     if (wb_c) |w| {
-        encodeOp(&.{ xb, w }, &.{out}, Runner.run, .{ xb.tensor, w_tensor, out.tensor, eps }) catch {
-            out.release();
-            return -1;
-        };
+        encodeOp(&.{ xb, w }, &.{out}, Runner.run, .{ xb.tensor, w_tensor, out.tensor, eps }) catch return -1;
     } else {
-        encodeOp(&.{xb}, &.{out}, Runner.run, .{ xb.tensor, w_tensor, out.tensor, eps }) catch {
-            out.release();
-            return -1;
-        };
+        encodeOp(&.{xb}, &.{out}, Runner.run, .{ xb.tensor, w_tensor, out.tensor, eps }) catch return -1;
     }
-    assignResult(res, out);
+    if (work_dt != out_dt) {
+        const casted = castBox(out, out_dt) catch return -1;
+        assignResult(res, casted);
+        return 0;
+    }
+    assignRetained(res, out);
     return 0;
 }
 
@@ -10352,6 +12223,9 @@ fn runRopeImpl(
         const fc = castBox(fb_raw.?, .float32) catch return -1;
         defer fc.release();
         fb_f32 = ensureContiguousBox(fc) catch return -1;
+        if (fb_f32.?.tensor.elemCount() < @as(usize, @intCast(dims)) / 2) {
+            return failErr("mlx_fast_rope: freqs length must be at least dims / 2");
+        }
     }
 
     var off_i32: ?*ArrayBox = null;
@@ -10368,12 +12242,26 @@ fn runRopeImpl(
     defer out.release();
     if (B > 0 and H > 0 and S > 0 and D > 0) {
         const base_f: f32 = if (base.has_value) base.value else 10000.0;
-        const sb: i64 = if (nd == 4) xb.tensor.strides[0] else 0;
-        const sh: i64 = if (nd == 4) xb.tensor.strides[1] else if (nd == 3) xb.tensor.strides[0] else 0;
+        var eff_B: u32 = B;
+        var eff_H: u32 = H;
+        var sb: i64 = if (nd == 4) xb.tensor.strides[0] else 0;
+        var sh: i64 = if (nd == 4) xb.tensor.strides[1] else if (nd == 3) xb.tensor.strides[0] else 0;
         const ss: i64 = xb.tensor.strides[nd - 2];
         const sd: i64 = xb.tensor.strides[nd - 1];
 
-        const dyn_ok = if (off_i32) |ob| (ob.tensor.elemCount() == 1 or ob.tensor.elemCount() == B) else true;
+        if (nd == 3) {
+            if (off_i32) |ob| {
+                if (ob.tensor.elemCount() > 1 and ob.tensor.elemCount() == H) {
+                    // 3D `[B, S, D]` with per-batch dynamic offsets `[B]`.
+                    eff_B = H;
+                    eff_H = 1;
+                    sb = sh;
+                    sh = 0;
+                }
+            }
+        }
+
+        const dyn_ok = if (off_i32) |ob| (ob.tensor.elemCount() == 1 or ob.tensor.elemCount() == eff_B) else true;
         if (!dyn_ok) return failErr("mlx_fast_rope_dynamic: offset must have 1 or B elements");
         // Fast vectorized 4-elem/thread RoPE via Lane 0C `ext.ops.rope` / `ext.ops.ropeDynamic`
         if (!has_freqs and sd == 1 and sb >= 0 and sh >= 0 and ss >= 0) {
@@ -10396,8 +12284,8 @@ fn runRopeImpl(
             const fn_name: [:0]const u8 = if (work_dt == .bfloat16) "qs_elem_rope_bf16" else "qs_elem_rope_f32";
             const off_stride_b: u32 = if (off_i32) |ob| (if (ob.tensor.elemCount() == 1) 0 else 1) else 0;
             const params: QsRopeParams = .{
-                .B = B,
-                .H = H,
+                .B = eff_B,
+                .H = eff_H,
                 .S = S,
                 .D = D,
                 .dims = @intCast(dims),
@@ -10455,8 +12343,10 @@ pub fn mlx_fast_rope(
     scale: f32,
     offset: c_int,
     freqs: mlx_array,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     return runRopeImpl(res, x, dims, traditional, base, scale, offset, null, freqs);
 }
 
@@ -10469,8 +12359,10 @@ pub fn mlx_fast_rope_dynamic(
     scale: f32,
     offset: mlx_array,
     freqs: mlx_array,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     return runRopeImpl(res, x, dims, traditional, base, scale, 0, offset, freqs);
 }
 
@@ -10485,8 +12377,8 @@ fn runUnfusedSdpaMlxBf16(
     scale: f32,
     is_causal: bool,
     mask_box_opt: ?*ArrayBox,
+    s: mlx_stream,
 ) c_int {
-    const s = mlx_default_gpu_stream_new();
     const B: c_int = @intCast(qb.tensor.shape[0]);
     const HQ: c_int = @intCast(qb.tensor.shape[1]);
     const SQ: c_int = @intCast(qb.tensor.shape[2]);
@@ -10673,8 +12565,10 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     mask_arr: mlx_array,
     sinks: mlx_array,
     force_fused: bool,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     if (window_size == 0 or window_size < -1) return failErr("Invalid SDPA window");
     const qb_raw = boxFromArr(queries) orelse return -1;
     const kb_raw = boxFromArr(keys) orelse return -1;
@@ -10683,40 +12577,47 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     if (qb_raw.tensor.ndim != 4 or kb_raw.tensor.ndim != 4 or vb_raw.tensor.ndim != 4) return -1;
 
     const work_dt: ext.DType = if (qb_raw.tensor.dtype == .bfloat16) .bfloat16 else .float32;
+    const need_align4 = (work_dt == .bfloat16 and qb_raw.tensor.shape[3] == 256);
     const qb_c = ensureContiguousBox(qb_raw) catch return -1;
     defer qb_c.release();
-    const qb = castBox(qb_c, work_dt) catch return -1;
+    const qb_cast = castBox(qb_c, work_dt) catch return -1;
+    defer qb_cast.release();
+    const qb = if (need_align4 and (qb_cast.tensor.byte_offset & 7) != 0)
+        (copyBoxContiguous(qb_cast) catch return -1)
+    else blk_qb: {
+        qb_cast.retain();
+        break :blk_qb qb_cast;
+    };
     defer qb.release();
 
     const kb_cast = castBox(kb_raw, work_dt) catch return -1;
     defer kb_cast.release();
     const vb_cast = castBox(vb_raw, work_dt) catch return -1;
     defer vb_cast.release();
-    // Ensure last dim stride == 1 (and 4-element alignment when D == 256 for bfloat4 loads).
-    const need_align4 = (work_dt == .bfloat16 and qb.tensor.shape[3] == 256);
+    // Ensure last dim stride == 1 (and 4-element / 8-byte alignment when D == 256 for bfloat4 loads).
     const kb_strided_ok = kb_cast.tensor.strides[3] == 1 and
         kb_cast.tensor.strides[0] >= 0 and kb_cast.tensor.strides[1] >= 0 and kb_cast.tensor.strides[2] >= 0 and
-        (!need_align4 or ((kb_cast.tensor.strides[0] | kb_cast.tensor.strides[1] | kb_cast.tensor.strides[2]) & 3) == 0);
+        (!need_align4 or ((kb_cast.tensor.byte_offset & 7) == 0 and ((kb_cast.tensor.strides[0] | kb_cast.tensor.strides[1] | kb_cast.tensor.strides[2]) & 3) == 0));
     const vb_strided_ok = vb_cast.tensor.strides[3] == 1 and
         vb_cast.tensor.strides[0] >= 0 and vb_cast.tensor.strides[1] >= 0 and vb_cast.tensor.strides[2] >= 0 and
-        (!need_align4 or ((vb_cast.tensor.strides[0] | vb_cast.tensor.strides[1] | vb_cast.tensor.strides[2]) & 3) == 0);
+        (!need_align4 or ((vb_cast.tensor.byte_offset & 7) == 0 and ((vb_cast.tensor.strides[0] | vb_cast.tensor.strides[1] | vb_cast.tensor.strides[2]) & 3) == 0));
     const kb = if (kb_strided_ok) blk: {
         kb_cast.retain();
         break :blk kb_cast;
-    } else (ensureContiguousBox(kb_cast) catch return -1);
+    } else (copyBoxContiguous(kb_cast) catch return -1);
     defer kb.release();
     const vb = if (vb_strided_ok) blk: {
         vb_cast.retain();
         break :blk vb_cast;
-    } else (ensureContiguousBox(vb_cast) catch return -1);
+    } else (copyBoxContiguous(vb_cast) catch return -1);
     defer vb.release();
 
-    const B: u32 = @intCast(qb.tensor.shape[0]);
-    const HQ: u32 = @intCast(qb.tensor.shape[1]);
-    const SQ: u32 = @intCast(qb.tensor.shape[2]);
-    const D: u32 = @intCast(qb.tensor.shape[3]);
-    const HKV: u32 = @intCast(kb.tensor.shape[1]);
-    const SK: u32 = @intCast(kb.tensor.shape[2]);
+    const B: u32 = std.math.cast(u32, qb.tensor.shape[0]) orelse return -1;
+    const HQ: u32 = std.math.cast(u32, qb.tensor.shape[1]) orelse return -1;
+    const SQ: u32 = std.math.cast(u32, qb.tensor.shape[2]) orelse return -1;
+    const D: u32 = std.math.cast(u32, qb.tensor.shape[3]) orelse return -1;
+    const HKV: u32 = std.math.cast(u32, kb.tensor.shape[1]) orelse return -1;
+    const SK: u32 = std.math.cast(u32, kb.tensor.shape[2]) orelse return -1;
     if (D == 0 or D > 256 or HKV == 0 or (HQ % HKV) != 0) return -1;
 
     if (kb.tensor.shape[0] != qb.tensor.shape[0] or vb.tensor.shape[0] != qb.tensor.shape[0] or
@@ -10729,14 +12630,42 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     const has_mask_arr = (!is_causal and mb_raw != null and mb_raw.?.storage != .empty);
     const sb_raw = boxFromArr(sinks);
     const has_sinks = (sb_raw != null and sb_raw.?.storage != .empty);
+    if (has_sinks and sb_raw.?.tensor.elemCount() < HQ) return -1;
+    if (has_mask_arr) {
+        const mt_chk = mb_raw.?.tensor;
+        const m_nd_chk = mt_chk.ndim;
+        if (m_nd_chk > 4) return -1;
+        if (m_nd_chk >= 1) {
+            const md = mt_chk.shape[m_nd_chk - 1];
+            if (md != @as(i32, @intCast(SK)) and md != 1) return -1;
+        }
+        if (m_nd_chk >= 2) {
+            const md = mt_chk.shape[m_nd_chk - 2];
+            if (md != @as(i32, @intCast(SQ)) and md != 1) return -1;
+        }
+        if (m_nd_chk >= 3) {
+            const md = mt_chk.shape[m_nd_chk - 3];
+            if (md != @as(i32, @intCast(HQ)) and md != 1) return -1;
+        }
+        if (m_nd_chk >= 4) {
+            const md = mt_chk.shape[m_nd_chk - 4];
+            if (md != @as(i32, @intCast(B)) and md != 1) return -1;
+        }
+    }
 
     if (B == 0 or HQ == 0 or SQ == 0 or SK == 0) {
-        const empty_out = allocOutputBox(qb.tensor.shapeSlice(), work_dt) catch return -1;
+        const empty_out = allocOutputBox(qb.tensor.shapeSlice(), qb_raw.tensor.dtype) catch return -1;
+        if (SK == 0 and empty_out.tensor.elemCount() > 0) {
+            fillBoxConstant(empty_out, 0.0, 0) catch {
+                empty_out.release();
+                return -1;
+            };
+        }
         assignResult(res, empty_out);
         return 0;
     }
 
-    const causal_offset: u32 = if (is_causal and SK >= SQ) SK - SQ else 0;
+    const causal_offset_i32: i32 = if (is_causal) @as(i32, @intCast(SK)) - @as(i32, @intCast(SQ)) else 0;
     const mlx_order = root.types.isMlxMathOrder();
 
     // Stock MLX `scaled_dot_product_attention.cpp:1233-1271,1736-1776` unfused fallback
@@ -10756,18 +12685,20 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
         const mlx_unfused_full = (SQ > 8 and (causal_sq_gt_sk or D == 192 or (D == 256 and !mlx_full_nax_allowed)));
         const mlx_unfused_vec = (SQ <= 8 and !use_split_nax and (@as(u64, SQ) * @as(u64, gqa_factor) > 32 or SQ > SK or D == 192));
         if ((mlx_unfused_full or mlx_unfused_vec) and scores_elems <= std.math.maxInt(u32)) {
-            return runUnfusedSdpaMlxBf16(res, qb, kb, vb, scale, is_causal, if (has_mask_arr) mb_raw else null);
+            return runUnfusedSdpaMlxBf16(res, qb, kb, vb, scale, is_causal, if (has_mask_arr) mb_raw else null, s);
         }
     }
 
-    // Fast path: BF16 dense / Split-K / MLX-order GQA Flash SDPA (no array mask, no sinks)
-    if (window_size < 0 and work_dt == .bfloat16 and !has_mask_arr and !has_sinks) {
+    // Fast path: BF16 dense / Split-K / MLX-order GQA Flash SDPA (no array mask, no sinks, non-negative causal_offset)
+    if (window_size < 0 and work_dt == .bfloat16 and !has_mask_arr and !has_sinks and !(is_causal and SQ > SK)) {
+        const causal_offset: u32 = @intCast(causal_offset_i32);
         const rt = getRuntime() catch return -1;
         const gqa_factor: u32 = HQ / HKV;
         const use_split_nax = (mlx_order or rt.ctx.dev.vt.kind == .metal) and root.mlx_nax_sdpa.shouldUseSplitNax(rt.ctx.dev, HQ, HKV, SQ, SK, D);
 
         const out = allocOutputBox(qb.tensor.shapeSlice(), work_dt) catch return -1;
         defer out.release();
+        if (need_align4 and (out.tensor.byte_offset & 7) != 0) return -1;
         if (use_split_nax) {
             const sb = root.mlx_nax_sdpa.splitNaxBlocks(rt.ctx.dev, B, HQ, HKV, SQ, SK);
             const po_dims = [_]i32{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(sb.blocks), @intCast(D) };
@@ -10844,6 +12775,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
 
     const out = allocOutputBox(qb.tensor.shapeSlice(), work_dt) catch return -1;
     defer out.release();
+    if (need_align4 and (out.tensor.byte_offset & 7) != 0) return -1;
 
     // General masked / sinks / f32 SDPA path (e.g. DFlash2 tree mask!)
     var mask_kind: u32 = if (is_causal) 1 else 0;
@@ -10894,7 +12826,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
         .window_size = @intCast(@max(window_size, 0)),
         .has_sinks = if (sink_box != null) 1 else 0,
         .scale = scale,
-        .causal_offset = causal_offset,
+        .causal_offset = causal_offset_i32,
         .k_sb = kb.tensor.strides[0],
         .k_sh = kb.tensor.strides[1],
         .k_ss = kb.tensor.strides[2],
@@ -11051,7 +12983,9 @@ pub fn mlx_random_key(res: *mlx_array, seed: u64) callconv(.c) c_int {
     return 0;
 }
 
-pub fn mlx_random_split(res_0: *mlx_array, res_1: *mlx_array, key: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_random_split(res_0: *mlx_array, res_1: *mlx_array, key: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const kb = resolveRandomKey(key) catch return -1;
     defer kb.release();
     ensureHostReadable(kb);
@@ -11072,7 +13006,9 @@ pub fn mlx_random_split(res_0: *mlx_array, res_1: *mlx_array, key: mlx_array, _:
     return 0;
 }
 
-pub fn mlx_random_bits(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, width: c_int, key: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_random_bits(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, width: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     if (shape_num > ext.types.MAX_DIMS) return -1;
     const dt: ext.DType = switch (width) {
         1 => .uint8,
@@ -11121,8 +13057,10 @@ pub fn mlx_random_uniform(
     shape_num: usize,
     dtype: mlx_dtype,
     key: mlx_array,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     if (shape_num > ext.types.MAX_DIMS) return -1;
     const dt = toQsDType(dtype) catch return -1;
     if (!isFloatDType(dt)) return -1;
@@ -11183,8 +13121,10 @@ pub fn mlx_random_normal(
     loc: f32,
     scale: f32,
     key: mlx_array,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     if (shape_num > ext.types.MAX_DIMS) return -1;
     const dt = toQsDType(dtype) catch return -1;
     if (!isFloatDType(dt)) return -1;
@@ -11230,8 +13170,10 @@ pub fn mlx_random_randint(
     shape_num: usize,
     dtype: mlx_dtype,
     key: mlx_array,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     if (shape_num > ext.types.MAX_DIMS) return -1;
     const dt = toQsDType(dtype) catch return -1;
     if (dt != .int32 and dt != .uint32) return -1;
@@ -11284,7 +13226,9 @@ pub fn mlx_random_randint(
     return 0;
 }
 
-pub fn mlx_random_categorical(res: *mlx_array, logits: mlx_array, axis: c_int, key: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_random_categorical(res: *mlx_array, logits: mlx_array, axis: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const lb_raw = boxFromArr(logits) orelse return -1;
     if (lb_raw.storage == .empty or lb_raw.tensor.ndim == 0) return -1;
     const lb_c = ensureContiguousBox(lb_raw) catch return -1;
@@ -11297,13 +13241,14 @@ pub fn mlx_random_categorical(res: *mlx_array, logits: mlx_array, axis: c_int, k
 
     const nd: usize = lb.tensor.ndim;
     const ax = normAxis(axis, nd) orelse return -1;
-    const oai = computeOuterAxisInner(lb.tensor.shapeSlice(), ax);
+    const oai = computeOuterAxisInner(lb.tensor.shapeSlice(), ax) catch return -1;
+    const lanes = std.math.mul(u32, oai.outer, oai.inner) catch return -1;
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const out_nd = reduceOutputShape(lb.tensor.shapeSlice(), ax, false, &out_dims);
 
     const out = allocOutputBox(out_dims[0..out_nd], .uint32) catch return -1;
     defer out.release();
-    if (oai.outer * oai.inner > 0 and oai.axis_len > 0) {
+    if (lanes > 0 and oai.axis_len > 0) {
         const params: QsCatParams = .{
             .outer = oai.outer,
             .axis_len = oai.axis_len,
@@ -11331,6 +13276,8 @@ pub fn mlx_random_categorical(res: *mlx_array, logits: mlx_array, axis: c_int, k
 
 const KernelPsoEntry = struct {
     key: u64,
+    cache_id: u64,
+    dev_raw: usize,
     pipe: ext.device.Pipeline,
 };
 
@@ -11346,6 +13293,7 @@ const KernelBox = struct {
     shape_infos: [31]ext.custom_kernel.ShapeInfo = @splat(.{}),
     pso_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     pso_cache: std.AutoHashMapUnmanaged(u64, *const KernelPsoEntry) = .empty,
+    retired_pso_entries: std.ArrayListUnmanaged(*const KernelPsoEntry) = .empty,
     fast_pso: std.atomic.Value(?*const KernelPsoEntry) = .init(null),
 };
 
@@ -11358,12 +13306,69 @@ const OutSpec = struct {
 const ConfigBox = struct {
     grid: [3]u32 = .{ 1, 1, 1 },
     tg: [3]u32 = .{ 1, 1, 1 },
+    // Inline fast-path buffers eliminate ~18 malloc/free calls per custom Metal kernel launch.
+    inline_outputs: [16]OutSpec = undefined,
+    n_inline_outputs: usize = 0,
     outputs: std.ArrayListUnmanaged(OutSpec) = .empty,
+    inline_templates: [32]ext.custom_kernel.TemplateBinding = undefined,
+    n_inline_templates: usize = 0,
+    inline_name_buf: [512]u8 = undefined,
+    inline_name_len: usize = 0,
     templates: std.ArrayListUnmanaged(ext.custom_kernel.TemplateBinding) = .empty,
     template_names: std.ArrayListUnmanaged([]u8) = .empty,
     init_value: ?f32 = null,
     verbose: bool = false,
+    from_tls: bool = false,
+
+    inline fn outputsSlice(self: *const ConfigBox) []const OutSpec {
+        return if (self.outputs.items.len > 0) self.outputs.items else self.inline_outputs[0..self.n_inline_outputs];
+    }
+
+    inline fn templatesSlice(self: *const ConfigBox) []const ext.custom_kernel.TemplateBinding {
+        return if (self.templates.items.len > 0) self.templates.items else self.inline_templates[0..self.n_inline_templates];
+    }
+
+    fn appendOutput(self: *ConfigBox, spec: OutSpec) !void {
+        if (self.outputs.items.len == 0 and self.n_inline_outputs < self.inline_outputs.len) {
+            self.inline_outputs[self.n_inline_outputs] = spec;
+            self.n_inline_outputs += 1;
+            return;
+        }
+        const a = std.heap.c_allocator;
+        if (self.outputs.items.len == 0 and self.n_inline_outputs > 0) {
+            try self.outputs.appendSlice(a, self.inline_outputs[0..self.n_inline_outputs]);
+            self.n_inline_outputs = 0;
+        }
+        try self.outputs.append(a, spec);
+    }
+
+    fn appendTemplate(self: *ConfigBox, name: []const u8, val: @FieldType(ext.custom_kernel.TemplateBinding, "value")) !void {
+        if (self.templates.items.len == 0 and
+            self.n_inline_templates < self.inline_templates.len and
+            self.inline_name_len + name.len <= self.inline_name_buf.len)
+        {
+            const dst = self.inline_name_buf[self.inline_name_len .. self.inline_name_len + name.len];
+            @memcpy(dst, name);
+            self.inline_name_len += name.len;
+            self.inline_templates[self.n_inline_templates] = .{ .name = dst, .value = val };
+            self.n_inline_templates += 1;
+            return;
+        }
+        const a = std.heap.c_allocator;
+        if (self.templates.items.len == 0 and self.n_inline_templates > 0) {
+            try self.templates.appendSlice(a, self.inline_templates[0..self.n_inline_templates]);
+            self.n_inline_templates = 0;
+        }
+        const nm = try a.dupe(u8, name);
+        errdefer a.free(nm);
+        try self.template_names.append(a, nm);
+        errdefer _ = self.template_names.pop();
+        try self.templates.append(a, .{ .name = nm, .value = val });
+    }
 };
+
+threadlocal var tls_cfg_pool: [4]?*ConfigBox = .{ null, null, null, null };
+threadlocal var tls_cfg_count: usize = 0;
 
 pub fn mlx_fast_metal_kernel_new(
     name: [*:0]const u8,
@@ -11450,11 +13455,14 @@ pub fn mlx_fast_metal_kernel_new(
     var in_const: [31][]const u8 = undefined;
     const n_in_info = @min(in_names.len, in_const.len);
     for (in_names[0..n_in_info], 0..) |s, i| in_const[i] = s;
+    var out_const: [16][]const u8 = undefined;
+    const n_out_info = @min(out_names.len, out_const.len);
+    for (out_names[0..n_out_info], 0..) |s, i| out_const[i] = s;
     ext.custom_kernel.computeShapeInfosWithHeader(hdr, src, in_const[0..n_in_info], kb.shape_infos[0..n_in_info]);
-    kb.write_in_mask = ext.custom_kernel.computeWriteInMaskDesc(.{
+    kb.write_in_mask = ext.custom_kernel.effectiveWriteInMask(.{
         .name = nm,
         .input_names = in_const[0..n_in_info],
-        .output_names = &.{},
+        .output_names = out_const[0..n_out_info],
         .source = src,
         .header = hdr,
         .atomic_outputs = atomic_outputs,
@@ -11468,6 +13476,8 @@ pub fn mlx_fast_metal_kernel_free(k: mlx_fast_metal_kernel) callconv(.c) c_int {
     var it = kb.pso_cache.valueIterator();
     while (it.next()) |ep| a.destroy(ep.*);
     kb.pso_cache.deinit(a);
+    for (kb.retired_pso_entries.items) |ep| a.destroy(ep);
+    kb.retired_pso_entries.deinit(a);
     _ = std.c.pthread_mutex_destroy(&kb.pso_mu);
     a.free(kb.name);
     for (kb.input_names) |s| a.free(s);
@@ -11481,18 +13491,40 @@ pub fn mlx_fast_metal_kernel_free(k: mlx_fast_metal_kernel) callconv(.c) c_int {
 }
 
 pub fn mlx_fast_metal_kernel_config_new() callconv(.c) mlx_fast_metal_kernel_config {
-    const cfg = std.heap.c_allocator.create(ConfigBox) catch return .{ .ctx = null };
-    cfg.* = .{};
+    const cfg: *ConfigBox = if (tls_cfg_count > 0) blk: {
+        tls_cfg_count -= 1;
+        const p = tls_cfg_pool[tls_cfg_count].?;
+        tls_cfg_pool[tls_cfg_count] = null;
+        break :blk p;
+    } else std.heap.c_allocator.create(ConfigBox) catch return .{ .ctx = null };
+    cfg.grid = .{ 1, 1, 1 };
+    cfg.tg = .{ 1, 1, 1 };
+    cfg.n_inline_outputs = 0;
+    cfg.outputs = .empty;
+    cfg.n_inline_templates = 0;
+    cfg.inline_name_len = 0;
+    cfg.templates = .empty;
+    cfg.template_names = .empty;
+    cfg.init_value = null;
+    cfg.verbose = false;
+    cfg.from_tls = false;
     return .{ .ctx = @ptrCast(cfg) };
 }
 
 pub fn mlx_fast_metal_kernel_config_free(c: mlx_fast_metal_kernel_config) callconv(.c) c_int {
     const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return 0));
     const a = std.heap.c_allocator;
-    cfg.outputs.deinit(a);
-    cfg.templates.deinit(a);
-    for (cfg.template_names.items) |s| a.free(s);
-    cfg.template_names.deinit(a);
+    if (cfg.outputs.capacity > 0) cfg.outputs.deinit(a);
+    if (cfg.templates.capacity > 0) cfg.templates.deinit(a);
+    if (cfg.template_names.items.len > 0 or cfg.template_names.capacity > 0) {
+        for (cfg.template_names.items) |s| a.free(s);
+        cfg.template_names.deinit(a);
+    }
+    if (tls_cfg_count < tls_cfg_pool.len) {
+        tls_cfg_pool[tls_cfg_count] = cfg;
+        tls_cfg_count += 1;
+        return 0;
+    }
     a.destroy(cfg);
     return 0;
 }
@@ -11539,41 +13571,26 @@ pub fn mlx_fast_metal_kernel_config_add_output_arg(
         const sp = shape orelse return -1;
         for (0..dim) |i| spec.shape[i] = @intCast(sp[i]);
     }
-    cfg.outputs.append(std.heap.c_allocator, spec) catch return -1;
+    cfg.appendOutput(spec) catch return -1;
     return 0;
 }
 
 pub fn mlx_fast_metal_kernel_config_add_template_arg_int(c: mlx_fast_metal_kernel_config, name: [*:0]const u8, val: c_int) callconv(.c) c_int {
     const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
-    const nm = std.heap.c_allocator.dupe(u8, std.mem.span(name)) catch return -1;
-    cfg.template_names.append(std.heap.c_allocator, nm) catch {
-        std.heap.c_allocator.free(nm);
-        return -1;
-    };
-    cfg.templates.append(std.heap.c_allocator, .{ .name = nm, .value = .{ .int = @intCast(val) } }) catch return -1;
+    cfg.appendTemplate(std.mem.span(name), .{ .int = @intCast(val) }) catch return -1;
     return 0;
 }
 
 pub fn mlx_fast_metal_kernel_config_add_template_arg_bool(c: mlx_fast_metal_kernel_config, name: [*:0]const u8, val: bool) callconv(.c) c_int {
     const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
-    const nm = std.heap.c_allocator.dupe(u8, std.mem.span(name)) catch return -1;
-    cfg.template_names.append(std.heap.c_allocator, nm) catch {
-        std.heap.c_allocator.free(nm);
-        return -1;
-    };
-    cfg.templates.append(std.heap.c_allocator, .{ .name = nm, .value = .{ .bool_ = val } }) catch return -1;
+    cfg.appendTemplate(std.mem.span(name), .{ .bool_ = val }) catch return -1;
     return 0;
 }
 
 pub fn mlx_fast_metal_kernel_config_add_template_arg_dtype(c: mlx_fast_metal_kernel_config, name: [*:0]const u8, dt: mlx_dtype) callconv(.c) c_int {
     const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
     const qdt = toQsDType(dt) catch return -1;
-    const nm = std.heap.c_allocator.dupe(u8, std.mem.span(name)) catch return -1;
-    cfg.template_names.append(std.heap.c_allocator, nm) catch {
-        std.heap.c_allocator.free(nm);
-        return -1;
-    };
-    cfg.templates.append(std.heap.c_allocator, .{ .name = nm, .value = .{ .dtype = qdt } }) catch return -1;
+    cfg.appendTemplate(std.mem.span(name), .{ .dtype = qdt }) catch return -1;
     return 0;
 }
 
@@ -11594,8 +13611,10 @@ pub fn mlx_fast_metal_kernel_apply(
     var in_boxes: [31]*ArrayBox = undefined;
     var out_tensors: [16]ext.Tensor = undefined;
     var out_boxes: [16]*ArrayBox = undefined;
-    if (iv.items.items.len != kb.input_names.len or cfg.outputs.items.len != kb.output_names.len or
-        iv.items.items.len > in_tensors.len or cfg.outputs.items.len > out_tensors.len) return -1;
+    const cfg_outputs = cfg.outputsSlice();
+    const cfg_templates = cfg.templatesSlice();
+    if (iv.items.items.len != kb.input_names.len or cfg_outputs.len != kb.output_names.len or
+        iv.items.items.len > in_tensors.len or cfg_outputs.len > out_tensors.len) return -1;
 
     var n_in: usize = 0;
     defer for (in_boxes[0..n_in]) |ib| ib.release();
@@ -11614,7 +13633,7 @@ pub fn mlx_fast_metal_kernel_apply(
     }
 
     var n_alloc: usize = 0;
-    for (cfg.outputs.items, 0..) |spec, i| {
+    for (cfg_outputs, 0..) |spec, i| {
         out_boxes[i] = allocOutputBox(spec.shape[0..spec.ndim], spec.dtype) catch {
             for (out_boxes[0..n_alloc]) |ob| ob.release();
             return -1;
@@ -11628,6 +13647,9 @@ pub fn mlx_fast_metal_kernel_apply(
     for (kb.input_names, 0..) |nm, i| in_name_slices[i] = nm;
     for (kb.output_names, 0..) |nm, i| out_name_slices[i] = nm;
 
+    // Keep `desc.write_in_mask = null` for `generateSource` (preserving Stock MLX `const constant`/`const device`
+    // input signatures even when the conservative static scanner falls back to `0xFFFF_FFFF`), and pass
+    // `kb.write_in_mask` directly to `encodeCustomOp` / `dispatchPsoRw` for barrier tracking.
     const desc: ext.custom_kernel.KernelDesc = .{
         .name = kb.name,
         .input_names = in_name_slices[0..kb.input_names.len],
@@ -11635,14 +13657,20 @@ pub fn mlx_fast_metal_kernel_apply(
         .source = kb.source,
         .header = kb.header,
         .atomic_outputs = kb.atomic_outputs,
+        .write_in_mask = null,
         .math_mode = if (root.types.isMlxMathOrder()) .precise else .fast,
     };
+    const eff_write_mask = kb.write_in_mask;
 
     // Fast O(1) specialization cache on KernelBox: skips 30 KB MSL source generation & scanning on hit!
     var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
     const mm_val: c_int = @intFromEnum(desc.math_mode);
     h.update(std.mem.asBytes(&mm_val));
-    for (cfg.templates.items) |ta| {
+    const n_tmpls: u64 = cfg_templates.len;
+    h.update(std.mem.asBytes(&n_tmpls));
+    for (cfg_templates) |ta| {
+        const nm_len: u64 = ta.name.len;
+        h.update(std.mem.asBytes(&nm_len));
         h.update(ta.name);
         switch (ta.value) {
             .int => |v| {
@@ -11679,6 +13707,7 @@ pub fn mlx_fast_metal_kernel_apply(
             kbox: *KernelBox,
             key: u64,
             d: ext.custom_kernel.KernelDesc,
+            wmask: u32,
             ins: []const ext.Tensor,
             outs: []const ext.Tensor,
             tmpls: []const ext.custom_kernel.TemplateBinding,
@@ -11686,14 +13715,23 @@ pub fn mlx_fast_metal_kernel_apply(
             tg: [3]u32,
             init_v: ?f32,
         ) ext.Error!void {
-            const pso: ext.device.Pipeline = if (kbox.fast_pso.load(.acquire)) |fe| blk_fast: {
-                if (fe.key == key) break :blk_fast fe.pipe;
-                _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
-                const cached_opt = kbox.pso_cache.get(key);
-                _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
-                if (cached_opt) |ep| {
-                    kbox.fast_pso.store(ep, .release);
-                    break :blk_fast ep.pipe;
+            const cur_cache_id: u64 = ctx.pipelines.instance_id;
+            const cur_dev_raw: usize = @intFromPtr(ctx.dev.raw);
+            const pso: ext.device.Pipeline = blk_pso: {
+                if (kbox.fast_pso.load(.acquire)) |fe| {
+                    if (fe.key == key and fe.cache_id == cur_cache_id and fe.dev_raw == cur_dev_raw) {
+                        break :blk_pso fe.pipe;
+                    }
+                }
+                {
+                    _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
+                    if (kbox.pso_cache.get(key)) |ep| {
+                        if (ep.cache_id == cur_cache_id and ep.dev_raw == cur_dev_raw) {
+                            kbox.fast_pso.store(ep, .release);
+                            break :blk_pso ep.pipe;
+                        }
+                    }
                 }
                 var gen = try ext.custom_kernel.generateSource(std.heap.c_allocator, d, ins, outs, tmpls);
                 defer gen.deinit(std.heap.c_allocator);
@@ -11701,43 +13739,38 @@ pub fn mlx_fast_metal_kernel_apply(
                 _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
                 defer _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
                 if (kbox.pso_cache.get(key)) |existing| {
-                    kbox.fast_pso.store(existing, .release);
-                    break :blk_fast existing.pipe;
+                    if (existing.cache_id == cur_cache_id and existing.dev_raw == cur_dev_raw) {
+                        kbox.fast_pso.store(existing, .release);
+                        break :blk_pso existing.pipe;
+                    }
                 }
-                const entry = std.heap.c_allocator.create(KernelPsoEntry) catch break :blk_fast compiled;
-                entry.* = .{ .key = key, .pipe = compiled };
-                kbox.pso_cache.put(std.heap.c_allocator, key, entry) catch {
-                    std.heap.c_allocator.destroy(entry);
-                    break :blk_fast compiled;
+                const entry = std.heap.c_allocator.create(KernelPsoEntry) catch break :blk_pso compiled;
+                entry.* = .{
+                    .key = key,
+                    .cache_id = cur_cache_id,
+                    .dev_raw = cur_dev_raw,
+                    .pipe = compiled,
                 };
-                kbox.fast_pso.store(entry, .release);
-                break :blk_fast compiled;
-            } else blk_miss: {
-                _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
-                const cached_opt = kbox.pso_cache.get(key);
-                _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
-                if (cached_opt) |ep| {
-                    kbox.fast_pso.store(ep, .release);
-                    break :blk_miss ep.pipe;
+                if (kbox.pso_cache.getPtr(key)) |slot| {
+                    kbox.retired_pso_entries.append(std.heap.c_allocator, slot.*) catch {
+                        std.heap.c_allocator.destroy(entry);
+                        break :blk_pso compiled;
+                    };
+                    slot.* = entry;
+                } else {
+                    kbox.pso_cache.put(std.heap.c_allocator, key, entry) catch {
+                        std.heap.c_allocator.destroy(entry);
+                        break :blk_pso compiled;
+                    };
                 }
-                var gen = try ext.custom_kernel.generateSource(std.heap.c_allocator, d, ins, outs, tmpls);
-                defer gen.deinit(std.heap.c_allocator);
-                const compiled = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, d.math_mode);
-                _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
-                defer _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
-                if (kbox.pso_cache.get(key)) |existing| {
-                    kbox.fast_pso.store(existing, .release);
-                    break :blk_miss existing.pipe;
-                }
-                const entry = std.heap.c_allocator.create(KernelPsoEntry) catch break :blk_miss compiled;
-                entry.* = .{ .key = key, .pipe = compiled };
-                kbox.pso_cache.put(std.heap.c_allocator, key, entry) catch {
-                    std.heap.c_allocator.destroy(entry);
-                    break :blk_miss compiled;
-                };
                 kbox.fast_pso.store(entry, .release);
-                break :blk_miss compiled;
+                break :blk_pso compiled;
             };
+            const tg_total: u64 = @as(u64, tg[0]) * @as(u64, tg[1]) * @as(u64, tg[2]);
+            if (tg_total > pso.max_tg_threads) {
+                recordError("Thread group size exceeds pipeline maxTotalThreadsPerThreadgroup");
+                return ext.Error.InvalidShape;
+            }
             return ext.custom_kernel.dispatchPsoRw(
                 ctx.dev,
                 &ctx.pipelines,
@@ -11749,18 +13782,19 @@ pub fn mlx_fast_metal_kernel_apply(
                 grid,
                 tg,
                 init_v,
-                kbox.write_in_mask,
+                wmask,
             );
         }
     };
 
-    encodeCustomOp(in_boxes[0..n_in], out_boxes[0..n_alloc], kb.write_in_mask, Runner.run, .{
+    encodeCustomOp(in_boxes[0..n_in], out_boxes[0..n_alloc], eff_write_mask, Runner.run, .{
         kb,
         spec_key,
         desc,
+        eff_write_mask,
         in_tensors[0..n_in],
         out_tensors[0..n_alloc],
-        cfg.templates.items,
+        cfg_templates,
         cfg.grid,
         cfg.tg,
         cfg.init_value,
@@ -11946,7 +13980,7 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
     for ([_]?*ArrayBox{ w, b }) |opt| {
         const param = opt orelse continue;
         if (param.tensor.ndim != 1 or param.tensor.shape[0] != shape[shape.len - 1]) return -1;
-        if (w != null) dtype = promoteDType(dtype, param.tensor.dtype);
+        dtype = promoteDType(dtype, param.tensor.dtype);
     }
     if (!isFloatDType(dtype)) return -1;
     const width: u32 = @intCast(shape[shape.len - 1]);
@@ -12099,7 +14133,9 @@ fn finishFloat(out: *mlx_array, value: *ArrayBox, dt: ext.DType) c_int {
     return 0;
 }
 
-pub fn mlx_to_fp8(out: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_to_fp8(out: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const x = optionalBox(a) orelse return -1;
     if (!isFloatDType(x.tensor.dtype)) return -1;
     const src = denseAs(x, .float32) catch return -1;
@@ -12111,7 +14147,9 @@ pub fn mlx_to_fp8(out: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_i
     return 0;
 }
 
-pub fn mlx_from_fp8(out: *mlx_array, a: mlx_array, dtype: mlx_dtype, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_from_fp8(out: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const x = optionalBox(a) orelse return -1;
     const dt = toQsDType(dtype) catch return -1;
     if (!isFloatDType(dt) or x.tensor.dtype != .uint8) return -1;
@@ -12127,7 +14165,9 @@ fn hasDims(x: *ArrayBox, expected: []const i32) bool {
     return std.mem.eql(i32, x.tensor.shapeSlice(), expected);
 }
 
-pub fn mlx_fast_gated_delta_update(out: *mlx_vector_array, q: mlx_array, k: mlx_array, v: mlx_array, gates: mlx_array, beta: mlx_array, initial: mlx_array, mask: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_fast_gated_delta_update(out: *mlx_vector_array, q: mlx_array, k: mlx_array, v: mlx_array, gates: mlx_array, beta: mlx_array, initial: mlx_array, mask: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const qb = optionalBox(q) orelse return -1;
     const kb = optionalBox(k) orelse return -1;
     const vb = optionalBox(v) orelse return -1;
@@ -12204,7 +14244,9 @@ fn integerIndex(x: *ArrayBox) bool {
     return x.tensor.dtype != .bool_ and !isFloatDType(x.tensor.dtype);
 }
 
-pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const x = optionalBox(a) orelse return -1;
     const w = optionalBox(b) orelse return -1;
     const idx = optionalBox(segments) orelse return -1;
@@ -12235,6 +14277,8 @@ pub fn mlx_segmented_mm(out: *mlx_array, a: mlx_array, b: mlx_array, segments: m
 }
 
 pub fn mlx_block_masked_mm(out: *mlx_array, a: mlx_array, b: mlx_array, block: c_int, om: mlx_array, lm: mlx_array, rm: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
     const x = optionalBox(a) orelse return -1;
     const w = optionalBox(b) orelse return -1;
     if (optionalBox(om) == null and optionalBox(lm) == null and optionalBox(rm) == null) return mlx_matmul(out, a, b, s);
@@ -12396,4 +14440,693 @@ pub fn mlx_qqmm(out: *mlx_array, a: mlx_array, b: mlx_array, scales: mlx_array, 
 
 pub fn mlx_gather_qqmm(out: *mlx_array, a: mlx_array, b: mlx_array, scales: mlx_array, li: mlx_array, ri: mlx_array, group: mlx_optional_int, bits: mlx_optional_int, mode: ?[*:0]const u8, gx: mlx_array, gw: mlx_array, _: bool, s: mlx_stream) callconv(.c) c_int {
     return qqProduct(out, a, b, scales, li, ri, group, bits, mode, gx, gw, true, s);
+}
+
+// ── MXFP8 / MXFP4 / NVFP4, Row-Invariant QMV, Uninit Alloc, Widening NT GEMM ──
+
+fn mxfpQuantize(
+    res: *mlx_vector_array,
+    w: mlx_array,
+    group_size: mlx_optional_int,
+    bits: mlx_optional_int,
+    mode: root.mlx_mxfp.Mode,
+    global_scale: mlx_array,
+    s: mlx_stream,
+) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
+    if (boxFromArr(global_scale)) |gs_box| {
+        if (gs_box.storage != .empty) return failErr("mlx_quantize: global_scale is unsupported");
+    }
+    const gs: u32 = mode.groupSize();
+    const b: u32 = mode.bits();
+    if (group_size.has_value and group_size.value != @as(c_int, @intCast(gs))) return -1;
+    if (bits.has_value and bits.value != @as(c_int, @intCast(b))) return -1;
+
+    const wb_raw = boxFromArr(w) orelse return -1;
+    if (wb_raw.storage == .empty or wb_raw.tensor.ndim == 0 or !isFloatDType(wb_raw.tensor.dtype)) return -1;
+    const wb = ensureContiguousBox(wb_raw) catch return -1;
+    defer wb.release();
+
+    const nd = wb.tensor.ndim;
+    const K: u32 = std.math.cast(u32, wb.tensor.shape[nd - 1]) orelse return -1;
+    if (K == 0 or (K % gs) != 0) return -1;
+    const rows: u32 = std.math.cast(u32, wb.tensor.elemCount() / K) orelse return -1;
+    const pack: u32 = 32 / b;
+    const ng: u32 = K / gs;
+
+    var q_dims = wb.tensor.shape;
+    q_dims[nd - 1] = @intCast(K / pack);
+    var sc_dims = wb.tensor.shape;
+    sc_dims[nd - 1] = @intCast(ng);
+
+    const wq = allocOutputBox(q_dims[0..nd], .uint32) catch return -1;
+    defer wq.release();
+    const sc = allocOutputBox(sc_dims[0..nd], .uint8) catch return -1;
+    defer sc.release();
+
+    if (rows > 0) {
+        const Runner = struct {
+            fn run(
+                ctx: *root.Context,
+                enc: *ext.Encoder,
+                m: root.mlx_mxfp.Mode,
+                xt: ext.Tensor,
+                qt: ext.Tensor,
+                st: ext.Tensor,
+                r: u32,
+                k: u32,
+            ) ext.Error!void {
+                return root.mlx_mxfp.quant(ctx.dev, &ctx.pipelines, enc, m, xt, qt, st, r, k);
+            }
+        };
+        encodeOp(&.{wb}, &.{ wq, sc }, Runner.run, .{ mode, wb.tensor, wq.tensor, sc.tensor, rows, K }) catch return -1;
+    }
+
+    const out_arrs = [_]mlx_array{ arrFromBox(wq), arrFromBox(sc) };
+    const out_vec = mlx_vector_array_new_data(&out_arrs, 2);
+    if (out_vec.ctx == null) return -1;
+    if (res.ctx != null) _ = mlx_vector_array_free(res.*);
+    res.* = out_vec;
+    return 0;
+}
+
+fn mxfpDequantize(
+    res: *mlx_array,
+    w: mlx_array,
+    scales: mlx_array,
+    group_size: mlx_optional_int,
+    bits: mlx_optional_int,
+    mode: root.mlx_mxfp.Mode,
+    global_scale: mlx_array,
+    dtype: mlx_optional_dtype,
+    s: mlx_stream,
+) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
+    const gs: u32 = mode.groupSize();
+    const b: u32 = mode.bits();
+    if (group_size.has_value and group_size.value != @as(c_int, @intCast(gs))) return -1;
+    if (bits.has_value and bits.value != @as(c_int, @intCast(b))) return -1;
+
+    var gs_c: ?*ArrayBox = null;
+    defer if (gs_c) |gb| gb.release();
+    if (boxFromArr(global_scale)) |gs_box| {
+        if (gs_box.storage != .empty) {
+            if (mode != .nvfp4 or gs_box.tensor.dtype != .float32 or gs_box.tensor.elemCount() != 1) {
+                return failErr("mlx_dequantize: global_scale requires nvfp4 float32 scalar");
+            }
+            gs_c = ensureContiguousBox(gs_box) catch return -1;
+        }
+    }
+
+    const wb_raw = boxFromArr(w) orelse return -1;
+    const sb_raw = boxFromArr(scales) orelse return -1;
+    if (wb_raw.storage == .empty or sb_raw.storage == .empty) return -1;
+    if (wb_raw.tensor.ndim == 0 or sb_raw.tensor.ndim != wb_raw.tensor.ndim or sb_raw.tensor.dtype != .uint8) return -1;
+
+    const nd = wb_raw.tensor.ndim;
+    const K = root.mlx_mxfp.computeWeightK(mode, wb_raw.tensor.dtype, wb_raw.tensor.shape[nd - 1]) catch return -1;
+    const ng: i32 = @intCast(K / gs);
+    for (0..nd - 1) |i| {
+        if (sb_raw.tensor.shape[i] != wb_raw.tensor.shape[i]) return -1;
+    }
+    if (sb_raw.tensor.shape[nd - 1] != ng) return -1;
+
+    const out_dt: ext.DType = if (dtype.has_value) (toQsDType(dtype.value) catch return -1) else .float32;
+    if (!isFloatDType(out_dt)) return -1;
+
+    const wb = ensureContiguousBox(wb_raw) catch return -1;
+    defer wb.release();
+    const sb = ensureContiguousBox(sb_raw) catch return -1;
+    defer sb.release();
+
+    const w_last: usize = @intCast(wb.tensor.shape[nd - 1]);
+    const rows: u32 = std.math.cast(u32, wb.tensor.elemCount() / w_last) orelse return -1;
+    var out_dims = wb.tensor.shape;
+    out_dims[nd - 1] = @intCast(K);
+
+    const out = allocOutputBox(out_dims[0..nd], out_dt) catch return -1;
+    defer out.release();
+
+    if (rows > 0) {
+        const gs_t: ?ext.Tensor = if (gs_c) |gb| gb.tensor else null;
+        const Runner = struct {
+            fn run(
+                ctx: *root.Context,
+                enc: *ext.Encoder,
+                m: root.mlx_mxfp.Mode,
+                wt: ext.Tensor,
+                st: ext.Tensor,
+                gt: ?ext.Tensor,
+                ot: ext.Tensor,
+                r: u32,
+                k: u32,
+            ) ext.Error!void {
+                return root.mlx_mxfp.dequant(ctx.dev, &ctx.pipelines, enc, m, wt, st, gt, ot, r, k);
+            }
+        };
+        if (gs_c) |gb| {
+            encodeOp(&.{ wb, sb, gb }, &.{out}, Runner.run, .{ mode, wb.tensor, sb.tensor, gs_t, out.tensor, rows, K }) catch return -1;
+        } else {
+            encodeOp(&.{ wb, sb }, &.{out}, Runner.run, .{ mode, wb.tensor, sb.tensor, null, out.tensor, rows, K }) catch return -1;
+        }
+    }
+
+    assignRetained(res, out);
+    return 0;
+}
+
+fn mxfpQuantizedMatmul(
+    res: *mlx_array,
+    x: mlx_array,
+    w: mlx_array,
+    scales: mlx_array,
+    transpose: bool,
+    group_size: mlx_optional_int,
+    bits: mlx_optional_int,
+    mode: root.mlx_mxfp.Mode,
+    s: mlx_stream,
+) c_int {
+    const gs: u32 = mode.groupSize();
+    const b: u32 = mode.bits();
+    if (group_size.has_value and group_size.value != @as(c_int, @intCast(gs))) return -1;
+    if (bits.has_value and bits.value != @as(c_int, @intCast(b))) return -1;
+
+    const xb_raw = boxFromArr(x) orelse return -1;
+    const wb_raw = boxFromArr(w) orelse return -1;
+    const sb_raw = boxFromArr(scales) orelse return -1;
+    if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty) return -1;
+    if (!isFloatDType(xb_raw.tensor.dtype) or sb_raw.tensor.dtype != .uint8) return -1;
+
+    if (!transpose) {
+        const mode_cstr: [*:0]const u8 = switch (mode) {
+            .mxfp8 => "mxfp8",
+            .mxfp4 => "mxfp4",
+            .nvfp4 => "nvfp4",
+        };
+        var wd = mlx_array_new();
+        defer _ = mlx_array_free(wd);
+        const dt_opt = mlx_optional_dtype.some(fromQsDType(xb_raw.tensor.dtype));
+        if (mlx_dequantize(&wd, w, scales, .{ .ctx = null }, group_size, bits, mode_cstr, .{ .ctx = null }, dt_opt, s) != 0) return -1;
+        return mlx_matmul(res, x, wd, s);
+    }
+
+    const x_nd = xb_raw.tensor.ndim;
+    const w_nd = wb_raw.tensor.ndim;
+    if (x_nd < 2 or (w_nd != 2 and w_nd != 3) or sb_raw.tensor.ndim != w_nd) return -1;
+
+    const K = root.mlx_mxfp.computeWeightK(mode, wb_raw.tensor.dtype, wb_raw.tensor.shape[w_nd - 1]) catch return -1;
+    if (xb_raw.tensor.shape[x_nd - 1] != @as(i32, @intCast(K))) return -1;
+    const ng: i32 = @intCast(K / gs);
+
+    var B: u32 = 1;
+    var M: u32 = 0;
+    var N: u32 = 0;
+    var out_dims: [ext.types.MAX_DIMS]i32 = xb_raw.tensor.shape;
+
+    if (w_nd == 2) {
+        if (wb_raw.tensor.shape[0] < 0) return -1;
+        N = @intCast(wb_raw.tensor.shape[0]);
+        if (sb_raw.tensor.shape[0] != wb_raw.tensor.shape[0] or sb_raw.tensor.shape[1] != ng) return -1;
+        M = std.math.cast(u32, xb_raw.tensor.elemCount() / K) orelse return -1;
+        out_dims[x_nd - 1] = @intCast(N);
+    } else {
+        if (x_nd != 3 or wb_raw.tensor.shape[0] < 0 or wb_raw.tensor.shape[1] < 0 or xb_raw.tensor.shape[1] < 0) return -1;
+        if (xb_raw.tensor.shape[0] != wb_raw.tensor.shape[0]) return -1;
+        if (sb_raw.tensor.shape[0] != wb_raw.tensor.shape[0] or sb_raw.tensor.shape[1] != wb_raw.tensor.shape[1] or sb_raw.tensor.shape[2] != ng) return -1;
+        B = @intCast(wb_raw.tensor.shape[0]);
+        M = @intCast(xb_raw.tensor.shape[1]);
+        N = @intCast(wb_raw.tensor.shape[1]);
+        out_dims[2] = @intCast(N);
+    }
+
+    // Only use zero-copy strided X for M <= 10 (QMV path, tiny X fits in L2); for M > 10 (NAX QMM),
+    // contiguous X avoids 64 KiB row-stride L1/TLB thrashing (0.293ms copy+contig vs 0.492ms strided on wo_a).
+    const x_can_strided = (M <= 10) and !xb_raw.tensor.isRowContiguous() and
+        ((w_nd == 3 and x_nd == 3 and xb_raw.tensor.strides[2] == 1 and
+            xb_raw.tensor.strides[0] > 0 and xb_raw.tensor.strides[1] > 0 and
+            xb_raw.tensor.strides[0] <= std.math.maxInt(i32) and xb_raw.tensor.strides[1] <= std.math.maxInt(i32)) or
+            (w_nd == 2 and x_nd == 2 and xb_raw.tensor.strides[1] == 1 and
+                xb_raw.tensor.strides[0] > 0 and xb_raw.tensor.strides[0] <= std.math.maxInt(i32)));
+    const xb = if (x_can_strided) blk: {
+        xb_raw.retain();
+        break :blk xb_raw;
+    } else (ensureContiguousBox(xb_raw) catch return -1);
+    defer xb.release();
+    const wb = ensureContiguousBox(wb_raw) catch return -1;
+    defer wb.release();
+    const sb = ensureContiguousBox(sb_raw) catch return -1;
+    defer sb.release();
+
+    const out = allocOutputBox(out_dims[0..x_nd], xb.tensor.dtype) catch return -1;
+    defer out.release();
+
+    if (B > 0 and M > 0 and N > 0) {
+        const Runner = struct {
+            fn run(
+                ctx: *root.Context,
+                enc: *ext.Encoder,
+                m: root.mlx_mxfp.Mode,
+                xt: ext.Tensor,
+                wt: ext.Tensor,
+                st: ext.Tensor,
+                ot: ext.Tensor,
+                bv: u32,
+                mv: u32,
+                nv: u32,
+                kv: u32,
+            ) ext.Error!void {
+                return root.mlx_mxfp.qmm(ctx.dev, &ctx.pipelines, enc, m, xt, wt, st, null, ot, bv, mv, nv, kv);
+            }
+        };
+        encodeOp(&.{ xb, wb, sb }, &.{out}, Runner.run, .{ mode, xb.tensor, wb.tensor, sb.tensor, out.tensor, B, M, N, K }) catch return -1;
+    }
+
+    assignRetained(res, out);
+    return 0;
+}
+
+fn prepareGatherIndexBox(arr: mlx_array, bcast_shape: ?[]const c_int, s: mlx_stream) ?*ArrayBox {
+    const raw = boxFromArr(arr) orelse return null;
+    if (raw.storage == .empty or !integerIndex(raw)) return null;
+    const target_dt: ext.DType = switch (raw.tensor.dtype) {
+        .int32, .uint32 => raw.tensor.dtype,
+        .int64, .int16, .int8 => .int32,
+        else => .uint32,
+    };
+    if (bcast_shape) |shp| {
+        const cur = getShape(arr);
+        if (!std.mem.eql(c_int, cur, shp)) {
+            var view: mlx_array = .{};
+            defer _ = mlx_array_free(view);
+            if (mlx_broadcast_to(&view, arr, shp.ptr, shp.len, s) != 0) return null;
+            const vb = boxFromArr(view) orelse return null;
+            const vc = ensureContiguousBox(vb) catch return null;
+            defer vc.release();
+            return castBox(vc, target_dt) catch null;
+        }
+    }
+    const c = ensureContiguousBox(raw) catch return null;
+    defer c.release();
+    return castBox(c, target_dt) catch null;
+}
+
+fn mxfpGatherQmm(
+    res: *mlx_array,
+    x: mlx_array,
+    w: mlx_array,
+    scales: mlx_array,
+    lhs_indices: mlx_array,
+    rhs_indices: mlx_array,
+    transpose_w: bool,
+    group_size: mlx_optional_int,
+    bits: mlx_optional_int,
+    mode: root.mlx_mxfp.Mode,
+    global_scale: mlx_array,
+    s: mlx_stream,
+) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
+    if (!transpose_w) return -1;
+    const gs: u32 = mode.groupSize();
+    const b: u32 = mode.bits();
+    if (group_size.has_value and group_size.value != @as(c_int, @intCast(gs))) return -1;
+    if (bits.has_value and bits.value != @as(c_int, @intCast(b))) return -1;
+
+    var gs_c: ?*ArrayBox = null;
+    defer if (gs_c) |gb| gb.release();
+    if (boxFromArr(global_scale)) |gs_box| {
+        if (gs_box.storage != .empty) {
+            if (mode != .nvfp4 or gs_box.tensor.dtype != .float32 or gs_box.tensor.elemCount() != 1) {
+                return failErr("mlx_gather_qmm: global_scale requires nvfp4 float32 scalar");
+            }
+            gs_c = ensureContiguousBox(gs_box) catch return -1;
+        }
+    }
+
+    const xb_raw = boxFromArr(x) orelse return -1;
+    const wb_raw = boxFromArr(w) orelse return -1;
+    const sb_raw = boxFromArr(scales) orelse return -1;
+    if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty) return -1;
+    if (!isFloatDType(xb_raw.tensor.dtype) or wb_raw.tensor.ndim != 3 or sb_raw.tensor.ndim != 3 or sb_raw.tensor.dtype != .uint8) return -1;
+
+    if (wb_raw.tensor.shape[0] <= 0 or wb_raw.tensor.shape[1] < 0) return -1;
+    const E: u32 = @intCast(wb_raw.tensor.shape[0]);
+    const N: u32 = @intCast(wb_raw.tensor.shape[1]);
+    const K = root.mlx_mxfp.computeWeightK(mode, wb_raw.tensor.dtype, wb_raw.tensor.shape[2]) catch return -1;
+    const ng: i32 = @intCast(K / gs);
+    if (sb_raw.tensor.shape[0] != wb_raw.tensor.shape[0] or sb_raw.tensor.shape[1] != wb_raw.tensor.shape[1] or sb_raw.tensor.shape[2] != ng) return -1;
+
+    const x_nd = xb_raw.tensor.ndim;
+    if (x_nd < 2 or xb_raw.tensor.shape[x_nd - 1] != @as(i32, @intCast(K)) or xb_raw.tensor.shape[x_nd - 2] < 0) return -1;
+    const R: u32 = @intCast(xb_raw.tensor.shape[x_nd - 2]);
+    const lhs_batches: u32 = if (R > 0) (std.math.cast(u32, xb_raw.tensor.elemCount() / (@as(usize, R) * @as(usize, K))) orelse return -1) else 0;
+
+    const lhs_b_raw = boxFromArr(lhs_indices);
+    const rhs_b_raw = boxFromArr(rhs_indices);
+    const has_lhs = (lhs_b_raw != null and lhs_b_raw.?.storage != .empty);
+    const has_rhs = (rhs_b_raw != null and rhs_b_raw.?.storage != .empty);
+
+    var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    var batch_nd: usize = 0;
+    var lhs_c: ?*ArrayBox = null;
+    defer if (lhs_c) |l| l.release();
+    var rhs_c: ?*ArrayBox = null;
+    defer if (rhs_c) |r| r.release();
+
+    if (has_lhs and has_rhs) {
+        var bcast: MatrixShape = undefined;
+        batch_nd = matrixBatch(&bcast, getShape(lhs_indices), getShape(rhs_indices)) orelse return -1;
+        if (batch_nd + 2 > ext.types.MAX_DIMS) return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
+        for (0..batch_nd) |i| out_dims[i] = bcast[i];
+        lhs_c = prepareGatherIndexBox(lhs_indices, bcast[0..batch_nd], s) orelse return -1;
+        rhs_c = prepareGatherIndexBox(rhs_indices, bcast[0..batch_nd], s) orelse return -1;
+    } else if (has_rhs) {
+        rhs_c = prepareGatherIndexBox(rhs_indices, null, s) orelse return -1;
+        batch_nd = rhs_c.?.tensor.ndim;
+        if (batch_nd + 2 > ext.types.MAX_DIMS) return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
+        for (0..batch_nd) |i| out_dims[i] = rhs_c.?.tensor.shape[i];
+    } else if (has_lhs) {
+        lhs_c = prepareGatherIndexBox(lhs_indices, null, s) orelse return -1;
+        batch_nd = lhs_c.?.tensor.ndim;
+        if (batch_nd + 2 > ext.types.MAX_DIMS) return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
+        for (0..batch_nd) |i| out_dims[i] = lhs_c.?.tensor.shape[i];
+    } else {
+        batch_nd = x_nd - 2;
+        for (0..batch_nd) |i| out_dims[i] = xb_raw.tensor.shape[i];
+    }
+    out_dims[batch_nd] = @intCast(R);
+    out_dims[batch_nd + 1] = @intCast(N);
+    const out_nd: usize = batch_nd + 2;
+
+    const M_batch: u32 = if (rhs_c) |rc|
+        (std.math.cast(u32, rc.tensor.elemCount()) orelse return -1)
+    else if (lhs_c) |lc|
+        (std.math.cast(u32, lc.tensor.elemCount()) orelse return -1)
+    else
+        lhs_batches;
+
+    const xb = ensureContiguousBox(xb_raw) catch return -1;
+    defer xb.release();
+    const wb = ensureContiguousBox(wb_raw) catch return -1;
+    defer wb.release();
+    const sb = ensureContiguousBox(sb_raw) catch return -1;
+    defer sb.release();
+
+    const out = allocOutputBox(out_dims[0..out_nd], xb.tensor.dtype) catch return -1;
+    defer out.release();
+
+    if (M_batch > 0 and R > 0 and N > 0) {
+        if (lhs_batches == 0) return -1;
+        const io_dt = root.mlx_mxfp.dtypeCode(xb.tensor.dtype) catch return -1;
+        const has_lhs_mode: u32 = if (lhs_c != null)
+            1
+        else if (M_batch > lhs_batches and (M_batch % lhs_batches) == 0)
+            2
+        else
+            0;
+        const params: root.mlx_mxfp.QsMxfpGatherQmmParams = .{
+            .M_batch = M_batch,
+            .R = R,
+            .N = N,
+            .K = K,
+            .E = E,
+            .lhs_batches = lhs_batches,
+            .has_lhs_idx = has_lhs_mode,
+            .has_rhs_idx = if (rhs_c != null) 1 else 0,
+            .lhs_is_u32 = if (lhs_c != null and lhs_c.?.tensor.dtype == .uint32) 1 else 0,
+            .rhs_is_u32 = if (rhs_c != null and rhs_c.?.tensor.dtype == .uint32) 1 else 0,
+            .io_dtype = io_dt,
+            .has_global_scale = if (mode == .nvfp4 and gs_c != null) 1 else 0,
+        };
+        const lt: ?ext.Tensor = if (lhs_c) |lc| lc.tensor else null;
+        const rt_t: ?ext.Tensor = if (rhs_c) |rc| rc.tensor else null;
+        const gs_t: ?ext.Tensor = if (gs_c) |gb| gb.tensor else null;
+        const Runner = struct {
+            fn run(
+                ctx: *root.Context,
+                enc: *ext.Encoder,
+                m: root.mlx_mxfp.Mode,
+                xt: ext.Tensor,
+                wt: ext.Tensor,
+                st: ext.Tensor,
+                l_opt: ?ext.Tensor,
+                r_opt: ?ext.Tensor,
+                g_opt: ?ext.Tensor,
+                ot: ext.Tensor,
+                p: root.mlx_mxfp.QsMxfpGatherQmmParams,
+            ) ext.Error!void {
+                return root.mlx_mxfp.gatherQmm(ctx.dev, &ctx.pipelines, enc, m, xt, wt, st, l_opt, r_opt, g_opt, ot, p);
+            }
+        };
+        var ins_buf: [6]*ArrayBox = undefined;
+        var n_ins: usize = 0;
+        ins_buf[n_ins] = xb;
+        n_ins += 1;
+        ins_buf[n_ins] = wb;
+        n_ins += 1;
+        ins_buf[n_ins] = sb;
+        n_ins += 1;
+        if (lhs_c) |lc| {
+            ins_buf[n_ins] = lc;
+            n_ins += 1;
+        }
+        if (rhs_c) |rc| {
+            ins_buf[n_ins] = rc;
+            n_ins += 1;
+        }
+        if (gs_c) |gb| {
+            ins_buf[n_ins] = gb;
+            n_ins += 1;
+        }
+        encodeOp(ins_buf[0..n_ins], &.{out}, Runner.run, .{ mode, xb.tensor, wb.tensor, sb.tensor, lt, rt_t, gs_t, out.tensor, params }) catch return -1;
+    }
+
+    assignRetained(res, out);
+    return 0;
+}
+
+/// Row-invariant QMV for 2D `[M, K]` or 3D `[B, M, K]` (`M <= 16`, `bf16` input):
+/// supports `"affine"` (`bits=8`, `bf16` scales/biases) and `"mxfp8"`/`"mxfp4"`/`"nvfp4"`.
+pub fn qsRowQmv(
+    res: *mlx_array,
+    x: mlx_array,
+    w: mlx_array,
+    scales: mlx_array,
+    biases: mlx_array,
+    group_size: c_int,
+    bits: c_int,
+    mode: [*:0]const u8,
+    s: mlx_stream,
+) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
+
+    const xb_raw = boxFromArr(x) orelse return -1;
+    const wb_raw = boxFromArr(w) orelse return -1;
+    const sb_raw = boxFromArr(scales) orelse return -1;
+    if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty) return -1;
+    if (xb_raw.tensor.dtype != .bfloat16) return -1;
+
+    const x_nd = xb_raw.tensor.ndim;
+    const w_nd = wb_raw.tensor.ndim;
+    if (!((x_nd == 2 and w_nd == 2) or (x_nd == 3 and w_nd == 3 and xb_raw.tensor.shape[0] == wb_raw.tensor.shape[0]))) return -1;
+    if (sb_raw.tensor.ndim != w_nd) return -1;
+
+    const B_i: i32 = if (x_nd == 3) xb_raw.tensor.shape[0] else 1;
+    const M_i: i32 = xb_raw.tensor.shape[x_nd - 2];
+    const K_x: i32 = xb_raw.tensor.shape[x_nd - 1];
+    const N_i: i32 = wb_raw.tensor.shape[w_nd - 2];
+    if (B_i < 0 or M_i < 0 or M_i > 16 or K_x <= 0 or N_i < 0) return -1;
+    if (x_nd == 3 and sb_raw.tensor.shape[0] != B_i) return -1;
+    if (sb_raw.tensor.shape[w_nd - 2] != N_i) return -1;
+
+    const B: u32 = @intCast(B_i);
+    const M: u32 = @intCast(M_i);
+    const N: u32 = @intCast(N_i);
+    const mode_span = std.mem.span(mode);
+
+    var out_dims: [ext.types.MAX_DIMS]i32 = xb_raw.tensor.shape;
+    out_dims[x_nd - 1] = N_i;
+
+    if (std.mem.eql(u8, mode_span, "affine")) {
+        if (bits != 8 or group_size < 8 or @rem(group_size, 8) != 0) return -1;
+        if (wb_raw.tensor.dtype != .uint32 or sb_raw.tensor.dtype != .bfloat16) return -1;
+        const bb_raw = boxFromArr(biases) orelse return -1;
+        if (bb_raw.storage == .empty or bb_raw.tensor.dtype != .bfloat16 or bb_raw.tensor.ndim != w_nd) return -1;
+
+        const w_last: i32 = wb_raw.tensor.shape[w_nd - 1];
+        if (w_last <= 0) return -1;
+        const K: u32 = std.math.mul(u32, @intCast(w_last), 4) catch return -1;
+        const gs: u32 = @intCast(group_size);
+        if (K != @as(u32, @intCast(K_x)) or (K % gs) != 0) return -1;
+        const ng: i32 = @intCast(K / gs);
+        if (sb_raw.tensor.shape[w_nd - 1] != ng) return -1;
+        for (0..w_nd) |i| {
+            if (bb_raw.tensor.shape[i] != sb_raw.tensor.shape[i]) return -1;
+        }
+
+        const xb = ensureContiguousBox(xb_raw) catch return -1;
+        defer xb.release();
+        const wb = ensureContiguousBox(wb_raw) catch return -1;
+        defer wb.release();
+        const sb = ensureContiguousBox(sb_raw) catch return -1;
+        defer sb.release();
+        const bb = ensureContiguousBox(bb_raw) catch return -1;
+        defer bb.release();
+
+        const out = allocOutputBox(out_dims[0..x_nd], .bfloat16) catch return -1;
+        defer out.release();
+
+        if (B > 0 and M > 0 and N > 0) {
+            const RunnerAff = struct {
+                fn run(
+                    ctx: *root.Context,
+                    enc: *ext.Encoder,
+                    xt: ext.Tensor,
+                    wt: ext.Tensor,
+                    st: ext.Tensor,
+                    bt: ext.Tensor,
+                    ot: ext.Tensor,
+                    bv: u32,
+                    mv: u32,
+                    nv: u32,
+                    kv: u32,
+                    gsv: u32,
+                ) ext.Error!void {
+                    return root.mlx_mxfp.affineQmvRowInv(ctx.dev, &ctx.pipelines, enc, xt, wt, st, bt, ot, bv, mv, nv, kv, gsv);
+                }
+            };
+            encodeOp(&.{ xb, wb, sb, bb }, &.{out}, RunnerAff.run, .{ xb.tensor, wb.tensor, sb.tensor, bb.tensor, out.tensor, B, M, N, K, gs }) catch return -1;
+        }
+        assignRetained(res, out);
+        return 0;
+    }
+
+    const fp_mode = root.mlx_mxfp.Mode.parse(mode_span) orelse return -1;
+    if (bits != @as(c_int, @intCast(fp_mode.bits())) or group_size != @as(c_int, @intCast(fp_mode.groupSize()))) return -1;
+    if (sb_raw.tensor.dtype != .uint8) return -1;
+    const K = root.mlx_mxfp.computeWeightK(fp_mode, wb_raw.tensor.dtype, wb_raw.tensor.shape[w_nd - 1]) catch return -1;
+    if (K != @as(u32, @intCast(K_x))) return -1;
+    const ng: i32 = @intCast(K / fp_mode.groupSize());
+    if (sb_raw.tensor.shape[w_nd - 1] != ng) return -1;
+
+    // Only use zero-copy strided X for M <= 10 (QMV path, tiny X fits in L2); for M > 10 (NAX QMM),
+    // contiguous X avoids 64 KiB row-stride L1/TLB thrashing (0.293ms copy+contig vs 0.492ms strided on wo_a).
+    const x_can_strided = (M <= 10) and !xb_raw.tensor.isRowContiguous() and
+        ((w_nd == 3 and x_nd == 3 and xb_raw.tensor.strides[2] == 1 and
+            xb_raw.tensor.strides[0] > 0 and xb_raw.tensor.strides[1] > 0 and
+            xb_raw.tensor.strides[0] <= std.math.maxInt(i32) and xb_raw.tensor.strides[1] <= std.math.maxInt(i32)) or
+            (w_nd == 2 and x_nd == 2 and xb_raw.tensor.strides[1] == 1 and
+                xb_raw.tensor.strides[0] > 0 and xb_raw.tensor.strides[0] <= std.math.maxInt(i32)));
+    const xb = if (x_can_strided) blk: {
+        xb_raw.retain();
+        break :blk xb_raw;
+    } else (ensureContiguousBox(xb_raw) catch return -1);
+    defer xb.release();
+    const wb = ensureContiguousBox(wb_raw) catch return -1;
+    defer wb.release();
+    const sb = ensureContiguousBox(sb_raw) catch return -1;
+    defer sb.release();
+
+    const out = allocOutputBox(out_dims[0..x_nd], .bfloat16) catch return -1;
+    defer out.release();
+
+    if (B > 0 and M > 0 and N > 0) {
+        const RunnerFp = struct {
+            fn run(
+                ctx: *root.Context,
+                enc: *ext.Encoder,
+                m: root.mlx_mxfp.Mode,
+                xt: ext.Tensor,
+                wt: ext.Tensor,
+                st: ext.Tensor,
+                ot: ext.Tensor,
+                bv: u32,
+                mv: u32,
+                nv: u32,
+                kv: u32,
+            ) ext.Error!void {
+                return root.mlx_mxfp.qmv(ctx.dev, &ctx.pipelines, enc, m, xt, wt, st, null, ot, bv, mv, nv, kv);
+            }
+        };
+        encodeOp(&.{ xb, wb, sb }, &.{out}, RunnerFp.run, .{ fp_mode, xb.tensor, wb.tensor, sb.tensor, out.tensor, B, M, N, K }) catch return -1;
+    }
+
+    assignRetained(res, out);
+    return 0;
+}
+
+/// Allocate an uninitialized pooled/arena GPU array with zero GPU fill dispatch.
+pub fn qsAllocUninit(res: *mlx_array, shape: [*]const c_int, ndim: usize, dtype: mlx_dtype) c_int {
+    if (ndim > ext.types.MAX_DIMS) return -1;
+    const dt = toQsDType(dtype) catch return -1;
+    if (ndim == 0) {
+        const zero_bytes: [8]u8 = @splat(0);
+        const scalar_arr = mlx_array_new_data(&zero_bytes, null, 0, dtype);
+        if (scalar_arr.ctx == null) return -1;
+        assignResult(res, boxFromArr(scalar_arr).?);
+        return 0;
+    }
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    for (0..ndim) |i| {
+        if (shape[i] < 0) return -1;
+        dims[i] = @intCast(shape[i]);
+    }
+    const out = allocOutputBox(dims[0..ndim], dt) catch return -1;
+    assignResult(res, out);
+    return 0;
+}
+
+/// Hand-written Metal 4 NAX widening NT GEMM:
+/// `y f32 [M, N] = a [M, K] @ b [N, K]^T` (`bf16`/`f16`/`f32` inputs, `f32` output, optional `kblk` blocked K-reduction).
+pub fn qsGemmNtWiden(res: *mlx_array, a: mlx_array, b: mlx_array, kblk: u32, s: mlx_stream) c_int {
+    const scope = ScopedOpStream.enter(s);
+    defer scope.exit();
+
+    const ab_raw = boxFromArr(a) orelse return -1;
+    const bb_raw = boxFromArr(b) orelse return -1;
+    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
+    if (ab_raw.tensor.ndim != 2 or bb_raw.tensor.ndim != 2) return -1;
+    if (!isFloatDType(ab_raw.tensor.dtype) or !isFloatDType(bb_raw.tensor.dtype)) return -1;
+
+    const M_i: i32 = ab_raw.tensor.shape[0];
+    const K_i: i32 = ab_raw.tensor.shape[1];
+    const N_i: i32 = bb_raw.tensor.shape[0];
+    if (M_i < 0 or N_i < 0 or K_i < 0 or bb_raw.tensor.shape[1] != K_i) return -1;
+
+    const ab = ensureContiguousBox(ab_raw) catch return -1;
+    defer ab.release();
+    const bb = ensureContiguousBox(bb_raw) catch return -1;
+    defer bb.release();
+
+    const out_dims = [_]i32{ M_i, N_i };
+    const out = allocOutputBox(&out_dims, .float32) catch return -1;
+    defer out.release();
+
+    if (M_i > 0 and N_i > 0) {
+        const M: u32 = @intCast(M_i);
+        const N: u32 = @intCast(N_i);
+        const K: u32 = @intCast(K_i);
+        const Runner = struct {
+            fn run(
+                ctx: *root.Context,
+                enc: *ext.Encoder,
+                at: ext.Tensor,
+                bt: ext.Tensor,
+                ot: ext.Tensor,
+                mv: u32,
+                nv: u32,
+                kv: u32,
+                kb: u32,
+            ) ext.Error!void {
+                return root.mlx_mxfp.gemmNtWiden(ctx.dev, &ctx.pipelines, enc, at, bt, ot, mv, nv, kv, kb);
+            }
+        };
+        encodeOp(&.{ ab, bb }, &.{out}, Runner.run, .{ ab.tensor, bb.tensor, out.tensor, M, N, K, kblk }) catch return -1;
+    }
+
+    assignRetained(res, out);
+    return 0;
 }

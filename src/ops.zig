@@ -268,7 +268,7 @@ fn getOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!P
         .msl_source = OPS_MSL,
         .math_mode = .precise,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileStaticBundle(dev, bundle);
 }
 
 fn getFastOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
@@ -277,7 +277,7 @@ fn getFastOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Err
         .msl_source = OPS_MSL,
         .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileStaticBundle(dev, bundle);
 }
 
 fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
@@ -286,7 +286,7 @@ fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Erro
         .msl_source = NAX_OPS_MSL,
         .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileStaticBundle(dev, bundle);
 }
 
 fn getNaxOpPsoPrecise(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
@@ -295,7 +295,7 @@ fn getNaxOpPsoPrecise(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u
         .msl_source = NAX_OPS_MSL,
         .math_mode = .precise,
     };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileStaticBundle(dev, bundle);
 }
 
 inline fn ceilDiv(a: u32, b: u32) u32 {
@@ -423,13 +423,15 @@ pub fn rmsNorm(
 ) Error!void {
     if (x.ndim == 0) return Error.InvalidShape;
     if (out.dtype != x.dtype) return Error.InvalidDType;
-    const H: u32 = @intCast(x.shape[x.ndim - 1]);
+    if (!x.isRowContiguous() or !out.isRowContiguous()) return Error.InvalidShape;
+    const H: u32 = std.math.cast(u32, x.shape[x.ndim - 1]) orelse return Error.InvalidShape;
     if (H == 0) return Error.InvalidShape;
     if (weight) |w| {
         if (w.dtype != x.dtype) return Error.InvalidDType;
+        if (!w.isRowContiguous()) return Error.InvalidShape;
         if (w.elemCount() < H) return Error.InvalidShape;
     }
-    const M: u32 = @intCast(x.elemCount() / H);
+    const M: u32 = std.math.cast(u32, x.elemCount() / H) orelse return Error.InvalidShape;
     if (out.elemCount() < x.elemCount()) return Error.InvalidShape;
     if (M == 0) return;
 
@@ -460,7 +462,7 @@ pub fn rmsNorm(
     if (cuda and std.c.getenv("QS_TRACE_CUDA") != null) {
         std.debug.print("CUDA {s} {s} width={d} threads={d}\n", .{ dev.info.name(), fn_name, H, cuda_threads });
     }
-    const pso = if (cuda) try cache.getOrCompileBundle(dev, .{
+    const pso = if (cuda) try cache.getOrCompileStaticBundle(dev, .{
         .fn_name_z = fn_name,
         .cuda_source = CUDA_RMS_NORM,
         .math_mode = .precise,
@@ -550,7 +552,9 @@ pub fn bf16GemvWideBatchedMlx(
     {
         return Error.InvalidShape;
     }
-    const passes: u32 = ceilDiv(M, 5);
+    // `nv6_kl32` keeps the exact same 32-lane K-reduction order as `nv1..nv5_kl32` (0-ULP bit-identical
+    // per row) while covering `M == 6` (5-draft DSpark verify) in 1 pass instead of splitting into 2 `kl16` passes.
+    const passes: u32 = ceilDiv(M, 6);
     const vecs_per_tg: u32 = ceilDiv(M, passes);
     const vocab_wide = N >= 65536;
     const full_simd = (passes == 1) or (N <= 64);
@@ -561,12 +565,14 @@ pub fn bf16GemvWideBatchedMlx(
         2 => "qs_bf16_mlx_gemv_wide_nv2_kl32_bf16",
         3 => "qs_bf16_mlx_gemv_wide_nv3_kl32_bf16",
         4 => "qs_bf16_mlx_gemv_wide_nv4_kl32_bf16",
-        else => "qs_bf16_mlx_gemv_wide_nv5_kl32_bf16",
+        5 => "qs_bf16_mlx_gemv_wide_nv5_kl32_bf16",
+        else => "qs_bf16_mlx_gemv_wide_nv6_kl32_bf16",
     } else switch (vecs_per_tg) {
         2 => "qs_bf16_mlx_gemv_wide_nv2_kl16_bf16",
         3 => "qs_bf16_mlx_gemv_wide_nv3_kl16_bf16",
         4 => "qs_bf16_mlx_gemv_wide_nv4_kl16_bf16",
-        else => "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
+        5 => "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
+        else => "qs_bf16_mlx_gemv_wide_nv6_kl16_bf16",
     };
 
     const pso = try getOpPso(dev, cache, fn_name);
@@ -720,12 +726,14 @@ pub fn bf16GemmNt(
 ) Error!void {
     if (x.dtype != .bfloat16 or w_nk.dtype != .bfloat16 or y.dtype != .bfloat16) return Error.InvalidDType;
     if (x.ndim < 2 or w_nk.ndim != 2) return Error.InvalidShape;
-    const N: u32 = @intCast(w_nk.shape[0]);
-    const K: u32 = @intCast(w_nk.shape[1]);
+    if (!x.isRowContiguous() or !w_nk.isRowContiguous() or !y.isRowContiguous()) return Error.InvalidShape;
+    const N: u32 = std.math.cast(u32, w_nk.shape[0]) orelse return Error.InvalidShape;
+    const K: u32 = std.math.cast(u32, w_nk.shape[1]) orelse return Error.InvalidShape;
     if (K == 0) return Error.InvalidShape;
-    if (x.shape[x.ndim - 1] != @as(i32, @intCast(K))) return Error.InvalidShape;
+    const x_k: u32 = std.math.cast(u32, x.shape[x.ndim - 1]) orelse return Error.InvalidShape;
+    if (x_k != K) return Error.InvalidShape;
     if (N == 0) return;
-    const M: u32 = @intCast(x.elemCount() / K);
+    const M: u32 = std.math.cast(u32, x.elemCount() / K) orelse return Error.InvalidShape;
     if (M == 0) return;
     const expected_y = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
     if (y.elemCount() < expected_y) return Error.InvalidShape;
@@ -837,12 +845,14 @@ pub fn bf16GemmNn(
 ) Error!void {
     if (x.dtype != .bfloat16 or w_kn.dtype != .bfloat16 or y.dtype != .bfloat16) return Error.InvalidDType;
     if (x.ndim < 2 or w_kn.ndim != 2) return Error.InvalidShape;
-    const K: u32 = @intCast(w_kn.shape[0]);
-    const N: u32 = @intCast(w_kn.shape[1]);
+    if (!x.isRowContiguous() or !w_kn.isRowContiguous() or !y.isRowContiguous()) return Error.InvalidShape;
+    const K: u32 = std.math.cast(u32, w_kn.shape[0]) orelse return Error.InvalidShape;
+    const N: u32 = std.math.cast(u32, w_kn.shape[1]) orelse return Error.InvalidShape;
     if (K == 0) return Error.InvalidShape;
-    if (x.shape[x.ndim - 1] != @as(i32, @intCast(K))) return Error.InvalidShape;
+    const x_k: u32 = std.math.cast(u32, x.shape[x.ndim - 1]) orelse return Error.InvalidShape;
+    if (x_k != K) return Error.InvalidShape;
     if (N == 0) return;
-    const M: u32 = @intCast(x.elemCount() / K);
+    const M: u32 = std.math.cast(u32, x.elemCount() / K) orelse return Error.InvalidShape;
     if (M == 0) return;
     const expected_y = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
     if (y.elemCount() < expected_y) return Error.InvalidShape;
@@ -1276,7 +1286,7 @@ pub fn concatAxis2(
         (a.byte_offset & 15) == 0 and (b.byte_offset & 15) == 0 and (out.byte_offset & 15) == 0 and
         inner_bytes >= 16 and (inner_bytes & 15) == 0)
     {
-        const inner_v: u32 = @intCast(inner_bytes >> 4);
+        const inner_v: u32 = std.math.cast(u32, inner_bytes >> 4) orelse return Error.InvalidShape;
         const params_v: QsConcatParams = .{ .outer = outer, .a_dim = a_dim, .b_dim = b_dim, .inner = inner_v };
         const pso_v = try getOpPso(dev, cache, "qs_concat2_vec16");
         enc.setPipeline(pso_v);
@@ -1326,12 +1336,14 @@ pub fn concatAxis(
     var outer_u: usize = 1;
     for (0..axis) |d| {
         if (out.shape[d] != first.shape[d]) return Error.InvalidShape;
-        outer_u = std.math.mul(usize, outer_u, @intCast(first.shape[d])) catch return Error.InvalidShape;
+        const d_sz = std.math.cast(usize, first.shape[d]) orelse return Error.InvalidShape;
+        outer_u = std.math.mul(usize, outer_u, d_sz) catch return Error.InvalidShape;
     }
     var inner_u: usize = 1;
     for (axis + 1..first.ndim) |d| {
         if (out.shape[d] != first.shape[d]) return Error.InvalidShape;
-        inner_u = std.math.mul(usize, inner_u, @intCast(first.shape[d])) catch return Error.InvalidShape;
+        const d_sz = std.math.cast(usize, first.shape[d]) orelse return Error.InvalidShape;
+        inner_u = std.math.mul(usize, inner_u, d_sz) catch return Error.InvalidShape;
     }
 
     var total_axis_dim: u32 = 0;
@@ -1344,7 +1356,8 @@ pub fn concatAxis(
         const ax_d: u32 = std.math.cast(u32, inp.shape[axis]) orelse return Error.InvalidShape;
         total_axis_dim = std.math.add(u32, total_axis_dim, ax_d) catch return Error.InvalidShape;
     }
-    if (out.shape[axis] != @as(i32, @intCast(total_axis_dim))) return Error.InvalidShape;
+    const out_axis_dim: u32 = std.math.cast(u32, out.shape[axis]) orelse return Error.InvalidShape;
+    if (out_axis_dim != total_axis_dim) return Error.InvalidShape;
 
     const outer: u32 = std.math.cast(u32, outer_u) orelse return Error.InvalidShape;
     const inner: u32 = std.math.cast(u32, inner_u) orelse return Error.InvalidShape;
@@ -1352,6 +1365,8 @@ pub fn concatAxis(
 
     // 2-input fast path in a single dispatch.
     if (inputs.len == 2) {
+        const a_dim: u32 = std.math.cast(u32, inputs[0].shape[axis]) orelse return Error.InvalidShape;
+        const b_dim: u32 = std.math.cast(u32, inputs[1].shape[axis]) orelse return Error.InvalidShape;
         return concatAxis2(
             dev,
             cache,
@@ -1360,8 +1375,8 @@ pub fn concatAxis(
             inputs[1],
             out,
             outer,
-            @intCast(inputs[0].shape[axis]),
-            @intCast(inputs[1].shape[axis]),
+            a_dim,
+            b_dim,
             inner,
         );
     }
@@ -1378,11 +1393,11 @@ pub fn concatAxis(
 
     var dst_off: u32 = 0;
     for (inputs) |inp| {
-        const src_dim: u32 = @intCast(inp.shape[axis]);
+        const src_dim: u32 = std.math.cast(u32, inp.shape[axis]) orelse return Error.InvalidShape;
         if (src_dim == 0) continue;
         const rows = std.math.mul(u32, outer, src_dim) catch return Error.InvalidShape;
         if (out_al16 and inp.mtl_buf != null and (inp.byte_offset & 15) == 0) {
-            const inner_v: u32 = @intCast(inner_bytes >> 4);
+            const inner_v: u32 = std.math.cast(u32, inner_bytes >> 4) orelse return Error.InvalidShape;
             const params_v: QsConcatPlaceParams = .{
                 .outer = outer,
                 .src_dim = src_dim,
@@ -2097,12 +2112,12 @@ pub fn denseSdpaBf16(
         return Error.InvalidDType;
     }
     if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or out.ndim != 4) return Error.InvalidShape;
-    const B: u32 = @intCast(q.shape[0]);
-    const HQ: u32 = @intCast(q.shape[1]);
-    const SQ: u32 = @intCast(q.shape[2]);
-    const D: u32 = @intCast(q.shape[3]);
-    const HKV: u32 = @intCast(k.shape[1]);
-    const SK: u32 = @intCast(k.shape[2]);
+    const B: u32 = std.math.cast(u32, q.shape[0]) orelse return Error.InvalidShape;
+    const HQ: u32 = std.math.cast(u32, q.shape[1]) orelse return Error.InvalidShape;
+    const SQ: u32 = std.math.cast(u32, q.shape[2]) orelse return Error.InvalidShape;
+    const D: u32 = std.math.cast(u32, q.shape[3]) orelse return Error.InvalidShape;
+    const HKV: u32 = std.math.cast(u32, k.shape[1]) orelse return Error.InvalidShape;
+    const SK: u32 = std.math.cast(u32, k.shape[2]) orelse return Error.InvalidShape;
     if (D == 0 or D > 256 or HKV == 0 or (HQ % HKV) != 0) return Error.InvalidShape;
     if (k.shape[0] != q.shape[0] or k.shape[3] != q.shape[3]) return Error.InvalidShape;
     if (v.shape[0] != k.shape[0] or v.shape[1] != k.shape[1] or v.shape[2] != k.shape[2] or v.shape[3] != k.shape[3]) {
@@ -2118,8 +2133,13 @@ pub fn denseSdpaBf16(
     if (k.strides[0] < 0 or k.strides[1] < 0 or k.strides[2] < 0) return Error.InvalidShape;
     if (v.strides[0] < 0 or v.strides[1] < 0 or v.strides[2] < 0) return Error.InvalidShape;
     const mlx_order = types.isMlxMathOrder();
-    if (!mlx_order and D == 256 and (((k.strides[0] | k.strides[1] | k.strides[2] | v.strides[0] | v.strides[1] | v.strides[2]) & 3) != 0)) {
-        return Error.InvalidShape;
+    if (!mlx_order and D == 256) {
+        if ((((k.strides[0] | k.strides[1] | k.strides[2] | v.strides[0] | v.strides[1] | v.strides[2]) & 3) != 0)) {
+            return Error.InvalidShape;
+        }
+        if ((((q.byte_offset | k.byte_offset | v.byte_offset | out.byte_offset) & 7) != 0)) {
+            return Error.InvalidShape;
+        }
     }
 
     const params: QsSdpaParams = .{
@@ -2177,12 +2197,12 @@ pub fn denseSdpaMlx2PassBf16(
         return Error.InvalidDType;
     }
     if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or out.ndim != 4) return Error.InvalidShape;
-    const B: u32 = @intCast(q.shape[0]);
-    const HQ: u32 = @intCast(q.shape[1]);
-    const SQ: u32 = @intCast(q.shape[2]);
-    const D: u32 = @intCast(q.shape[3]);
-    const HKV: u32 = @intCast(k.shape[1]);
-    const SK: u32 = @intCast(k.shape[2]);
+    const B: u32 = std.math.cast(u32, q.shape[0]) orelse return Error.InvalidShape;
+    const HQ: u32 = std.math.cast(u32, q.shape[1]) orelse return Error.InvalidShape;
+    const SQ: u32 = std.math.cast(u32, q.shape[2]) orelse return Error.InvalidShape;
+    const D: u32 = std.math.cast(u32, q.shape[3]) orelse return Error.InvalidShape;
+    const HKV: u32 = std.math.cast(u32, k.shape[1]) orelse return Error.InvalidShape;
+    const SK: u32 = std.math.cast(u32, k.shape[2]) orelse return Error.InvalidShape;
     if (D == 0 or D > 256 or HKV == 0 or (HQ % HKV) != 0) return Error.InvalidShape;
     if (k.shape[0] != q.shape[0] or k.shape[3] != q.shape[3]) return Error.InvalidShape;
     if (v.shape[0] != k.shape[0] or v.shape[1] != k.shape[1] or v.shape[2] != k.shape[2] or v.shape[3] != k.shape[3]) {
@@ -2243,7 +2263,7 @@ pub fn denseSdpaMlx2PassBf16(
     try enc.setTensor(partial_l, 5);
     try enc.setValue(QsSdpaParams, &params, 6);
     try enc.dispatchThreadgroups(.{ grid_x, grid_y, blocks }, .{ 32, tg_y, tg_z });
-    if (enc.recorder == null) enc.memoryBarrierBuffers();
+    if (enc.recorder == null and enc.needs_explicit_barriers) enc.memoryBarrierBuffers();
 
     const pso2 = try getOpPso(dev, cache, "qs_dense_sdpa_mlx_2pass_2_bf16");
     enc.setPipeline(pso2);
@@ -2277,25 +2297,53 @@ pub fn denseSdpaSplitKBf16(
     if (n_splits <= 1) {
         return denseSdpaBf16(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset);
     }
-    if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16) {
+    if (q.dtype != .bfloat16 or k.dtype != .bfloat16 or v.dtype != .bfloat16 or out.dtype != .bfloat16 or
+        partial_m.dtype != .float32 or partial_l.dtype != .float32 or partial_o.dtype != .float32)
+    {
         return Error.InvalidDType;
     }
     if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or out.ndim != 4) return Error.InvalidShape;
-    const B: u32 = @intCast(q.shape[0]);
-    const HQ: u32 = @intCast(q.shape[1]);
-    const SQ: u32 = @intCast(q.shape[2]);
-    const D: u32 = @intCast(q.shape[3]);
-    const HKV: u32 = @intCast(k.shape[1]);
-    const SK: u32 = @intCast(k.shape[2]);
+    const B: u32 = std.math.cast(u32, q.shape[0]) orelse return Error.InvalidShape;
+    const HQ: u32 = std.math.cast(u32, q.shape[1]) orelse return Error.InvalidShape;
+    const SQ: u32 = std.math.cast(u32, q.shape[2]) orelse return Error.InvalidShape;
+    const D: u32 = std.math.cast(u32, q.shape[3]) orelse return Error.InvalidShape;
+    const HKV: u32 = std.math.cast(u32, k.shape[1]) orelse return Error.InvalidShape;
+    const SK: u32 = std.math.cast(u32, k.shape[2]) orelse return Error.InvalidShape;
     if (D == 0 or D > 256 or HKV == 0 or (HQ % HKV) != 0) return Error.InvalidShape;
-    if (!q.isRowContiguous() or !out.isRowContiguous()) return Error.InvalidShape;
+    if (k.shape[0] != q.shape[0] or k.shape[3] != q.shape[3]) return Error.InvalidShape;
+    if (v.shape[0] != k.shape[0] or v.shape[1] != k.shape[1] or v.shape[2] != k.shape[2] or v.shape[3] != k.shape[3]) {
+        return Error.InvalidShape;
+    }
+    if (out.shape[0] != q.shape[0] or out.shape[1] != q.shape[1] or out.shape[2] != q.shape[2] or out.shape[3] != q.shape[3]) {
+        return Error.InvalidShape;
+    }
+    if (!q.isRowContiguous() or !out.isRowContiguous() or
+        !partial_m.isRowContiguous() or !partial_l.isRowContiguous() or !partial_o.isRowContiguous())
+    {
+        return Error.InvalidShape;
+    }
     if (k.strides[3] != 1 or v.strides[3] != 1) return Error.InvalidShape;
     if (k.strides[0] < 0 or k.strides[1] < 0 or k.strides[2] < 0) return Error.InvalidShape;
     if (v.strides[0] < 0 or v.strides[1] < 0 or v.strides[2] < 0) return Error.InvalidShape;
-    if (D == 256 and (((k.strides[0] | k.strides[1] | k.strides[2] | v.strides[0] | v.strides[1] | v.strides[2]) & 3) != 0)) {
-        return Error.InvalidShape;
+    if (D == 256) {
+        if ((((k.strides[0] | k.strides[1] | k.strides[2] | v.strides[0] | v.strides[1] | v.strides[2]) & 3) != 0)) {
+            return Error.InvalidShape;
+        }
+        if ((((q.byte_offset | k.byte_offset | v.byte_offset | out.byte_offset) & 7) != 0) or
+            ((partial_o.byte_offset & 15) != 0))
+        {
+            return Error.InvalidShape;
+        }
     }
     if (B == 0 or HQ == 0 or SQ == 0 or SK == 0) return;
+
+    const bh = std.math.mul(u32, B, HQ) catch return Error.InvalidShape;
+    const bh_sq = std.math.mul(usize, @as(usize, bh), @as(usize, SQ)) catch return Error.InvalidShape;
+    const ml_need = std.math.mul(usize, bh_sq, @as(usize, n_splits)) catch return Error.InvalidShape;
+    const po_need = std.math.mul(usize, ml_need, @as(usize, D)) catch return Error.InvalidShape;
+    if (partial_m.elemCount() < ml_need or partial_l.elemCount() < ml_need or partial_o.elemCount() < po_need) {
+        return Error.InvalidShape;
+    }
 
     const params: QsSdpaParams = .{
         .B = B,
@@ -2325,8 +2373,8 @@ pub fn denseSdpaSplitKBf16(
     try enc.setTensor(partial_l, 4);
     try enc.setTensor(partial_o, 5);
     try enc.setValue(QsSdpaParams, &params, 6);
-    try enc.dispatchThreadgroups(.{ n_splits, SQ, B * HQ }, .{ 32, 1, 1 });
-    if (enc.recorder == null) enc.memoryBarrierBuffers();
+    try enc.dispatchThreadgroups(.{ n_splits, SQ, bh }, .{ 32, 1, 1 });
+    if (enc.recorder == null and enc.needs_explicit_barriers) enc.memoryBarrierBuffers();
 
     const pso2 = try getOpPso(dev, cache, "qs_dense_sdpa_merge_bf16");
     enc.setPipeline(pso2);
@@ -2547,7 +2595,7 @@ pub fn rope(
     };
     const fn_name: [:0]const u8 = switch (x.dtype) {
         .bfloat16 => if (types.isMlxMathOrder()) "qs_rope_mlx_bf16" else "qs_rope_bf16",
-        .float32 => "qs_rope_f32",
+        .float32 => if (types.isMlxMathOrder()) "qs_rope_mlx_f32" else "qs_rope_f32",
         else => return Error.InvalidDType,
     };
     const pso = try getOpPso(dev, cache, fn_name);
@@ -2578,8 +2626,15 @@ pub fn ropeDynamic(
 ) Error!void {
     if (offsets.dtype != .int32) return Error.InvalidDType;
     if (!offsets.isRowContiguous()) return Error.InvalidShape;
-    const ly = try parseRopeLayout(x, out, dims, base);
+    var ly = try parseRopeLayout(x, out, dims, base);
     const off_cnt = offsets.elemCount();
+    if (x.ndim == 3 and off_cnt > 1 and off_cnt == ly.H) {
+        // 3D `[B, S, D]` with per-batch dynamic offsets `[B]` (treat dim 0 as B, H = 1).
+        ly.B = ly.H;
+        ly.H = 1;
+        ly.x_sb = ly.x_sh;
+        ly.x_sh = 0;
+    }
     if (off_cnt != 1 and off_cnt != ly.B) return Error.InvalidShape;
     if (ly.B == 0 or ly.H == 0 or ly.S == 0 or ly.D == 0) return;
 
@@ -2606,7 +2661,7 @@ pub fn ropeDynamic(
     };
     const fn_name: [:0]const u8 = switch (x.dtype) {
         .bfloat16 => if (types.isMlxMathOrder()) "qs_rope_dynamic_mlx_bf16" else "qs_rope_dynamic_bf16",
-        .float32 => "qs_rope_dynamic_f32",
+        .float32 => if (types.isMlxMathOrder()) "qs_rope_dynamic_mlx_f32" else "qs_rope_dynamic_f32",
         else => return Error.InvalidDType,
     };
     const pso = try getOpPso(dev, cache, fn_name);

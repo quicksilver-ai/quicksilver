@@ -211,15 +211,15 @@ struct BaseNAXFrag {
       device DstT* dst,
       const short2 sc,
       const int64_t str_x,
-      const short lim_x,
+      const int lim_x,
       const short off_x,
       const short off_y) {
     dst += int64_t(sc.y) * str_x + int64_t(sc.x);
-    const short lx = lim_x - sc.y;
+    const int lx = lim_x - int(sc.y);
 
     QS_STEEL_UNROLL
     for (short i = 0; i < kElemRows; i++) {
-      const short r = off_x + i * kElemRowsJump;
+      const int r = int(off_x + i * kElemRowsJump);
       if (r < lx) {
         QS_STEEL_UNROLL
         for (short j = 0; j < kElemCols; j++) {
@@ -465,7 +465,7 @@ struct NAXTile {
   METAL_FUNC void store_rows(
       device U* dst,
       const int64_t ld,
-      const short n_rows,
+      const int n_rows,
       const short2 sc) const thread {
     QS_STEEL_UNROLL
     for (short ir = 0; ir < kTileRows; ++ir) {
@@ -1523,7 +1523,7 @@ METAL_FUNC void attention_split_nax_impl(
   }
 
   O += (row0 + tm) * int64_t(blocks) * BD + int64_t(split) * BD + int64_t(d_group * BDh);
-  Otile.store_rows(O, int64_t(blocks) * BD, short(n_rows - tm), simd_coord);
+  Otile.store_rows(O, int64_t(blocks) * BD, int(n_rows - tm), simd_coord);
 }
 
 ///////////////////////////////////////////////////////////////////////////////

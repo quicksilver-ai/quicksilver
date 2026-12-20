@@ -310,18 +310,19 @@ pub const Tensor = struct {
 
     /// Zero-copy slice along the leading dimension (`[start .. start + count, ...]`).
     pub fn sliceDim0(self: Tensor, start: usize, count: usize) Error!Tensor {
-        if (self.ndim == 0 or self.strides[0] < 0) return Error.InvalidShape;
+        if (self.ndim == 0 or self.shape[0] < 0 or self.strides[0] < 0) return Error.InvalidShape;
         const dim0: usize = @intCast(self.shape[0]);
         if (start > dim0 or count > dim0 - start) return Error.InvalidShape;
-        const delta_elems: usize = start * @as(usize, @intCast(self.strides[0]));
-        const delta_bytes = delta_elems * self.dtype.byteSize();
         var next = self;
         next.shape[0] = @intCast(count);
+        if (count == 0) return next;
+        const delta_elems = std.math.mul(usize, start, @as(usize, @intCast(self.strides[0]))) catch return Error.InvalidShape;
+        const delta_bytes = std.math.mul(usize, delta_elems, self.dtype.byteSize()) catch return Error.InvalidShape;
         if (next.mtl_buf != null) {
-            next.byte_offset += delta_bytes;
+            next.byte_offset = std.math.add(usize, next.byte_offset, delta_bytes) catch return Error.InvalidShape;
         }
         if (next.patch_id != null) {
-            next.patch_rel_offset += delta_bytes;
+            next.patch_rel_offset = std.math.add(usize, next.patch_rel_offset, delta_bytes) catch return Error.InvalidShape;
         }
         if (next.host_ptr) |hp| {
             next.host_ptr = hp + delta_bytes;
@@ -360,6 +361,12 @@ pub inline fn bf16ToF32(bits: u16) f32 {
 
 pub inline fn alignUp(val: usize, alignment: usize) usize {
     return (val + alignment - 1) & ~(alignment - 1);
+}
+
+pub inline fn alignUpChecked(val: usize, alignment: usize) ?usize {
+    if (alignment == 0 or (alignment & (alignment - 1)) != 0) return null;
+    const sum = std.math.add(usize, val, alignment - 1) catch return null;
+    return sum & ~(alignment - 1);
 }
 
 pub inline fn alignDown(val: usize, alignment: usize) usize {
