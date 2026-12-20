@@ -2407,6 +2407,7 @@ pub const rows = [_]Row{
                     .{ .name = "checkLoadable", .arg_index = 2 },
                     .{ .name = "checkLoadableInDir", .arg_index = 3 },
                     .{ .name = "replaceFile", .arg_index = 4 },
+                    .{ .name = "replaceFileChunks", .arg_index = 4 },
                 },
                 .tag_field = "source",
                 .struct_type_name = "Policy",
