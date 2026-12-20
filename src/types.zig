@@ -77,17 +77,24 @@ pub fn setMathOrder(opt: ?MathOrder) void {
     g_math_order_override.store(v, .release);
 }
 
-/// Returns the active `MathOrder`: runtime override if set, else the single-owner
-/// `QUICKSILVER_MATH_ORDER` loaded by a top-level entry point (never reads env lazily).
-pub fn getMathOrder() MathOrder {
+/// Resolves the active `MathOrder` infallibly from the runtime override (`setMathOrder`)
+/// and an already-snapshotted `env_default` (`dev.env.math_order`).
+pub inline fn resolveMathOrder(env_default: MathOrder) MathOrder {
     const ov = g_math_order_override.load(.acquire);
     if (ov >= 0) return if (ov == @intFromEnum(MathOrder.mlx)) .mlx else .fast_lossless;
-    return config.loadedMathOrder();
+    return env_default;
 }
 
-/// Convenience predicate: true when `getMathOrder() == .mlx`.
-pub fn isMlxMathOrder() bool {
-    return getMathOrder() == .mlx;
+/// Pre-object getter: returns the active `MathOrder`, loading the process environment memo
+/// on first use (returns `Error.InvalidEnvValue` if the environment is malformed).
+pub fn getMathOrder() Error!MathOrder {
+    const env_default = try config.mathOrder();
+    return resolveMathOrder(env_default);
+}
+
+/// Pre-object convenience predicate: true when `(try getMathOrder()) == .mlx`.
+pub fn isMlxMathOrder() Error!bool {
+    return (try getMathOrder()) == .mlx;
 }
 
 pub const DType = op_contract.DType;

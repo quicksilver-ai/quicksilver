@@ -138,7 +138,7 @@ pub const TABLE = [_]VarSpec{
         .min_uint = 0,
         .max_uint = MAX_WARM_POOL_MB,
         .grammar_hint = "u32 MiB (`0`..`4294967295`)",
-        .consumer = "src/config.zig (pool.resolveDefaultWarmPoolBytes)",
+        .consumer = "src/config.zig (Device.env.warm_pool_bytes)",
         .doc = "Startup warmbuffer pool pre-allocation budget in MiB (`0` disables prewarm).",
     },
     .{
@@ -643,4 +643,94 @@ pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
         }
     }
     return out.toOwnedSlice(allocator);
+}
+
+/// Single-owner load-once environment state machine shared across OS images
+/// (`libquicksilver` and `libquickdevice`).
+///
+/// Caller-serialized (plain struct, zero atomics, zero locks): transitions once from
+/// `.uninit` to `.ok` (immutable `Config`) or sticky `.err` (diagnostic naming the
+/// offending variable and expected grammar).
+pub fn Memo(comptime img: Image) type {
+    return struct {
+        const Self = @This();
+
+        pub const State = enum(u8) {
+            uninit = 0,
+            ok = 1,
+            err = 2,
+        };
+
+        state: State = .uninit,
+        cfg: Config = Config.defaults,
+        err_buf: [256]u8 = @splat(0),
+        err_len: usize = 0,
+
+        pub fn loadFromLookup(
+            self: *Self,
+            ctx: anytype,
+            comptime lookupFn: fn (@TypeOf(ctx), [:0]const u8) ?[]const u8,
+        ) Error!Config {
+            switch (self.state) {
+                .ok => return self.cfg,
+                .err => return Error.InvalidEnvValue,
+                .uninit => {},
+            }
+            var diag: ParseDiagnostic = .{};
+            if (Config.initForImageFromLookup(img, ctx, lookupFn, &diag)) |cfg| {
+                self.cfg = cfg;
+                self.err_len = 0;
+                self.state = .ok;
+                return self.cfg;
+            } else |_| {
+                self.fail(diag);
+                return Error.InvalidEnvValue;
+            }
+        }
+
+        pub fn loadFromEnv(self: *Self) Error!Config {
+            return self.loadFromLookup({}, Config.lookupProcessEnv);
+        }
+
+        pub fn loaded(self: *const Self) Error!Config {
+            return switch (self.state) {
+                .ok => self.cfg,
+                .err, .uninit => Error.InvalidEnvValue,
+            };
+        }
+
+        pub fn fail(self: *Self, diag: ParseDiagnostic) void {
+            const max_raw: usize = 96;
+            const truncated = diag.raw_value.len > max_raw;
+            const shown = diag.raw_value[0..@min(diag.raw_value.len, max_raw)];
+            const suffix = if (truncated) "..." else "";
+            const exp = if (diag.expected.len > 0) diag.expected else "valid value";
+            const msg = std.fmt.bufPrint(
+                &self.err_buf,
+                "invalid environment variable {s}=\"{s}{s}\" (expected {s})",
+                .{ diag.var_name, shown, suffix, exp },
+            ) catch "invalid environment variable (InvalidEnvValue)";
+            self.err_len = msg.len;
+            self.state = .err;
+        }
+
+        pub fn lastError(self: *const Self) []const u8 {
+            if (self.state != .err) return "";
+            return self.err_buf[0..self.err_len];
+        }
+
+        pub fn setForTest(self: *Self, cfg: Config) void {
+            if (comptime !@import("builtin").is_test) @compileError("qsenv.Memo.setForTest is test-only");
+            self.cfg = cfg;
+            self.err_len = 0;
+            self.state = .ok;
+        }
+
+        pub fn resetForTest(self: *Self) void {
+            if (comptime !@import("builtin").is_test) @compileError("qsenv.Memo.resetForTest is test-only");
+            self.cfg = Config.defaults;
+            self.err_len = 0;
+            self.state = .uninit;
+        }
+    };
 }

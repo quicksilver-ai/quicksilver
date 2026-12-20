@@ -239,10 +239,9 @@ fn makeStridedTensor(buf_addr: usize, offset: usize, dims: []const i32, strides:
 }
 
 test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden aliases with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
@@ -342,10 +341,9 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
 }
 
 test "op_contract E01 (A8 & single-clause table): every violated clause fails with typed error and zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
@@ -561,7 +559,7 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
     for ([_]hal.BackendKind{ .cuda, .hip, .rdna4_hsa }) |bk| {
         CountingMock.resetCounts();
         const bvt = CountingMock.makeVTable(bk);
-        const bdev: qs.Device = .{ .vt = &bvt, .raw = @ptrFromInt(0x1000), .info = .{} };
+        const bdev: qs.Device = .{ .vt = &bvt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
         try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.rmsNormResidual(bdev, &cache, &enc, x, residual, weight, x_out, normed, 1e-5));
         try testing.expectEqual(@as(usize, 0), CountingMock.compile_calls);
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -577,12 +575,11 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
     const normed = makeBufTensor(0x50000, 0, &.{ 2, 8 }, .bfloat16);
 
     for (std.enums.values(qs.ext.llm.RmsNormResidualRoute)) |route| {
-        _ = try qs.device.latchEagerV2FromEnv();
-        const bk: hal.BackendKind = switch (route) {
+            const bk: hal.BackendKind = switch (route) {
             .metal => .metal,
         };
         const vt = CountingMock.makeVTable(bk);
-        const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+        const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
         var cache = qs.PipelineCache.init(testing.allocator);
         defer cache.deinit();
@@ -611,10 +608,9 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
 }
 
 test "op_contract DispatchTicket: bindPipeline enforces route kernel IDs with zero vtable calls on refusal" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     var cb = try qs.CommandBuffer.begin(stream, true);
@@ -838,18 +834,17 @@ test "op_contract: Tensor.isRowContiguous agrees with op_contract.layoutOf acros
 }
 
 test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and bad backends with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
 
     const cuda_vt = CountingMock.makeVTable(.cuda);
-    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const hip_vt = CountingMock.makeVTable(.hip);
-    const hip_dev: qs.Device = .{ .vt = &hip_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const hip_dev: qs.Device = .{ .vt = &hip_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
 
     var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
@@ -1180,16 +1175,15 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 }
 
 test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-family pipelines with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
 
     const cuda_vt = CountingMock.makeVTable(.cuda);
-    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
 
     var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
@@ -1296,10 +1290,9 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
 }
 
 test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads via mintReplayTicket" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     const pso_compiled = try dev.compileKernel(.msl, "", "replay_k0", .precise);
@@ -1334,13 +1327,13 @@ test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads vi
 }
 
 test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and refuses unlisted pipelines with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
     const dev: qs.Device = .{
         .vt = &vt,
         .raw = @ptrFromInt(0x1000),
         .info = .{ .backend = .metal, .matrix_accel = .apple_nax },
+        .env = try qs.config.snapshot(),
     };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 

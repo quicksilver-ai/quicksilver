@@ -63,17 +63,8 @@ pub const AlignedWeightArena = weights.AlignedWeightArena;
 pub const BackendKind = backend.BackendKind;
 pub const BackendRegistry = backend.registry;
 pub const loadBackendPlugin = backend.registry.loadBackendPlugin;
-pub fn discoverBackends() usize {
-    _ = config.envConfig() catch {
-        backend.registry.recordDiscoveryConfigError(config.lastEnvError());
-        return 0;
-    };
-    return backend.registry.discoverBackends();
-}
-pub fn discoverBackendsChecked() Error!usize {
-    _ = try config.envConfig();
-    return backend.registry.discoverBackendsChecked();
-}
+pub const discoverBackends = backend.registry.discoverBackends;
+pub const discoverBackendsChecked = backend.registry.discoverBackendsChecked;
 pub const discoveryFailureCount = backend.registry.discoveryFailureCount;
 pub const lastDiscoveryError = backend.registry.lastDiscoveryError;
 pub const MatrixAccel = backend.MatrixAccel;
@@ -98,7 +89,6 @@ pub const SharedEvent = device.SharedEvent;
 pub const Pipeline = device.Pipeline;
 pub const PipelineCache = device.PipelineCache;
 pub const EnvConfig = qsenv.Config;
-pub const envConfig = config.envConfig;
 pub const Buffer = buffer.Buffer;
 pub const WrapCache = buffer.WrapCache;
 pub const SlabPool = pool.SlabPool;
@@ -127,7 +117,6 @@ pub const Context = struct {
     hold_ctx: ?*HoldContext = null,
 
     pub fn init(allocator: std.mem.Allocator) Error!Context {
-        _ = try config.envConfig();
         const vt = try backend.defaultVTableChecked();
         return initBackend(allocator, vt.kind);
     }

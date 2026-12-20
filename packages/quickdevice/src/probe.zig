@@ -1159,8 +1159,9 @@ pub fn probeHost(allocator: Allocator, options: ProbeOptions) !DeviceProfile {
         try applyOverlayPathIfExists(allocator, &profile, "quickdevice.yaml", .project);
 
         if (options.overlay_path) |env_path| {
-            if (env_path.len > 0) {
-                try applyOverlayPathIfExists(allocator, &profile, env_path, .environment);
+            const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
+            if (trimmed.len > 0) {
+                try applyOverlayPathIfExists(allocator, &profile, trimmed, .environment);
             }
         }
     }

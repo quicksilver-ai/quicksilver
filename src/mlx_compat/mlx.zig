@@ -1954,7 +1954,7 @@ const Runtime = struct {
         errdefer self.ctx.deinit();
         self.pool = try self.ctx.createPool(std.heap.c_allocator);
         errdefer self.pool.closeAndRelease();
-        _ = self.pool.warmBufferPool(try root.pool.resolveDefaultWarmPoolBytes());
+        _ = self.pool.warmBufferPool(self.ctx.dev.env.warm_pool_bytes);
         self.tiny_ring = ConstRingCore.create(&self.ctx, TINY_CONST_SLOT_BYTES, TINY_CONST_NUM_SLOTS);
         errdefer if (self.tiny_ring) |tr| tr.closeAndRelease(&self.ctx);
         self.med_ring = ConstRingCore.create(&self.ctx, MED_CONST_SLOT_BYTES, MED_CONST_NUM_SLOTS);
@@ -1969,7 +1969,7 @@ const Runtime = struct {
             self.ctx.queue,
             self.ctx.queue,
             self.pool.event,
-            try root.config.loadedUnretainedCbEnabled(),
+            self.ctx.dev.env.unretained_cb,
             self.ctx.holdContext(),
         );
         self.pool.setBackpressure(
@@ -4120,8 +4120,9 @@ pub fn mlx_metal_is_available(res: *bool) callconv(.c) c_int {
         res.* = false;
         return 0;
     }
-    const ctx = getContext() catch {
+    const ctx = getContext() catch |err| {
         res.* = false;
+        if (err == qs.Error.InvalidEnvValue) return -1;
         return 0;
     };
     res.* = (ctx.dev.info.backend == .metal);
@@ -7379,7 +7380,8 @@ pub fn mlx_sigmoid(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_
     const ab = boxFromArr(a) orelse return -1;
     if (ab.storage == .empty) return -1;
     if (ab.tensor.dtype == .bfloat16 or ab.tensor.dtype == .float32) {
-        const use_ops = ab.tensor.isRowContiguous() or (ab.tensor.dtype == .bfloat16 and root.types.isMlxMathOrder());
+        const rt_sig = getRuntime() catch return -1;
+        const use_ops = ab.tensor.isRowContiguous() or (ab.tensor.dtype == .bfloat16 and rt_sig.ctx.dev.isMlxMathOrder());
         if (use_ops) {
             const src_box = if (ab.tensor.isRowContiguous()) blk: {
                 ab.retain();
@@ -9333,7 +9335,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                     return 0;
                 }
                 const fast_out_spec: OutputSpec = .{ .dims = fast_out_dims[0..out_nd_fast], .dt = .bfloat16 };
-                if (total_m == 1 and N == 1 and root.types.isMlxMathOrder() and
+                if (total_m == 1 and N == 1 and rt.ctx.dev.isMlxMathOrder() and
                     ab_fast.tensor.isRowContiguous() and bb.tensor.isRowContiguous())
                 {
                     const RunnerDot = struct {
@@ -9345,7 +9347,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                     assignResult(res, out);
                     return 0;
                 }
-                const use_mlx_nax = (root.types.isMlxMathOrder() or rt.ctx.dev.vt.kind == .metal) and rt.ctx.dev.info.supportsNax() and
+                const use_mlx_nax = (rt.ctx.dev.isMlxMathOrder() or rt.ctx.dev.vt.kind == .metal) and rt.ctx.dev.info.supportsNax() and
                     total_m > 1 and N > 1 and
                     !(b_is_nt and !a_was_transposed and ext.ops.canUseBf16GemvWideMlx(total_m, N, K, ab_fast.tensor.byte_offset, bb.tensor.byte_offset, K, K, 0, 0));
                 if (use_mlx_nax) {
@@ -9588,12 +9590,12 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     // 2) `gemv_wide` (`!a_nt && b_nt && canUseBf16GemvWideMlx(...)`, critical for unfused SDPA `Q @ K^T`!)
     // 3) `gemv` (`M == 1 || N == 1`)
     // 4) `steel_matmul_regular_axpby_nax` (`M > 1 && N > 1` on NAX GPUs)
-    const is_metal_fast_nax = blk_mn: {
-        const rt_mn = getRuntime() catch break :blk_mn false;
-        break :blk_mn rt_mn.ctx.dev.vt.kind == .metal;
+    const use_bf16_fast_path = blk_mn: {
+        const rt_mn = getRuntime() catch return -1;
+        break :blk_mn rt_mn.ctx.dev.isMlxMathOrder() or rt_mn.ctx.dev.vt.kind == .metal;
     };
     if (dt == .bfloat16 and c_box == null and alpha == 1.0 and beta == 0.0 and
-        K > 0 and (root.types.isMlxMathOrder() or is_metal_fast_nax))
+        K > 0 and use_bf16_fast_path)
     {
         var a_t0 = a_work.tensor;
         var a_sm = a_t0.strides[a_t0.ndim - 2];
@@ -10662,7 +10664,8 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     }
 
     const causal_offset: u32 = if (is_causal and SK >= SQ) SK - SQ else 0;
-    const mlx_order = root.types.isMlxMathOrder();
+    const rt_sdpa = getRuntime() catch return -1;
+    const mlx_order = rt_sdpa.ctx.dev.isMlxMathOrder();
 
     // Stock MLX `scaled_dot_product_attention.cpp:1233-1271,1736-1776` unfused fallback
     // (applies to BOTH unmasked/causal AND array-masked BF16 SDPA when `!force_fused` and `!has_sinks`):
@@ -11553,6 +11556,7 @@ pub fn mlx_fast_metal_kernel_apply(
     for (kb.input_names, 0..) |nm, i| in_name_slices[i] = nm;
     for (kb.output_names, 0..) |nm, i| out_name_slices[i] = nm;
 
+    const rt_ck = getRuntime() catch return -1;
     const desc: ext.custom_kernel.KernelDesc = .{
         .name = kb.name,
         .input_names = in_name_slices[0..kb.input_names.len],
@@ -11560,7 +11564,7 @@ pub fn mlx_fast_metal_kernel_apply(
         .source = kb.source,
         .header = kb.header,
         .atomic_outputs = kb.atomic_outputs,
-        .math_mode = if (root.types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (rt_ck.ctx.dev.isMlxMathOrder()) .precise else .fast,
     };
 
     // Fast O(1) specialization cache on KernelBox: skips 30 KB MSL source generation & scanning on hit!
@@ -11916,7 +11920,8 @@ pub fn mlx_softmax_axes(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n:
         if (reduce[d]) return -1;
         reduce[d] = true;
     }
-    if (n == shape.len and x.tensor.dtype == .float32 and root.types.isMlxMathOrder() and
+    const rt_sm = getRuntime() catch return -1;
+    if (n == shape.len and x.tensor.dtype == .float32 and rt_sm.ctx.dev.isMlxMathOrder() and
         x.tensor.elemCount() != shape[shape.len - 1]) {
         var parts: [4]mlx_array = @splat(.{});
         defer for (parts) |part| { _ = mlx_array_free(part); };

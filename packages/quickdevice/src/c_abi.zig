@@ -132,36 +132,13 @@ fn implAbiVersion() u32 {
     return ABI_VERSION;
 }
 
-var g_qd_env_state: enum { unloaded, loaded, failed } = .unloaded;
-var g_qd_env_cfg: qsenv.Config = qsenv.Config.defaults;
-var g_qd_env_err_buf: [256]u8 = undefined;
-var g_qd_env_err_len: usize = 0;
+var g_qd_env_memo: qsenv.Memo(.quickdevice) = .{};
 
 fn loadQuickdeviceEnv() AbiError!qsenv.Config {
-    switch (g_qd_env_state) {
-        .loaded => return g_qd_env_cfg,
-        .failed => {
-            Err.set(g_qd_env_err_buf[0..g_qd_env_err_len]);
-            return error.ProbeErr;
-        },
-        .unloaded => {},
-    }
-    var diag: qsenv.ParseDiagnostic = .{};
-    if (qsenv.Config.initForImageFromEnv(.quickdevice, &diag)) |cfg| {
-        g_qd_env_cfg = cfg;
-        g_qd_env_state = .loaded;
-        return cfg;
-    } else |_| {
-        const msg = std.fmt.bufPrint(
-            &g_qd_env_err_buf,
-            "qs_device_probe: invalid environment variable {s}='{s}'",
-            .{ diag.var_name, diag.raw_value },
-        ) catch "qs_device_probe: invalid environment variable";
-        g_qd_env_err_len = msg.len;
-        g_qd_env_state = .failed;
-        Err.set(msg);
+    return g_qd_env_memo.loadFromEnv() catch {
+        Err.setFmt("qs_device_probe: {s}", .{g_qd_env_memo.lastError()});
         return error.ProbeErr;
-    }
+    };
 }
 
 /// Probes the host device profile. When `PROBE_NO_OVERLAY` is set, `HOME` and

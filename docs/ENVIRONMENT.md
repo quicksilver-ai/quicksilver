@@ -18,7 +18,7 @@ Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Every variable 
 | Variable | Image(s) | Grammar | Default | Consumer | Description |
 |---|---|---|---|---|---|
 | `QUICKSILVER_MATH_ORDER` | `libquicksilver` | `fast_lossless` \| `mlx` | `fast_lossless` | `src/config.zig (types.getMathOrder)` | Default floating-point reduction order policy for deterministic kernels. |
-| `QUICKSILVER_WARM_POOL_MB` | `libquicksilver` | u32 MiB (`0`..`4294967295`) | `64` | `src/config.zig (pool.resolveDefaultWarmPoolBytes)` | Startup warmbuffer pool pre-allocation budget in MiB (`0` disables prewarm). |
+| `QUICKSILVER_WARM_POOL_MB` | `libquicksilver` | u32 MiB (`0`..`4294967295`) | `64` | `src/config.zig (Device.env.warm_pool_bytes)` | Startup warmbuffer pool pre-allocation budget in MiB (`0` disables prewarm). |
 | `QUICKSILVER_BACKEND_PATH` | `libquicksilver` | colon-separated path list | unset | `src/config.zig (backend.registry discovery)` | Additional colon-separated directories scanned before `.quickpack/backends` for backend plugins (unset adds none). |
 | `QPK_SETTING_CUDA_RMS_THREADS` | `libquicksilver` | `<limit>:<threads>,...,max:<threads>` | `max:256` | `src/config.zig (cuda/tuning.zig + ops.rmsNorm)` | RTX 3090 CUDA RMSNorm thread-count formula validated once at library init. |
 | `QS_TRACE_CUDA` | `libquicksilver` | `0` \| `1` | `0` | `src/config.zig (ops.rmsNorm CUDA trace)` | Log CUDA RMSNorm kernel width and thread selection once enabled. |

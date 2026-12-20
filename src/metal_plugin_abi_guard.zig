@@ -59,7 +59,10 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("metal-plugin-abi-guard: FAIL expected metal backend kind, got {s}\n", .{@tagName(kind)});
         std.process.exit(1);
     }
-    const vt = qs.backend.registry.lookupRegistered(.metal) orelse {
+    const vt = (qs.backend.registry.lookupRegistered(.metal) catch |err| {
+        std.debug.print("metal-plugin-abi-guard: FAIL looking up metal plugin: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    }) orelse {
         std.debug.print("metal-plugin-abi-guard: FAIL metal plugin loaded but not registered\n", .{});
         std.process.exit(1);
     };

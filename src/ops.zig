@@ -6,7 +6,6 @@ const op_contract = @import("op_contract");
 const kg_ops = @import("quickgroup_ops");
 const kg_nax = @import("quickgroup_nax");
 const types = @import("types.zig");
-const config = @import("config.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
 const mlx_nax_qmm = @import("mlx_nax_qmm.zig");
@@ -284,7 +283,7 @@ fn getGroupOpsMatmulFastPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]c
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.MATMUL_MSL,
-        .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -302,7 +301,7 @@ fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Erro
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_MSL,
-        .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -449,7 +448,7 @@ pub fn rmsNorm(
         .eps = eps,
         .has_weight = if (weight != null) 1 else 0,
     };
-    const use_mlx = types.isMlxMathOrder();
+    const use_mlx = dev.isMlxMathOrder();
     const fn_name: [:0]const u8 = switch (x.dtype) {
         .bfloat16 => if (use_mlx) "qs_rms_norm_mlx_bf16" else "qs_rms_norm_bf16",
         .float32 => if (use_mlx) "qs_rms_norm_mlx_f32" else "qs_rms_norm_f32",
@@ -464,9 +463,9 @@ pub fn rmsNorm(
             if (t.mtl_buf == null or !t.isRowContiguous()) return Error.UnsupportedOperation;
             if (t.byte_offset % t.dtype.byteSize() != 0) return Error.InvalidShape;
         }
-        break :blk (try config.loadedCudaRmsFormula()).select(dev.info.name(), H);
+        break :blk dev.env.cuda_rms_formula.select(dev.info.name(), H);
     } else 0;
-    if (cuda and try config.loadedCudaTraceEnabled()) {
+    if (cuda and dev.env.trace_cuda) {
         std.debug.print("CUDA {s} {s} width={d} threads={d}\n", .{ dev.info.name(), fn_name, H, cuda_threads });
     }
     const pso = if (cuda) try cache.getOrCompileBundle(dev, .{
@@ -744,7 +743,7 @@ pub fn bf16GemmNt(
     if (y.elemCount() < expected_y) return Error.InvalidShape;
 
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
-    if (types.isMlxMathOrder()) {
+    if (dev.isMlxMathOrder()) {
         if (M == 1 and N == 1) {
             return bf16DotProductMlx(dev, cache, enc, x, w_nk, y, K);
         }
@@ -785,7 +784,7 @@ pub fn bf16GemmNt(
         return mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_nk, y, null, true);
     }
     // Auto-dispatch Metal 4.0 NAX tiled matmul2d (64x64) for compute-bound M >= 16 on Apple9+/M5.
-    if (!types.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 32) {
+    if (!dev.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 32) {
         if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax")) |nax_pso| {
             const tm = ceilDiv(M, 64);
             const tn = ceilDiv(N, 64);
@@ -801,7 +800,7 @@ pub fn bf16GemmNt(
 
     // High-occupancy small-N BM=8 BF16 NT GEMM (BN=1, TG=32, all 32 lanes along K, MathMode.fast):
     // saturates all 80 M5 Ultra cores at N=256 (MoE router -> 256 TGs = 3.2 TGs/core) when not in MLX math order.
-    if (!types.isMlxMathOrder() and M >= 2 and M <= 15 and N <= 1024 and (K % 8) == 0) {
+    if (!dev.isMlxMathOrder() and M >= 2 and M <= 15 and N <= 1024 and (K % 8) == 0) {
         const pso_sn = try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt_small_n_bm8");
         try enc.bindPipeline(ticket, pso_sn);
         try enc.setTensorReadOnly(x, 0);
@@ -857,7 +856,7 @@ pub fn bf16GemmNn(
     if (y.elemCount() < expected_y) return Error.InvalidShape;
 
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
-    if (types.isMlxMathOrder()) {
+    if (dev.isMlxMathOrder()) {
         if (M == 1 and N == 1) {
             return bf16DotProductMlx(dev, cache, enc, x, w_kn, y, K);
         }
@@ -901,7 +900,7 @@ pub fn bf16GemmNn(
     }
     // Auto-dispatch Metal 4.0 NAX tiled NN matmul2d (BM=64, BN=64, BK=32) for compute-bound M >= 16, K >= 32
     // (e.g. Qwen4 GDN `in_proj_ab` [S, 2048] @ [2048, 64] directly on NAX without transposing!).
-    if (!types.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and K >= 32) {
+    if (!dev.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and K >= 32) {
         if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax")) |nax_pso| {
             const tm = ceilDiv(M, 64);
             const tn = ceilDiv(N, 64);
@@ -915,7 +914,7 @@ pub fn bf16GemmNn(
         } else |_| {}
     }
     // Portable tiled simdgroup_matrix fallback for non-NAX Apple7-Apple10 GPUs.
-    if (!types.isMlxMathOrder() and M >= 16 and N >= 16 and K >= 32) {
+    if (!dev.isMlxMathOrder() and M >= 16 and N >= 16 and K >= 32) {
         const pso_tiled = try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_tiled");
         try enc.bindPipeline(ticket, pso_tiled);
         try enc.setTensorReadOnly(x, 0);
@@ -928,7 +927,7 @@ pub fn bf16GemmNn(
     // High-occupancy coalesced small-N BM=4 x BN=4 BF16 NN GEMM (TG=128 splitting K, uint2 weight loads, MathMode.fast):
     // saturates all 80 M5 Ultra cores on MoE router (M=4..8, N=256, K=2048 -> 64..128 TGs x 4 sgs = 256..512 sgs)
     // and eliminates scalar strided weight reads when not in MLX math order.
-    if (!types.isMlxMathOrder() and M >= 2 and M <= 15 and N <= 1024 and (N & 3) == 0 and K >= 128) {
+    if (!dev.isMlxMathOrder() and M >= 2 and M <= 15 and N <= 1024 and (N & 3) == 0 and K >= 128) {
         const pso_sn = try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_small_n_bm8");
         try enc.bindPipeline(ticket, pso_sn);
         try enc.setTensorReadOnly(x, 0);
@@ -1033,7 +1032,7 @@ pub fn q4G64GemmWithScratch(
     }
 
     const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
-    if (types.isMlxMathOrder()) {
+    if (dev.isMlxMathOrder()) {
         return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, mlx_nax_qmm.DEFAULT_DISPATCH_MODE);
     }
     // Under MathOrder.fast_lossless on NAX Metal GPUs, dispatch BF16-activation NAX QMM
@@ -1047,7 +1046,7 @@ pub fn q4G64GemmWithScratch(
     }
     // Auto-dispatch Metal 4.0 NAX tiled Q4-G64 GEMM (BM=64, BN=64, BK=64) for M >= 16 on M5/Apple9+
     // for 16x..64x weight reuse and hardware NAX matmul2d throughput (preserves M=1..15 0-ULP row invariance).
-    if (!types.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 64) {
+    if (!dev.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 64) {
         if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16")) |nax_pso| {
             const tm = ceilDiv(M, 64);
             const tn = ceilDiv(N, 64);
@@ -1066,7 +1065,7 @@ pub fn q4G64GemmWithScratch(
     // 4.5 KiB bank-conflict-free TG SRAM, software-pipelined uint4 prefetch) for 2 <= M <= 15, N >= 8192 under fast_lossless.
     // M5 Ultra 80-core roofline verified: beats BN=4 bm8 when N >= 8192 (e.g. gate_up N=12288: 768 TGs -> 402.8 GB/s vs 324.8 GB/s);
     // for N < 8192 (2048..3072), 0-SRAM BN=4 bm8 launches 4x more TGs (512..768 TGs) and wins by 1.9-2.5x!
-    if (dev.info.supportsNax() and !types.isMlxMathOrder() and M >= 2 and M <= 15 and N >= 8192 and K >= 64) {
+    if (dev.info.supportsNax() and !dev.isMlxMathOrder() and M >= 2 and M <= 15 and N >= 8192 and K >= 64) {
         if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_smallm_bf16")) |nax_sm_pso| {
             try enc.bindPipeline(ticket, nax_sm_pso);
             try enc.setTensorReadOnly(x, 0);
@@ -1167,7 +1166,7 @@ pub fn q2G64GemmWithScratch(
         return Error.InvalidShape;
     }
 
-    if (types.isMlxMathOrder()) {
+    if (dev.isMlxMathOrder()) {
         return mlx_nax_qmm.q2G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt);
     }
     if (dev.vt.kind == .metal and dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
@@ -1738,8 +1737,8 @@ pub fn sigmoid(
     if (dst.elemCount() != count) return Error.InvalidShape;
     if (count == 0) return;
     const fn_name: [:0]const u8 = switch (src.dtype) {
-        .bfloat16 => if (types.isMlxMathOrder()) "qs_sigmoid_mlx_bf16" else "qs_sigmoid_bf16",
-        .float32 => if (types.isMlxMathOrder()) "qs_sigmoid_mlx_f32" else "qs_sigmoid_f32",
+        .bfloat16 => if (dev.isMlxMathOrder()) "qs_sigmoid_mlx_bf16" else "qs_sigmoid_bf16",
+        .float32 => if (dev.isMlxMathOrder()) "qs_sigmoid_mlx_f32" else "qs_sigmoid_f32",
         else => return Error.InvalidDType,
     };
     const params: QsElemParams = .{ .count = count, .op = 0, .val_f = 0, .val_u = 0 };
@@ -2444,7 +2443,7 @@ pub fn sdpa(
 ) Error!void {
     if (q.ndim != 4) return Error.InvalidShape;
     const SQ: u32 = std.math.cast(u32, q.shape[2]) orelse return Error.InvalidShape;
-    if (!types.isMlxMathOrder() and SQ >= 16) {
+    if (!dev.isMlxMathOrder() and SQ >= 16) {
         return flashSdpaPrefillBf16(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset);
     }
     return denseSdpaBf16(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset);
@@ -2554,7 +2553,7 @@ pub fn rope(
         .x_ss = ly.x_ss,
     };
     const fn_name: [:0]const u8 = switch (x.dtype) {
-        .bfloat16 => if (types.isMlxMathOrder()) "qs_rope_mlx_bf16" else "qs_rope_bf16",
+        .bfloat16 => if (dev.isMlxMathOrder()) "qs_rope_mlx_bf16" else "qs_rope_bf16",
         .float32 => "qs_rope_f32",
         else => return Error.InvalidDType,
     };
@@ -2614,7 +2613,7 @@ pub fn ropeDynamic(
         .x_ss = ly.x_ss,
     };
     const fn_name: [:0]const u8 = switch (x.dtype) {
-        .bfloat16 => if (types.isMlxMathOrder()) "qs_rope_dynamic_mlx_bf16" else "qs_rope_dynamic_bf16",
+        .bfloat16 => if (dev.isMlxMathOrder()) "qs_rope_dynamic_mlx_bf16" else "qs_rope_dynamic_bf16",
         .float32 => "qs_rope_dynamic_f32",
         else => return Error.InvalidDType,
     };
@@ -2674,7 +2673,7 @@ pub fn reduceAxis(
 
     // Exact MathOrder.mlx BF16 Sum/Mean: accumulate strictly in `bfloat16_t` (matching Stock MLX
     // `Sum<bfloat16_t>` + `multiply(sum, bf16(1/R))` for Mean) for 0-ULP parity on tapHidden/HC/etc.
-    if (types.isMlxMathOrder() and src.dtype == .bfloat16 and dst.dtype == .bfloat16 and (op == .sum or op == .mean)) {
+    if (dev.isMlxMathOrder() and src.dtype == .bfloat16 and dst.dtype == .bfloat16 and (op == .sum or op == .mean)) {
         if (inner > 1 or reduce_len <= 32) {
             const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_mlx_small_bf16");
             try enc.bindPipeline(ticket, pso);
@@ -2726,7 +2725,7 @@ pub fn reduceAxis(
 
 /// Deterministic numerically stable softmax along arbitrary `axis` (`bf16 -> bf16`, `bf16 -> f32`, `f32 -> f32`),
 /// with explicit `precise` flag matching Stock MLX (`precise = true` accumulates in f32; `precise = false` accumulates
-/// in `bfloat16_t` when `types.isMlxMathOrder()` and `inner == 1`).
+/// in `bfloat16_t` when `dev.isMlxMathOrder()` and `inner == 1`).
 pub fn softmaxAxisPrecise(
     dev: Device,
     cache: *PipelineCache,
@@ -2761,7 +2760,7 @@ pub fn softmaxAxisPrecise(
         .inner = inner,
         .op = 0,
     };
-    if (types.isMlxMathOrder() and inner == 1 and src.dtype == dst.dtype and (src.dtype == .bfloat16 or src.dtype == .float32)) {
+    if (dev.isMlxMathOrder() and inner == 1 and src.dtype == dst.dtype and (src.dtype == .bfloat16 or src.dtype == .float32)) {
         const pso_mlx = try getGroupOpsNormReducePso(
             dev,
             cache,

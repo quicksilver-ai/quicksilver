@@ -2341,6 +2341,20 @@ test "c_abi last_error: qs_device_probe clears on success and qs_device_load_fil
         .load_overlays = true,
         .overlay_path = missing,
     }));
+
+    // Whitespace-padded QUICKDEVICE_FILE env overlay path is trimmed before opening (#740).
+    var trim_tmp = std.testing.tmpDir(.{});
+    defer trim_tmp.cleanup();
+    try trim_tmp.dir.writeFile(std.testing.io, .{ .sub_path = "env_overlay.yaml", .data = "schema_version: 1\nhostname: trimmed-env-host\n" });
+    const padded_overlay = try std.fmt.allocPrint(testing.allocator, "  .zig-cache/tmp/{s}/env_overlay.yaml \t\n", .{&trim_tmp.sub_path});
+    defer testing.allocator.free(padded_overlay);
+    var trimmed_prof = try qd.probeHost(testing.allocator, .{
+        .query_metal = false,
+        .load_overlays = true,
+        .overlay_path = padded_overlay,
+    });
+    defer trimmed_prof.deinit(testing.allocator);
+    try testing.expectEqualStrings("trimmed-env-host", trimmed_prof.hostname.?);
 }
 
 test "c_abi last_error: qs_device_load_yaml clears on success and sets error on every failure" {

@@ -127,7 +127,7 @@ test "types: Arena.init and allocBytes refuse align-up overflow without panickin
     };
     var vt = qs.backend.hip.vtable;
     vt.bufferAlloc = Mock.bufAlloc;
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
 
     const max = std.math.maxInt(usize);
     try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max));
@@ -198,7 +198,6 @@ test "custom_kernel: MLX-compatible signature, shape_infos, attributes, and 31-s
 }
 
 test "replay: command recording, inline bytes pool, and patch slot bounds" {
-    _ = try qs.envConfig();
     var g = qs.ReplayGraph.init(std.testing.allocator);
     defer g.deinit();
 
@@ -1038,7 +1037,6 @@ test "VL-E1 R12: backend discovery records failed plugin loads and refuses silen
 }
 
 test "backend.registry (#427): successful load supersedes earlier per-kind failure record" {
-    _ = try qs.envConfig();
     const reg = qs.BackendRegistry;
     reg.clearDiscoveryFailuresForTest();
     defer {
@@ -1072,7 +1070,7 @@ test "backend.registry (#427): successful load supersedes earlier per-kind failu
     try std.testing.expectEqual(@as(?qs.Error, null), reg.loadFailureError(.metal));
     try std.testing.expect(reg.isDynamicallyLoaded(.metal));
     const resolved = try reg.resolveVTable(.metal);
-    try std.testing.expectEqual(reg.lookupRegistered(.metal).?, resolved);
+    try std.testing.expectEqual((try reg.lookupRegistered(.metal)).?, resolved);
     try std.testing.expectEqual(resolved, try qs.backend.getVTable(.metal));
     try std.testing.expectEqual(resolved, try qs.backend.getVTableChecked(.metal));
     // Unrelated .hip failure stays recorded.
@@ -1627,6 +1625,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         .vt = &Rec.vt,
         .raw = DEV_RAW,
         .info = .{ .backend = .cuda, .has_unified_memory = true },
+        .env = try qs.config.snapshot(),
     };
     const queue: qs.Stream = .{ .vt = &Rec.vt, .raw = STREAM_RAW };
     try std.testing.expect(dev.supportsBufferPurge());
@@ -1730,6 +1729,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         .vt = &Rec.null_vt,
         .raw = DEV_RAW,
         .info = .{ .backend = .metal, .has_unified_memory = true },
+        .env = try qs.config.snapshot(),
     };
     const null_queue: qs.Stream = .{ .vt = &Rec.null_vt, .raw = STREAM_RAW };
     try std.testing.expect(!null_dev.supportsBufferPurge());
@@ -1783,6 +1783,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             .vt = pvt,
             .raw = DEV_RAW,
             .info = .{ .backend = .cuda, .has_unified_memory = true },
+            .env = try qs.config.snapshot(),
         };
         const p_queue: qs.Stream = .{ .vt = pvt, .raw = STREAM_RAW };
         try std.testing.expect(!p_queue.supportsResidency());
@@ -1987,6 +1988,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .vt = &Rec.cuda_res_vt,
             .raw = DEV_RAW,
             .info = .{ .backend = .cuda, .has_unified_memory = true },
+            .env = try qs.config.snapshot(),
         };
         const queue: qs.Stream = .{ .vt = &Rec.cuda_res_vt, .raw = STREAM_RAW };
         var ctx: qs.Context = .{
@@ -2015,6 +2017,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .vt = &Rec.metal_res_vt,
             .raw = DEV_RAW,
             .info = .{ .backend = .metal, .has_unified_memory = true },
+            .env = try qs.config.snapshot(),
         };
         const queue: qs.Stream = .{ .vt = &Rec.metal_res_vt, .raw = STREAM_RAW };
         var ctx: qs.Context = .{
@@ -2039,6 +2042,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .vt = vt,
             .raw = DEV_RAW,
             .info = .{ .backend = vt.kind, .has_unified_memory = true },
+            .env = try qs.config.snapshot(),
         };
         const queue: qs.Stream = .{ .vt = vt, .raw = STREAM_RAW };
         var ctx: qs.Context = .{
@@ -2063,6 +2067,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .vt = vt,
             .raw = DEV_RAW,
             .info = .{ .backend = vt.kind, .has_unified_memory = true },
+            .env = try qs.config.snapshot(),
         };
         const queue: qs.Stream = .{ .vt = vt, .raw = STREAM_RAW };
         const hc_rt = try qs.HoldContext.createForQueue(queue.raw, vt.residencyAdd, vt.residencyRemove, vt.residencyCommit);
@@ -2496,26 +2501,23 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
     try std.testing.expectEqualStrings(generated_docs, @embedFile("env_docs.md"));
 }
 
-test "ENV-O (#740): registry refuses discovery before envConfig() and Device.initBackend scans QUICKSILVER_BACKEND_PATH" {
+test "ENV-O (#740): registry reads QUICKSILVER_BACKEND_PATH directly from config.zig" {
     const reg = qs.BackendRegistry;
-    reg.resetDiscoveryConfigForTest();
+    reg.resetDiscoveryForTest();
     reg.clearDiscoveryFailuresForTest();
     defer {
-        reg.resetDiscoveryConfigForTest();
-        reg.setBackendSearchPath(null);
+        qs.config.resetForTest();
+        reg.resetDiscoveryForTest();
         reg.clearDiscoveryFailuresForTest();
     }
 
-    // 1. Owner fail-closed guard: calling discovery or resolveVTable before setBackendSearchPath
-    //    must fail loudly with InvalidEnvValue and MUST NOT latch g_discovered.
-    try std.testing.expectError(qs.Error.InvalidEnvValue, reg.discoverBackendsChecked());
-    try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), "QUICKSILVER_BACKEND_PATH") != null);
-    try std.testing.expectError(qs.Error.InvalidEnvValue, reg.resolveVTable(.metal));
-    reg.clearDiscoveryFailuresForTest();
+    // 1. Clean config with no backend search path: discovery succeeds with zero failures.
+    try qs.config.setForTest(.{});
+    _ = try reg.discoverBackendsChecked();
+    try std.testing.expectEqual(@as(usize, 0), reg.discoveryFailureCount());
 
-    // 2. Once configured (as envConfig() does before resolveVTable in Device.initBackend / Context.init),
-    //    Device.initBackend(.cuda) scans the configured QUICKSILVER_BACKEND_PATH directory and surfaces
-    //    the plugin load failure from that directory.
+    // 2. Configured search path via config.setForTest: Device.initBackend(.cuda) reads the path
+    //    directly from config.backendSearchPath() and surfaces the plugin load failure.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const lib_name = if (@import("builtin").os.tag == .macos) "libquickcuda.dylib" else "libquickcuda.so";
@@ -2523,7 +2525,9 @@ test "ENV-O (#740): registry refuses discovery before envConfig() and Device.ini
     const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer std.testing.allocator.free(dir_path);
 
-    reg.setBackendSearchPath(dir_path);
+    reg.resetDiscoveryForTest();
+    reg.clearDiscoveryFailuresForTest();
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.backend_path, dir_path));
     try std.testing.expectError(qs.Error.PluginLoadFailed, qs.Device.initBackend(.cuda));
     try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), dir_path) != null);
 }
@@ -2847,7 +2851,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     Mock.fail_wait = false;
     Mock.event_counter = 0;
 
-    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{}, .env = try qs.config.snapshot() };
     const alloc = std.testing.allocator;
 
     // 1. Corrected L3 vertical slice: acquire -> double-acquire rejected -> abort -> acquire ->
@@ -2883,8 +2887,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         try std.testing.expectEqual(@as(u64, 0), t1.wait_value);
         try std.testing.expectEqual(@as(u64, 1), t1.signal_value);
 
-        _ = try qs.device.latchEagerV2FromEnv();
-        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
+            const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
 
         // Stale aborted ticket t0 MUST be rejected.
         var cb_stale = try qs.CommandBuffer.begin(mock_stream, false);
@@ -2959,8 +2962,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         sched.trace_sink = &sink;
         defer sched.trace_sink = null;
 
-        _ = try qs.device.latchEagerV2FromEnv();
-        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
+            const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
         const old_ev_raw = sched.event.raw;
         const t0 = try sched.beginRound();
         var cb0 = try qs.CommandBuffer.begin(mock_stream, false);
@@ -4377,6 +4379,7 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
         .vt = &cuda_vt,
         .raw = @ptrFromInt(0x1000),
         .info = .{},
+        .env = try qs.config.snapshot(),
     };
 
     Mock.compile_calls = 0;
@@ -4699,7 +4702,6 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         };
     };
 
-    _ = try qs.device.latchEagerV2FromEnv();
     const stream: qs.Stream = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x200) };
     const ev: qs.Event = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x500), .owned = false };
     const pso: qs.Pipeline = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x400), .max_tg_threads = 1024, .simd_width = 32, .math_mode = .fast };
@@ -5012,7 +5014,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         defer step_hc.destroy();
         var ctx = qs.Context{
             .allocator = std.testing.allocator,
-            .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
+            .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
             .queue = stream,
             .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
             .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Counting.vt, step_hc),
@@ -5185,7 +5187,6 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
         };
     };
 
-    _ = try qs.device.latchEagerV2FromEnv();
     const stream: qs.Stream = .{ .vt = &OldApiMock.vt, .raw = @ptrFromInt(0x200) };
 
     // K01: wait before commit returns CommandBufferExecutionFailed with 0 backend calls.
@@ -5346,8 +5347,7 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         try cmd_b.bindBuffer(0, @ptrCast(&fake_buf_val), 0);
         try cmd_b.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, false, false);
 
-        _ = try qs.device.latchEagerV2FromEnv();
-        const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&fake_stream_val) };
+            const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&fake_stream_val) };
         var cb = try qs.CommandBuffer.begin(stream, false);
         defer cb.release();
         var live_enc = try cb.beginCompute();
@@ -5430,7 +5430,18 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     vt.encLaunchThreads = Hooks.encDispatchT;
     vt.encEnd = Hooks.encEnd;
 
-    const eager_v2 = try qs.device.latchEagerV2FromEnv();
+    const DevMock = struct {
+        var fake_dev: u8 = 0;
+        fn devInit(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
+            return @ptrCast(&fake_dev);
+        }
+        fn devRel(_: *anyopaque) void {}
+    };
+    vt.deviceInitDefault = DevMock.devInit;
+    vt.deviceRelease = DevMock.devRel;
+    var init_dev = try qs.Device.initWithVTable(&vt);
+    defer init_dev.deinit();
+    const eager_v2 = init_dev.env.eager_v2;
     var pso_a_raw: u8 = 0;
     var pso_b_raw: u8 = 0;
     var stream_raw: u8 = 0;
@@ -6512,7 +6523,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     defer fus_hc.destroy();
     var ctx = qs.Context{
         .allocator = std.testing.allocator,
-        .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
+        .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
         .queue = fus_queue,
         .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
         .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Mock.vt_metal, fus_hc),
@@ -6685,7 +6696,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         defer fresh_hc.destroy();
         var fresh_ctx = qs.Context{
             .allocator = std.testing.allocator,
-            .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
+            .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
             .queue = fresh_q,
             .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
             .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Mock.vt_metal, fresh_hc),

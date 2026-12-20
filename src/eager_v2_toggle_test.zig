@@ -114,8 +114,9 @@ test "T-TOGGLE-1 latch-off" {
     defer dev2.deinit();
     try std.testing.expectEqual(@as(usize, 2), MockHooks.dev_init_calls);
 
-    // 3. Opposite value is refused by `latchEagerV2` as a returned error only (no second stored error slot).
-    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.device.latchEagerV2(true));
+    // 3. Opposite value is refused by `Device.initWithVTable` (via `config.setForTest`) as a returned error only (no second stored error slot).
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, true));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initWithVTable(&vt));
     try std.testing.expect(!qs.device.isEagerV2Enabled());
     try std.testing.expectEqualStrings("", qs.lastEnvError());
 
@@ -174,7 +175,8 @@ test "T-TOGGLE-1 latch-on" {
     try std.testing.expectEqual(@as(usize, 2), MockHooks.dev_init_calls);
 
     // 3. Opposite value refused as a returned error only (no second stored error slot).
-    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.device.latchEagerV2(false));
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, false));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initWithVTable(&vt));
     try std.testing.expect(qs.device.isEagerV2Enabled());
     try std.testing.expectEqualStrings("", qs.lastEnvError());
 
@@ -250,16 +252,20 @@ test "T-TOGGLE-1 failed-init-no-latch" {
     try std.testing.expectEqual(qs.backend.BACKEND_CONFIG_FLAG_EAGER_V2, MockHooks.last_cfg_flags);
     try std.testing.expect(!qs.device.isEagerV2Enabled());
 
-    // Because failed init did not latch, latching the opposite value (`false`) succeeds.
-    try qs.device.latchEagerV2(false);
+    // Because failed init did not latch, latching the opposite value (`false`) via a clean init succeeds.
+    MockHooks.fail_dev_init = false;
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, false));
+    var dev_off = try qs.Device.initWithVTable(&vt);
+    defer dev_off.deinit();
     try std.testing.expect(!qs.device.isEagerV2Enabled());
+    try std.testing.expectEqual(@as(usize, 2), MockHooks.dev_init_calls);
 
-    // Now latched to `false`, so `Device.initWithVTable` (reading process env `QS_EAGER_V2=1`)
+    // Now latched to `false`, so a subsequent `Device.initWithVTable` with `eager_v2 = true`
     // is refused with `InvalidEnvValue` WITHOUT calling `vt.deviceInitDefault`, and stores no
     // stale conflict message in `lastEnvError()`.
-    MockHooks.fail_dev_init = false;
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, true));
     try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initWithVTable(&vt));
-    try std.testing.expectEqual(@as(usize, 1), MockHooks.dev_init_calls);
+    try std.testing.expectEqual(@as(usize, 2), MockHooks.dev_init_calls);
     try std.testing.expectEqualStrings("", qs.lastEnvError());
 }
 
@@ -285,8 +291,8 @@ fn makeHeadlessCLatchVTable(calls_out: *usize) qs.backend.VTable {
 test "T-TOGGLE-2 c-latch-off" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     // Verify the test environment parsed QS_EAGER_V2=1 cleanly before probing C-mirror conflict.
-    const cfg = try qs.envConfig();
-    try std.testing.expect(cfg.get(.eager_v2));
+    const snap = try qs.config.snapshot();
+    try std.testing.expect(snap.eager_v2);
     try std.testing.expectEqualStrings("", qs.lastEnvError());
 
     // Latch Metal C mirror directly to `false` (100% headless, zero Metal GPU open).
@@ -302,16 +308,18 @@ test "T-TOGGLE-2 c-latch-off" {
     try std.testing.expectEqual(@as(usize, 1), init_calls);
     try std.testing.expectEqualStrings("", qs.lastEnvError());
     try std.testing.expect(!qs.device.isEagerV2Enabled());
-    // Host remained unlatched, so latching matching `false` succeeds cleanly.
-    try qs.device.latchEagerV2(false);
+    // Host remained unlatched, so latching matching `false` via Device.initWithVTable succeeds cleanly.
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, false));
+    var ok_dev = try qs.Device.initWithVTable(&vt);
+    defer ok_dev.deinit();
     try std.testing.expect(!qs.device.isEagerV2Enabled());
 }
 
 test "T-TOGGLE-2 c-latch-on" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     // Verify the test environment parsed QS_EAGER_V2=0 cleanly before probing C-mirror conflict.
-    const cfg = try qs.envConfig();
-    try std.testing.expect(!cfg.get(.eager_v2));
+    const snap = try qs.config.snapshot();
+    try std.testing.expect(!snap.eager_v2);
     try std.testing.expectEqualStrings("", qs.lastEnvError());
 
     // Latch Metal C mirror directly to `true` (100% headless, zero Metal GPU open).
@@ -327,25 +335,29 @@ test "T-TOGGLE-2 c-latch-on" {
     try std.testing.expectEqual(@as(usize, 1), init_calls);
     try std.testing.expectEqualStrings("", qs.lastEnvError());
     try std.testing.expect(!qs.device.isEagerV2Enabled());
-    // Host remained unlatched, so latching matching `true` succeeds cleanly.
-    try qs.device.latchEagerV2(true);
+    // Host remained unlatched, so latching matching `true` via Device.initWithVTable succeeds cleanly.
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, true));
+    var ok_dev = try qs.Device.initWithVTable(&vt);
+    defer ok_dev.deinit();
     try std.testing.expect(qs.device.isEagerV2Enabled());
 }
 
 test "ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH" {
-    // First runtime call in a fresh OS process (zero prior envConfig() or discoverBackends()):
-    // Device.initBackend(.cuda) must load envConfig() -> setBackendSearchPath BEFORE
-    // resolveVTable() runs discovery, so QUICKSILVER_BACKEND_PATH is scanned and surfaces
-    // PluginLoadFailed naming the bogus libquickcuda placed in that directory.
+    // First runtime call in a fresh OS process (zero prior config load or discoverBackends()):
+    // Device.initBackend(.cuda) reads QUICKSILVER_BACKEND_PATH directly from config.zig during
+    // resolveVTable() discovery, surfacing PluginLoadFailed naming the bogus libquickcuda.
     try std.testing.expectError(qs.Error.PluginLoadFailed, qs.Device.initBackend(.cuda));
     try std.testing.expect(std.mem.indexOf(u8, qs.BackendRegistry.lastDiscoveryError(), "libquickcuda") != null);
 }
 
 test "PG-V2a: host latchEagerV2 does not touch Metal C mirror" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    // Latch host state to `true` first; PG-V2a removed the host->C metal.latchEagerV2 call,
-    // so the C mirror must still be unlatched and accept the opposite value (`false`).
-    try qs.device.latchEagerV2(true);
+    // Latch host state to `true` first via a headless mock vtable; PG-V2a removed the host->C
+    // metal.latchEagerV2 call, so the C mirror must still be unlatched and accept `false`.
+    MockHooks.reset();
+    var vt = makeMockVTable();
+    var dev = try qs.Device.initWithVTable(&vt);
+    defer dev.deinit();
     try std.testing.expect(qs.device.isEagerV2Enabled());
 
     // Fails on main (where device.latchEagerV2 latched the Metal C mirror to `true`).
@@ -410,8 +422,12 @@ test "PG-V1 T4: fake C plugin config conflict returns InvalidEnvValue without la
     try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initBackend(.cuda));
     try std.testing.expectEqual(@as(usize, 1), ConflictC.seen_calls);
     try std.testing.expectEqual(reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2, ConflictC.seen_flags);
-    // Host MUST remain unlatched (so latching `false` afterwards succeeds cleanly).
+    // Host MUST remain unlatched (so latching `false` afterwards via a clean mock vtable succeeds).
     try std.testing.expect(!qs.device.isEagerV2Enabled());
-    try qs.device.latchEagerV2(false);
+    MockHooks.reset();
+    var ok_vt = makeMockVTable();
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, false));
+    var ok_dev = try qs.Device.initWithVTable(&ok_vt);
+    defer ok_dev.deinit();
     try std.testing.expect(!qs.device.isEagerV2Enabled());
 }

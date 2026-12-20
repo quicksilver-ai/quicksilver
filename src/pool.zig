@@ -28,7 +28,6 @@ const builtin = @import("builtin");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const buffer = @import("buffer.zig");
-const config = @import("config.zig");
 const hold = @import("lifecycle/hold.zig");
 const root = @import("root.zig");
 
@@ -144,12 +143,6 @@ const BucketEntry = struct {
     capacity: usize,
     lru_seq: u64,
 };
-
-/// Returns the startup warmbuffer byte budget from the already-loaded process config
-/// (`QUICKSILVER_WARM_POOL_MB`, single default owned in `qsenv.TABLE`). Fails closed if unloaded/failed.
-pub fn resolveDefaultWarmPoolBytes() types.Error!usize {
-    return config.loadedWarmPoolBytes();
-}
 
 /// Fault every 16 KiB VM page of a host-visible unified-memory buffer so request #1 hits zero
 /// macOS zero-fill page faults.

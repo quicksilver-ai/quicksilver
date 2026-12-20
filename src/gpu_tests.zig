@@ -1961,8 +1961,8 @@ test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) Mat
 
             for (orders) |ord| {
                 qs.types.setMathOrder(ord);
-                try std.testing.expectEqual(ord, qs.types.getMathOrder());
-                try std.testing.expectEqual(ord == .mlx, qs.types.isMlxMathOrder());
+                try std.testing.expectEqual(ord, try qs.types.getMathOrder());
+                try std.testing.expectEqual(ord == .mlx, try qs.types.isMlxMathOrder());
 
                 inline for (.{ y1, y2 }) |dst| {
                     var cb = try ctx.beginCommandBuffer(true);
@@ -2035,7 +2035,7 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
 
         for (orders) |ord| {
             qs.types.setMathOrder(ord);
-            try std.testing.expectEqual(ord, qs.types.getMathOrder());
+            try std.testing.expectEqual(ord, try qs.types.getMathOrder());
 
             inline for (.{ y1, y2 }) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
@@ -2063,7 +2063,7 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
 test "gpu: Wave 5 sigmoid MathOrder.mlx exact across all 65,536 BF16 bit patterns" {
     defer qs.types.setMathOrder(null);
     qs.types.setMathOrder(.mlx);
-    try std.testing.expect(qs.types.isMlxMathOrder());
+    try std.testing.expect(try qs.types.isMlxMathOrder());
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -2182,7 +2182,7 @@ test "gpu: Wave 5 denseSdpaBf16 (B=1, HQ=16, HKV=2, SQ=15, SK=15, D=256 causal) 
     const orders = [_]qs.types.MathOrder{ .fast_lossless, .mlx };
     for (orders) |ord| {
         qs.types.setMathOrder(ord);
-        try std.testing.expectEqual(ord, qs.types.getMathOrder());
+        try std.testing.expectEqual(ord, try qs.types.getMathOrder());
 
         inline for (.{ o1, o2 }) |dst| {
             var cb = try ctx.beginCommandBuffer(true);
@@ -2359,7 +2359,7 @@ test "gpu: Wave 6 bf16GemmNn small-N MoE router shapes (M=4,8 x N=256,512 x K=20
 
             for (orders) |ord| {
                 qs.types.setMathOrder(ord);
-                try std.testing.expectEqual(ord, qs.types.getMathOrder());
+                try std.testing.expectEqual(ord, try qs.types.getMathOrder());
 
                 inline for (.{ y1, y2 }) |dst| {
                     var cb = try ctx.beginCommandBuffer(true);
@@ -3666,7 +3666,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
         var bm128_lo_cache = qs.PipelineCache.init(std.testing.allocator);
         defer bm128_lo_cache.deinit();
 
-        const math_mode: qs.MathMode = if (qs.isMlxMathOrder()) .precise else .fast;
+        const math_mode: qs.MathMode = if (try qs.isMlxMathOrder()) .precise else .fast;
         const bm64_key = qs.PipelineCache.hashStaticKey(
             ctx.dev.vt.kind,
             .msl,
@@ -6582,8 +6582,8 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
         \\}
     ;
 
-    const process_cfg = try qs.envConfig();
-    const eager_v2 = process_cfg.get(.eager_v2);
+    const process_snap = try qs.config.snapshot();
+    const eager_v2 = process_snap.eager_v2;
 
     var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
     defer ctx.deinit();
