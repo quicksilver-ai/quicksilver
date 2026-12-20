@@ -117,6 +117,41 @@ foreign_sha=$(git -C "$work/t2-foreign" rev-parse HEAD)
 )
 echo "PASS T2c: foreign git repo falls back to backend:metal rev=main (no foreign SHA leak)"
 
+# T2d (#775): `-Dhost-rev` rejects empty/whitespace/malformed/short-SHA/refs-pull inputs via
+#             manifest.zig's single-owner comptime check (from both packages/quickpack and the
+#             repo root build), accepts 'main', and ambient `GIT_DIR` does not break
+#             `qpk-host-rev` detection.
+for bad_rev in "" "   " "--upload-pack=evil" "abcdef" "abc1234" "refs/pull/1/head" "^0.1.0" "foo bar"; do
+  if (cd "$work/t2/packages/quickpack" && ZIG_GLOBAL_CACHE_DIR="$work/t2-cache" "$zig_bin" build -Dhost-rev="$bad_rev" --prefix "$work/t2-bad-rev" >"$work/t2-bad-rev.log" 2>&1); then
+    echo "FAIL T2d: -Dhost-rev='$bad_rev' unexpectedly succeeded" >&2
+    exit 1
+  fi
+  grep -Fq "invalid -Dhost-rev" "$work/t2-bad-rev.log"
+done
+if (cd "$PWD" && ZIG_GLOBAL_CACHE_DIR="$work/t2-cache" "$zig_bin" build qpk -Dhost-rev=abc1234 -Dprecompile-metal=false --prefix "$work/t2-root-bad" >"$work/t2-root-bad.log" 2>&1); then
+  echo "FAIL T2d: root zig build qpk -Dhost-rev=abc1234 unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -Fq "invalid -Dhost-rev" "$work/t2-root-bad.log"
+(
+  cd "$work/t2/packages/quickpack"
+  ZIG_GLOBAL_CACHE_DIR="$work/t2-cache" "$zig_bin" build -Dhost-rev=main --prefix "$work/t2-main-rev"
+)
+(
+  cd "$PWD/packages/quickpack"
+  GIT_DIR="$work/nonexistent-git-dir" GIT_WORK_TREE="$work/nonexistent-wt" \
+    ZIG_GLOBAL_CACHE_DIR="$work/t2-cache" "$zig_bin" build --prefix "$work/t2-gitdir-prefix"
+)
+host_head=$(git -C "$PWD" rev-parse HEAD)
+mkdir -p "$work/t2-gitdir-consumer"
+(
+  cd "$work/t2-gitdir-consumer"
+  QUICKPACK_HOME="$work/t2-gitdir-home" "$work/t2-gitdir-prefix/bin/qpk" init gitdir_consumer
+  QUICKPACK_HOME="$work/t2-gitdir-home" "$work/t2-gitdir-prefix/bin/qpk" add backend:metal --no-install
+  grep -Fq "rev: $host_head" quickpack.yaml
+)
+echo "PASS T2d: -Dhost-rev validation fails closed and qpk-host-rev ignores ambient GIT_DIR"
+
 python3 - "$work/t2/packages/quickpack/build.zig" <<'PY'
 import sys
 from pathlib import Path

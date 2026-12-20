@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const devmatch = @import("quickdevice").devmatch;
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
+const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 const patchsrc = @import("patchsrc.zig");
 const semver = @import("semver.zig");
@@ -169,6 +170,37 @@ pub const ExtraDep = struct {
         if (self.build_cmd) |s| a.free(s);
     }
 
+    fn orderOptSlice(x: ?[]const u8, y: ?[]const u8) std.math.Order {
+        if (x == null and y == null) return .eq;
+        if (x == null) return .lt;
+        if (y == null) return .gt;
+        return std.mem.order(u8, x.?, y.?);
+    }
+
+    /// Total order over every serialized/hashed field of `ExtraDep` so sorting
+    /// same-name entries appended across a recipe chain is completely order-independent.
+    pub fn order(x: *const ExtraDep, y: *const ExtraDep) std.math.Order {
+        var o = std.mem.order(u8, x.name, y.name);
+        if (o != .eq) return o;
+        if (x.kind != y.kind) return std.math.order(@intFromEnum(x.kind), @intFromEnum(y.kind));
+        if (x.source != y.source) return std.math.order(@intFromEnum(x.source), @intFromEnum(y.source));
+        o = orderOptSlice(x.repo, y.repo);
+        if (o != .eq) return o;
+        o = orderOptSlice(x.url, y.url);
+        if (o != .eq) return o;
+        o = orderOptSlice(x.path, y.path);
+        if (o != .eq) return o;
+        o = orderOptSlice(x.subdir, y.subdir);
+        if (o != .eq) return o;
+        o = orderOptSlice(x.version, y.version);
+        if (o != .eq) return o;
+        o = orderOptSlice(x.rev, y.rev);
+        if (o != .eq) return o;
+        o = orderOptSlice(x.sha256, y.sha256);
+        if (o != .eq) return o;
+        return orderOptSlice(x.build_cmd, y.build_cmd);
+    }
+
     pub fn clone(self: *const ExtraDep, a: Allocator) Allocator.Error!ExtraDep {
         const name_d = try a.dupe(u8, self.name);
         errdefer a.free(name_d);
@@ -276,6 +308,7 @@ fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.
         kind = manifest.DepKind.fromString(ks) orelse return error.InvalidAdapter;
     }
 
+    var ed_ref_from_default = false;
     var ed: ExtraDep = blk_ed: {
         if (dmap.getOptionalString("source", null) catch return error.InvalidSource) |ss| {
             if (manifest.SourceKind.fromString(ss)) |sk| {
@@ -288,6 +321,7 @@ fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.
             if (manifest.looksLikeShorthandSpec(ss)) {
                 var ds = try manifest.parseShorthandSpec(a, ss, dep_name, kind);
                 defer ds.deinit(a);
+                ed_ref_from_default = ds.ref_from_default;
                 break :blk_ed try ExtraDep.fromDepSpec(a, &ds);
             }
             return error.InvalidSource;
@@ -322,18 +356,9 @@ fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.
         if (ed.subdir) |old| a.free(old);
         ed.subdir = d;
     }
-    if (dmap.getOptionalNullableString("version", null) catch return error.InvalidVersion) |v| {
-        var r = semver.Range.parse(a, v) catch return error.InvalidVersion;
-        r.deinit(a);
-        const d = try a.dupe(u8, v);
-        if (ed.version) |old| a.free(old);
-        ed.version = d;
-    }
-    if (dmap.getOptionalString("rev", null) catch return error.InvalidAdapter) |s| {
-        const d = try a.dupe(u8, s);
-        if (ed.rev) |old| a.free(old);
-        ed.rev = d;
-    }
+    const explicit_version = dmap.getOptionalNullableString("version", null) catch return error.InvalidVersion;
+    const explicit_rev = dmap.getOptionalString("rev", null) catch return error.InvalidAdapter;
+    try manifest.applyExplicitSelectors(a, &ed.version, &ed.rev, &ed_ref_from_default, explicit_version, null, explicit_rev);
     if (dmap.getOptionalString("sha256", null) catch return error.InvalidAdapter) |s| {
         const d = try a.dupe(u8, s);
         if (ed.sha256) |old| a.free(old);
@@ -384,6 +409,19 @@ pub const AdapterOverlay = struct {
         self.extra_deps.deinit(a);
     }
 
+    /// Returns indices into `self.extra_deps` sorted by `ExtraDep.order` (total order
+    /// over all fields). Shared by serialization, synthesis, and `baseIdentityDigest`.
+    pub fn sortedExtraDepIndices(self: *const AdapterOverlay, a: Allocator) Allocator.Error![]usize {
+        const order = try a.alloc(usize, self.extra_deps.items.len);
+        for (order, 0..) |*slot, i| slot.* = i;
+        std.mem.sort(usize, order, self.extra_deps.items, struct {
+            fn lessThan(items: []const ExtraDep, x: usize, y: usize) bool {
+                return ExtraDep.order(&items[x], &items[y]) == .lt;
+            }
+        }.lessThan);
+        return order;
+    }
+
     pub fn clone(self: *const AdapterOverlay, a: Allocator) Allocator.Error!AdapterOverlay {
         var out: AdapterOverlay = .{};
         errdefer out.deinit(a);
@@ -425,6 +463,10 @@ pub const AdapterOverlay = struct {
     }
 
     pub fn parseFromMap(a: Allocator, map: *const qsyaml.Map) !AdapterOverlay {
+        return parseFromMapAt(a, map, null);
+    }
+
+    pub fn parseFromMapAt(a: Allocator, map: *const qsyaml.Map, source_path_opt: ?[]const u8) !AdapterOverlay {
         map.expectOnly(&ADAPTER_KEYS, null) catch return error.InvalidAdapter;
         if (map.getOptionalInt(u32, "schema", null) catch return error.InvalidAdapter) |sv| {
             if (sv == 0 or sv > ADAPTER_SCHEMA_VERSION) {
@@ -479,6 +521,7 @@ pub const AdapterOverlay = struct {
                 while (env_it.next()) |kv| {
                     const k_raw = kv.key_ptr.*;
                     if (!manifest.isSafeCIdent(k_raw)) return error.InvalidAdapter;
+                    try declaration.checkNotReservedKey(k_raw, "adapter", source_path_opt);
                     const v_raw = kv.value_ptr.asString(k_raw, null) catch return error.InvalidAdapter;
                     if (!isSafeEnvValue(v_raw)) return error.InvalidAdapter;
                     const k_dup = try a.dupe(u8, k_raw);
@@ -526,6 +569,10 @@ pub const AdapterOverlay = struct {
     }
 
     pub fn parseFromYaml(a: Allocator, text: []const u8) !AdapterOverlay {
+        return parseFromYamlAt(a, text, null);
+    }
+
+    pub fn parseFromYamlAt(a: Allocator, text: []const u8, source_path_opt: ?[]const u8) !AdapterOverlay {
         var doc = qsyaml.parse(a, text, .{ .max_bytes = adapter_max_bytes }) catch |err| {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidAdapter;
         };
@@ -540,12 +587,12 @@ pub const AdapterOverlay = struct {
         if (root_map.get("adapter") != null) {
             root_map.expectOnly(&.{ "schema", "adapter" }, null) catch return error.InvalidAdapter;
             const nested = root_map.getMap("adapter", null) catch return error.InvalidAdapter;
-            return parseFromMap(a, nested);
+            return parseFromMapAt(a, nested, source_path_opt);
         }
         // A device recipe in the adapter slot must not silently opt into auto-build.
         if (root_map.get("target") != null or root_map.get("overrides") != null or
             root_map.get("recipe") != null) return error.InvalidAdapter;
-        return parseFromMap(a, root_map);
+        return parseFromMapAt(a, root_map, source_path_opt);
     }
 
     pub fn loadRecipeFileWithDirs(
@@ -559,7 +606,7 @@ pub const AdapterOverlay = struct {
             else => return error.InvalidAdapter,
         };
         defer src.deinit(a);
-        return parseFromYaml(a, src.bytes);
+        return parseFromYamlAt(a, src.bytes, recipe_path);
     }
 
     pub fn loadRecipeFile(a: Allocator, io: std.Io, recipe_path: []const u8) !AdapterOverlay {
@@ -643,14 +690,8 @@ pub const AdapterOverlay = struct {
             try manifest.writeSortedEntrypoints(w, a, &self.entrypoints, ep_indent);
         }
         if (self.extra_deps.items.len > 0) {
-            const order = try a.alloc(usize, self.extra_deps.items.len);
+            const order = try self.sortedExtraDepIndices(a);
             defer a.free(order);
-            for (order, 0..) |*slot, i| slot.* = i;
-            std.mem.sort(usize, order, self.extra_deps.items, struct {
-                fn lessThan(items: []const ExtraDep, x: usize, y: usize) bool {
-                    return std.mem.lessThan(u8, items[x].name, items[y].name);
-                }
-            }.lessThan);
 
             try w.print("{s}  extra_deps:\n", .{base_indent});
             for (order) |idx| {
@@ -1182,10 +1223,15 @@ pub fn detectAndSynthesize(
                 try synth.entrypoints.put(allocator, k_dup, spec_dup);
             }
         }
-        for (ov.extra_deps.items) |*ed| {
-            var ds = try ed.toDepSpec(allocator);
-            errdefer ds.deinit(allocator);
-            try synth.deps.append(allocator, ds);
+        if (ov.extra_deps.items.len > 0) {
+            const ed_order = try ov.sortedExtraDepIndices(allocator);
+            defer allocator.free(ed_order);
+            for (ed_order) |idx| {
+                const ed = &ov.extra_deps.items[idx];
+                var ds = try ed.toDepSpec(allocator);
+                errdefer ds.deinit(allocator);
+                try synth.deps.append(allocator, ds);
+            }
         }
     }
 

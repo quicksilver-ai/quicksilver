@@ -81,31 +81,29 @@ pub const GgmlType = enum(u32) {
     bf16 = 30,
 
     /// Number of elements per quantization block along `dims[0]`.
+    /// Delegates to `registry.QuantFormat.blockSize()` for every mapped format so sizes cannot drift.
     pub fn blockSize(self: GgmlType) usize {
+        if (self.toQuantFormat()) |fmt| return fmt.blockSize();
         return switch (self) {
-            .f32, .f16, .bf16 => 1,
-            .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q8_1 => 32,
-            .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .q8_k => 256,
+            .f32 => 1,
+            .q4_1, .q5_0, .q5_1, .q8_1 => 32,
+            .q8_k => 256,
+            else => unreachable,
         };
     }
 
     /// Serialized byte size per quantization block.
+    /// Delegates to `registry.QuantFormat.blockBytes()` for every mapped format so sizes cannot drift.
     pub fn blockBytes(self: GgmlType) usize {
+        if (self.toQuantFormat()) |fmt| return fmt.blockBytes();
         return switch (self) {
             .f32 => 4,
-            .f16, .bf16 => 2,
-            .q4_0 => 18,
             .q4_1 => 20,
             .q5_0 => 22,
             .q5_1 => 24,
-            .q8_0 => 34,
             .q8_1 => 36,
-            .q2_k => 84,
-            .q3_k => 110,
-            .q4_k => 144,
-            .q5_k => 176,
-            .q6_k => 210,
             .q8_k => 292,
+            else => unreachable,
         };
     }
 

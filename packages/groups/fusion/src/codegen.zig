@@ -694,8 +694,7 @@ fn writeRootHeader(
                 "        QS_STATIC_CONSTEXPR qs_u32 SPLIT_K = {d}u;\n" ++
                 "        QS_STATIC_CONSTEXPR qs_u32 SWZ = {d}u;\n" ++
                 "        QS_STATIC_CONSTEXPR qs_u32 COMPTIME_N = {d}u;\n" ++
-                "        QS_STATIC_CONSTEXPR qs_u32 COMPTIME_K = {d}u;\n" ++
-                "    }};\n",
+                "        QS_STATIC_CONSTEXPR qs_u32 COMPTIME_K = {d}u;\n",
             .{
                 tc.bm,
                 tc.bn,
@@ -710,6 +709,25 @@ fn writeRootHeader(
                 tc.comptime_k,
             },
         );
+        if (tc.bf16_layout) |bl| {
+            try w.print(
+                "        QS_STATIC_CONSTEXPR bool TRANSPOSE_B = {s};\n" ++
+                    "        QS_STATIC_CONSTEXPR bool ALIGN_M = {s};\n" ++
+                    "        QS_STATIC_CONSTEXPR bool ALIGN_N = {s};\n" ++
+                    "        QS_STATIC_CONSTEXPR bool ALIGN_K = {s};\n" ++
+                    "        QS_STATIC_CONSTEXPR qs_u32 WM = {d}u;\n" ++
+                    "        QS_STATIC_CONSTEXPR qs_u32 WN = {d}u;\n",
+                .{
+                    if (bl.transpose_b) "true" else "false",
+                    if (bl.align_m) "true" else "false",
+                    if (bl.align_n) "true" else "false",
+                    if (bl.align_k) "true" else "false",
+                    bl.wm,
+                    bl.wn,
+                },
+            );
+        }
+        try w.writeAll("    };\n");
     }
     var td_b: BindingSlotAliasVisitor = .{ .w = w };
     try tree.walk(root, &td_b);

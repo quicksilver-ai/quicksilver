@@ -372,9 +372,11 @@ test "PG-V1 T4: host latches eager_v2 ON and fake C plugin receives bit 0 throug
         var seen_calls: usize = 0;
         var seen_flags: u32 = 0xffff_ffff;
         var fake_dev: u8 = 0;
-        fn devInit(cfg: ?*const reg.QsBackendConfig, out_info: *reg.QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
+        fn devInit(cfg: ?*const reg.QsBackendConfig, out_info_opt: ?*reg.QsBackendDeviceInfo, out_dev_opt: ?*?*anyopaque) callconv(.c) c_int {
             seen_calls += 1;
             const c = cfg orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            const out_info = out_info_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            const out_dev = out_dev_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             seen_flags = c.flags;
             if ((c.flags & ~reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return reg.QS_BACKEND_INIT_ERR_CONFIG;
             out_info.backend = @backingInt(qs.BackendKind.cuda);
@@ -406,7 +408,7 @@ test "PG-V1 T4: fake C plugin config conflict returns InvalidEnvValue without la
     const ConflictC = struct {
         var seen_calls: usize = 0;
         var seen_flags: u32 = 0xffff_ffff;
-        fn devInit(cfg: ?*const reg.QsBackendConfig, _: *reg.QsBackendDeviceInfo, _: *?*anyopaque) callconv(.c) c_int {
+        fn devInit(cfg: ?*const reg.QsBackendConfig, _: ?*reg.QsBackendDeviceInfo, _: ?*?*anyopaque) callconv(.c) c_int {
             seen_calls += 1;
             const c = cfg orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             seen_flags = c.flags;

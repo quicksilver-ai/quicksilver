@@ -13,7 +13,9 @@
 const std = @import("std");
 
 /// Creates the `qpk_build_opts` module supplying `host_metal_backend_rev: []const u8` (R5).
-/// - When `-Dhost-rev=<rev>` is supplied, uses that exact revision.
+/// - When `-Dhost-rev=<rev>` is supplied, passes it directly into `qpk_build_opts` where
+///   `src/manifest.zig`'s comptime check (single owner) validates it and fails compilation closed
+///   on invalid inputs.
 /// - Otherwise runs `git -C <pkg_dir> rev-parse HEAD` as an uncached (`has_side_effects = true`)
 ///   build step so `git commit` / `git rebase` never leave a stale cached revision, falling back
 ///   to `"main"` when built from a non-git source archive.
@@ -23,16 +25,14 @@ fn createHostRevModule(
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
     if (b.option([]const u8, "host-rev", "Override default git revision for backend:metal shorthand")) |explicit| {
-        const trimmed = std.mem.trim(u8, explicit, " \t\r\n");
-        if (trimmed.len > 0) {
-            const opts = b.addOptions();
-            opts.addOption([]const u8, "host_metal_backend_rev", trimmed);
-            return opts.createModule();
-        }
+        const opts = b.addOptions();
+        opts.addOption([]const u8, "host_metal_backend_rev", explicit);
+        return opts.createModule();
     }
     const gen = b.addSystemCommand(&.{
         "/bin/sh",
         "-c",
+        \\unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
         \\prefix=$(git -C "$1" rev-parse --show-prefix 2>/dev/null || true)
         \\top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || true)
         \\if [ "$prefix" = "packages/quickpack/" ] && [ -f "$top/packages/backends/quickmetal/quickpack.yaml" ]; then
@@ -42,6 +42,7 @@ fn createHostRevModule(
         \\fi
         \\case "$rev" in
         \\  [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
+        \\  [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
         \\  *) rev=main ;;
         \\esac
         \\printf 'pub const host_metal_backend_rev: []const u8 = "%s";\n' "$rev" > "$2"

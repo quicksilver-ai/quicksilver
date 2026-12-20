@@ -4,10 +4,11 @@
 # (compile-only; no precision or bit-exact claims — MLX rounding-order evidence comes from
 # GPU bit-exact parity vs stock MLX, dispatch-plan comparison, and #274 build lint).
 #
-# Single owner of backend portability and Metal language standard:
+# Single owner of backend portability, Metal language standard, and runtime math modes:
 # `qs-fusion-gen --device-msl` emits `manifest.tsv` beside the generated `.metal` units
-# directly from each graph's declared `.impls` (`ALL_BACKENDS` vs `METAL_ONLY_BACKEND`) and
-# root kind (`MatmulCore` -> `metal4.0`, else `metal3.2`). Zero source-regex classification.
+# directly from each graph's declared `.impls` (`ALL_BACKENDS` vs `METAL_ONLY_BACKEND`),
+# root kind (`MatmulCore` -> `metal4.0`, else `metal3.2`), and `contract.pipelineMathMode(order, group)`.
+# Zero source-regex classification and zero hard-coded AOT math modes.
 #
 # Modes: --zig-cuda | --metal | default (Linux CI Clang + NVRTC + AMDGPU COv6 + LLVM IR).
 set -euo pipefail
@@ -95,6 +96,42 @@ validate_backends_list() {
                 return 1
                 ;;
         esac
+    done
+    IFS="$old_ifs"
+    return 0
+}
+
+validate_manifest_math_modes_list() {
+    local list="$1"
+    local backends="$2"
+    if [ -z "$list" ]; then
+        return 1
+    fi
+    case ",${list}," in
+        *",,"*) return 1 ;;
+    esac
+    local seen=","
+    local old_ifs="$IFS"
+    IFS=','
+    for tok in $list; do
+        case "$tok" in
+            fast|relaxed|precise|mlx_safe) ;;
+            *)
+                IFS="$old_ifs"
+                return 1
+                ;;
+        esac
+        case "$seen" in
+            *",${tok},"*)
+                IFS="$old_ifs"
+                return 1
+                ;;
+        esac
+        seen="${seen}${tok},"
+        if [ "$tok" = "mlx_safe" ] && ! backends_has "$backends" metal; then
+            IFS="$old_ifs"
+            return 1
+        fi
     done
     IFS="$old_ifs"
     return 0
@@ -216,9 +253,11 @@ done < <(find "${ROOT_DIR}/packages/groups" -type f -name '*.qkh.hpp' | sort)
 QKH_PATHS=()
 QKH_BACKENDS=()
 QKH_MSTDS=()
+QKH_MATH_MODES=()
 UNIT_PATHS=()
 UNIT_BACKENDS=()
 UNIT_MSTDS=()
+UNIT_MATH_MODES=()
 
 if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
     if [ -z "$FUSION_DIR" ]; then
@@ -240,11 +279,12 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
     fi
 
     line_no=0
-    while IFS=$'\t' read -r kind rel_path graphs_col backends_col metal_std_col extra_col; do
+    while IFS=$'\t' read -r kind rel_path graphs_col backends_col metal_std_col math_modes_col extra_col; do
         line_no=$((line_no + 1))
         if [ "$line_no" -eq 1 ]; then
             if [ "${kind}" != "kind" ] || [ "${rel_path}" != "path" ] || [ "${graphs_col}" != "graphs" ] || \
-               [ "${backends_col}" != "backends" ] || [ "${metal_std_col}" != "metal_std" ] || [ -n "${extra_col:-}" ]; then
+               [ "${backends_col}" != "backends" ] || [ "${metal_std_col}" != "metal_std" ] || \
+               [ "${math_modes_col}" != "math_modes" ] || [ -n "${extra_col:-}" ]; then
                 echo "ERROR: invalid manifest.tsv header in ${MANIFEST_FILE}" >&2
                 exit 1
             fi
@@ -264,6 +304,10 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
                 exit 1
                 ;;
         esac
+        if ! validate_manifest_math_modes_list "${math_modes_col:-}" "$backends_col"; then
+            echo "ERROR: invalid math_modes '${math_modes_col:-}' at manifest.tsv row ${line_no}" >&2
+            exit 1
+        fi
         case "$kind" in
             unit)
                 full_unit="${FUSION_DIR}/${rel_path}"
@@ -275,6 +319,7 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
                 UNIT_PATHS+=("$full_unit")
                 UNIT_BACKENDS+=("$backends_col")
                 UNIT_MSTDS+=("$metal_std_col")
+                UNIT_MATH_MODES+=("$math_modes_col")
                 ;;
             header)
                 case "$rel_path" in
@@ -303,6 +348,7 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
                 QKH_PATHS+=("$full_hdr")
                 QKH_BACKENDS+=("$backends_col")
                 QKH_MSTDS+=("$metal_std_col")
+                QKH_MATH_MODES+=("$math_modes_col")
                 ;;
             *)
                 echo "ERROR: unknown manifest.tsv kind '${kind}' at row ${line_no}" >&2
@@ -389,25 +435,34 @@ expect_compile_error() {
 run_nvrtc_check() {
     local ksrc="$1"
     local ktag="$2"
-    local out_ptx="${TMP_DIR}/${ktag}_nvrtc_sm86.ptx"
-    python3 - "$NVRTC_LIB" "$INC_DIR/qs_kernel.h" "$ksrc" "$out_ptx" <<'PY'
+    local kmm="$3"
+    local out_ptx="${TMP_DIR}/${ktag}_${kmm}_nvrtc_sm86.ptx"
+    python3 - "$NVRTC_LIB" "$INC_DIR/qs_kernel.h" "$ksrc" "$out_ptx" "$kmm" <<'PY'
 import ctypes, sys
-lib_path, hdr_path, src_path, out_path = sys.argv[1:5]
+lib_path, hdr_path, src_path, out_path, mode = sys.argv[1:6]
 hdr = open(hdr_path, "r", encoding="utf-8").read()
 src = open(src_path, "r", encoding="utf-8").read().replace('#include "qs_kernel.h"', hdr)
 nvrtc = ctypes.CDLL(lib_path)
 prog = ctypes.c_void_p()
 rc = nvrtc.nvrtcCreateProgram(ctypes.byref(prog), src.encode(), b"qs_kernel.cu", 0, None, None)
 assert rc == 0, f"nvrtcCreateProgram failed: {rc}"
-opts = (ctypes.c_char_p * 6)(
-    b"--gpu-architecture=compute_86",
-    b"--fmad=false",
-    b"--prec-div=true",
-    b"--prec-sqrt=true",
-    b"--ftz=false",
-    b"-DQS_REQUIRE_PRECISE=1",
-)
-rc = nvrtc.nvrtcCompileProgram(prog, 6, opts)
+if mode == "fast":
+    raw_opts = [b"--gpu-architecture=compute_86", b"--use_fast_math", b"-DQS_FAST_MATH=1"]
+elif mode == "relaxed":
+    raw_opts = [b"--gpu-architecture=compute_86"]
+elif mode == "precise":
+    raw_opts = [
+        b"--gpu-architecture=compute_86",
+        b"--fmad=false",
+        b"--prec-div=true",
+        b"--prec-sqrt=true",
+        b"--ftz=false",
+        b"-DQS_REQUIRE_PRECISE=1",
+    ]
+else:
+    raise SystemExit(f"unsupported NVRTC math_mode: {mode}")
+opts = (ctypes.c_char_p * len(raw_opts))(*raw_opts)
+rc = nvrtc.nvrtcCompileProgram(prog, len(raw_opts), opts)
 if rc != 0:
     log_sz = ctypes.c_size_t()
     nvrtc.nvrtcGetProgramLogSize(prog, ctypes.byref(log_sz))
@@ -422,7 +477,7 @@ nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
 open(out_path, "wb").write(ptx.raw.rstrip(b"\x00"))
 PY
     test -s "$out_ptx"
-    echo "[kg-aot] compiled target=nvrtc kernel=${ktag} math_mode=unknown"
+    echo "[kg-aot] compiled target=nvrtc kernel=${ktag} math_mode=${kmm}"
 }
 
 BAD_CPP="${TMP_DIR}/bad_bf16.qk.hpp"
@@ -490,12 +545,178 @@ if validate_backends_tsv_row "kernels/a.qk.hpp" "metal,cuda" "mlx_safe" "" 2>/de
 fi
 echo "[kg-aot] negative fixture PASS: malformed 2-column / invalid math_mode / non-Metal mlx_safe backends.tsv rows rejected"
 
+if validate_manifest_math_modes_list "" "metal" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (empty manifest math_modes) unexpectedly passed!" >&2
+    exit 1
+fi
+if validate_manifest_math_modes_list "bogus" "metal" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (invalid manifest math_mode token) unexpectedly passed!" >&2
+    exit 1
+fi
+if validate_manifest_math_modes_list "fast,fast" "metal" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (duplicate manifest math_mode) unexpectedly passed!" >&2
+    exit 1
+fi
+if validate_manifest_math_modes_list "mlx_safe" "cuda" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (non-Metal mlx_safe in manifest) unexpectedly passed!" >&2
+    exit 1
+fi
+echo "[kg-aot] negative fixture PASS: malformed manifest.tsv math_modes (empty / invalid / duplicate / non-Metal mlx_safe) rejected"
+
+# Single flag mapping matching `src/types.zig`/`src/metal_units.zig` and `zero_overhead_check.zig`.
 metal_mm_flags_for_mode() {
     local mode="$1"
-    METAL_MM_FLAGS=(-fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1)
-    if [ "$mode" = "mlx_safe" ]; then
-        METAL_MM_FLAGS+=(-DQS_FP_CONTRACT_ON=1)
-    fi
+    case "$mode" in
+        fast)
+            METAL_MM_FLAGS=(-fmetal-math-mode=fast -DQS_FAST_MATH=1)
+            ;;
+        relaxed)
+            METAL_MM_FLAGS=(-fmetal-math-mode=relaxed)
+            ;;
+        precise)
+            METAL_MM_FLAGS=(-fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1)
+            ;;
+        mlx_safe)
+            METAL_MM_FLAGS=(-fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1)
+            ;;
+        *)
+            echo "[kg-aot] ERROR: unsupported Metal math_mode '${mode}'" >&2
+            return 1
+            ;;
+    esac
+}
+
+# Portable (CUDA / NVPTX / NVRTC) modes: strictly a superset of main's baseline (`precise`)
+# unioned with every non-`mlx_safe` runtime mode declared for the unit/header (`mlx_safe`
+# is Metal-only and maps to `precise` on non-Metal).
+resolve_non_metal_modes() {
+    local mode_list="$1"
+    local out="precise"
+    local old_ifs="$IFS"
+    IFS=','
+    for mm in $mode_list; do
+        if [ "$mm" = "mlx_safe" ] || [ "$mm" = "precise" ]; then
+            continue
+        fi
+        case ",${out}," in
+            *",${mm},"*) ;;
+            *) out="${out},${mm}" ;;
+        esac
+    done
+    IFS="$old_ifs"
+    printf '%s\n' "$out"
+}
+
+# AMDGPU modes: strictly a superset of main's baseline (`precise` + `fast` for Wave32/Wave64)
+# unioned with every non-`mlx_safe` runtime mode declared for the unit/header.
+resolve_amdgpu_modes() {
+    local mode_list="$1"
+    local out="precise,fast"
+    local old_ifs="$IFS"
+    IFS=','
+    for mm in $mode_list; do
+        if [ "$mm" = "mlx_safe" ] || [ "$mm" = "precise" ] || [ "$mm" = "fast" ]; then
+            continue
+        fi
+        case ",${out}," in
+            *",${mm},"*) ;;
+            *) out="${out},${mm}" ;;
+        esac
+    done
+    IFS="$old_ifs"
+    printf '%s\n' "$out"
+}
+
+if [ "$(resolve_non_metal_modes "fast")" != "precise,fast" ] || \
+   [ "$(resolve_non_metal_modes "fast,mlx_safe")" != "precise,fast" ] || \
+   [ "$(resolve_non_metal_modes "mlx_safe")" != "precise" ] || \
+   [ "$(resolve_non_metal_modes "precise")" != "precise" ] || \
+   [ "$(resolve_amdgpu_modes "precise")" != "precise,fast" ] || \
+   [ "$(resolve_amdgpu_modes "mlx_safe")" != "precise,fast" ] || \
+   [ "$(resolve_amdgpu_modes "fast,mlx_safe")" != "precise,fast" ]; then
+    echo "[kg-aot] ERROR: non-Metal mode union self-check failed" >&2
+    exit 1
+fi
+
+portable_clang_mm_flags_for_mode() {
+    local mode="$1"
+    case "$mode" in
+        fast)
+            PORTABLE_MM_FLAGS=(-DQS_FAST_MATH=1)
+            ;;
+        relaxed)
+            PORTABLE_MM_FLAGS=()
+            ;;
+        precise)
+            PORTABLE_MM_FLAGS=(-fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1)
+            ;;
+        *)
+            echo "[kg-aot] ERROR: unsupported portable math_mode '${mode}'" >&2
+            return 1
+            ;;
+    esac
+}
+
+verify_metal_math_mode_probe() {
+    local metal_bin="$1"
+    local mstd="$2"
+    local mm="$3"
+    local tag="$4"
+    shift 4
+    local probe_file="${TMP_DIR}/${tag}_${mm}_mm_probe.metal"
+    case "$mm" in
+        fast)
+            cat > "$probe_file" <<'EOF'
+#include "qs_kernel.h"
+#if !defined(QS_FAST_MATH) || (QS_FAST_MATH != 1)
+#error "fast AOT compile must pass -DQS_FAST_MATH=1"
+#endif
+#if defined(QS_REQUIRE_PRECISE) || defined(QS_FP_CONTRACT_ON)
+#error "fast AOT compile must not define QS_REQUIRE_PRECISE or QS_FP_CONTRACT_ON"
+#endif
+QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
+EOF
+            ;;
+        relaxed)
+            cat > "$probe_file" <<'EOF'
+#include "qs_kernel.h"
+#if defined(QS_FAST_MATH) || defined(QS_REQUIRE_PRECISE) || defined(QS_FP_CONTRACT_ON)
+#error "relaxed AOT compile must not define QS_FAST_MATH, QS_REQUIRE_PRECISE, or QS_FP_CONTRACT_ON"
+#endif
+QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
+EOF
+            ;;
+        mlx_safe)
+            cat > "$probe_file" <<'EOF'
+#include "qs_kernel.h"
+#if !defined(QS_REQUIRE_PRECISE) || (QS_REQUIRE_PRECISE != 1) || !defined(QS_FP_CONTRACT_ON) || (QS_FP_CONTRACT_ON != 1)
+#error "mlx_safe AOT compile must pass -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1"
+#endif
+#if defined(QS_FAST_MATH)
+#error "mlx_safe AOT compile must not define QS_FAST_MATH"
+#endif
+QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
+EOF
+            ;;
+        precise)
+            cat > "$probe_file" <<'EOF'
+#include "qs_kernel.h"
+#if !defined(QS_REQUIRE_PRECISE) || (QS_REQUIRE_PRECISE != 1)
+#error "precise AOT compile must pass -DQS_REQUIRE_PRECISE=1"
+#endif
+#if defined(QS_FAST_MATH) || defined(QS_FP_CONTRACT_ON)
+#error "precise AOT compile must not define QS_FAST_MATH or QS_FP_CONTRACT_ON"
+#endif
+QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
+EOF
+            ;;
+        *)
+            echo "[kg-aot] ERROR: unsupported Metal probe math_mode '${mm}'" >&2
+            return 1
+            ;;
+    esac
+    metal_mm_flags_for_mode "$mm"
+    "$metal_bin" -std="$mstd" -O2 "${METAL_MM_FLAGS[@]}" "$@" -c "$probe_file" -o "${TMP_DIR}/${tag}_${mm}_mm_probe.air"
 }
 
 if [ "$MODE" = "metal" ]; then
@@ -527,28 +748,8 @@ if [ "$MODE" = "metal" ]; then
             -I"$INC_DIR" -I"$KDIR" -c "$MSL_FILE" -o "$AIR_FILE"
         "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
         test -s "$LIB_FILE"
-        # Prove the declared math_mode actually reached the Metal compile for this unit:
-        # `mlx_safe` must define `QS_FP_CONTRACT_ON == 1`; `precise` must leave it undefined.
-        MM_PROBE_FILE="${TMP_DIR}/${KTAG}_mm_probe.metal"
-        if [ "$KMM" = "mlx_safe" ]; then
-            cat > "$MM_PROBE_FILE" <<'EOF'
-#include "qs_kernel.h"
-#if !defined(QS_FP_CONTRACT_ON) || (QS_FP_CONTRACT_ON != 1)
-#error "mlx_safe AOT compile must pass -DQS_FP_CONTRACT_ON=1"
-#endif
-QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
-EOF
-        else
-            cat > "$MM_PROBE_FILE" <<'EOF'
-#include "qs_kernel.h"
-#if defined(QS_FP_CONTRACT_ON)
-#error "precise AOT compile must not define QS_FP_CONTRACT_ON"
-#endif
-QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
-EOF
-        fi
-        "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
-            -I"$INC_DIR" -I"$KDIR" -c "$MM_PROBE_FILE" -o "${TMP_DIR}/${KTAG}_mm_probe.air"
+        # Prove the declared math_mode actually reached the Metal compile for this unit.
+        verify_metal_math_mode_probe "$METAL_BIN" "metal3.2" "$KMM" "$KTAG" -I"$INC_DIR" -I"$KDIR"
         METAL_QK_COUNT=$((METAL_QK_COUNT + 1))
         echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=${KMM} (verified)"
     done
@@ -558,40 +759,64 @@ EOF
         QSRC="${QKH_PATHS[$i]}"
         QBE="${QKH_BACKENDS[$i]}"
         MSTD="${QKH_MSTDS[$i]}"
+        QMMS="${QKH_MATH_MODES[$i]}"
         QTAG="qkh$((i + 1))_$(basename "$QSRC" .qkh.hpp)"
         if ! backends_has "$QBE" metal; then
             continue
         fi
         MSL_FILE="${TMP_DIR}/${QTAG}.metal"
-        AIR_FILE="${TMP_DIR}/${QTAG}.air"
-        LIB_FILE="${TMP_DIR}/${QTAG}.metallib"
         QDIR="$(dirname "$QSRC")"
         make_qkh_wrapper "$QSRC" "$MSL_FILE"
-        "$METAL_BIN" -std="$MSTD" -O2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 \
-            -I"$INC_DIR" -I"$FUSION_HDR_INC_DIR" -I"$QDIR" -c "$MSL_FILE" -o "$AIR_FILE"
-        "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
-        test -s "$LIB_FILE"
+        OLD_IFS="$IFS"
+        IFS=','
+        for QMM in $QMMS; do
+            IFS="$OLD_IFS"
+            AIR_FILE="${TMP_DIR}/${QTAG}_${QMM}.air"
+            LIB_FILE="${TMP_DIR}/${QTAG}_${QMM}.metallib"
+            metal_mm_flags_for_mode "$QMM"
+            "$METAL_BIN" -std="$MSTD" -O2 "${METAL_MM_FLAGS[@]}" \
+                -I"$INC_DIR" -I"$FUSION_HDR_INC_DIR" -I"$QDIR" -c "$MSL_FILE" -o "$AIR_FILE"
+            "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
+            test -s "$LIB_FILE"
+            echo "[kg-aot] compiled target=metal std=${MSTD} qkh=${QTAG} math_mode=${QMM} (verified)"
+        done
+        IFS="$OLD_IFS"
         METAL_QKH_COUNT=$((METAL_QKH_COUNT + 1))
-        echo "[kg-aot] compiled target=metal std=${MSTD} qkh=${QTAG} math_mode=unknown"
     done
 
     METAL_UNIT_COUNT=0
+    PROBED_FUSION_MODES=","
     for i in "${!UNIT_PATHS[@]}"; do
         FSRC="${UNIT_PATHS[$i]}"
         FBE="${UNIT_BACKENDS[$i]}"
         MSTD="${UNIT_MSTDS[$i]}"
+        FMMS="${UNIT_MATH_MODES[$i]}"
         FTAG="fus$((i + 1))_$(basename "$FSRC" .metal)"
         if ! backends_has "$FBE" metal; then
             continue
         fi
-        AIR_FILE="${TMP_DIR}/${FTAG}.air"
-        LIB_FILE="${TMP_DIR}/${FTAG}.metallib"
-        "$METAL_BIN" -std="$MSTD" -O2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 \
-            -I"$INC_DIR" -c "$FSRC" -o "$AIR_FILE"
-        "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
-        test -s "$LIB_FILE"
+        OLD_IFS="$IFS"
+        IFS=','
+        for FMM in $FMMS; do
+            IFS="$OLD_IFS"
+            AIR_FILE="${TMP_DIR}/${FTAG}_${FMM}.air"
+            LIB_FILE="${TMP_DIR}/${FTAG}_${FMM}.metallib"
+            metal_mm_flags_for_mode "$FMM"
+            "$METAL_BIN" -std="$MSTD" -O2 "${METAL_MM_FLAGS[@]}" \
+                -I"$INC_DIR" -c "$FSRC" -o "$AIR_FILE"
+            "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
+            test -s "$LIB_FILE"
+            case "$PROBED_FUSION_MODES" in
+                *",${MSTD}:${FMM},"*) ;;
+                *)
+                    verify_metal_math_mode_probe "$METAL_BIN" "$MSTD" "$FMM" "${FTAG}" -I"$INC_DIR"
+                    PROBED_FUSION_MODES="${PROBED_FUSION_MODES}${MSTD}:${FMM},"
+                    ;;
+            esac
+            echo "[kg-aot] compiled target=metal std=${MSTD} fusion=${FTAG} math_mode=${FMM} (verified)"
+        done
+        IFS="$OLD_IFS"
         METAL_UNIT_COUNT=$((METAL_UNIT_COUNT + 1))
-        echo "[kg-aot] compiled target=metal std=${MSTD} fusion=${FTAG} math_mode=unknown"
     done
 
     cp "$BAD_CPP" "${TMP_DIR}/bad_bf16.metal"
@@ -607,10 +832,12 @@ elif [ "$MODE" = "zig-cuda" ]; then
     NVRTC_UNVERIFIED=0
     ALL_SRCS=()
     ALL_TAGS=()
+    ALL_MODES=()
     PORTABLE_QK_COUNT=0
     for i in "${!KERNEL_SRCS[@]}"; do
         KSRC="${KERNEL_SRCS[$i]}"
         KBE="${KERNEL_BACKENDS[$i]}"
+        KMM="$(resolve_non_metal_modes "${KERNEL_MATH_MODES[$i]}")"
         KTAG="k$((i + 1))_$(basename "$KSRC" .qk.hpp)"
         if ! backends_has "$KBE" cuda; then
             echo "[kg-aot] manifest backends=${KBE} kernel=${KTAG} (no cuda target; verified by aot-metal-msl)"
@@ -618,6 +845,7 @@ elif [ "$MODE" = "zig-cuda" ]; then
         fi
         ALL_SRCS+=("$KSRC")
         ALL_TAGS+=("$KTAG")
+        ALL_MODES+=("$KMM")
         PORTABLE_QK_COUNT=$((PORTABLE_QK_COUNT + 1))
     done
 
@@ -625,6 +853,7 @@ elif [ "$MODE" = "zig-cuda" ]; then
     for i in "${!QKH_PATHS[@]}"; do
         QSRC="${QKH_PATHS[$i]}"
         QBE="${QKH_BACKENDS[$i]}"
+        QMM="$(resolve_non_metal_modes "${QKH_MATH_MODES[$i]}")"
         QTAG="qkh$((i + 1))_$(basename "$QSRC" .qkh.hpp)"
         if ! backends_has "$QBE" cuda; then
             echo "[kg-aot] manifest backends=${QBE} qkh=${QTAG} (no cuda target; verified by aot-metal-msl)"
@@ -634,6 +863,7 @@ elif [ "$MODE" = "zig-cuda" ]; then
         make_qkh_wrapper "$QSRC" "$WRAP"
         ALL_SRCS+=("$WRAP")
         ALL_TAGS+=("$QTAG")
+        ALL_MODES+=("$QMM")
         PORTABLE_QKH_COUNT=$((PORTABLE_QKH_COUNT + 1))
     done
     if [ "${#QKH_PATHS[@]}" -gt 0 ] && [ "$PORTABLE_QKH_COUNT" -eq 0 ]; then
@@ -645,6 +875,7 @@ elif [ "$MODE" = "zig-cuda" ]; then
     for i in "${!UNIT_PATHS[@]}"; do
         FSRC="${UNIT_PATHS[$i]}"
         FBE="${UNIT_BACKENDS[$i]}"
+        FMM="$(resolve_non_metal_modes "${UNIT_MATH_MODES[$i]}")"
         FTAG="fus$((i + 1))_$(basename "$FSRC" .metal)"
         if ! backends_has "$FBE" cuda; then
             echo "[kg-aot] manifest backends=${FBE} fusion=${FTAG} (no cuda target; verified by aot-metal-msl)"
@@ -652,6 +883,7 @@ elif [ "$MODE" = "zig-cuda" ]; then
         fi
         ALL_SRCS+=("$FSRC")
         ALL_TAGS+=("$FTAG")
+        ALL_MODES+=("$FMM")
         PORTABLE_FUSION_COUNT=$((PORTABLE_FUSION_COUNT + 1))
     done
     if [ "${#UNIT_PATHS[@]}" -gt 0 ] && [ "$PORTABLE_FUSION_COUNT" -eq 0 ]; then
@@ -664,25 +896,33 @@ elif [ "$MODE" = "zig-cuda" ]; then
         KSRC="${ALL_SRCS[$i]}"
         KDIR="$(dirname "$KSRC")"
         KTAG="${ALL_TAGS[$i]}"
-        PTX_OUT="${TMP_DIR}/${KTAG}_sm86.ptx"
-        LL_O2="${TMP_DIR}/${KTAG}_sm86_o2.ll"
+        KMMS="${ALL_MODES[$i]}"
+        OLD_IFS="$IFS"
+        IFS=','
+        for KMM in $KMMS; do
+            IFS="$OLD_IFS"
+            PTX_OUT="${TMP_DIR}/${KTAG}_${KMM}_sm86.ptx"
+            LL_O2="${TMP_DIR}/${KTAG}_${KMM}_sm86_o2.ll"
+            portable_clang_mm_flags_for_mode "$KMM"
 
-        "$ZIG_BIN" c++ -x c++ -target nvptx64-cuda -mcpu=sm_86 \
-            -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
-            -Wno-unused-command-line-argument -S -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$PTX_OUT"
-        test -s "$PTX_OUT"
-        echo "[kg-aot] compiled target=zig-nvptx kernel=${KTAG} math_mode=unknown"
+            "$ZIG_BIN" c++ -x c++ -target nvptx64-cuda -mcpu=sm_86 \
+                -std=c++14 -O2 ${PORTABLE_MM_FLAGS[@]+"${PORTABLE_MM_FLAGS[@]}"} \
+                -Wno-unused-command-line-argument -S -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$PTX_OUT"
+            test -s "$PTX_OUT"
+            echo "[kg-aot] compiled target=zig-nvptx kernel=${KTAG} math_mode=${KMM}"
 
-        "$ZIG_BIN" c++ -x c++ -target nvptx64-cuda -mcpu=sm_86 \
-            -std=c++14 -O2 -gline-tables-only -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
-            -Wno-unused-command-line-argument -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_O2"
-        test -s "$LL_O2"
+            "$ZIG_BIN" c++ -x c++ -target nvptx64-cuda -mcpu=sm_86 \
+                -std=c++14 -O2 -gline-tables-only ${PORTABLE_MM_FLAGS[@]+"${PORTABLE_MM_FLAGS[@]}"} \
+                -Wno-unused-command-line-argument -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_O2"
+            test -s "$LL_O2"
 
-        if [ -z "${NVRTC_LIB:-}" ] || [ ! -r "${NVRTC_LIB}" ]; then
-            NVRTC_UNVERIFIED=1
-        else
-            run_nvrtc_check "$KSRC" "$KTAG"
-        fi
+            if [ -z "${NVRTC_LIB:-}" ] || [ ! -r "${NVRTC_LIB}" ]; then
+                NVRTC_UNVERIFIED=1
+            else
+                run_nvrtc_check "$KSRC" "$KTAG" "$KMM"
+            fi
+        done
+        IFS="$OLD_IFS"
     done
 
     expect_compile_error "NVPTX opaque qs_bf16" "$BF16_ERR_RE" \
@@ -704,22 +944,28 @@ else
     NVRTC_UNVERIFIED=0
     CUDA_SRCS=()
     CUDA_TAGS=()
+    CUDA_MODES=()
     AMDGPU_SRCS=()
     AMDGPU_TAGS=()
+    AMDGPU_MODES=()
     PORTABLE_QK_COUNT=0
     for i in "${!KERNEL_SRCS[@]}"; do
         KSRC="${KERNEL_SRCS[$i]}"
         KBE="${KERNEL_BACKENDS[$i]}"
+        KMM="$(resolve_non_metal_modes "${KERNEL_MATH_MODES[$i]}")"
+        KMM_AMD="$(resolve_amdgpu_modes "${KERNEL_MATH_MODES[$i]}")"
         KTAG="k$((i + 1))_$(basename "$KSRC" .qk.hpp)"
         added=0
         if backends_has "$KBE" cuda; then
             CUDA_SRCS+=("$KSRC")
             CUDA_TAGS+=("$KTAG")
+            CUDA_MODES+=("$KMM")
             added=1
         fi
         if backends_has "$KBE" hip || backends_has "$KBE" rdna4_hsa; then
             AMDGPU_SRCS+=("$KSRC")
             AMDGPU_TAGS+=("$KTAG")
+            AMDGPU_MODES+=("$KMM_AMD")
             added=1
         fi
         if [ "$added" -eq 1 ]; then
@@ -733,6 +979,8 @@ else
     for i in "${!QKH_PATHS[@]}"; do
         QSRC="${QKH_PATHS[$i]}"
         QBE="${QKH_BACKENDS[$i]}"
+        QMM="$(resolve_non_metal_modes "${QKH_MATH_MODES[$i]}")"
+        QMM_AMD="$(resolve_amdgpu_modes "${QKH_MATH_MODES[$i]}")"
         QTAG="qkh$((i + 1))_$(basename "$QSRC" .qkh.hpp)"
         WRAP="${TMP_DIR}/${QTAG}.qk.hpp"
         added=0
@@ -740,12 +988,14 @@ else
             make_qkh_wrapper "$QSRC" "$WRAP"
             CUDA_SRCS+=("$WRAP")
             CUDA_TAGS+=("$QTAG")
+            CUDA_MODES+=("$QMM")
             added=1
         fi
         if backends_has "$QBE" hip || backends_has "$QBE" rdna4_hsa; then
             [ -f "$WRAP" ] || make_qkh_wrapper "$QSRC" "$WRAP"
             AMDGPU_SRCS+=("$WRAP")
             AMDGPU_TAGS+=("$QTAG")
+            AMDGPU_MODES+=("$QMM_AMD")
             added=1
         fi
         if [ "$added" -eq 1 ]; then
@@ -763,16 +1013,20 @@ else
     for i in "${!UNIT_PATHS[@]}"; do
         FSRC="${UNIT_PATHS[$i]}"
         FBE="${UNIT_BACKENDS[$i]}"
+        FMM="$(resolve_non_metal_modes "${UNIT_MATH_MODES[$i]}")"
+        FMM_AMD="$(resolve_amdgpu_modes "${UNIT_MATH_MODES[$i]}")"
         FTAG="fus$((i + 1))_$(basename "$FSRC" .metal)"
         added=0
         if backends_has "$FBE" cuda; then
             CUDA_SRCS+=("$FSRC")
             CUDA_TAGS+=("$FTAG")
+            CUDA_MODES+=("$FMM")
             added=1
         fi
         if backends_has "$FBE" hip || backends_has "$FBE" rdna4_hsa; then
             AMDGPU_SRCS+=("$FSRC")
             AMDGPU_TAGS+=("$FTAG")
+            AMDGPU_MODES+=("$FMM_AMD")
             added=1
         fi
         if [ "$added" -eq 1 ]; then
@@ -801,58 +1055,69 @@ else
         KSRC="${CUDA_SRCS[$i]}"
         KDIR="$(dirname "$KSRC")"
         KTAG="${CUDA_TAGS[$i]}"
+        KMMS="${CUDA_MODES[$i]}"
 
-        PTX_OUT="${TMP_DIR}/${KTAG}_sm86.ptx"
-        "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc \
-            -std=c++14 -O2 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 -S \
-            -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$PTX_OUT"
-        test -s "$PTX_OUT"
-        echo "[kg-aot] compiled target=cuda_ptx kernel=${KTAG} math_mode=unknown"
+        OLD_IFS="$IFS"
+        IFS=','
+        for KMM in $KMMS; do
+            IFS="$OLD_IFS"
+            portable_clang_mm_flags_for_mode "$KMM"
 
-        if [ -z "${NVRTC_LIB:-}" ] || [ ! -r "${NVRTC_LIB}" ]; then
-            NVRTC_UNVERIFIED=1
-        else
-            run_nvrtc_check "$KSRC" "$KTAG"
-        fi
+            PTX_OUT="${TMP_DIR}/${KTAG}_${KMM}_sm86.ptx"
+            "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc \
+                -std=c++14 -O2 ${PORTABLE_MM_FLAGS[@]+"${PORTABLE_MM_FLAGS[@]}"} -S \
+                -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$PTX_OUT"
+            test -s "$PTX_OUT"
+            echo "[kg-aot] compiled target=cuda_ptx kernel=${KTAG} math_mode=${KMM}"
 
-        LL_CUDA_O2="${TMP_DIR}/${KTAG}_sm86_o2.ll"
-        "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc \
-            -std=c++14 -O2 -gline-tables-only -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
-            -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_CUDA_O2"
-        test -s "$LL_CUDA_O2"
+            if [ -z "${NVRTC_LIB:-}" ] || [ ! -r "${NVRTC_LIB}" ]; then
+                NVRTC_UNVERIFIED=1
+            else
+                run_nvrtc_check "$KSRC" "$KTAG" "$KMM"
+            fi
+
+            LL_CUDA_O2="${TMP_DIR}/${KTAG}_${KMM}_sm86_o2.ll"
+            "$CLANG_BIN" -x cuda --cuda-device-only --cuda-gpu-arch=sm_86 -nocudalib -nocudainc \
+                -std=c++14 -O2 -gline-tables-only ${PORTABLE_MM_FLAGS[@]+"${PORTABLE_MM_FLAGS[@]}"} \
+                -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_CUDA_O2"
+            test -s "$LL_CUDA_O2"
+        done
+        IFS="$OLD_IFS"
     done
 
     for i in "${!AMDGPU_SRCS[@]}"; do
         KSRC="${AMDGPU_SRCS[$i]}"
         KDIR="$(dirname "$KSRC")"
         KTAG="${AMDGPU_TAGS[$i]}"
+        KMMS="${AMDGPU_MODES[$i]}"
 
         for ARCH_SPEC in "gfx1201:w32:" "gfx1201:w64:-mwavefrontsize64" "gfx942:w64:"; do
             IFS=":" read -r ARCH TAG EXTRA_FLAG <<< "$ARCH_SPEC"
             EXTRA_ARGS=()
             if [ -n "$EXTRA_FLAG" ]; then EXTRA_ARGS+=("$EXTRA_FLAG"); fi
 
-            HSACO_OUT="${TMP_DIR}/${KTAG}_${ARCH}_${TAG}.hsaco"
-            "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-                --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
-                -std=c++14 -O2 -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
-                -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$HSACO_OUT"
-            test -s "$HSACO_OUT"
-            echo "[kg-aot] compiled target=amdgpu_hsaco arch=${ARCH}_${TAG} kernel=${KTAG} math_mode=unknown"
+            OLD_IFS="$IFS"
+            IFS=','
+            for KMM in $KMMS; do
+                IFS="$OLD_IFS"
+                portable_clang_mm_flags_for_mode "$KMM"
 
-            HSACO_FAST="${TMP_DIR}/${KTAG}_${ARCH}_${TAG}_fast.hsaco"
-            "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-                --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
-                -std=c++14 -O2 -DQS_FAST_MATH=1 \
-                -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$HSACO_FAST"
-            test -s "$HSACO_FAST"
+                HSACO_OUT="${TMP_DIR}/${KTAG}_${KMM}_${ARCH}_${TAG}.hsaco"
+                "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+                    --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+                    -std=c++14 -O2 ${PORTABLE_MM_FLAGS[@]+"${PORTABLE_MM_FLAGS[@]}"} \
+                    -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$HSACO_OUT"
+                test -s "$HSACO_OUT"
+                echo "[kg-aot] compiled target=amdgpu_hsaco arch=${ARCH}_${TAG} kernel=${KTAG} math_mode=${KMM}"
 
-            LL_HIP_O2="${TMP_DIR}/${KTAG}_${ARCH}_${TAG}_o2.ll"
-            "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-                --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
-                -std=c++14 -O2 -gline-tables-only -ffp-contract=off -fno-fast-math -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
-                -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_HIP_O2"
-            test -s "$LL_HIP_O2"
+                LL_HIP_O2="${TMP_DIR}/${KTAG}_${KMM}_${ARCH}_${TAG}_o2.ll"
+                "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+                    --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+                    -std=c++14 -O2 -gline-tables-only ${PORTABLE_MM_FLAGS[@]+"${PORTABLE_MM_FLAGS[@]}"} \
+                    -S -emit-llvm -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$LL_HIP_O2"
+                test -s "$LL_HIP_O2"
+            done
+            IFS="$OLD_IFS"
         done
     done
 

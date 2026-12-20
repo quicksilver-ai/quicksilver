@@ -339,13 +339,13 @@ const Walker = struct {
     report: *root.Report,
     has_builtin_rule: bool = false,
     has_name_rule: bool = false,
+    has_string_rule: bool = false,
     has_position_rule: bool = false,
     has_fn_requires_rule: bool = false,
     has_no_self_after_rmw_rule: bool = false,
     has_untrusted_git_rule: bool = false,
     has_receiver_calls_rule: bool = false,
     has_literal_arg_rule: bool = false,
-    has_string_literal_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
@@ -718,7 +718,7 @@ const Walker = struct {
                                     try self.emitRowHit(ri, main_tok, bname, msg);
                                 }
                             },
-                            .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .forbid_string_literals => {},
+                            .names_only_in_owners, .strings_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
                         }
                     }
                 }
@@ -766,20 +766,20 @@ const Walker = struct {
                 }
             },
             .string_literal, .multiline_string_literal => {
-                if (self.has_string_literal_rule) {
+                if (self.has_string_rule) {
                     if (try ast.decodeStringNode(self.scratch, tree, node)) |decoded| {
                         defer self.scratch.free(decoded);
                         for (self.rows, 0..) |row, ri| {
                             if (!self.rowActiveHere(ri, self.in_test)) continue;
                             switch (row.rule) {
-                                .forbid_string_literals => |list| {
+                                .strings_only_in_owners => |list| {
                                     if (listContains(list, decoded)) {
                                         const msg = try std.fmt.allocPrint(self.allocator, "forbidden string literal '{s}' outside owner", .{decoded});
                                         defer self.allocator.free(msg);
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                else => {},
+                                .no_builtin, .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
                             }
                         }
                     }
@@ -849,7 +849,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .forbid_string_literals => {},
+                    .no_builtin, .strings_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
                 }
             }
         }
@@ -3365,13 +3365,13 @@ pub fn checkBytes(
 
     var has_builtin_rule = false;
     var has_name_rule = false;
+    var has_string_rule = false;
     var has_position_rule = false;
     var has_fn_requires_rule = false;
     var has_no_self_after_rmw_rule = false;
     var has_untrusted_git_rule = false;
     var has_receiver_calls_rule = false;
     var has_literal_arg_rule = false;
-    var has_string_literal_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
         for (row.owners) |owner| {
@@ -3390,6 +3390,7 @@ pub fn checkBytes(
                 has_name_rule = true;
                 has_decl_owners = true;
             },
+            .strings_only_in_owners => has_string_rule = true,
             .no_binop_on_field => {
                 has_name_rule = true;
                 has_position_rule = true;
@@ -3399,7 +3400,6 @@ pub fn checkBytes(
             .untrusted_git_subcommands => has_untrusted_git_rule = true,
             .receiver_aware_calls => has_receiver_calls_rule = true,
             .literal_arg => has_literal_arg_rule = true,
-            .forbid_string_literals => has_string_literal_rule = true,
         }
     }
 
@@ -3416,13 +3416,13 @@ pub fn checkBytes(
         .report = report,
         .has_builtin_rule = has_builtin_rule,
         .has_name_rule = has_name_rule,
+        .has_string_rule = has_string_rule,
         .has_position_rule = has_position_rule,
         .has_fn_requires_rule = has_fn_requires_rule,
         .has_no_self_after_rmw_rule = has_no_self_after_rmw_rule,
         .has_untrusted_git_rule = has_untrusted_git_rule,
         .has_receiver_calls_rule = has_receiver_calls_rule,
         .has_literal_arg_rule = has_literal_arg_rule,
-        .has_string_literal_rule = has_string_literal_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();

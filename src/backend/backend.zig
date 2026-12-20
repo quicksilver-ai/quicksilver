@@ -321,6 +321,12 @@ pub fn getVTableChecked(kind: BackendKind) Error!*const VTable {
     return registry.resolveVTable(kind);
 }
 
+/// Default native backend kind for the current compilation target.
+pub fn defaultBackendKind() BackendKind {
+    const builtin = @import("builtin");
+    return if (comptime builtin.os.tag == .macos) .metal else .cuda;
+}
+
 /// Propagates a load failure for the default backend that would be selected
 /// instead of silently substituting the built-in implementation.
 pub fn defaultVTableChecked() Error!*const VTable {
@@ -333,4 +339,149 @@ pub fn defaultVTableChecked() Error!*const VTable {
         if (registry.loadFailureError(kind)) |err| return err;
     }
     return &cuda.vtable;
+}
+
+/// Headless fail-closed `VTable` template for custom-vtable callers and downstream plugin tests.
+///
+/// Satisfies every mandatory `VTable` slot with safe sentinel device/stream lifecycle hooks
+/// (no built-in Metal/CUDA/HIP/RDNA4 calls, not gated on `builtin.is_test`) so callers can
+/// override only the hooks they inspect and use standard `Context.initWithVTable` + `Context.deinit`.
+pub fn stubVTable(kind: BackendKind) VTable {
+    const Stub = struct {
+        var dev_sentinel: u8 = 0;
+        var stream_sentinel: u8 = 0;
+
+        fn deviceInitDefaultMetal(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
+            _ = try backendConfigEagerV2(cfg);
+            out_info.* = .{ .backend = .metal, .has_unified_memory = true };
+            return @ptrCast(&dev_sentinel);
+        }
+        fn deviceInitDefaultCuda(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
+            _ = try backendConfigEagerV2(cfg);
+            out_info.* = .{ .backend = .cuda, .has_unified_memory = true };
+            return @ptrCast(&dev_sentinel);
+        }
+        fn deviceInitDefaultHip(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
+            _ = try backendConfigEagerV2(cfg);
+            out_info.* = .{ .backend = .hip, .has_unified_memory = true };
+            return @ptrCast(&dev_sentinel);
+        }
+        fn deviceInitDefaultRdna4(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
+            _ = try backendConfigEagerV2(cfg);
+            out_info.* = .{ .backend = .rdna4_hsa, .has_unified_memory = true };
+            return @ptrCast(&dev_sentinel);
+        }
+        fn deviceRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) Error!*anyopaque {
+            return @ptrCast(&stream_sentinel);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+        fn bufferAlloc(_: *anyopaque, _: usize, _: MemoryDomain) Error!RawBuffer {
+            return Error.UnsupportedOperation;
+        }
+        fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) Error!*anyopaque {
+            return Error.UnsupportedOperation;
+        }
+        fn bufferRetain(_: *anyopaque) ?*anyopaque {
+            return null;
+        }
+        fn bufferRelease(_: *anyopaque) void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!void {
+            return Error.UnsupportedOperation;
+        }
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {
+            return Error.UnsupportedOperation;
+        }
+        fn kernelCompile(_: *anyopaque, _: KernelLanguage, _: []const u8, _: [:0]const u8, _: MathMode) Error!CompiledKernel {
+            return Error.UnsupportedOperation;
+        }
+        fn kernelRelease(_: *anyopaque) void {}
+        fn eventCreate(_: *anyopaque) Error!*anyopaque {
+            return Error.UnsupportedOperation;
+        }
+        fn eventRelease(_: *anyopaque) void {}
+        fn eventValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn eventSignalCpu(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) Error!*anyopaque {
+            return Error.UnsupportedOperation;
+        }
+        fn cmdEventOp(_: *anyopaque, _: *anyopaque, _: u64) Error!void {
+            return Error.UnsupportedOperation;
+        }
+        fn cmdBeginCompute(_: *anyopaque) Error!*anyopaque {
+            return Error.UnsupportedOperation;
+        }
+        fn encSetKernel(_: *anyopaque, _: *anyopaque) void {}
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+        fn encBarrier(_: *anyopaque) void {}
+        fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn encEnd(_: *anyopaque) void {}
+        fn cmdAddCompletedHandler(_: *anyopaque, _: CmdCompletedFn, _: ?*anyopaque) Error!void {
+            return Error.UnsupportedOperation;
+        }
+        fn cmdCommitAsync(_: *anyopaque) Error!void {
+            return Error.UnsupportedOperation;
+        }
+        fn cmdTiming(_: *anyopaque) Error!Timing {
+            return Error.UnsupportedOperation;
+        }
+        fn cmdRelease(_: *anyopaque) void {}
+        fn lastError() []const u8 {
+            return "";
+        }
+    };
+    return .{
+        .kind = kind,
+        .deviceInitDefault = switch (kind) {
+            .metal => &Stub.deviceInitDefaultMetal,
+            .cuda => &Stub.deviceInitDefaultCuda,
+            .hip => &Stub.deviceInitDefaultHip,
+            .rdna4_hsa => &Stub.deviceInitDefaultRdna4,
+        },
+        .deviceRelease = &Stub.deviceRelease,
+        .deviceArchName = null,
+        .streamCreate = &Stub.streamCreate,
+        .streamRelease = &Stub.streamRelease,
+        .residencyAdd = null,
+        .residencyRemove = null,
+        .residencyCommit = null,
+        .bufferAlloc = &Stub.bufferAlloc,
+        .bufferWrapHostNoCopy = &Stub.bufferWrapHostNoCopy,
+        .bufferRetain = &Stub.bufferRetain,
+        .bufferPurge = null,
+        .bufferRelease = &Stub.bufferRelease,
+        .copyH2D = &Stub.copyH2D,
+        .copyD2H = &Stub.copyD2H,
+        .kernelCompile = &Stub.kernelCompile,
+        .kernelRelease = &Stub.kernelRelease,
+        .eventCreate = &Stub.eventCreate,
+        .eventRelease = &Stub.eventRelease,
+        .eventValue = &Stub.eventValue,
+        .eventSignalCpu = &Stub.eventSignalCpu,
+        .cmdBegin = &Stub.cmdBegin,
+        .cmdWaitEvent = &Stub.cmdEventOp,
+        .cmdSignalEvent = &Stub.cmdEventOp,
+        .cmdBeginCompute = &Stub.cmdBeginCompute,
+        .cmdBeginComputeConcurrent = null,
+        .encSetKernel = &Stub.encSetKernel,
+        .encSetBuffer = &Stub.encSetBuffer,
+        .encSetBuffers = null,
+        .encReplayBatch = null,
+        .encSetBytes = &Stub.encSetBytes,
+        .encSetSharedMem = &Stub.encSetSharedMem,
+        .encBarrier = &Stub.encBarrier,
+        .encLaunchBlocks = &Stub.encLaunch,
+        .encLaunchThreads = &Stub.encLaunch,
+        .encEnd = &Stub.encEnd,
+        .cmdAddCompletedHandler = &Stub.cmdAddCompletedHandler,
+        .cmdCommitAsync = &Stub.cmdCommitAsync,
+        .cmdWait = &Stub.cmdTiming,
+        .cmdCommitAndWait = &Stub.cmdTiming,
+        .cmdRelease = &Stub.cmdRelease,
+        .lastError = &Stub.lastError,
+    };
 }

@@ -271,6 +271,13 @@ typedef struct QsBackendVTable {
     const char* (*last_error)(void);
 } QsBackendVTable;
 
+// Backend plugins are trusted native code loaded via `dlopen`/`dlsym`.
+// The exported symbol `"qs_backend_plugin_init"` MUST be a function matching
+// `QsBackendPluginInitFn` (never a data symbol, because POSIX `dlsym` cannot
+// portably distinguish data symbols from function symbols).
+// On return 0 with `*out_abi_version == QS_BACKEND_ABI_VERSION`, `*out_vt`
+// must be a valid, naturally aligned (`alignof(QsBackendVTable)`) pointer to
+// a `QsBackendVTable` that remains valid for the lifetime of the process.
 typedef int (*QsBackendPluginInitFn)(const QsBackendVTable** out_vt, uint32_t* out_abi_version);
 
 // Core runtime C ABI for loading & querying backend extensions.

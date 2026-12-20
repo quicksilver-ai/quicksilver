@@ -1055,3 +1055,1189 @@ test "gpu: #667 qs_ops_layout copyStrided bf16x4/nd_vec16/transpose_tiled/2d_u16
     };
     try u3d_dst.expectGuardIntact();
 }
+
+// ============================================================================
+// #667 quickgroup-elem Slice 1 (#649): 17 previously untested kernels
+// (qs_unary_{bf16,f16,i32,u32}, qs_isfinite_{bf16,f16},
+//  qs_bin_{bf16,f16,u32}, qs_cmp_{bf16,f16,i32,u32,i64,u64,u8},
+//  qs_copy_strided_u64)
+// ============================================================================
+
+fn elemSlice1RintF32(x: f32) f32 {
+    if (!std.math.isFinite(x)) return x;
+    const fl = @floor(x);
+    const diff = x - fl;
+    const r = if (diff < 0.5)
+        fl
+    else if (diff > 0.5)
+        fl + 1.0
+    else if (@mod(fl, 2.0) == 0.0)
+        fl
+    else
+        fl + 1.0;
+    return std.math.copysign(r, x);
+}
+
+fn elemSlice1EvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
+    const m = qs.mlx;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
+    const ptr: ?[*]const T = switch (T) {
+        u16 => m.mlx_array_data_bfloat16(arr),
+        f16 => m.mlx_array_data_float16(arr),
+        f32 => m.mlx_array_data_float32(arr),
+        i32 => m.mlx_array_data_int32(arr),
+        u32 => m.mlx_array_data_uint32(arr),
+        i64 => m.mlx_array_data_int64(arr),
+        u64 => m.mlx_array_data_uint64(arr),
+        u8 => m.mlx_array_data_uint8(arr),
+        bool => m.mlx_array_data_bool(arr),
+        else => @compileError("unsupported elemSlice1EvalAndRead type"),
+    };
+    try std.testing.expect(ptr != null);
+    return ptr.?[0..n];
+}
+
+fn elemSlice1MakeStridedView(
+    a: qs.mlx.mlx_array,
+    s: qs.mlx.mlx_stream,
+) !qs.mlx.mlx_array {
+    // Input backing has shape [2, 7]; slice [0..2, 1..6] -> [2, 5] (padded stride [7, 1],
+    // non-zero byte_offset), then transpose axes [1, 0] -> [5, 2] with strides [1, 7].
+    const m = qs.mlx;
+    const st = [_]c_int{ 0, 1 };
+    const sp = [_]c_int{ 2, 6 };
+    const sr = [_]c_int{ 1, 1 };
+    var sl = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sl);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl, a, &st, 2, &sp, 2, &sr, 2, s));
+    const perm = [_]c_int{ 1, 0 };
+    var tr = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&tr, sl, &perm, 2, s));
+    return tr;
+}
+
+test "gpu: #667 qs_elem_slice1 unary (bf16, f16, i32, u32) contiguous + strided exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 1. qs_unary_bf16: contiguous [14] and padded-slice-transposed [5, 2] (from [2, 7]).
+    // Includes half-to-even ties (1.5, 2.5, -1.5, -2.5), rounding-up squares (1.5078125^2),
+    // zero, negative, positive, and NaN (for sign).
+    const bf_vals = [_]f32{
+        -3.5, -2.5, -2.265625, -1.5, -0.375, 0.0, 0.625,
+        1.5,  1.5078125, 2.5,  3.25, -4.75,  5.125, std.math.nan(f32),
+    };
+    var bf_bits: [14]u16 = undefined;
+    for (bf_vals, 0..) |v, i| bf_bits[i] = if (std.math.isNan(v)) 0x7FC0 else qs.f32ToBf16(v);
+    const sh2x7 = [_]c_int{ 2, 7 };
+    const bf_arr = m.mlx_array_new_data(@ptrCast(&bf_bits), &sh2x7, 2, .bfloat16);
+    defer _ = m.mlx_array_free(bf_arr);
+    const bf_strided = try elemSlice1MakeStridedView(bf_arr, s);
+    defer _ = m.mlx_array_free(bf_strided);
+
+    const FloatUnaryOp = enum { abs, sign, neg, sq, flr, cl, rnt };
+    for ([_]FloatUnaryOp{ .abs, .sign, .neg, .sq, .flr, .cl, .rnt }) |uop| {
+        for ([_]bool{ true, false }) |is_contig| {
+            const inp = if (is_contig) bf_arr else bf_strided;
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const rc = switch (uop) {
+                .abs => m.mlx_abs(&out, inp, s),
+                .sign => m.mlx_sign(&out, inp, s),
+                .neg => m.mlx_negative(&out, inp, s),
+                .sq => m.mlx_square(&out, inp, s),
+                .flr => m.mlx_floor(&out, inp, s),
+                .cl => m.mlx_ceil(&out, inp, s),
+                .rnt => m.mlx_round(&out, inp, 0, s),
+            };
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+            const n: usize = if (is_contig) 14 else 10;
+            const got = try elemSlice1EvalAndRead(u16, out, n);
+            for (0..n) |i| {
+                const src_idx = if (is_contig) i else (i % 2) * 7 + (i / 2 + 1);
+                const x = qs.bf16ToF32(bf_bits[src_idx]);
+                const ref_f: f32 = switch (uop) {
+                    .abs => @abs(x),
+                    .sign => if (std.math.isNan(x)) std.math.nan(f32) else if (x > 0.0) 1.0 else if (x < 0.0) -1.0 else 0.0,
+                    .neg => -x,
+                    .sq => x * x,
+                    .flr => @floor(x),
+                    .cl => @ceil(x),
+                    .rnt => elemSlice1RintF32(x),
+                };
+                if (std.math.isNan(ref_f)) {
+                    try std.testing.expect(std.math.isNan(qs.bf16ToF32(got[i])));
+                } else {
+                    try std.testing.expectEqual(qs.f32ToBf16(ref_f), got[i]);
+                }
+            }
+        }
+    }
+
+    // 2. qs_unary_f16: contiguous [14] and strided [5, 2].
+    const f16_vals = [_]f32{
+        -3.5, -2.5, -1.751953125, -1.5, -0.375, 0.0, 0.625,
+        1.5,  1.5009765625, 2.5,  3.25, -4.75,  5.125, std.math.nan(f32),
+    };
+    var f16_host: [14]f16 = undefined;
+    for (f16_vals, 0..) |v, i| f16_host[i] = @floatCast(v);
+    const f16_arr = m.mlx_array_new_data(@ptrCast(&f16_host), &sh2x7, 2, .float16);
+    defer _ = m.mlx_array_free(f16_arr);
+    const f16_strided = try elemSlice1MakeStridedView(f16_arr, s);
+    defer _ = m.mlx_array_free(f16_strided);
+
+    for ([_]FloatUnaryOp{ .abs, .sign, .neg, .sq, .flr, .cl, .rnt }) |uop| {
+        for ([_]bool{ true, false }) |is_contig| {
+            const inp = if (is_contig) f16_arr else f16_strided;
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const rc = switch (uop) {
+                .abs => m.mlx_abs(&out, inp, s),
+                .sign => m.mlx_sign(&out, inp, s),
+                .neg => m.mlx_negative(&out, inp, s),
+                .sq => m.mlx_square(&out, inp, s),
+                .flr => m.mlx_floor(&out, inp, s),
+                .cl => m.mlx_ceil(&out, inp, s),
+                .rnt => m.mlx_round(&out, inp, 0, s),
+            };
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+            const n: usize = if (is_contig) 14 else 10;
+            const got = try elemSlice1EvalAndRead(f16, out, n);
+            for (0..n) |i| {
+                const src_idx = if (is_contig) i else (i % 2) * 7 + (i / 2 + 1);
+                const x: f32 = @floatCast(f16_host[src_idx]);
+                const ref_f: f32 = switch (uop) {
+                    .abs => @abs(x),
+                    .sign => if (std.math.isNan(x)) std.math.nan(f32) else if (x > 0.0) 1.0 else if (x < 0.0) -1.0 else 0.0,
+                    .neg => -x,
+                    .sq => x * x,
+                    .flr => @floor(x),
+                    .cl => @ceil(x),
+                    .rnt => elemSlice1RintF32(x),
+                };
+                if (std.math.isNan(ref_f)) {
+                    try std.testing.expect(std.math.isNan(@as(f32, @floatCast(got[i]))));
+                } else {
+                    const ref_h: f16 = @floatCast(ref_f);
+                    try std.testing.expectEqual(@as(u16, @bitCast(ref_h)), @as(u16, @bitCast(got[i])));
+                }
+            }
+        }
+    }
+
+    // 3. qs_unary_i32: contiguous [14] and strided [5, 2] across abs, sign, negative, square.
+    const i32_host = [_]i32{ -1000, -47, -1, 0, 1, 13, 321, -7, 29, -512, 88, -3, 19, 4096 };
+    const i32_arr = m.mlx_array_new_data(@ptrCast(&i32_host), &sh2x7, 2, .int32);
+    defer _ = m.mlx_array_free(i32_arr);
+    const i32_strided = try elemSlice1MakeStridedView(i32_arr, s);
+    defer _ = m.mlx_array_free(i32_strided);
+
+    const IntUnaryOp = enum { abs, sign, neg, sq };
+    for ([_]IntUnaryOp{ .abs, .sign, .neg, .sq }) |uop| {
+        for ([_]bool{ true, false }) |is_contig| {
+            const inp = if (is_contig) i32_arr else i32_strided;
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const rc = switch (uop) {
+                .abs => m.mlx_abs(&out, inp, s),
+                .sign => m.mlx_sign(&out, inp, s),
+                .neg => m.mlx_negative(&out, inp, s),
+                .sq => m.mlx_square(&out, inp, s),
+            };
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+            const n: usize = if (is_contig) 14 else 10;
+            const got = try elemSlice1EvalAndRead(i32, out, n);
+            for (0..n) |i| {
+                const src_idx = if (is_contig) i else (i % 2) * 7 + (i / 2 + 1);
+                const v = i32_host[src_idx];
+                const ref_v: i32 = switch (uop) {
+                    .abs => if (v < 0) -v else v,
+                    .sign => if (v > 0) 1 else if (v < 0) -1 else 0,
+                    .neg => -v,
+                    .sq => v * v,
+                };
+                try std.testing.expectEqual(ref_v, got[i]);
+            }
+        }
+    }
+
+    // 4. qs_unary_u32: contiguous [14] and strided [5, 2] across sign, negative, square (wrapping + >2^31).
+    const u32_host = [_]u32{
+        0, 1, 7, 19, 65537, 0x8000_0005, 0xFFFF_FFFF,
+        2, 11, 0x8000_0000, 300, 0x10003, 99991, 0xDEAD_BEEF,
+    };
+    const u32_arr = m.mlx_array_new_data(@ptrCast(&u32_host), &sh2x7, 2, .uint32);
+    defer _ = m.mlx_array_free(u32_arr);
+    const u32_strided = try elemSlice1MakeStridedView(u32_arr, s);
+    defer _ = m.mlx_array_free(u32_strided);
+
+    for ([_]IntUnaryOp{ .sign, .neg, .sq }) |uop| {
+        for ([_]bool{ true, false }) |is_contig| {
+            const inp = if (is_contig) u32_arr else u32_strided;
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const rc = switch (uop) {
+                .abs => unreachable,
+                .sign => m.mlx_sign(&out, inp, s),
+                .neg => m.mlx_negative(&out, inp, s),
+                .sq => m.mlx_square(&out, inp, s),
+            };
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+            const n: usize = if (is_contig) 14 else 10;
+            const got = try elemSlice1EvalAndRead(u32, out, n);
+            for (0..n) |i| {
+                const src_idx = if (is_contig) i else (i % 2) * 7 + (i / 2 + 1);
+                const v = u32_host[src_idx];
+                const ref_v: u32 = switch (uop) {
+                    .abs => unreachable,
+                    .sign => if (v > 0) 1 else 0,
+                    .neg => 0 -% v,
+                    .sq => v *% v,
+                };
+                try std.testing.expectEqual(ref_v, got[i]);
+            }
+        }
+    }
+}
+
+test "gpu: #667 qs_elem_slice1 isfinite (bf16, f16) contiguous + strided exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const sh2x7 = [_]c_int{ 2, 7 };
+
+    // 1. qs_isfinite_bf16: finite (+/-0, normal, subnormal, max), +/-inf, +qNaN, -sNaN.
+    const bf_bits = [_]u16{
+        0x0000, // +0.0 (finite)
+        0x8000, // -0.0 (finite)
+        0x7F80, // +inf (non-finite)
+        0x0001, // min positive subnormal (finite)
+        0x7FC0, // +qNaN (non-finite)
+        0x7F7F, // max finite bf16 (finite)
+        0xFF80, // -inf (non-finite)
+        0xC060, // -3.5 (finite)
+        0xFFC1, // -NaN (non-finite)
+        0x4228, // 42.0 (finite)
+        0xFF7F, // -max finite bf16 (finite)
+        0x7F80, // +inf (non-finite)
+        0x8001, // -subnormal (finite)
+        0x7FA1, // sNaN (non-finite)
+    };
+    const bf_arr = m.mlx_array_new_data(@ptrCast(&bf_bits), &sh2x7, 2, .bfloat16);
+    defer _ = m.mlx_array_free(bf_arr);
+    const bf_strided = try elemSlice1MakeStridedView(bf_arr, s);
+    defer _ = m.mlx_array_free(bf_strided);
+
+    for ([_]bool{ true, false }) |is_contig| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_isfinite(&out, if (is_contig) bf_arr else bf_strided, s));
+        const n: usize = if (is_contig) 14 else 10;
+        const got = try elemSlice1EvalAndRead(bool, out, n);
+        for (0..n) |i| {
+            const src_idx = if (is_contig) i else (i % 2) * 7 + (i / 2 + 1);
+            const expected = std.math.isFinite(qs.bf16ToF32(bf_bits[src_idx]));
+            try std.testing.expectEqual(expected, got[i]);
+        }
+    }
+
+    // 2. qs_isfinite_f16: finite (+/-0, normal, subnormal, max), +/-inf, +qNaN, -sNaN.
+    const f16_bits = [_]u16{
+        0x0000, // +0.0 (finite)
+        0x8000, // -0.0 (finite)
+        0x7C00, // +inf (non-finite)
+        0x0001, // min positive subnormal (finite)
+        0x7E00, // +qNaN (non-finite)
+        0x7BFF, // max finite f16 (finite)
+        0xFC00, // -inf (non-finite)
+        0xC300, // -3.5 (finite)
+        0xFE01, // -NaN (non-finite)
+        0x5140, // 42.0 (finite)
+        0xFBFF, // -max finite f16 (finite)
+        0x7C00, // +inf (non-finite)
+        0x8001, // -subnormal (finite)
+        0x7D01, // sNaN (non-finite)
+    };
+    const f16_arr = m.mlx_array_new_data(@ptrCast(&f16_bits), &sh2x7, 2, .float16);
+    defer _ = m.mlx_array_free(f16_arr);
+    const f16_strided = try elemSlice1MakeStridedView(f16_arr, s);
+    defer _ = m.mlx_array_free(f16_strided);
+
+    for ([_]bool{ true, false }) |is_contig| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_isfinite(&out, if (is_contig) f16_arr else f16_strided, s));
+        const n: usize = if (is_contig) 14 else 10;
+        const got = try elemSlice1EvalAndRead(bool, out, n);
+        for (0..n) |i| {
+            const src_idx = if (is_contig) i else (i % 2) * 7 + (i / 2 + 1);
+            const h: f16 = @bitCast(f16_bits[src_idx]);
+            const expected = std.math.isFinite(@as(f32, @floatCast(h)));
+            try std.testing.expectEqual(expected, got[i]);
+        }
+    }
+}
+
+test "gpu: #667 qs_elem_slice1 binary (qs_bin_bf16 unaligned/non-v8, qs_bin_f16, qs_bin_u32) exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const FloatBinOp = enum { add, sub, mul, div, fdiv, max, min, rem };
+
+    // 1. qs_bin_bf16: broadcast [3, 1] x [1, 7] -> [3, 7] (cols=7 < 8 and non-contig, so
+    //    mlx.zig bypasses both ext.ops.elemwiseBf16 and qs_bin_bf16_bcast_v8 and dispatches
+    //    qs_bin_bf16 directly for every op including add and mul).
+    const bf_a_vals = [_]f32{ -3.5, 1.25, 6.75 };
+    const bf_b_vals = [_]f32{ -2.0, -0.5, 0.75, 1.5, 2.25, 4.0, std.math.nan(f32) };
+    var bf_a_bits: [3]u16 = undefined;
+    var bf_b_bits: [7]u16 = undefined;
+    for (bf_a_vals, 0..) |v, i| bf_a_bits[i] = qs.f32ToBf16(v);
+    for (bf_b_vals, 0..) |v, i| bf_b_bits[i] = if (std.math.isNan(v)) 0x7FC0 else qs.f32ToBf16(v);
+    const sh3x1 = [_]c_int{ 3, 1 };
+    const sh1x7 = [_]c_int{ 1, 7 };
+    const bf_a = m.mlx_array_new_data(@ptrCast(&bf_a_bits), &sh3x1, 2, .bfloat16);
+    defer _ = m.mlx_array_free(bf_a);
+    const bf_b = m.mlx_array_new_data(@ptrCast(&bf_b_bits), &sh1x7, 2, .bfloat16);
+    defer _ = m.mlx_array_free(bf_b);
+
+    for ([_]FloatBinOp{ .add, .sub, .mul, .div, .fdiv, .max, .min, .rem }) |bop| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const rc = switch (bop) {
+            .add => m.mlx_add(&out, bf_a, bf_b, s),
+            .sub => m.mlx_subtract(&out, bf_a, bf_b, s),
+            .mul => m.mlx_multiply(&out, bf_a, bf_b, s),
+            .div => m.mlx_divide(&out, bf_a, bf_b, s),
+            .fdiv => m.mlx_floor_divide(&out, bf_a, bf_b, s),
+            .max => m.mlx_maximum(&out, bf_a, bf_b, s),
+            .min => m.mlx_minimum(&out, bf_a, bf_b, s),
+            .rem => m.mlx_remainder(&out, bf_a, bf_b, s),
+        };
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        const got = try elemSlice1EvalAndRead(u16, out, 21);
+        for (0..3) |r| for (0..7) |c| {
+            const a = qs.bf16ToF32(bf_a_bits[r]);
+            const b = qs.bf16ToF32(bf_b_bits[c]);
+            const ref_f: f32 = switch (bop) {
+                .add => a + b,
+                .sub => a - b,
+                .mul => a * b,
+                .div => a / b,
+                .fdiv => @floor(a / b),
+                .max => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f32) else @max(a, b),
+                .min => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f32) else @min(a, b),
+                .rem => a - @floor(a / b) * b,
+            };
+            const got_u = got[r * 7 + c];
+            if (std.math.isNan(ref_f)) {
+                try std.testing.expect(std.math.isNan(qs.bf16ToF32(got_u)));
+            } else {
+                try std.testing.expectEqual(qs.f32ToBf16(ref_f), got_u);
+            }
+        };
+    }
+    // Also exercise qs_bin_bf16 contiguous (is_contig=1, non-multiple-of-8 len=10) and op=7 (logaddexp).
+    {
+        const sh10 = [_]c_int{10};
+        const la_bits = [_]u16{
+            0x0000,               // [0] (0, 0) -> ln(2)
+            0x7F80,               // [1] (+inf, +inf) -> +inf (infinity guard)
+            0xFF80,               // [2] (-inf, -inf) -> -inf (infinity guard)
+            0xFF80,               // [3] (-inf, 1.25) -> 1.25
+            0x7F80,               // [4] (+inf, -4.0) -> +inf
+            qs.f32ToBf16(100.0),  // [5] (100, -10) -> 100 (kills max/min swap -> +inf)
+            qs.f32ToBf16(-10.0),  // [6] (-10, 100) -> 100 (kills max/min swap -> +inf)
+            qs.f32ToBf16(2.5),    // [7] (2.5, -inf) -> 2.5
+            0x7FC0,               // [8] (NaN, 1.0) -> NaN
+            qs.f32ToBf16(3.0),    // [9] (3.0, NaN) -> NaN
+        };
+        const lb_bits = [_]u16{
+            0x0000,
+            0x7F80,
+            0xFF80,
+            qs.f32ToBf16(1.25),
+            qs.f32ToBf16(-4.0),
+            qs.f32ToBf16(-10.0),
+            qs.f32ToBf16(100.0),
+            0xFF80,
+            qs.f32ToBf16(1.0),
+            0x7FC0,
+        };
+        const la = m.mlx_array_new_data(@ptrCast(&la_bits), &sh10, 1, .bfloat16);
+        defer _ = m.mlx_array_free(la);
+        const lb = m.mlx_array_new_data(@ptrCast(&lb_bits), &sh10, 1, .bfloat16);
+        defer _ = m.mlx_array_free(lb);
+
+        var sub_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sub_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_subtract(&sub_c, la, lb, s));
+        const got_sub = try elemSlice1EvalAndRead(u16, sub_c, 10);
+        for (0..10) |i| {
+            const ref_s = qs.bf16ToF32(la_bits[i]) - qs.bf16ToF32(lb_bits[i]);
+            if (std.math.isNan(ref_s)) {
+                try std.testing.expect(std.math.isNan(qs.bf16ToF32(got_sub[i])));
+            } else {
+                try std.testing.expectEqual(qs.f32ToBf16(ref_s), got_sub[i]);
+            }
+        }
+
+        var lae = m.mlx_array_new();
+        defer _ = m.mlx_array_free(lae);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_logaddexp(&lae, la, lb, s));
+        const got_lae = try elemSlice1EvalAndRead(u16, lae, 10);
+        try std.testing.expectEqual(qs.f32ToBf16(@log(@as(f32, 2.0))), got_lae[0]);
+        try std.testing.expectEqual(@as(u16, 0x7F80), got_lae[1]);
+        try std.testing.expectEqual(@as(u16, 0xFF80), got_lae[2]);
+        try std.testing.expectEqual(qs.f32ToBf16(1.25), got_lae[3]);
+        try std.testing.expectEqual(@as(u16, 0x7F80), got_lae[4]);
+        try std.testing.expectEqual(qs.f32ToBf16(100.0), got_lae[5]);
+        try std.testing.expectEqual(qs.f32ToBf16(100.0), got_lae[6]);
+        try std.testing.expectEqual(qs.f32ToBf16(2.5), got_lae[7]);
+        try std.testing.expect(std.math.isNan(qs.bf16ToF32(got_lae[8])));
+        try std.testing.expect(std.math.isNan(qs.bf16ToF32(got_lae[9])));
+    }
+
+    // 2. qs_bin_f16: broadcast [3, 1] x [1, 7] -> [3, 7] (strided broadcast) and contiguous [7].
+    var f16_a_host: [3]f16 = undefined;
+    var f16_b_host: [7]f16 = undefined;
+    for (bf_a_vals, 0..) |v, i| f16_a_host[i] = @floatCast(v);
+    for (bf_b_vals, 0..) |v, i| f16_b_host[i] = @floatCast(v);
+    const f16_a = m.mlx_array_new_data(@ptrCast(&f16_a_host), &sh3x1, 2, .float16);
+    defer _ = m.mlx_array_free(f16_a);
+    const f16_b = m.mlx_array_new_data(@ptrCast(&f16_b_host), &sh1x7, 2, .float16);
+    defer _ = m.mlx_array_free(f16_b);
+
+    for ([_]FloatBinOp{ .add, .sub, .mul, .div, .fdiv, .max, .min, .rem }) |bop| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const rc = switch (bop) {
+            .add => m.mlx_add(&out, f16_a, f16_b, s),
+            .sub => m.mlx_subtract(&out, f16_a, f16_b, s),
+            .mul => m.mlx_multiply(&out, f16_a, f16_b, s),
+            .div => m.mlx_divide(&out, f16_a, f16_b, s),
+            .fdiv => m.mlx_floor_divide(&out, f16_a, f16_b, s),
+            .max => m.mlx_maximum(&out, f16_a, f16_b, s),
+            .min => m.mlx_minimum(&out, f16_a, f16_b, s),
+            .rem => m.mlx_remainder(&out, f16_a, f16_b, s),
+        };
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        const got = try elemSlice1EvalAndRead(f16, out, 21);
+        for (0..3) |r| for (0..7) |c| {
+            const a: f32 = @floatCast(f16_a_host[r]);
+            const b: f32 = @floatCast(f16_b_host[c]);
+            const ref_f: f32 = switch (bop) {
+                .add => a + b,
+                .sub => a - b,
+                .mul => a * b,
+                .div => a / b,
+                .fdiv => @floor(a / b),
+                .max => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f32) else @max(a, b),
+                .min => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f32) else @min(a, b),
+                .rem => a - @floor(a / b) * b,
+            };
+            const got_h = got[r * 7 + c];
+            if (std.math.isNan(ref_f)) {
+                try std.testing.expect(std.math.isNan(@as(f32, @floatCast(got_h))));
+            } else {
+                const ref_h: f16 = @floatCast(ref_f);
+                try std.testing.expectEqual(@as(u16, @bitCast(ref_h)), @as(u16, @bitCast(got_h)));
+            }
+        };
+    }
+    // Contiguous [7] x [7] (is_contig=1) path for qs_bin_f16 (incl. logaddexp same-sign infinities).
+    {
+        const sh7 = [_]c_int{7};
+        const f16_ca = [_]f16{ -3.5, 0.0, @bitCast(@as(u16, 0x7C00)), @bitCast(@as(u16, 0xFC00)), 100.0, -10.0, @bitCast(@as(u16, 0x7E00)) };
+        const f16_cb = [_]f16{ 1.25, 0.0, @bitCast(@as(u16, 0x7C00)), @bitCast(@as(u16, 0xFC00)), -10.0, 100.0, 1.0 };
+        const ca = m.mlx_array_new_data(@ptrCast(&f16_ca), &sh7, 1, .float16);
+        defer _ = m.mlx_array_free(ca);
+        const cb = m.mlx_array_new_data(@ptrCast(&f16_cb), &sh7, 1, .float16);
+        defer _ = m.mlx_array_free(cb);
+
+        var out_sub = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_sub);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_subtract(&out_sub, ca, cb, s));
+        const got_sub = try elemSlice1EvalAndRead(f16, out_sub, 7);
+        for (0..7) |i| {
+            const ref_s: f32 = @as(f32, @floatCast(f16_ca[i])) - @as(f32, @floatCast(f16_cb[i]));
+            if (std.math.isNan(ref_s)) {
+                try std.testing.expect(std.math.isNan(@as(f32, @floatCast(got_sub[i]))));
+            } else {
+                const ref_h: f16 = @floatCast(ref_s);
+                try std.testing.expectEqual(@as(u16, @bitCast(ref_h)), @as(u16, @bitCast(got_sub[i])));
+            }
+        }
+
+        var out_lae = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_lae);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_logaddexp(&out_lae, ca, cb, s));
+        const got_lae = try elemSlice1EvalAndRead(f16, out_lae, 7);
+        try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, @floatCast(@log(@as(f32, 2.0)))))), @as(u16, @bitCast(got_lae[1])));
+        try std.testing.expectEqual(@as(u16, 0x7C00), @as(u16, @bitCast(got_lae[2])));
+        try std.testing.expectEqual(@as(u16, 0xFC00), @as(u16, @bitCast(got_lae[3])));
+        try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 100.0))), @as(u16, @bitCast(got_lae[4])));
+        try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, 100.0))), @as(u16, @bitCast(got_lae[5])));
+        try std.testing.expect(std.math.isNan(@as(f32, @floatCast(got_lae[6]))));
+    }
+
+    // 3. qs_bin_u32: broadcast [3, 1] x [1, 7] -> [3, 7] and contiguous [7] with >2^31 values
+    //    (catches signed bugs), y == 0 (div/rem-by-zero -> 0 guard), and shift counts >= 32 (& 31u mask).
+    const u32_a_host = [_]u32{ 0, 0x8000_0005, 0xFEDC_BA98 };
+    const u32_b_host = [_]u32{ 0, 1, 3, 7, 33, 0x8000_0001, 0x0F0F_0F0F };
+    const u32_a = m.mlx_array_new_data(@ptrCast(&u32_a_host), &sh3x1, 2, .uint32);
+    defer _ = m.mlx_array_free(u32_a);
+    const u32_b = m.mlx_array_new_data(@ptrCast(&u32_b_host), &sh1x7, 2, .uint32);
+    defer _ = m.mlx_array_free(u32_b);
+
+    const U32BinOp = enum { add, sub, mul, fdiv, max, min, rem, band, bxor, lsh, rsh };
+    for ([_]U32BinOp{ .add, .sub, .mul, .fdiv, .max, .min, .rem, .band, .bxor, .lsh, .rsh }) |uop| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const rc = switch (uop) {
+            .add => m.mlx_add(&out, u32_a, u32_b, s),
+            .sub => m.mlx_subtract(&out, u32_a, u32_b, s),
+            .mul => m.mlx_multiply(&out, u32_a, u32_b, s),
+            .fdiv => m.mlx_floor_divide(&out, u32_a, u32_b, s),
+            .max => m.mlx_maximum(&out, u32_a, u32_b, s),
+            .min => m.mlx_minimum(&out, u32_a, u32_b, s),
+            .rem => m.mlx_remainder(&out, u32_a, u32_b, s),
+            .band => m.mlx_bitwise_and(&out, u32_a, u32_b, s),
+            .bxor => m.mlx_bitwise_xor(&out, u32_a, u32_b, s),
+            .lsh => m.mlx_left_shift(&out, u32_a, u32_b, s),
+            .rsh => m.mlx_right_shift(&out, u32_a, u32_b, s),
+        };
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        const got = try elemSlice1EvalAndRead(u32, out, 21);
+        for (0..3) |r| for (0..7) |c| {
+            const x = u32_a_host[r];
+            const y = u32_b_host[c];
+            const ref_u: u32 = switch (uop) {
+                .add => x +% y,
+                .sub => x -% y,
+                .mul => x *% y,
+                .fdiv => if (y != 0) x / y else 0,
+                .max => @max(x, y),
+                .min => @min(x, y),
+                .rem => if (y != 0) x % y else 0,
+                .band => x & y,
+                .bxor => x ^ y,
+                .lsh => x << @as(u5, @truncate(y)),
+                .rsh => x >> @as(u5, @truncate(y)),
+            };
+            try std.testing.expectEqual(ref_u, got[r * 7 + c]);
+        };
+    }
+    // Contiguous [7] x [7] (is_contig=1) path for qs_bin_u32.
+    {
+        const sh7 = [_]c_int{7};
+        const u32_ca = [_]u32{ 0x8000_0005, 17, 0xFEDC_BA98, 0, 0xFFFF_FFFF, 42, 0x1234_5678 };
+        const u32_cb = [_]u32{ 1, 33, 3, 0, 0x8000_0001, 7, 0x0F0F_0F0F };
+        const ca = m.mlx_array_new_data(@ptrCast(&u32_ca), &sh7, 1, .uint32);
+        defer _ = m.mlx_array_free(ca);
+        const cb = m.mlx_array_new_data(@ptrCast(&u32_cb), &sh7, 1, .uint32);
+        defer _ = m.mlx_array_free(cb);
+        var out_c = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_c);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_subtract(&out_c, ca, cb, s));
+        const got_c = try elemSlice1EvalAndRead(u32, out_c, 7);
+        for (0..7) |i| try std.testing.expectEqual(u32_ca[i] -% u32_cb[i], got_c[i]);
+    }
+}
+
+test "gpu: #667 qs_elem_slice1 compare (bf16, f16, i32, u32, i64, u64, u8) broadcast exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const sh3x1 = [_]c_int{ 3, 1 };
+    const sh1x5 = [_]c_int{ 1, 5 };
+    const CmpOp = enum { eq, gt, ge, lt, le };
+
+    // 1. qs_cmp_bf16 (incl. -0.0 == +0.0, +/-inf, NaN, and equal_nan via mlx_array_equal).
+    const bf_a_bits = [_]u16{ 0x8000, qs.f32ToBf16(-2.5), 0x7FC0 }; // -0.0, -2.5, NaN
+    const bf_b_bits = [_]u16{ 0x0000, qs.f32ToBf16(-2.5), qs.f32ToBf16(1.5), 0x7F80, 0x7FC0 }; // +0.0, -2.5, 1.5, +inf, NaN
+    const bf_a = m.mlx_array_new_data(@ptrCast(&bf_a_bits), &sh3x1, 2, .bfloat16);
+    defer _ = m.mlx_array_free(bf_a);
+    const bf_b = m.mlx_array_new_data(@ptrCast(&bf_b_bits), &sh1x5, 2, .bfloat16);
+    defer _ = m.mlx_array_free(bf_b);
+
+    for ([_]CmpOp{ .eq, .gt, .ge, .lt, .le }) |cop| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const rc = switch (cop) {
+            .eq => m.mlx_equal(&out, bf_a, bf_b, s),
+            .gt => m.mlx_greater(&out, bf_a, bf_b, s),
+            .ge => m.mlx_greater_equal(&out, bf_a, bf_b, s),
+            .lt => m.mlx_less(&out, bf_a, bf_b, s),
+            .le => m.mlx_less_equal(&out, bf_a, bf_b, s),
+        };
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        const got = try elemSlice1EvalAndRead(bool, out, 15);
+        for (0..3) |r| for (0..5) |c| {
+            const x = qs.bf16ToF32(bf_a_bits[r]);
+            const y = qs.bf16ToF32(bf_b_bits[c]);
+            const ref_b = switch (cop) {
+                .eq => x == y,
+                .gt => x > y,
+                .ge => x >= y,
+                .lt => x < y,
+                .le => x <= y,
+            };
+            try std.testing.expectEqual(ref_b, got[r * 5 + c]);
+        };
+    }
+    {
+        // Distinct arrays for equal_nan positive and negative cases (kills `case 6u: return true`,
+        // `(a==b)||isnan(a)`, `(a==b)||isnan(b)`, and `(a==b)||isnan(a)||isnan(b)`).
+        const sh3 = [_]c_int{3};
+        const eq_x_bits = [_]u16{ 0x7FC0, qs.f32ToBf16(-2.5), 0x8000 }; // NaN, -2.5, -0.0
+        const eq_y_bits = [_]u16{ 0x7FC0, qs.f32ToBf16(-2.5), 0x0000 }; // NaN, -2.5, +0.0
+        const ne_fin_bits = [_]u16{ 0x7FC0, qs.f32ToBf16(1.5), 0x0000 }; // finite mismatch
+        const ne_r_bits = [_]u16{ qs.f32ToBf16(1.0), qs.f32ToBf16(-2.5), 0x0000 }; // left NaN, right finite
+        const eq_x = m.mlx_array_new_data(@ptrCast(&eq_x_bits), &sh3, 1, .bfloat16);
+        defer _ = m.mlx_array_free(eq_x);
+        const eq_y = m.mlx_array_new_data(@ptrCast(&eq_y_bits), &sh3, 1, .bfloat16);
+        defer _ = m.mlx_array_free(eq_y);
+        const ne_fin = m.mlx_array_new_data(@ptrCast(&ne_fin_bits), &sh3, 1, .bfloat16);
+        defer _ = m.mlx_array_free(ne_fin);
+        const ne_r = m.mlx_array_new_data(@ptrCast(&ne_r_bits), &sh3, 1, .bfloat16);
+        defer _ = m.mlx_array_free(ne_r);
+
+        var r_f = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_f);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_equal(&r_f, eq_x, eq_y, false, s));
+        try std.testing.expectEqual(false, (try elemSlice1EvalAndRead(bool, r_f, 1))[0]);
+
+        var r_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_t);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_equal(&r_t, eq_x, eq_y, true, s));
+        try std.testing.expectEqual(true, (try elemSlice1EvalAndRead(bool, r_t, 1))[0]);
+
+        var r_ne_fin = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_ne_fin);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_equal(&r_ne_fin, eq_x, ne_fin, true, s));
+        try std.testing.expectEqual(false, (try elemSlice1EvalAndRead(bool, r_ne_fin, 1))[0]);
+
+        var r_ne_l = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_ne_l);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_equal(&r_ne_l, eq_x, ne_r, true, s));
+        try std.testing.expectEqual(false, (try elemSlice1EvalAndRead(bool, r_ne_l, 1))[0]);
+
+        var r_ne_r = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_ne_r);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_equal(&r_ne_r, ne_r, eq_x, true, s));
+        try std.testing.expectEqual(false, (try elemSlice1EvalAndRead(bool, r_ne_r, 1))[0]);
+    }
+
+    // 2. qs_cmp_f16 (incl. -0.0 == +0.0, +/-inf, NaN, and equal_nan).
+    const f16_a_bits = [_]u16{ 0x8000, @bitCast(@as(f16, -2.5)), 0x7E00 };
+    const f16_b_bits = [_]u16{ 0x0000, @bitCast(@as(f16, -2.5)), @bitCast(@as(f16, 1.5)), 0x7C00, 0x7E00 };
+    const f16_a = m.mlx_array_new_data(@ptrCast(&f16_a_bits), &sh3x1, 2, .float16);
+    defer _ = m.mlx_array_free(f16_a);
+    const f16_b = m.mlx_array_new_data(@ptrCast(&f16_b_bits), &sh1x5, 2, .float16);
+    defer _ = m.mlx_array_free(f16_b);
+
+    for ([_]CmpOp{ .eq, .gt, .ge, .lt, .le }) |cop| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const rc = switch (cop) {
+            .eq => m.mlx_equal(&out, f16_a, f16_b, s),
+            .gt => m.mlx_greater(&out, f16_a, f16_b, s),
+            .ge => m.mlx_greater_equal(&out, f16_a, f16_b, s),
+            .lt => m.mlx_less(&out, f16_a, f16_b, s),
+            .le => m.mlx_less_equal(&out, f16_a, f16_b, s),
+        };
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        const got = try elemSlice1EvalAndRead(bool, out, 15);
+        for (0..3) |r| for (0..5) |c| {
+            const x: f32 = @floatCast(@as(f16, @bitCast(f16_a_bits[r])));
+            const y: f32 = @floatCast(@as(f16, @bitCast(f16_b_bits[c])));
+            const ref_b = switch (cop) {
+                .eq => x == y,
+                .gt => x > y,
+                .ge => x >= y,
+                .lt => x < y,
+                .le => x <= y,
+            };
+            try std.testing.expectEqual(ref_b, got[r * 5 + c]);
+        };
+    }
+    {
+        // Distinct arrays for equal_nan positive, equal_nan=false, and negative cases on f16.
+        const sh3 = [_]c_int{3};
+        const eq_x_bits = [_]u16{ 0x7E00, @bitCast(@as(f16, -2.5)), 0x8000 }; // NaN, -2.5, -0.0
+        const eq_y_bits = [_]u16{ 0x7E00, @bitCast(@as(f16, -2.5)), 0x0000 }; // NaN, -2.5, +0.0
+        const ne_fin_bits = [_]u16{ 0x7E00, @bitCast(@as(f16, 1.5)), 0x0000 };
+        const ne_r_bits = [_]u16{ @bitCast(@as(f16, 1.0)), @bitCast(@as(f16, -2.5)), 0x0000 };
+        const eq_x = m.mlx_array_new_data(@ptrCast(&eq_x_bits), &sh3, 1, .float16);
+        defer _ = m.mlx_array_free(eq_x);
+        const eq_y = m.mlx_array_new_data(@ptrCast(&eq_y_bits), &sh3, 1, .float16);
+        defer _ = m.mlx_array_free(eq_y);
+        const ne_fin = m.mlx_array_new_data(@ptrCast(&ne_fin_bits), &sh3, 1, .float16);
+        defer _ = m.mlx_array_free(ne_fin);
+        const ne_r = m.mlx_array_new_data(@ptrCast(&ne_r_bits), &sh3, 1, .float16);
+        defer _ = m.mlx_array_free(ne_r);
+
+        var r_f = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_f);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_equal(&r_f, eq_x, eq_y, false, s));
+        try std.testing.expectEqual(false, (try elemSlice1EvalAndRead(bool, r_f, 1))[0]);
+
+        var r_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_t);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_equal(&r_t, eq_x, eq_y, true, s));
+        try std.testing.expectEqual(true, (try elemSlice1EvalAndRead(bool, r_t, 1))[0]);
+
+        var r_ne_fin = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_ne_fin);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_equal(&r_ne_fin, eq_x, ne_fin, true, s));
+        try std.testing.expectEqual(false, (try elemSlice1EvalAndRead(bool, r_ne_fin, 1))[0]);
+
+        var r_ne_l = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_ne_l);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_equal(&r_ne_l, eq_x, ne_r, true, s));
+        try std.testing.expectEqual(false, (try elemSlice1EvalAndRead(bool, r_ne_l, 1))[0]);
+
+        var r_ne_r = m.mlx_array_new();
+        defer _ = m.mlx_array_free(r_ne_r);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_equal(&r_ne_r, ne_r, eq_x, true, s));
+        try std.testing.expectEqual(false, (try elemSlice1EvalAndRead(bool, r_ne_r, 1))[0]);
+    }
+
+    // 3-7. Integer compare kernels: i32, u32, i64, u64, u8 (each with sign-bit boundary values).
+    const IntCmpHelper = struct {
+        fn run(comptime T: type, dt: m.mlx_dtype, a_vals: *const [3]T, b_vals: *const [5]T, stream: m.mlx_stream) !void {
+            const a_sh = [_]c_int{ 3, 1 };
+            const b_sh = [_]c_int{ 1, 5 };
+            const a_arr = m.mlx_array_new_data(@ptrCast(a_vals), &a_sh, 2, dt);
+            defer _ = m.mlx_array_free(a_arr);
+            const b_arr = m.mlx_array_new_data(@ptrCast(b_vals), &b_sh, 2, dt);
+            defer _ = m.mlx_array_free(b_arr);
+
+            for ([_]CmpOp{ .eq, .gt, .ge, .lt, .le }) |cop| {
+                var out = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out);
+                const rc = switch (cop) {
+                    .eq => m.mlx_equal(&out, a_arr, b_arr, stream),
+                    .gt => m.mlx_greater(&out, a_arr, b_arr, stream),
+                    .ge => m.mlx_greater_equal(&out, a_arr, b_arr, stream),
+                    .lt => m.mlx_less(&out, a_arr, b_arr, stream),
+                    .le => m.mlx_less_equal(&out, a_arr, b_arr, stream),
+                };
+                try std.testing.expectEqual(@as(c_int, 0), rc);
+                const got = try elemSlice1EvalAndRead(bool, out, 15);
+                for (0..3) |r| for (0..5) |c| {
+                    const x = a_vals[r];
+                    const y = b_vals[c];
+                    const ref_b = switch (cop) {
+                        .eq => x == y,
+                        .gt => x > y,
+                        .ge => x >= y,
+                        .lt => x < y,
+                        .le => x <= y,
+                    };
+                    try std.testing.expectEqual(ref_b, got[r * 5 + c]);
+                };
+            }
+        }
+    };
+
+    const i32_a = [_]i32{ std.math.minInt(i32), -5, 17 };
+    const i32_b = [_]i32{ std.math.minInt(i32), -5, 0, 17, std.math.maxInt(i32) };
+    try IntCmpHelper.run(i32, .int32, &i32_a, &i32_b, s);
+
+    const u32_a = [_]u32{ 0, 17, 0x8000_0001 };
+    const u32_b = [_]u32{ 0, 5, 17, 0x8000_0001, 0xFFFF_FFFF };
+    try IntCmpHelper.run(u32, .uint32, &u32_a, &u32_b, s);
+
+    const i64_a = [_]i64{ std.math.minInt(i64), -0x1_0000_0005, 0x2_0000_0011 };
+    const i64_b = [_]i64{ std.math.minInt(i64), -0x1_0000_0005, 0, 0x2_0000_0011, std.math.maxInt(i64) };
+    try IntCmpHelper.run(i64, .int64, &i64_a, &i64_b, s);
+
+    const u64_a = [_]u64{ 0, 0x1_0000_0011, 0x8000_0000_0000_0001 };
+    const u64_b = [_]u64{ 0, 5, 0x1_0000_0011, 0x8000_0000_0000_0001, 0xFFFF_FFFF_FFFF_FFFF };
+    try IntCmpHelper.run(u64, .uint64, &u64_a, &u64_b, s);
+
+    const u8_a = [_]u8{ 0, 127, 200 };
+    const u8_b = [_]u8{ 0, 1, 127, 128, 255 };
+    try IntCmpHelper.run(u8, .uint8, &u8_a, &u8_b, s);
+}
+
+test "gpu: #667 qs_elem_slice1 copy_strided_u64 (uint64 + int64) padded 3D transpose exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 1. uint64: 3D padded backing [2, 6, 7] -> slice [0..2, 1..5, 1..6] -> [2, 4, 5]
+    //    (non-packed strides [42, 7, 1], non-zero byte_offset) -> transpose [0, 2, 1] -> [2, 5, 4]
+    //    (strides [42, 1, 7]) -> mlx_contiguous dispatches qs_copy_strided_u64.
+    //    Every element carries distinct non-zero upper and lower 32-bit halves.
+    var u64_backing: [2 * 6 * 7]u64 = undefined;
+    for (&u64_backing, 0..) |*v, idx| {
+        const hi: u64 = 0xA500_0000 +% @as(u64, @intCast(idx * 131 + 17));
+        const lo: u64 = 0x1020_3040 +% @as(u64, @intCast(idx * 977 + 3));
+        v.* = (hi << 32) | (lo & 0xFFFF_FFFF);
+    }
+    const sh = [_]c_int{ 2, 6, 7 };
+    const base_u64 = m.mlx_array_new_data(@ptrCast(&u64_backing), &sh, 3, .uint64);
+    defer _ = m.mlx_array_free(base_u64);
+
+    const st = [_]c_int{ 0, 1, 1 };
+    const sp = [_]c_int{ 2, 5, 6 };
+    const sr = [_]c_int{ 1, 1, 1 };
+    var sl = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sl);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl, base_u64, &st, 3, &sp, 3, &sr, 3, s));
+
+    const perm = [_]c_int{ 0, 2, 1 };
+    var tr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(tr);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&tr, sl, &perm, 3, s));
+
+    var out_u64 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_u64);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&out_u64, tr, false, s));
+
+    const got_u64 = try elemSlice1EvalAndRead(u64, out_u64, 2 * 5 * 4);
+    for (0..2) |b| for (0..5) |r| for (0..4) |c| {
+        const src_idx = b * 42 + (c + 1) * 7 + (r + 1);
+        const dst_idx = (b * 5 + r) * 4 + c;
+        try std.testing.expectEqual(u64_backing[src_idx], got_u64[dst_idx]);
+    };
+
+    // 2. int64: strided step-2 slice [0..2, 1..6:2, 0..7:2] -> [2, 3, 4] via mlx_copy -> qs_copy_strided_u64.
+    var i64_backing: [2 * 6 * 7]i64 = undefined;
+    for (&i64_backing, 0..) |*v, idx| {
+        const mag: i64 = (@as(i64, @intCast(idx + 1)) << 35) + @as(i64, @intCast(idx * 53 + 11));
+        v.* = if ((idx & 1) == 0) mag else -mag;
+    }
+    const base_i64 = m.mlx_array_new_data(@ptrCast(&i64_backing), &sh, 3, .int64);
+    defer _ = m.mlx_array_free(base_i64);
+
+    const st2 = [_]c_int{ 0, 1, 0 };
+    const sp2 = [_]c_int{ 2, 6, 7 };
+    const sr2 = [_]c_int{ 1, 2, 2 };
+    var sl2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sl2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&sl2, base_i64, &st2, 3, &sp2, 3, &sr2, 3, s));
+
+    var out_i64 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_i64);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&out_i64, sl2, s));
+
+    const got_i64 = try elemSlice1EvalAndRead(i64, out_i64, 2 * 3 * 4);
+    for (0..2) |b| for (0..3) |r| for (0..4) |c| {
+        const src_idx = b * 42 + (1 + r * 2) * 7 + (c * 2);
+        const dst_idx = (b * 3 + r) * 4 + c;
+        try std.testing.expectEqual(i64_backing[src_idx], got_i64[dst_idx]);
+    };
+}
+
+test "gpu: op_contract embedTakeTile refuses strided views on contiguous-only routes" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+    defer qs.types.setMathOrder(null);
+
+    // ops.embedTakeTile: column-slice strided table (f32, bf16 scalar H%16!=0, bf16 vec16 H%16==0)
+    // must be refused with InvalidShape, while contiguous controls gather bit-exact rows.
+    qs.types.setMathOrder(.fast_lossless);
+    {
+        const V: usize = 4;
+        const Hf32: usize = 8;
+        const t_backing = try arena.allocTensor(&.{ @intCast(V), @intCast(2 * Hf32) }, .float32);
+        const t_contig = try arena.allocTensor(&.{ @intCast(V), @intCast(Hf32) }, .float32);
+        const ids = try arena.allocTensor(&.{2}, .int32);
+        const out = try arena.allocTensor(&.{ 2, @intCast(Hf32) }, .float32);
+
+        const tb = t_backing.hostSlice(f32).?;
+        const tc = t_contig.hostSlice(f32).?;
+        for (0..V) |r| {
+            for (0..Hf32) |c| {
+                const v: f32 = @floatFromInt(r * 100 + c);
+                tb[r * (2 * Hf32) + c] = v;
+                tb[r * (2 * Hf32) + Hf32 + c] = -555.0;
+                tc[r * Hf32 + c] = v;
+            }
+        }
+        ids.hostSlice(i32).?[0] = 2;
+        ids.hostSlice(i32).?[1] = 1;
+
+        var t_strided = t_backing;
+        t_strided.shape[1] = @intCast(Hf32);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, t_strided, ids, out, 1));
+        try qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, t_contig, ids, out, 1);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got = out.hostSlice(f32).?;
+        for (0..Hf32) |c| {
+            try std.testing.expectEqual(@as(f32, @floatFromInt(200 + c)), got[c]);
+            try std.testing.expectEqual(@as(f32, @floatFromInt(100 + c)), got[Hf32 + c]);
+        }
+    }
+    // BF16 scalar (H=12, not multiple of 16) and vec16 (H=16) routes
+    for ([_]usize{ 12, 16 }) |h_bf| {
+        try arena.reset();
+        const V: usize = 4;
+        const t_backing = try arena.allocTensor(&.{ @intCast(V), @intCast(2 * h_bf) }, .bfloat16);
+        const t_contig = try arena.allocTensor(&.{ @intCast(V), @intCast(h_bf) }, .bfloat16);
+        const ids = try arena.allocTensor(&.{2}, .int32);
+        const out = try arena.allocTensor(&.{ 2, @intCast(h_bf) }, .bfloat16);
+
+        const tb = t_backing.hostSlice(u16).?;
+        const tc = t_contig.hostSlice(u16).?;
+        for (0..V) |r| {
+            for (0..h_bf) |c| {
+                const v = qs.f32ToBf16(@floatFromInt(r * 32 + c + 1));
+                tb[r * (2 * h_bf) + c] = v;
+                tb[r * (2 * h_bf) + h_bf + c] = qs.f32ToBf16(-999.0);
+                tc[r * h_bf + c] = v;
+            }
+        }
+        ids.hostSlice(i32).?[0] = 3;
+        ids.hostSlice(i32).?[1] = 0;
+
+        var t_strided = t_backing;
+        t_strided.shape[1] = @intCast(h_bf);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, t_strided, ids, out, 1));
+        try qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, t_contig, ids, out, 1);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got = out.hostSlice(u16).?;
+        try std.testing.expectEqualSlices(u16, tc[3 * h_bf .. 4 * h_bf], got[0..h_bf]);
+        try std.testing.expectEqualSlices(u16, tc[0..h_bf], got[h_bf .. 2 * h_bf]);
+    }
+}
+
+test "gpu: op_contract tileBf16 and elemwiseBroadcast refuse forbidden aliases and strided outputs" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. tileBf16: aliasing src/dst and strided src refused; valid contiguous tile succeeds bit-exact.
+    {
+        const src_backing = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
+        const src = try arena.allocTensor(&.{ 2, 4 }, .bfloat16);
+        const dst = try arena.allocTensor(&.{ 2, 3, 4 }, .bfloat16);
+        const alias_buf = try arena.allocTensor(&.{ 2, 3, 4 }, .bfloat16);
+
+        const s = src.hostSlice(u16).?;
+        for (s, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 1)) * 0.5);
+
+        var src_strided = src_backing;
+        src_strided.shape[1] = 4;
+
+        var src_alias = alias_buf;
+        src_alias.ndim = 2;
+        src_alias.shape = .{ 2, 4, 0, 0, 0, 0, 0, 0 };
+        src_alias.strides = .{ 4, 1, 0, 0, 0, 0, 0, 0 };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.tileBf16(ctx.dev, &ctx.pipelines, &enc, src_strided, dst, 2, 4, 3));
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.tileBf16(ctx.dev, &ctx.pipelines, &enc, src_alias, alias_buf, 2, 4, 3));
+        try qs.ops.tileBf16(ctx.dev, &ctx.pipelines, &enc, src, dst, 2, 4, 3);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const d = dst.hostSlice(u16).?;
+        for (0..2) |o| {
+            for (0..3) |r| {
+                for (0..4) |k| {
+                    try std.testing.expectEqual(s[o * 4 + k], d[(o * 3 + r) * 4 + k]);
+                }
+            }
+        }
+    }
+
+    // 2. elemwiseBroadcast: out aliasing b, strided out, and out aliasing broadcast a refused;
+    //    strided input a with contiguous non-aliasing out and exact in-place out == a succeed.
+    try arena.reset();
+    {
+        const a_backing = try arena.allocTensor(&.{ 2, 16 }, .bfloat16);
+        const b = try arena.allocTensor(&.{ 1, 8 }, .bfloat16);
+        const out = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
+        const out_backing = try arena.allocTensor(&.{ 2, 16 }, .bfloat16);
+        const b_same = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
+        const a_inplace = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
+
+        const ab = a_backing.hostSlice(u16).?;
+        const bh = b.hostSlice(u16).?;
+        const bsh = b_same.hostSlice(u16).?;
+        const aih = a_inplace.hostSlice(u16).?;
+        for (0..2) |r| {
+            for (0..8) |c| {
+                const va = qs.f32ToBf16(@as(f32, @floatFromInt(r * 8 + c + 1)) * 0.25);
+                ab[r * 16 + c] = va;
+                ab[r * 16 + 8 + c] = qs.f32ToBf16(-99.0);
+                aih[r * 8 + c] = va;
+                bsh[r * 8 + c] = qs.f32ToBf16(@as(f32, @floatFromInt(c + 1)) * 0.5);
+            }
+        }
+        for (0..8) |c| bh[c] = qs.f32ToBf16(@as(f32, @floatFromInt(c + 1)) * 0.5);
+
+        var a_strided = a_backing;
+        a_strided.shape[1] = 8;
+
+        var out_strided = out_backing;
+        out_strided.shape[1] = 8;
+
+        var a_bcast_alias = out;
+        a_bcast_alias.shape = .{ 1, 8, 0, 0, 0, 0, 0, 0 };
+        a_bcast_alias.strides = .{ 8, 1, 0, 0, 0, 0, 0, 0 };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_inplace, b_same, b_same, .sub));
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_bcast_alias, b, out, .add));
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_inplace, b_same, out_strided, .add));
+        try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_strided, b, out, .add);
+        try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_inplace, b_same, a_inplace, .sub);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const oh = out.hostSlice(u16).?;
+        for (0..2) |r| {
+            for (0..8) |c| {
+                const fa = qs.bf16ToF32(ab[r * 16 + c]);
+                const fb = qs.bf16ToF32(bh[c]);
+                try std.testing.expectApproxEqAbs(fa + fb, qs.bf16ToF32(oh[r * 8 + c]), 2e-2);
+                try std.testing.expectApproxEqAbs(fa - fb, qs.bf16ToF32(aih[r * 8 + c]), 2e-2);
+            }
+        }
+    }
+}
+
+test "gpu: op_contract stride-capable sliceUpdate and copyStrided accept strided inputs bit-exact" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. sliceUpdate scalar route: update with inner stride 2 into contiguous dst.
+    {
+        const dst = try arena.allocTensor(&.{ 4, 8 }, .bfloat16);
+        const upd_backing = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
+        const dst_s = dst.hostSlice(u16).?;
+        const upd_s = upd_backing.hostSlice(u16).?;
+        for (0..32) |i| dst_s[i] = qs.f32ToBf16(@floatFromInt(i + 1));
+        for (0..16) |i| upd_s[i] = qs.f32ToBf16(@floatFromInt(100 + i));
+
+        var upd_strided = upd_backing;
+        upd_strided.shape[0] = 2;
+        upd_strided.shape[1] = 4;
+        upd_strided.strides[0] = 8;
+        upd_strided.strides[1] = 2;
+
+        var want: [32]u16 = undefined;
+        @memcpy(&want, dst_s);
+        for (0..2) |r| {
+            for (0..4) |c| {
+                want[(r + 1) * 8 + (c + 2)] = upd_s[r * 8 + c * 2];
+            }
+        }
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, dst, upd_strided, &.{ 1, 2 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, &want, dst_s);
+    }
+
+    // 2. sliceUpdate vec16 route: inner-unit update (stride[1]==1, outer stride 32, 16B aligned).
+    try arena.reset();
+    {
+        const dst = try arena.allocTensor(&.{ 4, 32 }, .bfloat16);
+        const upd_backing = try arena.allocTensor(&.{ 2, 32 }, .bfloat16);
+        const dst_s = dst.hostSlice(u16).?;
+        const upd_s = upd_backing.hostSlice(u16).?;
+        for (0..128) |i| dst_s[i] = qs.f32ToBf16(@floatFromInt(i + 1));
+        for (0..64) |i| upd_s[i] = qs.f32ToBf16(@floatFromInt(200 + i));
+
+        var upd_inner_unit = upd_backing;
+        upd_inner_unit.shape[0] = 2;
+        upd_inner_unit.shape[1] = 16;
+        upd_inner_unit.strides[0] = 32;
+        upd_inner_unit.strides[1] = 1;
+
+        var want: [128]u16 = undefined;
+        @memcpy(&want, dst_s);
+        for (0..2) |r| {
+            for (0..16) |c| {
+                want[(r + 1) * 32 + (c + 8)] = upd_s[r * 32 + c];
+            }
+        }
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, dst, upd_inner_unit, &.{ 1, 8 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, &want, dst_s);
+    }
+
+    // 3. copyStrided: strided src (inner stride 2 AND transposed view) into contiguous dst.
+    try arena.reset();
+    {
+        const src_backing = try arena.allocTensor(&.{ 8, 12 }, .bfloat16);
+        const dst_trans = try arena.allocTensor(&.{ 12, 8 }, .bfloat16);
+        const dst_step2 = try arena.allocTensor(&.{ 8, 6 }, .bfloat16);
+        const sb = src_backing.hostSlice(u16).?;
+        for (0..96) |i| sb[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i)) * 0.5);
+
+        var src_trans = src_backing;
+        src_trans.shape[0] = 12;
+        src_trans.shape[1] = 8;
+        src_trans.strides[0] = 1;
+        src_trans.strides[1] = 12;
+
+        var src_step2 = src_backing;
+        src_step2.shape[0] = 8;
+        src_step2.shape[1] = 6;
+        src_step2.strides[0] = 12;
+        src_step2.strides[1] = 2;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_trans, dst_trans);
+        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_step2, dst_step2);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const dt = dst_trans.hostSlice(u16).?;
+        for (0..12) |r| {
+            for (0..8) |c| {
+                try std.testing.expectEqual(sb[c * 12 + r], dt[r * 8 + c]);
+            }
+        }
+        const ds2 = dst_step2.hostSlice(u16).?;
+        for (0..8) |r| {
+            for (0..6) |c| {
+                try std.testing.expectEqual(sb[r * 12 + c * 2], ds2[r * 6 + c]);
+            }
+        }
+    }
+}

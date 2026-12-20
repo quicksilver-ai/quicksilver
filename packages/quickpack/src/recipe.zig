@@ -14,10 +14,10 @@ const fsopen = @import("fsopen");
 const quickdevice = @import("quickdevice");
 const devmatch = quickdevice.devmatch;
 const qsyaml = @import("qsyaml");
+const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 const adapter = @import("adapter.zig");
 const patchsrc = @import("patchsrc.zig");
-const semver = @import("semver.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -230,24 +230,6 @@ pub const OwnedHostProbe = struct {
     }
 };
 
-/// Typed target/recipe environment fields resolved once at CLI startup via `qsenv`.
-/// Consumers never read `std.process.Environ.Map` or raw variable names by string.
-pub const TargetEnv = struct {
-    endpoint: ?[]const u8 = null,
-    device: ?[]const u8 = null,
-    device_file: ?[]const u8 = null,
-    recipes: ?[]const u8 = null,
-};
-
-fn nonEmptyOpt(val: ?[]const u8) ?[]const u8 {
-    const s = val orelse return null;
-    return if (s.len > 0) s else null;
-}
-
-fn looksLikeYamlPath(s: []const u8) bool {
-    return std.mem.endsWith(u8, s, ".yaml") or std.mem.endsWith(u8, s, ".yml");
-}
-
 fn appendConstUnique(a: Allocator, list: *std.ArrayListUnmanaged([]const u8), item: []const u8) Allocator.Error!void {
     const trimmed = std.mem.trim(u8, item, " \t\r\n");
     if (trimmed.len == 0) return;
@@ -267,30 +249,9 @@ fn observe(a: Allocator, slot: *?[]u8, raw: []const u8) !void {
     } else slot.* = try a.dupe(u8, value);
 }
 
-/// Single owner for output-only environment keys computed and exported by `qpk run`.
-/// Refused in device profile `overrides:` and recipe `env:` so child processes cannot
-/// observe a different `QPK_ENDPOINT` or `QPK_DEVICE` than the active resolution.
-pub fn isReservedOutputKey(key: []const u8) bool {
-    return std.mem.eql(u8, key, "QPK_ENDPOINT") or std.mem.eql(u8, key, "QPK_DEVICE");
-}
-
-fn checkNotReservedOutputKey(key: []const u8, kind_label: []const u8, source_path_opt: ?[]const u8) error{ReservedOutputKey}!void {
-    if (!isReservedOutputKey(key)) return;
-    std.debug.print("qpk: reserved output key '{s}' cannot be set in {s} '{s}' (owned by qpk run)\n", .{
-        key,
-        kind_label,
-        source_path_opt orelse "<inline>",
-    });
-    return error.ReservedOutputKey;
-}
-
-fn isEndpointOverride(key: []const u8) bool {
-    return std.mem.eql(u8, key, "QUICKSILVER_ENDPOINT");
-}
-
 /// Projects a parsed `quickdevice.DeviceProfile` onto `qpk`'s `OwnedHostProbe` and applies
-/// `qpk`'s run-time rules (reserved output keys, `QUICKSILVER_ENDPOINT`, active endpoint
-/// selection and compatibility, and treating literal `unknown` / zero counts as absent).
+/// `qpk`'s run-time rules (reserved keys via `declaration`, `QUICKSILVER_ENDPOINT`, active
+/// endpoint selection and compatibility, and treating literal `unknown` / zero counts as absent).
 fn ownedHostProbeFromDeviceProfile(
     allocator: Allocator,
     dp: *const devmatch.DeviceProfile,
@@ -331,8 +292,15 @@ fn ownedHostProbeFromDeviceProfile(
     defer if (preferred) |ep| allocator.free(ep);
 
     for (dp.overrides) |kv| {
-        try checkNotReservedOutputKey(kv.key, "device profile", source_path_opt);
-        if (isEndpointOverride(kv.key)) try observe(allocator, &preferred, kv.value);
+        if (!declaration.isEndpointVar(kv.key)) {
+            try declaration.checkNotReservedKey(kv.key, "device profile", source_path_opt);
+        }
+        // D4a: a profile's `overrides: QUICKSILVER_ENDPOINT` stays a profile
+        // preference and is never copied into any child environment.
+        if (declaration.isEndpointVar(kv.key)) {
+            try observe(allocator, &preferred, kv.value);
+            continue;
+        }
         try AppliedRecipes.putOverwrite(allocator, &next.overrides, kv.key, kv.value);
     }
 
@@ -429,13 +397,42 @@ pub fn loadDeviceProfileFile(
     try setOptDup(allocator, &out.profile_path, file_path);
 }
 
+pub fn resolveDeclarationWithIoAlloc(
+    allocator: Allocator,
+    io_opt: ?std.Io,
+    decl: *const declaration.Declaration,
+) !OwnedHostProbe {
+    const ep = try allocator.dupe(u8, decl.activeEndpoint());
+    var out: OwnedHostProbe = .{ .endpoint = ep };
+    errdefer out.deinit(allocator);
+
+    if (hostDefaultArch()) |da| out.arch = try allocator.dupe(u8, da);
+    if (hostDefaultOs()) |do| out.os = try allocator.dupe(u8, do);
+
+    const allow_ep_override = decl.endpoint == null;
+    switch (decl.device) {
+        .none => {},
+        .id => |id| {
+            try observe(allocator, &out.device, id);
+            try observe(allocator, &out.device_id, id);
+        },
+        .file => |path| {
+            // Only an explicitly named profile file is read: `qpk` never auto-loads a
+            // project-local `./quickdevice.yaml` or `~/.quickdevice/device.yaml` on its own.
+            try loadDeviceProfileFile(allocator, io_opt orelse return error.DeviceProfileNotFound, path, &out, allow_ep_override);
+        },
+    }
+
+    return out;
+}
+
 pub fn detectHostProbeAlloc(
     allocator: Allocator,
     explicit_endpoint: ?[]const u8,
     explicit_device: ?[]const u8,
-    target_env: TargetEnv,
+    env_map: ?*const std.process.Environ.Map,
 ) !OwnedHostProbe {
-    return detectHostProbeWithIoAlloc(allocator, null, explicit_endpoint, explicit_device, target_env);
+    return detectHostProbeWithIoAlloc(allocator, null, explicit_endpoint, explicit_device, env_map);
 }
 
 pub fn detectHostProbeWithIoAlloc(
@@ -443,45 +440,16 @@ pub fn detectHostProbeWithIoAlloc(
     io_opt: ?std.Io,
     explicit_endpoint: ?[]const u8,
     explicit_device: ?[]const u8,
-    target_env: TargetEnv,
+    env_map: ?*const std.process.Environ.Map,
 ) !OwnedHostProbe {
-    const requested = nonEmptyOpt(explicit_endpoint);
-    const env_ep = nonEmptyOpt(target_env.endpoint);
-    const ep = try manifest.detectActiveEndpointAlloc(allocator, requested, env_ep);
-    var out: OwnedHostProbe = .{ .endpoint = ep };
-    errdefer out.deinit(allocator);
-
-    if (hostDefaultArch()) |da| out.arch = try allocator.dupe(u8, da);
-    if (hostDefaultOs()) |do| out.os = try allocator.dupe(u8, do);
-
-    const has_explicit_ep = requested != null or env_ep != null;
-    const device = nonEmptyOpt(explicit_device) orelse nonEmptyOpt(target_env.device);
-    if (device) |raw| {
-        const id = std.mem.trim(u8, raw, " \t\r\n");
-        if (looksLikeYamlPath(id) or std.mem.indexOfScalar(u8, id, '/') != null) {
-            try loadDeviceProfileFile(allocator, io_opt orelse return error.DeviceProfileNotFound, id, &out, !has_explicit_ep);
-            return out;
-        }
-        try observe(allocator, &out.device, id);
-        try observe(allocator, &out.device_id, id);
-    }
-    if (io_opt) |io| {
-        if (explicit_device == null) {
-            // Only an explicitly named profile file is read: `qpk` never auto-loads a
-            // project-local `./quickdevice.yaml` or `~/.quickdevice/device.yaml` on its own.
-            // Device profiles and their overlays are owned by `quickdevice`; reading them
-            // through a second parser here would bypass its `.project` elevation guard.
-            if (nonEmptyOpt(target_env.device_file)) |df| {
-                try loadDeviceProfileFile(allocator, io, df, &out, !has_explicit_ep);
-            }
-            if (out.profile_path != null and device != null) {
-                try observe(allocator, &out.device_id, device.?);
-                try setOptDup(allocator, &out.device, device.?);
-            }
-        }
-    }
-
-    return out;
+    const cwd_opt = if (io_opt) |io| try std.process.currentPathAlloc(io, allocator) else null;
+    defer if (cwd_opt) |c| allocator.free(c);
+    var decl = try declaration.classify(allocator, .{
+        .endpoint = explicit_endpoint,
+        .device = explicit_device,
+    }, env_map, cwd_opt orelse "");
+    defer decl.deinit(allocator);
+    return resolveDeclarationWithIoAlloc(allocator, io_opt, &decl);
 }
 
 pub const TargetSpec = devmatch.Target;
@@ -576,6 +544,7 @@ fn parseDepOverride(
         .kind = kind,
     };
     errdefer ov.deinit(a);
+    var ov_ref_from_default = false;
 
     if (tbl.getOptionalString("source", null) catch return error.InvalidSource) |ss| {
         if (manifest.SourceKind.fromString(ss)) |sk| {
@@ -584,6 +553,7 @@ fn parseDepOverride(
             var ds = try manifest.parseShorthandSpec(a, ss, name, kind);
             defer ds.deinit(a);
             ov.source = ds.source;
+            ov_ref_from_default = ds.ref_from_default;
             if (ds.repo) |r| try setOptDup(a, &ov.repo, r);
             if (ds.url) |u| try setOptDup(a, &ov.url, u);
             if (ds.path) |p| try setOptDup(a, &ov.path, p);
@@ -614,31 +584,10 @@ fn parseDepOverride(
         if (!manifest.isSafeSubdir(s)) return error.InvalidSubdir;
         try setOptDup(a, &ov.subdir, s);
     }
-    if (tbl.getOptionalString("version", null) catch return error.InvalidVersion) |v| {
-        var pr = semver.Range.parse(a, v) catch return error.InvalidVersion;
-        pr.deinit(a);
-        try setOptDup(a, &ov.version, v);
-        if (tbl.get("rev") == null) {
-            if (ov.rev) |old_r| {
-                a.free(old_r);
-                ov.rev = null;
-            }
-        }
-    }
-    if (try manifest.exactTag(a, tbl)) |tag| {
-        if (ov.rev) |prev| a.free(prev);
-        if (ov.version) |prev| a.free(prev);
-        ov.version = null;
-        ov.rev = tag;
-    } else if (tbl.getOptionalString("rev", null) catch return error.InvalidVersion) |s| {
-        try setOptDup(a, &ov.rev, s);
-        if (tbl.get("version") == null) {
-            if (ov.version) |old_v| {
-                a.free(old_v);
-                ov.version = null;
-            }
-        }
-    }
+    const explicit_version = tbl.getOptionalString("version", null) catch return error.InvalidVersion;
+    const explicit_tag = tbl.getOptionalString("tag", null) catch return error.InvalidVersion;
+    const explicit_rev = tbl.getOptionalString("rev", null) catch return error.InvalidVersion;
+    try manifest.applyExplicitSelectors(a, &ov.version, &ov.rev, &ov_ref_from_default, explicit_version, explicit_tag, explicit_rev);
     if (tbl.getOptionalString("sha256", null) catch return error.InvalidRecipe) |s| try setOptDup(a, &ov.sha256, s);
     if (tbl.getOptionalString("build", null) catch return error.InvalidRecipe) |s| try setOptDup(a, &ov.build_cmd, s);
 
@@ -826,7 +775,7 @@ pub const Recipe = struct {
             var it = em.entries.iterator();
             while (it.next()) |kv| {
                 if (!manifest.isSafeCIdent(kv.key_ptr.*)) return error.InvalidRecipe;
-                try checkNotReservedOutputKey(kv.key_ptr.*, "recipe", source_path_opt);
+                try declaration.checkNotReservedKey(kv.key_ptr.*, "recipe", source_path_opt);
                 const val = try valueToStringAlloc(allocator, kv.value_ptr);
                 errdefer allocator.free(val);
                 if (!isSafeEnvVal(val)) return error.InvalidRecipe;
@@ -943,13 +892,8 @@ pub const AppliedRecipes = struct {
             var it = overrides.iterator();
             while (it.next()) |kv| {
                 const key = kv.key_ptr.*;
-                const value = if (isEndpointOverride(key)) probe.endpoint else kv.value_ptr.*;
-                try putOverwrite(self.allocator, &self.env, key, value);
-                const origin: []const u8 = if (isEndpointOverride(key) and !std.mem.eql(u8, value, kv.value_ptr.*))
-                    "selected endpoint"
-                else
-                    probe.profile_path orelse "profile";
-                try putOverwrite(self.allocator, &self.env_origins, key, origin);
+                try putOverwrite(self.allocator, &self.env, key, kv.value_ptr.*);
+                try putOverwrite(self.allocator, &self.env_origins, key, probe.profile_path orelse "profile");
             }
         }
         self.profile_applied = true;
@@ -1177,12 +1121,7 @@ pub fn applyMatchedRecipe(
     probe: HostProbe,
     out_applied: *AppliedRecipes,
 ) !bool {
-    // A recipe cannot change the endpoint after its predicates have been evaluated.
-    var routing = r.env.iterator();
-    while (routing.next()) |kv| {
-        if (isEndpointOverride(kv.key_ptr.*) and !std.mem.eql(u8, kv.value_ptr.*, probe.endpoint) and
-            !endpointMatchesOne(kv.value_ptr.*, probe.endpoint)) return error.ConflictingDeviceEndpoint;
-    }
+    _ = probe;
     // Reject two different replacement sources before applying any recipe mutations.
     for (r.overrides.items, 0..) |*ov, i| {
         for (ov.patches.items, 0..) |patch, j| {

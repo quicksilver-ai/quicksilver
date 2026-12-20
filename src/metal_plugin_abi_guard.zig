@@ -17,10 +17,17 @@ pub fn main(init: std.process.Init) !void {
     defer alloc.free(args);
 
     var expect_abi_mismatch = false;
+    var end_of_flags = false;
     var path_arg: ?[]const u8 = null;
     for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--expect-abi-mismatch")) {
+        if (!end_of_flags and std.mem.eql(u8, arg, "--")) {
+            end_of_flags = true;
+        } else if (!end_of_flags and std.mem.eql(u8, arg, "--expect-abi-mismatch")) {
             expect_abi_mismatch = true;
+        } else if (!end_of_flags and std.mem.startsWith(u8, arg, "-")) {
+            std.debug.print("metal-plugin-abi-guard: unknown option '{s}'\n", .{arg});
+            std.debug.print("usage: metal-plugin-abi-guard [--expect-abi-mismatch] [--] <plugin-path>\n", .{});
+            std.process.exit(2);
         } else if (path_arg == null) {
             path_arg = arg;
         } else {
@@ -29,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     const plugin_path = path_arg orelse {
-        std.debug.print("usage: metal-plugin-abi-guard [--expect-abi-mismatch] <plugin-path>\n", .{});
+        std.debug.print("usage: metal-plugin-abi-guard [--expect-abi-mismatch] [--] <plugin-path>\n", .{});
         std.process.exit(2);
     };
 
@@ -42,33 +49,44 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("metal-plugin-abi-guard: FAIL expected PluginAbiMismatch for '{s}', but plugin loaded\n", .{plugin_path});
             std.process.exit(1);
         } else |err| {
+            const detail = qs.backend.registry.lastLoadError();
             if (err == error.PluginAbiMismatch) {
-                std.debug.print("metal-plugin-abi-guard: PASS refused '{s}' with PluginAbiMismatch\n", .{plugin_path});
+                if (detail.len > 0) {
+                    std.debug.print("metal-plugin-abi-guard: PASS refused '{s}' with PluginAbiMismatch ({s})\n", .{ plugin_path, detail });
+                } else {
+                    std.debug.print("metal-plugin-abi-guard: PASS refused '{s}' with PluginAbiMismatch\n", .{plugin_path});
+                }
                 return;
             }
-            std.debug.print("metal-plugin-abi-guard: FAIL expected PluginAbiMismatch for '{s}', got {s}\n", .{ plugin_path, @errorName(err) });
+            if (detail.len > 0) {
+                std.debug.print("metal-plugin-abi-guard: FAIL expected PluginAbiMismatch for '{s}', got {s} ({s})\n", .{ plugin_path, @errorName(err), detail });
+            } else {
+                std.debug.print("metal-plugin-abi-guard: FAIL expected PluginAbiMismatch for '{s}', got {s}\n", .{ plugin_path, @errorName(err) });
+            }
             std.process.exit(1);
         }
     }
 
     const kind = res catch |err| {
-        std.debug.print("metal-plugin-abi-guard: FAIL loading '{s}': {s}\n", .{ plugin_path, @errorName(err) });
+        const detail = qs.backend.registry.lastLoadError();
+        if (detail.len > 0) {
+            std.debug.print("metal-plugin-abi-guard: FAIL loading '{s}': {s} ({s})\n", .{ plugin_path, @errorName(err), detail });
+        } else {
+            std.debug.print("metal-plugin-abi-guard: FAIL loading '{s}': {s}\n", .{ plugin_path, @errorName(err) });
+        }
         std.process.exit(1);
     };
     if (kind != .metal) {
         std.debug.print("metal-plugin-abi-guard: FAIL expected metal backend kind, got {s}\n", .{@tagName(kind)});
         std.process.exit(1);
     }
-    const vt = (qs.backend.registry.lookupRegistered(.metal) catch |err| {
-        std.debug.print("metal-plugin-abi-guard: FAIL looking up metal plugin: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    }) orelse {
+    if (!qs.backend.registry.isDynamicallyLoaded(.metal)) {
         std.debug.print("metal-plugin-abi-guard: FAIL metal plugin loaded but not registered\n", .{});
         std.process.exit(1);
-    };
+    }
     const name = qs.backend.registry.loadedBackendName(.metal) orelse "unknown";
     std.debug.print(
-        "metal-plugin-abi-guard: PASS loaded metal plugin name='{s}' host_abi={d} vtable={*}\n",
-        .{ name, qs.backend.registry.QS_BACKEND_ABI_VERSION, vt },
+        "metal-plugin-abi-guard: PASS loaded metal plugin name='{s}' host_abi={d}\n",
+        .{ name, qs.backend.registry.QS_BACKEND_ABI_VERSION },
     );
 }

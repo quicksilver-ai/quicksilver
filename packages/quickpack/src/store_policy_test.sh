@@ -89,9 +89,9 @@ cp -Rp .quickpack/libs/fixture "$work/saved-fixture"
 rm -rf .quickpack/libs
 ln -s "$work/outside/libs" .quickpack/libs
 fail_escape_reader "FAIL fixture: package folder is a symlink or wrong type" "package folder for 'fixture' is not accessible (symlink or wrong type)" "package folder for 'fixture' is a symlink or wrong type"
-reject "$qpk" notices --write "$work/notices-a.md"
+reject "$qpk" notices --write="$work/notices-a.md"
 test ! -e "$work/notices-a.md"
-reject "$qpk" licenses --write-notices "$work/notices-b.md"
+reject "$qpk" licenses --write-notices="$work/notices-b.md"
 test ! -e "$work/notices-b.md"
 reject_code 2 "$qpk" scan .quickpack
 grep -Fq "path-escape" log
@@ -153,6 +153,33 @@ grep -Fq "RAN-HELLO" log
 # Publish symlink refusals in a git worktree: `.quickpack/libs`, `.quickpack/libs/fixture`,
 # and `.quickpack` itself as committed symlinks to outside folders must reach the symlink
 # scanner / store refusal (never stop early at "not inside a git worktree") and leak no outside text.
+make_v3_github_lock() {
+    python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
+import hashlib, struct, sys
+proj, dep, repo, commit, tree_sha = sys.argv[1:6]
+h = hashlib.sha256()
+for s in ("qpk-base-inputs-v1", "name", dep, "kind", "libs", "source", "github", "repo", repo):
+    b = s.encode()
+    h.update(struct.pack("<Q", len(b)) + b)
+base_id = "qpk-base-inputs-v1:" + h.hexdigest()
+print(f"""version: 3
+resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+packages:
+  {dep}:
+    kind: libs
+    source: github
+    resolved: git+https://github.com/{repo}.git
+    base_identity_sha256: "{base_id}"
+    commit: {commit}
+    install_path: .quickpack/libs/{dep}
+    sha256: {tree_sha}
+    edges:
+      - from: "root:{proj}"
+        want: "rev:{commit}"
+""", end="")
+PY
+}
+
 make_pub_symlink_repo() {
     pub_dir="$1"
     rm -rf "$pub_dir"
@@ -169,20 +196,7 @@ libs:
     repo: quicksilver-ai/quicksilver
     rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 YAML
-    cat > "$pub_dir/quickpack.lock" <<'YAML'
-version: 2
-resolution: "0000000000000000000000000000000000000000000000000000000000000000"
-packages:
-  fixture:
-    kind: libs
-    source: github
-    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    version: 0.1.0
-    git_ref: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    commit: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    install_path: .quickpack/libs/fixture
-    sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-YAML
+    make_v3_github_lock pubsym fixture quicksilver-ai/quicksilver 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8 sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > "$pub_dir/quickpack.lock"
 }
 
 check_pub_symlink_case() {
@@ -236,20 +250,7 @@ libs:
     repo: quicksilver-ai/quicksilver
     rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 YAML
-cat > "$work/pub_missing/quickpack.lock" <<'YAML'
-version: 2
-resolution: "0000000000000000000000000000000000000000000000000000000000000000"
-packages:
-  fixture:
-    kind: libs
-    source: github
-    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    version: 0.1.0
-    git_ref: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    commit: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    install_path: .quickpack/libs/fixture
-    sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-YAML
+make_v3_github_lock pubmiss fixture quicksilver-ai/quicksilver 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8 sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > "$work/pub_missing/quickpack.lock"
 git -C "$work/pub_missing" init -q -b main
 git -C "$work/pub_missing" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
 git -C "$work/pub_missing" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
@@ -261,12 +262,12 @@ reject "$qpk" path fixture
 grep -Fq "qpk path: package 'fixture' is not installed" log
 reject_code 2 "$qpk" licenses
 grep -Fq "NOT INSTALLED" log
-reject_code 1 "$qpk" licenses --write-notices "$work/notices-c.md"
+reject_code 1 "$qpk" licenses --write-notices="$work/notices-c.md"
 grep -Fq "packages not installed: fixture" log
 test ! -e "$work/notices-c.md"
 reject "$qpk" notices
 grep -Fq "packages not installed: fixture" log
-reject "$qpk" notices --write "$work/notices-d.md"
+reject "$qpk" notices --write="$work/notices-d.md"
 test ! -e "$work/notices-d.md"
 reject_code 2 "$qpk" scan .quickpack
 grep -Fq "package-missing" log
@@ -323,20 +324,7 @@ libs:
     repo: quicksilver-ai/quicksilver
     rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 YAML
-cat > quickpack.lock <<'YAML'
-version: 2
-resolution: "0000000000000000000000000000000000000000000000000000000000000000"
-packages:
-  rootdep:
-    kind: libs
-    source: github
-    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    version: 0.1.0
-    git_ref: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    commit: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    install_path: .quickpack/libs/rootdep
-    sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-YAML
+make_v3_github_lock rootapp rootdep quicksilver-ai/quicksilver 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8 sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > quickpack.lock
 printf 'Apache License\nVersion 2.0, January 2004\n' > packages/sub/LICENSE
 printf 'Apache License\nVersion 2.0, January 2004\n' > packages/sub/.quickpack/libs/subdep/LICENSE
 cat > packages/sub/quickpack.yaml <<'YAML'
@@ -350,20 +338,7 @@ libs:
     repo: quicksilver-ai/quicksilver
     rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 YAML
-cat > packages/sub/quickpack.lock <<'YAML'
-version: 2
-resolution: "0000000000000000000000000000000000000000000000000000000000000000"
-packages:
-  subdep:
-    kind: libs
-    source: github
-    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    version: 0.1.0
-    git_ref: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    commit: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    install_path: .quickpack/libs/subdep
-    sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-YAML
+make_v3_github_lock subapp subdep quicksilver-ai/quicksilver 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8 sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > packages/sub/quickpack.lock
 git init -q -b main
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
@@ -373,7 +348,7 @@ if grep -q BLOCKED log; then
     echo "publish of sub read the cwd store instead of the package store" >&2
     exit 1
 fi
-printf 'version: 2\nresolution: null\npackages: {}\n' > packages/sub/quickpack.lock
+printf 'version: 3\nresolution: null\npackages: {}\n' > packages/sub/quickpack.lock
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add packages/sub/quickpack.lock
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm empty-sub-lock
 reject "$qpk" publish --check
@@ -455,7 +430,7 @@ libs:
     path: upstream
 YAML
 "$qpk" install --endpoint cpu --device dev-a
-"$qpk" run show_entry --endpoint cpu --device dev-a >log 2>&1
+"$qpk" run --endpoint cpu --device dev-a show_entry >log 2>&1
 grep -Fq ".quickpack/libs/fixture/lib/libfrompkg.dylib:pkg_entry_sym" log
 
 # Oversize (> 4 MiB) installed dep manifest fails `qpk run` closed instead of
@@ -464,7 +439,7 @@ grep -Fq ".quickpack/libs/fixture/lib/libfrompkg.dylib:pkg_entry_sym" log
     printf 'package:\n  name: fixture\n  version: 0.1.0\n  license: MIT\n# '
     dd if=/dev/zero bs=1048576 count=4 2>/dev/null | tr '\0' 'x'
 } > .quickpack/libs/fixture/quickpack.yaml
-reject "$qpk" run show_entry --endpoint cpu --device dev-a
+reject "$qpk" run --endpoint cpu --device dev-a show_entry
 grep -q FileTooBig log
 if grep -Fq "pkg_entry_sym" log; then
     echo "qpk run executed script despite oversize dep manifest" >&2

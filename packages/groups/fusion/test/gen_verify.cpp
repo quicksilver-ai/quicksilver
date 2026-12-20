@@ -76,6 +76,7 @@ struct AppendKvEpilogue {
 #include "../kernels/rope_core.qkh.hpp"
 #include "../kernels/smoke_bf16_hooks.qkh.hpp"
 #include "../../nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"
+#include "../../nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp"
 #include "../../nax_int8/kernels/nax_int8_epilogues.qkh.hpp"
 #include "../../nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"
 #include "../kernels/drf04_hooks.qkh.hpp"
@@ -94,6 +95,9 @@ struct AppendKvEpilogue {
 #include "../kernels/pr3b_qsa_tail_commit_core.qkh.hpp"
 #include "../kernels/x1_x5_extensions.qkh.hpp"
 #include "../kernels/x8_x17_extensions.qkh.hpp"
+#include "../../nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp"
+#include "../../nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp"
+#include "../../nax_bf16/kernels/nax_bf16_epilogues.qkh.hpp"
 
 static const bool kAllMatrixRowsOk = QS_FUSION_VERIFY_ALL_MATRIX_ROWS();
 

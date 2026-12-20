@@ -195,6 +195,7 @@ const ManifestUnitEntry = struct {
     rid: []const u8,
     backends: c.BackendMask,
     metal_std: []const u8,
+    math_modes: MathModeMask,
 };
 
 const ManifestHeaderEntry = struct {
@@ -202,10 +203,36 @@ const ManifestHeaderEntry = struct {
     graphs: std.ArrayList([]const u8) = .empty,
     backends: c.BackendMask,
     is_metal4: bool,
+    math_modes: MathModeMask,
 
     fn deinit(self: *ManifestHeaderEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
         self.graphs.deinit(allocator);
+    }
+};
+
+const MathModeMask = struct {
+    fast: bool = false,
+    relaxed: bool = false,
+    precise: bool = false,
+    mlx_safe: bool = false,
+
+    fn fromMode(mode: c.MathMode) MathModeMask {
+        return switch (mode) {
+            .fast => .{ .fast = true },
+            .relaxed => .{ .relaxed = true },
+            .precise => .{ .precise = true },
+            .mlx_safe => .{ .mlx_safe = true },
+        };
+    }
+
+    fn unionWith(a: MathModeMask, b: MathModeMask) MathModeMask {
+        return .{
+            .fast = a.fast or b.fast,
+            .relaxed = a.relaxed or b.relaxed,
+            .precise = a.precise or b.precise,
+            .mlx_safe = a.mlx_safe or b.mlx_safe,
+        };
     }
 };
 
@@ -244,6 +271,23 @@ fn writeBackendList(w: *std.Io.Writer, mask: c.BackendMask) !void {
     }
 }
 
+fn writeMathModeList(w: *std.Io.Writer, mask: MathModeMask) !void {
+    var first = true;
+    inline for (.{
+        .{ .ok = mask.fast, .name = "fast" },
+        .{ .ok = mask.relaxed, .name = "relaxed" },
+        .{ .ok = mask.precise, .name = "precise" },
+        .{ .ok = mask.mlx_safe, .name = "mlx_safe" },
+    }) |item| {
+        if (item.ok) {
+            if (!first) try w.writeByte(',');
+            try w.writeAll(item.name);
+            first = false;
+        }
+    }
+    if (first) return error.EmptyMathModeMask;
+}
+
 fn recordHeaderManifest(
     allocator: std.mem.Allocator,
     headers: *std.ArrayList(ManifestHeaderEntry),
@@ -251,6 +295,7 @@ fn recordHeaderManifest(
     rid: []const u8,
     backends: c.BackendMask,
     is_metal4: bool,
+    math_modes: MathModeMask,
 ) !void {
     const rel = if (std.mem.startsWith(u8, hdr_name, FUSION_INC_PREFIX))
         hdr_name[FUSION_INC_PREFIX.len..]
@@ -260,6 +305,7 @@ fn recordHeaderManifest(
         if (std.mem.eql(u8, existing.path, rel)) {
             existing.backends = unionBackendMask(existing.backends, backends);
             existing.is_metal4 = existing.is_metal4 or is_metal4;
+            existing.math_modes = existing.math_modes.unionWith(math_modes);
             for (existing.graphs.items) |g| {
                 if (std.mem.eql(u8, g, rid)) return;
             }
@@ -271,6 +317,7 @@ fn recordHeaderManifest(
         .path = try allocator.dupe(u8, rel),
         .backends = backends,
         .is_metal4 = is_metal4,
+        .math_modes = math_modes,
     };
     errdefer entry.deinit(allocator);
     try entry.graphs.append(allocator, rid);
@@ -285,11 +332,13 @@ fn emitManifestTsv(
     var buf: std.Io.Writer.Allocating = .init(allocator);
     defer buf.deinit();
     const w = &buf.writer;
-    try w.writeAll("kind\tpath\tgraphs\tbackends\tmetal_std\n");
+    try w.writeAll("kind\tpath\tgraphs\tbackends\tmetal_std\tmath_modes\n");
     for (units) |u| {
         try w.print("unit\t{s}\t{s}\t", .{ u.path, u.rid });
         try writeBackendList(w, u.backends);
-        try w.print("\t{s}\n", .{u.metal_std});
+        try w.print("\t{s}\t", .{u.metal_std});
+        try writeMathModeList(w, u.math_modes);
+        try w.writeByte('\n');
     }
     for (headers) |h| {
         try w.print("header\t{s}\t", .{h.path});
@@ -299,7 +348,9 @@ fn emitManifestTsv(
         }
         try w.writeByte('\t');
         try writeBackendList(w, h.backends);
-        try w.print("\t{s}\n", .{if (h.is_metal4) "metal4.0" else "metal3.2"});
+        try w.print("\t{s}\t", .{if (h.is_metal4) "metal4.0" else "metal3.2"});
+        try writeMathModeList(w, h.math_modes);
+        try w.writeByte('\n');
     }
     return allocator.dupe(u8, buf.written());
 }
@@ -396,6 +447,7 @@ fn emitDeviceRootMsl(
     const avail_backends = comptime rootBackendMask(root);
     const is_metal4 = comptime (root == .matmul);
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
+    const math_modes = MathModeMask.fromMode(comptime c.pipelineMathMode(order, group));
 
     const abi_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ rid, be_name });
     defer allocator.free(abi_hdr_name);
@@ -419,7 +471,7 @@ fn emitDeviceRootMsl(
     for (req_headers) |hdr_name| {
         const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
         try units.append(allocator, disk_unit);
-        try recordHeaderManifest(allocator, manifest_headers, hdr_name, rid, avail_backends, is_metal4);
+        try recordHeaderManifest(allocator, manifest_headers, hdr_name, rid, avail_backends, is_metal4, math_modes);
     }
     try units.append(allocator, .{ .name = dev_qk_name, .source = dev_body });
 
@@ -443,6 +495,7 @@ fn emitDeviceRootMsl(
         .rid = rid,
         .backends = avail_backends,
         .metal_std = metal_std,
+        .math_modes = math_modes,
     });
 }
 
@@ -536,13 +589,14 @@ fn emitDeviceMslBundle(
                     break :blk false;
                 };
                 const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
+                const h_math_modes = MathModeMask.fromMode(comptime c.pipelineMathMode(entry.math_order, entry.group));
 
                 const req_headers = try codegen.collectUniqueHeadersForHorizontal(allocator, h);
                 defer allocator.free(req_headers);
                 for (req_headers) |hdr_name| {
                     const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
                     try units.append(allocator, disk_unit);
-                    try recordHeaderManifest(allocator, &manifest_headers, hdr_name, hid, avail_backends, is_metal4);
+                    try recordHeaderManifest(allocator, &manifest_headers, hdr_name, hid, avail_backends, is_metal4, h_math_modes);
                 }
 
                 const dev_qk_name = try std.fmt.allocPrint(allocator, "{s}_{s}.qk.hpp", .{ hid, be_name });
@@ -569,6 +623,7 @@ fn emitDeviceMslBundle(
                     .rid = hid,
                     .backends = avail_backends,
                     .metal_std = metal_std,
+                    .math_modes = h_math_modes,
                 });
             },
         }
@@ -790,7 +845,7 @@ test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, dupl
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "out_missing_hdr", .{}));
 }
 
-test "gen_main: emitManifestTsv derives backends and metal_std from declared graph contracts" {
+test "gen_main: emitManifestTsv derives backends, metal_std, and runtime math_modes from declared graph contracts" {
     const a = std.testing.allocator;
     const smoke_mask = comptime rootBackendMask(graphs.graph_smoke_map_identity.single);
     try std.testing.expect(smoke_mask.metal and smoke_mask.cuda and smoke_mask.hip and smoke_mask.rdna4_hsa);
@@ -798,26 +853,40 @@ test "gen_main: emitManifestTsv derives backends and metal_std from declared gra
     const nax_mask = comptime rootBackendMask(graphs.graph_nax_gemm_i8_b256f_bf16.single);
     try std.testing.expect(nax_mask.metal and !nax_mask.cuda and !nax_mask.hip and !nax_mask.rdna4_hsa);
 
+    const smoke_mm = MathModeMask.fromMode(comptime c.pipelineMathMode(.fast_lossless, .smoke));
+    const qwen4_mm = MathModeMask.fromMode(comptime c.pipelineMathMode(.fast_lossless, .qwen4));
+    const nax_mm = MathModeMask.fromMode(comptime c.pipelineMathMode(.mlx, .nax_int8));
+
     var hdrs: std.ArrayList(ManifestHeaderEntry) = .empty;
     defer {
         for (hdrs.items) |*h| h.deinit(a);
         hdrs.deinit(a);
     }
-    try recordHeaderManifest(a, &hdrs, "fusion/map_core.qkh.hpp", "smoke_map_identity", smoke_mask, false);
-    try recordHeaderManifest(a, &hdrs, "nax_int8/nax_int8_matmul_core.qkh.hpp", "nax_gemm_i8_b256f_bf16", nax_mask, true);
+    // Shared header included by both a fast smoke graph and an mlx_safe qwen4 graph unions both modes.
+    try recordHeaderManifest(a, &hdrs, "fusion/map_core.qkh.hpp", "smoke_map_identity", smoke_mask, false, smoke_mm);
+    try recordHeaderManifest(a, &hdrs, "fusion/map_core.qkh.hpp", "qwen4_d4_row", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, false, qwen4_mm);
+    try recordHeaderManifest(a, &hdrs, "nax_int8/nax_int8_matmul_core.qkh.hpp", "nax_gemm_i8_b256f_bf16", nax_mask, true, nax_mm);
 
     const units = [_]ManifestUnitEntry{
-        .{ .path = "smoke_map_identity_metal.metal", .rid = "smoke_map_identity", .backends = smoke_mask, .metal_std = "metal3.2" },
-        .{ .path = "nax_gemm_i8_b256f_bf16_metal.metal", .rid = "nax_gemm_i8_b256f_bf16", .backends = nax_mask, .metal_std = "metal4.0" },
+        .{ .path = "smoke_map_identity_metal.metal", .rid = "smoke_map_identity", .backends = smoke_mask, .metal_std = "metal3.2", .math_modes = smoke_mm },
+        .{ .path = "qwen4_d4_row_metal.metal", .rid = "qwen4_d4_row", .backends = .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, .metal_std = "metal3.2", .math_modes = qwen4_mm },
+        .{ .path = "nax_gemm_i8_b256f_bf16_metal.metal", .rid = "nax_gemm_i8_b256f_bf16", .backends = nax_mask, .metal_std = "metal4.0", .math_modes = nax_mm },
     };
     const tsv = try emitManifestTsv(a, &units, hdrs.items);
     defer a.free(tsv);
 
-    try std.testing.expect(std.mem.indexOf(u8, tsv, "kind\tpath\tgraphs\tbackends\tmetal_std\n") == 0);
-    try std.testing.expect(std.mem.indexOf(u8, tsv, "unit\tsmoke_map_identity_metal.metal\tsmoke_map_identity\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tsv, "unit\tnax_gemm_i8_b256f_bf16_metal.metal\tnax_gemm_i8_b256f_bf16\tmetal\tmetal4.0\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tsv, "header\tmap_core.qkh.hpp\tsmoke_map_identity\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tsv, "header\tnax_int8/nax_int8_matmul_core.qkh.hpp\tnax_gemm_i8_b256f_bf16\tmetal\tmetal4.0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "kind\tpath\tgraphs\tbackends\tmetal_std\tmath_modes\n") == 0);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "unit\tsmoke_map_identity_metal.metal\tsmoke_map_identity\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "unit\tqwen4_d4_row_metal.metal\tqwen4_d4_row\tmetal\tmetal3.2\tmlx_safe\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "unit\tnax_gemm_i8_b256f_bf16_metal.metal\tnax_gemm_i8_b256f_bf16\tmetal\tmetal4.0\tprecise\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "header\tmap_core.qkh.hpp\tsmoke_map_identity,qwen4_d4_row\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast,mlx_safe\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "header\tnax_int8/nax_int8_matmul_core.qkh.hpp\tnax_gemm_i8_b256f_bf16\tmetal\tmetal4.0\tprecise\n") != null);
+
+    // Empty math_modes mask fails closed.
+    const empty_unit = [_]ManifestUnitEntry{
+        .{ .path = "bad_metal.metal", .rid = "bad", .backends = smoke_mask, .metal_std = "metal3.2", .math_modes = .{} },
+    };
+    try std.testing.expectError(error.EmptyMathModeMask, emitManifestTsv(a, &empty_unit, &.{}));
 }
 
 test "gen_main: unitIncludeName resolves multi-package kernel group prefixes cleanly" {
@@ -842,8 +911,8 @@ test "gen_main: unitIncludeName resolves multi-package kernel group prefixes cle
         for (hdrs.items) |*e| e.deinit(a);
         hdrs.deinit(a);
     }
-    try recordHeaderManifest(a, &hdrs, "fusion/map_core.qkh.hpp", "smoke_map_identity", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, false);
-    try recordHeaderManifest(a, &hdrs, "nax_bf16/nax_bf16_matmul_core.qkh.hpp", "nax_bf16_gemm_nt", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, true);
+    try recordHeaderManifest(a, &hdrs, "fusion/map_core.qkh.hpp", "smoke_map_identity", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, false, MathModeMask.fromMode(.fast));
+    try recordHeaderManifest(a, &hdrs, "nax_bf16/nax_bf16_matmul_core.qkh.hpp", "nax_bf16_gemm_nt", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, true, MathModeMask.fromMode(.precise));
     try std.testing.expectEqual(@as(usize, 2), hdrs.items.len);
     try std.testing.expectEqualStrings("map_core.qkh.hpp", hdrs.items[0].path);
     try std.testing.expectEqualStrings("nax_bf16/nax_bf16_matmul_core.qkh.hpp", hdrs.items[1].path);

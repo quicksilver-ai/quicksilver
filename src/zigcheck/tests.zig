@@ -2982,7 +2982,7 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
 
 // ── Test 16: PG-V3 (#531) T7 — PLG-DLOPEN & PLG-METAL-C negative fixtures ─────
 
-test "PG-V3 T7 (#531): PLG-DLOPEN and PLG-METAL-C refuse non-owner dlopen/dlsym/dlvsym/dlclose/DynLib and qs_metal_c/metal.zig" {
+test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader and Metal C symbols" {
     const a = std.testing.allocator;
 
     var plg_dlopen: ?zc.Row = null;
@@ -3002,15 +3002,15 @@ test "PG-V3 T7 (#531): PLG-DLOPEN and PLG-METAL-C refuse non-owner dlopen/dlsym/
     try std.testing.expectEqualStrings("src/backend/registry.zig", dl_row.owners[1].path);
     try std.testing.expectEqualStrings("src/ext/plugin_registry.zig", dl_row.owners[2].path);
 
-    try std.testing.expectEqual(@as(usize, 2), mc_row.scope.len);
+    try std.testing.expectEqual(@as(usize, 3), mc_row.scope.len);
     try std.testing.expectEqualStrings("src/", mc_row.scope[0]);
     try std.testing.expectEqualStrings("packages/", mc_row.scope[1]);
-    try std.testing.expectEqual(@as(usize, 3), mc_row.owners.len);
-    try std.testing.expectEqualStrings("packages/backends/quickmetal/src/plugin.zig", mc_row.owners[0].path);
-    try std.testing.expectEqualStrings("src/backend/backend.zig", mc_row.owners[1].path);
-    try std.testing.expectEqualStrings("src/backend/metal.zig", mc_row.owners[2].path);
+    try std.testing.expectEqualStrings("scripts/", mc_row.scope[2]);
+    try std.testing.expectEqual(@as(usize, 2), mc_row.owners.len);
+    try std.testing.expectEqualStrings("src/backend/backend.zig", mc_row.owners[0].path);
+    try std.testing.expectEqualStrings("src/backend/metal.zig", mc_row.owners[1].path);
 
-    // 1. PLG-DLOPEN refuses dlopen, dlsym, dlvsym, dlclose, and std.DynLib outside the 3 loader owners.
+    // 1. PLG-DLOPEN: table-driven red case for EVERY rule.names entry (assert exact 1:1 count).
     {
         var row_no_allow = dl_row;
         row_no_allow.allow = &.{};
@@ -3029,11 +3029,22 @@ test "PG-V3 T7 (#531): PLG-DLOPEN and PLG-METAL-C refuse non-owner dlopen/dlsym/
         try expectSingleFinding(&r1, "PLG-DLOPEN", 2, 42, "load");
 
         const bad_cases = [_]struct { path: []const u8, src: []const u8 }{
-            .{ .path = "packages/quickpack/src/runner.zig", .src = "extern \"c\" fn dlsym(?*anyopaque, [*:0]const u8) ?*anyopaque;\npub fn sym() ?*anyopaque { return dlsym(null, \"x\"); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlvsym(?*anyopaque, [*:0]const u8, [*:0]const u8) ?*anyopaque;\npub fn vsym() ?*anyopaque { return dlvsym(null, \"x\", \"v\"); }\n" },
-            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlclose(?*anyopaque) c_int;\npub fn closeLib() c_int { return dlclose(null); }\n" },
-            .{ .path = "src/pool.zig", .src = "const std = @import(\"std\");\npub fn openLib() !std.DynLib { return std.DynLib.open(\"x\"); }\n" },
+            .{ .path = "src/device.zig", .src = bad_dlopen },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlmopen(c_long, [*:0]const u8, c_int) ?*anyopaque;\npub fn f() ?*anyopaque { return dlmopen(0, \"x\", 0); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlopen_preflight([*:0]const u8) bool;\npub fn f() bool { return dlopen_preflight(\"x\"); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlopen_from([*:0]const u8, c_int, ?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return dlopen_from(\"x\", 0, null); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlopen_audited([*:0]const u8, c_int) ?*anyopaque;\npub fn f() ?*anyopaque { return dlopen_audited(\"x\", 0); }\n" },
+            .{ .path = "packages/quickpack/src/runner.zig", .src = "extern \"c\" fn dlsym(?*anyopaque, [*:0]const u8) ?*anyopaque;\npub fn f() ?*anyopaque { return dlsym(null, \"x\"); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlvsym(?*anyopaque, [*:0]const u8, [*:0]const u8) ?*anyopaque;\npub fn f() ?*anyopaque { return dlvsym(null, \"x\", \"v\"); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlclose(?*anyopaque) c_int;\npub fn f() c_int { return dlclose(null); }\n" },
+            .{ .path = "src/pool.zig", .src = "const std = @import(\"std\");\npub fn f() !std.DynLib { return std.DynLib.open(\"x\"); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn NSAddImage([*:0]const u8, u32) ?*anyopaque;\npub fn f() ?*anyopaque { return NSAddImage(\"x\", 0); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn NSLinkModule(?*anyopaque, [*:0]const u8, u32) ?*anyopaque;\npub fn f() ?*anyopaque { return NSLinkModule(null, \"x\", 0); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn NSLookupSymbolInImage(?*anyopaque, [*:0]const u8, u32) ?*anyopaque;\npub fn f() ?*anyopaque { return NSLookupSymbolInImage(null, \"x\", 0); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn CFBundleLoadExecutable(?*anyopaque) bool;\npub fn f() bool { return CFBundleLoadExecutable(null); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn CFBundleGetFunctionPointerForName(?*anyopaque, ?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return CFBundleGetFunctionPointerForName(null, null); }\n" },
         };
+        try std.testing.expectEqual(dl_row.rule.names_only_in_owners.names.len, bad_cases.len);
         for (bad_cases) |bc| {
             var rep = try zc.checkSource(a, bc.path, bc.src, &single, NO_ALLOW);
             defer rep.deinit(a);
@@ -3046,7 +3057,8 @@ test "PG-V3 T7 (#531): PLG-DLOPEN and PLG-METAL-C refuse non-owner dlopen/dlsym/
         try std.testing.expect(!hasFindingId(&r_ok, "PLG-DLOPEN"));
     }
 
-    // 2. PLG-METAL-C refuses @import("qs_metal_c") and @import("backend/metal.zig") outside the 3 owners.
+    // 2. PLG-METAL-C: table-driven red case for EVERY rule.names entry (suffix, 9 prefixes, and
+    //    5 exact qs_device_* Metal C entry points; assert exact 1:1 count).
     {
         var row_no_allow = mc_row;
         row_no_allow.allow = &.{};
@@ -3057,19 +3069,51 @@ test "PG-V3 T7 (#531): PLG-DLOPEN and PLG-METAL-C refuse non-owner dlopen/dlsym/
         defer st1.deinit(a);
         var r1: zc.Report = .{};
         defer r1.deinit(a);
-        try zc.rules.checkBytes(a, "packages/backends/quickmetal/src/plugin.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
         try zc.rules.checkBytes(a, "src/backend/backend.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
         try zc.rules.checkBytes(a, "src/backend/metal.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
         try zc.rules.checkBytes(a, "src/pool.zig", bad_c, &single, NO_ALLOW, &st1, &r1);
         try st1.finalize(a, &single, NO_ALLOW, &r1);
         try expectSingleFinding(&r1, "PLG-METAL-C", 1, 19, "c");
 
-        const bad_metal = "const m = @import(\"backend/metal.zig\");\npub fn f() void { _ = m; }\n";
-        var r2 = try zc.checkSource(a, "src/root.zig", bad_metal, &single, NO_ALLOW);
-        defer r2.deinit(a);
-        try std.testing.expect(hasFindingId(&r2, "PLG-METAL-C"));
+        // Dropped owner (`plugin.zig`) and expanded scope (`scripts/`) both fail closed.
+        var r_plug = try zc.checkSource(a, "packages/backends/quickmetal/src/plugin.zig", bad_c, &single, NO_ALLOW);
+        defer r_plug.deinit(a);
+        try std.testing.expect(hasFindingId(&r_plug, "PLG-METAL-C"));
 
-        // Owner file produces zero PLG-METAL-C findings (all 3 owners already verified together above).
+        var r_script = try zc.checkSource(a, "scripts/probe.zig", bad_c, &single, NO_ALLOW);
+        defer r_script.deinit(a);
+        try std.testing.expect(hasFindingId(&r_script, "PLG-METAL-C"));
+
+        const bad_metal_cases = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "src/root.zig", .src = "const m = @import(\"backend/metal.zig\");\npub fn f() void { _ = m; }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_metal_last_error() ?[*:0]const u8;\npub fn f() ?[*:0]const u8 { return qs_metal_last_error(); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_queue_create(?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return qs_queue_create(null); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_buffer_alloc(?*anyopaque, usize) ?*anyopaque;\npub fn f() ?*anyopaque { return qs_buffer_alloc(null, 0); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_library_precompiled_count() c_int;\npub fn f() c_int { return qs_library_precompiled_count(); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_precompiled_lang_ver_matches(u32, u32) c_int;\npub fn f() c_int { return qs_precompiled_lang_ver_matches(0, 0); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_pipeline_release(?*anyopaque) void;\npub fn f() void { qs_pipeline_release(null); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_shared_event_create(?*anyopaque) ?*anyopaque;\npub fn f() ?*anyopaque { return qs_shared_event_create(null); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_cmdbuf_begin(?*anyopaque, c_int) ?*anyopaque;\npub fn f() ?*anyopaque { return qs_cmdbuf_begin(null, 0); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_encoder_end(?*anyopaque) void;\npub fn f() void { qs_encoder_end(null); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_device_default() ?*anyopaque;\npub fn f() ?*anyopaque { return qs_device_default(); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_device_release(?*anyopaque) void;\npub fn f() void { qs_device_release(null); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_device_info(?*anyopaque, ?*anyopaque) c_int;\npub fn f() c_int { return qs_device_info(null, null); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_device_arch_name(?*anyopaque, [*]u8, usize) c_int;\npub fn f() c_int { return qs_device_arch_name(null, undefined, 0); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn qs_device_supports_residency_sets(?*anyopaque) c_int;\npub fn f() c_int { return qs_device_supports_residency_sets(null); }\n" },
+        };
+        try std.testing.expectEqual(mc_row.rule.names_only_in_owners.names.len, bad_metal_cases.len);
+        for (bad_metal_cases) |bc| {
+            var rep = try zc.checkSource(a, bc.path, bc.src, &single, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "PLG-METAL-C"));
+        }
+
+        // Non-Metal quickdevice C ABI symbol (`qs_device_probe`) must NOT trigger PLG-METAL-C.
+        var r_qd = try zc.checkSource(a, "packages/quickdevice/src/c_abi.zig", "pub export fn qs_device_probe() c_int { return 0; }\n", &single, NO_ALLOW);
+        defer r_qd.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_qd, "PLG-METAL-C"));
+
+        // Owner file produces zero PLG-METAL-C findings.
         var r_ok = try zc.checkSource(a, "src/backend/metal.zig", bad_c, &single, NO_ALLOW);
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "PLG-METAL-C"));
@@ -4039,4 +4083,33 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "ENV-4"));
     }
+}
+
+test "live row QPK-BOUNDARY-1: strings_only_in_owners confines RESERVED_KEYS literals to declaration.zig" {
+    const a = std.testing.allocator;
+    var row_opt: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "QPK-BOUNDARY-1")) row_opt = row;
+    }
+    try std.testing.expect(row_opt != null);
+    const single = [_]zc.Row{row_opt.?};
+
+    const owner_src = "pub const ENDPOINT_VAR = \"QUICKSILVER_ENDPOINT\";\n";
+    // Owner passes; non-owner string literal (including hex-escaped) is caught.
+    var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st.deinit(a);
+    var r: zc.Report = .{};
+    defer r.deinit(a);
+    try zc.rules.checkBytes(a, "packages/quickpack/src/declaration.zig", owner_src, &single, NO_ALLOW, &st, &r);
+    try zc.rules.checkBytes(
+        a,
+        "packages/quickpack/src/runner.zig",
+        "pub fn bad() []const u8 { return \"\\x51PK_DEVICE\"; }\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try st.finalize(a, &single, NO_ALLOW, &r);
+    try expectSingleFinding(&r, "QPK-BOUNDARY-1", 1, 34, "bad");
 }

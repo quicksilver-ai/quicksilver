@@ -947,6 +947,7 @@ test "tools (TL-2 T4): runtime install routes git and zig build through tools.zi
     try env_map.put(alloc, "PATH", fake_path);
     try env_map.put(alloc, "HOME", user_home);
     try env_map.put(alloc, "QUICKPACK_HOME", qp_home);
+    try env_map.put(alloc, "DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer");
     try env_map.put(alloc, "HF_TOKEN", secret_tok);
     try env_map.put(alloc, "UNRELATED_SECRET", "must_not_leak");
 
@@ -983,6 +984,7 @@ test "tools (TL-2 T4): runtime install routes git and zig build through tools.zi
         try std.testing.expect(std.mem.indexOf(u8, env_txt, secret_tok) == null);
         try std.testing.expect(!containsKeyPrefix(env_txt, "HF_TOKEN="));
         try std.testing.expect(!containsKeyPrefix(env_txt, "UNRELATED_SECRET="));
+        try std.testing.expect(!containsKeyPrefix(env_txt, "DEVELOPER_DIR="));
     }
 
     // Both zig build calls (`lib` and `qpk`) must run with scrubbed `.build` env.
@@ -996,6 +998,7 @@ test "tools (TL-2 T4): runtime install routes git and zig build through tools.zi
         try std.testing.expect(!containsKeyPrefix(env_txt, "HF_TOKEN="));
         try std.testing.expect(!containsKeyPrefix(env_txt, "UNRELATED_SECRET="));
         try std.testing.expect(containsLine(env_txt, "GIT_TERMINAL_PROMPT=0"));
+        try std.testing.expect(containsLine(env_txt, "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer"));
         try std.testing.expect(containsLine(env_txt, expected_zig_cache));
         try std.testing.expect(containsKeyPrefix(env_txt, "HOME="));
         try std.testing.expect(!containsLine(env_txt, forbidden_home));
@@ -1061,13 +1064,13 @@ test "tools (TL-2 T8): runner maps signals to 128+sig and script_env is refused 
     );
     defer m.deinit();
 
-    const sig_rc = try runner.runScript(alloc, io, &base_env, .{ .build_path = "/usr/bin:/bin" }, &m, "kill-term", &.{});
+    const sig_rc = try runner.runScript(alloc, io, &base_env, &m, "kill-term", &.{});
     try std.testing.expectEqual(@as(u8, 143), sig_rc);
 
-    const exit_rc = try runner.runScript(alloc, io, &base_env, .{ .build_path = "/usr/bin:/bin" }, &m, "exit-seven", &.{});
+    const exit_rc = try runner.runScript(alloc, io, &base_env, &m, "exit-seven", &.{});
     try std.testing.expectEqual(@as(u8, 7), exit_rc);
 
-    const ok_rc = try runner.runScript(alloc, io, &base_env, .{ .build_path = "/usr/bin:/bin" }, &m, "ok-env", &.{});
+    const ok_rc = try runner.runScript(alloc, io, &base_env, &m, "ok-env", &.{});
     try std.testing.expectEqual(@as(u8, 0), ok_rc);
 }
 

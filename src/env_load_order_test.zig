@@ -78,12 +78,12 @@ test "ENV-O L6: Device.initDefault twice with QS_EAGER_V2=1 succeeds with eager-
         var init_calls: usize = 0;
         var last_flags: u32 = 0;
         var fake_dev: u8 = 0;
-        fn devInit(cfg: ?*const reg.QsBackendConfig, out_info: *reg.QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
+        fn devInit(cfg: ?*const reg.QsBackendConfig, out_info: ?*reg.QsBackendDeviceInfo, out_dev: ?*?*anyopaque) callconv(.c) c_int {
             init_calls += 1;
             const c = cfg orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             last_flags = c.flags;
-            out_info.backend = @intFromEnum(default_kind);
-            out_dev.* = @ptrCast(&fake_dev);
+            if (out_info) |info| info.backend = @intFromEnum(default_kind);
+            if (out_dev) |dp| dp.* = @ptrCast(&fake_dev);
             return reg.QS_BACKEND_INIT_OK;
         }
         fn devRel(_: *anyopaque) callconv(.c) void {}

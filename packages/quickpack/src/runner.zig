@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const quickdevice = @import("quickdevice");
+const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runtime_mod = @import("runtime.zig");
@@ -140,46 +141,36 @@ fn runShellCommand(
     return tools.statusToExitCode(res.status);
 }
 
-/// Typed environment values resolved once at CLI startup via `qsenv` and forwarded to `runner`.
-pub const RunEnv = struct {
-    target: recipe.TargetEnv = .{},
-    home: runtime_mod.HomeEnv = .{},
-    build_path: ?[]const u8 = null,
-};
-
 /// Runs `script_name` from `m.scripts` (with `pre<script_name>` and `post<script_name>` hooks).
 pub fn runScript(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
-    run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
 ) !u8 {
-    return runScriptWithOverrides(allocator, io, base_env, run_env, m, script_name, extra_args, null, null, null, null);
+    return runScriptWithOverrides(allocator, io, base_env, m, script_name, extra_args, null, null, null, null);
 }
 
 const LockCheck = struct {
     manifest: *manifest.Manifest,
     recipe_digests: []const [64]u8,
-    cli_recipes: []const []const u8,
 };
 
-/// Runs `script_name` with recipe overrides and enforces `quickpack.lock`'s resolution
-/// fingerprint (when a lockfile is present) before executing any hook or script.
-pub fn runScriptWithRecipes(
+/// Runs `script_name` with a pre-classified `Declaration` and declared-only resolved target,
+/// enforcing `quickpack.lock`'s resolution fingerprint before executing any hook or script.
+pub fn runScriptWithDeclaration(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
-    run_env: RunEnv,
+    home_env: runtime_mod.HomeEnv,
     m: *manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
-    explicit_endpoint: ?[]const u8,
-    explicit_device: ?[]const u8,
+    decl: *const declaration.Declaration,
+    target: *const recipe.OwnedHostProbe,
     recipe_digests: []const [64]u8,
-    cli_recipes: []const []const u8,
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
     recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
 ) !u8 {
@@ -187,15 +178,15 @@ pub fn runScriptWithRecipes(
         allocator,
         io,
         base_env,
-        run_env,
+        home_env,
         m,
         script_name,
         extra_args,
-        explicit_endpoint,
-        explicit_device,
+        decl,
+        target,
         recipe_env,
         recipe_settings,
-        .{ .manifest = m, .recipe_digests = recipe_digests, .cli_recipes = cli_recipes },
+        .{ .manifest = m, .recipe_digests = recipe_digests },
         defaultNaxObserver,
     );
 }
@@ -206,7 +197,6 @@ pub fn runScriptWithOverrides(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
-    run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
@@ -219,7 +209,6 @@ pub fn runScriptWithOverrides(
         allocator,
         io,
         base_env,
-        run_env,
         m,
         script_name,
         extra_args,
@@ -237,7 +226,6 @@ pub fn runScriptWithOverridesAndObserver(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
-    run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
@@ -247,16 +235,29 @@ pub fn runScriptWithOverridesAndObserver(
     recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
     nax_observer: NaxObserver,
 ) !u8 {
+    const cwd_path = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd_path);
+    var decl = try declaration.classify(allocator, .{
+        .endpoint = explicit_endpoint,
+        .device = explicit_device,
+    }, base_env, cwd_path);
+    defer decl.deinit(allocator);
+    var target = try recipe.resolveDeclarationWithIoAlloc(allocator, io, &decl);
+    defer target.deinit(allocator);
+    const home_env: runtime_mod.HomeEnv = .{
+        .quickpack_home = base_env.get(declaration.QUICKPACK_HOME_VAR),
+        .home = base_env.get("HOME"),
+    };
     return runScriptImpl(
         allocator,
         io,
         base_env,
-        run_env,
+        home_env,
         m,
         script_name,
         extra_args,
-        explicit_endpoint,
-        explicit_device,
+        &decl,
+        &target,
         recipe_env,
         recipe_settings,
         null,
@@ -268,12 +269,12 @@ fn runScriptImpl(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
-    run_env: RunEnv,
+    home_env: runtime_mod.HomeEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
-    explicit_endpoint: ?[]const u8,
-    explicit_device: ?[]const u8,
+    decl: *const declaration.Declaration,
+    target: *const recipe.OwnedHostProbe,
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
     recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
     lock_check: ?LockCheck,
@@ -289,32 +290,38 @@ fn runScriptImpl(
     var env = try base_env.clone(allocator);
     defer env.deinit();
 
+    // D3a: strip inherited parent runner outputs listed in QPK_OUTPUT_KEYS immediately
+    // after env clone (before PATH or anything else is read), beside #688's unconditional
+    // QPK_SETTING_NAX strip.
+    try declaration.stripInheritedOutputs(allocator, &env);
+    _ = env.swapRemove("QPK_SETTING_NAX");
+
     const cwd_path = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd_path);
 
     const qp_root = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ cwd_path, manifest.STORE_DIR });
     defer allocator.free(qp_root);
-    try env.put("QUICKPACK_ROOT", qp_root);
+    try env.put(declaration.QUICKPACK_ROOT_VAR, qp_root);
 
     const backend_dir = try std.fmt.allocPrint(allocator, "{s}/backends", .{qp_root});
     defer allocator.free(backend_dir);
-    if (env.get("QUICKSILVER_BACKEND_PATH")) |prev| {
+    if (env.get(declaration.QUICKSILVER_BACKEND_PATH_VAR)) |prev| {
         const merged = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ backend_dir, prev });
         defer allocator.free(merged);
-        try env.put("QUICKSILVER_BACKEND_PATH", merged);
+        try env.put(declaration.QUICKSILVER_BACKEND_PATH_VAR, merged);
     } else {
-        try env.put("QUICKSILVER_BACKEND_PATH", backend_dir);
+        try env.put(declaration.QUICKSILVER_BACKEND_PATH_VAR, backend_dir);
     }
 
-    const active_rt = runtime_mod.activeRuntimeDir(allocator, run_env.home) catch null;
+    const active_rt = runtime_mod.activeRuntimeDir(allocator, home_env) catch null;
     defer if (active_rt) |r| allocator.free(r);
     if (active_rt) |rt| {
-        try env.put("QUICKSILVER_HOME", rt);
+        try env.put(declaration.QUICKSILVER_HOME_VAR, rt);
     }
 
     const local_bin = try std.fmt.allocPrint(allocator, "{s}/bin", .{qp_root});
     defer allocator.free(local_bin);
-    const old_path = run_env.build_path orelse (env.get("PATH") orelse "");
+    const old_path = env.get("PATH") orelse "/usr/bin:/bin";
     const new_path = if (active_rt) |rt|
         try std.fmt.allocPrint(allocator, "{s}:{s}/{s}:{s}", .{ local_bin, rt, runtime_mod.BIN_SUBDIR, old_path })
     else
@@ -322,28 +329,28 @@ fn runScriptImpl(
     defer allocator.free(new_path);
     try env.put("PATH", new_path);
 
-    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_endpoint, explicit_device, run_env.target);
-    defer probe.deinit(allocator);
-    const active_endpoint = probe.endpoint;
-    try env.put("QPK_ENDPOINT", active_endpoint);
-    if (probe.device_id orelse probe.device) |dev| {
-        if (dev.len > 0) try env.put("QPK_DEVICE", dev);
-    }
+    const active_endpoint = target.endpoint;
+    try env.put(declaration.OUTPUT_ENDPOINT_VAR, active_endpoint);
 
-    // Invariant 3 (#340): qpk owns `QPK_SETTING_NAX`. Always strip any inherited
-    // value from the child environment; export only when a matched recipe asks for NAX
-    // and the live host NAX observer confirms hardware provenance.
-    _ = env.swapRemove("QPK_SETTING_NAX");
+    // Export the user's declaration losslessly (and QPK_DEVICE_ID when a device was declared).
+    try decl.exportTo(allocator, &env, target.device_id orelse target.device);
+
+    // Invariant 3 (#340): qpk owns `QPK_SETTING_NAX`. Export only when a matched recipe
+    // asks for NAX and the live host NAX observer confirms hardware provenance.
     if (recipeRequestsNax(recipe_env, recipe_settings)) {
         const nax_observed = try nax_observer(allocator);
         try validateRuntimeNaxExport(nax_observed, recipe_env, recipe_settings);
     }
+
+    var output_keys: declaration.OutputKeys = .{};
+    defer output_keys.deinit(allocator);
 
     // Export external recipe `env:` and `settings:` (`QPK_SETTING_<UPPER_KEY>`).
     if (recipe_env) |rmap| {
         var eit = rmap.iterator();
         while (eit.next()) |kv| {
             try env.put(kv.key_ptr.*, kv.value_ptr.*);
+            try output_keys.record(allocator, kv.key_ptr.*);
         }
     }
     if (recipe_settings) |smap| {
@@ -354,6 +361,7 @@ fn runScriptImpl(
             const skey = try std.fmt.allocPrint(allocator, "QPK_SETTING_{s}", .{up});
             defer allocator.free(skey);
             try env.put(skey, kv.value_ptr.*);
+            try output_keys.record(allocator, skey);
         }
     }
 
@@ -372,6 +380,7 @@ fn runScriptImpl(
         const abs = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ cwd_path, rel });
         defer allocator.free(abs);
         try env.put(key, abs);
+        try output_keys.record(allocator, key);
 
         var pkg_opt: ?store.Dir = null;
         defer if (pkg_opt) |*pkg| pkg.close();
@@ -396,28 +405,31 @@ fn runScriptImpl(
             const lib_abs = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ abs, ep.library });
             defer allocator.free(lib_abs);
             try env.put(lib_key, lib_abs);
+            try output_keys.record(allocator, lib_key);
 
             if (ep.symbol) |sym| {
                 const sym_key = try std.fmt.allocPrint(allocator, "QPK_ENTRY_{s}_SYMBOL", .{up});
                 defer allocator.free(sym_key);
                 try env.put(sym_key, sym);
+                try output_keys.record(allocator, sym_key);
             }
         }
     }
+
+    try output_keys.writeTo(allocator, &env);
 
     if (lock_check) |lc| {
         var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk run", true, "");
         defer lf.deinit();
         if (lf.entries.items.len > 0 or lf.resolution != null) {
             const patchsrc = @import("patchsrc.zig");
-            const env_recipes = run_env.target.recipes orelse "";
-            const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, lc.cli_recipes);
+            const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", decl.recipes.items);
             defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
             _ = try resolution.checkFingerprintWithRecipeDigests(
                 &lf,
                 lc.manifest,
                 active_endpoint,
-                probe.device,
+                target.device,
                 null,
                 lc.recipe_digests,
                 recipe_dirs,
