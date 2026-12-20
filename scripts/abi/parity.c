@@ -1002,21 +1002,52 @@ static bool quantize_affine(const row *r,mlx_array w,int bits,int group,mlx_arra
     return done;
 }
 static void release_parts(mlx_array part[3]) { for(int i=0;i<3;i++) release(part[i]); }
-// Affine quantized_matmul at a served layout: x (M,K) is the row (seeds[1]); w (param=N,K) seeds[0]
-// is quantized at the form's bits and group size, then used transposed.
-static void qmm_affine(const row *r,int bits,int group) {
-    note_input(r,r->dt);
-    mlx_array x=make_bf16_mixed(r->dims,2,r->seeds[1]),part[3];
-    mlx_array w=make_bf16_hashed((int[]){r->param,r->dims[1]},2,r->seeds[0]);
-    if(quantize_affine(r,w,bits,group,part))
-        RUN(mlx_quantized_matmul(&y,x,part[0],part[1],part[2],true,(mlx_optional_int){group,true},
-                                 (mlx_optional_int){bits,true},"affine",s));
-    release(w); release(x); release_parts(part);
+// make_bf16_hashed's values for any dtype (it allocates 8 bytes per element; for small operands).
+static float bf16_hashed_value(size_t i,int seed) {
+    uint32_t h=(uint32_t)i*2654435761u+(uint32_t)seed*40503u;
+    h^=h>>15;
+    h*=2246822519u;
+    h^=h>>13;
+    int j=(int)(h&255u);
+    return (float)(j-128)/64.f+(float)(j%7)/448.f;
 }
-static void f_qmm_b8g64(const row *r) { qmm_affine(r,8,64); }
-static void f_qmm_b8g128(const row *r) { qmm_affine(r,8,128); }
-static void f_qmm_b6g64(const row *r) { qmm_affine(r,6,64); }
-static void f_qmm_b3g128(const row *r) { qmm_affine(r,3,128); }
+// Affine quantized_matmul at a served layout: x (M,K) is the row (seeds[1]); w (param=N,K) seeds[0]
+// is quantized at the form's bits and group size, then used transposed. With bias (seeds[2]), the
+// result is nn.QuantizedLinear's quantized_matmul(...) + bias.
+static void qmm_affine(const row *r,int bits,int group,bool bias) {
+    note_input(r,r->dt);
+    int wdims[2]={r->param,r->dims[1]};
+    bool bf16=r->dt==MLX_BFLOAT16;
+    mlx_array x=bf16 ? make_bf16_mixed(r->dims,2,r->seeds[1]) : make_with(r->dt,r->dims,2,r->seeds[1],signed_value);
+    mlx_array w=bf16 ? make_bf16_hashed(wdims,2,r->seeds[0]) : make_with(r->dt,wdims,2,r->seeds[0],bf16_hashed_value);
+    mlx_array part[3],prod=mlx_array_new(),b=bias ? make_with(r->dt,&r->param,1,r->seeds[2],signed_value) : none;
+    if(quantize_affine(r,w,bits,group,part)) {
+        mlx_array *out=bias ? &prod : &y;
+        int rc=mlx_quantized_matmul(out,x,part[0],part[1],part[2],true,(mlx_optional_int){group,true},
+                                    (mlx_optional_int){bits,true},"affine",s);
+        if(rc) refuse(r->id,"mlx_quantized_matmul");
+        else if(bias) RUN(mlx_add(&y,prod,b,s));
+        else emit(r->id,y);
+    }
+    release(w); release(x); release(prod); release_parts(part);
+    if(bias) release(b);
+}
+static void f_qmm_b8g64(const row *r) { qmm_affine(r,8,64,false); }
+static void f_qmm_b8g128(const row *r) { qmm_affine(r,8,128,false); }
+static void f_qmm_b6g64(const row *r) { qmm_affine(r,6,64,false); }
+static void f_qmm_b3g128(const row *r) { qmm_affine(r,3,128,false); }
+static void f_qmm_b4g64(const row *r) { qmm_affine(r,4,64,false); }
+static void f_qlinear_b8g64(const row *r) { qmm_affine(r,8,64,true); }
+// nn.Linear with bias (linear.py): addmm(bias, x, weight.T). x (M,K) is the row (seeds[0]); weight
+// (param=N,K) seeds[1]; bias (N) seeds[2].
+static void f_linear_bias(const row *r) {
+    mlx_array x=signed_in(r,0),wt=mlx_array_new();
+    mlx_array w=make_with(r->dt,(int[]){r->param,r->dims[1]},2,r->seeds[1],bf16_hashed_value);
+    mlx_array b=make_with(r->dt,&r->param,1,r->seeds[2],signed_value);
+    OK(mlx_transpose(&wt,w,s));
+    RUN(mlx_addmm(&y,b,x,wt,1,1,s));
+    release(x); release(w); release(wt); release(b);
+}
 // Embedding and coarse-head layouts: w is the row (seeds[0]). dequantize takes no dtype, as the
 // Python call passes none.
 static void dequantize_affine(const row *r,int bits,int group) {
