@@ -1666,6 +1666,134 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     try std.testing.expectEqualSlices(u16, ym8[0 .. @as(usize, @intCast(M)) * n_u], mlx_out);
 }
 
+/// Runs `call` and checks that it fails closed: rc -1 and a recorded diagnostic.
+fn expectQuantRefused(err_buf: []u8, call: anytype, args: anytype) !void {
+    const m = qs.mlx;
+    _ = m.takeError(err_buf);
+    try std.testing.expectEqual(@as(c_int, -1), @call(.auto, call, args));
+    const msg = m.takeError(err_buf) orelse return error.MissingDiagnostic;
+    try std.testing.expect(msg.len > 0);
+}
+
+test "gpu: #579 quantized_matmul refuses x whose last dim is not w.shape[-1] * 32 / bits" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    var err_buf: [512]u8 = undefined;
+    defer _ = m.takeError(&err_buf);
+
+    const K: c_int = 128;
+    const N: c_int = 8;
+    const x_host: [2 * 129]u16 = @splat(qs.f32ToBf16(0.5));
+    const xf_host: [2 * 129]f32 = @splat(0.5);
+    const w_host: [8 * 32]u32 = @splat(0x1357_9bdf);
+    const sb_host: [8 * 4]u16 = @splat(qs.f32ToBf16(0.25));
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+
+    // (bits, group_size): the gs64 fast path for 2 and 4 bits, the generic path otherwise.
+    for ([_][2]c_int{ .{ 4, 64 }, .{ 2, 64 }, .{ 8, 64 }, .{ 4, 32 } }) |c| {
+        const words = @divExact(K * c[0], 32);
+        const ng = @divExact(K, c[1]);
+        const w_sh = [_]c_int{ N, words };
+        const sb_sh = [_]c_int{ N, ng };
+        const w = m.mlx_array_new_data(@ptrCast(&w_host), &w_sh, 2, .uint32);
+        defer _ = m.mlx_array_free(w);
+        const sb = m.mlx_array_new_data(@ptrCast(&sb_host), &sb_sh, 2, .bfloat16);
+        defer _ = m.mlx_array_free(sb);
+        const gs = m.mlx_optional_int.some(c[1]);
+        const b = m.mlx_optional_int.some(c[0]);
+
+        for ([_]c_int{ K - 1, K + 1 }) |cols| {
+            const x_sh = [_]c_int{ 2, cols };
+            const x = m.mlx_array_new_data(@ptrCast(&x_host), &x_sh, 2, .bfloat16);
+            defer _ = m.mlx_array_free(x);
+            const xf = m.mlx_array_new_data(@ptrCast(&xf_host), &x_sh, 2, .float32);
+            defer _ = m.mlx_array_free(xf);
+            try expectQuantRefused(&err_buf, m.mlx_quantized_matmul, .{ &out, x, w, sb, sb, true, gs, b, "affine", s });
+            try expectQuantRefused(&err_buf, m.mlx_quantized_matmul, .{ &out, xf, w, sb, sb, true, gs, b, "affine", s });
+        }
+    }
+}
+
+test "gpu: #579 quantized_matmul 2/4/8-bit known answers on the gs64 fast path and the generic path" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const M = 3;
+    const N = 8;
+    const K = 128;
+    // (bits, group_size): 2/4-bit gs64 take the NAX fast path, the rest the generic kernel.
+    for ([_][2]u32{ .{ 2, 64 }, .{ 4, 64 }, .{ 8, 64 }, .{ 2, 32 }, .{ 4, 32 }, .{ 8, 128 } }) |c| {
+        const bits = c[0];
+        const group = c[1];
+        const pack = 32 / bits;
+        const ng = K / group;
+
+        // Dyadic values keep every product and partial sum exact in f32, and every dequantized
+        // weight (q - 2^(bits-1)) * scale exact in bf16, so the only rounding is the final one.
+        var rng: u64 = 0x579b_0000 + bits * 1000 + group;
+        var x_host: [M * K]u16 = undefined;
+        var x_f: [M * K]f32 = undefined;
+        for (&x_host, &x_f) |*h, *f| {
+            f.* = (@as(f32, @floatFromInt(lcgNext(&rng) % 5)) - 2.0) * 0.5;
+            h.* = qs.f32ToBf16(f.*);
+        }
+        var codes: [N * K]u32 = undefined;
+        for (&codes) |*q| q.* = lcgNext(&rng) % (@as(u32, 1) << @intCast(bits));
+        var w_host: [N * K / 4]u32 = @splat(0);
+        for (codes, 0..) |q, i| w_host[i / pack] |= q << @intCast((i % pack) * bits);
+        var sc_f: [N * 4]f32 = undefined;
+        var sc_host: [N * 4]u16 = undefined;
+        var bi_host: [N * 4]u16 = undefined;
+        const mid: f32 = @floatFromInt(@as(u32, 1) << @intCast(bits - 1));
+        for (0..N * ng) |i| {
+            sc_f[i] = ([_]f32{ 1.0, 0.5, 0.25 })[lcgNext(&rng) % 3];
+            sc_host[i] = qs.f32ToBf16(sc_f[i]);
+            bi_host[i] = qs.f32ToBf16(-mid * sc_f[i]);
+        }
+
+        const x_sh = [_]c_int{ M, K };
+        const w_sh = [_]c_int{ N, @intCast(K / pack) };
+        const sb_sh = [_]c_int{ N, @intCast(ng) };
+        const x = m.mlx_array_new_data(@ptrCast(&x_host), &x_sh, 2, .bfloat16);
+        defer _ = m.mlx_array_free(x);
+        const w = m.mlx_array_new_data(@ptrCast(&w_host), &w_sh, 2, .uint32);
+        defer _ = m.mlx_array_free(w);
+        const sc = m.mlx_array_new_data(@ptrCast(&sc_host), &sb_sh, 2, .bfloat16);
+        defer _ = m.mlx_array_free(sc);
+        const bi = m.mlx_array_new_data(@ptrCast(&bi_host), &sb_sh, 2, .bfloat16);
+        defer _ = m.mlx_array_free(bi);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantized_matmul(
+            &out,
+            x,
+            w,
+            sc,
+            bi,
+            true,
+            m.mlx_optional_int.some(@intCast(group)),
+            m.mlx_optional_int.some(@intCast(bits)),
+            "affine",
+            s,
+        ));
+        const got = m.mlx_array_data_bfloat16(out).?[0 .. M * N];
+        for (0..M) |row| {
+            for (0..N) |n| {
+                var acc: f32 = 0.0;
+                for (0..K) |k| {
+                    const g = n * ng + k / group;
+                    const wv = (@as(f32, @floatFromInt(codes[n * K + k])) - mid) * sc_f[g];
+                    acc += x_f[row * K + k] * wv;
+                }
+                try std.testing.expectEqual(qs.f32ToBf16(acc), got[row * N + n]);
+            }
+        }
+    }
+}
+
 test "gpu: bf16GemmNt & bf16GemmNn BM=8 exact parity & strict M=1 vs M=5 vs M=8 0-ULP row invariance" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
