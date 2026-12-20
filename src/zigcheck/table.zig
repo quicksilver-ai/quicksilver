@@ -4306,6 +4306,13 @@ pub const rows = [_]Row{
                 .reason = "test-only extern dlclose for foreign-image RTLD_NOLOAD pin verification",
                 .remover = "none: test file top-level extern decl",
             },
+            .{
+                .site = .{ .path = "packages/quickserve/src/engine_host.zig", .decl = "EngineHost" },
+                .name = "DynLib",
+                .count = 2,
+                .reason = "quickserve engine host dynamically loads and retains optional qs_engine_v1 / mlx_serve_engine_v1 engine plugin",
+                .remover = "none: quickserve engine plugin host",
+            },
         },
         .include_tests = false,
         .rule = .{
@@ -4468,6 +4475,27 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "spawns library-owned worker thread via std.Thread.spawn (not a child process)",
                 .remover = "none: std.Thread.spawn worker thread",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.serve" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "spawns bounded HTTP connection worker thread via std.Thread.spawn (not a child process)",
+                .remover = "none: std.Thread.spawn worker thread",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/main.zig", .decl = "main" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "spawns async-signal-safe shutdown watcher thread via std.Thread.spawn (not a child process)",
+                .remover = "none: std.Thread.spawn signal watcher",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "fakeOpen" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "test-only fake engine worker thread uses std.Thread.spawn (not a child process)",
+                .remover = "none: test-only fake engine helper",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "LoopbackHttp.start" },

@@ -122,6 +122,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .version_module = .{ .label = "quickquant", .version = quickquant_version.VERSION } },
     },
     .{
+        .manifest_rel = "packages/quickserve/quickpack.yaml",
+        .source = .{ .exempt = "no package semver constant in code" },
+    },
+    .{
         .manifest_rel = "packages/quickstream/quickpack.yaml",
         .source = .{ .exempt = "no package semver constant in code" },
     },
