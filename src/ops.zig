@@ -463,10 +463,9 @@ pub fn rmsNorm(
             if (t.mtl_buf == null or !t.isRowContiguous()) return Error.UnsupportedOperation;
             if (t.byte_offset % t.dtype.byteSize() != 0) return Error.InvalidShape;
         }
-        const formula = if (std.c.getenv("QPK_SETTING_CUDA_RMS_THREADS")) |p| std.mem.span(p) else null;
-        break :blk try @import("cuda/tuning.zig").threads(dev.info.name(), H, formula);
+        break :blk dev.env.cuda_rms_formula.select(dev.info.name(), H);
     } else 0;
-    if (cuda and std.c.getenv("QS_TRACE_CUDA") != null) {
+    if (cuda and dev.env.trace_cuda) {
         std.debug.print("CUDA {s} {s} width={d} threads={d}\n", .{ dev.info.name(), fn_name, H, cuda_threads });
     }
     const pso = if (cuda) try cache.getOrCompileBundle(dev, .{
