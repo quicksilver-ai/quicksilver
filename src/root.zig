@@ -237,4 +237,7 @@ pub const Context = struct {
 
 test {
     _ = mlx_nax_qmm;
+    _ = mlx_nax_gemm;
+    _ = ops;
+    _ = ext.llm;
 }
