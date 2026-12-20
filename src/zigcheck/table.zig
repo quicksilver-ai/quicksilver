@@ -4955,6 +4955,7 @@ pub const rows = [_]Row{
                 .names = &.{
                     .{ .exact = "naxEligible" },
                     .{ .exact = "metalLanguageVersion" },
+                    .{ .exact = "appleFamily" },
                     .{ .exact = "skuTier" },
                     .{ .exact = "mlxArchString" },
                 },

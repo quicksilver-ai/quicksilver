@@ -4525,6 +4525,10 @@ test "D09 (#302 / #858): single-owner capability.naxEligible matches MLX rule (m
                 .os_patch = 0,
                 .has_unified_memory = 1,
                 .supports_apple10 = 1,
+                .os_at_least_macos_15 = if (os_major >= 15) 1 else 0,
+                .os_at_least_macos_26 = if (os_major >= 26) 1 else 0,
+                .os_at_least_macos_26_2 = if (os_major > 26 or (os_major == 26 and os_minor >= 2)) 1 else 0,
+                .os_at_least_macos_27 = if (os_major >= 27) 1 else 0,
             };
             o.setName("Apple M5");
             o.setArchName(arch_name);
@@ -4634,6 +4638,10 @@ test "#858 single observer: metal.zig derives DeviceInfo from qd_observe.QdObser
             .supports_apple9 = row.apple9,
             .supports_apple10 = row.apple10,
             .supports_metal3 = 1,
+            .os_at_least_macos_15 = if (row.os_major >= 15) 1 else 0,
+            .os_at_least_macos_26 = if (row.os_major >= 26) 1 else 0,
+            .os_at_least_macos_26_2 = if (row.os_major > 26 or (row.os_major == 26 and row.os_minor >= 2)) 1 else 0,
+            .os_at_least_macos_27 = if (row.os_major >= 27) 1 else 0,
         };
         obs.setName(row.name);
         obs.setArchName(row.arch_name);

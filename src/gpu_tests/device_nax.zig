@@ -652,10 +652,10 @@ test "gpu: D09 (#302) Apple M1-M4 never report supportsNax()" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    // Single observer & rule parity (#858 / N1 / N20):
+    // Single observer & rule parity (#858 / N1 / N20 / D5):
     // 1. Live device observation matches default observation (runtime and quickdevice share qd_observe).
-    // 2. kern.osproductversion triple >= 26.2 agrees with @available(macOS 26.2, *) on this host (N1).
-    // 3. ctx.dev.info.supportsNax() and api_version equal capability.zig over the live observation.
+    // 2. Observed @available(macOS 15/26/26.2/27) flags are monotonic and match sysctl on this SDK-current test binary.
+    // 3. ctx.dev.info.api_version matches the raw @available ladder directly (non-circular), and supportsNax() matches capability.naxEligible.
     const obs_dev = qs.qd_observe.observeDevice(ctx.dev.raw) orelse return error.MissingObservation;
     const obs_def = qs.qd_observe.observeDefault() orelse return error.MissingObservation;
     try std.testing.expectEqualStrings(obs_dev.nameSlice(), obs_def.nameSlice());
@@ -663,11 +663,36 @@ test "gpu: D09 (#302) Apple M1-M4 never report supportsNax()" {
     try std.testing.expectEqual(obs_dev.os_major, obs_def.os_major);
     try std.testing.expectEqual(obs_dev.os_minor, obs_def.os_minor);
     try std.testing.expectEqual(obs_dev.supports_apple10, obs_def.supports_apple10);
-    try std.testing.expectEqual(qs.qd_observe.availableMacos262ForTest(), qs.capability.isMacos262Plus(obs_dev));
+    try std.testing.expectEqual(obs_dev.os_at_least_macos_15, obs_def.os_at_least_macos_15);
+    try std.testing.expectEqual(obs_dev.os_at_least_macos_26, obs_def.os_at_least_macos_26);
+    try std.testing.expectEqual(obs_dev.os_at_least_macos_26_2, obs_def.os_at_least_macos_26_2);
+    try std.testing.expectEqual(obs_dev.os_at_least_macos_27, obs_def.os_at_least_macos_27);
+
+    // Monotonicity of @available bands and agreement with kern.osproductversion on this current-SDK binary.
+    if (obs_dev.os_at_least_macos_27 != 0) try std.testing.expect(obs_dev.os_at_least_macos_26_2 != 0);
+    if (obs_dev.os_at_least_macos_26_2 != 0) try std.testing.expect(obs_dev.os_at_least_macos_26 != 0);
+    if (obs_dev.os_at_least_macos_26 != 0) try std.testing.expect(obs_dev.os_at_least_macos_15 != 0);
+    try std.testing.expectEqual(obs_dev.os_major >= 15, obs_dev.os_at_least_macos_15 != 0);
+    try std.testing.expectEqual(obs_dev.os_major >= 26, obs_dev.os_at_least_macos_26 != 0);
+    try std.testing.expectEqual(
+        obs_dev.os_major > 26 or (obs_dev.os_major == 26 and obs_dev.os_minor >= 2),
+        obs_dev.os_at_least_macos_26_2 != 0,
+    );
+    try std.testing.expectEqual(obs_dev.os_major >= 27, obs_dev.os_at_least_macos_27 != 0);
+
+    const expected_api: u32 = if (obs_dev.os_at_least_macos_27 != 0)
+        (4 << 16) | 1
+    else if (obs_dev.os_at_least_macos_26 != 0)
+        4 << 16
+    else if (obs_dev.os_at_least_macos_15 != 0)
+        (3 << 16) | 2
+    else
+        (3 << 16) | 1;
+    try std.testing.expectEqual(expected_api, ctx.dev.info.api_version);
+    try std.testing.expectEqual(qs.capability.metalLanguageVersion(obs_dev), ctx.dev.info.api_version);
 
     const expected_nax = qs.capability.naxEligible(obs_dev);
     try std.testing.expectEqual(expected_nax, ctx.dev.info.supportsNax());
-    try std.testing.expectEqual(qs.capability.metalLanguageVersion(obs_dev), ctx.dev.info.api_version);
 
     if (qs.capability.appleFamily(obs_dev) < 10) {
         try std.testing.expect(!ctx.dev.info.supportsNax());

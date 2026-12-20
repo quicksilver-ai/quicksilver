@@ -47,7 +47,12 @@ typedef struct QdObservation {
     uint8_t supports_apple10;
     uint8_t supports_metal3;
     uint8_t supports_residency_sets;
-    uint8_t _pad0[5];
+    /* Raw @available(macOS ...) OS capability bands (matches MLX's OS-version mechanism). */
+    uint8_t os_at_least_macos_15;
+    uint8_t os_at_least_macos_26;
+    uint8_t os_at_least_macos_26_2;
+    uint8_t os_at_least_macos_27;
+    uint8_t _pad0;
 } QdObservation;
 
 /* Lazily observes MTLCreateSystemDefaultDevice() and host OS version. Returns 0 on success, -1 if unavailable. */
@@ -62,9 +67,6 @@ QD_OBSERVE_HIDDEN void qd_observe_parse_os_version(
     uint32_t* out_major,
     uint32_t* out_minor,
     uint32_t* out_patch);
-
-/* Returns 1 iff `@available(macOS 26.2, *)` holds on the host; used by the box parity test against os_major/os_minor. */
-QD_OBSERVE_HIDDEN uint8_t qd_observe_available_macos_26_2(void);
 
 #ifdef __cplusplus
 }

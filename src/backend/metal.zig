@@ -163,6 +163,8 @@ else
 
 var g_precompiled_registered: std.atomic.Value(u8) = .init(0);
 var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+// Cached host Metal language version from the first observed device. Assumes a single
+// Metal device per process (Apple Silicon Macs expose one integrated GPU).
 var g_metal_lang_ver: std.atomic.Value(u32) = .init(0);
 
 // ── Temporary #528 Legacy `pub` Allow-List ─────────────────────────────────────────────────────
@@ -974,6 +976,10 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
         .supports_apple9 = 1,
         .supports_apple10 = 1,
         .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+        .os_at_least_macos_26 = 1,
+        .os_at_least_macos_26_2 = 0,
+        .os_at_least_macos_27 = 0,
     };
     obs_m5_261.setName("Apple M5 Max");
     obs_m5_261.setArchName("applegpu_g17s");
@@ -987,6 +993,7 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
 
     var obs_m5_262 = obs_m5_261;
     obs_m5_262.os_minor = 2;
+    obs_m5_262.os_at_least_macos_26_2 = 1;
     const info_262 = deviceInfoFromObservation(obs_m5_262);
     try std.testing.expectEqual(@as(u32, 4 << 16), info_262.api_version);
     try std.testing.expectEqual(hal.MatrixAccel.apple_nax, info_262.matrix_accel);

@@ -1079,6 +1079,10 @@ test "T3.8a all Origin variants are recorded on profiles and emitted in JSON" {
         .supports_apple9 = 1,
         .supports_apple10 = 1,
         .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+        .os_at_least_macos_26 = 1,
+        .os_at_least_macos_26_2 = 1,
+        .os_at_least_macos_27 = 1,
     };
     obs.setName("Apple M5 Ultra");
     obs.setArchName("applegpu_g17d");
@@ -3394,8 +3398,6 @@ test "quickdevice #340 / #858: applyMetalProbe derives NAX/metal4/bf16 via capab
     try testing.expect(declared.hasFeature("nax_bf16"));
     try testing.expectEqual(qd.profile.Origin.declared, declared.featureOrigin("metal4").?);
     try testing.expectEqual(qd.profile.Origin.declared, declared.featureOrigin("nax_int8").?);
-    try testing.expect(!declared.hasObservedFeature("metal4"));
-    try testing.expect(!declared.hasObservedFeature("nax_int8"));
 
     // 2. M5 (gen 17, Apple10) on macOS 26.2+ derives metal4, nax_int8, nax_bf16, bf16 with .derived origin.
     var obs_m5_262: qd.QdObservation = .{
@@ -3408,6 +3410,10 @@ test "quickdevice #340 / #858: applyMetalProbe derives NAX/metal4/bf16 via capab
         .supports_apple9 = 1,
         .supports_apple10 = 1,
         .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+        .os_at_least_macos_26 = 1,
+        .os_at_least_macos_26_2 = 1,
+        .os_at_least_macos_27 = 0,
     };
     obs_m5_262.setName("Apple M5");
     obs_m5_262.setArchName("applegpu_g17g");
@@ -3431,6 +3437,7 @@ test "quickdevice #340 / #858: applyMetalProbe derives NAX/metal4/bf16 via capab
     // 3. M5 (gen 17, Apple10) on macOS 26.1 has metal4 + bf16, but NO NAX (kills legacy Metal 4 && Apple10 rule).
     var obs_m5_261 = obs_m5_262;
     obs_m5_261.os_minor = 1;
+    obs_m5_261.os_at_least_macos_26_2 = 0;
     var observed_261: qd.DeviceProfile = .{};
     defer observed_261.deinit(a);
     try qd.probe.applyMetalProbe(a, &observed_261, obs_m5_261);
@@ -3451,6 +3458,10 @@ test "quickdevice #340 / #858: applyMetalProbe derives NAX/metal4/bf16 via capab
         .supports_apple9 = 1,
         .supports_apple10 = 0,
         .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+        .os_at_least_macos_26 = 1,
+        .os_at_least_macos_26_2 = 1,
+        .os_at_least_macos_27 = 0,
     };
     obs_m4.setName("Apple M4");
     obs_m4.setArchName("applegpu_g16g");
@@ -3469,7 +3480,6 @@ test "quickdevice #340 / #858: applyMetalProbe derives NAX/metal4/bf16 via capab
     defer merged.deinit(a);
     try testing.expect(merged.hasFeature("nax_int8"));
     try testing.expectEqual(qd.profile.Origin.user, merged.featureOrigin("nax_int8").?);
-    try testing.expect(!merged.hasObservedFeature("nax_int8"));
 
     // 5. `qd.observeHostNax` keeps the bool-only gate signature (headless comptime check).
     const observer_fn: *const fn (std.mem.Allocator) anyerror!bool = qd.observeHostNax;

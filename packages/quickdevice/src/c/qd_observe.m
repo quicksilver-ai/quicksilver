@@ -105,6 +105,21 @@ QD_OBSERVE_HIDDEN int qd_observe_device(void* dev, QdObservation* out_obs) {
         out_obs->supports_apple10 = [d supportsFamily:(MTLGPUFamily)1010] ? 1u : 0u;
         out_obs->supports_metal3 = [d supportsFamily:MTLGPUFamilyMetal3] ? 1u : 0u;
 
+        // Raw @available(macOS ...) OS capability flags (matches MLX's OS-version mechanism).
+        // `os_major`/`os_minor`/`os_patch` from sysctl remain strictly for profile OS reporting.
+        if (@available(macOS 15, *)) {
+            out_obs->os_at_least_macos_15 = 1u;
+        }
+        if (@available(macOS 26, *)) {
+            out_obs->os_at_least_macos_26 = 1u;
+        }
+        if (@available(macOS 26.2, *)) {
+            out_obs->os_at_least_macos_26_2 = 1u;
+        }
+        if (@available(macOS 27, *)) {
+            out_obs->os_at_least_macos_27 = 1u;
+        }
+
         // Direct MTLDevice residency-set capability probe (independent of qs_queue_create).
         if (@available(macOS 15, *)) {
             if (out_obs->supports_metal3 != 0u) {
@@ -131,11 +146,4 @@ QD_OBSERVE_HIDDEN int qd_observe(QdObservation* out_obs) {
         }
         return qd_observe_device((__bridge void*)dev, out_obs);
     }
-}
-
-QD_OBSERVE_HIDDEN uint8_t qd_observe_available_macos_26_2(void) {
-    if (@available(macOS 26.2, *)) {
-        return 1u;
-    }
-    return 0u;
 }

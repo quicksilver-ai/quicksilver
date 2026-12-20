@@ -31,7 +31,11 @@ pub const QdObservation = extern struct {
     supports_apple10: u8 = 0,
     supports_metal3: u8 = 0,
     supports_residency_sets: u8 = 0,
-    _pad0: [5]u8 = @splat(0),
+    os_at_least_macos_15: u8 = 0,
+    os_at_least_macos_26: u8 = 0,
+    os_at_least_macos_26_2: u8 = 0,
+    os_at_least_macos_27: u8 = 0,
+    _pad0: u8 = 0,
 
     pub fn nameSlice(self: *const QdObservation) []const u8 {
         return std.mem.sliceTo(&self.name, 0);
@@ -63,7 +67,6 @@ const c_ffi = if (is_macos) struct {
         out_minor: *u32,
         out_patch: *u32,
     ) void;
-    extern "c" fn qd_observe_available_macos_26_2() u8;
 } else struct {};
 
 /// Lazily observes the system default Metal device and host OS version triple.
@@ -82,12 +85,6 @@ pub fn observeDevice(dev_raw: *anyopaque) ?QdObservation {
     var obs: QdObservation = .{};
     if (c_ffi.qd_observe_device(dev_raw, &obs) != 0) return null;
     return obs;
-}
-
-/// Host `@available(macOS 26.2, *)` probe for the box parity test against `os_major`/`os_minor`.
-pub fn availableMacos262ForTest() bool {
-    if (comptime !is_macos) return false;
-    return c_ffi.qd_observe_available_macos_26_2() != 0;
 }
 
 pub const OsVersionTriple = struct {
@@ -147,6 +144,10 @@ comptime {
         @offsetOf(ZigT, "supports_apple10") != @offsetOf(CT, "supports_apple10") or
         @offsetOf(ZigT, "supports_metal3") != @offsetOf(CT, "supports_metal3") or
         @offsetOf(ZigT, "supports_residency_sets") != @offsetOf(CT, "supports_residency_sets") or
+        @offsetOf(ZigT, "os_at_least_macos_15") != @offsetOf(CT, "os_at_least_macos_15") or
+        @offsetOf(ZigT, "os_at_least_macos_26") != @offsetOf(CT, "os_at_least_macos_26") or
+        @offsetOf(ZigT, "os_at_least_macos_26_2") != @offsetOf(CT, "os_at_least_macos_26_2") or
+        @offsetOf(ZigT, "os_at_least_macos_27") != @offsetOf(CT, "os_at_least_macos_27") or
         @offsetOf(ZigT, "_pad0") != @offsetOf(CT, "_pad0"))
     {
         @compileError("QdObservation field offset mismatch with qd_observe.h");

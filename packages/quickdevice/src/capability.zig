@@ -18,15 +18,11 @@ pub const SkuTier = enum {
     ultra,
 };
 
-/// Returns true iff the observed host macOS version is >= 26.2.
-pub fn isMacos262Plus(obs: QdObservation) bool {
-    return obs.os_major > 26 or (obs.os_major == 26 and obs.os_minor >= 2);
-}
-
 /// Single authoritative NAX eligibility rule (D1a, matching MLX `is_nax_available`):
-/// macOS 26.2+ AND observed `MTLDevice.architecture.name` generation >= 17 (>= 18 for phone suffix `'p'`).
+/// `@available(macOS 26.2, *)` (`obs.os_at_least_macos_26_2 != 0`) AND observed
+/// `MTLDevice.architecture.name` generation >= 17 (>= 18 for phone suffix `'p'`).
 pub fn naxEligible(obs: QdObservation) bool {
-    if (!isMacos262Plus(obs)) return false;
+    if (obs.os_at_least_macos_26_2 == 0) return false;
     const arch_name = obs.archNameSlice();
     if (arch_name.len < 3) return false;
     const tens_c = arch_name[arch_name.len - 3];
@@ -41,15 +37,15 @@ pub fn naxEligible(obs: QdObservation) bool {
 }
 
 /// Single authoritative Metal language version ladder (`major << 16 | minor`), derived from
-/// observed host `os_major`:
+/// observed `@available(macOS ...)` flags (matching MLX's OS-version mechanism):
 /// - macOS 27+ -> Metal 4.1 (`(4 << 16) | 1`)
 /// - macOS 26  -> Metal 4.0 (`4 << 16`)
 /// - macOS 15  -> Metal 3.2 (`(3 << 16) | 2`)
 /// - macOS <15 -> Metal 3.1 (`(3 << 16) | 1`)
 pub fn metalLanguageVersion(obs: QdObservation) u32 {
-    if (obs.os_major >= 27) return (4 << 16) | 1;
-    if (obs.os_major >= 26) return 4 << 16;
-    if (obs.os_major >= 15) return (3 << 16) | 2;
+    if (obs.os_at_least_macos_27 != 0) return (4 << 16) | 1;
+    if (obs.os_at_least_macos_26 != 0) return 4 << 16;
+    if (obs.os_at_least_macos_15 != 0) return (3 << 16) | 2;
     return (3 << 16) | 1;
 }
 
@@ -80,8 +76,9 @@ pub fn bf16(obs: QdObservation) bool {
     return appleFamily(obs) >= 9;
 }
 
-/// Classifies an Apple Silicon SKU tier from a device name slice.
-pub fn skuTierFromName(name: []const u8) SkuTier {
+/// Private helper: classifies an Apple Silicon SKU tier from a device name slice.
+/// Public callers MUST go through `skuTier(obs)` (governed by zigcheck `CAP-1`).
+fn skuTierFromName(name: []const u8) SkuTier {
     if (std.mem.indexOf(u8, name, "Ultra") != null) return .ultra;
     if (std.mem.indexOf(u8, name, "Max") != null) return .max;
     if (std.mem.indexOf(u8, name, "Pro") != null) return .pro;
@@ -111,6 +108,10 @@ fn makeTestObs(
         .supports_apple9 = if (apple_family >= 9) 1 else 0,
         .supports_apple10 = if (apple_family >= 10) 1 else 0,
         .supports_metal3 = if (apple_family >= 7) 1 else 0,
+        .os_at_least_macos_15 = if (os_major >= 15) 1 else 0,
+        .os_at_least_macos_26 = if (os_major >= 26) 1 else 0,
+        .os_at_least_macos_26_2 = if (os_major > 26 or (os_major == 26 and os_minor >= 2)) 1 else 0,
+        .os_at_least_macos_27 = if (os_major >= 27) 1 else 0,
     };
     obs.setName(name);
     obs.setArchName(arch_name);
@@ -208,4 +209,25 @@ test "capability.skuTier: classifies Base, Pro, Max, Ultra" {
     try std.testing.expectEqual(SkuTier.pro, skuTier(makeTestObs(26, 2, 0, "Apple M4 Pro", "applegpu_g16s", 9)));
     try std.testing.expectEqual(SkuTier.base, skuTier(makeTestObs(26, 2, 0, "Apple M5", "applegpu_g17g", 10)));
     try std.testing.expectEqual(SkuTier.base, skuTier(makeTestObs(26, 2, 0, "Apple Paravirtual device", "", 0)));
+}
+
+test "capability: naxEligible and metalLanguageVersion key on @available flags, not sysctl os_major/os_minor" {
+    // Compatibility-versioned host process where sysctl reports 16.0 while @available reports 26.2+:
+    // capability rules must follow the @available flags (D5 parity with MLX).
+    var compat_ok = makeTestObs(16, 0, 0, "Apple M5 Max", "applegpu_g17s", 10);
+    compat_ok.os_at_least_macos_15 = 1;
+    compat_ok.os_at_least_macos_26 = 1;
+    compat_ok.os_at_least_macos_26_2 = 1;
+    compat_ok.os_at_least_macos_27 = 0;
+    try std.testing.expect(naxEligible(compat_ok));
+    try std.testing.expectEqual(@as(u32, 4 << 16), metalLanguageVersion(compat_ok));
+
+    // Conversely, if sysctl says 27.0 while @available flags are false, capabilities stay gated off.
+    var compat_denied = makeTestObs(27, 0, 0, "Apple M5 Max", "applegpu_g17s", 10);
+    compat_denied.os_at_least_macos_15 = 0;
+    compat_denied.os_at_least_macos_26 = 0;
+    compat_denied.os_at_least_macos_26_2 = 0;
+    compat_denied.os_at_least_macos_27 = 0;
+    try std.testing.expect(!naxEligible(compat_denied));
+    try std.testing.expectEqual(@as(u32, (3 << 16) | 1), metalLanguageVersion(compat_denied));
 }

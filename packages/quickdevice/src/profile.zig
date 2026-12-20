@@ -482,13 +482,6 @@ pub const DeviceProfile = struct {
         return null;
     }
 
-    /// Returns true iff `feature` is present AND was directly observed from hardware
-    /// (`.metal` or `.host`), never solely from catalog, derived, declared, or overlay sources.
-    pub fn hasObservedFeature(self: *const DeviceProfile, feature: []const u8) bool {
-        const origin = self.featureOrigin(feature) orelse return false;
-        return origin == .metal or origin == .host;
-    }
-
     pub fn hasTag(self: *const DeviceProfile, tag: []const u8) bool {
         if (tag.len == 0) return false;
         for (self.tags) |t| {
