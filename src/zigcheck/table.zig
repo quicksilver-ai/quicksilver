@@ -397,6 +397,13 @@ pub const computed_allow = [_]Allow{
         .remover = "KA-3 launch-contract op enum",
     },
     .{
+        .site = .{ .path = "src/test_operands.zig", .decl = "Case.dimsAllow" },
+        .name = "@field",
+        .count = 1,
+        .reason = "comptime named-dim anti-degeneracy validation over caller anonymous dim struct",
+        .remover = "none: test-only named-dim owner reflection",
+    },
+    .{
         .site = .{ .path = "src/tests.zig", .decl = "test:PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot when NULL per kind" },
         .name = "@field",
         .count = 2,

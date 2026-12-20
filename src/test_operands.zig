@@ -1,0 +1,1611 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Single test-only owner for GPU kernel test operands, seeding, layouts, and checks (`qs_test_operands`).
+//!
+//! Built ONLY into test artifacts (`test-operands-test`, `quicksilver-gpu-test`,
+//! `qwen4-fus-parity`, `qwen4-fus-bench`); never imported by `src/root.zig`
+//! or served builds.
+//!
+//! Design invariants (PD1–PD3):
+//! - PD1: Default operands have padded outer strides (distinct per dim), non-zero 16B-aligned
+//!   byte offsets, finite sentinel input pads, `0xA5` output/scratch pads, seeded non-uniform
+//!   SplitMix values (distinct per role, full mantissa & mixed exponents), non-identity /
+//!   non-ramp index maps, non-zero scalar offsets, and named dims (`>= 2`, pairwise distinct)
+//!   unless overridden with a typed exception tag. Contracted ops derive layout caps directly
+//!   from `op_contract`.
+//! - PD2: Every `output` and `inout` operand must be checked in full against a host reference
+//!   (`expectEqual`, `expectUlp`, `expectNear`), which also checks all pads intact.
+//!   `expectSameAs` (self-parity/determinism) does not mark an operand as checked.
+//!   `try case.finish()` fails on any unchecked output/inout or corrupted pad, and frees the
+//!   allocation token created by `Case.init` so omitting `finish()` triggers a leak error.
+//! - PD3: Owns the SplitMix64 generator (`Rng`, `Dist`) and raw builders previously housed in
+//!   `packages/groups/qwen4/src/harness.zig`, keeping pinned `#16` golden values byte-identical.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const op_contract = @import("op_contract");
+
+pub const MAX_DIMS: usize = op_contract.MAX_DIMS;
+pub const OUTPUT_PAD_BYTE: u8 = 0xA5;
+
+// ── PD3: Deterministic SplitMix64 RNG & operand builders (moved from qwen4 harness) ────────
+
+pub const Dist = enum {
+    normal,
+    wide,
+
+    pub fn tag(self: Dist) []const u8 {
+        return switch (self) {
+            .normal => "norm",
+            .wide => "wide",
+        };
+    }
+};
+
+pub const Rng = struct {
+    s: u64,
+
+    pub fn init(seed: u64) Rng {
+        return .{ .s = if (seed == 0) 0x9E37_79B9_7F4A_7C15 else seed };
+    }
+
+    pub fn nextU64(self: *Rng) u64 {
+        self.s +%= 0x9E37_79B9_7F4A_7C15;
+        var z = self.s;
+        z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+        return z ^ (z >> 31);
+    }
+
+    pub fn nextUnitF32(self: *Rng) f32 {
+        const bits = self.nextU64() >> 40; // 24-bit mantissa
+        const u: f32 = @as(f32, @floatFromInt(bits)) / @as(f32, @floatFromInt(@as(u32, 1) << 24));
+        return u * 2.0 - 1.0;
+    }
+
+    /// Deterministic float matching `llm-test-infra#16` (`470993c`): Irwin-Hall normal or wide [1e-4..1e2].
+    pub fn nextF32(self: *Rng, dist: Dist) f32 {
+        return switch (dist) {
+            .normal => (self.nextUnitF32() + self.nextUnitF32() + self.nextUnitF32()) * 0.85,
+            .wide => blk: {
+                const exp_pick: u32 = @intCast(self.nextU64() % 7);
+                const scales = [_]f32{ 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0 };
+                break :blk self.nextUnitF32() * scales[exp_pick];
+            },
+        };
+    }
+
+    /// Default PD1 seeded float: full 24-bit mantissa + mixed exponents in [0.125..4.0] so sums
+    /// are non-exact in f32 and avoid 0.25-grid exact-sum traps (cause X).
+    pub fn nextSeededF32(self: *Rng) f32 {
+        const scales = [_]f32{ 0.125, 0.375, 0.75, 1.5, 3.0 };
+        const scale = scales[@intCast(self.nextU64() % scales.len)];
+        const u = self.nextUnitF32();
+        // Keep away from exact 0 and powers-of-two grid points.
+        const sign: f32 = if (u < 0.0) -1.0 else 1.0;
+        return (u + sign * 0.17319) * scale;
+    }
+
+    /// Order-sensitive float (cause X): magnitudes ~2^10 apart (`~1024` vs `~1..2`), matching
+    /// the `#759` `[1024, 2, 2, 2]` accumulation-order trap pattern.
+    pub fn nextOrderSensitiveF32(self: *Rng, idx: usize) f32 {
+        const u = self.nextUnitF32();
+        if ((idx & 3) == 0) {
+            const sign: f32 = if ((self.nextU64() & 1) == 0) 1.0 else -1.0;
+            return sign * (1024.0 + @abs(u) * 32.0);
+        }
+        const sign: f32 = if (u < 0.0) -1.0 else 1.0;
+        return sign * (1.25 + @abs(u) * 1.5);
+    }
+};
+
+pub fn numElems(shape: []const i32) usize {
+    var n: usize = 1;
+    for (shape) |d| {
+        std.debug.assert(d > 0);
+        n *= @intCast(d);
+    }
+    return n;
+}
+
+pub const OwnedTensor = struct {
+    buf: qs.Buffer,
+    tensor: qs.Tensor,
+
+    pub fn deinit(self: *OwnedTensor) void {
+        self.buf.deinit();
+        self.* = undefined;
+    }
+
+    pub fn byteLen(self: OwnedTensor) usize {
+        return self.tensor.nbytes();
+    }
+
+    pub fn bytes(self: OwnedTensor) []const u8 {
+        const n = self.tensor.nbytes();
+        if (n == 0) return &.{};
+        return self.buf.sliceAs(u8, n).?;
+    }
+
+    pub fn bytesMut(self: OwnedTensor) []u8 {
+        const n = self.tensor.nbytes();
+        if (n == 0) return &.{};
+        return self.buf.sliceAs(u8, n).?;
+    }
+};
+
+pub fn allocOut(dev: qs.Device, shape: []const i32, dt: qs.DType) !OwnedTensor {
+    const n = numElems(shape);
+    const nbytes = @max(@as(usize, 16), n * dt.byteSize());
+    var buf = try qs.Buffer.alloc(dev, nbytes);
+    errdefer buf.deinit();
+    const t = try qs.Tensor.initContiguous(buf.raw, 0, buf.ptr, shape, dt);
+    return .{ .buf = buf, .tensor = t };
+}
+
+pub fn allocZeroOut(dev: qs.Device, shape: []const i32, dt: qs.DType) !OwnedTensor {
+    var ot = try allocOut(dev, shape, dt);
+    @memset(ot.bytesMut(), 0);
+    return ot;
+}
+
+pub fn fillBf16(dst: []u16, seed: u64, dist: Dist) void {
+    var rng = Rng.init(seed);
+    for (dst) |*v| v.* = qs.f32ToBf16(rng.nextF32(dist));
+}
+
+pub fn makeBf16(dev: qs.Device, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .bfloat16);
+    fillBf16(ot.tensor.hostSlice(u16).?, seed, dist);
+    return ot;
+}
+
+pub fn fillF32(dst: []f32, seed: u64, dist: Dist) void {
+    var rng = Rng.init(seed);
+    for (dst) |*v| v.* = rng.nextF32(dist);
+}
+
+pub fn makeF32(dev: qs.Device, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .float32);
+    fillF32(ot.tensor.hostSlice(f32).?, seed, dist);
+    return ot;
+}
+
+/// Pinned CPU-deterministic golden values from `davidtai/llm-test-infra#16@470993c`'s generator
+/// (seed `0xE010011`; 16 wide samples cover all 7 scale buckets 1e-4..1e2).
+pub const GOLDEN_SEED: u64 = 0xE01_0011;
+pub const GOLDEN_SEED0_FIRST_NORM_BITS: u32 = 0xbdf7bce4;
+pub const GOLDEN_NORM_F32_BITS = [_]u32{
+    0xbf2c87ab, 0x3e535adc, 0x3c94dfe0, 0xbe8e3862,
+    0xbe301d47, 0x3fa2a0e0, 0xbeb5ab8d, 0x3e939aa5,
+};
+pub const GOLDEN_NORM_BF16 = [_]u16{
+    0xbf2d, 0x3e53, 0x3c95, 0xbe8e,
+    0xbe30, 0x3fa3, 0xbeb6, 0x3e94,
+};
+pub const GOLDEN_WIDE_F32_BITS = [_]u32{
+    0x40f5a322, 0xb92432b9, 0x4019702d, 0xb840bc9f,
+    0xc00eb174, 0x3b106b8f, 0xbdbdc900, 0x3ee203dc,
+    0x3f553fb6, 0x38000021, 0xbda2660a, 0x38bf830a,
+    0x3e9e4af8, 0x42aebf47, 0x4242073e, 0x3ef69da8,
+};
+pub const GOLDEN_WIDE_BF16 = [_]u16{
+    0x40f6, 0xb924, 0x4019, 0xb841,
+    0xc00f, 0x3b10, 0xbdbe, 0x3ee2,
+    0x3f55, 0x3800, 0xbda2, 0x38c0,
+    0x3e9e, 0x42af, 0x4242, 0x3ef7,
+};
+
+pub fn makePositiveScaleF32(dev: qs.Device, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .float32);
+    var rng = Rng.init(seed);
+    const dst = ot.tensor.hostSlice(f32).?;
+    for (dst) |*v| {
+        const mag = @abs(rng.nextF32(dist));
+        v.* = @max(mag * 0.05, 1e-4);
+    }
+    return ot;
+}
+
+pub fn makeInt8(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .int8);
+    var rng = Rng.init(seed);
+    const dst = ot.tensor.hostSlice(i8).?;
+    for (dst) |*v| {
+        const r: i32 = @intCast(rng.nextU64() % 255);
+        v.* = @intCast(r - 127);
+    }
+    return ot;
+}
+
+pub fn makeU8(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .uint8);
+    var rng = Rng.init(seed);
+    const dst = ot.tensor.hostSlice(u8).?;
+    for (dst) |*v| v.* = @truncate(rng.nextU64());
+    return ot;
+}
+
+pub fn makeU64(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .uint64);
+    var rng = Rng.init(seed);
+    const dst = ot.tensor.hostSlice(u64).?;
+    for (dst) |*v| v.* = rng.nextU64();
+    return ot;
+}
+
+pub fn makeU32(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .uint32);
+    var rng = Rng.init(seed);
+    const dst = ot.tensor.hostSlice(u32).?;
+    for (dst) |*v| v.* = @truncate(rng.nextU64());
+    return ot;
+}
+
+pub fn makeU32Mod(dev: qs.Device, shape: []const i32, mod: u32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .uint32);
+    var rng = Rng.init(seed);
+    const dst = ot.tensor.hostSlice(u32).?;
+    for (dst) |*v| v.* = @intCast(rng.nextU64() % mod);
+    return ot;
+}
+
+pub fn makeI32Mod(dev: qs.Device, shape: []const i32, mod: u32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .int32);
+    var rng = Rng.init(seed);
+    const dst = ot.tensor.hostSlice(i32).?;
+    for (dst) |*v| v.* = @intCast(rng.nextU64() % mod);
+    return ot;
+}
+
+pub fn makeI32Slice(dev: qs.Device, shape: []const i32, vals: []const i32) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .int32);
+    const dst = ot.tensor.hostSlice(i32).?;
+    std.debug.assert(dst.len == vals.len);
+    @memcpy(dst, vals);
+    return ot;
+}
+
+pub fn makeF32Slice(dev: qs.Device, shape: []const i32, vals: []const f32) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .float32);
+    const dst = ot.tensor.hostSlice(f32).?;
+    std.debug.assert(dst.len == vals.len);
+    @memcpy(dst, vals);
+    return ot;
+}
+
+pub fn makeU32Slice(dev: qs.Device, shape: []const i32, vals: []const u32) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .uint32);
+    const dst = ot.tensor.hostSlice(u32).?;
+    std.debug.assert(dst.len == vals.len);
+    @memcpy(dst, vals);
+    return ot;
+}
+
+// ── PD1 / PD2: Case, named dims, padded layouts, sentinels, and full-output checks ─────────
+
+pub const Error = error{
+    DimTooSmall,
+    DuplicateDimValue,
+    InvalidShape,
+    InvalidRange,
+    InvalidOffset,
+    LiteralLengthMismatch,
+    UnsupportedDType,
+    BufferAllocFailed,
+    MlxUnavailable,
+    MlxCreateFailed,
+    UncheckedOutput,
+    PadCorrupted,
+    LengthMismatch,
+    ValueMismatch,
+    AlreadyFinished,
+    OutOfMemory,
+};
+
+pub const CaseOpts = struct {
+    /// Explicit literal seed per test so renaming a test never changes its input bytes.
+    seed: u64,
+};
+
+pub fn DimsAllowFor(comptime Spec: type) type {
+    const Field = std.meta.FieldEnum(Spec);
+    return struct {
+        /// Dim fields explicitly allowed to equal 1 (e.g. `.one = &.{.SQ}` for decode).
+        one: []const Field = &.{},
+        /// Pairs of dim fields explicitly allowed to have equal values (e.g. `.equal = &.{.{ .HQ, .HKV }}`).
+        equal: []const [2]Field = &.{},
+    };
+}
+
+pub const LayoutSpec = union(enum) {
+    /// Default for ops without a contract: padded outer strides (distinct per dim), inner stride 1,
+    /// and a non-zero 16-byte-aligned byte offset.
+    default_inner_unit,
+    /// Layout capability read directly from an `op_contract.OpContract`.
+    contract: op_contract.Layout,
+    /// Explicit exception for unmigrated ops that refuse padded views (packed strides, non-zero offset).
+    packed_no_contract,
+
+    pub fn fromContract(
+        comptime contract: anytype,
+        comptime arg: @TypeOf(contract).ArgType,
+        route: @TypeOf(contract).RouteType,
+    ) LayoutSpec {
+        return .{ .contract = contract.args.get(arg).layout.get(route) };
+    }
+};
+
+pub const ValueSet = union(enum) {
+    /// Default PD1 SplitMix values (full mantissa + mixed exponents, non-exact f32 sums).
+    seeded,
+    /// qwen4 `Dist` distribution (`.normal` or `.wide`).
+    dist: Dist,
+    /// Accumulation-order-sensitive values (~2^10 magnitude spread, cause X).
+    order_sensitive,
+    /// Explicit literal edge-case values.
+    literal_u8: []const u8,
+    literal_u16: []const u16,
+    literal_u32: []const u32,
+    literal_i32: []const i32,
+    literal_f32: []const f32,
+};
+
+pub const InputOpts = struct {
+    layout: LayoutSpec = .default_inner_unit,
+    set: ValueSet = .seeded,
+};
+
+pub const OutputOpts = struct {
+    layout: LayoutSpec = .default_inner_unit,
+};
+
+pub const IndexMapSpec = union(enum) {
+    seeded,
+    literal: []const i32,
+};
+
+pub const IndicesOpts = struct {
+    lo: i32 = 0,
+    hi: i32,
+    /// If true and length >= 2, injects at least one `-1` negative sentinel entry.
+    negative: bool = false,
+    layout: LayoutSpec = .default_inner_unit,
+    map: IndexMapSpec = .seeded,
+};
+
+pub const OperandKind = enum {
+    input,
+    inout,
+    output,
+    scratch,
+    mlx_input,
+};
+
+pub const ComputedLayout = struct {
+    ndim: u8,
+    shape: [MAX_DIMS]i32,
+    strides: [MAX_DIMS]i64,
+    byte_offset: usize,
+    total_bytes: usize,
+    elem_bytes: usize,
+    logical_elems: usize,
+    layout_class: op_contract.Layout,
+
+    pub fn argFacts(self: ComputedLayout, dt: qs.DType) op_contract.ArgFacts {
+        return .{
+            .dtype = dt,
+            .ndim = self.ndim,
+            .shape = self.shape,
+            .strides = self.strides,
+            .buffer_id = 1,
+            .byte_offset = self.byte_offset,
+        };
+    }
+};
+
+fn mixRoleSeed(base_seed: u64, name: []const u8, ordinal: usize) u64 {
+    var h: u64 = base_seed ^ (@as(u64, @intCast(ordinal + 1)) *% 0x9E37_79B9_7F4A_7C15);
+    for (name) |b| {
+        h ^= @as(u64, b);
+        h *%= 0x1000_0000_01B3;
+    }
+    var r = Rng.init(h);
+    return r.nextU64();
+}
+
+/// Pure CPU layout planner used by both GPU `Case` and headless self-tests.
+pub fn computeLayout(shape: []const i32, dt: qs.DType, spec: LayoutSpec, seed: u64) Error!ComputedLayout {
+    if (shape.len > MAX_DIMS) return Error.InvalidShape;
+    const elem_bytes = dt.byteSize();
+    if (elem_bytes == 0) return Error.UnsupportedDType;
+
+    var logical: usize = 1;
+    var shape_arr: [MAX_DIMS]i32 = @splat(0);
+    for (shape, 0..) |d, i| {
+        if (d <= 0) return Error.InvalidShape;
+        shape_arr[i] = d;
+        logical *= @intCast(d);
+    }
+
+    var rng = Rng.init(seed ^ 0x51A7_E001);
+    // Always non-zero and 16-byte aligned (16, 32, 48, or 64 bytes).
+    const align_granule: usize = @max(@as(usize, 16), elem_bytes);
+    const byte_offset: usize = (1 + @as(usize, @intCast(rng.nextU64() % 4))) * align_granule;
+
+    const target_class: op_contract.Layout = switch (spec) {
+        .default_inner_unit => .inner_unit,
+        .packed_no_contract => .row_contiguous,
+        .contract => |c| c,
+    };
+
+    var strides: [MAX_DIMS]i64 = @splat(0);
+    if (shape.len > 0) {
+        const last = shape.len - 1;
+        switch (target_class) {
+            .row_contiguous => {
+                var acc: i64 = 1;
+                var d: usize = shape.len;
+                while (d > 0) {
+                    d -= 1;
+                    strides[d] = acc;
+                    acc *= @as(i64, shape[d]);
+                }
+            },
+            .inner_unit => {
+                strides[last] = 1;
+                var used_pads: [MAX_DIMS]i64 = @splat(0);
+                var used_count: usize = 0;
+                var d: usize = last;
+                while (d > 0) {
+                    d -= 1;
+                    const packed_stride = strides[d + 1] * @as(i64, shape[d + 1]);
+                    var pad: i64 = 1 + @as(i64, @intCast(rng.nextU64() % 5));
+                    // Ensure distinct pad per dimension.
+                    while (true) {
+                        var dup = false;
+                        for (used_pads[0..used_count]) |prev| {
+                            if (prev == pad) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) break;
+                        pad += 1;
+                    }
+                    used_pads[used_count] = pad;
+                    used_count += 1;
+                    strides[d] = packed_stride + pad;
+                }
+            },
+            .strided => {
+                strides[last] = 2 + @as(i64, @intCast(rng.nextU64() % 2)); // 2 or 3
+                var used_pads: [MAX_DIMS]i64 = @splat(0);
+                var used_count: usize = 0;
+                var d: usize = last;
+                while (d > 0) {
+                    d -= 1;
+                    const tight_stride = strides[d + 1] * @as(i64, shape[d + 1]);
+                    var pad: i64 = 1 + @as(i64, @intCast(rng.nextU64() % 5));
+                    while (true) {
+                        var dup = false;
+                        for (used_pads[0..used_count]) |prev| {
+                            if (prev == pad) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) break;
+                        pad += 1;
+                    }
+                    used_pads[used_count] = pad;
+                    used_count += 1;
+                    strides[d] = tight_stride + pad;
+                }
+            },
+        }
+    }
+
+    var max_elem_off: usize = 0;
+    for (0..shape.len) |d| {
+        const span: usize = @intCast(shape[d] - 1);
+        max_elem_off += span * @as(usize, @intCast(strides[d]));
+    }
+    const trailing_pad: usize = 64;
+    const raw_total = byte_offset + (max_elem_off + 1) * elem_bytes + trailing_pad;
+    const total_bytes = std.mem.alignForward(usize, raw_total, align_granule);
+
+    // Report actual layout class as `op_contract.layoutOf` sees it.
+    const actual_class: op_contract.Layout = if (shape.len == 0)
+        .row_contiguous
+    else if (shape.len == 1 and target_class == .inner_unit)
+        .row_contiguous
+    else
+        target_class;
+
+    return .{
+        .ndim = @intCast(shape.len),
+        .shape = shape_arr,
+        .strides = strides,
+        .byte_offset = byte_offset,
+        .total_bytes = total_bytes,
+        .elem_bytes = elem_bytes,
+        .logical_elems = logical,
+        .layout_class = actual_class,
+    };
+}
+
+fn fillInputSentinel(raw: []u8, dt: qs.DType) void {
+    // Fill all raw bytes with 0xA5 first (covers leading/trailing unaligned bytes), then write
+    // aligned finite sentinel elements across the element grid.
+    @memset(raw, OUTPUT_PAD_BYTE);
+    const eb = dt.byteSize();
+    const count = raw.len / eb;
+    switch (dt) {
+        .float32 => {
+            const s: []f32 = @alignCast(std.mem.bytesAsSlice(f32, raw[0 .. count * 4]));
+            @memset(s, 10000.0);
+        },
+        .bfloat16 => {
+            const s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw[0 .. count * 2]));
+            @memset(s, qs.f32ToBf16(10000.0));
+        },
+        .float16 => {
+            const s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw[0 .. count * 2]));
+            @memset(s, 0x70E2); // 9992.0 (large finite fp16)
+        },
+        .uint8, .int8 => @memset(raw[0..count], 0x5A),
+        .uint16, .int16 => {
+            const s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw[0 .. count * 2]));
+            @memset(s, 0x5A5A);
+        },
+        .uint32, .int32 => {
+            const s: []u32 = @alignCast(std.mem.bytesAsSlice(u32, raw[0 .. count * 4]));
+            @memset(s, 0x5A5A_5A5A);
+        },
+        .uint64, .int64 => {
+            const s: []u64 = @alignCast(std.mem.bytesAsSlice(u64, raw[0 .. count * 8]));
+            @memset(s, 0x5A5A_5A5A_5A5A_5A5A);
+        },
+        .bool_ => @memset(raw[0..count], 1),
+    }
+}
+
+fn toMlxDType(dt: qs.DType) Error!qs.mlx.mlx_dtype {
+    return switch (dt) {
+        .bool_ => .bool_,
+        .uint8 => .uint8,
+        .uint16 => .uint16,
+        .uint32 => .uint32,
+        .uint64 => .uint64,
+        .int8 => .int8,
+        .int16 => .int16,
+        .int32 => .int32,
+        .int64 => .int64,
+        .float16 => .float16,
+        .float32 => .float32,
+        .bfloat16 => .bfloat16,
+    };
+}
+
+fn bf16OrderedInt(bits: u16) i32 {
+    const sign_mask: u16 = 0x8000;
+    if ((bits & sign_mask) != 0) {
+        return -@as(i32, @intCast(bits & 0x7FFF));
+    }
+    return @intCast(bits);
+}
+
+fn bf16UlpDiff(a: u16, b: u16) u32 {
+    if ((a & 0x7FFF) > 0x7F80 or (b & 0x7FFF) > 0x7F80) return std.math.maxInt(u32);
+    if (a == b) return 0;
+    const da = bf16OrderedInt(a);
+    const db = bf16OrderedInt(b);
+    return @intCast(@abs(da - db));
+}
+
+fn f32OrderedInt(x: f32) i64 {
+    const bits: u32 = @bitCast(x);
+    if ((bits & 0x8000_0000) != 0) {
+        return -@as(i64, @intCast(bits & 0x7FFF_FFFF));
+    }
+    return @intCast(bits);
+}
+
+fn f32UlpDiff(a: f32, b: f32) u32 {
+    if (std.math.isNan(a) or std.math.isNan(b)) return std.math.maxInt(u32);
+    if (a == b) return 0;
+    const d = @abs(f32OrderedInt(a) - f32OrderedInt(b));
+    return if (d > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(d);
+}
+
+pub const Operand = struct {
+    case_ptr: *Case,
+    name: []const u8,
+    kind: OperandKind,
+    dtype: qs.DType,
+    layout: ComputedLayout,
+    tensor: qs.Tensor,
+    gpu_buf: ?qs.Buffer = null,
+    cpu_buf: ?[]align(16) u8 = null,
+    mlx_arr: ?qs.mlx.mlx_array = null,
+    pad_expected: []u8,
+    is_logical: []bool,
+    checked: bool = false,
+
+    pub fn rawBytes(self: *const Operand) []u8 {
+        if (self.gpu_buf) |b| return b.sliceAs(u8, self.layout.total_bytes).?;
+        return self.cpu_buf.?;
+    }
+
+    pub fn logicalByteOffset(self: *const Operand, flat_idx: usize) usize {
+        var rem = flat_idx;
+        var elem_off: usize = 0;
+        var d: usize = self.layout.ndim;
+        while (d > 0) {
+            d -= 1;
+            const dim: usize = @intCast(self.layout.shape[d]);
+            const coord = rem % dim;
+            rem /= dim;
+            elem_off += coord * @as(usize, @intCast(self.layout.strides[d]));
+        }
+        return self.layout.byte_offset + elem_off * self.layout.elem_bytes;
+    }
+
+    /// Return a packed row-major host slice of all logical elements (owned by `Case`).
+    pub fn logical(self: *Operand, comptime T: type) Error![]T {
+        if (@sizeOf(T) != self.layout.elem_bytes) return Error.UnsupportedDType;
+        const n = self.layout.logical_elems;
+        const out_bytes = try self.case_ptr.allocator.alignedAlloc(u8, .fromByteUnits(@alignOf(T)), n * @sizeOf(T));
+        try self.case_ptr.scratch_slices.append(self.case_ptr.allocator, .{
+            .ptr = out_bytes.ptr,
+            .len = out_bytes.len,
+            .alignment = .fromByteUnits(@alignOf(T)),
+        });
+        const out = std.mem.bytesAsSlice(T, out_bytes);
+        const raw = self.rawBytes();
+        for (0..n) |i| {
+            const off = self.logicalByteOffset(i);
+            var val: T = undefined;
+            @memcpy(std.mem.asBytes(&val), raw[off .. off + @sizeOf(T)]);
+            out[i] = val;
+        }
+        return out;
+    }
+
+    /// Verify every non-logical pad byte in the backing allocation matches its initial sentinel.
+    pub fn checkPads(self: *const Operand) Error!void {
+        if (self.kind == .mlx_input) {
+            // MLX input buffer lives inside the mlx_array box; CPU-mode check still validates cpu_buf if present.
+            if (self.cpu_buf == null and self.gpu_buf == null) return;
+        }
+        const raw = self.rawBytes();
+        for (0..self.layout.total_bytes) |i| {
+            if (!self.is_logical[i] and raw[i] != self.pad_expected[i]) {
+                std.debug.print(
+                    "[qs_test_operands] pad corruption on '{s}' ({s}) at byte {d}: got=0x{x:0>2} want=0x{x:0>2}\n",
+                    .{ self.name, @tagName(self.kind), i, raw[i], self.pad_expected[i] },
+                );
+                return Error.PadCorrupted;
+            }
+        }
+    }
+
+    /// Bit-exact comparison of every logical element against `want`, plus full pad check.
+    /// Marks `self` as checked for `case.finish()`.
+    pub fn expectEqual(self: *Operand, comptime T: type, want: []const T) Error!void {
+        if (@sizeOf(T) != self.layout.elem_bytes) return Error.UnsupportedDType;
+        if (want.len != self.layout.logical_elems) return Error.LengthMismatch;
+        const raw = self.rawBytes();
+        for (want, 0..) |w, i| {
+            const off = self.logicalByteOffset(i);
+            var got: T = undefined;
+            @memcpy(std.mem.asBytes(&got), raw[off .. off + @sizeOf(T)]);
+            const same = if (T == f32)
+                (@as(u32, @bitCast(got)) == @as(u32, @bitCast(w)))
+            else
+                (got == w);
+            if (!same) {
+                std.debug.print("[qs_test_operands] '{s}' mismatch at logical index {d}: got={any} want={any}\n", .{ self.name, i, got, w });
+                return Error.ValueMismatch;
+            }
+        }
+        try self.checkPads();
+        self.checked = true;
+    }
+
+    /// ULP-bounded comparison of every logical element against `want`, plus full pad check.
+    /// Marks `self` as checked for `case.finish()`.
+    pub fn expectUlp(self: *Operand, comptime T: type, want: []const T, max_ulp: u32) Error!void {
+        if (T != u16 and T != f32) @compileError("expectUlp supports u16 (bf16) and f32 only");
+        if (@sizeOf(T) != self.layout.elem_bytes) return Error.UnsupportedDType;
+        if (want.len != self.layout.logical_elems) return Error.LengthMismatch;
+        const raw = self.rawBytes();
+        for (want, 0..) |w, i| {
+            const off = self.logicalByteOffset(i);
+            var got: T = undefined;
+            @memcpy(std.mem.asBytes(&got), raw[off .. off + @sizeOf(T)]);
+            const ulp: u32 = if (T == u16) bf16UlpDiff(got, w) else f32UlpDiff(got, w);
+            if (ulp > max_ulp) {
+                std.debug.print(
+                    "[qs_test_operands] '{s}' ULP mismatch at {d}: ulp={d} > {d} (got={any} want={any})\n",
+                    .{ self.name, i, ulp, max_ulp, got, w },
+                );
+                return Error.ValueMismatch;
+            }
+        }
+        try self.checkPads();
+        self.checked = true;
+    }
+
+    /// Absolute + relative tolerance check over every logical element against `want`, plus pad check.
+    /// Marks `self` as checked for `case.finish()`.
+    pub fn expectNear(self: *Operand, comptime T: type, want: []const T, atol: f64, rtol: f64) Error!void {
+        if (T != u16 and T != f32) @compileError("expectNear supports u16 (bf16) and f32 only");
+        if (@sizeOf(T) != self.layout.elem_bytes) return Error.UnsupportedDType;
+        if (want.len != self.layout.logical_elems) return Error.LengthMismatch;
+        const raw = self.rawBytes();
+        for (want, 0..) |w, i| {
+            const off = self.logicalByteOffset(i);
+            var got: T = undefined;
+            @memcpy(std.mem.asBytes(&got), raw[off .. off + @sizeOf(T)]);
+            const gf: f64 = if (T == u16) @as(f64, qs.bf16ToF32(got)) else @as(f64, got);
+            const wf: f64 = if (T == u16) @as(f64, qs.bf16ToF32(w)) else @as(f64, w);
+            if (std.math.isNan(gf) or std.math.isNan(wf)) {
+                std.debug.print(
+                    "[qs_test_operands] '{s}' NaN mismatch at {d}: got={d:.6} want={d:.6}\n",
+                    .{ self.name, i, gf, wf },
+                );
+                return Error.ValueMismatch;
+            }
+            if (!std.math.isFinite(gf) or !std.math.isFinite(wf)) {
+                const same_bits = if (T == u16) (got == w) else (@as(u32, @bitCast(got)) == @as(u32, @bitCast(w)));
+                if (!same_bits) {
+                    std.debug.print(
+                        "[qs_test_operands] '{s}' non-finite mismatch at {d}: got={d:.6} want={d:.6}\n",
+                        .{ self.name, i, gf, wf },
+                    );
+                    return Error.ValueMismatch;
+                }
+            } else if (@abs(gf - wf) > atol + rtol * @abs(wf)) {
+                std.debug.print(
+                    "[qs_test_operands] '{s}' near mismatch at {d}: got={d:.6} want={d:.6} (atol={e} rtol={e})\n",
+                    .{ self.name, i, gf, wf, atol, rtol },
+                );
+                return Error.ValueMismatch;
+            }
+        }
+        try self.checkPads();
+        self.checked = true;
+    }
+
+    /// Determinism / self-parity check against another GPU operand.
+    /// Intentionally does NOT mark `self` as checked (PD2: self-parity alone is insufficient).
+    pub fn expectSameAs(self: *const Operand, comptime T: type, other: *const Operand) Error!void {
+        if (@sizeOf(T) != self.layout.elem_bytes or @sizeOf(T) != other.layout.elem_bytes) {
+            return Error.UnsupportedDType;
+        }
+        if (self.layout.logical_elems != other.layout.logical_elems) return Error.LengthMismatch;
+        const raw_a = self.rawBytes();
+        const raw_b = other.rawBytes();
+        for (0..self.layout.logical_elems) |i| {
+            const oa = self.logicalByteOffset(i);
+            const ob = other.logicalByteOffset(i);
+            if (!std.mem.eql(u8, raw_a[oa .. oa + @sizeOf(T)], raw_b[ob .. ob + @sizeOf(T)])) {
+                std.debug.print("[qs_test_operands] '{s}' != '{s}' at logical index {d}\n", .{ self.name, other.name, i });
+                return Error.ValueMismatch;
+            }
+        }
+        try self.checkPads();
+        try other.checkPads();
+    }
+
+    fn deinitInternal(self: *Operand, allocator: std.mem.Allocator) void {
+        if (self.mlx_arr) |arr| _ = qs.mlx.mlx_array_free(arr);
+        if (self.gpu_buf) |*b| b.deinit();
+        if (self.cpu_buf) |cb| allocator.free(cb);
+        allocator.free(self.pad_expected);
+        allocator.free(self.is_logical);
+        allocator.free(self.name);
+        allocator.destroy(self);
+    }
+};
+
+const ScratchSlice = struct {
+    ptr: [*]u8,
+    len: usize,
+    alignment: std.mem.Alignment,
+};
+
+pub const Case = struct {
+    ctx: ?*qs.Context,
+    allocator: std.mem.Allocator,
+    seed: u64,
+    operands: std.ArrayList(*Operand),
+    scratch_slices: std.ArrayList(ScratchSlice),
+    /// Allocated in `init` and freed ONLY in `finish()`. If a test omits `try case.finish()`,
+    /// `std.testing.allocator` catches the leaked token without panicking inside `defer`.
+    finish_token: ?[]u8,
+    finished: bool = false,
+    allow_unit_dim: bool = false,
+    offset_ordinal: usize = 0,
+
+    pub fn init(ctx: ?*qs.Context, allocator: std.mem.Allocator, opts: CaseOpts) Error!Case {
+        const tok = try allocator.alloc(u8, 1);
+        tok[0] = 0x51;
+        return .{
+            .ctx = ctx,
+            .allocator = allocator,
+            .seed = opts.seed,
+            .operands = .empty,
+            .scratch_slices = .empty,
+            .finish_token = tok,
+        };
+    }
+
+    pub fn deinit(self: *Case) void {
+        for (self.operands.items) |op| op.deinitInternal(self.allocator);
+        self.operands.deinit(self.allocator);
+        for (self.scratch_slices.items) |sl| {
+            self.allocator.rawFree(sl.ptr[0..sl.len], sl.alignment, @returnAddress());
+        }
+        self.scratch_slices.deinit(self.allocator);
+        // Intentionally do NOT free `self.finish_token` here — only `finish()` frees it (PD2).
+    }
+
+    /// Validate named dimensions: every value `>= 2` and no two equal.
+    pub fn dims(self: *Case, spec: anytype) Error!@TypeOf(spec) {
+        return self.dimsAllow(spec, .{});
+    }
+
+    /// Validate named dimensions with compile-time typed exceptions (`one`, `equal`).
+    /// Unknown field names in `allow` fail to compile via `std.meta.FieldEnum(@TypeOf(spec))`.
+    pub fn dimsAllow(self: *Case, spec: anytype, allow: DimsAllowFor(@TypeOf(spec))) Error!@TypeOf(spec) {
+        const T = @TypeOf(spec);
+        const Field = std.meta.FieldEnum(T);
+        const field_names = @typeInfo(T).@"struct".field_names;
+        if (field_names.len == 0) return spec;
+
+        const field_tags = comptime std.enums.values(Field);
+        comptime std.debug.assert(field_tags.len == field_names.len);
+
+        var vals: [field_names.len]i64 = undefined;
+        var tags: [field_names.len]Field = undefined;
+        inline for (field_names, 0..) |fname, i| {
+            comptime std.debug.assert(std.mem.eql(u8, @tagName(field_tags[i]), fname));
+            const v: i64 = @intCast(@field(spec, fname));
+            vals[i] = v;
+            tags[i] = field_tags[i];
+            if (v <= 0) return Error.DimTooSmall;
+            if (v == 1) {
+                var ok_one = false;
+                for (allow.one) |allowed| {
+                    if (allowed == field_tags[i]) {
+                        ok_one = true;
+                        break;
+                    }
+                }
+                if (!ok_one) return Error.DimTooSmall;
+                self.allow_unit_dim = true;
+            }
+        }
+
+        for (0..field_names.len) |i| {
+            for (i + 1..field_names.len) |j| {
+                if (vals[i] == vals[j]) {
+                    var ok_eq = false;
+                    for (allow.equal) |pair| {
+                        if ((pair[0] == tags[i] and pair[1] == tags[j]) or
+                            (pair[0] == tags[j] and pair[1] == tags[i]))
+                        {
+                            ok_eq = true;
+                            break;
+                        }
+                    }
+                    if (!ok_eq) return Error.DuplicateDimValue;
+                }
+            }
+        }
+        return spec;
+    }
+
+    /// Seeded scalar offset in `[lo, hi)` — refuses `lo <= 0` so scalar offsets are never 0.
+    pub fn offset(self: *Case, name: []const u8, lo: i32, hi: i32) Error!i32 {
+        if (lo <= 0 or hi <= lo) return Error.InvalidOffset;
+        const seed = mixRoleSeed(self.seed, name, self.offset_ordinal);
+        self.offset_ordinal += 1;
+        var rng = Rng.init(seed);
+        const span: u64 = @intCast(hi - lo);
+        return lo + @as(i32, @intCast(rng.nextU64() % span));
+    }
+
+    fn allocOperand(
+        self: *Case,
+        name: []const u8,
+        kind: OperandKind,
+        dt: qs.DType,
+        shape: []const i32,
+        layout_spec: LayoutSpec,
+    ) Error!*Operand {
+        for (shape) |dim| {
+            if (dim <= 0) return Error.InvalidShape;
+            if (dim == 1 and !self.allow_unit_dim) return Error.DimTooSmall;
+        }
+        const op_seed = mixRoleSeed(self.seed, name, self.operands.items.len);
+        const layout = try computeLayout(shape, dt, layout_spec, op_seed);
+
+        const op = try self.allocator.create(Operand);
+        errdefer self.allocator.destroy(op);
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
+        const pad_expected = try self.allocator.alloc(u8, layout.total_bytes);
+        errdefer self.allocator.free(pad_expected);
+        const is_logical = try self.allocator.alloc(bool, layout.total_bytes);
+        errdefer self.allocator.free(is_logical);
+        @memset(is_logical, false);
+
+        var gpu_buf: ?qs.Buffer = null;
+        errdefer if (gpu_buf) |*b| b.deinit();
+        var cpu_buf: ?[]align(16) u8 = null;
+        errdefer if (cpu_buf) |cb| self.allocator.free(cb);
+        var raw_slice: []u8 = undefined;
+        var tensor: qs.Tensor = undefined;
+
+        if (self.ctx) |c| {
+            const b = c.allocBuffer(layout.total_bytes) catch return Error.BufferAllocFailed;
+            gpu_buf = b;
+            raw_slice = b.sliceAs(u8, layout.total_bytes).?;
+            tensor = .{
+                .mtl_buf = b.raw,
+                .byte_offset = layout.byte_offset,
+                .host_ptr = if (b.ptr) |p| p + layout.byte_offset else null,
+                .owner = if (b.hold) |bh| &bh.hold else null,
+                .ndim = layout.ndim,
+                .shape = layout.shape,
+                .strides = layout.strides,
+                .dtype = dt,
+            };
+        } else {
+            const cb = try self.allocator.alignedAlloc(u8, .@"16", layout.total_bytes);
+            cpu_buf = cb;
+            raw_slice = cb;
+            tensor = .{
+                .mtl_buf = null,
+                .byte_offset = layout.byte_offset,
+                .host_ptr = cb.ptr + layout.byte_offset,
+                .ndim = layout.ndim,
+                .shape = layout.shape,
+                .strides = layout.strides,
+                .dtype = dt,
+            };
+        }
+
+        switch (kind) {
+            .input, .mlx_input => fillInputSentinel(raw_slice, dt),
+            .inout, .output, .scratch => @memset(raw_slice, OUTPUT_PAD_BYTE),
+        }
+        @memcpy(pad_expected, raw_slice);
+
+        op.* = .{
+            .case_ptr = self,
+            .name = name_copy,
+            .kind = kind,
+            .dtype = dt,
+            .layout = layout,
+            .tensor = tensor,
+            .gpu_buf = gpu_buf,
+            .cpu_buf = cpu_buf,
+            .pad_expected = pad_expected,
+            .is_logical = is_logical,
+        };
+
+        // Mark all logical byte spans so pad checks ignore only exact logical elements.
+        for (0..layout.logical_elems) |i| {
+            const off = op.logicalByteOffset(i);
+            @memset(op.is_logical[off .. off + layout.elem_bytes], true);
+        }
+
+        try self.operands.append(self.allocator, op);
+        return op;
+    }
+
+    fn writeLogicalValues(op: *Operand, set: ValueSet, seed: u64) Error!void {
+        const raw = op.rawBytes();
+        const n = op.layout.logical_elems;
+        var rng = Rng.init(seed ^ 0xA11C_E001);
+
+        switch (set) {
+            .literal_u8 => |vals| {
+                if (op.dtype != .uint8 and op.dtype != .bool_) return Error.UnsupportedDType;
+                if (vals.len != n) return Error.LiteralLengthMismatch;
+                for (vals, 0..) |v, i| raw[op.logicalByteOffset(i)] = v;
+            },
+            .literal_u16 => |vals| {
+                if (op.dtype != .uint16 and op.dtype != .bfloat16 and op.dtype != .float16) return Error.UnsupportedDType;
+                if (vals.len != n) return Error.LiteralLengthMismatch;
+                for (vals, 0..) |v, i| {
+                    const off = op.logicalByteOffset(i);
+                    @memcpy(raw[off .. off + 2], std.mem.asBytes(&v));
+                }
+            },
+            .literal_u32 => |vals| {
+                if (op.dtype != .uint32) return Error.UnsupportedDType;
+                if (vals.len != n) return Error.LiteralLengthMismatch;
+                for (vals, 0..) |v, i| {
+                    const off = op.logicalByteOffset(i);
+                    @memcpy(raw[off .. off + 4], std.mem.asBytes(&v));
+                }
+            },
+            .literal_i32 => |vals| {
+                if (op.dtype != .int32) return Error.UnsupportedDType;
+                if (vals.len != n) return Error.LiteralLengthMismatch;
+                for (vals, 0..) |v, i| {
+                    const off = op.logicalByteOffset(i);
+                    @memcpy(raw[off .. off + 4], std.mem.asBytes(&v));
+                }
+            },
+            .literal_f32 => |vals| {
+                if (op.dtype != .float32 and op.dtype != .bfloat16) return Error.UnsupportedDType;
+                if (vals.len != n) return Error.LiteralLengthMismatch;
+                for (vals, 0..) |v, i| {
+                    const off = op.logicalByteOffset(i);
+                    if (op.dtype == .float32) {
+                        @memcpy(raw[off .. off + 4], std.mem.asBytes(&v));
+                    } else {
+                        const b = qs.f32ToBf16(v);
+                        @memcpy(raw[off .. off + 2], std.mem.asBytes(&b));
+                    }
+                }
+            },
+            .seeded, .dist, .order_sensitive => {
+                for (0..n) |i| {
+                    const off = op.logicalByteOffset(i);
+                    switch (op.dtype) {
+                        .float32 => {
+                            const f: f32 = switch (set) {
+                                .seeded => rng.nextSeededF32(),
+                                .dist => |d| rng.nextF32(d),
+                                .order_sensitive => rng.nextOrderSensitiveF32(i),
+                                else => unreachable,
+                            };
+                            @memcpy(raw[off .. off + 4], std.mem.asBytes(&f));
+                        },
+                        .bfloat16 => {
+                            const f: f32 = switch (set) {
+                                .seeded => rng.nextSeededF32(),
+                                .dist => |d| rng.nextF32(d),
+                                .order_sensitive => rng.nextOrderSensitiveF32(i),
+                                else => unreachable,
+                            };
+                            const b = qs.f32ToBf16(f);
+                            @memcpy(raw[off .. off + 2], std.mem.asBytes(&b));
+                        },
+                        .float16 => {
+                            const f: f32 = switch (set) {
+                                .seeded => rng.nextSeededF32(),
+                                .dist => |d| rng.nextF32(d),
+                                .order_sensitive => rng.nextOrderSensitiveF32(i),
+                                else => unreachable,
+                            };
+                            const h: u16 = @bitCast(@as(f16, @floatCast(f)));
+                            @memcpy(raw[off .. off + 2], std.mem.asBytes(&h));
+                        },
+                        .uint8 => {
+                            var v: u8 = @truncate(rng.nextU64());
+                            if (v == 0x5A or v == OUTPUT_PAD_BYTE) v ^= 0x0F;
+                            raw[off] = v;
+                        },
+                        .int8 => {
+                            const r: i32 = @intCast(rng.nextU64() % 255);
+                            const v: i8 = @intCast(r - 127);
+                            raw[off] = @bitCast(v);
+                        },
+                        .uint16 => {
+                            var v: u16 = @truncate(rng.nextU64());
+                            if (v == 0x5A5A or v == 0xA5A5) v ^= 0x00FF;
+                            @memcpy(raw[off .. off + 2], std.mem.asBytes(&v));
+                        },
+                        .int16 => {
+                            const v: i16 = @bitCast(@as(u16, @truncate(rng.nextU64())));
+                            @memcpy(raw[off .. off + 2], std.mem.asBytes(&v));
+                        },
+                        .uint32 => {
+                            var v: u32 = @truncate(rng.nextU64());
+                            if (v == 0x5A5A_5A5A or v == 0xA5A5_A5A5) v ^= 0x0000_FFFF;
+                            @memcpy(raw[off .. off + 4], std.mem.asBytes(&v));
+                        },
+                        .int32 => {
+                            const v: i32 = @bitCast(@as(u32, @truncate(rng.nextU64())));
+                            @memcpy(raw[off .. off + 4], std.mem.asBytes(&v));
+                        },
+                        .uint64 => {
+                            const v: u64 = rng.nextU64();
+                            @memcpy(raw[off .. off + 8], std.mem.asBytes(&v));
+                        },
+                        .int64 => {
+                            const v: i64 = @bitCast(rng.nextU64());
+                            @memcpy(raw[off .. off + 8], std.mem.asBytes(&v));
+                        },
+                        .bool_ => {
+                            raw[off] = @intCast(rng.nextU64() & 1);
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn input(self: *Case, name: []const u8, dt: qs.DType, shape: []const i32, opts: InputOpts) Error!*Operand {
+        const seed = mixRoleSeed(self.seed, name, self.operands.items.len);
+        const op = try self.allocOperand(name, .input, dt, shape, opts.layout);
+        try writeLogicalValues(op, opts.set, seed);
+        return op;
+    }
+
+    pub fn inout(self: *Case, name: []const u8, dt: qs.DType, shape: []const i32, opts: InputOpts) Error!*Operand {
+        const seed = mixRoleSeed(self.seed, name, self.operands.items.len);
+        const op = try self.allocOperand(name, .inout, dt, shape, opts.layout);
+        try writeLogicalValues(op, opts.set, seed);
+        return op;
+    }
+
+    pub fn output(self: *Case, name: []const u8, dt: qs.DType, shape: []const i32, opts: OutputOpts) Error!*Operand {
+        return self.allocOperand(name, .output, dt, shape, opts.layout);
+    }
+
+    pub fn scratch(self: *Case, name: []const u8, dt: qs.DType, shape: []const i32, opts: OutputOpts) Error!*Operand {
+        return self.allocOperand(name, .scratch, dt, shape, opts.layout);
+    }
+
+    /// Build a padded, seeded `mlx_array` input via `mlx_as_strided` for MLX-C API tests.
+    pub fn mlxInput(self: *Case, name: []const u8, dt: qs.DType, shape: []const i32, opts: InputOpts) Error!*Operand {
+        const seed = mixRoleSeed(self.seed, name, self.operands.items.len);
+        const op = try self.allocOperand(name, .mlx_input, dt, shape, opts.layout);
+        try writeLogicalValues(op, opts.set, seed);
+
+        if (self.ctx != null) {
+            const mlx_dt = try toMlxDType(dt);
+            const eb = op.layout.elem_bytes;
+            const total_elems = op.layout.total_bytes / eb;
+            const offset_elems = op.layout.byte_offset / eb;
+            const flat_shape = [_]c_int{@intCast(total_elems)};
+            const flat = qs.mlx.mlx_array_new_data(op.rawBytes().ptr, &flat_shape, 1, mlx_dt);
+            if (flat.ctx == null) return Error.MlxCreateFailed;
+            defer _ = qs.mlx.mlx_array_free(flat);
+
+            var c_shape: [MAX_DIMS]c_int = @splat(0);
+            for (0..op.layout.ndim) |i| c_shape[i] = @intCast(op.layout.shape[i]);
+            const stream = qs.mlx.mlx_default_gpu_stream_new();
+            defer _ = qs.mlx.mlx_stream_free(stream);
+            var view = qs.mlx.mlx_array_new();
+            const rc = qs.mlx.mlx_as_strided(
+                &view,
+                flat,
+                &c_shape,
+                op.layout.ndim,
+                &op.layout.strides,
+                op.layout.ndim,
+                offset_elems,
+                stream,
+            );
+            if (rc != 0 or view.ctx == null) return Error.MlxCreateFailed;
+            op.mlx_arr = view;
+        }
+        return op;
+    }
+
+    /// Seeded `int32` index map (block tables, slot maps, positions, token ids) in `[lo, hi)`.
+    /// Refuses `hi - lo < 2` unless `.map = .{ .literal = ... }` is given.
+    /// Guaranteed never to be constant, the identity (`vals[i] == i`), or a step-1 ramp
+    /// (`vals[i] == vals[0] + i`) whenever `len >= 2`.
+    pub fn indices(self: *Case, name: []const u8, shape: []const i32, opts: IndicesOpts) Error!*Operand {
+        if (opts.map == .seeded) {
+            if (opts.hi <= opts.lo) return Error.InvalidRange;
+            const span_check: u64 = @intCast(@as(i64, opts.hi) - @as(i64, opts.lo));
+            if (span_check < 2) return Error.InvalidRange;
+        }
+        const seed = mixRoleSeed(self.seed, name, self.operands.items.len);
+        const op = try self.allocOperand(name, .input, .int32, shape, opts.layout);
+        const n = op.layout.logical_elems;
+
+        switch (opts.map) {
+            .literal => |vals| {
+                if (vals.len != n) return Error.LiteralLengthMismatch;
+                try writeLogicalValues(op, .{ .literal_i32 = vals }, seed);
+                return op;
+            },
+            .seeded => {
+                const span: u64 = @intCast(@as(i64, opts.hi) - @as(i64, opts.lo));
+                var vals = try self.allocator.alloc(i32, n);
+                defer self.allocator.free(vals);
+                var rng = Rng.init(seed ^ 0x1D00_5EED);
+                for (vals) |*v| {
+                    v.* = opts.lo + @as(i32, @intCast(rng.nextU64() % span));
+                }
+                var neg_pos: usize = 0;
+                if (opts.negative and n >= 2) {
+                    neg_pos = @intCast(rng.nextU64() % n);
+                    vals[neg_pos] = -1;
+                }
+                if (n >= 2) {
+                    // Break constant maps while staying in [lo, hi) and preserving any -1 sentinel.
+                    if (isConstant(vals)) {
+                        const pick: usize = if (opts.negative and neg_pos == 0) 1 else 0;
+                        vals[pick] = if (vals[pick] == opts.lo) opts.lo + 1 else opts.lo;
+                    }
+                    // Break identity or step-1 ramps while preserving the multiset (and any -1 sentinel).
+                    if (isIdentityOrStep1Ramp(vals)) {
+                        const tmp = vals[0];
+                        vals[0] = vals[n - 1];
+                        vals[n - 1] = tmp;
+                    }
+                }
+                try writeLogicalValues(op, .{ .literal_i32 = vals }, seed);
+                return op;
+            },
+        }
+    }
+
+    /// Enforce PD2: every `output` and `inout` was checked against a host reference, and every
+    /// operand's pads are intact. Frees the allocation token so omitting `finish()` fails leak check.
+    pub fn finish(self: *Case) Error!void {
+        if (self.finished) return Error.AlreadyFinished;
+        defer {
+            if (self.finish_token) |tok| {
+                self.allocator.free(tok);
+                self.finish_token = null;
+            }
+            self.finished = true;
+        }
+        for (self.operands.items) |op| {
+            if ((op.kind == .output or op.kind == .inout) and !op.checked) {
+                std.debug.print("[qs_test_operands] unchecked {s} operand '{s}' at case.finish()\n", .{ @tagName(op.kind), op.name });
+                return Error.UncheckedOutput;
+            }
+            try op.checkPads();
+        }
+    }
+};
+
+fn isConstant(vals: []const i32) bool {
+    if (vals.len < 2) return false;
+    for (vals[1..]) |v| {
+        if (v != vals[0]) return false;
+    }
+    return true;
+}
+
+fn isIdentityOrStep1Ramp(vals: []const i32) bool {
+    if (vals.len < 2) return false;
+    var is_id = true;
+    var is_ramp = true;
+    const base = vals[0];
+    for (vals, 0..) |v, i| {
+        const ii: i32 = @intCast(i);
+        if (v != ii) is_id = false;
+        if (v != base + ii) is_ramp = false;
+    }
+    return is_id or is_ramp;
+}
+
+// ── Headless CPU self-tests (Design Section 7) ──────────────────────────────────────────────
+
+test "qs_test_operands: SplitMix Rng and fillBf16/fillF32 match pinned #16 golden values" {
+    var rng0 = Rng.init(0);
+    try std.testing.expectEqual(GOLDEN_SEED0_FIRST_NORM_BITS, @as(u32, @bitCast(rng0.nextF32(.normal))));
+
+    var bf_n: [GOLDEN_NORM_BF16.len]u16 = undefined;
+    fillBf16(&bf_n, GOLDEN_SEED, .normal);
+    try std.testing.expectEqualSlices(u16, &GOLDEN_NORM_BF16, &bf_n);
+
+    var bf_w: [GOLDEN_WIDE_BF16.len]u16 = undefined;
+    fillBf16(&bf_w, GOLDEN_SEED, .wide);
+    try std.testing.expectEqualSlices(u16, &GOLDEN_WIDE_BF16, &bf_w);
+
+    var f_n: [GOLDEN_NORM_F32_BITS.len]f32 = undefined;
+    fillF32(&f_n, GOLDEN_SEED, .normal);
+    for (GOLDEN_NORM_F32_BITS, f_n) |want, got| {
+        try std.testing.expectEqual(want, @as(u32, @bitCast(got)));
+    }
+
+    var f_w: [GOLDEN_WIDE_F32_BITS.len]f32 = undefined;
+    fillF32(&f_w, GOLDEN_SEED, .wide);
+    for (GOLDEN_WIDE_F32_BITS, f_w) |want, got| {
+        try std.testing.expectEqual(want, @as(u32, @bitCast(got)));
+    }
+}
+
+test "qs_test_operands: padded layout, contract caps, finite sentinels, and non-zero offsets" {
+    var case = try Case.init(null, std.testing.allocator, .{ .seed = 0x5d9a_0001 });
+    defer case.deinit();
+
+    const d = try case.dims(.{ .B = 2, .H = 3, .S = 5, .D = 7 });
+
+    // Default input -> layoutOf == .inner_unit, non-zero 16B-aligned offset, finite sentinel pads.
+    const inp = try case.input("x", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{});
+    const facts = inp.layout.argFacts(.bfloat16);
+    try std.testing.expectEqual(op_contract.Layout.inner_unit, try op_contract.layoutOf(facts));
+    try std.testing.expect(inp.layout.byte_offset >= 16);
+    try std.testing.expectEqual(@as(usize, 0), inp.layout.byte_offset & 15);
+    try std.testing.expectEqual(@as(i64, 1), inp.tensor.strides[3]);
+    try std.testing.expect(inp.tensor.strides[2] > d.D);
+    try std.testing.expect(inp.tensor.strides[1] > inp.tensor.strides[2] * d.S);
+
+    // Verify finite sentinel exists in inter-row pads.
+    const pad_off = inp.layout.byte_offset + @as(usize, @intCast(d.D)) * 2;
+    try std.testing.expect(!inp.is_logical[pad_off]);
+    var sentinel_bits: u16 = undefined;
+    @memcpy(std.mem.asBytes(&sentinel_bits), inp.rawBytes()[pad_off .. pad_off + 2]);
+    try std.testing.expectEqual(qs.f32ToBf16(10000.0), sentinel_bits);
+    try std.testing.expect(std.math.isFinite(qs.bf16ToF32(sentinel_bits)));
+
+    // Contracted strided layout (slice_update_contract .scalar -> .strided).
+    const strided_in = try case.input("upd", .uint16, &.{ d.B, d.H, d.S }, .{
+        .layout = LayoutSpec.fromContract(qs.ops.slice_update_contract, .update, .scalar),
+    });
+    try std.testing.expectEqual(op_contract.Layout.strided, try op_contract.layoutOf(strided_in.layout.argFacts(.uint16)));
+    try std.testing.expect(strided_in.tensor.strides[2] > 1);
+
+    // Contracted row_contiguous layout (bf16_gemm_nn_contract .x -> .row_contiguous) still has non-zero offset.
+    const packed_in = try case.input("gemm_x", .bfloat16, &.{ d.B, d.D }, .{
+        .layout = LayoutSpec.fromContract(qs.ops.bf16_gemm_nn_contract, .x, .fast_n1),
+    });
+    try std.testing.expectEqual(op_contract.Layout.row_contiguous, try op_contract.layoutOf(packed_in.layout.argFacts(.bfloat16)));
+    try std.testing.expect(packed_in.layout.byte_offset >= 16);
+
+    // Distinct role names produce distinct values; order_sensitive spans >= 2^9 magnitude ratio.
+    const a = try case.input("role_a", .float32, &.{ d.S, d.D }, .{});
+    const b = try case.input("role_b", .float32, &.{ d.S, d.D }, .{});
+    try std.testing.expect(!std.mem.eql(f32, try a.logical(f32), try b.logical(f32)));
+
+    const ord = try case.input("ord", .float32, &.{ d.S, d.D }, .{ .set = .order_sensitive });
+    const ord_vals = try ord.logical(f32);
+    var mn: f32 = std.math.inf(f32);
+    var mx: f32 = 0.0;
+    for (ord_vals) |v| {
+        mn = @min(mn, @abs(v));
+        mx = @max(mx, @abs(v));
+    }
+    try std.testing.expect(mx / mn >= 256.0);
+
+    try case.finish();
+}
+
+test "qs_test_operands: dims anti-degeneracy, indices non-identity, and non-zero offset" {
+    var case = try Case.init(null, std.testing.allocator, .{ .seed = 0x5d9a_0002 });
+    defer case.deinit();
+
+    // Dims of 1 or equal dims rejected without tags.
+    try std.testing.expectError(Error.DimTooSmall, case.dims(.{ .B = 1, .D = 4 }));
+    try std.testing.expectError(Error.DimTooSmall, case.dims(.{ .B = 0, .D = 4 }));
+    try std.testing.expectError(Error.DuplicateDimValue, case.dims(.{ .HQ = 4, .HKV = 4 }));
+
+    // Operand shapes refuse a dim of 1 unless authorized by `dimsAllow(..., .{ .one = ... })`.
+    try std.testing.expectError(Error.DimTooSmall, case.input("bad_one_in", .float32, &.{ 1, 4 }, .{}));
+    try std.testing.expectError(Error.DimTooSmall, case.output("bad_one_out", .float32, &.{ 4, 1 }, .{}));
+    try std.testing.expectError(Error.DimTooSmall, case.indices("bad_one_idx", &.{ 1, 4 }, .{ .lo = 0, .hi = 4 }));
+
+    // Allowed with compile-time typed FieldEnum exception tags (`DimsAllowFor`).
+    const ok_eq = try case.dimsAllow(.{ .HQ = 4, .HKV = 4 }, .{ .equal = &.{.{ .HQ, .HKV }} });
+    try std.testing.expectEqual(@as(i32, 4), ok_eq.HQ);
+    // `.equal` alone does not authorize unit dims in operand shapes.
+    try std.testing.expectError(Error.DimTooSmall, case.input("still_no_one", .float32, &.{ 1, 4 }, .{}));
+
+    const ok_one = try case.dimsAllow(.{ .SQ = 1, .D = 8 }, .{ .one = &.{.SQ} });
+    try std.testing.expectEqual(@as(i32, 1), ok_one.SQ);
+    _ = try case.input("ok_one_in", .float32, &.{ ok_one.SQ, ok_one.D }, .{});
+
+    // Seeded index maps refuse `hi - lo < 2` without `.map = .literal`.
+    try std.testing.expectError(Error.InvalidRange, case.indices("narrow", &.{ 2, 3 }, .{ .lo = 0, .hi = 1 }));
+    const lit_idx = try case.indices("narrow_lit", &.{ 2, 3 }, .{
+        .lo = 0,
+        .hi = 1,
+        .map = .{ .literal = &.{ 0, 0, 0, 0, 0, 0 } },
+    });
+    try std.testing.expectEqualSlices(i32, &.{ 0, 0, 0, 0, 0, 0 }, try lit_idx.logical(i32));
+
+    // Seeded index maps never return constant, identity, or step-1 ramp across 64 seeds (both n=2 and n=6).
+    for (0..64) |i| {
+        const neg = (i % 2 == 0);
+        const idx6 = try case.indices("idx6", &.{ 2, 3 }, .{ .lo = 0, .hi = 2, .negative = neg });
+        const vals6 = try idx6.logical(i32);
+        try std.testing.expect(!isConstant(vals6));
+        try std.testing.expect(!isIdentityOrStep1Ramp(vals6));
+        var has_neg = false;
+        for (vals6) |v| {
+            if (neg and v == -1) {
+                has_neg = true;
+            } else {
+                try std.testing.expect(v >= 0 and v < 2);
+            }
+        }
+        if (neg) try std.testing.expect(has_neg);
+
+        const idx2 = try case.indices("idx2", &.{2}, .{ .lo = 0, .hi = 2, .negative = neg });
+        const vals2 = try idx2.logical(i32);
+        try std.testing.expect(!isConstant(vals2));
+        try std.testing.expect(!isIdentityOrStep1Ramp(vals2));
+    }
+
+    // Scalar offsets refuse 0 and stay in [lo, hi).
+    try std.testing.expectError(Error.InvalidOffset, case.offset("bad_zero", 0, 5));
+    try std.testing.expectError(Error.InvalidOffset, case.offset("bad_empty", 3, 3));
+    const off = try case.offset("causal_off", 1, 9);
+    try std.testing.expect(off >= 1 and off < 9);
+
+    try case.finish();
+}
+
+test "qs_test_operands: finish enforces full host-reference check, pad integrity, and leak token" {
+    // 1. Unchecked output fails finish().
+    {
+        var case = try Case.init(null, std.testing.allocator, .{ .seed = 0x5d9a_0003 });
+        defer case.deinit();
+        _ = try case.output("o", .float32, &.{ 2, 3 }, .{});
+        try std.testing.expectError(Error.UncheckedOutput, case.finish());
+    }
+
+    // 2. expectSameAs alone does NOT satisfy finish().
+    {
+        var case = try Case.init(null, std.testing.allocator, .{ .seed = 0x5d9a_0004 });
+        defer case.deinit();
+        const o1 = try case.output("o1", .uint32, &.{ 2, 3 }, .{});
+        const o2 = try case.output("o2", .uint32, &.{ 2, 3 }, .{});
+        try o1.expectSameAs(u32, o2);
+        try std.testing.expectError(Error.UncheckedOutput, case.finish());
+    }
+
+    // 3. Corrupted pad byte fails both expectEqual and finish().
+    {
+        var case = try Case.init(null, std.testing.allocator, .{ .seed = 0x5d9a_0005 });
+        defer case.deinit();
+        const o = try case.output("o", .uint16, &.{ 2, 3 }, .{});
+        const want = [_]u16{ 1, 2, 3, 4, 5, 6 };
+        for (want, 0..) |w, i| {
+            const off = o.logicalByteOffset(i);
+            @memcpy(o.rawBytes()[off .. off + 2], std.mem.asBytes(&w));
+        }
+        // Corrupt leading pad byte 0.
+        o.rawBytes()[0] ^= 0xFF;
+        try std.testing.expectError(Error.PadCorrupted, o.expectEqual(u16, &want));
+        // Restore leading pad and verify expectEqual + finish pass cleanly.
+        o.rawBytes()[0] = OUTPUT_PAD_BYTE;
+        try o.expectEqual(u16, &want);
+        try case.finish();
+    }
+
+    // 4. Omitting case.finish() leaks the 1-byte finish token (caught by allocator leak check).
+    {
+        const LeakCounter = struct {
+            child: std.mem.Allocator,
+            live_bytes: usize = 0,
+
+            fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+                self.live_bytes += len;
+                return ptr;
+            }
+            fn resize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (!self.child.rawResize(buf, alignment, new_len, ret_addr)) return false;
+                self.live_bytes = self.live_bytes - buf.len + new_len;
+                return true;
+            }
+            fn remap(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const ptr = self.child.rawRemap(buf, alignment, new_len, ret_addr) orelse return null;
+                self.live_bytes = self.live_bytes - buf.len + new_len;
+                return ptr;
+            }
+            fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.live_bytes -= buf.len;
+                self.child.rawFree(buf, alignment, ret_addr);
+            }
+            fn allocator(self: *@This()) std.mem.Allocator {
+                return .{
+                    .ptr = self,
+                    .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free },
+                };
+            }
+        };
+        var counter: LeakCounter = .{ .child = std.testing.allocator };
+        var leaked_tok: ?[]u8 = null;
+        {
+            var case = try Case.init(null, counter.allocator(), .{ .seed = 0x5d9a_0006 });
+            defer case.deinit();
+            _ = try case.input("x", .float32, &.{ 2, 3 }, .{});
+            leaked_tok = case.finish_token;
+            // Intentionally omit `try case.finish()`.
+        }
+        // Exactly the 1-byte finish token remains allocated after deinit() without finish().
+        try std.testing.expectEqual(@as(usize, 1), counter.live_bytes);
+        counter.allocator().free(leaked_tok.?);
+        try std.testing.expectEqual(@as(usize, 0), counter.live_bytes);
+    }
+}
+
+test "qs_test_operands: expectEqual, expectUlp, expectNear, and expectSameAs reject wrong last logical element and non-finite mismatches" {
+    var case = try Case.init(null, std.testing.allocator, .{ .seed = 0x5d9a_0007 });
+    defer case.deinit();
+
+    // Padded 2D f32 output (2x3 with padded outer stride + non-zero offset).
+    const of32 = try case.output("of32", .float32, &.{ 2, 3 }, .{});
+    const of32_b = try case.output("of32_b", .float32, &.{ 2, 3 }, .{});
+    const base_f32 = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 };
+    for (base_f32, 0..) |v, i| {
+        const off_a = of32.logicalByteOffset(i);
+        @memcpy(of32.rawBytes()[off_a .. off_a + 4], std.mem.asBytes(&v));
+        const off_b = of32_b.logicalByteOffset(i);
+        @memcpy(of32_b.rawBytes()[off_b .. off_b + 4], std.mem.asBytes(&v));
+    }
+
+    // 1. Mutating the last logical element in `want` must be rejected by expectEqual, expectUlp, and expectNear.
+    var bad_f32 = base_f32;
+    const last_bits: u32 = @bitCast(base_f32[5]);
+    bad_f32[5] = @bitCast(last_bits + 2); // 2 ULP away
+    try std.testing.expectError(Error.ValueMismatch, of32.expectEqual(f32, &bad_f32));
+    try std.testing.expectError(Error.ValueMismatch, of32.expectUlp(f32, &bad_f32, 1));
+    try std.testing.expect(!of32.checked);
+    // Exact 2-ULP bound passes.
+    try of32.expectUlp(f32, &bad_f32, 2);
+    of32.checked = false;
+
+    var bad_near = base_f32;
+    bad_near[5] = 6.02; // 0.02 off > 1e-3 + 1e-3 * 6.02
+    try std.testing.expectError(Error.ValueMismatch, of32.expectNear(f32, &bad_near, 1e-3, 1e-3));
+    try std.testing.expect(!of32.checked);
+
+    // 2. Non-finite references (±inf, NaN) must NEVER pass against finite outputs (rtol == 0 or rtol > 0).
+    const inf = std.math.inf(f32);
+    const inf_want = [_]f32{ inf, -inf, inf, -inf, inf, -inf };
+    try std.testing.expectError(Error.ValueMismatch, of32.expectNear(f32, &inf_want, 0.0, 0.0));
+    try std.testing.expectError(Error.ValueMismatch, of32.expectNear(f32, &inf_want, 1e-3, 1e-3));
+    const nan_want = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, std.math.nan(f32) };
+    try std.testing.expectError(Error.ValueMismatch, of32.expectNear(f32, &nan_want, 1.0, 1.0));
+
+    // Matching ±inf passes, opposite sign ±inf fails.
+    const oinf = try case.output("oinf", .float32, &.{ 2, 3 }, .{});
+    for (inf_want, 0..) |v, i| {
+        const off = oinf.logicalByteOffset(i);
+        @memcpy(oinf.rawBytes()[off .. off + 4], std.mem.asBytes(&v));
+    }
+    var flipped_inf = inf_want;
+    flipped_inf[5] = inf; // was -inf
+    try std.testing.expectError(Error.ValueMismatch, oinf.expectNear(f32, &flipped_inf, 1e-3, 1e-3));
+    try oinf.expectNear(f32, &inf_want, 0.0, 0.0);
+
+    // 3. expectSameAs rejects a single wrong last logical element.
+    const off_last_b = of32_b.logicalByteOffset(5);
+    const diff_v: f32 = 7.0;
+    @memcpy(of32_b.rawBytes()[off_last_b .. off_last_b + 4], std.mem.asBytes(&diff_v));
+    try std.testing.expectError(Error.ValueMismatch, of32.expectSameAs(f32, of32_b));
+
+    // 4. BF16 padded 2D output: expectEqual, expectUlp (1 past max_ulp), expectNear reject last logical element.
+    const obf = try case.output("obf", .bfloat16, &.{ 2, 3 }, .{});
+    const base_bf = [_]u16{
+        qs.f32ToBf16(1.0), qs.f32ToBf16(2.0), qs.f32ToBf16(3.0),
+        qs.f32ToBf16(4.0), qs.f32ToBf16(5.0), qs.f32ToBf16(6.0),
+    };
+    for (base_bf, 0..) |v, i| {
+        const off = obf.logicalByteOffset(i);
+        @memcpy(obf.rawBytes()[off .. off + 2], std.mem.asBytes(&v));
+    }
+    var bad_bf = base_bf;
+    bad_bf[5] = base_bf[5] + 2; // 2 BF16 ULP away
+    try std.testing.expectError(Error.ValueMismatch, obf.expectEqual(u16, &bad_bf));
+    try std.testing.expectError(Error.ValueMismatch, obf.expectUlp(u16, &bad_bf, 1));
+    try std.testing.expectError(Error.ValueMismatch, obf.expectNear(u16, &bad_bf, 1e-3, 1e-3));
+    var bf_inf = base_bf;
+    bf_inf[5] = 0x7F80; // +inf in bf16
+    try std.testing.expectError(Error.ValueMismatch, obf.expectNear(u16, &bf_inf, 0.0, 0.0));
+    try std.testing.expectError(Error.ValueMismatch, obf.expectNear(u16, &bf_inf, 1e-3, 1e-3));
+
+    // Mark all outputs checked with their true values and finish cleanly.
+    try of32.expectEqual(f32, &base_f32);
+    var want_b = base_f32;
+    want_b[5] = diff_v;
+    try of32_b.expectEqual(f32, &want_b);
+    try obf.expectEqual(u16, &base_bf);
+    try case.finish();
+}
