@@ -1,0 +1,17 @@
+package:
+  name: quickgroup-nax
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Single-owner Metal 4.0 NAX MPP compute kernels (migrated verbatim from src/metal/)"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal
+
+scripts:
+  test: zig build quickgroup-nax-test

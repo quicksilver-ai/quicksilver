@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# End-to-end tests K1-K8 for the 3-step fail-closed Metal toolchain identity design (r2.1).
+# End-to-end tests K1-K9 for the 3-step fail-closed Metal toolchain identity design (r2.1).
 # Drives the REAL repo `build.zig` (`zig build precompile-metallibs --cache-dir ...`) so
 # mutants in `build.zig` (such as disabling `has_side_effects` on Step 1) are killed directly.
 set -euo pipefail
@@ -381,10 +381,14 @@ fi
 # K6: CI=1 without DEVELOPER_DIR resolves pinned SDK and passes -isysroot to compile.
 # ---------------------------------------------------------------------------
 k6_ci="$TMP/k6-ci"
-mkdir -p "$k6_ci/scripts/ci"
+k6_apps="$k6_ci/apps"
+mkdir -p "$k6_ci/scripts/ci" "$k6_apps/Xcode_Test.app/Contents"
+ln -s "$fake_dev" "$k6_apps/Xcode_Test.app/Contents/Developer"
+fake_dev_real="$(cd "$fake_dev" && pwd -P)"
 cp "$FETCH_PINNED" "$k6_ci/scripts/ci/fetch-pinned.sh"
 chmod 755 "$k6_ci/scripts/ci/fetch-pinned.sh"
-sed "s|/Applications/Xcode[^[:space:]]*Contents/Developer|$fake_dev|g" "$ROOT/scripts/ci/pins.tsv" > "$k6_ci/scripts/ci/pins.tsv"
+awk -F'\t' -v OFS='\t' -v d="$k6_apps" '$3 == "xcode-metal-toolchain" { $4 = d } { print }' \
+  "$ROOT/scripts/ci/pins.tsv" > "$k6_ci/scripts/ci/pins.tsv"
 cat > "$TMP/k6_sample.metal" <<'MSL'
 #include <metal_stdlib>
 using namespace metal;
@@ -399,10 +403,10 @@ env -u DEVELOPER_DIR -u QS_REQUIRE_METAL_AOT CI=1 \
   "$QS_AOT" "$k6_ci/work" "$k6_ci/scripts/ci/fetch-pinned.sh" "$TMP/k6_sample.metal" \
   >"$TMP/k6.out" 2>"$TMP/k6.err" || k6_rc=$?
 if [ "$k6_rc" -eq 0 ] \
-   && grep -Fq "developer_dir=$fake_dev" "$k6_ci/work/id.txt" \
+   && grep -Fq "developer_dir=$fake_dev_real" "$k6_ci/work/id.txt" \
    && grep -Fq "sdk_path=$fake_sdk" "$k6_ci/work/id.txt" \
    && grep -Fq -- "-isysroot $fake_sdk" "$state/compile_argv.log"; then
-  pass "K6 CI=1 without DEVELOPER_DIR resolves pinned SDK and passes -isysroot to compile"
+  pass "K6 CI=1 without DEVELOPER_DIR resolves discovered SDK and passes -isysroot to compile"
 else
   fail "K6 CI without DEVELOPER_DIR" "rc=$k6_rc err=$(cat "$TMP/k6.err") id=$(cat "$k6_ci/work/id.txt" 2>/dev/null)"
 fi
@@ -440,5 +444,126 @@ else
   fail "K8 byte-identical record" "diff=$(diff -u "$TMP/k8/cold.txt" "$TMP/k8/warm2.txt" || true)"
 fi
 
-echo "Toolchain-identity gates (K1-K8): ${PASS} passed, ${FAIL} failed"
+# ---------------------------------------------------------------------------
+# K9: Precompiled AIR target-triple & MinVersion parity gate against real `xcrun -sdk macosx`.
+# Prevents silent AIR target downgrades (e.g. air64_v28 / macosx26.0.0 on Metal 4.0 NAX units,
+# or air64_v27 / macosx15.0.0 on Metal 3.2 units) relative to main's JIT / `xcrun -sdk macosx` path.
+# ---------------------------------------------------------------------------
+k9_dir="$TMP/k9"
+k9_cache="$k9_dir/zig-cache"
+mkdir -p "$k9_dir"
+k9_err=""
+k9_tsv="$("$FETCH_PINNED" --verify-only metal-toolchain 2>"$k9_dir/fetch.err" || true)"
+k9_metal_bin=""
+k9_metallib_bin=""
+k9_dev=""
+if [ -n "$k9_tsv" ]; then
+  IFS=$'\t' read -r k9_metal_bin k9_metallib_bin _ _ _ k9_dev <<< "$k9_tsv"
+fi
+if [ -z "$k9_dev" ] || [ ! -x "$k9_metal_bin" ] || [ ! -x "$k9_metallib_bin" ]; then
+  k9_err="fetch-pinned --verify-only failed (tsv='$k9_tsv' err=$(cat "$k9_dir/fetch.err" 2>/dev/null))"
+else
+  k9_readobj="$(dirname "$k9_metal_bin")/metal-readobj"
+  if [ ! -x "$k9_readobj" ]; then
+    k9_err="missing sibling metal-readobj next to '$k9_metal_bin'"
+  else
+    printf 'kernel void _qs_k9_ref(device int* p [[buffer(0)]]) { p[0] = 1; }\n' > "$k9_dir/ref.metal"
+    ref_triple_32=""
+    ref_minver_32=""
+    ref_triple_40=""
+    ref_minver_40=""
+    for std in metal3.2 metal4.0; do
+      if ! DEVELOPER_DIR="$k9_dev" /usr/bin/xcrun -sdk macosx metal -std="$std" -O2 -c "$k9_dir/ref.metal" -o "$k9_dir/ref_${std}.air" 2>"$k9_dir/ref_${std}.err" \
+         || ! DEVELOPER_DIR="$k9_dev" /usr/bin/xcrun -sdk macosx metallib "$k9_dir/ref_${std}.air" -o "$k9_dir/ref_${std}.metallib" 2>>"$k9_dir/ref_${std}.err"; then
+        k9_err="reference xcrun compile failed for $std: $(cat "$k9_dir/ref_${std}.err")"
+        break
+      fi
+      t="$(grep -aoE 'air64_v[0-9]+-apple-macosx[0-9]+\.[0-9]+\.[0-9]+' "$k9_dir/ref_${std}.metallib" | sort -u | tr '\n' ',' | sed 's/,$//' || true)"
+      v="$("$k9_readobj" --metallib-version-min "$k9_dir/ref_${std}.metallib" | awk '/Version:/{print $2}' | tr '\n' ',' | sed 's/,$//' || true)"
+      if [ -z "$t" ] || [ -z "$v" ]; then
+        k9_err="could not extract reference AIR triple/MinVersion for $std (triple='$t', minver='$v')"
+        break
+      fi
+      if [ "$std" = "metal3.2" ]; then
+        ref_triple_32="$t"
+        ref_minver_32="$v"
+      else
+        ref_triple_40="$t"
+        ref_minver_40="$v"
+      fi
+    done
+
+    if [ -z "$k9_err" ]; then
+      if ! (cd "$ROOT" && "$ZIG_BIN" build precompile-metallibs --cache-dir "$k9_cache") >"$k9_dir/build.out" 2>"$k9_dir/build.err"; then
+        k9_err="zig build precompile-metallibs failed: $(cat "$k9_dir/build.err")"
+      else
+        k9_manifest="$(find "$k9_cache/o" -maxdepth 3 -name precompiled_metallibs.zig | head -n 1)"
+        if [ -z "$k9_manifest" ] || [ ! -f "$k9_manifest" ]; then
+          k9_err="precompiled_metallibs.zig not found in $k9_cache"
+        else
+          k9_out_dir="$(dirname "$k9_manifest")"
+          k9_checked=0
+          k9_cur_name=""
+          k9_cur_lang=""
+          while IFS= read -r line; do
+            case "$line" in
+              *".name = \""*)
+                k9_cur_name="${line#*\"}"
+                k9_cur_name="${k9_cur_name%%\"*}"
+                ;;
+              *".lang_ver = 0x"*)
+                k9_cur_lang="${line#*.lang_ver = }"
+                k9_cur_lang="${k9_cur_lang%%,*}"
+                ;;
+              *"@embedFile(\""*)
+                k9_lib_file="${line#*@embedFile(\"}"
+                k9_lib_file="${k9_lib_file%%\"*}"
+                k9_lib_path="$k9_out_dir/$k9_lib_file"
+                if [ ! -s "$k9_lib_path" ]; then
+                  k9_err="missing metallib '$k9_lib_file' for unit '$k9_cur_name'"
+                  break
+                fi
+                case "$k9_cur_lang" in
+                  0x00000000|0x00030002)
+                    exp_triple="$ref_triple_32"
+                    exp_minver="$ref_minver_32"
+                    ;;
+                  0x00040000)
+                    exp_triple="$ref_triple_40"
+                    exp_minver="$ref_minver_40"
+                    ;;
+                  *)
+                    k9_err="unknown lang_ver '$k9_cur_lang' for unit '$k9_cur_name'"
+                    break
+                    ;;
+                esac
+                act_triple="$(grep -aoE 'air64_v[0-9]+-apple-macosx[0-9]+\.[0-9]+\.[0-9]+' "$k9_lib_path" | sort -u | tr '\n' ',' | sed 's/,$//' || true)"
+                act_minver="$("$k9_readobj" --metallib-version-min "$k9_lib_path" | awk '/Version:/{print $2}' | tr '\n' ',' | sed 's/,$//' || true)"
+                if [ "$act_triple" != "$exp_triple" ] || [ "$act_minver" != "$exp_minver" ]; then
+                  k9_err="unit '$k9_cur_name' ($k9_lib_file, lang_ver=$k9_cur_lang) AIR mismatch: got triple='$act_triple' minver='$act_minver', expected triple='$exp_triple' minver='$exp_minver'"
+                  break
+                fi
+                k9_checked=$((k9_checked + 1))
+                k9_cur_name=""
+                k9_cur_lang=""
+                ;;
+            esac
+          done < "$k9_manifest"
+          k9_disk_count="$(find "$k9_out_dir" -maxdepth 1 -name '*.metallib' | wc -l | tr -d ' ')"
+          if [ -z "$k9_err" ] && { [ "$k9_checked" -eq 0 ] || [ "$k9_checked" -ne "$k9_disk_count" ]; }; then
+            k9_err="unit count mismatch: checked=$k9_checked disk_metallibs=$k9_disk_count"
+          fi
+        fi
+      fi
+    fi
+  fi
+fi
+
+if [ -z "$k9_err" ]; then
+  pass "K9 all ${k9_checked} precompiled metallibs match xcrun -sdk macosx AIR triple (${ref_triple_32} / ${ref_triple_40}) and MinVersion (${ref_minver_32} / ${ref_minver_40})"
+else
+  fail "K9 AIR target-triple parity" "$k9_err"
+fi
+
+echo "Toolchain-identity gates (K1-K9): ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

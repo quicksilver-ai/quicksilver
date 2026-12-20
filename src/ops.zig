@@ -4,6 +4,7 @@
 const std = @import("std");
 const op_contract = @import("op_contract");
 const kg_ops = @import("quickgroup_ops");
+const kg_nax = @import("quickgroup_nax");
 const types = @import("types.zig");
 const config = @import("config.zig");
 const device = @import("device.zig");
@@ -20,7 +21,7 @@ const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 
 pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
-pub const NAX_OPS_MSL = @embedFile("metal/qs_nax_ops.metal");
+pub const NAX_OPS_MSL = kg_nax.NAX_OPS_MSL;
 
 const QsEmbedParams = extern struct {
     M: u32,
@@ -106,6 +107,13 @@ const QsElemParams = extern struct {
     op: u32,
     val_f: f32,
     val_u: u32,
+};
+
+const QsTileParams = extern struct {
+    outer: u32,
+    inner: u32,
+    reps: u32,
+    _pad: u32 = 0,
 };
 
 const QsStridedCopyParams = extern struct {
@@ -1416,6 +1424,24 @@ pub fn concatAxis(
     }
 }
 
+pub const ElemOp = enum(u32) {
+    add = 0,
+    mul = 1,
+    silu_mul = 2,
+    sub = 3,
+    div = 4,
+};
+
+const QsBcastElemParams = extern struct {
+    total: u32,
+    ndim: u32,
+    op: u32,
+    _pad: u32 = 0,
+    shape: [8]i32,
+    a_strides: [8]i64,
+    b_strides: [8]i64,
+};
+
 pub fn elemwiseBf16(
     dev: Device,
     cache: *PipelineCache,
@@ -1450,6 +1476,88 @@ pub fn elemwiseBf16(
     try enc.setTensor(out, 2);
     try enc.setValue(QsElemParams, &params, 3);
     try enc.launchThreads(ticket, .{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+}
+
+/// Broadcast-aware elementwise binary op (`bf16` or `f32`, supports add/mul/silu_mul/sub/div).
+pub fn elemwiseBroadcast(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    op: ElemOp,
+) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
+    if (a.dtype != b.dtype or out.dtype != a.dtype) return Error.InvalidDType;
+    if (out.ndim == 0 or out.ndim > 8) return Error.InvalidShape;
+    if (a.ndim > out.ndim or b.ndim > out.ndim or !out.isRowContiguous()) return Error.InvalidShape;
+    const total: u32 = std.math.cast(u32, out.elemCount()) orelse return Error.InvalidShape;
+    if (total == 0) return;
+
+    // Fast path when contiguous, identical shape, bf16, and op in {add, mul, silu_mul}
+    if (a.dtype == .bfloat16 and a.isRowContiguous() and b.isRowContiguous() and
+        a.ndim == out.ndim and b.ndim == out.ndim and
+        std.mem.eql(i32, a.shape[0..a.ndim], out.shape[0..out.ndim]) and
+        std.mem.eql(i32, b.shape[0..b.ndim], out.shape[0..out.ndim]) and
+        (op == .add or op == .mul or op == .silu_mul))
+    {
+        return elemwiseBf16(dev, cache, enc, a, b, out, switch (op) {
+            .add => .add,
+            .mul => .mul,
+            .silu_mul => .silu_mul,
+            else => unreachable,
+        });
+    }
+
+    var a_st: [8]i64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var b_st: [8]i64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    const out_nd: usize = out.ndim;
+    for (0..out_nd) |i| {
+        const od = out.shape[i];
+        if (i + a.ndim >= out_nd) {
+            const ai = i + a.ndim - out_nd;
+            const ad = a.shape[ai];
+            if (ad == od) {
+                a_st[i] = a.strides[ai];
+            } else if (ad == 1) {
+                a_st[i] = 0;
+            } else {
+                return Error.InvalidShape;
+            }
+        }
+        if (i + b.ndim >= out_nd) {
+            const bi = i + b.ndim - out_nd;
+            const bd = b.shape[bi];
+            if (bd == od) {
+                b_st[i] = b.strides[bi];
+            } else if (bd == 1) {
+                b_st[i] = 0;
+            } else {
+                return Error.InvalidShape;
+            }
+        }
+    }
+    const fn_name: [:0]const u8 = switch (a.dtype) {
+        .bfloat16 => "qs_elemwise_bcast_bf16",
+        .float32 => "qs_elemwise_bcast_f32",
+        else => return Error.InvalidDType,
+    };
+    const params: QsBcastElemParams = .{
+        .total = total,
+        .ndim = out.ndim,
+        .op = @intFromEnum(op),
+        .shape = out.shape,
+        .a_strides = a_st,
+        .b_strides = b_st,
+    };
+    const pso = try getGroupOpsLayoutPso(dev, cache, fn_name);
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(a, 0);
+    try enc.setTensorReadOnly(b, 1);
+    try enc.setTensor(out, 2);
+    try enc.setValue(QsBcastElemParams, &params, 3);
+    try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
 }
 
 pub fn fillBf16(
@@ -1641,6 +1749,32 @@ pub fn sigmoid(
     try enc.setTensor(dst, 1);
     try enc.setValue(QsElemParams, &params, 2);
     try enc.launchThreads(ticket, .{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+}
+
+pub fn tileBf16(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    outer: u32,
+    inner: u32,
+    reps: u32,
+) Error!void {
+    const ticket = op_contract.mintUnmigratedOpTicket();
+    if (src.dtype != .bfloat16 or dst.dtype != .bfloat16) return Error.InvalidDType;
+    if (!src.isRowContiguous() or !dst.isRowContiguous()) return Error.InvalidShape;
+    const total = std.math.mul(u32, outer, std.math.mul(u32, reps, inner) catch return Error.InvalidShape) catch return Error.InvalidShape;
+    if (total == 0) return;
+    const need_src = std.math.mul(usize, @as(usize, outer), @as(usize, inner)) catch return Error.InvalidShape;
+    if (src.elemCount() < need_src or dst.elemCount() < total) return Error.InvalidShape;
+    const params: QsTileParams = .{ .outer = outer, .inner = inner, .reps = reps };
+    const pso = try getGroupOpsCopyPso(dev, cache, "qs_tile_bf16");
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(QsTileParams, &params, 2);
+    try enc.launchThreads(ticket, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
 }
 
 pub fn copyStrided(

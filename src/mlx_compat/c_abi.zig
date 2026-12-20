@@ -122,13 +122,13 @@ fn implBackendName(kind_u: u8) AbiError![*:0]const u8 {
 }
 
 fn implShutdown() AbiError!c_int {
-    // Close the global registry FIRST so a Busy return leaves both the frozen registry and the
-    // active mlx runtime untouched (no use-after-free window for live op readers).
-    ext.shutdownGlobalRegistry() catch |err| {
+    // T01 unified shutdown sequence under `g_mu`: registry CAS (`Busy` leaves everything
+    // untouched) -> Runtime stream/handler quiesce -> plugin `deinit_fn` content teardown ->
+    // Runtime destroy, so no in-flight GPU CB can read plugin userdata freed by `deinit_fn`.
+    mlx.shutdownWithGlobalRegistry() catch |err| {
         Err.setFmtIfEmpty("qs_ext_shutdown: {s}", .{@errorName(err)});
         return error.Failed;
     };
-    mlx.shutdown();
     return 0;
 }
 
@@ -181,9 +181,16 @@ fn implArenaDestroy(raw: ?*anyopaque) void {
     std.heap.c_allocator.destroy(a);
 }
 
-fn implArenaReset(raw: ?*anyopaque) void {
+fn implArenaReset(raw: ?*anyopaque) AbiError!void {
     const a: *ext.Arena = @ptrCast(@alignCast(raw orelse return));
-    a.reset();
+    a.reset() catch |err| {
+        switch (err) {
+            error.Busy => Err.set("qs_ext_arena_reset: arena is held by an uncommitted command buffer"),
+            error.CommandBufferExecutionFailed => Err.set("qs_ext_arena_reset: command buffer execution failed (context lost)"),
+            else => Err.setFmtIfEmpty("qs_ext_arena_reset: {s}", .{@errorName(err)}),
+        }
+        return error.Failed;
+    };
 }
 
 fn implArenaUsed(raw: ?*anyopaque) AbiError!usize {
@@ -363,7 +370,7 @@ pub export fn qs_ext_arena_destroy(raw: ?*anyopaque) callconv(.c) void {
 }
 
 pub export fn qs_ext_arena_reset(raw: ?*anyopaque) callconv(.c) void {
-    Err.callValue(void, implArenaReset, .{raw});
+    return Err.callOrDefault(void, "qs_ext_arena_reset", {}, implArenaReset, .{raw});
 }
 
 pub export fn qs_ext_arena_used(raw: ?*anyopaque) callconv(.c) usize {
@@ -482,7 +489,6 @@ pub const infallible_symbols = [_][]const u8{
     "qs_version_string",
     "qs_backend_discover",
     "qs_ext_arena_destroy",
-    "qs_ext_arena_reset",
     "qs_ext_graph_destroy",
 };
 

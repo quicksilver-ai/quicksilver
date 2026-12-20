@@ -332,14 +332,19 @@ fn downloadVerified(a: Allocator, io: std.Io, url: []const u8, path: []const u8,
     }
 }
 
-/// Computes streaming SHA-256 of a single file using constant 64 KiB memory (safe for 50 GB weights!).
+/// Computes streaming SHA-256 of a single regular file using `fsopen` (non-blocking,
+/// refuses FIFOs/devices/directories, constant 64 KiB memory — safe for 50 GB weights).
 pub fn sha256File(allocator: Allocator, path: []const u8) FetchError![64]u8 {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-
-    const fd = std.posix.openatZ(std.posix.AT.FDCWD, path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return FetchError.IoFailed;
-    defer _ = std.c.close(fd);
-    return std.fmt.bytesToHex(fsopen.sha256Fd(fd) catch return FetchError.IoFailed, .lower);
+    var f = fsopen.openFile(allocator, fsopen.CWD, path, .{
+        .source = .typed,
+        .max_bytes = std.math.maxInt(usize),
+    }) catch |err| return switch (err) {
+        fsopen.Error.OutOfMemory => FetchError.OutOfMemory,
+        fsopen.Error.IsSymlink, fsopen.Error.PathEscape => FetchError.PathEscape,
+        else => FetchError.IoFailed,
+    };
+    defer f.close();
+    return fsopen.sha256StreamHex(&f) catch FetchError.IoFailed;
 }
 
 const TreeEntryKind = enum { reg, symlink, dir };
@@ -719,46 +724,14 @@ pub fn collectFilesInDir(allocator: Allocator, dir: *const store.Dir) FetchError
     return out;
 }
 
-fn lstatFileTypeZ(path_z: [*:0]const u8) ?u32 {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(
-            std.posix.AT.FDCWD,
-            path_z,
-            std.os.linux.AT.SYMLINK_NOFOLLOW,
-            .{ .TYPE = true },
-            &stx,
-        );
-        if (std.os.linux.errno(rc) != .SUCCESS) return null;
-        return stx.mode & std.c.S.IFMT;
-    } else {
-        var st: std.c.Stat = undefined;
-        const rc = std.c.fstatat(std.posix.AT.FDCWD, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW);
-        if (std.posix.errno(rc) != .SUCCESS) return null;
-        return @as(u32, @intCast(st.mode)) & std.c.S.IFMT;
-    }
+fn statKindNoFollow(allocator: Allocator, path: []const u8) ?fsopen.Kind {
+    const st = fsopen.statNoFollow(allocator, fsopen.CWD, path) catch return null;
+    return st.kind;
 }
 
 pub fn pathMode(allocator: Allocator, path: []const u8) ?u32 {
-    const path_z = allocator.dupeSentinel(u8, path, 0) catch return null;
-    defer allocator.free(path_z);
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(
-            std.posix.AT.FDCWD,
-            path_z.ptr,
-            std.os.linux.AT.SYMLINK_NOFOLLOW,
-            .{ .TYPE = true, .MODE = true },
-            &stx,
-        );
-        if (std.os.linux.errno(rc) != .SUCCESS) return null;
-        return @as(u32, stx.mode) & 0o777;
-    } else {
-        var st: std.c.Stat = undefined;
-        const rc = std.c.fstatat(std.posix.AT.FDCWD, path_z.ptr, &st, std.c.AT.SYMLINK_NOFOLLOW);
-        if (std.posix.errno(rc) != .SUCCESS) return null;
-        return @as(u32, @intCast(st.mode)) & 0o777;
-    }
+    const st = fsopen.statNoFollow(allocator, fsopen.CWD, path) catch return null;
+    return st.mode & 0o777;
 }
 
 pub fn realpathAlloc(allocator: Allocator, path: []const u8) FetchError![]u8 {
@@ -857,11 +830,9 @@ pub fn validateSubdirContained(
         allocator.free(cur);
         cur = next;
 
-        const cur_z = try allocator.dupeSentinel(u8, cur, 0);
-        defer allocator.free(cur_z);
-        const ftype = lstatFileTypeZ(cur_z.ptr) orelse return FetchError.SubdirNotFound;
-        if (ftype == std.c.S.IFLNK) return FetchError.PathEscape;
-        if (ftype != std.c.S.IFDIR) return FetchError.SubdirNotFound;
+        const fkind = statKindNoFollow(allocator, cur) orelse return FetchError.SubdirNotFound;
+        if (fkind == .symlink) return FetchError.PathEscape;
+        if (fkind != .directory) return FetchError.SubdirNotFound;
     }
 
     const real_root = try realpathAlloc(allocator, clean_root);
@@ -1537,8 +1508,8 @@ fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, pat
         patcher.validateTargetContained(a, src, rel) catch return FetchError.PathEscape;
         const from = try childPath(a, src, rel);
         defer a.free(from);
-        const kind = lstatFileTypeZ(from.ptr) orelse return FetchError.SubdirNotFound;
-        if (kind != std.c.S.IFDIR and kind != std.c.S.IFREG) return FetchError.PathEscape;
+        const fkind = statKindNoFollow(a, from) orelse return FetchError.SubdirNotFound;
+        if (fkind != .directory and fkind != .file) return FetchError.PathEscape;
         const to = try childPath(a, dst, rel);
         defer a.free(to);
         const parent = to[0..std.mem.lastIndexOfScalar(u8, to, '/').?];
@@ -1804,9 +1775,7 @@ pub fn installDepWithOptions(
                 std.debug.print("qpk: refusing path dependency '{s}' ('{s}'): git metadata path is not allowed\n", .{ dep.name, src_p });
                 return FetchError.GitMetadataPath;
             }
-            const src_z = try allocator.dupeSentinel(u8, src_p, 0);
-            defer allocator.free(src_z);
-            const kind = lstatFileTypeZ(src_z.ptr) orelse {
+            const fkind = statKindNoFollow(allocator, src_p) orelse {
                 std.debug.print("qpk: local dependency '{s}' not found or inaccessible at '{s}'\n", .{ dep.name, src_p });
                 return FetchError.MissingSourceField;
             };
@@ -1827,7 +1796,7 @@ pub fn installDepWithOptions(
                 defer allocator.free(parent_real);
                 if (std.mem.eql(u8, source_real, parent_real) or isStrictlyInside(parent_real, source_real)) return FetchError.PathEscape;
                 cwd.deleteTree(io, install_rel) catch return FetchError.IoFailed;
-                if (kind == std.c.S.IFREG) {
+                if (fkind == .file) {
                     cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
                     const dest = try childPath(allocator, install_rel, std.fs.path.basename(src_p));
                     defer allocator.free(dest);
@@ -1837,7 +1806,7 @@ pub fn installDepWithOptions(
                         .copy_dst = dest,
                     });
                     url_dest_file = try allocator.dupe(u8, dest);
-                } else if (kind == std.c.S.IFDIR) {
+                } else if (fkind == .directory) {
                     try tools.runVoid(allocator, io, .copy_fs, .{
                         .copy_mode = .recursive_no_deref,
                         .copy_src = src_p,
@@ -3510,7 +3479,11 @@ fn childPath(a: Allocator, root: []const u8, name: []const u8) ![:0]u8 {
 }
 
 fn readSmall(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 * 1024 * 1024));
+    _ = io;
+    return fsopen.readAlloc(a, fsopen.CWD, path, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    });
 }
 
 fn verifyPackagePayload(ctx: *anyopaque, live_dir: []const u8, payload: []const u8) anyerror!void {
@@ -3757,10 +3730,8 @@ fn runtimeLibrariesImpl(
                 defer a.free(src_fs);
                 const src_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ src_fs, src.rel });
                 defer a.free(src_path);
-                const src_z = try std.fmt.allocPrintSentinel(a, "{s}", .{src_path}, 0);
-                defer a.free(src_z);
-                if (lstatFileTypeZ(src_z.ptr) != std.c.S.IFREG) return error.HashMismatch;
-                if (lstatFileTypeZ(dst_z.ptr) != null) return error.RuntimeLibraryConflict;
+                if (statKindNoFollow(a, src_path) != .file) return error.HashMismatch;
+                if (statKindNoFollow(a, dst) != null) return error.RuntimeLibraryConflict;
                 try tools.runVoid(a, io, .copy_fs, .{
                     .copy_mode = .plain,
                     .copy_src = src_path,
@@ -3906,9 +3877,16 @@ pub fn installTransactional(
     const cwd = std.Io.Dir.cwd();
     const fd = try activation.acquire(".");
     defer _ = std.c.close(fd);
-    try cwd.createDirPath(io, history);
-    try cwd.createDirPath(io, live);
-    if (lstatFileTypeZ(history) != std.c.S.IFDIR or lstatFileTypeZ(live) != std.c.S.IFDIR) return error.PathEscape;
+    var hdir = fsopen.makeDirBeneath(a, fsopen.CWD, history, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
+        fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir => return error.PathEscape,
+        else => return err,
+    };
+    hdir.close();
+    var ldir = fsopen.makeDirBeneath(a, fsopen.CWD, live, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
+        fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir => return error.PathEscape,
+        else => return err,
+    };
+    ldir.close();
     try recover(a, io);
     try checkpoint("crash:locked");
     // The CLI reads pins and epoch before entering the project writer lock.
@@ -3918,7 +3896,7 @@ pub fn installTransactional(
         if (expected != current_epoch) return error.InstallConflict;
     }
     const old = readSmall(a, io, manifest.LOCK_FILE) catch |err| switch (err) {
-        error.FileNotFound => null,
+        fsopen.Error.NotFound => null,
         else => return err,
     };
     if (old) |bytes| {
@@ -3946,9 +3924,7 @@ pub fn installTransactional(
     } else {
         lf.clearRequesters();
         try cwd.createDirPath(io, stage);
-        const live_runtime_z = try std.fmt.allocPrintSentinel(a, "{s}", .{live_runtime}, 0);
-        defer a.free(live_runtime_z);
-        if (lstatFileTypeZ(live_runtime_z.ptr) == std.c.S.IFLNK)
+        if (statKindNoFollow(a, live_runtime) == .symlink)
             try tools.runVoid(a, io, .copy_fs, .{
                 .copy_mode = .no_deref,
                 .copy_src = live_runtime,
@@ -4059,15 +4035,18 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     try recover(a, io);
     const current_epoch = try activation.readEpoch(a, io, history);
     const id = readSmall(a, io, live ++ "/.qpk-previous") catch |err| switch (err) {
-        error.FileNotFound => return error.NoPreviousInstallation,
+        fsopen.Error.NotFound => return error.NoPreviousInstallation,
         else => return err,
     };
     if (!manifest.isSafeName(id) or !std.mem.startsWith(u8, id, "qpk-")) return error.PathEscape;
     const slot = try childPath(a, history, id);
     const stage = try childPath(a, slot, "store");
-    if (lstatFileTypeZ(history) != std.c.S.IFDIR or lstatFileTypeZ(slot.ptr) != std.c.S.IFDIR or
-        lstatFileTypeZ(stage.ptr) != std.c.S.IFDIR) return error.PathEscape;
-    const bytes = readSmall(a, io, try childPath(a, slot, "lock")) catch return error.NoPreviousInstallation;
+    if (statKindNoFollow(a, history) != .directory or statKindNoFollow(a, slot) != .directory or
+        statKindNoFollow(a, stage) != .directory) return error.PathEscape;
+    const bytes = readSmall(a, io, try childPath(a, slot, "lock")) catch |err| switch (err) {
+        fsopen.Error.NotFound => return error.NoPreviousInstallation,
+        else => return err,
+    };
     const digest = try readSmall(a, io, try childPath(a, slot, "digest"));
     const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), id);
     const actual = try sha256Path(allocator, stage);

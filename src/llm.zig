@@ -189,6 +189,9 @@ pub const Step = struct {
 
     pub fn begin(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
         if (ctx.dev.vt != scratch.buf.vt) return error.UnsupportedOperation;
+        if (scratch.ownerHold()) |h| {
+            if (h.openCount() > 0) return error.Busy;
+        }
         var cmd = try ctx.beginCommandBuffer(false);
         errdefer cmd.release();
         return .{
@@ -246,16 +249,34 @@ pub const Step = struct {
         return self.cmd.wait();
     }
 
-    /// Cancels unsubmitted work. A submitted step must drain before arena reuse.
-    pub fn deinit(self: *Step) void {
+    /// Checked teardown: drains any submitted command buffer, ends/releases the step's
+    /// encoder and command buffer, and restores the scratch arena mark. Returns `Error.Busy`
+    /// (preserving `self.mark`) if another uncommitted command buffer still holds `scratch`.
+    pub fn finish(self: *Step) Error!void {
         self.pending = .none;
         if (self.cmd.phase() == .committed) _ = self.cmd.wait() catch {};
         self.enc.end();
         self.cmd.release();
         if (self.mark) |m| {
+            try self.scratch.restore(m);
             self.mark = null;
-            self.scratch.restore(m);
         }
+    }
+
+    /// Cancels unsubmitted work. A submitted step must drain before arena reuse.
+    /// Panics in safety builds only on `Error.Busy` (caller bug: restoring while an uncommitted
+    /// command buffer still holds `scratch`). Swallows `Error.CommandBufferExecutionFailed`
+    /// because teardown of a lost context is best-effort (call `finish()` when explicit error
+    /// reporting is needed).
+    pub fn deinit(self: *Step) void {
+        self.finish() catch |err| switch (err) {
+            error.Busy => {
+                if (std.debug.runtime_safety) {
+                    std.debug.panic("llm.Step.deinit: scratch Arena restore failed (Busy)", .{});
+                }
+            },
+            else => {},
+        };
     }
 
     fn check(self: *Step, op: Op, x: Tensor) Error!void {

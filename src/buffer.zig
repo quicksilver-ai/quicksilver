@@ -10,11 +10,56 @@ const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const hal = @import("backend/backend.zig");
-const config = @import("config.zig");
+const hold_mod = @import("lifecycle/hold.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const DType = types.DType;
 const MemoryDomain = hal.MemoryDomain;
+const Hold = hold_mod.Hold;
+const HoldContext = hold_mod.HoldContext;
+
+/// Heap-allocated refcounted owner for a `Buffer`'s backend handle so GPU completed handlers
+/// can retain the buffer past `Buffer.deinit()` and defer residency eviction + buffer release
+/// to the last hold drop (gated by `HoldContext.evictResident` / `withOwner`, never holding `hc.mu`).
+pub const BufferHold = struct {
+    hold: Hold,
+    vt: *const hal.VTable,
+    raw: *anyopaque,
+    len: usize = 0,
+    resident: bool = false,
+
+    /// Single owner of late buffer residency eviction (routed through `HoldContext.evictResident`
+    /// inside `withOwner`). Idempotent: clears `resident` so a buffer is evicted at most once.
+    /// Returns `true` iff no eviction was needed or eviction ran while the owner gate was open.
+    fn evictResidencyOnce(self: *BufferHold) bool {
+        if (self.resident) {
+            self.resident = false;
+            return self.hold.ctx.evictResident(self.raw);
+        }
+        return true;
+    }
+
+    fn drop(h: *Hold) void {
+        const self: *BufferHold = @fieldParentPtr("hold", h);
+        if (self.hold.counted.load(.acquire)) {
+            self.hold.ctx.subInflightDeadBytes(self.len);
+        }
+        _ = self.evictResidencyOnce();
+        self.vt.bufferRelease(self.raw);
+        std.heap.c_allocator.destroy(self);
+    }
+
+    pub fn create(vt: *const hal.VTable, raw: *anyopaque, len: usize, hold_ctx: *HoldContext) Error!*BufferHold {
+        const bh = std.heap.c_allocator.create(BufferHold) catch return Error.OutOfMemory;
+        bh.* = .{
+            .hold = Hold.init(drop, hold_ctx),
+            .vt = vt,
+            .raw = raw,
+            .len = len,
+        };
+        return bh;
+    }
+};
 
 pub const Buffer = struct {
     vt: *const hal.VTable,
@@ -22,27 +67,97 @@ pub const Buffer = struct {
     ptr: ?[*]u8,
     len: usize,
     domain: MemoryDomain,
+    hold: ?*BufferHold = null,
 
+    /// Allocate a standalone `Buffer` attached to the process-wide fallback `HoldContext`.
+    /// Because a bare `Buffer.alloc` has no owning `Context`, a `CMD_STATUS_NOT_TERMINAL`
+    /// completion on a command buffer binding it faults the process-wide fallback context,
+    /// which only a process restart recovers. Prefer `Context.allocBuffer` (or
+    /// `allocWithHoldContext`) so D4 recovery works by destroying and recreating the `Context`.
     pub fn alloc(dev: device.Device, length: usize) Error!Buffer {
-        const default_domain: MemoryDomain = if (dev.info.has_unified_memory) .unified_shared else .device_local;
-        return allocDomain(dev, length, default_domain);
+        return allocWithHoldContext(dev, length, hold_mod.fallbackContext());
     }
 
+    /// Allocate a `Buffer` in `dev`'s default memory domain attached to `hold_ctx` so D4
+    /// context-lost faults stay scoped to `hold_ctx` and recreating the `Context` recovers cleanly.
+    pub fn allocWithHoldContext(dev: device.Device, length: usize, hold_ctx: *HoldContext) Error!Buffer {
+        const default_domain: MemoryDomain = if (dev.info.has_unified_memory) .unified_shared else .device_local;
+        return allocDomainWithHoldContext(dev, length, default_domain, hold_ctx);
+    }
+
+    /// Allocate a standalone `Buffer` in `domain` attached to the process-wide fallback `HoldContext`.
+    /// See `alloc` for D4 recovery semantics; prefer `allocDomainWithHoldContext` for per-`Context` recovery.
     pub fn allocDomain(dev: device.Device, length: usize, domain: MemoryDomain) Error!Buffer {
+        return allocDomainWithHoldContext(dev, length, domain, hold_mod.fallbackContext());
+    }
+
+    /// Allocate a `Buffer` in `domain` attached to `hold_ctx`.
+    pub fn allocDomainWithHoldContext(dev: device.Device, length: usize, domain: MemoryDomain, hold_ctx: *HoldContext) Error!Buffer {
         const rb = try dev.vt.bufferAlloc(dev.raw, length, domain);
+        errdefer dev.vt.bufferRelease(rb.raw);
+        const bh = try BufferHold.create(dev.vt, rb.raw, rb.len, hold_ctx);
         return .{
             .vt = dev.vt,
             .raw = rb.raw,
             .ptr = rb.host_ptr,
             .len = rb.len,
             .domain = rb.domain,
+            .hold = bh,
         };
     }
 
+    pub fn ownerHold(self: *const Buffer) ?*Hold {
+        return if (self.hold) |h| &h.hold else null;
+    }
+
+    /// Mark this buffer as registered in its owning `HoldContext`'s residency set so late drop
+    /// or sole-idle free evicts it through `HoldContext.evictResident`.
+    pub fn markResident(self: *Buffer) void {
+        if (self.hold) |bh| {
+            bh.resident = true;
+        }
+    }
+
+    /// Clear the resident flag after owner-teardown eviction (used by `SlabPool.closeAndRelease`
+    /// after `closeOwner()` when evicting directly through its own queue).
+    pub fn clearResident(self: *Buffer) void {
+        if (self.hold) |bh| {
+            bh.resident = false;
+        }
+    }
+
+    pub fn isResident(self: *const Buffer) bool {
+        return if (self.hold) |bh| bh.resident else false;
+    }
+
     pub fn deinit(self: *Buffer) void {
-        self.vt.bufferRelease(self.raw);
+        if (self.hold) |bh| {
+            self.hold = null;
+            bh.hold.release();
+        } else {
+            self.vt.bufferRelease(self.raw);
+        }
         self.len = 0;
         self.ptr = null;
+    }
+
+    /// Synchronously evict residency (via the single `BufferHold.evictResidencyOnce` owner),
+    /// purge backing pages if supported (strictly after residency commit; skipped if `evictResident`
+    /// was refused by a closed owner gate so a buffer still in a live residency set is never purged),
+    /// and drop the sole ref.
+    /// Caller MUST have verified sole-idle ownership (`refCount() == 1 and isIdle()`).
+    pub fn deinitSoleIdlePurge(self: *Buffer) void {
+        var can_purge = true;
+        if (self.hold) |bh| {
+            std.debug.assert(bh.hold.refCount() == 1 and bh.hold.isIdle());
+            can_purge = bh.evictResidencyOnce();
+        }
+        if (can_purge) {
+            if (self.vt.bufferPurge) |purge| {
+                purge(self.raw);
+            }
+        }
+        self.deinit();
     }
 
     pub fn retainRaw(self: Buffer) ?*anyopaque {
@@ -78,8 +193,9 @@ pub const Buffer = struct {
     }
 
     pub fn asTensor(self: Buffer, dims: []const i32, dtype: DType) Error!Tensor {
-        const t = try Tensor.initContiguous(self.raw, 0, self.ptr, dims, dtype);
+        var t = try Tensor.initContiguous(self.raw, 0, self.ptr, dims, dtype);
         if (t.nbytes() > self.len) return Error.InvalidShape;
+        t.owner = if (self.hold) |bh| &bh.hold else null;
         return t;
     }
 
@@ -112,6 +228,25 @@ pub const WrapKey = struct {
 pub const WrappedView = struct {
     mtl_buf: *anyopaque,
     byte_offset: usize,
+    owner: ?*Hold = null,
+};
+
+/// Refcounted entry in `WrapCache` so invalidation/teardown drops only the cache's CPU ref
+/// while in-flight GPU command buffers retain the wrapped `MTLBuffer` until completion.
+pub const WrapEntry = struct {
+    hold: Hold,
+    vt: *const hal.VTable,
+    raw: *anyopaque,
+    resident: bool = false,
+
+    fn drop(h: *Hold) void {
+        const self: *WrapEntry = @fieldParentPtr("hold", h);
+        if (self.resident) {
+            _ = self.hold.ctx.evictResident(self.raw);
+        }
+        self.vt.bufferRelease(self.raw);
+        std.heap.c_allocator.destroy(self);
+    }
 };
 
 /// Thread-safe zero-copy cache wrapping external unified-memory allocations (e.g., MLX weight tensors,
@@ -119,23 +254,31 @@ pub const WrappedView = struct {
 pub const WrapCache = struct {
     allocator: std.mem.Allocator,
     vt: *const hal.VTable,
+    hold_ctx: *HoldContext = hold_mod.fallbackContext(),
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    map: std.AutoHashMapUnmanaged(WrapKey, *anyopaque) = .{},
+    map: std.AutoHashMapUnmanaged(WrapKey, *WrapEntry) = .{},
 
     pub fn init(allocator: std.mem.Allocator) Error!WrapCache {
-        _ = try config.envConfig();
         return initWithVTable(allocator, try hal.defaultVTableChecked());
     }
 
     pub fn initWithVTable(allocator: std.mem.Allocator, vt: *const hal.VTable) WrapCache {
-        return .{ .allocator = allocator, .vt = vt };
+        return initWithVTableAndHoldContext(allocator, vt, hold_mod.fallbackContext());
+    }
+
+    pub fn initWithVTableAndHoldContext(
+        allocator: std.mem.Allocator,
+        vt: *const hal.VTable,
+        hold_ctx: *HoldContext,
+    ) WrapCache {
+        return .{ .allocator = allocator, .vt = vt, .hold_ctx = hold_ctx };
     }
 
     pub fn deinit(self: *WrapCache) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         var it = self.map.valueIterator();
-        while (it.next()) |buf_ptr| {
-            self.vt.bufferRelease(buf_ptr.*);
+        while (it.next()) |ent_ptr| {
+            ent_ptr.*.hold.release();
         }
         self.map.deinit(self.allocator);
         _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -159,7 +302,7 @@ pub const WrapCache = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.map.get(key)) |existing| {
-            return .{ .mtl_buf = existing, .byte_offset = bounds.off };
+            return .{ .mtl_buf = existing.raw, .byte_offset = bounds.off, .owner = &existing.hold };
         }
         return null;
     }
@@ -178,18 +321,26 @@ pub const WrapCache = struct {
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
         if (self.map.get(key)) |existing| {
-            return .{ .mtl_buf = existing, .byte_offset = bounds.off };
+            return .{ .mtl_buf = existing.raw, .byte_offset = bounds.off, .owner = &existing.hold };
         }
         const wrapped = try dev.vt.bufferWrapHostNoCopy(
             dev.raw,
             @ptrFromInt(bounds.base),
             bounds.len,
         );
-        self.map.put(self.allocator, key, wrapped) catch {
-            dev.vt.bufferRelease(wrapped);
+        errdefer dev.vt.bufferRelease(wrapped);
+        const ent = std.heap.c_allocator.create(WrapEntry) catch return Error.OutOfMemory;
+        ent.* = .{
+            .hold = Hold.init(WrapEntry.drop, self.hold_ctx),
+            .vt = dev.vt,
+            .raw = wrapped,
+        };
+        self.map.put(self.allocator, key, ent) catch {
+            ent.hold.ctx.unref();
+            std.heap.c_allocator.destroy(ent);
             return Error.OutOfMemory;
         };
-        return .{ .mtl_buf = wrapped, .byte_offset = bounds.off };
+        return .{ .mtl_buf = ent.raw, .byte_offset = bounds.off, .owner = &ent.hold };
     }
 
     /// Wrap an external contiguous tensor as a real backend `MTLBuffer` (safe for both GPU reads AND GPU writes).
@@ -207,6 +358,7 @@ pub const WrapCache = struct {
         t.mtl_buf = view.mtl_buf;
         t.byte_offset = view.byte_offset;
         t.host_ptr = @ptrCast(@constCast(data_ptr));
+        t.owner = view.owner;
         return t;
     }
 
@@ -229,53 +381,57 @@ pub const WrapCache = struct {
         t.mtl_buf = view.mtl_buf;
         t.byte_offset = view.byte_offset;
         t.host_ptr = @ptrCast(@constCast(data_ptr));
+        t.owner = view.owner;
         return t;
     }
 
     /// Evict and release EVERY cached wrapper whose page span overlaps `[ptr, ptr + nbytes)`.
     /// Drains completely (no 64-entry cap) so multi-page dynamic KV pools never leave stale wrappers.
-    pub fn invalidateRangeWithCallback(
+    /// Entries still held by in-flight GPU CBs stay alive until the completed handler drops the last ref;
+    /// when `evict` is true, `WrapEntry.drop` evicts and commits through `self.hold_ctx.evictResident`.
+    pub fn invalidateRange(
         self: *WrapCache,
         ptr: *const anyopaque,
         nbytes: usize,
-        evict_ctx: ?*anyopaque,
-        evict_fn: ?*const fn (*anyopaque, *anyopaque) void,
+        evict: bool,
     ) void {
         const range_start = @intFromPtr(ptr);
         const range_end = range_start +| @max(nbytes, 1);
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
         while (true) {
-            var to_remove: [64]WrapKey = undefined;
+            var removed: [64]*WrapEntry = undefined;
             var n_rem: usize = 0;
-            var it = self.map.iterator();
-            while (it.next()) |ent| {
-                const k = ent.key_ptr.*;
-                const k_end = k.page_base +| k.page_len;
-                if (k.page_base < range_end and k_end > range_start) {
-                    to_remove[n_rem] = k;
-                    n_rem += 1;
-                    if (n_rem == to_remove.len) break;
+            {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                defer _ = std.c.pthread_mutex_unlock(&self.mu);
+                var to_remove: [64]WrapKey = undefined;
+                var n_keys: usize = 0;
+                var it = self.map.iterator();
+                while (it.next()) |ent| {
+                    const k = ent.key_ptr.*;
+                    const k_end = k.page_base +| k.page_len;
+                    if (k.page_base < range_end and k_end > range_start) {
+                        to_remove[n_keys] = k;
+                        n_keys += 1;
+                        if (n_keys == to_remove.len) break;
+                    }
+                }
+                for (to_remove[0..n_keys]) |k| {
+                    if (self.map.fetchRemove(k)) |kv| {
+                        kv.value.resident = evict;
+                        removed[n_rem] = kv.value;
+                        n_rem += 1;
+                    }
                 }
             }
             if (n_rem == 0) break;
-            for (to_remove[0..n_rem]) |k| {
-                if (self.map.fetchRemove(k)) |kv| {
-                    if (evict_fn) |ef| {
-                        if (evict_ctx) |ec| ef(ec, kv.value);
-                    }
-                    self.vt.bufferRelease(kv.value);
-                }
+            for (removed[0..n_rem]) |ent| {
+                ent.hold.release();
             }
         }
     }
 
-    pub fn invalidateRange(self: *WrapCache, ptr: *const anyopaque, nbytes: usize) void {
-        self.invalidateRangeWithCallback(ptr, nbytes, null, null);
-    }
-
     pub fn invalidatePtr(self: *WrapCache, ptr: *const anyopaque) void {
-        self.invalidateRange(ptr, 1);
+        self.invalidateRange(ptr, 1, false);
     }
 
     pub fn count(self: *WrapCache) usize {

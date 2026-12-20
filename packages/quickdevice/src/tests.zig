@@ -289,7 +289,8 @@ test "quickdevice.probe: Linux /proc + AMD KFD RDNA4 parsers, catalog lookup, an
     defer host.deinit(alloc);
     try testing.expectEqual(@as(u32, 1), host.schema_version);
     try testing.expect(host.hasEndpoint("cpu"));
-    try testing.expect(host.device_id.len > 0);
+    try host.checkPresence();
+    try testing.expectEqual(host.present(.device_id), host.device_id.len > 0);
 }
 
 test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback chain selection" {
@@ -628,6 +629,31 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     try testing.expect(std.mem.indexOf(u8, cf_text, "AmbiguousOffChain") != null);
     try testing.expect(std.mem.indexOf(u8, cf_text, "seal AmbiguousOffChain: a conflicts with b") != null);
 
+    // #442: MissingFallback reports a missing fallback requirement rather than a value conflict.
+    const lone_child =
+        \\recipe:
+        \\  name: apple-nax
+        \\  fallback: apple-metal
+        \\target:
+        \\  vendor: apple
+        \\  arch: arm64
+        \\
+    ;
+    const mf_docs = [_][*]const u8{lone_child.ptr};
+    const mf_lens = [_]usize{lone_child.len};
+    var mf_idx: usize = 0;
+    var mf_reason: ?[*:0]u8 = null;
+    try testing.expectEqual(
+        @as(c_int, @intFromEnum(qd.c_abi.Status.invalid_arg)),
+        qd.c_abi.qs_device_select_yaml(handle, &mf_docs, &mf_lens, 1, &mf_idx, &mf_reason),
+    );
+    const mf_text = std.mem.span(mf_reason.?);
+    defer qd.c_abi.qs_device_free_string(mf_reason);
+    try testing.expectEqualStrings(
+        "seal MissingFallback: 'apple-nax' requires fallback 'apple-metal', which is missing from the recipe set",
+        mf_text,
+    );
+
     // Unnamed recipes get the same content-derived `unnamed-<8 hex>` name as the other tools.
     const unnamed_apple =
         \\target:
@@ -795,7 +821,8 @@ test "Q2 replay standalone targets without host probes or catalog fallback" {
         defer p.deinit(a);
         const view = qd.MatchProfile.fromDeviceProfile(&p);
         try testing.expectEqual(case.best, qd.select(sealed, &view));
-        try testing.expect(p.provenance.device_id == .declared);
+        const expected_origin: qd.profile.Origin = if (case.best == null) .missing else .declared;
+        try testing.expectEqual(expected_origin, p.provenance.device_id);
     }
 }
 
@@ -3123,7 +3150,7 @@ test "YAML PR 2 (#532): quickdevice and devmatch decode \\b, \\f, and \\uXXXX vi
         const val = [_]u8{ 'x', b, 'y' };
         var probe_p: qd.DeviceProfile = .{};
         defer probe_p.deinit(a);
-        try probe_p.setName(a, &val);
+        try probe_p.setField(a, .name, &val, .declared);
         if (ok) {
             const emitted = try qd.serializeYaml(a, &probe_p);
             defer a.free(emitted);
@@ -3176,7 +3203,7 @@ test "YAML PR 2 (#530): serializeYaml refuses unrepresentable scalars across eve
         {
             var p: qd.DeviceProfile = .{};
             defer p.deinit(a);
-            try p.setName(a, bad);
+            try p.setField(a, .name, bad, .declared);
             try testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
         }
         // feature list element
@@ -3307,6 +3334,29 @@ test "YAML PR 2 (#617 F1): refuse device: wrapper with siblings and unread map/l
     // Unread root list key and nested `device:` inside `device:` must also fail closed.
     try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "schema_version: 1\nextra_list: [a, b]\n"));
     try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "device:\n  device:\n    name: nested\n"));
+
+    // #620 r3: overlay mode keeps strict plain-null refusal while complete profile mode accepts
+    // `overrides: null` and `features: null`; DuplicateKey reports the exact duplicated key without UAF.
+    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "overrides: null\n"));
+    try testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "features: null\n"));
+    var complete_null = try qd.parseCompleteProfile(a, "device_id: ok\nendpoints: [metal]\nfeatures: null\noverrides: null\n", null);
+    defer complete_null.deinit(a);
+    try testing.expectEqual(@as(usize, 0), complete_null.features.len);
+    try testing.expectEqual(@as(usize, 0), complete_null.overrides.len);
+
+    var dup_diag: qd.ProfileDiagnostic = .{};
+    try testing.expectError(
+        error.InvalidValue,
+        qd.parseCompleteProfile(a, "device_id: a\nchip: m5\nchip: m5\n", &dup_diag),
+    );
+    try testing.expectEqualStrings("chip", dup_diag.key());
+
+    var dup_flow_diag: qd.ProfileDiagnostic = .{};
+    try testing.expectError(
+        error.InvalidValue,
+        qd.parseCompleteProfile(a, "device_id: a\noverrides: {k1: v1, k1: v2}\n", &dup_flow_diag),
+    );
+    try testing.expectEqualStrings("k1", dup_flow_diag.key());
 }
 
 test "quickdevice #340: hasObservedFeature and hasObservedNaxProvenance require live Metal observation" {
@@ -3364,4 +3414,337 @@ test "quickdevice #340: hasObservedFeature and hasObservedNaxProvenance require 
     //    `quickdevice-test` headless without invoking Metal).
     const observer_fn: *const fn (std.mem.Allocator) anyerror!bool = qd.observeHostNax;
     _ = observer_fn;
+}
+
+test "#415 (Test 1): round-trip presence over every field in Provenance" {
+    const a = testing.allocator;
+
+    // 1a. Missing: an empty profile serializes only schema_version (no missing keys emitted)
+    //     and parsed back keeps every Provenance field missing.
+    {
+        var empty: qd.DeviceProfile = .{};
+        defer empty.deinit(a);
+        const y = try qd.serializeYaml(a, &empty);
+        defer a.free(y);
+        try testing.expectEqualStrings("schema_version: 1\n", y);
+        inline for (std.enums.values(qd.ScalarField)) |f| {
+            try testing.expect(std.mem.indexOf(u8, y, @tagName(f) ++ ":") == null);
+        }
+        var rt = try qd.parseProfileYaml(a, y);
+        defer rt.deinit(a);
+        inline for (std.enums.values(qd.ScalarField)) |f| {
+            try testing.expectEqual(qd.profile.Origin.missing, rt.getOrigin(f));
+        }
+    }
+
+    // 1b. Real value: setting each field to a real value with .declared provenance round-trips as .declared.
+    inline for (std.enums.values(qd.ScalarField)) |f| {
+        const FT = qd.profile.ScalarFieldType(f);
+        if (FT == bool) {
+            for ([_]bool{ false, true }) |bval| {
+                var p: qd.DeviceProfile = .{};
+                defer p.deinit(a);
+                try p.setField(a, f, bval, .declared);
+                const y = try qd.serializeYaml(a, &p);
+                defer a.free(y);
+                var rt = try qd.parseProfileYaml(a, y);
+                defer rt.deinit(a);
+                try testing.expectEqual(qd.profile.Origin.declared, rt.getOrigin(f));
+                try testing.expectEqual(bval, rt.getField(f));
+            }
+        } else {
+            var p: qd.DeviceProfile = .{};
+            defer p.deinit(a);
+            if (FT == []const u8) {
+                try p.setField(a, f, "real-value", .declared);
+            } else if (FT == u32) {
+                try p.setField(a, f, 42, .declared);
+            } else if (FT == qd.Vendor) {
+                try p.setField(a, f, .apple, .declared);
+            } else if (FT == qd.Arch) {
+                try p.setField(a, f, .arm64, .declared);
+            } else if (FT == qd.Os) {
+                try p.setField(a, f, .macos, .declared);
+            } else {
+                @compileError("unexpected Provenance field type");
+            }
+            const y = try qd.serializeYaml(a, &p);
+            defer a.free(y);
+            var rt = try qd.parseProfileYaml(a, y);
+            defer rt.deinit(a);
+            try testing.expectEqual(qd.profile.Origin.declared, rt.getOrigin(f));
+        }
+    }
+
+    // 1c. Unset values in YAML ("", "unknown", "UNKNOWN", 0, unknown enum) parse back as missing and stay missing.
+    inline for (std.enums.values(qd.ScalarField)) |f| {
+        const fname = @tagName(f);
+        const FT = qd.profile.ScalarFieldType(f);
+        const unset_lines: []const []const u8 = if (FT == []const u8)
+            &.{ "schema_version: 1\n" ++ fname ++ ": \"\"\n", "schema_version: 1\n" ++ fname ++ ": unknown\n", "schema_version: 1\n" ++ fname ++ ": UNKNOWN\n" }
+        else if (FT == u32)
+            &.{"schema_version: 1\n" ++ fname ++ ": 0\n"}
+        else if (FT == qd.Vendor or FT == qd.Arch or FT == qd.Os)
+            &.{"schema_version: 1\n" ++ fname ++ ": unknown\n"}
+        else
+            &.{};
+        for (unset_lines) |doc| {
+            var p = try qd.parseProfileYaml(a, doc);
+            defer p.deinit(a);
+            try testing.expectEqual(qd.profile.Origin.missing, p.getOrigin(f));
+            const y = try qd.serializeYaml(a, &p);
+            defer a.free(y);
+            var rt = try qd.parseProfileYaml(a, y);
+            defer rt.deinit(a);
+            try testing.expectEqual(qd.profile.Origin.missing, rt.getOrigin(f));
+        }
+    }
+}
+
+test "#415 (Test 2): old-format file with unset fields as .user overlay preserves probed base" {
+    const a = testing.allocator;
+    var base: qd.DeviceProfile = .{};
+    defer base.deinit(a);
+    base.source = .host;
+    base.name = try qd.profile.dupStr(a, "Probed Host");
+    base.provenance.name = .host;
+    base.device_id = try qd.profile.dupStr(a, "probed-host");
+    base.provenance.device_id = .host;
+    base.chip = try qd.profile.dupStr(a, "Apple M5 Max");
+    base.provenance.chip = .host;
+    base.vendor = .apple;
+    base.provenance.vendor = .host;
+    base.arch = .arm64;
+    base.provenance.arch = .host;
+    base.os = .macos;
+    base.provenance.os = .host;
+    base.gpu_cores = 40;
+    base.provenance.gpu_cores = .host;
+    base.vram_gb = 128;
+    base.provenance.vram_gb = .host;
+    base.os_version = try qd.profile.dupStr(a, "26.2");
+    base.provenance.os_version = .host;
+    try base.addEndpoint(a, "metal");
+    try base.addEndpoint(a, "cpu");
+    try base.addFeature(a, "bf16");
+    try base.addTag(a, "prod");
+
+    const old_file =
+        \\schema_version: 1
+        \\chip: ""
+        \\gpu_cores: 0
+        \\vram_gb: 0
+        \\vendor: unknown
+        \\os_version: ""
+        \\runtime_abi: ""
+        \\endpoints: []
+        \\features: []
+        \\tags: []
+        \\overrides: {}
+        \\
+    ;
+    var ov = try qd.parseOverlayYaml(a, old_file);
+    defer ov.deinit(a);
+    var merged = try qd.yaml.mergeFrom(a, &base, &ov, .user);
+    defer merged.deinit(a);
+
+    try testing.expectEqualStrings("Apple M5 Max", merged.chip);
+    try testing.expectEqual(qd.profile.Origin.host, merged.provenance.chip);
+    try testing.expectEqual(@as(u32, 40), merged.gpu_cores);
+    try testing.expectEqual(qd.profile.Origin.host, merged.provenance.gpu_cores);
+    try testing.expectEqual(@as(u32, 128), merged.vram_gb);
+    try testing.expectEqual(qd.Vendor.apple, merged.vendor);
+    try testing.expectEqual(qd.profile.Origin.host, merged.provenance.vendor);
+    try testing.expectEqualStrings("26.2", merged.os_version);
+    try testing.expect(merged.hasEndpoint("metal"));
+    try testing.expect(merged.hasEndpoint("cpu"));
+    try testing.expect(merged.hasFeature("bf16"));
+    try testing.expect(merged.hasTag("prod"));
+}
+
+test "#415 (Test 3): applyMetalProbe stamps vendor provenance as .metal" {
+    const a = testing.allocator;
+    var metal: qd.DeviceProfile = .{};
+    defer metal.deinit(a);
+    var minfo: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
+    const metal_name = "Apple M5 Max";
+    @memcpy(minfo.name[0..metal_name.len], metal_name);
+    minfo.apple_family = 10;
+    minfo.has_unified_memory = 1;
+    try qd.probe.applyMetalProbe(a, &metal, minfo);
+    try testing.expectEqual(qd.Vendor.apple, metal.vendor);
+    try testing.expectEqual(qd.profile.Origin.metal, metal.provenance.vendor);
+}
+
+test "#415 (Test 4): serializeYaml omits missing os_version/driver_version/runtime_abi so provenance stays missing" {
+    const a = testing.allocator;
+    const raw =
+        \\schema_version: 1
+        \\name: Test Host
+        \\device_id: test-host
+        \\chip: Test Chip
+        \\vendor: apple
+        \\arch: arm64
+        \\os: macos
+        \\gpu_family: apple10
+        \\endpoints: [metal]
+        \\gpu_cores: 40
+        \\cpu_cores: 16
+        \\vram_gb: 128
+        \\unified_memory: true
+        \\memory_bandwidth_gbs: 546
+        \\shared_mem_kb: 32
+        \\max_threads_per_group: 1024
+        \\features: [metal4]
+        \\tags: []
+        \\overrides: {}
+        \\
+    ;
+    var p = try qd.parseProfileYaml(a, raw);
+    defer p.deinit(a);
+    try testing.expectEqual(qd.profile.Origin.missing, p.provenance.os_version);
+    try testing.expectEqual(qd.profile.Origin.missing, p.provenance.driver_version);
+    try testing.expectEqual(qd.profile.Origin.missing, p.provenance.runtime_abi);
+
+    const emitted = try qd.serializeYaml(a, &p);
+    defer a.free(emitted);
+    try testing.expect(std.mem.indexOf(u8, emitted, "os_version:") == null);
+    try testing.expect(std.mem.indexOf(u8, emitted, "driver_version:") == null);
+    try testing.expect(std.mem.indexOf(u8, emitted, "runtime_abi:") == null);
+    try testing.expect(std.mem.indexOf(u8, emitted, "tags:") == null);
+    try testing.expect(std.mem.indexOf(u8, emitted, "overrides:") == null);
+
+    var p2 = try qd.parseProfileYaml(a, emitted);
+    defer p2.deinit(a);
+    try testing.expectEqual(qd.profile.Origin.missing, p2.provenance.os_version);
+    try testing.expectEqual(qd.profile.Origin.missing, p2.provenance.driver_version);
+    try testing.expectEqual(qd.profile.Origin.missing, p2.provenance.runtime_abi);
+
+    // D2: an explicit empty string in YAML reads back as absent (.missing) and is omitted on write.
+    const raw_empty = raw ++ "os_version: \"\"\n";
+    var p3 = try qd.parseProfileYaml(a, raw_empty);
+    defer p3.deinit(a);
+    try testing.expectEqual(qd.profile.Origin.missing, p3.provenance.os_version);
+    const emitted3 = try qd.serializeYaml(a, &p3);
+    defer a.free(emitted3);
+    try testing.expect(std.mem.indexOf(u8, emitted3, "os_version:") == null);
+}
+
+test "#415 (Guard Test 6): applyDeclareFlags stamps .declared provenance and refuses unset flag values (D5)" {
+    const a = testing.allocator;
+    var p: qd.DeviceProfile = .{};
+    defer p.deinit(a);
+    try qd.applyDeclareFlags(&p, a, .{
+        .gpu_cores = 8,
+        .vram_gb = 64,
+        .chip = "Apple M5",
+    }, null);
+    try testing.expectEqual(@as(u32, 8), p.gpu_cores);
+    try testing.expectEqual(qd.profile.Origin.declared, p.provenance.gpu_cores);
+    try testing.expectEqual(@as(u32, 64), p.vram_gb);
+    try testing.expectEqual(qd.profile.Origin.declared, p.provenance.vram_gb);
+    try testing.expectEqualStrings("Apple M5", p.chip);
+    try testing.expectEqual(qd.profile.Origin.declared, p.provenance.chip);
+
+    // Every scalar flag with an unset value must be refused and name the offending flag.
+    const bad_cases = [_]struct { flags: qd.DeclareFlags, want_flag: []const u8 }{
+        .{ .flags = .{ .gpu_cores = 0 }, .want_flag = "--gpu-cores" },
+        .{ .flags = .{ .vram_gb = 0 }, .want_flag = "--vram-gb" },
+        .{ .flags = .{ .chip = "" }, .want_flag = "--chip" },
+        .{ .flags = .{ .chip = "unknown" }, .want_flag = "--chip" },
+        .{ .flags = .{ .name = "" }, .want_flag = "--name" },
+        .{ .flags = .{ .device_id = "UNKNOWN" }, .want_flag = "--device-id" },
+        .{ .flags = .{ .gpu_family = "" }, .want_flag = "--gpu-family" },
+    };
+    for (bad_cases) |tc| {
+        var bad_flag: []const u8 = "";
+        try testing.expectError(error.UnsetFlagValue, qd.applyDeclareFlags(&p, a, tc.flags, &bad_flag));
+        try testing.expectEqualStrings(tc.want_flag, bad_flag);
+    }
+    // Refused calls leave the profile untouched and consistent.
+    try testing.expectEqual(@as(u32, 8), p.gpu_cores);
+    try testing.expectEqualStrings("Apple M5", p.chip);
+    try p.checkPresence();
+}
+
+test "#415 (Guard Test 7): checkPresence and serializeYaml refuse inconsistent literals in both directions" {
+    const a = testing.allocator;
+
+    // Direction 1: non-unset value with .missing provenance.
+    {
+        const bad_count: qd.DeviceProfile = .{ .gpu_cores = 16 };
+        try testing.expectError(error.InconsistentProfile, bad_count.checkPresence());
+        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_count));
+    }
+    {
+        const bad_str: qd.DeviceProfile = .{ .chip = "Apple M5" };
+        try testing.expectError(error.InconsistentProfile, bad_str.checkPresence());
+        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_str));
+    }
+    {
+        const bad_non_canonical: qd.DeviceProfile = .{ .device_id = "unknown" };
+        try testing.expectError(error.InconsistentProfile, bad_non_canonical.checkPresence());
+        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_non_canonical));
+    }
+    {
+        const bad_enum: qd.DeviceProfile = .{ .vendor = .apple };
+        try testing.expectError(error.InconsistentProfile, bad_enum.checkPresence());
+        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_enum));
+    }
+    {
+        const bad_bool: qd.DeviceProfile = .{ .unified_memory = true };
+        try testing.expectError(error.InconsistentProfile, bad_bool.checkPresence());
+        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_bool));
+    }
+
+    // Direction 2: non-missing provenance with unset value.
+    {
+        var bad_count: qd.DeviceProfile = .{};
+        bad_count.provenance.gpu_cores = .declared;
+        try testing.expectError(error.InconsistentProfile, bad_count.checkPresence());
+        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_count));
+    }
+    {
+        var bad_str: qd.DeviceProfile = .{};
+        bad_str.provenance.os_version = .declared;
+        try testing.expectError(error.InconsistentProfile, bad_str.checkPresence());
+        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_str));
+    }
+    {
+        var bad_unknown_str: qd.DeviceProfile = .{ .device_id = "unknown" };
+        bad_unknown_str.provenance.device_id = .derived;
+        try testing.expectError(error.InconsistentProfile, bad_unknown_str.checkPresence());
+        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_unknown_str));
+    }
+    {
+        var bad_enum: qd.DeviceProfile = .{};
+        bad_enum.provenance.vendor = .host;
+        try testing.expectError(error.InconsistentProfile, bad_enum.checkPresence());
+        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_enum));
+    }
+
+    // C ABI qs_device_to_yaml maps InconsistentProfile to InvalidArg (not OutOfMemory).
+    {
+        var h: qd.c_abi.QsDeviceHandle = .{ .profile = .{ .gpu_cores = 8 } };
+        var out_len: usize = 99;
+        try testing.expect(qd.c_abi.qs_device_to_yaml(&h, &out_len) == null);
+        try testing.expectEqual(@as(usize, 0), out_len);
+        const err_msg = std.mem.span(qd.c_abi.qs_device_last_error());
+        try testing.expect(std.mem.indexOf(u8, err_msg, "InconsistentProfile") != null);
+    }
+}
+
+test "#415 (Guard Test 9): probeHost without metal or overlays satisfies checkPresence cleanly" {
+    const a = testing.allocator;
+    var host = try qd.probeHost(a, .{ .query_metal = false, .load_overlays = false });
+    defer host.deinit(a);
+    try host.checkPresence();
+    const y = try qd.serializeYaml(a, &host);
+    defer a.free(y);
+    var rt = try qd.parseProfileYaml(a, y);
+    defer rt.deinit(a);
+    try rt.checkPresence();
+    inline for (std.enums.values(qd.ScalarField)) |f| {
+        try testing.expectEqual(host.present(f), rt.present(f));
+    }
 }

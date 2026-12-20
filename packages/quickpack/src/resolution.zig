@@ -1,8 +1,10 @@
 //! Validate frozen inputs before choosing local reuse or transactional materialization.
 const std = @import("std");
+const fsopen = @import("fsopen");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const recipe = @import("recipe.zig");
+const adapter = @import("adapter.zig");
 const store = @import("store.zig");
 const Allocator = std.mem.Allocator;
 
@@ -10,9 +12,53 @@ pub fn load(a: Allocator, io: std.Io, required: bool) !manifest.Lockfile {
     return loadReader(a, io, manifest.LOCK_FILE, "qpk", !required, "");
 }
 
+/// Loads a lockfile relative to an already-open directory handle via `fsopen` (`.project`,
+/// no symlinks below `dir_fd`, non-blocking, regular file only, <= 4 MiB).
+pub fn loadReaderInDir(
+    a: Allocator,
+    dir_fd: fsopen.Fd,
+    rel_path: []const u8,
+    display_path: []const u8,
+    command: []const u8,
+    allow_missing: bool,
+    missing_hint: []const u8,
+) !manifest.Lockfile {
+    const bytes = fsopen.readAlloc(a, dir_fd, rel_path, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.NotFound => {
+            if (allow_missing) return manifest.Lockfile.init(a);
+            std.debug.print("{s}: '{s}' not found{s}\n", .{ command, display_path, missing_hint });
+            return error.LockfileNotFound;
+        },
+        fsopen.Error.NotRegular => {
+            if (fsopen.statNoFollow(a, dir_fd, rel_path)) |st| {
+                if (st.kind == .directory) {
+                    std.debug.print("{s}: cannot read {s} (is a directory, expected a lockfile)\n", .{ command, display_path });
+                    return error.LockfileIsDirectory;
+                }
+            } else |_| {}
+            std.debug.print("{s}: cannot read {s} (unreadable: unexpected file type)\n", .{ command, display_path });
+            return error.LockfileUnreadable;
+        },
+        else => {
+            std.debug.print("{s}: cannot read {s} (unreadable: {s})\n", .{ command, display_path, @errorName(err) });
+            return error.LockfileUnreadable;
+        },
+    };
+    defer a.free(bytes);
+    return manifest.Lockfile.parseFromYaml(a, bytes) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        std.debug.print("{s}: malformed {s} ({s})\n", .{ command, display_path, @errorName(err) });
+        return error.LockfileMalformed;
+    };
+}
+
 /// Load the project lock for a reader command. A missing lock is an empty lock
-/// only when `allow_missing`; unreadable, directory and malformed locks always
-/// fail closed with distinct diagnostics.
+/// only when `allow_missing`; unreadable, directory, symlink, FIFO, and malformed
+/// locks always fail closed with distinct diagnostics.
 pub fn loadReader(
     a: Allocator,
     io: std.Io,
@@ -21,38 +67,29 @@ pub fn loadReader(
     allow_missing: bool,
     missing_hint: []const u8,
 ) !manifest.Lockfile {
-    const cwd = std.Io.Dir.cwd();
-    const info = cwd.statFile(io, path, .{}) catch |err| {
-        if (err == error.FileNotFound) {
-            if (allow_missing) return manifest.Lockfile.init(a);
-            std.debug.print("{s}: '{s}' not found{s}\n", .{ command, path, missing_hint });
-            return error.LockfileNotFound;
-        }
-        if (err == error.IsDir) {
-            std.debug.print("{s}: cannot read {s} (is a directory, expected a lockfile)\n", .{ command, path });
-            return error.LockfileIsDirectory;
-        }
-        std.debug.print("{s}: cannot read {s} (unreadable: {s})\n", .{ command, path, @errorName(err) });
-        return error.LockfileUnreadable;
-    };
-    if (info.kind == .directory) {
-        std.debug.print("{s}: cannot read {s} (is a directory, expected a lockfile)\n", .{ command, path });
-        return error.LockfileIsDirectory;
+    _ = io;
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| {
+        const parent = if (slash == 0) "/" else path[0..slash];
+        const leaf = path[slash + 1 ..];
+        var pdir = fsopen.openDir(a, fsopen.CWD, parent, .{
+            .source = .typed,
+            .max_bytes = 0,
+        }) catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            fsopen.Error.NotFound => {
+                if (allow_missing) return manifest.Lockfile.init(a);
+                std.debug.print("{s}: '{s}' not found{s}\n", .{ command, path, missing_hint });
+                return error.LockfileNotFound;
+            },
+            else => {
+                std.debug.print("{s}: cannot read {s} (unreadable: {s})\n", .{ command, path, @errorName(err) });
+                return error.LockfileUnreadable;
+            },
+        };
+        defer pdir.close();
+        return loadReaderInDir(a, pdir.fd, leaf, path, command, allow_missing, missing_hint);
     }
-    if (info.kind != .file) {
-        std.debug.print("{s}: cannot read {s} (unreadable: unexpected file type {s})\n", .{ command, path, @tagName(info.kind) });
-        return error.LockfileUnreadable;
-    }
-    const bytes = cwd.readFileAlloc(io, path, a, .limited(4 * 1024 * 1024)) catch |err| {
-        std.debug.print("{s}: cannot read {s} (unreadable: {s})\n", .{ command, path, @errorName(err) });
-        return error.LockfileUnreadable;
-    };
-    defer a.free(bytes);
-    return manifest.Lockfile.parseFromYaml(a, bytes) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        std.debug.print("{s}: malformed {s} ({s})\n", .{ command, path, @errorName(err) });
-        return error.LockfileMalformed;
-    };
+    return loadReaderInDir(a, fsopen.CWD, path, path, command, allow_missing, missing_hint);
 }
 
 pub fn hasEnvTargetOrRecipes(target_env: recipe.TargetEnv) bool {
@@ -67,14 +104,39 @@ pub fn hasEnvTargetOrRecipes(target_env: recipe.TargetEnv) bool {
     return false;
 }
 
-pub fn prepare(m: *manifest.Manifest, env: []const u8, cli: []const []const u8) ![32]u8 {
-    return prepareOrder(m, env, cli, true);
+fn sha256AdapterRecipeHex(a: Allocator, path: []const u8) ![64]u8 {
+    if (path.len == 0) return error.InvalidAdapter;
+    if (path[0] == '/') {
+        const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.InvalidAdapter;
+        const parent = if (slash == 0) "/" else path[0..slash];
+        const leaf = path[slash + 1 ..];
+        var pdir = try fsopen.openDir(a, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 });
+        defer pdir.close();
+        const bytes = try fsopen.readAlloc(a, pdir.fd, leaf, .{
+            .source = .field,
+            .max_bytes = adapter.adapter_max_bytes,
+        });
+        defer a.free(bytes);
+        return fsopen.sha256BytesHex(bytes);
+    }
+    const bytes = try fsopen.readAlloc(a, fsopen.CWD, path, .{
+        .source = .field,
+        .max_bytes = adapter.adapter_max_bytes,
+    });
+    defer a.free(bytes);
+    return fsopen.sha256BytesHex(bytes);
 }
 
-pub fn prepareOrder(
+/// Computes the resolution input digest from pre-computed recipe SHA-256 hex digests
+/// (hashed from the exact bytes parsed by `Recipe.loadFromFileWithDigest`, closing #348's
+/// double-open bug) plus each dependency's `adapter_recipe` read once via `fsopen`.
+pub fn prepareWithRecipeDigests(m: *manifest.Manifest, recipe_digests: []const [64]u8) ![32]u8 {
+    return prepareWithRecipeDigestsOrder(m, recipe_digests, true);
+}
+
+pub fn prepareWithRecipeDigestsOrder(
     m: *manifest.Manifest,
-    env: []const u8,
-    cli: []const []const u8,
+    recipe_digests: []const [64]u8,
     sort_recipes: bool,
 ) ![32]u8 {
     std.mem.sort(manifest.DepSpec, m.deps.items, {}, struct {
@@ -82,19 +144,10 @@ pub fn prepareOrder(
             return std.mem.lessThan(u8, lhs.name, rhs.name);
         }
     }.less);
-    var recipe_digests: std.ArrayListUnmanaged([64]u8) = .empty;
-    defer recipe_digests.deinit(m.allocator);
-
-    var paths = std.mem.tokenizeAny(u8, env, ":,");
-    while (paths.next()) |raw| {
-        const path = std.mem.trim(u8, raw, " \t\r\n");
-        if (path.len != 0) try recipe_digests.append(m.allocator, try fetcher.sha256File(m.allocator, path));
-    }
-    for (cli) |path| {
-        if (path.len != 0) try recipe_digests.append(m.allocator, try fetcher.sha256File(m.allocator, path));
-    }
+    const ordered = try m.allocator.dupe([64]u8, recipe_digests);
+    defer m.allocator.free(ordered);
     if (sort_recipes) {
-        std.mem.sort([64]u8, recipe_digests.items, {}, struct {
+        std.mem.sort([64]u8, ordered, {}, struct {
             fn less(_: void, lhs: [64]u8, rhs: [64]u8) bool {
                 return std.mem.lessThan(u8, &lhs, &rhs);
             }
@@ -102,10 +155,10 @@ pub fn prepareOrder(
     }
 
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    for (recipe_digests.items) |*rd| hash.update(rd);
+    for (ordered) |*rd| hash.update(rd);
     for (m.deps.items, 0..) |d, i| {
         if (i > 0 and std.mem.eql(u8, d.name, m.deps.items[i - 1].name)) return error.DuplicateDependency;
-        if (d.adapter_recipe) |path| hash.update(&(try fetcher.sha256File(m.allocator, path)));
+        if (d.adapter_recipe) |path| hash.update(&(try sha256AdapterRecipeHex(m.allocator, path)));
     }
     var digest: [32]u8 = undefined;
     hash.final(&digest);
@@ -149,18 +202,15 @@ fn matchFingerprintWithInputs(
     return null;
 }
 
-/// Shared resolution-fingerprint owner called by `install --frozen`, `verify`, and `run`.
-/// - `fixed_builds`: non-null for `install --frozen` (enforces exact build mode); null for `verify` / `run`.
-/// Checks canonical sorted recipe + list order first, then legacy orderings so unchanged lockfiles
-/// written before canonical sorting still verify cleanly.
-pub fn checkFingerprint(
+/// Shared resolution-fingerprint owner called by `install --frozen`, `verify`, and `run`,
+/// consuming pre-computed recipe SHA-256 digests from `Recipe.loadFromFileWithDigest` (#348).
+pub fn checkFingerprintWithRecipeDigests(
     lf: *const manifest.Lockfile,
     m: *manifest.Manifest,
     endpoint: []const u8,
     device: ?[]const u8,
     fixed_builds: ?bool,
-    env_recipes: []const u8,
-    cli_recipes: []const []const u8,
+    recipe_digests: []const [64]u8,
     command: []const u8,
 ) !FingerprintMatch {
     const locked = lf.resolution orelse {
@@ -172,12 +222,12 @@ pub fn checkFingerprint(
         return error.IncompleteResolution;
     };
 
-    const canonical_inputs = try prepareOrder(m, env_recipes, cli_recipes, true);
+    const canonical_inputs = try prepareWithRecipeDigestsOrder(m, recipe_digests, true);
     if (try matchFingerprintWithInputs(lf, &locked, m, endpoint, device, fixed_builds, canonical_inputs, true)) |hit| {
         return hit;
     }
 
-    const legacy_inputs = try prepareOrder(m, env_recipes, cli_recipes, false);
+    const legacy_inputs = try prepareWithRecipeDigestsOrder(m, recipe_digests, false);
     if (!std.mem.eql(u8, &legacy_inputs, &canonical_inputs)) {
         if (try matchFingerprintWithInputs(lf, &locked, m, endpoint, device, fixed_builds, legacy_inputs, false)) |hit| {
             return hit;

@@ -86,6 +86,37 @@ done
 )
 echo "PASS T2a: packages/{quickpack,quickdevice,qsyaml,fsopen} builds with zero root files"
 
+# T2c (PG-Q S1): Building quickpack inside a foreign git repository (or vendored subdir)
+#                must fall back to `rev: main`, never leaking the foreign repo's HEAD SHA.
+mkdir -p "$work/t2-foreign/vendor/quicksilver/packages" "$work/t2-foreign-prefix" "$work/t2-foreign-consumer"
+for pkg in quickpack quickdevice qsyaml fsopen; do
+  cp -R "$top_dir/packages/$pkg" "$work/t2-foreign/vendor/quicksilver/packages/$pkg"
+done
+(
+  cd "$work/t2-foreign"
+  git init -q
+  git config user.email test@example.invalid
+  git config user.name fixture
+  git add .
+  git commit -qm "foreign repo commit"
+)
+foreign_sha=$(git -C "$work/t2-foreign" rev-parse HEAD)
+(
+  cd "$work/t2-foreign/vendor/quicksilver/packages/quickpack"
+  ZIG_GLOBAL_CACHE_DIR="$work/t2-cache" "$zig_bin" build --prefix "$work/t2-foreign-prefix"
+)
+(
+  cd "$work/t2-foreign-consumer"
+  QUICKPACK_HOME="$work/t2-foreign-home" "$work/t2-foreign-prefix/bin/qpk" init foreign_consumer
+  QUICKPACK_HOME="$work/t2-foreign-home" "$work/t2-foreign-prefix/bin/qpk" add backend:metal --no-install
+  grep -Fq "rev: main" quickpack.yaml
+  if grep -Fq "$foreign_sha" quickpack.yaml; then
+    echo "FAIL T2c: foreign git repo HEAD ($foreign_sha) leaked into backend:metal rev" >&2
+    exit 1
+  fi
+)
+echo "PASS T2c: foreign git repo falls back to backend:metal rev=main (no foreign SHA leak)"
+
 python3 - "$work/t2/packages/quickpack/build.zig" <<'PY'
 import sys
 from pathlib import Path

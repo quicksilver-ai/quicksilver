@@ -60,13 +60,18 @@ fn emitProfile(allocator: std.mem.Allocator, io: std.Io, p: *const qd.DeviceProf
 
 fn loadProfileFromFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !qd.DeviceProfile {
     _ = io;
-    const raw = fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 2 * 1024 * 1024 }) catch |err| {
+    const raw = fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = qd.COMPLETE_PROFILE_MAX_BYTES }) catch |err| {
         std.debug.print("quickdevice: failed to read '{s}': {s}\n", .{ path, @errorName(err) });
         return err;
     };
     defer allocator.free(raw);
-    return qd.parseProfileYaml(allocator, raw) catch |err| {
-        std.debug.print("quickdevice: failed to parse '{s}': {s}\n", .{ path, @errorName(err) });
+    var diag: qd.ProfileDiagnostic = .{};
+    return qd.parseCompleteProfile(allocator, raw, &diag) catch |err| {
+        if (diag.hasMessage()) {
+            std.debug.print("quickdevice: invalid profile '{s}' (key '{s}'): {s}\n", .{ path, diag.key(), diag.reason() });
+        } else {
+            std.debug.print("quickdevice: failed to parse '{s}': {s}\n", .{ path, @errorName(err) });
+        }
         return err;
     };
 }
@@ -194,17 +199,9 @@ fn cmdShow(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args
 }
 
 fn formatSealConflict(allocator: std.mem.Allocator, err: anyerror, conflict: qd.devmatch.SealConflict) ![]u8 {
-    if (conflict.second_name.len > 0) {
-        if (conflict.field) |f| {
-            return std.fmt.allocPrint(allocator, "{s}: '{s}' conflicts with '{s}' on field {s}", .{
-                @errorName(err), conflict.first_name, conflict.second_name, f,
-            });
-        }
-        return std.fmt.allocPrint(allocator, "{s}: '{s}' conflicts with '{s}'", .{
-            @errorName(err), conflict.first_name, conflict.second_name,
-        });
-    }
-    return std.fmt.allocPrint(allocator, "{s}: '{s}'", .{ @errorName(err), conflict.first_name });
+    const detail = try qd.devmatch.describeSealConflict(allocator, conflict);
+    defer allocator.free(detail);
+    return std.fmt.allocPrint(allocator, "{s}: {s}", .{ @errorName(err), detail });
 }
 
 const Mismatch = struct {
@@ -499,24 +496,39 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     };
     defer prof.deinit(allocator);
 
-    if (set_name) |v| try prof.setName(allocator, v);
-    if (set_device_id) |v| try prof.setDeviceId(allocator, v);
-    if (set_chip) |v| try prof.setChip(allocator, v);
-    if (set_gpu_family) |v| try prof.setGpuFamily(allocator, v);
-    if (set_vram_gb) |v| prof.vram_gb = v;
-    if (set_gpu_cores) |v| prof.gpu_cores = v;
-
-    for (tags.items) |t| try prof.addTag(allocator, t);
-    for (features.items) |f| try prof.addFeature(allocator, f);
-    for (endpoints.items) |e| try prof.addEndpoint(allocator, e);
-    for (overrides.items) |kv_raw| {
-        const eq = std.mem.indexOfScalar(u8, kv_raw, '=') orelse {
-            std.debug.print("quickdevice declare: --override expects KEY=VALUE, got '{s}'\n", .{kv_raw});
+    var bad_flag: []const u8 = "";
+    qd.applyDeclareFlags(&prof, allocator, .{
+        .name = set_name,
+        .device_id = set_device_id,
+        .chip = set_chip,
+        .gpu_family = set_gpu_family,
+        .vram_gb = set_vram_gb,
+        .gpu_cores = set_gpu_cores,
+        .tags = tags.items,
+        .features = features.items,
+        .endpoints = endpoints.items,
+        .overrides = overrides.items,
+    }, &bad_flag) catch |err| switch (err) {
+        error.UnsetFlagValue => {
+            std.debug.print("quickdevice declare: {s} requires a non-empty, non-zero value\n", .{bad_flag});
             std.process.exit(1);
-        };
-        try prof.setOverride(allocator, kv_raw[0..eq], kv_raw[eq + 1 ..]);
-    }
-    try prof.normalizeIdentity(allocator);
+        },
+        error.InvalidOverride => {
+            std.debug.print("quickdevice declare: --override expects KEY=VALUE, got '{s}'\n", .{bad_flag});
+            std.process.exit(1);
+        },
+        else => return err,
+    };
+
+    var diag: qd.ProfileDiagnostic = .{};
+    qd.validateCompleteProfile(&prof, &diag) catch |err| {
+        if (diag.hasMessage()) {
+            std.debug.print("quickdevice declare: invalid profile (key '{s}'): {s}\n", .{ diag.key(), diag.reason() });
+        } else {
+            std.debug.print("quickdevice declare: invalid profile: {s}\n", .{@errorName(err)});
+        }
+        return err;
+    };
 
     const rendered = try qd.serializeYaml(allocator, &prof);
     defer allocator.free(rendered);

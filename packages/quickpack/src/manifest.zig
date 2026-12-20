@@ -3,7 +3,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const devmatch = @import("quickdevice").devmatch;
 const qsyaml = @import("qsyaml");
+const qpk_build_opts = @import("qpk_build_opts");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
@@ -149,26 +151,12 @@ pub fn isSafeName(s: []const u8) bool {
 
 /// Validates safe lowercase endpoint identifiers (`default`, `metal`, `rdna4`, `rdna4-gfx1201`, `cuda`, `hip`, `cpu`):
 /// non-empty, `<= 64` chars, lowercase ASCII `[a-z0-9_-]`, not starting with `-`.
-pub fn isSafeEndpointName(s: []const u8) bool {
-    if (s.len == 0 or s.len > 64) return false;
-    if (!isSafeName(s)) return false;
-    for (s) |c| {
-        const is_lower_alpha = c >= 'a' and c <= 'z';
-        const is_digit = c >= '0' and c <= '9';
-        if (!(is_lower_alpha or is_digit or c == '_' or c == '-')) return false;
-    }
-    return true;
-}
+/// Re-exported from `quickdevice` (`profile.zig`), the single validator owner (#620).
+pub const isSafeEndpointName = devmatch.isSafeEndpointName;
 
 /// Validates safe C symbol identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
-pub fn isSafeCIdent(s: []const u8) bool {
-    if (s.len == 0 or s.len > 128) return false;
-    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
-    for (s[1..]) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
-    }
-    return true;
-}
+/// Re-exported from `quickdevice` (`profile.zig`), the single validator owner (#620).
+pub const isSafeCIdent = devmatch.isSafeCIdent;
 
 /// Validates a resolved patch source file path (either safe relative path or clean absolute path
 /// produced by resolving a relative patch path against an external `--recipe /abs/path/recipe.yaml`).
@@ -1306,9 +1294,37 @@ fn applyShorthandRef(a: Allocator, dep: *DepSpec, ref_opt: ?[]const u8, default_
     }
 }
 
+/// Default git revision for `backend:metal` shorthand: derived at build time from the
+/// host checkout (never a hand-maintained commit pin).
+pub fn defaultMetalBackendRev() []const u8 {
+    return qpk_build_opts.host_metal_backend_rev;
+}
+
+/// Minimal repository file subset required to build `libquickmetal.dylib` from source
+/// (`zig build quickmetal -Doptimize=ReleaseFast`) without importing unrelated packages
+/// or the root `quickpack.yaml`.
+pub const metal_backend_files = [_][]const u8{
+    "build.zig",
+    "build.zig.zon",
+    "include",
+    "src",
+    "packages/backends/quickmetal",
+    "packages/fsopen",
+    "packages/groups",
+    "packages/qsenv",
+    "packages/qsyaml",
+    "packages/quickdevice",
+    "packages/quickformats",
+    "scripts/build_graph_audit.zig",
+    "scripts/qs_aot.zig",
+    "scripts/ci/fetch-pinned.sh",
+    "scripts/ci/pins.tsv",
+    "THIRD-PARTY-MLX.txt",
+};
+
 /// Parses npm/cargo/terraform-style shorthand package specs (with optional `//<subdir>` monorepo subpath
 /// and `@<ref_or_semver_range>`):
-/// - `backend:cuda[@rev|^range]` -> Quicksilver GPU backend extension (`backend:metal` refused until PG-V3 / #531)
+/// - `backend:<metal|cuda>[@rev|^range]` -> Quicksilver GPU backend extension
 /// - `hf://org/model[//subdir][@rev]` -> Hugging Face weight package
 /// - `github:owner/repo[//subdir][@ref|^range]` -> GitHub kernel/lib/backend package
 /// - `git+https://host/org/repo.git[//subdir][@rev|^range]` or `git:https://...` or `git+ssh://...` -> custom Git server
@@ -1343,18 +1359,35 @@ pub fn parseShorthandSpec(
         if (std.mem.eql(u8, bname, "rdna")) {
             return error.UnsupportedBackendRdna;
         }
-        if (std.mem.eql(u8, bname, "metal")) {
-            return error.UnsupportedBackendMetal;
-        }
-        if (!std.mem.eql(u8, bname, "cuda")) {
+        const metal = std.mem.eql(u8, bname, "metal");
+        if (!(metal or std.mem.eql(u8, bname, "cuda"))) {
             return error.InvalidSpec;
         }
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try std.fmt.allocPrint(a, "quick{s}", .{bname});
         var dep: DepSpec = .{ .name = nm, .kind = explicit_kind orelse .backend, .source = .github };
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, "quicksilver-ai/quicksilver");
-        try applyShorthandRef(a, &dep, ref_opt, "main");
-        dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
+        try applyShorthandRef(a, &dep, ref_opt, if (metal) defaultMetalBackendRev() else "main");
+        if (metal) {
+            for (metal_backend_files) |path| {
+                const copy = try a.dupe(u8, path);
+                errdefer a.free(copy);
+                try dep.files.append(a, copy);
+            }
+            const ep = try a.dupe(u8, "metal");
+            errdefer a.free(ep);
+            const lib = try a.dupe(u8, "zig-out/lib/libquickmetal.dylib");
+            errdefer a.free(lib);
+            const symbol = try a.dupe(u8, "qs_backend_plugin_init");
+            errdefer a.free(symbol);
+            // Keep compiler caches out of the installed package and its scan.
+            dep.build_cmd = try a.dupe(u8,
+                \\zig build quickmetal -Doptimize=ReleaseFast --cache-dir "$TMPDIR/zig"
+            );
+            try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
+        } else {
+            dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
+        }
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }

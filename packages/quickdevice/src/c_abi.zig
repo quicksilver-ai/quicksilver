@@ -260,7 +260,7 @@ fn implToYaml(handle: ?*const QsDeviceHandle, out_len: ?*usize) AbiError![*:0]u8
     const alloc = std.heap.c_allocator;
     const text = yaml.serializeYaml(alloc, &h.profile) catch |err| {
         Err.setFmt("qs_device_to_yaml: {s}", .{@errorName(err)});
-        return if (err == error.UnrepresentableScalar) error.InvalidArg else error.OutOfMemory;
+        return if (err == error.UnrepresentableScalar or err == error.InconsistentProfile) error.InvalidArg else error.OutOfMemory;
     };
     defer alloc.free(text);
     const cstr = allocCStringCopy(text) catch {
@@ -535,33 +535,18 @@ fn implSelectYaml(
 
     var conflict: devmatch.SealConflict = undefined;
     const sealed = devmatch.seal(entries, &conflict) catch |err| {
-        const text = if (conflict.second_name.len == 0)
-            std.fmt.allocPrint(alloc, "seal {s}: {s}", .{
-                @errorName(err),
-                conflict.first_name,
-            }) catch {
-                Err.set("qs_device_select_yaml: out of memory");
-                return error.OutOfMemory;
-            }
-        else if (conflict.field) |f|
-            std.fmt.allocPrint(alloc, "seal {s}: {s} conflicts with {s} on field {s}", .{
-                @errorName(err),
-                conflict.first_name,
-                conflict.second_name,
-                f,
-            }) catch {
-                Err.set("qs_device_select_yaml: out of memory");
-                return error.OutOfMemory;
-            }
-        else
-            std.fmt.allocPrint(alloc, "seal {s}: {s} conflicts with {s}", .{
-                @errorName(err),
-                conflict.first_name,
-                conflict.second_name,
-            }) catch {
-                Err.set("qs_device_select_yaml: out of memory");
-                return error.OutOfMemory;
-            };
+        const detail = devmatch.describeSealConflict(alloc, conflict) catch {
+            Err.set("qs_device_select_yaml: out of memory");
+            return error.OutOfMemory;
+        };
+        defer alloc.free(detail);
+        const text = std.fmt.allocPrint(alloc, "seal {s}: {s}", .{
+            @errorName(err),
+            detail,
+        }) catch {
+            Err.set("qs_device_select_yaml: out of memory");
+            return error.OutOfMemory;
+        };
         defer alloc.free(text);
         setReason(out_reason, text) catch {
             Err.set("qs_device_select_yaml: out of memory");

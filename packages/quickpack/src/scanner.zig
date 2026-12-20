@@ -21,7 +21,7 @@
 //!   `DYLD_INSERT_LIBRARIES`, and unsafe subprocess/build execution.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const fsopen = @import("fsopen");
 const manifest = @import("manifest.zig");
 
 const Allocator = std.mem.Allocator;
@@ -682,68 +682,6 @@ fn isProbablyBinary(buf: []const u8) bool {
     return false;
 }
 
-const StatInfo = struct {
-    mode: u32,
-    size: u64,
-};
-
-const StatResult = union(enum) {
-    ok: StatInfo,
-    not_found,
-    unreadable,
-};
-
-fn lstatPathZ(path_z: [*:0]const u8) StatResult {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(
-            std.os.linux.AT.FDCWD,
-            path_z,
-            std.os.linux.AT.SYMLINK_NOFOLLOW,
-            .{ .TYPE = true, .SIZE = true },
-            &stx,
-        );
-        return switch (std.os.linux.errno(rc)) {
-            .SUCCESS => .{ .ok = .{ .mode = stx.mode, .size = stx.size } },
-            .NOENT, .NOTDIR => .not_found,
-            else => .unreadable,
-        };
-    } else {
-        var st: std.c.Stat = undefined;
-        const rc = std.c.fstatat(std.posix.AT.FDCWD, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW);
-        return switch (std.posix.errno(rc)) {
-            .SUCCESS => .{ .ok = .{
-                .mode = @intCast(st.mode),
-                .size = if (st.size > 0) @intCast(st.size) else 0,
-            } },
-            .NOENT, .NOTDIR => .not_found,
-            else => .unreadable,
-        };
-    }
-}
-
-fn fstatFd(fd: std.posix.fd_t) ?StatInfo {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(
-            fd,
-            "",
-            std.os.linux.AT.EMPTY_PATH,
-            .{ .TYPE = true, .SIZE = true },
-            &stx,
-        );
-        if (std.os.linux.errno(rc) != .SUCCESS) return null;
-        return .{ .mode = stx.mode, .size = stx.size };
-    } else {
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0) return null;
-        return .{
-            .mode = @intCast(st.mode),
-            .size = if (st.size > 0) @intCast(st.size) else 0,
-        };
-    }
-}
-
 const ReadResult = struct {
     n: usize,
     eof: bool,
@@ -780,56 +718,42 @@ fn specialFileLabel(ftype: u32) []const u8 {
     };
 }
 
-fn scanSingleFile(
+fn scanFileInDir(
     allocator: Allocator,
     report: *ScanReport,
-    path: []const u8,
+    dir_fd: fsopen.Fd,
+    name: []const u8,
+    display_path: []const u8,
     is_top_level: bool,
     mode: ScanMode,
     trust: NativeTrust,
 ) ScanError!void {
-    if (isUnsafeWeightExt(path)) {
-        try report.addFinding(.high, path, 0, "unsafe-weight-format", "pickle/PyTorch checkpoint can execute arbitrary code on load; use .safetensors or .gguf only");
+    if (isUnsafeWeightExt(display_path)) {
+        try report.addFinding(.high, display_path, 0, "unsafe-weight-format", "pickle/PyTorch checkpoint can execute arbitrary code on load; use .safetensors or .gguf only");
     }
 
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-
-    const fd = std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        path_z.ptr,
-        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
-        0,
-    ) catch |err| {
+    var file = fsopen.openFile(allocator, dir_fd, name, .{
+        .source = .walk,
+        .max_bytes = std.math.maxInt(usize),
+    }) catch |err| {
+        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
         if (is_top_level) {
             return switch (err) {
-                error.FileNotFound, error.NotDir => error.TargetNotFound,
+                fsopen.Error.NotFound, fsopen.Error.NotDir => error.TargetNotFound,
                 else => error.UnreadableTarget,
             };
         }
-        if (err == error.SymLinkLoop) {
-            try report.addFinding(.high, path, 0, "symlink-detected", "symlink detected on open (O_NOFOLLOW)");
-        } else {
-            try report.addFinding(.high, path, 0, "unreadable-file", "failed to open file for scanning");
+        switch (err) {
+            fsopen.Error.IsSymlink => try report.addFinding(.high, display_path, 0, "symlink-detected", "symlink detected on open (O_NOFOLLOW)"),
+            fsopen.Error.NotRegular => try report.addFinding(.high, display_path, 0, "unexpected-special-file", "unexpected special file inside scanned path"),
+            else => try report.addFinding(.high, display_path, 0, "unreadable-file", "failed to open file for scanning"),
         }
         return;
     };
-    defer _ = std.c.close(fd);
-
-    const st = fstatFd(fd) orelse {
-        if (is_top_level) return error.UnreadableTarget;
-        try report.addFinding(.high, path, 0, "unreadable-file", "failed to fstat opened file");
-        return;
-    };
-    const ftype = st.mode & std.c.S.IFMT;
-    if (ftype != std.c.S.IFREG) {
-        if (ftype == std.c.S.IFLNK) {
-            try report.addFinding(.high, path, 0, "symlink-detected", "symlink detected via fstat");
-        } else {
-            try report.addFinding(.high, path, 0, "unexpected-special-file", specialFileLabel(ftype));
-        }
-        return;
-    }
+    defer file.close();
+    const fd = file.fd;
+    const st = .{ .size = file.size };
+    const path = display_path;
 
     // Only count the file once successfully opened and verified as S_IFREG.
     report.files_scanned += 1;
@@ -1030,9 +954,27 @@ fn nextGitDirState(mode: ScanMode, state: GitDirState, depth: usize, name: []con
     };
 }
 
-fn scanDirRec(
+fn openRootDirNoFollow(allocator: Allocator, clean_target: []const u8) fsopen.Error!fsopen.Dir {
+    if (std.mem.eql(u8, clean_target, "/") or std.mem.eql(u8, clean_target, ".") or std.mem.eql(u8, clean_target, "..")) {
+        return fsopen.openDir(allocator, fsopen.CWD, clean_target, .{ .source = .typed, .max_bytes = 0 });
+    }
+    if (std.mem.lastIndexOfScalar(u8, clean_target, '/')) |slash| {
+        const parent = if (slash == 0) "/" else clean_target[0..slash];
+        const leaf = clean_target[slash + 1 ..];
+        if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) {
+            return fsopen.openDir(allocator, fsopen.CWD, clean_target, .{ .source = .typed, .max_bytes = 0 });
+        }
+        var pdir = try fsopen.openDir(allocator, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 });
+        defer pdir.close();
+        return fsopen.openDirBeneath(allocator, pdir.fd, leaf);
+    }
+    return fsopen.openDirBeneath(allocator, fsopen.CWD, clean_target);
+}
+
+fn scanDirFdRec(
     allocator: Allocator,
     report: *ScanReport,
+    dir_fd: fsopen.Fd,
     dir_path: []const u8,
     depth: usize,
     mode: ScanMode,
@@ -1044,40 +986,22 @@ fn scanDirRec(
         return;
     }
 
-    const dir_z = try allocator.dupeSentinel(u8, dir_path, 0);
-    defer allocator.free(dir_z);
-
-    const dir_fd = std.posix.openatZ(
-        std.posix.AT.FDCWD,
-        dir_z.ptr,
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
-        0,
-    ) catch |err| {
-        if (depth == 0) {
-            return switch (err) {
-                error.FileNotFound, error.NotDir => error.TargetNotFound,
-                else => error.UnreadableTarget,
-            };
-        }
-        if (err == error.SymLinkLoop) {
-            try report.addFinding(.high, dir_path, 0, "symlink-detected", "symlink detected when opening directory (O_NOFOLLOW)");
-        } else {
-            try report.addFinding(.high, dir_path, 0, "unreadable-file", "failed to open directory for scanning");
-        }
-        return;
-    };
-
-    const dir = std.c.fdopendir(dir_fd) orelse {
-        _ = std.c.close(dir_fd);
+    var it = fsopen.iterate(allocator, dir_fd) catch |err| {
+        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
         if (depth == 0) return error.UnreadableTarget;
-        try report.addFinding(.high, dir_path, 0, "unreadable-file", "failed to wrap directory fd for scanning");
+        try report.addFinding(.high, dir_path, 0, "unreadable-file", "failed to iterate directory for scanning");
         return;
     };
-    defer _ = std.c.closedir(dir);
+    defer it.deinit();
 
-    while (std.c.readdir(dir)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+    while (true) {
+        const ent_opt = it.next() catch |err| {
+            if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+            try report.addFinding(.high, dir_path, 0, "unreadable-file", "failed to stat directory entry");
+            return;
+        };
+        const ent = ent_opt orelse break;
+        const name = ent.name;
 
         const child = if (std.mem.eql(u8, dir_path, "/"))
             try std.fmt.allocPrint(allocator, "/{s}", .{name})
@@ -1085,36 +1009,34 @@ fn scanDirRec(
             try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, name });
         defer allocator.free(child);
 
-        const child_z = try allocator.dupeSentinel(u8, child, 0);
-        defer allocator.free(child_z);
-
-        // Always lstat with AT_SYMLINK_NOFOLLOW (never trust `ent.type` alone when DT_UNKNOWN or symlink).
-        switch (lstatPathZ(child_z.ptr)) {
-            .not_found, .unreadable => {
-                try report.addFinding(.high, child, 0, "unreadable-file", "failed to lstat directory entry");
+        switch (ent.kind) {
+            .symlink => {
+                try report.addFinding(.high, child, 0, "symlink-detected", "symlink inside downloaded package (verify target does not escape .quickpack/)");
             },
-            .ok => |st| {
-                const ftype = st.mode & std.c.S.IFMT;
-                switch (ftype) {
-                    std.c.S.IFLNK => {
-                        try report.addFinding(.high, child, 0, "symlink-detected", "symlink inside downloaded package (verify target does not escape .quickpack/)");
-                    },
-                    std.c.S.IFDIR => {
-                        // Project-root mode only: skip real `.git` storage directories (`objects`, `logs`, `refs`).
-                        // Package-tree mode skips nothing.
-                        if (mode == .project and git_state == .git_dir and isGitStorageDirName(name)) {
-                            continue;
-                        }
-                        const child_state = nextGitDirState(mode, git_state, depth, name);
-                        try scanDirRec(allocator, report, child, depth + 1, mode, child_state, trust);
-                    },
-                    std.c.S.IFREG => {
-                        try scanSingleFile(allocator, report, child, false, mode, trust);
-                    },
-                    else => {
-                        try report.addFinding(.high, child, 0, "unexpected-special-file", specialFileLabel(ftype));
-                    },
+            .directory => {
+                // Project-root mode only: skip real `.git` storage directories (`objects`, `logs`, `refs`).
+                // Package-tree mode skips nothing.
+                if (mode == .project and git_state == .git_dir and isGitStorageDirName(name)) {
+                    continue;
                 }
+                var sub = fsopen.openDirBeneath(allocator, dir_fd, name) catch |err| {
+                    if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+                    if (err == fsopen.Error.IsSymlink) {
+                        try report.addFinding(.high, child, 0, "symlink-detected", "symlink detected when opening directory (O_NOFOLLOW)");
+                    } else {
+                        try report.addFinding(.high, child, 0, "unreadable-file", "failed to open directory for scanning");
+                    }
+                    continue;
+                };
+                defer sub.close();
+                const child_state = nextGitDirState(mode, git_state, depth, name);
+                try scanDirFdRec(allocator, report, sub.fd, child, depth + 1, mode, child_state, trust);
+            },
+            .file => {
+                try scanFileInDir(allocator, report, dir_fd, name, child, false, mode, trust);
+            },
+            .other => {
+                try report.addFinding(.high, child, 0, "unexpected-special-file", specialFileLabel(ent.stat.mode & std.c.S.IFMT));
             },
         }
     }
@@ -1138,31 +1060,53 @@ pub fn scanPathWithTrust(
     if (target_path.len == 0) return error.TargetNotFound;
     const clean_target = trimTrailingSlashes(target_path);
 
-    const target_z = try allocator.dupeSentinel(u8, clean_target, 0);
-    defer allocator.free(target_z);
-
-    const st = switch (lstatPathZ(target_z.ptr)) {
-        .ok => |info| info,
-        .not_found => return error.TargetNotFound,
-        .unreadable => return error.UnreadableTarget,
+    const st = fsopen.statNoFollow(allocator, fsopen.CWD, clean_target) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        fsopen.Error.NotFound, fsopen.Error.NotDir => return error.TargetNotFound,
+        else => return error.UnreadableTarget,
     };
 
     var report = ScanReport.init(allocator);
     errdefer report.deinit();
 
-    const ftype = st.mode & std.c.S.IFMT;
-    switch (ftype) {
-        std.c.S.IFLNK => {
+    switch (st.kind) {
+        .symlink => {
             try report.addFinding(.high, clean_target, 0, "symlink-detected", "top-level scan target is a symlink (refusing to follow)");
         },
-        std.c.S.IFDIR => {
-            try scanDirRec(allocator, &report, clean_target, 0, mode, .outside, trust);
+        .directory => {
+            var root_dir = openRootDirNoFollow(allocator, clean_target) catch |err| switch (err) {
+                fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                fsopen.Error.NotFound, fsopen.Error.NotDir => return error.TargetNotFound,
+                fsopen.Error.IsSymlink => {
+                    try report.addFinding(.high, clean_target, 0, "symlink-detected", "top-level scan target is a symlink (refusing to follow)");
+                    return report;
+                },
+                else => return error.UnreadableTarget,
+            };
+            defer root_dir.close();
+            const initial_state: GitDirState = if (mode == .project and manifest.isGitMetadataSegment(pathBasename(clean_target)))
+                .git_dir
+            else
+                .outside;
+            try scanDirFdRec(allocator, &report, root_dir.fd, clean_target, 0, mode, initial_state, trust);
         },
-        std.c.S.IFREG => {
-            try scanSingleFile(allocator, &report, clean_target, true, mode, trust);
+        .file => {
+            if (std.mem.lastIndexOfScalar(u8, clean_target, '/')) |slash| {
+                const parent = if (slash == 0) "/" else clean_target[0..slash];
+                const leaf = clean_target[slash + 1 ..];
+                var pdir = fsopen.openDir(allocator, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 }) catch |err| switch (err) {
+                    fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                    fsopen.Error.NotFound, fsopen.Error.NotDir => return error.TargetNotFound,
+                    else => return error.UnreadableTarget,
+                };
+                defer pdir.close();
+                try scanFileInDir(allocator, &report, pdir.fd, leaf, clean_target, true, mode, trust);
+            } else {
+                try scanFileInDir(allocator, &report, fsopen.CWD, clean_target, clean_target, true, mode, trust);
+            }
         },
-        else => {
-            try report.addFinding(.high, clean_target, 0, "unexpected-special-file", specialFileLabel(ftype));
+        .other => {
+            try report.addFinding(.high, clean_target, 0, "unexpected-special-file", specialFileLabel(st.mode & std.c.S.IFMT));
         },
     }
     return report;

@@ -18,12 +18,49 @@ jobs:
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
-      require-darkbloom: true
+      require-darkbloom: false
       lanes: |
-        build-and-test-macos macos_arm64 macos-15
+        build-and-test-macos macos_arm64 xcode-27
+
+  seed-mlx-wheel:
+    name: Seed pinned stock MLX wheel
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned stock MLX wheel cache key
+        id: mlx-wheel-pin
+        run: |
+          sha=$(bash scripts/ci/fetch-pinned.sh --host Darwin-arm64 --sha256 mlx-metal)
+          cache_dir=$(bash scripts/ci/fetch-pinned.sh --host Darwin-arm64 --cache-dir mlx-metal)
+          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
+          echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned stock MLX wheel
+        id: mlx-wheel-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.mlx-wheel-pin.outputs.cache_dir }}
+          key: qs-pinned-mlx-metal-${{ steps.mlx-wheel-pin.outputs.sha256 }}
+
+      - name: Populate or verify pinned stock MLX wheel
+        run: |
+          bash scripts/ci/fetch-pinned.sh --host Darwin-arm64 mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
+          rm -f "$RUNNER_TEMP/mlx_metal.whl"
+
+      - name: Upload verified stock MLX wheel artifact for macOS job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qs-pinned-mlx-metal-${{ steps.mlx-wheel-pin.outputs.sha256 }}
+          path: ${{ steps.mlx-wheel-pin.outputs.cache_dir }}
+          retention-days: 1
+          if-no-files-found: error
 
   build-and-test-macos:
-    needs: route
+    needs: [route, seed-mlx-wheel]
     runs-on: ${{ fromJSON(needs.route.outputs.routes)['build-and-test-macos'] }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -53,15 +90,41 @@ jobs:
           scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
           scripts/ci/run-test scripts/ci/test-run-test.sh
 
+      - name: Resolve pinned stock MLX wheel cache path
+        id: mlx-wheel-pin
+        run: |
+          sha=$(bash scripts/ci/fetch-pinned.sh --sha256 mlx-metal)
+          cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir mlx-metal)
+          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
+          echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Download seeded stock MLX wheel artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: qs-pinned-mlx-metal-${{ steps.mlx-wheel-pin.outputs.sha256 }}
+          path: ${{ steps.mlx-wheel-pin.outputs.cache_dir }}
+
+      - name: Verify pinned stock MLX wheel offline
+        run: |
+          bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
+          rm -f "$RUNNER_TEMP/mlx_metal.whl"
+          echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
+
       - name: Headless unit tests & TSan (`QS_EAGER_V2=0` default and `QS_EAGER_V2=1`)
         run: |
           zig build test
           QS_EAGER_V2=1 zig build qsenv-test test
           zig build registry-tsan-test
           QS_EAGER_V2=1 zig build registry-tsan-test
+          zig build slice-a-tsan-test
+          zig build residency-tsan-test
+          QS_EAGER_V2=1 zig build residency-hold-test -Doptimize=ReleaseSafe
 
       - name: Consumer dependency fixture (path + .paths-filtered archive + Metal precompile)
-        run: scripts/ci/run-test scripts/test-consumer-fixture.sh
+        run: |
+          scripts/ci/run-test scripts/test-consumer-fixture.sh
+          scripts/ci/run-test scripts/test-mg1-core-graph.sh
+          zig build mg1-graph-audit -Dprecompile-metal=false
 
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
         run: zig build quickengine-tsan-test
@@ -91,7 +154,7 @@ jobs:
       - name: Quickdevice tests and native package smoke
         run: |
           zig build quickdevice-test
-          bash scripts/package-qpk.sh darwin-arm64
+          scripts/ci/run-test scripts/test-package-qpk.sh --native
 
       - name: Build Quickpack (`qpk`) & Quickquant (`qquant`) CLIs
         run: |
@@ -131,7 +194,41 @@ jobs:
         run: (cd packages/groups/common && zig build test)
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
-        run: zig build gpu-test-build -Doptimize=ReleaseFast
+        run: zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
+
+      - name: Run Metal GPU test binary with skip allow-list (Lane A)
+        run: |
+          zig test scripts/ci/gpu-test-runner-fixture.zig --test-no-exec -femit-bin="$RUNNER_TEMP/gpu-runner-fixture"
+          QS_GPU_RUNNER_FIXTURE_BIN="$RUNNER_TEMP/gpu-runner-fixture" python3 -I scripts/ci/test-run-gpu-tests.py -v
+          python3 -I scripts/ci/run-gpu-tests.py \
+            --binary ./zig-out/bin/quicksilver-gpu-test \
+            --allowlist src/gpu_tests_skip_allowlist.txt \
+            --summary-out "$RUNNER_TEMP/gpu-test-summary.txt" \
+            --log-out "$RUNNER_TEMP/gpu-test.log"
+
+      - name: Upload GPU test summary artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gpu-test-summary-macos
+          path: |
+            ${{ runner.temp }}/gpu-test-summary.txt
+            ${{ runner.temp }}/gpu-test.log
+
+      - name: Build and run Metal plugin E2E test (`metal-plugin-gpu-test`, PG-V3 T8)
+        run: |
+          zig build metal-plugin-gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
+          plugin_dir=$(mktemp -d "$RUNNER_TEMP/metal-plugin.XXXXXX")
+          cp zig-out/lib/libquickmetal.dylib "$plugin_dir/libquickmetal.dylib"
+          QUICKSILVER_BACKEND_PATH="$plugin_dir" ./zig-out/bin/metal-plugin-e2e-test
+
+      # Last, so a parity failure hides no other result. Fails, never skips, without a GPU: both
+      # providers must report the same Metal device.
+      - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, mlx order)
+        run: |
+          zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
+          bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
+          python3 scripts/abi/parity.py "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
 
   fsopen-linux:
     name: fsopen Linux tests
