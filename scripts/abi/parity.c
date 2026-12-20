@@ -754,6 +754,78 @@ static void f_subtract_rows(const row *r) {
     RUN(mlx_subtract(&y,x,col,s));
     release(x); release(col);
 }
+// The int64 n-gram hashing of qwen4_exp language.py:4527-4579 at its magnitudes: token ids below
+// the vocab size 248320, an eos every 97 positions, odd multipliers below (2^63-1)/248320
+// (_build_layer_multipliers, :3312-3323), so the products and their xor reach 2^62, and per-head
+// sizes that are primes near 1e7. The row is the op's first int64 operand; the others and the
+// Python scalars (rank-0 int64 arrays, as the binding makes them) are host data too.
+enum { PLE_MUL, PLE_XOR, PLE_REM, PLE_ADD, PLE_SUB, PLE_MAX, PLE_EQ, PLE_GE, PLE_WHERE, PLE_CUMMAX, PLE_TAKE };
+static const int64_t ple_eos=248044,ple_mult[2]={30000000000001,23456789012345};
+static const int64_t ple_sizes[8]={10000019,10000079,10000103,10000121,10000139,10000141,10000169,10000189};
+static int64_t ple_token(int64_t i) {
+    return i%97==5 ? ple_eos : (int64_t)((uint64_t)(i+1)*2654435761u%248320u);
+}
+static mlx_array i64(const int64_t *v,const int *dims,int rank) { return mlx_array_new_data(v,dims,rank,MLX_INT64); }
+static void f_ple_i64(const row *r) {
+    note_input(r,MLX_INT64);
+    int n=1,len=r->dims[r->rank==1 ? 0 : 1];
+    for(int i=0;i<r->rank;i++) n*=r->dims[i];
+    int64_t *a=malloc((size_t)n*8),*b=malloc((size_t)n*8);
+    bool *cond=malloc((size_t)len);
+    int64_t start=0;
+    for(int i=0;i<n;i++) {
+        int64_t t=ple_token(i/(n/len)),t1=ple_token(i/(n/len)+1);
+        int64_t mixed=(t*ple_mult[0])^(t1*ple_mult[1]);
+        switch(r->param) {
+            case PLE_MUL: case PLE_EQ: case PLE_TAKE: a[i]=t; break;
+            case PLE_XOR: a[i]=t*ple_mult[0]; b[i]=t1*ple_mult[1]; break;
+            case PLE_REM: a[i]=mixed; break;
+            case PLE_ADD: a[i]=mixed%ple_sizes[i%8]; break;
+            case PLE_SUB: a[i]=i; b[i]=start; start=t==ple_eos ? i+1 : start; break;
+            case PLE_MAX: a[i]=i-2; break;
+            case PLE_GE: a[i]=i-start; start=t==ple_eos ? i+1 : start; break;
+            case PLE_WHERE: a[i]=i; cond[i]=t==ple_eos; break;
+            case PLE_CUMMAX: a[i]=t==ple_eos ? i : -1; break;
+        }
+        if(r->param==PLE_TAKE) b[i]=i<2 ? 0 : i-2;
+    }
+    int64_t offsets[8],total=0;
+    for(int h=0;h<8;h++) { offsets[h]=total; total+=ple_sizes[h]; }
+    mlx_array x=i64(a,r->dims,r->rank),other=mlx_array_new();
+    switch(r->param) {
+        case PLE_MUL: other=i64(&ple_mult[0],NULL,0); RUN(mlx_multiply(&y,x,other,s)); break;
+        case PLE_XOR: other=i64(b,r->dims,r->rank); RUN(mlx_bitwise_xor(&y,x,other,s)); break;
+        case PLE_REM: other=i64(ple_sizes,(int[]){1,1,8},3); RUN(mlx_remainder(&y,x,other,s)); break;
+        case PLE_ADD: other=i64(offsets,(int[]){1,1,8},3); RUN(mlx_add(&y,x,other,s)); break;
+        case PLE_SUB: other=i64(b,r->dims,r->rank); RUN(mlx_subtract(&y,x,other,s)); break;
+        case PLE_MAX: other=i64((int64_t[]){0},NULL,0); RUN(mlx_maximum(&y,x,other,s)); break;
+        case PLE_EQ: other=i64(&ple_eos,NULL,0); RUN(mlx_equal(&y,x,other,s)); break;
+        case PLE_GE: other=i64((int64_t[]){2},NULL,0); RUN(mlx_greater_equal(&y,x,other,s)); break;
+        case PLE_WHERE: {
+            mlx_array c=mlx_array_new_data(cond,r->dims,r->rank,MLX_BOOL);
+            other=i64((int64_t[]){-1},NULL,0);
+            RUN(mlx_where(&y,c,x,other,s));
+            release(c);
+            break;
+        }
+        case PLE_CUMMAX: RUN(mlx_cummax_axis(&y,x,1,false,true,s)); break;
+        case PLE_TAKE: other=i64(b,r->dims,r->rank); RUN(mlx_take_along_axis(&y,x,other,1,s)); break;
+    }
+    release(x); release(other);
+    free(a); free(b); free(cond);
+}
+// moe_routes.py:22: argsort of the flattened routes, 8 distinct experts of 256 per token (uint32
+// keys), so most keys tie and the order of equal keys decides the bytes.
+static void f_argsort_ties(const row *r) {
+    note_input(r,r->dt);
+    int n=r->dims[0];
+    uint32_t *keys=malloc((size_t)n*4);
+    for(int i=0;i<n;i++) keys[i]=(uint32_t)((uint64_t)(i/8)*r->seeds[0]+(i%8)*29u)%256u;
+    mlx_array x=mlx_array_new_data(keys,&n,1,MLX_UINT32);
+    free(keys);
+    RUN(mlx_argsort_axis(&y,x,-1,s));
+    release(x);
+}
 // mx.tile(x, (1,...,1,param)).
 static void f_tile_reps(const row *r) {
     int reps[6]={1,1,1,1,1,1};

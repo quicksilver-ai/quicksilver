@@ -105,6 +105,8 @@ FORMS.update({
     'argpartition_last': (1, ANY, (8, 512)), 'put_along_axis_perm': (1, (1, 1), None),
     'take_along_axis_k8': (2, (2, 2), None), 'take_rows': (2, (2, 2), (1, 4, 8192)),
     'subtract_rows': (2, (2, 2), None), 'tile_reps': (1, ANY, (4,)),
+    # param: the op, in parity.c's PLE_* order.
+    'ple_i64': (0, (1, 3), tuple(range(11))), 'argsort_ties': (1, (1, 1), None),
 })
 # make() builds host bits for these dtypes, so a dtype cell or an astype target is one of them.
 BUILT = [d for d in DTYPES if d not in ('float64', 'complex64')]

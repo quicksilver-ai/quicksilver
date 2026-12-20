@@ -1,13 +1,13 @@
 symbol	test_sources	parity_cases
 mlx_abs	stock comparison	mlx_abs
-mlx_add	stock comparison	mlx_add,transpose.add,omlx.compile.hc_tail.prefill,omlx.compile.hc_tail.last_r17,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill
+mlx_add	stock comparison	mlx_add,transpose.add,omlx.compile.hc_tail.prefill,omlx.compile.hc_tail.last_r17,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill,omlx.add.ple_int64
 mlx_addmm	stock comparison	addmm.f32,addmm.bf16
 mlx_all	stock comparison	mlx_all
 mlx_any_axes	stock comparison	mlx_any_axes
 mlx_arange	stock comparison	mlx_arange
 mlx_argmax_axis	stock comparison	mlx_argmax_axis,omlx.argmax.greedy
 mlx_argpartition_axis	stock comparison	mlx_argpartition_axis,omlx.argpartition.router,omlx.argpartition.qsa_fallback
-mlx_argsort_axis	stock comparison	mlx_argsort_axis,omlx.argsort.routes_small
+mlx_argsort_axis	stock comparison	mlx_argsort_axis,omlx.argsort.routes_small,omlx.argsort.routes
 mlx_array_data_bfloat16	stock comparison, ABI smoke	-
 mlx_array_data_bool	stock comparison, ABI smoke	-
 mlx_array_data_float16	stock comparison, ABI smoke	-
@@ -61,7 +61,7 @@ mlx_as_strided	stock comparison	mlx_as_strided
 mlx_astype	stock comparison	half,bfloat,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill,omlx.astype.rms_out,omlx.astype.grouped_norm_in
 mlx_async_eval	stock comparison, Metal checks	-
 mlx_bitwise_and	stock comparison	mlx_bitwise_and,runtime.error_handler
-mlx_bitwise_xor	stock comparison	mlx_bitwise_xor
+mlx_bitwise_xor	stock comparison	mlx_bitwise_xor,omlx.bitwise_xor.ple_int64,omlx.bitwise_xor.ple_int64.decode
 mlx_block_masked_mm	stock comparison, Metal checks	mlx_block_masked_mm
 mlx_broadcast_to	stock comparison	mlx_broadcast_to
 mlx_ceil	stock comparison	mlx_ceil
@@ -76,7 +76,7 @@ mlx_contiguous	stock comparison	mlx_contiguous,transpose.contiguous
 mlx_conv1d	stock comparison	mlx_conv1d,omlx.conv1d.ple_validate,omlx.conv1d.gdn_last_small
 mlx_copy	stock comparison	mlx_copy
 mlx_cos	stock comparison	mlx_cos
-mlx_cummax_axis	stock comparison	mlx_cummax_axis
+mlx_cummax_axis	stock comparison	mlx_cummax_axis,omlx.cummax.ple_eos
 mlx_cumsum_axis	stock comparison	mlx_cumsum_axis
 mlx_default_cpu_stream_new	stock comparison, Metal checks	-
 mlx_default_gpu_stream_new	stock comparison, Metal checks	-
@@ -100,7 +100,7 @@ mlx_device_set	stock comparison, Metal checks	-
 mlx_divide	stock comparison	mlx_divide,omlx.compile.hc_act.prefill,omlx.compile.hc_act.last_r17
 mlx_dtype_size	stock comparison, ABI smoke	-
 mlx_empty	Metal checks	-
-mlx_equal	stock comparison	mlx_equal
+mlx_equal	stock comparison	mlx_equal,omlx.equal.ple_int64
 mlx_erf	stock comparison	mlx_erf
 mlx_eval	stock comparison, Metal checks	-
 mlx_exp	stock comparison	mlx_exp,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill
@@ -137,7 +137,7 @@ mlx_get_default_device	stock comparison, Metal checks	-
 mlx_get_default_stream	stock comparison, Metal checks	-
 mlx_get_peak_memory	stock comparison, Metal checks	-
 mlx_greater	stock comparison	mlx_greater
-mlx_greater_equal	stock comparison	mlx_greater_equal
+mlx_greater_equal	stock comparison	mlx_greater_equal,omlx.greater_equal.ple_int64
 mlx_isfinite	stock comparison	mlx_isfinite
 mlx_left_shift	stock comparison	mlx_left_shift
 mlx_less	stock comparison	mlx_less
@@ -159,7 +159,7 @@ mlx_map_string_to_string_new	stock comparison, ABI smoke	-
 mlx_matmul	stock comparison	gemv.f32,gemv.bf16,matmul_mlx.bf16.dot,matmul_mlx.bf16.wide_nv2_kl32,matmul_mlx.bf16.wide_nv3_kl32,matmul_mlx.bf16.wide_nv5_kl32,matmul_mlx.bf16.wide_nv3_kl16,matmul_mlx.bf16.wide_nv5_kl16,matmul_mlx.bf16.gemv_s_tm1,matmul_mlx.bf16.gemv_s_tm4,matmul_mlx.bf16.gemv_bn8_tm1,matmul_mlx.bf16.gemv_bn8_tm4,matmul_mlx.bf16.gemv_bm8,matmul_mlx.bf16.gemv_bm4,matmul_mlx.bf16.gemv_t_bm4,matmul_mlx.bf16.gemv_t_bn8_large,matmul_mlx.bf16.gemv_t_bn16_sn8,matmul_mlx.bf16.gemv_t_bn16_sn4,matmul_mlx.bf16.gemv_t_bn4,matmul_mlx.bf16.gemv_t_bn2_tn1,matmul_mlx.bf16.gemv_t_bn2_tn4,omlx.matmul.router.prefill,omlx.matmul.router.last_small
 mlx_max	stock comparison	mlx_max
 mlx_max_axis	stock comparison	mlx_max_axis
-mlx_maximum	stock comparison	mlx_maximum
+mlx_maximum	stock comparison	mlx_maximum,omlx.maximum.ple_int64
 mlx_mean	stock comparison	mlx_mean
 mlx_mean_axes	stock comparison	mlx_mean_axes
 mlx_mean_axis	stock comparison	mlx_mean_axis,reduce_mlx.bf16.small_col_mean,reduce_mlx.bf16.small_row_mean,reduce_mlx.bf16.row_extra_mean,reduce_mlx.bf16.row_blocks_mean,omlx.mean.pooled_index_keys
@@ -167,7 +167,7 @@ mlx_metal_is_available	stock comparison, Metal checks	runtime.device
 mlx_metal_is_nax_available	stock comparison, Metal checks	runtime.nax
 mlx_min_axis	stock comparison	mlx_min_axis
 mlx_minimum	stock comparison	mlx_minimum
-mlx_multiply	stock comparison	mlx_multiply,omlx.compile.hc_act.prefill,omlx.compile.hc_act.last_r17,omlx.compile.hc_tail.prefill,omlx.compile.hc_tail.last_r17,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill,omlx.compile.swiglu.shared_prefill,omlx.compile.swiglu.shared_last_r2,omlx.compile.swiglu.routed_sorted_r8,omlx.compile.swiglu.routed_unsorted_r2,omlx.compile.nax_ref_swiglu,omlx.compile.nn_silu.ple_prefill,omlx.compile.nn_silu.ple_decode,omlx.compile.nn_silu.hc_r129,omlx.multiply.attn_gate.prefill
+mlx_multiply	stock comparison	mlx_multiply,omlx.compile.hc_act.prefill,omlx.compile.hc_act.last_r17,omlx.compile.hc_tail.prefill,omlx.compile.hc_tail.last_r17,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill,omlx.compile.swiglu.shared_prefill,omlx.compile.swiglu.shared_last_r2,omlx.compile.swiglu.routed_sorted_r8,omlx.compile.swiglu.routed_unsorted_r2,omlx.compile.nax_ref_swiglu,omlx.compile.nn_silu.ple_prefill,omlx.compile.nn_silu.ple_decode,omlx.compile.nn_silu.hc_r129,omlx.multiply.attn_gate.prefill,omlx.multiply.ple_int64,omlx.multiply.ple_int64.decode
 mlx_negative	stock comparison	mlx_negative,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill
 mlx_ones	stock comparison	mlx_ones
 mlx_pad	stock comparison	mlx_pad
@@ -186,7 +186,7 @@ mlx_random_randint	stock comparison	mlx_random_randint
 mlx_random_seed	stock comparison	default.bits
 mlx_random_split	stock comparison	split.left,split.right
 mlx_random_uniform	stock comparison	mlx_random_uniform
-mlx_remainder	stock comparison	mlx_remainder
+mlx_remainder	stock comparison	mlx_remainder,omlx.remainder.ple_int64,omlx.remainder.ple_int64.decode
 mlx_repeat_axis	stock comparison	mlx_repeat_axis
 mlx_reset_peak_memory	stock comparison, Metal checks	-
 mlx_reshape	stock comparison	mlx_reshape,mlx_gather_qmm
@@ -227,14 +227,14 @@ mlx_string_free	stock comparison, ABI smoke	-
 mlx_string_new	stock comparison, ABI smoke	-
 mlx_string_new_data	stock comparison, ABI smoke	-
 mlx_string_set	stock comparison, ABI smoke	-
-mlx_subtract	stock comparison	mlx_subtract,omlx.subtract.logprobs
+mlx_subtract	stock comparison	mlx_subtract,omlx.subtract.logprobs,omlx.subtract.ple_int64
 mlx_sum	stock comparison	mlx_sum
 mlx_sum_axis	stock comparison	mlx_sum_axis,reduce_mlx.bf16.small_col_sum,reduce_mlx.bf16.small_row_sum,reduce_mlx.bf16.row_extra_sum,reduce_mlx.bf16.row_blocks_sum,omlx.sum.ple_gate
 mlx_swapaxes	stock comparison	mlx_swapaxes
 mlx_synchronize	stock comparison, Metal checks	-
 mlx_synchronize_default	stock comparison, Metal checks	-
 mlx_take	stock comparison	mlx_take
-mlx_take_along_axis	stock comparison	mlx_take_along_axis,omlx.take_along_axis.router
+mlx_take_along_axis	stock comparison	mlx_take_along_axis,omlx.take_along_axis.router,omlx.take_along_axis.ple_shift
 mlx_take_axis	stock comparison	mlx_take_axis,omlx.take.embed_rows.prefill,omlx.take.embed_rows.decode,omlx.take.embed_scales.prefill
 mlx_tanh	stock comparison	mlx_tanh
 mlx_tile	stock comparison	mlx_tile,omlx.tile.embed_streams
@@ -255,5 +255,5 @@ mlx_vector_string_new	stock comparison, ABI smoke	-
 mlx_vector_string_new_data	stock comparison, ABI smoke, Metal checks	custom.add
 mlx_version	stock comparison, ABI smoke	-
 mlx_view	stock comparison	mlx_view
-mlx_where	stock comparison	mlx_where
+mlx_where	stock comparison	mlx_where,omlx.where.ple_int64
 mlx_zeros	stock comparison	mlx_zeros
