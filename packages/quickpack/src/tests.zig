@@ -8761,10 +8761,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     try std.testing.expectEqualStrings(expected_rel, loaded.library);
     try std.testing.expectEqualStrings("ep786_b_init", loaded.symbol.?);
 
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("HOME", qpk_home);
-    const rc = try runner.runScriptWithOverrides(alloc, io, &env, .{ .home = .{ .quickpack_home = qpk_home } }, &consumer_m, "dump", &.{}, "metal", null, null, null);
+    const rc = try runner.runScriptWithOverrides(alloc, io, null, .{ .home = .{ .quickpack_home = qpk_home } }, &consumer_m, "dump", &.{}, "metal", null, null, null);
     try std.testing.expectEqual(@as(u8, 0), rc);
 
     const dump = try std.Io.Dir.cwd().readFileAlloc(io, "dump.env", alloc, .limited(256 * 1024));
@@ -8871,10 +8868,7 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
     });
     defer le.deinit(alloc);
 
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("HOME", qpk_home);
-    const rc = try runner.runScriptWithOverrides(alloc, io, &env, .{ .home = .{ .quickpack_home = qpk_home } }, &consumer_m, "dump", &.{}, "metal", null, null, null);
+    const rc = try runner.runScriptWithOverrides(alloc, io, null, .{ .home = .{ .quickpack_home = qpk_home } }, &consumer_m, "dump", &.{}, "metal", null, null, null);
     try std.testing.expectEqual(@as(u8, 0), rc);
 
     const dump = try std.Io.Dir.cwd().readFileAlloc(io, "dump.env", alloc, .limited(256 * 1024));
