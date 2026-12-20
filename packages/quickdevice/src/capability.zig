@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Single-owner pure-Zig hardware capability derivation module (`capability`).
+//!
+//! Zero I/O, zero Objective-C, zero environment reads. Every consumer (runtime Metal
+//! backend, host-side backend plugin derivation, `quickdevice` probing, `qpk` live NAX
+//! gate, kernel groups, SKU selectors, and tests) computes hardware capabilities from
+//! one `QdObservation` value here.
+
+const std = @import("std");
+const qd_observe = @import("qd_observe");
+
+pub const QdObservation = qd_observe.QdObservation;
+
+pub const SkuTier = enum {
+    base,
+    pro,
+    max,
+    ultra,
+};
+
+/// Single authoritative NAX eligibility rule (D1a, matching MLX `is_nax_available`):
+/// `@available(macOS 26.2, *)` (`obs.os_at_least_macos_26_2 != 0`) AND observed
+/// `MTLDevice.architecture.name` generation >= 17 (>= 18 for phone suffix `'p'`).
+pub fn naxEligible(obs: QdObservation) bool {
+    if (obs.os_at_least_macos_26_2 == 0) return false;
+    const arch_name = obs.archNameSlice();
+    if (arch_name.len < 3) return false;
+    const tens_c = arch_name[arch_name.len - 3];
+    const ones_c = arch_name[arch_name.len - 2];
+    const suffix = arch_name[arch_name.len - 1];
+    if (tens_c < '0' or tens_c > '9' or ones_c < '0' or ones_c > '9') return false;
+    const is_ascii_alpha = (suffix >= 'a' and suffix <= 'z') or (suffix >= 'A' and suffix <= 'Z');
+    if (!is_ascii_alpha) return false;
+    const gen: u32 = @as(u32, tens_c - '0') * 10 + @as(u32, ones_c - '0');
+    const min_gen: u32 = if (suffix == 'p') 18 else 17;
+    return gen >= min_gen;
+}
+
+/// Single authoritative Metal language version ladder (`major << 16 | minor`), derived from
+/// observed `@available(macOS ...)` flags (matching MLX's OS-version mechanism):
+/// - macOS 27+ -> Metal 4.1 (`(4 << 16) | 1`)
+/// - macOS 26  -> Metal 4.0 (`4 << 16`)
+/// - macOS 15  -> Metal 3.2 (`(3 << 16) | 2`)
+/// - macOS <15 -> Metal 3.1 (`(3 << 16) | 1`)
+pub fn metalLanguageVersion(obs: QdObservation) u32 {
+    if (obs.os_at_least_macos_27 != 0) return (4 << 16) | 1;
+    if (obs.os_at_least_macos_26 != 0) return 4 << 16;
+    if (obs.os_at_least_macos_15 != 0) return (3 << 16) | 2;
+    return (3 << 16) | 1;
+}
+
+/// Returns true iff Metal 4.0+ is supported on the observed host OS.
+pub fn metal4(obs: QdObservation) bool {
+    return metalLanguageVersion(obs) >= (4 << 16);
+}
+
+/// Returns the Apple GPU family number (7..10), or 0 for non-Apple / unknown GPUs.
+/// Prefers hardware-observed `supportsFamily` flags; falls back to device name only when
+/// no family flag is set.
+pub fn appleFamily(obs: QdObservation) u32 {
+    if (obs.supports_apple10 != 0) return 10;
+    if (obs.supports_apple9 != 0) return 9;
+    if (obs.supports_apple8 != 0) return 8;
+    if (obs.supports_apple7 != 0) return 7;
+    const nm = obs.nameSlice();
+    if (std.mem.indexOf(u8, nm, "M5") != null) return 10;
+    if (std.mem.indexOf(u8, nm, "M4") != null or std.mem.indexOf(u8, nm, "M3") != null) return 9;
+    if (std.mem.indexOf(u8, nm, "M2") != null) return 8;
+    if (std.mem.indexOf(u8, nm, "M1") != null) return 7;
+    return 0;
+}
+
+/// Single authoritative BF16 capability rule (D4): Apple GPU family >= 9 (M3+).
+/// Recorded in `quickdevice` profiles; no runtime gate until a recipe requires bf16.
+pub fn bf16(obs: QdObservation) bool {
+    return appleFamily(obs) >= 9;
+}
+
+/// Private helper: classifies an Apple Silicon SKU tier from a device name slice.
+/// Public callers MUST go through `skuTier(obs)` (governed by zigcheck `CAP-1`).
+fn skuTierFromName(name: []const u8) SkuTier {
+    if (std.mem.indexOf(u8, name, "Ultra") != null) return .ultra;
+    if (std.mem.indexOf(u8, name, "Max") != null) return .max;
+    if (std.mem.indexOf(u8, name, "Pro") != null) return .pro;
+    return .base;
+}
+
+/// Single authoritative SKU tier classifier over a `QdObservation`.
+pub fn skuTier(obs: QdObservation) SkuTier {
+    return skuTierFromName(obs.nameSlice());
+}
+
+fn makeTestObs(
+    os_major: u32,
+    os_minor: u32,
+    os_patch: u32,
+    name: []const u8,
+    arch_name: []const u8,
+    apple_family: u32,
+) QdObservation {
+    var obs: QdObservation = .{
+        .os_major = os_major,
+        .os_minor = os_minor,
+        .os_patch = os_patch,
+        .has_unified_memory = 1,
+        .supports_apple7 = if (apple_family >= 7) 1 else 0,
+        .supports_apple8 = if (apple_family >= 8) 1 else 0,
+        .supports_apple9 = if (apple_family >= 9) 1 else 0,
+        .supports_apple10 = if (apple_family >= 10) 1 else 0,
+        .supports_metal3 = if (apple_family >= 7) 1 else 0,
+        .os_at_least_macos_15 = if (os_major >= 15) 1 else 0,
+        .os_at_least_macos_26 = if (os_major >= 26) 1 else 0,
+        .os_at_least_macos_26_2 = if (os_major > 26 or (os_major == 26 and os_minor >= 2)) 1 else 0,
+        .os_at_least_macos_27 = if (os_major >= 27) 1 else 0,
+    };
+    obs.setName(name);
+    obs.setArchName(arch_name);
+    return obs;
+}
+
+test "capability.naxEligible: MLX table (macOS 26.2+ and arch gen >= 17, >= 18 for p)" {
+    const Case = struct {
+        os_major: u32,
+        os_minor: u32,
+        arch: []const u8,
+        family: u32,
+        expected: bool,
+    };
+    const cases = [_]Case{
+        // M1-M4 on macOS 26.2+ -> false
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g13g", .family = 7, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g14g", .family = 8, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g15g", .family = 9, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g15s", .family = 9, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g15d", .family = 9, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g16g", .family = 9, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g16s", .family = 9, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g16d", .family = 9, .expected = false },
+        // M5 (gen 17, Apple10) on macOS 26.0 / 26.1 -> false (kills legacy Metal 4 && Apple10 rule)
+        .{ .os_major = 26, .os_minor = 0, .arch = "applegpu_g17g", .family = 10, .expected = false },
+        .{ .os_major = 26, .os_minor = 1, .arch = "applegpu_g17g", .family = 10, .expected = false },
+        .{ .os_major = 26, .os_minor = 1, .arch = "applegpu_g17s", .family = 10, .expected = false },
+        .{ .os_major = 26, .os_minor = 1, .arch = "applegpu_g17d", .family = 10, .expected = false },
+        .{ .os_major = 15, .os_minor = 9, .arch = "applegpu_g17d", .family = 10, .expected = false },
+        // M5 (gen 17) and M6 (gen 18) on macOS 26.2+ / 27.0 -> true
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g17g", .family = 10, .expected = true },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g17s", .family = 10, .expected = true },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g17d", .family = 10, .expected = true },
+        .{ .os_major = 26, .os_minor = 3, .arch = "applegpu_g17c", .family = 10, .expected = true },
+        .{ .os_major = 27, .os_minor = 0, .arch = "applegpu_g17d", .family = 10, .expected = true },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g18g", .family = 10, .expected = true },
+        // Phone suffix 'p': requires gen >= 18 and macOS 26.2+
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g17p", .family = 10, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g18p", .family = 10, .expected = true },
+        .{ .os_major = 26, .os_minor = 1, .arch = "applegpu_g18p", .family = 10, .expected = false },
+        // Malformed / empty / unknown arch strings -> false
+        .{ .os_major = 26, .os_minor = 2, .arch = "", .family = 10, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "ab", .family = 10, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_unknown", .family = 10, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "paravirtual", .family = 0, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "999", .family = 10, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g2?s", .family = 10, .expected = false },
+        .{ .os_major = 26, .os_minor = 2, .arch = "applegpu_g17", .family = 10, .expected = false },
+    };
+    for (cases) |c| {
+        const obs = makeTestObs(c.os_major, c.os_minor, 0, "Apple M5", c.arch, c.family);
+        try std.testing.expectEqual(c.expected, naxEligible(obs));
+    }
+}
+
+test "capability.metalLanguageVersion and capability.metal4: OS major version ladder" {
+    try std.testing.expectEqual(@as(u32, (4 << 16) | 1), metalLanguageVersion(makeTestObs(27, 0, 0, "Apple M5", "applegpu_g17d", 10)));
+    try std.testing.expectEqual(@as(u32, (4 << 16) | 1), metalLanguageVersion(makeTestObs(28, 1, 0, "Apple M5", "applegpu_g17d", 10)));
+    try std.testing.expectEqual(@as(u32, 4 << 16), metalLanguageVersion(makeTestObs(26, 2, 0, "Apple M5", "applegpu_g17d", 10)));
+    try std.testing.expectEqual(@as(u32, 4 << 16), metalLanguageVersion(makeTestObs(26, 0, 0, "Apple M5", "applegpu_g17d", 10)));
+    try std.testing.expectEqual(@as(u32, (3 << 16) | 2), metalLanguageVersion(makeTestObs(15, 4, 0, "Apple M4", "applegpu_g16g", 9)));
+    try std.testing.expectEqual(@as(u32, (3 << 16) | 1), metalLanguageVersion(makeTestObs(14, 5, 0, "Apple M3", "applegpu_g15g", 9)));
+    try std.testing.expectEqual(@as(u32, (3 << 16) | 1), metalLanguageVersion(makeTestObs(13, 6, 0, "Apple M2", "applegpu_g14g", 8)));
+
+    try std.testing.expect(metal4(makeTestObs(27, 0, 0, "Apple M5", "applegpu_g17d", 10)));
+    try std.testing.expect(metal4(makeTestObs(26, 0, 0, "Apple M5", "applegpu_g17d", 10)));
+    try std.testing.expect(!metal4(makeTestObs(15, 9, 0, "Apple M4", "applegpu_g16g", 9)));
+    try std.testing.expect(!metal4(makeTestObs(14, 0, 0, "Apple M3", "applegpu_g15g", 9)));
+}
+
+test "capability.appleFamily and capability.bf16: hardware flags with name fallback" {
+    try std.testing.expectEqual(@as(u32, 10), appleFamily(makeTestObs(26, 2, 0, "Apple M5 Max", "applegpu_g17s", 10)));
+    try std.testing.expectEqual(@as(u32, 9), appleFamily(makeTestObs(26, 2, 0, "Apple M4", "applegpu_g16g", 9)));
+    try std.testing.expectEqual(@as(u32, 8), appleFamily(makeTestObs(26, 2, 0, "Apple M2", "applegpu_g14g", 8)));
+    try std.testing.expectEqual(@as(u32, 7), appleFamily(makeTestObs(26, 2, 0, "Apple M1", "applegpu_g13g", 7)));
+    try std.testing.expectEqual(@as(u32, 0), appleFamily(makeTestObs(26, 2, 0, "Apple Paravirtual device", "", 0)));
+
+    // Name fallback only when no hardware supports_apple* flag is set:
+    try std.testing.expectEqual(@as(u32, 10), appleFamily(makeTestObs(26, 2, 0, "Apple M5", "", 0)));
+    try std.testing.expectEqual(@as(u32, 9), appleFamily(makeTestObs(26, 2, 0, "Apple M3 Pro", "", 0)));
+
+    // D4 bf16 rule: Apple9+ (M3/M4/M5) = true; M1/M2/Paravirtual = false
+    try std.testing.expect(bf16(makeTestObs(26, 2, 0, "Apple M5", "applegpu_g17g", 10)));
+    try std.testing.expect(bf16(makeTestObs(26, 2, 0, "Apple M4", "applegpu_g16g", 9)));
+    try std.testing.expect(bf16(makeTestObs(26, 2, 0, "Apple M3", "applegpu_g15g", 9)));
+    try std.testing.expect(!bf16(makeTestObs(26, 2, 0, "Apple M2", "applegpu_g14g", 8)));
+    try std.testing.expect(!bf16(makeTestObs(26, 2, 0, "Apple M1", "applegpu_g13g", 7)));
+    try std.testing.expect(!bf16(makeTestObs(26, 2, 0, "Apple Paravirtual device", "", 0)));
+}
+
+test "capability.skuTier: classifies Base, Pro, Max, Ultra" {
+    try std.testing.expectEqual(SkuTier.ultra, skuTier(makeTestObs(26, 2, 0, "Apple M5 Ultra", "applegpu_g17d", 10)));
+    try std.testing.expectEqual(SkuTier.max, skuTier(makeTestObs(26, 2, 0, "Apple M5 Max", "applegpu_g17s", 10)));
+    try std.testing.expectEqual(SkuTier.pro, skuTier(makeTestObs(26, 2, 0, "Apple M4 Pro", "applegpu_g16s", 9)));
+    try std.testing.expectEqual(SkuTier.base, skuTier(makeTestObs(26, 2, 0, "Apple M5", "applegpu_g17g", 10)));
+    try std.testing.expectEqual(SkuTier.base, skuTier(makeTestObs(26, 2, 0, "Apple Paravirtual device", "", 0)));
+}
+
+test "capability: naxEligible and metalLanguageVersion key on @available flags, not sysctl os_major/os_minor" {
+    // Compatibility-versioned host process where sysctl reports 16.0 while @available reports 26.2+:
+    // capability rules must follow the @available flags (D5 parity with MLX).
+    var compat_ok = makeTestObs(16, 0, 0, "Apple M5 Max", "applegpu_g17s", 10);
+    compat_ok.os_at_least_macos_15 = 1;
+    compat_ok.os_at_least_macos_26 = 1;
+    compat_ok.os_at_least_macos_26_2 = 1;
+    compat_ok.os_at_least_macos_27 = 0;
+    try std.testing.expect(naxEligible(compat_ok));
+    try std.testing.expectEqual(@as(u32, 4 << 16), metalLanguageVersion(compat_ok));
+
+    // Conversely, if sysctl says 27.0 while @available flags are false, capabilities stay gated off.
+    var compat_denied = makeTestObs(27, 0, 0, "Apple M5 Max", "applegpu_g17s", 10);
+    compat_denied.os_at_least_macos_15 = 0;
+    compat_denied.os_at_least_macos_26 = 0;
+    compat_denied.os_at_least_macos_26_2 = 0;
+    compat_denied.os_at_least_macos_27 = 0;
+    try std.testing.expect(!naxEligible(compat_denied));
+    try std.testing.expectEqual(@as(u32, (3 << 16) | 1), metalLanguageVersion(compat_denied));
+}

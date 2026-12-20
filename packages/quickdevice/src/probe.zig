@@ -2,7 +2,7 @@
 //! overlay resolution for `quickdevice`.
 //!
 //! - macOS: `sysctlbyname` (`machdep.cpu.brand_string`, `hw.ncpu`, `hw.memsize`,
-//!   `kern.osproductversion`) + lazy Objective-C Metal probe (`qd_metal_probe`)
+//!   `kern.osproductversion`) + lazy Objective-C Metal observer (`qd_observe`)
 //! - Linux: `/proc/cpuinfo`, `/proc/meminfo`, `/etc/os-release`, `/sys/class/drm/card*`,
 //!   AMD KFD topology (`/sys/class/kfd/kfd/topology/nodes/*/properties` for RDNA4 `gfx1200`/`gfx1201`),
 //!   NVIDIA `/proc/driver/nvidia/*`, plus clean CPU fallback
@@ -14,6 +14,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const qd_observe = @import("qd_observe");
+const capability = @import("capability");
 const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
 const devmatch = @import("devmatch.zig");
@@ -25,7 +27,7 @@ const Arch = prof.Arch;
 const Os = prof.Os;
 
 pub const ProbeOptions = struct {
-    /// On macOS, whether to invoke `MTLCreateSystemDefaultDevice()` via `qd_metal_probe`.
+    /// On macOS, whether to invoke `MTLCreateSystemDefaultDevice()` via `qd_observe`.
     /// Headless unit tests set this to `false`.
     query_metal: bool = true,
     /// Whether to apply declared overlays (`~/.quickdevice/device.yaml`, `./quickdevice.yaml`, `QUICKDEVICE_FILE`).
@@ -634,21 +636,9 @@ pub fn applyCatalogEntry(allocator: Allocator, profile: *DeviceProfile, entry: *
     }
 }
 
-// ── macOS Probing (`sysctlbyname` + lazy `qd_metal_probe`) ───────────────────
+// ── macOS Probing (`sysctlbyname` + lazy `qd_observe`) ───────────────────────
 
-pub const QdMetalInfo = extern struct {
-    name: [128]u8,
-    max_buffer_length: u64,
-    recommended_working_set_size: u64,
-    max_threadgroup_memory_length: u32,
-    max_threads_per_threadgroup: u32,
-    language_version: u32,
-    apple_family: u32,
-    has_unified_memory: u8,
-    supports_nax: u8,
-    supports_metal4: u8,
-    supports_bfloat: u8,
-};
+pub const QdObservation = qd_observe.QdObservation;
 
 const macos_ffi = if (builtin.os.tag == .macos) struct {
     extern "c" fn sysctlbyname(
@@ -658,7 +648,6 @@ const macos_ffi = if (builtin.os.tag == .macos) struct {
         newp: ?*const anyopaque,
         newlen: usize,
     ) c_int;
-    extern "c" fn qd_metal_probe(out_info: *QdMetalInfo) c_int;
 } else struct {};
 
 fn sysctlStringAlloc(allocator: Allocator, name: [*:0]const u8) ?[]u8 {
@@ -701,48 +690,53 @@ fn sysctlU32(name: [*:0]const u8) ?u32 {
     return val;
 }
 
-/// Applies a completed Metal probe result to `profile` (stamping `.metal` origins).
-pub fn applyMetalProbe(allocator: Allocator, profile: *DeviceProfile, minfo: QdMetalInfo) !void {
+/// Applies a completed hardware observation from `qd_observe` to `profile`.
+/// Raw hardware facts receive `.metal` provenance; capabilities derived through
+/// `capability.zig` (`driver_version`, `metal4`, `nax_int8`, `nax_bf16`, `bf16`)
+/// receive `.derived` provenance.
+pub fn applyMetalProbe(allocator: Allocator, profile: *DeviceProfile, obs: QdObservation) !void {
     profile.source = .metal;
     defer profile.source = .host;
-    try profile.setField(allocator, .unified_memory, minfo.has_unified_memory != 0, .metal);
-    const metal_name = std.mem.trim(u8, std.mem.sliceTo(&minfo.name, 0), " \t\r\n");
+    try profile.setField(allocator, .unified_memory, obs.has_unified_memory != 0, .metal);
+    const metal_name = std.mem.trim(u8, obs.nameSlice(), " \t\r\n");
     if (!prof.isUnsetString(metal_name)) {
         try profile.setField(allocator, .chip, metal_name, .metal);
     }
-    if (minfo.max_threadgroup_memory_length >= 1024) {
-        try profile.setField(allocator, .shared_mem_kb, minfo.max_threadgroup_memory_length / 1024, .metal);
+    if (obs.max_threadgroup_memory_length >= 1024) {
+        try profile.setField(allocator, .shared_mem_kb, obs.max_threadgroup_memory_length / 1024, .metal);
     }
-    if (minfo.max_threads_per_threadgroup > 0) {
-        try profile.setField(allocator, .max_threads_per_group, minfo.max_threads_per_threadgroup, .metal);
+    if (obs.max_threads_per_threadgroup > 0) {
+        try profile.setField(allocator, .max_threads_per_group, obs.max_threads_per_threadgroup, .metal);
     }
-    if (minfo.apple_family >= 7) {
+    const family = capability.appleFamily(obs);
+    if (family >= 7) {
         try profile.setField(allocator, .vendor, .apple, .metal);
-        const fam = try std.fmt.allocPrint(allocator, "apple{d}", .{minfo.apple_family});
+        const fam = try std.fmt.allocPrint(allocator, "apple{d}", .{family});
         defer allocator.free(fam);
         try profile.setField(allocator, .gpu_family, fam, .metal);
     }
-    if (minfo.language_version > 0) {
-        const major = minfo.language_version >> 16;
-        const minor = minfo.language_version & 0xffff;
+    const lang_ver = capability.metalLanguageVersion(obs);
+    if (lang_ver > 0) {
+        const major = lang_ver >> 16;
+        const minor = lang_ver & 0xffff;
         const drv = try std.fmt.allocPrint(allocator, "Metal {d}.{d}", .{ major, minor });
         defer allocator.free(drv);
         try profile.setField(allocator, .driver_version, drv, .derived);
     }
-    try profile.addEndpoint(allocator, "metal");
-    if (minfo.supports_metal4 != 0) {
-        try profile.addEndpoint(allocator, "metal4");
-        try profile.addFeature(allocator, "metal4");
+    try profile.addEndpointWithOrigin(allocator, "metal", .metal);
+    if (capability.metal4(obs)) {
+        try profile.addEndpointWithOrigin(allocator, "metal4", .derived);
+        try profile.addFeatureWithOrigin(allocator, "metal4", .derived);
     }
-    if (minfo.supports_nax != 0) {
-        try profile.addFeature(allocator, "nax_int8");
-        try profile.addFeature(allocator, "nax_bf16");
+    if (capability.naxEligible(obs)) {
+        try profile.addFeatureWithOrigin(allocator, "nax_int8", .derived);
+        try profile.addFeatureWithOrigin(allocator, "nax_bf16", .derived);
     }
-    if (minfo.supports_bfloat != 0) {
-        try profile.addFeature(allocator, "bf16");
+    if (capability.bf16(obs)) {
+        try profile.addFeatureWithOrigin(allocator, "bf16", .derived);
     }
-    if (!profile.unified_memory and minfo.recommended_working_set_size > 0) {
-        const vram = devmatch.bytesToMemoryGb(minfo.recommended_working_set_size);
+    if (!profile.unified_memory and obs.recommended_working_set_size > 0) {
+        const vram = devmatch.bytesToMemoryGb(obs.recommended_working_set_size);
         if (vram > 0) try profile.setField(allocator, .vram_gb, vram, .metal);
     }
 }
@@ -775,9 +769,8 @@ fn probeMacOs(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptio
 
     // Optional live Metal GPU probe (skipped when `options.query_metal == false`).
     if (options.query_metal) {
-        var minfo: QdMetalInfo = std.mem.zeroes(QdMetalInfo);
-        if (macos_ffi.qd_metal_probe(&minfo) == 0) {
-            try applyMetalProbe(allocator, profile, minfo);
+        if (qd_observe.observeDefault()) |obs| {
+            try applyMetalProbe(allocator, profile, obs);
         }
     }
 
@@ -1174,14 +1167,14 @@ pub fn probeHost(allocator: Allocator, options: ProbeOptions) !DeviceProfile {
     return profile;
 }
 
-/// Probes live host hardware (without overlays) and answers one question for runtime
-/// NAX export gating: did this host directly observe Apple10 + Metal 4 + NAX provenance?
-/// Callers never receive the probed `DeviceProfile`, keeping observed facts out of resolution.
-pub fn observeHostNax(allocator: Allocator) !bool {
-    var profile = try probeHost(allocator, .{
-        .query_metal = true,
-        .load_overlays = false,
-    });
-    defer profile.deinit(allocator);
-    return profile.hasObservedNaxProvenance();
+/// Evaluates live NAX eligibility from one `QdObservation` via the single `capability` rule.
+pub fn observeNaxFromObservation(obs: QdObservation) bool {
+    return capability.naxEligible(obs);
+}
+
+/// Probes live host hardware directly via `qd_observe` (zero overlays, zero declared YAML)
+/// and applies `capability.naxEligible`, guaranteeing the exact same answer as the runtime.
+pub fn observeHostNax(_: Allocator) !bool {
+    const obs = qd_observe.observeDefault() orelse return false;
+    return observeNaxFromObservation(obs);
 }

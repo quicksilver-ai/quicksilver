@@ -43,6 +43,8 @@ const CoreModules = struct {
     quickformats: *std.Build.Module,
     cabi_error: *std.Build.Module,
     backend_catalog: *std.Build.Module,
+    qd_observe: *std.Build.Module,
+    capability: *std.Build.Module,
     op_contract: *std.Build.Module,
     lifecycle_handle: *std.Build.Module,
     qsyaml: *std.Build.Module,
@@ -85,6 +87,8 @@ const CoreModules = struct {
             self.quickformats,
             self.cabi_error,
             self.backend_catalog,
+            self.qd_observe,
+            self.capability,
             self.op_contract,
             self.lifecycle_handle,
             self.qsyaml,
@@ -135,6 +139,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     });
     const cabi_error_mod = qdev_dep.module("cabi_error");
     const backend_catalog_mod = qdev_dep.module("backend_catalog");
+    const qd_observe_mod = qdev_dep.module("qd_observe");
+    const capability_mod = qdev_dep.module("capability");
     const devmatch_mod = qdev_dep.module("devmatch");
     const qdev_mod = qdev_dep.module("quickdevice");
 
@@ -421,6 +427,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "backend_catalog", .module = backend_catalog_mod },
+            .{ .name = "qd_observe", .module = qd_observe_mod },
+            .{ .name = "capability", .module = capability_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
             .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
             .{ .name = "devmatch", .module = devmatch_mod },
@@ -479,6 +487,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickformats", .module = qf_mod },
                 .{ .name = "cabi_error", .module = cabi_error_mod },
                 .{ .name = "backend_catalog", .module = backend_catalog_mod },
+                .{ .name = "qd_observe", .module = qd_observe_mod },
+                .{ .name = "capability", .module = capability_mod },
                 .{ .name = "op_contract", .module = op_contract_mod },
                 .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
                 .{ .name = "devmatch", .module = devmatch_mod },
@@ -514,6 +524,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickformats = qf_mod,
         .cabi_error = cabi_error_mod,
         .backend_catalog = backend_catalog_mod,
+        .qd_observe = qd_observe_mod,
+        .capability = capability_mod,
         .op_contract = op_contract_mod,
         .lifecycle_handle = lifecycle_handle_mod,
         .qsyaml = qsyaml_mod,
@@ -1334,6 +1346,29 @@ pub fn build(b: *std.Build) void {
         objc_no_env_step.dependOn(&run_objc_no_env.step);
     }
 
+    // Host-independent Objective-C source guard complementing qs_no_observe.h (N3):
+    // catches string-based ObjC dispatch and @available(macOS 26+) in any .m outside qd_observe.m.
+    {
+        const grep_mod = b.createModule(.{
+            .root_source_file = b.path("src/c/objc_observe_grep_check.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core_host.fsopen },
+            },
+        });
+        const grep_tests = b.addTest(.{
+            .name = "objc-observe-grep-check",
+            .root_module = grep_mod,
+        });
+        const run_grep = b.addRunArtifact(grep_tests);
+        run_grep.setCwd(b.path("."));
+        run_grep.has_side_effects = true;
+        test_step.dependOn(&run_grep.step);
+        objc_no_env_step.dependOn(&run_grep.step);
+    }
+
     const zc_handles = addZigCheckHandles(b, test_step, optimize);
     const zc_step = zc_handles.step;
 
@@ -1927,6 +1962,14 @@ pub fn build(b: *std.Build) void {
             .name = "devmatch-unit-test",
             .root_module = devmatch_mod,
         });
+        const qd_observe_unit_tests = b.addTest(.{
+            .name = "qd-observe-unit-test",
+            .root_module = core.qd_observe,
+        });
+        const capability_unit_tests = b.addTest(.{
+            .name = "capability-unit-test",
+            .root_module = core.capability,
+        });
         const qdev_unit_tests = b.addTest(.{
             .name = "quickdevice-unit-test",
             .root_module = qdev_mod,
@@ -1936,6 +1979,8 @@ pub fn build(b: *std.Build) void {
             .root_module = qdev_dep.module("quickdevice_tests"),
         });
         qdev_test_step.dependOn(&b.addRunArtifact(devmatch_unit_tests).step);
+        qdev_test_step.dependOn(&b.addRunArtifact(qd_observe_unit_tests).step);
+        qdev_test_step.dependOn(&b.addRunArtifact(capability_unit_tests).step);
         qdev_test_step.dependOn(&b.addRunArtifact(qdev_unit_tests).step);
         qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
     }

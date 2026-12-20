@@ -4192,3 +4192,57 @@ test "live row QPK-BOUNDARY-1: strings_only_in_owners confines RESERVED_KEYS lit
     try st.finalize(a, &single, NO_ALLOW, &r);
     try expectSingleFinding(&r, "QPK-BOUNDARY-1", 1, 34, "bad");
 }
+
+test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to declared owners (runner.zig excluded)" {
+    const a = std.testing.allocator;
+    const cap1 = findLiveRow("CAP-1") orelse return error.MissingCap1Row;
+    const cap2 = findLiveRow("CAP-2") orelse return error.MissingCap2Row;
+
+    // CAP-1: packages/quickpack/src/runner.zig is NOT an owner (avoids clash with QPK-2/QPK-3).
+    {
+        const single = [_]zc.Row{cap1};
+        var r_bad = try zc.checkSource(
+            a,
+            "packages/quickpack/src/runner.zig",
+            "pub fn bad(c: anytype, o: anytype) bool { return c.naxEligible(o); }\n",
+            &single,
+            NO_ALLOW,
+        );
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "CAP-1"));
+
+        var r_ok = try zc.checkSource(
+            a,
+            "packages/quickdevice/src/probe.zig",
+            "pub fn ok(c: anytype, o: anytype) bool { return c.naxEligible(o); }\n",
+            &single,
+            NO_ALLOW,
+        );
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "CAP-1"));
+    }
+
+    // CAP-2: random core files cannot call qd_observe / observeDevice directly.
+    {
+        const single = [_]zc.Row{cap2};
+        var r_bad = try zc.checkSource(
+            a,
+            "src/device.zig",
+            "pub fn bad(o: anytype, d: *anyopaque) void { _ = o.observeDevice(d); }\n",
+            &single,
+            NO_ALLOW,
+        );
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "CAP-2"));
+
+        var r_ok = try zc.checkSource(
+            a,
+            "src/backend/metal.zig",
+            "pub fn ok(o: anytype, d: *anyopaque) void { _ = o.observeDevice(d); }\n",
+            &single,
+            NO_ALLOW,
+        );
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "CAP-2"));
+    }
+}
