@@ -479,7 +479,10 @@ pub fn addCoreGraphAudit(
                         }
                     }
                 },
-                else => {},
+                .other_step, .system_lib => {},
+                .static_path, .assembly_file, .win32_resource_file => {
+                    col.failf("INCOMPLETE: unsupported authorized link_object kind '{s}' in core build graph", .{@tagName(lo)});
+                },
             }
         }
     }
@@ -599,7 +602,10 @@ pub fn addCoreGraphAudit(
                         }
                     }
                 },
-                else => {},
+                .other_step, .system_lib => {},
+                .static_path, .assembly_file, .win32_resource_file => {
+                    col.failf("INCOMPLETE: unsupported module link_object kind '{s}' in core build graph", .{@tagName(lo)});
+                },
             }
         }
     }
