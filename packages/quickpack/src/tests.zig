@@ -8532,6 +8532,359 @@ test "manifest: isValidHostMetalBackendRev single owner accepts main and full SH
     try std.testing.expect(manifest.isValidHostMetalBackendRev(manifest.defaultMetalBackendRev()));
 }
 
+test "quickpack.entrypoints (#786): selectBuildCommand follows canonical entrypoint precedence" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const pkg_yaml =
+        \\package:
+        \\  name: ep786_pkg
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  metal:
+        \\    library: zig-out/lib/libpkg_metal.dylib
+        \\    symbol: qs_pkg_metal
+        \\    build: zig build pkg-metal
+        \\  default:
+        \\    library: zig-out/lib/libpkg_default.dylib
+        \\    symbol: qs_pkg_default
+        \\    build: zig build pkg-default
+        \\
+    ;
+    try tmp.dir.createDirPath(io, "dep");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep/quickpack.yaml", .data = pkg_yaml });
+    const dep_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/dep", .{&tmp.sub_path});
+    defer alloc.free(dep_dir);
+
+    var pkg_m = try manifest.Manifest.parseFromYaml(alloc, pkg_yaml);
+    defer pkg_m.deinit();
+
+    // Case 1: consumer overrides `metal` without `.build`, sets `dep.build_cmd`.
+    // Must use `dep.build_cmd`, NOT fall through to shadowed `pkg.metal.build`.
+    {
+        var consumer_m = try manifest.Manifest.parseFromYaml(alloc,
+            \\backends:
+            \\  ep786_pkg:
+            \\    source: path
+            \\    path: ./dep
+            \\    build: zig build consumer-metal-fallback
+            \\    entrypoints:
+            \\      metal:
+            \\        library: zig-out/lib/libconsumer_metal.dylib
+            \\        symbol: qs_consumer_metal
+            \\
+        );
+        defer consumer_m.deinit();
+        const dep = consumer_m.findDepConst("ep786_pkg").?;
+
+        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "metal")).?;
+        defer loaded.deinit(alloc);
+        try std.testing.expectEqualStrings("zig-out/lib/libconsumer_metal.dylib", loaded.library);
+        try std.testing.expectEqualStrings(
+            "zig build consumer-metal-fallback",
+            fetcher.selectBuildCommand(dep, &pkg_m, "metal").?,
+        );
+    }
+
+    // Case 2: consumer overrides `metal` without `.build` and without `dep.build_cmd`.
+    // Must NOT fall through to shadowed `pkg.metal.build`.
+    {
+        var consumer_m = try manifest.Manifest.parseFromYaml(alloc,
+            \\backends:
+            \\  ep786_pkg:
+            \\    source: path
+            \\    path: ./dep
+            \\    entrypoints:
+            \\      metal:
+            \\        library: zig-out/lib/libprebuilt_metal.dylib
+            \\        symbol: qs_prebuilt_metal
+            \\
+        );
+        defer consumer_m.deinit();
+        const dep = consumer_m.findDepConst("ep786_pkg").?;
+
+        try std.testing.expect(fetcher.selectBuildCommand(dep, &pkg_m, "metal") == null);
+    }
+
+    // Case 3: consumer `default.build` + `dep.build_cmd` on `cpu` (no specific match).
+    // Selected entrypoint is consumer `default`, so its `.build` must match `loadDepEntrypointAt`.
+    {
+        var consumer_m = try manifest.Manifest.parseFromYaml(alloc,
+            \\backends:
+            \\  ep786_pkg:
+            \\    source: path
+            \\    path: ./dep
+            \\    build: zig build dep-fallback
+            \\    entrypoints:
+            \\      default:
+            \\        library: zig-out/lib/libconsumer_default.dylib
+            \\        symbol: qs_consumer_default
+            \\        build: zig build consumer-default
+            \\
+        );
+        defer consumer_m.deinit();
+        const dep = consumer_m.findDepConst("ep786_pkg").?;
+
+        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "cpu")).?;
+        defer loaded.deinit(alloc);
+        try std.testing.expectEqualStrings("zig-out/lib/libconsumer_default.dylib", loaded.library);
+        try std.testing.expectEqualStrings("zig build consumer-default", loaded.build.?);
+        try std.testing.expectEqualStrings(
+            "zig build consumer-default",
+            fetcher.selectBuildCommand(dep, &pkg_m, "cpu").?,
+        );
+    }
+
+    // Case 4: consumer overrides `default` without `.build` and without `dep.build_cmd` on `cpu`.
+    // Must NOT fall through to shadowed `pkg.default.build`.
+    {
+        var consumer_m = try manifest.Manifest.parseFromYaml(alloc,
+            \\backends:
+            \\  ep786_pkg:
+            \\    source: path
+            \\    path: ./dep
+            \\    entrypoints:
+            \\      default:
+            \\        library: zig-out/lib/libconsumer_default.dylib
+            \\        symbol: qs_consumer_default
+            \\
+        );
+        defer consumer_m.deinit();
+        const dep = consumer_m.findDepConst("ep786_pkg").?;
+
+        try std.testing.expect(fetcher.selectBuildCommand(dep, &pkg_m, "cpu") == null);
+    }
+}
+
+test "quickpack.entrypoints (#786): install scan, build command, and qpk run agree when package endpoint beats consumer default" {
+    const builtin = @import("builtin");
+    const approval = @import("approval.zig");
+    const runner = @import("runner.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root_rel);
+
+    const orig_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(orig_cwd);
+    const orig_cwd_z = try alloc.dupeSentinel(u8, orig_cwd, 0);
+    defer alloc.free(orig_cwd_z);
+
+    const project_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ orig_cwd, root_rel });
+    defer alloc.free(project_dir);
+    const project_dir_z = try alloc.dupeSentinel(u8, project_dir, 0);
+    defer alloc.free(project_dir_z);
+
+    const pkg_yaml = try std.fmt.allocPrint(alloc,
+        \\package:
+        \\  name: ep786_be
+        \\  version: 0.1.0
+        \\  license: MIT
+        \\entrypoints:
+        \\  metal:
+        \\    library: zig-out/lib/libb{s}
+        \\    symbol: ep786_b_init
+        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libb{s}"
+        \\
+    , .{ suffix, suffix });
+    defer alloc.free(pkg_yaml);
+
+    const consumer_yaml = try std.fmt.allocPrint(alloc,
+        \\package:
+        \\  name: ep786-consumer
+        \\  version: 0.1.0
+        \\scripts:
+        \\  dump: 'env | sort > dump.env'
+        \\backends:
+        \\  ep786_be:
+        \\    source: path
+        \\    path: ./dep_src
+        \\    entrypoints:
+        \\      default:
+        \\        library: zig-out/lib/liba{s}
+        \\        symbol: ep786_a_init
+        \\
+    , .{suffix});
+    defer alloc.free(consumer_yaml);
+
+    try tmp.dir.createDirPath(io, "dep_src");
+    try tmp.dir.createDirPath(io, "qpk_home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep_src/quickpack.yaml", .data = pkg_yaml });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "dep_src/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = consumer_yaml });
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(project_dir_z.ptr));
+    defer _ = std.c.chdir(orig_cwd_z.ptr);
+
+    const qpk_home = try std.fmt.allocPrint(alloc, "{s}/qpk_home", .{project_dir});
+    defer alloc.free(qpk_home);
+
+    var consumer_m = try manifest.Manifest.parseFromYaml(alloc, consumer_yaml);
+    defer consumer_m.deinit();
+    const dep = consumer_m.findDepConst("ep786_be").?;
+
+    // 1. Request and grant approval for the build selected on endpoint `metal`.
+    var req: approval.Request = .{ .name = "ep786_be" };
+    var pre_le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
+        .run_builds = false,
+        .request = &req,
+        .enforce_approval = true,
+        .home_env = .{ .quickpack_home = qpk_home },
+    });
+    defer pre_le.deinit(alloc);
+    try std.testing.expect(req.digest != null);
+    try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req.digest.?, true);
+
+    // 2. Run approved install: build produces `libb.<ext>`, and install scan must expect `libb.<ext>`
+    //    (package `metal`), NOT `liba.<ext>` (consumer `default`).
+    var le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
+        .run_builds = true,
+        .enforce_approval = true,
+        .home_env = .{ .quickpack_home = qpk_home },
+    });
+    defer le.deinit(alloc);
+
+    // 3. `loadDepEntrypointAt` and `qpk run` must export the exact same `libb.<ext>` entrypoint.
+    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, ".quickpack/backends/ep786_be", "metal")).?;
+    defer loaded.deinit(alloc);
+    const expected_rel = try std.fmt.allocPrint(alloc, "zig-out/lib/libb{s}", .{suffix});
+    defer alloc.free(expected_rel);
+    try std.testing.expectEqualStrings(expected_rel, loaded.library);
+    try std.testing.expectEqualStrings("ep786_b_init", loaded.symbol.?);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", qpk_home);
+    const rc = try runner.runScriptWithOverrides(alloc, io, &env, .{ .home = .{ .quickpack_home = qpk_home } }, &consumer_m, "dump", &.{}, "metal", null, null, null);
+    try std.testing.expectEqual(@as(u8, 0), rc);
+
+    const dump = try std.Io.Dir.cwd().readFileAlloc(io, "dump.env", alloc, .limited(256 * 1024));
+    defer alloc.free(dump);
+    const expected_lib_suffix = try std.fmt.allocPrint(alloc, "/.quickpack/backends/ep786_be/zig-out/lib/libb{s}\n", .{suffix});
+    defer alloc.free(expected_lib_suffix);
+    try std.testing.expect(std.mem.indexOf(u8, dump, "QPK_ENTRY_EP786_BE_LIB=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dump, expected_lib_suffix) != null);
+    try std.testing.expect(std.mem.indexOf(u8, dump, "QPK_ENTRY_EP786_BE_SYMBOL=ep786_b_init\n") != null);
+}
+
+test "quickpack.entrypoints (#786): consumer specific override with dep.build_cmd agrees across build, install scan, and qpk run" {
+    const builtin = @import("builtin");
+    const approval = @import("approval.zig");
+    const runner = @import("runner.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root_rel);
+
+    const orig_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(orig_cwd);
+    const orig_cwd_z = try alloc.dupeSentinel(u8, orig_cwd, 0);
+    defer alloc.free(orig_cwd_z);
+
+    const project_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ orig_cwd, root_rel });
+    defer alloc.free(project_dir);
+    const project_dir_z = try alloc.dupeSentinel(u8, project_dir, 0);
+    defer alloc.free(project_dir_z);
+
+    const pkg_yaml = try std.fmt.allocPrint(alloc,
+        \\package:
+        \\  name: ep786_ov
+        \\  version: 0.1.0
+        \\  license: MIT
+        \\entrypoints:
+        \\  metal:
+        \\    library: zig-out/lib/libb{s}
+        \\    symbol: ep786_pkg_metal
+        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libb{s}"
+        \\
+    , .{ suffix, suffix });
+    defer alloc.free(pkg_yaml);
+
+    const consumer_yaml = try std.fmt.allocPrint(alloc,
+        \\package:
+        \\  name: ep786-ov-consumer
+        \\  version: 0.1.0
+        \\scripts:
+        \\  dump: 'env | sort > dump.env'
+        \\backends:
+        \\  ep786_ov:
+        \\    source: path
+        \\    path: ./dep_src
+        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/liba{s}"
+        \\    entrypoints:
+        \\      metal:
+        \\        library: zig-out/lib/liba{s}
+        \\        symbol: ep786_consumer_metal
+        \\
+    , .{ suffix, suffix });
+    defer alloc.free(consumer_yaml);
+
+    try tmp.dir.createDirPath(io, "dep_src");
+    try tmp.dir.createDirPath(io, "qpk_home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep_src/quickpack.yaml", .data = pkg_yaml });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "dep_src/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = consumer_yaml });
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(project_dir_z.ptr));
+    defer _ = std.c.chdir(orig_cwd_z.ptr);
+
+    const qpk_home = try std.fmt.allocPrint(alloc, "{s}/qpk_home", .{project_dir});
+    defer alloc.free(qpk_home);
+
+    var consumer_m = try manifest.Manifest.parseFromYaml(alloc, consumer_yaml);
+    defer consumer_m.deinit();
+    const dep = consumer_m.findDepConst("ep786_ov").?;
+
+    var req: approval.Request = .{ .name = "ep786_ov" };
+    var pre_le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
+        .run_builds = false,
+        .request = &req,
+        .enforce_approval = true,
+        .home_env = .{ .quickpack_home = qpk_home },
+    });
+    defer pre_le.deinit(alloc);
+    try std.testing.expect(req.digest != null);
+    try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req.digest.?, true);
+
+    // Approved install must execute `dep.build_cmd` (creating `liba.<ext>`), NOT package `metal.build`
+    // (which would create `libb.<ext>` and trip the install scan expecting `liba.<ext>`).
+    var le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
+        .run_builds = true,
+        .enforce_approval = true,
+        .home_env = .{ .quickpack_home = qpk_home },
+    });
+    defer le.deinit(alloc);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", qpk_home);
+    const rc = try runner.runScriptWithOverrides(alloc, io, &env, .{ .home = .{ .quickpack_home = qpk_home } }, &consumer_m, "dump", &.{}, "metal", null, null, null);
+    try std.testing.expectEqual(@as(u8, 0), rc);
+
+    const dump = try std.Io.Dir.cwd().readFileAlloc(io, "dump.env", alloc, .limited(256 * 1024));
+    defer alloc.free(dump);
+    const expected_lib_suffix = try std.fmt.allocPrint(alloc, "/.quickpack/backends/ep786_ov/zig-out/lib/liba{s}\n", .{suffix});
+    defer alloc.free(expected_lib_suffix);
+    try std.testing.expect(std.mem.indexOf(u8, dump, expected_lib_suffix) != null);
+    try std.testing.expect(std.mem.indexOf(u8, dump, "QPK_ENTRY_EP786_OV_SYMBOL=ep786_consumer_metal\n") != null);
+}
+
 test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lock" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
