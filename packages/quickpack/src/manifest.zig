@@ -1877,7 +1877,7 @@ pub const LockEntry = struct {
         var best_ver: ?semver.Version = null;
         for (self.edges.items) |edge| {
             const tag = edge.tag orelse continue;
-            const parsed = semver.parseTagVersion(tag, scope_buf[0..scope_len]) orelse continue;
+            const parsed = semver.parseTagVersion(tag, scope_buf[0..scope_len], self.subdir == null) orelse continue;
             if (best_ver == null or semver.Version.order(parsed.version, best_ver.?) == .gt) {
                 best_ver = parsed.version;
             }
