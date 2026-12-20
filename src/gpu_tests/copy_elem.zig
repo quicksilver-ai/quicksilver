@@ -2373,6 +2373,7 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
 
     // 1. qs_arange_bf16: non-bf16-exact start/step so RNE differs from truncation on 3/14
     //    elements, with exact quotient 14.0 so mlx_array_size == n kills floor+1 count bugs.
+    //    Stock steps by bf16(start + step) - bf16(start), not by bf16(step).
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
@@ -2384,13 +2385,15 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
         try std.testing.expectEqual(n, m.mlx_array_size(out));
         const got = m.mlx_array_data_bfloat16(out).?[0..n];
+        const start_bf = qs.bf16ToF32(qs.f32ToBf16(@floatCast(start)));
+        const step_bf = qs.bf16ToF32(qs.f32ToBf16(qs.bf16ToF32(qs.f32ToBf16(@floatCast(start + step))) - start_bf));
         for (0..n) |i| {
-            const ref_f: f32 = @as(f32, @floatCast(start)) + @as(f32, @floatFromInt(i)) * @as(f32, @floatCast(step));
-            try std.testing.expectEqual(qs.f32ToBf16(ref_f), got[i]);
+            try std.testing.expectEqual(qs.f32ToBf16(start_bf + @as(f32, @floatFromInt(i)) * step_bf), got[i]);
         }
     }
 
     // 2. qs_arange_f16: descending non-f16-exact step (10/13 differ from f16-via-bf16, 4/13 round up).
+    //    Stock steps by f16(start + step) - f16(start), not by f16(step).
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
@@ -2400,8 +2403,10 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&out, start, stop, step, .float16, s));
         const n: usize = 13; // ceil(17.005859375 / 1.37548828125) = ceil(12.3635...) = 13
         const got = try elemSlice2EvalAndRead(f16, out, n);
+        const start_h: f16 = @floatCast(start);
+        const step_h: f16 = @as(f16, @floatCast(start + step)) - start_h;
         for (0..n) |i| {
-            const ref_f: f32 = @as(f32, @floatCast(start)) + @as(f32, @floatFromInt(i)) * @as(f32, @floatCast(step));
+            const ref_f: f32 = @as(f32, start_h) + @as(f32, @floatFromInt(i)) * @as(f32, step_h);
             const ref_h: f16 = @floatCast(ref_f);
             try std.testing.expectEqual(@as(u16, @bitCast(ref_h)), @as(u16, @bitCast(got[i])));
         }

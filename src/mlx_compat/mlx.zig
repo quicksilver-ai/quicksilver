@@ -5129,15 +5129,6 @@ const QsCastAnyParams = extern struct {
     strides: [8]i64 = @splat(0),
 };
 
-const QsArangeParams = extern struct {
-    count: u32,
-    _pad: u32 = 0,
-    start: f32 = 0,
-    step: f32 = 1,
-    start_i: i64 = 0,
-    step_i: i64 = 1,
-};
-
 const QsFill64Params = extern struct {
     count: u32,
     _pad: u32 = 0,
@@ -6977,29 +6968,66 @@ pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_
         .float32 => "qs_arange_f32",
         .bfloat16 => "qs_arange_bf16",
         .float16 => "qs_arange_f16",
+        .int8 => "qs_arange_i8",
+        .int16 => "qs_arange_i16",
         .int32 => "qs_arange_i32",
+        .int64 => "qs_arange_i64",
+        .uint8 => "qs_arange_u8",
+        .uint16 => "qs_arange_u16",
         .uint32 => "qs_arange_u32",
-        else => return -1,
+        .uint64 => "qs_arange_u64",
+        .bool_ => return -1,
     };
-    const params: QsArangeParams = .{
-        .count = count,
-        .start = @floatCast(start),
-        .step = @floatCast(step),
-        .start_i = if (dt == .int32 or dt == .uint32) safeFloatToInt(i64, start) else 0,
-        .step_i = if (dt == .int32 or dt == .uint32) safeFloatToInt(i64, step) else 1,
-    };
+    const scalars = arangeScalars(dt, start, step);
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, p: QsArangeParams, nm: [:0]const u8) ext.Error!void {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, s: [2]u64, n: u32, nm: [:0]const u8) ext.Error!void {
             const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
             enc.setPipeline(pso);
             try enc.setTensor(outs[0].tensor, 0);
-            try enc.setValue(QsArangeParams, &p, 1);
-            try enc.dispatchThreads(.{ p.count, 1, 1 }, .{ @min(p.count, 256), 1, 1 });
+            try enc.setValue(u64, &s[0], 1);
+            try enc.setValue(u64, &s[1], 2);
+            try enc.setValue(u32, &n, 3);
+            try enc.dispatchThreads(.{ n, 1, 1 }, .{ @min(n, 256), 1, 1 });
         }
     };
-    const out = encodeOpAlloc1(&.{}, .{ .dims = &dims, .dt = dt }, Runner.run, .{ params, fn_name }) catch return -1;
+    const out = encodeOpAlloc1(&.{}, .{ .dims = &dims, .dt = dt }, Runner.run, .{ scalars, count, fn_name }) catch return -1;
     assignResult(res, out);
     return 0;
+}
+
+/// Stock MLX's Arange scalars: start and start + step cast to the output dtype, and the step is
+/// their difference in that dtype. Returns the bits of each, zero-extended to 8 bytes (the kernel
+/// reads the low bytes).
+fn arangeScalars(dt: ext.DType, start: f64, step: f64) [2]u64 {
+    const next = start + step;
+    return switch (dt) {
+        .float32 => blk: {
+            const s: f32 = @floatCast(start);
+            const n: f32 = @floatCast(next);
+            break :blk .{ @as(u32, @bitCast(s)), @as(u32, @bitCast(n - s)) };
+        },
+        .float16 => blk: {
+            const s: f16 = @floatCast(start);
+            const n: f16 = @floatCast(next);
+            break :blk .{ @as(u16, @bitCast(s)), @as(u16, @bitCast(n - s)) };
+        },
+        .bfloat16 => blk: {
+            // MLX's host bfloat16_t converts from float and subtracts in float.
+            const s = ext.bf16ToF32(ext.f32ToBf16(@floatCast(start)));
+            const n = ext.bf16ToF32(ext.f32ToBf16(@floatCast(next)));
+            break :blk .{ ext.f32ToBf16(s), ext.f32ToBf16(n - s) };
+        },
+        .uint64 => blk: {
+            const s = safeFloatToInt(u64, start);
+            break :blk .{ s, safeFloatToInt(u64, next) -% s };
+        },
+        // The narrower integer kernels read the low bytes, so wrapping in 64 bits matches
+        // the subtraction in the output dtype.
+        else => blk: {
+            const s = safeFloatToInt(i64, start);
+            break :blk .{ @bitCast(s), @bitCast(safeFloatToInt(i64, next) -% s) };
+        },
+    };
 }
 
 pub fn mlx_pad(
