@@ -5,43 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 
-static unsigned int g_hw_wave = 64u;
-static unsigned int g_tid_x = 0u;
-static unsigned int g_bdim_x = 64u;
-static unsigned int g_wave_vals[64];
-
-static unsigned int qs_sim_wavefrontsize() { return g_hw_wave; }
-static unsigned int qs_sim_workgroup_id_x() { return 0u; }
-static unsigned int qs_sim_workgroup_id_y() { return 0u; }
-static unsigned int qs_sim_workitem_id_x() { return g_tid_x; }
-static unsigned int qs_sim_workitem_id_y() { return 0u; }
-static unsigned int qs_sim_workgroup_size_x() { return g_bdim_x; }
-static unsigned int qs_sim_workgroup_size_y() { return 1u; }
-static int qs_sim_ds_bpermute(int byte_addr, int /*val*/) {
-    unsigned int hw_lane = (unsigned int)(byte_addr >> 2);
-    unsigned int wave_base = (g_tid_x / g_hw_wave) * g_hw_wave;
-    return (int)g_wave_vals[wave_base + (hw_lane % g_hw_wave)];
-}
-static void qs_sim_fence(int, const char*) {}
-static void qs_sim_s_barrier() {}
-
-#define __HIP__ 1
-#define __AMDGCN__ 1
-#define __builtin_amdgcn_wavefrontsize()        qs_sim_wavefrontsize()
-#define __builtin_amdgcn_workgroup_id_x()       qs_sim_workgroup_id_x()
-#define __builtin_amdgcn_workgroup_id_y()       qs_sim_workgroup_id_y()
-#define __builtin_amdgcn_workitem_id_x()        qs_sim_workitem_id_x()
-#define __builtin_amdgcn_workitem_id_y()        qs_sim_workitem_id_y()
-#define __builtin_amdgcn_workgroup_size_x()     qs_sim_workgroup_size_x()
-#define __builtin_amdgcn_workgroup_size_y()     qs_sim_workgroup_size_y()
-#define __builtin_amdgcn_ds_bpermute(addr, val) qs_sim_ds_bpermute((addr), (val))
-#define __builtin_amdgcn_fence(ord, scope)      qs_sim_fence((ord), (scope))
-#define __builtin_amdgcn_s_barrier()            qs_sim_s_barrier()
-// Strip GPU-only function/variable attributes for host execution while keeping `always_inline`.
-#define device
-#define global
-#define shared
-
+#include "wave64_sim.hpp"
 #include "qs_kernel.h"
 
 #undef device
