@@ -3,3 +3,4 @@
 # Format: <rel_path>\t<comma-separated backends: metal|cuda|hip|rdna4_hsa>\t<math_mode: precise|mlx_safe>
 # Any `.qk.hpp` without an entry here fails closed by compiling on ALL backends in `precise` mode.
 kernels/qs_elem_unary_binary.qk.hpp	metal	precise
+kernels/qs_elem_movement.qk.hpp	metal	precise
