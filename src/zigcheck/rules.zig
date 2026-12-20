@@ -28,20 +28,26 @@ fn ruleTargetDecls(rule: root.Rule) []const []const u8 {
 fn rowExtraOwnerCount(row: root.Row) usize {
     return switch (row.rule) {
         .untrusted_git_subcommands => |spec| spec.verify_owners.len + spec.listing_owners.len + spec.clone_owners.len + spec.excluded_sites.len,
+        .extern_gate => |spec| spec.owner_rows.len,
         else => 0,
     };
 }
 
 fn rowExtraOwnerAt(row: root.Row, idx: usize) root.Site {
-    const spec = row.rule.untrusted_git_subcommands;
-    var i = idx;
-    if (i < spec.verify_owners.len) return spec.verify_owners[i];
-    i -= spec.verify_owners.len;
-    if (i < spec.listing_owners.len) return spec.listing_owners[i];
-    i -= spec.listing_owners.len;
-    if (i < spec.clone_owners.len) return spec.clone_owners[i];
-    i -= spec.clone_owners.len;
-    return spec.excluded_sites[i];
+    return switch (row.rule) {
+        .untrusted_git_subcommands => |spec| blk: {
+            var i = idx;
+            if (i < spec.verify_owners.len) break :blk spec.verify_owners[i];
+            i -= spec.verify_owners.len;
+            if (i < spec.listing_owners.len) break :blk spec.listing_owners[i];
+            i -= spec.listing_owners.len;
+            if (i < spec.clone_owners.len) break :blk spec.clone_owners[i];
+            i -= spec.clone_owners.len;
+            break :blk spec.excluded_sites[i];
+        },
+        .extern_gate => |spec| .{ .path = spec.owner_rows[idx].path },
+        else => unreachable,
+    };
 }
 
 /// Mutable cross-file state tracking matched scopes, seen owners, seen rule target decls,
@@ -51,6 +57,7 @@ pub const RunState = struct {
     owner_seen: [][]bool,
     rule_decl_seen: [][]bool,
     extra_owner_seen: [][]bool,
+    extern_owner_hits: [][]u32,
     allow_hits: [][]u32,
     computed_hits: []u32,
 
@@ -94,6 +101,20 @@ pub const RunState = struct {
             init_extra += 1;
         }
 
+        const extern_owner_hits = try allocator.alloc([]u32, rows.len);
+        errdefer allocator.free(extern_owner_hits);
+        var init_ext_owners: usize = 0;
+        errdefer for (extern_owner_hits[0..init_ext_owners]) |s| allocator.free(s);
+        for (rows, 0..) |row, i| {
+            const count: usize = switch (row.rule) {
+                .extern_gate => |spec| spec.owner_rows.len,
+                else => 0,
+            };
+            extern_owner_hits[i] = try allocator.alloc(u32, count);
+            @memset(extern_owner_hits[i], 0);
+            init_ext_owners += 1;
+        }
+
         const allow_hits = try allocator.alloc([]u32, rows.len);
         errdefer allocator.free(allow_hits);
         var init_allows: usize = 0;
@@ -113,6 +134,7 @@ pub const RunState = struct {
             .owner_seen = owner_seen,
             .rule_decl_seen = rule_decl_seen,
             .extra_owner_seen = extra_owner_seen,
+            .extern_owner_hits = extern_owner_hits,
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
         };
@@ -126,6 +148,8 @@ pub const RunState = struct {
         allocator.free(self.rule_decl_seen);
         for (self.extra_owner_seen) |s| allocator.free(s);
         allocator.free(self.extra_owner_seen);
+        for (self.extern_owner_hits) |s| allocator.free(s);
+        allocator.free(self.extern_owner_hits);
         for (self.allow_hits) |s| allocator.free(s);
         allocator.free(self.allow_hits);
         allocator.free(self.computed_hits);
@@ -179,6 +203,22 @@ pub const RunState = struct {
                     defer allocator.free(msg);
                     try report.addFinding(allocator, owner.path, 1, 1, "ZC-SCOPE", msg, owner.decl orelse "");
                 }
+            }
+            switch (row.rule) {
+                .extern_gate => |spec| {
+                    for (spec.owner_rows, 0..) |orow, oi| {
+                        if (self.extern_owner_hits[ri][oi] == 0) {
+                            const msg = try std.fmt.allocPrint(
+                                allocator,
+                                "row '{s}' extern owner row for '{s}' ({s}) has 0 hits",
+                                .{ row.id, orow.path, orow.plg_row_id },
+                            );
+                            defer allocator.free(msg);
+                            try report.addFinding(allocator, orow.path, 1, 1, "ZC-STALE", msg, "");
+                        }
+                    }
+                },
+                else => {},
             }
             for (row.allow, 0..) |a, ai| {
                 if (self.allow_hits[ri][ai] < a.count) {
@@ -341,6 +381,8 @@ const Walker = struct {
     has_receiver_calls_rule: bool = false,
     has_literal_arg_rule: bool = false,
     has_std_path_gate_rule: bool = false,
+    has_extern_gate_rule: bool = false,
+    has_no_inline_asm_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
@@ -356,7 +398,7 @@ const Walker = struct {
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn needsTokenTables(self: *const Walker) bool {
-        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule;
+        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_no_inline_asm_rule;
     }
 
     fn tokInTest(self: *const Walker, tok: Ast.TokenIndex) bool {
@@ -528,6 +570,19 @@ const Walker = struct {
         const row = self.rows[row_i];
         for (row.allow, 0..) |a, ai| {
             if (a.allow_type != want_type) continue;
+            if (!siteMatches(self.rel_path, cur_decl, a.site)) continue;
+            const want_name = a.name orelse continue;
+            if (!std.mem.eql(u8, hit_name, want_name)) continue;
+            self.state.allow_hits[row_i][ai] += 1;
+            if (self.state.allow_hits[row_i][ai] <= a.count) return true;
+            return false;
+        }
+        return false;
+    }
+
+    fn consumeNamedAllow(self: *Walker, row_i: usize, cur_decl: []const u8, hit_name: []const u8) bool {
+        const row = self.rows[row_i];
+        for (row.allow, 0..) |a, ai| {
             if (!siteMatches(self.rel_path, cur_decl, a.site)) continue;
             const want_name = a.name orelse continue;
             if (!std.mem.eql(u8, hit_name, want_name)) continue;
@@ -775,7 +830,7 @@ const Walker = struct {
                                     }
                                 }
                             },
-                            .names_only_in_owners, .strings_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate => {},
+                            .names_only_in_owners, .strings_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm => {},
                         }
                     }
                 }
@@ -836,7 +891,7 @@ const Walker = struct {
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate => {},
+                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm => {},
                             }
                         }
                     }
@@ -909,7 +964,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate => {},
+                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm => {},
                 }
             }
         }
@@ -1137,77 +1192,6 @@ const Walker = struct {
                                         }
                                     }
                                 }
-                            } else if (std.mem.eql(u8, bname, "@extern") and ctx.spec.extern_symbols.len > 0) {
-                                const cur_decl = ctx.walker.tokDecl(main_tok);
-                                if (params.len < 2) {
-                                    try ctx.walker.emitRowHitAtDecl(
-                                        ctx.row_i,
-                                        main_tok,
-                                        cur_decl,
-                                        "@extern",
-                                        "malformed @extern missing options argument outside owner (fail-closed)",
-                                    );
-                                    return true;
-                                }
-                                switch (try extractExternName(ctx.walker.scratch, tree, params[1])) {
-                                    .literal => |lit| {
-                                        if (listContains(ctx.spec.extern_symbols, lit.name)) {
-                                            const msg = try std.fmt.allocPrint(
-                                                ctx.walker.allocator,
-                                                "forbidden @extern filesystem symbol '{s}' outside owner",
-                                                .{lit.name},
-                                            );
-                                            defer ctx.walker.allocator.free(msg);
-                                            try ctx.walker.emitRowHitAtDecl(ctx.row_i, lit.tok, cur_decl, lit.name, msg);
-                                        }
-                                    },
-                                    .non_literal => |tok| {
-                                        try ctx.walker.emitRowHitAtDecl(
-                                            ctx.row_i,
-                                            tok,
-                                            cur_decl,
-                                            "@extern",
-                                            "non-literal @extern .name outside owner (fail-closed)",
-                                        );
-                                    },
-                                }
-                            }
-                        },
-                        .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
-                            if (ctx.spec.extern_symbols.len == 0) return true;
-                            var pbuf: [1]Ast.Node.Index = undefined;
-                            const fp = tree.fullFnProto(&pbuf, node) orelse return true;
-                            const ext_tok = fp.extern_export_inline_token orelse return true;
-                            if (tree.tokenTag(ext_tok) != .keyword_extern) return true;
-                            const name_tok = fp.name_token orelse return true;
-                            const sym_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(name_tok));
-                            if (listContains(ctx.spec.extern_symbols, sym_name)) {
-                                const cur_decl = ctx.walker.tokDecl(name_tok);
-                                const msg = try std.fmt.allocPrint(
-                                    ctx.walker.allocator,
-                                    "forbidden extern filesystem declaration '{s}' outside owner",
-                                    .{sym_name},
-                                );
-                                defer ctx.walker.allocator.free(msg);
-                                try ctx.walker.emitRowHitAtDecl(ctx.row_i, name_tok, cur_decl, sym_name, msg);
-                            }
-                        },
-                        .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
-                            if (ctx.spec.extern_symbols.len == 0) return true;
-                            const vd = tree.fullVarDecl(node) orelse return true;
-                            const ext_tok = vd.extern_export_token orelse return true;
-                            if (tree.tokenTag(ext_tok) != .keyword_extern) return true;
-                            const name_tok = vd.ast.mut_token + 1;
-                            const sym_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(name_tok));
-                            if (listContains(ctx.spec.extern_symbols, sym_name)) {
-                                const cur_decl = ctx.walker.tokDecl(name_tok);
-                                const msg = try std.fmt.allocPrint(
-                                    ctx.walker.allocator,
-                                    "forbidden extern filesystem symbol '{s}' outside owner",
-                                    .{sym_name},
-                                );
-                                defer ctx.walker.allocator.free(msg);
-                                try ctx.walker.emitRowHitAtDecl(ctx.row_i, name_tok, cur_decl, sym_name, msg);
                             }
                         },
                         else => {},
@@ -1535,6 +1519,225 @@ const Walker = struct {
                 .include_tests = row.include_tests,
                 .spec = spec,
                 .pm = pm,
+            };
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
+    fn checkExternSymbol(
+        self: *Walker,
+        row_i: usize,
+        spec: root.ExternGate,
+        tok: Ast.TokenIndex,
+        cur_decl: []const u8,
+        sym_name: []const u8,
+        is_pub: bool,
+    ) !void {
+        for (spec.owner_rows, 0..) |orow, oi| {
+            if (!sitePathMatches(self.rel_path, orow.path)) continue;
+            const plg_ri = self.findRowIndexById(orow.plg_row_id) orelse {
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "extern owner row for '{s}' references unknown row '{s}'",
+                    .{ orow.path, orow.plg_row_id },
+                );
+                defer self.allocator.free(msg);
+                try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
+                return;
+            };
+            const plg_spec = switch (self.rows[plg_ri].rule) {
+                .names_only_in_owners => |ns| ns,
+                else => {
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "extern owner row for '{s}' references non-name row '{s}'",
+                        .{ orow.path, orow.plg_row_id },
+                    );
+                    defer self.allocator.free(msg);
+                    try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
+                    return;
+                },
+            };
+            if (matchersMatch(plg_spec.names, sym_name) and !matchersMatch(plg_spec.exclude, sym_name)) {
+                if (is_pub and !orow.allow_pub) {
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "extern symbol '{s}' in owner '{s}' may not be 'pub' (B2)",
+                        .{ sym_name, orow.path },
+                    );
+                    defer self.allocator.free(msg);
+                    try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
+                    return;
+                }
+                self.state.extern_owner_hits[row_i][oi] += 1;
+                return;
+            }
+        }
+
+        if (is_pub) {
+            const msg = try std.fmt.allocPrint(
+                self.allocator,
+                "extern symbol '{s}' outside owner row must not be 'pub' (B2)",
+                .{sym_name},
+            );
+            defer self.allocator.free(msg);
+            try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
+            return;
+        }
+        if (self.consumeNamedAllow(row_i, cur_decl, sym_name)) return;
+        const msg = try std.fmt.allocPrint(
+            self.allocator,
+            "unallowlisted extern symbol '{s}'",
+            .{sym_name},
+        );
+        defer self.allocator.free(msg);
+        try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
+    }
+
+    fn evalExternGateRules(self: *Walker, pm: *const ast.ParentMap) !void {
+        if (!self.has_extern_gate_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            const spec = switch (row.rule) {
+                .extern_gate => |s| s,
+                else => continue,
+            };
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+            if (pathInScope(self.rel_path, spec.exempt_prefixes)) continue;
+            if (self.isOwnedHere(row, "")) continue;
+
+            const Ctx = struct {
+                walker: *Walker,
+                row_i: usize,
+                include_tests: bool,
+                spec: root.ExternGate,
+                pm: *const ast.ParentMap,
+            };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    const main_tok = tree.nodeMainToken(node);
+                    if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
+
+                    switch (tree.nodeTag(node)) {
+                        .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
+                            var pbuf: [1]Ast.Node.Index = undefined;
+                            const fp = tree.fullFnProto(&pbuf, node) orelse return true;
+                            const ext_tok = fp.extern_export_inline_token orelse return true;
+                            if (tree.tokenTag(ext_tok) != .keyword_extern) return true;
+                            const is_pub = fp.visib_token != null and tree.tokenTag(fp.visib_token.?) == .keyword_pub;
+                            const name_tok = fp.name_token orelse {
+                                const cur_decl = ctx.walker.tokDecl(ext_tok);
+                                try ctx.walker.emitUnallowableHit(
+                                    ctx.row_i,
+                                    ext_tok,
+                                    cur_decl,
+                                    "unnamed extern fn declaration is forbidden (fail-closed)",
+                                );
+                                return true;
+                            };
+                            const sym_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(name_tok));
+                            const cur_decl = ctx.walker.tokDecl(name_tok);
+                            try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, name_tok, cur_decl, sym_name, is_pub);
+                        },
+                        .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                            const vd = tree.fullVarDecl(node) orelse return true;
+                            const ext_tok = vd.extern_export_token orelse return true;
+                            if (tree.tokenTag(ext_tok) != .keyword_extern) return true;
+                            const is_pub = vd.visib_token != null and tree.tokenTag(vd.visib_token.?) == .keyword_pub;
+                            const name_tok = vd.ast.mut_token + 1;
+                            const sym_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(name_tok));
+                            const cur_decl = ctx.walker.tokDecl(name_tok);
+                            try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, name_tok, cur_decl, sym_name, is_pub);
+                        },
+                        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                            if (!std.mem.eql(u8, tree.tokenSlice(main_tok), "@extern")) return true;
+                            var pbuf: [2]Ast.Node.Index = undefined;
+                            const params = tree.builtinCallParams(&pbuf, node) orelse &.{};
+                            const cur_decl = ctx.walker.tokDecl(main_tok);
+                            if (params.len < 2) {
+                                try ctx.walker.emitUnallowableHit(
+                                    ctx.row_i,
+                                    main_tok,
+                                    cur_decl,
+                                    "malformed @extern missing options argument (fail-closed)",
+                                );
+                                return true;
+                            }
+                            switch (try extractExternName(ctx.walker.scratch, tree, params[1])) {
+                                .literal => |lit| {
+                                    const is_pub = isPubExternBuiltin(tree, ctx.pm, node);
+                                    try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, lit.tok, cur_decl, lit.name, is_pub);
+                                },
+                                .non_literal => |tok| {
+                                    try ctx.walker.emitUnallowableHit(
+                                        ctx.row_i,
+                                        tok,
+                                        cur_decl,
+                                        "non-literal @extern .name is forbidden (fail-closed)",
+                                    );
+                                },
+                            }
+                        },
+                        else => {},
+                    }
+                    return true;
+                }
+            };
+
+            var cctx: Ctx = .{
+                .walker = self,
+                .row_i = ri,
+                .include_tests = row.include_tests,
+                .spec = spec,
+                .pm = pm,
+            };
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
+    fn evalNoInlineAsmRules(self: *Walker) !void {
+        if (!self.has_no_inline_asm_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            switch (row.rule) {
+                .no_inline_asm => {},
+                else => continue,
+            }
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+
+            const Ctx = struct {
+                walker: *Walker,
+                row_i: usize,
+                include_tests: bool,
+            };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    const main_tok = tree.nodeMainToken(node);
+                    if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
+
+                    switch (tree.nodeTag(node)) {
+                        .asm_simple, .@"asm" => {
+                            const cur_decl = ctx.walker.tokDecl(main_tok);
+                            try ctx.walker.emitRowHitAtDecl(
+                                ctx.row_i,
+                                main_tok,
+                                cur_decl,
+                                "asm",
+                                "inline asm requires a per-site allow row (FS-N6)",
+                            );
+                        },
+                        else => {},
+                    }
+                    return true;
+                }
+            };
+
+            var cctx: Ctx = .{
+                .walker = self,
+                .row_i = ri,
+                .include_tests = row.include_tests,
             };
             try ast.walk(self.scratch, self.tree, &cctx, Hooks);
         }
@@ -2720,6 +2923,20 @@ fn isForbiddenTypeOfPosition(tree: *const Ast, pm: *const ast.ParentMap, node: A
     }
 }
 
+fn isPubExternBuiltin(tree: *const Ast, pm: *const ast.ParentMap, node: Ast.Node.Index) bool {
+    var cur = node;
+    while (pm.parents[@backingInt(cur)].unwrap()) |p| {
+        const tag = tree.nodeTag(p);
+        if (tag == .fn_decl or tag == .test_decl or isContainerNodeTag(tag)) return false;
+        if (isVarDeclTag(tag)) {
+            const vd = tree.fullVarDecl(p).?;
+            if (vd.visib_token != null and tree.tokenTag(vd.visib_token.?) == .keyword_pub) return true;
+        }
+        cur = p;
+    }
+    return false;
+}
+
 const VtableFsAccess = struct {
     tok: Ast.TokenIndex,
     member: []const u8,
@@ -3676,6 +3893,8 @@ pub fn checkBytes(
     var has_receiver_calls_rule = false;
     var has_literal_arg_rule = false;
     var has_std_path_gate_rule = false;
+    var has_extern_gate_rule = false;
+    var has_no_inline_asm_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
         for (row.owners) |owner| {
@@ -3704,6 +3923,8 @@ pub fn checkBytes(
             .receiver_aware_calls => has_receiver_calls_rule = true,
             .literal_arg => has_literal_arg_rule = true,
             .std_path_gate => has_std_path_gate_rule = true,
+            .extern_gate => has_extern_gate_rule = true,
+            .no_inline_asm => has_no_inline_asm_rule = true,
         }
     }
 
@@ -3727,6 +3948,8 @@ pub fn checkBytes(
         .has_receiver_calls_rule = has_receiver_calls_rule,
         .has_literal_arg_rule = has_literal_arg_rule,
         .has_std_path_gate_rule = has_std_path_gate_rule,
+        .has_extern_gate_rule = has_extern_gate_rule,
+        .has_no_inline_asm_rule = has_no_inline_asm_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();
@@ -3734,7 +3957,7 @@ pub fn checkBytes(
     try walker.initTokenTables();
     try ast.walk(scratch, &tree, &walker, Walker);
 
-    var pm_opt: ?ast.ParentMap = if (has_position_rule or has_receiver_calls_rule or has_literal_arg_rule or has_std_path_gate_rule)
+    var pm_opt: ?ast.ParentMap = if (has_position_rule or has_receiver_calls_rule or has_literal_arg_rule or has_std_path_gate_rule or has_extern_gate_rule)
         try ast.buildParents(scratch, &tree)
     else
         null;
@@ -3745,7 +3968,9 @@ pub fn checkBytes(
         try walker.evalReceiverAwareCallsRules(pm);
         try walker.evalLiteralArgRules(pm);
         try walker.evalStdPathGateRules(pm);
+        try walker.evalExternGateRules(pm);
     }
+    try walker.evalNoInlineAsmRules();
     try walker.evalFnRequiresRules();
     try walker.evalNoSelfAfterRmwRules();
     try walker.evalUntrustedGitRules();

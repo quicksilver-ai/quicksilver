@@ -3340,6 +3340,8 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     var idx_fs2: ?usize = null;
     var idx_fsd: ?usize = null;
     var idx_fsn: ?usize = null;
+    var idx_fsn5: ?usize = null;
+    var idx_fsn6: ?usize = null;
     var idx_fus1: ?usize = null;
     for (zc.table.rows, 0..) |row, i| {
         for (zc.table.rows[i + 1 ..]) |other| {
@@ -3350,18 +3352,24 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
         if (std.mem.eql(u8, row.id, "FS-2")) idx_fs2 = i;
         if (std.mem.eql(u8, row.id, "FS-D")) idx_fsd = i;
         if (std.mem.eql(u8, row.id, "FS-N")) idx_fsn = i;
+        if (std.mem.eql(u8, row.id, "FS-N5")) idx_fsn5 = i;
+        if (std.mem.eql(u8, row.id, "FS-N6")) idx_fsn6 = i;
         if (std.mem.eql(u8, row.id, "FUS-1")) idx_fus1 = i;
     }
     try std.testing.expect(idx_c1.? < idx_fs1.?);
     try std.testing.expect(idx_fs1.? < idx_fs2.?);
     try std.testing.expect(idx_fs2.? < idx_fsd.?);
     try std.testing.expect(idx_fsd.? < idx_fsn.?);
-    try std.testing.expect(idx_fsn.? < idx_fus1.?);
+    try std.testing.expect(idx_fsn.? < idx_fsn5.?);
+    try std.testing.expect(idx_fsn5.? < idx_fsn6.?);
+    try std.testing.expect(idx_fsn6.? < idx_fus1.?);
 
     const fs1_live = findLiveRow("FS-1") orelse return error.MissingFs1Row;
     const fs2_live = findLiveRow("FS-2") orelse return error.MissingFs2Row;
     const fsd_live = findLiveRow("FS-D") orelse return error.MissingFsDRow;
     const fsn_live = findLiveRow("FS-N") orelse return error.MissingFsNRow;
+    const fsn5_live = findLiveRow("FS-N5") orelse return error.MissingFsN5Row;
+    const fsn6_live = findLiveRow("FS-N6") orelse return error.MissingFsN6Row;
 
     var temp_follow_up_count: usize = 0;
     for ([_]zc.Row{ fs1_live, fs2_live, fsd_live, fsn_live }) |row| {
@@ -3394,8 +3402,35 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369) + 8 production raw path-op FS-N entries (#909).
     try std.testing.expectEqual(@as(usize, 14), temp_follow_up_count);
 
-    // store.zig and license.zig must carry zero raw FS-1 / FS-2 / FS-N allow entries.
-    for ([_]zc.Row{ fs1_live, fs2_live, fsn_live }) |row| {
+    // FS-N5 whole-repo extern gate invariants (O5 = 41 allow rows, 12 follow-up #909 rows, 2 owner rows).
+    try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
+    try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
+    try std.testing.expect(!fsn5_live.include_tests);
+    try std.testing.expectEqual(@as(usize, 2), fsn5_live.rule.extern_gate.owner_rows.len);
+    var fsn5_follow_up_count: usize = 0;
+    for (fsn5_live.allow) |al| {
+        try std.testing.expect(al.name != null and al.name.?.len > 0);
+        try std.testing.expect(al.count >= 1);
+        if (std.mem.eql(u8, al.reason, "routed in a follow-up")) {
+            fsn5_follow_up_count += 1;
+            try std.testing.expect(std.mem.indexOfScalar(u8, al.remover, '#') != null);
+        } else {
+            try std.testing.expect(std.mem.startsWith(u8, al.remover, "none:"));
+            try std.testing.expect(!containsIgnoreCase(al.reason, "follow-up"));
+            try std.testing.expect(!containsIgnoreCase(al.remover, "follow-up"));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 12), fsn5_follow_up_count);
+
+    // FS-N6 whole-repo inline asm gate invariants (include_tests = true, 0 owners, 0 allow rows).
+    try std.testing.expectEqual(@as(usize, 1), fsn6_live.scope.len);
+    try std.testing.expectEqualStrings("", fsn6_live.scope[0]);
+    try std.testing.expect(fsn6_live.include_tests);
+    try std.testing.expectEqual(@as(usize, 0), fsn6_live.owners.len);
+    try std.testing.expectEqual(@as(usize, 0), fsn6_live.allow.len);
+
+    // store.zig and license.zig must carry zero raw FS-1 / FS-2 / FS-N / FS-N5 allow entries.
+    for ([_]zc.Row{ fs1_live, fs2_live, fsn_live, fsn5_live }) |row| {
         for (row.allow) |al| {
             try std.testing.expect(!std.mem.eql(u8, al.site.path, "packages/quickpack/src/store.zig"));
             try std.testing.expect(!std.mem.eql(u8, al.site.path, "packages/quickpack/src/license.zig"));
@@ -3496,7 +3531,7 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
 
 // ── Test 18: `receiver_aware_calls` (`FS-2`) red/green fixtures ──
 
-test "FS-2 receiver_aware_calls: catches colliding raw openFile/openDir and extern symbols; allows safe APIs" {
+test "FS-2 receiver_aware_calls: catches colliding raw openFile/openDir; allows safe APIs" {
     const a = std.testing.allocator;
     var fs2 = findLiveRow("FS-2") orelse return error.MissingFs2Row;
     fs2.allow = &.{};
@@ -3530,69 +3565,6 @@ test "FS-2 receiver_aware_calls: catches colliding raw openFile/openDir and exte
             .col = 16,
             .decl = "f",
         },
-        // Local extern fn / extern var declarations and literal @extern bypasses (moved to N5 in PR C)
-        .{
-            .src =
-            \\extern "c" fn open(p: [*:0]const u8, flags: c_int) c_int;
-            \\pub fn f() void {
-            \\    _ = open("a", 0);
-            \\}
-            \\
-            ,
-            .line = 1,
-            .col = 15,
-            .decl = "open",
-        },
-        .{
-            .src =
-            \\extern "c" fn stat(p: [*:0]const u8, b: *anyopaque) c_int;
-            \\pub fn f(b: *anyopaque) void {
-            \\    _ = stat("a", b);
-            \\}
-            \\
-            ,
-            .line = 1,
-            .col = 15,
-            .decl = "stat",
-        },
-        .{
-            .src =
-            \\const sys = struct {
-            \\    extern "c" fn open(p: [*:0]const u8, flags: c_int) c_int;
-            \\};
-            \\pub fn f() void {
-            \\    _ = sys.open("a", 0);
-            \\}
-            \\
-            ,
-            .line = 2,
-            .col = 19,
-            .decl = "sys.open",
-        },
-        .{
-            .src =
-            \\extern "c" const open: *const fn ([*:0]const u8, c_int) callconv(.c) c_int;
-            \\pub fn f() void {
-            \\    _ = open("a", 0);
-            \\}
-            \\
-            ,
-            .line = 1,
-            .col = 18,
-            .decl = "open",
-        },
-        .{
-            .src =
-            \\pub fn f() void {
-            \\    const op = @extern(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, .{ .name = "open" });
-            \\    _ = op("a", 0);
-            \\}
-            \\
-            ,
-            .line = 2,
-            .col = 88,
-            .decl = "f",
-        },
     };
 
     for (bad_cases) |c| {
@@ -3602,50 +3574,11 @@ test "FS-2 receiver_aware_calls: catches colliding raw openFile/openDir and exte
         try expectSingleFinding(&r, "FS-2", c.line, c.col, c.decl);
     }
 
-    // Non-literal `@extern` `.name` fails closed under FS-2 (even if ZC-COMPUTED were allowlisted).
-    {
-        const dyn_extern_src =
-            \\pub fn f(comptime sym: []const u8) void {
-            \\    const op = @extern(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, .{ .name = sym });
-            \\    _ = op("a", 0);
-            \\}
-            \\
-        ;
-        try expectCleanParse(a, dyn_extern_src);
-        // Without computed allowlist: both ZC-COMPUTED and FS-2 report it.
-        {
-            var r = try runFsRowFixture(a, fs2, "src/bad_fs2.zig", dyn_extern_src);
-            defer r.deinit(a);
-            try std.testing.expect(hasFindingId(&r, "ZC-COMPUTED"));
-            try std.testing.expect(hasFindingId(&r, "FS-2"));
-        }
-        // Even with ZC-COMPUTED allowlisted, FS-2 still fails closed at `sym`.
-        {
-            const comp_allow = [_]zc.Allow{.{
-                .site = .{ .path = "src/bad_fs2.zig", .decl = "f" },
-                .name = "@extern",
-                .count = 1,
-                .reason = "test computed allow",
-                .remover = "none: test",
-            }};
-            const single = [_]zc.Row{fs2};
-            var st = try zc.rules.RunState.init(a, &single, &comp_allow);
-            defer st.deinit(a);
-            var r: zc.Report = .{};
-            defer r.deinit(a);
-            try zc.rules.checkBytes(a, "packages/fsopen/src/fsopen.zig", "pub const CWD = 0;\n", &single, &comp_allow, &st, &r);
-            try zc.rules.checkBytes(a, "src/bad_fs2.zig", dyn_extern_src, &single, &comp_allow, &st, &r);
-            try st.finalize(a, &single, &comp_allow, &r);
-            try expectSingleFinding(&r, "FS-2", 2, 88, "f");
-        }
-    }
-
-    // Green controls: fsopen + aliased fsopen + direct import + safe colliding APIs + non-FS syscall/extern + test block + owner.
+    // Green controls: fsopen + aliased fsopen + direct import + safe colliding APIs + test block + owner.
     const clean_src =
         \\const std = @import("std");
         \\const fsopen = @import("fsopen");
         \\const fs = @import("fsopen");
-        \\extern "c" fn getpid() c_int;
         \\pub fn ok(a: anytype, store_dir: anytype, GgufFile: anytype, ast: anytype, ent: anytype) void {
         \\    _ = fsopen.openFile(a, fsopen.CWD, "x", .{ .source = .project, .max_bytes = 10 });
         \\    _ = fsopen.openDir(a, fsopen.CWD, "d", .{ .source = .walk, .max_bytes = 0 });
@@ -3658,17 +3591,11 @@ test "FS-2 receiver_aware_calls: catches colliding raw openFile/openDir and exte
         \\    _ = ast.walk(a, null, null, void);
         \\    _ = ent.stat.mode;
         \\    _ = .{ .source = .walk };
-        \\    _ = std.os.linux.syscall1(.getpid, 0);
-        \\    _ = getpid();
-        \\    _ = @extern(*const fn () callconv(.c) c_int, .{ .name = "getpid" });
         \\}
         \\test "raw calls inside test skipped" {
         \\    _ = std.Io.Dir.cwd().openFile(std.testing.io, "a", .{});
         \\    _ = std.posix.open;
         \\    _ = std.posix.system.open("a", .{}, 0);
-        \\    _ = std.os.linux.syscall3(.openat, 0, 0, 0);
-        \\    const s = struct { extern "c" fn open(p: [*:0]const u8, f: c_int) c_int; };
-        \\    _ = s.open("a", 0);
         \\}
         \\
     ;
@@ -4601,6 +4528,323 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
             try std.testing.expectEqual(@as(usize, 1), r_stale.findings.items.len);
             try std.testing.expectEqualStrings("ZC-STALE", r_stale.findings.items[0].row_id);
         }
+    }
+}
+
+// ── Test 18d: `FS-N5` (`extern_gate` + D5 owner rows + B2) and `FS-N6` (`no_inline_asm`) ──
+
+fn runExternGateFixture(
+    a: std.mem.Allocator,
+    fsn5_row: zc.Row,
+    extra_files: []const struct { path: []const u8, src: []const u8 },
+    comp_allow: []const zc.Allow,
+) !zc.Report {
+    var plg_dlopen = findLiveRow("PLG-DLOPEN") orelse return error.MissingPlgDlopen;
+    plg_dlopen.allow = &.{};
+    var plg_metal = findLiveRow("PLG-METAL-C") orelse return error.MissingPlgMetal;
+    plg_metal.allow = &.{};
+    const rows = [_]zc.Row{ fsn5_row, plg_dlopen, plg_metal };
+
+    var st = try zc.rules.RunState.init(a, &rows, comp_allow);
+    defer st.deinit(a);
+    var r: zc.Report = .{};
+    errdefer r.deinit(a);
+
+    const Stub = struct { path: []const u8, src: []const u8 };
+    const default_stubs = [_]Stub{
+        .{ .path = "packages/fsopen/src/fsopen.zig", .src = "pub const CWD = 0;\n" },
+        .{ .path = "src/backend/cuda_api.zig", .src = "pub const X = 0;\n" },
+        .{ .path = "src/backend/registry.zig", .src = "pub const X = 0;\n" },
+        .{ .path = "src/backend/backend.zig", .src = "pub const X = 0;\n" },
+        .{ .path = "src/backend/metal.zig", .src = "pub extern \"c\" fn qs_buffer_create() void;\n" },
+        .{ .path = "src/ext/plugin_registry.zig", .src = "extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n" },
+    };
+
+    for (default_stubs) |stub| {
+        var overridden = false;
+        for (extra_files) |ef| {
+            if (std.mem.eql(u8, ef.path, stub.path)) {
+                overridden = true;
+                break;
+            }
+        }
+        if (!overridden) {
+            try zc.rules.checkBytes(a, stub.path, stub.src, &rows, comp_allow, &st, &r);
+        }
+    }
+    for (extra_files) |ef| {
+        try zc.rules.checkBytes(a, ef.path, ef.src, &rows, comp_allow, &st, &r);
+    }
+    try st.finalize(a, &rows, comp_allow, &r);
+    return r;
+}
+
+test "FS-N5 extern_gate & FS-N6 no_inline_asm: catches all extern/asm forms, enforces B2 and D5 owner rows" {
+    const a = std.testing.allocator;
+    var fsn5 = findLiveRow("FS-N5") orelse return error.MissingFsN5Row;
+    fsn5.allow = &.{};
+    const fsn6 = findLiveRow("FS-N6") orelse return error.MissingFsN6Row;
+
+    // 1. N6 red fixtures: asm volatile in fn, container-level comptime { asm }, asm inside test block,
+    //    asm inside fsopen (no exemption), and asm inside scripts/ (whole-repo scope).
+    const n6_bad = [_]struct { path: []const u8, src: []const u8 }{
+        .{
+            .path = "src/asm_fn.zig",
+            .src =
+            \\pub fn f() void {
+            \\    asm volatile ("bl _dlopen");
+            \\}
+            \\
+            ,
+        },
+        .{
+            .path = "src/asm_comptime.zig",
+            .src =
+            \\comptime {
+            \\    asm (".globl foo");
+            \\}
+            \\
+            ,
+        },
+        .{
+            .path = "src/asm_in_test.zig",
+            .src =
+            \\test "asm inside test is caught by N6" {
+            \\    asm volatile ("nop");
+            \\}
+            \\
+            ,
+        },
+        .{
+            .path = "packages/fsopen/src/fsopen.zig",
+            .src =
+            \\pub fn f() void {
+            \\    asm volatile ("nop");
+            \\}
+            \\
+            ,
+        },
+        .{
+            .path = "scripts/tool.zig",
+            .src =
+            \\pub fn main() void {
+            \\    asm volatile ("nop");
+            \\}
+            \\
+            ,
+        },
+    };
+    for (n6_bad) |c| {
+        try expectCleanParse(a, c.src);
+        const rows = [_]zc.Row{fsn6};
+        var st = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, c.path, c.src, &rows, NO_ALLOW, &st, &r);
+        try st.finalize(a, &rows, NO_ALLOW, &r);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("FS-N6", r.findings.items[0].row_id);
+    }
+
+    // 2. N5 red fixtures: every extern form outside owner files, including whole-repo scripts/ scope.
+    const n5_bad = [_]struct { path: []const u8, src: []const u8 }{
+        .{ .path = "src/bad_n5.zig", .src = "extern \"c\" fn NSLookupSymbolInModule() void;\n" },
+        .{ .path = "src/bad_n5.zig", .src = "extern \"c\" fn CFBundleLoadExecutableAndReturnError() void;\n" },
+        .{ .path = "src/bad_n5.zig", .src = "extern \"c\" fn MTLCreateSystemDefaultDevice() ?*anyopaque;\n" },
+        .{ .path = "src/bad_n5.zig", .src = "extern \"System\" fn x() void;\n" },
+        .{ .path = "src/bad_n5.zig", .src = "extern fn x() void;\n" },
+        .{ .path = "src/bad_n5.zig", .src = "extern var x: c_int;\n" },
+        .{ .path = "src/bad_n5.zig", .src = "extern \"c\" const open: *const fn ([*:0]const u8, c_int) callconv(.c) c_int;\n" },
+        .{
+            .path = "src/bad_n5.zig",
+            .src =
+            \\pub fn f() void {
+            \\    const p = @extern(*const fn () callconv(.c) void, .{ .name = "_dyld_lookup_and_bind" });
+            \\    _ = p;
+            \\}
+            \\
+            ,
+        },
+        .{
+            .path = "scripts/tool.zig",
+            .src = "extern \"c\" fn custom_sym() void;\n",
+        },
+    };
+    for (n5_bad) |c| {
+        try expectCleanParse(a, c.src);
+        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = c.path, .src = c.src }}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("FS-N5", r.findings.items[0].row_id);
+    }
+
+    // Whole-repo scope: scripts/tool.zig with `extern "c" fn dlopen` triggers both FS-N5 and PLG-DLOPEN.
+    {
+        const s = "extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n";
+        try expectCleanParse(a, s);
+        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "scripts/tool.zig", .src = s }}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expect(hasFindingId(&r, "FS-N5"));
+        try std.testing.expect(hasFindingId(&r, "PLG-DLOPEN"));
+    }
+
+    // Non-literal `@extern` `.name` fails closed under FS-N5 even when ZC-COMPUTED is allowlisted.
+    {
+        const dyn_src =
+            \\pub fn f(comptime sym: []const u8) void {
+            \\    const p = @extern(*const fn () callconv(.c) void, .{ .name = sym });
+            \\    _ = p;
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, dyn_src);
+        const comp_allow = [_]zc.Allow{.{
+            .site = .{ .path = "src/dyn.zig", .decl = "f" },
+            .name = "@extern",
+            .count = 1,
+            .reason = "test computed allow",
+            .remover = "none: test",
+        }};
+        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "src/dyn.zig", .src = dyn_src }}, &comp_allow);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("FS-N5", r.findings.items[0].row_id);
+    }
+
+    // 3. B2 red fixtures: `pub extern` and `pub const x = @extern(...)` are rejected even with a matching allow row.
+    {
+        var fsn5_with_row = fsn5;
+        const rows_allow = [_]zc.Allow{.{
+            .site = .{ .path = "src/b2.zig" },
+            .name = "rmdir",
+            .count = 1,
+            .reason = "test row",
+            .remover = "none: test",
+        }};
+        fsn5_with_row.allow = &rows_allow;
+
+        const b2_cases = [_][]const u8{
+            "pub extern \"c\" fn rmdir(p: [*:0]const u8) c_int;\n",
+            "pub const rmdir = @extern(*const fn ([*:0]const u8) callconv(.c) c_int, .{ .name = \"rmdir\" });\n",
+            "pub const rmdir = blk: { const p = @extern(*const fn ([*:0]const u8) callconv(.c) c_int, .{ .name = \"rmdir\" }); break :blk p; };\n",
+        };
+        for (b2_cases) |src| {
+            try expectCleanParse(a, src);
+            var r = try runExternGateFixture(a, fsn5_with_row, &.{.{ .path = "src/b2.zig", .src = src }}, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expect(hasFindingId(&r, "FS-N5"));
+        }
+    }
+
+    // Owner row with `allow_pub = false` (plugin_registry.zig) rejects `pub extern "c" fn dlopen`.
+    {
+        const pub_dlopen = "pub extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n";
+        try expectCleanParse(a, pub_dlopen);
+        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "src/ext/plugin_registry.zig", .src = pub_dlopen }}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expect(hasFindingId(&r, "FS-N5"));
+    }
+
+    // 4. D5 owner row precision: non-matching extern in owner file still needs its own row,
+    //    and an unused owner row fails with ZC-STALE.
+    {
+        const metal_extra =
+            \\pub extern "c" fn qs_buffer_create() void;
+            \\extern "c" fn MTLCreateSystemDefaultDevice() ?*anyopaque;
+            \\
+        ;
+        try expectCleanParse(a, metal_extra);
+        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "src/backend/metal.zig", .src = metal_extra }}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("FS-N5", r.findings.items[0].row_id);
+    }
+    {
+        const metal_empty = "pub const X = 0;\n";
+        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "src/backend/metal.zig", .src = metal_empty }}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-STALE", r.findings.items[0].row_id);
+    }
+
+    // Nameless allow row cannot absorb an FS-N5 hit (reports both FS-N5 and ZC-STALE).
+    {
+        var fsn5_nameless = fsn5;
+        const nameless = [_]zc.Allow{.{
+            .site = .{ .path = "src/nl.zig" },
+            .name = null,
+            .count = 1,
+            .reason = "nameless test",
+            .remover = "none: test",
+        }};
+        fsn5_nameless.allow = &nameless;
+        var r = try runExternGateFixture(a, fsn5_nameless, &.{.{ .path = "src/nl.zig", .src = "extern \"c\" fn getpid() c_int;\n" }}, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expect(hasFindingId(&r, "FS-N5"));
+        try std.testing.expect(hasFindingId(&r, "ZC-STALE"));
+    }
+
+    // 5. Green fixtures: owner rows (metal.zig pub qs_*, plugin_registry.zig non-pub dlopen),
+    //    extern struct/union/enum, export/inline fn, extern inside test block, packages/fsopen/** exempt,
+    //    and non-pub extern / local @extern with exact counted allow rows.
+    {
+        var fsn5_rowed = fsn5;
+        const ok_allows = [_]zc.Allow{
+            .{
+                .site = .{ .path = "src/ok_n5.zig", .decl = "getpid" },
+                .name = "getpid",
+                .count = 1,
+                .reason = "test allow row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/ok_n5.zig", .decl = "callExtern" },
+                .name = "getuid",
+                .count = 1,
+                .reason = "test local @extern allow row",
+                .remover = "none: test",
+            },
+        };
+        fsn5_rowed.allow = &ok_allows;
+
+        const ok_src =
+            \\const S = extern struct { x: i32 };
+            \\const U = extern union { a: i32, b: f32 };
+            \\const E = enum(c_int) { a = 0 };
+            \\export fn exportedFn() void {}
+            \\inline fn inlineFn() void {}
+            \\extern "c" fn getpid() c_int;
+            \\pub fn callExtern() c_int {
+            \\    const p = @extern(*const fn () callconv(.c) c_int, .{ .name = "getuid" });
+            \\    return getpid() + p();
+            \\}
+            \\test "extern inside test is ignored by FS-N5" {
+            \\    const T = struct {
+            \\        extern "c" fn mkfifo(p: [*:0]const u8, m: u32) c_int;
+            \\    };
+            \\    _ = T.mkfifo;
+            \\}
+            \\
+        ;
+        const fsopen_test_src =
+            \\extern "c" fn openat(dirfd: c_int, p: [*:0]const u8, flags: c_int) c_int;
+            \\pub const OK = openat;
+            \\
+        ;
+        try expectCleanParse(a, ok_src);
+        try expectCleanParse(a, fsopen_test_src);
+        var r = try runExternGateFixture(
+            a,
+            fsn5_rowed,
+            &.{
+                .{ .path = "src/ok_n5.zig", .src = ok_src },
+                .{ .path = "packages/fsopen/src/tests.zig", .src = fsopen_test_src },
+            },
+            NO_ALLOW,
+        );
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
     }
 }
 
