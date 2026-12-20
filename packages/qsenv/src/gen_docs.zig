@@ -21,5 +21,9 @@ pub fn main(init: std.process.Init) !void {
     const md = try qsenv.formatDocs(gpa);
     defer gpa.free(md);
 
-    try fsopen.replaceFile(gpa, fsopen.CWD, out_path, md, .{ .source = .project, .expect = .file });
+    if (std.fs.path.isAbsolute(out_path)) {
+        try fsopen.replaceFile(gpa, fsopen.CWD, out_path, md, .{ .source = .typed, .max_bytes = 0 });
+    } else {
+        try fsopen.replaceFile(gpa, fsopen.CWD, out_path, md, .{ .source = .project, .max_bytes = 0 });
+    }
 }

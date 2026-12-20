@@ -1713,6 +1713,12 @@ pub fn build(b: *std.Build) void {
     const update_env_docs_step = b.step("update-env-docs", "Regenerate docs/ENVIRONMENT.md from packages/qsenv/src/qsenv.zig");
     update_env_docs_step.dependOn(&run_gen_env_docs.step);
 
+    // Compile and execute `qsenv-gen-docs` into a scratch build output during `qsenv-test` (and
+    // `zig build test`) so `update-env-docs` cannot silently rot without mutating the source tree.
+    const run_gen_env_docs_smoke = b.addRunArtifact(qsenv_gen_docs_exe);
+    _ = run_gen_env_docs_smoke.addOutputFileArg("ENVIRONMENT.md");
+    qsenv_test_step.dependOn(&run_gen_env_docs_smoke.step);
+
     const qsyaml_unit_tests = b.addTest(.{
         .name = "qsyaml-unit-test",
         .root_module = qsyaml_mod,
