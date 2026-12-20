@@ -234,7 +234,8 @@ pub const MatmulTileConfig = struct {
         if (self.nsg == 0 or self.sg_b == 0 or self.split_k == 0 or self.swz > 4) return false;
         if (self.bf16_layout) |bl| {
             if (bl.wm == 0 or bl.wn == 0) return false;
-            if (@as(u32, bl.wm) * @as(u32, bl.wn) != @as(u32, self.nsg)) return false;
+            const sg_grid: u32 = @as(u32, bl.wm) * @as(u32, bl.wn);
+            if (sg_grid != @as(u32, self.nsg) and sg_grid * @as(u32, self.split_k) != @as(u32, self.nsg)) return false;
             if ((self.bm % @as(u16, bl.wm)) != 0 or (self.bn % @as(u16, bl.wn)) != 0) return false;
         }
         if (self.comptime_k != 0) {
