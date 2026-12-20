@@ -340,6 +340,25 @@ pub const Tensor = struct {
         return next;
     }
 
+    /// Creates a non-owning 16B-aligned byte sub-view inside a contiguous GPU-backed tensor
+    /// with checked bounds and offset arithmetic so encoders track buffer dependencies.
+    pub fn subviewBytes(self: Tensor, rel_offset: usize, byte_len: usize) Error!Tensor {
+        if (self.mtl_buf == null) return Error.InvalidShape;
+        if (!self.isRowContiguous()) return Error.InvalidShape;
+        if ((self.byte_offset & 15) != 0) return Error.InvalidShape;
+        const end = std.math.add(usize, rel_offset, byte_len) catch return Error.InvalidShape;
+        if (end > self.nbytes()) return Error.InvalidShape;
+        var view = self;
+        view.byte_offset = std.math.add(usize, self.byte_offset, rel_offset) catch return Error.InvalidShape;
+        if (view.patch_id != null) {
+            view.patch_rel_offset = std.math.add(usize, self.patch_rel_offset, rel_offset) catch return Error.InvalidShape;
+        }
+        if (view.host_ptr) |hp| {
+            view.host_ptr = hp + rel_offset;
+        }
+        return view;
+    }
+
     /// Typed host slice view (valid only for shared `MTLBuffer` tensors after GPU completion).
     pub fn hostSlice(self: Tensor, comptime T: type) ?[]T {
         const ptr = self.host_ptr orelse return null;

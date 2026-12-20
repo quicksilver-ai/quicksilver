@@ -2000,6 +2000,7 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3b_qsa_tail_commit_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x1_x5_extensions.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x8_x17_extensions.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp"));
 
     const kg_fusion_generated_test_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
@@ -2051,6 +2052,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_scaled_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_rope_empty_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_gemm_i8_b256f_bf16_metal.metal"));
+    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_bf16_gemm_nt_bf16_metal.metal"));
     _ = run_kg_fusion_zo.addOutputFileArg("zero_overhead.ok");
 
     const kg_fusion_cpp_mod = b.createModule(.{
@@ -2345,6 +2347,32 @@ pub fn build(b: *std.Build) void {
     kg_nax_int8_step.dependOn(&run_kg_nax_int8.step);
     test_step.dependOn(kg_nax_int8_step);
 
+    // Composable Apple Metal 4.0 NAX BF16 MatmulCore kernel group.
+    const kg_nax_bf16_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_bf16/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+        },
+    });
+    kg_nax_bf16_mod.addAnonymousImport("nax_bf16_matmul_core.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp"),
+    });
+    kg_nax_bf16_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = b.path("packages/groups/nax_bf16/backends.tsv"),
+    });
+    const kg_nax_bf16_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-nax-bf16-test",
+        .root_module = kg_nax_bf16_mod,
+    });
+    const run_kg_nax_bf16 = b.addRunArtifact(kg_nax_bf16_tests);
+    const kg_nax_bf16_step = b.step("quickgroup-nax-bf16-test", "Run quickgroup-nax-bf16 composable NAX BF16 MatmulCore contract and ABI tests");
+    kg_nax_bf16_step.dependOn(&run_kg_nax_bf16.step);
+    test_step.dependOn(kg_nax_bf16_step);
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),
@@ -2359,6 +2387,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
+            .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
             .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },

@@ -69,17 +69,23 @@ YAML
 "$qpk" lock
 cp quickpack.lock fresh.lock
 
-# Rewrite the complete lock into a genuine legacy v1 lock: version 1 header,
-# no resolution digest and no per-entry derived digests.
+# Rewrite the complete v3 lock into a genuine legacy v1 lock: version 1 header,
+# no resolution digest, no v3 fields, legacy required_by and v1 sha256.
 python3 - <<'PY'
 import pathlib, re
 path = pathlib.Path("quickpack.lock")
 text = path.read_bytes().decode("ascii")
-text, n = re.subn(r'^version: 2\nresolution: "[0-9a-f]{64}"\n', "version: 1\n", text, count=1, flags=re.M)
+text, n = re.subn(r'^version: 3\nresolution: "[0-9a-f]{64}"\n', "version: 1\n", text, count=1, flags=re.M)
 assert n == 1
 text = re.sub(
-    r"^    (?:identity_sha256|request_sha256|git_ref|source_sha256|prepared_sha256): .*\n",
+    r"^    (?:base_identity_sha256|source_sha256|prepared_sha256): .*\n",
     "",
+    text,
+    flags=re.M,
+)
+text = re.sub(
+    r"^    edges:\n(?:      .*\n)+",
+    "    required_by:\n      - migration\n",
     text,
     flags=re.M,
 )
@@ -96,7 +102,7 @@ grep -q '^version: 1$' quickpack.lock
 grep -q '^    patches:$' quickpack.lock
 grep -q '^    required_by:$' quickpack.lock
 grep -Fq "commit: $pin_commit" quickpack.lock
-for field in resolution identity_sha256 request_sha256 git_ref source_sha256 prepared_sha256; do
+for field in resolution base_identity_sha256 source_sha256 prepared_sha256 edges; do
     if grep -q "^$(printf '%s' "$field")" quickpack.lock || grep -q "^    $field:" quickpack.lock; then
         echo "legacy fixture still contains $field" >&2
         exit 1
@@ -106,42 +112,28 @@ cp quickpack.lock v1.lock
 ln quickpack.lock lock-inode
 
 # Inspection works on the populated v1 lock without rewriting it, while
-# verification refuses legacy v1 digests fail-closed and names the refresh command.
+# verification and install modes refuse legacy locks fail-closed with LegacyLockfile.
 "$qpk" tree > tree.out
 grep -Fq 'migration -> fixture@1.0.0' tree.out
 grep -Fq 'migration -> pinpkg@1.0.0' tree.out
 reject "$qpk" verify
-grep -q 'LegacyDigest' log
+grep -q 'LegacyLockfile' log
 grep -q 'qpk lock' log
 test quickpack.lock -ef lock-inode
 cmp v1.lock quickpack.lock
 
-# All install modes (plain, frozen, offline, named) refuse legacy v1 locks fail-closed
-# and leave the lock untouched; only `qpk lock` migrates v1 to v2.
-reject "$qpk" install
-grep -q 'LegacyLockfile' log
-grep -q 'migrate the v1 lock' log
-test quickpack.lock -ef lock-inode
-cmp v1.lock quickpack.lock
-
-for mode in --frozen --offline; do
-    reject "$qpk" install "$mode"
+# All non-migrating commands refuse legacy v1 locks fail-closed and leave the lock untouched.
+for cmd_args in "install" "install --frozen" "install --offline" "install pinpkg" "remove pinpkg"; do
+    # shellcheck disable=SC2086
+    reject "$qpk" $cmd_args
     grep -q 'LegacyLockfile' log
-    grep -q 'migrate the v1 lock' log
+    grep -q 'qpk lock' log
     test quickpack.lock -ef lock-inode
     cmp v1.lock quickpack.lock
 done
-
-reject "$qpk" install pinpkg
-grep -q 'LegacyLockfile' log
-grep -q 'migrate the v1 lock' log
-test quickpack.lock -ef lock-inode
-cmp v1.lock quickpack.lock
-reject "$qpk" verify
-grep -q 'LegacyDigest' log
 rm lock-inode
 
-# Publish a newer compatible tag. `qpk lock` migrates the legacy v1 lock to v2
+# Publish a newer compatible tag. `qpk lock` migrates the legacy v1 lock to v3
 # with full commit SHA + sha256-tree-v2 digests; frozen/offline install and verify then pass.
 echo newer > ../pin.git/kernel.txt
 git -C ../pin.git add .
@@ -152,23 +144,70 @@ newer_commit=$(git -C ../pin.git rev-parse v1.1.0)
     cat migrate.log >&2
     exit 1
 }
-grep -q '^version: 2$' quickpack.lock
+grep -q '^version: 3$' quickpack.lock
 grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock
-grep -Eq '^    identity_sha256: [0-9a-f]{64}$' quickpack.lock
-grep -Eq '^    request_sha256: [0-9a-f]{64}$' quickpack.lock
+grep -Eq '^    base_identity_sha256: "?qpk-base-inputs-v1:[0-9a-f]{64}"?$' quickpack.lock
 grep -Eq '^    sha256: "?sha256-tree-v2:[0-9a-f]{64}"?$' quickpack.lock
 grep -Eq '^    source_sha256: "?sha256-tree-v2:[0-9a-f]{64}"?$' quickpack.lock
 grep -Eq '^    prepared_sha256: "?sha256-tree-v2:[0-9a-f]{64}"?$' quickpack.lock
+grep -q '^    edges:$' quickpack.lock
 grep -Fq "commit: $newer_commit" quickpack.lock
 cp quickpack.lock migrated.lock
-ln quickpack.lock lock-inode
+ln -f quickpack.lock lock-inode
 "$qpk" install --frozen --offline
 test quickpack.lock -ef lock-inode
 cmp migrated.lock quickpack.lock
+rm -f lock-inode
 "$qpk" verify > /dev/null 2>&1
 
-# A named install of a fresh multi-root project emits an explicit partial v2
-# lock. Locked modes report an incomplete resolution, not a legacy v1 lock.
+# Legacy v2 lockfile: install, --frozen, --offline, add, remove, verify all fail closed
+# with LegacyLockfile + hint `qpk lock`, while `qpk lock` migrates v2 -> v3 and preserves
+# the v2 commit as a tier (b) candidate (staying on v1.0.0 even though v1.1.0 exists!).
+cat > quickpack.lock <<YAML
+version: 2
+resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+packages:
+  fixture:
+    kind: libs
+    source: path
+    resolved: path:upstream
+    version: 1.0.0
+    install_path: .quickpack/libs/fixture
+    sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    required_by:
+      - migration
+  pinpkg:
+    kind: kernels
+    source: github
+    resolved: git+https://github.com/fixture/pin.git@$pin_commit
+    version: 1.0.0
+    commit: $pin_commit
+    install_path: .quickpack/kernels/pinpkg
+    sha256: sha256-tree-v2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    required_by:
+      - migration
+YAML
+cp quickpack.lock v2.lock
+cp quickpack.yaml yaml.before
+ln quickpack.lock lock-inode
+for cmd_args in "install" "install --frozen" "install --offline" "verify" "remove pinpkg" "add ./upstream --name extra"; do
+    # shellcheck disable=SC2086
+    reject "$qpk" $cmd_args
+    grep -q 'LegacyLockfile' log
+    grep -q 'qpk lock' log
+    test quickpack.lock -ef lock-inode
+    cmp v2.lock quickpack.lock
+    cmp yaml.before quickpack.yaml
+done
+rm lock-inode
+"$qpk" lock >migrate-v2.log 2>&1 || { cat migrate-v2.log >&2; exit 1; }
+grep -q '^version: 3$' quickpack.lock
+grep -Fq "commit: $pin_commit" quickpack.lock
+"$qpk" install --frozen --offline
+"$qpk" verify > /dev/null 2>&1
+
+# A named install of a fresh multi-root project emits an explicit partial v3
+# lock. Locked modes report an incomplete resolution, not a legacy lock.
 mkdir -p ../partial/one ../partial/two
 cd ../partial
 for name in one two; do
@@ -194,10 +233,10 @@ libs:
     path: two
 YAML
 "$qpk" install one
-grep -q '^version: 2$' quickpack.lock
+grep -q '^version: 3$' quickpack.lock
 grep -q '^resolution: null$' quickpack.lock
-if grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock || grep -q '^version: 1$' quickpack.lock; then
-    echo "partial install did not emit a partial v2 lock" >&2
+if grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock || grep -q '^version: 1$' quickpack.lock || grep -q '^version: 2$' quickpack.lock; then
+    echo "partial install did not emit a partial v3 lock" >&2
     exit 1
 fi
 cp quickpack.lock partial.lock
@@ -206,16 +245,16 @@ for mode in --frozen --offline; do
     reject "$qpk" install "$mode"
     grep -q 'IncompleteResolution' log
     grep -q 'incomplete resolution' log
-    if grep -q 'LegacyLockfile\|migrate the v1 lock' log; then
-        echo "partial lock reported as legacy v1" >&2
+    if grep -q 'LegacyLockfile' log; then
+        echo "partial lock reported as legacy" >&2
         exit 1
     fi
     test quickpack.lock -ef lock-inode
     cmp partial.lock quickpack.lock
 done
 "$qpk" install
-grep -q '^version: 2$' quickpack.lock
+grep -q '^version: 3$' quickpack.lock
 grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock
 "$qpk" install --frozen --offline
 "$qpk" verify > /dev/null 2>&1
-echo "v1 lock migration and partial-resolution checks passed"
+echo "v1/v2 lock migration and partial-resolution checks passed"

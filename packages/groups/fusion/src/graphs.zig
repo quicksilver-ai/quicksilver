@@ -1630,6 +1630,7 @@ pub const graph_nax_gemm_i8_b256f_bf16: tree.Graph = .{
                 .swz = 2,
                 .comptime_n = 0,
                 .comptime_k = 0,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -1665,6 +1666,7 @@ pub const graph_nax_gemm_i8_b256f_128x64_bf16: tree.Graph = .{
                 .swz = 3,
                 .comptime_n = 0,
                 .comptime_k = 0,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -1700,6 +1702,7 @@ pub const graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16: tree.Graph = .{
                 .swz = 3,
                 .comptime_n = 9856,
                 .comptime_k = 2048,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -1729,6 +1732,7 @@ pub const graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16: tree.Graph = .{
                 .swz = 2,
                 .comptime_n = 12288,
                 .comptime_k = 2048,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -1758,6 +1762,7 @@ pub const graph_nax_gemm_i8_br_bf16: tree.Graph = .{
                 .swz = 2,
                 .comptime_n = 0,
                 .comptime_k = 0,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -1793,6 +1798,7 @@ pub const graph_nax_gemm_i8_br_n2048_k4096_bf16: tree.Graph = .{
                 .swz = 2,
                 .comptime_n = 2048,
                 .comptime_k = 4096,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -1828,6 +1834,7 @@ pub const graph_nax_gemm_i8_b256f_splitk2: tree.Graph = .{
                     .swz = 2,
                     .comptime_n = 0,
                     .comptime_k = 0,
+                    .bf16_layout = null,
                 },
                 .weight_value_type = null,
                 .cpu_ref = refNaxMatmulCore,
@@ -1880,6 +1887,7 @@ pub const graph_nax_gemm_i8_swiglu_fwht_quant: tree.Graph = .{
                 .swz = 0,
                 .comptime_n = 0,
                 .comptime_k = 0,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -1915,6 +1923,7 @@ pub const graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048: tree.Graph = .{
                 .swz = 0,
                 .comptime_n = 1024,
                 .comptime_k = 2048,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -1944,6 +1953,7 @@ pub const graph_nax_gemm_i8_narrow_b256f_bf16: tree.Graph = .{
                 .swz = 0,
                 .comptime_n = 0,
                 .comptime_k = 0,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -1980,6 +1990,7 @@ pub const graph_nax_gemm_i8_narrow_m16_bn64_bf16: tree.Graph = .{
                 .swz = 0,
                 .comptime_n = 0,
                 .comptime_k = 0,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -2015,6 +2026,7 @@ pub const graph_nax_gemm_i8_narrow_m16_bn32_bf16: tree.Graph = .{
                 .swz = 0,
                 .comptime_n = 0,
                 .comptime_k = 0,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -2050,6 +2062,7 @@ pub const graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16: tree.Graph = .{
                 .swz = 0,
                 .comptime_n = 0,
                 .comptime_k = 0,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -2085,6 +2098,7 @@ pub const graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16: tree.Graph = .{
                 .swz = 0,
                 .comptime_n = 0,
                 .comptime_k = 0,
+                .bf16_layout = null,
             },
             .weight_value_type = null,
             .cpu_ref = refNaxMatmulCore,
@@ -2140,6 +2154,7 @@ pub const graph_nax_w8a16_b256f_bf16: tree.Graph = .{
                 .swz = 0,
                 .comptime_n = 0,
                 .comptime_k = 0,
+                .bf16_layout = null,
             },
             .weight_value_type = VT_I8,
             .cpu_ref = refNaxMatmulCore,
@@ -2175,6 +2190,7 @@ pub const graph_nax_w8a16_b256f_bn32_ks4_bf16: tree.Graph = .{
                 .swz = 0,
                 .comptime_n = 0,
                 .comptime_k = 0,
+                .bf16_layout = null,
             },
             .weight_value_type = VT_I8,
             .cpu_ref = refNaxMatmulCore,
@@ -3910,6 +3926,8 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_x14_row_argmax, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x15_bounded_topk, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x16_int8_per_channel, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_nax_bf16_gemm_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_nn_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -4022,6 +4040,10 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_x14_row_argmax, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x15_bounded_topk, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_x16_int8_per_channel, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+
+    // Composable NAX BF16 MatmulCore (quickgroup-nax-bf16, Metal 4.0 only)
+    .{ .graph = graph_nax_bf16_gemm_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_nn_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
 };
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
@@ -4162,6 +4184,7 @@ pub const X13DualStreamLoaderParams = params.HostParamsType(graph_x13_dual_strea
 pub const X14RowArgmaxParams = params.HostParamsType(graph_x14_row_argmax.single);
 pub const X15BoundedTopKParams = params.HostParamsType(graph_x15_bounded_topk.single);
 pub const X16Int8PerChannelParams = params.HostParamsType(graph_x16_int8_per_channel.single);
+pub const NaxBf16GemmParams = params.HostParamsType(graph_nax_bf16_gemm_nt_bf16.single);
 
 // ── Class-B Fusion Extensions X1-X5 Nodes & Graphs ───────────────
 
@@ -5529,6 +5552,297 @@ pub const graph_x16_int8_per_channel: tree.Graph = .{
                 .in = .{ .accepted_granularity = .element, .accepted_tiles = &TILE_1x64x16, .accepted_type_pairs = &.{.{ .in = VT_I8, .out = VT_F32 }}, .accepted_width_ratio = RATIO_1_1, .accepted_transforms = c.TransformSet.only_none, .available_context = EXT_SLOT_CTX, .operand_constraints = EXT_SLOT_CONSTRAINTS, .supports_load_before_prologue = false },
                 .store = SMOKE_MAP_SLOT_CONTRACTS.store,
             },
+        ),
+    },
+};
+
+// ── Composable NAX BF16 MatmulCore Nodes & Graphs (quickgroup-nax-bf16) ───────
+
+const TILE_NAX_BF16 = [_]c.TileShape{
+    .{ .m = 64, .n = 64, .k = 32 },
+    .{ .m = 64, .n = 64, .k = 64 },
+    .{ .m = 64, .n = 128, .k = 32 },
+    .{ .m = 128, .n = 64, .k = 32 },
+    .{ .m = 32, .n = 64, .k = 32 },
+    .{ .m = 16, .n = 32, .k = 32 },
+    .{ .m = 16, .n = 16, .k = 16 },
+};
+
+fn refNaxBf16MatmulCore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_bf16_matmul_core");
+}
+
+fn refNaxBf16ActLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_bf16_act_loader");
+}
+
+fn refBf16DenseWeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("bf16_dense_weight_loader");
+}
+
+fn refNaxBf16StoreBf16(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_bf16_store_bf16");
+}
+
+pub const node_nax_bf16_act_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_bf16_act_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_BF16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = true,
+            .col_idx = true,
+            .k_idx = true,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 16,
+        .block_k = 16,
+        .cpp_symbol = "NaxBf16ActLoader",
+        .cpp_header = "nax_bf16/nax_bf16_matmul_core.qkh.hpp",
+    },
+    refNaxBf16ActLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_bf16_dense_weight_loader: tree.KernelNode = tree.KernelNode.init(
+    "bf16_dense_weight_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_BF16,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = true,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 16,
+        .block_k = 16,
+        .cpp_symbol = "Bf16DenseWeightLoader",
+        .cpp_header = "nax_bf16/nax_bf16_matmul_core.qkh.hpp",
+    },
+    refBf16DenseWeightLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_nax_bf16_store_bf16: tree.KernelNode = tree.KernelNode.init(
+    "nax_bf16_store_bf16",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_BF16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y_out", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = true,
+            .col_idx = true,
+            .k_idx = false,
+            .batch_idx = false,
+            .group_idx = false,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 16,
+        .block_k = 16,
+        .cpp_symbol = "NaxBf16StoreBf16",
+        .cpp_header = "nax_bf16/nax_bf16_matmul_core.qkh.hpp",
+    },
+    refNaxBf16StoreBf16,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const NAX_BF16_MATMUL_SLOT_CONTRACTS: tree.GemvSlotContracts = .{
+    .act_prepass = GEMV_SLOT_CONTRACTS.act_prepass,
+    .act = .{
+        .accepted_granularity = .tile_2d,
+        .accepted_tiles = &TILE_NAX_BF16,
+        .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = true, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+        .supports_load_before_prologue = false,
+    },
+    .weight = .{
+        .accepted_granularity = .tile_2d,
+        .accepted_tiles = &TILE_NAX_BF16,
+        .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = .{ .row_idx = false, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = false, .head_idx = false },
+        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 6 },
+        .supports_load_before_prologue = false,
+    },
+    .k_fold = .{
+        .accepted_granularity = .block_1d,
+        .accepted_tiles = &TILE_NAX_BF16,
+        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = true, .warp_idx = true, .row_len = false, .head_idx = false },
+        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .tile_2d,
+        .accepted_tiles = &TILE_NAX_BF16,
+        .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_BF16 }, .{ .in = VT_F32, .out = VT_F32 } },
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = true, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+        .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+        .supports_load_before_prologue = false,
+    },
+};
+
+const NAX_BF16_MATMUL_CORE_CONTRACT: c.NodeContract = .{
+    .role = .core_matmul,
+    .in_arity = 2,
+    .out_arity = 1,
+    .granularity = .tile_2d,
+    .supported_tiles = &TILE_NAX_BF16,
+    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+    .width_ratio = RATIO_1_1,
+    .output_transform = .none,
+    .operands = &.{
+        .{ .name = "m_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+    },
+    .needs_context = c.ContextMask.empty,
+    .load_schedule = .default,
+    .block_m = 64,
+    .block_k = 32,
+    .cpp_symbol = "NaxBf16MatmulCore",
+    .cpp_header = "nax_bf16/nax_bf16_matmul_core.qkh.hpp",
+};
+
+/// Composable Metal 4.0 NAX dense BF16 NT GEMM (`Y[M, N] = X[M, K] @ W[N, K]^T`, `k_fold = null`).
+pub const graph_nax_bf16_gemm_nt_bf16: tree.Graph = .{
+    .single = .{
+        .matmul = tree.MatmulCore.init(
+            "nax_bf16_gemm_nt_bf16",
+            NAX_BF16_MATMUL_CORE_CONTRACT,
+            ROOT_OPERAND_CONSTRAINTS,
+            .{
+                .bm = 64,
+                .bn = 64,
+                .fg = 32,
+                .nsg = 4,
+                .sg_b = 1,
+                .mode2_pipe = false,
+                .paired_n = false,
+                .split_k = 1,
+                .swz = 0,
+                .comptime_n = 0,
+                .comptime_k = 0,
+                .bf16_layout = .{
+                    .transpose_b = true,
+                    .align_m = false,
+                    .align_n = false,
+                    .align_k = false,
+                    .wm = 2,
+                    .wn = 2,
+                },
+            },
+            null,
+            refNaxBf16MatmulCore,
+            METAL_ONLY_BACKEND,
+            .{
+                .act_prepass = null,
+                .act = &node_nax_bf16_act_loader,
+                .weight = &node_bf16_dense_weight_loader,
+                .k_fold = null,
+                .store = &node_nax_bf16_store_bf16,
+            },
+            NAX_BF16_MATMUL_SLOT_CONTRACTS,
+        ),
+    },
+};
+
+/// Composable Metal 4.0 NAX dense BF16 NN GEMM (`Y[M, N] = X[M, K] @ W[K, N]`, `k_fold = null`).
+pub const graph_nax_bf16_gemm_nn_bf16: tree.Graph = .{
+    .single = .{
+        .matmul = tree.MatmulCore.init(
+            "nax_bf16_gemm_nn_bf16",
+            NAX_BF16_MATMUL_CORE_CONTRACT,
+            ROOT_OPERAND_CONSTRAINTS,
+            .{
+                .bm = 64,
+                .bn = 64,
+                .fg = 32,
+                .nsg = 4,
+                .sg_b = 1,
+                .mode2_pipe = false,
+                .paired_n = false,
+                .split_k = 1,
+                .swz = 0,
+                .comptime_n = 0,
+                .comptime_k = 0,
+                .bf16_layout = .{
+                    .transpose_b = false,
+                    .align_m = false,
+                    .align_n = false,
+                    .align_k = false,
+                    .wm = 2,
+                    .wn = 2,
+                },
+            },
+            null,
+            refNaxBf16MatmulCore,
+            METAL_ONLY_BACKEND,
+            .{
+                .act_prepass = null,
+                .act = &node_nax_bf16_act_loader,
+                .weight = &node_bf16_dense_weight_loader,
+                .k_fold = null,
+                .store = &node_nax_bf16_store_bf16,
+            },
+            NAX_BF16_MATMUL_SLOT_CONTRACTS,
         ),
     },
 };

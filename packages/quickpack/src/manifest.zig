@@ -16,7 +16,7 @@ const Allocator = std.mem.Allocator;
 pub const manifest_max_bytes: usize = 4 * 1024 * 1024;
 pub const lock_max_bytes: usize = 4 * 1024 * 1024;
 pub const MANIFEST_SCHEMA_VERSION: i64 = 1;
-pub const LOCK_MAX_VERSION: i64 = 2;
+pub const LOCK_MAX_VERSION: i64 = 3;
 
 pub const MANIFEST_ROOT_KEYS = [_][]const u8{
     "schema",         "package",      "name",         "version",  "description",
@@ -39,14 +39,25 @@ pub const LIMITS_KEYS = [_][]const u8{ "entries", "bytes" };
 
 pub const LOCK_V1_ROOT_KEYS = [_][]const u8{ "version", "packages" };
 pub const LOCK_V2_ROOT_KEYS = [_][]const u8{ "version", "resolution", "packages" };
-pub const LOCK_ENTRY_KEYS = [_][]const u8{
+pub const LOCK_V3_ROOT_KEYS = [_][]const u8{ "version", "resolution", "packages" };
+pub const LOCK_V1_V2_ENTRY_KEYS = [_][]const u8{
     "kind",          "source",        "resolved",        "subdir",
     "version",       "identity_sha256", "request_sha256", "git_ref",
     "commit",        "adapter",       "license",         "recipe",
     "patches",       "limits",        "install_path",    "sha256",
     "source_sha256", "prepared_sha256", "transitive",    "required_by",
 };
+pub const LOCK_V3_ENTRY_KEYS = [_][]const u8{
+    "kind",                 "source",        "resolved",      "subdir",
+    "base_identity_sha256", "commit",        "adapter",       "license",
+    "recipe",               "patches",       "limits",        "install_path",
+    "sha256",               "source_sha256", "prepared_sha256", "edges",
+};
+pub const LOCK_EDGE_KEYS = [_][]const u8{ "from", "want", "tag", "request_sha256" };
 pub const LOCK_PATCH_KEYS = [_][]const u8{ "path", "sha256" };
+
+pub const ROOT_FROM_PREFIX = "root:";
+pub const SLOT_MARKER = "__qpk_";
 
 pub const MANIFEST_FILE = "quickpack.yaml";
 pub const ADAPTED_MANIFEST_FILE = ".quickpack-adapted.yaml";
@@ -253,13 +264,54 @@ fn decodeFilePath(a: Allocator, path: []const u8) ![]u8 {
     return buf.toOwnedSlice(a);
 }
 
-/// Exact tags always use the tags namespace, even if a branch shares the name.
-pub fn exactTag(a: Allocator, fields: *const qsyaml.Map) !?[]u8 {
-    const tag = (fields.getOptionalString("tag", null) catch return error.InvalidVersion) orelse return null;
-    if (fields.get("rev") != null or fields.get("version") != null) return error.ConflictingRevision;
-    if (!isSafeSubdir(tag) or std.mem.indexOf(u8, tag, "..") != null or
-        std.mem.indexOfAny(u8, tag, " ~^?*[") != null) return error.InvalidVersion;
-    return try std.fmt.allocPrint(a, "refs/tags/{s}", .{tag});
+/// Single owner for Decision 10 selector validation across all four dependency parsers
+/// (`manifest.zig`, `recipe.zig`, `adapter.zig`, `qpk add`).
+/// Applies explicit `version`, `tag`, and/or `rev` selectors onto `(target_version, target_rev)`
+/// which may already hold a shorthand-parsed selector and `ref_from_default` flag:
+/// - Refuses any combination of two explicit selectors (`version`+`rev`, `version`+`tag`,
+///   `rev`+`tag`, or shorthand `@ref`/`@^ver` + explicit `version`/`tag`/`rev`) with
+///   `error.ConflictingRevision`.
+/// - Validates `version` as a SemVer range and `tag` as an exact git tag name (`error.InvalidVersion`).
+/// - Clears a default-filled `rev` (`ref_from_default.* == true`) when an explicit selector is applied.
+pub fn applyExplicitSelectors(
+    a: Allocator,
+    target_version: *?[]u8,
+    target_rev: *?[]u8,
+    ref_from_default: *bool,
+    explicit_version: ?[]const u8,
+    explicit_tag: ?[]const u8,
+    explicit_rev: ?[]const u8,
+) error{ ConflictingRevision, InvalidVersion, OutOfMemory }!void {
+    const new_count: u8 =
+        @as(u8, @intFromBool(explicit_version != null)) +
+        @as(u8, @intFromBool(explicit_tag != null)) +
+        @as(u8, @intFromBool(explicit_rev != null));
+    if (new_count == 0) return;
+    if (new_count > 1) return error.ConflictingRevision;
+
+    const has_explicit_prior = target_version.* != null or (target_rev.* != null and !ref_from_default.*);
+    if (has_explicit_prior) return error.ConflictingRevision;
+
+    if (explicit_version) |v| {
+        var parsed_range = semver.Range.parse(a, v) catch return error.InvalidVersion;
+        parsed_range.deinit(a);
+        try setOptDup(a, target_version, v);
+        if (target_rev.*) |old_rev| {
+            a.free(old_rev);
+            target_rev.* = null;
+        }
+        ref_from_default.* = false;
+    } else if (explicit_tag) |t| {
+        if (!isSafeSubdir(t) or std.mem.indexOf(u8, t, "..") != null or
+            std.mem.indexOfAny(u8, t, " ~^?*[") != null) return error.InvalidVersion;
+        const qualified = try std.fmt.allocPrint(a, "refs/tags/{s}", .{t});
+        if (target_rev.*) |old_rev| a.free(old_rev);
+        target_rev.* = qualified;
+        ref_from_default.* = false;
+    } else if (explicit_rev) |r| {
+        try setOptDup(a, target_rev, r);
+        ref_from_default.* = false;
+    }
 }
 
 fn localSpec(s: []const u8) ?[]const u8 {
@@ -663,6 +715,22 @@ pub const DepSpec = struct {
             }
         }
         return false;
+    }
+
+    /// The single effective adapter view applied by both the installer and
+    /// `baseIdentityDigest`. Matches install precedence: an inline `adapter_overlay`
+    /// (including an empty `adapter: {}`, which disables Tier 1 native detection)
+    /// takes precedence over `adapter_recipe`.
+    pub const EffectiveAdapter = union(enum) {
+        none,
+        overlay: *const adapter.AdapterOverlay,
+        recipe_path: []const u8,
+    };
+
+    pub fn effectiveAdapter(self: *const DepSpec) EffectiveAdapter {
+        if (self.adapter_overlay) |*ov| return .{ .overlay = ov };
+        if (self.adapter_recipe) |rec| return .{ .recipe_path = rec };
+        return .none;
     }
 };
 
@@ -1173,28 +1241,10 @@ fn parseDepFromMap(
         if (!isSafeSubdir(s)) return error.InvalidSubdir;
         try setOptDup(a, &dep.subdir, s);
     }
-    if (entries.getOptionalString("version", null) catch return error.InvalidVersion) |v| {
-        var parsed_range = semver.Range.parse(a, v) catch return error.InvalidVersion;
-        parsed_range.deinit(a);
-        try setOptDup(a, &dep.version, v);
-        if (entries.get("rev") == null) {
-            if (dep.rev) |old_rev| {
-                a.free(old_rev);
-                dep.rev = null;
-            }
-            dep.ref_from_default = false;
-        }
-    }
-    if (try exactTag(a, entries)) |tag| {
-        if (dep.rev) |prev| a.free(prev);
-        if (dep.version) |prev| a.free(prev);
-        dep.version = null;
-        dep.rev = tag;
-        dep.ref_from_default = false;
-    } else if (entries.getOptionalString("rev", null) catch return error.InvalidVersion) |s| {
-        try setOptDup(a, &dep.rev, s);
-        dep.ref_from_default = false;
-    }
+    const explicit_version = entries.getOptionalString("version", null) catch return error.InvalidVersion;
+    const explicit_tag = entries.getOptionalString("tag", null) catch return error.InvalidVersion;
+    const explicit_rev = entries.getOptionalString("rev", null) catch return error.InvalidVersion;
+    try applyExplicitSelectors(a, &dep.version, &dep.rev, &dep.ref_from_default, explicit_version, explicit_tag, explicit_rev);
     if (entries.getOptionalString("sha256", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.sha256, s);
     if (entries.getOptionalString("build", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.build_cmd, s);
     if (entries.getOptionalMap("limits", null) catch return error.InvalidLimits) |lim_map| {
@@ -1406,6 +1456,7 @@ pub fn parseShorthandSpec(
         dep.repo = try a.dupe(u8, split.base);
         dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
         dep.rev = try a.dupe(u8, rev);
+        dep.ref_from_default = (at == null);
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }
@@ -1488,13 +1539,134 @@ pub fn parseShorthandSpec(
 
 // ── Deterministic YAML Lockfile (`quickpack.lock`) ───────────────────────────
 
+pub fn isRootFrom(from: []const u8) bool {
+    return std.mem.startsWith(u8, from, ROOT_FROM_PREFIX) and from.len > ROOT_FROM_PREFIX.len;
+}
+
+pub fn rootProjectName(from: []const u8) ?[]const u8 {
+    if (!isRootFrom(from)) return null;
+    return from[ROOT_FROM_PREFIX.len..];
+}
+
+pub fn formatRootFromAlloc(a: Allocator, project_name: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(a, "{s}{s}", .{ ROOT_FROM_PREFIX, project_name });
+}
+
+pub fn displayFrom(from: []const u8) []const u8 {
+    return rootProjectName(from) orelse from;
+}
+
+/// Returns the unsuffixed base package name for a store slot name (stripping `__qpk_<hex>`).
+pub fn packageBaseName(slot_name: []const u8) []const u8 {
+    if (std.mem.indexOf(u8, slot_name, SLOT_MARKER)) |idx| {
+        return slot_name[0..idx];
+    }
+    return slot_name;
+}
+
+/// Computes the 32-byte slot key `sha256(base_inputs, bound_commit)`.
+/// Commit SHAs are lowercased in bounded chunks so case variants produce one key
+/// without fixed stack buffer assumptions.
+pub fn slotKeyDigest(base_identity: []const u8, commit: ?[]const u8) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    hashField(&h, "qpk-slot-key-v1");
+    hashField(&h, base_identity);
+    if (commit) |c| {
+        var size: [8]u8 = undefined;
+        std.mem.writeInt(u64, &size, c.len, .little);
+        h.update(&size);
+        var lower_buf: [64]u8 = undefined;
+        var off: usize = 0;
+        while (off < c.len) {
+            const n = @min(lower_buf.len, c.len - off);
+            for (c[off .. off + n], 0..) |ch, i| lower_buf[i] = std.ascii.toLower(ch);
+            h.update(lower_buf[0..n]);
+            off += n;
+        }
+    } else {
+        hashField(&h, "");
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Formats the deterministic suffixed slot name `<dep_name>__qpk_<24-hex>`.
+pub fn formatSuffixedSlotName(buf: *[128]u8, dep_name: []const u8, slot_key: [32]u8) ![]const u8 {
+    const hex = std.fmt.bytesToHex(slot_key[0..12], .lower);
+    return std.fmt.bufPrint(buf, "{s}" ++ SLOT_MARKER ++ "{s}", .{ dep_name, &hex });
+}
+
+pub fn formatEdgeWantAlloc(a: Allocator, dep: *const DepSpec) Allocator.Error![]u8 {
+    if (dep.version) |v| return a.dupe(u8, v);
+    if (dep.rev) |r| return std.fmt.allocPrint(a, "rev:{s}", .{r});
+    return a.dupe(u8, "head");
+}
+
+pub const LockEdge = struct {
+    /// Requester's slot name for transitive edges, or `"root:<project>"` for root edges.
+    from: []u8,
+    /// Selector: SemVer range string, `"rev:<ref>"`, or `"head"`.
+    want: []u8,
+    /// Resolved git tag name (set for git/github range edges only).
+    tag: ?[]u8 = null,
+    /// Per-root request fingerprint (set for root edges only).
+    request_sha256: ?[64]u8 = null,
+
+    pub fn deinit(self: *LockEdge, a: Allocator) void {
+        a.free(self.from);
+        a.free(self.want);
+        if (self.tag) |t| a.free(t);
+    }
+
+    pub fn clone(self: *const LockEdge, a: Allocator) Allocator.Error!LockEdge {
+        const from_d = try a.dupe(u8, self.from);
+        errdefer a.free(from_d);
+        const want_d = try a.dupe(u8, self.want);
+        errdefer a.free(want_d);
+        const tag_d = if (self.tag) |t| try a.dupe(u8, t) else null;
+        return .{
+            .from = from_d,
+            .want = want_d,
+            .tag = tag_d,
+            .request_sha256 = self.request_sha256,
+        };
+    }
+
+    pub fn isRoot(self: *const LockEdge) bool {
+        return isRootFrom(self.from);
+    }
+
+    pub fn isHead(self: *const LockEdge) bool {
+        return std.mem.eql(u8, self.want, "head");
+    }
+
+    pub fn revRef(self: *const LockEdge) ?[]const u8 {
+        if (std.mem.startsWith(u8, self.want, "rev:") and self.want.len > 4) {
+            return self.want[4..];
+        }
+        return null;
+    }
+
+    pub fn isRange(self: *const LockEdge) bool {
+        return !self.isHead() and self.revRef() == null;
+    }
+
+    pub fn isPinned(self: *const LockEdge) bool {
+        return self.isHead() or self.revRef() != null;
+    }
+};
+
 pub const LockEntry = struct {
     name: []u8,
     kind: DepKind,
     source: SourceKind,
+    /// Source location only (no subdir, no commit).
     resolved: []u8,
     subdir: ?[]u8 = null,
-    version: ?[]u8 = null,
+    /// Versioned base-inputs digest `"qpk-base-inputs-v1:<64-hex>"`. Required in v3; null only on legacy v1/v2.
+    base_identity_sha256: ?[]u8 = null,
+    /// Full commit SHA for git, github, and hf entries only.
     commit: ?[]u8 = null,
     adapter: ?[]u8 = null,
     license: ?[]u8 = null,
@@ -1502,20 +1674,18 @@ pub const LockEntry = struct {
     patches: std.ArrayListUnmanaged(LockedPatch) = .empty,
     limits: ?DepLimits = null,
     sha256: []u8,
-    /// Independently owned hex digests. Legacy locks only record sha256.
+    /// Independently owned hex digests.
     source_sha256: ?[]u8 = null,
-    identity_sha256: ?[64]u8 = null,
-    request_sha256: ?[64]u8 = null,
-    git_ref: ?[]u8 = null,
     prepared_sha256: ?[]u8 = null,
-    transitive: bool = false,
-    required_by: std.ArrayListUnmanaged([]u8) = .empty,
+    /// Incoming dependency edges targeting this slot. Replaces `required_by`, `transitive`,
+    /// `request_sha256`, `git_ref`, and `version`.
+    edges: std.ArrayListUnmanaged(LockEdge) = .empty,
 
     pub fn deinit(self: *LockEntry, a: Allocator) void {
         a.free(self.name);
         a.free(self.resolved);
         if (self.subdir) |s| a.free(s);
-        if (self.version) |s| a.free(s);
+        if (self.base_identity_sha256) |s| a.free(s);
         if (self.commit) |s| a.free(s);
         if (self.adapter) |s| a.free(s);
         if (self.license) |s| a.free(s);
@@ -1524,31 +1694,187 @@ pub const LockEntry = struct {
         self.patches.deinit(a);
         a.free(self.sha256);
         if (self.source_sha256) |digest| a.free(digest);
-        if (self.git_ref) |ref| a.free(ref);
         if (self.prepared_sha256) |digest| a.free(digest);
-        for (self.required_by.items) |r| a.free(r);
-        self.required_by.deinit(a);
+        for (self.edges.items) |*edge| edge.deinit(a);
+        self.edges.deinit(a);
     }
 
-    pub fn addRequester(self: *LockEntry, a: Allocator, requester: []const u8) Allocator.Error!void {
-        for (self.required_by.items) |existing| {
-            if (std.mem.eql(u8, existing, requester)) return;
+    pub fn clone(self: *const LockEntry, a: Allocator) Allocator.Error!LockEntry {
+        const name_d = try a.dupe(u8, self.name);
+        errdefer a.free(name_d);
+        const res_d = try a.dupe(u8, self.resolved);
+        errdefer a.free(res_d);
+        const sd_d = if (self.subdir) |s| try a.dupe(u8, s) else null;
+        errdefer if (sd_d) |s| a.free(s);
+        const base_d = if (self.base_identity_sha256) |s| try a.dupe(u8, s) else null;
+        errdefer if (base_d) |s| a.free(s);
+        const com_d = if (self.commit) |s| try a.dupe(u8, s) else null;
+        errdefer if (com_d) |s| a.free(s);
+        const ad_d = if (self.adapter) |s| try a.dupe(u8, s) else null;
+        errdefer if (ad_d) |s| a.free(s);
+        const lic_d = if (self.license) |s| try a.dupe(u8, s) else null;
+        errdefer if (lic_d) |s| a.free(s);
+        const rec_d = if (self.recipe) |s| try a.dupe(u8, s) else null;
+        errdefer if (rec_d) |s| a.free(s);
+        var patches_d: std.ArrayListUnmanaged(LockedPatch) = .empty;
+        errdefer {
+            for (patches_d.items) |*lp| lp.deinit(a);
+            patches_d.deinit(a);
         }
-        const dup = try a.dupe(u8, requester);
-        errdefer a.free(dup);
-        try self.required_by.append(a, dup);
-        std.mem.sort([]u8, self.required_by.items, {}, struct {
-            fn lessThan(_: void, x: []u8, y: []u8) bool {
-                return std.mem.lessThan(u8, x, y);
+        for (self.patches.items) |lp| {
+            const pp = try a.dupe(u8, lp.path);
+            errdefer a.free(pp);
+            const ps = try a.dupe(u8, lp.sha256);
+            errdefer a.free(ps);
+            try patches_d.append(a, .{ .path = pp, .sha256 = ps });
+        }
+        const sha_d = try a.dupe(u8, self.sha256);
+        errdefer a.free(sha_d);
+        const src_sha_d = if (self.source_sha256) |s| try a.dupe(u8, s) else null;
+        errdefer if (src_sha_d) |s| a.free(s);
+        const prep_sha_d = if (self.prepared_sha256) |s| try a.dupe(u8, s) else null;
+        errdefer if (prep_sha_d) |s| a.free(s);
+        var edges_d: std.ArrayListUnmanaged(LockEdge) = .empty;
+        errdefer {
+            for (edges_d.items) |*ed| ed.deinit(a);
+            edges_d.deinit(a);
+        }
+        for (self.edges.items) |*ed| {
+            try edges_d.append(a, try ed.clone(a));
+        }
+        return .{
+            .name = name_d,
+            .kind = self.kind,
+            .source = self.source,
+            .resolved = res_d,
+            .subdir = sd_d,
+            .base_identity_sha256 = base_d,
+            .commit = com_d,
+            .adapter = ad_d,
+            .license = lic_d,
+            .recipe = rec_d,
+            .patches = patches_d,
+            .limits = self.limits,
+            .sha256 = sha_d,
+            .source_sha256 = src_sha_d,
+            .prepared_sha256 = prep_sha_d,
+            .edges = edges_d,
+        };
+    }
+
+    /// Derived from `edges[].from`: a slot is transitive iff no incoming edge is a root edge.
+    pub fn isTransitive(self: *const LockEntry) bool {
+        for (self.edges.items) |edge| {
+            if (edge.isRoot()) return false;
+        }
+        return true;
+    }
+
+    pub fn rootEdge(self: *const LockEntry) ?*const LockEdge {
+        for (self.edges.items) |*edge| {
+            if (edge.isRoot()) return edge;
+        }
+        return null;
+    }
+
+    pub fn hasRequester(self: *const LockEntry, requester: []const u8) bool {
+        for (self.edges.items) |edge| {
+            if (std.mem.eql(u8, edge.from, requester)) return true;
+        }
+        return false;
+    }
+
+    pub fn hasRequesterOrRootProject(self: *const LockEntry, name: []const u8) bool {
+        for (self.edges.items) |edge| {
+            if (std.mem.eql(u8, edge.from, name)) return true;
+            if (rootProjectName(edge.from)) |proj| {
+                if (std.mem.eql(u8, proj, name)) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn addEdge(self: *LockEntry, a: Allocator, edge: LockEdge) Allocator.Error!void {
+        for (self.edges.items) |*existing| {
+            if (std.mem.eql(u8, existing.from, edge.from) and std.mem.eql(u8, existing.want, edge.want)) {
+                var incoming = edge;
+                if (incoming.tag != null) {
+                    if (existing.tag) |old_t| a.free(old_t);
+                    existing.tag = incoming.tag;
+                    incoming.tag = null;
+                }
+                if (incoming.request_sha256 != null) {
+                    existing.request_sha256 = incoming.request_sha256;
+                }
+                incoming.deinit(a);
+                return;
+            }
+        }
+        try self.edges.append(a, edge);
+        sortEdges(self.edges.items);
+    }
+
+    pub fn sortEdges(items: []LockEdge) void {
+        std.mem.sort(LockEdge, items, {}, struct {
+            fn lessThan(_: void, x: LockEdge, y: LockEdge) bool {
+                const c1 = std.mem.order(u8, x.from, y.from);
+                if (c1 != .eq) return c1 == .lt;
+                const c2 = std.mem.order(u8, x.want, y.want);
+                if (c2 != .eq) return c2 == .lt;
+                return std.mem.lessThan(u8, x.tag orelse "", y.tag orelse "");
             }
         }.lessThan);
     }
 
-    pub fn hasRequester(self: *const LockEntry, requester: []const u8) bool {
-        for (self.required_by.items) |existing| {
-            if (std.mem.eql(u8, existing, requester)) return true;
+    pub fn slotKey(self: *const LockEntry) ?[32]u8 {
+        const base = self.base_identity_sha256 orelse return null;
+        return slotKeyDigest(base, self.commit);
+    }
+
+    /// Display-only version string: highest SemVer tag across `edges[].tag`, or the installed
+    /// package manifest version if available. Never used for slot or resolution decisions.
+    pub fn displayVersionAlloc(self: *const LockEntry, a: Allocator, st_opt: ?*const store.Store) Allocator.Error!?[]u8 {
+        var scope_buf: [2][]const u8 = undefined;
+        var scope_len: usize = 0;
+        const base_name = packageBaseName(self.name);
+        scope_buf[scope_len] = base_name;
+        scope_len += 1;
+        if (self.subdir) |sd| {
+            const sub_base = if (std.mem.lastIndexOfScalar(u8, sd, '/')) |idx| sd[idx + 1 ..] else sd;
+            if (sub_base.len > 0 and !std.mem.eql(u8, sub_base, base_name)) {
+                scope_buf[scope_len] = sub_base;
+                scope_len += 1;
+            }
         }
-        return false;
+
+        var best_ver: ?semver.Version = null;
+        for (self.edges.items) |edge| {
+            const tag = edge.tag orelse continue;
+            const parsed = semver.parseTagVersion(tag, scope_buf[0..scope_len]) orelse continue;
+            if (best_ver == null or semver.Version.order(parsed.version, best_ver.?) == .gt) {
+                best_ver = parsed.version;
+            }
+        }
+        if (best_ver) |bv| {
+            return try bv.formatAlloc(a);
+        }
+
+        if (st_opt) |st| {
+            var pkg = st.openPackage(self.kind, self.name) catch return null;
+            defer pkg.close();
+            const prefer_adapted = self.adapter != null;
+            const first_file = if (prefer_adapted) ADAPTED_MANIFEST_FILE else MANIFEST_FILE;
+            const second_file = if (prefer_adapted) MANIFEST_FILE else ADAPTED_MANIFEST_FILE;
+            const text_opt = pkg.readRegular(first_file, manifest_max_bytes) catch
+                (pkg.readRegular(second_file, manifest_max_bytes) catch null);
+            if (text_opt) |text| {
+                defer a.free(text);
+                var pm = Manifest.parseFromYaml(a, text) catch return null;
+                defer pm.deinit();
+                if (pm.version.len > 0) return try a.dupe(u8, pm.version);
+            }
+        }
+        return null;
     }
 };
 
@@ -1674,16 +2000,25 @@ pub const BaseIdentity = struct {
     hex: []const u8,
 };
 
-/// Parses a versioned `base_identity_sha256` string (`"<tag>:<64-hex>"`).
-/// Unknown encoding tags fail closed with `error.LegacyLockfile`; malformed syntax
-/// or invalid hex fails with `error.InvalidLockfile`.
+fn isLowerHex64(value: []const u8) bool {
+    if (value.len != 64) return false;
+    for (value) |c| {
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
+    }
+    return true;
+}
+
+/// Parses a versioned `base_identity_sha256` string (`"<tag>:<64-lower-hex>"`).
+/// Compares the encoding tag first so unknown version tags (e.g. `qpk-base-inputs-v2:...`)
+/// fail closed with `error.LegacyLockfile`; malformed syntax or non-lowercase/invalid hex
+/// fails with `error.InvalidLockfile`.
 pub fn parseBaseIdentity(raw: []const u8) error{ LegacyLockfile, InvalidLockfile }!BaseIdentity {
     const colon = std.mem.indexOfScalar(u8, raw, ':') orelse return error.InvalidLockfile;
     const tag = raw[0..colon];
     const hex = raw[colon + 1 ..];
-    if (!isSafeName(tag) or hex.len == 0) return error.InvalidLockfile;
+    if (!isSafeName(tag)) return error.InvalidLockfile;
     if (!std.mem.eql(u8, tag, BASE_INPUTS_TAG)) return error.LegacyLockfile;
-    if (!validDigest(hex)) return error.InvalidLockfile;
+    if (!isLowerHex64(hex)) return error.InvalidLockfile;
     return .{ .tag = tag, .hex = hex };
 }
 
@@ -1739,9 +2074,24 @@ fn hashEntrypointMap(
 }
 
 /// Computes the 32-byte SHA-256 digest of a dependency's base inputs under the
-/// versioned `qpk-base-inputs-v1` encoding: all install-affecting inputs EXCEPT
-/// `version`, `rev`, and `endpoints`, with unordered lists/maps sorted and
+/// versioned `qpk-base-inputs-v1` encoding: all manifest install-affecting inputs
+/// EXCEPT `version`, `rev`, and `endpoints`, with unordered lists/maps sorted and
 /// default/empty optional fields omitted so new optional fields keep old hashes.
+///
+/// Design note:
+/// - Adapter inputs are hashed through `dep.effectiveAdapter()` (the same precedence
+///   used by the installer: `adapter_overlay` wins over `adapter_recipe`, and an empty
+///   `adapter: {}` overlay is distinguished from `none` because it disables Tier 1
+///   native-manifest detection).
+/// - Adapter `extra_deps[].version` and `rev` are included because they are the
+///   synthetic dependencies' inputs written into `.quickpack-adapted.yaml` (not the
+///   parent edge's selectors), ordered with `AdapterOverlay.sortedExtraDepIndices`.
+/// - `ref_from_default`, `applied_recipe`, and patch file *content* digests are
+///   intentionally excluded: neither `ref_from_default` nor `applied_recipe` changes
+///   installed bytes, patch content SHA-256 digests are locked per entry in
+///   `LockEntry.patches` (verified bit-for-bit by `preflight`/`verify`), and active
+///   recipe file digests are pinned in `Lockfile.resolution` and `approval.digest`
+///   while recipe overrides are already reflected in the merged `DepSpec` fields.
 pub fn baseIdentityDigest(a: Allocator, dep: *const DepSpec) Allocator.Error![32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     hashField(&h, BASE_INPUTS_TAG);
@@ -1768,68 +2118,64 @@ pub fn baseIdentityDigest(a: Allocator, dep: *const DepSpec) Allocator.Error![32
         if (lim.bytes) |n| hashTaggedU64(&h, "limits.bytes", n);
     }
 
-    if (dep.adapter_recipe) |rec| {
-        hashTaggedBytes(&h, "adapter_recipe", rec);
-    } else if (dep.adapter_overlay) |*ov| {
-        if (ov.kind) |v| hashTaggedBytes(&h, "adapter.kind", v);
-        if (ov.language) |v| hashTaggedBytes(&h, "adapter.language", v);
-        if (ov.build) |v| hashTaggedBytes(&h, "adapter.build", v);
-        if (ov.library) |v| hashTaggedBytes(&h, "adapter.library", v);
-        if (ov.symbol) |v| hashTaggedBytes(&h, "adapter.symbol", v);
-        if (ov.shutdown_symbol) |v| hashTaggedBytes(&h, "adapter.shutdown_symbol", v);
-        if (ov.include) |v| hashTaggedBytes(&h, "adapter.include", v);
-        if (ov.header) |v| hashTaggedBytes(&h, "adapter.header", v);
-        if (ov.shim) |v| hashTaggedBytes(&h, "adapter.shim", v);
-        if (ov.env.count() > 0) {
-            const keys = try a.alloc([]const u8, ov.env.count());
-            defer a.free(keys);
-            var ki: usize = 0;
-            var it = ov.env.iterator();
-            while (it.next()) |kv| {
-                keys[ki] = kv.key_ptr.*;
-                ki += 1;
-            }
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.lessThan(u8, x, y);
+    switch (dep.effectiveAdapter()) {
+        .none => {},
+        .recipe_path => |rec| hashTaggedBytes(&h, "adapter_recipe", rec),
+        .overlay => |ov| {
+            // Presence marker: `adapter: {}` forces Tier 2/3 adaptation instead of
+            // Tier 1 native `quickpack.yaml`, so it must not alias `.none`.
+            hashField(&h, "adapter_overlay");
+            if (ov.kind) |v| hashTaggedBytes(&h, "adapter.kind", v);
+            if (ov.language) |v| hashTaggedBytes(&h, "adapter.language", v);
+            if (ov.build) |v| hashTaggedBytes(&h, "adapter.build", v);
+            if (ov.library) |v| hashTaggedBytes(&h, "adapter.library", v);
+            if (ov.symbol) |v| hashTaggedBytes(&h, "adapter.symbol", v);
+            if (ov.shutdown_symbol) |v| hashTaggedBytes(&h, "adapter.shutdown_symbol", v);
+            if (ov.include) |v| hashTaggedBytes(&h, "adapter.include", v);
+            if (ov.header) |v| hashTaggedBytes(&h, "adapter.header", v);
+            if (ov.shim) |v| hashTaggedBytes(&h, "adapter.shim", v);
+            if (ov.env.count() > 0) {
+                const keys = try a.alloc([]const u8, ov.env.count());
+                defer a.free(keys);
+                var ki: usize = 0;
+                var it = ov.env.iterator();
+                while (it.next()) |kv| {
+                    keys[ki] = kv.key_ptr.*;
+                    ki += 1;
                 }
-            }.lessThan);
-            hashTaggedU64(&h, "adapter.env", keys.len);
-            for (keys) |k| {
-                hashField(&h, k);
-                hashField(&h, ov.env.get(k).?);
-            }
-        }
-        try hashEntrypointMap(&h, a, "adapter.entrypoints", &ov.entrypoints);
-        if (ov.extra_deps.items.len > 0) {
-            const order = try a.alloc(usize, ov.extra_deps.items.len);
-            defer a.free(order);
-            for (order, 0..) |*slot, i| slot.* = i;
-            std.mem.sort(usize, order, ov.extra_deps.items, struct {
-                fn lessThan(items: []const adapter.ExtraDep, x: usize, y: usize) bool {
-                    const ord = std.mem.order(u8, items[x].name, items[y].name);
-                    if (ord != .eq) return ord == .lt;
-                    if (items[x].kind != items[y].kind) return @intFromEnum(items[x].kind) < @intFromEnum(items[y].kind);
-                    return @intFromEnum(items[x].source) < @intFromEnum(items[y].source);
+                std.mem.sort([]const u8, keys, {}, struct {
+                    fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                        return std.mem.lessThan(u8, x, y);
+                    }
+                }.lessThan);
+                hashTaggedU64(&h, "adapter.env", keys.len);
+                for (keys) |k| {
+                    hashField(&h, k);
+                    hashField(&h, ov.env.get(k).?);
                 }
-            }.lessThan);
-            hashTaggedU64(&h, "adapter.extra_deps", order.len);
-            for (order) |idx| {
-                const ed = &ov.extra_deps.items[idx];
-                hashField(&h, ed.name);
-                hashField(&h, ed.kind.sectionPrefix());
-                hashField(&h, ed.source.asString());
-                if (ed.repo) |v| hashTaggedBytes(&h, "repo", v);
-                if (ed.url) |v| hashTaggedBytes(&h, "url", v);
-                if (ed.path) |v| hashTaggedBytes(&h, "path", v);
-                if (ed.subdir) |v| hashTaggedBytes(&h, "subdir", v);
-                if (ed.version) |v| hashTaggedBytes(&h, "version", v);
-                if (ed.rev) |v| hashTaggedBytes(&h, "rev", v);
-                if (ed.sha256) |v| hashTaggedBytes(&h, "sha256", v);
-                if (ed.build_cmd) |v| hashTaggedBytes(&h, "build", v);
-                hashField(&h, "end");
             }
-        }
+            try hashEntrypointMap(&h, a, "adapter.entrypoints", &ov.entrypoints);
+            if (ov.extra_deps.items.len > 0) {
+                const order = try ov.sortedExtraDepIndices(a);
+                defer a.free(order);
+                hashTaggedU64(&h, "adapter.extra_deps", order.len);
+                for (order) |idx| {
+                    const ed = &ov.extra_deps.items[idx];
+                    hashField(&h, ed.name);
+                    hashField(&h, ed.kind.sectionPrefix());
+                    hashField(&h, ed.source.asString());
+                    if (ed.repo) |v| hashTaggedBytes(&h, "repo", v);
+                    if (ed.url) |v| hashTaggedBytes(&h, "url", v);
+                    if (ed.path) |v| hashTaggedBytes(&h, "path", v);
+                    if (ed.subdir) |v| hashTaggedBytes(&h, "subdir", v);
+                    if (ed.version) |v| hashTaggedBytes(&h, "version", v);
+                    if (ed.rev) |v| hashTaggedBytes(&h, "rev", v);
+                    if (ed.sha256) |v| hashTaggedBytes(&h, "sha256", v);
+                    if (ed.build_cmd) |v| hashTaggedBytes(&h, "build", v);
+                    hashField(&h, "end");
+                }
+            }
+        },
     }
 
     if (dep.patches.items.len > 0) {
@@ -1873,13 +2219,82 @@ pub fn baseIdentitySha256(a: Allocator, dep: *const DepSpec) Allocator.Error![]u
     return formatBaseIdentity(a, &digest);
 }
 
+/// Normalizes a legacy v1/v2 `resolved` string to source location only by stripping
+/// any `@<commit>` suffix and `//<subdir>` suffix, matching v3 `resolved` format so
+/// v2 migration can match tier (b) candidates by `(source, resolved, subdir)`.
+fn normalizeLegacyResolved(a: Allocator, source: SourceKind, raw: []const u8, subdir: ?[]const u8) Allocator.Error![]u8 {
+    var s = raw;
+    switch (source) {
+        .github, .git, .hf => {
+            if (std.mem.lastIndexOfScalar(u8, s, '@')) |at| {
+                // Only strip `@...` when it sits after the authority/path (no `/` after `@`).
+                if (std.mem.indexOfScalar(u8, s[at + 1 ..], '/') == null) {
+                    s = s[0..at];
+                }
+            }
+        },
+        .url, .path => {},
+    }
+    if (subdir) |sd| {
+        if (s.len > sd.len + 2 and std.mem.endsWith(u8, s, sd)) {
+            const before = s[0 .. s.len - sd.len];
+            if (std.mem.endsWith(u8, before, "//")) {
+                s = before[0 .. before.len - 2];
+            }
+        }
+    }
+    if (source == .git or source == .github) {
+        s = std.mem.trimEnd(u8, s, "/");
+    }
+    return a.dupe(u8, s);
+}
+
+fn validateLockEdge(a: Allocator, edge: *const LockEdge) error{ InvalidLockfile, OutOfMemory }!void {
+    if (edge.from.len == 0) return error.InvalidLockfile;
+    if (isRootFrom(edge.from)) {
+        // Root marker with non-empty project name.
+    } else if (!isSafeName(edge.from)) {
+        return error.InvalidLockfile;
+    }
+    if (edge.want.len == 0) return error.InvalidLockfile;
+    if (edge.isHead()) {
+        if (edge.tag != null) return error.InvalidLockfile;
+    } else if (edge.revRef() != null) {
+        if (edge.tag != null) return error.InvalidLockfile;
+    } else {
+        var r = semver.Range.parse(a, edge.want) catch return error.InvalidLockfile;
+        r.deinit(a);
+        if (edge.tag) |t| {
+            if (t.len == 0) return error.InvalidLockfile;
+        }
+    }
+    if (edge.request_sha256 != null and !edge.isRoot()) return error.InvalidLockfile;
+    if (edge.request_sha256) |req| {
+        if (!validDigest(&req)) return error.InvalidLockfile;
+    }
+}
+
 pub const Lockfile = struct {
     allocator: Allocator,
     entries: std.ArrayListUnmanaged(LockEntry) = .empty,
     resolution: ?[64]u8 = null,
-    /// Set when parsed from a legacy `version: 1` lockfile. A lock written
-    /// without a resolution is a current-schema partial lock instead.
-    legacy_v1: bool = false,
+    /// Set to `1` or `2` when parsed from a legacy v1 or v2 lockfile; `null` for v3.
+    legacy_version: ?u8 = null,
+
+    pub fn isLegacy(self: *const Lockfile) bool {
+        return self.legacy_version != null;
+    }
+
+    pub fn clone(self: *const Lockfile, a: Allocator) Allocator.Error!Lockfile {
+        var out = Lockfile.init(a);
+        errdefer out.deinit();
+        out.resolution = self.resolution;
+        out.legacy_version = self.legacy_version;
+        for (self.entries.items) |*e| {
+            try out.entries.append(a, try e.clone(a));
+        }
+        return out;
+    }
 
     // Frame each field so target and device boundaries cannot collide.
     pub fn fingerprint(self: *const Lockfile, m: *const Manifest, endpoint: []const u8, device: ?[]const u8, builds: bool, recipes: [32]u8) ![64]u8 {
@@ -1892,12 +2307,10 @@ pub const Lockfile = struct {
         defer a.free(project);
         var graph = self.*;
         graph.resolution = null;
-        // Existing resolution fingerprints hash the legacy version 1 graph
-        // header with the resolution marker removed.
         const packages = try graph.serializeWithHeader(a, true);
         defer a.free(packages);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        for ([_][]const u8{ "qpk-resolution-v2", project, endpoint, device orelse "", if (builds) "build" else "no-build", &recipes, packages }) |field| {
+        for ([_][]const u8{ "qpk-resolution-v3", project, endpoint, device orelse "", if (builds) "build" else "no-build", &recipes, packages }) |field| {
             hashField(&hash, field);
         }
         var digest: [32]u8 = undefined;
@@ -1905,18 +2318,11 @@ pub const Lockfile = struct {
         return std.fmt.bytesToHex(digest, .lower);
     }
 
-    pub fn clearRequesters(self: *Lockfile) void {
-        for (self.entries.items) |*e| {
-            for (e.required_by.items) |name| self.allocator.free(name);
-            e.required_by.clearRetainingCapacity();
-        }
-    }
-
     pub fn pruneUnvisited(self: *Lockfile) void {
         var i = self.entries.items.len;
         while (i > 0) {
             i -= 1;
-            if (self.entries.items[i].required_by.items.len == 0) {
+            if (self.entries.items[i].edges.items.len == 0) {
                 var stale = self.entries.swapRemove(i);
                 stale.deinit(self.allocator);
             }
@@ -1959,7 +2365,7 @@ pub const Lockfile = struct {
 
     // Slot names are global across dependency kinds. Treat ASCII case aliases
     // as collisions so a lock remains portable to case-insensitive stores.
-    fn validateSlots(self: *const Lockfile, a: Allocator) !void {
+    fn validateSlots(self: *const Lockfile, a: Allocator, strict_v3: bool) !void {
         if (self.resolution) |digest| {
             if (!validDigest(&digest)) return error.InvalidLockfile;
         }
@@ -1984,11 +2390,45 @@ pub const Lockfile = struct {
                 if (limits.entries == null and limits.bytes == null) return error.InvalidLockfile;
                 if ((limits.entries orelse 1) == 0 or (limits.bytes orelse 1) == 0) return error.InvalidLockfile;
             }
+            if (strict_v3) {
+                const base_id = e.base_identity_sha256 orelse return error.InvalidLockfile;
+                _ = try parseBaseIdentity(base_id);
+                switch (e.source) {
+                    .github, .git, .hf => {
+                        const c = e.commit orelse return error.InvalidLockfile;
+                        if (!isFullCommitSha(c)) return error.InvalidLockfile;
+                    },
+                    .url, .path => {
+                        if (e.commit != null) return error.InvalidLockfile;
+                    },
+                }
+                if (std.mem.indexOf(u8, e.name, SLOT_MARKER)) |marker_idx| {
+                    if (marker_idx == 0) return error.InvalidLockfile;
+                    const suffix = e.name[marker_idx + SLOT_MARKER.len ..];
+                    const sk = slotKeyDigest(base_id, e.commit);
+                    const expected_suffix = std.fmt.bytesToHex(sk[0..12], .lower);
+                    if (!std.mem.eql(u8, suffix, &expected_suffix)) return error.InvalidLockfile;
+                }
+                for (e.edges.items) |*edge| {
+                    try validateLockEdge(a, edge);
+                }
+            }
             const key = try a.dupe(u8, e.name);
             errdefer a.free(key);
             for (key) |*c| c.* = std.ascii.toLower(c.*);
             if (slots.contains(key)) return error.InvalidLockfile;
             try slots.put(a, key, 0);
+        }
+        if (strict_v3) {
+            // Every transitive edge's `from` must name a slot present in this lockfile
+            // (root markers `root:<project>` were already validated by `validateLockEdge`).
+            for (self.entries.items) |*e| {
+                for (e.edges.items) |*edge| {
+                    if (!edge.isRoot() and self.findEntry(edge.from) == null) {
+                        return error.InvalidLockfile;
+                    }
+                }
+            }
         }
     }
 
@@ -2003,21 +2443,29 @@ pub const Lockfile = struct {
 
         const root_map = doc.asMap(null) catch return error.InvalidLockfile;
         const version = root_map.getInt(i64, "version", null) catch return error.InvalidLockfile;
-        if (version == 2) {
+        if (version == 3) {
+            root_map.expectOnly(&LOCK_V3_ROOT_KEYS, null) catch return error.InvalidLockfile;
+            if (root_map.getNullableString("resolution", null) catch return error.InvalidLockfile) |digest| {
+                if (!validDigest(digest)) return error.InvalidLockfile;
+                lf.resolution = digest[0..64].*;
+            }
+        } else if (version == 2) {
             root_map.expectOnly(&LOCK_V2_ROOT_KEYS, null) catch return error.InvalidLockfile;
             if (root_map.getNullableString("resolution", null) catch return error.InvalidLockfile) |digest| {
                 if (!validDigest(digest)) return error.InvalidLockfile;
                 lf.resolution = digest[0..64].*;
             }
+            lf.legacy_version = 2;
         } else if (version == 1) {
             root_map.expectOnly(&LOCK_V1_ROOT_KEYS, null) catch return error.InvalidLockfile;
-            lf.legacy_v1 = true;
+            lf.legacy_version = 1;
         } else {
             if (version > LOCK_MAX_VERSION) {
                 std.debug.print("qpk: lockfile version {d} requires a newer qpk; upgrade qpk\n", .{version});
             }
             return error.InvalidLockfile;
         }
+        const is_v3 = version == 3;
         const pkgs = root_map.getMap("packages", null) catch return error.InvalidLockfile;
 
         var it = pkgs.entries.iterator();
@@ -2026,7 +2474,11 @@ pub const Lockfile = struct {
             if (isGitMetadataSegment(name)) return error.GitMetadataPath;
             if (!isSafeName(name)) return error.InvalidName;
             const tbl = kv.value_ptr.asMap(name, null) catch return error.InvalidLockfile;
-            tbl.expectOnly(&LOCK_ENTRY_KEYS, null) catch return error.InvalidLockfile;
+            if (is_v3) {
+                tbl.expectOnly(&LOCK_V3_ENTRY_KEYS, null) catch return error.InvalidLockfile;
+            } else {
+                tbl.expectOnly(&LOCK_V1_V2_ENTRY_KEYS, null) catch return error.InvalidLockfile;
+            }
 
             const kind_s = tbl.getString("kind", null) catch return error.InvalidLockfile;
             const kind = DepKind.fromString(kind_s) orelse return error.InvalidLockfile;
@@ -2034,8 +2486,8 @@ pub const Lockfile = struct {
             const source = SourceKind.fromString(src_s) orelse return error.InvalidLockfile;
             const n_d = try allocator.dupe(u8, name);
             errdefer allocator.free(n_d);
-            const r_d = try allocator.dupe(u8, tbl.getString("resolved", null) catch return error.InvalidLockfile);
-            errdefer allocator.free(r_d);
+            const raw_resolved = tbl.getString("resolved", null) catch return error.InvalidLockfile;
+            if (raw_resolved.len == 0) return error.InvalidLockfile;
 
             var sd_d: ?[]u8 = null;
             errdefer if (sd_d) |s| allocator.free(s);
@@ -2044,10 +2496,18 @@ pub const Lockfile = struct {
                 sd_d = try allocator.dupe(u8, sd);
             }
 
-            var ver_d: ?[]u8 = null;
-            errdefer if (ver_d) |s| allocator.free(s);
-            if (tbl.getOptionalString("version", null) catch return error.InvalidLockfile) |ver_s| {
-                ver_d = try allocator.dupe(u8, ver_s);
+            const r_d = if (is_v3)
+                try allocator.dupe(u8, raw_resolved)
+            else
+                try normalizeLegacyResolved(allocator, source, raw_resolved, sd_d);
+            errdefer allocator.free(r_d);
+
+            var base_id_d: ?[]u8 = null;
+            errdefer if (base_id_d) |s| allocator.free(s);
+            if (is_v3) {
+                const bid = tbl.getString("base_identity_sha256", null) catch return error.InvalidLockfile;
+                _ = try parseBaseIdentity(bid);
+                base_id_d = try allocator.dupe(u8, bid);
             }
 
             var com_d: ?[]u8 = null;
@@ -2107,31 +2567,62 @@ pub const Lockfile = struct {
             const s_d = try allocator.dupe(u8, tbl.getString("sha256", null) catch return error.InvalidLockfile);
             errdefer allocator.free(s_d);
 
-            if (r_d.len == 0) return error.InvalidLockfile;
             _ = try parseTreeDigest(s_d);
             const source_digest = try optionalTreeDigest(allocator, tbl, "source_sha256");
             errdefer if (source_digest) |digest| allocator.free(digest);
-            const identity = try optionalLockDigest(allocator, tbl, "identity_sha256");
-            defer if (identity) |digest| allocator.free(digest);
-            const request = try optionalLockDigest(allocator, tbl, "request_sha256");
-            defer if (request) |digest| allocator.free(digest);
-            const git_ref = if (tbl.getOptionalString("git_ref", null) catch return error.InvalidLockfile) |ref| try allocator.dupe(u8, ref) else null;
-            errdefer if (git_ref) |ref| allocator.free(ref);
             const prepared_digest = try optionalTreeDigest(allocator, tbl, "prepared_sha256");
             errdefer if (prepared_digest) |digest| allocator.free(digest);
-            const transitive = (tbl.getOptionalBool("transitive", null) catch return error.InvalidLockfile) orelse false;
 
-            var req_by: std.ArrayListUnmanaged([]u8) = .empty;
+            var edges: std.ArrayListUnmanaged(LockEdge) = .empty;
             errdefer {
-                for (req_by.items) |r| allocator.free(r);
-                req_by.deinit(allocator);
+                for (edges.items) |*ed| ed.deinit(allocator);
+                edges.deinit(allocator);
             }
-            if (tbl.getOptionalList("required_by", null) catch return error.InvalidLockfile) |arr| {
-                for (arr) |item| {
-                    const rs = item.asString("required_by", null) catch return error.InvalidLockfile;
-                    const r_dup = try allocator.dupe(u8, rs);
-                    errdefer allocator.free(r_dup);
-                    try req_by.append(allocator, r_dup);
+            if (is_v3) {
+                const edge_arr = tbl.getList("edges", null) catch return error.InvalidLockfile;
+                if (edge_arr.len == 0) return error.InvalidLockfile;
+                for (edge_arr) |item| {
+                    const em = item.asMap("edges", null) catch return error.InvalidLockfile;
+                    em.expectOnly(&LOCK_EDGE_KEYS, null) catch return error.InvalidLockfile;
+                    const from_s = em.getString("from", null) catch return error.InvalidLockfile;
+                    const want_s = em.getString("want", null) catch return error.InvalidLockfile;
+                    const tag_opt = em.getOptionalString("tag", null) catch return error.InvalidLockfile;
+                    const req_opt = try optionalLockDigest(allocator, em, "request_sha256");
+                    defer if (req_opt) |rd| allocator.free(rd);
+
+                    const from_d = try allocator.dupe(u8, from_s);
+                    errdefer allocator.free(from_d);
+                    const want_d = try allocator.dupe(u8, want_s);
+                    errdefer allocator.free(want_d);
+                    const tag_d = if (tag_opt) |ts| try allocator.dupe(u8, ts) else null;
+                    errdefer if (tag_d) |td| allocator.free(td);
+                    const edge: LockEdge = .{
+                        .from = from_d,
+                        .want = want_d,
+                        .tag = tag_d,
+                        .request_sha256 = if (req_opt) |rd| rd[0..64].* else null,
+                    };
+                    try validateLockEdge(allocator, &edge);
+                    try edges.append(allocator, edge);
+                }
+            } else {
+                // Legacy v1/v2 validation for removed fields (discarded after parse; v2 only feeds tier (b)).
+                _ = tbl.getOptionalString("version", null) catch return error.InvalidLockfile;
+                const identity = try optionalLockDigest(allocator, tbl, "identity_sha256");
+                if (identity) |digest| allocator.free(digest);
+                const request = try optionalLockDigest(allocator, tbl, "request_sha256");
+                if (request) |digest| allocator.free(digest);
+                _ = tbl.getOptionalString("git_ref", null) catch return error.InvalidLockfile;
+                _ = tbl.getOptionalBool("transitive", null) catch return error.InvalidLockfile;
+                if (tbl.getOptionalList("required_by", null) catch return error.InvalidLockfile) |arr| {
+                    for (arr) |item| {
+                        const rs = item.asString("required_by", null) catch return error.InvalidLockfile;
+                        const from_d = try allocator.dupe(u8, rs);
+                        errdefer allocator.free(from_d);
+                        const want_d = try allocator.dupe(u8, "head");
+                        errdefer allocator.free(want_d);
+                        try edges.append(allocator, .{ .from = from_d, .want = want_d });
+                    }
                 }
             }
 
@@ -2141,7 +2632,7 @@ pub const Lockfile = struct {
                 .source = source,
                 .resolved = r_d,
                 .subdir = sd_d,
-                .version = ver_d,
+                .base_identity_sha256 = base_id_d,
                 .commit = com_d,
                 .adapter = ad_d,
                 .license = lic_d,
@@ -2150,15 +2641,11 @@ pub const Lockfile = struct {
                 .limits = locked_limits,
                 .sha256 = s_d,
                 .source_sha256 = source_digest,
-                .identity_sha256 = if (identity) |digest| digest[0..64].* else null,
-                .request_sha256 = if (request) |digest| digest[0..64].* else null,
-                .git_ref = git_ref,
                 .prepared_sha256 = prepared_digest,
-                .transitive = transitive,
-                .required_by = req_by,
+                .edges = edges,
             });
         }
-        try lf.validateSlots(allocator);
+        try lf.validateSlots(allocator, is_v3);
         return lf;
     }
 
@@ -2166,22 +2653,19 @@ pub const Lockfile = struct {
         return self.serializeWithHeader(allocator, false);
     }
 
-    /// Current-schema locks are written as version 2 with either a resolution
-    /// digest or an explicit `resolution: null` partial marker. `legacy_header`
-    /// reproduces the version 1 graph header hashed by resolution fingerprints.
-    fn serializeWithHeader(self: *const Lockfile, allocator: Allocator, legacy_header: bool) ![]u8 {
-        try self.validateSlots(allocator);
+    /// Current-schema locks are written as version 3 with either a resolution
+    /// digest or an explicit `resolution: null` partial marker.
+    fn serializeWithHeader(self: *const Lockfile, allocator: Allocator, for_fingerprint: bool) ![]u8 {
+        try self.validateSlots(allocator, !self.isLegacy());
         var aw: std.Io.Writer.Allocating = .init(allocator);
         errdefer aw.deinit();
         const w = &aw.writer;
 
         try w.writeAll("# Auto-generated by quickpack (qpk). Do not edit manually.\n");
-        if (legacy_header) {
-            try w.writeAll("version: 1\n");
-        } else if (self.resolution) |digest| {
-            try w.print("version: 2\nresolution: \"{s}\"\n", .{&digest});
+        if (for_fingerprint or self.resolution == null) {
+            try w.writeAll("version: 3\nresolution: null\n");
         } else {
-            try w.writeAll("version: 2\nresolution: null\n");
+            try w.print("version: 3\nresolution: \"{s}\"\n", .{&self.resolution.?});
         }
         if (self.entries.items.len == 0) {
             try w.writeAll("packages: {}\n");
@@ -2212,21 +2696,9 @@ pub const Lockfile = struct {
                 try w.writeAll("\n    subdir: ");
                 try qsyaml.writeScalar(w, sd);
             }
-            if (e.version) |ver| {
-                try w.writeAll("\n    version: ");
-                try qsyaml.writeScalar(w, ver);
-            }
-            if (e.identity_sha256) |digest| {
-                try w.writeAll("\n    identity_sha256: ");
-                try qsyaml.writeScalar(w, &digest);
-            }
-            if (e.request_sha256) |digest| {
-                try w.writeAll("\n    request_sha256: ");
-                try qsyaml.writeScalar(w, &digest);
-            }
-            if (e.git_ref) |ref| {
-                try w.writeAll("\n    git_ref: ");
-                try qsyaml.writeScalar(w, ref);
+            if (e.base_identity_sha256) |bid| {
+                try w.writeAll("\n    base_identity_sha256: ");
+                try qsyaml.writeScalar(w, bid);
             }
             if (e.commit) |com| {
                 try w.writeAll("\n    commit: ");
@@ -2272,22 +2744,34 @@ pub const Lockfile = struct {
                 try w.writeAll("\n    prepared_sha256: ");
                 try qsyaml.writeScalar(w, digest);
             }
-            if (e.transitive) {
-                try w.writeAll("\n    transitive: true");
-            }
-            if (e.required_by.items.len > 0) {
-                const rb_order = try allocator.alloc(usize, e.required_by.items.len);
-                defer allocator.free(rb_order);
-                for (rb_order, 0..) |*slot, i| slot.* = i;
-                std.mem.sort(usize, rb_order, e.required_by.items, struct {
-                    fn lessThan(items: []const []u8, a: usize, b: usize) bool {
-                        return std.mem.lessThan(u8, items[a], items[b]);
+            if (e.edges.items.len > 0) {
+                const edge_order = try allocator.alloc(usize, e.edges.items.len);
+                defer allocator.free(edge_order);
+                for (edge_order, 0..) |*slot, i| slot.* = i;
+                std.mem.sort(usize, edge_order, e.edges.items, struct {
+                    fn lessThan(items: []const LockEdge, a: usize, b: usize) bool {
+                        const c1 = std.mem.order(u8, items[a].from, items[b].from);
+                        if (c1 != .eq) return c1 == .lt;
+                        const c2 = std.mem.order(u8, items[a].want, items[b].want);
+                        if (c2 != .eq) return c2 == .lt;
+                        return std.mem.lessThan(u8, items[a].tag orelse "", items[b].tag orelse "");
                     }
                 }.lessThan);
-                try w.writeAll("\n    required_by:");
-                for (rb_order) |ri| {
-                    try w.writeAll("\n      - ");
-                    try qsyaml.writeScalar(w, e.required_by.items[ri]);
+                try w.writeAll("\n    edges:");
+                for (edge_order) |ri| {
+                    const edge = &e.edges.items[ri];
+                    try w.writeAll("\n      - from: ");
+                    try qsyaml.writeScalar(w, edge.from);
+                    try w.writeAll("\n        want: ");
+                    try qsyaml.writeScalar(w, edge.want);
+                    if (edge.tag) |t| {
+                        try w.writeAll("\n        tag: ");
+                        try qsyaml.writeScalar(w, t);
+                    }
+                    if (edge.request_sha256) |req| {
+                        try w.writeAll("\n        request_sha256: ");
+                        try qsyaml.writeScalar(w, &req);
+                    }
                 }
             }
             try w.writeByte('\n');
@@ -2308,18 +2792,25 @@ pub const Lockfile = struct {
     ) ![]u8 {
         const inputs = try allocator.alloc(license.NoticeEntryInput, self.entries.items.len);
         defer allocator.free(inputs);
+        const versions = try allocator.alloc(?[]u8, self.entries.items.len);
+        defer {
+            for (versions) |v| if (v) |s| allocator.free(s);
+            allocator.free(versions);
+        }
+        @memset(versions, null);
         for (self.entries.items, 0..) |*e, i| {
+            versions[i] = try e.displayVersionAlloc(allocator, st);
             inputs[i] = .{
                 .name = e.name,
                 .kind = e.kind.sectionPrefix(),
                 .source = e.source.asString(),
                 .resolved = e.resolved,
                 .subdir = e.subdir,
-                .version = e.version,
+                .version = versions[i],
                 .commit = e.commit,
                 .license = e.license,
                 .sha256 = e.sha256,
-                .transitive = e.transitive,
+                .transitive = e.isTransitive(),
             };
         }
         return license.generateNotices(allocator, io, st, project_name, project_version, inputs);
@@ -2341,6 +2832,8 @@ pub const Lockfile = struct {
 
 test "Q1 rejects unsupported schemas and incomplete locks" {
     const a = std.testing.allocator;
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const base_id = BASE_INPUTS_PREFIX ++ sha;
     for ([_][]const u8{
         "",
         "version: 1\n",
@@ -2350,52 +2843,67 @@ test "Q1 rejects unsupported schemas and incomplete locks" {
         "version: 2\npackages: {}\n",
         "version: 2\nresolution: 1\npackages: {}\n",
         "version: 2\nresolution: \"short\"\npackages: {}\n",
+        "version: 3\npackages: {}\n",
+        "version: 3\nresolution: 1\npackages: {}\n",
+        "version: 3\nresolution: \"short\"\npackages: {}\n",
+        // v3 entry missing base_identity_sha256
+        "version: 3\nresolution: null\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: path:upstream\n    install_path: .quickpack/libs/demo\n    sha256: \"sha256-tree-v2:" ++ sha ++ "\"\n    edges:\n      - from: \"root:app\"\n        want: head\n",
+        // v3 entry missing edges
+        "version: 3\nresolution: null\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: path:upstream\n    base_identity_sha256: \"" ++ base_id ++ "\"\n    install_path: .quickpack/libs/demo\n    sha256: \"sha256-tree-v2:" ++ sha ++ "\"\n",
+        // v3 entry with removed legacy field `version`
+        "version: 3\nresolution: null\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: path:upstream\n    version: 1.0.0\n    base_identity_sha256: \"" ++ base_id ++ "\"\n    install_path: .quickpack/libs/demo\n    sha256: \"sha256-tree-v2:" ++ sha ++ "\"\n    edges:\n      - from: \"root:app\"\n        want: head\n",
+        // v3 entry with mismatched __qpk_ suffix
+        "version: 3\nresolution: null\npackages:\n  demo__qpk_000000000000000000000000:\n    kind: libs\n    source: path\n    resolved: path:upstream\n    base_identity_sha256: \"" ++ base_id ++ "\"\n    install_path: .quickpack/libs/demo__qpk_000000000000000000000000\n    sha256: \"sha256-tree-v2:" ++ sha ++ "\"\n    edges:\n      - from: \"root:app\"\n        want: head\n",
     }) |bad| {
         try std.testing.expectError(error.InvalidLockfile, Lockfile.parseFromYaml(a, bad));
     }
+    // Unknown base_identity encoding tag in v3 fails closed with LegacyLockfile.
+    const unknown_tag_v3 =
+        "version: 3\nresolution: null\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: path:upstream\n    base_identity_sha256: \"qpk-base-inputs-v9:" ++ sha ++ "\"\n    install_path: .quickpack/libs/demo\n    sha256: \"sha256-tree-v2:" ++ sha ++ "\"\n    edges:\n      - from: \"root:app\"\n        want: head\n";
+    try std.testing.expectError(error.LegacyLockfile, Lockfile.parseFromYaml(a, unknown_tag_v3));
     try std.testing.expectError(error.InvalidManifest, Manifest.parseFromYaml(a, "schema: 9\n"));
 }
 
-test "Q1 distinguishes partial v2 locks from legacy v1" {
+test "Q1 distinguishes partial v3 locks from legacy v1 and v2" {
     const a = std.testing.allocator;
     var v1 = try Lockfile.parseFromYaml(a, "version: 1\npackages: {}\n");
     defer v1.deinit();
-    try std.testing.expect(v1.legacy_v1);
+    try std.testing.expectEqual(@as(?u8, 1), v1.legacy_version);
+    try std.testing.expect(v1.isLegacy());
     try std.testing.expect(v1.resolution == null);
 
-    // Writers emit the current schema even without a resolution: an explicit
-    // `resolution: null` partial marker, distinct from a legacy v1 lock.
+    var v2 = try Lockfile.parseFromYaml(a, "version: 2\nresolution: null\npackages: {}\n");
+    defer v2.deinit();
+    try std.testing.expectEqual(@as(?u8, 2), v2.legacy_version);
+    try std.testing.expect(v2.isLegacy());
+
+    // Writers emit version 3 even without a resolution: an explicit
+    // `resolution: null` partial marker, distinct from legacy v1/v2 locks.
     const partial_bytes = try v1.serialize(a);
     defer a.free(partial_bytes);
     try std.testing.expectEqualStrings(
-        "# Auto-generated by quickpack (qpk). Do not edit manually.\nversion: 2\nresolution: null\npackages: {}\n",
+        "# Auto-generated by quickpack (qpk). Do not edit manually.\nversion: 3\nresolution: null\npackages: {}\n",
         partial_bytes,
     );
     var partial = try Lockfile.parseFromYaml(a, partial_bytes);
     defer partial.deinit();
-    try std.testing.expect(!partial.legacy_v1);
+    try std.testing.expect(!partial.isLegacy());
     try std.testing.expect(partial.resolution == null);
     const again = try partial.serialize(a);
     defer a.free(again);
     try std.testing.expectEqualStrings(partial_bytes, again);
 
-    // Fingerprint graphs keep the legacy v1 header so existing resolutions stay valid.
     var m = try Manifest.parseFromYaml(a, "package:\n  name: demo\n");
     defer m.deinit();
     const recipes: [32]u8 = @splat(0);
     const partial_fp = try partial.fingerprint(&m, "metal", null, true, recipes);
-    const v1_fp = try v1.fingerprint(&m, "metal", null, true, recipes);
-    try std.testing.expectEqualStrings(&partial_fp, &v1_fp);
-    // Golden resolution fingerprint pinned on unmodified base before digest-framing refactor.
-    try std.testing.expectEqualStrings(
-        "abd605064242a9d5dbbd351773b96bb7fed5133e36208947365c30b8a2f94a3b",
-        &v1_fp,
-    );
+    const v2_fp = try v2.fingerprint(&m, "metal", null, true, recipes);
+    try std.testing.expectEqualStrings(&partial_fp, &v2_fp);
 }
 
-test "Q1 migrate v1, bind target and build mode, canonical round trip" {
+test "Q1 v3 lock binds target and build mode with canonical round trip" {
     const a = std.testing.allocator;
-    var lf = try Lockfile.parseFromYaml(a, "version: 1\npackages: {}\n");
+    var lf = try Lockfile.parseFromYaml(a, "version: 3\nresolution: null\npackages: {}\n");
     defer lf.deinit();
     try std.testing.expect(lf.resolution == null);
     var m = try Manifest.parseFromYaml(a, "package:\n  name: demo\n");
@@ -2421,10 +2929,13 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
     const a = std.testing.allocator;
     const source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const prepared = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const base = "version: 1\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: upstream\n    install_path: .quickpack/libs/demo\n    sha256: " ++ prepared ++ "\n";
-    const with_source = base ++ "    source_sha256: " ++ source ++ "\n";
-    const with_both = with_source ++ "    prepared_sha256: " ++ prepared ++ "\n";
-    const prepared_only = base ++ "    prepared_sha256: " ++ prepared ++ "\n";
+    const base_id = BASE_INPUTS_PREFIX ++ source;
+    const base = "version: 3\nresolution: null\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: path:upstream\n    base_identity_sha256: \"" ++ base_id ++ "\"\n    install_path: .quickpack/libs/demo\n    sha256: \"sha256-tree-v2:" ++ prepared ++ "\"\n    edges:\n      - from: \"root:app\"\n        want: head\n";
+    const with_source = base ++ "    source_sha256: \"sha256-tree-v2:" ++ source ++ "\"\n";
+    const with_both = with_source ++ "    prepared_sha256: \"sha256-tree-v2:" ++ prepared ++ "\"\n";
+    const prepared_only = base ++ "    prepared_sha256: \"sha256-tree-v2:" ++ prepared ++ "\"\n";
+    const want_src = TREE_DIGEST_PREFIX ++ source;
+    const want_prep = TREE_DIGEST_PREFIX ++ prepared;
     for ([_][]const u8{ base, with_source, prepared_only, with_both }, 0..) |fixture, i| {
         var lf = try Lockfile.parseFromYaml(a, fixture);
         defer lf.deinit();
@@ -2433,13 +2944,13 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
         var parsed = try Lockfile.parseFromYaml(a, bytes);
         defer parsed.deinit();
         const entry = parsed.findEntry("demo").?;
-        try std.testing.expectEqualStrings(if (i == 1 or i == 3) source else "", entry.source_sha256 orelse "");
-        try std.testing.expectEqualStrings(if (i > 1) prepared else "", entry.prepared_sha256 orelse "");
+        try std.testing.expectEqualStrings(if (i == 1 or i == 3) want_src else "", entry.source_sha256 orelse "");
+        try std.testing.expectEqualStrings(if (i > 1) want_prep else "", entry.prepared_sha256 orelse "");
         const again = try parsed.serialize(a);
         defer a.free(again);
         try std.testing.expectEqualStrings(bytes, again);
         if (entry.prepared_sha256) |digest| {
-            digest[0] = 'x';
+            digest[TREE_DIGEST_PREFIX.len] = 'x';
             try std.testing.expectError(error.InvalidLockfile, parsed.serialize(a));
         }
     }
@@ -2448,8 +2959,8 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
         base ++ "    source_sha256: short\n",
         with_source ++ "    prepared_sha256: " ++ source ++ "a\n",
         with_source ++ "    prepared_sha256: z" ++ source[1..] ++ "\n",
-        base ++ "  other:\n    kind: libs\n    source: path\n    resolved: other\n    install_path: .quickpack/libs/demo\n    sha256: " ++ source ++ "\n",
-        base ++ "  Demo:\n    kind: libs\n    source: path\n    resolved: other\n    install_path: .quickpack/libs/Demo\n    sha256: " ++ source ++ "\n",
+        base ++ "  other:\n    kind: libs\n    source: path\n    resolved: path:other\n    base_identity_sha256: \"" ++ base_id ++ "\"\n    install_path: .quickpack/libs/demo\n    sha256: \"sha256-tree-v2:" ++ source ++ "\"\n    edges:\n      - from: \"root:app\"\n        want: head\n",
+        base ++ "  Demo:\n    kind: libs\n    source: path\n    resolved: path:other\n    base_identity_sha256: \"" ++ base_id ++ "\"\n    install_path: .quickpack/libs/Demo\n    sha256: \"sha256-tree-v2:" ++ source ++ "\"\n    edges:\n      - from: \"root:app\"\n        want: head\n",
     }) |bad| {
         try std.testing.expectError(error.InvalidLockfile, Lockfile.parseFromYaml(a, bad));
     }
@@ -2462,7 +2973,7 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
     try std.testing.expectError(error.LegacyDigest, requireTreeDigestV2(prepared, "demo"));
     try std.testing.expectError(error.LegacyDigest, requireTreeDigestV2("sha256-tree-v1:" ++ prepared, "demo"));
     try std.testing.expectError(error.UnsupportedDigestAlgorithm, parseTreeDigest("sha256-tree-v9:" ++ prepared));
-    const bad_algo_lock = "version: 2\nresolution: null\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: upstream\n    install_path: .quickpack/libs/demo\n    sha256: \"sha256-tree-v9:" ++ prepared ++ "\"\n";
+    const bad_algo_lock = "version: 3\nresolution: null\npackages:\n  demo:\n    kind: libs\n    source: path\n    resolved: path:upstream\n    base_identity_sha256: \"" ++ base_id ++ "\"\n    install_path: .quickpack/libs/demo\n    sha256: \"sha256-tree-v9:" ++ prepared ++ "\"\n    edges:\n      - from: \"root:app\"\n        want: head\n";
     try std.testing.expectError(error.UnsupportedDigestAlgorithm, Lockfile.parseFromYaml(a, bad_algo_lock));
 }
 

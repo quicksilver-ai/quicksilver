@@ -70,6 +70,9 @@ pub const FetchError = error{
     HashMismatch,
     UnpinnedDependency,
     UnpinnedLockEntry,
+    UnboundEdge,
+    ShortCommitSha,
+    LegacyLockfile,
     LegacyDigest,
     UnsupportedDigestAlgorithm,
     InvalidLockfile,
@@ -79,6 +82,68 @@ pub const FetchError = error{
     IoFailed,
     OutOfMemory,
 };
+
+/// Per-run in-memory cache of Hugging Face `/api/models/<repo>/revision/<ref>`
+/// commit SHAs so restart walks never re-hit the HF API.
+pub const HfRevisionCache = struct {
+    entries: std.StringHashMapUnmanaged([]u8) = .empty,
+
+    pub fn deinit(self: *HfRevisionCache, allocator: Allocator) void {
+        var it = self.entries.iterator();
+        while (it.next()) |kv| {
+            allocator.free(kv.key_ptr.*);
+            allocator.free(kv.value_ptr.*);
+        }
+        self.entries.deinit(allocator);
+    }
+
+    pub fn getOrFetch(
+        self: *HfRevisionCache,
+        allocator: Allocator,
+        io: std.Io,
+        hf_api_base: []const u8,
+        repo: []const u8,
+        ref: []const u8,
+        tool_env: tools.EnvLookup,
+    ) FetchError![]const u8 {
+        const key = try std.fmt.allocPrint(allocator, "{s}\x00{s}\x00{s}", .{ hf_api_base, repo, ref });
+        defer allocator.free(key);
+        if (self.entries.get(key)) |cached| return cached;
+
+        const hf_base = std.mem.trimEnd(u8, hf_api_base, "/");
+        const rev_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/revision/{s}", .{ hf_base, repo, ref });
+        defer allocator.free(rev_url);
+        var rev_res = tools.run(allocator, io, .hf_api, .{
+            .url = rev_url,
+            .env_lookup = tool_env,
+        }) catch |err| {
+            if (semver.isShortCommitSha(ref)) {
+                std.debug.print("qpk: Hugging Face dependency '{s}' uses short commit SHA '{s}'; pin a full 40-character commit SHA or a branch/tag ref\n", .{ repo, ref });
+                return FetchError.ShortCommitSha;
+            }
+            return err;
+        };
+        defer rev_res.deinit(allocator);
+        var rev_parsed = std.json.parseFromSlice(std.json.Value, allocator, rev_res.stdout, .{}) catch return FetchError.IoFailed;
+        defer rev_parsed.deinit();
+        if (rev_parsed.value != .object) return FetchError.UnpinnedDependency;
+        const sha_val = rev_parsed.value.object.get("sha") orelse return FetchError.UnpinnedDependency;
+        if (sha_val != .string or !manifest.isFullCommitSha(sha_val.string)) return FetchError.UnpinnedDependency;
+
+        const sha_lower = try lowerHexAlloc(allocator, sha_val.string);
+        errdefer allocator.free(sha_lower);
+        const key_dup = try allocator.dupe(u8, key);
+        errdefer allocator.free(key_dup);
+        try self.entries.put(allocator, key_dup, sha_lower);
+        return sha_lower;
+    }
+};
+
+fn lowerHexAlloc(allocator: Allocator, s: []const u8) Allocator.Error![]u8 {
+    const out = try allocator.alloc(u8, s.len);
+    for (s, 0..) |c, i| out[i] = std.ascii.toLower(c);
+    return out;
+}
 
 /// Per-run in-memory cache of `git ls-remote -- <url> HEAD refs/heads/* refs/tags/*`
 /// stdout, keyed by normalized git URL. Owned by the run (`GraphResolver` or caller)
@@ -175,20 +240,13 @@ pub const ResolvedGitRef = struct {
     }
 };
 
-fn isShortHexSha(s: []const u8) bool {
-    if (s.len < 4 or s.len >= 64 or s.len == 40) return false;
-    for (s) |c| {
-        if (!std.ascii.isHex(c)) return false;
-    }
-    return true;
-}
-
 /// Resolves a symbolic `rev:` or `"HEAD"` against `git ls-remote` output in git's rule order:
 /// exact `<name>`, then `refs/<name>`, then `refs/tags/<name>`, then `refs/heads/<name>`.
 /// `"HEAD"` is matched exact-only (an unborn/missing remote `HEAD` never falls back to
 /// `refs/tags/HEAD` or `refs/heads/HEAD`; use an explicit ref like `refs/tags/HEAD` instead).
 /// Only `HEAD`, `refs/heads/*`, and `refs/tags/*` are eligible; tags take their peeled (`^{}`)
-/// commit SHA. Short SHAs and refs outside `refs/heads/*` and `refs/tags/*` are refused loudly.
+/// commit SHA. Short SHAs are refused with `ShortCommitSha` and refs outside `refs/heads/*`
+/// and `refs/tags/*` are refused loudly.
 pub fn resolveGitRefFromListing(
     allocator: Allocator,
     ls_remote_stdout: []const u8,
@@ -255,11 +313,12 @@ pub fn resolveGitRefFromListing(
             "qpk: refusing git rev '{s}' for '{s}': refs outside refs/heads/* and refs/tags/* are not supported; pin a full commit SHA or use a branch/tag\n",
             .{ requested_ref, dep_name },
         );
-    } else if (isShortHexSha(requested_ref)) {
+    } else if (semver.isShortCommitSha(requested_ref)) {
         std.debug.print(
             "qpk: refusing short commit SHA rev '{s}' for '{s}'; pin a full 40- or 64-character commit SHA or use a branch/tag\n",
             .{ requested_ref, dep_name },
         );
+        return FetchError.ShortCommitSha;
     } else {
         std.debug.print(
             "qpk: git rev '{s}' for '{s}' not found in HEAD, refs/heads/*, or refs/tags/* of '{s}'\n",
@@ -273,11 +332,16 @@ pub const baseIdentityDigest = manifest.baseIdentityDigest;
 pub const baseIdentitySha256 = manifest.baseIdentitySha256;
 
 pub const InstallOptions = struct {
-    /// Existing lockfile entry for this dependency (honored on `qpk install` when still valid).
+    /// Store slot name for `installDepWithOptions` (defaults to `dep.name`).
     store_name: ?[]const u8 = null,
-    pinned_lock: ?*const manifest.LockEntry = null,
-    /// When true (`qpk update`), ignores `pinned_lock` and re-resolves the highest satisfying SemVer tag.
+    /// Pre-bound commit from `bindEdge` (always set by `GraphResolver`).
+    bound_commit: ?[]const u8 = null,
+    /// Pre-bound fetch ref from `bindEdge` (`refs/tags/<t>`, `refs/heads/<b>`, `HEAD`, or commit SHA).
+    bound_fetch_ref: ?[]const u8 = null,
+    /// When true (`qpk update`), skips snapshot records under the update set and re-resolves.
     allow_update: bool = false,
+    /// Named root filter for `qpk update <roots>` (preserved when a partial update escalates to full walk).
+    update_filter: []const []const u8 = &.{},
     /// When true (`qpk lock`, `qpk update`, `qpk add`), branches/tags/SemVer ranges may be resolved
     /// once into immutable commit SHAs + `sha256-tree-v2` digests in `quickpack.lock`.
     /// Direct fetches and `qpk install` default to `false` (require immutable pins or a valid lock).
@@ -286,10 +350,6 @@ pub const InstallOptions = struct {
     hf_api_base: []const u8 = "https://huggingface.co",
     /// Override `.quickpack` store root directory (defaults to `manifest.STORE_DIR`).
     store_root: []const u8 = manifest.STORE_DIR,
-    /// Preferences for fresh resolutions only. Compatible pins still win.
-    peer_ranges: []const semver.Range = &.{},
-    /// Mandatory constraints on Git tag resolution.
-    extra_version_ranges: []const []const u8 = &.{},
     /// Whether to execute resolved `build:` commands during install (`false` = fetch/scan/adapt only).
     run_builds: bool = false,
     request: ?*approval.Request = null,
@@ -299,8 +359,7 @@ pub const InstallOptions = struct {
     device: ?[]const u8 = null,
     expected_fingerprint: ?[64]u8 = null,
     expected_epoch: ?u64 = null,
-    /// False only for locked replay of a lock written before unordered manifest
-    /// lists were sorted, so derived request and identity digests stay valid.
+    /// Canonical list order flag for resolution fingerprints.
     sort_lists: bool = true,
     recipe_digest: [32]u8 = @splat(0),
     /// Optional license compliance policy (`licenses:` / `license_policy:` from `quickpack.yaml`).
@@ -316,6 +375,8 @@ pub const InstallOptions = struct {
     build_path: []const u8 = "",
     /// Optional per-run in-memory `git ls-remote` listing cache shared across deps in one run.
     git_listings: ?*GitListingCache = null,
+    /// Optional per-run in-memory HF revision cache shared across restarts.
+    hf_revisions: ?*HfRevisionCache = null,
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -1169,52 +1230,425 @@ pub fn depCloneUrlAlloc(allocator: Allocator, dep: *const manifest.DepSpec) Fetc
         const repo = dep.repo orelse return FetchError.MissingSourceField;
         if (!manifest.isSafeRelPath(repo)) return FetchError.MissingSourceField;
         break :blk_g try std.fmt.allocPrint(allocator, "https://github.com/{s}.git", .{repo});
-    } else try allocator.dupe(u8, dep.url orelse return FetchError.MissingSourceField);
+    } else blk_u: {
+        const raw = dep.url orelse return FetchError.MissingSourceField;
+        break :blk_u try allocator.dupe(u8, std.mem.trimEnd(u8, raw, "/"));
+    };
     errdefer allocator.free(git_url);
     if (!manifest.isSafeGitUrl(git_url)) return FetchError.MissingSourceField;
     return git_url;
 }
 
-pub fn canHonorPinnedLock(
-    allocator: Allocator,
-    dep: *const manifest.DepSpec,
-    git_url: []const u8,
-    lock: *const manifest.LockEntry,
-) bool {
-    if (lock.source != dep.source) return false;
-    if (!optStrEql(lock.subdir, dep.subdir)) return false;
-    _ = manifest.validateLockedPin(lock) catch return false;
-    const commit = lock.commit orelse return false;
-    const expected = std.fmt.allocPrint(allocator, "git+{s}{s}{s}@{s}", .{
-        git_url, if (dep.subdir != null) "//" else "", dep.subdir orelse "", commit,
-    }) catch return false;
-    defer allocator.free(expected);
-    if (!std.mem.eql(u8, lock.resolved, expected)) return false;
-    const ver_range = dep.version orelse
-        return std.mem.eql(u8, lock.git_ref orelse return false, dep.rev orelse "HEAD");
-    if (lock.git_ref != null) return false;
-    const locked_ver = lock.version orelse return false;
-    return semver.satisfies(allocator, locked_ver, ver_range) catch false;
+/// Computes the v3 `resolved` location string (source location only: no subdir, no commit).
+pub fn depNormalizedLocationAlloc(allocator: Allocator, dep: *const manifest.DepSpec) FetchError![]u8 {
+    return switch (dep.source) {
+        .github, .git => blk: {
+            const git_url = try depCloneUrlAlloc(allocator, dep);
+            defer allocator.free(git_url);
+            break :blk try std.fmt.allocPrint(allocator, "git+{s}", .{git_url});
+        },
+        .hf => blk: {
+            const repo = dep.repo orelse return FetchError.MissingSourceField;
+            if (!manifest.isSafeRelPath(repo)) return FetchError.MissingSourceField;
+            break :blk try std.fmt.allocPrint(allocator, "hf://{s}", .{repo});
+        },
+        .url => blk: {
+            const url = dep.url orelse return FetchError.MissingSourceField;
+            if (!manifest.isSafeGitUrl(url)) return FetchError.MissingSourceField;
+            break :blk try allocator.dupe(u8, url);
+        },
+        .path => blk: {
+            const p = dep.path orelse return FetchError.MissingSourceField;
+            if (p.len == 0 or p[0] == '-') return FetchError.MissingSourceField;
+            break :blk try std.fmt.allocPrint(allocator, "path:{s}", .{p});
+        },
+    };
 }
 
-pub fn canHonorPinnedHfLock(
+/// Builds the tag scope names slice `[dep_name, subdir_basename?]` into `buf`.
+pub fn depScopeNames(dep_name: []const u8, subdir: ?[]const u8, buf: *[2][]const u8) []const []const u8 {
+    buf[0] = dep_name;
+    var len: usize = 1;
+    if (subdir) |sd| {
+        const sub_base = if (std.mem.lastIndexOfScalar(u8, sd, '/')) |idx| sd[idx + 1 ..] else sd;
+        if (sub_base.len > 0 and !std.mem.eql(u8, sub_base, dep_name)) {
+            buf[len] = sub_base;
+            len += 1;
+        }
+    }
+    return buf[0..len];
+}
+
+pub const MatchedRecord = struct {
+    slot_name: []const u8,
+    entry: *const manifest.LockEntry,
+    edge: *const manifest.LockEdge,
+};
+
+/// Finds a snapshot v3 record matching `(base_id, from, selector)`:
+/// - Snapshot slot must have equal `base_identity_sha256` (and kind/source).
+/// - Record must come from the same requester `from`.
+/// - `rev:` or `head` requires equal `want`.
+/// - Range requires a range record whose `tag` satisfies the current range (git/github),
+///   so an edited range keeps its pin while satisfied.
+/// Legacy v1/v2 snapshots never produce matching records.
+pub fn findMatchingRecord(
     allocator: Allocator,
+    snapshot: *const manifest.Lockfile,
     dep: *const manifest.DepSpec,
-    repo: []const u8,
-    lock: *const manifest.LockEntry,
-) bool {
-    if (lock.source != .hf) return false;
-    if (!optStrEql(lock.subdir, dep.subdir)) return false;
-    _ = manifest.validateLockedPin(lock) catch return false;
-    const commit = lock.commit orelse return false;
-    const expected = std.fmt.allocPrint(allocator, "hf://{s}{s}{s}@{s}", .{
-        repo, if (dep.subdir != null) "//" else "", dep.subdir orelse "", commit,
-    }) catch return false;
-    defer allocator.free(expected);
-    if (!std.mem.eql(u8, lock.resolved, expected)) return false;
-    const want_ref = dep.rev orelse "main";
-    if (std.ascii.eqlIgnoreCase(commit, want_ref)) return true;
-    return std.mem.eql(u8, lock.git_ref orelse return false, want_ref);
+    base_id: []const u8,
+    from: []const u8,
+) ?MatchedRecord {
+    if (snapshot.isLegacy()) return null;
+    var scope_buf: [2][]const u8 = undefined;
+    const scope_names = depScopeNames(dep.name, dep.subdir, &scope_buf);
+
+    for (snapshot.entries.items) |*entry| {
+        const entry_base = entry.base_identity_sha256 orelse continue;
+        if (!std.mem.eql(u8, entry_base, base_id)) continue;
+        if (entry.kind != dep.kind or entry.source != dep.source) continue;
+        for (entry.edges.items) |*rec| {
+            if (!std.mem.eql(u8, rec.from, from)) continue;
+            if (dep.version) |ver_range| {
+                if (!rec.isRange()) continue;
+                if (dep.source == .github or dep.source == .git) {
+                    const tag = rec.tag orelse continue;
+                    const parsed = semver.parseTagVersion(tag, scope_names) orelse continue;
+                    var parsed_range = semver.Range.parse(allocator, ver_range) catch continue;
+                    defer parsed_range.deinit(allocator);
+                    if (!parsed_range.matches(parsed.version)) continue;
+                }
+                return .{ .slot_name = entry.name, .entry = entry, .edge = rec };
+            } else if (dep.rev) |want_rev| {
+                const rec_rev = rec.revRef() orelse continue;
+                if (!std.mem.eql(u8, rec_rev, want_rev)) continue;
+                return .{ .slot_name = entry.name, .entry = entry, .edge = rec };
+            } else {
+                if (!rec.isHead()) continue;
+                return .{ .slot_name = entry.name, .entry = entry, .edge = rec };
+            }
+        }
+    }
+    return null;
+}
+
+pub const BoundEdge = struct {
+    /// Bound lowercase commit SHA (git, github, hf) or null (url, path).
+    commit: ?[]u8 = null,
+    /// Resolved git tag name (git/github range edges only).
+    tag: ?[]u8 = null,
+    /// Ref or commit passed to git/hf fetch.
+    fetch_ref: ?[]u8 = null,
+    /// True when this binding came from a matching snapshot record (excluded from tier (c)).
+    from_record: bool = false,
+
+    pub fn deinit(self: *BoundEdge, a: Allocator) void {
+        if (self.commit) |c| a.free(c);
+        if (self.tag) |t| a.free(t);
+        if (self.fetch_ref) |r| a.free(r);
+    }
+};
+
+pub const BindTiers = struct {
+    tier_a: []const []const u8 = &.{},
+    tier_b: []const []const u8 = &.{},
+    tier_c: []const []const u8 = &.{},
+    peers: []const semver.Range = &.{},
+    update_skip: bool = false,
+};
+
+/// Replay-mode entry point to single-owner `bindEdge` (0 network).
+/// Used by `resolution.preflight` and `validatePublishLock`.
+pub fn bindEdgeReplay(
+    allocator: Allocator,
+    snapshot: *const manifest.Lockfile,
+    dep: *const manifest.DepSpec,
+    base_id: []const u8,
+    from: []const u8,
+) FetchError!BoundEdge {
+    // Replay mode never touches io or network caches.
+    var dummy_git: GitListingCache = .{};
+    var dummy_hf: HfRevisionCache = .{};
+    return bindEdge(
+        allocator,
+        undefined,
+        snapshot,
+        dep,
+        base_id,
+        from,
+        false,
+        .{},
+        &dummy_git,
+        &dummy_hf,
+        "https://huggingface.co",
+        .{},
+    );
+}
+
+/// Single owner for binding an edge to exactly one commit before `slot()` runs:
+/// - Rule 1: Self-pinned edges (path, url+sha256, full-SHA git/github/hf `rev:`) bind in any mode with 0 network.
+/// - Rule 2: Replay mode (`allow_resolution == false`): matching snapshot record gives commit; else `UnboundEdge`.
+/// - Rule 3: Resolution mode, pinned edge (`rev:`/`tag:`/`head`) or `hf`: matching record (unless update_skip) else listing / HF revision call (short-SHA refused with `ShortCommitSha`).
+/// - Rule 4: Resolution mode, git/github range edge: `selectTagForCommits` over tiers (a), (r), (b), (c), then peers/highest fallback.
+pub fn bindEdge(
+    allocator: Allocator,
+    io: std.Io,
+    snapshot: *const manifest.Lockfile,
+    dep: *const manifest.DepSpec,
+    base_id: []const u8,
+    from: []const u8,
+    allow_resolution: bool,
+    tiers: BindTiers,
+    git_listings: *GitListingCache,
+    hf_revisions: *HfRevisionCache,
+    hf_api_base: []const u8,
+    tool_env: tools.EnvLookup,
+) FetchError!BoundEdge {
+    // Rule 1: Self-pinned edges bind in any mode with 0 network.
+    switch (dep.source) {
+        .path => {
+            return .{};
+        },
+        .url => {
+            try requireContentPin(dep);
+            return .{};
+        },
+        .github, .git, .hf => {
+            if (dep.version == null) {
+                if (dep.rev) |rev| {
+                    if (manifest.isFullCommitSha(rev)) {
+                        const commit_l = try lowerHexAlloc(allocator, rev);
+                        errdefer allocator.free(commit_l);
+                        const fetch_r = try allocator.dupe(u8, commit_l);
+                        return .{
+                            .commit = commit_l,
+                            .fetch_ref = fetch_r,
+                            .from_record = false,
+                        };
+                    }
+                }
+            }
+        },
+    }
+
+    // Rule 2: Replay mode (`install`, `--frozen`, `--offline`, `preflight`, `publish`).
+    if (!allow_resolution) {
+        const mrec = findMatchingRecord(allocator, snapshot, dep, base_id, from) orelse {
+            std.debug.print("qpk: unbound edge '{s}' from '{s}' (UnboundEdge); run `qpk lock` first\n", .{
+                dep.name,
+                manifest.displayFrom(from),
+            });
+            return FetchError.UnboundEdge;
+        };
+        _ = try manifest.validateLockedPin(mrec.entry);
+        const commit_l = try lowerHexAlloc(allocator, mrec.entry.commit.?);
+        errdefer allocator.free(commit_l);
+        const fetch_r = try allocator.dupe(u8, commit_l);
+        errdefer allocator.free(fetch_r);
+        const tag_d = if (mrec.edge.tag) |t| try allocator.dupe(u8, t) else null;
+        return .{
+            .commit = commit_l,
+            .tag = tag_d,
+            .fetch_ref = fetch_r,
+            .from_record = true,
+        };
+    }
+
+    // Rule 3: Resolution mode, pinned git/github edge (`rev:` / `tag:` / `head`) OR any non-full-SHA `hf` edge.
+    if (dep.source == .hf or dep.version == null) {
+        if (!tiers.update_skip) {
+            if (findMatchingRecord(allocator, snapshot, dep, base_id, from)) |mrec| {
+                if (manifest.validateLockedPin(mrec.entry)) |_| {
+                    if (mrec.entry.commit) |c| {
+                        const commit_l = try lowerHexAlloc(allocator, c);
+                        errdefer allocator.free(commit_l);
+                        const fetch_r = try allocator.dupe(u8, commit_l);
+                        errdefer allocator.free(fetch_r);
+                        const tag_d = if (mrec.edge.tag) |t| try allocator.dupe(u8, t) else null;
+                        return .{
+                            .commit = commit_l,
+                            .tag = tag_d,
+                            .fetch_ref = fetch_r,
+                            .from_record = true,
+                        };
+                    }
+                } else |_| {}
+            }
+        }
+        if (dep.source == .hf) {
+            const repo = dep.repo orelse return FetchError.MissingSourceField;
+            const want_ref = dep.rev orelse "main";
+            if (!manifest.isSafeRelPath(repo) or want_ref.len == 0 or want_ref[0] == '-' or std.mem.indexOfAny(u8, want_ref, "?# \t\r\n") != null) {
+                return FetchError.MissingSourceField;
+            }
+            const sha = try hf_revisions.getOrFetch(allocator, io, hf_api_base, repo, want_ref, tool_env);
+            const commit_l = try allocator.dupe(u8, sha);
+            errdefer allocator.free(commit_l);
+            const fetch_r = try allocator.dupe(u8, sha);
+            return .{
+                .commit = commit_l,
+                .fetch_ref = fetch_r,
+                .from_record = false,
+            };
+        }
+        // `.github` or `.git` pinned (`rev:` / `tag:` / `head`).
+        const git_url = try depCloneUrlAlloc(allocator, dep);
+        defer allocator.free(git_url);
+        const want_ref = dep.rev orelse "HEAD";
+        if (want_ref.len == 0 or want_ref[0] == '-') return FetchError.MissingSourceField;
+        const ls_out = try git_listings.getOrFetch(allocator, io, git_url, tool_env);
+        var resolved_ref = try resolveGitRefFromListing(allocator, ls_out, want_ref, dep.name, git_url);
+        errdefer resolved_ref.deinit(allocator);
+        const commit_l = try allocator.dupe(u8, resolved_ref.expected.slice());
+        return .{
+            .commit = commit_l,
+            .fetch_ref = resolved_ref.ref,
+            .from_record = false,
+        };
+    }
+
+    // Rule 4: Resolution mode, `.github` / `.git` range edge (`dep.version != null`).
+    const ver_range = dep.version.?;
+    var scope_buf: [2][]const u8 = undefined;
+    const scope_names = depScopeNames(dep.name, dep.subdir, &scope_buf);
+
+    const valid_mrec: ?MatchedRecord = if (!tiers.update_skip) blk_mr: {
+        const mr = findMatchingRecord(allocator, snapshot, dep, base_id, from) orelse break :blk_mr null;
+        _ = manifest.validateLockedPin(mr.entry) catch break :blk_mr null;
+        if (mr.entry.commit == null or mr.edge.tag == null) break :blk_mr null;
+        break :blk_mr mr;
+    } else null;
+
+    // Fast path: when tier (a) is empty and this edge has a matching record, tier (r)
+    // wins with 0 network calls.
+    if (tiers.tier_a.len == 0) {
+        if (valid_mrec) |mr| {
+            const commit_l = try lowerHexAlloc(allocator, mr.entry.commit.?);
+            errdefer allocator.free(commit_l);
+            const tag_d = try allocator.dupe(u8, mr.edge.tag.?);
+            errdefer allocator.free(tag_d);
+            const fetch_r = try allocator.dupe(u8, commit_l);
+            return .{
+                .commit = commit_l,
+                .tag = tag_d,
+                .fetch_ref = fetch_r,
+                .from_record = true,
+            };
+        }
+    }
+
+    const git_url = try depCloneUrlAlloc(allocator, dep);
+    defer allocator.free(git_url);
+    const ls_out = try git_listings.getOrFetch(allocator, io, git_url, tool_env);
+
+    // Tier (a): pinned commits of the group (snapshot rev/HEAD + restart-computed commits).
+    if (tiers.tier_a.len > 0) {
+        var match_a = semver.selectTagForCommits(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_a, &.{}) catch |err| switch (err) {
+            error.OutOfMemory => return FetchError.OutOfMemory,
+            else => return FetchError.InvalidVersion,
+        };
+        if (match_a) |*m_tag| {
+            defer m_tag.deinit(allocator);
+            const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
+            errdefer allocator.free(commit_l);
+            const tag_d = try allocator.dupe(u8, m_tag.tag);
+            errdefer allocator.free(tag_d);
+            const same_as_rec = if (valid_mrec) |mr| std.ascii.eqlIgnoreCase(mr.entry.commit.?, commit_l) else false;
+            const fetch_r = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{m_tag.tag});
+            return .{
+                .commit = commit_l,
+                .tag = tag_d,
+                .fetch_ref = fetch_r,
+                .from_record = same_as_rec,
+            };
+        }
+    }
+
+    // Tier (r): the edge's own matching record.
+    if (valid_mrec) |mr| {
+        const commit_l = try lowerHexAlloc(allocator, mr.entry.commit.?);
+        errdefer allocator.free(commit_l);
+        const tag_d = try allocator.dupe(u8, mr.edge.tag.?);
+        errdefer allocator.free(tag_d);
+        const fetch_r = try allocator.dupe(u8, commit_l);
+        return .{
+            .commit = commit_l,
+            .tag = tag_d,
+            .fetch_ref = fetch_r,
+            .from_record = true,
+        };
+    }
+
+    // Tier (b): commits of the group's snapshot slots (including v2 migration candidates).
+    if (tiers.tier_b.len > 0) {
+        var match_b = semver.selectTagForCommits(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_b, &.{}) catch |err| switch (err) {
+            error.OutOfMemory => return FetchError.OutOfMemory,
+            else => return FetchError.InvalidVersion,
+        };
+        if (match_b) |*m_tag| {
+            defer m_tag.deinit(allocator);
+            const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
+            errdefer allocator.free(commit_l);
+            const tag_d = try allocator.dupe(u8, m_tag.tag);
+            errdefer allocator.free(tag_d);
+            const fetch_r = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{m_tag.tag});
+            return .{
+                .commit = commit_l,
+                .tag = tag_d,
+                .fetch_ref = fetch_r,
+                .from_record = false,
+            };
+        }
+    }
+
+    // Tier (c): bindings made in this run only, without a matching record.
+    if (tiers.tier_c.len > 0) {
+        var match_c = semver.selectTagForCommits(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_c, &.{}) catch |err| switch (err) {
+            error.OutOfMemory => return FetchError.OutOfMemory,
+            else => return FetchError.InvalidVersion,
+        };
+        if (match_c) |*m_tag| {
+            defer m_tag.deinit(allocator);
+            const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
+            errdefer allocator.free(commit_l);
+            const tag_d = try allocator.dupe(u8, m_tag.tag);
+            errdefer allocator.free(tag_d);
+            const fetch_r = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{m_tag.tag});
+            return .{
+                .commit = commit_l,
+                .tag = tag_d,
+                .fetch_ref = fetch_r,
+                .from_record = false,
+            };
+        }
+    }
+
+    // Fallback: peers (pending range edges of the group without a matching record), then highest version.
+    var match_fb = semver.selectTagForCommits(allocator, ls_out, &.{ver_range}, scope_names, null, tiers.peers) catch |err| switch (err) {
+        error.OutOfMemory => return FetchError.OutOfMemory,
+        else => return FetchError.InvalidVersion,
+    };
+    if (match_fb) |*m_tag| {
+        defer m_tag.deinit(allocator);
+        const commit_l = try lowerHexAlloc(allocator, m_tag.commit_sha);
+        errdefer allocator.free(commit_l);
+        const tag_d = try allocator.dupe(u8, m_tag.tag);
+        errdefer allocator.free(tag_d);
+        const fetch_r = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{m_tag.tag});
+        return .{
+            .commit = commit_l,
+            .tag = tag_d,
+            .fetch_ref = fetch_r,
+            .from_record = false,
+        };
+    }
+
+    std.debug.print("qpk: no git tag in '{s}' satisfies SemVer range '{s}' for '{s}'\n", .{
+        git_url,
+        ver_range,
+        dep.name,
+    });
+    return FetchError.VersionResolutionFailed;
 }
 
 const Staged = struct {
@@ -1636,57 +2070,71 @@ pub fn releaseInputError(allocator: Allocator, dep: *const manifest.DepSpec) ?[]
 }
 
 /// Validates a package-local lockfile during `qpk publish`:
-/// 1. Every lock entry passes `manifest.validateLockedPin`.
-/// 2. Every lock entry with a manifest dependency of the same name passes
-///    `canHonorPinnedLock` / `canHonorPinnedHfLock` / exact URL match.
-/// 3. Every manifest dependency without an `endpoints:` list has a lock entry.
+/// 1. Refuses legacy lockfiles (v1/v2).
+/// 2. Every lock entry passes `manifest.validateLockedPin`.
+/// 3. Calls `bindEdgeReplay` per root dependency, refusing `head`, moving `rev:`, or `.path` roots (M27).
+/// 4. Every manifest dependency without an `endpoints:` list has a lock entry at its name with matching slot key.
 pub fn validatePublishLock(
     allocator: Allocator,
     m: *const manifest.Manifest,
     lf: *const manifest.Lockfile,
 ) FetchError!void {
+    if (lf.isLegacy()) {
+        std.debug.print("qpk publish: legacy v{d} lockfile; run `qpk lock` to migrate\n", .{lf.legacy_version.?});
+        return FetchError.LegacyLockfile;
+    }
     for (lf.entries.items) |*entry| {
         _ = manifest.validateLockedPin(entry) catch return FetchError.UnpinnedDependency;
     }
-    for (lf.entries.items) |*entry| {
-        const dep: *const manifest.DepSpec = blk_d: {
-            for (m.deps.items) |*d| {
-                if (std.mem.eql(u8, d.name, entry.name)) break :blk_d d;
-            }
-            continue;
-        };
-        if (entry.kind != dep.kind) {
-            std.debug.print("qpk publish: lock entry '{s}' kind does not match manifest dependency\n", .{entry.name});
+    const root_from = try manifest.formatRootFromAlloc(allocator, m.name);
+    defer allocator.free(root_from);
+
+    for (m.deps.items) |*dep| {
+        const entry_opt = lf.findEntry(dep.name);
+        if (entry_opt == null) {
+            if (dep.endpoints.items.len > 0) continue;
+            std.debug.print("qpk publish: lockfile is missing entry for required dependency '{s}'\n", .{dep.name});
             return FetchError.UnpinnedDependency;
         }
-        switch (dep.source) {
-            .github, .git => {
-                const git_url = try depCloneUrlAlloc(allocator, dep);
-                defer allocator.free(git_url);
-                if (!canHonorPinnedLock(allocator, dep, git_url, entry)) {
-                    std.debug.print("qpk publish: lock entry '{s}' does not match manifest dependency\n", .{entry.name});
+        const entry = entry_opt.?;
+        if (dep.source == .path) return FetchError.UnpinnedDependency;
+        // M27: refuse a `head` or moving `rev:` root.
+        if (dep.source == .github or dep.source == .git or dep.source == .hf) {
+            if (dep.version == null) {
+                const rev = dep.rev orelse {
+                    std.debug.print("qpk publish: root dependency '{s}' tracks HEAD without a full commit SHA pin\n", .{dep.name});
+                    return FetchError.UnpinnedDependency;
+                };
+                if (!manifest.isFullCommitSha(rev)) {
+                    std.debug.print("qpk publish: root dependency '{s}' uses moving ref '{s}'\n", .{ dep.name, rev });
                     return FetchError.UnpinnedDependency;
                 }
-            },
-            .hf => {
-                const repo = dep.repo orelse return FetchError.MissingSourceField;
-                if (!canHonorPinnedHfLock(allocator, dep, repo, entry)) {
-                    std.debug.print("qpk publish: lock entry '{s}' does not match manifest Hugging Face dependency\n", .{entry.name});
-                    return FetchError.UnpinnedDependency;
-                }
-            },
-            .url => {
-                if (entry.source != .url) return FetchError.UnpinnedDependency;
-                const want_url = dep.url orelse return FetchError.MissingSourceField;
-                if (!std.mem.eql(u8, entry.resolved, want_url)) return FetchError.UnpinnedDependency;
-            },
-            .path => return FetchError.UnpinnedDependency,
+            }
         }
-    }
-    for (m.deps.items) |*dep| {
-        if (dep.endpoints.items.len > 0) continue;
-        if (lf.findEntry(dep.name) == null) {
-            std.debug.print("qpk publish: lockfile is missing entry for required dependency '{s}'\n", .{dep.name});
+        if (entry.kind != dep.kind or entry.source != dep.source) {
+            std.debug.print("qpk publish: lock entry '{s}' kind/source does not match manifest dependency\n", .{entry.name});
+            return FetchError.UnpinnedDependency;
+        }
+        const base_id = try manifest.baseIdentitySha256(allocator, dep);
+        defer allocator.free(base_id);
+        var bound = bindEdgeReplay(allocator, lf, dep, base_id, root_from) catch |err| switch (err) {
+            FetchError.OutOfMemory => return FetchError.OutOfMemory,
+            else => {
+                std.debug.print("qpk publish: lock entry '{s}' does not match manifest dependency\n", .{entry.name});
+                return FetchError.UnpinnedDependency;
+            },
+        };
+        defer bound.deinit(allocator);
+        const want_key = manifest.slotKeyDigest(base_id, bound.commit);
+        const entry_key = entry.slotKey() orelse return FetchError.UnpinnedDependency;
+        if (!std.mem.eql(u8, &want_key, &entry_key)) {
+            std.debug.print("qpk publish: lock entry '{s}' slot key does not match manifest dependency\n", .{entry.name});
+            return FetchError.UnpinnedDependency;
+        }
+        const want_loc = try depNormalizedLocationAlloc(allocator, dep);
+        defer allocator.free(want_loc);
+        if (!std.mem.eql(u8, entry.resolved, want_loc) or !optStrEql(entry.subdir, dep.subdir)) {
+            std.debug.print("qpk publish: lock entry '{s}' location does not match manifest dependency\n", .{entry.name});
             return FetchError.UnpinnedDependency;
         }
     }
@@ -1725,14 +2173,43 @@ pub fn installDepWithOptions(
         }
     }
     try validateOptionalSha256Pin(dep);
-    // In non-resolution mode (install, build, frozen replay), an existing locked entry MUST
-    // satisfy the single lock-pin owner (full commit SHA + sha256-tree-v2). Never fall back
-    // to a manifest ref like `rev: main` after lock time.
-    if (!options.allow_update and !options.allow_resolution) {
-        if (options.pinned_lock) |pin| {
-            _ = try manifest.validateLockedPin(pin);
-        }
+
+    const base_id = try manifest.baseIdentitySha256(allocator, dep);
+    errdefer allocator.free(base_id);
+
+    // If caller (`GraphResolver`) did not pre-bind this edge, bind it once through
+    // single-owner `bindEdge` before fetching anything.
+    var standalone_git: GitListingCache = .{};
+    defer standalone_git.deinit(allocator);
+    var standalone_hf: HfRevisionCache = .{};
+    defer standalone_hf.deinit(allocator);
+    var empty_snap = manifest.Lockfile.init(allocator);
+    defer empty_snap.deinit();
+
+    var standalone_bound: ?BoundEdge = null;
+    defer if (standalone_bound) |*b| b.deinit(allocator);
+    if (options.bound_commit == null and (dep.source == .github or dep.source == .git or dep.source == .hf)) {
+        const allow_res = options.allow_resolution and options.expected_fingerprint == null;
+        standalone_bound = try bindEdge(
+            allocator,
+            io,
+            &empty_snap,
+            dep,
+            base_id,
+            "root:standalone",
+            allow_res,
+            .{ .update_skip = options.allow_update },
+            options.git_listings orelse &standalone_git,
+            options.hf_revisions orelse &standalone_hf,
+            options.hf_api_base,
+            options.tool_env,
+        );
     }
+
+    const eff_commit: ?[]const u8 = options.bound_commit orelse
+        if (standalone_bound) |*b| b.commit else null;
+    const eff_fetch_ref: ?[]const u8 = options.bound_fetch_ref orelse
+        if (standalone_bound) |*b| b.fetch_ref else eff_commit;
 
     const cwd = std.Io.Dir.cwd();
     const store_root = std.mem.trimEnd(u8, options.store_root, "/");
@@ -1761,8 +2238,6 @@ pub fn installDepWithOptions(
 
     var resolved: ?[]u8 = null;
     errdefer if (resolved) |r| allocator.free(r);
-    var resolved_version: ?[]u8 = null;
-    errdefer if (resolved_version) |v| allocator.free(v);
     var resolved_commit: ?[]u8 = null;
     errdefer if (resolved_commit) |c| allocator.free(c);
 
@@ -1793,10 +2268,8 @@ pub fn installDepWithOptions(
             }
             if (dep.files.items.len > 0) {
                 try copySelection(allocator, io, src_p, install_rel, dep.files.items);
-                resolved = try std.fmt.allocPrint(allocator, "path:{s}", .{src_p});
             } else if (dep.subdir) |subdir| {
                 computed_pre_digest = try extractSubdirClean(allocator, io, src_p, subdir, install_rel, dep.name);
-                resolved = try std.fmt.allocPrint(allocator, "path:{s}//{s}", .{ src_p, subdir });
             } else {
                 const parent_real = try realpathAlloc(allocator, parent_dir);
                 defer allocator.free(parent_real);
@@ -1819,8 +2292,8 @@ pub fn installDepWithOptions(
                         .copy_dst = install_rel,
                     });
                 } else return FetchError.PathEscape;
-                resolved = try std.fmt.allocPrint(allocator, "path:{s}", .{src_p});
             }
+            resolved = try depNormalizedLocationAlloc(allocator, dep);
         },
         .url => {
             const expected = dep.sha256.?;
@@ -1846,141 +2319,23 @@ pub fn installDepWithOptions(
                 defer allocator.free(archive_file);
                 try downloadVerified(allocator, io, url, archive_file, expected, options.tool_env);
                 computed_pre_digest = try extractArchiveSubdirInStagingWithLimits(allocator, io, archive_file, subdir, install_rel, dep.name, staging_parent, archiveLimitsFor(dep));
-                resolved = try std.fmt.allocPrint(allocator, "{s}//{s}", .{ url, subdir });
             } else {
                 cwd.deleteTree(io, install_rel) catch {};
                 cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
                 const dest_file = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, base_name });
                 url_dest_file = dest_file;
                 try downloadVerified(allocator, io, url, dest_file, expected, options.tool_env);
-                resolved = try allocator.dupe(u8, url);
             }
+            resolved = try depNormalizedLocationAlloc(allocator, dep);
         },
         .github, .git => {
             const git_url = try depCloneUrlAlloc(allocator, dep);
             defer allocator.free(git_url);
 
-            var target_ref_owned: ?[]u8 = null;
-            defer if (target_ref_owned) |tr| allocator.free(tr);
-            var target_ref: []const u8 = undefined;
-            var expected: Expected = undefined;
-
-            if (dep.version) |ver_range| {
-                // Honor pinned lockfile when still satisfying the manifest range
-                // (and no extra diamond intersection constraints are requested), unless `allow_update` (`qpk update`).
-                if (!options.allow_update and options.extra_version_ranges.len == 0 and options.pinned_lock != null and
-                    canHonorPinnedLock(allocator, dep, git_url, options.pinned_lock.?))
-                {
-                    const pin = options.pinned_lock.?;
-                    target_ref = pin.commit.?;
-                    expected = try Expected.parse(pin.commit.?);
-                    resolved_version = try allocator.dupe(u8, pin.version.?);
-                    std.debug.print("qpk: using locked {s}@{s} ({s})\n", .{
-                        dep.name,
-                        pin.version.?,
-                        pin.commit.?[0..@min(pin.commit.?.len, 12)],
-                    });
-                } else {
-                    if (options.expected_fingerprint != null or !options.allow_resolution) {
-                        try requireContentPin(dep);
-                    }
-                    var scope_buf: [2][]const u8 = undefined;
-                    var scope_len: usize = 0;
-                    scope_buf[scope_len] = dep.name;
-                    scope_len += 1;
-                    if (dep.subdir) |sd| {
-                        const sub_base = if (std.mem.lastIndexOfScalar(u8, sd, '/')) |idx| sd[idx + 1 ..] else sd;
-                        if (sub_base.len > 0 and !std.mem.eql(u8, sub_base, dep.name)) {
-                            scope_buf[scope_len] = sub_base;
-                            scope_len += 1;
-                        }
-                    }
-
-                    var all_ranges: std.ArrayListUnmanaged([]const u8) = .empty;
-                    defer all_ranges.deinit(allocator);
-                    try all_ranges.append(allocator, ver_range);
-                    for (options.extra_version_ranges) |er| {
-                        try all_ranges.append(allocator, er);
-                    }
-
-                    var ls_owned: ?[]u8 = null;
-                    defer if (ls_owned) |buf| allocator.free(buf);
-                    const ls_out: []const u8 = if (options.git_listings) |cache|
-                        try cache.getOrFetch(allocator, io, git_url, options.tool_env)
-                    else blk_ls: {
-                        ls_owned = try GitListingCache.fetchListing(allocator, io, git_url, options.tool_env);
-                        break :blk_ls ls_owned.?;
-                    };
-
-                    var match_opt = semver.selectSharedTag(
-                        allocator,
-                        ls_out,
-                        all_ranges.items,
-                        scope_buf[0..scope_len],
-                        options.peer_ranges,
-                    ) catch |err| switch (err) {
-                        error.OutOfMemory => return FetchError.OutOfMemory,
-                        else => return FetchError.InvalidVersion,
-                    };
-                    if (match_opt) |*m_tag| {
-                        defer m_tag.deinit(allocator);
-                        target_ref_owned = try std.fmt.allocPrint(allocator, "refs/tags/{s}", .{m_tag.tag});
-                        target_ref = target_ref_owned.?;
-                        expected = try Expected.parse(m_tag.commit_sha);
-                        resolved_version = try allocator.dupe(u8, m_tag.version);
-                        std.debug.print("qpk: resolved {s} ({s}) -> tag '{s}' (v{s})\n", .{
-                            dep.name,
-                            ver_range,
-                            m_tag.tag,
-                            m_tag.version,
-                        });
-                    } else {
-                        std.debug.print("qpk: no git tag in '{s}' satisfies SemVer range '{s}' for '{s}'\n", .{
-                            git_url,
-                            ver_range,
-                            dep.name,
-                        });
-                        return FetchError.VersionResolutionFailed;
-                    }
-                }
-            } else {
-                const honored_pin: ?*const manifest.LockEntry = if (!options.allow_update) blk_pin: {
-                    if (options.pinned_lock) |pin| {
-                        if (canHonorPinnedLock(allocator, dep, git_url, pin)) break :blk_pin pin;
-                    }
-                    break :blk_pin null;
-                } else null;
-
-                if (honored_pin) |pin| {
-                    target_ref = pin.commit.?;
-                    expected = try Expected.parse(pin.commit.?);
-                } else {
-                    if (options.expected_fingerprint != null or !options.allow_resolution) {
-                        try requireContentPin(dep);
-                    }
-                    const requested_ref = dep.rev orelse "HEAD";
-                    if (requested_ref.len == 0 or requested_ref[0] == '-') return FetchError.MissingSourceField;
-                    if (manifest.isFullCommitSha(requested_ref)) {
-                        target_ref = requested_ref;
-                        expected = try Expected.parse(requested_ref);
-                    } else {
-                        var ls_owned: ?[]u8 = null;
-                        defer if (ls_owned) |buf| allocator.free(buf);
-                        const ls_out: []const u8 = if (options.git_listings) |cache|
-                            try cache.getOrFetch(allocator, io, git_url, options.tool_env)
-                        else blk_ls: {
-                            ls_owned = try GitListingCache.fetchListing(allocator, io, git_url, options.tool_env);
-                            break :blk_ls ls_owned.?;
-                        };
-                        const resolved_ref = try resolveGitRefFromListing(allocator, ls_out, requested_ref, dep.name, git_url);
-                        target_ref_owned = resolved_ref.ref;
-                        target_ref = target_ref_owned.?;
-                        expected = resolved_ref.expected;
-                    }
-                }
-            }
-
+            const bound_sha = eff_commit orelse return FetchError.UnboundEdge;
+            const target_ref = eff_fetch_ref orelse bound_sha;
             if (target_ref.len == 0 or target_ref[0] == '-') return FetchError.MissingSourceField;
+            const expected = try Expected.parse(bound_sha);
 
             var verified = try fetchCheckout(
                 allocator,
@@ -2007,54 +2362,16 @@ pub fn installDepWithOptions(
             } else {
                 try moveCheckoutInto(allocator, io, &verified, install_rel);
             }
-            resolved_commit = try allocator.dupe(u8, verified.commit);
-
-            if (dep.subdir) |sd| {
-                resolved = try std.fmt.allocPrint(allocator, "git+{s}//{s}@{s}", .{ git_url, sd, resolved_commit.? });
-            } else {
-                resolved = try std.fmt.allocPrint(allocator, "git+{s}@{s}", .{ git_url, resolved_commit.? });
-            }
+            resolved_commit = try lowerHexAlloc(allocator, verified.commit);
+            resolved = try depNormalizedLocationAlloc(allocator, dep);
         },
         .hf => {
             const repo = dep.repo orelse return FetchError.MissingSourceField;
-            const requested_rev = dep.rev orelse "main";
-            if (!manifest.isSafeRelPath(repo) or requested_rev.len == 0 or requested_rev[0] == '-' or std.mem.indexOfAny(u8, requested_rev, "?# \t\r\n") != null) {
+            const rev = eff_commit orelse return FetchError.UnboundEdge;
+            if (!manifest.isSafeRelPath(repo) or !manifest.isFullCommitSha(rev)) {
                 return FetchError.MissingSourceField;
             }
             const hf_base = std.mem.trimEnd(u8, options.hf_api_base, "/");
-            var hf_rev_owned: ?[]u8 = null;
-            defer if (hf_rev_owned) |r| allocator.free(r);
-            var rev: []const u8 = requested_rev;
-            var honored_pin = false;
-            if (!options.allow_update) {
-                if (options.pinned_lock) |pin| {
-                    if (canHonorPinnedHfLock(allocator, dep, repo, pin)) {
-                        rev = pin.commit.?;
-                        honored_pin = true;
-                    }
-                }
-            }
-            if (!honored_pin and (options.expected_fingerprint != null or !options.allow_resolution)) {
-                try requireContentPin(dep);
-            }
-
-            // In resolution mode (`qpk lock`), resolve a moving ref once to its 40-hex commit SHA.
-            if (!manifest.isFullCommitSha(rev)) {
-                const rev_url = try std.fmt.allocPrint(allocator, "{s}/api/models/{s}/revision/{s}", .{ hf_base, repo, rev });
-                defer allocator.free(rev_url);
-                var rev_res = try tools.run(allocator, io, .hf_api, .{
-                    .url = rev_url,
-                    .env_lookup = options.tool_env,
-                });
-                defer rev_res.deinit(allocator);
-                var rev_parsed = std.json.parseFromSlice(std.json.Value, allocator, rev_res.stdout, .{}) catch return FetchError.IoFailed;
-                defer rev_parsed.deinit();
-                if (rev_parsed.value != .object) return FetchError.UnpinnedDependency;
-                const sha_val = rev_parsed.value.object.get("sha") orelse return FetchError.UnpinnedDependency;
-                if (sha_val != .string or !manifest.isFullCommitSha(sha_val.string)) return FetchError.UnpinnedDependency;
-                hf_rev_owned = try allocator.dupe(u8, sha_val.string);
-                rev = hf_rev_owned.?;
-            }
 
             cwd.deleteTree(io, install_rel) catch {};
             cwd.createDirPath(io, install_rel) catch return FetchError.IoFailed;
@@ -2152,12 +2469,8 @@ pub fn installDepWithOptions(
             if (matched_files == 0) {
                 return if (dep.subdir != null) FetchError.SubdirNotFound else FetchError.IoFailed;
             }
-            resolved_commit = try allocator.dupe(u8, rev);
-            if (dep.subdir) |sd| {
-                resolved = try std.fmt.allocPrint(allocator, "hf://{s}//{s}@{s}", .{ repo, sd, rev });
-            } else {
-                resolved = try std.fmt.allocPrint(allocator, "hf://{s}@{s}", .{ repo, rev });
-            }
+            resolved_commit = try lowerHexAlloc(allocator, rev);
+            resolved = try depNormalizedLocationAlloc(allocator, dep);
         },
     }
 
@@ -2220,17 +2533,19 @@ pub fn installDepWithOptions(
     // compliance check runs on the post-adapter tree below, BEFORE any build!
     var loaded_recipe_overlay: ?adapter.AdapterOverlay = null;
     defer if (loaded_recipe_overlay) |*ov| ov.deinit(allocator);
-    const overlay_ptr: ?*const adapter.AdapterOverlay = if (dep.adapter_overlay) |*ov|
-        ov
-    else if (dep.adapter_recipe) |recipe_path| blk_rec: {
-        loaded_recipe_overlay = adapter.AdapterOverlay.loadRecipeFileWithDirs(allocator, recipe_path, options.recipe_dirs) catch |err| switch (err) {
-            error.OutOfMemory => return FetchError.OutOfMemory,
-            error.GitMetadataPath => return FetchError.GitMetadataPath,
-            error.PathEscape => return FetchError.PathEscape,
-            else => return FetchError.InvalidAdapter,
-        };
-        break :blk_rec &loaded_recipe_overlay.?;
-    } else null;
+    const overlay_ptr: ?*const adapter.AdapterOverlay = switch (dep.effectiveAdapter()) {
+        .none => null,
+        .overlay => |ov| ov,
+        .recipe_path => |recipe_path| blk_rec: {
+            loaded_recipe_overlay = adapter.AdapterOverlay.loadRecipeFileWithDirs(allocator, recipe_path, options.recipe_dirs) catch |err| switch (err) {
+                error.OutOfMemory => return FetchError.OutOfMemory,
+                error.GitMetadataPath => return FetchError.GitMetadataPath,
+                error.PathEscape => return FetchError.PathEscape,
+                else => return FetchError.InvalidAdapter,
+            };
+            break :blk_rec &loaded_recipe_overlay.?;
+        },
+    };
 
     var adapted = adapter.detectAndSynthesize(
         allocator,
@@ -2303,18 +2618,15 @@ pub fn installDepWithOptions(
     else
         null;
 
-    // Populate resolved SemVer from the installed/adapted package manifest when not resolved via git tag,
-    // and enforce any declared `dep.version` range on non-git sources (`path`, `url`, `hf`).
-    if (resolved_version == null) {
-        if (effective_pkg_manifest) |pm| {
-            if (semver.Version.parse(pm.version)) |parsed_v| {
-                resolved_version = try parsed_v.formatAlloc(allocator);
-            } else |_| {}
-        }
-    }
+    // For non-git sources (`hf`, `url`, `path`), a declared `dep.version` range stays a
+    // post-fetch check on the package's declared manifest version (M26). It can only refuse.
     if (dep.version) |ver_range| {
         if (dep.source != .github and dep.source != .git) {
-            const got_ver = resolved_version orelse {
+            const declared_ver: ?[]const u8 = if (effective_pkg_manifest) |pm|
+                (if (semver.Version.parse(pm.version)) |_| pm.version else |_| null)
+            else
+                null;
+            const got_ver = declared_ver orelse {
                 std.debug.print("qpk: dependency '{s}' requires version '{s}', but installed package declares no valid SemVer version\n", .{ dep.name, ver_range });
                 return FetchError.VersionResolutionFailed;
             };
@@ -2350,7 +2662,7 @@ pub fn installDepWithOptions(
         if (options.request != null or (options.enforce_approval and options.run_builds)) {
             const project = try realpathAlloc(allocator, ".");
             defer allocator.free(project);
-            const id = try installIdentity(allocator, dep, options.sort_lists);
+            const id = try manifest.baseIdentityDigest(allocator, dep);
             const token = approval.digest(options.build_path, project, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, options.device, &options.recipe_digest, overlay_ptr, options.recipe_env, applied_patches.items);
             if (options.request) |request| {
                 if (std.mem.eql(u8, request.name, slot_name)) {
@@ -2437,9 +2749,8 @@ pub fn installDepWithOptions(
         .source = dep.source,
         .resolved = resolved.?,
         .subdir = subdir_dup,
-        .version = resolved_version,
+        .base_identity_sha256 = base_id,
         .commit = resolved_commit,
-        .git_ref = if (resolved_commit != null and dep.version == null) try allocator.dupe(u8, dep.rev orelse if (dep.source == .hf) "main" else "HEAD") else null,
         .adapter = resolved_adapter,
         .license = resolved_license,
         .recipe = recipe_dup,
@@ -2453,8 +2764,6 @@ pub fn installDepWithOptions(
 
 // ── Iterative Transitive Dependency Graph Resolver ───────────────────────────
 
-// Lock entries and store slots use a single name. Only ranges and endpoint
-// filters may differ once both edges have matched the active target.
 // Bind each root independently so a filtered install cannot certify a stale sibling.
 fn requestDigest(a: Allocator, dep: *const manifest.DepSpec, endpoint: []const u8, options: InstallOptions) FetchError![64]u8 {
     var buf: [1]manifest.DepSpec = undefined;
@@ -2465,55 +2774,46 @@ fn requestDigest(a: Allocator, dep: *const manifest.DepSpec, endpoint: []const u
     return empty.fingerprintOrder(&view, endpoint, options.device, options.run_builds, options.recipe_digest, options.sort_lists) catch return FetchError.OutOfMemory;
 }
 
-fn installIdentity(a: Allocator, dep: *const manifest.DepSpec, sort_lists: bool) FetchError![32]u8 {
-    var input = dep.*;
-    input.version = null;
-    input.endpoints = .empty;
-    var buf: [1]manifest.DepSpec = undefined; var deps: std.ArrayList(manifest.DepSpec) = .initBuffer(&buf); deps.appendAssumeCapacity(input);
-    const view: manifest.Manifest = .{
-        .allocator = a, .name = input.name, .version = input.name,
-        .deps = deps,
-    };
-    const bytes = view.serializeOrder(a, sort_lists) catch return FetchError.OutOfMemory;
-    defer a.free(bytes);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    return digest;
-}
-
 const DepRequirement = struct {
     requester: []u8,
-    version_range: ?[]u8 = null,
+    want: []u8,
 
     fn deinit(self: *DepRequirement, a: Allocator) void {
         a.free(self.requester);
-        if (self.version_range) |vr| a.free(vr);
+        a.free(self.want);
     }
 };
 
 const ResolvedNode = struct {
-    identity: [32]u8,
+    slot_key: [32]u8,
+    base_id: []u8,
+    commit: ?[]u8 = null,
     name: []u8,
     kind: manifest.DepKind,
     source: manifest.SourceKind,
-    resolved_version: ?[]u8 = null,
+    kept: bool = false,
+    /// Declared package manifest SemVer string, used ONLY for non-git (`path`/`url`/`hf`)
+    /// post-fetch M26 range checks — never for git/github slot identity or sharing.
+    non_git_declared_version: ?[]u8 = null,
     requirements: std.ArrayListUnmanaged(DepRequirement) = .empty,
 
     fn deinit(self: *ResolvedNode, a: Allocator) void {
+        a.free(self.base_id);
+        if (self.commit) |c| a.free(c);
         a.free(self.name);
-        if (self.resolved_version) |rv| a.free(rv);
+        if (self.non_git_declared_version) |v| a.free(v);
         for (self.requirements.items) |*r| r.deinit(a);
         self.requirements.deinit(a);
     }
 
-    fn appendRequirement(self: *ResolvedNode, a: Allocator, requester: []const u8, version_range: ?[]const u8) Allocator.Error!void {
+    fn appendRequirement(self: *ResolvedNode, a: Allocator, requester: []const u8, want: []const u8) Allocator.Error!void {
         const req_dup = try a.dupe(u8, requester);
         errdefer a.free(req_dup);
-        const vr_dup = if (version_range) |vr| try a.dupe(u8, vr) else null;
-        errdefer if (vr_dup) |v| a.free(v);
+        const want_dup = try a.dupe(u8, want);
+        errdefer a.free(want_dup);
         try self.requirements.append(a, .{
             .requester = req_dup,
-            .version_range = vr_dup,
+            .want = want_dup,
         });
     }
 };
@@ -2567,10 +2867,14 @@ fn printUniqueAllowedEndpoints(deps: []const manifest.DepSpec) void {
     }
 }
 
+/// Computes reachability over `edges[].from` starting from untouched roots and
+/// removes unreachable edges from `lf`. Does not mutate any separate snapshot copy.
 fn detachRoots(a: Allocator, lf: *manifest.Lockfile, project: []const u8, filter: []const []const u8) Allocator.Error!void {
+    const root_from = try manifest.formatRootFromAlloc(a, project);
+    defer a.free(root_from);
     var keep: std.StringArrayHashMapUnmanaged(void) = .empty;
     defer keep.deinit(a);
-    try keep.put(a, project, {});
+    try keep.put(a, root_from, {});
     var at: usize = 0;
     while (at < keep.count()) : (at += 1) {
         const parent = keep.keys()[at];
@@ -2580,63 +2884,411 @@ fn detachRoots(a: Allocator, lf: *manifest.Lockfile, project: []const u8, filter
         }
     }
     for (lf.entries.items) |*e| {
-        var i = e.required_by.items.len;
+        var i = e.edges.items.len;
         while (i != 0) {
             i -= 1;
-            const parent = e.required_by.items[i];
-            if (!keep.contains(parent) or (std.mem.eql(u8, parent, project) and selected(filter, e.name)))
-                lf.allocator.free(e.required_by.orderedRemove(i));
+            const parent = e.edges.items[i].from;
+            if (!keep.contains(parent) or (std.mem.eql(u8, parent, root_from) and selected(filter, e.name))) {
+                var removed = e.edges.orderedRemove(i);
+                removed.deinit(lf.allocator);
+            }
         }
     }
 }
 
+const CommitList = std.ArrayListUnmanaged([]u8);
+const CommitMap = std.StringHashMapUnmanaged(CommitList);
+
+fn freeCommitList(a: Allocator, list: *CommitList) void {
+    for (list.items) |c| a.free(c);
+    list.deinit(a);
+}
+
+fn freeCommitMap(a: Allocator, map: *CommitMap) void {
+    var it = map.iterator();
+    while (it.next()) |kv| {
+        a.free(kv.key_ptr.*);
+        freeCommitList(a, kv.value_ptr);
+    }
+    map.deinit(a);
+}
+
+fn addUniqueCommit(a: Allocator, map: *CommitMap, group: []const u8, commit: []const u8) Allocator.Error!void {
+    const gop = try map.getOrPut(a, group);
+    if (!gop.found_existing) {
+        errdefer _ = map.remove(group);
+        gop.key_ptr.* = try a.dupe(u8, group);
+        gop.value_ptr.* = .empty;
+    }
+    for (gop.value_ptr.items) |existing| {
+        if (std.ascii.eqlIgnoreCase(existing, commit)) return;
+    }
+    const dup = try lowerHexAlloc(a, commit);
+    errdefer a.free(dup);
+    try gop.value_ptr.append(a, dup);
+    std.mem.sort([]u8, gop.value_ptr.items, {}, struct {
+        fn lessThan(_: void, x: []u8, y: []u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+}
+
+fn serializeCommitMapAlloc(a: Allocator, map: *const CommitMap) Allocator.Error![]u8 {
+    var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer keys.deinit(a);
+    var it = map.iterator();
+    while (it.next()) |kv| {
+        if (kv.value_ptr.items.len > 0) try keys.append(a, kv.key_ptr.*);
+    }
+    std.mem.sort([]const u8, keys.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(a);
+    for (keys.items) |k| {
+        try out.appendSlice(a, k);
+        try out.append(a, '=');
+        const list = map.get(k).?;
+        for (list.items, 0..) |c, i| {
+            if (i > 0) try out.append(a, ',');
+            try out.appendSlice(a, c);
+        }
+        try out.append(a, '\n');
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn commitMapsEqual(a: Allocator, lhs: *const CommitMap, rhs: *const CommitMap) Allocator.Error!bool {
+    const ls = try serializeCommitMapAlloc(a, lhs);
+    defer a.free(ls);
+    const rs = try serializeCommitMapAlloc(a, rhs);
+    defer a.free(rs);
+    return std.mem.eql(u8, ls, rs);
+}
+
+const KeptEdgeKey = struct {
+    fn formatAlloc(a: Allocator, from: []const u8, base_id: []const u8, want: []const u8) Allocator.Error![]u8 {
+        return std.fmt.allocPrint(a, "{s}\x00{s}\x00{s}", .{ from, base_id, want });
+    }
+};
+
+const LiveEdge = struct {
+    group: []u8,
+    requester_slot_key: [32]u8,
+    dep_name: []u8,
+    subdir: ?[]u8 = null,
+    git_url: ?[]u8 = null,
+    source: manifest.SourceKind,
+    /// When non-null, this live edge is a SemVer range edge.
+    range: ?[]u8 = null,
+    /// When non-null (and `range == null`), this live edge is a pinned (`rev:`/`head`) edge bound to this commit.
+    pinned_commit: ?[]u8 = null,
+
+    fn deinit(self: *LiveEdge, a: Allocator) void {
+        a.free(self.group);
+        a.free(self.dep_name);
+        if (self.subdir) |s| a.free(s);
+        if (self.git_url) |u| a.free(u);
+        if (self.range) |r| a.free(r);
+        if (self.pinned_commit) |c| a.free(c);
+    }
+};
+
+const ConflictRecord = struct {
+    dep_kind: manifest.DepKind,
+    dep_name: []u8,
+    existing_slot: []u8,
+    requester: []u8,
+    want: []u8,
+
+    fn deinit(self: *ConflictRecord, a: Allocator) void {
+        a.free(self.dep_name);
+        a.free(self.existing_slot);
+        a.free(self.requester);
+        a.free(self.want);
+    }
+};
+
+const CachedSlot = struct {
+    entry: manifest.LockEntry,
+    non_git_declared_version: ?[]u8 = null,
+
+    fn deinit(self: *CachedSlot, a: Allocator) void {
+        self.entry.deinit(a);
+        if (self.non_git_declared_version) |v| a.free(v);
+    }
+};
+
+const ROOT_SLOT_KEY: [32]u8 = @splat(0);
+
+const GraphRunResult = struct {
+    installed_count: usize = 0,
+    escalate: bool = false,
+};
+
 const GraphResolver = struct {
-    const Frame = struct { project: manifest.Manifest, parent: []const u8, next: usize = 0 };
+    const Frame = struct {
+        project: manifest.Manifest,
+        parent: []const u8,
+        parent_slot_key: [32]u8,
+        next: usize = 0,
+    };
 
     allocator: Allocator,
     io: std.Io,
+    root_manifest: *const manifest.Manifest,
     active_endpoint: []const u8,
     options: InstallOptions,
-    lockfile: *manifest.Lockfile,
+    /// Immutable snapshot of the start-of-run lockfile (never mutated by `detachRoots`).
+    snapshot: manifest.Lockfile,
+    /// Active root filter for THIS run (empty for full run).
+    walk_filter: []const []const u8,
+    /// Root filter for `qpk update <roots>` (kept even if `walk_filter` escalates to full).
+    update_filter: []const []const u8,
+    /// Kept `(from, base_id, want)` records from `detachRoots` (computed against `snapshot`).
+    kept_edges: std.StringHashMapUnmanaged(void) = .empty,
+    /// Snapshot tier (a) commits per group (v3 snapshot `rev:`/`head` records not skipped by update).
+    snapshot_tier_a: CommitMap = .empty,
+    /// Current walk's tier (a) commits per group.
+    tier_a: CommitMap = .empty,
+    /// Restart commits computed by Step 4 (singleton rule), per group.
+    restart_commits: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// Seen canonical `tier_a` vectors for Step 5 loop termination.
+    seen_vectors: std.ArrayListUnmanaged([]u8) = .empty,
+    /// Reused per-run `git ls-remote` cache (owned only if caller did not supply `options.git_listings`).
+    owned_git_listings: GitListingCache = .{},
+    /// Reused per-run HF revision cache (owned only if caller did not supply `options.hf_revisions`).
+    owned_hf_revisions: HfRevisionCache = .{},
+    /// Cache of staged trees keyed by `slot_key_hex`, reused across restart walks.
+    staged_cache_root: ?[]u8 = null,
+    staged_cache: std.StringHashMapUnmanaged(CachedSlot) = .empty,
+
+    // Per-walk mutable state (cleared on each restart walk):
+    walk_lock: manifest.Lockfile,
     frames: std.ArrayListUnmanaged(Frame) = .empty,
     resolved_nodes: std.StringArrayHashMapUnmanaged(ResolvedNode) = .empty,
-    git_listings: GitListingCache = .{},
+    tier_c: CommitMap = .empty,
+    live_edges: std.ArrayListUnmanaged(LiveEdge) = .empty,
+    conflicts: std.ArrayListUnmanaged(ConflictRecord) = .empty,
+    conflict_groups: std.StringArrayHashMapUnmanaged(void) = .empty,
     installed_count: usize = 0,
+    needs_escalation: bool = false,
+
+    fn gitListings(self: *GraphResolver) *GitListingCache {
+        return self.options.git_listings orelse &self.owned_git_listings;
+    }
+
+    fn hfRevisions(self: *GraphResolver) *HfRevisionCache {
+        return self.options.hf_revisions orelse &self.owned_hf_revisions;
+    }
+
+    fn clearWalkState(self: *GraphResolver) void {
+        const a = self.allocator;
+        self.walk_lock.deinit();
+        self.walk_lock = manifest.Lockfile.init(a);
+        for (self.frames.items) |*frame| frame.project.deinit();
+        self.frames.clearRetainingCapacity();
+        var nit = self.resolved_nodes.iterator();
+        while (nit.next()) |kv| {
+            a.free(kv.key_ptr.*);
+            kv.value_ptr.deinit(a);
+        }
+        self.resolved_nodes.clearRetainingCapacity();
+        freeCommitMap(a, &self.tier_c);
+        self.tier_c = .empty;
+        for (self.live_edges.items) |*le| le.deinit(a);
+        self.live_edges.clearRetainingCapacity();
+        for (self.conflicts.items) |*cr| cr.deinit(a);
+        self.conflicts.clearRetainingCapacity();
+        for (self.conflict_groups.keys()) |k| a.free(k);
+        self.conflict_groups.clearRetainingCapacity();
+        self.installed_count = 0;
+        self.needs_escalation = false;
+    }
 
     fn deinit(self: *GraphResolver) void {
-        self.git_listings.deinit(self.allocator);
-        for (self.frames.items) |*frame| frame.project.deinit();
-        self.frames.deinit(self.allocator);
-        var it = self.resolved_nodes.iterator();
-        while (it.next()) |kv| {
-            self.allocator.free(kv.key_ptr.*);
-            kv.value_ptr.deinit(self.allocator);
-        }
-        self.resolved_nodes.deinit(self.allocator);
-    }
+        const a = self.allocator;
+        self.clearWalkState();
+        self.walk_lock.deinit();
+        self.frames.deinit(a);
+        self.resolved_nodes.deinit(a);
+        self.live_edges.deinit(a);
+        self.conflicts.deinit(a);
+        self.conflict_groups.deinit(a);
 
-    fn drain(self: *GraphResolver) FetchError!void {
-        while (self.frames.items.len > 0) {
-            const frame = &self.frames.items[self.frames.items.len - 1];
-            if (frame.next == frame.project.deps.items.len) {
-                frame.project.deinit();
-                _ = self.frames.pop();
-                continue;
+        self.snapshot.deinit();
+        {
+            var kit = self.kept_edges.keyIterator();
+            while (kit.next()) |kp| a.free(kp.*);
+            self.kept_edges.deinit(a);
+        }
+        freeCommitMap(a, &self.snapshot_tier_a);
+        freeCommitMap(a, &self.tier_a);
+        {
+            var rit = self.restart_commits.iterator();
+            while (rit.next()) |kv| {
+                a.free(kv.key_ptr.*);
+                a.free(kv.value_ptr.*);
             }
-            const child = &frame.project.deps.items[frame.next];
-            frame.next += 1;
-            try self.visitDep(child, frame.parent, true);
+            self.restart_commits.deinit(a);
+        }
+        for (self.seen_vectors.items) |v| a.free(v);
+        self.seen_vectors.deinit(a);
+        self.owned_git_listings.deinit(a);
+        self.owned_hf_revisions.deinit(a);
+        {
+            var cit = self.staged_cache.iterator();
+            while (cit.next()) |kv| {
+                a.free(kv.key_ptr.*);
+                kv.value_ptr.deinit(a);
+            }
+            self.staged_cache.deinit(a);
+        }
+        if (self.staged_cache_root) |dir| {
+            std.Io.Dir.cwd().deleteTree(self.io, dir) catch {};
+            a.free(dir);
         }
     }
 
-    fn printChain(self: *GraphResolver, requester: []const u8) void {
+    fn isKeptEdge(self: *const GraphResolver, from: []const u8, base_id: []const u8, want: []const u8) bool {
+        const key = KeptEdgeKey.formatAlloc(self.allocator, from, base_id, want) catch return false;
+        defer self.allocator.free(key);
+        return self.kept_edges.contains(key);
+    }
+
+    fn edgeUpdateSkipped(self: *const GraphResolver, from: []const u8, base_id: []const u8, want: []const u8) bool {
+        if (!self.options.allow_update) return false;
+        if (self.update_filter.len == 0) return true;
+        return !self.isKeptEdge(from, base_id, want);
+    }
+
+    fn seedSnapshotTiers(self: *GraphResolver) FetchError!void {
+        const a = self.allocator;
+        // Compute kept_edges from a temporary detached copy of `snapshot`
+        // whenever a filter is active (partial run or escalated partial update).
+        const active_filter = if (self.walk_filter.len > 0) self.walk_filter else self.update_filter;
+        if (active_filter.len > 0 and !self.snapshot.isLegacy()) {
+            var detached = try self.snapshot.clone(a);
+            defer detached.deinit();
+            try detachRoots(a, &detached, self.root_manifest.name, active_filter);
+            for (detached.entries.items) |*e| {
+                if (e.edges.items.len == 0) continue;
+                const base_id = e.base_identity_sha256 orelse continue;
+                for (e.edges.items) |*ed| {
+                    const ek = try KeptEdgeKey.formatAlloc(a, ed.from, base_id, ed.want);
+                    errdefer a.free(ek);
+                    const gop = try self.kept_edges.getOrPut(a, ek);
+                    if (gop.found_existing) a.free(ek);
+                }
+            }
+        }
+
+        // Seed snapshot tier (a): v3 snapshot `rev:` and `head` records not skipped by update.
+        if (!self.snapshot.isLegacy()) {
+            for (self.snapshot.entries.items) |*e| {
+                const base_id = e.base_identity_sha256 orelse continue;
+                const commit = e.commit orelse continue;
+                if (!manifest.isFullCommitSha(commit)) continue;
+                for (e.edges.items) |*ed| {
+                    if (!ed.isPinned()) continue;
+                    if (self.edgeUpdateSkipped(ed.from, base_id, ed.want)) continue;
+                    try addUniqueCommit(a, &self.snapshot_tier_a, base_id, commit);
+                    try addUniqueCommit(a, &self.tier_a, base_id, commit);
+                }
+            }
+        }
+    }
+
+    /// Collects tier (b) commits for group `base_id` of `dep`:
+    /// - v3 snapshot: commits of snapshot slots with equal `base_identity_sha256` that have at least one non-skipped edge.
+    /// - v2 snapshot (migration, `!allow_update`): commits of v2 entries matched by `(source, normalized_location, subdir)`, never by slot name.
+    fn collectTierBAlloc(self: *const GraphResolver, dep: *const manifest.DepSpec, base_id: []const u8) FetchError!CommitList {
+        const a = self.allocator;
+        var out: CommitList = .empty;
+        errdefer freeCommitList(a, &out);
+
+        if (self.snapshot.legacy_version) |lv| {
+            // Only v2 locks contribute tier (b) candidates on migration (not v1, and skipped on `qpk update`).
+            if (lv != 2 or self.options.allow_update) return out;
+            const want_loc = try depNormalizedLocationAlloc(a, dep);
+            defer a.free(want_loc);
+            for (self.snapshot.entries.items) |*e| {
+                if (e.source != dep.source) continue;
+                if (!std.mem.eql(u8, e.resolved, want_loc)) continue;
+                if (!optStrEql(e.subdir, dep.subdir)) continue;
+                const commit = e.commit orelse continue;
+                if (!manifest.isFullCommitSha(commit)) continue;
+                try appendUniqueCommitList(a, &out, commit);
+            }
+            return out;
+        }
+
+        for (self.snapshot.entries.items) |*e| {
+            const ebase = e.base_identity_sha256 orelse continue;
+            if (!std.mem.eql(u8, ebase, base_id)) continue;
+            const commit = e.commit orelse continue;
+            if (!manifest.isFullCommitSha(commit)) continue;
+            var has_active_edge = false;
+            for (e.edges.items) |*ed| {
+                if (!self.edgeUpdateSkipped(ed.from, ebase, ed.want)) {
+                    has_active_edge = true;
+                    break;
+                }
+            }
+            if (!has_active_edge) continue;
+            try appendUniqueCommitList(a, &out, commit);
+        }
+        return out;
+    }
+
+    fn appendUniqueCommitList(a: Allocator, list: *CommitList, commit: []const u8) Allocator.Error!void {
+        for (list.items) |c| {
+            if (std.ascii.eqlIgnoreCase(c, commit)) return;
+        }
+        try list.append(a, try lowerHexAlloc(a, commit));
+    }
+
+    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, prefer_adapted: bool) ?[]u8 {
+        const a = self.allocator;
+        var st = store.Store.openRoot(a, store_root) catch return null;
+        defer st.close();
+        var pkg = st.openPackage(kind, slot_name) catch return null;
+        defer pkg.close();
+        var pm_opt = dep_manifest.loadInstalledManifest(a, self.io, &pkg, prefer_adapted) catch return null;
+        defer if (pm_opt) |*pm| pm.deinit();
+        if (pm_opt) |*pm| {
+            if (semver.Version.parse(pm.version)) |_| {
+                return a.dupe(u8, pm.version) catch null;
+            } else |_| {}
+        }
+        return null;
+    }
+
+    fn checkNonGitRangeOnExisting(self: *const GraphResolver, dep: *const manifest.DepSpec, existing: *const ResolvedNode, requester: []const u8) FetchError!void {
+        const ver_range = dep.version orelse return;
+        if (dep.source == .github or dep.source == .git) return;
+        const got_ver = existing.non_git_declared_version orelse {
+            std.debug.print("qpk: dependency '{s}' requires version '{s}', but installed package declares no valid SemVer version\n", .{ dep.name, ver_range });
+            return FetchError.DependencyVersionConflict;
+        };
+        const ok = semver.satisfies(self.allocator, got_ver, ver_range) catch return FetchError.InvalidVersion;
+        if (!ok) {
+            printVersionConflict(dep, existing, requester, ver_range);
+            return FetchError.DependencyVersionConflict;
+        }
+    }
+
+    fn printChain(self: *const GraphResolver, requester: []const u8) void {
         var name = requester;
         var remaining = self.resolved_nodes.count();
-        std.debug.print("  via {s}", .{name});
+        std.debug.print("  via {s}", .{manifest.displayFrom(name)});
         while (remaining > 0) : (remaining -= 1) {
             const node = self.resolved_nodes.get(name) orelse break;
+            if (node.requirements.items.len == 0) break;
             name = node.requirements.items[0].requester;
-            std.debug.print(" <- {s}", .{name});
+            std.debug.print(" <- {s}", .{manifest.displayFrom(name)});
         }
         std.debug.print("\n", .{});
     }
@@ -2645,7 +3297,7 @@ const GraphResolver = struct {
         dep: *const manifest.DepSpec,
         existing: *const ResolvedNode,
         new_requester: []const u8,
-        new_range: []const u8,
+        new_want: []const u8,
     ) void {
         std.debug.print("qpk: dependency version conflict for '{s}/{s}':\n", .{
             dep.kind.sectionPrefix(),
@@ -2653,90 +3305,305 @@ const GraphResolver = struct {
         });
         for (existing.requirements.items) |req| {
             std.debug.print("  - '{s}' requires '{s}'", .{
-                req.requester,
-                req.version_range orelse "(unversioned)",
+                manifest.displayFrom(req.requester),
+                req.want,
             });
-            if (existing.resolved_version) |rv| {
-                std.debug.print(" (resolved: {s})", .{rv});
+            if (existing.commit) |c| {
+                std.debug.print(" (commit: {s})", .{c[0..@min(c.len, 12)]});
             }
             std.debug.print("\n", .{});
         }
-        std.debug.print("  - '{s}' requires '{s}'\n", .{ new_requester, new_range });
+        std.debug.print("  - '{s}' requires '{s}'\n", .{ manifest.displayFrom(new_requester), new_want });
     }
 
-    // Never replace a materialized node when a later branch needs a different
-    // version. Its outgoing edges describe the version already on disk.
-    // Reserve every slot still reachable from an untouched root. Discard
-    // stale requester edges but keep unreachable entries as Git pin candidates.
-    fn retainOthers(self: *GraphResolver, project: []const u8, filter: []const []const u8) FetchError!void {
+    fn retainOthers(self: *GraphResolver) FetchError!void {
         const a = self.allocator;
-        try detachRoots(a, self.lockfile, project, filter);
-        for (self.lockfile.entries.items) |*e| {
-            if (e.required_by.items.len == 0) continue;
-            const digest = e.identity_sha256 orelse {
-                std.debug.print("qpk: run a full install to refresh legacy dependency identities\n", .{});
-                return FetchError.DependencyVersionConflict;
+        if (self.walk_filter.len == 0) return;
+        self.walk_lock.deinit();
+        self.walk_lock = try self.snapshot.clone(a);
+        try detachRoots(a, &self.walk_lock, self.root_manifest.name, self.walk_filter);
+        for (self.walk_lock.entries.items) |*e| {
+            if (e.edges.items.len == 0) continue;
+            const base_id = e.base_identity_sha256 orelse {
+                std.debug.print("qpk: legacy lockfile cannot be partially installed; run `qpk lock`\n", .{});
+                return FetchError.LegacyLockfile;
             };
+            const sk = manifest.slotKeyDigest(base_id, e.commit);
             const key = try a.dupe(u8, e.name);
             errdefer a.free(key);
-            var identity: [32]u8 = undefined;
-            _ = std.fmt.hexToBytes(&identity, &digest) catch return FetchError.HashMismatch;
-            const name = try a.dupe(u8, e.name);
+            const name_d = try a.dupe(u8, manifest.packageBaseName(e.name));
+            errdefer a.free(name_d);
+            const base_d = try a.dupe(u8, base_id);
+            errdefer a.free(base_d);
+            const com_d = if (e.commit) |c| try lowerHexAlloc(a, c) else null;
+            errdefer if (com_d) |c| a.free(c);
+            const non_git_ver = if (e.source != .git and e.source != .github)
+                self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e.adapter != null)
+            else
+                null;
             var node: ResolvedNode = .{
-                .name = name, .identity = identity, .kind = e.kind, .source = e.source,
+                .slot_key = sk,
+                .base_id = base_d,
+                .commit = com_d,
+                .name = name_d,
+                .kind = e.kind,
+                .source = e.source,
+                .kept = true,
+                .non_git_declared_version = non_git_ver,
             };
             errdefer node.deinit(a);
-            if (e.version) |v| node.resolved_version = try a.dupe(u8, v);
-            for (e.required_by.items) |parent| try node.appendRequirement(a, parent, null);
+            for (e.edges.items) |*ed| try node.appendRequirement(a, ed.from, ed.want);
             try self.resolved_nodes.put(a, key, node);
         }
     }
 
-    fn slot(self: *GraphResolver, dep: *const manifest.DepSpec, identity: [32]u8, requester: []const u8, transitive: bool, buf: *[128]u8) FetchError![]const u8 {
-        const marker = "__qpk_";
-        if (std.mem.indexOf(u8, dep.name, marker) != null) return FetchError.MissingSourceField;
-        // After removing a major version the only compatible slot can be
-        // a suffixed one. Direct roots always own their unsuffixed name.
-        if (transitive and dep.version != null) {
+    const SlotChoice = union(enum) {
+        /// Use this slot name (either sharing an existing equal-key node or creating a new slot).
+        use: []const u8,
+        /// Singleton conflict recorded without aborting the resolution walk (Restart Step 1).
+        conflict,
+        /// Partial run must escalate to a full run.
+        escalate,
+    };
+
+    fn isMultiSlotKind(kind: manifest.DepKind) bool {
+        return kind == .lib or kind == .asset or kind == .model or kind == .weight;
+    }
+
+    /// Single-owner slot assignment comparing ONLY `slot_key = sha256(base_inputs, bound_commit)`.
+    /// Naming: a root's slot owns the plain name; otherwise the lock's holder keeps it.
+    fn slot(
+        self: *GraphResolver,
+        dep: *const manifest.DepSpec,
+        base_id: []const u8,
+        slot_key: [32]u8,
+        requester: []const u8,
+        want: []const u8,
+        is_transitive: bool,
+        buf: *[128]u8,
+    ) FetchError!SlotChoice {
+        if (std.mem.indexOf(u8, dep.name, manifest.SLOT_MARKER) != null) return FetchError.MissingSourceField;
+        const is_root = !is_transitive;
+        const allow_res = self.options.allow_resolution and self.options.expected_fingerprint == null;
+
+        // 1. Check if any resolved node already has the exact same slot_key.
+        {
             var it = self.resolved_nodes.iterator();
             while (it.next()) |item| {
-                const n = item.value_ptr;
-                if (!std.mem.eql(u8, &identity, &n.identity)) continue;
-                const version = n.resolved_version orelse continue;
-                if (semver.satisfies(self.allocator, version, dep.version.?) catch return FetchError.InvalidVersion)
-                    return item.key_ptr.*;
+                if (std.mem.eql(u8, &item.value_ptr.slot_key, &slot_key)) {
+                    // If this is a root edge and the matching kept slot is suffixed, giving the root
+                    // the plain name would rename kept slots -> escalate to full run.
+                    if (is_root and !std.mem.eql(u8, item.key_ptr.*, dep.name)) {
+                        if (self.walk_filter.len > 0) return .escalate;
+                    }
+                    return .{ .use = item.key_ptr.* };
+                }
             }
         }
-        const first = self.resolved_nodes.getPtr(dep.name) orelse return dep.name;
-        const same = std.mem.eql(u8, &identity, &first.identity);
-        const range = dep.version;
-        if (same and (range == null or (first.resolved_version != null and
-            (semver.satisfies(self.allocator, first.resolved_version.?, range.?) catch return FetchError.InvalidVersion)))) return dep.name;
 
-        if (range != null and first.kind == dep.kind and first.source == dep.source and
-            (dep.kind == .lib or dep.kind == .asset or dep.kind == .model or dep.kind == .weight) and
-            (dep.source == .git or dep.source == .github or !same))
-        {
-            var h = std.crypto.hash.sha2.Sha256.init(.{});
-            h.update(&identity);
-            h.update(range.?);
-            var digest: [32]u8 = undefined;
-            h.final(&digest);
-            const key = std.fmt.bufPrint(buf, "{s}" ++ marker ++ "{x}", .{dep.name, digest[0..12]}) catch return FetchError.MissingSourceField;
-            if (!self.resolved_nodes.contains(key)) return key;
+        // 2. In replay mode, the lockfile is authoritative: find the snapshot slot with equal slot_key.
+        if (!allow_res and !self.snapshot.isLegacy()) {
+            for (self.snapshot.entries.items) |*snap| {
+                const snap_key = snap.slotKey() orelse continue;
+                if (std.mem.eql(u8, &snap_key, &slot_key)) {
+                    if (!self.resolved_nodes.contains(snap.name)) {
+                        return .{ .use = snap.name };
+                    }
+                }
+            }
         }
-        printVersionConflict(dep, first, requester, range orelse "(different install inputs)");
-        for (first.requirements.items) |req| self.printChain(req.requester);
-        self.printChain(requester);
-        return FetchError.DependencyVersionConflict;
+
+        // 3. Plain name check.
+        if (self.resolved_nodes.getPtr(dep.name)) |occupant| {
+            // Occupied by a DIFFERENT slot_key.
+            if (is_root) {
+                // In a partial run, a root cannot take a plain name held by a kept transitive slot
+                // without renaming the kept slot -> escalate to full run.
+                if (self.walk_filter.len > 0) return .escalate;
+                return FetchError.DependencyVersionConflict;
+            }
+            if (isMultiSlotKind(dep.kind)) {
+                const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
+                if (!self.resolved_nodes.contains(suffixed)) return .{ .use = suffixed };
+            }
+            // Singleton conflict (backend/kernel with different slot_key).
+            if (self.walk_filter.len > 0 and occupant.kept) {
+                // Conflicting with a kept slot in a partial run -> escalate to full run.
+                return .escalate;
+            }
+            if (allow_res) {
+                // Restart Step 1: record the conflict, leave this edge unbound for the rest of
+                // the walk, and finish the walk so later pins are seen.
+                try self.recordConflict(dep, base_id, dep.name, requester, want);
+                return .conflict;
+            }
+            printVersionConflict(dep, occupant, requester, want);
+            for (occupant.requirements.items) |req| self.printChain(req.requester);
+            self.printChain(requester);
+            return FetchError.DependencyVersionConflict;
+        }
+
+        // 4. Plain name is currently free in `resolved_nodes`.
+        // Naming rule: a root's slot owns the plain name; otherwise the lock's holder keeps it.
+        if (is_root) {
+            return .{ .use = dep.name };
+        }
+        if (isMultiSlotKind(dep.kind) and !self.snapshot.isLegacy() and !(self.options.allow_update and self.update_filter.len == 0)) {
+            if (self.snapshot.findEntry(dep.name)) |snap_holder| {
+                if (snap_holder.slotKey()) |holder_key| {
+                    if (!std.mem.eql(u8, &holder_key, &slot_key)) {
+                        // Yield plain name to the lock's existing holder so partial and full runs agree (M17).
+                        const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
+                        if (!self.resolved_nodes.contains(suffixed)) return .{ .use = suffixed };
+                    }
+                }
+            } else {
+                // If snapshot holds THIS exact slot_key under its suffixed name (e.g. after `qpk remove`
+                // dropped the plain-name sibling), keep its suffixed name for stability.
+                const suffixed = manifest.formatSuffixedSlotName(buf, dep.name, slot_key) catch return FetchError.MissingSourceField;
+                if (self.snapshot.findEntry(suffixed)) |snap_self| {
+                    if (snap_self.slotKey()) |sk| {
+                        if (std.mem.eql(u8, &sk, &slot_key)) return .{ .use = suffixed };
+                    }
+                }
+            }
+        }
+        return .{ .use = dep.name };
+    }
+
+    fn recordConflict(
+        self: *GraphResolver,
+        dep: *const manifest.DepSpec,
+        base_id: []const u8,
+        existing_slot: []const u8,
+        requester: []const u8,
+        want: []const u8,
+    ) Allocator.Error!void {
+        const a = self.allocator;
+        const dn = try a.dupe(u8, dep.name);
+        errdefer a.free(dn);
+        const es = try a.dupe(u8, existing_slot);
+        errdefer a.free(es);
+        const rq = try a.dupe(u8, requester);
+        errdefer a.free(rq);
+        const wn = try a.dupe(u8, want);
+        errdefer a.free(wn);
+        try self.conflicts.append(a, .{
+            .dep_kind = dep.kind,
+            .dep_name = dn,
+            .existing_slot = es,
+            .requester = rq,
+            .want = wn,
+        });
+        if (!self.conflict_groups.contains(base_id)) {
+            const g_dup = try a.dupe(u8, base_id);
+            errdefer a.free(g_dup);
+            try self.conflict_groups.put(a, g_dup, {});
+        }
+    }
+
+    fn recordLiveEdge(
+        self: *GraphResolver,
+        dep: *const manifest.DepSpec,
+        base_id: []const u8,
+        requester_slot_key: [32]u8,
+        bound: *const BoundEdge,
+    ) FetchError!void {
+        const a = self.allocator;
+        const g_dup = try a.dupe(u8, base_id);
+        errdefer a.free(g_dup);
+        const dn_dup = try a.dupe(u8, dep.name);
+        errdefer a.free(dn_dup);
+        const sd_dup = if (dep.subdir) |s| try a.dupe(u8, s) else null;
+        errdefer if (sd_dup) |s| a.free(s);
+        const url_dup: ?[]u8 = if (dep.source == .github or dep.source == .git)
+            try depCloneUrlAlloc(a, dep)
+        else
+            null;
+        errdefer if (url_dup) |u| a.free(u);
+        const range_dup = if (dep.version) |v| try a.dupe(u8, v) else null;
+        errdefer if (range_dup) |r| a.free(r);
+        const pin_dup = if (dep.version == null and bound.commit != null) try a.dupe(u8, bound.commit.?) else null;
+        errdefer if (pin_dup) |c| a.free(c);
+
+        try self.live_edges.append(a, .{
+            .group = g_dup,
+            .requester_slot_key = requester_slot_key,
+            .dep_name = dn_dup,
+            .subdir = sd_dup,
+            .git_url = url_dup,
+            .source = dep.source,
+            .range = range_dup,
+            .pinned_commit = pin_dup,
+        });
+    }
+
+    fn collectPeersAlloc(
+        self: *const GraphResolver,
+        dep: *const manifest.DepSpec,
+        base_id: []const u8,
+    ) FetchError!std.ArrayListUnmanaged(semver.Range) {
+        const a = self.allocator;
+        var peers: std.ArrayListUnmanaged(semver.Range) = .empty;
+        errdefer {
+            for (peers.items) |*r| r.deinit(a);
+            peers.deinit(a);
+        }
+        if (dep.version == null or (dep.source != .git and dep.source != .github)) return peers;
+        for (self.frames.items) |frame| {
+            for (frame.project.deps.items[frame.next..]) |*other| {
+                if (!std.mem.eql(u8, dep.name, other.name) or !other.matchesEndpoint(self.active_endpoint)) continue;
+                const range = other.version orelse continue;
+                const other_base = try manifest.baseIdentitySha256(a, other);
+                defer a.free(other_base);
+                if (!std.mem.eql(u8, base_id, other_base)) continue;
+                // Peers are pending range edges of the group WITHOUT a matching snapshot record.
+                const other_want = try manifest.formatEdgeWantAlloc(a, other);
+                defer a.free(other_want);
+                if (!self.edgeUpdateSkipped(frame.parent, other_base, other_want)) {
+                    if (findMatchingRecord(a, &self.snapshot, other, other_base, frame.parent) != null) continue;
+                }
+                try peers.ensureUnusedCapacity(a, 1);
+                peers.appendAssumeCapacity(semver.Range.parse(a, range) catch return FetchError.InvalidVersion);
+            }
+        }
+        return peers;
+    }
+
+    fn ensureStagedCacheRoot(self: *GraphResolver) FetchError![]const u8 {
+        if (self.staged_cache_root) |dir| return dir;
+        const staging_parent = try store.storeSubPath(self.allocator, self.options.store_root, ".staging");
+        defer self.allocator.free(staging_parent);
+        const dir = try makeUniqueStagingDirIn(self.allocator, self.io, staging_parent, "walkcache", "slots");
+        self.staged_cache_root = dir;
+        return dir;
+    }
+
+    fn drain(self: *GraphResolver) FetchError!void {
+        while (self.frames.items.len > 0) {
+            if (self.needs_escalation) return;
+            const frame = &self.frames.items[self.frames.items.len - 1];
+            if (frame.next == frame.project.deps.items.len) {
+                frame.project.deinit();
+                _ = self.frames.pop();
+                continue;
+            }
+            const child = &frame.project.deps.items[frame.next];
+            const parent = frame.parent;
+            const parent_sk = frame.parent_slot_key;
+            frame.next += 1;
+            try self.visitDep(child, parent, parent_sk, true);
+        }
     }
 
     fn visitDep(
         self: *GraphResolver,
         dep: *const manifest.DepSpec,
-        requester_name: []const u8,
+        requester_from: []const u8,
+        requester_slot_key: [32]u8,
         is_transitive: bool,
     ) FetchError!void {
+        const a = self.allocator;
         if (!manifest.isSafeName(dep.name)) return FetchError.MissingSourceField;
         if (!dep.matchesEndpoint(self.active_endpoint)) {
             reportUnsupportedEndpoint(dep, self.active_endpoint);
@@ -2746,21 +3613,102 @@ const GraphResolver = struct {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
         }
         if (dep.version) |vr| {
-            var parsed_r = semver.Range.parse(self.allocator, vr) catch return FetchError.InvalidVersion;
-            parsed_r.deinit(self.allocator);
+            var parsed_r = semver.Range.parse(a, vr) catch return FetchError.InvalidVersion;
+            parsed_r.deinit(a);
         }
 
-        const identity = try installIdentity(self.allocator, dep, self.options.sort_lists);
-        var buf: [128]u8 = undefined;
-        const key = try self.slot(dep, identity, requester_name, is_transitive, &buf);
-        if (self.resolved_nodes.getPtr(key)) |existing| {
-            try existing.appendRequirement(self.allocator, requester_name, dep.version);
-            const locked = self.lockfile.findEntryMut(key) orelse return FetchError.IoFailed;
-            if (!is_transitive) {
-                locked.transitive = false;
-                locked.request_sha256 = try requestDigest(self.allocator, dep, self.active_endpoint, self.options);
+        const base_id = try manifest.baseIdentitySha256(a, dep);
+        defer a.free(base_id);
+        const want = try manifest.formatEdgeWantAlloc(a, dep);
+        defer a.free(want);
+
+        const allow_res = self.options.allow_resolution and self.options.expected_fingerprint == null;
+
+        // Gather tiers for single-owner `bindEdge` BEFORE `slot()` runs!
+        const ta_slice: []const []const u8 = if (self.tier_a.get(base_id)) |list| list.items else &.{};
+        const tc_slice: []const []const u8 = if (self.tier_c.get(base_id)) |list| list.items else &.{};
+        var tb_list = if (allow_res and dep.version != null and (dep.source == .github or dep.source == .git))
+            try self.collectTierBAlloc(dep, base_id)
+        else
+            CommitList.empty;
+        defer freeCommitList(a, &tb_list);
+
+        var peers = if (allow_res and dep.version != null and (dep.source == .github or dep.source == .git))
+            try self.collectPeersAlloc(dep, base_id)
+        else
+            std.ArrayListUnmanaged(semver.Range).empty;
+        defer {
+            for (peers.items) |*r| r.deinit(a);
+            peers.deinit(a);
+        }
+
+        var bound = try bindEdge(
+            a,
+            self.io,
+            &self.snapshot,
+            dep,
+            base_id,
+            requester_from,
+            allow_res,
+            .{
+                .tier_a = ta_slice,
+                .tier_b = tb_list.items,
+                .tier_c = tc_slice,
+                .peers = peers.items,
+                .update_skip = self.edgeUpdateSkipped(requester_from, base_id, want),
+            },
+            self.gitListings(),
+            self.hfRevisions(),
+            self.options.hf_api_base,
+            self.options.tool_env,
+        );
+        defer bound.deinit(a);
+
+        // Record this edge as live for the current walk (even if `slot()` records a singleton conflict).
+        if (allow_res) {
+            try self.recordLiveEdge(dep, base_id, requester_slot_key, &bound);
+            // Tier (c): bindings made in this run only, without a matching record.
+            if (!bound.from_record) {
+                if (bound.commit) |c| {
+                    try addUniqueCommit(a, &self.tier_c, base_id, c);
+                }
             }
-            try locked.addRequester(self.allocator, requester_name);
+        }
+
+        const slot_key = manifest.slotKeyDigest(base_id, bound.commit);
+        var buf: [128]u8 = undefined;
+        const chosen = try self.slot(dep, base_id, slot_key, requester_from, want, is_transitive, &buf);
+        const key: []const u8 = switch (chosen) {
+            .use => |k| k,
+            .conflict => return, // Restart Step 1: leave unbound, finish walk.
+            .escalate => {
+                self.needs_escalation = true;
+                return;
+            },
+        };
+
+        const req_sha: ?[64]u8 = if (!is_transitive)
+            try requestDigest(a, dep, self.active_endpoint, self.options)
+        else
+            null;
+
+        if (self.resolved_nodes.getPtr(key)) |existing| {
+            // Non-git M26 check: even when sharing an existing path/url/hf slot, a declared range must hold.
+            try self.checkNonGitRangeOnExisting(dep, existing, requester_from);
+            try existing.appendRequirement(a, requester_from, want);
+            const locked = self.walk_lock.findEntryMut(key) orelse return FetchError.IoFailed;
+            const edge_from = try a.dupe(u8, requester_from);
+            errdefer a.free(edge_from);
+            const edge_want = try a.dupe(u8, want);
+            errdefer a.free(edge_want);
+            const edge_tag = if (bound.tag) |t| try a.dupe(u8, t) else null;
+            errdefer if (edge_tag) |t| a.free(t);
+            try locked.addEdge(a, .{
+                .from = edge_from,
+                .want = edge_want,
+                .tag = edge_tag,
+                .request_sha256 = req_sha,
+            });
             return;
         }
 
@@ -2786,87 +3734,165 @@ const GraphResolver = struct {
             });
         }
 
-        // Parent manifests already staged in this walk expose pending
-        // diamond edges. Only identical install inputs can share a pin.
-        var peers: std.ArrayListUnmanaged(semver.Range) = .empty;
-        defer {
-            for (peers.items) |*range| range.deinit(self.allocator);
-            peers.deinit(self.allocator);
-        }
-        if (dep.version != null and (dep.source == .git or dep.source == .github)) {
-            for (self.frames.items) |frame| {
-                for (frame.project.deps.items[frame.next..]) |*other| {
-                    if (!std.mem.eql(u8, dep.name, other.name) or !other.matchesEndpoint(self.active_endpoint)) continue;
-                    const range = other.version orelse continue;
-                    if (!std.mem.eql(u8, &identity, &try installIdentity(self.allocator, other, self.options.sort_lists))) continue;
-                    try peers.ensureUnusedCapacity(self.allocator, 1);
-                    peers.appendAssumeCapacity(semver.Range.parse(self.allocator, range) catch return FetchError.InvalidVersion);
+        const slot_key_hex_arr = std.fmt.bytesToHex(slot_key, .lower);
+        const slot_key_hex: []const u8 = &slot_key_hex_arr;
+        const use_walk_cache = allow_res and !self.options.run_builds and self.options.request == null;
+
+        var lock_ent: manifest.LockEntry = undefined;
+        var lock_owned = false;
+        errdefer if (lock_owned) lock_ent.deinit(a);
+        var non_git_ver: ?[]u8 = null;
+        errdefer if (non_git_ver) |v| a.free(v);
+        var manifest_store_root: []const u8 = self.options.store_root;
+        var manifest_pkg_name: []const u8 = key;
+
+        if (use_walk_cache) {
+            const cache_root = try self.ensureStagedCacheRoot();
+            manifest_store_root = cache_root;
+            manifest_pkg_name = slot_key_hex;
+            if (self.staged_cache.getPtr(slot_key_hex)) |cached| {
+                // Reuse staged tree across restart walks (0 extra fetches/scans/hashes)!
+                lock_ent = try cached.entry.clone(a);
+                lock_owned = true;
+                a.free(lock_ent.name);
+                lock_ent.name = try a.dupe(u8, key);
+                if (cached.non_git_declared_version) |v| non_git_ver = try a.dupe(u8, v);
+                // Re-check non-git version range against cached package if this edge has a range.
+                if (dep.version != null and dep.source != .github and dep.source != .git) {
+                    const got_ver = non_git_ver orelse return FetchError.VersionResolutionFailed;
+                    if (!(semver.satisfies(a, got_ver, dep.version.?) catch return FetchError.InvalidVersion)) {
+                        return FetchError.VersionResolutionFailed;
+                    }
                 }
+            } else {
+                var staged = try installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
+                    .store_name = slot_key_hex,
+                    .bound_commit = bound.commit,
+                    .bound_fetch_ref = bound.fetch_ref,
+                    .allow_update = self.options.allow_update,
+                    .allow_resolution = allow_res,
+                    .expected_fingerprint = self.options.expected_fingerprint,
+                    .hf_api_base = self.options.hf_api_base,
+                    .store_root = cache_root,
+                    .run_builds = false,
+                    .enforce_approval = self.options.enforce_approval,
+                    .defer_wiring = true,
+                    .request = null,
+                    .device = self.options.device,
+                    .sort_lists = self.options.sort_lists,
+                    .recipe_digest = self.options.recipe_digest,
+                    .license_policy = self.options.license_policy,
+                    .recipe_env = self.options.recipe_env,
+                    .recipe_dirs = self.options.recipe_dirs,
+                    .tool_env = self.options.tool_env,
+                    .home_env = self.options.home_env,
+                    .build_path = self.options.build_path,
+                    .git_listings = self.gitListings(),
+                    .hf_revisions = self.hfRevisions(),
+                });
+                errdefer staged.deinit(a);
+                const ngv = if (dep.source != .github and dep.source != .git)
+                    self.readNonGitDeclaredVersionAlloc(cache_root, dep.kind, slot_key_hex, dep.effectiveAdapter() != .none)
+                else
+                    null;
+                errdefer if (ngv) |v| a.free(v);
+
+                // Clone for this walk and keep original in `staged_cache`.
+                lock_ent = try staged.clone(a);
+                lock_owned = true;
+                a.free(lock_ent.name);
+                lock_ent.name = try a.dupe(u8, key);
+                if (ngv) |v| non_git_ver = try a.dupe(u8, v);
+
+                const ck = try a.dupe(u8, slot_key_hex);
+                errdefer a.free(ck);
+                try self.staged_cache.put(a, ck, .{
+                    .entry = staged,
+                    .non_git_declared_version = ngv,
+                });
+            }
+        } else {
+            lock_ent = try installDepWithOptions(a, self.io, dep, self.active_endpoint, .{
+                .store_name = key,
+                .bound_commit = bound.commit,
+                .bound_fetch_ref = bound.fetch_ref,
+                .allow_update = self.options.allow_update,
+                .allow_resolution = allow_res,
+                .expected_fingerprint = self.options.expected_fingerprint,
+                .hf_api_base = self.options.hf_api_base,
+                .store_root = self.options.store_root,
+                .run_builds = self.options.run_builds,
+                .enforce_approval = self.options.enforce_approval,
+                .defer_wiring = self.options.defer_wiring,
+                .request = self.options.request,
+                .device = self.options.device,
+                .sort_lists = self.options.sort_lists,
+                .recipe_digest = self.options.recipe_digest,
+                .license_policy = self.options.license_policy,
+                .recipe_env = self.options.recipe_env,
+                .recipe_dirs = self.options.recipe_dirs,
+                .tool_env = self.options.tool_env,
+                .home_env = self.options.home_env,
+                .build_path = self.options.build_path,
+                .git_listings = self.gitListings(),
+                .hf_revisions = self.hfRevisions(),
+            });
+            lock_owned = true;
+            if (dep.source != .github and dep.source != .git) {
+                non_git_ver = self.readNonGitDeclaredVersionAlloc(self.options.store_root, dep.kind, key, dep.effectiveAdapter() != .none);
             }
         }
 
-        const pinned = if (self.options.allow_update) null else self.lockfile.findEntry(key);
-        var lock_ent = try installDepWithOptions(self.allocator, self.io, dep, self.active_endpoint, .{
-            .store_name = key,
-            .pinned_lock = pinned,
-            .peer_ranges = peers.items,
-            .allow_update = self.options.allow_update,
-            .allow_resolution = self.options.allow_resolution,
-            .expected_fingerprint = self.options.expected_fingerprint,
-            .hf_api_base = self.options.hf_api_base,
-            .store_root = self.options.store_root,
-            .run_builds = self.options.run_builds,
-            .enforce_approval = self.options.enforce_approval,
-            .defer_wiring = self.options.defer_wiring,
-            .request = self.options.request,
-            .device = self.options.device,
-            .sort_lists = self.options.sort_lists,
-            .recipe_digest = self.options.recipe_digest,
-            .license_policy = self.options.license_policy,
-            .recipe_env = self.options.recipe_env,
-            .recipe_dirs = self.options.recipe_dirs,
-            .tool_env = self.options.tool_env,
-            .home_env = self.options.home_env,
-            .build_path = self.options.build_path,
-            .git_listings = self.options.git_listings orelse &self.git_listings,
-        });
-        var lock_owned = true;
-        errdefer if (lock_owned) lock_ent.deinit(self.allocator);
+        // Attach the edge record to `lock_ent`.
+        {
+            const edge_from = try a.dupe(u8, requester_from);
+            errdefer a.free(edge_from);
+            const edge_want = try a.dupe(u8, want);
+            errdefer a.free(edge_want);
+            const edge_tag = if (bound.tag) |t| try a.dupe(u8, t) else null;
+            errdefer if (edge_tag) |t| a.free(t);
+            try lock_ent.addEdge(a, .{
+                .from = edge_from,
+                .want = edge_want,
+                .tag = edge_tag,
+                .request_sha256 = req_sha,
+            });
+        }
 
-        lock_ent.transitive = is_transitive;
-        lock_ent.identity_sha256 = std.fmt.bytesToHex(identity, .lower);
-        if (!is_transitive) lock_ent.request_sha256 = try requestDigest(self.allocator, dep, self.active_endpoint, self.options);
-        try lock_ent.addRequester(self.allocator, requester_name);
-
-        // Save node metadata before transferring `lock_ent` ownership into `lockfile`.
-        const key_owned = try self.allocator.dupe(u8, key);
+        const key_owned = try a.dupe(u8, key);
         var key_transferred = false;
-        errdefer if (!key_transferred) self.allocator.free(key_owned);
+        errdefer if (!key_transferred) a.free(key_owned);
 
-        const installed_rel = try store.lockInstallPath(self.allocator, lock_ent.kind, lock_ent.name);
-        defer self.allocator.free(installed_rel);
+        const installed_rel = try store.lockInstallPath(a, lock_ent.kind, lock_ent.name);
+        defer a.free(installed_rel);
 
         var node: ResolvedNode = blk_node: {
-            const node_name = try self.allocator.dupe(u8, dep.name);
-            errdefer self.allocator.free(node_name);
-            const node_resolved_ver = if (lock_ent.version) |lv| try self.allocator.dupe(u8, lv) else null;
+            const node_name = try a.dupe(u8, dep.name);
+            errdefer a.free(node_name);
+            const node_base = try a.dupe(u8, base_id);
+            errdefer a.free(node_base);
+            const node_com = if (bound.commit) |c| try a.dupe(u8, c) else null;
             break :blk_node .{
-                .identity = identity,
+                .slot_key = slot_key,
+                .base_id = node_base,
+                .commit = node_com,
                 .name = node_name,
                 .kind = dep.kind,
                 .source = dep.source,
-                .resolved_version = node_resolved_ver,
+                .kept = false,
+                .non_git_declared_version = non_git_ver,
             };
         };
+        non_git_ver = null;
         var node_transferred = false;
-        errdefer if (!node_transferred) node.deinit(self.allocator);
-        try node.appendRequirement(self.allocator, requester_name, dep.version);
+        errdefer if (!node_transferred) node.deinit(a);
+        try node.appendRequirement(a, requester_from, want);
 
         const display_hex = if (manifest.parseTreeDigest(lock_ent.sha256)) |td| td.hex else |_| lock_ent.sha256;
-        if (lock_ent.version) |ver| {
-            std.debug.print("qpk: installed {s}@{s} -> {s} (sha256={s})\n", .{
+        if (bound.tag) |t| {
+            std.debug.print("qpk: installed {s} ({s}) -> {s} (sha256={s})\n", .{
                 lock_ent.name,
-                ver,
+                t,
                 installed_rel,
                 display_hex[0..@min(display_hex.len, 16)],
             });
@@ -2878,31 +3904,30 @@ const GraphResolver = struct {
             });
         }
 
-        try self.lockfile.upsert(lock_ent);
+        try self.walk_lock.upsert(lock_ent);
         lock_owned = false;
 
-        try self.resolved_nodes.put(self.allocator, key_owned, node);
+        try self.resolved_nodes.put(a, key_owned, node);
         key_transferred = true;
         node_transferred = true;
         self.installed_count += 1;
 
-        // Inspect the staged package's `quickpack.yaml` (or `.quickpack-adapted.yaml`, preferring
-        // `.quickpack-adapted.yaml` when an explicit adapter overlay/recipe was applied) for transitive deps.
-        const prefer_adapted = dep.adapter_overlay != null or dep.adapter_recipe != null;
+        // Inspect staged package's manifest for transitive deps.
+        const prefer_adapted = dep.effectiveAdapter() != .none;
         var child_manifest_opt: ?manifest.Manifest = blk_cm: {
-            var stage_store = store.Store.openRoot(self.allocator, self.options.store_root) catch |err| switch (err) {
+            var stage_store = store.Store.openRoot(a, manifest_store_root) catch |err| switch (err) {
                 error.NotInstalled => return FetchError.IoFailed,
                 error.PathEscape => return FetchError.PathEscape,
                 error.IoFailed => return FetchError.IoFailed,
             };
             defer stage_store.close();
-            var pkg_dir = stage_store.openPackage(dep.kind, lock_ent.name) catch |err| switch (err) {
+            var pkg_dir = stage_store.openPackage(dep.kind, manifest_pkg_name) catch |err| switch (err) {
                 error.NotInstalled => return FetchError.IoFailed,
                 error.PathEscape => return FetchError.PathEscape,
                 error.IoFailed => return FetchError.IoFailed,
             };
             defer pkg_dir.close();
-            break :blk_cm dep_manifest.loadInstalledManifest(self.allocator, self.io, &pkg_dir, prefer_adapted) catch |err| switch (err) {
+            break :blk_cm dep_manifest.loadInstalledManifest(a, self.io, &pkg_dir, prefer_adapted) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.InvalidSubdir => return FetchError.InvalidSubdir,
                 error.InvalidVersion => return FetchError.InvalidVersion,
@@ -2911,15 +3936,454 @@ const GraphResolver = struct {
         };
         if (child_manifest_opt) |*child_m| {
             errdefer child_m.deinit();
-            try self.frames.append(self.allocator, .{ .project = child_m.*, .parent = key_owned });
+            try self.frames.append(a, .{
+                .project = child_m.*,
+                .parent = key_owned,
+                .parent_slot_key = slot_key,
+            });
         }
+    }
+
+    fn runSingleWalk(self: *GraphResolver) FetchError!void {
+        const a = self.allocator;
+        self.clearWalkState();
+        if (self.walk_filter.len > 0) try self.retainOthers();
+
+        const root_from = try manifest.formatRootFromAlloc(a, self.root_manifest.name);
+        defer a.free(root_from);
+
+        var root_matched: usize = 0;
+        for (self.root_manifest.deps.items) |*d| {
+            if (self.walk_filter.len > 0 and !selected(self.walk_filter, d.name)) continue;
+            if (!d.matchesEndpoint(self.active_endpoint)) {
+                reportUnsupportedEndpoint(d, self.active_endpoint);
+                if (self.walk_filter.len > 0) {
+                    reportUnsupportedEndpointHint();
+                    return FetchError.UnsupportedEndpoint;
+                }
+                continue;
+            }
+            root_matched += 1;
+            try self.visitDep(d, root_from, ROOT_SLOT_KEY, false);
+            if (self.needs_escalation) return;
+        }
+        if (self.walk_filter.len == 0 and self.options.remove_root == null and
+            self.root_manifest.deps.items.len > 0 and root_matched == 0)
+        {
+            std.debug.print("qpk: no dependency in this project supports active endpoint '{s}' (allowed endpoints: ", .{self.active_endpoint});
+            printUniqueAllowedEndpoints(self.root_manifest.deps.items);
+            std.debug.print(")\n", .{});
+            reportUnsupportedEndpointHint();
+            return FetchError.UnsupportedEndpoint;
+        }
+        std.mem.reverse(Frame, self.frames.items);
+        try self.drain();
+    }
+
+    /// Checks whether `commit` satisfies EVERY live edge of `group` in the just-completed walk.
+    fn commitSatisfiesAllLiveEdges(self: *GraphResolver, group: []const u8, commit: []const u8) FetchError!bool {
+        const a = self.allocator;
+        var count: usize = 0;
+        for (self.live_edges.items) |*le| {
+            if (!std.mem.eql(u8, le.group, group)) continue;
+            count += 1;
+            if (le.range) |ver_range| {
+                if (le.source != .github and le.source != .git) continue;
+                const url = le.git_url orelse return false;
+                const ls_out = try self.gitListings().getOrFetch(a, self.io, url, self.options.tool_env);
+                var scope_buf: [2][]const u8 = undefined;
+                const scope_names = depScopeNames(le.dep_name, le.subdir, &scope_buf);
+                var m = semver.selectTagForCommits(a, ls_out, &.{ver_range}, scope_names, &.{commit}, &.{}) catch return false;
+                if (m) |*tm| {
+                    tm.deinit(a);
+                } else {
+                    return false;
+                }
+            } else if (le.pinned_commit) |pcom| {
+                if (!std.ascii.eqlIgnoreCase(commit, pcom)) return false;
+            }
+        }
+        return count > 0;
+    }
+
+    /// Restart Step 4: for a conflicting group, compute the highest tagged commit
+    /// satisfying every live edge of the group (by `selectSharedTag`'s ranking with no peers).
+    fn computeSingletonRestartCommitAlloc(self: *GraphResolver, group: []const u8) FetchError!?[]u8 {
+        const a = self.allocator;
+        var ranges: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer ranges.deinit(a);
+        var git_url: ?[]const u8 = null;
+        var dep_name: ?[]const u8 = null;
+        var subdir: ?[]const u8 = null;
+        var pinned_commit: ?[]const u8 = null;
+
+        for (self.live_edges.items) |*le| {
+            if (!std.mem.eql(u8, le.group, group)) continue;
+            if (le.source != .github and le.source != .git) return null;
+            git_url = le.git_url;
+            dep_name = le.dep_name;
+            subdir = le.subdir;
+            if (le.range) |r| {
+                try ranges.append(a, r);
+            } else if (le.pinned_commit) |pc| {
+                if (pinned_commit) |prev| {
+                    // Two different live pinned commits: no common commit exists.
+                    if (!std.ascii.eqlIgnoreCase(prev, pc)) return null;
+                } else {
+                    pinned_commit = pc;
+                }
+            }
+        }
+        const url = git_url orelse return null;
+        const dn = dep_name orelse return null;
+        if (ranges.items.len == 0) return null;
+
+        const ls_out = try self.gitListings().getOrFetch(a, self.io, url, self.options.tool_env);
+        var scope_buf: [2][]const u8 = undefined;
+        const scope_names = depScopeNames(dn, subdir, &scope_buf);
+        const allowed: ?[]const []const u8 = if (pinned_commit) |pc| &.{pc} else null;
+
+        var m_opt = semver.selectTagForCommits(a, ls_out, ranges.items, scope_names, allowed, &.{}) catch |err| switch (err) {
+            error.OutOfMemory => return FetchError.OutOfMemory,
+            else => return null,
+        };
+        if (m_opt) |*tm| {
+            defer tm.deinit(a);
+            return try lowerHexAlloc(a, tm.commit_sha);
+        }
+        return null;
+    }
+
+    /// Partial-run escalation check: after a partial walk finishes, evaluate single-owner
+    /// `bindEdge` for every kept record against the final tiers. Escalate if any kept edge
+    /// would rebind to a different commit or tag; never swallow selector or allocation errors.
+    fn checkKeptEdgesRebind(self: *GraphResolver) FetchError!bool {
+        const a = self.allocator;
+        const allow_res = self.options.allow_resolution and self.options.expected_fingerprint == null;
+        if (!allow_res or self.walk_filter.len == 0 or self.snapshot.isLegacy()) return false;
+        for (self.snapshot.entries.items) |*e| {
+            const base_id = e.base_identity_sha256 orelse continue;
+            if (e.source != .github and e.source != .git and e.source != .hf) continue;
+            const commit = e.commit orelse continue;
+
+            const base_name = manifest.packageBaseName(e.name);
+            var dep_repo: ?[]const u8 = null;
+            var dep_url: ?[]const u8 = null;
+            switch (e.source) {
+                .github => {
+                    const gh_prefix = "git+https://github.com/";
+                    if (!std.mem.startsWith(u8, e.resolved, gh_prefix) or !std.mem.endsWith(u8, e.resolved, ".git")) {
+                        return true;
+                    }
+                    dep_repo = e.resolved[gh_prefix.len .. e.resolved.len - ".git".len];
+                },
+                .git => {
+                    if (!std.mem.startsWith(u8, e.resolved, "git+")) return true;
+                    dep_url = e.resolved["git+".len..];
+                },
+                .hf => {
+                    if (!std.mem.startsWith(u8, e.resolved, "hf://")) return true;
+                    dep_repo = e.resolved["hf://".len..];
+                },
+                else => continue,
+            }
+
+            const ta_slice: []const []const u8 = if (self.tier_a.get(base_id)) |list| list.items else &.{};
+            const tc_slice: []const []const u8 = if (self.tier_c.get(base_id)) |list| list.items else &.{};
+
+            for (e.edges.items) |*ed| {
+                if (!self.isKeptEdge(ed.from, base_id, ed.want)) continue;
+                var synth_dep: manifest.DepSpec = .{
+                    .name = try a.dupe(u8, base_name),
+                    .kind = e.kind,
+                    .source = e.source,
+                };
+                defer synth_dep.deinit(a);
+                if (dep_repo) |r| synth_dep.repo = try a.dupe(u8, r);
+                if (dep_url) |u| synth_dep.url = try a.dupe(u8, u);
+                if (e.subdir) |sd| synth_dep.subdir = try a.dupe(u8, sd);
+                if (ed.isRange()) {
+                    synth_dep.version = try a.dupe(u8, ed.want);
+                } else if (ed.revRef()) |r| {
+                    synth_dep.rev = try a.dupe(u8, r);
+                }
+                var tb_list = if (ed.isRange() and (e.source == .github or e.source == .git))
+                    try self.collectTierBAlloc(&synth_dep, base_id)
+                else
+                    CommitList.empty;
+                defer freeCommitList(a, &tb_list);
+
+                var bound = try bindEdge(
+                    a,
+                    self.io,
+                    &self.snapshot,
+                    &synth_dep,
+                    base_id,
+                    ed.from,
+                    true,
+                    .{
+                        .tier_a = ta_slice,
+                        .tier_b = tb_list.items,
+                        .tier_c = tc_slice,
+                        .peers = &.{},
+                        .update_skip = false,
+                    },
+                    self.gitListings(),
+                    self.hfRevisions(),
+                    self.options.hf_api_base,
+                    self.options.tool_env,
+                );
+                defer bound.deinit(a);
+
+                const new_commit = bound.commit orelse return true;
+                if (!std.ascii.eqlIgnoreCase(new_commit, commit)) return true;
+                if (ed.isRange()) {
+                    if (ed.tag == null or bound.tag == null or !std.mem.eql(u8, ed.tag.?, bound.tag.?)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Materializes newly-installed slots from `staged_cache_root` into `options.store_root`
+    /// after the winning resolution walk finishes cleanly.
+    fn materializeWinningWalk(self: *GraphResolver) FetchError!void {
+        const cache_root = self.staged_cache_root orelse return;
+        const a = self.allocator;
+        const cwd = std.Io.Dir.cwd();
+        const store_root = std.mem.trimEnd(u8, self.options.store_root, "/");
+
+        var it = self.resolved_nodes.iterator();
+        while (it.next()) |kv| {
+            const slot_name = kv.key_ptr.*;
+            const node = kv.value_ptr;
+            if (node.kept) continue; // Already materialized in store_root from `live`.
+
+            const slot_key_hex_arr = std.fmt.bytesToHex(node.slot_key, .lower);
+            const src_dir = try store.packagePath(a, cache_root, node.kind, &slot_key_hex_arr);
+            defer a.free(src_dir);
+            const dst_dir = try store.packagePath(a, store_root, node.kind, slot_name);
+            defer a.free(dst_dir);
+            const parent_dir = try store.kindPath(a, store_root, node.kind);
+            defer a.free(parent_dir);
+
+            cwd.createDirPath(self.io, parent_dir) catch return FetchError.IoFailed;
+            cwd.deleteTree(self.io, dst_dir) catch return FetchError.IoFailed;
+            try tools.runVoid(a, self.io, .copy_fs, .{
+                .copy_mode = .recursive_no_deref,
+                .copy_src = src_dir,
+                .copy_dst = dst_dir,
+            });
+            if (!self.options.defer_wiring) {
+                const backends_dir = try store.flatPath(a, store_root, .backends);
+                defer a.free(backends_dir);
+                const plugins_dir = try store.flatPath(a, store_root, .plugins);
+                defer a.free(plugins_dir);
+                cwd.createDirPath(self.io, backends_dir) catch return FetchError.IoFailed;
+                cwd.createDirPath(self.io, plugins_dir) catch return FetchError.IoFailed;
+                if (node.kind == .kernel) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "plugins");
+                if (node.kind == .backend) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "backends");
+            }
+        }
+    }
+
+    fn execute(self: *GraphResolver, out_lockfile: *manifest.Lockfile) FetchError!GraphRunResult {
+        const a = self.allocator;
+        try self.seedSnapshotTiers();
+
+        const allow_res = self.options.allow_resolution and self.options.expected_fingerprint == null;
+        if (!allow_res) {
+            try self.runSingleWalk();
+            if (self.needs_escalation) return .{ .escalate = true };
+            // Transfer winning lockfile out.
+            out_lockfile.deinit();
+            out_lockfile.* = self.walk_lock;
+            self.walk_lock = manifest.Lockfile.init(a);
+            return .{ .installed_count = self.installed_count };
+        }
+
+        // Resolution mode: run Restart Steps 1–5 until fixed point or repeated tier (a) vector.
+        try self.seen_vectors.append(a, try serializeCommitMapAlloc(a, &self.tier_a));
+
+        while (true) {
+            try self.runSingleWalk();
+            if (self.needs_escalation) return .{ .escalate = true };
+
+            // Step 2 & 3: Pinned rule first, computed from LIVE edges of this walk only.
+            var next_tier_a: CommitMap = .empty;
+            errdefer freeCommitMap(a, &next_tier_a);
+
+            // Collect all groups appearing in snapshot_tier_a, tier_a, restart_commits, or live_edges.
+            var all_groups: std.StringArrayHashMapUnmanaged(void) = .empty;
+            defer all_groups.deinit(a);
+            {
+                var it1 = self.snapshot_tier_a.keyIterator();
+                while (it1.next()) |kp| try all_groups.put(a, kp.*, {});
+                var it2 = self.tier_a.keyIterator();
+                while (it2.next()) |kp| try all_groups.put(a, kp.*, {});
+                var it3 = self.restart_commits.keyIterator();
+                while (it3.next()) |kp| try all_groups.put(a, kp.*, {});
+                for (self.live_edges.items) |*le| try all_groups.put(a, le.group, {});
+            }
+
+            for (all_groups.keys()) |group| {
+                var kept_restart = false;
+                if (self.restart_commits.get(group)) |rc| {
+                    if (try self.commitSatisfiesAllLiveEdges(group, rc)) {
+                        try addUniqueCommit(a, &next_tier_a, group, rc);
+                        kept_restart = true;
+                    } else {
+                        if (self.restart_commits.fetchRemove(group)) |removed| {
+                            a.free(removed.key);
+                            a.free(removed.value);
+                        }
+                    }
+                }
+                if (!kept_restart) {
+                    if (self.snapshot_tier_a.get(group)) |snap_list| {
+                        for (snap_list.items) |c| try addUniqueCommit(a, &next_tier_a, group, c);
+                    }
+                    for (self.live_edges.items) |*le| {
+                        if (!std.mem.eql(u8, le.group, group)) continue;
+                        if (le.range == null) {
+                            if (le.pinned_commit) |pc| {
+                                try addUniqueCommit(a, &next_tier_a, group, pc);
+                            }
+                        }
+                    }
+                }
+            }
+
+            var changed = !(try commitMapsEqual(a, &next_tier_a, &self.tier_a));
+
+            // Step 4: Singleton rule ONLY when pinned rule changed no group's tier (a).
+            if (!changed and self.conflict_groups.count() > 0) {
+                for (self.conflict_groups.keys()) |group| {
+                    if (try self.computeSingletonRestartCommitAlloc(group)) |rc| {
+                        errdefer a.free(rc);
+                        // Replace any earlier restart commit and make it the group's whole tier (a).
+                        if (self.restart_commits.fetchRemove(group)) |old| {
+                            a.free(old.key);
+                            a.free(old.value);
+                        }
+                        const g_dup = try a.dupe(u8, group);
+                        errdefer a.free(g_dup);
+                        try self.restart_commits.put(a, g_dup, rc);
+
+                        if (next_tier_a.fetchRemove(group)) |old_ta| {
+                            a.free(old_ta.key);
+                            var old_list = old_ta.value;
+                            freeCommitList(a, &old_list);
+                        }
+                        try addUniqueCommit(a, &next_tier_a, group, rc);
+                    }
+                }
+                changed = !(try commitMapsEqual(a, &next_tier_a, &self.tier_a));
+            }
+
+            if (!changed) {
+                freeCommitMap(a, &next_tier_a);
+                break;
+            }
+
+            // Step 5: check whether the next tier (a) vector repeats an earlier walk.
+            const next_vec = try serializeCommitMapAlloc(a, &next_tier_a);
+            var repeated = false;
+            for (self.seen_vectors.items) |prev| {
+                if (std.mem.eql(u8, prev, next_vec)) {
+                    repeated = true;
+                    break;
+                }
+            }
+            if (repeated) {
+                a.free(next_vec);
+                freeCommitMap(a, &next_tier_a);
+                break;
+            }
+
+            freeCommitMap(a, &self.tier_a);
+            self.tier_a = next_tier_a;
+            try self.seen_vectors.append(a, next_vec);
+        }
+
+        // On stop: keep the last walk if conflict-free; otherwise conflict is final.
+        if (self.conflicts.items.len > 0) {
+            for (self.conflicts.items) |*cr| {
+                std.debug.print("qpk: dependency version conflict for '{s}/{s}':\n", .{
+                    cr.dep_kind.sectionPrefix(),
+                    cr.dep_name,
+                });
+                if (self.resolved_nodes.getPtr(cr.existing_slot)) |existing| {
+                    for (existing.requirements.items) |req| {
+                        std.debug.print("  - '{s}' requires '{s}'", .{
+                            manifest.displayFrom(req.requester),
+                            req.want,
+                        });
+                        if (existing.commit) |c| {
+                            std.debug.print(" (commit: {s})", .{c[0..@min(c.len, 12)]});
+                        }
+                        std.debug.print("\n", .{});
+                    }
+                    for (existing.requirements.items) |req| self.printChain(req.requester);
+                }
+                std.debug.print("  - '{s}' requires '{s}'\n", .{ manifest.displayFrom(cr.requester), cr.want });
+                self.printChain(cr.requester);
+            }
+            std.debug.print("qpk: pin an explicit version or commit in {s} to resolve this conflict\n", .{manifest.MANIFEST_FILE});
+            return FetchError.DependencyVersionConflict;
+        }
+
+        // Partial-run escalation check: evaluate every kept record against final tier (a).
+        if (try self.checkKeptEdgesRebind()) {
+            return .{ .escalate = true };
+        }
+
+        try self.materializeWinningWalk();
+        out_lockfile.deinit();
+        out_lockfile.* = self.walk_lock;
+        self.walk_lock = manifest.Lockfile.init(a);
+        return .{ .installed_count = self.installed_count };
     }
 };
 
+fn runGraphResolution(
+    allocator: Allocator,
+    io: std.Io,
+    root_manifest: *const manifest.Manifest,
+    lockfile: *manifest.Lockfile,
+    walk_filter: []const []const u8,
+    update_filter: []const []const u8,
+    active_endpoint: []const u8,
+    options: InstallOptions,
+) FetchError!GraphRunResult {
+    var eff_opts = options;
+    if (eff_opts.license_policy == null) {
+        if (root_manifest.license_policy) |*lp| {
+            eff_opts.license_policy = lp;
+        }
+    }
+    const snap = try lockfile.clone(allocator);
+    var resolver: GraphResolver = .{
+        .allocator = allocator,
+        .io = io,
+        .root_manifest = root_manifest,
+        .active_endpoint = active_endpoint,
+        .options = eff_opts,
+        .snapshot = snap,
+        .walk_filter = walk_filter,
+        .update_filter = update_filter,
+        .walk_lock = manifest.Lockfile.init(allocator),
+    };
+    defer resolver.deinit();
+    return resolver.execute(lockfile);
+}
+
 /// Iteratively resolves and installs dependencies declared in `root_manifest` (optionally filtered by
 /// `filter_names`) plus all transitive dependencies declared in each installed `<pkg>/quickpack.yaml`.
-/// Shares compatible diamond edges, splits versioned branches, and checks singleton conflicts,
-/// runs the paranoid security scanner on every package, and records `transitive` + `required_by` in `lockfile`.
+/// Uses single-owner `bindEdge`, commit-keyed slots, restart loop (resolution mode), and
+/// partial-run escalation.
 pub fn installManifestDeps(
     allocator: Allocator,
     io: std.Io,
@@ -2929,48 +4393,49 @@ pub fn installManifestDeps(
     active_endpoint: []const u8,
     options: InstallOptions,
 ) FetchError!usize {
-    var eff_opts = options;
-    if (eff_opts.license_policy == null) {
-        if (root_manifest.license_policy) |*lp| {
-            eff_opts.license_policy = lp;
-        }
-    }
-    var resolver: GraphResolver = .{
-        .allocator = allocator,
-        .io = io,
-        .active_endpoint = active_endpoint,
-        .options = eff_opts,
-        .lockfile = lockfile,
-    };
-    defer resolver.deinit();
+    var shared_git: GitListingCache = .{};
+    defer shared_git.deinit(allocator);
+    var shared_hf: HfRevisionCache = .{};
+    defer shared_hf.deinit(allocator);
 
-    if (filter_names.len > 0) try resolver.retainOthers(root_manifest.name, filter_names);
-    var root_matched: usize = 0;
-    for (root_manifest.deps.items) |*d| {
-        if (filter_names.len > 0 and !selected(filter_names, d.name)) continue;
-        if (!d.matchesEndpoint(active_endpoint)) {
-            reportUnsupportedEndpoint(d, active_endpoint);
-            if (filter_names.len > 0) {
-                reportUnsupportedEndpointHint();
-                return FetchError.UnsupportedEndpoint;
-            }
-            continue;
-        }
-        root_matched += 1;
-        try resolver.visitDep(d, root_manifest.name, false);
-    }
-    if (filter_names.len == 0 and options.remove_root == null and
-        root_manifest.deps.items.len > 0 and root_matched == 0)
-    {
-        std.debug.print("qpk: no dependency in this project supports active endpoint '{s}' (allowed endpoints: ", .{active_endpoint});
-        printUniqueAllowedEndpoints(root_manifest.deps.items);
-        std.debug.print(")\n", .{});
-        reportUnsupportedEndpointHint();
-        return FetchError.UnsupportedEndpoint;
-    }
-    std.mem.reverse(GraphResolver.Frame, resolver.frames.items);
-    try resolver.drain();
-    return resolver.installed_count;
+    var eff_opts = options;
+    if (eff_opts.git_listings == null) eff_opts.git_listings = &shared_git;
+    if (eff_opts.hf_revisions == null) eff_opts.hf_revisions = &shared_hf;
+
+    // Migrating a legacy v1/v2 lock always runs a full walk.
+    const eff_walk_filter: []const []const u8 = if (lockfile.isLegacy()) &.{} else filter_names;
+    const eff_update_filter: []const []const u8 = if (eff_opts.update_filter.len > 0)
+        eff_opts.update_filter
+    else if (eff_opts.allow_update)
+        filter_names
+    else
+        &.{};
+
+    const res = try runGraphResolution(
+        allocator,
+        io,
+        root_manifest,
+        lockfile,
+        eff_walk_filter,
+        eff_update_filter,
+        active_endpoint,
+        eff_opts,
+    );
+    if (!res.escalate) return res.installed_count;
+
+    // Direct caller escalation (when called outside `installTransactional`):
+    // re-run as a full walk preserving `eff_update_filter` and cached listings.
+    const full_res = try runGraphResolution(
+        allocator,
+        io,
+        root_manifest,
+        lockfile,
+        &.{},
+        eff_update_filter,
+        active_endpoint,
+        eff_opts,
+    );
+    return full_res.installed_count;
 }
 
 fn wireSharedLibsIn(
@@ -3435,15 +4900,24 @@ test "Q3 manifest limits override parse, serialize, and reject invalid values" {
 test "Q3 lock records per-dependency limits and rejects malformed ones" {
     const a = std.testing.allocator;
     const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const base_id = manifest.BASE_INPUTS_PREFIX ++ digest;
     var lf = manifest.Lockfile.init(a);
     defer lf.deinit();
+    var edges: std.ArrayListUnmanaged(manifest.LockEdge) = .empty;
+    try edges.append(a, .{
+        .from = try a.dupe(u8, "root:app"),
+        .want = try a.dupe(u8, "head"),
+    });
     try lf.upsert(.{
         .name = try a.dupe(u8, "big"),
         .kind = .lib,
         .source = .url,
-        .resolved = try a.dupe(u8, "https://example.org/big.tar.gz//pkg"),
+        .resolved = try a.dupe(u8, "https://example.org/big.tar.gz"),
+        .subdir = try a.dupe(u8, "pkg"),
+        .base_identity_sha256 = try a.dupe(u8, base_id),
         .limits = .{ .entries = 2_000_000, .bytes = 32 * 1024 * 1024 * 1024 },
-        .sha256 = try a.dupe(u8, digest),
+        .sha256 = try a.dupe(u8, manifest.TREE_DIGEST_PREFIX ++ digest),
+        .edges = edges,
     });
     const text = try lf.serialize(a);
     defer a.free(text);
@@ -3457,7 +4931,7 @@ test "Q3 lock records per-dependency limits and rejects malformed ones" {
     defer a.free(again);
     try std.testing.expectEqualStrings(text, again);
 
-    const base = "version: 1\npackages:\n  big:\n    kind: libs\n    source: url\n    resolved: https://example.org/a.tar.gz\n    install_path: .quickpack/libs/big\n    sha256: " ++ digest ++ "\n";
+    const base = "version: 3\nresolution: null\npackages:\n  big:\n    kind: libs\n    source: url\n    resolved: https://example.org/a.tar.gz\n    base_identity_sha256: \"" ++ base_id ++ "\"\n    install_path: .quickpack/libs/big\n    sha256: \"sha256-tree-v2:" ++ digest ++ "\"\n    edges:\n      - from: \"root:app\"\n        want: head\n";
     for ([_][]const u8{
         "    limits: {}\n",
         "    limits:\n      entries: 0\n",
@@ -3856,18 +5330,28 @@ fn pruneStore(a: Allocator, io: std.Io, lf: *manifest.Lockfile, project: []const
     try detachRoots(a, lf, project, removed);
     const cwd = std.Io.Dir.cwd();
     for (lf.entries.items) |*e| {
-        if (e.required_by.items.len == 0) {
+        if (e.edges.items.len == 0) {
             if (!manifest.isSafeName(e.name)) return error.InvalidPath;
             const path = try store.packagePath(a, stage, e.kind, e.name);
             defer a.free(path);
             try cwd.deleteTree(io, path);
-        } else {
-            e.transitive = !e.hasRequester(project);
         }
     }
     const before = lf.entries.items.len;
     lf.pruneUnvisited();
     return before - lf.entries.items.len;
+}
+
+fn resetStageClean(a: Allocator, io: std.Io, stage: [:0]const u8, live_runtime: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, stage) catch return error.IoFailed;
+    try cwd.createDirPath(io, stage);
+    if (statKindNoFollow(a, live_runtime) == .symlink)
+        try tools.runVoid(a, io, .copy_fs, .{
+            .copy_mode = .no_deref,
+            .copy_src = live_runtime,
+            .copy_dst = stage,
+        });
 }
 
 pub fn installTransactional(
@@ -3919,35 +5403,51 @@ pub fn installTransactional(
         if (!retain) cwd.deleteTree(io, slot) catch {};
     }
 
+    // Migrating a legacy v1/v2 lock always runs as a clean full walk.
+    const effective_filter: []const []const u8 = if (lf.isLegacy() and options.remove_root == null) &.{} else filter;
+    const is_partial = effective_filter.len != 0 and options.remove_root == null;
+
     // Start from pristine sources on every full install, including local
     // dependencies whose patches have already been applied in the live tree.
     const live_runtime = try std.fmt.allocPrint(a, "{s}/runtime", .{live});
     defer a.free(live_runtime);
-    if (filter.len != 0 or options.remove_root != null) {
+    if (is_partial or options.remove_root != null) {
         try tools.runVoid(a, io, .copy_fs, .{
             .copy_mode = .recursive_no_deref,
             .copy_src = live,
             .copy_dst = stage,
         });
     } else {
-        lf.clearRequesters();
-        try cwd.createDirPath(io, stage);
-        if (statKindNoFollow(a, live_runtime) == .symlink)
-            try tools.runVoid(a, io, .copy_fs, .{
-                .copy_mode = .no_deref,
-                .copy_src = live_runtime,
-                .copy_dst = stage,
-            });
+        try resetStageClean(a, io, stage, live_runtime);
     }
+
+    var shared_git: GitListingCache = .{};
+    defer shared_git.deinit(allocator);
+    var shared_hf: HfRevisionCache = .{};
+    defer shared_hf.deinit(allocator);
+
     var opts = options;
     opts.store_root = stage;
     opts.enforce_approval = true;
     opts.defer_wiring = true;
+    if (opts.git_listings == null) opts.git_listings = &shared_git;
+    if (opts.hf_revisions == null) opts.hf_revisions = &shared_hf;
+
+    var did_full_walk = !is_partial;
     const count = if (options.remove_root) |name|
         try pruneStore(a, io, lf, m.name, &.{name}, stage)
-    else
-        try installManifestDeps(allocator, io, m, lf, filter, endpoint, opts);
-    if (filter.len == 0) {
+    else blk_run: {
+        const upd_filter: []const []const u8 = if (opts.allow_update) filter else &.{};
+        const res = try runGraphResolution(allocator, io, m, lf, effective_filter, upd_filter, endpoint, opts);
+        if (!res.escalate) break :blk_run res.installed_count;
+        // Partial run escalated to a full run: reset stage to clean and walk all roots,
+        // preserving `upd_filter` and reusing `shared_git` / `shared_hf` (0 extra ls-remote!).
+        did_full_walk = true;
+        try resetStageClean(a, io, stage, live_runtime);
+        const full_res = try runGraphResolution(allocator, io, m, lf, &.{}, upd_filter, endpoint, opts);
+        break :blk_run full_res.installed_count;
+    };
+    if (did_full_walk) {
         lf.pruneUnvisited();
     } else if (options.remove_root == null) {
         _ = try pruneStore(a, io, lf, m.name, &.{}, stage);
@@ -3966,8 +5466,9 @@ pub fn installTransactional(
     const notices = try lf.generateNotices(a, io, &stage_store, m.name, m.version);
     try activation.writeFileDurable(a, io, try childPath(a, stage, "THIRD_PARTY_NOTICES.md"), notices);
     // A filtered operation can still cover the entire active project.
+    const root_from = try manifest.formatRootFromAlloc(a, m.name);
     const no_extra_roots = for (lf.entries.items) |*entry| {
-        if (!entry.hasRequester(m.name)) continue;
+        if (!entry.hasRequester(root_from)) continue;
         const root = m.findDepConst(entry.name) orelse break false;
         if (!root.matchesEndpoint(endpoint)) break false;
     } else true;
@@ -3984,9 +5485,11 @@ pub fn installTransactional(
             const ok_mode = for (m.deps.items) |*d| {
                 if (!d.matchesEndpoint(endpoint)) continue;
                 const e = lf.findEntry(d.name) orelse break false;
-                const request = e.request_sha256 orelse break false;
+                const redge = e.rootEdge() orelse break false;
+                if (!std.mem.eql(u8, redge.from, root_from)) break false;
+                const request = redge.request_sha256 orelse break false;
                 if (!std.mem.eql(u8, &request, &try requestDigest(a, d, endpoint, probe_opts))) break false;
-                if (!e.hasRequester(m.name) or e.kind != d.kind or e.source != d.source) break false;
+                if (e.kind != d.kind or e.source != d.source) break false;
             } else true;
             if (ok_mode) {
                 resolved_builds = rb;

@@ -28,7 +28,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const []co
     defer pending.deinit(a);
     for (lf.entries.items) |*e| {
         if (!tree and !matches(e.name, args[0])) continue;
-        if (path and args.len == 3 and !e.hasRequester(args[2])) continue;
+        if (path and args.len == 3 and !e.hasRequesterOrRootProject(args[2])) continue;
         try pending.put(a, e.name, {});
     }
     if (!tree and pending.count() == 0) return error.UnknownDependency;
@@ -36,20 +36,22 @@ pub fn run(a: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const []co
         std.debug.print("Several versions installed. Use qpk path {s} --from <parent>\n", .{args[0]});
         return error.AmbiguousDependency;
     }
-    // `tree` and `why` print lockInstallPath without opening the store; only
-    // `path` requires the package folder to exist as an in-store directory.
-    var st_opt: ?store.Store = null;
-    defer if (st_opt) |*s| s.close();
-    if (path) {
-        st_opt = store.Store.openOptional(a, ".", .live) catch |err| switch (err) {
+    // `path` requires the package folder to exist as an in-store directory;
+    // `tree` and `why` open the store optionally only for display versions.
+    var st_opt: ?store.Store = blk_st: {
+        break :blk_st store.Store.openOptional(a, ".", .live) catch |err| switch (err) {
             error.PathEscape => {
-                std.debug.print("qpk path: store path is a symlink or wrong type\n", .{});
-                return error.PathEscape;
+                if (path) {
+                    std.debug.print("qpk path: store path is a symlink or wrong type\n", .{});
+                    return error.PathEscape;
+                }
+                break :blk_st null;
             },
-            error.IoFailed => return error.IoFailed,
-            error.NotInstalled => null,
+            error.IoFailed => if (path) return error.IoFailed else break :blk_st null,
+            error.NotInstalled => break :blk_st null,
         };
-    }
+    };
+    defer if (st_opt) |*s| s.close();
     var i: usize = 0;
     while (i < pending.count()) : (i += 1) {
         const name = pending.keys()[i];
@@ -75,14 +77,21 @@ pub fn run(a: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const []co
             try std.Io.File.stdout().writeStreamingAll(io, "\n");
             return;
         }
-        for (e.required_by.items) |parent| {
+        const st_ptr: ?*const store.Store = if (st_opt) |*s| s else null;
+        const ver_opt = try e.displayVersionAlloc(a, st_ptr);
+        defer if (ver_opt) |v| a.free(v);
+        var seen_parents: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen_parents.deinit(a);
+        for (e.edges.items) |edge| {
+            const parent = manifest.displayFrom(edge.from);
+            if ((try seen_parents.getOrPut(a, parent)).found_existing) continue;
             const origin = if (e.source == .path) " [local snapshot]" else "";
             const line = try std.fmt.allocPrint(a, "{s} -> {s}@{s}  {s}{s}\n", .{
-                parent, e.name, e.version orelse "unversioned", rel_path, origin,
+                parent, e.name, ver_opt orelse "unversioned", rel_path, origin,
             });
             defer a.free(line);
             try std.Io.File.stdout().writeStreamingAll(io, line);
-            if (!tree) try pending.put(a, parent, {});
+            if (!tree and !edge.isRoot()) try pending.put(a, edge.from, {});
         }
     }
 }

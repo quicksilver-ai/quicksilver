@@ -463,9 +463,10 @@ pub fn rmsNorm(
             if (t.mtl_buf == null or !t.isRowContiguous()) return Error.UnsupportedOperation;
             if (t.byte_offset % t.dtype.byteSize() != 0) return Error.InvalidShape;
         }
-        break :blk dev.env.cuda_rms_formula.select(dev.info.name(), H);
+        const formula = if (std.c.getenv("QPK_SETTING_CUDA_RMS_THREADS")) |p| std.mem.span(p) else null;
+        break :blk try @import("cuda/tuning.zig").threads(dev.info.name(), H, formula);
     } else 0;
-    if (cuda and dev.env.trace_cuda) {
+    if (cuda and std.c.getenv("QS_TRACE_CUDA") != null) {
         std.debug.print("CUDA {s} {s} width={d} threads={d}\n", .{ dev.info.name(), fn_name, H, cuda_threads });
     }
     const pso = if (cuda) try cache.getOrCompileBundle(dev, .{
@@ -486,6 +487,189 @@ pub fn rmsNorm(
     try enc.launchThreadgroups(ticket, .{ M, 1, 1 }, .{ tg_x, 1, 1 });
 }
 
+pub const BF16_DOT_KERNELS = [_][:0]const u8{
+    "qs_bf16_mlx_dot_product_bf16",
+};
+
+pub const BF16_GEMV_WIDE_KERNELS = [_][:0]const u8{
+    "qs_bf16_mlx_gemv_wide_nv2_kl32_bf16",
+    "qs_bf16_mlx_gemv_wide_nv3_kl32_bf16",
+    "qs_bf16_mlx_gemv_wide_nv4_kl32_bf16",
+    "qs_bf16_mlx_gemv_wide_nv5_kl32_bf16",
+    "qs_bf16_mlx_gemv_wide_nv3_kl16_bf16",
+    "qs_bf16_mlx_gemv_wide_nv4_kl16_bf16",
+    "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
+};
+
+pub const BF16_GEMV_NO_TRANS_KERNELS = [_][:0]const u8{
+    "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4",
+    "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4",
+    "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4",
+    "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4",
+    "qs_bf16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4",
+    "qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4",
+};
+
+pub const BF16_GEMV_TRANS_KERNELS = [_][:0]const u8{
+    "qs_bf16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4",
+    "qs_bf16_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4",
+    "qs_bf16_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4",
+    "qs_bf16_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4",
+    "qs_bf16_mlx_gemv_t_bm1_bn4_sm8_sn4_tm4_tn4",
+    "qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1",
+    "qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4",
+};
+
+pub const BF16_GEMM_NT_ALL_KERNELS = BF16_DOT_KERNELS ++
+    BF16_GEMV_WIDE_KERNELS ++
+    BF16_GEMV_NO_TRANS_KERNELS ++
+    mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES ++
+    [_][:0]const u8{
+        "qs_bf16_mlx_gemv_nt_m1_bf16",
+        "qs_bf16_gemm_nt_nax",
+        "qs_bf16_gemm_nt_small_n_bm8",
+        "qs_bf16_gemm_nt_bm8",
+        "qs_bf16_gemm_nt",
+    };
+
+pub const BF16_GEMM_NN_ALL_KERNELS = BF16_DOT_KERNELS ++
+    BF16_GEMV_NO_TRANS_KERNELS ++
+    BF16_GEMV_TRANS_KERNELS ++
+    mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES ++
+    [_][:0]const u8{
+        "qs_bf16_mlx_gemv_nn_bf16",
+        "qs_bf16_gemv_n1",
+        "qs_bf16_gemm_nn_nax",
+        "qs_bf16_gemm_nn_tiled",
+        "qs_bf16_gemm_nn_small_n_bm8",
+        "qs_bf16_gemm_nn_bm8",
+        "qs_bf16_gemm_nn",
+    };
+
+pub const Q4_G64_GEMM_ALL_KERNELS = mlx_nax_qmm.Q4_ALL_MLX_KERNELS ++
+    [_][:0]const u8{
+        "qs_q4_g64_gemm_nax_bf16",
+        "qs_q4_g64_gemm_nax_smallm_bf16",
+        "qs_q4_g64_gemm_bm8_bf16",
+        "qs_q4_g64_gemm_bm4_bf16",
+        "qs_q4_g64_gemm_bf16",
+    };
+
+fn hasUnitVecInnerStride(f: op_contract.ArgFacts) bool {
+    if (f.ndim == 0) return true;
+    if (f.ndim == 1) return f.shape[0] <= 1 or f.strides[0] == 1;
+    if (f.shape[f.ndim - 1] > 1) return f.strides[f.ndim - 1] == 1;
+    if (f.shape[f.ndim - 2] > 1) return f.strides[f.ndim - 2] == 1;
+    return true;
+}
+
+fn hasUnitMatInnerStride(f: op_contract.ArgFacts) bool {
+    if (f.ndim == 0) return true;
+    if (f.ndim == 1) return f.shape[0] <= 1 or f.strides[0] == 1;
+    if (f.shape[f.ndim - 1] <= 1 and f.shape[f.ndim - 2] <= 1) return true;
+    return f.strides[f.ndim - 1] == 1 or f.strides[f.ndim - 2] == 1;
+}
+
+pub const Bf16DotArg = enum(u8) {
+    a = 0,
+    b = 1,
+    out = 2,
+};
+
+pub const Bf16DotRoute = enum(u8) {
+    metal = 0,
+};
+
+pub const Bf16DotDims = struct {
+    K: u32,
+};
+
+fn bf16DotProductMlxDims(
+    _: *const op_contract.Facts(Bf16DotArg),
+    K: u32,
+) op_contract.Error!op_contract.Need(Bf16DotArg, Bf16DotDims) {
+    if (K == 0 or K > std.math.maxInt(i32)) return error.InvalidShape;
+    return .{
+        .dims = .{ .K = K },
+        .elems = .init(.{
+            .a = K,
+            .b = K,
+            .out = 1,
+        }),
+    };
+}
+
+pub const bf16_dot_product_mlx_contract: op_contract.OpContract(
+    Bf16DotArg,
+    Bf16DotRoute,
+    u32,
+    Bf16DotDims,
+) = .{
+    .args = .init(.{
+        .a = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .b = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(Bf16DotArg.a),
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(Bf16DotArg.a),
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal = &BF16_DOT_KERNELS,
+    }),
+    .dims = bf16DotProductMlxDims,
+};
+
+fn bf16DotProductMlxRoute(dev: Device) Error!Bf16DotRoute {
+    return switch (dev.vt.kind) {
+        .metal => .metal,
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+fn dispatchBf16DotProductMlxMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    v: op_contract.Validated(Bf16DotRoute, Bf16DotDims),
+) Error!void {
+    const ticket = v.ticket();
+    const pso = try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_dot_product_bf16");
+    const params: QsMlxDotParams = .{ .K = @intCast(v.dims.K) };
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(a, 0);
+    try enc.setTensorReadOnly(b, 1);
+    try enc.setTensor(out, 2);
+    try enc.setValue(QsMlxDotParams, &params, 3);
+    try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 512, 1, 1 });
+}
+
 /// Exact Stock MLX 0.33.0 BF16 dot product (`matmul.cpp:1146-1192`, `dot.h:14-68`)
 /// for `M == 1, N == 1, batch == 1` (`[1, K] @ [K, 1] -> [1, 1]`).
 pub fn bf16DotProductMlx(
@@ -497,18 +681,16 @@ pub fn bf16DotProductMlx(
     out: Tensor,
     K: u32,
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
-    if (a.dtype != .bfloat16 or b.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
-    if (K == 0 or K > std.math.maxInt(i32)) return Error.InvalidShape;
-    if (a.elemCount() < K or b.elemCount() < K or out.elemCount() < 1) return Error.InvalidShape;
-    const pso = try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_dot_product_bf16");
-    const params: QsMlxDotParams = .{ .K = @intCast(K) };
-    try enc.bindPipeline(ticket, pso);
-    try enc.setTensorReadOnly(a, 0);
-    try enc.setTensorReadOnly(b, 1);
-    try enc.setTensor(out, 2);
-    try enc.setValue(QsMlxDotParams, &params, 3);
-    try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 512, 1, 1 });
+    const r = try bf16DotProductMlxRoute(dev);
+    const facts: op_contract.Facts(Bf16DotArg) = .init(.{
+        .a = a.facts(),
+        .b = b.facts(),
+        .out = out.facts(),
+    });
+    const v = try op_contract.validate(&bf16_dot_product_mlx_contract, r, &facts, K);
+    switch (v.route) {
+        .metal => try dispatchBf16DotProductMlxMetal(dev, cache, enc, a, b, out, v),
+    }
 }
 
 /// Exact Stock MLX `gemv_wide_config` (`matmul.cpp:1413-1468`) eligibility predicate for BF16 NT matmuls.
@@ -530,15 +712,17 @@ pub fn canUseBf16GemvWideMlx(
     return true;
 }
 
-/// Exact Stock MLX 0.33.0 BF16 `gemv_wide` (`matmul.cpp:1470-1559`, `gemv.h:782-965`)
-/// with full batching support (`out[b, M, N] = a[b, M, K] @ b[b, N, K]^T`, `2 <= M <= 15, N > 1, K % 4 == 0`).
-pub fn bf16GemvWideBatchedMlx(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    a: Tensor,
-    b: Tensor,
-    out: Tensor,
+pub const Bf16GemvWideArg = enum(u8) {
+    a = 0,
+    b = 1,
+    out = 2,
+};
+
+pub const Bf16GemvWideRoute = enum(u8) {
+    metal = 0,
+};
+
+pub const Bf16GemvWideScalars = struct {
     batch: u32,
     M: u32,
     N: u32,
@@ -548,18 +732,135 @@ pub fn bf16GemvWideBatchedMlx(
     a_batch_stride: i64,
     b_batch_stride: i64,
     out_batch_stride: i64,
-) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
-    if (a.dtype != .bfloat16 or b.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
-    if (batch == 0) return;
-    if (!canUseBf16GemvWideMlx(M, N, K, a.byte_offset, b.byte_offset, a_ld, b_ld, a_batch_stride, b_batch_stride)) {
-        return Error.InvalidShape;
+};
+
+pub const Bf16GemvWideDims = struct {
+    batch: u32,
+    M: u32,
+    N: u32,
+    K: u32,
+    a_ld: u32,
+    b_ld: u32,
+};
+
+fn bf16GemvWideBatchedMlxDims(
+    facts: *const op_contract.Facts(Bf16GemvWideArg),
+    s: Bf16GemvWideScalars,
+) op_contract.Error!op_contract.Need(Bf16GemvWideArg, Bf16GemvWideDims) {
+    const af = facts.get(.a) orelse return error.InvalidShape;
+    const bf = facts.get(.b) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+
+    if (s.batch == 0) {
+        return .{
+            .dims = .{ .batch = 0, .M = s.M, .N = s.N, .K = s.K, .a_ld = s.a_ld, .b_ld = s.b_ld },
+            .elems = .init(.{ .a = 0, .b = 0, .out = 0 }),
+        };
     }
-    if (M > std.math.maxInt(i32) or N > std.math.maxInt(i32) or K > std.math.maxInt(i32) or
-        a_ld > std.math.maxInt(i32) or b_ld > std.math.maxInt(i32))
+    if (!canUseBf16GemvWideMlx(
+        s.M,
+        s.N,
+        s.K,
+        op_contract.byteOffset(af),
+        op_contract.byteOffset(bf),
+        s.a_ld,
+        s.b_ld,
+        s.a_batch_stride,
+        s.b_batch_stride,
+    )) {
+        return error.InvalidShape;
+    }
+    if (s.M > std.math.maxInt(i32) or s.N > std.math.maxInt(i32) or s.K > std.math.maxInt(i32) or
+        s.a_ld > std.math.maxInt(i32) or s.b_ld > std.math.maxInt(i32))
     {
-        return Error.InvalidShape;
+        return error.InvalidShape;
     }
+    if (s.a_ld < s.K or s.b_ld < s.K) return error.InvalidShape;
+    if (!hasUnitVecInnerStride(af) or !hasUnitMatInnerStride(bf) or !hasUnitVecInnerStride(of)) {
+        return error.InvalidShape;
+    }
+
+    try op_contract.checkStridedAccess(af, s.batch, s.M, s.K, s.a_ld, s.a_batch_stride);
+    try op_contract.checkStridedAccess(bf, s.batch, s.N, s.K, s.b_ld, s.b_batch_stride);
+    try op_contract.checkStridedAccess(of, s.batch, s.M, s.N, s.N, s.out_batch_stride);
+
+    return .{
+        .dims = .{ .batch = s.batch, .M = s.M, .N = s.N, .K = s.K, .a_ld = s.a_ld, .b_ld = s.b_ld },
+        .elems = .init(.{
+            .a = try op_contract.checkedMulU64(s.M, s.K),
+            .b = try op_contract.checkedMulU64(s.N, s.K),
+            .out = try op_contract.checkedMulU64(s.M, s.N),
+        }),
+    };
+}
+
+pub const bf16_gemv_wide_batched_mlx_contract: op_contract.OpContract(
+    Bf16GemvWideArg,
+    Bf16GemvWideRoute,
+    Bf16GemvWideScalars,
+    Bf16GemvWideDims,
+) = .{
+    .args = .init(.{
+        .a = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .b = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(Bf16GemvWideArg.a),
+            .layout = .init(.{ .metal = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(Bf16GemvWideArg.a),
+            .layout = .init(.{ .metal = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal = &BF16_GEMV_WIDE_KERNELS,
+    }),
+    .dims = bf16GemvWideBatchedMlxDims,
+};
+
+fn bf16GemvWideBatchedMlxRoute(dev: Device) Error!Bf16GemvWideRoute {
+    return switch (dev.vt.kind) {
+        .metal => .metal,
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+fn dispatchBf16GemvWideBatchedMlxMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    a_batch_stride: i64,
+    b_batch_stride: i64,
+    out_batch_stride: i64,
+    v: op_contract.Validated(Bf16GemvWideRoute, Bf16GemvWideDims),
+) Error!void {
+    if (v.dims.batch == 0) return;
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
     const passes: u32 = ceilDiv(M, 5);
     const vecs_per_tg: u32 = ceilDiv(M, passes);
     const vocab_wide = N >= 65536;
@@ -579,13 +880,14 @@ pub fn bf16GemvWideBatchedMlx(
         else => "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
     };
 
+    const ticket = v.ticket();
     const pso = try getGroupOpsMatmulMlxPso(dev, cache, fn_name);
     const params: QsMlxGemvWideParams = .{
         .M = @intCast(M),
         .N = @intCast(N),
         .K = @intCast(K),
-        .mat_ld = @intCast(b_ld),
-        .vec_ld = @intCast(a_ld),
+        .mat_ld = @intCast(v.dims.b_ld),
+        .vec_ld = @intCast(v.dims.a_ld),
         .vec_batch_stride = a_batch_stride,
         .mat_batch_stride = b_batch_stride,
         .out_batch_stride = out_batch_stride,
@@ -595,7 +897,303 @@ pub fn bf16GemvWideBatchedMlx(
     try enc.setTensorReadOnly(a, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsMlxGemvWideParams, &params, 3);
-    try enc.launchThreadgroups(ticket, .{ grid_x, ceilDiv(N, 4), batch }, .{ 32, k_lanes / 8, 1 });
+    try enc.launchThreadgroups(ticket, .{ grid_x, ceilDiv(N, 4), v.dims.batch }, .{ 32, k_lanes / 8, 1 });
+}
+
+/// Exact Stock MLX 0.33.0 BF16 `gemv_wide` (`matmul.cpp:1470-1559`, `gemv.h:782-965`)
+/// with full batching support (`out[b, M, N] = a[b, M, K] @ b[b, N, K]^T`, `2 <= M <= 15, N > 1, K % 4 == 0`).
+pub fn bf16GemvWideBatchedMlx(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    batch: u32,
+    M: u32,
+    N: u32,
+    K: u32,
+    a_ld: u32,
+    b_ld: u32,
+    a_batch_stride: i64,
+    b_batch_stride: i64,
+    out_batch_stride: i64,
+) Error!void {
+    const r = try bf16GemvWideBatchedMlxRoute(dev);
+    const facts: op_contract.Facts(Bf16GemvWideArg) = .init(.{
+        .a = a.facts(),
+        .b = b.facts(),
+        .out = out.facts(),
+    });
+    const scalars: Bf16GemvWideScalars = .{
+        .batch = batch,
+        .M = M,
+        .N = N,
+        .K = K,
+        .a_ld = a_ld,
+        .b_ld = b_ld,
+        .a_batch_stride = a_batch_stride,
+        .b_batch_stride = b_batch_stride,
+        .out_batch_stride = out_batch_stride,
+    };
+    const v = try op_contract.validate(&bf16_gemv_wide_batched_mlx_contract, r, &facts, scalars);
+    switch (v.route) {
+        .metal => try dispatchBf16GemvWideBatchedMlxMetal(
+            dev,
+            cache,
+            enc,
+            a,
+            b,
+            out,
+            a_batch_stride,
+            b_batch_stride,
+            out_batch_stride,
+            v,
+        ),
+    }
+}
+
+pub const Bf16GemvArg = enum(u8) {
+    mat = 0,
+    vec = 1,
+    out = 2,
+};
+
+pub const Bf16GemvRoute = enum(u8) {
+    metal_no_trans = 0,
+    metal_trans = 1,
+};
+
+pub const Bf16GemvScalars = struct {
+    batch: u32,
+    in_vec_size: u32,
+    out_vec_size: u32,
+    mat_ld: u32,
+    vec_batch_stride: i64,
+    mat_batch_stride: i64,
+    out_batch_stride: i64,
+    transpose_mat: bool,
+};
+
+pub const Bf16GemvDims = struct {
+    batch: u32,
+    in_vec_size: u32,
+    out_vec_size: u32,
+    mat_ld: u32,
+};
+
+fn bf16GemvMlxDims(
+    facts: *const op_contract.Facts(Bf16GemvArg),
+    s: Bf16GemvScalars,
+) op_contract.Error!op_contract.Need(Bf16GemvArg, Bf16GemvDims) {
+    const mf = facts.get(.mat) orelse return error.InvalidShape;
+    const vf = facts.get(.vec) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+
+    if (s.batch == 0 or s.out_vec_size == 0) {
+        return .{
+            .dims = .{ .batch = s.batch, .in_vec_size = s.in_vec_size, .out_vec_size = s.out_vec_size, .mat_ld = s.mat_ld },
+            .elems = .init(.{ .mat = 0, .vec = 0, .out = 0 }),
+        };
+    }
+    if (s.in_vec_size == 0 or s.mat_ld == 0 or
+        s.in_vec_size > std.math.maxInt(i32) or s.out_vec_size > std.math.maxInt(i32) or s.mat_ld > std.math.maxInt(i32))
+    {
+        return error.InvalidShape;
+    }
+
+    const mat_rows: u32 = if (s.transpose_mat) s.in_vec_size else s.out_vec_size;
+    const mat_cols: u32 = if (s.transpose_mat) s.out_vec_size else s.in_vec_size;
+    if (mat_rows > 1 and s.mat_ld < mat_cols) return error.InvalidShape;
+
+    if (!hasUnitMatInnerStride(mf) or !hasUnitVecInnerStride(vf) or !hasUnitVecInnerStride(of)) {
+        return error.InvalidShape;
+    }
+
+    try op_contract.checkStridedAccess(mf, s.batch, mat_rows, mat_cols, s.mat_ld, s.mat_batch_stride);
+    try op_contract.checkStridedAccess(vf, s.batch, 1, s.in_vec_size, s.in_vec_size, s.vec_batch_stride);
+    try op_contract.checkStridedAccess(of, s.batch, 1, s.out_vec_size, s.out_vec_size, s.out_batch_stride);
+
+    return .{
+        .dims = .{
+            .batch = s.batch,
+            .in_vec_size = s.in_vec_size,
+            .out_vec_size = s.out_vec_size,
+            .mat_ld = s.mat_ld,
+        },
+        .elems = .init(.{
+            .mat = try op_contract.checkedMulU64(mat_rows, mat_cols),
+            .vec = s.in_vec_size,
+            .out = s.out_vec_size,
+        }),
+    };
+}
+
+pub const bf16_gemv_mlx_contract: op_contract.OpContract(
+    Bf16GemvArg,
+    Bf16GemvRoute,
+    Bf16GemvScalars,
+    Bf16GemvDims,
+) = .{
+    .args = .init(.{
+        .mat = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal_no_trans = .strided, .metal_trans = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .vec = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(Bf16GemvArg.mat),
+            .layout = .init(.{ .metal_no_trans = .strided, .metal_trans = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .out = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(Bf16GemvArg.mat),
+            .layout = .init(.{ .metal_no_trans = .strided, .metal_trans = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .metal_no_trans = &BF16_GEMV_NO_TRANS_KERNELS,
+        .metal_trans = &BF16_GEMV_TRANS_KERNELS,
+    }),
+    .dims = bf16GemvMlxDims,
+};
+
+fn bf16GemvMlxRoute(dev: Device, transpose_mat: bool) Error!Bf16GemvRoute {
+    return switch (dev.vt.kind) {
+        .metal => if (transpose_mat) .metal_trans else .metal_no_trans,
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
+fn dispatchBf16GemvMlxMetal(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    mat: Tensor,
+    vec: Tensor,
+    out: Tensor,
+    vec_batch_stride: i64,
+    mat_batch_stride: i64,
+    out_batch_stride: i64,
+    v: op_contract.Validated(Bf16GemvRoute, Bf16GemvDims),
+) Error!void {
+    const batch = v.dims.batch;
+    const in_vec_size = v.dims.in_vec_size;
+    const out_vec_size = v.dims.out_vec_size;
+    const mat_ld = v.dims.mat_ld;
+    if (batch == 0 or out_vec_size == 0) return;
+
+    var bm: u32 = 1;
+    var bn: u32 = 1;
+    var n_out_per_tgp: u32 = 1;
+    var fn_name: [:0]const u8 = undefined;
+
+    switch (v.route) {
+        .metal_trans => {
+            const tn: u32 = if (out_vec_size < 4) 1 else 4;
+            const large_mat = (in_vec_size >= 8192) and (out_vec_size >= 2048);
+            const sg_step: u32 = (if (large_mat) @as(u32, 8) else @as(u32, 4)) * tn;
+            const n_simdgroups: u64 = @as(u64, batch) * @as(u64, ceilDiv(out_vec_size, sg_step));
+            const few_simdgroups = (tn == 4) and (in_vec_size >= 256) and (n_simdgroups < 128);
+
+            const sn: u32 = if (large_mat and !few_simdgroups) 8 else 4;
+            if (few_simdgroups and out_vec_size < 1024) {
+                bm = 4;
+                bn = 2;
+                fn_name = "qs_bf16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4";
+            } else if (few_simdgroups and large_mat) {
+                bm = 1;
+                bn = 8;
+                fn_name = "qs_bf16_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4";
+            } else if (out_vec_size >= 2048) {
+                bm = 1;
+                bn = 16;
+                fn_name = if (sn == 8)
+                    "qs_bf16_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4"
+                else
+                    "qs_bf16_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4";
+            } else if (out_vec_size >= 512) {
+                bm = 1;
+                bn = 4;
+                fn_name = "qs_bf16_mlx_gemv_t_bm1_bn4_sm8_sn4_tm4_tn4";
+            } else {
+                bm = 1;
+                bn = 2;
+                fn_name = if (tn == 1)
+                    "qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1"
+                else
+                    "qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4";
+            }
+            n_out_per_tgp = bn * sn * tn;
+        },
+        .metal_no_trans => {
+            const tm: u32 = if (out_vec_size < 4) 1 else 4;
+            var sm: u32 = 1;
+            if (in_vec_size <= 64) {
+                bm = 1;
+                bn = 1;
+                sm = 8;
+                fn_name = if (tm == 1)
+                    "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4"
+                else
+                    "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4";
+            } else if (@as(u64, in_vec_size) >= 16 * @as(u64, out_vec_size)) {
+                bm = 1;
+                bn = 8;
+                sm = 1;
+                fn_name = if (tm == 1)
+                    "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4"
+                else
+                    "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4";
+            } else if (out_vec_size >= 4096) {
+                bm = 8;
+                bn = 1;
+                sm = 1;
+                fn_name = "qs_bf16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4";
+            } else {
+                // Reached only when `in_vec_size > 64` and `in_vec_size < 16 * out_vec_size`, so `out_vec_size >= 5` and `tm == 4`.
+                std.debug.assert(tm == 4);
+                bm = 4;
+                bn = 1;
+                sm = 1;
+                fn_name = "qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4";
+            }
+            n_out_per_tgp = bm * sm * tm;
+        },
+    }
+
+    const ticket = v.ticket();
+    const pso = try getGroupOpsMatmulMlxPso(dev, cache, fn_name);
+    const params: QsMlxGemvParams = .{
+        .in_vec_size = @intCast(in_vec_size),
+        .out_vec_size = @intCast(out_vec_size),
+        .mat_ld = @intCast(mat_ld),
+        .vec_batch_stride = vec_batch_stride,
+        .mat_batch_stride = mat_batch_stride,
+        .out_batch_stride = out_batch_stride,
+    };
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(mat, 0);
+    try enc.setTensorReadOnly(vec, 1);
+    try enc.setTensor(out, 2);
+    try enc.setValue(QsMlxGemvParams, &params, 3);
+    try enc.launchThreadgroups(ticket, .{ ceilDiv(out_vec_size, n_out_per_tgp), 1, batch }, .{ 32, bn, bm });
 }
 
 /// Exact Stock MLX 0.33.0 BF16 `gemv` / `gemv_t` (`matmul.cpp:1218-1356`, `gemv.h:29-436`)
@@ -617,106 +1215,285 @@ pub fn bf16GemvMlx(
     out_batch_stride: i64,
     transpose_mat: bool,
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
-    if (mat.dtype != .bfloat16 or vec.dtype != .bfloat16 or out.dtype != .bfloat16) return Error.InvalidDType;
-    if (batch == 0 or out_vec_size == 0) return;
-    if (in_vec_size == 0 or mat_ld == 0 or
-        in_vec_size > std.math.maxInt(i32) or out_vec_size > std.math.maxInt(i32) or mat_ld > std.math.maxInt(i32))
-    {
-        return Error.InvalidShape;
-    }
-
-    var bm: u32 = 1;
-    var bn: u32 = 1;
-    var n_out_per_tgp: u32 = 1;
-    var fn_name: [:0]const u8 = undefined;
-
-    if (transpose_mat) {
-        const tn: u32 = if (out_vec_size < 4) 1 else 4;
-        const large_mat = (in_vec_size >= 8192) and (out_vec_size >= 2048);
-        const sg_step: u32 = (if (large_mat) @as(u32, 8) else @as(u32, 4)) * tn;
-        const n_simdgroups: u64 = @as(u64, batch) * @as(u64, ceilDiv(out_vec_size, sg_step));
-        const few_simdgroups = (tn == 4) and (in_vec_size >= 256) and (n_simdgroups < 128);
-
-        const sn: u32 = if (large_mat and !few_simdgroups) 8 else 4;
-        if (few_simdgroups and out_vec_size < 1024) {
-            bm = 4;
-            bn = 2;
-            fn_name = "qs_bf16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4";
-        } else if (few_simdgroups and large_mat) {
-            bm = 1;
-            bn = 8;
-            fn_name = "qs_bf16_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4";
-        } else if (out_vec_size >= 2048) {
-            bm = 1;
-            bn = 16;
-            fn_name = if (sn == 8)
-                "qs_bf16_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4"
-            else
-                "qs_bf16_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4";
-        } else if (out_vec_size >= 512) {
-            bm = 1;
-            bn = 4;
-            fn_name = "qs_bf16_mlx_gemv_t_bm1_bn4_sm8_sn4_tm4_tn4";
-        } else {
-            bm = 1;
-            bn = 2;
-            fn_name = if (tn == 1)
-                "qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1"
-            else
-                "qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4";
-        }
-        n_out_per_tgp = bn * sn * tn;
-    } else {
-        const tm: u32 = if (out_vec_size < 4) 1 else 4;
-        var sm: u32 = 1;
-        if (in_vec_size <= 64) {
-            bm = 1;
-            bn = 1;
-            sm = 8;
-            fn_name = if (tm == 1)
-                "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4"
-            else
-                "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4";
-        } else if (@as(u64, in_vec_size) >= 16 * @as(u64, out_vec_size)) {
-            bm = 1;
-            bn = 8;
-            sm = 1;
-            fn_name = if (tm == 1)
-                "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4"
-            else
-                "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4";
-        } else if (out_vec_size >= 4096) {
-            bm = 8;
-            bn = 1;
-            sm = 1;
-            fn_name = "qs_bf16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4";
-        } else {
-            // Reached only when `in_vec_size > 64` and `in_vec_size < 16 * out_vec_size`, so `out_vec_size >= 5` and `tm == 4`.
-            std.debug.assert(tm == 4);
-            bm = 4;
-            bn = 1;
-            sm = 1;
-            fn_name = "qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4";
-        }
-        n_out_per_tgp = bm * sm * tm;
-    }
-
-    const pso = try getGroupOpsMatmulMlxPso(dev, cache, fn_name);
-    const params: QsMlxGemvParams = .{
-        .in_vec_size = @intCast(in_vec_size),
-        .out_vec_size = @intCast(out_vec_size),
-        .mat_ld = @intCast(mat_ld),
+    const r = try bf16GemvMlxRoute(dev, transpose_mat);
+    const facts: op_contract.Facts(Bf16GemvArg) = .init(.{
+        .mat = mat.facts(),
+        .vec = vec.facts(),
+        .out = out.facts(),
+    });
+    const scalars: Bf16GemvScalars = .{
+        .batch = batch,
+        .in_vec_size = in_vec_size,
+        .out_vec_size = out_vec_size,
+        .mat_ld = mat_ld,
         .vec_batch_stride = vec_batch_stride,
         .mat_batch_stride = mat_batch_stride,
         .out_batch_stride = out_batch_stride,
+        .transpose_mat = transpose_mat,
+    };
+    const v = try op_contract.validate(&bf16_gemv_mlx_contract, r, &facts, scalars);
+    switch (v.route) {
+        .metal_no_trans, .metal_trans => try dispatchBf16GemvMlxMetal(
+            dev,
+            cache,
+            enc,
+            mat,
+            vec,
+            out,
+            vec_batch_stride,
+            mat_batch_stride,
+            out_batch_stride,
+            v,
+        ),
+    }
+}
+
+pub const Bf16GemmArg = enum(u8) {
+    x = 0,
+    w = 1,
+    y = 2,
+};
+
+pub const Bf16GemmDims = struct {
+    M: u32,
+    N: u32,
+    K: u32,
+};
+
+fn bf16GemmDimsImpl(
+    facts: *const op_contract.Facts(Bf16GemmArg),
+    transpose_b: bool,
+) op_contract.Error!op_contract.Need(Bf16GemmArg, Bf16GemmDims) {
+    const xf = facts.get(.x) orelse return error.InvalidShape;
+    const wf = facts.get(.w) orelse return error.InvalidShape;
+
+    const w0 = try op_contract.checkedDimU32(wf.shape[0]);
+    const w1 = try op_contract.checkedDimU32(wf.shape[1]);
+    const N: u32 = if (transpose_b) w0 else w1;
+    const K: u32 = if (transpose_b) w1 else w0;
+    if (K == 0) return error.InvalidShape;
+    if (xf.shape[xf.ndim - 1] != @as(i32, @intCast(K))) return error.InvalidShape;
+
+    const total_x = try op_contract.checkedElemCount(xf);
+    const total_w = try op_contract.checkedElemCount(wf);
+    const m_u64 = total_x / @as(u64, K);
+    if (m_u64 > op_contract.index_limit) return error.InvalidShape;
+    const M: u32 = @intCast(m_u64);
+    const expected_y = try op_contract.checkedMulU64(M, N);
+
+    return .{
+        .dims = .{ .M = M, .N = N, .K = K },
+        .elems = .init(.{
+            .x = total_x,
+            .w = total_w,
+            .y = expected_y,
+        }),
+    };
+}
+
+fn bf16GemmNtDims(
+    facts: *const op_contract.Facts(Bf16GemmArg),
+    _: void,
+) op_contract.Error!op_contract.Need(Bf16GemmArg, Bf16GemmDims) {
+    return bf16GemmDimsImpl(facts, true);
+}
+
+fn bf16GemmNnDims(
+    facts: *const op_contract.Facts(Bf16GemmArg),
+    _: void,
+) op_contract.Error!op_contract.Need(Bf16GemmArg, Bf16GemmDims) {
+    return bf16GemmDimsImpl(facts, false);
+}
+
+fn makeBf16GemmArgsContract(comptime Route: type) std.enums.EnumArray(Bf16GemmArg, op_contract.ArgContract(Route)) {
+    const rc_all = op_contract.LayoutCap(Route).initFill(.row_contiguous);
+    return .init(.{
+        .x = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.range(2, op_contract.MAX_DIMS),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = rc_all,
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .w = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(2),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(Bf16GemmArg.x),
+            .layout = rc_all,
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .y = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(Bf16GemmArg.x),
+            .layout = rc_all,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    });
+}
+
+fn tryExtractBf16GemmMnk(x: Tensor, w: Tensor, transpose_b: bool) ?Bf16GemmDims {
+    if (x.ndim < 2 or w.ndim != 2) return null;
+    const xf = x.facts();
+    const wf = w.facts();
+    const w0 = op_contract.checkedDimU32(wf.shape[0]) catch return null;
+    const w1 = op_contract.checkedDimU32(wf.shape[1]) catch return null;
+    const N: u32 = if (transpose_b) w0 else w1;
+    const K: u32 = if (transpose_b) w1 else w0;
+    if (K == 0 or N == 0) return null;
+    if (xf.shape[xf.ndim - 1] != @as(i32, @intCast(K))) return null;
+    const total_x = op_contract.checkedElemCount(xf) catch return null;
+    const m_u64 = total_x / @as(u64, K);
+    if (m_u64 == 0 or m_u64 > op_contract.index_limit) return null;
+    return .{ .M = @intCast(m_u64), .N = N, .K = K };
+}
+
+fn areBf16GemmTensorsPrevalid(x: Tensor, w: Tensor, y: Tensor) bool {
+    if (x.dtype != .bfloat16 or w.dtype != .bfloat16 or y.dtype != .bfloat16) return false;
+    const lx = op_contract.layoutOf(x.facts()) catch return false;
+    const lw = op_contract.layoutOf(w.facts()) catch return false;
+    const ly = op_contract.layoutOf(y.facts()) catch return false;
+    return lx == .row_contiguous and lw == .row_contiguous and ly == .row_contiguous;
+}
+
+pub const Bf16GemmNtRoute = enum(u8) {
+    mlx_dot = 0,
+    mlx_gemv_wide = 1,
+    mlx_gemv_n1 = 2,
+    mlx_gemv_m1 = 3,
+    mlx_nax = 4,
+    mlx_fallback = 5,
+    fast_nax_mlx = 6,
+    fast_nax = 7,
+    fast_small_n_bm8 = 8,
+    fast_bm8 = 9,
+    fast_base = 10,
+};
+
+pub const bf16_gemm_nt_contract: op_contract.OpContract(
+    Bf16GemmArg,
+    Bf16GemmNtRoute,
+    void,
+    Bf16GemmDims,
+) = .{
+    .args = makeBf16GemmArgsContract(Bf16GemmNtRoute),
+    .kernels = .init(.{
+        .mlx_dot = &BF16_DOT_KERNELS,
+        .mlx_gemv_wide = &BF16_GEMV_WIDE_KERNELS,
+        .mlx_gemv_n1 = &BF16_GEMV_NO_TRANS_KERNELS,
+        .mlx_gemv_m1 = &BF16_GEMV_NO_TRANS_KERNELS,
+        .mlx_nax = &mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES,
+        .mlx_fallback = &.{"qs_bf16_mlx_gemv_nt_m1_bf16"},
+        .fast_nax_mlx = &mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES,
+        .fast_nax = &.{"qs_bf16_gemm_nt_nax"},
+        .fast_small_n_bm8 = &.{"qs_bf16_gemm_nt_small_n_bm8"},
+        .fast_bm8 = &.{"qs_bf16_gemm_nt_bm8"},
+        .fast_base = &.{"qs_bf16_gemm_nt"},
+    }),
+    .dims = bf16GemmNtDims,
+};
+
+fn bf16GemmNtRoute(
+    dev: Device,
+    cache: *PipelineCache,
+    x: Tensor,
+    w_nk: Tensor,
+    y: Tensor,
+) Error!Bf16GemmNtRoute {
+    if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
+    const is_mlx = dev.isMlxMathOrder();
+    const d = tryExtractBf16GemmMnk(x, w_nk, true) orelse {
+        return if (is_mlx) .mlx_fallback else .fast_base;
+    };
+    const M = d.M;
+    const N = d.N;
+    const K = d.K;
+
+    if (is_mlx) {
+        if (M == 1 and N == 1) return .mlx_dot;
+        if (M >= 2 and M <= 15 and N > 1 and
+            canUseBf16GemvWideMlx(M, N, K, op_contract.byteOffset(x.facts()), op_contract.byteOffset(w_nk.facts()), K, K, 0, 0))
+        {
+            return .mlx_gemv_wide;
+        }
+        if (N == 1) return .mlx_gemv_n1;
+        if (M == 1) return .mlx_gemv_m1;
+        if (dev.info.supportsNax() and mlx_nax_gemm.splitKScratchElemsFor(M, N, K, true) == 0) {
+            return .mlx_nax;
+        }
+        return .mlx_fallback;
+    }
+
+    if (dev.info.supportsNax() and M >= 16 and N > 1 and
+        mlx_nax_gemm.splitKScratchElemsFor(M, N, K, true) == 0)
+    {
+        return .fast_nax_mlx;
+    }
+    if (dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 32 and
+        areBf16GemmTensorsPrevalid(x, w_nk, y))
+    {
+        if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax")) |_| {
+            return .fast_nax;
+        } else |_| {}
+    }
+    if (M >= 2 and M <= 15 and N <= 1024 and (K % 8) == 0) return .fast_small_n_bm8;
+    if (M >= 2 and (K % 8) == 0) return .fast_bm8;
+    return .fast_base;
+}
+
+fn dispatchBf16GemmNtDirect(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w_nk: Tensor,
+    y: Tensor,
+    v: op_contract.Validated(Bf16GemmNtRoute, Bf16GemmDims),
+) Error!void {
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+    const ticket = v.ticket();
+    const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
+
+    const pso: Pipeline = switch (v.route) {
+        .mlx_fallback => try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nt_m1_bf16"),
+        .fast_nax => try getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax"),
+        .fast_small_n_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt_small_n_bm8"),
+        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt_bm8"),
+        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt"),
+        .mlx_dot, .mlx_gemv_wide, .mlx_gemv_n1, .mlx_gemv_m1, .mlx_nax, .fast_nax_mlx => unreachable,
+    };
+    const grid: [3]u32 = switch (v.route) {
+        .mlx_fallback => .{ M, ceilDiv(N, 4), 1 },
+        .fast_nax => .{ ceilDiv(M, 64), ceilDiv(N, 64), 1 },
+        .fast_small_n_bm8 => .{ ceilDiv(M, 8), N, 1 },
+        .fast_bm8 => .{ ceilDiv(M, 8), ceilDiv(N, 8), 1 },
+        .fast_base => .{ M, ceilDiv(N, 8), 1 },
+        .mlx_dot, .mlx_gemv_wide, .mlx_gemv_n1, .mlx_gemv_m1, .mlx_nax, .fast_nax_mlx => unreachable,
+    };
+    const tg: [3]u32 = switch (v.route) {
+        .mlx_fallback, .fast_nax, .fast_bm8 => .{ 128, 1, 1 },
+        .fast_small_n_bm8 => .{ 32, 1, 1 },
+        .fast_base => .{ 64, 1, 1 },
+        .mlx_dot, .mlx_gemv_wide, .mlx_gemv_n1, .mlx_gemv_m1, .mlx_nax, .fast_nax_mlx => unreachable,
     };
     try enc.bindPipeline(ticket, pso);
-    try enc.setTensorReadOnly(mat, 0);
-    try enc.setTensorReadOnly(vec, 1);
-    try enc.setTensor(out, 2);
-    try enc.setValue(QsMlxGemvParams, &params, 3);
-    try enc.launchThreadgroups(ticket, .{ ceilDiv(out_vec_size, n_out_per_tgp), 1, batch }, .{ 32, bn, bm });
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(w_nk, 1);
+    try enc.setTensor(y, 2);
+    try enc.setValue(QsGemmParams, &params, 3);
+    try enc.launchThreadgroups(ticket, grid, tg);
 }
 
 /// Deterministic BF16 matmul `Y[M, N] = X[M, K] @ W[N, K]^T`.
@@ -728,108 +1505,155 @@ pub fn bf16GemmNt(
     w_nk: Tensor,
     y: Tensor,
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
-    if (x.dtype != .bfloat16 or w_nk.dtype != .bfloat16 or y.dtype != .bfloat16) return Error.InvalidDType;
-    if (x.ndim < 2 or w_nk.ndim != 2) return Error.InvalidShape;
-    const N: u32 = @intCast(w_nk.shape[0]);
-    const K: u32 = @intCast(w_nk.shape[1]);
-    if (K == 0) return Error.InvalidShape;
-    if (x.shape[x.ndim - 1] != @as(i32, @intCast(K))) return Error.InvalidShape;
-    if (N == 0) return;
-    const M: u32 = @intCast(x.elemCount() / K);
-    if (M == 0) return;
-    const expected_y = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
-    if (y.elemCount() < expected_y) return Error.InvalidShape;
+    const r = try bf16GemmNtRoute(dev, cache, x, w_nk, y);
+    const facts: op_contract.Facts(Bf16GemmArg) = .init(.{
+        .x = x.facts(),
+        .w = w_nk.facts(),
+        .y = y.facts(),
+    });
+    const v = try op_contract.validate(&bf16_gemm_nt_contract, r, &facts, {});
+    switch (v.route) {
+        .mlx_dot => try bf16DotProductMlx(dev, cache, enc, x, w_nk, y, v.dims.K),
+        .mlx_gemv_wide => try bf16GemvWideBatchedMlx(dev, cache, enc, x, w_nk, y, 1, v.dims.M, v.dims.N, v.dims.K, v.dims.K, v.dims.K, 0, 0, 0),
+        .mlx_gemv_n1 => try bf16GemvMlx(dev, cache, enc, x, w_nk, y, 1, v.dims.K, v.dims.M, v.dims.K, 0, 0, 0, false),
+        .mlx_gemv_m1 => try bf16GemvMlx(dev, cache, enc, w_nk, x, y, 1, v.dims.K, v.dims.N, v.dims.K, 0, 0, 0, false),
+        .mlx_nax, .fast_nax_mlx => try mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_nk, y, null, true),
+        .mlx_fallback, .fast_nax, .fast_small_n_bm8, .fast_bm8, .fast_base => try dispatchBf16GemmNtDirect(dev, cache, enc, x, w_nk, y, v),
+    }
+}
 
-    const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
-    if (dev.isMlxMathOrder()) {
-        if (M == 1 and N == 1) {
-            return bf16DotProductMlx(dev, cache, enc, x, w_nk, y, K);
+pub const Bf16GemmNnRoute = enum(u8) {
+    mlx_dot = 0,
+    mlx_gemv_n1 = 1,
+    mlx_gemv_m1 = 2,
+    mlx_nax = 3,
+    mlx_fallback = 4,
+    fast_n1 = 5,
+    fast_nax_mlx = 6,
+    fast_nax = 7,
+    fast_tiled = 8,
+    fast_small_n_bm8 = 9,
+    fast_bm8 = 10,
+    fast_base = 11,
+};
+
+pub const bf16_gemm_nn_contract: op_contract.OpContract(
+    Bf16GemmArg,
+    Bf16GemmNnRoute,
+    void,
+    Bf16GemmDims,
+) = .{
+    .args = makeBf16GemmArgsContract(Bf16GemmNnRoute),
+    .kernels = .init(.{
+        .mlx_dot = &BF16_DOT_KERNELS,
+        .mlx_gemv_n1 = &BF16_GEMV_NO_TRANS_KERNELS,
+        .mlx_gemv_m1 = &BF16_GEMV_TRANS_KERNELS,
+        .mlx_nax = &mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES,
+        .mlx_fallback = &.{"qs_bf16_mlx_gemv_nn_bf16"},
+        .fast_n1 = &.{"qs_bf16_gemv_n1"},
+        .fast_nax_mlx = &mlx_nax_gemm.THIN_AND_FUSED_KERNEL_NAMES,
+        .fast_nax = &.{"qs_bf16_gemm_nn_nax"},
+        .fast_tiled = &.{"qs_bf16_gemm_nn_tiled"},
+        .fast_small_n_bm8 = &.{"qs_bf16_gemm_nn_small_n_bm8"},
+        .fast_bm8 = &.{"qs_bf16_gemm_nn_bm8"},
+        .fast_base = &.{"qs_bf16_gemm_nn"},
+    }),
+    .dims = bf16GemmNnDims,
+};
+
+fn bf16GemmNnRoute(
+    dev: Device,
+    cache: *PipelineCache,
+    x: Tensor,
+    w_kn: Tensor,
+    y: Tensor,
+) Error!Bf16GemmNnRoute {
+    if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
+    const is_mlx = dev.isMlxMathOrder();
+    const d = tryExtractBf16GemmMnk(x, w_kn, false) orelse {
+        return if (is_mlx) .mlx_fallback else .fast_base;
+    };
+    const M = d.M;
+    const N = d.N;
+    const K = d.K;
+
+    if (is_mlx) {
+        if (M == 1 and N == 1) return .mlx_dot;
+        if (N == 1) return .mlx_gemv_n1;
+        if (M == 1) return .mlx_gemv_m1;
+        if (dev.info.supportsNax() and mlx_nax_gemm.splitKScratchElemsFor(M, N, K, false) == 0) {
+            return .mlx_nax;
         }
-        if (M >= 2 and M <= 15 and N > 1 and
-            canUseBf16GemvWideMlx(M, N, K, x.byte_offset, w_nk.byte_offset, K, K, 0, 0))
-        {
-            return bf16GemvWideBatchedMlx(dev, cache, enc, x, w_nk, y, 1, M, N, K, K, K, 0, 0, 0);
-        }
-        if (N == 1) {
-            // `matmul.cpp:1218-1225`: `is_b_matrix = false`, `mat = a`, `vec = b`, `transpose_mat = false`.
-            return bf16GemvMlx(dev, cache, enc, x, w_nk, y, 1, K, M, K, 0, 0, 0, false);
-        }
-        if (M == 1) {
-            // `matmul.cpp:1218-1225`: `is_b_matrix = true`, `mat = b`, `vec = a`, `transpose_mat = !transpose_b = false`.
-            return bf16GemvMlx(dev, cache, enc, w_nk, x, y, 1, K, N, K, 0, 0, 0, false);
-        }
-        if (dev.info.supportsNax() and mlx_nax_gemm.splitKScratchElemsFor(M, N, K, true) == 0 and
-            x.isRowContiguous() and w_nk.isRowContiguous() and y.isRowContiguous())
-        {
-            return mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_nk, y, null, true);
-        }
-        const pso_mlx_m1 = try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nt_m1_bf16");
-        try enc.bindPipeline(ticket, pso_mlx_m1);
-        try enc.setTensorReadOnly(x, 0);
-        try enc.setTensorReadOnly(w_nk, 1);
-        try enc.setTensor(y, 2);
-        try enc.setValue(QsGemmParams, &params, 3);
-        try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 4), 1 }, .{ 128, 1, 1 });
-        return;
+        return .mlx_fallback;
     }
-    // Under MathOrder.fast_lossless on NAX Metal GPUs, use the Wave 13-22 NAX BF16 GEMM
-    // (compiled `.fast`) for compute-bound M >= 16 zero-scratch shapes, preserving M=1..15
-    // row invariance, split-K zero-scratch fallback, non-NAX Metal tiled/bm8, and CUDA.
-    if (dev.vt.kind == .metal and dev.info.supportsNax() and M >= 16 and N > 1 and
-        mlx_nax_gemm.splitKScratchElemsFor(M, N, K, true) == 0 and
-        x.isRowContiguous() and w_nk.isRowContiguous() and y.isRowContiguous())
+
+    if (N == 1) return .fast_n1;
+    if (dev.info.supportsNax() and M >= 16 and N > 1 and
+        mlx_nax_gemm.splitKScratchElemsFor(M, N, K, false) == 0)
     {
-        return mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_nk, y, null, true);
+        return .fast_nax_mlx;
     }
-    // Auto-dispatch Metal 4.0 NAX tiled matmul2d (64x64) for compute-bound M >= 16 on Apple9+/M5.
-    if (!dev.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 32) {
-        if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nt_nax")) |nax_pso| {
-            const tm = ceilDiv(M, 64);
-            const tn = ceilDiv(N, 64);
-            try enc.bindPipeline(ticket, nax_pso);
-            try enc.setTensorReadOnly(x, 0);
-            try enc.setTensorReadOnly(w_nk, 1);
-            try enc.setTensor(y, 2);
-            try enc.setValue(QsGemmParams, &params, 3);
-            try enc.launchThreadgroups(ticket, .{ tm, tn, 1 }, .{ 128, 1, 1 });
-            return;
+    if (dev.info.supportsNax() and M >= 16 and K >= 32 and
+        areBf16GemmTensorsPrevalid(x, w_kn, y))
+    {
+        if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax")) |_| {
+            return .fast_nax;
         } else |_| {}
     }
+    if (M >= 16 and N >= 16 and K >= 32) return .fast_tiled;
+    if (M >= 2 and M <= 15 and N <= 1024 and (N & 3) == 0 and K >= 128) return .fast_small_n_bm8;
+    if (M >= 2 and (K % 8) == 0) return .fast_bm8;
+    return .fast_base;
+}
 
-    // High-occupancy small-N BM=8 BF16 NT GEMM (BN=1, TG=32, all 32 lanes along K, MathMode.fast):
-    // saturates all 80 M5 Ultra cores at N=256 (MoE router -> 256 TGs = 3.2 TGs/core) when not in MLX math order.
-    if (!dev.isMlxMathOrder() and M >= 2 and M <= 15 and N <= 1024 and (K % 8) == 0) {
-        const pso_sn = try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt_small_n_bm8");
-        try enc.bindPipeline(ticket, pso_sn);
-        try enc.setTensorReadOnly(x, 0);
-        try enc.setTensorReadOnly(w_nk, 1);
-        try enc.setTensor(y, 2);
-        try enc.setValue(QsGemmParams, &params, 3);
-        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 8), N, 1 }, .{ 32, 1, 1 });
-        return;
-    }
+fn dispatchBf16GemmNnDirect(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w_kn: Tensor,
+    y: Tensor,
+    v: op_contract.Validated(Bf16GemmNnRoute, Bf16GemmDims),
+) Error!void {
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+    const ticket = v.ticket();
+    const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
 
-    // Shape-optimized multi-row BM=8 BF16 NT GEMM for 2 <= M <= 15 (and portable non-NAX M >= 2):
-    // reads each BF16 weight vector ONCE per 8 rows with 0-ULP bit-for-bit parity to M=1 under MathOrder.mlx.
-    if (M >= 2 and (K % 8) == 0) {
-        const pso_bm8 = try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt_bm8");
-        try enc.bindPipeline(ticket, pso_bm8);
-        try enc.setTensorReadOnly(x, 0);
-        try enc.setTensorReadOnly(w_nk, 1);
-        try enc.setTensor(y, 2);
-        try enc.setValue(QsGemmParams, &params, 3);
-        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 8), ceilDiv(N, 8), 1 }, .{ 128, 1, 1 });
-        return;
-    }
-
-    const pso = try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nt");
+    const pso: Pipeline = switch (v.route) {
+        .mlx_fallback => try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nn_bf16"),
+        .fast_n1 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemv_n1"),
+        .fast_nax => try getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax"),
+        .fast_tiled => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_tiled"),
+        .fast_small_n_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_small_n_bm8"),
+        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_bm8"),
+        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn"),
+        .mlx_dot, .mlx_gemv_n1, .mlx_gemv_m1, .mlx_nax, .fast_nax_mlx => unreachable,
+    };
+    const grid: [3]u32 = switch (v.route) {
+        .mlx_fallback => .{ ceilDiv(M, 4), ceilDiv(N, 16), 1 },
+        .fast_n1 => .{ M, 1, 1 },
+        .fast_nax => .{ ceilDiv(M, 64), ceilDiv(N, 64), 1 },
+        .fast_tiled => .{ ceilDiv(M, 32), ceilDiv(N, 32), 1 },
+        .fast_small_n_bm8 => .{ ceilDiv(M, 4), ceilDiv(N, 4), 1 },
+        .fast_bm8 => .{ ceilDiv(M, 8), ceilDiv(N, 8), 1 },
+        .fast_base => .{ M, ceilDiv(N, 8), 1 },
+        .mlx_dot, .mlx_gemv_n1, .mlx_gemv_m1, .mlx_nax, .fast_nax_mlx => unreachable,
+    };
+    const tg: [3]u32 = switch (v.route) {
+        .fast_n1 => .{ 256, 1, 1 },
+        .fast_base => .{ 64, 1, 1 },
+        .mlx_fallback, .fast_nax, .fast_tiled, .fast_small_n_bm8, .fast_bm8 => .{ 128, 1, 1 },
+        .mlx_dot, .mlx_gemv_n1, .mlx_gemv_m1, .mlx_nax, .fast_nax_mlx => unreachable,
+    };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
-    try enc.setTensorReadOnly(w_nk, 1);
+    try enc.setTensorReadOnly(w_kn, 1);
     try enc.setTensor(y, 2);
     try enc.setValue(QsGemmParams, &params, 3);
-    try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(ticket, grid, tg);
 }
 
 /// Deterministic BF16 matmul `Y[M, N] = X[M, K] @ W[K, N]`.
@@ -841,120 +1665,20 @@ pub fn bf16GemmNn(
     w_kn: Tensor,
     y: Tensor,
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
-    if (x.dtype != .bfloat16 or w_kn.dtype != .bfloat16 or y.dtype != .bfloat16) return Error.InvalidDType;
-    if (x.ndim < 2 or w_kn.ndim != 2) return Error.InvalidShape;
-    const K: u32 = @intCast(w_kn.shape[0]);
-    const N: u32 = @intCast(w_kn.shape[1]);
-    if (K == 0) return Error.InvalidShape;
-    if (x.shape[x.ndim - 1] != @as(i32, @intCast(K))) return Error.InvalidShape;
-    if (N == 0) return;
-    const M: u32 = @intCast(x.elemCount() / K);
-    if (M == 0) return;
-    const expected_y = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
-    if (y.elemCount() < expected_y) return Error.InvalidShape;
-
-    const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
-    if (dev.isMlxMathOrder()) {
-        if (M == 1 and N == 1) {
-            return bf16DotProductMlx(dev, cache, enc, x, w_kn, y, K);
-        }
-        if (N == 1) {
-            // `matmul.cpp:1218-1225`: `is_b_matrix = false`, `mat = a`, `vec = b`, `transpose_mat = false`.
-            return bf16GemvMlx(dev, cache, enc, x, w_kn, y, 1, K, M, K, 0, 0, 0, false);
-        }
-        if (M == 1) {
-            // `matmul.cpp:1218-1225`: `is_b_matrix = true`, `mat = b`, `vec = a`, `transpose_mat = !transpose_b = true`.
-            return bf16GemvMlx(dev, cache, enc, w_kn, x, y, 1, K, N, N, 0, 0, 0, true);
-        }
-        if (dev.info.supportsNax() and mlx_nax_gemm.splitKScratchElemsFor(M, N, K, false) == 0 and
-            x.isRowContiguous() and w_kn.isRowContiguous() and y.isRowContiguous())
-        {
-            return mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_kn, y, null, false);
-        }
-        const pso_mlx_nn = try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_gemv_nn_bf16");
-        try enc.bindPipeline(ticket, pso_mlx_nn);
-        try enc.setTensorReadOnly(x, 0);
-        try enc.setTensorReadOnly(w_kn, 1);
-        try enc.setTensor(y, 2);
-        try enc.setValue(QsGemmParams, &params, 3);
-        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 4), ceilDiv(N, 16), 1 }, .{ 128, 1, 1 });
-        return;
+    const r = try bf16GemmNnRoute(dev, cache, x, w_kn, y);
+    const facts: op_contract.Facts(Bf16GemmArg) = .init(.{
+        .x = x.facts(),
+        .w = w_kn.facts(),
+        .y = y.facts(),
+    });
+    const v = try op_contract.validate(&bf16_gemm_nn_contract, r, &facts, {});
+    switch (v.route) {
+        .mlx_dot => try bf16DotProductMlx(dev, cache, enc, x, w_kn, y, v.dims.K),
+        .mlx_gemv_n1 => try bf16GemvMlx(dev, cache, enc, x, w_kn, y, 1, v.dims.K, v.dims.M, v.dims.K, 0, 0, 0, false),
+        .mlx_gemv_m1 => try bf16GemvMlx(dev, cache, enc, w_kn, x, y, 1, v.dims.K, v.dims.N, v.dims.N, 0, 0, 0, true),
+        .mlx_nax, .fast_nax_mlx => try mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_kn, y, null, false),
+        .mlx_fallback, .fast_n1, .fast_nax, .fast_tiled, .fast_small_n_bm8, .fast_bm8, .fast_base => try dispatchBf16GemmNnDirect(dev, cache, enc, x, w_kn, y, v),
     }
-    if (N == 1) {
-        const pso_n1 = try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemv_n1");
-        try enc.bindPipeline(ticket, pso_n1);
-        try enc.setTensorReadOnly(x, 0);
-        try enc.setTensorReadOnly(w_kn, 1);
-        try enc.setTensor(y, 2);
-        try enc.setValue(QsGemmParams, &params, 3);
-        try enc.launchThreadgroups(ticket, .{ M, 1, 1 }, .{ 256, 1, 1 });
-        return;
-    }
-    if (dev.vt.kind == .metal and dev.info.supportsNax() and M >= 16 and N > 1 and
-        mlx_nax_gemm.splitKScratchElemsFor(M, N, K, false) == 0 and
-        x.isRowContiguous() and w_kn.isRowContiguous() and y.isRowContiguous())
-    {
-        return mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w_kn, y, null, false);
-    }
-    // Auto-dispatch Metal 4.0 NAX tiled NN matmul2d (BM=64, BN=64, BK=32) for compute-bound M >= 16, K >= 32
-    // (e.g. Qwen4 GDN `in_proj_ab` [S, 2048] @ [2048, 64] directly on NAX without transposing!).
-    if (!dev.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and K >= 32) {
-        if (getNaxOpPso(dev, cache, "qs_bf16_gemm_nn_nax")) |nax_pso| {
-            const tm = ceilDiv(M, 64);
-            const tn = ceilDiv(N, 64);
-            try enc.bindPipeline(ticket, nax_pso);
-            try enc.setTensorReadOnly(x, 0);
-            try enc.setTensorReadOnly(w_kn, 1);
-            try enc.setTensor(y, 2);
-            try enc.setValue(QsGemmParams, &params, 3);
-            try enc.launchThreadgroups(ticket, .{ tm, tn, 1 }, .{ 128, 1, 1 });
-            return;
-        } else |_| {}
-    }
-    // Portable tiled simdgroup_matrix fallback for non-NAX Apple7-Apple10 GPUs.
-    if (!dev.isMlxMathOrder() and M >= 16 and N >= 16 and K >= 32) {
-        const pso_tiled = try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_tiled");
-        try enc.bindPipeline(ticket, pso_tiled);
-        try enc.setTensorReadOnly(x, 0);
-        try enc.setTensorReadOnly(w_kn, 1);
-        try enc.setTensor(y, 2);
-        try enc.setValue(QsGemmParams, &params, 3);
-        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 32), ceilDiv(N, 32), 1 }, .{ 128, 1, 1 });
-        return;
-    }
-    // High-occupancy coalesced small-N BM=4 x BN=4 BF16 NN GEMM (TG=128 splitting K, uint2 weight loads, MathMode.fast):
-    // saturates all 80 M5 Ultra cores on MoE router (M=4..8, N=256, K=2048 -> 64..128 TGs x 4 sgs = 256..512 sgs)
-    // and eliminates scalar strided weight reads when not in MLX math order.
-    if (!dev.isMlxMathOrder() and M >= 2 and M <= 15 and N <= 1024 and (N & 3) == 0 and K >= 128) {
-        const pso_sn = try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_small_n_bm8");
-        try enc.bindPipeline(ticket, pso_sn);
-        try enc.setTensorReadOnly(x, 0);
-        try enc.setTensorReadOnly(w_kn, 1);
-        try enc.setTensor(y, 2);
-        try enc.setValue(QsGemmParams, &params, 3);
-        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 4), ceilDiv(N, 4), 1 }, .{ 128, 1, 1 });
-        return;
-    }
-    // Shape-optimized multi-row BM=8 BF16 NN GEMM for 2 <= M <= 15 (and small-N non-tiled M >= 2):
-    // reads each `W[k, n]` weight ONCE per 8 rows with 0-ULP bit-for-bit parity to M=1.
-    if (M >= 2 and (K % 8) == 0) {
-        const pso_bm8 = try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn_bm8");
-        try enc.bindPipeline(ticket, pso_bm8);
-        try enc.setTensorReadOnly(x, 0);
-        try enc.setTensorReadOnly(w_kn, 1);
-        try enc.setTensor(y, 2);
-        try enc.setValue(QsGemmParams, &params, 3);
-        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 8), ceilDiv(N, 8), 1 }, .{ 128, 1, 1 });
-        return;
-    }
-    const pso = try getGroupOpsMatmulFastPso(dev, cache, "qs_bf16_gemm_nn");
-    try enc.bindPipeline(ticket, pso);
-    try enc.setTensorReadOnly(x, 0);
-    try enc.setTensorReadOnly(w_kn, 1);
-    try enc.setTensor(y, 2);
-    try enc.setValue(QsGemmParams, &params, 3);
-    try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
 }
 
 /// Alias for `bf16GemmNn` (`Y[M, N] = X[M, K] @ W[K, N]`, auto-dispatches NAX NN GEMM).
@@ -981,6 +1705,32 @@ pub fn matmulBf16NT(
     return bf16GemmNt(dev, cache, enc, x, w_nk, y);
 }
 
+pub const MatmulRoute = enum(u8) {
+    nt = 0,
+    nn = 1,
+};
+
+pub const matmul_contract: op_contract.OpContract(
+    Bf16GemmArg,
+    MatmulRoute,
+    bool,
+    Bf16GemmDims,
+) = .{
+    .args = makeBf16GemmArgsContract(MatmulRoute),
+    .kernels = .init(.{
+        .nt = &BF16_GEMM_NT_ALL_KERNELS,
+        .nn = &BF16_GEMM_NN_ALL_KERNELS,
+    }),
+    .dims = bf16GemmDimsImpl,
+};
+
+fn matmulRoute(dev: Device, transpose_b: bool) Error!MatmulRoute {
+    return switch (dev.vt.kind) {
+        .metal => if (transpose_b) .nt else .nn,
+        .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
+    };
+}
+
 /// Unified BF16 matmul dispatcher (`transpose_b = false` -> NAX/tiled NN; `transpose_b = true` -> NAX/tiled NT).
 pub fn matmul(
     dev: Device,
@@ -991,10 +1741,304 @@ pub fn matmul(
     out: Tensor,
     transpose_b: bool,
 ) Error!void {
-    if (transpose_b) {
-        return bf16GemmNt(dev, cache, enc, a, b, out);
+    const r = try matmulRoute(dev, transpose_b);
+    const facts: op_contract.Facts(Bf16GemmArg) = .init(.{
+        .x = a.facts(),
+        .w = b.facts(),
+        .y = out.facts(),
+    });
+    const v = try op_contract.validate(&matmul_contract, r, &facts, transpose_b);
+    switch (v.route) {
+        .nt => try bf16GemmNt(dev, cache, enc, a, b, out),
+        .nn => try bf16GemmNn(dev, cache, enc, a, b, out),
     }
-    return bf16GemmNn(dev, cache, enc, a, b, out);
+}
+
+pub const QuantGemmArg = enum(u8) {
+    x = 0,
+    w_q = 1,
+    scales = 2,
+    biases = 3,
+    y = 4,
+    scratch = 5,
+};
+
+pub const QuantGemmDims = struct {
+    M: u32,
+    N: u32,
+    K: u32,
+};
+
+fn quantGemmDimsImpl(
+    comptime pack_factor: u32,
+    facts: *const op_contract.Facts(QuantGemmArg),
+) op_contract.Error!op_contract.Need(QuantGemmArg, QuantGemmDims) {
+    const xf = facts.get(.x) orelse return error.InvalidShape;
+    const wf = facts.get(.w_q) orelse return error.InvalidShape;
+
+    const N = try op_contract.checkedDimU32(wf.shape[0]);
+    const w_cols = try op_contract.checkedDimU32(wf.shape[1]);
+    const K_u64 = try op_contract.checkedMulU64(w_cols, pack_factor);
+    if (K_u64 == 0 or K_u64 > op_contract.index_limit or (K_u64 % 64) != 0) return error.InvalidShape;
+    const K: u32 = @intCast(K_u64);
+    if (xf.shape[xf.ndim - 1] != @as(i32, @intCast(K))) return error.InvalidShape;
+
+    const total_x = try op_contract.checkedElemCount(xf);
+    const total_w = try op_contract.checkedElemCount(wf);
+    const m_u64 = total_x / @as(u64, K);
+    if (m_u64 > op_contract.index_limit) return error.InvalidShape;
+    const M: u32 = @intCast(m_u64);
+
+    const ng64: u64 = @as(u64, K) / 64;
+    const expected_sb = try op_contract.checkedMulU64(N, ng64);
+    const expected_y = try op_contract.checkedMulU64(M, N);
+
+    return .{
+        .dims = .{ .M = M, .N = N, .K = K },
+        .elems = .init(.{
+            .x = total_x,
+            .w_q = total_w,
+            .scales = expected_sb,
+            .biases = expected_sb,
+            .y = expected_y,
+            .scratch = 0,
+        }),
+    };
+}
+
+fn q4G64GemmDims(
+    facts: *const op_contract.Facts(QuantGemmArg),
+    _: void,
+) op_contract.Error!op_contract.Need(QuantGemmArg, QuantGemmDims) {
+    return quantGemmDimsImpl(8, facts);
+}
+
+fn q2G64GemmDims(
+    facts: *const op_contract.Facts(QuantGemmArg),
+    _: void,
+) op_contract.Error!op_contract.Need(QuantGemmArg, QuantGemmDims) {
+    return quantGemmDimsImpl(16, facts);
+}
+
+fn makeQuantGemmArgsContract(comptime Route: type) std.enums.EnumArray(QuantGemmArg, op_contract.ArgContract(Route)) {
+    const rc_all = op_contract.LayoutCap(Route).initFill(.row_contiguous);
+    return .init(.{
+        .x = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.range(2, op_contract.MAX_DIMS),
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = rc_all,
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .w_q = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.exact(2),
+            .dtypes = op_contract.DTypeSet.only(.uint32),
+            .dtype_as = null,
+            .layout = rc_all,
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .scales = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(QuantGemmArg.x),
+            .layout = rc_all,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .biases = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(QuantGemmArg.x),
+            .layout = rc_all,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .y = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = @intFromEnum(QuantGemmArg.x),
+            .layout = rc_all,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .scratch = .{
+            .role = .buffer_rw,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.any,
+            .dtype_as = null,
+            .layout = rc_all,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+    });
+}
+
+fn tryExtractQuantGemmMnk(x: Tensor, w_q: Tensor, comptime pack_factor: u32) ?QuantGemmDims {
+    if (x.ndim < 2 or w_q.ndim != 2) return null;
+    const xf = x.facts();
+    const wf = w_q.facts();
+    const N = op_contract.checkedDimU32(wf.shape[0]) catch return null;
+    const w_cols = op_contract.checkedDimU32(wf.shape[1]) catch return null;
+    const K_u64 = op_contract.checkedMulU64(w_cols, pack_factor) catch return null;
+    if (N == 0 or K_u64 == 0 or K_u64 > op_contract.index_limit or (K_u64 % 64) != 0) return null;
+    const K: u32 = @intCast(K_u64);
+    if (xf.shape[xf.ndim - 1] != @as(i32, @intCast(K))) return null;
+    const total_x = op_contract.checkedElemCount(xf) catch return null;
+    const m_u64 = total_x / @as(u64, K);
+    if (m_u64 == 0 or m_u64 > op_contract.index_limit) return null;
+    return .{ .M = @intCast(m_u64), .N = N, .K = K };
+}
+
+fn areQuantGemmTensorsPrevalid(x: Tensor, w_q: Tensor, scales: Tensor, biases: Tensor, y: Tensor) bool {
+    if (x.dtype != .bfloat16 or w_q.dtype != .uint32 or scales.dtype != .bfloat16 or
+        biases.dtype != .bfloat16 or y.dtype != .bfloat16) return false;
+    const lx = op_contract.layoutOf(x.facts()) catch return false;
+    const lw = op_contract.layoutOf(w_q.facts()) catch return false;
+    const ls = op_contract.layoutOf(scales.facts()) catch return false;
+    const lb = op_contract.layoutOf(biases.facts()) catch return false;
+    const ly = op_contract.layoutOf(y.facts()) catch return false;
+    return lx == .row_contiguous and lw == .row_contiguous and ls == .row_contiguous and
+        lb == .row_contiguous and ly == .row_contiguous;
+}
+
+pub const Q4G64GemmRoute = enum(u8) {
+    mlx_qmm = 0,
+    fast_nax = 1,
+    fast_nax_smallm = 2,
+    fast_bm8 = 3,
+    fast_bm4 = 4,
+    fast_base = 5,
+};
+
+pub const q4_g64_gemm_contract: op_contract.OpContract(
+    QuantGemmArg,
+    Q4G64GemmRoute,
+    void,
+    QuantGemmDims,
+) = .{
+    .args = makeQuantGemmArgsContract(Q4G64GemmRoute),
+    .kernels = .init(.{
+        .mlx_qmm = &mlx_nax_qmm.Q4_ALL_MLX_KERNELS,
+        .fast_nax = &.{"qs_q4_g64_gemm_nax_bf16"},
+        .fast_nax_smallm = &.{"qs_q4_g64_gemm_nax_smallm_bf16"},
+        .fast_bm8 = &.{"qs_q4_g64_gemm_bm8_bf16"},
+        .fast_bm4 = &.{"qs_q4_g64_gemm_bm4_bf16"},
+        .fast_base = &.{"qs_q4_g64_gemm_bf16"},
+    }),
+    .dims = q4G64GemmDims,
+};
+
+fn q4G64GemmRoute(
+    dev: Device,
+    cache: *PipelineCache,
+    x: Tensor,
+    w_q: Tensor,
+    scales: Tensor,
+    biases: Tensor,
+    y: Tensor,
+    scratch_opt: ?Tensor,
+) Error!Q4G64GemmRoute {
+    if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
+    const d = tryExtractQuantGemmMnk(x, w_q, 8) orelse return .fast_base;
+    const M = d.M;
+    const N = d.N;
+    const K = d.K;
+
+    if (dev.isMlxMathOrder()) return .mlx_qmm;
+    if (dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
+        (scratch_opt != null or mlx_nax_qmm.scratchBytesNeeded(
+            dev,
+            M,
+            N,
+            K,
+            4,
+            op_contract.byteOffset(x.facts()),
+            op_contract.byteOffset(w_q.facts()),
+            op_contract.byteOffset(scales.facts()),
+        ) == 0))
+    {
+        return .mlx_qmm;
+    }
+    if (dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 64 and
+        areQuantGemmTensorsPrevalid(x, w_q, scales, biases, y))
+    {
+        if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16")) |_| {
+            return .fast_nax;
+        } else |_| {}
+    }
+    if (dev.info.supportsNax() and M >= 2 and M <= 15 and N >= 8192 and K >= 64 and
+        areQuantGemmTensorsPrevalid(x, w_q, scales, biases, y))
+    {
+        if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_smallm_bf16")) |_| {
+            return .fast_nax_smallm;
+        } else |_| {}
+    }
+    if (M >= 5) return .fast_bm8;
+    if (M >= 2) return .fast_bm4;
+    return .fast_base;
+}
+
+fn dispatchQ4G64GemmDirect(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w_q: Tensor,
+    scales: Tensor,
+    biases: Tensor,
+    y: Tensor,
+    v: op_contract.Validated(Q4G64GemmRoute, QuantGemmDims),
+) Error!void {
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+    const ticket = v.ticket();
+    const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
+
+    const pso: Pipeline = switch (v.route) {
+        .fast_nax => try getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16"),
+        .fast_nax_smallm => try getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_smallm_bf16"),
+        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bm8_bf16"),
+        .fast_bm4 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bm4_bf16"),
+        .fast_base => try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bf16"),
+        .mlx_qmm => unreachable,
+    };
+    const grid: [3]u32 = switch (v.route) {
+        .fast_nax => .{ ceilDiv(M, 64), ceilDiv(N, 64), 1 },
+        .fast_nax_smallm => .{ ceilDiv(M, 16), ceilDiv(N, 16), 1 },
+        .fast_bm8 => .{ ceilDiv(M, 8), ceilDiv(N, 4), 1 },
+        .fast_bm4 => .{ ceilDiv(M, 4), ceilDiv(N, 4), 1 },
+        .fast_base => .{ M, ceilDiv(N, 8), 1 },
+        .mlx_qmm => unreachable,
+    };
+    const tg: [3]u32 = switch (v.route) {
+        .fast_nax => .{ 128, 1, 1 },
+        .fast_nax_smallm, .fast_bm8, .fast_bm4 => .{ 32, 1, 1 },
+        .fast_base => .{ 64, 1, 1 },
+        .mlx_qmm => unreachable,
+    };
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(w_q, 1);
+    try enc.setTensorReadOnly(scales, 2);
+    try enc.setTensorReadOnly(biases, 3);
+    try enc.setTensor(y, 4);
+    try enc.setValue(QsGemmParams, &params, 5);
+    try enc.launchThreadgroups(ticket, grid, tg);
 }
 
 /// Deterministic Row-Invariant Affine Q4-G64 GEMM (`group_size=64, bits=4, transpose=true`)
@@ -1010,111 +2054,20 @@ pub fn q4G64GemmWithScratch(
     y: Tensor,
     scratch_opt: ?Tensor,
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
-    if (x.dtype != .bfloat16 or y.dtype != .bfloat16 or w_q.dtype != .uint32 or
-        scales.dtype != .bfloat16 or biases.dtype != .bfloat16) return Error.InvalidDType;
-    if (x.ndim < 2 or w_q.ndim != 2) return Error.InvalidShape;
-    if (w_q.shape[0] < 0 or w_q.shape[1] < 0) return Error.InvalidShape;
-    const N: u32 = @intCast(w_q.shape[0]);
-    const w_cols: u32 = @intCast(w_q.shape[1]);
-    const K: u32 = std.math.mul(u32, w_cols, 8) catch return Error.InvalidShape;
-    if (K == 0 or (K % 64) != 0) return Error.InvalidShape;
-    if (x.shape[x.ndim - 1] != @as(i32, @intCast(K))) return Error.InvalidShape;
-    if (N == 0) return;
-    const M: u32 = std.math.cast(u32, x.elemCount() / K) orelse return Error.InvalidShape;
-    if (M == 0) return;
-    const ng64: usize = @as(usize, K) / 64;
-    const expected_sb = std.math.mul(usize, @as(usize, N), ng64) catch return Error.InvalidShape;
-    const expected_y = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
-    if (scales.elemCount() < expected_sb or biases.elemCount() < expected_sb or y.elemCount() < expected_y) {
-        return Error.InvalidShape;
+    const r = try q4G64GemmRoute(dev, cache, x, w_q, scales, biases, y, scratch_opt);
+    const facts: op_contract.Facts(QuantGemmArg) = .init(.{
+        .x = x.facts(),
+        .w_q = w_q.facts(),
+        .scales = scales.facts(),
+        .biases = biases.facts(),
+        .y = y.facts(),
+        .scratch = if (r == .mlx_qmm) (if (scratch_opt) |sc| sc.facts() else null) else null,
+    });
+    const v = try op_contract.validate(&q4_g64_gemm_contract, r, &facts, {});
+    switch (v.route) {
+        .mlx_qmm => try mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, v.dims.M, v.dims.N, v.dims.K, scratch_opt, mlx_nax_qmm.DEFAULT_DISPATCH_MODE),
+        .fast_nax, .fast_nax_smallm, .fast_bm8, .fast_bm4, .fast_base => try dispatchQ4G64GemmDirect(dev, cache, enc, x, w_q, scales, biases, y, v),
     }
-
-    const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
-    if (dev.isMlxMathOrder()) {
-        return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, mlx_nax_qmm.DEFAULT_DISPATCH_MODE);
-    }
-    // Under MathOrder.fast_lossless on NAX Metal GPUs, dispatch BF16-activation NAX QMM
-    // (`qmm_nax_staged`, `qmm_splitk_nax`, `qmv_nax`, compiled `.fast`) for large Q4-G64 shapes
-    // whenever scratch is provided or unneeded, preserving M=1..12 small-shape row invariance,
-    // zero-scratch `ops.q4G64Gemm`, non-NAX Metal, and CUDA.
-    if (dev.vt.kind == .metal and dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
-        (scratch_opt != null or mlx_nax_qmm.scratchBytesNeeded(dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset) == 0))
-    {
-        return mlx_nax_qmm.q4G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt, mlx_nax_qmm.DEFAULT_DISPATCH_MODE);
-    }
-    // Auto-dispatch Metal 4.0 NAX tiled Q4-G64 GEMM (BM=64, BN=64, BK=64) for M >= 16 on M5/Apple9+
-    // for 16x..64x weight reuse and hardware NAX matmul2d throughput (preserves M=1..15 0-ULP row invariance).
-    if (!dev.isMlxMathOrder() and dev.info.supportsNax() and M >= 16 and N >= 32 and K >= 64) {
-        if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_bf16")) |nax_pso| {
-            const tm = ceilDiv(M, 64);
-            const tn = ceilDiv(N, 64);
-            try enc.bindPipeline(ticket, nax_pso);
-            try enc.setTensorReadOnly(x, 0);
-            try enc.setTensorReadOnly(w_q, 1);
-            try enc.setTensorReadOnly(scales, 2);
-            try enc.setTensorReadOnly(biases, 3);
-            try enc.setTensor(y, 4);
-            try enc.setValue(QsGemmParams, &params, 5);
-            try enc.launchThreadgroups(ticket, .{ tm, tn, 1 }, .{ 128, 1, 1 });
-            return;
-        } else |_| {}
-    }
-    // Shape-optimized small-M Metal 4.0 NAX Q4-G64 GEMM (BM=16, BN=16, BK=64, 1 sg = 32 threads/TG,
-    // 4.5 KiB bank-conflict-free TG SRAM, software-pipelined uint4 prefetch) for 2 <= M <= 15, N >= 8192 under fast_lossless.
-    // M5 Ultra 80-core roofline verified: beats BN=4 bm8 when N >= 8192 (e.g. gate_up N=12288: 768 TGs -> 402.8 GB/s vs 324.8 GB/s);
-    // for N < 8192 (2048..3072), 0-SRAM BN=4 bm8 launches 4x more TGs (512..768 TGs) and wins by 1.9-2.5x!
-    if (dev.info.supportsNax() and !dev.isMlxMathOrder() and M >= 2 and M <= 15 and N >= 8192 and K >= 64) {
-        if (getNaxOpPso(dev, cache, "qs_q4_g64_gemm_nax_smallm_bf16")) |nax_sm_pso| {
-            try enc.bindPipeline(ticket, nax_sm_pso);
-            try enc.setTensorReadOnly(x, 0);
-            try enc.setTensorReadOnly(w_q, 1);
-            try enc.setTensorReadOnly(scales, 2);
-            try enc.setTensorReadOnly(biases, 3);
-            try enc.setTensor(y, 4);
-            try enc.setValue(QsGemmParams, &params, 5);
-            try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 16), ceilDiv(N, 16), 1 }, .{ 32, 1, 1 });
-            return;
-        } else |_| {}
-    }
-    // Shape-optimized single-dequant BM=8 Q4-G64 GEMM for M >= 5 (MathOrder.mlx, small N, or non-NAX):
-    // TG = 32 (1 simdgroup, BN = 4 cols/TG -> 128 TGs @ N=512, 512 TGs @ N=2048 on 80 M5 Ultra cores),
-    // loads & unpacks each Q4 weight/scale/bias ONCE across all 8 rows with exact 0-ULP parity to M=1 under MathOrder.mlx.
-    if (M >= 5) {
-        const pso_bm8 = try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bm8_bf16");
-        try enc.bindPipeline(ticket, pso_bm8);
-        try enc.setTensorReadOnly(x, 0);
-        try enc.setTensorReadOnly(w_q, 1);
-        try enc.setTensorReadOnly(scales, 2);
-        try enc.setTensorReadOnly(biases, 3);
-        try enc.setTensor(y, 4);
-        try enc.setValue(QsGemmParams, &params, 5);
-        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 8), ceilDiv(N, 4), 1 }, .{ 32, 1, 1 });
-        return;
-    }
-    // Shape-optimized single-dequant BM=4 Q4-G64 GEMM for 2 <= M <= 4:
-    // TG = 32 (1 simdgroup, BN = 4 cols/TG), half accumulator registers, exact 0-ULP parity to M=1 under MathOrder.mlx.
-    if (M >= 2) {
-        const pso_bm4 = try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bm4_bf16");
-        try enc.bindPipeline(ticket, pso_bm4);
-        try enc.setTensorReadOnly(x, 0);
-        try enc.setTensorReadOnly(w_q, 1);
-        try enc.setTensorReadOnly(scales, 2);
-        try enc.setTensorReadOnly(biases, 3);
-        try enc.setTensor(y, 4);
-        try enc.setValue(QsGemmParams, &params, 5);
-        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 4), ceilDiv(N, 4), 1 }, .{ 32, 1, 1 });
-        return;
-    }
-    const pso = try getGroupOpsMatmulFastPso(dev, cache, "qs_q4_g64_gemm_bf16");
-    try enc.bindPipeline(ticket, pso);
-    try enc.setTensorReadOnly(x, 0);
-    try enc.setTensorReadOnly(w_q, 1);
-    try enc.setTensorReadOnly(scales, 2);
-    try enc.setTensorReadOnly(biases, 3);
-    try enc.setTensor(y, 4);
-    try enc.setValue(QsGemmParams, &params, 5);
-    try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
 }
 
 /// Deterministic Row-Invariant Affine Q4-G64 GEMM (`group_size=64, bits=4, transpose=true`).
@@ -1132,6 +2085,96 @@ pub fn q4G64Gemm(
     return q4G64GemmWithScratch(dev, cache, enc, x, w_q, scales, biases, y, null);
 }
 
+pub const Q2G64GemmRoute = enum(u8) {
+    mlx_qmm = 0,
+    fast_bm4 = 1,
+    fast_bm8 = 2,
+};
+
+pub const q2_g64_gemm_contract: op_contract.OpContract(
+    QuantGemmArg,
+    Q2G64GemmRoute,
+    void,
+    QuantGemmDims,
+) = .{
+    .args = makeQuantGemmArgsContract(Q2G64GemmRoute),
+    .kernels = .init(.{
+        .mlx_qmm = &mlx_nax_qmm.Q2_ALL_MLX_KERNELS,
+        .fast_bm4 = &.{"qs_q2_g64_gemm_bm4_bf16"},
+        .fast_bm8 = &.{"qs_q2_g64_gemm_bm8_bf16"},
+    }),
+    .dims = q2G64GemmDims,
+};
+
+fn q2G64GemmRoute(
+    dev: Device,
+    x: Tensor,
+    w_q: Tensor,
+    scales: Tensor,
+    scratch_opt: ?Tensor,
+) Error!Q2G64GemmRoute {
+    if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
+    const d = tryExtractQuantGemmMnk(x, w_q, 16) orelse return .fast_bm4;
+    const M = d.M;
+    const N = d.N;
+    const K = d.K;
+
+    if (dev.isMlxMathOrder()) return .mlx_qmm;
+    if (dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
+        (scratch_opt != null or mlx_nax_qmm.scratchBytesNeeded(
+            dev,
+            M,
+            N,
+            K,
+            2,
+            op_contract.byteOffset(x.facts()),
+            op_contract.byteOffset(w_q.facts()),
+            op_contract.byteOffset(scales.facts()),
+        ) == 0))
+    {
+        return .mlx_qmm;
+    }
+    if (M <= 4) return .fast_bm4;
+    return .fast_bm8;
+}
+
+fn dispatchQ2G64GemmDirect(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    w_q: Tensor,
+    scales: Tensor,
+    biases: Tensor,
+    y: Tensor,
+    v: op_contract.Validated(Q2G64GemmRoute, QuantGemmDims),
+) Error!void {
+    const M = v.dims.M;
+    const N = v.dims.N;
+    const K = v.dims.K;
+    if (M == 0 or N == 0) return;
+    const ticket = v.ticket();
+    const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
+    const pso: Pipeline = switch (v.route) {
+        .fast_bm4 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q2_g64_gemm_bm4_bf16"),
+        .fast_bm8 => try getGroupOpsMatmulFastPso(dev, cache, "qs_q2_g64_gemm_bm8_bf16"),
+        .mlx_qmm => unreachable,
+    };
+    const grid: [3]u32 = switch (v.route) {
+        .fast_bm4 => .{ ceilDiv(M, 4), ceilDiv(N, 32), 1 },
+        .fast_bm8 => .{ ceilDiv(M, 8), ceilDiv(N, 16), 1 },
+        .mlx_qmm => unreachable,
+    };
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(x, 0);
+    try enc.setTensorReadOnly(w_q, 1);
+    try enc.setTensorReadOnly(scales, 2);
+    try enc.setTensorReadOnly(biases, 3);
+    try enc.setTensor(y, 4);
+    try enc.setValue(QsGemmParams, &params, 5);
+    try enc.launchThreadgroups(ticket, grid, .{ 128, 1, 1 });
+}
+
 /// Deterministic Row-Invariant Affine Q2-G64 GEMM (`group_size=64, bits=2, transpose=true`)
 /// with optional caller-allocated scratch tensor (`SlabPool` / `Arena`) for multi-stage MLX paths.
 pub fn q2G64GemmWithScratch(
@@ -1145,59 +2188,20 @@ pub fn q2G64GemmWithScratch(
     y: Tensor,
     scratch_opt: ?Tensor,
 ) Error!void {
-    const ticket = op_contract.mintUnmigratedOpTicket();
-    if (x.dtype != .bfloat16 or y.dtype != .bfloat16 or w_q.dtype != .uint32 or
-        scales.dtype != .bfloat16 or biases.dtype != .bfloat16) return Error.InvalidDType;
-    if (x.ndim < 2 or w_q.ndim != 2) return Error.InvalidShape;
-    if (w_q.shape[0] < 0 or w_q.shape[1] < 0) return Error.InvalidShape;
-    const N: u32 = @intCast(w_q.shape[0]);
-    const w_cols: u32 = @intCast(w_q.shape[1]);
-    const K: u32 = std.math.mul(u32, w_cols, 16) catch return Error.InvalidShape;
-    if (K == 0 or (K % 64) != 0) return Error.InvalidShape;
-    if (x.shape[x.ndim - 1] != @as(i32, @intCast(K))) return Error.InvalidShape;
-    if (N == 0) return;
-    const M: u32 = std.math.cast(u32, x.elemCount() / K) orelse return Error.InvalidShape;
-    if (M == 0) return;
-    const ng64: usize = @as(usize, K) / 64;
-    const expected_sb = std.math.mul(usize, @as(usize, N), ng64) catch return Error.InvalidShape;
-    const expected_y = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
-    if (scales.elemCount() < expected_sb or biases.elemCount() < expected_sb or y.elemCount() < expected_y) {
-        return Error.InvalidShape;
+    const r = try q2G64GemmRoute(dev, x, w_q, scales, scratch_opt);
+    const facts: op_contract.Facts(QuantGemmArg) = .init(.{
+        .x = x.facts(),
+        .w_q = w_q.facts(),
+        .scales = scales.facts(),
+        .biases = biases.facts(),
+        .y = y.facts(),
+        .scratch = if (r == .mlx_qmm) (if (scratch_opt) |sc| sc.facts() else null) else null,
+    });
+    const v = try op_contract.validate(&q2_g64_gemm_contract, r, &facts, {});
+    switch (v.route) {
+        .mlx_qmm => try mlx_nax_qmm.q2G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, v.dims.M, v.dims.N, v.dims.K, scratch_opt),
+        .fast_bm4, .fast_bm8 => try dispatchQ2G64GemmDirect(dev, cache, enc, x, w_q, scales, biases, y, v),
     }
-
-    if (dev.isMlxMathOrder()) {
-        return mlx_nax_qmm.q2G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt);
-    }
-    if (dev.vt.kind == .metal and dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
-        (scratch_opt != null or mlx_nax_qmm.scratchBytesNeeded(dev, M, N, K, 2, x.byte_offset, w_q.byte_offset, scales.byte_offset) == 0))
-    {
-        return mlx_nax_qmm.q2G64Mlx(dev, cache, enc, x, w_q, scales, biases, y, M, N, K, scratch_opt);
-    }
-    const params: QsGemmParams = .{ .M = M, .N = N, .K = K };
-    // For M = 1..4, dispatch BM=4, BN=32 (8 cols/sg x 4 lanes/col, zero idle lanes, 1..4x weight reuse).
-    if (M <= 4) {
-        const pso_bm4 = try getGroupOpsMatmulFastPso(dev, cache, "qs_q2_g64_gemm_bm4_bf16");
-        try enc.bindPipeline(ticket, pso_bm4);
-        try enc.setTensorReadOnly(x, 0);
-        try enc.setTensorReadOnly(w_q, 1);
-        try enc.setTensorReadOnly(scales, 2);
-        try enc.setTensorReadOnly(biases, 3);
-        try enc.setTensor(y, 4);
-        try enc.setValue(QsGemmParams, &params, 5);
-        try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 4), ceilDiv(N, 32), 1 }, .{ 128, 1, 1 });
-        return;
-    }
-    // For M >= 5, dispatch BM=8, BN=16 (4 cols/sg x 2 lockstep row-halves x 4 lanes/col, up to 8x weight reuse)
-    // with exact 0-ULP bit-for-bit row invariance to BM=4 / M=1.
-    const pso_bm8 = try getGroupOpsMatmulFastPso(dev, cache, "qs_q2_g64_gemm_bm8_bf16");
-    try enc.bindPipeline(ticket, pso_bm8);
-    try enc.setTensorReadOnly(x, 0);
-    try enc.setTensorReadOnly(w_q, 1);
-    try enc.setTensorReadOnly(scales, 2);
-    try enc.setTensorReadOnly(biases, 3);
-    try enc.setTensor(y, 4);
-    try enc.setValue(QsGemmParams, &params, 5);
-    try enc.launchThreadgroups(ticket, .{ ceilDiv(M, 8), ceilDiv(N, 16), 1 }, .{ 128, 1, 1 });
 }
 
 /// Deterministic Row-Invariant Affine Q2-G64 GEMM (`group_size=64, bits=2, transpose=true`).

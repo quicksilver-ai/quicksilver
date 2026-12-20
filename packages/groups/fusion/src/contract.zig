@@ -196,6 +196,20 @@ pub const NodeRole = enum(u8) {
     }
 };
 
+/// Layout and simdgroup-grid config consumed exclusively by `NaxBf16MatmulCore` (zero defaults).
+/// Attached only to `NaxBf16MatmulCore` graphs so INT8 `MatmulCore` rows carry zero unconsumed fields.
+pub const Bf16TileLayout = struct {
+    /// True for NT (`A @ B^T`, weights stored `[N, K]`); false for NN (`A @ B`, weights `[K, N]`).
+    transpose_b: bool,
+    /// Compile-time dimension-alignment hints enabling interior-only fast paths without edge predicates.
+    align_m: bool,
+    align_n: bool,
+    align_k: bool,
+    /// Simdgroup tiling grid (`wm * wn == nsg`, `bm % wm == 0`, `bn % wn == 0`).
+    wm: u8,
+    wn: u8,
+};
+
 /// Single-source comptime tile & dispatch configuration for `MatmulCore` (zero defaults).
 /// Emitted directly into generated `Binding::Tile` constants — zero hand-written C++ traits.
 pub const MatmulTileConfig = struct {
@@ -212,10 +226,17 @@ pub const MatmulTileConfig = struct {
     comptime_n: u32,
     /// Compile-time K specialization (0 = runtime `p.qs__op_k_dim`).
     comptime_k: u32,
+    /// Optional BF16 NAX layout/grid traits; present only for `NaxBf16MatmulCore` graphs (`null` for INT8 cores).
+    bf16_layout: ?Bf16TileLayout,
 
     pub fn isValid(self: MatmulTileConfig) bool {
         if (self.bm == 0 or self.bn == 0 or self.fg == 0) return false;
         if (self.nsg == 0 or self.sg_b == 0 or self.split_k == 0 or self.swz > 4) return false;
+        if (self.bf16_layout) |bl| {
+            if (bl.wm == 0 or bl.wn == 0) return false;
+            if (@as(u32, bl.wm) * @as(u32, bl.wn) != @as(u32, self.nsg)) return false;
+            if ((self.bm % @as(u16, bl.wm)) != 0 or (self.bn % @as(u16, bl.wn)) != 0) return false;
+        }
         if (self.comptime_k != 0) {
             const k_unit: u32 = @as(u32, self.fg) * @as(u32, self.split_k);
             if ((self.comptime_k % k_unit) != 0) return false;

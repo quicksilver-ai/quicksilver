@@ -76,8 +76,13 @@ FORMS = {
     'matmul_mlx_nt': (2, (2, 2), (3, 7, 17, 37, 64, 128, 4103)),
     'matmul_mlx_nn': (2, (2, 2), (1, 3, 37, 67, 515, 2048, 2051, 4096)),
     'addmm': (2, (2, 2), None),
-    'rms_norm': (2, (4, 4), None), 'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), None),
-    'softmax_last': (1, ANY, None), 'sdpa': (3, (4, 4), None), 'quantize': (1, (2, 2), (0, 1, 2)),
+    'rms_norm': (2, (4, 4), None), 'rms_norm_mlx_w': (2, (2, 4), None),
+    'rms_norm_mlx_nw': (1, (2, 4), None),
+    'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), None),
+    'rope_partial': (1, (4, 4), (0, 1)), 'rope_dynamic_partial': (1, (4, 4), (0, 1, 2, 3)),
+    'reduce_mlx_bf16': (0, (2, 3), (0, 1, 2, 3)),
+    'softmax_last': (1, ANY, None), 'softmax_shifted': (1, (2, 4), (0, 1)),
+    'sdpa': (3, (4, 4), None), 'quantize': (1, (2, 2), (0, 1, 2)),
     'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
 }
 # make() builds host bits for these dtypes, so a dtype cell or an astype target is one of them.
