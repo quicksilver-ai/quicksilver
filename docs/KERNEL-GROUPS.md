@@ -55,8 +55,8 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 |---|---|---|---|---|
 | `common` | `quickgroup-common` | The portable C++14 kernel header `include/qs_kernel.h`, smoke kernels, source assembly and kernel validators. | metal, cuda, rdna4, hip | Imported by the runtime; smoke kernel precompiled |
 | `fusion` | `quickgroup-fusion` | The graph model, the generator, every node, graph and build matrix (`src/graphs.zig`), and the smoke, extension and Qwen4 candidate cores and hooks in `kernels/`. | metal, cuda, rdna4, hip | GPU tests and Qwen4 suites only |
-| `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 matmul core, its loaders and store hooks, and its zero-overhead proofs. | metal | GPU tests only |
-| `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit matmul cores (INT8 and W8A16), loaders, scale folds, store hooks, and zero-overhead proofs. | metal | GPU tests and Qwen4 suites only |
+| `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders, store hooks, and zero-overhead proofs. | metal | GPU tests only |
+| `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds, store hooks, and zero-overhead proofs. | metal | GPU tests and Qwen4 suites only |
 | `attn` | `quickgroup-attn` | Attention kernels in `shared` and `bf16` parts. The `int8` part has contract types only (`src/int8.zig`). | metal | Precompiled; GPU tests only |
 | `formats` | `quickgroup-formats` | Decode kernels from quantized formats to BF16. | metal, cuda, rdna4, hip | Precompiled; GPU tests only |
 | `llm` | `quickgroup-llm` | The portable `qs.llm` kernels and their ABI. | metal, cuda, rdna4, hip | Imported by the runtime; precompiled |
@@ -184,7 +184,7 @@ A graph compiles only through an entry in a build matrix (`AotMatrixEntry` in `g
 - An entry tagged `qwen4` compiles in `mlx_safe` mode.
 - Other entries follow their math order. `fast_lossless` gives `fast`; the code marks this mapping as temporary. `mlx` would give `precise`, but rule 6 refuses `mlx`, so every entry on main uses `fast_lossless`.
 
-The tag follows the graph's use, not the package that holds its hooks. The `nax_gemm_i8_*` and `nax_w8a16_*` graphs use `nax_int8` hooks but carry the tag `qwen4`, so they compile in `mlx_safe` mode. Only the `nax_int8_gemm_*` graphs carry the tag `nax_int8`. Separately, the `backends.tsv` files of both NAX groups declare `precise` for their kernel files, and the cross-backend CI script reads them.
+The tag follows the graph's use, not the package that holds its hooks. For example, the `nax_gemm_i8_*` and `nax_w8a16_*` graphs use `nax_int8` hooks but carry the tag `qwen4`, so they compile in `mlx_safe` mode. Graphs whose ids start with `nax_int8_` carry the tag `nax_int8`. Separately, the `backends.tsv` files of both NAX groups declare `precise` for their kernel files, and the cross-backend CI script reads them.
 
 ## The build flow
 
@@ -259,10 +259,10 @@ Standard BF16 and Fast 8-bit are precision tiers, and each tier spans more than 
 
 | | Standard BF16 | Fast 8-bit |
 |---|---|---|
-| Matmul | `nax_bf16`: one core that multiplies BF16 activations by BF16 weights. Its loaders read dense BF16 weights or decode quantized weights to BF16. | `nax_int8`: an INT8 core that multiplies INT8 activations by INT8 weights, with `k_fold` hooks that apply the scales per block or per row; and a W8A16 core that multiplies BF16 activations by INT8 weights. |
+| Matmul | `nax_bf16`: cores that multiply in BF16. Its loaders read dense BF16 weights or decode quantized weights to BF16. | `nax_int8`: cores whose weights are INT8 or packed low-bit formats with scales. Some cores take INT8 activations; others take BF16 activations, for example the W8A16 core. Its `k_fold` hooks apply the scales. |
 | Attention | The `bf16` part of `attn` | The `int8` part of `attn`, which has types but no kernels |
 
-The INT8 core reads activations that an earlier kernel quantized to INT8. The BF16 core and the W8A16 core read BF16 activations. Quantized activations change the result, so the INT8 core's outputs differ from the BF16 core's. A BF16 core with an 8-bit weight loader also differs from the W8A16 core. The loader decodes weights to BF16 before the NAX multiply. The W8A16 core multiplies INT8 weights directly. No measurement on main compares the tiers' speed or accuracy. As [Build matrices and math mode](#build-matrices-and-math-mode) says, most Fast 8-bit matmul graphs carry the `qwen4` tag and compile in `mlx_safe` mode.
+A `nax_int8` core that takes INT8 activations reads activations that an earlier kernel quantized. Quantized activations change the result, so such a core's outputs differ from a `nax_bf16` core's. A `nax_bf16` graph with an 8-bit weight loader also differs from a W8A16 graph. The `nax_bf16` loader decodes weights to BF16 before the NAX multiply. The W8A16 core multiplies INT8 weights directly. The node contracts in `fusion/src/graphs.zig` say which activation type each graph reads. No measurement on main compares the tiers' speed or accuracy. As [Build matrices and math mode](#build-matrices-and-math-mode) says, some Fast 8-bit graphs carry the `qwen4` tag and compile in `mlx_safe` mode.
 
 The `weight` slot makes the weight loader swappable, and the core does not change. A new weight format needs these changes:
 
@@ -274,18 +274,18 @@ The `weight` slot makes the weight loader swappable, and the core does not chang
 Rule 3 checks that the loader's output type matches what the core reads. `MatmulCore.weight_value_type` declares a mixed pair, such as INT8 weights with BF16 activations.
 
 <details>
-<summary>Where each part of the NAX groups lives</summary>
+<summary>Where to find the parts of a NAX group</summary>
 
-The weight formats that a group supports are the loader nodes that `fusion/src/graphs.zig` declares for it. Read that file for the current list.
+This page does not list a group's cores, loaders, store hooks or graphs, because each group adds them often. These files hold the current lists:
 
-| | `nax_bf16` | `nax_int8` |
-|---|---|---|
-| Cores | `NaxBf16MatmulCore` in `nax_bf16_matmul_core.qkh.hpp` | `NaxMatmulCore` and `NaxW8a16Core` in `nax_int8_matmul_core.qkh.hpp` |
-| Activation loaders | The dense loader is in the core file. | INT8 and BF16 dense loaders are in `nax_int8_k_fold_hooks.qkh.hpp`; the split-K reduce loader is in `nax_int8_epilogues.qkh.hpp`. |
-| Weight loaders | The dense loader is in the core file. Quantized loaders are in loader files such as `nax_bf16_mlx_affine_loaders.qkh.hpp`. | INT8 tile, W8A16, and paired gate and up loaders are in `nax_int8_k_fold_hooks.qkh.hpp`. Loaders for packed `quickformats` formats are in `nax_int8_hint_loaders.qkh.hpp` and `nax_int8_q80_loader.qkh.hpp`. |
-| Scale folds (`k_fold`) | None | `nax_int8_k_fold_hooks.qkh.hpp`, and one fold in `nax_int8_hint_loaders.qkh.hpp` |
-| Store hooks | The plain store is in the core file; the others are in `nax_bf16_epilogues.qkh.hpp`. | `nax_int8_epilogues.qkh.hpp` |
-| Graph names | `nax_bf16_gemm_*` | `nax_gemm_i8_*`, `nax_w8a16_*`, `nax_int8_gemm_*` |
+| To find | Read |
+|---|---|
+| The group's C++ files (cores, loaders, folds, store hooks) | The group's `units.zig` |
+| Which C++ struct implements a core or node, and in which file | The `cpp_symbol` and `cpp_header` fields of that core or node in `fusion/src/graphs.zig` |
+| The weight formats the group supports | The weight-loader nodes in `fusion/src/graphs.zig` that name a file of the group |
+| The group's graphs | The re-exports in the group's `src/root.zig` |
+| Which graphs carry the group's math-mode tag | The `.group` field of the entries in `PHASE1_AOT_MATRIX` and `DEVICE_SMOKE_GRAPHS` |
+| The kernels with a zero-overhead proof | The group's `air_proofs.zig` |
 
 </details>
 
@@ -359,10 +359,10 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | The Fast 8-bit tier has no attention kernels: the `int8` part of `attn` has types only. | INT8 attention kernels in `packages/groups/attn` (#221). |
 | The Metal precompiler does not include the generated sources, so they compile from Metal source at run time. | [#851](https://github.com/quicksilver-ai/quicksilver/issues/851): precompile every generated unit at build, from the same single list as the static units. It builds on [#723](https://github.com/quicksilver-ai/quicksilver/pull/723), which precompiles static units only. |
 | The zero-overhead check covers a fixed set of kernels and compares each hook only with itself. | Proofs for more graphs, and the IR proof tooling in #221 ("Proofs", [#215](https://github.com/quicksilver-ai/quicksilver/issues/215)). |
-| Only the Qwen4 benchmark suite times fused kernels, against their Qwen4 controls. No CI job runs it, and nothing times the `nax_bf16_gemm_*` or `nax_int8_gemm_*` graphs. | The paired A/B in #223 for the NAX graphs. |
+| Only the Qwen4 benchmark suite times fused kernels, against their Qwen4 controls. No CI job runs it, and nothing times the graphs tagged `nax_bf16` or `nax_int8`. | The paired A/B in #223 for the NAX graphs. |
 | Rule 6 refuses every `mlx` graph. | Unfused output types in the operation contracts and parity evidence (#223). |
 | The rules do not check cross-thread register reads or tail safety (correct results when a shape is not a multiple of the tile). | The maintainers plan to add these rules when an analysis of compiled AIR can compute those facts, as `fusion/src/tree.zig` says (#221 "Proofs"). |
-| Two sources set NAX math modes: `backends.tsv` declares `precise`, while `pipelineMathMode` gives `fast` or `mlx_safe`. Most Fast 8-bit graphs compile in `mlx_safe` because they carry the `qwen4` tag. | A decision on NAX math modes under #223. |
+| Two sources set NAX math modes: `backends.tsv` declares `precise`, while `pipelineMathMode` gives `fast` or `mlx_safe`. Some Fast 8-bit graphs compile in `mlx_safe` because they carry the `qwen4` tag. | A decision on NAX math modes under #223. |
 | The `fast_lossless` to `fast` mapping is marked temporary in `contract.zig`. | The math-mode owner work in [#520](https://github.com/quicksilver-ai/quicksilver/issues/520). |
 | No CI job runs `qwen4-fus-parity`, and the suite skips rows that need an MLX reference. | Add the suite to CI, and wire the MLX reference from #525 into it. |
 | All nodes and graphs live in `fusion/src/graphs.zig`. | Move each group's nodes and graphs into the group, as a follow-up to #835 under #221. |
