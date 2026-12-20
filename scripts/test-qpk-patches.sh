@@ -102,22 +102,22 @@ libs:
     rev: 0123456789abcdef0123456789abcdef01234567
 YAML
 awk '{
-  if ($0 == "    source: path") print "    source: github"
-  else if ($0 == "    resolved: path:upstream") print "    resolved: git+https://github.com/fixture/rdemo.git@main"
+  if ($0 == "        source: path") print "        source: github"
+  else if ($0 == "        resolved: path:upstream") print "        resolved: git+https://github.com/fixture/rdemo.git@main"
   else print
 }' base.lock > quickpack.lock
 reject "$qpk" patch edit rdemo src/value.txt
 grep -q InvalidLockfile unexpected.log
 awk '{
-  if ($0 == "    source: path") print "    source: github"
-  else if ($0 == "    resolved: path:upstream") { print "    resolved: git+https://github.com/fixture/rdemo.git@main"; print "    commit: main" }
+  if ($0 == "        source: path") print "        source: github"
+  else if ($0 == "        resolved: path:upstream") { print "        resolved: git+https://github.com/fixture/rdemo.git@main"; print "        commit: main" }
   else print
 }' base.lock > quickpack.lock
 reject "$qpk" patch edit rdemo src/value.txt
 grep -q InvalidLockfile unexpected.log
 awk '{
-  if ($0 == "    source: path") print "    source: github"
-  else if ($0 == "    resolved: path:upstream") { print "    resolved: git+https://github.com/fixture/rdemo.git@0123456789abcdef0123456789abcdef01234567"; print "    commit: 0123456789abcdef0123456789abcdef01234567" }
+  if ($0 == "        source: path") print "        source: github"
+  else if ($0 == "        resolved: path:upstream") { print "        resolved: git+https://github.com/fixture/rdemo.git@0123456789abcdef0123456789abcdef01234567"; print "        commit: 0123456789abcdef0123456789abcdef01234567" }
   else print
 }' base.lock > quickpack.lock
 "$qpk" patch edit rdemo src/value.txt
@@ -278,10 +278,16 @@ grep -qx recipe-overlay .quickpack/libs/demo/src/value.txt
 QPK_RECIPES="$root/ext-recipes/r.yaml" "$qpk" verify --endpoint metal
 "$qpk" install --frozen --offline --endpoint metal --recipe "$root/ext-recipes/r.yaml"
 
-# Plain verify without recipe refuses with the L1 message + hint.
+# Plain verify without recipe refuses fast with resolution drift (F12: plain verify
+# always validates the current lock section fingerprint when quickpack.yaml exists),
+# and without quickpack.yaml refuses with the L1 patch message + recipe hint.
+reject_fast env -u QUICKSILVER_ENDPOINT "$qpk" verify
+grep -Fq "FAIL resolution drift" unexpected.log || { cat unexpected.log >&2; exit 1; }
+mv quickpack.yaml quickpack.yaml.bak
 reject_fast env -u QUICKSILVER_ENDPOINT "$qpk" verify
 grep -Fq "does not match quickpack.lock" unexpected.log
 grep -Fq "pass the recipe that declares this patch" unexpected.log
+mv quickpack.yaml.bak quickpack.yaml
 
 # Wrong recipe directory refuses: with --recipe or QPK_RECIPES (resolution drift on v3 lock,
 # and LegacyLockfile on a v1 lock).
@@ -292,11 +298,12 @@ cp quickpack.lock abs-orig.lock
 python3 - <<'PY'
 import pathlib, re
 text = pathlib.Path("abs-orig.lock").read_text("ascii")
-text, n = re.subn(r'^version: 3\nresolution: "[0-9a-f]{64}"\n', "version: 1\n", text, count=1, flags=re.M)
-assert n == 1
-text = re.sub(r"^    (?:base_identity_sha256|source_sha256|prepared_sha256): .*\n", "", text, flags=re.M)
-text = re.sub(r"^    edges:\n(?:      .*\n)+", "    required_by:\n      - lp2\n", text, flags=re.M)
-pathlib.Path("quickpack.lock").write_text(text, "ascii")
+m = re.search(r'^    packages:\n((?:      .*\n)+)', text, flags=re.M)
+assert m, text
+pkgs = "\n".join(line[4:] for line in m.group(1).splitlines()) + "\n"
+pkgs = re.sub(r"^    (?:base_identity_sha256|source_sha256|prepared_sha256): .*\n", "", pkgs, flags=re.M)
+pkgs = re.sub(r"^    edges:\n(?:      .*\n)+", "    required_by:\n      - lp2\n", pkgs, flags=re.M)
+pathlib.Path("quickpack.lock").write_text("version: 1\npackages:\n" + pkgs, "ascii")
 PY
 reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify --endpoint metal
 grep -Fq "legacy v1 lockfile; run \`qpk lock\` to migrate" unexpected.log || { cat unexpected.log >&2; exit 1; }
@@ -310,12 +317,17 @@ reject_fast "$qpk" install --endpoint metal --recipe "$root/ext-recipes/r.yaml"
 unlink "$root/ext-recipes/patches/ov.txt"
 mv "$root/ext-recipes/patches/ov-target.txt" "$root/ext-recipes/patches/ov.txt"
 
-# `/net/example/x.patch` injected into quickpack.lock refuses fast without any recipe.
+# `/net/example/x.patch` injected into quickpack.lock refuses fast without any recipe
+# (resolution drift with quickpack.yaml; L1 recipe hint on standalone lock verify).
 cp quickpack.lock abs-orig.lock
 sed "s|[^[:space:]\"']*ext-recipes/patches/ov.txt|/net/example/x.patch|" abs-orig.lock > quickpack.lock
 grep -Fq "/net/example/x.patch" quickpack.lock
 reject_fast env -u QUICKSILVER_ENDPOINT "$qpk" verify
+grep -Fq "FAIL resolution drift" unexpected.log || { cat unexpected.log >&2; exit 1; }
+mv quickpack.yaml quickpack.yaml.bak
+reject_fast env -u QUICKSILVER_ENDPOINT "$qpk" verify
 grep -Fq "pass the recipe that declares this patch" unexpected.log
+mv quickpack.yaml.bak quickpack.yaml
 mv abs-orig.lock quickpack.lock
 
 # 5. Recipe-relative patches: (#346) and string adapter: (#416) unified under patchsrc

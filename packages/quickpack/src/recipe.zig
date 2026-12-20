@@ -157,6 +157,10 @@ pub const OwnedHostProbe = struct {
     features_origins: std.ArrayListUnmanaged(quickdevice.Origin) = .empty,
     tags: std.ArrayListUnmanaged([]const u8) = .empty,
     profile_path: ?[]u8 = null,
+    /// Resolved `quickdevice.DeviceProfile` with per-field and per-feature origins intact.
+    device_profile: quickdevice.DeviceProfile = .{},
+    /// `"probed"` or `"declared"` for concise one-line command diagnostics.
+    origin_label: []const u8 = "probed",
 
     pub fn deinit(self: *OwnedHostProbe, a: Allocator) void {
         if (self.name) |v| a.free(v);
@@ -185,6 +189,7 @@ pub const OwnedHostProbe = struct {
         for (self.tags.items) |t| a.free(t);
         self.tags.deinit(a);
         if (self.profile_path) |pp| a.free(pp);
+        self.device_profile.deinit(a);
     }
 
     pub fn asProbe(self: *const OwnedHostProbe) HostProbe {
@@ -270,7 +275,7 @@ fn appendCanonicalBackendUnique(
     }
 }
 
-/// Derives the `provided` backend list from a package manifest (#826):
+/// Derives the `provided` backend list from a package manifest (#826, #822):
 ///   named backend keys in `entrypoints:` (catalog shorthands + `"cpu"`)
 ///   ∪ top-level `endpoints:`
 ///   ∪ backend kinds of `backends:` deps (via `backend_catalog.byLibStem` and dep `endpoints:`).
@@ -361,6 +366,8 @@ fn ownedHostProbeFromDeviceProfile(
     var next: OwnedHostProbe = .{
         .schema_version = dp.schema_version,
         .endpoint = try allocator.dupe(u8, resolved_endpoint),
+        .device_profile = try dp.clone(allocator),
+        .origin_label = if (source_path_opt != null) "declared" else "probed",
     };
     errdefer next.deinit(allocator);
 
@@ -502,7 +509,12 @@ pub fn loadDeviceProfileFile(
 
     var owned_provided: ?[]const []const u8 = null;
     defer if (owned_provided) |p| allocator.free(p);
-    const provided: []const []const u8 = provided_opt orelse blk_p: {
+    const provided: []const []const u8 = if (provided_opt) |p|
+        (if (p.len > 0) p else blk_p: {
+            owned_provided = try manifestProvidedBackendsAlloc(allocator, null);
+            break :blk_p owned_provided.?;
+        })
+    else blk_p: {
         owned_provided = try manifestProvidedBackendsAlloc(allocator, null);
         break :blk_p owned_provided.?;
     };
@@ -603,7 +615,12 @@ pub fn resolveDeclarationWithEnvAlloc(
         std.debug.print("qpk: {s}\n", .{CPU_FALLBACK_NOTICE});
     }
 
-    return ownedHostProbeFromDeviceProfile(allocator, &res.profile, null, res.backend);
+    var out = try ownedHostProbeFromDeviceProfile(allocator, &res.profile, null, res.backend);
+    errdefer out.deinit(allocator);
+    if (catalog_id != null) {
+        out.origin_label = "declared";
+    }
+    return out;
 }
 
 pub const TargetEnv = declaration.EnvInput;
@@ -614,7 +631,7 @@ pub fn detectHostProbeAlloc(
     explicit_device: ?[]const u8,
     target_env: TargetEnv,
 ) !OwnedHostProbe {
-    return detectHostProbeWithIoAlloc(allocator, null, explicit_endpoint, explicit_device, target_env);
+    return detectHostProbeForManifestAlloc(allocator, null, null, explicit_endpoint, explicit_device, target_env);
 }
 
 pub fn detectHostProbeWithIoAlloc(
@@ -625,6 +642,17 @@ pub fn detectHostProbeWithIoAlloc(
     target_env: TargetEnv,
 ) !OwnedHostProbe {
     return detectHostProbeWithManifestAlloc(allocator, io_opt, explicit_endpoint, explicit_device, target_env, null);
+}
+
+pub fn detectHostProbeForManifestAlloc(
+    allocator: Allocator,
+    io_opt: ?std.Io,
+    m_opt: ?*const manifest.Manifest,
+    explicit_endpoint: ?[]const u8,
+    explicit_device: ?[]const u8,
+    target_env: TargetEnv,
+) !OwnedHostProbe {
+    return detectHostProbeWithManifestAlloc(allocator, io_opt, explicit_endpoint, explicit_device, target_env, m_opt);
 }
 
 pub fn detectHostProbeWithManifestAlloc(
@@ -643,6 +671,68 @@ pub fn detectHostProbeWithManifestAlloc(
     }, target_env, cwd_opt orelse "");
     defer decl.deinit(allocator);
     return resolveDeclarationWithEnvAlloc(allocator, io_opt, &decl, target_env.home, m_opt);
+}
+
+/// Emits one concise stderr line summarizing the resolved device, backend, and
+/// `target:`-filtered dependencies for commands that resolve the device/deps.
+pub fn printDeviceSummaryLine(
+    allocator: Allocator,
+    m_opt: ?*const manifest.Manifest,
+    probe: *const OwnedHostProbe,
+) void {
+    const id_label = probe.gpu_family orelse probe.device_id orelse probe.device orelse "cpu";
+    const chip_label = probe.chip orelse "unknown";
+
+    var matched: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer matched.deinit(allocator);
+    var skipped: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer skipped.deinit(allocator);
+
+    if (m_opt) |m| {
+        for (m.deps.items) |*d| {
+            if (d.target == null) continue;
+            if (d.matchesDevice(probe.endpoint, &probe.device_profile)) {
+                matched.append(allocator, d.name) catch {};
+            } else {
+                skipped.append(allocator, d.name) catch {};
+            }
+        }
+        std.mem.sort([]const u8, matched.items, {}, struct {
+            fn less(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.less);
+        std.mem.sort([]const u8, skipped.items, {}, struct {
+            fn less(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.less);
+    }
+
+    std.debug.print("qpk: device {s} \"{s}\" ({s}), backend {s}; targets matched=[", .{
+        id_label,
+        chip_label,
+        probe.origin_label,
+        probe.endpoint,
+    });
+    if (matched.items.len == 0) {
+        std.debug.print("none", .{});
+    } else {
+        for (matched.items, 0..) |name, idx| {
+            if (idx > 0) std.debug.print(",", .{});
+            std.debug.print("{s}", .{name});
+        }
+    }
+    std.debug.print("] skipped=[", .{});
+    if (skipped.items.len == 0) {
+        std.debug.print("none", .{});
+    } else {
+        for (skipped.items, 0..) |name, idx| {
+            if (idx > 0) std.debug.print(",", .{});
+            std.debug.print("{s}", .{name});
+        }
+    }
+    std.debug.print("]\n", .{});
 }
 
 pub const TargetSpec = devmatch.Target;

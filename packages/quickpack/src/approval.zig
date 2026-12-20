@@ -14,23 +14,27 @@ pub const Request = struct {
 
 const field = manifest.hashField;
 
-pub fn digest(build_path: []const u8, project: []const u8, name: []const u8, command: []const u8, source: []const u8, prepared: []const u8, identity: []const u8, endpoint: []const u8, device: ?[]const u8, recipes: []const u8, overlay: anytype, recipe_env: anytype, patches: anytype) [64]u8 {
+pub fn digest(
+    build_path: []const u8,
+    project: []const u8,
+    name: []const u8,
+    command: []const u8,
+    source: []const u8,
+    prepared: []const u8,
+    identity: []const u8,
+    endpoint: []const u8,
+    section_key: []const u8,
+    overlay: anytype,
+    patches: anytype,
+) [64]u8 {
     var hash = Sha.init(.{});
-    for ([_][]const u8{ "qpk-build-v2", build_path, project, name, command, source, prepared, identity, endpoint, device orelse "", recipes }) |v| field(&hash, v);
+    for ([_][]const u8{ "qpk-build-v3", build_path, project, name, command, source, prepared, identity, endpoint, section_key }) |v| field(&hash, v);
     for (patches) |patch| {
         field(&hash, patch.path);
         field(&hash, patch.sha256);
     }
     if (overlay) |ov| {
         var it = ov.env.iterator();
-        while (it.next()) |kv| {
-            field(&hash, kv.key_ptr.*);
-            field(&hash, kv.value_ptr.*);
-        }
-    }
-    field(&hash, "recipe-env");
-    if (recipe_env) |env| {
-        var it = env.iterator();
         while (it.next()) |kv| {
             field(&hash, kv.key_ptr.*);
             field(&hash, kv.value_ptr.*);

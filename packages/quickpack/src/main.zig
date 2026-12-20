@@ -484,14 +484,34 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .source = .project,
         .max_bytes = 0,
     }) catch {};
-    if (lock.findEntry(dep_name) != null) {
-        var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
+    var has_dep_in_lock = lock.findEntry(dep_name) != null;
+    if (!has_dep_in_lock) {
+        for (lock.sections.items) |*sec| {
+            if (sec.findEntry(dep_name) != null) {
+                has_dep_in_lock = true;
+                break;
+            }
+        }
+    }
+    if (has_dep_in_lock) {
+        const remove_ep = if (explicit_ep == null and explicit_dev == null and lock.sections.items.len == 1)
+            lock.sections.items[0].backend
+        else
+            explicit_ep;
+        var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, remove_ep, explicit_dev);
         defer rc.deinit(allocator);
         const recipe_dirs = rc.recipe_dirs.slice();
         const inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests, recipe_dirs);
+        const provided_backends = try m.providedBackendsAlloc(allocator);
+        defer {
+            for (provided_backends) |pb| allocator.free(pb);
+            if (provided_backends.len > 0) allocator.free(provided_backends);
+        }
         _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
             .remove_root = dep_name,
             .device = rc.probe.device,
+            .device_profile = &rc.probe.device_profile,
+            .provided_backends = @ptrCast(provided_backends),
             .expected_epoch = observed_epoch,
             .recipe_digest = inputs,
             .recipe_dirs = recipe_dirs,
@@ -669,6 +689,7 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
 
     var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
+    recipe.printDeviceSummaryLine(allocator, &m, &rc.probe);
 
     // A direct approval should resolve just that root and its dependencies.
     // Transitive approvals still need the full graph to locate their slot.
@@ -689,13 +710,14 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
     const recipe_dirs = rc.recipe_dirs.slice();
     var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
+    var expected_section_key: ?[]const u8 = null;
     var sort_lists = true;
     if (locked_mode) {
         const fm = try resolution.checkFingerprintWithRecipeDigests(
             &lf,
             &m,
             rc.probe.endpoint,
-            rc.probe.device,
+            &rc.probe.device_profile,
             allow_builds,
             rc.recipe_digests,
             recipe_dirs,
@@ -703,15 +725,16 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
         );
         inputs = fm.inputs;
         sort_lists = fm.sort_lists;
-        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, fm.expected, offline, recipe_dirs)) {
+        switch (try resolution.preflight(io, &lf, fm.section, &m, rc.probe.endpoint, &rc.probe.device_profile, fm.expected, offline, recipe_dirs)) {
             .warm => {
-                try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
-                std.debug.print("qpk: verified {d} locked packages from local store\n", .{lf.entries.items.len});
+                try fetcher.runtimeLibrariesForSection(allocator, manifest.STORE_DIR, fm.section, null);
+                std.debug.print("qpk: verified {d} locked packages from local store\n", .{fm.section.entries.items.len});
                 return;
             },
             .stage => {
                 if (offline) return error.StoreMiss;
                 expected_fingerprint = fm.expected;
+                expected_section_key = fm.section.key;
             },
         }
     } else {
@@ -723,6 +746,11 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
         reader_lease = null;
     }
     try fetcher.checkpoint("pause:before-lock");
+    const provided_backends = try m.providedBackendsAlloc(allocator);
+    defer {
+        for (provided_backends) |pb| allocator.free(pb);
+        if (provided_backends.len > 0) allocator.free(provided_backends);
+    }
     const installed = try fetcher.installTransactional(
         allocator,
         io,
@@ -736,8 +764,11 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
             .run_builds = allow_builds,
             .request = if (request) |*r| r else null,
             .device = rc.probe.device,
+            .device_profile = &rc.probe.device_profile,
+            .provided_backends = @ptrCast(provided_backends),
             .recipe_digest = inputs,
             .expected_fingerprint = expected_fingerprint,
+            .expected_section_key = expected_section_key,
             .expected_epoch = observed_epoch,
             .sort_lists = sort_lists,
             .recipe_env = if (rc.applied.env.count() > 0) &rc.applied.env else null,
@@ -883,22 +914,25 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             defer root_m.deinit();
             var rc = try applyClassifiedDeclaration(allocator, io, &decl, &root_m, ctx.cli_env.cfg.get(.home));
             defer rc.deinit(allocator);
+            recipe.printDeviceSummaryLine(allocator, &root_m, &rc.probe);
             active_endpoint_owned = try allocator.dupe(u8, rc.probe.endpoint);
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
-                var st = store.Store.open(allocator, ".", .live) catch |err| switch (err) {
-                    error.NotInstalled => null,
-                    else => return err,
-                };
-                defer if (st) |*s| s.close();
-                if (st) |*s| {
-                    var pkg = s.openPackage(d.kind, d.name) catch |err| switch (err) {
+                if (d.matchesDevice(rc.probe.endpoint, &rc.probe.device_profile)) {
+                    var st = store.Store.open(allocator, ".", .live) catch |err| switch (err) {
                         error.NotInstalled => null,
                         else => return err,
                     };
-                    defer if (pkg) |*p| p.close();
-                    if (pkg) |*p| {
-                        resolved_opt = try dep_manifest.loadDepEntrypoint(allocator, io, d, p, rc.probe.endpoint);
+                    defer if (st) |*s| s.close();
+                    if (st) |*s| {
+                        var pkg = s.openPackage(d.kind, d.name) catch |err| switch (err) {
+                            error.NotInstalled => null,
+                            else => return err,
+                        };
+                        defer if (pkg) |*p| p.close();
+                        if (pkg) |*p| {
+                            resolved_opt = try dep_manifest.loadDepEntrypoint(allocator, io, d, p, rc.probe.endpoint);
+                        }
                     }
                 }
             }
@@ -929,6 +963,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             if (pkg_m_opt) |*pm| pm else null,
                         );
                         defer probe.deinit(allocator);
+                        recipe.printDeviceSummaryLine(allocator, if (pkg_m_opt) |*pm| pm else null, &probe);
                         active_endpoint_owned = try allocator.dupe(u8, probe.endpoint);
                         break :blk_dep_ep active_endpoint_owned.?;
                     };
@@ -944,11 +979,18 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             if (dep_manifest.loadDepManifestAt(allocator, io, ".")) |maybe_m| {
                 if (maybe_m) |loaded| break :blk_rm loaded;
             } else |err| return err;
-            break :blk_rm try readManifest(allocator, io);
+            break :blk_rm readManifest(allocator, io) catch |err| {
+                if (err == error.ManifestNotFound) {
+                    var probe = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.cfg.get(.home), null);
+                    probe.deinit(allocator);
+                }
+                return err;
+            };
         };
         defer m.deinit();
         var rc = try applyClassifiedDeclaration(allocator, io, &decl, &m, ctx.cli_env.cfg.get(.home));
         defer rc.deinit(allocator);
+        recipe.printDeviceSummaryLine(allocator, &m, &rc.probe);
         active_endpoint_owned = try allocator.dupe(u8, rc.probe.endpoint);
         if (m.resolveEntrypoint(rc.probe.endpoint)) |root_ep| {
             resolved_opt = try root_ep.clone(allocator);
@@ -958,6 +1000,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const active_endpoint: []const u8 = active_endpoint_owned orelse blk_fb: {
         var probe = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.cfg.get(.home), null);
         defer probe.deinit(allocator);
+        recipe.printDeviceSummaryLine(allocator, null, &probe);
         active_endpoint_owned = try allocator.dupe(u8, probe.endpoint);
         break :blk_fb active_endpoint_owned.?;
     };
@@ -1018,7 +1061,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         return error.LegacyLockfile;
     }
 
-    if (lf.entries.items.len == 0) {
+    if (lf.sections.items.len == 0) {
         std.debug.print("qpk verify: FAIL '{s}' has no locked packages\n", .{manifest.LOCK_FILE});
         return error.EmptyLockfile;
     }
@@ -1035,24 +1078,67 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var target_opt: ?AppliedTarget = null;
     defer if (target_opt) |*t| t.deinit(allocator);
 
-    const recipe_dirs: []const patchsrc.RecipeDirEntry = if (decl.hasAny()) blk_rc: {
-        var m = try readManifest(allocator, io);
-        defer m.deinit();
-        target_opt = try applyClassifiedDeclaration(allocator, io, &decl, &m, ctx.cli_env.cfg.get(.home));
-        const rc = &target_opt.?;
-        const dirs = rc.recipe_dirs.slice();
-        _ = try resolution.checkFingerprintWithRecipeDigests(
-            &lf,
-            &m,
-            rc.probe.endpoint,
-            rc.probe.device,
-            null,
-            rc.recipe_digests,
-            dirs,
-            "qpk verify",
-        );
-        break :blk_rc dirs;
-    } else &.{};
+    const has_explicit_target = decl.hasAny();
+
+    var m_opt: ?manifest.Manifest = if (has_explicit_target)
+        try readManifest(allocator, io)
+    else
+        (readManifest(allocator, io) catch |err| switch (err) {
+            error.ManifestNotFound => null,
+            else => return err,
+        });
+    defer if (m_opt) |*m| m.deinit();
+
+    var standalone_probe_opt: ?recipe.OwnedHostProbe = null;
+    defer if (standalone_probe_opt) |*p| p.deinit(allocator);
+
+    const active_sec: *const manifest.LockSection = blk_sec: {
+        if (m_opt) |*m| {
+            // DeepSeek F12: plain `qpk verify` ALWAYS resolves the current lock section
+            // and validates its resolution fingerprint unconditionally whenever `quickpack.yaml`
+            // exists (not gated on `--endpoint`/`--device`/`--recipe` flags or env vars).
+            target_opt = try applyClassifiedDeclaration(allocator, io, &decl, m, ctx.cli_env.cfg.get(.home));
+            const rc = &target_opt.?;
+            recipe.printDeviceSummaryLine(allocator, m, &rc.probe);
+            const fm = try resolution.checkFingerprintWithRecipeDigests(
+                &lf,
+                m,
+                rc.probe.endpoint,
+                &rc.probe.device_profile,
+                null,
+                rc.recipe_digests,
+                rc.recipe_dirs.slice(),
+                "qpk verify",
+            );
+            break :blk_sec fm.section;
+        }
+        standalone_probe_opt = recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.cfg.get(.home), null) catch |err| blk_sp: {
+            if (!has_explicit_target and lf.sections.items.len == 1 and
+                (err == error.NoUsableBackend or err == error.BackendChoiceNeeded or err == error.UnsupportedEndpoint))
+            {
+                break :blk_sp null;
+            }
+            return err;
+        };
+        if (standalone_probe_opt) |*sp| recipe.printDeviceSummaryLine(allocator, null, sp);
+        if (standalone_probe_opt) |*probe| {
+            if (try lf.resolveActiveSection(allocator, null, probe.endpoint, &probe.device_profile)) |sec| {
+                break :blk_sec sec;
+            }
+        }
+        if (lf.sections.items.len == 1) break :blk_sec &lf.sections.items[0];
+        std.debug.print("qpk verify: FAIL resolution drift (no lockfile section for endpoint={s})\n", .{if (standalone_probe_opt) |*p| p.endpoint else "unknown"});
+        return error.ResolutionDrift;
+    };
+    const recipe_dirs: []const patchsrc.RecipeDirEntry = if (target_opt) |*rc| rc.recipe_dirs.slice() else &.{};
+
+    if (active_sec.entries.items.len == 0) {
+        const allow_empty_target = active_sec.resolution != null and m_opt != null and m_opt.?.deps.items.len > 0;
+        if (!allow_empty_target) {
+            std.debug.print("qpk verify: FAIL '{s}' has no locked packages\n", .{manifest.LOCK_FILE});
+            return error.EmptyLockfile;
+        }
+    }
 
     // A symlinked store always fails PathEscape. A missing store is fine only
     // when the lock has no packages (checked before the loop); with entries it
@@ -1068,7 +1154,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer if (st_opt) |*s| s.close();
 
     var ok: usize = 0;
-    for (lf.entries.items) |*e| {
+    for (active_sec.entries.items) |*e| {
         const expected_hex = try manifest.validateLockedPin(e);
         var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
             error.NotInstalled => {
@@ -1123,7 +1209,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         std.debug.print(")\n", .{});
         ok += 1;
     }
-    try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
+    try fetcher.runtimeLibrariesForSection(allocator, manifest.STORE_DIR, active_sec, null);
     std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{ok});
 }
 
@@ -1281,15 +1367,35 @@ fn cmdRecipeInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
 }
 
-fn printTransitiveTree(
+fn activeLockEntries(
+    allocator: std.mem.Allocator,
+    io: std.Io,
     lf: *const manifest.Lockfile,
+    m_opt: ?*const manifest.Manifest,
+) []const manifest.LockEntry {
+    if (lf.isLegacy() or lf.entries.items.len > 0) return lf.entries.items;
+    if (lf.sections.items.len == 0) return &.{};
+    if (lf.sections.items.len == 1) return lf.sections.items[0].entries.items;
+    if (recipe.detectHostProbeForManifestAlloc(allocator, io, m_opt, null, null, .{})) |probe_val| {
+        var probe = probe_val;
+        defer probe.deinit(allocator);
+        if (lf.resolveActiveSection(allocator, m_opt, probe.endpoint, &probe.device_profile) catch null) |sec| {
+            return sec.entries.items;
+        }
+    } else |_| {}
+    return lf.sections.items[0].entries.items;
+}
+
+fn printTransitiveTree(
+    allocator: std.mem.Allocator,
+    entries: []const manifest.LockEntry,
     parent_name: []const u8,
     depth: usize,
     ancestors: *[32][]const u8,
     anc_len: usize,
 ) void {
     if (depth >= 16 or anc_len >= ancestors.len) return;
-    for (lf.entries.items) |*le| {
+    for (entries) |*le| {
         if (!le.hasRequester(parent_name)) continue;
 
         var pad: usize = 0;
@@ -1300,8 +1406,8 @@ fn printTransitiveTree(
         if (le.subdir) |sd| {
             std.debug.print(", subdir={s}", .{sd});
         }
-        if (le.displayVersionAlloc(lf.allocator, null) catch null) |lv| {
-            defer lf.allocator.free(lv);
+        if (le.displayVersionAlloc(allocator, null) catch null) |lv| {
+            defer allocator.free(lv);
             std.debug.print(", locked={s}", .{lv});
         }
         if (le.isTransitive()) {
@@ -1319,12 +1425,12 @@ fn printTransitiveTree(
             std.debug.print(", cycle)\n", .{});
             continue;
         }
-        const rel_path = store.lockInstallPath(lf.allocator, le.kind, le.name) catch return;
-        defer lf.allocator.free(rel_path);
+        const rel_path = store.lockInstallPath(allocator, le.kind, le.name) catch return;
+        defer allocator.free(rel_path);
         std.debug.print(") -> {s}\n", .{rel_path});
 
         ancestors[anc_len] = le.name;
-        printTransitiveTree(lf, le.name, depth + 1, ancestors, anc_len + 1);
+        printTransitiveTree(allocator, entries, le.name, depth + 1, ancestors, anc_len + 1);
     }
 }
 
@@ -1348,7 +1454,8 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk licenses", true, "");
     defer lf.deinit();
 
-    std.debug.print("License Compliance & Attribution Audit ({d} locked package(s)):\n", .{lf.entries.items.len});
+    const entries = activeLockEntries(allocator, io, &lf, if (m_opt) |*m| m else null);
+    std.debug.print("License Compliance & Attribution Audit ({d} locked package(s)):\n", .{entries.len});
     var blocked_count: usize = 0;
     var missing_count: usize = 0;
     var st_opt = store.Store.openOptional(allocator, ".", .live) catch |err| switch (err) {
@@ -1360,7 +1467,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         error.NotInstalled => null,
     };
     defer if (st_opt) |*s| s.close();
-    for (lf.entries.items) |*e| {
+    for (entries) |*e| {
         var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
             error.NotInstalled => {
                 std.debug.print("  [{s}] {s} ({s}): NOT INSTALLED\n", .{
@@ -1381,7 +1488,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         const is_code = e.kind == .backend or e.kind == .kernel or e.kind == .lib;
         var rep = try license.checkPackageLicense(allocator, io, &pkg, is_code, policy_opt);
         defer rep.deinit();
-        const spdx = rep.primary_license orelse (e.license orelse "MISSING");
+        const spdx = rep.primary_license orelse "MISSING";
         const status = if (rep.blocked) "BLOCKED" else "OK";
         std.debug.print("  [{s}] {s} ({s}): spdx={s}, category={s}, license_file={s}, notice={s} -> {s}\n", .{
             e.kind.sectionPrefix(),
@@ -1409,7 +1516,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             std.debug.print("qpk licenses: package store not installed; no notices written\n", .{});
             std.process.exit(2);
         };
-        const notices_md = try lf.generateNotices(allocator, io, st, proj_name, proj_ver);
+        const notices_md = try manifest.generateNoticesForEntries(allocator, io, st, proj_name, proj_ver, entries);
         defer allocator.free(notices_md);
         try fetcher.writeNoticesFile(allocator, notices_path, notices_md);
         std.debug.print("qpk licenses: wrote attribution notices to '{s}'\n", .{notices_path});
@@ -1454,12 +1561,13 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         error.IoFailed => return error.IoFailed,
     };
     defer st.close();
-    const notices_md = try lf.generateNotices(allocator, io, &st, proj_name, proj_ver);
+    const entries = activeLockEntries(allocator, io, &lf, if (m_opt) |*m| m else null);
+    const notices_md = try manifest.generateNoticesForEntries(allocator, io, &st, proj_name, proj_ver, entries);
     defer allocator.free(notices_md);
 
     if (write_file) {
         try fetcher.writeNoticesFile(allocator, out_path, notices_md);
-        std.debug.print("qpk notices: wrote '{s}' ({d} package(s))\n", .{ out_path, lf.entries.items.len });
+        std.debug.print("qpk notices: wrote '{s}' ({d} package(s))\n", .{ out_path, entries.len });
     } else {
         try std.Io.File.stdout().writeStreamingAll(io, notices_md);
     }
@@ -1821,12 +1929,13 @@ fn validatePublishPackage(
         error.NotInstalled => null,
     };
     defer if (pst) |*s| s.close();
-    if (pst == null and lf.entries.items.len > 0) {
+    const pub_entries = activeLockEntries(allocator, io, &lf, &m);
+    if (pst == null and pub_entries.len > 0) {
         std.debug.print("qpk publish: package store not installed\n", .{});
         return error.NotInstalled;
     }
 
-    for (lf.entries.items) |*e| {
+    for (pub_entries) |*e| {
         const s = if (pst) |*ps| ps else {
             std.debug.print("qpk publish: package store not installed\n", .{});
             return error.NotInstalled;
@@ -2233,11 +2342,24 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             }
         }
     }
+    const list_entries: []const manifest.LockEntry = blk_le: {
+        if (!lf.isLegacy()) {
+            if (try lf.resolveActiveSection(allocator, &m, rc.probe.endpoint, &rc.probe.device_profile)) |sec| {
+                break :blk_le sec.entries.items;
+            }
+        }
+        break :blk_le lf.defaultEntries();
+    };
     std.debug.print("Dependencies ({d}):\n", .{m.deps.items.len});
     for (m.deps.items) |d| {
         const rel = try store.lockInstallPath(allocator, d.kind, d.name);
         defer allocator.free(rel);
-        const lock_ent = lf.findEntry(d.name);
+        const lock_ent: ?*const manifest.LockEntry = blk_fe: {
+            for (list_entries) |*cand| {
+                if (std.mem.eql(u8, cand.name, d.name)) break :blk_fe cand;
+            }
+            break :blk_fe null;
+        };
 
         std.debug.print("  [{s}] {s} ({s}", .{ d.kind.sectionPrefix(), d.name, d.source.asString() });
         if (d.subdir) |sd| {
@@ -2257,9 +2379,6 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         if (lock_ent) |le| {
             if (le.adapter) |ad| {
                 std.debug.print(", adapter={s}", .{ad});
-            }
-            if (le.license) |lic| {
-                std.debug.print(", license={s}", .{lic});
             }
             if (d.applied_recipe == null) {
                 if (le.recipe) |lr| std.debug.print(", locked_recipe={s}", .{lr});
@@ -2288,7 +2407,7 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         var ancestors: [32][]const u8 = undefined;
         ancestors[0] = m.name;
         ancestors[1] = d.name;
-        printTransitiveTree(&lf, d.name, 1, &ancestors, 2);
+        printTransitiveTree(allocator, list_entries, d.name, 1, &ancestors, 2);
     }
     if (m.scripts.items.len > 0) {
         std.debug.print("Scripts ({d}):\n", .{m.scripts.items.len});
@@ -2478,12 +2597,12 @@ const ScanStoreTrust = struct {
 fn verifyStoreTrusted(
     gpa: std.mem.Allocator,
     store_root_path: []const u8,
-    lf: *const manifest.Lockfile,
+    entries: []const manifest.LockEntry,
     trusted_files: *std.StringHashMapUnmanaged(void),
 ) !void {
     const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
-    try fetcher.verifyGenerationKinds(gpa, manifest.STORE_DIR, lf, &wired_kinds);
-    try fetcher.verifyRuntimeLibrariesTrusted(gpa, store_root_path, lf, trusted_files);
+    try fetcher.verifyGenerationEntries(gpa, manifest.STORE_DIR, entries, &wired_kinds);
+    try fetcher.runtimeLibrariesEntries(gpa, store_root_path, entries, null, trusted_files);
 }
 
 /// Single owner for `qpk scan` lockfile validation and verified-store native trust.
@@ -2533,13 +2652,14 @@ fn buildScanTrust(
     if (!store_accessible) return out;
 
     const lf = &out.lockfile.?;
-    if (lf.entries.items.len == 0) {
+    const scan_entries = activeLockEntries(gpa, io, lf, null);
+    if (scan_entries.len == 0) {
         std.debug.print("qpk scan: store has no wired libraries\n", .{});
         return out;
     }
 
     const verify_ok = blk_v: {
-        verifyStoreTrusted(gpa, store_root_path, lf, &out.trusted_files) catch |err| {
+        verifyStoreTrusted(gpa, store_root_path, scan_entries, &out.trusted_files) catch |err| {
             if (err == error.OutOfMemory) return err;
             clearTrustedSet(gpa, &out.trusted_files);
             std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
@@ -2638,9 +2758,10 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             var empty_lf = manifest.Lockfile.init(gpa);
             defer empty_lf.deinit();
             const lf = if (scan_trust.lockfile) |*lf_ptr| lf_ptr else &empty_lf;
+            const store_entries = activeLockEntries(gpa, io, lf, if (root_m_opt) |*rm| rm else null);
             var st = store.Store.open(gpa, ".", .live) catch |err| switch (err) {
                 error.NotInstalled => {
-                    if (lf.entries.items.len > 0) {
+                    if (store_entries.len > 0) {
                         std.debug.print("[HIGH] {s} (package-missing): lock lists packages but the store is not installed\n", .{manifest.STORE_DIR});
                         total_high += 1;
                     }
@@ -2658,7 +2779,7 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 },
             };
             defer st.close();
-            for (lf.entries.items) |*le| {
+            for (store_entries) |*le| {
                 var pkg = st.openPackage(le.kind, le.name) catch |err| switch (err) {
                     error.NotInstalled => {
                         const rel = try store.lockInstallPath(gpa, le.kind, le.name);
@@ -2748,15 +2869,15 @@ fn cmdRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdTree(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    return graph.run(ctx.gpa, ctx.io, .tree, null, null);
+    return graph.run(ctx.gpa, ctx.io, .tree, null, null, ctx.cli_env.targetEnv());
 }
 
 fn cmdWhy(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    return graph.run(ctx.gpa, ctx.io, .why, parsed.positional(0).?, null);
+    return graph.run(ctx.gpa, ctx.io, .why, parsed.positional(0).?, null, ctx.cli_env.targetEnv());
 }
 
 fn cmdPath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    return graph.run(ctx.gpa, ctx.io, .path, parsed.positional(0).?, parsed.get("--from"));
+    return graph.run(ctx.gpa, ctx.io, .path, parsed.positional(0).?, parsed.get("--from"), ctx.cli_env.targetEnv());
 }
 
 fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) anyerror!void {
@@ -2841,6 +2962,7 @@ fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer m.deinit();
     var rc = try collectAndApplyRecipes(gpa, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
     defer rc.deinit(gpa);
+    recipe.printDeviceSummaryLine(gpa, &m, &rc.probe);
     const exit_code = try runner.runScriptWithDeclaration(
         gpa,
         io,

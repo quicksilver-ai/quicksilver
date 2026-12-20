@@ -201,6 +201,10 @@ test "golden: THIRD_PARTY_NOTICES.md output is byte-identical" {
     try tmp.dir.createDirPath(io, "store/kernels/alpha");
     try tmp.dir.createDirPath(io, "store/backends/gamma");
     try tmp.dir.createDirPath(io, "store/weights/delta");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/weights/delta/quickpack.yaml",
+        .data = "package:\n  name: delta\n  version: 1.2.3\n  license: BSD-3-Clause\n",
+    });
     const store = try std.fmt.allocPrint(a, "{s}/store", .{root});
     defer a.free(store);
     const d0 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -210,15 +214,14 @@ test "golden: THIRD_PARTY_NOTICES.md output is byte-identical" {
         name: []const u8,
         kind: manifest.DepKind,
         resolved: []const u8,
-        license: ?[]const u8,
         commit: ?[]const u8,
         transitive: bool,
         sha: []const u8,
     }{
-        .{ .name = "beta", .kind = .lib, .resolved = "path:../beta", .license = "Apache-2.0", .commit = null, .transitive = true, .sha = "1111111111111111111111111111111111111111111111111111111111111111" },
-        .{ .name = "alpha", .kind = .kernel, .resolved = "git+https://example.org/alpha.git@main", .license = null, .commit = "0123456789abcdef0123456789abcdef01234567", .transitive = false, .sha = d0 },
-        .{ .name = "gamma", .kind = .backend, .resolved = "path:../gamma", .license = null, .commit = null, .transitive = false, .sha = "2222222222222222222222222222222222222222222222222222222222222222" },
-        .{ .name = "delta", .kind = .weight, .resolved = "url:https://example.org/delta.tar.gz", .license = "BSD-3-Clause", .commit = null, .transitive = false, .sha = "3333333333333333333333333333333333333333333333333333333333333333" },
+        .{ .name = "beta", .kind = .lib, .resolved = "path:../beta", .commit = null, .transitive = true, .sha = "1111111111111111111111111111111111111111111111111111111111111111" },
+        .{ .name = "alpha", .kind = .kernel, .resolved = "git+https://example.org/alpha.git@main", .commit = "0123456789abcdef0123456789abcdef01234567", .transitive = false, .sha = d0 },
+        .{ .name = "gamma", .kind = .backend, .resolved = "path:../gamma", .commit = null, .transitive = false, .sha = "2222222222222222222222222222222222222222222222222222222222222222" },
+        .{ .name = "delta", .kind = .weight, .resolved = "url:https://example.org/delta.tar.gz", .commit = null, .transitive = false, .sha = "3333333333333333333333333333333333333333333333333333333333333333" },
     };
     for (entries) |e| {
         try lf.entries.append(a, .{
@@ -228,7 +231,6 @@ test "golden: THIRD_PARTY_NOTICES.md output is byte-identical" {
             .resolved = try a.dupe(u8, e.resolved),
             .base_identity_sha256 = try a.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ d0),
             .commit = if (e.commit) |c| try a.dupe(u8, c) else null,
-            .license = if (e.license) |l| try a.dupe(u8, l) else null,
             .sha256 = try a.dupe(u8, e.sha),
             .edges = blk: {
                 var list: std.ArrayListUnmanaged(manifest.LockEdge) = .empty;

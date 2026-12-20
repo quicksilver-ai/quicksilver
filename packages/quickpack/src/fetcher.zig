@@ -12,6 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const quickdevice = @import("quickdevice");
 const manifest = @import("manifest.zig");
 const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
@@ -359,6 +360,14 @@ pub const InstallOptions = struct {
     defer_wiring: bool = false,
     remove_root: ?[]const u8 = null,
     device: ?[]const u8 = null,
+    /// Resolved device profile used to evaluate dependency `target:` filters and Lock v4 sections.
+    device_profile: ?*const quickdevice.DeviceProfile = null,
+    /// Canonical sorted backends declared by `quickpack.yaml` (written to Lock v4 `provided_backends`).
+    provided_backends: []const []const u8 = &.{},
+    /// Active Lock v4 section key bound into `qpk-build-v3` permits.
+    section_key: ?[]const u8 = null,
+    /// Expected Lock v4 section key enforced on frozen installs.
+    expected_section_key: ?[]const u8 = null,
     expected_fingerprint: ?[64]u8 = null,
     expected_epoch: ?u64 = null,
     /// Canonical list order flag for resolution fingerprints.
@@ -1299,7 +1308,9 @@ pub fn findMatchingRecord(
     base_id: []const u8,
     from: []const u8,
 ) ?MatchedRecord {
-    if (snapshot.isLegacy()) return null;
+    if (snapshot.legacy_version) |lv| {
+        if (lv != 3) return null;
+    }
     var scope_buf: [2][]const u8 = undefined;
     const scope_names = depScopeNames(dep.name, dep.subdir, &scope_buf);
 
@@ -2072,28 +2083,29 @@ pub fn releaseInputError(allocator: Allocator, dep: *const manifest.DepSpec) ?[]
 
 /// Validates a package-local lockfile during `qpk publish`:
 /// 1. Refuses legacy lockfiles (v1/v2).
-/// 2. Every lock entry passes `manifest.validateLockedPin`.
-/// 3. Calls `bindEdgeReplay` per root dependency, refusing `head`, moving `rev:`, or `.path` roots (M27).
-/// 4. Every manifest dependency without an `endpoints:` list has a lock entry at its name with matching slot key.
-pub fn validatePublishLock(
+fn borrowedEntryList(entries: []const manifest.LockEntry) std.ArrayListUnmanaged(manifest.LockEntry) {
+    var list = std.ArrayListUnmanaged(manifest.LockEntry).initBuffer(@constCast(entries));
+    list.items.len = entries.len;
+    return list;
+}
+
+fn validatePublishSection(
     allocator: Allocator,
     m: *const manifest.Manifest,
-    lf: *const manifest.Lockfile,
+    entries: []const manifest.LockEntry,
+    root_from: []const u8,
 ) FetchError!void {
-    if (lf.isLegacy()) {
-        std.debug.print("qpk publish: legacy v{d} lockfile; run `qpk lock` to migrate\n", .{lf.legacy_version.?});
-        return FetchError.LegacyLockfile;
-    }
-    for (lf.entries.items) |*entry| {
+    const view: manifest.Lockfile = .{
+        .allocator = allocator,
+        .entries = borrowedEntryList(entries),
+    };
+    for (entries) |*entry| {
         _ = manifest.validateLockedPin(entry) catch return FetchError.UnpinnedDependency;
     }
-    const root_from = try manifest.formatRootFromAlloc(allocator, m.name);
-    defer allocator.free(root_from);
-
     for (m.deps.items) |*dep| {
-        const entry_opt = lf.findEntry(dep.name);
+        const entry_opt = view.findEntry(dep.name);
         if (entry_opt == null) {
-            if (dep.endpoints.items.len > 0) continue;
+            if (dep.endpoints.items.len > 0 or dep.target != null) continue;
             std.debug.print("qpk publish: lockfile is missing entry for required dependency '{s}'\n", .{dep.name});
             return FetchError.UnpinnedDependency;
         }
@@ -2118,7 +2130,7 @@ pub fn validatePublishLock(
         }
         const base_id = try manifest.baseIdentitySha256(allocator, dep);
         defer allocator.free(base_id);
-        var bound = bindEdgeReplay(allocator, lf, dep, base_id, root_from) catch |err| switch (err) {
+        var bound = bindEdgeReplay(allocator, &view, dep, base_id, root_from) catch |err| switch (err) {
             FetchError.OutOfMemory => return FetchError.OutOfMemory,
             else => {
                 std.debug.print("qpk publish: lock entry '{s}' does not match manifest dependency\n", .{entry.name});
@@ -2139,6 +2151,30 @@ pub fn validatePublishLock(
             return FetchError.UnpinnedDependency;
         }
     }
+}
+
+/// 2. Every lock entry passes `manifest.validateLockedPin`.
+/// 3. Calls `bindEdgeReplay` per root dependency, refusing `head`, moving `rev:`, or `.path` roots (M27).
+/// 4. Every manifest dependency without an `endpoints:` or `target:` filter has a lock entry at its name with matching slot key.
+pub fn validatePublishLock(
+    allocator: Allocator,
+    m: *const manifest.Manifest,
+    lf: *const manifest.Lockfile,
+) FetchError!void {
+    if (lf.isLegacy()) {
+        std.debug.print("qpk publish: legacy v{d} lockfile; run `qpk lock` to migrate\n", .{lf.legacy_version.?});
+        return FetchError.LegacyLockfile;
+    }
+    const root_from = try manifest.formatRootFromAlloc(allocator, m.name);
+    defer allocator.free(root_from);
+
+    if (lf.sections.items.len > 0) {
+        for (lf.sections.items) |*sec| {
+            try validatePublishSection(allocator, m, sec.entries.items, root_from);
+        }
+        return;
+    }
+    try validatePublishSection(allocator, m, lf.entries.items, root_from);
 }
 
 fn validateOptionalSha256Pin(dep: *const manifest.DepSpec) FetchError!void {
@@ -2639,7 +2675,7 @@ pub fn installDepWithOptions(
     // Mandatory License Compliance & Attribution check — runs UNCONDITIONALLY on the post-adapter
     // tree of EVERY package (native Quicksilver, adapted third-party with its copied shim and
     // synthesized `.quickpack-adapted.yaml`, monorepo subdirs, direct, transitive, and post-patch)
-    // BEFORE any build! The decision is persisted as `license:` in `quickpack.lock`.
+    // BEFORE any build! Lock v4 omits `license:` (license-gate rev 3 D2(a)).
     const resolved_license = try runLicenseCheck(
         allocator,
         io,
@@ -2648,7 +2684,7 @@ pub fn installDepWithOptions(
         dep.kind,
         options.license_policy,
     );
-    errdefer if (resolved_license) |rl| allocator.free(rl);
+    if (resolved_license) |rl| allocator.free(rl);
 
     const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
     const prepared = if (wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
@@ -2658,8 +2694,19 @@ pub fn installDepWithOptions(
         if (options.request != null or (options.enforce_approval and options.run_builds)) {
             const project = try realpathAlloc(allocator, ".");
             defer allocator.free(project);
-            const id = try manifest.baseIdentityDigest(allocator, dep);
-            const token = approval.digest(options.build_path, project, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, options.device, &options.recipe_digest, overlay_ptr, options.recipe_env, applied_patches.items);
+            const id = manifest.slotKeyDigest(base_id, resolved_commit);
+            const default_prof: quickdevice.DeviceProfile = .{};
+            const prof = options.device_profile orelse &default_prof;
+            const fallback_sec = try manifest.formatSectionKeyAlloc(
+                allocator,
+                active_endpoint,
+                manifest.profileOsName(prof),
+                manifest.profileArchName(prof),
+                &.{},
+            );
+            defer allocator.free(fallback_sec);
+            const sec_key = options.section_key orelse fallback_sec;
+            const token = approval.digest(options.build_path, project, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items);
             if (options.request) |request| {
                 if (std.mem.eql(u8, request.name, slot_name)) {
                     request.digest = token;
@@ -2667,7 +2714,7 @@ pub fn installDepWithOptions(
                 }
             } else {
                 approval.check(allocator, io, options.home_env, token, false) catch {
-                    std.debug.print("qpk: unapproved build for {s}. Review inputs and run qpk approve {s} with the same target and recipes.\n", .{ slot_name, slot_name });
+                    std.debug.print("qpk: unapproved build for {s}. Review inputs and run qpk approve {s} with the same target.\n", .{ slot_name, slot_name });
                     return FetchError.BuildApprovalRequired;
                 };
             }
@@ -2743,7 +2790,6 @@ pub fn installDepWithOptions(
         .base_identity_sha256 = base_id,
         .commit = resolved_commit,
         .adapter = resolved_adapter,
-        .license = resolved_license,
         .recipe = recipe_dup,
         .patches = applied_patches,
         .limits = dep.archive_limits,
@@ -2761,8 +2807,25 @@ fn requestDigest(a: Allocator, dep: *const manifest.DepSpec, endpoint: []const u
     var deps: std.ArrayList(manifest.DepSpec) = .initBuffer(&buf);
     deps.appendAssumeCapacity(dep.*);
     const view: manifest.Manifest = .{ .allocator = a, .name = dep.name, .version = dep.name, .deps = deps };
-    const empty: manifest.Lockfile = .{ .allocator = a };
-    return empty.fingerprintOrder(&view, endpoint, options.device, options.run_builds, options.recipe_digest, options.sort_lists) catch return FetchError.OutOfMemory;
+    const default_prof: quickdevice.DeviceProfile = .{};
+    const prof = options.device_profile orelse &default_prof;
+    const os_str = manifest.profileOsName(prof);
+    const arch_str = manifest.profileArchName(prof);
+    const triple = manifest.formatSectionKeyAlloc(
+        a,
+        endpoint,
+        os_str,
+        arch_str,
+        &.{},
+    ) catch return FetchError.OutOfMemory;
+    defer a.free(triple);
+    const empty_sec: manifest.LockSection = .{
+        .key = triple,
+        .backend = @constCast(endpoint),
+        .os = @constCast(os_str),
+        .arch = @constCast(arch_str),
+    };
+    return empty_sec.fingerprintOrder(a, &view, options.run_builds, options.recipe_digest, options.sort_lists) catch return FetchError.OutOfMemory;
 }
 
 const DepRequirement = struct {
@@ -3017,7 +3080,18 @@ const ROOT_SLOT_KEY: [32]u8 = @splat(0);
 const GraphRunResult = struct {
     installed_count: usize = 0,
     escalate: bool = false,
+    matched_targets: std.ArrayListUnmanaged(manifest.MatchedTargetRef) = .empty,
+    attested_features: std.ArrayListUnmanaged([]u8) = .empty,
+
+    fn deinit(self: *GraphRunResult, a: Allocator) void {
+        for (self.matched_targets.items) |*mt| mt.deinit(a);
+        self.matched_targets.deinit(a);
+        for (self.attested_features.items) |f| a.free(f);
+        self.attested_features.deinit(a);
+    }
 };
+
+const empty_device_profile: quickdevice.DeviceProfile = .{};
 
 const GraphResolver = struct {
     const Frame = struct {
@@ -3064,8 +3138,25 @@ const GraphResolver = struct {
     live_edges: std.ArrayListUnmanaged(LiveEdge) = .empty,
     conflicts: std.ArrayListUnmanaged(ConflictRecord) = .empty,
     conflict_groups: std.StringArrayHashMapUnmanaged(void) = .empty,
+    matched_targets: std.ArrayListUnmanaged(manifest.MatchedTargetRef) = .empty,
+    attested_features: std.ArrayListUnmanaged([]u8) = .empty,
     installed_count: usize = 0,
     needs_escalation: bool = false,
+
+    fn deviceProfile(self: *const GraphResolver) *const quickdevice.DeviceProfile {
+        return self.options.device_profile orelse &empty_device_profile;
+    }
+
+    fn recordMatchedTarget(self: *GraphResolver, dep: *const manifest.DepSpec, base_id: []const u8) Allocator.Error!void {
+        const t = dep.target orelse return;
+        const a = self.allocator;
+        try manifest.appendUniqueMatchedTarget(a, &self.matched_targets, dep.kind, dep.name, base_id);
+        for (t.features) |feat| {
+            if (quickdevice.isAttestedFeature(feat)) {
+                try manifest.appendUniqueOwnedStr(a, &self.attested_features, feat);
+            }
+        }
+    }
 
     fn gitListings(self: *GraphResolver) *GitListingCache {
         return self.options.git_listings orelse &self.owned_git_listings;
@@ -3095,6 +3186,10 @@ const GraphResolver = struct {
         self.conflicts.clearRetainingCapacity();
         for (self.conflict_groups.keys()) |k| a.free(k);
         self.conflict_groups.clearRetainingCapacity();
+        for (self.matched_targets.items) |*mt| mt.deinit(a);
+        self.matched_targets.clearRetainingCapacity();
+        for (self.attested_features.items) |f| a.free(f);
+        self.attested_features.clearRetainingCapacity();
         self.installed_count = 0;
         self.needs_escalation = false;
     }
@@ -3108,6 +3203,8 @@ const GraphResolver = struct {
         self.live_edges.deinit(a);
         self.conflicts.deinit(a);
         self.conflict_groups.deinit(a);
+        self.matched_targets.deinit(a);
+        self.attested_features.deinit(a);
 
         self.snapshot.deinit();
         {
@@ -3176,8 +3273,9 @@ const GraphResolver = struct {
             }
         }
 
-        // Seed snapshot tier (a): v3 snapshot `rev:` and `head` records not skipped by update.
-        if (!self.snapshot.isLegacy()) {
+        // Seed snapshot tier (a): v3/v4 snapshot `rev:` and `head` records not skipped by update.
+        const is_v3_or_v4 = self.snapshot.legacy_version == null or self.snapshot.legacy_version.? == 3;
+        if (is_v3_or_v4) {
             for (self.snapshot.entries.items) |*e| {
                 const base_id = e.base_identity_sha256 orelse continue;
                 const commit = e.commit orelse continue;
@@ -3193,7 +3291,7 @@ const GraphResolver = struct {
     }
 
     /// Collects tier (b) commits for group `base_id` of `dep`:
-    /// - v3 snapshot: commits of snapshot slots with equal `base_identity_sha256` that have at least one non-skipped edge.
+    /// - v3/v4 snapshot: commits of snapshot slots with equal `base_identity_sha256` that have at least one non-skipped edge.
     /// - v2 snapshot (migration, `!allow_update`): commits of v2 entries matched by `(source, normalized_location, subdir)`, never by slot name.
     fn collectTierBAlloc(self: *const GraphResolver, dep: *const manifest.DepSpec, base_id: []const u8) FetchError!CommitList {
         const a = self.allocator;
@@ -3201,19 +3299,22 @@ const GraphResolver = struct {
         errdefer freeCommitList(a, &out);
 
         if (self.snapshot.legacy_version) |lv| {
-            // Only v2 locks contribute tier (b) candidates on migration (not v1, and skipped on `qpk update`).
-            if (lv != 2 or self.options.allow_update) return out;
-            const want_loc = try depNormalizedLocationAlloc(a, dep);
-            defer a.free(want_loc);
-            for (self.snapshot.entries.items) |*e| {
-                if (e.source != dep.source) continue;
-                if (!std.mem.eql(u8, e.resolved, want_loc)) continue;
-                if (!optStrEql(e.subdir, dep.subdir)) continue;
-                const commit = e.commit orelse continue;
-                if (!manifest.isFullCommitSha(commit)) continue;
-                try appendUniqueCommitList(a, &out, commit);
+            // v3 migration uses the v4 base_identity_sha256 tier (b) path below.
+            if (lv != 3) {
+                // Only v2 locks contribute tier (b) candidates on migration (not v1, and skipped on `qpk update`).
+                if (lv != 2 or self.options.allow_update) return out;
+                const want_loc = try depNormalizedLocationAlloc(a, dep);
+                defer a.free(want_loc);
+                for (self.snapshot.entries.items) |*e| {
+                    if (e.source != dep.source) continue;
+                    if (!std.mem.eql(u8, e.resolved, want_loc)) continue;
+                    if (!optStrEql(e.subdir, dep.subdir)) continue;
+                    const commit = e.commit orelse continue;
+                    if (!manifest.isFullCommitSha(commit)) continue;
+                    try appendUniqueCommitList(a, &out, commit);
+                }
+                return out;
             }
-            return out;
         }
 
         for (self.snapshot.entries.items) |*e| {
@@ -3543,7 +3644,7 @@ const GraphResolver = struct {
         if (dep.version == null or (dep.source != .git and dep.source != .github)) return peers;
         for (self.frames.items) |frame| {
             for (frame.project.deps.items[frame.next..]) |*other| {
-                if (!std.mem.eql(u8, dep.name, other.name) or !other.matchesEndpoint(self.active_endpoint)) continue;
+                if (!std.mem.eql(u8, dep.name, other.name) or !other.matchesDevice(self.active_endpoint, self.deviceProfile())) continue;
                 const range = other.version orelse continue;
                 const other_base = try manifest.baseIdentitySha256(a, other);
                 defer a.free(other_base);
@@ -3600,6 +3701,9 @@ const GraphResolver = struct {
             reportUnsupportedEndpoint(dep, self.active_endpoint);
             return;
         }
+        if (!dep.matchesDevice(self.active_endpoint, self.deviceProfile())) {
+            return;
+        }
         if (dep.subdir) |sd| {
             if (!manifest.isSafeSubdir(sd)) return FetchError.InvalidSubdir;
         }
@@ -3610,6 +3714,7 @@ const GraphResolver = struct {
 
         const base_id = try manifest.baseIdentitySha256(a, dep);
         defer a.free(base_id);
+        try self.recordMatchedTarget(dep, base_id);
         const want = try manifest.formatEdgeWantAlloc(a, dep);
         defer a.free(want);
 
@@ -3770,6 +3875,8 @@ const GraphResolver = struct {
                     .defer_wiring = true,
                     .request = null,
                     .device = self.options.device,
+                    .device_profile = self.options.device_profile,
+                    .section_key = self.options.section_key,
                     .sort_lists = self.options.sort_lists,
                     .recipe_digest = self.options.recipe_digest,
                     .license_policy = self.options.license_policy,
@@ -3817,6 +3924,8 @@ const GraphResolver = struct {
                 .defer_wiring = self.options.defer_wiring,
                 .request = self.options.request,
                 .device = self.options.device,
+                .device_profile = self.options.device_profile,
+                .section_key = self.options.section_key,
                 .sort_lists = self.options.sort_lists,
                 .recipe_digest = self.options.recipe_digest,
                 .license_policy = self.options.license_policy,
@@ -3943,7 +4052,7 @@ const GraphResolver = struct {
         const root_from = try manifest.formatRootFromAlloc(a, self.root_manifest.name);
         defer a.free(root_from);
 
-        var root_matched: usize = 0;
+        var endpoint_matched: usize = 0;
         for (self.root_manifest.deps.items) |*d| {
             if (self.walk_filter.len > 0 and !selected(self.walk_filter, d.name)) continue;
             if (!d.matchesEndpoint(self.active_endpoint)) {
@@ -3954,12 +4063,15 @@ const GraphResolver = struct {
                 }
                 continue;
             }
-            root_matched += 1;
+            endpoint_matched += 1;
+            if (!d.matchesDevice(self.active_endpoint, self.deviceProfile())) {
+                continue;
+            }
             try self.visitDep(d, root_from, ROOT_SLOT_KEY, false);
             if (self.needs_escalation) return;
         }
         if (self.walk_filter.len == 0 and self.options.remove_root == null and
-            self.root_manifest.deps.items.len > 0 and root_matched == 0)
+            self.root_manifest.deps.items.len > 0 and endpoint_matched == 0)
         {
             std.debug.print("qpk: no dependency in this project supports active endpoint '{s}' (allowed endpoints: ", .{self.active_endpoint});
             printUniqueAllowedEndpoints(self.root_manifest.deps.items);
@@ -4188,11 +4300,21 @@ const GraphResolver = struct {
         if (!allow_res) {
             try self.runSingleWalk();
             if (self.needs_escalation) return .{ .escalate = true };
-            // Transfer winning lockfile out.
+            // Transfer winning lockfile and matched targets out.
             out_lockfile.deinit();
             out_lockfile.* = self.walk_lock;
             self.walk_lock = manifest.Lockfile.init(a);
-            return .{ .installed_count = self.installed_count };
+            manifest.sortMatchedTargets(self.matched_targets.items);
+            manifest.sortOwnedStrings(self.attested_features.items);
+            const mt_out = self.matched_targets;
+            self.matched_targets = .empty;
+            const af_out = self.attested_features;
+            self.attested_features = .empty;
+            return .{
+                .installed_count = self.installed_count,
+                .matched_targets = mt_out,
+                .attested_features = af_out,
+            };
         }
 
         // Resolution mode: run Restart Steps 1–5 until fixed point or repeated tier (a) vector.
@@ -4335,7 +4457,17 @@ const GraphResolver = struct {
         out_lockfile.deinit();
         out_lockfile.* = self.walk_lock;
         self.walk_lock = manifest.Lockfile.init(a);
-        return .{ .installed_count = self.installed_count };
+        manifest.sortMatchedTargets(self.matched_targets.items);
+        manifest.sortOwnedStrings(self.attested_features.items);
+        const mt_out = self.matched_targets;
+        self.matched_targets = .empty;
+        const af_out = self.attested_features;
+        self.attested_features = .empty;
+        return .{
+            .installed_count = self.installed_count,
+            .matched_targets = mt_out,
+            .attested_features = af_out,
+        };
     }
 };
 
@@ -4393,7 +4525,27 @@ pub fn installManifestDeps(
     if (eff_opts.git_listings == null) eff_opts.git_listings = &shared_git;
     if (eff_opts.hf_revisions == null) eff_opts.hf_revisions = &shared_hf;
 
-    // Migrating a legacy v1/v2 lock always runs a full walk.
+    const profile = eff_opts.device_profile orelse &empty_device_profile;
+    const os_str = manifest.profileOsName(profile);
+    const arch_str = manifest.profileArchName(profile);
+
+    // Seed working single-section lockfile from existing matching section or legacy entries.
+    var working_lock = manifest.Lockfile.init(allocator);
+    defer working_lock.deinit();
+    if (lockfile.isLegacy() or lockfile.entries.items.len > 0) {
+        working_lock.legacy_version = lockfile.legacy_version;
+        working_lock.resolution = lockfile.resolution;
+        for (lockfile.entries.items) |*e| {
+            try working_lock.entries.append(allocator, try e.clone(allocator));
+        }
+    } else if (try lockfile.resolveActiveSection(allocator, root_manifest, active_endpoint, profile)) |ps| {
+        working_lock.resolution = ps.resolution;
+        for (ps.entries.items) |*e| {
+            try working_lock.entries.append(allocator, try e.clone(allocator));
+        }
+    }
+
+    // Migrating a legacy v1/v2/v3 lock always runs a full walk.
     const eff_walk_filter: []const []const u8 = if (lockfile.isLegacy()) &.{} else filter_names;
     const eff_update_filter: []const []const u8 = if (eff_opts.update_filter.len > 0)
         eff_opts.update_filter
@@ -4402,31 +4554,79 @@ pub fn installManifestDeps(
     else
         &.{};
 
-    const res = try runGraphResolution(
+    var final_res = try runGraphResolution(
         allocator,
         io,
         root_manifest,
-        lockfile,
+        &working_lock,
         eff_walk_filter,
         eff_update_filter,
         active_endpoint,
         eff_opts,
     );
-    if (!res.escalate) return res.installed_count;
+    if (final_res.escalate) {
+        final_res.deinit(allocator);
+        // Direct caller escalation (when called outside `installTransactional`):
+        // re-run as a full walk preserving `eff_update_filter` and cached listings.
+        final_res = try runGraphResolution(
+            allocator,
+            io,
+            root_manifest,
+            &working_lock,
+            &.{},
+            eff_update_filter,
+            active_endpoint,
+            eff_opts,
+        );
+    }
+    defer final_res.deinit(allocator);
 
-    // Direct caller escalation (when called outside `installTransactional`):
-    // re-run as a full walk preserving `eff_update_filter` and cached listings.
-    const full_res = try runGraphResolution(
+    const sec_key = try manifest.formatSectionKeyAlloc(
         allocator,
-        io,
-        root_manifest,
-        lockfile,
-        &.{},
-        eff_update_filter,
         active_endpoint,
-        eff_opts,
+        os_str,
+        arch_str,
+        final_res.matched_targets.items,
     );
-    return full_res.installed_count;
+    errdefer allocator.free(sec_key);
+
+    var new_sec: manifest.LockSection = .{
+        .key = sec_key,
+        .backend = try allocator.dupe(u8, active_endpoint),
+        .os = try allocator.dupe(u8, os_str),
+        .arch = try allocator.dupe(u8, arch_str),
+    };
+    errdefer new_sec.deinit(allocator);
+    if (quickdevice.devmatch.isKnown(profile.gpu_family)) {
+        new_sec.gpu_family = try allocator.dupe(u8, profile.gpu_family);
+    }
+    if (quickdevice.devmatch.isKnown(profile.chip)) {
+        new_sec.chip = try allocator.dupe(u8, profile.chip);
+    }
+    new_sec.matched_targets = final_res.matched_targets;
+    final_res.matched_targets = .empty;
+    new_sec.attested_features = final_res.attested_features;
+    final_res.attested_features = .empty;
+    const prov = try root_manifest.providedBackendsAlloc(allocator);
+    defer {
+        for (prov) |pb| allocator.free(pb);
+        if (prov.len > 0) allocator.free(prov);
+    }
+    for (prov) |pb| {
+        try manifest.appendUniqueOwnedStr(allocator, &new_sec.provided_backends, pb);
+    }
+    manifest.sortOwnedStrings(new_sec.provided_backends.items);
+    new_sec.entries = working_lock.entries;
+    working_lock.entries = .empty;
+
+    if (lockfile.isLegacy() or lockfile.entries.items.len > 0) {
+        lockfile.legacy_version = null;
+        lockfile.resolution = null;
+        for (lockfile.entries.items) |*e| e.deinit(lockfile.allocator);
+        lockfile.entries.clearRetainingCapacity();
+    }
+    try lockfile.upsertSection(new_sec);
+    return final_res.installed_count;
 }
 
 fn wireSharedLibsIn(
@@ -4899,7 +5099,14 @@ test "Q3 lock records per-dependency limits and rejects malformed ones" {
         .from = try a.dupe(u8, "root:app"),
         .want = try a.dupe(u8, "head"),
     });
-    try lf.upsert(.{
+    var big_sec: manifest.LockSection = .{
+        .key = try a.dupe(u8, "metal/macos/arm64"),
+        .backend = try a.dupe(u8, "metal"),
+        .os = try a.dupe(u8, "macos"),
+        .arch = try a.dupe(u8, "arm64"),
+    };
+    errdefer big_sec.deinit(a);
+    try big_sec.entries.append(a, .{
         .name = try a.dupe(u8, "big"),
         .kind = .lib,
         .source = .url,
@@ -4910,9 +5117,10 @@ test "Q3 lock records per-dependency limits and rejects malformed ones" {
         .sha256 = try a.dupe(u8, manifest.TREE_DIGEST_PREFIX ++ digest),
         .edges = edges,
     });
+    try lf.upsertSection(big_sec);
     const text = try lf.serialize(a);
     defer a.free(text);
-    try std.testing.expect(std.mem.indexOf(u8, text, "    limits:\n      entries: 2000000\n      bytes: 34359738368\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "        limits:\n          entries: 2000000\n          bytes: 34359738368\n") != null);
     var parsed = try manifest.Lockfile.parseFromYaml(a, text);
     defer parsed.deinit();
     const entry = parsed.findEntry("big").?;
@@ -5070,14 +5278,14 @@ const KindWiring = struct {
 fn collectKindWiringMap(
     a: Allocator,
     st: *const store.Store,
-    lf: *const manifest.Lockfile,
+    entries: []const manifest.LockEntry,
     kind: manifest.DepKind,
     suffix: []const u8,
 ) !KindWiring {
     var wiring: KindWiring = .{};
     errdefer wiring.deinit(a);
 
-    for (lf.entries.items) |e| {
+    for (entries) |e| {
         if (e.kind != kind) continue;
         if (!manifest.isSafeName(e.name)) return error.InvalidPath;
         var pkg = st.openPackage(kind, e.name) catch |err| switch (err) {
@@ -5131,7 +5339,7 @@ fn insertTrustedPath(allocator: Allocator, out_trusted: *std.StringHashMapUnmana
 fn runtimeLibrariesImpl(
     allocator: Allocator,
     root: []const u8,
-    lf: *const manifest.Lockfile,
+    entries: []const manifest.LockEntry,
     write_io: ?std.Io,
     out_trusted: ?*std.StringHashMapUnmanaged(void),
 ) !void {
@@ -5146,7 +5354,7 @@ fn runtimeLibrariesImpl(
     };
     defer if (st_opt) |*st| st.close();
     if (st_opt == null) {
-        for (lf.entries.items) |e| {
+        for (entries) |e| {
             if (e.kind == .backend or e.kind == .kernel) return error.HashMismatch;
         }
         return;
@@ -5157,7 +5365,7 @@ fn runtimeLibrariesImpl(
     for ([_]manifest.DepKind{ .backend, .kernel }) |kind| {
         const flat_kind: store.FlatDir = if (kind == .backend) .backends else .plugins;
         const folder = try store.flatPath(a, root, flat_kind);
-        var wiring = try collectKindWiringMap(a, st, lf, kind, suffix);
+        var wiring = try collectKindWiringMap(a, st, entries, kind, suffix);
         defer wiring.deinit(a);
 
         var flat_dir_opt: ?store.Dir = st.openFlat(flat_kind) catch |err| switch (err) {
@@ -5242,12 +5450,26 @@ fn runtimeLibrariesImpl(
     }
 }
 
+pub fn runtimeLibrariesEntries(
+    allocator: Allocator,
+    root: []const u8,
+    entries: []const manifest.LockEntry,
+    write_io: ?std.Io,
+    out_trusted: ?*std.StringHashMapUnmanaged(void),
+) !void {
+    return runtimeLibrariesImpl(allocator, root, entries, write_io, out_trusted);
+}
+
 // The loader searches a flat directory. Every name must have exactly one
 // owner, and every copy must match its locked source, including on rollback.
 // Read mode opens every package and the flat folder through handles; write mode
 // (under the writer lock) keeps `cp` on the package paths.
 pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manifest.Lockfile, write_io: ?std.Io) !void {
-    return runtimeLibrariesImpl(allocator, root, lf, write_io, null);
+    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), write_io, null);
+}
+
+pub fn runtimeLibrariesForSection(allocator: Allocator, root: []const u8, sec: *const manifest.LockSection, write_io: ?std.Io) !void {
+    return runtimeLibrariesImpl(allocator, root, sec.entries.items, write_io, null);
 }
 
 /// Verifies every wired runtime library in read mode and populates `out_trusted` with
@@ -5259,7 +5481,7 @@ pub fn verifyRuntimeLibrariesTrusted(
     lf: *const manifest.Lockfile,
     out_trusted: *std.StringHashMapUnmanaged(void),
 ) !void {
-    return runtimeLibrariesImpl(allocator, root, lf, null, out_trusted);
+    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), null, out_trusted);
 }
 
 fn kindMatchesFilter(kind: manifest.DepKind, kinds: ?[]const manifest.DepKind) bool {
@@ -5274,12 +5496,26 @@ pub fn verifyGeneration(a: Allocator, root: []const u8, lf: *const manifest.Lock
     return verifyGenerationKinds(a, root, lf, null);
 }
 
+pub fn verifyGenerationEntries(
+    a: Allocator,
+    root: []const u8,
+    entries: []const manifest.LockEntry,
+    kinds: ?[]const manifest.DepKind,
+) !void {
+    const view: manifest.Lockfile = .{
+        .allocator = a,
+        .entries = borrowedEntryList(entries),
+    };
+    return verifyGenerationKinds(a, root, &view, kinds);
+}
+
 pub fn verifyGenerationKinds(
     a: Allocator,
     root: []const u8,
     lf: *const manifest.Lockfile,
     kinds: ?[]const manifest.DepKind,
 ) !void {
+    const entries = lf.defaultEntries();
     var st_opt: ?store.Store = store.Store.openRoot(a, root) catch |err| switch (err) {
         error.NotInstalled => null,
         error.PathEscape => return error.PathEscape,
@@ -5287,13 +5523,13 @@ pub fn verifyGenerationKinds(
     };
     defer if (st_opt) |*st| st.close();
     if (st_opt == null) {
-        for (lf.entries.items) |e| {
+        for (entries) |e| {
             if (kindMatchesFilter(e.kind, kinds)) return error.HashMismatch;
         }
         return;
     }
     const st = &st_opt.?;
-    for (lf.entries.items) |e| {
+    for (entries) |e| {
         if (!kindMatchesFilter(e.kind, kinds)) continue;
         const expected_hex = try manifest.validateLockedPin(&e);
         var pkg = st.openPackage(e.kind, e.name) catch |err| switch (err) {
@@ -5345,6 +5581,57 @@ fn resetStageClean(a: Allocator, io: std.Io, stage: [:0]const u8, live_runtime: 
         });
 }
 
+fn collectStageMatchedTargets(
+    a: Allocator,
+    io: std.Io,
+    m: *const manifest.Manifest,
+    entries: []const manifest.LockEntry,
+    stage_root: []const u8,
+    endpoint: []const u8,
+    profile: *const quickdevice.DeviceProfile,
+    out_targets: *std.ArrayListUnmanaged(manifest.MatchedTargetRef),
+    out_attested: *std.ArrayListUnmanaged([]u8),
+) !void {
+    for (m.deps.items) |*d| {
+        const t = d.target orelse continue;
+        if (!d.matchesDevice(endpoint, profile)) continue;
+        const base_id = try manifest.baseIdentitySha256(a, d);
+        defer a.free(base_id);
+        try manifest.appendUniqueMatchedTarget(a, out_targets, d.kind, d.name, base_id);
+        for (t.features) |feat| {
+            if (quickdevice.isAttestedFeature(feat)) {
+                try manifest.appendUniqueOwnedStr(a, out_attested, feat);
+            }
+        }
+    }
+    var stage_st = store.Store.openRoot(a, stage_root) catch null;
+    defer if (stage_st) |*s| s.close();
+    if (stage_st) |*st| {
+        for (entries) |*e| {
+            var pkg = st.openPackage(e.kind, e.name) catch continue;
+            defer pkg.close();
+            var child_m_opt = dep_manifest.loadInstalledManifest(a, io, &pkg, e.adapter != null) catch continue;
+            defer if (child_m_opt) |*cm| cm.deinit();
+            if (child_m_opt) |*child_m| {
+                for (child_m.deps.items) |*cd| {
+                    const t = cd.target orelse continue;
+                    if (!cd.matchesDevice(endpoint, profile)) continue;
+                    const base_id = try manifest.baseIdentitySha256(a, cd);
+                    defer a.free(base_id);
+                    try manifest.appendUniqueMatchedTarget(a, out_targets, cd.kind, cd.name, base_id);
+                    for (t.features) |feat| {
+                        if (quickdevice.isAttestedFeature(feat)) {
+                            try manifest.appendUniqueOwnedStr(a, out_attested, feat);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    manifest.sortMatchedTargets(out_targets.items);
+    manifest.sortOwnedStrings(out_attested.items);
+}
+
 pub fn installTransactional(
     allocator: Allocator,
     io: std.Io,
@@ -5384,8 +5671,12 @@ pub fn installTransactional(
     };
     if (old) |bytes| {
         const disk = try manifest.Lockfile.parseFromYaml(a, bytes);
-        if (!std.mem.eql(u8, try disk.serialize(a), try lf.serialize(a))) return error.InstallConflict;
-    } else if (lf.entries.items.len != 0) return error.InstallConflict;
+        if (!disk.isLegacy() and !lf.isLegacy()) {
+            if (!std.mem.eql(u8, try disk.serialize(a), try lf.serialize(a))) return error.InstallConflict;
+        } else if (disk.legacy_version != lf.legacy_version or disk.entries.items.len != lf.entries.items.len) {
+            return error.InstallConflict;
+        }
+    } else if (lf.sections.items.len != 0 or lf.entries.items.len != 0) return error.InstallConflict;
     try checkpoint("enospc:stage");
     const slot = try activation.temporary(a, history);
     const stage = try childPath(a, slot, "store");
@@ -5394,7 +5685,35 @@ pub fn installTransactional(
         if (!retain) cwd.deleteTree(io, slot) catch {};
     }
 
-    // Migrating a legacy v1/v2 lock always runs as a clean full walk.
+    const profile = options.device_profile orelse &empty_device_profile;
+    const os_str = manifest.profileOsName(profile);
+    const arch_str = manifest.profileArchName(profile);
+
+    var direct_targets = try manifest.collectDirectMatchedTargetsAlloc(a, m, endpoint, profile);
+    defer direct_targets.deinit(a);
+
+    const prior_sec_opt: ?*const manifest.LockSection = if (!lf.isLegacy())
+        try lf.resolveActiveSection(a, m, endpoint, profile)
+    else
+        null;
+    const prior_sec_key_copy: ?[]u8 = if (prior_sec_opt) |ps| try a.dupe(u8, ps.key) else null;
+
+    var working_lock = manifest.Lockfile.init(allocator);
+    defer working_lock.deinit();
+    if (lf.isLegacy()) {
+        working_lock.legacy_version = lf.legacy_version;
+        working_lock.resolution = lf.resolution;
+        for (lf.entries.items) |*e| {
+            try working_lock.entries.append(allocator, try e.clone(allocator));
+        }
+    } else if (prior_sec_opt) |ps| {
+        working_lock.resolution = ps.resolution;
+        for (ps.entries.items) |*e| {
+            try working_lock.entries.append(allocator, try e.clone(allocator));
+        }
+    }
+
+    // Migrating a legacy v1/v2/v3 lock always runs as a clean full walk.
     const effective_filter: []const []const u8 = if (lf.isLegacy() and options.remove_root == null) &.{} else filter;
     const is_partial = effective_filter.len != 0 and options.remove_root == null;
 
@@ -5417,51 +5736,115 @@ pub fn installTransactional(
     var shared_hf: HfRevisionCache = .{};
     defer shared_hf.deinit(allocator);
 
+    const pre_section_key = if (options.section_key) |sk|
+        try a.dupe(u8, sk)
+    else if (options.expected_section_key) |esk|
+        try a.dupe(u8, esk)
+    else if (prior_sec_opt) |ps|
+        try a.dupe(u8, ps.key)
+    else
+        try manifest.formatSectionKeyAlloc(a, endpoint, os_str, arch_str, direct_targets.matched_targets.items);
+
     var opts = options;
     opts.store_root = stage;
     opts.enforce_approval = true;
     opts.defer_wiring = true;
+    opts.device_profile = profile;
+    opts.section_key = pre_section_key;
     if (opts.git_listings == null) opts.git_listings = &shared_git;
     if (opts.hf_revisions == null) opts.hf_revisions = &shared_hf;
 
     var did_full_walk = !is_partial;
+    var final_matched_targets: std.ArrayListUnmanaged(manifest.MatchedTargetRef) = .empty;
+    defer {
+        for (final_matched_targets.items) |*mt| mt.deinit(allocator);
+        final_matched_targets.deinit(allocator);
+    }
+    var final_attested_features: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (final_attested_features.items) |f| allocator.free(f);
+        final_attested_features.deinit(allocator);
+    }
+
     const count = if (options.remove_root) |name|
-        try pruneStore(a, io, lf, m.name, &.{name}, stage)
+        try pruneStore(a, io, &working_lock, m.name, &.{name}, stage)
     else blk_run: {
         const upd_filter: []const []const u8 = if (opts.allow_update) filter else &.{};
-        const res = try runGraphResolution(allocator, io, m, lf, effective_filter, upd_filter, endpoint, opts);
-        if (!res.escalate) break :blk_run res.installed_count;
+        var res = try runGraphResolution(allocator, io, m, &working_lock, effective_filter, upd_filter, endpoint, opts);
+        if (!res.escalate) {
+            final_matched_targets = res.matched_targets;
+            res.matched_targets = .empty;
+            final_attested_features = res.attested_features;
+            res.attested_features = .empty;
+            res.deinit(allocator);
+            break :blk_run res.installed_count;
+        }
+        res.deinit(allocator);
         // Partial run escalated to a full run: reset stage to clean and walk all roots,
         // preserving `upd_filter` and reusing `shared_git` / `shared_hf` (0 extra ls-remote!).
         did_full_walk = true;
         try resetStageClean(a, io, stage, live_runtime);
-        const full_res = try runGraphResolution(allocator, io, m, lf, &.{}, upd_filter, endpoint, opts);
-        break :blk_run full_res.installed_count;
+        var full_res = try runGraphResolution(allocator, io, m, &working_lock, &.{}, upd_filter, endpoint, opts);
+        final_matched_targets = full_res.matched_targets;
+        full_res.matched_targets = .empty;
+        final_attested_features = full_res.attested_features;
+        full_res.attested_features = .empty;
+        const cnt = full_res.installed_count;
+        full_res.deinit(allocator);
+        break :blk_run cnt;
     };
     if (did_full_walk) {
-        lf.pruneUnvisited();
+        working_lock.pruneUnvisited();
     } else if (options.remove_root == null) {
-        _ = try pruneStore(a, io, lf, m.name, &.{}, stage);
+        _ = try pruneStore(a, io, &working_lock, m.name, &.{}, stage);
     }
-    try runtimeLibraries(allocator, stage, lf, io);
-    try verifyGeneration(allocator, stage, lf);
+    if (!did_full_walk or options.remove_root != null) {
+        for (final_matched_targets.items) |*mt| mt.deinit(allocator);
+        final_matched_targets.clearRetainingCapacity();
+        for (final_attested_features.items) |f| allocator.free(f);
+        final_attested_features.clearRetainingCapacity();
+        try collectStageMatchedTargets(
+            allocator,
+            io,
+            m,
+            working_lock.entries.items,
+            stage,
+            endpoint,
+            profile,
+            &final_matched_targets,
+            &final_attested_features,
+        );
+    }
 
     if (options.request) |request| {
         try approval.check(allocator, io, options.home_env, request.digest orelse return error.NoMatchingBuild, true);
         return count;
     }
 
+    try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, io, null);
+    try verifyGenerationEntries(allocator, stage, working_lock.entries.items, null);
+
     // Attribute from the stage store, then serialize the lock with derived canonical paths.
     var stage_store = store.Store.openRoot(a, stage) catch |err| return storeErr(err);
     defer stage_store.close();
-    const notices = try lf.generateNotices(a, io, &stage_store, m.name, m.version);
+    const notices = try manifest.generateNoticesForEntries(a, io, &stage_store, m.name, m.version, working_lock.entries.items);
     try activation.writeFileDurable(a, io, try childPath(a, stage, "THIRD_PARTY_NOTICES.md"), notices);
+
+    const final_section_key = try manifest.formatSectionKeyAlloc(
+        allocator,
+        endpoint,
+        os_str,
+        arch_str,
+        final_matched_targets.items,
+    );
+    errdefer allocator.free(final_section_key);
+
     // A filtered operation can still cover the entire active project.
     const root_from = try manifest.formatRootFromAlloc(a, m.name);
-    const no_extra_roots = for (lf.entries.items) |*entry| {
+    const no_extra_roots = for (working_lock.entries.items) |*entry| {
         if (!entry.hasRequester(root_from)) continue;
         const root = m.findDepConst(entry.name) orelse break false;
-        if (!root.matchesEndpoint(endpoint)) break false;
+        if (!root.matchesDevice(endpoint, profile)) break false;
     } else true;
     var resolved_builds = options.run_builds;
     const complete = blk: {
@@ -5471,11 +5854,11 @@ pub fn installTransactional(
         else
             &.{options.run_builds};
         for (try_modes) |rb| {
-            var probe_opts = options;
+            var probe_opts = opts;
             probe_opts.run_builds = rb;
             const ok_mode = for (m.deps.items) |*d| {
-                if (!d.matchesEndpoint(endpoint)) continue;
-                const e = lf.findEntry(d.name) orelse break false;
+                if (!d.matchesDevice(endpoint, profile)) continue;
+                const e = working_lock.findEntry(d.name) orelse break false;
                 const redge = e.rootEdge() orelse break false;
                 if (!std.mem.eql(u8, redge.from, root_from)) break false;
                 const request = redge.request_sha256 orelse break false;
@@ -5489,14 +5872,79 @@ pub fn installTransactional(
         }
         break :blk false;
     };
-    lf.resolution = if (complete)
-        try lf.fingerprintOrder(m, endpoint, options.device, resolved_builds, options.recipe_digest, options.sort_lists)
+
+    var new_section: manifest.LockSection = .{
+        .key = final_section_key,
+        .backend = try allocator.dupe(u8, endpoint),
+        .os = try allocator.dupe(u8, os_str),
+        .arch = try allocator.dupe(u8, arch_str),
+        .resolution = null,
+    };
+    errdefer new_section.deinit(allocator);
+    if (quickdevice.devmatch.isKnown(profile.gpu_family)) {
+        new_section.gpu_family = try allocator.dupe(u8, profile.gpu_family);
+    }
+    if (quickdevice.devmatch.isKnown(profile.chip)) {
+        new_section.chip = try allocator.dupe(u8, profile.chip);
+    }
+    new_section.attested_features = final_attested_features;
+    final_attested_features = .empty;
+    new_section.matched_targets = final_matched_targets;
+    final_matched_targets = .empty;
+    if (options.provided_backends.len > 0) {
+        for (options.provided_backends) |pb| {
+            try manifest.appendUniqueOwnedStr(allocator, &new_section.provided_backends, pb);
+        }
+    } else {
+        const prov = try m.providedBackendsAlloc(allocator);
+        defer {
+            for (prov) |pb| allocator.free(pb);
+            if (prov.len > 0) allocator.free(prov);
+        }
+        for (prov) |pb| {
+            try manifest.appendUniqueOwnedStr(allocator, &new_section.provided_backends, pb);
+        }
+    }
+    manifest.sortOwnedStrings(new_section.provided_backends.items);
+    new_section.entries = working_lock.entries;
+    working_lock.entries = .empty;
+
+    new_section.resolution = if (complete)
+        try new_section.fingerprintOrder(allocator, m, resolved_builds, options.recipe_digest, options.sort_lists)
     else
         null;
     if (options.expected_fingerprint) |expected| {
-        if (lf.resolution == null or !std.mem.eql(u8, &expected, &lf.resolution.?))
+        if (new_section.resolution == null or !std.mem.eql(u8, &expected, &new_section.resolution.?))
             return error.FrozenResolutionMismatch;
     }
+    if (options.expected_section_key) |expected_key| {
+        if (!std.mem.eql(u8, expected_key, new_section.key))
+            return error.FrozenResolutionMismatch;
+    }
+
+    // Migrate legacy lock cleanly; for v4 locks, preserve all other machines' sections verbatim (R8).
+    if (lf.isLegacy()) {
+        lf.legacy_version = null;
+        lf.resolution = null;
+        for (lf.entries.items) |*e| e.deinit(lf.allocator);
+        lf.entries.clearRetainingCapacity();
+        for (lf.sections.items) |*s| s.deinit(lf.allocator);
+        lf.sections.clearRetainingCapacity();
+    } else if (options.remove_root != null) {
+        if (prior_sec_key_copy) |old_key| {
+            if (!std.mem.eql(u8, old_key, new_section.key)) {
+                for (lf.sections.items, 0..) |*s, idx| {
+                    if (std.mem.eql(u8, s.key, old_key)) {
+                        s.deinit(lf.allocator);
+                        _ = lf.sections.orderedRemove(idx);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    try lf.upsertSection(new_section);
+
     const lock = try lf.serialize(a);
     try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-lock"), lock);
     try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-previous"), std.fs.path.basename(slot));
@@ -5554,7 +6002,18 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     const actual = try sha256Path(allocator, stage);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
     const lf = try manifest.Lockfile.parseFromYaml(a, bytes);
-    try verifyGeneration(allocator, stage, &lf);
-    try runtimeLibraries(allocator, stage, &lf, null);
+    if (lf.sections.items.len > 1) {
+        var matched = false;
+        for (lf.sections.items) |*sec| {
+            verifyGenerationEntries(allocator, stage, sec.entries.items, null) catch continue;
+            runtimeLibrariesEntries(allocator, stage, sec.entries.items, null, null) catch continue;
+            matched = true;
+            break;
+        }
+        if (!matched) return error.HashMismatch;
+    } else {
+        try verifyGeneration(allocator, stage, &lf);
+        try runtimeLibraries(allocator, stage, &lf, null);
+    }
     try publish(a, io, stage, bytes, try childPath(a, stage, ".qpk-lock"), current_epoch + 1);
 }

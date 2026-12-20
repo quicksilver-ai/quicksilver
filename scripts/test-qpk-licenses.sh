@@ -69,7 +69,10 @@ libs:
     path: ../libs/gpl
 YAML
 "$qpk" install --endpoint metal --no-build >"$logs/install.log" 2>&1 || fail "$logs/install.log"
-grep -Fq 'license: GPL-3.0' quickpack.lock || fail quickpack.lock
+if grep -Fq 'license:' quickpack.lock; then
+  echo "Lock v4 unexpectedly recorded license:" >&2
+  fail quickpack.lock
+fi
 cat > quickpack.yaml <<'YAML'
 package:
   name: gpl-app
@@ -179,21 +182,25 @@ print("qpk-base-inputs-v1:" + h.hexdigest())
 PY
 )
 cat > quickpack.lock <<YAML
-version: 3
-resolution: "${RES_SHA}"
-packages:
-  gpl:
-    kind: libs
-    source: github
-    resolved: git+https://github.com/quicksilver-ai/quicksilver.git
-    base_identity_sha256: "${GPL_BASE_ID}"
-    commit: ${GPL_SHA}
-    license: GPL-3.0
-    install_path: .quickpack/libs/gpl
-    sha256: ${TREE_SHA}
-    edges:
-      - from: "root:locked-app"
-        want: "rev:${GPL_SHA}"
+version: 4
+sections:
+  metal/macos/arm64:
+    backend: metal
+    os: macos
+    arch: arm64
+    resolution: "${RES_SHA}"
+    packages:
+      gpl:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: "${GPL_BASE_ID}"
+        commit: ${GPL_SHA}
+        install_path: .quickpack/libs/gpl
+        sha256: ${TREE_SHA}
+        edges:
+          - from: "root:locked-app"
+            want: "rev:${GPL_SHA}"
 YAML
 git_fixture . add quickpack.yaml quickpack.lock LICENSE .quickpack/libs/gpl
 git_fixture . commit -qm init

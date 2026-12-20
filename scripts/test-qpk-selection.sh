@@ -70,7 +70,7 @@ git -C upstream tag -f release
 install_paths src/core
 cmp tagged.lock quickpack.lock
 # Stripping commit from quickpack.lock must make verify and install refuse fail-closed.
-grep -v '^    commit:' quickpack.lock > nocommit.lock
+grep -Ev '^[[:space:]]*commit:' quickpack.lock > nocommit.lock
 mv nocommit.lock quickpack.lock
 if "$qpk" verify >nocommit.log 2>&1; then echo "verify accepted lock without commit" >&2; exit 1; fi
 grep -q "InvalidLockfile" nocommit.log
@@ -2296,7 +2296,7 @@ for args in "install" "install --frozen" "install --offline" "verify"; do
   grep -q "qpk lock" v2fail.log
 done
 "$qpk" lock
-grep -q '^version: 3$' quickpack.lock
+grep -q '^version: 4$' quickpack.lock
 grep -Fq "commit: $g2x_v130_sha" quickpack.lock
 test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
 "$qpk" install --frozen
@@ -2486,10 +2486,10 @@ lines = text.splitlines(True)
 out = []
 skip = False
 for ln in lines:
-    if re.match(r"^  x__qpk_[0-9a-f]+:\n$", ln):
+    if re.match(r"^      x__qpk_[0-9a-f]+:\n$", ln):
         skip = True
         continue
-    if skip and re.match(r"^  [^ ]", ln):
+    if skip and re.match(r"^      [^ ]", ln):
         skip = False
     if not skip:
         out.append(ln)
@@ -2503,15 +2503,20 @@ proj = (
     f"  b:\n    source: path\n    path: {b_path}\n"
     "  x:\n    source: github\n    repo: fixture/g1x\n"
 ).encode()
-graph_null, n = re.subn(r'^version: 3\nresolution: "[0-9a-f]{64}"\n', "version: 3\nresolution: null\n", tampered, count=1, flags=re.M)
-assert n == 1
+sec_m = re.search(r'^  ([^:\n]+):\n', tampered, flags=re.M)
+assert sec_m, tampered
+sec_key = sec_m.group(1).strip().strip('"').encode()
+pkg_m = re.search(r'^    packages:\n((?:      .*\n)+)', tampered, flags=re.M)
+assert pkg_m, tampered
+pkgs_canon = ("packages:\n" + "\n".join(line[4:] for line in pkg_m.group(1).splitlines()) + "\n").encode()
 h = hashlib.sha256()
 recipes = hashlib.sha256(b"").digest()
-for field in (b"qpk-resolution-v3", proj, b"metal", b"apple-m5-max", b"no-build", recipes, graph_null.encode()):
+for field in (b"qpk-resolution-v4", proj, sec_key, b"no-build", recipes, pkgs_canon):
     h.update(struct.pack("<Q", len(field)))
     h.update(field)
 new_res = h.hexdigest()
-final = re.sub(r'^resolution: "[0-9a-f]{64}"$', f'resolution: "{new_res}"', tampered, count=1, flags=re.M)
+final, n = re.subn(r'^    resolution: "[0-9a-f]{64}"$', f'    resolution: "{new_res}"', tampered, count=1, flags=re.M)
+assert n == 1
 lock_p.write_text(final)
 PY
 # Remove the suffixed slot from store so store matches the tampered lock.
