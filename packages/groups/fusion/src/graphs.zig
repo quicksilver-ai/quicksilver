@@ -4108,6 +4108,10 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_gemm_q4_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_q8_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_q2_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_nt_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_nt_bias_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q4_g64_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q4_g64_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
 };
 
 /// Single-source Phase 1 AOT build matrix (strictly `.fast_lossless`; `.mlx` entries require
@@ -4229,6 +4233,10 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_gemm_q4_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_q8_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_q2_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_nt_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_nt_bias_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q4_g64_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_q4_g64_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
 };
 
 pub fn graphRootId(graph: tree.Graph) []const u8 {
@@ -6181,4 +6189,163 @@ pub const graph_nax_bf16_gemm_q8_g64_bf16: tree.Graph = makeNaxBf16QuantGraph(
 pub const graph_nax_bf16_gemm_q2_g64_bf16: tree.Graph = makeNaxBf16QuantGraph(
     "nax_bf16_gemm_q2_g64_bf16",
     &node_mlx_affine_q2_g64_weight_loader,
+);
+
+fn refNaxBf16ResidualAddStore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_bf16_residual_add_store");
+}
+
+fn refNaxBf16BiasAddStore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_bf16_bias_add_store");
+}
+
+fn refNaxBf16SiluStore(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("nax_bf16_silu_store");
+}
+
+fn makeNaxBf16EpilogueNode(
+    comptime id: []const u8,
+    comptime operands: []const c.OperandDecl,
+    comptime cpp_symbol: []const u8,
+    comptime cpu_ref: tree.CpuRefFn,
+) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .tile_2d,
+            .supported_tiles = &TILE_NAX_BF16,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = operands,
+            .needs_context = .{
+                .row_idx = true,
+                .col_idx = true,
+                .k_idx = false,
+                .batch_idx = false,
+                .group_idx = false,
+                .lane_idx = false,
+                .warp_idx = false,
+                .row_len = false,
+                .head_idx = false,
+            },
+            .load_schedule = .default,
+            .block_m = 16,
+            .block_k = 16,
+            .cpp_symbol = cpp_symbol,
+            .cpp_header = "nax_bf16/nax_bf16_epilogues.qkh.hpp",
+        },
+        cpu_ref,
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_nax_bf16_residual_add_store: tree.KernelNode = makeNaxBf16EpilogueNode(
+    "nax_bf16_residual_add_store",
+    &.{
+        .{ .name = "residual", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    },
+    "NaxBf16ResidualAddStore",
+    refNaxBf16ResidualAddStore,
+);
+
+pub const node_nax_bf16_bias_add_store: tree.KernelNode = makeNaxBf16EpilogueNode(
+    "nax_bf16_bias_add_store",
+    &.{
+        .{ .name = "bias", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+        .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    },
+    "NaxBf16BiasAddStore",
+    refNaxBf16BiasAddStore,
+);
+
+pub const node_nax_bf16_silu_store: tree.KernelNode = makeNaxBf16EpilogueNode(
+    "nax_bf16_silu_store",
+    &.{
+        .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    },
+    "NaxBf16SiluStore",
+    refNaxBf16SiluStore,
+);
+
+fn makeNaxBf16ComposedGraph(
+    comptime id: []const u8,
+    comptime weight_loader: *const tree.KernelNode,
+    comptime store_hook: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .matmul = tree.MatmulCore.init(
+                id,
+                NAX_BF16_MATMUL_CORE_CONTRACT,
+                ROOT_OPERAND_CONSTRAINTS,
+                .{
+                    .bm = 64,
+                    .bn = 64,
+                    .fg = 32,
+                    .nsg = 4,
+                    .sg_b = 1,
+                    .mode2_pipe = false,
+                    .paired_n = false,
+                    .split_k = 1,
+                    .swz = 0,
+                    .comptime_n = 0,
+                    .comptime_k = 0,
+                    .bf16_layout = .{
+                        .transpose_b = true,
+                        .align_m = false,
+                        .align_n = false,
+                        .align_k = false,
+                        .wm = 2,
+                        .wn = 2,
+                    },
+                },
+                null,
+                refNaxBf16MatmulCore,
+                METAL_ONLY_BACKEND,
+                .{
+                    .act_prepass = null,
+                    .act = &node_nax_bf16_act_loader,
+                    .weight = weight_loader,
+                    .k_fold = null,
+                    .store = store_hook,
+                },
+                NAX_BF16_MATMUL_SLOT_CONTRACTS,
+            ),
+        },
+    };
+}
+
+/// Composable Metal 4.0 NAX dense BF16 NT GEMM + residual add (`Y = bf16(X @ W^T + residual)`).
+pub const graph_nax_bf16_gemm_nt_residual_bf16: tree.Graph = makeNaxBf16ComposedGraph(
+    "nax_bf16_gemm_nt_residual_bf16",
+    &node_bf16_dense_weight_loader,
+    &node_nax_bf16_residual_add_store,
+);
+
+/// Composable Metal 4.0 NAX dense BF16 NT GEMM + column bias (`Y = bf16(X @ W^T + bias)`).
+pub const graph_nax_bf16_gemm_nt_bias_bf16: tree.Graph = makeNaxBf16ComposedGraph(
+    "nax_bf16_gemm_nt_bias_bf16",
+    &node_bf16_dense_weight_loader,
+    &node_nax_bf16_bias_add_store,
+);
+
+/// Composable Metal 4.0 NAX BF16 GEMM with MLX affine Q4_G64 weights + residual add.
+pub const graph_nax_bf16_gemm_q4_g64_residual_bf16: tree.Graph = makeNaxBf16ComposedGraph(
+    "nax_bf16_gemm_q4_g64_residual_bf16",
+    &node_mlx_affine_q4_g64_weight_loader,
+    &node_nax_bf16_residual_add_store,
+);
+
+/// Composable Metal 4.0 NAX BF16 GEMM with MLX affine Q4_G64 weights + SiLU activation.
+pub const graph_nax_bf16_gemm_q4_g64_silu_bf16: tree.Graph = makeNaxBf16ComposedGraph(
+    "nax_bf16_gemm_q4_g64_silu_bf16",
+    &node_mlx_affine_q4_g64_weight_loader,
+    &node_nax_bf16_silu_store,
 );
