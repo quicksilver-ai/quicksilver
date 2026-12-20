@@ -1907,6 +1907,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_identity_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_scaled_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_rope_empty_metal.metal"));
+    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_gemm_i8_b256f_bf16_metal.metal"));
     _ = run_kg_fusion_zo.addOutputFileArg("zero_overhead.ok");
 
     const kg_fusion_cpp_mod = b.createModule(.{

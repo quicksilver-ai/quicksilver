@@ -641,14 +641,14 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/groups/fusion/test/zero_overhead_check.zig", .decl = "main" },
                 .name = "readFileAlloc",
-                .count = 15,
+                .count = 19,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
                 .remover = "none: test harness tool",
             },
             .{
                 .site = .{ .path = "packages/groups/fusion/test/zero_overhead_check.zig", .decl = "main" },
                 .name = "writeFile",
-                .count = 7,
+                .count = 10,
                 .reason = "fusion compile-fail / zero-overhead verification harness",
                 .remover = "none: test harness tool",
             },
