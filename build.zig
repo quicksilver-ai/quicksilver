@@ -1010,6 +1010,7 @@ pub fn build(b: *std.Build) void {
     const qf_mod = core.quickformats;
     const devmatch_mod = core.devmatch;
     const kg_common_hdr_mod = core.quickgroup_common_header;
+    const kg_elem_mod = core.quickgroup_elem;
     const kg_llm_mod = core.quickgroup_llm;
     const kg_ops_mod = core.quickgroup_ops;
     const kg_nax_mod = core.quickgroup_nax;
@@ -1915,6 +1916,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_identity_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_map_scaled_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_rope_empty_metal.metal"));
+    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_gemm_i8_b256f_bf16_metal.metal"));
     _ = run_kg_fusion_zo.addOutputFileArg("zero_overhead.ok");
 
     const kg_fusion_cpp_mod = b.createModule(.{
@@ -2170,6 +2172,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },

@@ -36,15 +36,17 @@ pub const QuantFormat = qf.QuantFormat;
 pub const KernelGroup = enum {
     smoke,
     qwen4,
+    nax_bf16,
+    nax_int8,
 };
 
 /// Single table mapping each `KernelGroup` to its D4 bespoke reference `MathMode` override:
 ///   - `.qwen4` -> `.mlx_safe` (matches Stock MLX `MTLMathModeSafe` + FP contraction ON).
-///   - `.smoke` -> `null` (follows global `MathOrder` mapping).
+///   - `.smoke`, `.nax_bf16`, `.nax_int8` -> `null` (follows global `MathOrder` mapping).
 pub fn groupMathMode(group: KernelGroup) ?MathMode {
     return switch (group) {
         .qwen4 => .mlx_safe,
-        .smoke => null,
+        .smoke, .nax_bf16, .nax_int8 => null,
     };
 }
 
@@ -689,11 +691,16 @@ pub const BackendImpls = struct {
     }
 };
 
+/// Host-side dimension guard for quantized NAX MatmulCore dispatches with arbitrary K block quantum (`16/32/64/256`).
+pub fn validateNaxKQuantum(k: u32, quantum: u32) error{InvalidNaxKDim}!void {
+    if (quantum == 0 or k == 0 or (k % quantum) != 0) return error.InvalidNaxKDim;
+}
+
 /// Host-side dimension guard for 256-wide block-quantized NAX MatmulCore dispatches.
 /// Device kernels iterate `K / 256` full 256-element blocks, so `K == 0` or `K % 256 != 0`
 /// would silently drop tail columns unless refused by the host dispatch wrapper.
 pub fn validateNaxBlock256K(k: u32) error{InvalidNaxKDim}!void {
-    if (k == 0 or (k % 256) != 0) return error.InvalidNaxKDim;
+    return validateNaxKQuantum(k, 256);
 }
 
 /// Host-side dimension guard for 256-wide FWHT output blocks (`MOE-11` SwiGLU+FWHT256+Quant).

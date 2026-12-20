@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const kg_elem = @import("quickgroup_elem");
 
 const RequireNaxMode = enum { optional, required };
 
@@ -1302,7 +1303,7 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     };
     const gen_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = "qs_qmm_affine_gen_bf16",
-        .msl_source = qs.mlx.ELEM_OPS_MSL,
+        .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
         .math_mode = .precise,
     });
 
@@ -11894,7 +11895,6 @@ test "gpu: teardown r3.1: mlx_split(x, 40000) creates 40,000 live views without 
 test "gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)" {
     const allocator = std.testing.allocator;
     const kg_common = @import("quickgroup_common");
-    const kg_elem = @import("quickgroup_elem");
     const kg_formats = @import("quickgroup_formats");
     const kg_ops = @import("quickgroup_ops");
     const precompiled_metallibs = @import("precompiled_metallibs");

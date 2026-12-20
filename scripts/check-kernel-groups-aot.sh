@@ -277,7 +277,24 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
                 UNIT_MSTDS+=("$metal_std_col")
                 ;;
             header)
-                full_hdr="${FUSION_HDR_INC_DIR}/${rel_path}"
+                case "$rel_path" in
+                    *..*|/*)
+                        echo "ERROR: unsafe manifest.tsv header path '${rel_path}' at row ${line_no}" >&2
+                        exit 1
+                        ;;
+                    */*)
+                        pkg_name="${rel_path%%/*}"
+                        hdr_base="${rel_path#*/}"
+                        if [ -z "$pkg_name" ] || [ -z "$hdr_base" ] || [[ "$hdr_base" == */* ]]; then
+                            echo "ERROR: malformed multi-package header path '${rel_path}' at row ${line_no}" >&2
+                            exit 1
+                        fi
+                        full_hdr="${ROOT_DIR}/packages/groups/${pkg_name}/kernels/${hdr_base}"
+                        ;;
+                    *)
+                        full_hdr="${FUSION_HDR_INC_DIR}/${rel_path}"
+                        ;;
+                esac
                 if [ ! -f "$full_hdr" ]; then
                     echo "ERROR: manifest.tsv lists missing header file: ${full_hdr}" >&2
                     exit 1
