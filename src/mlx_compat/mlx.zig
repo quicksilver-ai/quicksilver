@@ -6954,8 +6954,9 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
 pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_dtype, _: mlx_stream) callconv(.c) c_int {
     // Stock's checks and length (ops.cpp arange): an infinite step toward stop gives one element,
     // start; a length above INT_MAX is refused.
-    if (!std.math.isFinite(start) or !std.math.isFinite(stop) or std.math.isNan(step) or step == 0.0) return -1;
     const dt = toQsDType(dtype) catch return -1;
+    if (dt == .bool_) return -1;
+    if (!std.math.isFinite(start) or !std.math.isFinite(stop) or std.math.isNan(step) or step == 0.0) return -1;
     const toward_stop = (step > 0 and start < stop) or (step < 0 and start > stop);
     const one_step = std.math.isInf(step) and toward_stop;
     const real_size = if (one_step) 1.0 else @ceil((stop - start) / step);
@@ -6979,7 +6980,7 @@ pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_
         .uint16 => "qs_arange_u16",
         .uint32 => "qs_arange_u32",
         .uint64 => "qs_arange_u64",
-        .bool_ => return -1,
+        .bool_ => unreachable,
     };
     const scalars = arangeScalars(dt, start, if (one_step) 0 else step);
     const Runner = struct {
@@ -7020,16 +7021,24 @@ fn arangeScalars(dt: ext.DType, start: f64, step: f64) [2]u64 {
             const n = ext.bf16ToF32(ext.f32ToBf16(@floatCast(next)));
             break :blk .{ ext.f32ToBf16(s), ext.f32ToBf16(n - s) };
         },
-        .uint64 => blk: {
-            const s = safeFloatToInt(u64, start);
-            break :blk .{ s, safeFloatToInt(u64, next) -% s };
-        },
-        // The narrower integer kernels read the low bytes, so wrapping in 64 bits matches
-        // the subtraction in the output dtype.
+        // The integer kernels read the low bytes, so wrapping in 64 bits matches the
+        // subtraction in the output dtype.
         else => blk: {
-            const s = safeFloatToInt(i64, start);
-            break :blk .{ @bitCast(s), @bitCast(safeFloatToInt(i64, next) -% s) };
+            const s = stockIntCast(dt, start);
+            break :blk .{ s, stockIntCast(dt, next) -% s };
         },
+    };
+}
+
+/// static_cast<T>(double) as stock's arm64 build runs it: int64 and uint64 saturate in 64 bits,
+/// uint32 saturates as unsigned, and the narrower types and int32 saturate to int32 and keep the
+/// low bytes. Returns the bits zero-extended to 8 bytes.
+fn stockIntCast(dt: ext.DType, v: f64) u64 {
+    return switch (dt) {
+        .int64 => @bitCast(safeFloatToInt(i64, v)),
+        .uint64 => safeFloatToInt(u64, v),
+        .uint32 => safeFloatToInt(u32, v),
+        else => @bitCast(@as(i64, safeFloatToInt(i32, v))),
     };
 }
 
