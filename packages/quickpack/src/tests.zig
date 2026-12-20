@@ -3983,9 +3983,8 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
             \\
         , .{ sha64, remote_base_id, manifest.TREE_DIGEST_PREFIX, sha64 });
         defer alloc.free(bad_lock_missing_commit);
-        var lf_missing = try manifest.Lockfile.parseFromYaml(alloc, bad_lock_missing_commit);
-        defer lf_missing.deinit();
-        try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_missing.entries.items[0]));
+        // Strict v3 lock parse refuses missing commit on git/github/hf entries.
+        try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.parseFromYaml(alloc, bad_lock_missing_commit));
 
         const bad_lock_branch_commit = try std.fmt.allocPrint(alloc,
             \\version: 3
@@ -4005,8 +4004,42 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
             \\
         , .{ sha64, remote_base_id, manifest.TREE_DIGEST_PREFIX, sha64 });
         defer alloc.free(bad_lock_branch_commit);
-        var lf_branch = try manifest.Lockfile.parseFromYaml(alloc, bad_lock_branch_commit);
+        // Strict v3 lock parse refuses non-full-SHA commit strings.
+        try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.parseFromYaml(alloc, bad_lock_branch_commit));
+
+        // Defense-in-depth: even if an in-memory Lockfile carries a missing or non-SHA commit,
+        // `validateLockedPin`, `resolution.preflight`, `bindEdgeReplay`, and `installManifestDeps`
+        // all refuse it with `UnpinnedLockEntry` instead of falling back to `rev: main`.
+        const good_lock_sha = "1111111111111111111111111111111111111111";
+        const valid_lock_yaml = try std.fmt.allocPrint(alloc,
+            \\version: 3
+            \\resolution: "{s}"
+            \\packages:
+            \\  remote_lib:
+            \\    kind: libs
+            \\    source: github
+            \\    resolved: "git+https://github.com/fixture/repo.git"
+            \\    base_identity_sha256: "{s}"
+            \\    commit: "{s}"
+            \\    install_path: ".quickpack/libs/remote_lib"
+            \\    sha256: "{s}{s}"
+            \\    edges:
+            \\      - from: "root:r24"
+            \\        want: "rev:main"
+            \\
+        , .{ sha64, remote_base_id, good_lock_sha, manifest.TREE_DIGEST_PREFIX, sha64 });
+        defer alloc.free(valid_lock_yaml);
+
+        var lf_missing = try manifest.Lockfile.parseFromYaml(alloc, valid_lock_yaml);
+        defer lf_missing.deinit();
+        if (lf_missing.entries.items[0].commit) |old_c| alloc.free(old_c);
+        lf_missing.entries.items[0].commit = null;
+        try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_missing.entries.items[0]));
+
+        var lf_branch = try manifest.Lockfile.parseFromYaml(alloc, valid_lock_yaml);
         defer lf_branch.deinit();
+        if (lf_branch.entries.items[0].commit) |old_c| alloc.free(old_c);
+        lf_branch.entries.items[0].commit = try alloc.dupe(u8, "main");
         try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_branch.entries.items[0]));
 
         // `resolution.preflight` refuses the locked entry without a full commit SHA.
@@ -5829,8 +5862,12 @@ test "quickpack.release: validatePublishLock enforces pin, manifest match, and n
         \\
     , .{ res_hex, core_base, tree });
     defer alloc.free(branch_lock_yaml);
-    var lf_branch = try manifest.Lockfile.parseFromYaml(alloc, branch_lock_yaml);
+    // Strict v3 lock parse refuses branch commit immediately; in-memory defense-in-depth also refuses.
+    try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.parseFromYaml(alloc, branch_lock_yaml));
+    var lf_branch = try lf_ok.clone(alloc);
     defer lf_branch.deinit();
+    if (lf_branch.entries.items[0].commit) |old_c| alloc.free(old_c);
+    lf_branch.entries.items[0].commit = try alloc.dupe(u8, "main");
     try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.validatePublishLock(alloc, &m, &lf_branch));
 
     // Valid full-SHA lock entry whose subdir differs from manifest dep -> refused (bindEdgeReplay).
@@ -5858,7 +5895,8 @@ test "quickpack.release: validatePublishLock enforces pin, manifest match, and n
     defer lf_mismatch.deinit();
     try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.validatePublishLock(alloc, &m, &lf_mismatch));
 
-    // Transitive lock entry not in manifest with a branch commit -> refused (validateLockedPin).
+    // Transitive lock entry not in manifest with a branch commit -> refused at parse time
+    // and by in-memory `validatePublishLock` (`validateLockedPin`).
     const trans_branch_yaml = try std.fmt.allocPrint(alloc,
         \\version: 3
         \\resolution: "{s}"
@@ -5891,8 +5929,43 @@ test "quickpack.release: validatePublishLock enforces pin, manifest match, and n
         \\
     , .{ res_hex, core_base, sha, tree, core_base, tree });
     defer alloc.free(trans_branch_yaml);
-    var lf_trans = try manifest.Lockfile.parseFromYaml(alloc, trans_branch_yaml);
+    try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.parseFromYaml(alloc, trans_branch_yaml));
+    const trans_valid_yaml = try std.fmt.allocPrint(alloc,
+        \\version: 3
+        \\resolution: "{s}"
+        \\packages:
+        \\  core:
+        \\    kind: libs
+        \\    source: github
+        \\    subdir: packages/quickbatch
+        \\    resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        \\    base_identity_sha256: "{s}"
+        \\    commit: {s}
+        \\    install_path: .quickpack/libs/core
+        \\    sha256: {s}
+        \\    edges:
+        \\      - from: "root:demo"
+        \\        want: "^0.1.0"
+        \\        tag: "quickbatch@0.1.2"
+        \\  extra:
+        \\    kind: libs
+        \\    source: github
+        \\    resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        \\    base_identity_sha256: "{s}"
+        \\    commit: {s}
+        \\    install_path: .quickpack/libs/extra
+        \\    sha256: {s}
+        \\    edges:
+        \\      - from: core
+        \\        want: "^0.1.0"
+        \\        tag: "v0.1.0"
+        \\
+    , .{ res_hex, core_base, sha, tree, core_base, sha, tree });
+    defer alloc.free(trans_valid_yaml);
+    var lf_trans = try manifest.Lockfile.parseFromYaml(alloc, trans_valid_yaml);
     defer lf_trans.deinit();
+    if (lf_trans.entries.items[1].commit) |old_c| alloc.free(old_c);
+    lf_trans.entries.items[1].commit = try alloc.dupe(u8, "main");
     try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.validatePublishLock(alloc, &m, &lf_trans));
 
     // Lock missing non-endpoint dep `core` -> refused.
@@ -7851,6 +7924,36 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
     , .{ valid_slot, base_id, sha_v130, valid_slot, sha64 });
     defer alloc.free(ghost_from_v3);
     try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.parseFromYaml(alloc, ghost_from_v3));
+
+    // Oversized (>64-char) commit on a suffixed v3 lock slot must fail closed with InvalidLockfile
+    // (never overflow stack in ReleaseFast) and slotKeyDigest must safely hash long inputs.
+    const long_commit = try alloc.alloc(u8, 5000);
+    defer alloc.free(long_commit);
+    @memset(long_commit, 'a');
+    const long_commit_v3 = try std.fmt.allocPrint(alloc,
+        \\version: 3
+        \\resolution: null
+        \\packages:
+        \\  {s}:
+        \\    kind: libs
+        \\    source: github
+        \\    resolved: git+https://github.com/o/x.git
+        \\    base_identity_sha256: "{s}"
+        \\    commit: "{s}"
+        \\    install_path: .quickpack/libs/{s}
+        \\    sha256: "sha256-tree-v2:{s}"
+        \\    edges:
+        \\      - from: root:demo
+        \\        want: "^1.0"
+        \\        tag: v1.3.0
+        \\
+    , .{ valid_slot, base_id, long_commit, valid_slot, sha64 });
+    defer alloc.free(long_commit_v3);
+    try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.parseFromYaml(alloc, long_commit_v3));
+    const sk_long_lower = manifest.slotKeyDigest(base_id, long_commit);
+    @memset(long_commit, 'A');
+    const sk_long_upper = manifest.slotKeyDigest(base_id, long_commit);
+    try std.testing.expectEqualSlices(u8, &sk_long_lower, &sk_long_upper);
 }
 
 test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via local hf_api_base" {

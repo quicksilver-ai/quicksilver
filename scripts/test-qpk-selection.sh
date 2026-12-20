@@ -73,9 +73,9 @@ cmp tagged.lock quickpack.lock
 grep -v '^    commit:' quickpack.lock > nocommit.lock
 mv nocommit.lock quickpack.lock
 if "$qpk" verify >nocommit.log 2>&1; then echo "verify accepted lock without commit" >&2; exit 1; fi
-grep -q "UnpinnedLockEntry" nocommit.log
+grep -q "InvalidLockfile" nocommit.log
 if "$qpk" install >nocommit.log 2>&1; then echo "install accepted lock without commit" >&2; exit 1; fi
-grep -q "UnpinnedLockEntry" nocommit.log
+grep -q "InvalidLockfile" nocommit.log
 cp tagged.lock quickpack.lock
 "$qpk" update selected
 cmp upstream/src/core/file.zig "$pkg/src/core/file.zig"

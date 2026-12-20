@@ -107,14 +107,14 @@ awk '{
   else print
 }' base.lock > quickpack.lock
 reject "$qpk" patch edit rdemo src/value.txt
-grep -q UnpinnedLockEntry unexpected.log
+grep -q InvalidLockfile unexpected.log
 awk '{
   if ($0 == "    source: path") print "    source: github"
   else if ($0 == "    resolved: path:upstream") { print "    resolved: git+https://github.com/fixture/rdemo.git@main"; print "    commit: main" }
   else print
 }' base.lock > quickpack.lock
 reject "$qpk" patch edit rdemo src/value.txt
-grep -q UnpinnedLockEntry unexpected.log
+grep -q InvalidLockfile unexpected.log
 awk '{
   if ($0 == "    source: path") print "    source: github"
   else if ($0 == "    resolved: path:upstream") { print "    resolved: git+https://github.com/fixture/rdemo.git@0123456789abcdef0123456789abcdef01234567"; print "    commit: 0123456789abcdef0123456789abcdef01234567" }

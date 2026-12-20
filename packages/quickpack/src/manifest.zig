@@ -1571,16 +1571,24 @@ pub fn packageBaseName(slot_name: []const u8) []const u8 {
 }
 
 /// Computes the 32-byte slot key `sha256(base_inputs, bound_commit)`.
-/// Commit SHAs are lowercased so case variants produce one key.
+/// Commit SHAs are lowercased in bounded chunks so case variants produce one key
+/// without fixed stack buffer assumptions.
 pub fn slotKeyDigest(base_identity: []const u8, commit: ?[]const u8) [32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     hashField(&h, "qpk-slot-key-v1");
     hashField(&h, base_identity);
     if (commit) |c| {
-        std.debug.assert(c.len <= 64);
+        var size: [8]u8 = undefined;
+        std.mem.writeInt(u64, &size, c.len, .little);
+        h.update(&size);
         var lower_buf: [64]u8 = undefined;
-        for (c, 0..) |ch, i| lower_buf[i] = std.ascii.toLower(ch);
-        hashField(&h, lower_buf[0..c.len]);
+        var off: usize = 0;
+        while (off < c.len) {
+            const n = @min(lower_buf.len, c.len - off);
+            for (c[off .. off + n], 0..) |ch, i| lower_buf[i] = std.ascii.toLower(ch);
+            h.update(lower_buf[0..n]);
+            off += n;
+        }
     } else {
         hashField(&h, "");
     }
@@ -2392,7 +2400,10 @@ pub const Lockfile = struct {
                 const base_id = e.base_identity_sha256 orelse return error.InvalidLockfile;
                 _ = try parseBaseIdentity(base_id);
                 switch (e.source) {
-                    .github, .git, .hf => {},
+                    .github, .git, .hf => {
+                        const c = e.commit orelse return error.InvalidLockfile;
+                        if (!isFullCommitSha(c)) return error.InvalidLockfile;
+                    },
                     .url, .path => {
                         if (e.commit != null) return error.InvalidLockfile;
                     },
