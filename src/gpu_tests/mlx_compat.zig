@@ -129,6 +129,23 @@ test "gpu: concatenate's result dtype is stock's promote_types on every pair of 
     };
 }
 
+test "gpu: rms_norm returns result_type(x, weight), as stock's fast.cpp does" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    var x_bits: [2 * 8]u16 = undefined;
+    for (&x_bits, 0..) |*v, i| v.* = qs.ext.f32ToBf16(@as(f32, @floatFromInt(i % 5)) * 0.5 - 1.0);
+    const w_vals = [_]f32{ 0.5, 1.0, 1.5, 2.0, 0.25, 0.75, 1.25, 1.75 };
+    const x = m.mlx_array_new_data(@ptrCast(&x_bits), &[_]c_int{ 2, 8 }, 2, .bfloat16);
+    defer _ = m.mlx_array_free(x);
+    const w = m.mlx_array_new_data(@ptrCast(&w_vals), &[_]c_int{8}, 1, .float32);
+    defer _ = m.mlx_array_free(w);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&out, x, w, 1e-6, s));
+    try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(out));
+}
+
 test "gpu: #579 quantized_matmul refuses x whose last dim is not w.shape[-1] * 32 / bits" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
