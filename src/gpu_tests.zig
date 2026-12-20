@@ -8,34 +8,17 @@ const RequireNaxMode = enum { optional, required };
 
 fn parseRequireNaxValue(raw: ?[]const u8) !RequireNaxMode {
     const val = raw orelse return .optional;
-    if (val.len == 0 or std.mem.eql(u8, val, "0")) return .optional;
-    if (std.mem.eql(u8, val, "1")) return .required;
-    std.debug.print("[quicksilver] invalid QS_REQUIRE_NAX='{s}' (expected '0' or '1')\n", .{val});
-    return error.InvalidEnvValue;
+    if (val.len == 0) return .optional;
+    const enabled = qs.qsenv.parseBool01(val) catch |err| {
+        std.debug.print("[quicksilver] invalid QS_REQUIRE_NAX='{s}' (expected '0' or '1')\n", .{val});
+        return err;
+    };
+    return if (enabled) .required else .optional;
 }
 
 fn requireNaxFromEnv() !RequireNaxMode {
     const raw = if (std.c.getenv("QS_REQUIRE_NAX")) |p| std.mem.span(p) else null;
     return parseRequireNaxValue(raw);
-}
-
-fn requireNaxWithMode(supports_nax: bool, mode: RequireNaxMode, test_label: []const u8) !void {
-    if (supports_nax) return;
-    switch (mode) {
-        .required => {
-            std.debug.print("[quicksilver] FAIL {s}: QS_REQUIRE_NAX=1 requires Metal 4.0 NAX support, but device reports supportsNax()=false\n", .{test_label});
-            return error.NaxRequired;
-        },
-        .optional => {
-            std.debug.print("[quicksilver] Skipping {s} (Metal 4.0 NAX unavailable)\n", .{test_label});
-            return error.SkipZigTest;
-        },
-    }
-}
-
-fn requireNax(info: qs.backend.DeviceInfo, test_label: []const u8) !void {
-    const mode = try requireNaxFromEnv();
-    return requireNaxWithMode(info.supportsNax(), mode, test_label);
 }
 
 fn checkOptionalNaxSectionWithMode(supports_nax: bool, mode: RequireNaxMode, test_label: []const u8) !bool {
@@ -45,13 +28,22 @@ fn checkOptionalNaxSectionWithMode(supports_nax: bool, mode: RequireNaxMode, tes
             std.debug.print("[quicksilver] FAIL {s}: QS_REQUIRE_NAX=1 requires Metal 4.0 NAX support, but device reports supportsNax()=false\n", .{test_label});
             return error.NaxRequired;
         },
-        .optional => return false,
+        .optional => {
+            std.debug.print("[quicksilver] Skipping NAX section of {s} (Metal 4.0 NAX unavailable)\n", .{test_label});
+            return false;
+        },
     }
 }
 
 fn checkOptionalNaxSection(info: qs.backend.DeviceInfo, test_label: []const u8) !bool {
     const mode = try requireNaxFromEnv();
     return checkOptionalNaxSectionWithMode(info.supportsNax(), mode, test_label);
+}
+
+fn requireNax(info: qs.backend.DeviceInfo, test_label: []const u8) !void {
+    if (!try checkOptionalNaxSection(info, test_label)) {
+        return error.SkipZigTest;
+    }
 }
 
 fn handleMissingDeviceWithMode(err: anyerror, mode: RequireNaxMode) anyerror {
@@ -80,11 +72,6 @@ test "gpu: QS_REQUIRE_NAX policy fails closed on missing NAX or device and refus
 
     const non_nax: qs.backend.DeviceInfo = .{ .matrix_accel = .none };
     const nax_dev: qs.backend.DeviceInfo = .{ .matrix_accel = .apple_nax };
-
-    try requireNaxWithMode(nax_dev.supportsNax(), .optional, "policy-nax");
-    try requireNaxWithMode(nax_dev.supportsNax(), .required, "policy-nax");
-    try std.testing.expectError(error.SkipZigTest, requireNaxWithMode(non_nax.supportsNax(), .optional, "policy-non-nax"));
-    try std.testing.expectError(error.NaxRequired, requireNaxWithMode(non_nax.supportsNax(), .required, "policy-non-nax"));
 
     try std.testing.expectEqual(true, try checkOptionalNaxSectionWithMode(nax_dev.supportsNax(), .optional, "policy-sec"));
     try std.testing.expectEqual(true, try checkOptionalNaxSectionWithMode(nax_dev.supportsNax(), .required, "policy-sec"));
