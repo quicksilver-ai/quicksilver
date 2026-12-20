@@ -288,22 +288,40 @@ test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and
     try std.testing.expectEqualStrings("ssh://git@myserver.local/ml/kernels.git", d3.url.?);
     try std.testing.expectEqualStrings("abc123", d3.rev.?);
 
-    // PG-0Q (#531): `backend:metal` shorthand is refused until PG-V3; `backend:cuda` is unaffected.
-    try std.testing.expectError(
-        error.UnsupportedBackendMetal,
-        manifest.parseShorthandSpec(std.testing.allocator, "backend:metal", null, null),
+    // `backend:metal` derives its default revision from the host checkout (no hand-maintained pin).
+    var d_metal_def = try manifest.parseShorthandSpec(std.testing.allocator, "backend:metal", null, null);
+    defer d_metal_def.deinit(std.testing.allocator);
+    try std.testing.expectEqual(manifest.DepKind.backend, d_metal_def.kind);
+    try std.testing.expectEqual(manifest.SourceKind.github, d_metal_def.source);
+    try std.testing.expectEqualStrings("quickmetal", d_metal_def.name);
+    try std.testing.expectEqualStrings("quicksilver-ai/quicksilver", d_metal_def.repo.?);
+    try std.testing.expectEqualStrings(manifest.defaultMetalBackendRev(), d_metal_def.rev.?);
+    try std.testing.expect(d_metal_def.ref_from_default);
+    try std.testing.expect(std.mem.indexOf(u8, d_metal_def.build_cmd.?, "zig build quickmetal -Doptimize=ReleaseFast") != null);
+    const ep_metal = d_metal_def.resolveEntrypoint("metal").?;
+    try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.dylib", ep_metal.library);
+    try std.testing.expectEqualStrings("qs_backend_plugin_init", ep_metal.symbol.?);
+    try std.testing.expectEqual(manifest.metal_backend_files.len, d_metal_def.files.items.len);
+    for (d_metal_def.files.items) |f| {
+        try std.testing.expect(!std.mem.eql(u8, f, "packages/quickpack"));
+    }
+    // Release input policy still refuses default-filled shorthand refs (`ref_from_default == true`).
+    try std.testing.expect(fetcher.releaseInputError(std.testing.allocator, &d_metal_def) != null);
+
+    var d_metal_ver = try manifest.parseShorthandSpec(std.testing.allocator, "backend:metal@v0.1.0", null, null);
+    defer d_metal_ver.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("quickmetal", d_metal_ver.name);
+    try std.testing.expectEqualStrings("v0.1.0", d_metal_ver.rev.?);
+    try std.testing.expect(!d_metal_ver.ref_from_default);
+
+    var m_metal = try manifest.Manifest.parseFromYaml(
+        std.testing.allocator,
+        "package:\n  name: app\n  version: 0.1.0\nbackends:\n  quickmetal:\n    source: \"backend:metal\"\n",
     );
-    try std.testing.expectError(
-        error.UnsupportedBackendMetal,
-        manifest.parseShorthandSpec(std.testing.allocator, "backend:metal@v0.1.0", null, null),
-    );
-    try std.testing.expectError(
-        error.UnsupportedBackendMetal,
-        manifest.Manifest.parseFromYaml(
-            std.testing.allocator,
-            "package:\n  name: app\n  version: 0.1.0\nbackends:\n  quickmetal:\n    source: \"backend:metal\"\n",
-        ),
-    );
+    defer m_metal.deinit();
+    const dep_m = m_metal.findDepConst("quickmetal").?;
+    try std.testing.expectEqualStrings(manifest.defaultMetalBackendRev(), dep_m.rev.?);
+    try std.testing.expect(dep_m.ref_from_default);
     var d_cuda = try manifest.parseShorthandSpec(std.testing.allocator, "backend:cuda@v0.1.0", null, null);
     defer d_cuda.deinit(std.testing.allocator);
     try std.testing.expectEqual(manifest.DepKind.backend, d_cuda.kind);
@@ -6013,7 +6031,7 @@ test "PG-0Q (#587): no shipped consumer quickpack.yaml declares quickmetal backe
     {
         var m_comment = try manifest.Manifest.parseFromYaml(
             alloc,
-            \\# Note: quickmetal backend plugins are refused until PG-V3 (#531).
+            \\# Note: quickmetal is optional; Apple Silicon uses the built-in Metal backend by default.
             \\package:
             \\  name: consumer_comment_only
             \\  version: 0.1.0
