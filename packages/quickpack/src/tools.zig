@@ -518,11 +518,6 @@ fn resolveCeilingDirAlloc(allocator: Allocator, raw: []const u8) Error![]u8 {
     return try allocator.dupe(u8, raw);
 }
 
-/// Initialize an empty child-process environment map at the `tools.zig` spawn boundary.
-pub fn initEmptyChildEnv(allocator: std.mem.Allocator) std.process.Environ.Map {
-    return std.process.Environ.Map.init(allocator);
-}
-
 fn copyAllowlistedKeys(env: *std.process.Environ.Map, lookup: EnvLookup, keys: []const [:0]const u8) Error!void {
     for (keys) |k| {
         if (lookup.get(k)) |v| {

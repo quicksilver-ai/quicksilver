@@ -207,7 +207,7 @@ pub fn runScriptWithDeclaration(
 pub fn runScriptWithOverrides(
     allocator: Allocator,
     io: std.Io,
-    base_env: ?*const std.process.Environ.Map,
+    base_env: *const std.process.Environ.Map,
     run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
@@ -238,7 +238,7 @@ pub fn runScriptWithOverrides(
 pub fn runScriptWithOverridesAndObserver(
     allocator: Allocator,
     io: std.Io,
-    base_env: ?*const std.process.Environ.Map,
+    base_env: *const std.process.Environ.Map,
     run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
@@ -278,7 +278,7 @@ pub fn runScriptWithOverridesAndObserver(
 fn runScriptImpl(
     allocator: Allocator,
     io: std.Io,
-    base_env: ?*const std.process.Environ.Map,
+    base_env: *const std.process.Environ.Map,
     run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
@@ -297,7 +297,7 @@ fn runScriptImpl(
     var lease = try fetcher.openReaderLease(allocator, io);
     defer lease.deinit();
 
-    var env = if (base_env) |be| try be.clone(allocator) else tools.initEmptyChildEnv(allocator);
+    var env = try base_env.clone(allocator);
     defer env.deinit();
 
     // D3a: strip inherited parent runner outputs listed in QPK_OUTPUT_KEYS immediately
