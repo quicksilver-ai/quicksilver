@@ -18,13 +18,14 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
     const path = mode == .path;
     if ((tree and target_name != null) or (!tree and target_name == null)) return error.InvalidArgs;
     if (!path and from_parent != null) return error.InvalidArgs;
-    var lease = try fetcher.openReaderLease(a, io);
-    defer lease.deinit();
-    const bytes = try fsopen.readAlloc(a, fsopen.CWD, manifest.LOCK_FILE, .{
-        .source = .project,
-        .max_bytes = 4 * 1024 * 1024,
-    });
-    defer a.free(bytes);
+    var gen = try fetcher.openGeneration(a, io);
+    defer gen.deinit();
+    if (gen.lock_read_err) |rerr| switch (rerr) {
+        .is_dir => return error.IsDir,
+        .unexpected_type => return error.LockfileUnreadable,
+        .io => |err| return err,
+    };
+    const bytes = gen.lockBytes() orelse return error.FileNotFound;
     var lf = try manifest.Lockfile.parseFromYaml(a, bytes);
     defer lf.deinit();
     var pending: std.StringArrayHashMapUnmanaged(void) = .empty;

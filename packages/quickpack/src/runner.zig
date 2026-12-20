@@ -292,10 +292,9 @@ fn runScriptImpl(
 ) !u8 {
     const main_cmd = m.findScript(script_name) orelse return error.ScriptNotFound;
 
-    // Recover any interrupted journal and lease the active store inode while
-    // holding the project reader lock across entrypoint resolution.
-    var lease = try fetcher.openReaderLease(allocator, io);
-    defer lease.deinit();
+    // Recover any interrupted journal before reading the active store.
+    var gen = try fetcher.openGeneration(allocator, io);
+    defer gen.deinit();
 
     var env = try base_env.clone(allocator);
     defer env.deinit();
@@ -429,7 +428,7 @@ fn runScriptImpl(
     try output_keys.writeTo(allocator, &env);
 
     if (lock_check) |lc| {
-        var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk run", true, "");
+        var lf = try resolution.parseFromGeneration(allocator, &gen, "qpk run", true, "");
         defer lf.deinit();
         if (lf.isLegacy() or lf.entries.items.len > 0 or lf.resolution != null) {
             _ = try resolution.checkFingerprintWithRecipeDigests(
@@ -444,11 +443,6 @@ fn runScriptImpl(
             );
         }
     }
-
-    // Drop the project reader lock before spawning the child so installs and
-    // GC can proceed, while keeping the store inode leased until exit.
-    lease.releaseProject();
-
     // Run optional `pre<script>` hook.
     const pre_name = try std.fmt.allocPrint(allocator, "pre{s}", .{script_name});
     defer allocator.free(pre_name);

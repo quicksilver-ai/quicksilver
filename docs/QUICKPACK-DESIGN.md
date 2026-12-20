@@ -22,9 +22,9 @@ The current installer enables builds unless passed `--no-build`. Change this def
 
 ## Activate and recover
 
-Store verified packages as real sibling directories under `.quickpack/<kind>/<name>`, the flat project store described in [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md). The earlier `.quickpack/objects/<sha256>` object store is superseded and not used. Assemble a generation containing its lock snapshot, receipt, notices and package paths. Under a project writer lock, recheck input digests and abort stale plans. Persist a journal naming old and new generations, atomically replace the project lockfile, then atomically switch the active pointer and clear the journal. Flush files and parent directories at each boundary.
+Store verified packages as real sibling directories under `.quickpack/<kind>/<name>`, the flat project store described in [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md). The earlier `.quickpack/objects/<sha256>` object store is superseded and not used. Assemble a generation containing its lock snapshot, receipt, notices and package paths. One `Generation` owner in [activation.zig](../packages/quickpack/src/activation.zig) manages crash recovery, publication and manifest updates: persist a journal naming the staged generation, atomically swap the live store, atomically commit the project lockfile, clear the journal, and write `quickpack.yaml` by temp file and rename only after a committed publish. Flush files and parent directories at each boundary.
 
-Readers acquire a shared lock and lease one generation before releasing it. If a journal remains, recover under exclusive ownership first. Finish activation only when the new lock and generation verify, otherwise restore the prior snapshot and pointer. Preserve unrelated user edits by stopping on an unexpected lock digest. Garbage collection excludes active, rollback, staged and leased objects.
+Run one `qpk` command at a time per project and store; running two at once is unsupported and undetected. Every command runs crash recovery before reading project state: if a journal remains, finish activation only when the new lock and generation verify, otherwise restore the prior snapshot and pointer. Garbage collection excludes the active rollback chain, pinned slots, and slots with unknown or incomplete metadata.
 
 ## Distribution and verification
 
@@ -34,5 +34,5 @@ Extend [tests.zig](../packages/quickpack/src/tests.zig) with these acceptance ca
 
 - Reorder declarations and relocate the workspace. Expect identical locks and offline frozen installs from a populated store.
 - Change a patch, adapter, capability or ABI. Expect a specific mismatch before execution. Have `verify` detect missing, extra and modified installed files without repair.
-- Interrupt each activation boundary, race two writers and hold a reader through rollback and collection. Observe only complete generations.
+- Interrupt each activation boundary in single-process runs and verify recovery before the next read, slot retention, rollback and collection. Observe only complete generations.
 - Exercise pinned ROCm/plasm and ddalcu/mlx-serve adapters with recorded RDNA4 and Apple profiles. Check recipe selection, NAX eligibility, notices and resolved symbols. Reject a tampered release without replacing the installed CLI.

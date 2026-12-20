@@ -61,6 +61,12 @@ fault() {
         exit 1
       fi
       ;;
+    fail:*)
+      if [ "$rc" -eq 0 ] || ! grep -q SyncFailed log; then
+        cat log
+        exit 1
+      fi
+      ;;
   esac
   echo "PASS $point"
 }
@@ -207,23 +213,12 @@ check prior
 if "$qpk" runtime rollback latest >log 2>&1; then exit 1; fi
 check prior
 
-# Keep a reader open across two writers and verify each archived generation.
+# Keep an open reader fd across sequential single-process updates and rollbacks.
 mv unavailable upstream
 export GIT_ALLOW_PROTOCOL=file
 exec 7< "$installed/bin/qpk"
-"$qpk" "${update[@]}" >writer1.log 2>&1 &
-one=$!
-"$qpk" "${update[@]}" >writer2.log 2>&1 &
-two=$!
-a=0 b=0
-wait "$one" || a=$?
-wait "$two" || b=$?
-if (( a && b )); then cat writer1.log writer2.log; exit 1; fi
-# A concurrent writer gets InstallBusy. Retry once after the winner exits.
-if (( a || b )); then
-  if (( a )); then grep -q InstallBusy writer1.log; else grep -q InstallBusy writer2.log; fi
-  "$qpk" "${update[@]}"
-fi
+"$qpk" "${update[@]}"
+"$qpk" "${update[@]}"
 read -r held <&7
 exec 7<&-
 test "$held" = prior
@@ -233,7 +228,7 @@ export GIT_ALLOW_PROTOCOL=
 check replacement
 "$qpk" runtime rollback latest
 check prior
-echo 'PASS runtime writers and held reader'
+echo 'PASS runtime sequential updates and held reader'
 
 # Verify journaled runtime exchange recovery: corrupt swap-back and healthy commit.
 export GIT_ALLOW_PROTOCOL=file
@@ -255,8 +250,35 @@ fault crash:runtime-locked "${update[@]}"
 check replacement
 test ! -e "$rt_hist/pending"
 test ! -e "$rt_hist/journal"
-test -f "$rt_hist/epoch"
+test ! -e "$rt_hist/epoch"
 echo 'PASS runtime healthy exchanged recovery'
+
+# P06: failure after swap or after commit keeps the displaced runtime history slot so rollback works.
+export GIT_ALLOW_PROTOCOL=
+"$qpk" runtime rollback latest
+check prior
+export GIT_ALLOW_PROTOCOL=file
+fault fail:after-exchange "${update[@]}"
+test -f "$rt_hist/pending"
+test -f "$rt_hist/journal"
+"$qpk" runtime use latest
+check replacement
+test ! -e "$rt_hist/pending"
+test ! -e "$rt_hist/journal"
+export GIT_ALLOW_PROTOCOL=
+"$qpk" runtime rollback latest
+check prior
+
+export GIT_ALLOW_PROTOCOL=file
+fault fail:after-commit "${update[@]}"
+check replacement
+test ! -e "$rt_hist/pending"
+"$qpk" runtime use latest
+check replacement
+export GIT_ALLOW_PROTOCOL=
+"$qpk" runtime rollback latest
+check prior
+echo 'PASS P06 runtime retains previous slot after post-swap and post-commit failures'
 
 # #614: `qpk runtime install` from a local file:// mirror of THIS repo at HEAD must succeed
 # (commit pin + approval is the trust decision), while a third-party path dep containing the

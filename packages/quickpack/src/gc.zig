@@ -1,9 +1,8 @@
-//! Collect project history only. Mutators and pin writers take the project
-//! writer lock. A reader may lease a slot or its store with acquireShared.
-//! Store locks follow the directory inode across atomic exchanges.
+//! Collect unreachable project history in single-process scope.
+//! Deletes every slot except those reachable from `.quickpack/.qpk-previous`,
+//! pinned slots, and slots with unknown or incomplete metadata.
 const std = @import("std");
 const fsopen = @import("fsopen");
-const activation = @import("activation.zig");
 const Allocator = std.mem.Allocator;
 const history = ".qpk-history";
 const live = ".quickpack";
@@ -64,20 +63,6 @@ fn protect(slots: *Slots, start: ?[]const u8) !void {
     }
 }
 
-const Locks = struct {
-    fds: std.ArrayListUnmanaged(c_int) = .empty,
-
-    fn reserve(self: *Locks, a: Allocator, path: [:0]const u8) !bool {
-        const fd = activation.acquireExclusive(path) catch |err| switch (err) {
-            error.InstallBusy => return false,
-            else => return err,
-        };
-        errdefer activation.release(fd);
-        try self.fds.append(a, fd);
-        return true;
-    }
-};
-
 // A slot with unknown metadata, a pin, or an incomplete staging tree is
 // retained. Only published snapshots have an embedded lock. After rollback
 // the displaced store can point to its own slot, so reachability starts
@@ -103,18 +88,13 @@ fn inspect(a: Allocator, path: [:0]const u8) !Slot {
 }
 
 pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
-    const writer = try activation.acquireExclusive(".");
-    defer activation.release(writer);
+    var gen = try @import("fetcher.zig").openGeneration(allocator, io);
+    defer gen.deinit();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var locks = Locks{};
-    defer {
-        for (locks.fds.items) |fd| activation.release(fd);
-    }
     const ty = try kind(a, history) orelse return .{};
     if (ty != .directory) return error.InvalidHistory;
-    if (try kind(a, history ++ "/pending") != null or try kind(a, history ++ "/journal") != null) return error.RecoveryRequired;
     // No active pointer, no safe basis for deleting history.
     if (try kind(a, live) != .directory) return error.MissingActiveStore;
     const head = try previous(a, live) orelse return error.MissingActiveGeneration;
@@ -134,17 +114,6 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
     var roots = slots.iterator();
     while (roots.next()) |entry| {
         if (entry.value_ptr.keep) try protect(&slots, entry.value_ptr.parent);
-    }
-    // Long active chains need no per-slot descriptors. Hold locks only on
-    // candidate paths through the sweep. A busy inode roots its entire chain.
-    var candidates = slots.iterator();
-    while (candidates.next()) |entry| {
-        const slot = entry.value_ptr.*;
-        if (slot.keep) continue;
-        const store = try child(a, slot.path, "store");
-        if (!try locks.reserve(a, slot.path) or !try locks.reserve(a, store)) {
-            try protect(&slots, entry.key_ptr.*);
-        }
     }
     var report = Report{};
     var sweep = slots.iterator();

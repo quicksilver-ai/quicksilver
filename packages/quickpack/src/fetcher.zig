@@ -30,7 +30,6 @@ const Allocator = std.mem.Allocator;
 const c_sys = struct {
     extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
     extern "c" fn free(ptr: ?*anyopaque) void;
-    extern "c" fn getpid() c_int;
     extern "c" fn rmdir(path: [*:0]const u8) c_int;
     extern "c" fn rename(oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
     extern "c" fn unlinkat(dirfd: c_int, pathname: [*:0]const u8, flags: c_int) c_int;
@@ -40,7 +39,7 @@ const c_sys = struct {
 
 const AT_REMOVEDIR: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.REMOVEDIR else std.c.AT.REMOVEDIR;
 
-var staging_counter: std.atomic.Value(u64) = .init(0);
+var staging_counter: u64 = 0;
 
 pub const FetchError = error{
     MissingSourceField,
@@ -360,8 +359,9 @@ pub const InstallOptions = struct {
     remove_root: ?[]const u8 = null,
     device: ?[]const u8 = null,
     expected_fingerprint: ?[64]u8 = null,
-    expected_epoch: ?u64 = null,
     /// Canonical list order flag for resolution fingerprints.
+    /// False only for locked replay of a lock written before unordered manifest
+    /// lists were sorted, so derived request and identity digests stay valid.
     sort_lists: bool = true,
     recipe_digest: [32]u8 = @splat(0),
     /// Optional license compliance policy (`licenses:` / `license_policy:` from `quickpack.yaml`).
@@ -931,7 +931,8 @@ fn scanPackage(
     if (built_library) |expected| {
         for (rep.findings.items) |f| {
             if (f.severity == .high and std.mem.eql(u8, f.rule, "unexpected-native-binary") and
-                std.mem.eql(u8, f.path, expected)) {
+                std.mem.eql(u8, f.path, expected))
+            {
                 rep.high_count -= 1;
                 break;
             }
@@ -1000,9 +1001,9 @@ pub fn makeUniqueStagingDirIn(
     cwd.createDirPath(io, staging_parent) catch return FetchError.IoFailed;
     try restrictStagingMode(allocator, staging_parent);
 
-    const seq = staging_counter.fetchAdd(1, .monotonic);
-    const pid = c_sys.getpid();
-    const dir = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}-{d}-{d}", .{ staging_parent, prefix, dep_name, pid, seq });
+    const seq = staging_counter;
+    staging_counter += 1;
+    const dir = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}-{d}", .{ staging_parent, prefix, dep_name, seq });
     errdefer allocator.free(dir);
     cwd.deleteTree(io, dir) catch {};
     cwd.createDirPath(io, dir) catch return FetchError.IoFailed;
@@ -2764,6 +2765,7 @@ fn requestDigest(a: Allocator, dep: *const manifest.DepSpec, endpoint: []const u
     const empty: manifest.Lockfile = .{ .allocator = a };
     return empty.fingerprintOrder(&view, endpoint, options.device, options.run_builds, options.recipe_digest, options.sort_lists) catch return FetchError.OutOfMemory;
 }
+
 
 const DepRequirement = struct {
     requester: []u8,
@@ -4940,11 +4942,14 @@ const activation = @import("activation.zig");
 const history = ".qpk-history";
 const live = manifest.STORE_DIR;
 
-const pkg_journal_cfg: activation.JournalConfig = .{
+pub const pkg_journal_cfg: activation.JournalConfig = .{
     .history_dir = history,
     .live_dir = live,
     .marker_name = ".qpk-lock",
     .external_target = manifest.LOCK_FILE,
+    .manifest_target = manifest.MANIFEST_FILE,
+    .verify_fn = verifyPackagePayload,
+    .open_checkpoint = "crash:locked",
 };
 
 fn childPath(a: Allocator, root: []const u8, name: []const u8) ![:0]u8 {
@@ -4959,9 +4964,7 @@ fn readSmall(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
     });
 }
 
-fn verifyPackagePayload(ctx: *anyopaque, live_dir: []const u8, payload: []const u8) anyerror!void {
-    const alloc_ptr: *const Allocator = @ptrCast(@alignCast(ctx));
-    const a = alloc_ptr.*;
+fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: []const u8) anyerror!void {
     var lf = try manifest.Lockfile.parseFromYaml(a, payload);
     defer lf.deinit();
     try verifyGeneration(a, live_dir, &lf);
@@ -4970,19 +4973,10 @@ fn verifyPackagePayload(ctx: *anyopaque, live_dir: []const u8, payload: []const 
 
 // The lock inside the directory is authoritative during publication. The
 // project lock is a regular file so it remains portable through source control.
-pub fn recover(a: Allocator, io: std.Io) !void {
-    var alloc = a;
-    try activation.recoverTransaction(a, io, pkg_journal_cfg, @ptrCast(&alloc), verifyPackagePayload);
-}
-
-fn recoverCallback(ctx: *anyopaque, io: std.Io) anyerror!void {
-    const alloc_ptr: *const Allocator = @ptrCast(@alignCast(ctx));
-    try recover(alloc_ptr.*, io);
-}
-
-pub fn openReaderLease(a: Allocator, io: std.Io) !activation.ReaderLease {
-    var alloc = a;
-    return activation.acquireReaderLease(io, ".", history, live, @ptrCast(&alloc), recoverCallback);
+/// Opens the project generation: recovers any interrupted transaction first,
+/// then reads `quickpack.lock` and `quickpack.yaml` bytes.
+pub fn openGeneration(a: Allocator, io: std.Io) !activation.Generation {
+    return activation.Generation.open(a, io, pkg_journal_cfg);
 }
 
 pub fn checkpoint(comptime point: []const u8) !void {
@@ -5014,22 +5008,15 @@ fn hookCrashPublished() anyerror!void {
     try checkpoint("crash:published");
 }
 
-fn publish(
-    a: Allocator,
-    io: std.Io,
-    stage: [:0]const u8,
-    lock: []const u8,
-    prior_lock_path: ?[]const u8,
-    target_epoch: u64,
-) !void {
-    try activation.publishTransaction(a, io, pkg_journal_cfg, stage, lock, prior_lock_path, target_epoch, .{
+fn pkgPublishHooks() activation.PublishHooks {
+    return .{
         .on_enospc_draft = hookEnospcDraft,
         .on_crash_draft = hookCrashDraft,
         .on_crash_pending = hookCrashPending,
         .on_crash_exchanged = hookCrashExchanged,
         .on_enospc_publish = hookEnospcPublish,
         .on_crash_published = hookCrashPublished,
-    });
+    };
 }
 
 fn storeErr(err: store.OpenError) anyerror {
@@ -5354,12 +5341,25 @@ pub fn installTransactional(
     endpoint: []const u8,
     options: InstallOptions,
 ) !usize {
+    var gen = try openGeneration(allocator, io);
+    defer gen.deinit();
+    return installTransactionalWithGen(allocator, io, &gen, m, lf, filter, endpoint, options);
+}
+
+pub fn installTransactionalWithGen(
+    allocator: Allocator,
+    io: std.Io,
+    gen: *activation.Generation,
+    m: *const manifest.Manifest,
+    lf: *manifest.Lockfile,
+    filter: []const []const u8,
+    endpoint: []const u8,
+    options: InstallOptions,
+) !usize {
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
     const cwd = std.Io.Dir.cwd();
-    const fd = try activation.acquire(".");
-    defer _ = std.c.close(fd);
     var hdir = fsopen.makeDirBeneath(a, fsopen.CWD, history, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
         fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir => return error.PathEscape,
         else => return err,
@@ -5370,22 +5370,7 @@ pub fn installTransactional(
         else => return err,
     };
     ldir.close();
-    try recover(a, io);
-    try checkpoint("crash:locked");
-    // The CLI reads pins and epoch before entering the project writer lock.
-    // Reject stale plans if another installer or rollback finished in that interval.
-    const current_epoch = try activation.readEpoch(a, io, history);
-    if (options.expected_epoch) |expected| {
-        if (expected != current_epoch) return error.InstallConflict;
-    }
-    const old = readSmall(a, io, manifest.LOCK_FILE) catch |err| switch (err) {
-        fsopen.Error.NotFound => null,
-        else => return err,
-    };
-    if (old) |bytes| {
-        const disk = try manifest.Lockfile.parseFromYaml(a, bytes);
-        if (!std.mem.eql(u8, try disk.serialize(a), try lf.serialize(a))) return error.InstallConflict;
-    } else if (lf.entries.items.len != 0) return error.InstallConflict;
+    const old = gen.lockBytes();
     try checkpoint("enospc:stage");
     const slot = try activation.temporary(a, history);
     const stage = try childPath(a, slot, "store");
@@ -5510,21 +5495,15 @@ pub fn installTransactional(
         prior_lock_path = slot_lock;
     }
     try checkpoint("crash:staged");
-    const next_epoch = current_epoch + 1;
-    if (options.expected_fingerprint != null) {
+    const lock_change: activation.Generation.LockChange = if (options.expected_fingerprint != null) blk: {
         // Frozen CI only publishes the verified store. Preserve the existing
         // lock bytes, metadata and inode, even for a cold installation.
         if (!std.mem.eql(u8, old orelse return error.MissingLock, lock)) return error.FrozenResolutionMismatch;
-        try activation.exchangeDurable(a, stage, live);
-        try activation.writeEpochDurable(a, io, history, next_epoch);
-        retain = true;
-        return count;
-    }
-    publish(a, io, stage, lock, prior_lock_path, next_epoch) catch |err| {
-        retain = err == error.RecoveryRequired;
-        return err;
-    };
-    retain = true;
+        break :blk .{ .keep = lock };
+    } else .{ .replace = .{ .bytes = lock, .prior_payload_path = prior_lock_path } };
+    const pub_res = gen.publishWithHooks(stage, lock_change, pkgPublishHooks());
+    retain = pub_res.outcome != .not_started;
+    if (pub_res.err) |err| return err;
     return count;
 }
 
@@ -5532,10 +5511,8 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const fd = try activation.acquire(".");
-    defer _ = std.c.close(fd);
-    try recover(a, io);
-    const current_epoch = try activation.readEpoch(a, io, history);
+    var gen = try openGeneration(a, io);
+    defer gen.deinit();
     const id = readSmall(a, io, live ++ "/.qpk-previous") catch |err| switch (err) {
         fsopen.Error.NotFound => return error.NoPreviousInstallation,
         else => return err,
@@ -5556,5 +5533,10 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     const lf = try manifest.Lockfile.parseFromYaml(a, bytes);
     try verifyGeneration(allocator, stage, &lf);
     try runtimeLibraries(allocator, stage, &lf, null);
-    try publish(a, io, stage, bytes, try childPath(a, stage, ".qpk-lock"), current_epoch + 1);
+    const pub_res = gen.publishWithHooks(
+        stage,
+        .{ .replace = .{ .bytes = bytes, .prior_payload_path = try childPath(a, stage, ".qpk-lock") } },
+        pkgPublishHooks(),
+    );
+    if (pub_res.err) |err| return err;
 }

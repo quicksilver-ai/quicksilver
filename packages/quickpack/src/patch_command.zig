@@ -1,5 +1,6 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
+const activation = @import("activation.zig");
 const manifest = @import("manifest.zig");
 const patcher = @import("patcher.zig");
 const patchsrc = @import("patchsrc.zig");
@@ -7,18 +8,13 @@ const fetcher = @import("fetcher.zig");
 const store = @import("store.zig");
 const eq = std.mem.eql;
 
-fn capture(a: std.mem.Allocator, name: []const u8, target: []const u8, path: []const u8) !void {
-    const bytes = fsopen.readAlloc(a, fsopen.CWD, manifest.LOCK_FILE, .{
-        .source = .project,
-        .max_bytes = 4 * 1024 * 1024,
-    }) catch |err| switch (err) {
-        fsopen.Error.OutOfMemory => return error.OutOfMemory,
-        fsopen.Error.NotFound => return error.InstallDependencyFirst,
-        fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir, fsopen.Error.NotRegular => return error.InvalidPath,
-        fsopen.Error.TooLarge => return error.FileTooBig,
-        else => return error.IoFailed,
+fn capture(a: std.mem.Allocator, gen: *const activation.Generation, name: []const u8, target: []const u8, path: []const u8) !void {
+    if (gen.lock_read_err) |rerr| switch (rerr) {
+        .is_dir => return error.IsDir,
+        .unexpected_type => return error.LockfileUnreadable,
+        .io => |err| return err,
     };
-    defer a.free(bytes);
+    const bytes = gen.lockBytes() orelse return error.InstallDependencyFirst;
     var lock = try manifest.Lockfile.parseFromYaml(a, bytes);
     defer lock.deinit();
     const entry = lock.findEntry(name) orelse return error.InstallDependencyFirst;
@@ -77,7 +73,7 @@ fn capture(a: std.mem.Allocator, name: []const u8, target: []const u8, path: []c
 pub const Op = enum { list, edit, add, remove };
 
 // Returns true only for manifest mutations. Neither the store nor upstream is edited.
-pub fn run(a: std.mem.Allocator, io: std.Io, m: *manifest.Manifest, op: Op, name: []const u8, target_or_path: ?[]const u8) !bool {
+pub fn run(a: std.mem.Allocator, io: std.Io, gen: *const activation.Generation, m: *manifest.Manifest, op: Op, name: []const u8, target_or_path: ?[]const u8) !bool {
     _ = io;
     if (!manifest.isSafeName(name)) return error.InvalidArgs;
     const dep = m.findDep(name) orelse return error.UnknownDependency;
@@ -105,7 +101,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, m: *manifest.Manifest, op: Op, name
     if (remove) return error.UnknownPatch;
     try patcher.validateTargetContained(a, ".", path);
     if (edit) {
-        try capture(a, name, arg_path, path);
+        try capture(a, gen, name, arg_path, path);
         std.debug.print("Edit {s}, then run qpk install {s}\n", .{ path, name });
     } else {
         var src = try patchsrc.read(a, fsopen.CWD, path, &.{});

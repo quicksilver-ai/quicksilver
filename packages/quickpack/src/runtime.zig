@@ -119,6 +119,9 @@ fn runtimeJournalConfig(versions: []const u8, installed: []const u8) activation.
         .live_dir = installed,
         .marker_name = STATE_MARKER,
         .external_target = null,
+        .manifest_target = null,
+        .verify_fn = verifyRuntimePayload,
+        .open_checkpoint = "crash:runtime-locked",
     };
 }
 
@@ -126,23 +129,19 @@ pub fn formatRuntimeRecord(
     a: Allocator,
     version: []const u8,
     commit_sha: []const u8,
-    epoch: u64,
     bin_sha: [64]u8,
     lib_sha: [64]u8,
 ) ![]u8 {
-    return std.fmt.allocPrint(a, "v1\nversion={s}\ncommit={s}\nepoch={d}\nlib_dir={s}\nbin_sha256={s}\nlib_sha256={s}\n", .{
+    return std.fmt.allocPrint(a, "v1\nversion={s}\ncommit={s}\nlib_dir={s}\nbin_sha256={s}\nlib_sha256={s}\n", .{
         version,
         commit_sha,
-        epoch,
         LIB_SUBDIR,
         &bin_sha,
         &lib_sha,
     });
 }
 
-fn verifyRuntimePayload(ctx: *anyopaque, live_dir: []const u8, payload: []const u8) anyerror!void {
-    const alloc_ptr: *const Allocator = @ptrCast(@alignCast(ctx));
-    const a = alloc_ptr.*;
+fn verifyRuntimePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: []const u8) anyerror!void {
     var it = std.mem.splitScalar(u8, payload, '\n');
     const ver = it.next() orelse return error.InvalidSnapshot;
     if (!std.mem.eql(u8, ver, "v1")) return error.InvalidSnapshot;
@@ -172,17 +171,6 @@ fn verifyRuntimePayload(ctx: *anyopaque, live_dir: []const u8, payload: []const 
     if (!std.mem.eql(u8, &got_bin, exp_bin)) return error.HashMismatch;
     const got_lib = try fetcher.sha256Path(a, lib_path);
     if (!std.mem.eql(u8, &got_lib, exp_lib)) return error.HashMismatch;
-}
-
-pub fn recoverRuntime(allocator: Allocator, io: std.Io, versions: []const u8, installed: []const u8) !void {
-    var alloc = allocator;
-    try activation.recoverTransaction(
-        allocator,
-        io,
-        runtimeJournalConfig(versions, installed),
-        @ptrCast(&alloc),
-        verifyRuntimePayload,
-    );
 }
 
 fn hookRuntimeExchanged() anyerror!void {
@@ -226,15 +214,11 @@ pub fn installVersion(
     errdefer allocator.free(result);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, root);
-    const root_z = try allocator.dupeSentinel(u8, root, 0);
-    defer allocator.free(root_z);
-    const fd = try activation.acquire(root_z);
-    defer _ = std.c.close(fd);
     const versions = try std.fmt.allocPrint(allocator, "{s}/.history/{s}", .{ root, version });
     defer allocator.free(versions);
     try cwd.createDirPath(io, versions);
-    try recoverRuntime(allocator, io, versions, installed);
-    try fetcher.checkpoint("crash:runtime-locked");
+    var gen = try activation.Generation.open(allocator, io, runtimeJournalConfig(versions, installed));
+    defer gen.deinit();
     const dest = try activation.temporary(allocator, versions);
     defer allocator.free(dest);
     var retain = false;
@@ -356,21 +340,23 @@ pub fn installVersion(
     }) catch |err| return mapToolError(err);
     try copyBuiltRuntimeLibs(allocator, io, dest, tool_env);
     try fetcher.checkpoint("crash:runtime-built");
-    const current_epoch = try activation.readEpoch(allocator, io, versions);
-    const next_epoch = current_epoch + 1;
     const bin_path = try std.fmt.allocPrint(allocator, "{s}/{s}/qpk", .{ dest, BIN_SUBDIR });
     defer allocator.free(bin_path);
     const lib_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest, LIB_SUBDIR });
     defer allocator.free(lib_path);
     const bin_sha = try fetcher.sha256File(allocator, bin_path);
     const lib_sha = try fetcher.sha256Path(allocator, lib_path);
-    const state_record = try formatRuntimeRecord(allocator, version, actual_commit, next_epoch, bin_sha, lib_sha);
+    const state_record = try formatRuntimeRecord(allocator, version, actual_commit, bin_sha, lib_sha);
     defer allocator.free(state_record);
     const state_marker = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest, STATE_MARKER });
     defer allocator.free(state_marker);
     try activation.writeFileDurable(allocator, io, state_marker, state_record);
 
-    if (cwd.statFile(io, installed, .{})) |_| {
+    const had_installed = if (cwd.statFile(io, installed, .{})) |_| true else |err| blk: {
+        if (err != error.FileNotFound) return err;
+        break :blk false;
+    };
+    if (had_installed) {
         const digest = try fetcher.sha256Path(allocator, installed);
         const record = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ std.fs.path.basename(dest), digest });
         defer allocator.free(record);
@@ -383,27 +369,14 @@ pub fn installVersion(
         try fetcher.checkpoint("enospc:runtime-marker");
         try activation.writeFileDurable(allocator, io, marker, record);
         try fetcher.checkpoint("crash:runtime-prepared");
-        activation.publishTransaction(
-            allocator,
-            io,
-            runtimeJournalConfig(versions, installed),
-            dest,
-            state_record,
-            null,
-            next_epoch,
-            .{ .on_crash_exchanged = hookRuntimeExchanged },
-        ) catch |err| {
-            retain = err == error.RecoveryRequired;
-            return err;
-        };
-        retain = true;
-    } else |err| {
-        if (err != error.FileNotFound) return err;
-        try activation.syncDir(dest);
-        try activation.moveDurable(allocator, dest, installed);
-        try activation.writeEpochDurable(allocator, io, versions, next_epoch);
-        retain = true;
     }
+    const pub_res = gen.publishWithHooks(
+        dest,
+        .{ .keep = state_record },
+        .{ .on_crash_exchanged = if (had_installed) hookRuntimeExchanged else null },
+    );
+    retain = pub_res.outcome != .not_started;
+    if (pub_res.err) |err| return err;
     try fetcher.checkpoint("crash:runtime-activated");
     std.debug.print("qpk: installed Quicksilver '{s}' at {s}\n", .{ version, installed });
     return result;
@@ -414,10 +387,20 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
     if (!manifest.isSafeName(version) or version[0] == '.') return error.InvalidArgs;
     const root = try toolchainsRoot(allocator, home_env);
     defer allocator.free(root);
+    const versions = try std.fmt.allocPrint(allocator, "{s}/.history/{s}", .{ root, version });
+    defer allocator.free(versions);
     const target = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, version });
     defer allocator.free(target);
     const current_link = try activeRuntimeDir(allocator, home_env);
     defer allocator.free(current_link);
+
+    var rt_gen = try activation.Generation.open(allocator, io, .{
+        .history_dir = versions,
+        .live_dir = target,
+        .marker_name = STATE_MARKER,
+        .verify_fn = verifyRuntimePayload,
+    });
+    defer rt_gen.deinit();
 
     const cwd = std.Io.Dir.cwd();
     _ = cwd.statFile(io, target, .{}) catch return error.VersionNotInstalled;
@@ -427,8 +410,8 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
 
     // Also pin `.quickpack/runtime` if `.quickpack` exists in cwd.
     if (cwd.statFile(io, manifest.STORE_DIR, .{})) |_| {
-        const fd = try activation.acquire(".");
-        defer _ = std.c.close(fd);
+        var proj_gen = try fetcher.openGeneration(allocator, io);
+        defer proj_gen.deinit();
         try activation.link(allocator, io, manifest.STORE_DIR, target, manifest.STORE_DIR ++ "/runtime");
     } else |_| {}
     std.debug.print("qpk: active Quicksilver runtime -> {s} ({s})\n", .{ version, target });
@@ -467,12 +450,10 @@ pub fn rollbackVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, vers
     const cwd = std.Io.Dir.cwd();
     const root = try toolchainsRoot(a, home_env);
     try cwd.createDirPath(io, root);
-    const fd = try activation.acquire(try a.dupeSentinel(u8, root, 0));
-    defer _ = std.c.close(fd);
     const versions = try std.fmt.allocPrint(a, "{s}/.history/{s}", .{ root, version });
     const installed = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, version }, 0);
-    try recoverRuntime(a, io, versions, installed);
-    const current_epoch = try activation.readEpoch(a, io, versions);
+    var gen = try activation.Generation.open(a, io, runtimeJournalConfig(versions, installed));
+    defer gen.deinit();
     var inst_dir = try fsopen.openDir(a, fsopen.CWD, installed, .{ .source = .typed, .max_bytes = 0 });
     defer inst_dir.close();
     const record = try fsopen.readAlloc(a, inst_dir.fd, ".qpk-previous", .{
@@ -495,28 +476,19 @@ pub fn rollbackVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, vers
         else => return err,
     };
     try fetcher.checkpoint("crash:runtime-rollback-ready");
-    if (prev_state) |payload| {
-        try activation.publishTransaction(
-            a,
-            io,
-            runtimeJournalConfig(versions, installed),
-            previous,
-            payload,
-            null,
-            current_epoch + 1,
-            .{ .on_crash_exchanged = hookRuntimeRollbackExchanged },
-        );
-    } else {
-        try activation.exchangeDurable(a, previous, installed);
-        try activation.writeEpochDurable(a, io, versions, current_epoch + 1);
-    }
+    const pub_res = gen.publishWithHooks(
+        previous,
+        .{ .keep = prev_state },
+        .{ .on_crash_exchanged = if (prev_state != null) hookRuntimeRollbackExchanged else null },
+    );
+    if (pub_res.err) |err| return err;
     try fetcher.checkpoint("crash:runtime-rolled-back");
 }
 
 test "runtime: state record emits LIB_SUBDIR from single layout owner (#502)" {
-    var alloc = std.testing.allocator;
+    const alloc = std.testing.allocator;
     const sha: [64]u8 = @splat('a');
-    const rec = try formatRuntimeRecord(alloc, "0.1.0", "1111111111111111111111111111111111111111", 1, sha, sha);
+    const rec = try formatRuntimeRecord(alloc, "0.1.0", "1111111111111111111111111111111111111111", sha, sha);
     defer alloc.free(rec);
     try std.testing.expectEqualStrings("lib", LIB_SUBDIR);
     try std.testing.expectEqualStrings("bin", BIN_SUBDIR);
@@ -533,7 +505,7 @@ test "runtime: state record emits LIB_SUBDIR from single layout owner (#502)" {
     }) |bad_payload| {
         try std.testing.expectError(
             error.InvalidSnapshot,
-            verifyRuntimePayload(@ptrCast(&alloc), "/nonexistent", bad_payload),
+            verifyRuntimePayload(alloc, std.testing.io, "/nonexistent", bad_payload),
         );
     }
 }

@@ -39,6 +39,8 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk skill [print\|install [--global\|--local]]` | Print or install this `quickpack` agent skill |
 | `qpk remove <name>` / `qpk clean` | Remove a dependency or wipe `.quickpack/` |
 
+> **Concurrency**: Run one `qpk` command at a time per project and store; running two at once is unsupported. Crash recovery runs automatically before every command reads project state.
+
 ### Monorepo Subpaths (`//subdir` / `subdir:`) & npm-Like SemVer Ranges (`version:`)
 
 `qpk` supports first-class monorepo package extraction and npm-style SemVer 2.0 version ranges across `qpk add`, `qpk install`, `qpk update`, `qpk list`/`qpk status`, `quickpack.yaml`, and `quickpack.lock`:

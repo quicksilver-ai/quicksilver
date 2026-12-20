@@ -1,12 +1,15 @@
-//! Project writer exclusion, durability barriers, monotonic generation epochs,
-//! and unified journaled atomic publication on Darwin/Linux.
+//! Single-process generation owner, durability barriers, and unified journaled
+//! atomic publication and crash recovery on Darwin/Linux.
+//!
+//! Only one `qpk` command may run at a time per project and store. Cross-process
+//! locking is not implemented; crash recovery converges any interrupted
+//! transaction before the next command reads project state.
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 
 const Allocator = std.mem.Allocator;
 
-extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 extern "c" fn rename(from: [*:0]const u8, to: [*:0]const u8) c_int;
 extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
@@ -18,27 +21,15 @@ pub const SyncMethod = enum { fullfsync, fsync };
 /// Optional test observer invoked after each completed durability barrier.
 pub var sync_observer: ?*const fn (SyncKind, SyncMethod, []const u8) void = null;
 
-pub fn acquire(dir: [:0]const u8) !c_int {
-    return acquireExclusive(dir);
-}
+/// Optional test-only hooks invoked between a rename/unlink and its trailing fsync
+/// so unit tests can exercise post-rename durability failures (P02, P03, P04, P05).
+pub var test_post_exchange_hook: ?*const fn (from: []const u8, to: []const u8) anyerror!void = null;
+pub var test_post_move_hook: ?*const fn (from: []const u8, to: []const u8) anyerror!void = null;
+pub var test_post_delete_hook: ?*const fn (path: []const u8) anyerror!void = null;
 
-pub fn acquireExclusive(dir: [:0]const u8) !c_int {
-    return acquireMode(dir, 2);
-}
-
-/// Hold the project reader lock across path lookup and use. For a longer
-/// lease acquire the store directory while still holding the project lock.
-pub fn acquireShared(dir: [:0]const u8) !c_int {
-    return acquireMode(dir, 1);
-}
-
-pub fn release(fd: c_int) void {
-    _ = std.c.close(fd);
-}
-
-/// Downgrades an exclusive lock on `fd` to a shared lock without releasing it.
-pub fn downgradeToShared(fd: c_int) !void {
-    if (flock(fd, 1 | 4) != 0) return error.InstallBusy;
+fn checkpoint(point: []const u8) !void {
+    const root = @import("root");
+    if (@hasDecl(root, "inject")) try root.inject(point);
 }
 
 pub fn hasPendingRecovery(io: std.Io, history_dir: []const u8) bool {
@@ -79,80 +70,6 @@ pub fn hasPendingRecovery(io: std.Io, history_dir: []const u8) bool {
         }
     }
     return false;
-}
-
-pub const RecoverFn = *const fn (ctx: *anyopaque, io: std.Io) anyerror!void;
-
-pub const ReaderLease = struct {
-    project_fd: ?c_int = null,
-    store_fd: ?c_int = null,
-
-    /// Drops the project directory shared lock while keeping any leased store
-    /// directory inode pinned across long-lived child execution.
-    pub fn releaseProject(self: *ReaderLease) void {
-        if (self.project_fd) |fd| {
-            release(fd);
-            self.project_fd = null;
-        }
-    }
-
-    pub fn deinit(self: *ReaderLease) void {
-        if (self.store_fd) |fd| {
-            release(fd);
-            self.store_fd = null;
-        }
-        self.releaseProject();
-    }
-};
-
-/// Acquires a shared reader lock on `project_dir`, recovering any pending
-/// journal under an exclusive lock first, then optionally pins `store_dir`
-/// while holding the project shared lock so the active store inode cannot be
-/// swapped mid-lookup or collected by `qpk gc` while leased.
-pub fn acquireReaderLease(
-    io: std.Io,
-    project_dir: [:0]const u8,
-    history_dir: []const u8,
-    store_dir: ?[:0]const u8,
-    recover_ctx: *anyopaque,
-    recover_fn: RecoverFn,
-) !ReaderLease {
-    var lease = ReaderLease{};
-    errdefer lease.deinit();
-
-    var pfd = try acquireShared(project_dir);
-    if (hasPendingRecovery(io, history_dir)) {
-        release(pfd);
-        const wfd = try acquireExclusive(project_dir);
-        errdefer release(wfd);
-        try recover_fn(recover_ctx, io);
-        try downgradeToShared(wfd);
-        pfd = wfd;
-    }
-    lease.project_fd = pfd;
-
-    if (store_dir) |sd| {
-        lease.store_fd = acquireShared(sd) catch |err| switch (err) {
-            error.FileNotFound => null,
-            // The store folder is a symlink or not a directory: the owner's
-            // no-follow walk reports the same refusal.
-            error.SymLinkLoop, error.NotDir => return error.PathEscape,
-            else => return err,
-        };
-    }
-    return lease;
-}
-
-fn acquireMode(dir: [:0]const u8, mode: c_int) !c_int {
-    const fd = try std.posix.openatZ(std.posix.AT.FDCWD, dir.ptr, .{
-        .ACCMODE = .RDONLY,
-        .DIRECTORY = true,
-        .NOFOLLOW = true,
-        .CLOEXEC = true,
-    }, 0);
-    errdefer _ = std.c.close(fd);
-    if (flock(fd, mode | 4) != 0) return error.InstallBusy;
-    return fd;
 }
 
 pub fn temporary(a: Allocator, parent: []const u8) ![:0]u8 {
@@ -253,6 +170,8 @@ pub fn writeFileDurable(a: Allocator, io: std.Io, path: []const u8, data: []cons
 
 pub fn moveDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
     try move(from, to);
+    if (test_post_move_hook) |f| try f(from, to);
+    if (std.mem.endsWith(u8, from, "/pending")) try checkpoint("fail:after-commit");
     const to_parent = parentDir(to);
     try syncParent(a, to);
     const from_parent = parentDir(from);
@@ -265,6 +184,8 @@ pub fn exchangeDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void
     try syncDir(from);
     try syncDir(to);
     try exchange(from, to);
+    if (test_post_exchange_hook) |f| try f(from, to);
+    try checkpoint("fail:after-exchange");
     const to_parent = parentDir(to);
     try syncParent(a, to);
     const from_parent = parentDir(from);
@@ -275,6 +196,8 @@ pub fn exchangeDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void
 
 pub fn deleteFileDurable(a: Allocator, io: std.Io, path: []const u8) !void {
     try std.Io.Dir.cwd().deleteFile(io, path);
+    if (test_post_delete_hook) |f| try f(path);
+    if (std.mem.endsWith(u8, path, "/pending")) try checkpoint("fail:after-commit");
     try syncParent(a, path);
 }
 
@@ -292,7 +215,7 @@ pub fn link(a: Allocator, io: std.Io, parent: []const u8, target: []const u8, pa
     try moveDurable(a, src, dst);
 }
 
-// ── Monotonic Generation Epoch ───────────────────────────────────────────────
+// ── Unified Generation Owner, Journaled Publication & Recovery ───────────────
 
 fn joinPathZ(a: Allocator, dir: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0);
@@ -324,31 +247,7 @@ fn isContainedUnderDir(dir: []const u8, candidate: []const u8) bool {
     return true;
 }
 
-pub fn readEpoch(a: Allocator, io: std.Io, history_dir: []const u8) !u64 {
-    _ = io;
-    const path = try joinPathZ(a, history_dir, "epoch");
-    defer a.free(path);
-    const bytes = readControlledFile(a, path, 64) catch |err| switch (err) {
-        fsopen.Error.NotFound => return 0,
-        else => return err,
-    };
-    defer a.free(bytes);
-    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
-    if (trimmed.len == 0) return error.InvalidEpoch;
-    return std.fmt.parseInt(u64, trimmed, 10) catch return error.InvalidEpoch;
-}
-
-pub fn writeEpochDurable(a: Allocator, io: std.Io, history_dir: []const u8, epoch: u64) !void {
-    const current = try readEpoch(a, io, history_dir);
-    if (current >= epoch) return;
-    const dst = try joinPathZ(a, history_dir, "epoch");
-    defer a.free(dst);
-    const text = try std.fmt.allocPrint(a, "{d}\n", .{epoch});
-    defer a.free(text);
-    try writeFileDurable(a, io, dst, text);
-}
-
-// ── Unified Journaled Generation Publication & Recovery ──────────────────────
+pub const VerifyFn = *const fn (a: Allocator, io: std.Io, live_dir: []const u8, payload: []const u8) anyerror!void;
 
 pub const JournalConfig = struct {
     history_dir: []const u8,
@@ -357,6 +256,12 @@ pub const JournalConfig = struct {
     marker_name: []const u8,
     /// Optional external file atomically replaced from `pending` on commit (e.g. `quickpack.lock`).
     external_target: ?[]const u8 = null,
+    /// Optional manifest file read on `Generation.open` and written via `Generation.writeManifest`.
+    manifest_target: ?[]const u8 = null,
+    /// Verification callback used during crash recovery.
+    verify_fn: VerifyFn,
+    /// Optional fault-injection checkpoint fired after crash recovery in `Generation.open`.
+    open_checkpoint: ?[]const u8 = null,
 };
 
 pub const PublishHooks = struct {
@@ -368,20 +273,30 @@ pub const PublishHooks = struct {
     on_crash_published: ?*const fn () anyerror!void = null,
 };
 
-pub const VerifyFn = *const fn (ctx: *anyopaque, live_dir: []const u8, payload: []const u8) anyerror!void;
-
 const JournalMeta = struct {
     stage_dir: []const u8,
     stage_inode: u64,
-    target_epoch: u64,
     prior_payload_path: []const u8,
+    keep_external: bool = false,
 };
 
-fn formatJournalMeta(a: Allocator, stage_dir: []const u8, stage_inode: u64, target_epoch: u64, prior_payload_path: ?[]const u8) ![]u8 {
-    return std.fmt.allocPrint(a, "v1\nstage={s}\ninode={d}\nepoch={d}\nprior={s}\n", .{
+fn formatJournalMeta(
+    a: Allocator,
+    stage_dir: []const u8,
+    stage_inode: u64,
+    prior_payload_path: ?[]const u8,
+    keep_external: bool,
+) ![]u8 {
+    if (keep_external) {
+        return std.fmt.allocPrint(a, "v1\nstage={s}\ninode={d}\nprior={s}\nkeep=1\n", .{
+            stage_dir,
+            stage_inode,
+            prior_payload_path orelse "",
+        });
+    }
+    return std.fmt.allocPrint(a, "v1\nstage={s}\ninode={d}\nprior={s}\n", .{
         stage_dir,
         stage_inode,
-        target_epoch,
         prior_payload_path orelse "",
     });
 }
@@ -392,8 +307,8 @@ fn parseJournalMeta(bytes: []const u8) !JournalMeta {
     if (!std.mem.eql(u8, ver, "v1")) return error.InvalidJournal;
     var stage_opt: ?[]const u8 = null;
     var inode_opt: ?u64 = null;
-    var epoch_opt: ?u64 = null;
     var prior: []const u8 = "";
+    var keep_external = false;
     while (it.next()) |line| {
         if (line.len == 0) continue;
         if (std.mem.startsWith(u8, line, "stage=")) {
@@ -401,9 +316,19 @@ fn parseJournalMeta(bytes: []const u8) !JournalMeta {
         } else if (std.mem.startsWith(u8, line, "inode=")) {
             inode_opt = std.fmt.parseInt(u64, line["inode=".len..], 10) catch return error.InvalidJournal;
         } else if (std.mem.startsWith(u8, line, "epoch=")) {
-            epoch_opt = std.fmt.parseInt(u64, line["epoch=".len..], 10) catch return error.InvalidJournal;
+            // Accepted and ignored so journals written by older releases still recover.
+            _ = std.fmt.parseInt(u64, line["epoch=".len..], 10) catch return error.InvalidJournal;
         } else if (std.mem.startsWith(u8, line, "prior=")) {
             prior = line["prior=".len..];
+        } else if (std.mem.startsWith(u8, line, "keep=")) {
+            const val = line["keep=".len..];
+            if (std.mem.eql(u8, val, "1")) {
+                keep_external = true;
+            } else if (std.mem.eql(u8, val, "0")) {
+                keep_external = false;
+            } else {
+                return error.InvalidJournal;
+            }
         } else {
             return error.InvalidJournal;
         }
@@ -411,12 +336,11 @@ fn parseJournalMeta(bytes: []const u8) !JournalMeta {
     const stage_dir = stage_opt orelse return error.InvalidJournal;
     if (stage_dir.len == 0) return error.InvalidJournal;
     const stage_inode = inode_opt orelse return error.InvalidJournal;
-    const target_epoch = epoch_opt orelse return error.InvalidJournal;
     return .{
         .stage_dir = stage_dir,
         .stage_inode = stage_inode,
-        .target_epoch = target_epoch,
         .prior_payload_path = prior,
+        .keep_external = keep_external,
     };
 }
 
@@ -428,10 +352,36 @@ fn readOptionalFile(a: Allocator, io: std.Io, path: []const u8) !?[]u8 {
     };
 }
 
-fn dirInodeNoFollow(a: Allocator, path: []const u8) ?u64 {
-    const st = fsopen.statNoFollow(a, fsopen.CWD, path) catch return null;
-    if (st.kind != .directory) return null;
-    return st.ino;
+pub const DirInodeState = union(enum) {
+    present: u64,
+    absent,
+    unknown,
+};
+
+/// Test-only hook to simulate `lstat` returning `.unknown` (e.g. EIO/EACCES)
+/// after an exchange/move failure.
+pub var test_dir_inode_override: ?*const fn ([]const u8) ?DirInodeState = null;
+
+fn dirInodeStateNoFollow(a: Allocator, path: []const u8) DirInodeState {
+    if (test_dir_inode_override) |hook| {
+        if (hook(path)) |forced| return forced;
+    }
+    const stat = fsopen.statNoFollow(a, fsopen.CWD, path) catch |err| switch (err) {
+        fsopen.Error.NotFound, fsopen.Error.NotDir => return .absent,
+        else => return .unknown,
+    };
+    if (stat.kind != .directory) return .absent;
+    return .{ .present = stat.ino };
+}
+
+const PendingPresence = enum { present, absent, unknown };
+
+fn checkPendingPresence(a: Allocator, pending: []const u8) PendingPresence {
+    _ = fsopen.statNoFollow(a, fsopen.CWD, pending) catch |err| switch (err) {
+        fsopen.Error.NotFound, fsopen.Error.NotDir => return .absent,
+        else => return .unknown,
+    };
+    return .present;
 }
 
 fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_target: ?[]const u8) !void {
@@ -444,83 +394,14 @@ fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_ta
     }
 }
 
-/// Durably publishes `stage_dir` into `cfg.live_dir` with a crash-recoverable journal
-/// and monotonic epoch update. On commit failure after exchange, swaps back cleanly
-/// or returns `error.RecoveryRequired` so the next `recoverTransaction` converges.
-pub fn publishTransaction(
-    allocator: Allocator,
-    io: std.Io,
-    cfg: JournalConfig,
-    stage_dir: [:0]const u8,
-    payload: []const u8,
-    prior_payload_path: ?[]const u8,
-    target_epoch: u64,
-    hooks: PublishHooks,
-) !void {
-    if (payload.len > 4 * 1024 * 1024) return error.LockTooLarge;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const cwd = std.Io.Dir.cwd();
-
-    // Fail closed if the existing epoch record is malformed before staging or swapping.
-    _ = try readEpoch(a, io, cfg.history_dir);
-
-    const draft = try joinPathZ(a, cfg.history_dir, "draft");
-    const pending = try joinPathZ(a, cfg.history_dir, "pending");
-    const journal_tmp = try joinPathZ(a, cfg.history_dir, "journal.tmp");
-    const journal = try joinPathZ(a, cfg.history_dir, "journal");
-    const live_z = try a.dupeSentinel(u8, cfg.live_dir, 0);
-
-    cwd.deleteFile(io, draft) catch |err| if (err != error.FileNotFound) return err;
-    defer cwd.deleteFile(io, draft) catch {};
-
-    if (hooks.on_enospc_draft) |f| try f();
-    try writeFileDurable(a, io, draft, payload);
-    if (hooks.on_crash_draft) |f| try f();
-
-    const stage_inode = dirInodeNoFollow(a, stage_dir) orelse return error.StagingFailed;
-    const meta_bytes = try formatJournalMeta(a, stage_dir, stage_inode, target_epoch, prior_payload_path);
-    try writeFileDurable(a, io, journal, meta_bytes);
-    _ = journal_tmp;
-
-    try moveDurable(a, draft, pending);
-    if (hooks.on_crash_pending) |f| try f();
-
-    exchangeDurable(a, stage_dir, live_z) catch |err| {
-        deleteFileDurable(a, io, pending) catch {};
-        deleteFileDurable(a, io, journal) catch {};
-        return err;
-    };
-    if (hooks.on_crash_exchanged) |f| try f();
-
-    const commit_res: anyerror!void = blk: {
-        if (hooks.on_enospc_publish) |f| f() catch |err| break :blk err;
-        commitExternal(a, io, pending, cfg.external_target) catch |err| break :blk err;
-        break :blk {};
-    };
-    commit_res catch |err| {
-        exchangeDurable(a, stage_dir, live_z) catch return error.RecoveryRequired;
-        deleteFileDurable(a, io, pending) catch {};
-        deleteFileDurable(a, io, journal) catch {};
-        return err;
-    };
-
-    try writeEpochDurable(a, io, cfg.history_dir, target_epoch);
-    deleteFileDurable(a, io, journal) catch {};
-    if (hooks.on_crash_published) |f| try f();
-}
-
-/// Converges any interrupted transaction under exclusive ownership.
+/// Converges any interrupted transaction in `cfg.history_dir`.
 /// Verifies the exchanged live generation before committing `pending`; if the
 /// exchanged generation is missing, malformed, or fails verification, restores
 /// the displaced prior snapshot recorded in `journal`.
-pub fn recoverTransaction(
+fn recoverTransaction(
     allocator: Allocator,
     io: std.Io,
     cfg: JournalConfig,
-    verify_ctx: *anyopaque,
-    verify_fn: VerifyFn,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -534,17 +415,8 @@ pub fn recoverTransaction(
 
     const pending_bytes = readControlledFile(a, pending, 4 * 1024 * 1024) catch |err| switch (err) {
         fsopen.Error.NotFound => {
-            // `pending` already committed or absent; finalize epoch only if the exchange happened.
-            if (try readOptionalFile(a, io, journal)) |jbytes| {
-                if (parseJournalMeta(jbytes)) |meta| {
-                    if (isContainedUnderDir(cfg.history_dir, meta.stage_dir)) {
-                        if (dirInodeNoFollow(a, cfg.live_dir)) |live_ino| {
-                            if (live_ino == meta.stage_inode) {
-                                try writeEpochDurable(a, io, cfg.history_dir, meta.target_epoch);
-                            }
-                        }
-                    }
-                } else |_| {}
+            // `pending` already committed or absent; clean up stale journal artifacts.
+            if (checkPendingPresence(a, journal) == .present) {
                 try deleteFileDurable(a, io, journal);
             }
             deleteFileDurable(a, io, draft) catch {};
@@ -568,8 +440,20 @@ pub fn recoverTransaction(
             return error.InvalidJournal;
         }
         const stage_z = try a.dupeSentinel(u8, meta.stage_dir, 0);
-        const live_ino = dirInodeNoFollow(a, cfg.live_dir);
-        const stage_ino = dirInodeNoFollow(a, meta.stage_dir);
+        const live_state = dirInodeStateNoFollow(a, cfg.live_dir);
+        const stage_state = dirInodeStateNoFollow(a, meta.stage_dir);
+        if (live_state == .unknown or stage_state == .unknown) return error.RecoveryRequired;
+        const live_ino: ?u64 = switch (live_state) {
+            .present => |ino| ino,
+            .absent => null,
+            .unknown => unreachable,
+        };
+        const stage_ino: ?u64 = switch (stage_state) {
+            .present => |ino| ino,
+            .absent => null,
+            .unknown => unreachable,
+        };
+        const commit_target: ?[]const u8 = if (meta.keep_external) null else cfg.external_target;
 
         // Exchange did not occur (crash:pending): stage still owns the staged inode.
         if (stage_ino != null and stage_ino.? == meta.stage_inode and (live_ino == null or live_ino.? != meta.stage_inode)) {
@@ -582,13 +466,11 @@ pub fn recoverTransaction(
 
         const exchanged = live_ino != null and live_ino.? == meta.stage_inode;
         const live_valid = live_marker != null and std.mem.eql(u8, live_marker.?, pending_bytes) and blk_v: {
-            verify_fn(verify_ctx, cfg.live_dir, pending_bytes) catch break :blk_v false;
+            cfg.verify_fn(allocator, io, cfg.live_dir, pending_bytes) catch break :blk_v false;
             break :blk_v true;
         };
         if (exchanged and live_valid) {
-            _ = try readEpoch(a, io, cfg.history_dir);
-            try commitExternal(a, io, pending, cfg.external_target);
-            try writeEpochDurable(a, io, cfg.history_dir, meta.target_epoch);
+            try commitExternal(a, io, pending, commit_target);
             deleteFileDurable(a, io, journal) catch {};
             deleteFileDurable(a, io, draft) catch {};
             deleteFileDurable(a, io, journal_tmp) catch {};
@@ -603,7 +485,7 @@ pub fn recoverTransaction(
             else
                 null;
             try exchangeDurable(a, stage_z, live_z);
-            if (cfg.external_target) |ext| {
+            if (commit_target) |ext| {
                 if (prior_bytes) |pb| {
                     const cur_ext = try readOptionalFile(a, io, ext);
                     if (cur_ext == null or !std.mem.eql(u8, cur_ext.?, pb)) {
@@ -620,9 +502,7 @@ pub fn recoverTransaction(
 
         // Neither directory holds the staged inode (e.g., external intervention).
         if (live_valid) {
-            _ = try readEpoch(a, io, cfg.history_dir);
-            try commitExternal(a, io, pending, cfg.external_target);
-            try writeEpochDurable(a, io, cfg.history_dir, meta.target_epoch);
+            try commitExternal(a, io, pending, commit_target);
             deleteFileDurable(a, io, journal) catch {};
             return;
         }
@@ -631,7 +511,7 @@ pub fn recoverTransaction(
 
     // Legacy `pending` without companion `journal` metadata.
     const live_valid = live_marker != null and std.mem.eql(u8, live_marker.?, pending_bytes) and blk_leg: {
-        verify_fn(verify_ctx, cfg.live_dir, pending_bytes) catch break :blk_leg false;
+        cfg.verify_fn(allocator, io, cfg.live_dir, pending_bytes) catch break :blk_leg false;
         break :blk_leg true;
     };
     if (live_valid) {
@@ -640,3 +520,347 @@ pub fn recoverTransaction(
         try deleteFileDurable(a, io, pending);
     }
 }
+
+/// Single owner of a project or runtime generation lifecycle:
+/// - `open` runs crash recovery before reading lock and manifest bytes.
+/// - `publish` returns a typed `Outcome` decided strictly from files on disk so
+///   callers retain or delete history slots with one rule (`outcome == .not_started`).
+/// - `writeManifest` writes `quickpack.yaml` atomically (temp + rename) only
+///   after a committed publish (or directly when no publish was started).
+pub const Generation = struct {
+    pub const Outcome = enum { not_started, committed, recovery_required };
+
+    pub const LockChange = union(enum) {
+        replace: struct {
+            bytes: []const u8,
+            prior_payload_path: ?[]const u8 = null,
+        },
+        keep: ?[]const u8,
+    };
+
+    pub const PublishResult = struct {
+        outcome: Outcome,
+        err: ?anyerror = null,
+    };
+
+    pub const LockReadErr = union(enum) {
+        is_dir,
+        unexpected_type: std.Io.File.Kind,
+        io: anyerror,
+    };
+
+    allocator: Allocator,
+    io: std.Io,
+    cfg: JournalConfig,
+    lock_bytes: ?[]u8 = null,
+    lock_read_err: ?LockReadErr = null,
+    manifest_bytes: ?[]u8 = null,
+    manifest_read_err: ?fsopen.Error = null,
+    publish_state: enum { idle, committed, failed } = .idle,
+
+    /// Runs crash recovery if a journal or `pending` file exists, then reads
+    /// lock and manifest bytes. Refuses symlinked or non-directory `live_dir`
+    /// and `history_dir` with `error.PathEscape`.
+    pub fn open(allocator: Allocator, io: std.Io, cfg: JournalConfig) !Generation {
+        const cwd = std.Io.Dir.cwd();
+        if (cwd.statFile(io, cfg.live_dir, .{ .follow_symlinks = false })) |st| {
+            if (st.kind != .directory) return error.PathEscape;
+        } else |err| switch (err) {
+            error.FileNotFound, error.NotDir => {},
+            else => return err,
+        }
+        if (cwd.statFile(io, cfg.history_dir, .{ .follow_symlinks = false })) |st| {
+            if (st.kind != .directory) return error.PathEscape;
+        } else |err| switch (err) {
+            error.FileNotFound, error.NotDir => {},
+            else => return err,
+        }
+
+        if (hasPendingRecovery(io, cfg.history_dir)) {
+            try recoverTransaction(allocator, io, cfg);
+        }
+        if (cfg.open_checkpoint) |cp| {
+            try checkpoint(cp);
+        }
+
+        var gen = Generation{
+            .allocator = allocator,
+            .io = io,
+            .cfg = cfg,
+        };
+        errdefer gen.deinit();
+
+        if (cfg.external_target) |ext| {
+            if (cwd.statFile(io, ext, .{})) |info| {
+                if (info.kind == .directory) {
+                    gen.lock_read_err = .is_dir;
+                } else if (info.kind != .file) {
+                    gen.lock_read_err = .{ .unexpected_type = info.kind };
+                } else {
+                    if (cwd.readFileAlloc(io, ext, allocator, .limited(4 * 1024 * 1024))) |bytes| {
+                        gen.lock_bytes = bytes;
+                    } else |err| {
+                        gen.lock_read_err = .{ .io = err };
+                    }
+                }
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                error.IsDir => gen.lock_read_err = .is_dir,
+                else => gen.lock_read_err = .{ .io = err },
+            }
+        }
+
+        if (cfg.manifest_target) |mpath| {
+            if (fsopen.readAlloc(allocator, fsopen.CWD, mpath, .{
+                .source = .project,
+                .max_bytes = 4 * 1024 * 1024,
+            })) |bytes| {
+                gen.manifest_bytes = bytes;
+            } else |err| switch (err) {
+                fsopen.Error.NotFound => {},
+                else => gen.manifest_read_err = err,
+            }
+        }
+
+        return gen;
+    }
+
+    pub fn deinit(self: *Generation) void {
+        if (self.lock_bytes) |b| {
+            self.allocator.free(b);
+            self.lock_bytes = null;
+        }
+        if (self.manifest_bytes) |b| {
+            self.allocator.free(b);
+            self.manifest_bytes = null;
+        }
+    }
+
+    pub fn lockBytes(self: *const Generation) ?[]const u8 {
+        return self.lock_bytes;
+    }
+
+    pub fn manifestBytes(self: *const Generation) ?[]const u8 {
+        return self.manifest_bytes;
+    }
+
+    /// Publishes `stage_dir` into `cfg.live_dir` and updates `cfg.external_target`
+    /// according to `lock`. Never returns a bare error: the returned `Outcome`
+    /// is derived from the files on disk so callers decide slot retention with
+    /// one rule (`outcome != .not_started`).
+    pub fn publish(self: *Generation, stage_dir: [:0]const u8, lock: LockChange) PublishResult {
+        return self.publishWithHooks(stage_dir, lock, .{});
+    }
+
+    pub fn publishWithHooks(
+        self: *Generation,
+        stage_dir: [:0]const u8,
+        lock: LockChange,
+        hooks: PublishHooks,
+    ) PublishResult {
+        const res = self.publishImpl(stage_dir, lock, hooks);
+        self.publish_state = if (res.outcome == .committed and res.err == null) .committed else .failed;
+        return res;
+    }
+
+    fn publishImpl(
+        self: *Generation,
+        stage_dir: [:0]const u8,
+        lock: LockChange,
+        hooks: PublishHooks,
+    ) PublishResult {
+        const payload: ?[]const u8 = switch (lock) {
+            .replace => |r| r.bytes,
+            .keep => |p| p,
+        };
+        const prior_payload_path: ?[]const u8 = switch (lock) {
+            .replace => |r| r.prior_payload_path,
+            .keep => null,
+        };
+        const keep_external = switch (lock) {
+            .replace => false,
+            .keep => true,
+        };
+
+        if (payload) |p| {
+            if (p.len > 4 * 1024 * 1024) return .{ .outcome = .not_started, .err = error.LockTooLarge };
+        }
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const io = self.io;
+        const cfg = self.cfg;
+        const cwd = std.Io.Dir.cwd();
+
+        const stage_inode: u64 = switch (dirInodeStateNoFollow(a, stage_dir)) {
+            .present => |ino| ino,
+            .absent, .unknown => return .{ .outcome = .not_started, .err = error.StagingFailed },
+        };
+
+        const live_exists: bool = if (cwd.statFile(io, cfg.live_dir, .{ .follow_symlinks = false })) |st| blk: {
+            if (st.kind != .directory) return .{ .outcome = .not_started, .err = error.PathEscape };
+            break :blk true;
+        } else |err| switch (err) {
+            error.FileNotFound => false,
+            else => return .{ .outcome = .not_started, .err = err },
+        };
+
+        const live_z = a.dupeSentinel(u8, cfg.live_dir, 0) catch |err|
+            return .{ .outcome = .not_started, .err = err };
+
+        // Payload-less publish (legacy runtime rollback without `.qpk-runtime`).
+        if (payload == null) {
+            if (live_exists) {
+                exchangeDurable(a, stage_dir, live_z) catch |err| {
+                    return switch (dirInodeStateNoFollow(a, cfg.live_dir)) {
+                        .present => |ino| if (ino == stage_inode)
+                            .{ .outcome = .committed, .err = err }
+                        else
+                            .{ .outcome = .not_started, .err = err },
+                        .absent => .{ .outcome = .not_started, .err = err },
+                        .unknown => .{ .outcome = .recovery_required, .err = err },
+                    };
+                };
+            } else {
+                syncDir(stage_dir) catch |err| return .{ .outcome = .not_started, .err = err };
+                moveDurable(a, stage_dir, live_z) catch |err| {
+                    return switch (dirInodeStateNoFollow(a, cfg.live_dir)) {
+                        .present => |ino| if (ino == stage_inode)
+                            .{ .outcome = .committed, .err = err }
+                        else
+                            .{ .outcome = .not_started, .err = err },
+                        .absent => .{ .outcome = .not_started, .err = err },
+                        .unknown => .{ .outcome = .recovery_required, .err = err },
+                    };
+                };
+            }
+            return .{ .outcome = .committed, .err = null };
+        }
+
+        const draft = joinPathZ(a, cfg.history_dir, "draft") catch |err|
+            return .{ .outcome = .not_started, .err = err };
+        const pending = joinPathZ(a, cfg.history_dir, "pending") catch |err|
+            return .{ .outcome = .not_started, .err = err };
+        const journal_tmp = joinPathZ(a, cfg.history_dir, "journal.tmp") catch |err|
+            return .{ .outcome = .not_started, .err = err };
+        const journal = joinPathZ(a, cfg.history_dir, "journal") catch |err|
+            return .{ .outcome = .not_started, .err = err };
+
+        cwd.deleteFile(io, draft) catch |err| if (err != error.FileNotFound)
+            return .{ .outcome = .not_started, .err = err };
+        defer cwd.deleteFile(io, draft) catch {};
+
+        if (hooks.on_enospc_draft) |f| f() catch |err|
+            return .{ .outcome = .not_started, .err = err };
+        writeFileDurable(a, io, draft, payload.?) catch |err|
+            return .{ .outcome = .not_started, .err = err };
+        if (hooks.on_crash_draft) |f| f() catch |err|
+            return .{ .outcome = .not_started, .err = err };
+
+        const meta_bytes = formatJournalMeta(a, stage_dir, stage_inode, prior_payload_path, keep_external) catch |err|
+            return .{ .outcome = .not_started, .err = err };
+        writeFileDurable(a, io, journal_tmp, meta_bytes) catch |err|
+            return .{ .outcome = .not_started, .err = err };
+        moveDurable(a, journal_tmp, journal) catch |err|
+            return .{ .outcome = .not_started, .err = err };
+
+        moveDurable(a, draft, pending) catch |err| {
+            if (checkPendingPresence(a, pending) == .absent) {
+                deleteFileDurable(a, io, journal) catch {};
+            }
+            return .{ .outcome = .not_started, .err = err };
+        };
+        if (hooks.on_crash_pending) |f| f() catch |err|
+            return .{ .outcome = .not_started, .err = err };
+
+        // P02: after an exchange/move error, inspect the live inode before deciding
+        // whether the swap happened. If live already holds stage_inode OR stat fails
+        // (.unknown), fail closed as `.recovery_required` and keep journal/pending/slot.
+        if (live_exists) {
+            exchangeDurable(a, stage_dir, live_z) catch |err| {
+                switch (dirInodeStateNoFollow(a, cfg.live_dir)) {
+                    .present => |ino| if (ino == stage_inode) {
+                        return .{ .outcome = .recovery_required, .err = err };
+                    },
+                    .unknown => return .{ .outcome = .recovery_required, .err = err },
+                    .absent => {},
+                }
+                deleteFileDurable(a, io, pending) catch {};
+                deleteFileDurable(a, io, journal) catch {};
+                return .{ .outcome = .not_started, .err = err };
+            };
+        } else {
+            syncDir(stage_dir) catch |err| {
+                deleteFileDurable(a, io, pending) catch {};
+                deleteFileDurable(a, io, journal) catch {};
+                return .{ .outcome = .not_started, .err = err };
+            };
+            moveDurable(a, stage_dir, live_z) catch |err| {
+                switch (dirInodeStateNoFollow(a, cfg.live_dir)) {
+                    .present => |ino| if (ino == stage_inode) {
+                        return .{ .outcome = .recovery_required, .err = err };
+                    },
+                    .unknown => return .{ .outcome = .recovery_required, .err = err },
+                    .absent => {},
+                }
+                deleteFileDurable(a, io, pending) catch {};
+                deleteFileDurable(a, io, journal) catch {};
+                return .{ .outcome = .not_started, .err = err };
+            };
+        }
+        if (hooks.on_crash_exchanged) |f| f() catch |err|
+            return .{ .outcome = .recovery_required, .err = err };
+
+        const commit_target: ?[]const u8 = if (keep_external) null else cfg.external_target;
+        const commit_res: anyerror!void = blk: {
+            if (hooks.on_enospc_publish) |f| f() catch |err| break :blk err;
+            commitExternal(a, io, pending, commit_target) catch |err| break :blk err;
+            break :blk {};
+        };
+        commit_res catch |err| {
+            // P03: decide from files whether the commit happened. If `pending` no
+            // longer exists, the rename/unlink succeeded before the trailing fsync
+            // error — do not swap back under a committed lock.
+            switch (checkPendingPresence(a, pending)) {
+                .absent => {
+                    deleteFileDurable(a, io, journal) catch {};
+                    return .{ .outcome = .committed, .err = err };
+                },
+                .unknown => {
+                    return .{ .outcome = .recovery_required, .err = err };
+                },
+                .present => {},
+            }
+            if (live_exists) {
+                exchangeDurable(a, stage_dir, live_z) catch {
+                    return .{ .outcome = .recovery_required, .err = error.RecoveryRequired };
+                };
+            } else {
+                moveDurable(a, live_z, stage_dir) catch {
+                    return .{ .outcome = .recovery_required, .err = error.RecoveryRequired };
+                };
+            }
+            deleteFileDurable(a, io, pending) catch {};
+            deleteFileDurable(a, io, journal) catch {};
+            return .{ .outcome = .not_started, .err = err };
+        };
+
+        deleteFileDurable(a, io, journal) catch {};
+        if (hooks.on_crash_published) |f| f() catch |err|
+            return .{ .outcome = .committed, .err = err };
+        return .{ .outcome = .committed, .err = null };
+    }
+
+    /// Writes the project manifest atomically by temp file and rename.
+    /// Permitted only after a committed publish, or directly when no publish
+    /// was attempted (`add --no-install`, `patch`, `remove` of an unlocked dep).
+    pub fn writeManifest(self: *const Generation, bytes: []const u8) !void {
+        if (self.publish_state == .failed) return error.PublishNotCommitted;
+        const mpath = self.cfg.manifest_target orelse return error.InvalidArgs;
+        try fsopen.replaceFile(self.allocator, fsopen.CWD, mpath, bytes, .{
+            .source = .project,
+            .max_bytes = 4 * 1024 * 1024,
+        });
+    }
+};

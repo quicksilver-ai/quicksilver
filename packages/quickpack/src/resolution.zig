@@ -1,6 +1,7 @@
 //! Validate frozen inputs before choosing local reuse or transactional materialization.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const activation = @import("activation.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const adapter = @import("adapter.zig");
@@ -9,8 +10,47 @@ const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const Allocator = std.mem.Allocator;
 
-pub fn load(a: Allocator, io: std.Io, required: bool) !manifest.Lockfile {
-    return loadReader(a, io, manifest.LOCK_FILE, "qpk", !required, "");
+/// Parse the project lock bytes already recovered and read by `Generation.open`.
+/// A missing lock is an empty lock only when `allow_missing`; unreadable,
+/// directory, and malformed locks fail closed with distinct diagnostics.
+pub fn parseFromGeneration(
+    a: Allocator,
+    gen: *const activation.Generation,
+    command: []const u8,
+    allow_missing: bool,
+    missing_hint: []const u8,
+) !manifest.Lockfile {
+    const path = gen.cfg.external_target orelse manifest.LOCK_FILE;
+    if (gen.lock_read_err) |rerr| {
+        switch (rerr) {
+            .is_dir => {
+                std.debug.print("{s}: cannot read {s} (is a directory, expected a lockfile)\n", .{ command, path });
+                return error.LockfileIsDirectory;
+            },
+            .unexpected_type => |k| {
+                std.debug.print("{s}: cannot read {s} (unreadable: unexpected file type {s})\n", .{ command, path, @tagName(k) });
+                return error.LockfileUnreadable;
+            },
+            .io => |err| {
+                std.debug.print("{s}: cannot read {s} (unreadable: {s})\n", .{ command, path, @errorName(err) });
+                return error.LockfileUnreadable;
+            },
+        }
+    }
+    const bytes = gen.lockBytes() orelse {
+        if (allow_missing) return manifest.Lockfile.init(a);
+        std.debug.print("{s}: '{s}' not found{s}\n", .{ command, path, missing_hint });
+        return error.LockfileNotFound;
+    };
+    return manifest.Lockfile.parseFromYaml(a, bytes) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        if (err == error.LegacyLockfile) {
+            std.debug.print("{s}: legacy lockfile encoding in {s}; run `qpk lock` to migrate\n", .{ command, path });
+            return error.LegacyLockfile;
+        }
+        std.debug.print("{s}: malformed {s} ({s})\n", .{ command, path, @errorName(err) });
+        return error.LockfileMalformed;
+    };
 }
 
 /// Loads a lockfile relative to an already-open directory handle via `fsopen` (`.project`,
@@ -61,9 +101,10 @@ pub fn loadReaderInDir(
     };
 }
 
-/// Load the project lock for a reader command. A missing lock is an empty lock
-/// only when `allow_missing`; unreadable, directory, symlink, FIFO, and malformed
-/// locks always fail closed with distinct diagnostics.
+/// Load a lockfile from an arbitrary path (used by `qpk publish` on extracted
+/// ODB directories). A missing lock is an empty lock only when `allow_missing`;
+/// unreadable, directory, symlink, FIFO, and malformed locks always fail closed
+/// with distinct diagnostics.
 pub fn loadReader(
     a: Allocator,
     io: std.Io,
