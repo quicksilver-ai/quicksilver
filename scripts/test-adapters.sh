@@ -543,40 +543,42 @@ YAML
   test ! -e upstream/quickpack.yaml
   ! grep -Eq '^(schema|package):' deny.log || { cat deny.log; exit 1; }
 
-  # `qpk adapt --overlay` policy: operator-typed `--overlay` path opens via `.typed`
-  # (`/abs`, `../`, and symlinks allowed), while content-derived paths inside the overlay
-  # (`shim:`, `header:`, `include:`) still enforce `.field` (no symlinks / no `..` escape).
+  # `qpk adapt --overlay` and `qpk install` overlay field policy:
+  # - Operator-typed `--overlay` path opens via `.typed` (`/abs`, `../`, and symlinks allowed).
+  # - `header:` and `include:` are package-relative and enforce `.field` against `pkg_dir`.
+  # - `shim:` has one anchor (the project dir, read through `patchsrc` `.field` at install time):
+  #   unread symlinks at `shim:` inside the overlay dir or upstream package tree do NOT falsely
+  #   refuse `qpk adapt` or `qpk install`, while symlinks or FIFOs at the project-dir `shim:`
+  #   path that `qpk install` actually reads fail closed with `PathEscape`.
   mkdir -p "$tmp/adapt-overlay/ext-overlays/shims" "$tmp/adapt-overlay/outside" \
-           "$tmp/adapt-overlay/proj/upstream/include" "$tmp/adapt-overlay/proj/upstream/patches"
+           "$tmp/adapt-overlay/proj/shims" \
+           "$tmp/adapt-overlay/proj/upstream/include" "$tmp/adapt-overlay/proj/upstream/shims" \
+           "$tmp/adapt-overlay/proj/upstream-install/include" "$tmp/adapt-overlay/proj/upstream-install/shims/s.c"
   printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > "$tmp/adapt-overlay/proj/upstream/LICENSE"
   printf 'int ok(void);\n' > "$tmp/adapt-overlay/proj/upstream/include/ok.h"
+  printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > "$tmp/adapt-overlay/proj/upstream-install/LICENSE"
+  printf 'int ok(void);\n' > "$tmp/adapt-overlay/proj/upstream-install/include/ok.h"
+  printf 'int lib_fn(void) { return 1; }\n' > "$tmp/adapt-overlay/proj/upstream-install/lib.c"
+  printf 'unrelated upstream dir\n' > "$tmp/adapt-overlay/proj/upstream-install/shims/s.c/note.txt"
   printf 'int secret(void) { return 0; }\n' > "$tmp/adapt-overlay/outside/secret.c"
   printf 'int secret(void);\n' > "$tmp/adapt-overlay/outside/secret.h"
-  printf 'int good_shim(void) { return 0; }\n' > "$tmp/adapt-overlay/ext-overlays/shims/good.c"
-  ln -s ../../outside/secret.c "$tmp/adapt-overlay/ext-overlays/shims/sym-leaf.c"
-  ln -s ../outside "$tmp/adapt-overlay/ext-overlays/sym-shims"
+  printf 'int good_shim(void) { return 0; }\n' > "$tmp/adapt-overlay/proj/shims/s.c"
+  # Unread symlinks at `shims/s.c` inside overlay dir (Case C) and upstream pkg tree (Case B).
+  ln -s ../../outside/secret.c "$tmp/adapt-overlay/ext-overlays/shims/s.c"
+  ln -s ../../../outside/secret.c "$tmp/adapt-overlay/proj/upstream/shims/s.c"
+  # Package-tree symlinked header/include (must fail on `qpk adapt`).
   ln -s ../../outside/secret.h "$tmp/adapt-overlay/proj/upstream/include/sym.h"
   ln -s ../outside "$tmp/adapt-overlay/proj/upstream/sym-inc"
-  ln -s ../../../outside/secret.c "$tmp/adapt-overlay/proj/upstream/patches/ov.txt"
+  # Project-dir symlinked shim targets (must fail on `qpk install`).
+  ln -s ../../outside/secret.c "$tmp/adapt-overlay/proj/shims/sym-leaf.c"
+  ln -s ../outside "$tmp/adapt-overlay/proj/sym-shims"
   cat > "$tmp/adapt-overlay/ext-overlays/good.yaml" <<'YAML'
 adapter:
   kind: overlay
   language: c
   include: include
   header: include/ok.h
-  shim: shims/good.c
-YAML
-  cat > "$tmp/adapt-overlay/ext-overlays/sym-leaf-shim.yaml" <<'YAML'
-adapter:
-  kind: overlay
-  language: c
-  shim: shims/sym-leaf.c
-YAML
-  cat > "$tmp/adapt-overlay/ext-overlays/sym-dir-shim.yaml" <<'YAML'
-adapter:
-  kind: overlay
-  language: c
-  shim: sym-shims/secret.c
+  shim: shims/s.c
 YAML
   cat > "$tmp/adapt-overlay/ext-overlays/sym-header.yaml" <<'YAML'
 adapter:
@@ -588,11 +590,11 @@ adapter:
   kind: raw_asset
   include: sym-inc
 YAML
-  cat > "$tmp/adapt-overlay/ext-overlays/sym-pkg-leaf-shim.yaml" <<'YAML'
+  cat > "$tmp/adapt-overlay/ext-overlays/bad-escape-shim.yaml" <<'YAML'
 adapter:
   kind: overlay
   language: c
-  shim: patches/ov.txt
+  shim: ../outside/secret.c
 YAML
   cd "$tmp/adapt-overlay/proj"
   ln -s ../ext-overlays/good.yaml linked-overlay.yaml
@@ -607,24 +609,71 @@ YAML
     grep -q 'include=include, header=include/ok.h' typed-ov.yaml
   done
   for bad_ov in \
-    "$tmp/adapt-overlay/ext-overlays/sym-leaf-shim.yaml" \
-    "../ext-overlays/sym-dir-shim.yaml" \
-    "linked-ov-dir/sym-leaf-shim.yaml" \
     "$tmp/adapt-overlay/ext-overlays/sym-header.yaml" \
-    "$tmp/adapt-overlay/ext-overlays/sym-include.yaml" \
-    "$tmp/adapt-overlay/ext-overlays/sym-pkg-leaf-shim.yaml"
+    "$tmp/adapt-overlay/ext-overlays/sym-include.yaml"
   do
     rc=0
     "$qpk" adapt upstream --name bad_ov --overlay "$bad_ov" > bad-ov.log 2>&1 || rc=$?
-    test "$rc" -ne 0 || { echo "qpk adapt accepted symlinked content path in $bad_ov" >&2; cat bad-ov.log; exit 1; }
+    test "$rc" -ne 0 || { echo "qpk adapt accepted symlinked pkg content path in $bad_ov" >&2; cat bad-ov.log; exit 1; }
     grep -Fq PathEscape bad-ov.log || { echo "Expected PathEscape for $bad_ov" >&2; cat bad-ov.log; exit 1; }
   done
+  rc=0
+  "$qpk" adapt upstream --name esc_ov --overlay "$tmp/adapt-overlay/ext-overlays/bad-escape-shim.yaml" > esc-ov.log 2>&1 || rc=$?
+  test "$rc" -ne 0 || { echo "qpk adapt accepted escaping shim path" >&2; cat esc-ov.log; exit 1; }
+  grep -Fq InvalidAdapter esc-ov.log || { echo "Expected InvalidAdapter for escaping shim" >&2; cat esc-ov.log; exit 1; }
   mkfifo "$tmp/adapt-overlay/ext-overlays/trap.fifo"
   rc=0
   "$qpk" adapt upstream --name fifo_ov --overlay "$tmp/adapt-overlay/ext-overlays/trap.fifo" > fifo-ov.log 2>&1 || rc=$?
   test "$rc" -ne 0 || { echo "qpk adapt accepted FIFO overlay" >&2; cat fifo-ov.log; exit 1; }
   grep -Fq NotRegular fifo-ov.log || { echo "Expected NotRegular for FIFO overlay" >&2; cat fifo-ov.log; exit 1; }
   rm "$tmp/adapt-overlay/ext-overlays/trap.fifo"
+
+  # Case B on `qpk install`: unread non-regular path `upstream-install/shims/s.c/` must NOT block
+  # installing a project whose own `shims/s.c` is a regular file.
+  cat > quickpack.yaml <<'YAML'
+package:
+  name: shim-anchor-test
+  version: 0.1.0
+  license: MIT
+libs:
+  shim_ok:
+    source: path
+    path: upstream-install
+    adapter:
+      kind: overlay
+      language: c
+      include: include
+      header: include/ok.h
+      shim: shims/s.c
+YAML
+  "$qpk" install --no-build
+  grep -Fq 'int good_shim(void)' .quickpack/libs/shim_ok/.quickpack-shim/s.c
+
+  # Positive security checks on `qpk install`: a leaf symlink, symlinked dir, or FIFO at the
+  # project-dir `shim:` path that install actually reads must fail closed with `PathEscape`.
+  mkfifo shims/trap.fifo
+  for bad_shim in "shims/sym-leaf.c" "sym-shims/secret.c" "shims/trap.fifo"; do
+    rm -rf .quickpack quickpack.lock
+    cat > quickpack.yaml <<YAML
+package:
+  name: shim-anchor-test
+  version: 0.1.0
+  license: MIT
+libs:
+  shim_bad:
+    source: path
+    path: upstream-install
+    adapter:
+      kind: overlay
+      language: c
+      shim: $bad_shim
+YAML
+    rc=0
+    "$qpk" install --no-build > bad-shim.log 2>&1 || rc=$?
+    test "$rc" -ne 0 || { echo "qpk install accepted unsafe project shim $bad_shim" >&2; cat bad-shim.log; exit 1; }
+    grep -Fq PathEscape bad-shim.log || { echo "Expected PathEscape for project shim $bad_shim" >&2; cat bad-shim.log; exit 1; }
+  done
+  rm shims/trap.fifo
 fi
 
 

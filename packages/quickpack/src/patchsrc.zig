@@ -2,10 +2,10 @@
 //! Single owner for reading, hashing, verifying, and resolving patch and recipe-relative
 //! adapter source files (`lockpath` PR 2, #336, #346, #416).
 //!
-//! All callers — install (`patcher.applyPatchRef`, `adapter.loadRecipeFileWithDirs`),
-//! verify (`main.cmdVerify`), frozen/offline preflight (`resolution.preflight`,
-//! `resolution.prepare`), `recipe.loadFromFile`, and `patch_command.zig` (`qpk patch add`) —
-//! go through this module.
+//! All callers — install (`patcher.applyPatchRef`, `adapter.loadRecipeFileWithDirs`,
+//! `fetcher` adapter `shim:` read), verify (`main.cmdVerify`), frozen/offline preflight
+//! (`resolution.preflight`, `resolution.prepare`), `recipe.loadFromFile`, and
+//! `patch_command.zig` (`qpk patch add`) — go through this module.
 //!
 //! Security invariants (Option A, matching `fsopen`'s `.typed` / `.field` split):
 //! - Lexical validation runs before any filesystem call: invalid paths fail with

@@ -628,12 +628,6 @@ pub const AdapterOverlay = struct {
         }
     }
 
-    fn sameDirAsCwd(a: Allocator, dir_fd: fsopen.Fd) bool {
-        const st_dir = fsopen.fstatFd(dir_fd) catch return false;
-        const st_cwd = fsopen.statNoFollow(a, fsopen.CWD, ".") catch return false;
-        return st_dir.dev == st_cwd.dev and st_dir.ino == st_cwd.ino;
-    }
-
     /// Loads a content-derived adapter recipe file (`adapter: <path>` in `quickpack.yaml`
     /// or a device recipe) through `patchsrc` using `.field` semantics.
     pub fn loadRecipeFileWithDirs(
@@ -656,9 +650,10 @@ pub const AdapterOverlay = struct {
     }
 
     /// Loads an operator-typed `--overlay <path>` CLI argument via `.typed`
-    /// (`/abs`, `../x`, and symlinks in the typed path are allowed, matching `--recipe`),
-    /// while enforcing `.field` (no symlinks / no `..` escape) on any content-derived
-    /// file paths referenced inside the overlay (e.g. `shim:`).
+    /// (`/abs`, `../x`, and symlinks in the typed path are allowed, matching `--recipe`).
+    /// Content-derived fields inside the overlay are validated at their actual consumer:
+    /// `include:`/`header:` against the adapted package tree in `detectAndSynthesize`,
+    /// and `shim:` against the project directory via `patchsrc` `.field` at install time.
     pub fn loadTypedOverlayFile(a: Allocator, overlay_path: []const u8) !AdapterOverlay {
         var opened = patchsrc.openTypedFile(a, overlay_path, adapter_max_bytes) catch |err| switch (err) {
             patchsrc.Error.OutOfMemory => return error.OutOfMemory,
@@ -670,16 +665,7 @@ pub const AdapterOverlay = struct {
         };
         defer opened.deinit(a);
 
-        var ov = try parseFromYamlAt(a, opened.bytes, overlay_path);
-        errdefer ov.deinit(a);
-
-        if (ov.shim) |shim_src| {
-            try validateOverlayFieldFile(a, opened.dir.fd, shim_src, 4 * 1024 * 1024);
-            if (!sameDirAsCwd(a, opened.dir.fd)) {
-                try validateOverlayFieldFile(a, fsopen.CWD, shim_src, 4 * 1024 * 1024);
-            }
-        }
-        return ov;
+        return parseFromYamlAt(a, opened.bytes, overlay_path);
     }
 
     pub fn serializeInto(self: *const AdapterOverlay, w: *std.Io.Writer, a: Allocator, base_indent: []const u8) !void {
@@ -1200,7 +1186,7 @@ pub fn detectAndSynthesize(
             if (shut_owned) |old| allocator.free(old);
             shut_owned = d;
         }
-        if (ov.include != null or ov.header != null or ov.shim != null) {
+        if (ov.include != null or ov.header != null) {
             var pkg_dir_h = fsopen.openDir(allocator, fsopen.CWD, clean_dir, .{
                 .source = .typed,
                 .max_bytes = 0,
@@ -1223,13 +1209,12 @@ pub fn detectAndSynthesize(
                 if (hdr_owned) |old| allocator.free(old);
                 hdr_owned = d;
             }
-            if (ov.shim) |sh| {
-                if (!manifest.isSafeRelPath(sh)) return error.InvalidAdapter;
-                try AdapterOverlay.validateOverlayFieldFile(allocator, pkg_dir_h.fd, sh, 4 * 1024 * 1024);
-                const d = try allocator.dupe(u8, sh);
-                if (shim_owned) |old| allocator.free(old);
-                shim_owned = d;
-            }
+        }
+        if (ov.shim) |sh| {
+            if (!manifest.isSafeRelPath(sh)) return error.InvalidAdapter;
+            const d = try allocator.dupe(u8, sh);
+            if (shim_owned) |old| allocator.free(old);
+            shim_owned = d;
         }
     }
 
@@ -1456,18 +1441,30 @@ test "loadTypedOverlayFile allows /abs, ../, and symlinks while enforcing .field
     try std.testing.expectError(error.PathEscape, AdapterOverlay.loadRecipeFile(a, io, leaf_sym_ok));
     try std.testing.expectError(error.PathEscape, AdapterOverlay.loadRecipeFile(a, io, dir_sym_ok));
 
-    // 3. Content-derived `shim:` inside a typed overlay is STILL refused via `.field` on symlinks / `..`.
+    // 3. Content-derived `shim:` lexical traversal (`..`) is still refused at parse time,
+    //    while unread symlinks at `shim:` inside the overlay directory do not falsely refuse
+    //    `loadTypedOverlayFile` (install reads `shim:` from the project dir through `patchsrc`).
     const abs_bad_leaf = try std.fmt.allocPrint(a, "{s}/overlays/bad-leaf-shim.yaml", .{abs_root});
     defer a.free(abs_bad_leaf);
     const abs_bad_dir = try std.fmt.allocPrint(a, "{s}/overlays/bad-dir-shim.yaml", .{abs_root});
     defer a.free(abs_bad_dir);
     const abs_bad_esc = try std.fmt.allocPrint(a, "{s}/overlays/bad-escape-shim.yaml", .{abs_root});
     defer a.free(abs_bad_esc);
-    try std.testing.expectError(error.PathEscape, AdapterOverlay.loadTypedOverlayFile(a, abs_bad_leaf));
-    try std.testing.expectError(error.PathEscape, AdapterOverlay.loadTypedOverlayFile(a, abs_bad_dir));
+    {
+        var ov_unread_leaf = try AdapterOverlay.loadTypedOverlayFile(a, abs_bad_leaf);
+        defer ov_unread_leaf.deinit(a);
+        try std.testing.expectEqualStrings("shims/bad_leaf.c", ov_unread_leaf.shim.?);
+    }
+    {
+        var ov_unread_dir = try AdapterOverlay.loadTypedOverlayFile(a, abs_bad_dir);
+        defer ov_unread_dir.deinit(a);
+        try std.testing.expectEqualStrings("sym_shims/secret.c", ov_unread_dir.shim.?);
+    }
     try std.testing.expectError(error.InvalidAdapter, AdapterOverlay.loadTypedOverlayFile(a, abs_bad_esc));
 
-    // 4. Content-derived `header:`, `include:`, and `shim:` inside an overlay are refused when symlinked inside pkg_dir.
+    // 4. Content-derived `header:` and `include:` inside an overlay are refused when symlinked
+    //    inside `pkg_dir`, while an unread symlink at `shim:` inside `pkg_dir` does not block
+    //    `detectAndSynthesize` (`shim:` is anchored to the project dir, not `pkg_dir`).
     try tmp.dir.createDirPath(io, "upstream/patches");
     try tmp.dir.symLink(io, "../../outside/secret.c", "upstream/patches/ov.txt", .{});
     const up_dir = try std.fmt.allocPrint(a, "{s}/upstream", .{rel_root});
@@ -1480,9 +1477,11 @@ test "loadTypedOverlayFile allows /abs, ../, and symlinks while enforcing .field
     defer bad_inc_ov.deinit(a);
     try std.testing.expectError(error.PathEscape, detectAndSynthesize(a, io, up_dir, "demo", .lib, &bad_inc_ov));
 
-    var bad_pkg_shim_ov = try AdapterOverlay.parseFromYaml(a, "adapter:\n  kind: overlay\n  language: c\n  shim: patches/ov.txt\n");
-    defer bad_pkg_shim_ov.deinit(a);
-    try std.testing.expectError(error.PathEscape, detectAndSynthesize(a, io, up_dir, "demo", .lib, &bad_pkg_shim_ov));
+    var pkg_shim_ov = try AdapterOverlay.parseFromYaml(a, "adapter:\n  kind: overlay\n  language: c\n  shim: patches/ov.txt\n");
+    defer pkg_shim_ov.deinit(a);
+    var synth_pkg_shim = try detectAndSynthesize(a, io, up_dir, "demo", .lib, &pkg_shim_ov);
+    defer synth_pkg_shim.deinit(a);
+    try std.testing.expectEqualStrings("patches/ov.txt", synth_pkg_shim.shim.?);
 }
 
 // Generic overlays augment detection. Specific adapters select their own ecosystem,
