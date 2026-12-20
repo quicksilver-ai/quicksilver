@@ -59,13 +59,18 @@ fn emitProfile(allocator: std.mem.Allocator, io: std.Io, p: *const qd.DeviceProf
 
 fn loadProfileFromFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !qd.DeviceProfile {
     _ = io;
-    const raw = fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 2 * 1024 * 1024 }) catch |err| {
+    const raw = fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = qd.COMPLETE_PROFILE_MAX_BYTES }) catch |err| {
         std.debug.print("quickdevice: failed to read '{s}': {s}\n", .{ path, @errorName(err) });
         return err;
     };
     defer allocator.free(raw);
-    return qd.parseProfileYaml(allocator, raw) catch |err| {
-        std.debug.print("quickdevice: failed to parse '{s}': {s}\n", .{ path, @errorName(err) });
+    var diag: qd.ProfileDiagnostic = .{};
+    return qd.parseCompleteProfile(allocator, raw, &diag) catch |err| {
+        if (diag.hasMessage()) {
+            std.debug.print("quickdevice: invalid profile '{s}' (key '{s}'): {s}\n", .{ path, diag.key(), diag.reason() });
+        } else {
+            std.debug.print("quickdevice: failed to parse '{s}': {s}\n", .{ path, @errorName(err) });
+        }
         return err;
     };
 }
@@ -503,6 +508,16 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         try prof.setOverride(allocator, kv_raw[0..eq], kv_raw[eq + 1 ..]);
     }
     try prof.normalizeIdentity(allocator);
+
+    var diag: qd.ProfileDiagnostic = .{};
+    qd.validateCompleteProfile(&prof, &diag) catch |err| {
+        if (diag.hasMessage()) {
+            std.debug.print("quickdevice declare: invalid profile (key '{s}'): {s}\n", .{ diag.key(), diag.reason() });
+        } else {
+            std.debug.print("quickdevice declare: invalid profile: {s}\n", .{@errorName(err)});
+        }
+        return err;
+    };
 
     const rendered = try qd.serializeYaml(allocator, &prof);
     defer allocator.free(rendered);
