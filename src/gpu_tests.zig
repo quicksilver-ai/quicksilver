@@ -12959,3 +12959,486 @@ test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, 
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
 }
+
+// ---------------------------------------------------------------------------
+// #667 Group 3: qs_ops_norm_reduce GPU tests (all 16 non-MLX-order untested /
+// parity-only kernels from #655: ropeDynamic, reduceAxis, softmaxAxis).
+// The 8 MLX-order kernels are tracked in #760 for the stock-MLX parity table (#544).
+// ---------------------------------------------------------------------------
+
+fn normReduceUlpF32(a: f32, b: f32) u32 {
+    if (std.math.isNan(a) or std.math.isNan(b)) return std.math.maxInt(u32);
+    const ua: u32 = @bitCast(a);
+    const ub: u32 = @bitCast(b);
+    const oa: u32 = if ((ua & 0x8000_0000) != 0) ~ua else (ua | 0x8000_0000);
+    const ob: u32 = if ((ub & 0x8000_0000) != 0) ~ub else (ub | 0x8000_0000);
+    return if (oa >= ob) oa - ob else ob - oa;
+}
+
+fn normReduceUlpBf16(a: u16, b: u16) u16 {
+    if ((a & 0x7FFF) > 0x7F80 or (b & 0x7FFF) > 0x7F80) return std.math.maxInt(u16);
+    const oa: u16 = if ((a & 0x8000) != 0) ~a else (a | 0x8000);
+    const ob: u16 = if ((b & 0x8000) != 0) ~b else (b | 0x8000);
+    return if (oa >= ob) oa - ob else ob - oa;
+}
+
+const NormReduceGuarded = struct {
+    buf: qs.Buffer,
+    tensor: qs.Tensor,
+    pad: usize,
+    payload_bytes: usize,
+    sentinel: u8,
+
+    fn init(ctx: *qs.Context, shape: []const i32, dtype: qs.DType, sentinel: u8) !NormReduceGuarded {
+        var elems: usize = 1;
+        for (shape) |d| elems *= @intCast(d);
+        const payload_bytes = elems * dtype.byteSize();
+        const pad: usize = 64;
+        var buf = try ctx.allocBuffer(payload_bytes + 2 * pad);
+        errdefer buf.deinit();
+        @memset(buf.bytes().?, sentinel);
+        const host_ptr: ?[*]u8 = if (buf.ptr) |p| p + pad else null;
+        var t = try qs.Tensor.initContiguous(buf.raw, pad, host_ptr, shape, dtype);
+        t.owner = buf.ownerHold();
+        return .{ .buf = buf, .tensor = t, .pad = pad, .payload_bytes = payload_bytes, .sentinel = sentinel };
+    }
+
+    fn deinit(self: *NormReduceGuarded) void {
+        self.buf.deinit();
+    }
+
+    fn expectGuardsIntact(self: *const NormReduceGuarded) !void {
+        const raw = self.buf.bytes().?;
+        for (raw[0..self.pad]) |b| try std.testing.expectEqual(self.sentinel, b);
+        for (raw[self.pad + self.payload_bytes ..]) |b| try std.testing.expectEqual(self.sentinel, b);
+    }
+};
+
+fn normReduceFastExp(x: f32) f32 {
+    return std.math.exp2(x * @as(f32, std.math.log2e));
+}
+
+fn normReduceExpectEqU32(label: []const u8, idx: usize, got: f32, want: f32) !void {
+    const gb: u32 = @bitCast(got);
+    const wb: u32 = @bitCast(want);
+    if (gb != wb) {
+        std.debug.print("{s} idx={d} got={d} (0x{x:0>8}) want={d} (0x{x:0>8}) ulp={d}\n", .{ label, idx, got, gb, want, wb, normReduceUlpF32(got, want) });
+        return error.TestExpectedEqual;
+    }
+}
+
+fn normReduceExpectEqBf16(label: []const u8, idx: usize, got: u16, want: u16) !void {
+    if (got != want) {
+        std.debug.print("{s} idx={d} got={d} (0x{x:0>4}) want={d} (0x{x:0>4}) ulp={d}\n", .{ label, idx, qs.bf16ToF32(got), got, qs.bf16ToF32(want), want, normReduceUlpBf16(got, want) });
+        return error.TestExpectedEqual;
+    }
+}
+
+fn normReduceExpectUlpF32(label: []const u8, idx: usize, got: f32, want: f32, max_ulp: u32) !void {
+    const ulp = normReduceUlpF32(got, want);
+    if (ulp > max_ulp) {
+        const gb: u32 = @bitCast(got);
+        const wb: u32 = @bitCast(want);
+        std.debug.print("{s} idx={d} got={d} (0x{x:0>8}) want={d} (0x{x:0>8}) ulp={d} > {d}\n", .{ label, idx, got, gb, want, wb, ulp, max_ulp });
+        return error.TestExpectedEqual;
+    }
+}
+
+test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    defer qs.types.setMathOrder(null);
+    qs.types.setMathOrder(.fast_lossless);
+
+    const B: usize = 2;
+    const H: usize = 3;
+    const S: usize = 5;
+    const D: usize = 18;
+    const dims: u32 = 14; // dims < D and half_d = 7 (odd) exercises odd-tail + pass-through
+    const half_d: usize = dims / 2;
+    const base: f32 = 10000.0;
+    const scale: f32 = 0.75;
+    const total = B * H * S * D;
+
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const x_bf = try arena.allocTensor(&.{ B, H, S, D }, .bfloat16);
+    const x_f32 = try arena.allocTensor(&.{ B, H, S, D }, .float32);
+    const off_per_b = try arena.allocTensor(&.{B}, .int32);
+    const off_bcast = try arena.allocTensor(&.{1}, .int32);
+
+    const x_bf_sl = x_bf.hostSlice(u16).?;
+    const x_f32_sl = x_f32.hostSlice(f32).?;
+    for (0..total) |i| {
+        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 23 + 7) % 61)) - 30)) * 0.125;
+        x_bf_sl[i] = qs.f32ToBf16(v);
+        x_f32_sl[i] = v;
+    }
+    const per_b_vals = [B]i32{ 3, 17 };
+    off_per_b.hostSlice(i32).?[0] = per_b_vals[0];
+    off_per_b.hostSlice(i32).?[1] = per_b_vals[1];
+    const bcast_off: i32 = 11;
+    off_bcast.hostSlice(i32).?[0] = bcast_off;
+
+    const inv_freq_scale_f32: f32 = @floatCast(-2.0 * std.math.log2(@as(f64, base)) / @as(f64, @floatFromInt(dims)));
+
+    inline for (.{ false, true }) |traditional| {
+        var out_dyn_bf = try NormReduceGuarded.init(&ctx, &.{ B, H, S, D }, .bfloat16, 0x6A);
+        defer out_dyn_bf.deinit();
+        var out_static_bf = try NormReduceGuarded.init(&ctx, &.{ B, H, S, D }, .bfloat16, 0x6E);
+        defer out_static_bf.deinit();
+        var out_bcast_bf = try NormReduceGuarded.init(&ctx, &.{ B, H, S, D }, .bfloat16, 0x6F);
+        defer out_bcast_bf.deinit();
+        var out_dyn_f32 = try NormReduceGuarded.init(&ctx, &.{ B, H, S, D }, .float32, 0x6B);
+        defer out_dyn_f32.deinit();
+        var out_static_f32 = try NormReduceGuarded.init(&ctx, &.{ B, H, S, D }, .float32, 0x6C);
+        defer out_static_f32.deinit();
+        var out_bcast_f32 = try NormReduceGuarded.init(&ctx, &.{ B, H, S, D }, .float32, 0x6D);
+        defer out_bcast_f32.deinit();
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf, off_per_b, out_dyn_bf.tensor, dims, traditional, base, scale);
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_bf, out_static_bf.tensor, dims, traditional, base, scale, bcast_off);
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf, off_bcast, out_bcast_bf.tensor, dims, traditional, base, scale);
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f32, off_per_b, out_dyn_f32.tensor, dims, traditional, base, scale);
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_f32, out_static_f32.tensor, dims, traditional, base, scale, bcast_off);
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f32, off_bcast, out_bcast_f32.tensor, dims, traditional, base, scale);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try out_dyn_bf.expectGuardsIntact();
+        try out_static_bf.expectGuardsIntact();
+        try out_bcast_bf.expectGuardsIntact();
+        try out_dyn_f32.expectGuardsIntact();
+        try out_static_f32.expectGuardsIntact();
+        try out_bcast_f32.expectGuardsIntact();
+
+        // Static and dynamic broadcast must be 0-ULP bit-identical for both bf16 and f32.
+        try std.testing.expectEqualSlices(u16, out_static_bf.tensor.hostSlice(u16).?, out_bcast_bf.tensor.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u32, out_static_f32.tensor.hostSlice(u32).?, out_bcast_f32.tensor.hostSlice(u32).?);
+
+        const got_bf = out_dyn_bf.tensor.hostSlice(u16).?;
+        const got_f32 = out_dyn_f32.tensor.hostSlice(f32).?;
+        for (0..B) |b_idx| {
+            for (0..H) |h_idx| {
+                for (0..S) |s_idx| {
+                    const row_off = ((b_idx * H + h_idx) * S + s_idx) * D;
+                    const pos: f32 = @as(f32, @floatFromInt(per_b_vals[b_idx] + @as(i32, @intCast(s_idx)))) * scale;
+                    for (0..half_d) |i| {
+                        const th: f32 = pos * std.math.exp2(@as(f32, @floatFromInt(i)) * inv_freq_scale_f32);
+                        const c: f32 = @cos(th);
+                        const sn: f32 = @sin(th);
+                        const ia = if (traditional) 2 * i else i;
+                        const ib = if (traditional) 2 * i + 1 else i + half_d;
+
+                        const xa_bf: f32 = qs.bf16ToF32(x_bf_sl[row_off + ia]);
+                        const xb_bf: f32 = qs.bf16ToF32(x_bf_sl[row_off + ib]);
+                        try normReduceExpectEqBf16("ropeDynamic fast bf16 a", row_off + ia, got_bf[row_off + ia], qs.f32ToBf16(xa_bf * c - xb_bf * sn));
+                        try normReduceExpectEqBf16("ropeDynamic fast bf16 b", row_off + ib, got_bf[row_off + ib], qs.f32ToBf16(xa_bf * sn + xb_bf * c));
+
+                        // Fast-path Metal sin/cos/exp2 can differ from CPU libm by a few f32 ULPs,
+                        // which amplifies in ULP terms when `xa*sin + xb*cos` cancels near zero;
+                        // verify tight absolute error relative to operand magnitude.
+                        const xa_f: f64 = x_f32_sl[row_off + ia];
+                        const xb_f: f64 = x_f32_sl[row_off + ib];
+                        const wa_f: f32 = @floatCast(xa_f * @as(f64, c) - xb_f * @as(f64, sn));
+                        const wb_f: f32 = @floatCast(xa_f * @as(f64, sn) + xb_f * @as(f64, c));
+                        const tol: f64 = 1e-5 * (@abs(xa_f) + @abs(xb_f) + 1.0);
+                        if (@abs(@as(f64, got_f32[row_off + ia]) - @as(f64, wa_f)) > tol) {
+                            std.debug.print("ropeDynamic fast f32 a idx={d} got={d} want={d} tol={d}\n", .{ row_off + ia, got_f32[row_off + ia], wa_f, tol });
+                            return error.TestExpectedEqual;
+                        }
+                        if (@abs(@as(f64, got_f32[row_off + ib]) - @as(f64, wb_f)) > tol) {
+                            std.debug.print("ropeDynamic fast f32 b idx={d} got={d} want={d} tol={d}\n", .{ row_off + ib, got_f32[row_off + ib], wb_f, tol });
+                            return error.TestExpectedEqual;
+                        }
+                    }
+                    for (dims..D) |d_idx| {
+                        try normReduceExpectEqBf16("ropeDynamic fast bf16 passthrough", row_off + d_idx, got_bf[row_off + d_idx], x_bf_sl[row_off + d_idx]);
+                        try normReduceExpectEqU32("ropeDynamic fast f32 passthrough", row_off + d_idx, got_f32[row_off + d_idx], x_f32_sl[row_off + d_idx]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i32)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    defer qs.types.setMathOrder(null);
+
+    // fast_lossless small (R=7 <= 32) and tree (R=601 > 512, exercising r += 256u multi-pass
+    // and all 8 simdgroups including slot 7) for bf16->bf16, bf16->f32, f32->f32 (all 5 ops)
+    // and i32->i32 (sum/mean/max/min).
+    {
+        qs.types.setMathOrder(.fast_lossless);
+        const cfgs = [_]struct { outer: usize, R: usize, inner: usize }{
+            .{ .outer = 2, .R = 7, .inner = 3 }, // small (<= 32)
+            .{ .outer = 2, .R = 601, .inner = 2 }, // tree (> 512: passes 0/1/2 + all 8 simdgroups)
+        };
+        const float_ops = [_]qs.ops.ReduceOp{ .sum, .mean, .max, .min, .logsumexp };
+        const int_ops = [_]qs.ops.ReduceOp{ .sum, .mean, .max, .min };
+
+        for (cfgs) |cfg| {
+            var arena = try ctx.createArena(4 * 1024 * 1024);
+            defer arena.deinit();
+
+            const src_bf = try arena.allocTensor(&.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .bfloat16);
+            const src_f32 = try arena.allocTensor(&.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .float32);
+            const src_i32 = try arena.allocTensor(&.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .int32);
+            const bf_sl = src_bf.hostSlice(u16).?;
+            const f32_sl = src_f32.hostSlice(f32).?;
+            const i32_sl = src_i32.hostSlice(i32).?;
+
+            for (0..cfg.outer) |o| {
+                // Row 1 shifted by +80.0 so logsumexp tests max-shift stability (exp(80) overflows without shift).
+                // Place unique global max at r = R - 1 on row 0 and unique global min at r = R - 1 on row 1
+                // so off-by-one mutants (`r + 1 < R`) in max/min loops fail on both small and tree paths.
+                const shift: f32 = if (o == 1) 80.0 else 0.0;
+                for (0..cfg.R) |r| {
+                    for (0..cfg.inner) |i| {
+                        const idx = (o * cfg.R + r) * cfg.inner + i;
+                        const base_v: f32 = if (r == cfg.R - 1)
+                            (if (o == 0) @as(f32, 6.0) else @as(f32, -6.0))
+                        else
+                            @as(f32, @floatFromInt(@as(i32, @intCast((idx * 19 + 3) % 37)) - 18)) * 0.25;
+                        const v = base_v + shift;
+                        bf_sl[idx] = qs.f32ToBf16(v);
+                        f32_sl[idx] = v;
+                        i32_sl[idx] = if (r == cfg.R - 1)
+                            (if (o == 0) @as(i32, 999) else @as(i32, -999))
+                        else
+                            (@as(i32, @intCast((idx * 31 + 11) % 97)) - 48) * (if (o == 1) @as(i32, -3) else @as(i32, 2));
+                    }
+                }
+            }
+
+            for (float_ops) |op| {
+                var dst_bf = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.inner) }, .bfloat16, 0x71);
+                defer dst_bf.deinit();
+                var dst_bf_f32 = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.inner) }, .float32, 0x72);
+                defer dst_bf_f32.deinit();
+                var dst_f32 = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.inner) }, .float32, 0x73);
+                defer dst_f32.deinit();
+
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf, dst_bf.tensor, 1, op);
+                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf, dst_bf_f32.tensor, 1, op);
+                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_f32, dst_f32.tensor, 1, op);
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                try dst_bf.expectGuardsIntact();
+                try dst_bf_f32.expectGuardsIntact();
+                try dst_f32.expectGuardsIntact();
+
+                const got_bf = dst_bf.tensor.hostSlice(u16).?;
+                const got_bf_f32 = dst_bf_f32.tensor.hostSlice(f32).?;
+                const got_f32 = dst_f32.tensor.hostSlice(f32).?;
+
+                for (0..cfg.outer) |o| {
+                    for (0..cfg.inner) |i| {
+                        const out_idx = o * cfg.inner + i;
+                        var sum_bf: f32 = 0.0;
+                        var sum_f: f32 = 0.0;
+                        var max_bf: f32 = -std.math.inf(f32);
+                        var max_f: f32 = -std.math.inf(f32);
+                        var min_bf: f32 = std.math.inf(f32);
+                        var min_f: f32 = std.math.inf(f32);
+                        for (0..cfg.R) |r| {
+                            const idx = (o * cfg.R + r) * cfg.inner + i;
+                            const vb: f32 = qs.bf16ToF32(bf_sl[idx]);
+                            const vf: f32 = f32_sl[idx];
+                            sum_bf += vb;
+                            sum_f += vf;
+                            max_bf = @max(max_bf, vb);
+                            max_f = @max(max_f, vf);
+                            min_bf = @min(min_bf, vb);
+                            min_f = @min(min_f, vf);
+                        }
+                        var lse_bf: f32 = 0.0;
+                        var lse_f: f32 = 0.0;
+                        if (op == .logsumexp) {
+                            for (0..cfg.R) |r| {
+                                const idx = (o * cfg.R + r) * cfg.inner + i;
+                                lse_bf += @exp(qs.bf16ToF32(bf_sl[idx]) - max_bf);
+                                lse_f += @exp(f32_sl[idx] - max_f);
+                            }
+                            lse_bf = max_bf + @log(lse_bf);
+                            lse_f = max_f + @log(lse_f);
+                        }
+                        const want_bf_f32: f32 = switch (op) {
+                            .sum => sum_bf,
+                            .mean => sum_bf / @as(f32, @floatFromInt(cfg.R)),
+                            .max => max_bf,
+                            .min => min_bf,
+                            .logsumexp => lse_bf,
+                        };
+                        const want_f_f32: f32 = switch (op) {
+                            .sum => sum_f,
+                            .mean => sum_f / @as(f32, @floatFromInt(cfg.R)),
+                            .max => max_f,
+                            .min => min_f,
+                            .logsumexp => lse_f,
+                        };
+                        // All inputs are exact multiples of 0.25, so sum, mean, max, and min are
+                        // 0-ULP bit-exact in f32 across both small (serial) and tree (simd_sum) paths.
+                        if (op != .logsumexp) {
+                            try normReduceExpectEqBf16("reduce fast bf16", out_idx, got_bf[out_idx], qs.f32ToBf16(want_bf_f32));
+                            try normReduceExpectEqU32("reduce fast bf16->f32", out_idx, got_bf_f32[out_idx], want_bf_f32);
+                            try normReduceExpectEqU32("reduce fast f32", out_idx, got_f32[out_idx], want_f_f32);
+                        } else {
+                            // `logsumexp` uses Metal hardware `metal::exp` and `metal::log` (fast-math
+                            // in `.fast_lossless` mode), which can differ from CPU libm by <= 2 f32 ULP.
+                            try normReduceExpectEqBf16("reduce fast lse bf16", out_idx, got_bf[out_idx], qs.f32ToBf16(want_bf_f32));
+                            try normReduceExpectUlpF32("reduce fast lse bf16->f32", out_idx, got_bf_f32[out_idx], want_bf_f32, 2);
+                            try normReduceExpectUlpF32("reduce fast lse f32", out_idx, got_f32[out_idx], want_f_f32, 2);
+                        }
+                    }
+                }
+            }
+
+            for (int_ops) |op| {
+                var dst_i32 = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.inner) }, .int32, 0x74);
+                defer dst_i32.deinit();
+
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_i32, dst_i32.tensor, 1, op);
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                try dst_i32.expectGuardsIntact();
+                const got = dst_i32.tensor.hostSlice(i32).?;
+                for (0..cfg.outer) |o| {
+                    for (0..cfg.inner) |i| {
+                        var acc: i64 = 0;
+                        var mx: i32 = std.math.minInt(i32);
+                        var mn: i32 = std.math.maxInt(i32);
+                        for (0..cfg.R) |r| {
+                            const v = i32_sl[(o * cfg.R + r) * cfg.inner + i];
+                            acc += v;
+                            mx = @max(mx, v);
+                            mn = @min(mn, v);
+                        }
+                        const want: i32 = switch (op) {
+                            .sum => @intCast(acc),
+                            .mean => @intCast(@divTrunc(acc, @as(i64, @intCast(cfg.R)))),
+                            .max => mx,
+                            .min => mn,
+                            .logsumexp => unreachable,
+                        };
+                        try std.testing.expectEqual(want, got[o * cfg.inner + i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "gpu: #667 ops_norm_reduce softmaxAxis fast_lossless small/tree (bf16/f32)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    defer qs.types.setMathOrder(null);
+
+    // fast_lossless small (R=7 <= 32) and tree (R=601 > 512, exercising r += 256u multi-pass
+    // and all 8 simdgroups including slot 7) for bf16->bf16, bf16->f32, f32->f32 (all 6 kernels).
+    {
+        qs.types.setMathOrder(.fast_lossless);
+        const cfgs = [_]struct { outer: usize, R: usize, inner: usize }{
+            .{ .outer = 2, .R = 7, .inner = 3 },
+            .{ .outer = 2, .R = 601, .inner = 2 },
+        };
+        for (cfgs) |cfg| {
+            var arena = try ctx.createArena(4 * 1024 * 1024);
+            defer arena.deinit();
+
+            const src_bf = try arena.allocTensor(&.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .bfloat16);
+            const src_f32 = try arena.allocTensor(&.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .float32);
+            const bf_sl = src_bf.hostSlice(u16).?;
+            const f32_sl = src_f32.hostSlice(f32).?;
+
+            for (0..cfg.outer) |o| {
+                // Row 0 keeps spread logits (max +3.5 at R-1) so all 8 simdgroups contribute
+                // substantially to the normalizer (killing slot-7 drop and stride-512 mutants).
+                // Row 1 shifts by +100.0 and places a unique max (+108.0, i.e. 208.0 exact in bf16
+                // vs <=102.75) at r = R - 1 so dropping max subtraction OR stopping the max loop at
+                // R - 1 (`r + 1 < R`) overflows `exp(>105) -> +inf/NaN` on both small and tree paths
+                // (while `exp(-105.25)` cleanly underflows to 0.0 on both CPU and GPU).
+                const shift: f32 = if (o == 1) 100.0 else 0.0;
+                for (0..cfg.R) |r| {
+                    for (0..cfg.inner) |i| {
+                        const idx = (o * cfg.R + r) * cfg.inner + i;
+                        const delta: f32 = if (r == cfg.R - 1)
+                            (if (o == 1) @as(f32, 108.0) else @as(f32, 3.5))
+                        else
+                            @as(f32, @floatFromInt(@as(i32, @intCast((r * 13 + i * 7 + o * 5) % 23)) - 11)) * 0.25;
+                        const v: f32 = shift + delta;
+                        bf_sl[idx] = qs.f32ToBf16(v);
+                        f32_sl[idx] = v;
+                    }
+                }
+            }
+
+            var dst_bf = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .bfloat16, 0x81);
+            defer dst_bf.deinit();
+            var dst_bf_f32 = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .float32, 0x82);
+            defer dst_bf_f32.deinit();
+            var dst_f32 = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .float32, 0x83);
+            defer dst_f32.deinit();
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_bf, dst_bf.tensor, 1);
+            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_bf, dst_bf_f32.tensor, 1);
+            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_f32, dst_f32.tensor, 1);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try dst_bf.expectGuardsIntact();
+            try dst_bf_f32.expectGuardsIntact();
+            try dst_f32.expectGuardsIntact();
+
+            const got_bf = dst_bf.tensor.hostSlice(u16).?;
+            const got_bf_f32 = dst_bf_f32.tensor.hostSlice(f32).?;
+            const got_f32 = dst_f32.tensor.hostSlice(f32).?;
+
+            for (0..cfg.outer) |o| {
+                for (0..cfg.inner) |i| {
+                    var m_bf: f32 = -std.math.inf(f32);
+                    var m_f: f32 = -std.math.inf(f32);
+                    for (0..cfg.R) |r| {
+                        const idx = (o * cfg.R + r) * cfg.inner + i;
+                        m_bf = @max(m_bf, qs.bf16ToF32(bf_sl[idx]));
+                        m_f = @max(m_f, f32_sl[idx]);
+                    }
+                    var s_bf: f32 = 0.0;
+                    var s_f: f32 = 0.0;
+                    for (0..cfg.R) |r| {
+                        const idx = (o * cfg.R + r) * cfg.inner + i;
+                        s_bf += normReduceFastExp(qs.bf16ToF32(bf_sl[idx]) - m_bf);
+                        s_f += normReduceFastExp(f32_sl[idx] - m_f);
+                    }
+                    const inv_bf: f32 = 1.0 / s_bf;
+                    const inv_f: f32 = 1.0 / s_f;
+                    for (0..cfg.R) |r| {
+                        const idx = (o * cfg.R + r) * cfg.inner + i;
+                        const wb: f32 = normReduceFastExp(qs.bf16ToF32(bf_sl[idx]) - m_bf) * inv_bf;
+                        const wf: f32 = normReduceFastExp(f32_sl[idx] - m_f) * inv_f;
+                        // Small path (R<=32) is serial f32 with `MathMode.fast` `exp2(x * log2e)` and fast
+                        // reciprocal `1.0f / s` (<= 2 f32 ULP); tree path (R=601) sums 601 `MathMode.fast`
+                        // exps across 8 simdgroups (<= 32 f32 ULP); bf16 output is 0-ULP bit-exact.
+                        const f32_tol: u32 = if (cfg.R <= 32) 2 else 32;
+                        try normReduceExpectEqBf16("softmax fast bf16", idx, got_bf[idx], qs.f32ToBf16(wb));
+                        try normReduceExpectUlpF32("softmax fast bf16->f32", idx, got_bf_f32[idx], wb, f32_tol);
+                        try normReduceExpectUlpF32("softmax fast f32", idx, got_f32[idx], wf, f32_tol);
+                    }
+                }
+            }
+        }
+    }
+}
