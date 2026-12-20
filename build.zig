@@ -1137,11 +1137,12 @@ pub fn build(b: *std.Build) void {
         },
     });
     const quickserve_exe = b.addExecutable(.{
-        .name = "quickserve",
+        .name = "qsr",
         .root_module = quickserve_exe_mod,
     });
     const install_quickserve = b.addInstallArtifact(quickserve_exe, .{});
-    b.step("quickserve", "Build and install the quickserve OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
+    b.step("qsr", "Build and install the qsr (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
+    b.step("quickserve", "Build and install the qsr (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
     const qdev_mod = core.quickdevice;
 
     // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickformats + quickquant + quickpack + quickstream + quickengine + quickdevice.
