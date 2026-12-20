@@ -39,6 +39,7 @@ const c_impl = struct {
             out_is_untracked: ?*c_int,
             out_has_heap: ?*c_int,
         ) c_int;
+        pub extern "c" fn qs_buffer_retain_count(buf: ?*anyopaque) usize;
         pub extern "c" fn qs_library_is_precompiled(
             dev: ?*anyopaque,
             source: [*]const u8,
@@ -392,7 +393,7 @@ pub fn residencyContainsForTest(stream_raw: *anyopaque, buf_raw: *anyopaque) ?bo
     return null;
 }
 
-pub fn bufferTrackingInfoForTest(buf_raw: *anyopaque) ?struct { is_untracked: bool, has_heap: bool } {
+pub fn bufferTrackingInfoForTest(buf_raw: *anyopaque) ?struct { is_untracked: bool, has_heap: bool, retain_count: usize } {
     comptime {
         if (!builtin.is_test) @compileError("bufferTrackingInfoForTest is test-only");
     }
@@ -404,6 +405,7 @@ pub fn bufferTrackingInfoForTest(buf_raw: *anyopaque) ?struct { is_untracked: bo
         return .{
             .is_untracked = untracked != 0,
             .has_heap = has_heap != 0,
+            .retain_count = c_impl.test_probes.qs_buffer_retain_count(buf_raw),
         };
     }
     return null;

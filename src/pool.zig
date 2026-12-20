@@ -865,7 +865,7 @@ pub const SlabPool = struct {
     }
 
     inline fn shouldRegisterResidency(self: *const SlabPool, byte_len: usize) bool {
-        return self.queue.supportsResidency() and byte_len <= RESIDENCY_MAX_BYTES;
+        return self.queue.supportsResidency() and byte_len > 0;
     }
 
     /// Owner-teardown slab drain (OG-2): evicts + commits residency directly through `self.queue`

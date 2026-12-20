@@ -1494,3 +1494,57 @@ test "gpu: teardown r3.1: mlx_split(x, 40000) creates 40,000 live views without 
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), m.mlx_array_data_float32(first).?[0], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(N - 1)), m.mlx_array_data_float32(last).?[0], 1e-5);
 }
+
+test "gpu: qs_buffer_contents drains ARC autorelease on non-Cocoa worker threads (zero retain leak)" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.info.backend != .metal) return error.SkipZigTest;
+
+    const Worker = struct {
+        dev: qs.Device,
+        queue: qs.Stream,
+        after_alloc: usize = 0,
+        after_copies: usize = 0,
+        has_probe: bool = false,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            // Buffer.alloc invokes qs_buffer_contents once; each copyFromHost/copyToHost invokes
+            // qs_buffer_contents again. On a bare std.Thread (no enclosing NSAutoreleasePool),
+            // missing @autoreleasepool around NS_RETURNS_INNER_POINTER `[b contents]` accumulates
+            // one leaked ARC retain per call until thread exit.
+            var buf = qs.Buffer.alloc(self.dev, 4096) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer buf.deinit();
+            const info0 = qs.backend.metal.bufferTrackingInfoForTest(buf.raw) orelse return;
+            self.has_probe = true;
+            self.after_alloc = info0.retain_count;
+            var payload: [64]u8 = @splat(0x5A);
+            var i: usize = 0;
+            while (i < 8) : (i += 1) {
+                buf.copyFromHost(self.queue, 0, &payload) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                buf.copyToHost(self.queue, &payload, 0) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+            const info1 = qs.backend.metal.bufferTrackingInfoForTest(buf.raw) orelse return;
+            self.after_copies = info1.retain_count;
+        }
+    };
+
+    var w: Worker = .{ .dev = ctx.dev, .queue = ctx.queue };
+    const th = try std.Thread.spawn(.{}, Worker.run, .{&w});
+    th.join();
+    if (w.err) |e| return e;
+    if (!w.has_probe) return error.SkipZigTest;
+    // Sole owner retain count must stay at 1 after Buffer.alloc and 16 copyH2D/copyD2H calls.
+    try std.testing.expectEqual(@as(usize, 1), w.after_alloc);
+    try std.testing.expectEqual(@as(usize, 1), w.after_copies);
+}

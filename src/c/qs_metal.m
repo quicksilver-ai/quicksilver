@@ -424,6 +424,11 @@ QS_HIDDEN int qs_buffer_tracking_info(void* buf, int* out_is_untracked, int* out
     }
     return 0;
 }
+
+QS_HIDDEN size_t qs_buffer_retain_count(void* buf) {
+    if (buf == NULL) return 0;
+    return (size_t)CFGetRetainCount((CFTypeRef)buf);
+}
 #endif
 
 typedef struct {
@@ -522,8 +527,15 @@ QS_HIDDEN void qs_buffer_release(void* buf) {
 
 QS_HIDDEN void* qs_buffer_contents(void* buf) {
     if (buf == NULL) return NULL;
-    id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
-    return [b contents];
+    // CRITICAL: MTLBuffer.contents is annotated NS_RETURNS_INNER_POINTER, so Clang ARC
+    // unconditionally emits `objc_retainAutorelease(b)` even for `__unsafe_unretained`.
+    // Draining a local @autoreleasepool guarantees the retain is released immediately on
+    // non-Cocoa Zig/C worker threads instead of permanently leaking every MTLBuffer until
+    // thread exit.
+    @autoreleasepool {
+        __unsafe_unretained id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
+        return [b contents];
+    }
 }
 
 QS_HIDDEN size_t qs_buffer_length(void* buf) {

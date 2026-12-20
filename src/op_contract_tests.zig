@@ -1267,6 +1267,30 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
     try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
+    // 64-bit lookup-table input (> u32::max elements, e.g. 56.85 GB uint8 [13_880_000, 4096])
+    // succeeds for custom Metal kernels that use 64-bit `ulong` byte indexing, while malformed
+    // negative dims and u64 byte-span overflows still fail closed with zero dispatches.
+    const big_in = makeBufTensor(0x30000, 0, &.{ 13_880_000, 4096 }, .uint8);
+    const big_span = try op_contract.computeSpanWithLimit(big_in.facts(), std.math.maxInt(u64));
+    try testing.expectEqual(@as(u64, 13_880_000 * 4096), big_span.elems);
+    try testing.expectEqual(@as(u64, 13_880_000 * 4096), big_span.byte_hi);
+    try testing.expectError(Error.InvalidShape, op_contract.computeSpan(big_in.facts()));
+
+    CountingMock.resetCounts();
+    try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0);
+    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    var bad_big_in = big_in;
+    bad_big_in.byte_offset = std.math.maxInt(u64) - 16;
+    CountingMock.resetCounts();
+    try testing.expectError(
+        Error.InvalidShape,
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0),
+    );
+    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
     CountingMock.resetCounts();
     try qs.custom_kernel.dispatch(
         testing.allocator,

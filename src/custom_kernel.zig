@@ -1388,7 +1388,10 @@ fn customKernelDims(
     }
     var slots: u64 = 0;
     for (s.inputs, 0..) |in_t, i| {
-        _ = try op_contract.computeSpan(in_t.facts());
+        // User-provided custom Metal kernels may use 64-bit `ulong` byte indexing over
+        // multi-gigabyte lookup tables (e.g. >4.29B uint8 elements), so validate shape/span
+        // overflow against `u64` rather than the built-in 32-bit `index_limit`.
+        _ = try op_contract.computeSpanWithLimit(in_t.facts(), std.math.maxInt(u64));
         slots += 1;
         if (s.shape_infos) |sis| {
             if (in_t.ndim > 0) {
