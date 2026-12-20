@@ -470,6 +470,51 @@ pub fn dimU32(f: ArgFacts, axis: usize) Error!u32 {
     return checkedDimU32(f.shape[axis]);
 }
 
+/// Shared validated 4D GQA SDPA dimensions (`Q/O [B, HQ, SQ, D]`, `K/V [B, HKV, SK, D]`).
+pub const SdpaDims = struct {
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    q_elems: u64,
+    k_elems: u64,
+};
+
+/// Shared SDPA shape validator: verifies 4D `Q/O [B, HQ, SQ, D]` and `K/V [B, HKV, SK, D]`
+/// relations (`HKV > 0`, `HKV` divides `HQ`, matching batch/head/seq/head_dim extents)
+/// and checked element counts without wrapping arithmetic.
+pub fn sdpaDims(qf: ArgFacts, kf: ArgFacts, vf: ArgFacts, of: ArgFacts) Error!SdpaDims {
+    if (qf.ndim != 4 or kf.ndim != 4 or vf.ndim != 4 or of.ndim != 4) return Error.InvalidShape;
+
+    const B = try checkedDimU32(qf.shape[0]);
+    const HQ = try checkedDimU32(qf.shape[1]);
+    const SQ = try checkedDimU32(qf.shape[2]);
+    const D = try checkedDimU32(qf.shape[3]);
+    const HKV = try checkedPosDimU32(kf.shape[1]);
+    const SK = try checkedDimU32(kf.shape[2]);
+
+    if ((HQ % HKV) != 0) return Error.InvalidShape;
+    if (kf.shape[0] != qf.shape[0] or kf.shape[3] != qf.shape[3]) return Error.InvalidShape;
+    if (!std.mem.eql(i32, vf.shape[0..4], kf.shape[0..4])) return Error.InvalidShape;
+    if (!std.mem.eql(i32, of.shape[0..4], qf.shape[0..4])) return Error.InvalidShape;
+
+    const q_elems = try checkedElemCount(qf);
+    const k_elems = try checkedElemCount(kf);
+
+    return .{
+        .B = B,
+        .HQ = HQ,
+        .HKV = HKV,
+        .SQ = SQ,
+        .SK = SK,
+        .D = D,
+        .q_elems = q_elems,
+        .k_elems = k_elems,
+    };
+}
+
 /// True iff `f.byte_offset` is a multiple of `alignment` (`alignment > 0`).
 pub fn isByteOffsetAligned(f: ArgFacts, alignment: usize) bool {
     if (alignment == 0) return false;
@@ -1248,4 +1293,40 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
     try testing.expect(isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 6), 2));
     try testing.expect(!isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 3), 2));
     try testing.expect(!isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 0), 0));
+}
+
+test "op_contract: sdpaDims enforces 4D GQA shape relations and checked element counts" {
+    const q = makeFacts(.bfloat16, &.{ 2, 8, 4, 64 }, null, 0x1000, 0);
+    const k = makeFacts(.bfloat16, &.{ 2, 2, 16, 64 }, null, 0x2000, 0);
+    const v = makeFacts(.bfloat16, &.{ 2, 2, 16, 64 }, null, 0x3000, 0);
+    const o = makeFacts(.bfloat16, &.{ 2, 8, 4, 64 }, null, 0x4000, 0);
+
+    const sd = try sdpaDims(q, k, v, o);
+    try testing.expectEqual(@as(u32, 2), sd.B);
+    try testing.expectEqual(@as(u32, 8), sd.HQ);
+    try testing.expectEqual(@as(u32, 2), sd.HKV);
+    try testing.expectEqual(@as(u32, 4), sd.SQ);
+    try testing.expectEqual(@as(u32, 16), sd.SK);
+    try testing.expectEqual(@as(u32, 64), sd.D);
+    try testing.expectEqual(@as(u64, 2 * 8 * 4 * 64), sd.q_elems);
+    try testing.expectEqual(@as(u64, 2 * 2 * 16 * 64), sd.k_elems);
+
+    // HKV == 0 or HKV does not divide HQ -> InvalidShape.
+    try testing.expectError(Error.InvalidShape, sdpaDims(q, makeFacts(.bfloat16, &.{ 2, 0, 16, 64 }, null, 0x2000, 0), makeFacts(.bfloat16, &.{ 2, 0, 16, 64 }, null, 0x3000, 0), o));
+    try testing.expectError(Error.InvalidShape, sdpaDims(q, makeFacts(.bfloat16, &.{ 2, 3, 16, 64 }, null, 0x2000, 0), makeFacts(.bfloat16, &.{ 2, 3, 16, 64 }, null, 0x3000, 0), o));
+
+    // Single-clause k/v/o mismatches -> InvalidShape.
+    try testing.expectError(Error.InvalidShape, sdpaDims(q, makeFacts(.bfloat16, &.{ 3, 2, 16, 64 }, null, 0x2000, 0), v, o));
+    try testing.expectError(Error.InvalidShape, sdpaDims(q, makeFacts(.bfloat16, &.{ 2, 2, 16, 32 }, null, 0x2000, 0), v, o));
+    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, makeFacts(.bfloat16, &.{ 3, 2, 16, 64 }, null, 0x3000, 0), o));
+    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, makeFacts(.bfloat16, &.{ 2, 4, 16, 64 }, null, 0x3000, 0), o));
+    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, makeFacts(.bfloat16, &.{ 2, 2, 8, 64 }, null, 0x3000, 0), o));
+    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, makeFacts(.bfloat16, &.{ 2, 2, 16, 32 }, null, 0x3000, 0), o));
+    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, v, makeFacts(.bfloat16, &.{ 3, 8, 4, 64 }, null, 0x4000, 0)));
+    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, v, makeFacts(.bfloat16, &.{ 2, 4, 4, 64 }, null, 0x4000, 0)));
+    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, v, makeFacts(.bfloat16, &.{ 2, 8, 2, 64 }, null, 0x4000, 0)));
+    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, v, makeFacts(.bfloat16, &.{ 2, 8, 4, 32 }, null, 0x4000, 0)));
+
+    // Rank != 4 -> InvalidShape.
+    try testing.expectError(Error.InvalidShape, sdpaDims(makeFacts(.bfloat16, &.{ 8, 4, 64 }, null, 0x1000, 0), k, v, o));
 }
