@@ -299,7 +299,7 @@ text = re.sub(r"^    edges:\n(?:      .*\n)+", "    required_by:\n      - lp2\n"
 pathlib.Path("quickpack.lock").write_text(text, "ascii")
 PY
 reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify --endpoint metal
-grep -Fq 'legacy v1 lockfile; run `qpk lock` to migrate' unexpected.log || { cat unexpected.log >&2; exit 1; }
+grep -Fq "legacy v1 lockfile; run \`qpk lock\` to migrate" unexpected.log || { cat unexpected.log >&2; exit 1; }
 mv abs-orig.lock quickpack.lock
 
 # Leaf symlink under the recipe directory is refused by verify and install.
