@@ -7546,3 +7546,77 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
     try std.testing.expectError(qs.Error.Closed, reg.probeKernel(&metal_profile, null, req_rms_v10));
     try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
 }
+
+test "metal_units: single-owner table invariants, compileOptions JIT macro parity (B-T8), and embedded metallibs" {
+    const mu = qs.metal_units;
+
+    // Every unit must have a unique non-empty name, non-empty bytes, and non-empty modes.
+    try std.testing.expect(mu.units.len >= 15);
+    for (mu.units, 0..) |u, i| {
+        try std.testing.expect(u.name.len > 0);
+        try std.testing.expect(u.source.len > 0);
+        try std.testing.expect(u.modes.len > 0);
+        for (mu.units[i + 1 ..]) |other| {
+            try std.testing.expect(!std.mem.eql(u8, u.name, other.name));
+        }
+    }
+
+    // B-T8: compileOptions is the single owner of AOT/JIT math flags and macros.
+    const opt_prec = mu.compileOptions(.precise, .metal3_2);
+    try std.testing.expectEqualStrings("-std=metal3.2", opt_prec.std_flag);
+    try std.testing.expectEqualStrings("-fmetal-math-mode=safe", opt_prec.metal_math_mode_flag);
+    try std.testing.expectEqual(@as(u32, 0), opt_prec.lang_ver);
+    try std.testing.expectEqual(@as(usize, 1), opt_prec.macros.len);
+    try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", opt_prec.macros[0]);
+
+    const opt_mlx = mu.compileOptions(.mlx_safe, .metal3_2);
+    try std.testing.expectEqualStrings("-fmetal-math-mode=safe", opt_mlx.metal_math_mode_flag);
+    try std.testing.expectEqual(@as(usize, 2), opt_mlx.macros.len);
+    try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", opt_mlx.macros[0]);
+    try std.testing.expectEqualStrings("-DQS_FP_CONTRACT_ON=1", opt_mlx.macros[1]);
+
+    const opt_fast = mu.compileOptions(.fast, .metal4_0);
+    try std.testing.expectEqualStrings("-std=metal4.0", opt_fast.std_flag);
+    try std.testing.expectEqualStrings("-fmetal-math-mode=fast", opt_fast.metal_math_mode_flag);
+    try std.testing.expectEqual(@as(u32, 0x00040000), opt_fast.lang_ver);
+    try std.testing.expectEqual(@as(usize, 1), opt_fast.macros.len);
+    try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", opt_fast.macros[0]);
+
+    // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02).
+    const llm_core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
+    try std.testing.expectEqualStrings(mu.get(.kg_llm_core).source, llm_core_b.msl_source.?);
+    const llm_tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
+    try std.testing.expectEqualStrings(mu.get(.kg_llm_transcendental).source, llm_tr_b.msl_source.?);
+
+    // MathMode integer encoding must match qs.types.MathMode exactly (no silent drift).
+    comptime {
+        if (@intFromEnum(mu.MathMode.fast) != @intFromEnum(qs.types.MathMode.fast)) @compileError("fast mode mismatch");
+        if (@intFromEnum(mu.MathMode.precise) != @intFromEnum(qs.types.MathMode.precise)) @compileError("precise mode mismatch");
+        if (@intFromEnum(mu.MathMode.relaxed) != @intFromEnum(qs.types.MathMode.relaxed)) @compileError("relaxed mode mismatch");
+        if (@intFromEnum(mu.MathMode.mlx_safe) != @intFromEnum(qs.types.MathMode.mlx_safe)) @compileError("mlx_safe mode mismatch");
+    }
+
+    // B-T6 (X04): Metal 4 lang_ver matching accepts >= declared std (4.0 hits on 4.0 and 4.1, refuses 3.2).
+    if (comptime @import("builtin").os.tag == .macos) {
+        const mc = qs.backend.metal.c;
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00030002));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040001));
+        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00030002));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040001));
+        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040001, 0x00040000));
+    }
+
+    // When precompilation is active (macOS default build), every precompiled unit embeds valid MTLB bytes.
+    if (qs.backend.metal.precompiledMetallibBytes(mu.units[0].name) != null) {
+        for (mu.units) |u| {
+            if (u.aot != .precompiled) continue;
+            const bytes = qs.backend.metal.precompiledMetallibBytes(u.name) orelse {
+                std.debug.print("missing precompiled metallib for unit '{s}'\n", .{u.name});
+                return error.MissingPrecompiledMetallib;
+            };
+            try std.testing.expect(std.mem.startsWith(u8, bytes, "MTLB"));
+        }
+    }
+}

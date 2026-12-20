@@ -172,7 +172,7 @@ fn collectAndApplyRecipes(
     defer paths.deinit(allocator);
 
     // 1. Environment variable `QPK_RECIPES` (colon or comma separated).
-    if (env_map.get("QPK_RECIPES")) |env_val| {
+    if (env_map.get(recipe.RECIPES_ENV_VAR)) |env_val| {
         var it = std.mem.tokenizeAny(u8, env_val, ":,");
         while (it.next()) |raw| {
             const p = std.mem.trim(u8, raw, " \t\r\n");
@@ -628,24 +628,24 @@ fn cmdInstallWithMode(
             return error.UnsupportedEndpoint;
         }
     }
-    const inputs = try resolution.prepare(&m, env_map.get("QPK_RECIPES") orelse "", cli_recipes.items);
+    const env_recipes = env_map.get(recipe.RECIPES_ENV_VAR) orelse "";
+    var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
     var sort_lists = true;
     if (locked_mode) {
-        // Locks written before endpoints:/files: were canonicalized carry a
-        // fingerprint computed in declaration order. Replay those with the
-        // legacy order so an unchanged manifest does not report drift.
-        var expected = try lf.fingerprint(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs);
-        if (lf.resolution) |locked| {
-            if (!std.mem.eql(u8, &locked, &expected)) {
-                const legacy = try lf.fingerprintOrder(&m, rc.probe.endpoint, rc.probe.device, allow_builds, inputs, false);
-                if (std.mem.eql(u8, &locked, &legacy)) {
-                    expected = legacy;
-                    sort_lists = false;
-                }
-            }
-        }
-        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, expected, offline)) {
+        const fm = try resolution.checkFingerprint(
+            &lf,
+            &m,
+            rc.probe.endpoint,
+            rc.probe.device,
+            allow_builds,
+            env_recipes,
+            cli_recipes.items,
+            "qpk",
+        );
+        inputs = fm.inputs;
+        sort_lists = fm.sort_lists;
+        switch (try resolution.preflight(io, &lf, &m, rc.probe.endpoint, fm.expected, offline)) {
             .warm => {
                 try fetcher.runtimeLibraries(allocator, manifest.STORE_DIR, &lf, null);
                 std.debug.print("qpk: verified {d} locked packages from local store\n", .{lf.entries.items.len});
@@ -653,9 +653,11 @@ fn cmdInstallWithMode(
             },
             .stage => {
                 if (offline) return error.StoreMiss;
-                expected_fingerprint = expected;
+                expected_fingerprint = fm.expected;
             },
         }
+    } else {
+        inputs = try resolution.prepare(&m, env_recipes, cli_recipes.items);
     }
 
     if (reader_lease) |*rl| {
@@ -1024,34 +1026,21 @@ fn cmdVerify(
         return error.EmptyLockfile;
     }
 
-    if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0) {
+    if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0 or resolution.hasEnvTargetOrRecipes(env_map)) {
         var m = try readManifest(allocator, io);
         defer m.deinit();
         var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
-        const inputs = try resolution.prepare(&m, env_map.get("QPK_RECIPES") orelse "", cli_recipes.items);
-        const locked = lf.resolution orelse {
-            std.debug.print("qpk verify: FAIL '{s}' has no resolution fingerprint to verify target/recipes against\n", .{manifest.LOCK_FILE});
-            return error.LegacyLockfile;
-        };
-        var matched = false;
-        for ([_]bool{ false, true }) |builds| {
-            for ([_]bool{ true, false }) |sort_lists| {
-                const candidate = try lf.fingerprintOrder(&m, rc.probe.endpoint, rc.probe.device, builds, inputs, sort_lists);
-                if (std.mem.eql(u8, &locked, &candidate)) {
-                    matched = true;
-                    break;
-                }
-            }
-            if (matched) break;
-        }
-        if (!matched) {
-            std.debug.print("qpk verify: FAIL resolution drift for endpoint={s}, device={s}\n", .{
-                rc.probe.endpoint,
-                rc.probe.device orelse "<none>",
-            });
-            return error.ResolutionDrift;
-        }
+        _ = try resolution.checkFingerprint(
+            &lf,
+            &m,
+            rc.probe.endpoint,
+            rc.probe.device,
+            null,
+            env_map.get(recipe.RECIPES_ENV_VAR) orelse "",
+            cli_recipes.items,
+            "qpk verify",
+        );
     }
 
     // A symlinked store always fails PathEscape. A missing store is fine only
@@ -2437,6 +2426,362 @@ fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     return error.InvalidArgs;
 }
 
+fn trimTrailingSlashes(path: []const u8) []const u8 {
+    var end = path.len;
+    while (end > 1 and path[end - 1] == '/') : (end -= 1) {}
+    return path[0..end];
+}
+
+fn joinAbsPath(allocator: std.mem.Allocator, base: []const u8, child: []const u8) ![]u8 {
+    if (std.mem.eql(u8, base, "/")) {
+        return std.fmt.allocPrint(allocator, "/{s}", .{child});
+    }
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ base, child });
+}
+
+fn hasStoreDirSegment(path: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, manifest.STORE_DIR)) return true;
+    }
+    return false;
+}
+
+const ProjectRoot = struct {
+    root: []u8,
+    found: bool,
+};
+
+fn findScanProjectRoot(allocator: std.mem.Allocator, cwd_real: []const u8) !ProjectRoot {
+    var cur: []const u8 = cwd_real;
+    while (true) {
+        if (!hasStoreDirSegment(cur)) {
+            const cand = try joinAbsPath(allocator, cur, manifest.MANIFEST_FILE);
+            defer allocator.free(cand);
+            if (fsopen.statNoFollow(allocator, fsopen.CWD, cand)) |st| {
+                if (st.kind == .file) {
+                    return .{ .root = try allocator.dupe(u8, cur), .found = true };
+                }
+            } else |_| {}
+        }
+        const parent = std.fs.path.dirname(cur) orelse break;
+        if (std.mem.eql(u8, parent, cur)) break;
+        cur = parent;
+    }
+    return .{ .root = try allocator.dupe(u8, cwd_real), .found = false };
+}
+
+const ResolvedScanTarget = struct {
+    path: []u8,
+    is_symlink: bool,
+};
+
+fn resolveScanTarget(allocator: std.mem.Allocator, cwd_real: []const u8, raw_arg: []const u8) !ResolvedScanTarget {
+    if (raw_arg.len == 0) {
+        return .{ .path = try allocator.dupe(u8, ""), .is_symlink = false };
+    }
+    const clean = trimTrailingSlashes(raw_arg);
+    if (fsopen.statNoFollow(allocator, fsopen.CWD, clean)) |st| {
+        if (st.kind == .symlink) {
+            const parent_in = std.fs.path.dirname(clean) orelse ".";
+            const leaf = std.fs.path.basename(clean);
+            if (fetcher.realpathAlloc(allocator, parent_in)) |parent_real| {
+                defer allocator.free(parent_real);
+                return .{ .path = try joinAbsPath(allocator, parent_real, leaf), .is_symlink = true };
+            } else |_| {}
+            const fallback = if (clean[0] == '/')
+                try allocator.dupe(u8, clean)
+            else
+                try joinAbsPath(allocator, cwd_real, clean);
+            return .{ .path = fallback, .is_symlink = true };
+        }
+        if (fetcher.realpathAlloc(allocator, clean)) |real| {
+            return .{ .path = real, .is_symlink = false };
+        } else |_| {}
+    } else |_| {
+        // Target missing or unreadable: still resolve parent so store-root identity stays consistent
+        // after `chdir(project_root)` (e.g. `./.quickpack` before any install).
+        const parent_in = std.fs.path.dirname(clean) orelse ".";
+        const leaf = std.fs.path.basename(clean);
+        if (leaf.len > 0 and !std.mem.eql(u8, leaf, ".") and !std.mem.eql(u8, leaf, "..")) {
+            if (fetcher.realpathAlloc(allocator, parent_in)) |parent_real| {
+                defer allocator.free(parent_real);
+                return .{ .path = try joinAbsPath(allocator, parent_real, leaf), .is_symlink = false };
+            } else |_| {}
+        }
+    }
+    const fallback = if (clean[0] == '/')
+        try allocator.dupe(u8, clean)
+    else
+        try joinAbsPath(allocator, cwd_real, clean);
+    return .{ .path = fallback, .is_symlink = false };
+}
+
+fn clearTrustedSet(allocator: std.mem.Allocator, set: *std.StringHashMapUnmanaged(void)) void {
+    var it = set.keyIterator();
+    while (it.next()) |k| allocator.free(k.*);
+    set.deinit(allocator);
+    set.* = .empty;
+}
+
+const ScanStoreTrust = struct {
+    lease: ?activation.ReaderLease = null,
+    lockfile: ?manifest.Lockfile = null,
+    trusted_files: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn deinit(self: *ScanStoreTrust, gpa: std.mem.Allocator) void {
+        clearTrustedSet(gpa, &self.trusted_files);
+        if (self.lockfile) |*lf| lf.deinit();
+        if (self.lease) |*sl| sl.deinit();
+    }
+};
+
+fn verifyStoreTrusted(
+    gpa: std.mem.Allocator,
+    store_root_path: []const u8,
+    lf: *const manifest.Lockfile,
+    trusted_files: *std.StringHashMapUnmanaged(void),
+) !void {
+    const wired_kinds = [_]manifest.DepKind{ .backend, .kernel };
+    try fetcher.verifyGenerationKinds(gpa, manifest.STORE_DIR, lf, &wired_kinds);
+    try fetcher.verifyRuntimeLibrariesTrusted(gpa, store_root_path, lf, trusted_files);
+}
+
+/// Single owner for `qpk scan` lockfile validation and verified-store native trust.
+/// Used identically for store-root (`qpk scan .quickpack`) and project-root (`qpk scan .`) targets:
+/// - A present but malformed, unreadable, or directory `quickpack.lock` always fails closed.
+/// - A missing `quickpack.lock` grants zero store trust and lets scanning continue.
+/// - Any store lease/read/verification failure (symlinked `.quickpack`, unreadable package file,
+///   hash mismatch, missing package, etc.) revokes store binary trust so the scanner still runs
+///   and reports all HIGH findings instead of aborting with zero findings.
+fn buildScanTrust(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    store_root_path: []const u8,
+) !ScanStoreTrust {
+    const resolution = @import("resolution.zig");
+
+    var out: ScanStoreTrust = .{};
+    errdefer out.deinit(gpa);
+
+    var store_accessible = true;
+    out.lease = fetcher.openReaderLease(gpa, io) catch |err| switch (err) {
+        error.PathEscape, error.AccessDenied => blk_l: {
+            std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
+            store_accessible = false;
+            break :blk_l null;
+        },
+        else => return err,
+    };
+
+    const lock_present = blk_lp: {
+        if (fsopen.statNoFollow(gpa, fsopen.CWD, manifest.LOCK_FILE)) |_| {
+            break :blk_lp true;
+        } else |err| switch (err) {
+            fsopen.Error.NotFound => {
+                if (store_accessible) {
+                    std.debug.print("qpk scan: store verification skipped (no lockfile); trusting no store binaries\n", .{});
+                }
+                break :blk_lp false;
+            },
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            else => break :blk_lp true,
+        }
+    };
+    if (!lock_present) return out;
+
+    out.lockfile = try resolution.loadReader(gpa, io, manifest.LOCK_FILE, "qpk scan", false, "");
+    if (!store_accessible) return out;
+
+    const lf = &out.lockfile.?;
+    if (lf.entries.items.len == 0) {
+        std.debug.print("qpk scan: store has no wired libraries\n", .{});
+        return out;
+    }
+
+    const verify_ok = blk_v: {
+        verifyStoreTrusted(gpa, store_root_path, lf, &out.trusted_files) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            clearTrustedSet(gpa, &out.trusted_files);
+            std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
+            break :blk_v false;
+        };
+        break :blk_v true;
+    };
+    if (verify_ok and out.trusted_files.count() == 0) {
+        std.debug.print("qpk scan: store has no wired libraries\n", .{});
+    }
+    return out;
+}
+
+fn cmdScan(gpa: std.mem.Allocator, io: std.Io, rest: []const []const u8) !void {
+    const cwd_real = try fetcher.realpathAlloc(gpa, ".");
+    defer gpa.free(cwd_real);
+
+    const proj = try findScanProjectRoot(gpa, cwd_real);
+    defer gpa.free(proj.root);
+
+    const store_root_path = try joinAbsPath(gpa, proj.root, manifest.STORE_DIR);
+    defer gpa.free(store_root_path);
+
+    var resolved_targets: std.ArrayListUnmanaged(ResolvedScanTarget) = .empty;
+    defer {
+        for (resolved_targets.items) |rt| gpa.free(rt.path);
+        resolved_targets.deinit(gpa);
+    }
+    if (rest.len == 0) {
+        try resolved_targets.append(gpa, try resolveScanTarget(gpa, cwd_real, store_root_path));
+    } else {
+        for (rest) |arg| {
+            try resolved_targets.append(gpa, try resolveScanTarget(gpa, cwd_real, arg));
+        }
+    }
+
+    const proj_z = try gpa.dupeSentinel(u8, proj.root, 0);
+    defer gpa.free(proj_z);
+    if (std.c.chdir(proj_z.ptr) != 0) return error.IoFailed;
+
+    var root_m_opt: ?manifest.Manifest = if (proj.found) (readManifest(gpa, io) catch null) else null;
+    defer if (root_m_opt) |*rm| rm.deinit();
+    const policy_opt: ?*const license.LicensePolicy = if (root_m_opt) |*rm|
+        (if (rm.license_policy) |*lp| lp else null)
+    else
+        null;
+
+    var total_files: usize = 0;
+    var total_bytes: u64 = 0;
+    var total_high: usize = 0;
+    var total_medium: usize = 0;
+    var had_error = false;
+
+    for (resolved_targets.items) |rt| {
+        const is_project_root = proj.found and !rt.is_symlink and std.mem.eql(u8, rt.path, proj.root);
+        const is_store_root = std.mem.eql(u8, rt.path, store_root_path);
+        const mode: scanner.ScanMode = if (is_project_root) .project else .package;
+        const needs_trust = is_store_root or is_project_root;
+
+        var scan_trust: ScanStoreTrust = if (needs_trust)
+            try buildScanTrust(gpa, io, store_root_path)
+        else
+            .{};
+        defer scan_trust.deinit(gpa);
+
+        const trust: scanner.NativeTrust = .{
+            .trusted_files = if (needs_trust and scan_trust.trusted_files.count() > 0) &scan_trust.trusted_files else null,
+            .project_root = if (is_project_root) proj.root else null,
+        };
+
+        var rep = scanner.scanPathWithTrust(gpa, rt.path, mode, trust) catch |err| {
+            std.debug.print("qpk scan: failed to scan '{s}': {s}\n", .{ rt.path, @errorName(err) });
+            had_error = true;
+            continue;
+        };
+        defer rep.deinit();
+
+        for (rep.findings.items) |f| {
+            if (f.line > 0) {
+                std.debug.print("[{s}] {s}:{d} ({s}): {s}\n", .{ f.severity.label(), f.path, f.line, f.rule, f.detail });
+            } else {
+                std.debug.print("[{s}] {s} ({s}): {s}\n", .{ f.severity.label(), f.path, f.rule, f.detail });
+            }
+        }
+        total_files += rep.files_scanned;
+        total_bytes +|= rep.bytes_scanned;
+        total_high += rep.high_count;
+        total_medium += rep.medium_count;
+
+        // Fail-closed license compliance check: store-wide when targeting the store root;
+        // single-folder otherwise (including project-root scans).
+        if (is_store_root) {
+            var empty_lf = manifest.Lockfile.init(gpa);
+            defer empty_lf.deinit();
+            const lf = if (scan_trust.lockfile) |*lf_ptr| lf_ptr else &empty_lf;
+            var st = store.Store.open(gpa, ".", .live) catch |err| switch (err) {
+                error.NotInstalled => {
+                    if (lf.entries.items.len > 0) {
+                        std.debug.print("[HIGH] {s} (package-missing): lock lists packages but the store is not installed\n", .{manifest.STORE_DIR});
+                        total_high += 1;
+                    }
+                    continue;
+                },
+                error.PathEscape => {
+                    std.debug.print("[HIGH] {s} (path-escape): store path is a symlink or wrong type\n", .{manifest.STORE_DIR});
+                    total_high += 1;
+                    continue;
+                },
+                error.IoFailed => {
+                    std.debug.print("[HIGH] {s} (store-unreadable): failed to open store\n", .{manifest.STORE_DIR});
+                    total_high += 1;
+                    continue;
+                },
+            };
+            defer st.close();
+            for (lf.entries.items) |*le| {
+                var pkg = st.openPackage(le.kind, le.name) catch |err| switch (err) {
+                    error.NotInstalled => {
+                        const rel = try store.lockInstallPath(gpa, le.kind, le.name);
+                        defer gpa.free(rel);
+                        std.debug.print("[HIGH] {s} (package-missing): locked package folder is not installed\n", .{rel});
+                        total_high += 1;
+                        continue;
+                    },
+                    error.PathEscape => {
+                        const rel = try store.lockInstallPath(gpa, le.kind, le.name);
+                        defer gpa.free(rel);
+                        std.debug.print("[HIGH] {s} (path-escape): package folder is a symlink or wrong type\n", .{rel});
+                        total_high += 1;
+                        continue;
+                    },
+                    error.IoFailed => {
+                        const rel = try store.lockInstallPath(gpa, le.kind, le.name);
+                        defer gpa.free(rel);
+                        std.debug.print("[HIGH] {s} (store-unreadable): failed to open package folder\n", .{rel});
+                        total_high += 1;
+                        continue;
+                    },
+                };
+                defer pkg.close();
+                var lrep = try license.checkPackageLicense(gpa, io, &pkg, true, policy_opt);
+                defer lrep.deinit();
+                if (lrep.blocked) {
+                    std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
+                        lrep.block_path orelse pkg.path,
+                        lrep.block_spdx orelse "UNKNOWN",
+                        lrep.block_reason orelse "disallowed license",
+                    });
+                    total_high += 1;
+                }
+            }
+        } else if (!rt.is_symlink) {
+            const is_dir = if (fsopen.statNoFollow(gpa, fsopen.CWD, rt.path)) |st|
+                st.kind == .directory
+            else |_|
+                false;
+            if (is_dir) {
+                var lrep = try license.checkPackageLicenseAt(gpa, io, rt.path, true, policy_opt);
+                defer lrep.deinit();
+                if (lrep.blocked) {
+                    std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
+                        lrep.block_path orelse rt.path,
+                        lrep.block_spdx orelse "UNKNOWN",
+                        lrep.block_reason orelse "disallowed license",
+                    });
+                    total_high += 1;
+                }
+            }
+        }
+    }
+
+    std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH, {d} MED findings\n", .{
+        total_files,
+        total_bytes,
+        total_high,
+        total_medium,
+    });
+    if (total_high > 0) std.process.exit(2);
+    if (had_error) std.process.exit(1);
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -2557,138 +2902,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "scan")) {
-        const default_targets = [_][]const u8{manifest.STORE_DIR};
-        const targets: []const []const u8 = if (rest.len > 0) rest else &default_targets;
-
-        var root_m_opt: ?manifest.Manifest = readManifest(gpa, io) catch null;
-        defer if (root_m_opt) |*rm| rm.deinit();
-        const policy_opt: ?*const license.LicensePolicy = if (root_m_opt) |*rm|
-            (if (rm.license_policy) |*lp| lp else null)
-        else
-            null;
-
-        var total_files: usize = 0;
-        var total_bytes: u64 = 0;
-        var total_high: usize = 0;
-        var total_medium: usize = 0;
-        var had_error = false;
-
-        for (targets) |target| {
-            const trimmed_target = std.mem.trimEnd(u8, target, "/");
-            const is_store_target = std.mem.eql(u8, trimmed_target, manifest.STORE_DIR);
-            const is_pkg_tree = is_store_target or
-                std.mem.startsWith(u8, trimmed_target, manifest.STORE_DIR ++ "/") or
-                std.mem.startsWith(u8, trimmed_target, "./" ++ manifest.STORE_DIR ++ "/") or
-                std.mem.eql(u8, trimmed_target, "./" ++ manifest.STORE_DIR);
-            var scan_lease: ?@import("activation.zig").ReaderLease = if (is_store_target)
-                try fetcher.openReaderLease(gpa, io)
-            else
-                null;
-            defer if (scan_lease) |*sl| sl.deinit();
-
-            var rep = scanner.scanPath(gpa, target, if (is_pkg_tree) .package else .project) catch |err| {
-                std.debug.print("qpk scan: failed to scan '{s}': {s}\n", .{ target, @errorName(err) });
-                had_error = true;
-                continue;
-            };
-            defer rep.deinit();
-
-            for (rep.findings.items) |f| {
-                if (f.line > 0) {
-                    std.debug.print("[{s}] {s}:{d} ({s}): {s}\n", .{ f.severity.label(), f.path, f.line, f.rule, f.detail });
-                } else {
-                    std.debug.print("[{s}] {s} ({s}): {s}\n", .{ f.severity.label(), f.path, f.rule, f.detail });
-                }
-            }
-            total_files += rep.files_scanned;
-            total_bytes +|= rep.bytes_scanned;
-            total_high += rep.high_count;
-            total_medium += rep.medium_count;
-
-            // Also run fail-closed license compliance check on scanned package directories
-            // (for `.quickpack`, check each locked package; otherwise check `target` directly).
-            if (std.mem.eql(u8, std.mem.trimEnd(u8, target, "/"), manifest.STORE_DIR)) {
-                const resolution = @import("resolution.zig");
-                var lf = try resolution.loadReader(gpa, io, manifest.LOCK_FILE, "qpk scan", true, "");
-                defer lf.deinit();
-                var st = store.Store.open(gpa, ".", .live) catch |err| switch (err) {
-                    error.NotInstalled => {
-                        if (lf.entries.items.len > 0) {
-                            std.debug.print("[HIGH] {s} (package-missing): lock lists packages but the store is not installed\n", .{manifest.STORE_DIR});
-                            total_high += 1;
-                        }
-                        continue;
-                    },
-                    error.PathEscape => {
-                        std.debug.print("[HIGH] {s} (path-escape): store path is a symlink or wrong type\n", .{manifest.STORE_DIR});
-                        total_high += 1;
-                        continue;
-                    },
-                    error.IoFailed => {
-                        std.debug.print("[HIGH] {s} (store-unreadable): failed to open store\n", .{manifest.STORE_DIR});
-                        total_high += 1;
-                        continue;
-                    },
-                };
-                defer st.close();
-                for (lf.entries.items) |*le| {
-                    var pkg = st.openPackage(le.kind, le.name) catch |err| switch (err) {
-                        error.NotInstalled => {
-                            const rel = try store.lockInstallPath(gpa, le.kind, le.name);
-                            defer gpa.free(rel);
-                            std.debug.print("[HIGH] {s} (package-missing): locked package folder is not installed\n", .{rel});
-                            total_high += 1;
-                            continue;
-                        },
-                        error.PathEscape => {
-                            const rel = try store.lockInstallPath(gpa, le.kind, le.name);
-                            defer gpa.free(rel);
-                            std.debug.print("[HIGH] {s} (path-escape): package folder is a symlink or wrong type\n", .{rel});
-                            total_high += 1;
-                            continue;
-                        },
-                        error.IoFailed => {
-                            const rel = try store.lockInstallPath(gpa, le.kind, le.name);
-                            defer gpa.free(rel);
-                            std.debug.print("[HIGH] {s} (store-unreadable): failed to open package folder\n", .{rel});
-                            total_high += 1;
-                            continue;
-                        },
-                    };
-                    defer pkg.close();
-                    var lrep = try license.checkPackageLicense(gpa, io, &pkg, true, policy_opt);
-                    defer lrep.deinit();
-                    if (lrep.blocked) {
-                        std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
-                            lrep.block_path orelse pkg.path,
-                            lrep.block_spdx orelse "UNKNOWN",
-                            lrep.block_reason orelse "disallowed license",
-                        });
-                        total_high += 1;
-                    }
-                }
-            } else {
-                var lrep = try license.checkPackageLicenseAt(gpa, io, target, true, policy_opt);
-                defer lrep.deinit();
-                if (lrep.blocked) {
-                    std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
-                        lrep.block_path orelse target,
-                        lrep.block_spdx orelse "UNKNOWN",
-                        lrep.block_reason orelse "disallowed license",
-                    });
-                    total_high += 1;
-                }
-            }
-        }
-
-        std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH, {d} MED findings\n", .{
-            total_files,
-            total_bytes,
-            total_high,
-            total_medium,
-        });
-        if (total_high > 0) std.process.exit(2);
-        if (had_error) std.process.exit(1);
+        try cmdScan(gpa, io, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "skill")) {
@@ -2818,7 +3032,7 @@ pub fn main(init: std.process.Init) !void {
         defer m.deinit();
         var rc = try collectAndApplyRecipes(gpa, io, init.environ_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
         defer rc.deinit(gpa);
-        const exit_code = try runner.runScriptWithOverrides(
+        const exit_code = try runner.runScriptWithRecipes(
             gpa,
             io,
             init.environ_map,
@@ -2827,6 +3041,7 @@ pub fn main(init: std.process.Init) !void {
             extra_args.items,
             explicit_ep,
             explicit_dev,
+            cli_recipes.items,
             if (rc.applied.env.count() > 0) &rc.applied.env else null,
             if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
         );
@@ -2875,7 +3090,7 @@ pub fn main(init: std.process.Init) !void {
             }
             var rc = try collectAndApplyRecipes(gpa, io, init.environ_map, &m, cli_recipes.items, explicit_ep, explicit_dev);
             defer rc.deinit(gpa);
-            const exit_code = try runner.runScriptWithOverrides(
+            const exit_code = try runner.runScriptWithRecipes(
                 gpa,
                 io,
                 init.environ_map,
@@ -2884,6 +3099,7 @@ pub fn main(init: std.process.Init) !void {
                 extra_args.items,
                 explicit_ep,
                 explicit_dev,
+                cli_recipes.items,
                 if (rc.applied.env.count() > 0) &rc.applied.env else null,
                 if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
             );

@@ -231,8 +231,6 @@ echo '// fixture build root' > qs/build.zig
 echo '.{}' > qs/build.zig.zon
 echo '/* fixture header */' > qs/include/quicksilver.h
 echo 'pub const ok = true;' > qs/src/root.zig
-printf '#!/bin/sh\nexit 0\n' > qs/scripts/precompile_metallibs.sh
-chmod 755 qs/scripts/precompile_metallibs.sh
 echo 'notices' > qs/THIRD-PARTY-MLX.txt
 cat > qs/packages/backends/quickmetal/quickpack.yaml <<'YAML'
 package:

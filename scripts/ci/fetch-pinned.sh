@@ -4,6 +4,8 @@
 #   scripts/ci/fetch-pinned.sh <name> [out-path]
 #   scripts/ci/fetch-pinned.sh --sha256 <name>
 #   scripts/ci/fetch-pinned.sh --verify <name>
+#   scripts/ci/fetch-pinned.sh --verify-only <name>
+#   scripts/ci/fetch-pinned.sh --probe-rejects <name>
 #   scripts/ci/fetch-pinned.sh --list
 # Always reads sibling scripts/ci/pins.tsv (no env-var override).
 set -euo pipefail
@@ -17,6 +19,8 @@ if [ "$#" -ge 1 ]; then
   case "$1" in
     --sha256) mode="sha256"; shift ;;
     --verify) mode="verify"; shift ;;
+    --verify-only) mode="verify-only"; shift ;;
+    --probe-rejects) mode="probe-rejects"; shift ;;
     --list) mode="list"; shift ;;
   esac
 fi
@@ -37,9 +41,9 @@ case "$mode" in
     fi
     pin_name="$1"
     ;;
-  verify)
+  verify|verify-only|probe-rejects)
     if [ "$#" -ne 1 ]; then
-      echo "usage: $0 --verify <name>" >&2
+      echo "usage: $0 --${mode} <name>" >&2
       exit 2
     fi
     pin_name="$1"
@@ -80,6 +84,30 @@ validate_metal_version_list() {
       rest=""
     fi
     if [[ ! "$item" =~ ^[0-9]+\.[0-9]+$ ]]; then
+      return 1
+    fi
+    case "$seen" in
+      *",${item},"*) return 1 ;;
+    esac
+    seen="${seen}${item},"
+  done
+  return 0
+}
+
+validate_probe_rejects_list() {
+  local raw="$1" rest="$1" item seen=","
+  if [ -z "$raw" ] || [[ "$raw" == *, ]] || [[ "$raw" == ,* ]]; then
+    return 1
+  fi
+  while [ -n "$rest" ]; do
+    if [[ "$rest" == *,* ]]; then
+      item="${rest%%,*}"
+      rest="${rest#*,}"
+    else
+      item="$rest"
+      rest=""
+    fi
+    if [[ ! "$item" =~ ^[1-9][0-9]*:(unknown_flag|unsupported_std|min_os_required)$ ]]; then
       return 1
     fi
     case "$seen" in
@@ -176,6 +204,16 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
         exit 2
       fi
       ;;
+    metal-probe-rejects)
+      if [[ ! "$c4" =~ ^[0-9]+\.[0-9]+$ ]]; then
+        echo "fetch-pinned: ${pins_file}:${line_no}: metal-probe-rejects source must be an exact N.M version (got: '$c4')" >&2
+        exit 2
+      fi
+      if ! validate_probe_rejects_list "$c5"; then
+        echo "fetch-pinned: ${pins_file}:${line_no}: metal-probe-rejects pin must be unique comma-separated rc:class entries (got: '$c5')" >&2
+        exit 2
+      fi
+      ;;
     *)
       echo "fetch-pinned: ${pins_file}:${line_no}: unknown pin kind '$c3'" >&2
       exit 2
@@ -225,7 +263,7 @@ if [ -z "$kind" ] && [ -n "$any_kind" ]; then
 fi
 
 if [ -z "$kind" ]; then
-  if [ "$mode" = "verify" ] && [ "$seen_metal_name" -eq 1 ]; then
+  if { [ "$mode" = "verify" ] || [ "$mode" = "verify-only" ]; } && [ "$seen_metal_name" -eq 1 ]; then
     echo "fetch-pinned: no xcode-metal-toolchain pin for name='${pin_name}' host='${host}' (absent on this host)" >&2
     exit 3
   fi
@@ -306,17 +344,57 @@ parse_sibling_llvm_version() {
   return 1
 }
 
+parse_metallib_version() {
+  local output="$1" line rest ver
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      "AIR-LLD "*)
+        if [[ "$line" == *"(metalfe-"* ]]; then
+          rest="${line#*(metalfe-}"
+          ver="${rest%%[\)[:space:]]*}"
+          if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)*$ ]]; then
+            printf '%s' "$ver"
+            return 0
+          fi
+        fi
+        rest="${line#"AIR-LLD "}"
+        ver="${rest%%[[:space:]\(]*}"
+        if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)*$ ]]; then
+          printf '%s' "$ver"
+          return 0
+        fi
+        ;;
+      "Apple LLVM version "*)
+        rest="${line#"Apple LLVM version "}"
+        ver="${rest%%[[:space:]\(]*}"
+        if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)*$ ]]; then
+          printf '%s' "$ver"
+          return 0
+        fi
+        ;;
+    esac
+  done <<< "$output"
+  return 1
+}
+
 # Verify the active Metal toolchain against the admitted version list in pins.tsv.
 # Prints: <metal_bin><TAB><metallib_bin><TAB><admitted_ver><TAB><full_ver><TAB><installed_dir>
 # Returns: 0 = present & admitted, 3 = absent, 1 = present but unadmitted/incomplete/mismatched.
 verify_metal_toolchain() {
   local admitted="$1"
-  if ! command -v xcrun >/dev/null 2>&1; then
+  local xcrun_bin=""
+  if [ -n "${DEVELOPER_DIR:-}" ] && [ -x "${DEVELOPER_DIR}/usr/bin/xcrun" ]; then
+    xcrun_bin="${DEVELOPER_DIR}/usr/bin/xcrun"
+  elif command -v xcrun >/dev/null 2>&1; then
+    xcrun_bin="$(command -v xcrun)"
+  else
     echo "fetch-pinned: xcrun not found on PATH" >&2
     return 3
   fi
   local metal_bin=""
-  if ! metal_bin="$(xcrun -sdk macosx --find metal 2>/dev/null)" || [ -z "$metal_bin" ]; then
+  if ! metal_bin="$("$xcrun_bin" -sdk macosx --find metal 2>/dev/null)" || [ -z "$metal_bin" ]; then
     echo "fetch-pinned: Metal compiler not found via xcrun -sdk macosx --find metal" >&2
     return 3
   fi
@@ -371,6 +449,20 @@ verify_metal_toolchain() {
     echo "fetch-pinned: missing sibling metallib beside ${metal_bin}: '${metallib_bin}'" >&2
     return 1
   fi
+  local metallib_out="" metallib_ver=""
+  if ! metallib_out="$("$metallib_bin" --version 2>&1)"; then
+    echo "fetch-pinned: sibling '${metallib_bin} --version' failed" >&2
+    return 1
+  fi
+  if ! metallib_ver="$(parse_metallib_version "$metallib_out")"; then
+    echo "fetch-pinned: cannot parse metallib version from '${metallib_bin} --version'" >&2
+    return 1
+  fi
+  if [ "$metallib_ver" != "$metal_ver" ] && [[ "$metallib_ver" != "${metal_ver}."* ]]; then
+    echo "fetch-pinned: sibling metallib version '${metallib_ver}' does not match metal version '${metal_ver}'" >&2
+    return 1
+  fi
+  first_sib_ver="$metallib_ver"
 
   for sib in metal-readobj metal-nm metal-objcopy; do
     sib_path="${tool_dir}/${sib}"
@@ -413,7 +505,20 @@ verify_metal_toolchain() {
     echo "fetch-pinned: InstalledDir contains tab or newline (refused)" >&2
     return 1
   fi
-  printf '%s\t%s\t%s\t%s\t%s\n' "$metal_bin" "$metallib_bin" "$metal_ver" "$full_ver" "$installed_dir"
+
+  local effective_dev_dir="${DEVELOPER_DIR:-}"
+  if [ -z "$effective_dev_dir" ] && command -v xcode-select >/dev/null 2>&1; then
+    effective_dev_dir="$(xcode-select -p 2>/dev/null || true)"
+  fi
+  if [ -z "$effective_dev_dir" ] || [[ "$effective_dev_dir" != /* ]]; then
+    echo "fetch-pinned: cannot resolve absolute DEVELOPER_DIR (got '${effective_dev_dir}')" >&2
+    return 1
+  fi
+  if [[ "$effective_dev_dir" == *$'\t'* ]] || [[ "$effective_dev_dir" == *$'\n'* ]]; then
+    echo "fetch-pinned: DEVELOPER_DIR contains tab or newline (refused)" >&2
+    return 1
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$metal_bin" "$metallib_bin" "$metal_ver" "$full_ver" "$installed_dir" "$effective_dev_dir"
   return 0
 }
 
@@ -449,13 +554,34 @@ run_metal_toolchain_verify() {
   return $?
 }
 
-if [ "$mode" = "verify" ]; then
+if [ "$mode" = "verify" ] || [ "$mode" = "verify-only" ]; then
   if [ "$kind" != "xcode-metal-toolchain" ]; then
-    echo "fetch-pinned: --verify is only supported for xcode-metal-toolchain pins (got kind='${kind}' for '${pin_name}')" >&2
+    echo "fetch-pinned: --${mode} is only supported for xcode-metal-toolchain pins (got kind='${kind}' for '${pin_name}')" >&2
     exit 2
+  fi
+  if [ "$mode" = "verify-only" ]; then
+    # Never download or mutate GITHUB_ENV inside build steps (e.g. zig build / qs-aot).
+    if [ -n "${CI:-}" ]; then
+      if [ ! -d "$source_val" ]; then
+        echo "fetch-pinned: pinned Xcode developer dir missing in CI: '${source_val}' (Metal-compiling CI jobs must run on Darkbloom; refusing to fall back to default Xcode)" >&2
+        exit 1
+      fi
+      export DEVELOPER_DIR="$source_val"
+    fi
+    verify_metal_toolchain "$pin_val"
+    exit $?
   fi
   run_metal_toolchain_verify "$source_val" "$pin_val"
   exit $?
+fi
+
+if [ "$mode" = "probe-rejects" ]; then
+  if [ "$kind" != "metal-probe-rejects" ]; then
+    echo "fetch-pinned: --probe-rejects is only supported for metal-probe-rejects pins (got kind='${kind}' for '${pin_name}')" >&2
+    exit 2
+  fi
+  printf '%s\n' "$pin_val"
+  exit 0
 fi
 
 if [ "$mode" = "sha256" ]; then
@@ -469,6 +595,11 @@ fi
 
 if [ "$kind" = "xcode-metal-toolchain" ]; then
   echo "fetch-pinned: xcode-metal-toolchain pin '${pin_name}' requires --verify" >&2
+  exit 2
+fi
+
+if [ "$kind" = "metal-probe-rejects" ]; then
+  echo "fetch-pinned: metal-probe-rejects pin '${pin_name}' requires --probe-rejects" >&2
   exit 2
 fi
 
