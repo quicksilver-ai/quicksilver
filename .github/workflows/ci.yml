@@ -59,8 +59,75 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  seed-served-plugin-kit:
+    name: Seed served plugin kit
+    timeout-minutes: 25
+    runs-on: xcode-27
+    outputs:
+      kit_key: ${{ steps.kit-pin.outputs.kit_key }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned served plugin commit (branch-reachable only) and resolve kit key
+        id: kit-pin
+        run: |
+          pin_file="tests/consumer/served-plugin.pin"
+          test ! -L "$pin_file"
+          test -f "$pin_file"
+          pin_sha="$(python3 -c 'import pathlib, re, sys; t = pathlib.Path(sys.argv[1]).read_bytes(); assert b"\r" not in t; lines = t.decode("ascii").splitlines(); assert len(lines) == 1 and re.fullmatch(r"[0-9a-f]{40}", lines[0]); print(lines[0])' "$pin_file")"
+          plugin_dir="$RUNNER_TEMP/plugins"
+          rm -rf "$plugin_dir"
+          git init -q "$plugin_dir"
+          git -C "$plugin_dir" fetch -q --no-tags https://github.com/davidtai/plugins "+refs/heads/*:refs/remotes/origin/*"
+          if ! git -C "$plugin_dir" rev-parse --verify --quiet "${pin_sha}^{commit}" >/dev/null; then
+            echo "FAIL: pinned commit $pin_sha is not reachable from any branch of https://github.com/davidtai/plugins" >&2
+            exit 1
+          fi
+          branches="$(git -C "$plugin_dir" branch -r --contains "$pin_sha")"
+          test -n "$branches"
+          git -C "$plugin_dir" checkout -q --detach "$pin_sha"
+          kit_ver="$(tr -d '[:space:]' < "$plugin_dir/KIT_VERSION")"
+          kit_ref="$(tr -d '[:space:]' < "$plugin_dir/MLX_SERVE_REF")"
+          kit_key="qs-served-plugin-kit-${kit_ver}-${kit_ref}-${RUNNER_OS}-${RUNNER_ARCH}"
+          echo "kit_key=${kit_key}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache served plugin kit and mlx stage
+        id: kit-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/plugins/.kit
+            ${{ runner.temp }}/plugins/.kit-src/lib/mlx
+          key: ${{ steps.kit-pin.outputs.kit_key }}
+
+      - name: Stage served plugin kit via plugin owner script on cache miss
+        if: steps.kit-cache.outputs.cache-hit != 'true'
+        env:
+          MLX_SERVE_KIT_FROM_SOURCE: "1"
+        run: |
+          brew install cmake webp
+          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
+          "$RUNNER_TEMP/plugins/scripts/fetch-kit.sh"
+
+      - name: Verify staged kit exists
+        run: |
+          test -f "$RUNNER_TEMP/plugins/.kit/kit/src/kit.zig"
+          test -f "$RUNNER_TEMP/plugins/.kit/kit/include/mlx/c/mlx.h"
+          test -f "$RUNNER_TEMP/plugins/.kit/kit/lib/mlx_steel_sources.zig"
+          test -f "$RUNNER_TEMP/plugins/.kit/kit/mlx.version"
+
+      - name: Upload staged served plugin kit artifact for macOS job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.kit-pin.outputs.kit_key }}
+          path: ${{ runner.temp }}/plugins/.kit/kit
+          retention-days: 1
+          if-no-files-found: error
+
   build-and-test-macos:
-    needs: [route, seed-mlx-wheel]
+    needs: [route, seed-mlx-wheel, seed-served-plugin-kit]
     runs-on: ${{ fromJSON(needs.route.outputs.routes)['build-and-test-macos'] }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -125,6 +192,21 @@ jobs:
           scripts/ci/run-test scripts/test-consumer-fixture.sh
           scripts/ci/run-test scripts/test-mg1-core-graph.sh
           zig build mg1-graph-audit -Dprecompile-metal=false
+
+      - name: Download seeded served plugin kit artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.seed-served-plugin-kit.outputs.kit_key }}
+          path: ${{ runner.temp }}/served-plugin-kit
+
+      - name: Served plugin compatibility check (`served-plugin-check`)
+        run: |
+          scripts/ci/run-test scripts/ci/test-served-plugin-check.sh
+          scripts/ci/run-test scripts/ci/check-served-plugin.sh \
+            --mode pr \
+            --repo-url https://github.com/davidtai/plugins \
+            --pin-file tests/consumer/served-plugin.pin \
+            --kit-dir "$RUNNER_TEMP/served-plugin-kit"
 
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
         run: zig build quickengine-tsan-test
@@ -272,3 +354,106 @@ jobs:
           test "${#sh_files[@]}" -gt 0
           "$sc_dir/shellcheck-v0.12.0/shellcheck" -x "${sh_files[@]}"
           scripts/ci/run-test scripts/ci/test-run-test.sh
+
+  served-plugin-drift:
+    name: Served plugin drift check (report-only)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Zig 0.17.1
+        run: |
+          ZIG_VER="0.17.1"
+          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
+          "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
+
+      - name: Checkout served branch and resolve kit cache key
+        id: drift-kit-pin
+        run: |
+          plugin_dir="$RUNNER_TEMP/plugins"
+          rm -rf "$plugin_dir"
+          git init -q "$plugin_dir"
+          git -C "$plugin_dir" fetch -q --no-tags --depth 1 https://github.com/davidtai/plugins refs/heads/feat/quicksilver-metal
+          git -C "$plugin_dir" checkout -q --detach FETCH_HEAD
+          kit_ver="$(tr -d '[:space:]' < "$plugin_dir/KIT_VERSION")"
+          kit_ref="$(tr -d '[:space:]' < "$plugin_dir/MLX_SERVE_REF")"
+          kit_key="qs-served-plugin-kit-${kit_ver}-${kit_ref}-${RUNNER_OS}-${RUNNER_ARCH}"
+          echo "kit_key=${kit_key}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache served plugin kit and mlx stage (drift)
+        id: drift-kit-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/plugins/.kit
+            ${{ runner.temp }}/plugins/.kit-src/lib/mlx
+          key: ${{ steps.drift-kit-pin.outputs.kit_key }}
+
+      - name: Stage served plugin kit via plugin owner script on cache miss (drift)
+        if: steps.drift-kit-cache.outputs.cache-hit != 'true'
+        env:
+          MLX_SERVE_KIT_FROM_SOURCE: "1"
+        run: |
+          brew install cmake webp
+          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
+          "$RUNNER_TEMP/plugins/scripts/fetch-kit.sh"
+
+      - name: Check served branch ancestor & compile against main (report-only)
+        id: drift
+        run: |
+          report="$RUNNER_TEMP/served-plugin-drift.md"
+          rc=0
+          scripts/ci/run-test scripts/ci/check-served-plugin.sh \
+            --mode drift \
+            --repo-url https://github.com/davidtai/plugins \
+            --served-branch feat/quicksilver-metal \
+            --pin-file tests/consumer/served-plugin.pin \
+            --kit-dir "$RUNNER_TEMP/plugins/.kit/kit" \
+            --report-file "$report" || rc=$?
+          echo "drift_rc=${rc}" >> "$GITHUB_OUTPUT"
+          echo "report_file=${report}" >> "$GITHUB_OUTPUT"
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::served-plugin-drift detected drift (exit ${rc}); opening/updating tracking issue"
+          fi
+
+      - name: Open or update served-plugin-drift tracking issue
+        if: steps.drift.outputs.drift_rc != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_FILE: ${{ steps.drift.outputs.report_file }}
+        run: |
+          label="served-plugin-drift"
+          gh label create "$label" \
+            --repo "$GITHUB_REPOSITORY" \
+            --color "d93f0b" \
+            --description "Served plugin branch drifted from Quicksilver main or pin" \
+            --force >/dev/null 2>&1 || true
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label "$label" --json number --jq '.[0].number // empty')"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          body_file="$RUNNER_TEMP/drift-issue-body.md"
+          {
+            if [ -f "$REPORT_FILE" ]; then
+              cat "$REPORT_FILE"
+            else
+              printf 'Served plugin drift check failed without writing a report.\n'
+            fi
+            printf '\nWorkflow run: %s\n' "$run_url"
+          } > "$body_file"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
+          else
+            gh issue create \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Served plugin drift detected on main" \
+              --label "$label" \
+              --body-file "$body_file"
+          fi
