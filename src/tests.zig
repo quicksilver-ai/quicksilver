@@ -206,6 +206,7 @@ test "replay: command recording, inline bytes pool, and patch slot bounds" {
         .raw = @ptrFromInt(0x1234),
         .max_tg_threads = 1024,
         .simd_width = 32,
+        .static_tg_memory_bytes = null,
         .math_mode = .fast,
     };
     var b = g.beginCmd();
@@ -823,7 +824,7 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
         fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
         fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, mm: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
             last_math_mode = mm;
-            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn kernelRelease(_: *anyopaque) void {}
         fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
@@ -1087,6 +1088,7 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     const ck = try (try qs.backend.getVTable(.hip)).kernelCompile(c_raw, .msl, "x", "fn", .fast);
     try std.testing.expectEqual(@as(usize, 0x710), @intFromPtr(ck.raw));
     try std.testing.expectEqual(@as(u32, 0), ck.warp_size);
+    try std.testing.expectEqual(@as(?u32, null), ck.static_tg_memory_bytes);
 }
 
 test "VL-E1 R12: backend discovery records failed plugin loads and refuses silent fallback" {
@@ -2809,7 +2811,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
         fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
         fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
-            return .{ .raw = @ptrFromInt(0x1200), .max_threads_per_block = 1024, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x1200), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn kernelRelease(_: *anyopaque) void {}
         fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
@@ -4392,7 +4394,7 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
         fn kCompile(_: *anyopaque, lang: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
             compile_calls += 1;
             last_lang = lang;
-            return .{ .raw = @ptrFromInt(0x1234), .max_threads_per_block = 256, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x1234), .max_threads_per_block = 256, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
             return qs.Error.UnsupportedOperation;
@@ -4726,7 +4728,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
         fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
         fn kernCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: []const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
-            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
             return @ptrFromInt(0x500);
@@ -4901,7 +4903,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
 
     const stream: qs.Stream = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x200) };
     const ev: qs.Event = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x500), .owned = false };
-    const pso: qs.Pipeline = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x400), .max_tg_threads = 1024, .simd_width = 32, .math_mode = .fast };
+    const pso: qs.Pipeline = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x400), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
     const dummy_buf: *anyopaque = @ptrFromInt(0x300);
     var scalar: u32 = 7;
     const dummy_tensor = qs.Tensor{
@@ -5272,7 +5274,7 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
         fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
         fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
         fn kernCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: []const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
-            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
             return @ptrFromInt(0x500);
@@ -5539,7 +5541,7 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         var fake_pso_val: u8 = 0;
         var fake_buf_val: u8 = 0;
         var fake_stream_val: u8 = 0;
-        const pso: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&fake_pso_val), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
+        const pso: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&fake_pso_val), .max_tg_threads = 256, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
         var cmd_b = graph.beginCmd();
         try cmd_b.bindBuffer(0, @ptrCast(&fake_buf_val), 0);
         try cmd_b.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, false, false);
@@ -5642,8 +5644,8 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     var pso_a_raw: u8 = 0;
     var pso_b_raw: u8 = 0;
     var stream_raw: u8 = 0;
-    const pso_a: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_a_raw), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
-    const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
+    const pso_a: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_a_raw), .max_tg_threads = 256, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
+    const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&stream_raw) };
 
     // Exercises the active process `QS_EAGER_V2` mode (`=0` baseline vs `=1` eager) in `quicksilver-test`;
@@ -6602,13 +6604,13 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
             const name = fn_name_z[0..fn_name_z.len];
             for (compiled_names[0..compiled_len], 0..) |existing, i| {
                 if (std.mem.eql(u8, existing, name)) {
-                    return .{ .raw = @ptrFromInt(0x400 + i * 0x10), .max_threads_per_block = 1024, .warp_size = 32 };
+                    return .{ .raw = @ptrFromInt(0x400 + i * 0x10), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
                 }
             }
             const idx = compiled_len;
             compiled_names[idx] = name;
             compiled_len += 1;
-            return .{ .raw = @ptrFromInt(0x400 + idx * 0x10), .max_threads_per_block = 1024, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x400 + idx * 0x10), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
             return @ptrFromInt(0x500);

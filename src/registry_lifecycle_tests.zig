@@ -1883,7 +1883,7 @@ test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while si
     var pso_raw: u8 = 0;
     var buf_raw: u8 = 0;
     var stream_raw: u8 = 0;
-    const pso: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_raw), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
+    const pso: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_raw), .max_tg_threads = 256, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&stream_raw) };
 
     const Worker = struct {
