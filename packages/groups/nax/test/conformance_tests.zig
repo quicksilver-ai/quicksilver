@@ -30,6 +30,7 @@ test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host 
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm_fused.metal\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_sdpa.metal\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_qmm.metal\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mxfp.metal\tmetal\tmlx_safe") != null);
 
     // Host modules embed the exact single-owner bytes from quickgroup-nax / metal_units.
     try std.testing.expectEqualStrings(kg_nax.NAX_OPS_MSL, qs.ops.NAX_OPS_MSL);
@@ -43,12 +44,14 @@ test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host 
     try std.testing.expect(std.mem.indexOf(u8, qs.mlx_nax_gemm.FUSED_SOURCE, kg_nax.GEMM_FUSED_MSL) != null);
     try std.testing.expectEqualStrings(kg_nax.SDPA_MSL, qs.mlx_nax_sdpa.SOURCE);
     try std.testing.expectEqualStrings(kg_nax.QMM_MSL, qs.mlx_nax_qmm.SOURCE);
+    try std.testing.expectEqualStrings(kg_nax.MXFP_MSL, qs.mlx_mxfp.SOURCE);
 
     // Single-owner AOT precompile table points directly at quickgroup-nax bytes.
     try std.testing.expectEqualStrings(kg_nax.NAX_OPS_MSL, qs.metal_units.get(.qs_nax_ops).source);
     try std.testing.expectEqualStrings(kg_nax.GEMM_THIN_MSL, qs.metal_units.get(.qs_mlx_nax_gemm_thin).source);
     try std.testing.expectEqualStrings(kg_nax.SDPA_MSL, qs.metal_units.get(.qs_mlx_nax_sdpa).source);
     try std.testing.expectEqualStrings(kg_nax.QMM_MSL, qs.metal_units.get(.qs_mlx_nax_qmm).source);
+    try std.testing.expectEqualStrings(kg_nax.MXFP_MSL, qs.metal_units.get(.qs_mxfp).source);
 
     // Template files contain their shared primitives and entry templates.
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_MSL, "#define QS_INSTANTIATE_KERNEL") != null);
@@ -64,6 +67,7 @@ test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host 
         .{ .msl = kg_nax.GEMM_THIN_MSL, .entries = &kg_nax.GEMM_THIN_ENTRIES },
         .{ .msl = kg_nax.SDPA_MSL, .entries = &kg_nax.SDPA_ENTRIES },
         .{ .msl = kg_nax.QMM_MSL, .entries = &kg_nax.QMM_ENTRIES },
+        .{ .msl = kg_nax.MXFP_MSL, .entries = &kg_nax.MXFP_ENTRIES },
     };
 
     var seen = std.StringHashMap(void).init(std.testing.allocator);
@@ -76,6 +80,6 @@ test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host 
             try std.testing.expect(try hasKernelDef(u.msl, entry, &buf));
         }
     }
-    try std.testing.expectEqual(@as(usize, 65), seen.count());
+    try std.testing.expectEqual(@as(usize, 88), seen.count());
     try std.testing.expect(!try hasKernelDef(kg_nax.SDPA_MSL, "row_reduce", &buf));
 }

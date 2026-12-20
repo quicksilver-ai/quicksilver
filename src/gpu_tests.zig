@@ -23,4 +23,5 @@ comptime {
     _ = @import("gpu_tests/attn.zig");
     _ = @import("gpu_tests/codec_edge_red.zig");
     _ = @import("gpu_tests/owners.zig");
+    _ = @import("gpu_tests/mxfp.zig");
 }

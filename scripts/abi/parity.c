@@ -641,6 +641,129 @@ static void f_dequantize(const row *r) {
     RUN(mlx_dequantize(&y,packed,scales,biases,group64,bits4,"affine",none,(mlx_optional_dtype){r->dt,true},s));
     release(packed); release(scales); release(biases);
 }
+static const char *mxfp_mode_name(int m) {
+    return m==0 ? "mxfp8" : (m==1 ? "mxfp4" : "nvfp4");
+}
+static mlx_optional_int mxfp_group(int m) {
+    return (mlx_optional_int){m==2 ? 16 : 32, true};
+}
+static mlx_optional_int mxfp_bits(int m) {
+    return (mlx_optional_int){m==0 ? 8 : 4, true};
+}
+static void mxfp_quantize_pair_with(const row *r,int m,float (*val)(size_t,int),mlx_array *packed,mlx_array *scales) {
+    mlx_array w=make_with(r->dt,r->dims,r->rank,r->seeds[0],val);
+    note_input(r,r->dt);
+    mlx_vector_array parts=mlx_vector_array_new();
+    OK(mlx_quantize(&parts,w,mxfp_group(m),mxfp_bits(m),mxfp_mode_name(m),none,s));
+    *packed=mlx_array_new(); *scales=mlx_array_new();
+    OK(mlx_vector_array_get(packed,parts,0));
+    OK(mlx_vector_array_get(scales,parts,1));
+    OK(mlx_vector_array_free(parts));
+    release(w);
+}
+static void mxfp_quantize_pair(const row *r,int m,mlx_array *packed,mlx_array *scales) {
+    mxfp_quantize_pair_with(r,m,ramp_value,packed,scales);
+}
+static void f_mxfp_quantize(const row *r) {
+    mlx_array part[2];
+    mxfp_quantize_pair(r,r->param/2,&part[0],&part[1]);
+    emit(r->id,part[r->param%2]);
+    release(part[0]); release(part[1]);
+}
+static void f_mxfp_dequantize(const row *r) {
+    int p=r->param;
+    int m=(p==6) ? 2 : (p%3);
+    bool omit_dtype=(p>=3 && p<=5);
+    bool with_gscale=(p==6);
+    mlx_array packed,scales;
+    mxfp_quantize_pair(r,m,&packed,&scales);
+    mlx_array gs_arr=with_gscale ? mlx_array_new_float(1.75f) : none;
+    mlx_optional_dtype odt=omit_dtype ? (mlx_optional_dtype){MLX_FLOAT32,false} : (mlx_optional_dtype){r->dt,true};
+    RUN(mlx_dequantize(&y,packed,scales,none,mxfp_group(m),mxfp_bits(m),mxfp_mode_name(m),gs_arr,odt,s));
+    if(with_gscale) release(gs_arr);
+    release(packed); release(scales);
+}
+static float hashed_value(size_t i,int seed) {
+    uint32_t h=mix32((uint32_t)i^mix32((uint32_t)seed));
+    float v=(1.f+(float)(h&0xffffu)/65536.f)*(float)(1u<<((h>>16)%7u))/8.f;
+    return (h>>31) ? -v : v;
+}
+static void f_mxfp_qmm(const row *r) {
+    int p=r->param;
+    int m=p%3;
+    bool transpose=true;
+    int rows=1;
+    bool use_hashed=false;
+    if(p<3) { transpose=true; rows=1; }
+    else if(p<6) { transpose=false; rows=1; }
+    else if(p<9) { transpose=true; rows=4; use_hashed=true; }
+    else if(p<12) { transpose=true; rows=32; use_hashed=true; }
+    else if(p==12) { m=0; transpose=true; rows=1920; use_hashed=true; }
+    else { m=0; transpose=true; rows=1024; use_hashed=true; }
+    int xk=transpose ? r->dims[1] : r->dims[0];
+    mlx_array packed,scales;
+    mlx_array x=make_with(r->dt,(int[]){rows,xk},2,r->seeds[1],use_hashed ? hashed_value : ramp_value);
+    mxfp_quantize_pair_with(r,m,use_hashed ? hashed_value : ramp_value,&packed,&scales);
+    RUN(mlx_quantized_matmul(&y,x,packed,scales,none,transpose,mxfp_group(m),mxfp_bits(m),mxfp_mode_name(m),s));
+    release(x); release(packed); release(scales);
+}
+static void f_mxfp_gather_qmm(const row *r) {
+    int p=r->param;
+    int m=(p==3) ? 2 : p;
+    bool with_gscale=(p==3);
+    int n=r->dims[0]/2,k=r->dims[1];
+    int pack=m==0 ? 4 : 8, gs=m==2 ? 16 : 32;
+    mlx_array packed,scales;
+    mlx_array a=make_with(r->dt,(int[]){2,1,k},3,r->seeds[1],hashed_value);
+    mlx_array ids=expert_ids();
+    mlx_array pw=mlx_array_new(),sw=mlx_array_new();
+    mxfp_quantize_pair_with(r,m,hashed_value,&packed,&scales);
+    OK(mlx_reshape(&pw,packed,(int[]){2,n,k/pack},3,s));
+    OK(mlx_reshape(&sw,scales,(int[]){2,n,k/gs},3,s));
+    mlx_array gs_arr=with_gscale ? mlx_array_new_data((float[]){1.25f,0.75f},(int[]){2},1,MLX_FLOAT32) : none;
+    RUN(mlx_gather_qmm(&y,a,pw,sw,none,ids,ids,true,mxfp_group(m),mxfp_bits(m),mxfp_mode_name(m),gs_arr,false,s));
+    if(with_gscale) release(gs_arr);
+    release(packed); release(scales); release(a); release(ids);
+    release(pw); release(sw);
+}
+static void ignore_error(const char *msg,void *data) { (void)msg; (void)data; }
+static void f_mxfp_refusals(const row *r) {
+    mlx_array packed,scales;
+    mxfp_quantize_pair(r,2,&packed,&scales);
+    int n=r->dims[0]/2,k=r->dims[1];
+    mlx_array x=RAMP(r->dt,r->seeds[0],1,k);
+    mlx_array bias_2d=RAMP(r->dt,r->seeds[0],r->dims[0],k/16);
+    mlx_array pw3=mlx_array_new(),sw3=mlx_array_new(),b3=mlx_array_new();
+    OK(mlx_reshape(&pw3,packed,(int[]){2,n,k/8},3,s));
+    OK(mlx_reshape(&sw3,scales,(int[]){2,n,k/16},3,s));
+    OK(mlx_reshape(&b3,bias_2d,(int[]){2,n,k/16},3,s));
+    mlx_array a3=RAMP(r->dt,r->seeds[0],2,1,k),ids=expert_ids();
+    mlx_array w1d=RAMP(r->dt,r->seeds[0],k);
+    mlx_array w1d_q=RAMP(MLX_UINT32,r->seeds[0],k/8);
+    mlx_array s1d=RAMP(MLX_UINT8,r->seeds[0],k/16);
+    mlx_array w_u8=RAMP(MLX_UINT8,r->seeds[0],r->dims[0],k/2);
+    mlx_array w_u8_3d=RAMP(MLX_UINT8,r->seeds[0],2,n,k/2);
+    mlx_array gs_scalar=mlx_array_new_float(1.5f);
+    mlx_array out=mlx_array_new();
+    mlx_vector_array qout=mlx_vector_array_new();
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t refused[9];
+    refused[0]=mlx_dequantize(&out,packed,scales,bias_2d,mxfp_group(2),mxfp_bits(2),"nvfp4",none,(mlx_optional_dtype){r->dt,true},s)!=0;
+    refused[1]=mlx_quantized_matmul(&out,x,packed,scales,bias_2d,true,mxfp_group(2),mxfp_bits(2),"nvfp4",s)!=0;
+    refused[2]=mlx_gather_qmm(&out,a3,pw3,sw3,b3,ids,ids,true,mxfp_group(2),mxfp_bits(2),"nvfp4",none,false,s)!=0;
+    refused[3]=mlx_quantize(&qout,w1d,mxfp_group(2),mxfp_bits(2),"nvfp4",none,s)!=0;
+    refused[4]=mlx_dequantize(&out,w1d_q,s1d,none,mxfp_group(2),mxfp_bits(2),"nvfp4",none,(mlx_optional_dtype){r->dt,true},s)!=0;
+    refused[5]=mlx_dequantize(&out,w_u8,scales,none,mxfp_group(2),mxfp_bits(2),"nvfp4",none,(mlx_optional_dtype){r->dt,true},s)!=0;
+    refused[6]=mlx_quantized_matmul(&out,x,w_u8,scales,none,true,mxfp_group(2),mxfp_bits(2),"nvfp4",s)!=0;
+    refused[7]=mlx_gather_qmm(&out,a3,w_u8_3d,sw3,none,ids,ids,true,mxfp_group(2),mxfp_bits(2),"nvfp4",none,false,s)!=0;
+    refused[8]=mlx_gather_qmm(&out,a3,pw3,sw3,none,ids,ids,true,mxfp_group(2),mxfp_bits(2),"nvfp4",gs_scalar,false,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,9);
+    release(packed); release(scales); release(x); release(bias_2d);
+    release(pw3); release(sw3); release(b3); release(a3); release(ids);
+    release(w1d); release(w1d_q); release(s1d); release(w_u8); release(w_u8_3d);
+    release(gs_scalar); release(out); OK(mlx_vector_array_free(qout));
+}
 
 static void f_device(const row *r) {
     mlx_device dev=mlx_device_new_type(MLX_GPU,0);

@@ -142,6 +142,7 @@ pub const UnitId = enum {
     qs_mlx_nax_gemm_splitk,
     qs_mlx_nax_gemm_fused,
     qs_mlx_nax_splitk_accum,
+    qs_mxfp,
     kg_elem_unary_binary,
     kg_elem_movement,
     kg_elem_reduce_tile,
@@ -277,7 +278,7 @@ const nax_splitk_accum_msl: []const u8 = kg_nax.SPLITK_ACCUM_MSL;
 
 /// Single authoritative table of all static Metal compilation units.
 /// Slice 3 (Tier 2) collapses all 32 NAX split-K and 40 NAX fused specializations into
-/// 2 precompiled units plus `qs_mlx_nax_splitk_accum` (34 entries total across 26 units),
+/// 2 precompiled units plus `qs_mlx_nax_splitk_accum` and `qs_mxfp` (36 entries total across 27 units),
 /// eliminating mid-stream NAX JIT compile stalls when precompilation is enabled.
 pub const units = [_]Unit{
     .{
@@ -328,6 +329,13 @@ pub const units = [_]Unit{
         .source = nax_splitk_accum_msl,
         .modes = &.{ .precise, .fast },
         .metal_std = .metal3_2,
+    },
+    .{
+        .id = .qs_mxfp,
+        .name = "qs_mxfp.metal",
+        .source = kg_nax.MXFP_MSL,
+        .modes = &.{ .mlx_safe, .fast },
+        .metal_std = .metal4_0,
     },
     .{
         .id = .kg_elem_unary_binary,

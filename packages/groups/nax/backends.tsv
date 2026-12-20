@@ -9,3 +9,4 @@ kernels/qs_mlx_nax_gemm_fused.metal	metal	precise
 kernels/qs_mlx_nax_splitk_accum.metal	metal	precise
 kernels/qs_mlx_nax_sdpa.metal	metal	precise
 kernels/qs_mlx_nax_qmm.metal	metal	precise
+kernels/qs_mxfp.metal	metal	mlx_safe

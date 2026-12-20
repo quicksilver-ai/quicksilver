@@ -4,6 +4,8 @@
 //! Sources are migrated verbatim from `src/metal/` so Metal 4.0 AIR, function attributes,
 //! `!air.kernel` metadata, and AOT precompiled metallibs remain bit-for-bit identical.
 
+const common_header = @import("quickgroup_common_header");
+
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 
@@ -15,6 +17,8 @@ pub const GEMM_SPLITK_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm_spli
 pub const GEMM_FUSED_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm_fused.metal");
 pub const SDPA_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_sdpa.metal");
 pub const QMM_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_qmm.metal");
+pub const MXFP_SOURCE: []const u8 = @embedFile("kernels/qs_mxfp.metal");
+pub const MXFP_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, MXFP_SOURCE);
 
 pub const NAX_OPS_ENTRIES = [_][:0]const u8{
     "qs_bf16_gemm_nt_nax",
@@ -91,4 +95,30 @@ pub const QMM_ENTRIES = [_][:0]const u8{
     "qs_q4_g64_mlx_qmm_t_int_nax_bf16",
     "qs_q4_g64_mlx_qmm_t_int_nax_bm128_bf16",
     "qs_q4_g64_mlx_qmm_t_int_nax_splitk_bf16",
+};
+
+pub const MXFP_ENTRIES = [_][:0]const u8{
+    "qs_dequant_mxfp8",
+    "qs_dequant_mxfp4",
+    "qs_dequant_nvfp4",
+    "qs_quant_mxfp8",
+    "qs_quant_mxfp4",
+    "qs_quant_nvfp4",
+    "qs_mxfp8_qmv",
+    "qs_mxfp4_qmv",
+    "qs_nvfp4_qmv",
+    "qs_affine_qmv_row_inv",
+    "qs_gather_qmm_mxfp4",
+    "qs_gather_qmm_mxfp8",
+    "qs_gather_qmm_nvfp4",
+    "qs_gemm_nt_widen_fallback",
+    "qs_mxfp8_qmm_nax",
+    "qs_mxfp8_qmm_nax_128x64_bk64_8sg",
+    "qs_mxfp8_qmm_nax_64x128",
+    "qs_mxfp4_qmm_nax",
+    "qs_nvfp4_qmm_nax",
+    "qs_gemm_nt_widen",
+    "qs_gemm_nt_widen_f16",
+    "qs_gemm_nt_widen_f32",
+    "qs_gemm_nt_widen_mixed",
 };

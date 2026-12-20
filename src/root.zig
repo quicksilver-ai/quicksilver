@@ -60,6 +60,7 @@ pub const llm_ref = @import("llm_ref.zig");
 pub const mlx_nax_gemm = @import("mlx_nax_gemm.zig");
 pub const mlx_nax_qmm = @import("mlx_nax_qmm.zig");
 pub const mlx_nax_sdpa = @import("mlx_nax_sdpa.zig");
+pub const mlx_mxfp = @import("mlx_mxfp.zig");
 pub const replay = @import("replay.zig");
 pub const weights = @import("weights.zig");
 pub const SafetensorsFile = weights.SafetensorsFile;
