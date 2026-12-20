@@ -82,7 +82,7 @@ mlx_default_cpu_stream_new	stock comparison, Metal checks	-
 mlx_default_gpu_stream_new	stock comparison, Metal checks	-
 mlx_depends	stock comparison, Metal checks	closure.depends
 mlx_dequantize	stock comparison	dequant.bf16
-mlx_detail_compile_clear_cache	Metal checks	-
+mlx_detail_compile_clear_cache	stock comparison, Metal checks	closure.clear_cache_refusal
 mlx_device_count	stock comparison, Metal checks	-
 mlx_device_equal	stock comparison, Metal checks	-
 mlx_device_free	stock comparison, Metal checks	runtime.device
