@@ -10,329 +10,6 @@ using namespace metal;
 typedef bfloat bfloat16_t;
 typedef half float16_t;
 
-// ---------------------------------------------------------------------------
-// 3. Broadcasting `where(cond, a, b)`
-// ---------------------------------------------------------------------------
-struct QsWhereParams {
-    uint total;
-    uint ndim;
-    uint is_contig;
-    uint _pad;
-    int shape[8];
-    int64_t c_strides[8];
-    int64_t a_strides[8];
-    int64_t b_strides[8];
-};
-
-inline void qs_decode_where(
-    uint tid,
-    constant QsWhereParams& p,
-    thread int64_t& oc,
-    thread int64_t& oa,
-    thread int64_t& ob) {
-    if (p.is_contig != 0u) {
-        oc = int64_t(tid);
-        oa = int64_t(tid);
-        ob = int64_t(tid);
-        return;
-    }
-    uint rem = tid;
-    oc = 0; oa = 0; ob = 0;
-    for (int d = int(p.ndim) - 1; d >= 0; --d) {
-        const uint dim = uint(p.shape[d]);
-        const uint idx = rem % dim;
-        rem /= dim;
-        oc += int64_t(idx) * p.c_strides[d];
-        oa += int64_t(idx) * p.a_strides[d];
-        ob += int64_t(idx) * p.b_strides[d];
-    }
-}
-
-kernel void qs_where_u8(
-    const device uchar* cond  [[buffer(0)]],
-    const device uchar* a     [[buffer(1)]],
-    const device uchar* b     [[buffer(2)]],
-    device uchar* out         [[buffer(3)]],
-    constant QsWhereParams& p [[buffer(4)]],
-    uint tid                  [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t oc, oa, ob;
-    qs_decode_where(tid, p, oc, oa, ob);
-    out[tid] = (cond[oc] != 0u) ? a[oa] : b[ob];
-}
-
-kernel void qs_where_u16(
-    const device uchar* cond  [[buffer(0)]],
-    const device ushort* a    [[buffer(1)]],
-    const device ushort* b    [[buffer(2)]],
-    device ushort* out        [[buffer(3)]],
-    constant QsWhereParams& p [[buffer(4)]],
-    uint tid                  [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t oc, oa, ob;
-    qs_decode_where(tid, p, oc, oa, ob);
-    out[tid] = (cond[oc] != 0u) ? a[oa] : b[ob];
-}
-
-kernel void qs_where_u32(
-    const device uchar* cond  [[buffer(0)]],
-    const device uint* a      [[buffer(1)]],
-    const device uint* b      [[buffer(2)]],
-    device uint* out          [[buffer(3)]],
-    constant QsWhereParams& p [[buffer(4)]],
-    uint tid                  [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t oc, oa, ob;
-    qs_decode_where(tid, p, oc, oa, ob);
-    out[tid] = (cond[oc] != 0u) ? a[oa] : b[ob];
-}
-
-kernel void qs_where_u64(
-    const device uchar* cond    [[buffer(0)]],
-    const device uint64_t* a    [[buffer(1)]],
-    const device uint64_t* b    [[buffer(2)]],
-    device uint64_t* out        [[buffer(3)]],
-    constant QsWhereParams& p   [[buffer(4)]],
-    uint tid                    [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t oc, oa, ob;
-    qs_decode_where(tid, p, oc, oa, ob);
-    out[tid] = (cond[oc] != 0u) ? a[oa] : b[ob];
-}
-
-// ---------------------------------------------------------------------------
-// 5. Creation & Movement: arange, fill_u8/u16/u64, pad, slice_update,
-//    copy_strided_u64, copy_into_slice, tile_general
-// ---------------------------------------------------------------------------
-struct QsArangeParams {
-    uint count;
-    uint _pad;
-    float start;
-    float step;
-    int64_t start_i;
-    int64_t step_i;
-};
-
-kernel void qs_arange_f32(device float* out [[buffer(0)]], constant QsArangeParams& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = p.start + float(tid) * p.step;
-}
-kernel void qs_arange_bf16(device bfloat16_t* out [[buffer(0)]], constant QsArangeParams& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = bfloat16_t(p.start + float(tid) * p.step);
-}
-kernel void qs_arange_f16(device half* out [[buffer(0)]], constant QsArangeParams& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = half(p.start + float(tid) * p.step);
-}
-kernel void qs_arange_i32(device int* out [[buffer(0)]], constant QsArangeParams& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = int(p.start_i + int64_t(tid) * p.step_i);
-}
-kernel void qs_arange_u32(device uint* out [[buffer(0)]], constant QsArangeParams& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = uint(p.start_i + int64_t(tid) * p.step_i);
-}
-
-struct QsFill64Params {
-    uint count;
-    uint _pad;
-    uint64_t val_u64;
-};
-
-kernel void qs_fill_u8(device uchar* out [[buffer(0)]], constant QsFill64Params& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = uchar(p.val_u64 & 0xFFul);
-}
-kernel void qs_fill_u16(device ushort* out [[buffer(0)]], constant QsFill64Params& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = ushort(p.val_u64 & 0xFFFFul);
-}
-kernel void qs_fill_u64(device uint64_t* out [[buffer(0)]], constant QsFill64Params& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = p.val_u64;
-}
-kernel void qs_fill_u128x4(device uint4* out [[buffer(0)]], constant QsFill64Params& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    const size_t base = size_t(tid) * 4ul;
-    const size_t cnt16 = size_t(p.count);
-    if (base >= cnt16) return;
-    const uint lo = uint(p.val_u64 & 0xFFFFFFFFul);
-    const uint hi = uint(p.val_u64 >> 32);
-    const uint4 v = uint4(lo, hi, lo, hi);
-    if (base + 4ul <= cnt16) {
-        out[base + 0ul] = v;
-        out[base + 1ul] = v;
-        out[base + 2ul] = v;
-        out[base + 3ul] = v;
-    } else {
-        for (size_t i = base; i < cnt16; ++i) {
-            out[i] = v;
-        }
-    }
-}
-
-struct QsPadParams {
-    uint total;
-    uint ndim;
-    uint mode; // 0=constant, 1=edge
-    uint _pad;
-    uint64_t pad_bits;
-    int out_shape[8];
-    int in_shape[8];
-    int low_pad[8];
-    int64_t in_strides[8];
-};
-
-inline bool qs_pad_coord(uint tid, constant QsPadParams& p, thread int64_t& in_off) {
-    uint rem = tid;
-    in_off = 0;
-    for (int d = int(p.ndim) - 1; d >= 0; --d) {
-        const uint dim = uint(p.out_shape[d]);
-        const int idx = int(rem % dim);
-        rem /= dim;
-        int src_i = idx - p.low_pad[d];
-        if (src_i < 0 || src_i >= p.in_shape[d]) {
-            if (p.mode == 1u) {
-                src_i = (src_i < 0) ? 0 : (p.in_shape[d] - 1);
-            } else {
-                return false;
-            }
-        }
-        in_off += int64_t(src_i) * p.in_strides[d];
-    }
-    return true;
-}
-
-kernel void qs_pad_u8(const device uchar* src [[buffer(0)]], device uchar* dst [[buffer(1)]], constant QsPadParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t off = 0;
-    dst[tid] = qs_pad_coord(tid, p, off) ? src[off] : uchar(p.pad_bits & 0xFFul);
-}
-kernel void qs_pad_u16(const device ushort* src [[buffer(0)]], device ushort* dst [[buffer(1)]], constant QsPadParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t off = 0;
-    dst[tid] = qs_pad_coord(tid, p, off) ? src[off] : ushort(p.pad_bits & 0xFFFFul);
-}
-kernel void qs_pad_u32(const device uint* src [[buffer(0)]], device uint* dst [[buffer(1)]], constant QsPadParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t off = 0;
-    dst[tid] = qs_pad_coord(tid, p, off) ? src[off] : uint(p.pad_bits & 0xFFFFFFFFul);
-}
-kernel void qs_pad_u64(const device uint64_t* src [[buffer(0)]], device uint64_t* dst [[buffer(1)]], constant QsPadParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t off = 0;
-    dst[tid] = qs_pad_coord(tid, p, off) ? src[off] : p.pad_bits;
-}
-
-struct QsSliceUpdateParams {
-    uint total;
-    uint ndim;
-    int upd_shape[8];
-    int starts[8];
-    int steps[8];
-    int64_t upd_strides[8];
-    int64_t out_strides[8];
-};
-
-inline void qs_slice_update_coords(uint tid, constant QsSliceUpdateParams& p, thread int64_t& u_off, thread int64_t& o_off) {
-    uint rem = tid;
-    u_off = 0;
-    o_off = 0;
-    for (int d = int(p.ndim) - 1; d >= 0; --d) {
-        const uint dim = uint(p.upd_shape[d]);
-        const int idx = int(rem % dim);
-        rem /= dim;
-        u_off += int64_t(idx) * p.upd_strides[d];
-        o_off += int64_t(p.starts[d] + idx * p.steps[d]) * p.out_strides[d];
-    }
-}
-
-kernel void qs_elem_slice_update_u8(const device uchar* upd [[buffer(0)]], device uchar* out [[buffer(1)]], constant QsSliceUpdateParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t uo, oo;
-    qs_slice_update_coords(tid, p, uo, oo);
-    out[oo] = upd[uo];
-}
-kernel void qs_elem_slice_update_u16(const device ushort* upd [[buffer(0)]], device ushort* out [[buffer(1)]], constant QsSliceUpdateParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t uo, oo;
-    qs_slice_update_coords(tid, p, uo, oo);
-    out[oo] = upd[uo];
-}
-kernel void qs_elem_slice_update_u32(const device uint* upd [[buffer(0)]], device uint* out [[buffer(1)]], constant QsSliceUpdateParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t uo, oo;
-    qs_slice_update_coords(tid, p, uo, oo);
-    out[oo] = upd[uo];
-}
-kernel void qs_elem_slice_update_u64(const device uint64_t* upd [[buffer(0)]], device uint64_t* out [[buffer(1)]], constant QsSliceUpdateParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t uo, oo;
-    qs_slice_update_coords(tid, p, uo, oo);
-    out[oo] = upd[uo];
-}
-
-// Dynamic slice update reading start indices from GPU buffer `start_buf` (axes_map[d] = index in start_buf, or -1)
-struct QsDynSliceUpdateParams {
-    uint total;
-    uint ndim;
-    int upd_shape[8];
-    int out_shape[8];
-    int axes_map[8];
-    int64_t upd_strides[8];
-    int64_t out_strides[8];
-};
-
-inline void qs_dyn_slice_coords(
-    uint tid,
-    constant QsDynSliceUpdateParams& p,
-    const device int* start_buf,
-    thread int64_t& u_off,
-    thread int64_t& o_off) {
-    uint rem = tid;
-    u_off = 0;
-    o_off = 0;
-    for (int d = int(p.ndim) - 1; d >= 0; --d) {
-        const uint dim = uint(p.upd_shape[d]);
-        const int idx = int(rem % dim);
-        rem /= dim;
-        int st = 0;
-        if (p.axes_map[d] >= 0) {
-            st = start_buf[p.axes_map[d]];
-            if (st < 0) st += p.out_shape[d];
-            const int max_st = p.out_shape[d] - p.upd_shape[d];
-            st = clamp(st, 0, max_st > 0 ? max_st : 0);
-        }
-        u_off += int64_t(idx) * p.upd_strides[d];
-        o_off += int64_t(st + idx) * p.out_strides[d];
-    }
-}
-
-kernel void qs_dyn_slice_update_u8(const device uchar* upd [[buffer(0)]], const device int* starts [[buffer(1)]], device uchar* out [[buffer(2)]], constant QsDynSliceUpdateParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t uo, oo;
-    qs_dyn_slice_coords(tid, p, starts, uo, oo);
-    out[oo] = upd[uo];
-}
-kernel void qs_dyn_slice_update_u16(const device ushort* upd [[buffer(0)]], const device int* starts [[buffer(1)]], device ushort* out [[buffer(2)]], constant QsDynSliceUpdateParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t uo, oo;
-    qs_dyn_slice_coords(tid, p, starts, uo, oo);
-    out[oo] = upd[uo];
-}
-kernel void qs_dyn_slice_update_u32(const device uint* upd [[buffer(0)]], const device int* starts [[buffer(1)]], device uint* out [[buffer(2)]], constant QsDynSliceUpdateParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t uo, oo;
-    qs_dyn_slice_coords(tid, p, starts, uo, oo);
-    out[oo] = upd[uo];
-}
-kernel void qs_dyn_slice_update_u64(const device uint64_t* upd [[buffer(0)]], const device int* starts [[buffer(1)]], device uint64_t* out [[buffer(2)]], constant QsDynSliceUpdateParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t uo, oo;
-    qs_dyn_slice_coords(tid, p, starts, uo, oo);
-    out[oo] = upd[uo];
-}
-
 // Copy strided input tensor into an output slice along `axis` at `axis_offset` (N-way concat / stack).
 struct QsCopySliceParams {
     uint total;
@@ -1527,7 +1204,8 @@ kernel void qs_bitonic_extract(
 
 // ---------------------------------------------------------------------------
 // 9. Affine Quantize & Dequantize (exact MLX bit-for-bit affine format)
-//    group_size in {32, 64, 128}, bits in {2, 4, 8}.
+//    group_size in {32, 64, 128}. Quantize packs bits in {2, 4, 8}; the decoders read the
+//    contiguous bitstream for bits in {2, 3, 4, 5, 6, 8}. quantAdmit (mlx.zig) admits both.
 // ---------------------------------------------------------------------------
 struct QsQuantParams {
     uint rows;
@@ -1536,69 +1214,9 @@ struct QsQuantParams {
     uint bits;
 };
 
-kernel void qs_quantize_affine_bf16(
-    const device bfloat16_t* w [[buffer(0)]],
-    device uint* w_q           [[buffer(1)]],
-    device bfloat16_t* scales  [[buffer(2)]],
-    device bfloat16_t* biases  [[buffer(3)]],
-    constant QsQuantParams& p  [[buffer(4)]],
-    uint2 gid                  [[thread_position_in_grid]]) {
-    const uint ng = p.K / p.group_size;
-    const uint g = gid.x;
-    const uint r = gid.y;
-    if (r >= p.rows || g >= ng) return;
-
-    const size_t w_base = size_t(r) * size_t(p.K) + size_t(g) * size_t(p.group_size);
-    float w_min = INFINITY;
-    float w_max = -INFINITY;
-    for (uint i = 0u; i < p.group_size; ++i) {
-        const float v = float(w[w_base + i]);
-        w_min = metal::fmin(w_min, v);
-        w_max = metal::fmax(w_max, v);
-    }
-
-    const float n_bins = float((1u << p.bits) - 1u);
-    constexpr float eps = 1e-7f;
-    float scale;
-    float bias;
-    if (p.bits == 1u) {
-        scale = metal::max(w_max - w_min, eps);
-        bias = w_min;
-    } else {
-        // Match Stock MLX affine_quantize (quantized.h): snap 0.0f onto the
-        // integer grid, anchor at the dominant outlier edge, and quantize with
-        // FP32 scale/bias using round-half-away-from-zero before storing BF16.
-        scale = metal::max((w_max - w_min) / n_bins, eps);
-        const bool side = metal::abs(w_min) > metal::abs(w_max);
-        scale = side ? scale : -scale;
-        const float edge = side ? w_min : w_max;
-        const float q0 = metal::round(edge / scale);
-        const bool at_zero = (q0 == 0.0f);
-        scale = at_zero ? scale : (edge / q0);
-        bias = at_zero ? 0.0f : edge;
-    }
-
-    const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
-    scales[sb_off] = bfloat16_t(scale);
-    biases[sb_off] = bfloat16_t(bias);
-
-    const uint pack = 32u / p.bits;
-    const uint words_per_group = p.group_size / pack;
-    const uint words_per_row = p.K / pack;
-    const uint mask = (1u << p.bits) - 1u;
-    const size_t q_base = size_t(r) * size_t(words_per_row) + size_t(g) * size_t(words_per_group);
-
-    for (uint w_i = 0u; w_i < words_per_group; ++w_i) {
-        uint packed = 0u;
-        for (uint j = 0u; j < pack; ++j) {
-            const float v = float(w[w_base + w_i * pack + j]);
-            const float qf = metal::clamp(metal::round((v - bias) / scale), 0.0f, n_bins);
-            packed |= (uint(qf) & mask) << (j * p.bits);
-        }
-        w_q[q_base + w_i] = packed;
-    }
-}
-
+// Stock MLX affine_quantize (quantized.h): computes in f32, snaps 0.0f onto the integer grid,
+// anchors at the dominant outlier edge and rounds half away from zero. The caller casts scales and
+// biases to w's dtype afterwards, as stock stores them.
 kernel void qs_quantize_affine_f32(
     const device float* w     [[buffer(0)]],
     device uint* w_q          [[buffer(1)]],
@@ -1659,6 +1277,19 @@ kernel void qs_quantize_affine_f32(
     }
 }
 
+// Code k of a row stored as MLX's contiguous LSB-first bitstream. Exact for bits in
+// {2, 3, 4, 5, 6, 8}; for 2, 4 and 8 a code never crosses a word.
+inline uint qs_unpack_affine_bits(const device uint* w_row, uint k, uint bits, uint mask) {
+    const uint bit_pos = k * bits;
+    const uint word_idx = bit_pos >> 5;
+    const uint bit_off = bit_pos & 31u;
+    uint q = (w_row[word_idx] >> bit_off) & mask;
+    if (bit_off + bits > 32u) {
+        q |= (w_row[word_idx + 1u] << (32u - bit_off)) & mask;
+    }
+    return q;
+}
+
 kernel void qs_dequantize_affine_bf16(
     const device uint* w_q          [[buffer(0)]],
     const device bfloat16_t* scales [[buffer(1)]],
@@ -1669,13 +1300,11 @@ kernel void qs_dequantize_affine_bf16(
     const uint k = gid.x;
     const uint r = gid.y;
     if (r >= p.rows || k >= p.K) return;
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) >> 5;
     const uint ng = p.K / p.group_size;
     const uint g = k / p.group_size;
-    const uint word = w_q[size_t(r) * size_t(words_per_row) + size_t(k / pack)];
-    const uint shift = (k % pack) * p.bits;
-    const uint q = (word >> shift) & ((1u << p.bits) - 1u);
+    const uint mask = (1u << p.bits) - 1u;
+    const uint q = qs_unpack_affine_bits(w_q + size_t(r) * size_t(words_per_row), k, p.bits, mask);
     const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
     out[size_t(r) * size_t(p.K) + size_t(k)] = scales[sb_off] * bfloat16_t(q) + biases[sb_off];
 }
@@ -1690,15 +1319,33 @@ kernel void qs_dequantize_affine_f32(
     const uint k = gid.x;
     const uint r = gid.y;
     if (r >= p.rows || k >= p.K) return;
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) >> 5;
     const uint ng = p.K / p.group_size;
     const uint g = k / p.group_size;
-    const uint word = w_q[size_t(r) * size_t(words_per_row) + size_t(k / pack)];
-    const uint shift = (k % pack) * p.bits;
-    const uint q = (word >> shift) & ((1u << p.bits) - 1u);
+    const uint mask = (1u << p.bits) - 1u;
+    const uint q = qs_unpack_affine_bits(w_q + size_t(r) * size_t(words_per_row), k, p.bits, mask);
     const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
     out[size_t(r) * size_t(p.K) + size_t(k)] = float(q) * scales[sb_off] + biases[sb_off];
+}
+
+// Stock's affine_dequantize with T = half: q * scale + bias, fused, rounded once to half.
+kernel void qs_dequantize_affine_f16(
+    const device uint* w_q     [[buffer(0)]],
+    const device half* scales  [[buffer(1)]],
+    const device half* biases  [[buffer(2)]],
+    device half* out           [[buffer(3)]],
+    constant QsQuantParams& p  [[buffer(4)]],
+    uint2 gid                  [[thread_position_in_grid]]) {
+    const uint k = gid.x;
+    const uint r = gid.y;
+    if (r >= p.rows || k >= p.K) return;
+    const uint words_per_row = (p.K * p.bits) >> 5;
+    const uint ng = p.K / p.group_size;
+    const uint g = k / p.group_size;
+    const uint mask = (1u << p.bits) - 1u;
+    const uint q = qs_unpack_affine_bits(w_q + size_t(r) * size_t(words_per_row), k, p.bits, mask);
+    const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
+    out[size_t(r) * size_t(p.K) + size_t(k)] = metal::fma(half(q), scales[sb_off], biases[sb_off]);
 }
 
 // ---------------------------------------------------------------------------
@@ -2260,8 +1907,7 @@ kernel void qs_gather_qmm_affine_bf16(
         ? qs_read_idx(rhs_idx, m, p.E, p.rhs_is_u32)
         : (m % p.E);
 
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) >> 5;
     const uint ng = p.K / p.group_size;
     const uint mask = (1u << p.bits) - 1u;
 
@@ -2274,8 +1920,7 @@ kernel void qs_gather_qmm_affine_bf16(
     float acc = 0.0f;
     for (uint k = lk; k < p.K; k += 8u) {
         const uint g = k / p.group_size;
-        const uint word = w_row[k / pack];
-        const uint q = (word >> ((k % pack) * p.bits)) & mask;
+        const uint q = qs_unpack_affine_bits(w_row, k, p.bits, mask);
         const float wv = float(q) * float(s_row[g]) + float(b_row[g]);
         acc = float(x_row[k]) * wv + acc;
     }
@@ -2285,7 +1930,7 @@ kernel void qs_gather_qmm_affine_bf16(
     if (lk == 0u) out[size_t(m) * size_t(p.N) + size_t(n)] = bfloat16_t(acc);
 }
 
-// General affine quantized matmul (transpose_w=true, any group_size in {32,64,128}, bits in {2,4,8})
+// General affine quantized matmul (transpose_w=true, group_size in {32,64,128}, bits in {2,3,4,5,6,8})
 kernel void qs_qmm_affine_gen_bf16(
     const device bfloat16_t* x      [[buffer(0)]],
     const device uint* w_q          [[buffer(1)]],
@@ -2301,8 +1946,7 @@ kernel void qs_qmm_affine_gen_bf16(
     const uint lk = lane & 7u;
     if (m >= p.M || n >= p.N) return;
 
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) >> 5;
     const uint ng = p.K / p.group_size;
     const uint mask = (1u << p.bits) - 1u;
 
@@ -2314,8 +1958,7 @@ kernel void qs_qmm_affine_gen_bf16(
     float acc = 0.0f;
     for (uint k = lk; k < p.K; k += 8u) {
         const uint g = k / p.group_size;
-        const uint word = w_row[k / pack];
-        const uint q = (word >> ((k % pack) * p.bits)) & mask;
+        const uint q = qs_unpack_affine_bits(w_row, k, p.bits, mask);
         const float wv = float(q) * float(s_row[g]) + float(b_row[g]);
         acc = float(x_row[k]) * wv + acc;
     }

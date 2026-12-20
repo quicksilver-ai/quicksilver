@@ -478,6 +478,9 @@ fn commitWait(p: H) Error!hal.Timing {
     return wait(p);
 }
 fn unsupportedWrap(_: H,_: H,_: usize) Error!H { return error.UnsupportedOperation; }
+fn noCompletionHook(_: H, _: hal.CmdCompletedFn, _: ?H) Error!void {
+    return api.fail(error.UnsupportedOperation, "no completion hook (#295)", .{});
+}
 fn noop(_: H) void {}
 
 pub const vtable: hal.VTable = .{
@@ -495,7 +498,7 @@ pub const vtable: hal.VTable = .{
     .encSetKernel=setKernel,.encSetBuffer=setBuffer,.encSetBuffers=null,.encReplayBatch=null,.encSetBytes=setBytes,.encSetSharedMem=setShared,
     .encBarrier=noop, // CUDA stream order serializes these launches.
     .encLaunchBlocks=launch,.encLaunchThreads=launchThreads,.encEnd=end,
-    .cmdAddCompletedHandler=null,
+    .cmdAddCompletedHandler=noCompletionHook,
     .cmdCommitAsync=commit,.cmdWait=wait,.cmdCommitAndWait=commitWait,.cmdRelease=cmdRelease,
     .lastError=api.lastError,
 };

@@ -13,6 +13,9 @@
 
 pub const backend = @import("../backend/backend.zig");
 pub const types = @import("../types.zig");
+pub const hold = @import("../lifecycle/hold.zig");
+pub const Hold = hold.Hold;
+pub const HoldContext = hold.HoldContext;
 pub const device = @import("../device.zig");
 pub const buffer = @import("../buffer.zig");
 pub const arena = @import("../arena.zig");
@@ -49,6 +52,8 @@ pub const QS_OP_FLAG_DETERMINISTIC = plugin_registry.QS_OP_FLAG_DETERMINISTIC;
 pub const QS_OP_FLAG_INPLACE = plugin_registry.QS_OP_FLAG_INPLACE;
 pub const QS_OP_FLAG_REPLAYABLE = plugin_registry.QS_OP_FLAG_REPLAYABLE;
 pub const globalRegistry = plugin_registry.globalRegistry;
+pub const beginShutdownGlobalRegistry = plugin_registry.beginShutdownGlobalRegistry;
+pub const finishShutdownGlobalRegistry = plugin_registry.finishShutdownGlobalRegistry;
 pub const shutdownGlobalRegistry = plugin_registry.shutdownGlobalRegistry;
 pub const resetGlobalRegistryForTest = plugin_registry.resetGlobalRegistryForTest;
 pub const ExtCabiErrorTag = plugin_registry.ExtCabiErrorTag;

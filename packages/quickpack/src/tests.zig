@@ -2658,7 +2658,6 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
             \\vendor: apple
             \\arch: arm64
             \\os: macos
-            \\endpoint: metal
             \\endpoints: [metal, metal4]
             \\gpu_family: apple10
             \\vram_gb: 512
@@ -6331,12 +6330,17 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer alloc.free(root);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "a.yaml", .data = "recipe:\n  name: a\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "b.yaml", .data = "recipe:\n  name: b\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.yaml", .data = "recipe:\n  name: a\ntarget:\n  endpoint: cpu\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.yaml", .data = "recipe:\n  name: b\ntarget:\n  endpoint: cpu\n" });
     const path_a = try std.fmt.allocPrint(alloc, "{s}/a.yaml", .{root});
     defer alloc.free(path_a);
     const path_b = try std.fmt.allocPrint(alloc, "{s}/b.yaml", .{root});
     defer alloc.free(path_b);
+
+    var la = try recipe.Recipe.loadFromFileWithDigest(alloc, io, path_a);
+    defer la.recipe.deinit();
+    var lb = try recipe.Recipe.loadFromFileWithDigest(alloc, io, path_b);
+    defer lb.recipe.deinit();
 
     var m = try manifest.Manifest.parseFromYaml(alloc,
         \\package:
@@ -6349,38 +6353,34 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
 
-    // Canonical prepare() is order-independent across CLI/env splits.
-    const d_ab = try resolution.prepare(&m, "", &.{ path_a, path_b });
-    const d_ba = try resolution.prepare(&m, "", &.{ path_b, path_a });
+    // Canonical prepareWithRecipeDigests() is order-independent across recipe orderings.
+    const d_ab = try resolution.prepareWithRecipeDigests(&m, &.{ la.sha256, lb.sha256 });
+    const d_ba = try resolution.prepareWithRecipeDigests(&m, &.{ lb.sha256, la.sha256 });
     try std.testing.expectEqualSlices(u8, &d_ab, &d_ba);
-    const env_ba = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ path_b, path_a });
-    defer alloc.free(env_ba);
-    const d_env = try resolution.prepare(&m, env_ba, &.{});
-    try std.testing.expectEqualSlices(u8, &d_ab, &d_env);
 
-    // Canonical lock matches any recipe order via checkFingerprint, and rejects drift.
+    // Canonical lock matches any recipe order via checkFingerprintWithRecipeDigests, and rejects drift.
     lf.resolution = try lf.fingerprint(&m, "cpu", "dev-a", false, d_ab);
-    const hit_ba = try resolution.checkFingerprint(&lf, &m, "cpu", "dev-a", null, "", &.{ path_b, path_a }, "qpk verify");
+    const hit_ba = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", null, &.{ lb.sha256, la.sha256 }, "qpk verify");
     try std.testing.expect(hit_ba.sort_recipes);
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprint(&lf, &m, "cpu", "dev-b", null, "", &.{ path_a, path_b }, "qpk verify"),
+        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-b", null, &.{ la.sha256, lb.sha256 }, "qpk verify"),
     );
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprint(&lf, &m, "cpu", "dev-a", true, "", &.{ path_a, path_b }, "qpk"),
+        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", true, &.{ la.sha256, lb.sha256 }, "qpk"),
     );
 
     // Legacy input-order lock (written before canonical recipe sorting) still matches unchanged inputs.
-    const legacy_ab = try resolution.prepareOrder(&m, "", &.{ path_a, path_b }, false);
-    const non_canonical_order: [2][]const u8 = if (!std.mem.eql(u8, &legacy_ab, &d_ab))
-        .{ path_a, path_b }
+    const legacy_ab = try resolution.prepareWithRecipeDigestsOrder(&m, &.{ la.sha256, lb.sha256 }, false);
+    const non_canonical_order: [2][64]u8 = if (!std.mem.eql(u8, &legacy_ab, &d_ab))
+        .{ la.sha256, lb.sha256 }
     else
-        .{ path_b, path_a };
-    const non_canonical_inputs = try resolution.prepareOrder(&m, "", &non_canonical_order, false);
+        .{ lb.sha256, la.sha256 };
+    const non_canonical_inputs = try resolution.prepareWithRecipeDigestsOrder(&m, &non_canonical_order, false);
     try std.testing.expect(!std.mem.eql(u8, &non_canonical_inputs, &d_ab));
     lf.resolution = try lf.fingerprint(&m, "cpu", "dev-a", false, non_canonical_inputs);
-    const hit_legacy = try resolution.checkFingerprint(&lf, &m, "cpu", "dev-a", false, "", &non_canonical_order, "qpk");
+    const hit_legacy = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", false, &non_canonical_order, "qpk");
     try std.testing.expect(!hit_legacy.sort_recipes);
 
     // Env target/recipe detection for verify (#412).
@@ -6391,6 +6391,198 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     try std.testing.expect(!resolution.hasEnvTargetOrRecipes(&env));
     try env.put("QPK_RECIPES", "recipes/a.yaml");
     try std.testing.expect(resolution.hasEnvTargetOrRecipes(&env));
+}
+
+test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field-by-field" {
+    const alloc = std.testing.allocator;
+    const dm = @import("quickdevice").devmatch;
+
+    const expectOptEq = struct {
+        fn run(want: ?[]const u8, got: ?[]const u8) !void {
+            if (want) |w| {
+                try std.testing.expect(got != null);
+                try std.testing.expectEqualStrings(w, got.?);
+            } else {
+                try std.testing.expect(got == null);
+            }
+        }
+    }.run;
+
+    const knownOrNull = struct {
+        fn run(s: []const u8) ?[]const u8 {
+            if (s.len == 0 or std.ascii.eqlIgnoreCase(s, "unknown")) return null;
+            return s;
+        }
+    }.run;
+
+    const nzU32 = struct {
+        fn run(v: u32) ?u64 {
+            return if (v == 0) null else @as(u64, v);
+        }
+    }.run;
+
+    const nzU64 = struct {
+        fn run(v: u64) ?u64 {
+            return if (v == 0) null else v;
+        }
+    }.run;
+
+    const cases = [_]struct {
+        name: []const u8,
+        yaml: []const u8,
+        want_unified: ?bool,
+        want_device_id: ?[]const u8,
+    }{
+        .{
+            .name = "full_flat",
+            .yaml =
+                \\schema_version: 1
+                \\name: "Apple M5 Ultra"
+                \\device_id: apple-m5-ultra-80c
+                \\chip: "Apple M5 Ultra"
+                \\vendor: apple
+                \\arch: arm64
+                \\os: macos
+                \\gpu_family: apple10
+                \\endpoints: [metal, cpu]
+                \\cpu_cores: 32
+                \\gpu_cores: 80
+                \\vram_gb: 512
+                \\unified_memory: true
+                \\memory_bandwidth_gbs: 800
+                \\shared_mem_kb: 32
+                \\max_threads_per_group: 1024
+                \\os_version: "26.2"
+                \\driver_version: "26.2"
+                \\runtime_abi: "metal4"
+                \\features: [metal4, nax_fp16]
+                \\tags: [lab, fast]
+                \\overrides:
+                \\  TILE_M: "64"
+                \\
+            ,
+            .want_unified = true,
+            .want_device_id = "apple-m5-ultra-80c",
+        },
+        .{
+            .name = "name_only_derived_id",
+            .yaml =
+                \\schema_version: 1
+                \\name: "Lab Box M4"
+                \\vendor: apple
+                \\endpoints: [metal]
+                \\
+            ,
+            .want_unified = null,
+            .want_device_id = "lab-box-m4",
+        },
+        .{
+            .name = "chip_only_derived_id",
+            .yaml =
+                \\schema_version: 1
+                \\chip: "Apple M4 Max"
+                \\vendor: apple
+                \\endpoints: [metal]
+                \\unified_memory: false
+                \\
+            ,
+            .want_unified = false,
+            .want_device_id = "apple-m4-max",
+        },
+        .{
+            .name = "literal_unknown_and_zero_counts",
+            .yaml =
+                \\schema_version: 1
+                \\device_id: unknown
+                \\chip: unknown
+                \\vendor: unknown
+                \\arch: unknown
+                \\os: unknown
+                \\gpu_family: unknown
+                \\driver_version: unknown
+                \\runtime_abi: unknown
+                \\cpu_cores: 0
+                \\gpu_cores: 0
+                \\vram_gb: 0
+                \\memory_bandwidth_gbs: 0
+                \\shared_mem_kb: 0
+                \\max_threads_per_group: 0
+                \\endpoints: [metal]
+                \\overrides: null
+                \\
+            ,
+            .want_unified = null,
+            .want_device_id = null,
+        },
+        .{
+            .name = "device_wrapper_and_unknown_scalar",
+            .yaml =
+                \\device:
+                \\  schema_version: 1
+                \\  device_id: wrapped-m5
+                \\  vendor: apple
+                \\  endpoints: [metal]
+                \\  slc_exclusive_bytes: 67108864
+                \\
+            ,
+            .want_unified = null,
+            .want_device_id = "wrapped-m5",
+        },
+    };
+
+    for (cases) |tc| {
+        var diag: dm.yaml.ProfileDiagnostic = .{};
+        var prof = try dm.yaml.parseCompleteProfile(alloc, tc.yaml, &diag);
+        defer prof.deinit(alloc);
+
+        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
+        defer probe.deinit(alloc);
+        try recipe.parseDeviceProfileYamlAt(alloc, tc.yaml, tc.name, &probe, true);
+
+        // Identity + string fields: qpk maps "unknown"/empty to null, otherwise exact match.
+        try expectOptEq(tc.want_device_id, probe.device_id);
+        try expectOptEq(knownOrNull(prof.name), probe.name);
+        try expectOptEq(knownOrNull(prof.os_version), probe.os_version);
+        try expectOptEq(knownOrNull(prof.device_id), probe.device_id);
+        try expectOptEq(knownOrNull(prof.device_id), probe.device);
+        try expectOptEq(knownOrNull(prof.chip), probe.chip);
+        try expectOptEq(if (prof.vendor == .unknown) null else prof.vendor.asString(), probe.vendor);
+        try expectOptEq(if (prof.arch == .unknown) null else prof.arch.asString(), probe.arch);
+        try expectOptEq(if (prof.os == .unknown) null else prof.os.asString(), probe.os);
+        try expectOptEq(knownOrNull(prof.gpu_family), probe.gpu_family);
+        try expectOptEq(knownOrNull(prof.driver_version), probe.driver_version);
+        try expectOptEq(knownOrNull(prof.runtime_abi), probe.runtime_abi);
+
+        // Counts: qpk maps 0 to null, otherwise exact match.
+        try std.testing.expectEqual(nzU32(prof.cpu_cores), probe.cpu_cores);
+        try std.testing.expectEqual(nzU32(prof.gpu_cores), probe.gpu_cores);
+        try std.testing.expectEqual(nzU64(prof.vram_gb), probe.memory_gib);
+        try std.testing.expectEqual(nzU64(prof.memory_bandwidth_gbs), probe.memory_bandwidth_gbs);
+        try std.testing.expectEqual(nzU32(prof.shared_mem_kb), probe.shared_mem_kb);
+        try std.testing.expectEqual(nzU32(prof.max_threads_per_group), probe.max_threads_per_group);
+
+        // unified_memory provenance: null when omitted, bool when explicitly present.
+        try std.testing.expectEqual(tc.want_unified, probe.unified_memory);
+
+        // Lists + overrides exact parity.
+        try std.testing.expectEqual(prof.endpoints.len, probe.endpoints.items.len);
+        for (prof.endpoints, probe.endpoints.items) |want_ep, got_ep| {
+            try std.testing.expectEqualStrings(want_ep, got_ep);
+        }
+        try std.testing.expectEqual(prof.features.len, probe.features.items.len);
+        for (prof.features, probe.features.items) |want_f, got_f| {
+            try std.testing.expectEqualStrings(want_f, got_f);
+        }
+        try std.testing.expectEqual(prof.tags.len, probe.tags.items.len);
+        for (prof.tags, probe.tags.items) |want_t, got_t| {
+            try std.testing.expectEqualStrings(want_t, got_t);
+        }
+        try std.testing.expectEqual(prof.overrides.len, probe.overrides.count());
+        for (prof.overrides) |kv| {
+            const got_v = probe.overrides.get(kv.key) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(kv.value, got_v);
+        }
+    }
 }
 
 test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from env map" {
@@ -7096,6 +7288,49 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
         defer alloc.free(out);
         try std.testing.expectEqualStrings("NAX=1 DEV=unset\n", out);
     }
+}
+
+test "#348: loadFromFileWithDigest hashes exact parsed bytes and prepareWithRecipeDigests never reopens recipe" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const resolution = @import("resolution.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const text =
+        \\recipe:
+        \\  name: single-open
+        \\target:
+        \\  endpoint: cpu
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "r.yaml", .data = text });
+    const r_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/r.yaml", .{&tmp.sub_path});
+    defer alloc.free(r_path);
+
+    var loaded = try recipe.Recipe.loadFromFileWithDigest(alloc, io, r_path);
+    defer loaded.recipe.deinit();
+    const expected_hex = fsopen.sha256BytesHex(text);
+    try std.testing.expectEqualSlices(u8, &expected_hex, &loaded.sha256);
+
+    // Delete the recipe file on disk; resolution.prepareWithRecipeDigests must still succeed
+    // using the exact parsed bytes' digest with zero second open (#348).
+    try tmp.dir.deleteFile(io, "r.yaml");
+
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: single-open-app
+        \\  version: 0.1.0
+        \\
+    );
+    defer m.deinit();
+
+    const got = try resolution.prepareWithRecipeDigests(&m, &.{loaded.sha256});
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(&expected_hex);
+    var expected_digest: [32]u8 = undefined;
+    h.final(&expected_digest);
+    try std.testing.expectEqualSlices(u8, &expected_digest, &got);
 }
 
 test {

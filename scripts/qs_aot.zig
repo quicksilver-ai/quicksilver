@@ -24,7 +24,7 @@ const builtin = @import("builtin");
 const metal_units = @import("metal_units");
 
 const IDENTITY_FORMAT = "qs-aot-identity-v1";
-const PROBE_FORMAT = "qs-aot-probe-v1";
+const PROBE_FORMAT = "qs-aot-probe-v2";
 
 const MathFlagKind = enum {
     fmetal_math_mode,
@@ -72,6 +72,7 @@ const ProbeRecord = struct {
     has_metal4: bool,
     metal4_needs_min_os: bool,
     probe_metal32_base: []const u8,
+    probe_metal32_minos: []const u8,
     probe_math_fmetal: []const u8,
     probe_math_fmath: []const u8,
     probe_metal4_base: []const u8,
@@ -79,6 +80,7 @@ const ProbeRecord = struct {
 
     fn deinit(self: ProbeRecord, allocator: std.mem.Allocator) void {
         allocator.free(self.probe_metal32_base);
+        allocator.free(self.probe_metal32_minos);
         allocator.free(self.probe_math_fmetal);
         allocator.free(self.probe_math_fmath);
         allocator.free(self.probe_metal4_base);
@@ -1243,6 +1245,7 @@ fn serializeProbeRecord(allocator: std.mem.Allocator, pr: ProbeRecord) ![]u8 {
             "has_metal4={d}\n" ++
             "metal4_needs_min_os={d}\n" ++
             "probe_metal32_base={s}\n" ++
+            "probe_metal32_minos={s}\n" ++
             "probe_math_fmetal={s}\n" ++
             "probe_math_fmath={s}\n" ++
             "probe_metal4_base={s}\n" ++
@@ -1253,6 +1256,7 @@ fn serializeProbeRecord(allocator: std.mem.Allocator, pr: ProbeRecord) ![]u8 {
             @intFromBool(pr.has_metal4),
             @intFromBool(pr.metal4_needs_min_os),
             pr.probe_metal32_base,
+            pr.probe_metal32_minos,
             pr.probe_math_fmetal,
             pr.probe_math_fmath,
             pr.probe_metal4_base,
@@ -1268,6 +1272,7 @@ fn parseProbeRecord(allocator: std.mem.Allocator, content: []const u8) !ProbeRec
     var has_metal4: ?bool = null;
     var metal4_needs_min_os: ?bool = null;
     var probe_metal32_base: ?[]const u8 = null;
+    var probe_metal32_minos: ?[]const u8 = null;
     var probe_math_fmetal: ?[]const u8 = null;
     var probe_math_fmath: ?[]const u8 = null;
     var probe_metal4_base: ?[]const u8 = null;
@@ -1294,6 +1299,8 @@ fn parseProbeRecord(allocator: std.mem.Allocator, content: []const u8) !ProbeRec
             metal4_needs_min_os = try parseBool01(val);
         } else if (std.mem.eql(u8, key, "probe_metal32_base")) {
             probe_metal32_base = val;
+        } else if (std.mem.eql(u8, key, "probe_metal32_minos")) {
+            probe_metal32_minos = val;
         } else if (std.mem.eql(u8, key, "probe_math_fmetal")) {
             probe_math_fmetal = val;
         } else if (std.mem.eql(u8, key, "probe_math_fmath")) {
@@ -1308,8 +1315,10 @@ fn parseProbeRecord(allocator: std.mem.Allocator, content: []const u8) !ProbeRec
     }
 
     if (!format_ok) return error.InvalidProbeRecord;
-    const p32 = try allocator.dupe(u8, probe_metal32_base orelse return error.InvalidProbeRecord);
-    errdefer allocator.free(p32);
+    const p32b = try allocator.dupe(u8, probe_metal32_base orelse return error.InvalidProbeRecord);
+    errdefer allocator.free(p32b);
+    const p32m = try allocator.dupe(u8, probe_metal32_minos orelse return error.InvalidProbeRecord);
+    errdefer allocator.free(p32m);
     const pfm = try allocator.dupe(u8, probe_math_fmetal orelse return error.InvalidProbeRecord);
     errdefer allocator.free(pfm);
     const pfa = try allocator.dupe(u8, probe_math_fmath orelse return error.InvalidProbeRecord);
@@ -1323,7 +1332,8 @@ fn parseProbeRecord(allocator: std.mem.Allocator, content: []const u8) !ProbeRec
         .metal32_needs_min_os = metal32_needs_min_os orelse return error.InvalidProbeRecord,
         .has_metal4 = has_metal4 orelse return error.InvalidProbeRecord,
         .metal4_needs_min_os = metal4_needs_min_os orelse return error.InvalidProbeRecord,
-        .probe_metal32_base = p32,
+        .probe_metal32_base = p32b,
+        .probe_metal32_minos = p32m,
         .probe_math_fmetal = pfm,
         .probe_math_fmath = pfa,
         .probe_metal4_base = p4b,
@@ -1394,45 +1404,48 @@ fn runProbeMode(
     const m40_std = metal_units.MetalStd.metal4_0.stdFlag();
     const m40_min_os = metal_units.MetalStd.metal4_0.minOsFlag();
 
-    // Probe 1: metal3.2 — prefer explicit minOsFlag() so -isysroot pins SDK metadata without bumping
-    // the Metal 3.2 deployment triple above air64_v27-apple-macosx15.0.0 (matching main).
-    // Fall back to omitting minOsFlag() only if rejected with an admitted pins.tsv class.
-    const r_m32_min = try runClassifiedProbe(
+    // Probe 1: metal3.2 — probe bare `-std=metal3.2` (with `-isysroot <sdk>`) FIRST and omit
+    // `-mmacosx-version-min=15.0` whenever accepted so every precompiled unit's AIR target triple
+    // matches `xcrun -sdk macosx` and runtime Metal JIT (no silent AIR version downgrade).
+    // Fall back to `m32_min_os` only if rejected with an admitted pins.tsv class.
+    const r_m32_base = try runClassifiedProbe(
         gpa,
         io,
         &clean_env,
         id,
         rejects.items,
-        "metal32_minos",
+        "metal32_base",
         p32_src,
         p32_air,
         p32_lib,
-        &.{ m32_std, m32_min_os },
+        &.{m32_std},
     );
-    var p32_tag: []u8 = r_m32_min.tag;
-    defer gpa.free(p32_tag);
+    const p32_base_tag: []u8 = r_m32_base.tag;
+    defer gpa.free(p32_base_tag);
+    var p32_minos_tag: []u8 = try gpa.dupe(u8, "skipped");
+    defer gpa.free(p32_minos_tag);
 
-    var metal32_needs_min_os = true;
-    if (!r_m32_min.accepted) {
-        const r_m32_base = try runClassifiedProbe(
+    var metal32_needs_min_os = false;
+    if (!r_m32_base.accepted) {
+        const r_m32_min = try runClassifiedProbe(
             gpa,
             io,
             &clean_env,
             id,
             rejects.items,
-            "metal32_base",
+            "metal32_minos",
             p32_src,
             p32_air,
             p32_lib,
-            &.{m32_std},
+            &.{ m32_std, m32_min_os },
         );
-        gpa.free(p32_tag);
-        p32_tag = r_m32_base.tag;
-        if (!r_m32_base.accepted) {
-            std.debug.print("[qs-aot] ERROR: Metal 3.2 probe rejected with and without {s} ({s})\n", .{ m32_min_os, p32_tag });
+        gpa.free(p32_minos_tag);
+        p32_minos_tag = r_m32_min.tag;
+        if (!r_m32_min.accepted) {
+            std.debug.print("[qs-aot] ERROR: Metal 3.2 probe rejected with and without {s} ({s})\n", .{ m32_min_os, p32_minos_tag });
             return error.ReportedFailure;
         }
-        metal32_needs_min_os = false;
+        metal32_needs_min_os = true;
     }
 
     // Probe 2: math mode flag (-fmetal-math-mode=safe -> -fmath-mode=safe -> -fno-fast-math)
@@ -1533,44 +1546,49 @@ fn runProbeMode(
         const p40_lib = try std.fs.path.join(gpa, &.{ tmp_abs, "probe40.metallib" });
         defer gpa.free(p40_lib);
 
-        // Prefer explicit minOsFlag() so -isysroot pins SDK metadata without bumping
-        // the Metal 4.0 deployment triple above air64_v28-apple-macosx26.0.0 (matching main).
-        const r_m4_min = try runClassifiedProbe(
+        // Probe bare `-std=metal4.0` (with `-isysroot <sdk>`) FIRST and omit `-mmacosx-version-min=26.0`
+        // whenever accepted. Pinning `-mmacosx-version-min=26.0` downgrades Metal 4.0 NAX
+        // `mpp::tensor_ops::matmul2d` AIR from `air64_v29-apple-macosx27.2.0` to
+        // `air64_v28-apple-macosx26.0.0`, which causes silent numerical corruption (e.g. half-scale
+        // Q4-G64 NAX accumulation and SDPA drift) on Metal 4.1 / M5 NAX hardware.
+        // Fall back to `m40_min_os` only if the toolchain rejects bare `-std=metal4.0` with an
+        // admitted pins.tsv reject class.
+        const r_m4_base = try runClassifiedProbe(
             gpa,
             io,
             &clean_env,
             id,
             rejects.items,
-            "metal40_minos",
+            "metal40_base",
             p40_src,
             p40_air,
             p40_lib,
-            &.{ m40_std, m40_min_os },
+            &.{m40_std},
         );
-        gpa.free(p4_minos_tag);
-        p4_minos_tag = r_m4_min.tag;
+        gpa.free(p4_base_tag);
+        p4_base_tag = r_m4_base.tag;
 
-        if (r_m4_min.accepted) {
+        if (r_m4_base.accepted) {
             has_metal4 = true;
-            metal4_needs_min_os = true;
+            metal4_needs_min_os = false;
         } else {
-            const r_m4_base = try runClassifiedProbe(
+            const r_m4_min = try runClassifiedProbe(
                 gpa,
                 io,
                 &clean_env,
                 id,
                 rejects.items,
-                "metal40_base",
+                "metal40_minos",
                 p40_src,
                 p40_air,
                 p40_lib,
-                &.{m40_std},
+                &.{ m40_std, m40_min_os },
             );
-            gpa.free(p4_base_tag);
-            p4_base_tag = r_m4_base.tag;
-            if (r_m4_base.accepted) {
+            gpa.free(p4_minos_tag);
+            p4_minos_tag = r_m4_min.tag;
+            if (r_m4_min.accepted) {
                 has_metal4 = true;
-                metal4_needs_min_os = false;
+                metal4_needs_min_os = true;
             } else {
                 std.debug.print(
                     "[qs-aot] ERROR: declared metal4.0 units require a Metal 4 SDK, but '{s}' rejected {s} (refusing silent Metal 3.2 fallback)\n",
@@ -1586,7 +1604,8 @@ fn runProbeMode(
         .metal32_needs_min_os = metal32_needs_min_os,
         .has_metal4 = has_metal4,
         .metal4_needs_min_os = metal4_needs_min_os,
-        .probe_metal32_base = p32_tag,
+        .probe_metal32_base = p32_base_tag,
+        .probe_metal32_minos = p32_minos_tag,
         .probe_math_fmetal = r_fmetal.tag,
         .probe_math_fmath = r_fmath_tag,
         .probe_metal4_base = p4_base_tag,

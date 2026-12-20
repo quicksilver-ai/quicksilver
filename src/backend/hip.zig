@@ -82,6 +82,10 @@ fn unimplCommit(_: *anyopaque) Error!void {
 fn unimplWait(_: *anyopaque) Error!hal.Timing {
     return Error.UnsupportedOperation;
 }
+fn unimplAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
+    // no completion hook (#295)
+    return Error.UnsupportedOperation;
+}
 fn lastError() []const u8 {
     return "ROCm/HIP backend is not enabled in this build (compile on AMD ROCm host with libamdhip64 + libhiprtc)";
 }
@@ -125,7 +129,7 @@ pub const vtable: hal.VTable = .{
     .encLaunchBlocks = noopLaunch,
     .encLaunchThreads = noopLaunch,
     .encEnd = noopRelease,
-    .cmdAddCompletedHandler = null,
+    .cmdAddCompletedHandler = unimplAddCompletedHandler,
     .cmdCommitAsync = unimplCommit,
     .cmdWait = unimplWait,
     .cmdCommitAndWait = unimplWait,

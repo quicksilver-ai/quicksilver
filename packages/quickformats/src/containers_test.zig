@@ -310,17 +310,18 @@ test "manifest: per-tensor override manifests validate fields and reject unknown
 
     const t = parsed.get("model.layers.0.mlp.down_proj.weight").?;
     try std.testing.expectEqualStrings("L4G16-H256-B256F", t.format);
-    try std.testing.expectEqual(@as(u32, 16), t.group_size);
-    try std.testing.expectEqual(@as(u32, 256), t.block_size);
-    try std.testing.expectEqual(manifest.ScaleDType.f32, t.scale_dtype);
-    try std.testing.expectEqual(manifest.Orientation.col_major_nn, t.orientation);
+    try std.testing.expectEqual(@as(?u32, 16), t.group_size);
+    try std.testing.expectEqual(@as(?u32, 256), t.block_size);
+    try std.testing.expectEqual(@as(?manifest.ScaleDType, .f32), t.scale_dtype);
+    try std.testing.expectEqual(@as(?manifest.Orientation, .col_major_nn), t.orientation);
     try std.testing.expectEqual(manifest.StorageLayout.split_tensors, t.storage.?);
     try std.testing.expectEqual(manifest.TransformKind.fwht_256, t.transform.?);
     try std.testing.expectEqual(manifest.ZeroPointKind.symmetric, t.zero_point.?);
     try std.testing.expectEqual(manifest.PackOrder.interleaved8, t.pack_order.?);
-    try std.testing.expectEqual(@as(u8, 35), t.rate_x8);
-    try std.testing.expect(t.precision_sensitive);
-    try std.testing.expectEqual(@as(u32, 2), t.source_version);
+    try std.testing.expectEqual(@as(?u8, 35), t.rate_x8);
+    try std.testing.expectEqual(@as(?bool, true), t.precision_sensitive);
+    try std.testing.expectEqual(@as(?u32, 1), t.version);
+    try std.testing.expectEqual(@as(?u32, 2), t.source_version);
     try std.testing.expectEqualStrings("model.layers.0.mlp.down_proj.scales", t.scales.?);
     try std.testing.expectEqualStrings("model.layers.0.mlp.down_proj.qzeros", t.biases_or_zeros.?);
     try std.testing.expectEqualStrings("model.layers.0.mlp.down_proj.super", t.super_scales.?);
@@ -330,6 +331,12 @@ test "manifest: per-tensor override manifests validate fields and reject unknown
     const head = parsed.get("lm_head.weight").?;
     try std.testing.expectEqualStrings("BF16", head.format);
     try std.testing.expectEqual(manifest.StorageLayout.raw_dense, head.storage.?);
+    try std.testing.expectEqual(@as(?u32, null), head.group_size);
+    try std.testing.expectEqual(@as(?u32, null), head.block_size);
+    try std.testing.expectEqual(@as(?manifest.ScaleDType, null), head.scale_dtype);
+    try std.testing.expectEqual(@as(?manifest.Orientation, null), head.orientation);
+    try std.testing.expectEqual(@as(?bool, null), head.precision_sensitive);
+    try std.testing.expectEqual(@as(?u8, null), head.rate_x8);
 
     // A bare tensor map (no envelope) also parses.
     var bare = try manifest.parseOverrides(alloc,
@@ -337,7 +344,7 @@ test "manifest: per-tensor override manifests validate fields and reject unknown
     );
     defer bare.deinit();
     try std.testing.expectEqual(@as(usize, 1), bare.tensors.len);
-    try std.testing.expectEqual(manifest.Orientation.row_major_nt, bare.get("embed_tokens.weight").?.orientation);
+    try std.testing.expectEqual(@as(?manifest.Orientation, .row_major_nt), bare.get("embed_tokens.weight").?.orientation);
 
     // Unknown fields, missing format, and bad enum values are rejected.
     const bad_cases = [_]struct { json: []const u8, err: manifest.Error }{

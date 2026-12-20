@@ -754,6 +754,9 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
         fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
         fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
         fn encEnd(_: *anyopaque) void {}
+        fn cmdAddCompletedHandler(_: *anyopaque, _: qs.backend.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
         fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
         fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
             return .{};
@@ -804,7 +807,7 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
-            .cmdAddCompletedHandler = null,
+            .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -1011,6 +1014,9 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
         fn cmdCommitAsync(_: *anyopaque) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
+        fn cmdAddCompletedHandler(_: *anyopaque, _: qs.backend.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
         fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
             return qs.Error.UnsupportedOperation;
         }
@@ -1060,7 +1066,7 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
-            .cmdAddCompletedHandler = null,
+            .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -1121,14 +1127,14 @@ test "VL-E1 R12: backend discovery records failed plugin loads and refuses silen
     try std.testing.expect(reg.lastDiscoveryError().len > 0);
     try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), "libquickmetal") != null);
     try std.testing.expect(reg.hasLoadFailure(.metal));
-    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
-    // The refused Metal plugin must fail loudly on both `getVTable` and `getVTableChecked` (never silent fallback).
-    try std.testing.expectError(error.PluginRefused, reg.resolveVTable(.metal));
-    try std.testing.expectError(error.PluginRefused, qs.backend.getVTable(.metal));
-    try std.testing.expectError(error.PluginRefused, qs.backend.getVTableChecked(.metal));
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginLoadFailed), reg.loadFailureError(.metal));
+    // A failed Metal plugin load must fail loudly on both `getVTable` and `getVTableChecked` (never silent fallback).
+    try std.testing.expectError(error.PluginLoadFailed, reg.resolveVTable(.metal));
+    try std.testing.expectError(error.PluginLoadFailed, qs.backend.getVTable(.metal));
+    try std.testing.expectError(error.PluginLoadFailed, qs.backend.getVTableChecked(.metal));
     if (@import("builtin").os.tag == .macos) {
-        try std.testing.expectError(error.PluginRefused, qs.backend.defaultVTable());
-        try std.testing.expectError(error.PluginRefused, qs.Event.fromExternal(0x1234));
+        try std.testing.expectError(error.PluginLoadFailed, qs.backend.defaultVTable());
+        try std.testing.expectError(error.PluginLoadFailed, qs.Event.fromExternal(0x1234));
     }
     reg.clearDiscoveryFailuresForTest();
     try std.testing.expect(!reg.hasLoadFailure(.metal));
@@ -1496,12 +1502,12 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     };
     CbProbe.fired = 0;
     const cb_ctx: *anyopaque = @ptrFromInt(0x7070);
-    try vt.cmdAddCompletedHandler.?(@ptrFromInt(0x5050), CbProbe.onDone, cb_ctx);
+    try vt.cmdAddCompletedHandler(@ptrFromInt(0x5050), CbProbe.onDone, cb_ctx);
     try std.testing.expectEqual(@as(usize, 1), Rec.completed_calls);
     try std.testing.expectEqual(@as(?*anyopaque, cb_ctx), Rec.completed_ctx);
     try std.testing.expectEqual(@as(usize, 1), CbProbe.fired);
     Rec.completed_rc = -1;
-    try std.testing.expectError(qs.Error.CommandBufferCommitFailed, vt.cmdAddCompletedHandler.?(@ptrFromInt(0x5050), CbProbe.onDone, cb_ctx));
+    try std.testing.expectError(qs.Error.CommandBufferCommitFailed, vt.cmdAddCompletedHandler(@ptrFromInt(0x5050), CbProbe.onDone, cb_ctx));
     Rec.completed_rc = 0;
 
     // 3. Round-trip through `exportZigVTable` preserves null vs non-null optional slots and
@@ -1653,6 +1659,9 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         fn encSetBy(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
         fn encSetSm(_: *anyopaque, _: usize, _: u32) void {}
         fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
         fn cmdCommit(_: *anyopaque) qs.Error!void {}
         fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
             return .{};
@@ -1700,7 +1709,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             .encLaunchBlocks = encLaunch,
             .encLaunchThreads = encLaunch,
             .encEnd = noop1,
-            .cmdAddCompletedHandler = null,
+            .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommit,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdWait,
@@ -1741,12 +1750,14 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expect(dev.supportsBufferPurge());
     try std.testing.expect(queue.supportsResidency());
 
+    const ctx_hc = try qs.HoldContext.createForQueue(queue.raw, queue.vt.residencyAdd, queue.vt.residencyRemove, queue.vt.residencyCommit);
     var ctx: qs.Context = .{
         .allocator = std.testing.allocator,
         .dev = dev,
         .queue = queue,
         .pipelines = qs.PipelineCache.init(std.testing.allocator),
-        .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.vt),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Rec.vt, ctx_hc),
+        .hold_ctx = ctx_hc,
     };
     defer ctx.deinit();
 
@@ -1777,9 +1788,9 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expectEqual(@as(usize, 2), Rec.res_rem_calls);
     try std.testing.expectEqual(@as(usize, 2), Rec.res_commit_calls);
 
-    // 2. SlabPool warmSpecs, acquire, evictToLimitLocked, freeImmediateLocked, reapCompletedLocked,
-    //    clearCache, and deinit (with both completed cached and in-flight pending_free buffers).
-    var pool = try qs.SlabPool.init(std.testing.allocator, dev, queue);
+    // 2. MemPool (`SlabPool`) warmSpecs, acquire, evictToLimitLocked, clearCache, immediate
+    //    release when cache_limit == 0, and deinit (owner-teardown eviction + purge).
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, ctx.holdContext());
     const warm_specs = [_]qs.WarmSpec{.{ .bytes = 4096, .count = 2 }};
     const warmed = pool.warmSpecs(&warm_specs, 64 * 1024);
     try std.testing.expectEqual(@as(usize, 2 * 4096), warmed);
@@ -1801,51 +1812,30 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expectEqual(commit_before_evict + 2, Rec.res_commit_calls);
     try std.testing.expectEqual(purge_before_evict + 2, Rec.purge_calls);
 
-    // 2c. freeImmediateLocked: with cache_limit == 0, releasing a completed buffer frees immediately.
+    // 2c. freeImmediateLocked: with cache_limit == 0, releasing a GPU-idle buffer frees immediately.
     _ = pool.setCacheLimit(0);
     const pb_imm = try pool.acquire(4096);
     const rem_before_imm = Rec.res_rem_calls;
     const commit_before_imm = Rec.res_commit_calls;
     const purge_before_imm = Rec.purge_calls;
-    pool.release(pb_imm, 5); // completed (5 <= event_val == 10)
+    pool.release(pb_imm);
     try std.testing.expectEqual(pb_imm.buf.raw, Rec.last_res_rem_buf.?);
     try std.testing.expectEqual(pb_imm.buf.raw, Rec.last_purge_buf.?);
     try std.testing.expectEqual(rem_before_imm + 1, Rec.res_rem_calls);
     try std.testing.expectEqual(commit_before_imm + 1, Rec.res_commit_calls);
     try std.testing.expectEqual(purge_before_imm + 1, Rec.purge_calls);
 
-    // 2d. reapCompletedLocked: releasing an in-flight buffer defers to pending_free; advancing the
-    //     event and calling reapCompleted() evicts, commits, and purges it.
-    const pb_reap = try pool.acquire(4096);
-    const rem_before_reap = Rec.res_rem_calls;
-    const commit_before_reap = Rec.res_commit_calls;
-    const purge_before_reap = Rec.purge_calls;
-    pool.release(pb_reap, 20); // in-flight (20 > event_val == 10)
-    try std.testing.expectEqual(rem_before_reap, Rec.res_rem_calls);
-    try std.testing.expectEqual(purge_before_reap, Rec.purge_calls);
-    Rec.event_val = 25;
-    pool.reapCompleted();
-    try std.testing.expectEqual(pb_reap.buf.raw, Rec.last_res_rem_buf.?);
-    try std.testing.expectEqual(pb_reap.buf.raw, Rec.last_purge_buf.?);
-    try std.testing.expectEqual(rem_before_reap + 1, Rec.res_rem_calls);
-    try std.testing.expectEqual(commit_before_reap + 1, Rec.res_commit_calls);
-    try std.testing.expectEqual(purge_before_reap + 1, Rec.purge_calls);
-
-    // 2e. deinit: populate BOTH a completed bucket entry AND an in-flight pending_free entry,
-    //     then call deinit() without clearCache(). Both are evicted & committed, but only the
-    //     completed entry is purged (`allCompleted` guard holds on the in-flight entry).
+    // 2d. deinit: populate a cached bucket entry and call deinit() without clearCache().
+    //     Every pooled slab is already GPU-idle (handler-gated), so deinit() evicts, commits, and purges it.
     _ = pool.setCacheLimit(4096);
     const pb_deinit_cached = try pool.acquire(4096);
-    const pb_deinit_inflight = try pool.acquire(8192);
-    pool.release(pb_deinit_cached, 5); // completed -> cached in buckets (4096 bytes)
-    pool.release(pb_deinit_inflight, 30); // > 4096 cache limit & in-flight (30 > 25) -> pending_free
+    pool.release(pb_deinit_cached); // cached in buckets (4096 bytes)
     try std.testing.expectEqual(@as(usize, 4096), pool.pooledBytes());
-    try std.testing.expectEqual(@as(usize, 8192), pool.pendingFreeBytes());
     const rem_before_deinit = Rec.res_rem_calls;
     const commit_before_deinit = Rec.res_commit_calls;
     const purge_before_deinit = Rec.purge_calls;
     pool.deinit();
-    try std.testing.expectEqual(rem_before_deinit + 2, Rec.res_rem_calls);
+    try std.testing.expectEqual(rem_before_deinit + 1, Rec.res_rem_calls);
     try std.testing.expectEqual(commit_before_deinit + 1, Rec.res_commit_calls);
     try std.testing.expectEqual(purge_before_deinit + 1, Rec.purge_calls);
     try std.testing.expect(Rec.commit_before_purge_ok);
@@ -1864,21 +1854,23 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expect(!null_queue.supportsResidency());
     try std.testing.expectEqualStrings("", null_dev.archName(&arch_buf));
 
+    const null_hc = try qs.HoldContext.createForQueue(null_queue.raw, null_queue.vt.residencyAdd, null_queue.vt.residencyRemove, null_queue.vt.residencyCommit);
     var null_ctx: qs.Context = .{
         .allocator = std.testing.allocator,
         .dev = null_dev,
         .queue = null_queue,
         .pipelines = qs.PipelineCache.init(std.testing.allocator),
-        .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.null_vt),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Rec.null_vt, null_hc),
+        .hold_ctx = null_hc,
     };
     defer null_ctx.deinit();
     _ = try null_ctx.wraps.wrapExternal(null_dev, backing.ptr, backing.len);
     null_ctx.invalidateExternalRange(backing.ptr, backing.len);
     try std.testing.expectEqual(@as(usize, 0), null_ctx.wraps.count());
 
-    var null_pool = try qs.SlabPool.init(std.testing.allocator, null_dev, null_queue);
+    var null_pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, null_dev, null_queue, null_ctx.holdContext());
     const null_pb = try null_pool.acquire(4096);
-    null_pool.release(null_pb, 5);
+    null_pool.release(null_pb);
     null_pool.clearCache();
     null_pool.deinit();
     try std.testing.expectEqual(@as(usize, 0), Rec.arch_calls);
@@ -1913,12 +1905,14 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         const p_queue: qs.Stream = .{ .vt = pvt, .raw = STREAM_RAW };
         try std.testing.expect(!p_queue.supportsResidency());
 
+        const p_hc = try qs.HoldContext.createForQueue(p_queue.raw, p_queue.vt.residencyAdd, p_queue.vt.residencyRemove, p_queue.vt.residencyCommit);
         var p_ctx: qs.Context = .{
             .allocator = std.testing.allocator,
             .dev = p_dev,
             .queue = p_queue,
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, pvt),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, pvt, p_hc),
+            .hold_ctx = p_hc,
         };
         defer p_ctx.deinit();
         p_ctx.makeBufferResident(ext_buf);
@@ -1928,9 +1922,9 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         p_ctx.invalidateExternalRange(backing.ptr, backing.len);
         try std.testing.expectEqual(@as(usize, 0), p_ctx.wraps.count());
 
-        var p_pool = try qs.SlabPool.init(std.testing.allocator, p_dev, p_queue);
+        var p_pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, p_dev, p_queue, p_ctx.holdContext());
         const p_pb = try p_pool.acquire(4096);
-        p_pool.release(p_pb, 5);
+        p_pool.release(p_pb);
         p_pool.clearCache();
         p_pool.deinit();
 
@@ -2027,6 +2021,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
         fn encSetBy(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
         fn encSetSm(_: *anyopaque, _: usize, _: u32) void {}
         fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdAddCompleted(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {}
         fn cmdCommit(_: *anyopaque) qs.Error!void {}
         fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
             return .{};
@@ -2074,7 +2069,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .encLaunchBlocks = encLaunch,
             .encLaunchThreads = encLaunch,
             .encEnd = noop1,
-            .cmdAddCompletedHandler = null,
+            .cmdAddCompletedHandler = cmdAddCompleted,
             .cmdCommitAsync = cmdCommit,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdWait,
@@ -2189,12 +2184,14 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .info = .{ .backend = vt.kind, .has_unified_memory = true },
         };
         const queue: qs.Stream = .{ .vt = vt, .raw = STREAM_RAW };
+        const hc_rt = try qs.HoldContext.createForQueue(queue.raw, vt.residencyAdd, vt.residencyRemove, vt.residencyCommit);
         const ctx: qs.Context = .{
             .allocator = std.testing.allocator,
             .dev = dev,
             .queue = queue,
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, vt),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, vt, hc_rt),
+            .hold_ctx = hc_rt,
         };
         const wired_opt = try qs.mlx.slice_a_test.exerciseRuntimeInitResidencyForTest(ctx);
         const wired = wired_opt orelse return error.TestUnexpectedResult;
@@ -2749,8 +2746,22 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
         fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
         fn encEnd(_: *anyopaque) void {}
+        var pending_fn: ?qs.backend.CmdCompletedFn = null;
+        var pending_ctx: ?*anyopaque = null;
+        fn cmdAddCompletedHandler(_: *anyopaque, f: qs.backend.CmdCompletedFn, ctx: ?*anyopaque) qs.Error!void {
+            pending_fn = f;
+            pending_ctx = ctx;
+        }
         fn cmdCommitAsync(_: *anyopaque) qs.Error!void {
-            if (fail_commit) return qs.Error.CommandBufferCommitFailed;
+            if (fail_commit) {
+                pending_fn = null;
+                return qs.Error.CommandBufferCommitFailed;
+            }
+            if (pending_fn) |f| {
+                const c = pending_ctx;
+                pending_fn = null;
+                f(c, 0);
+            }
         }
         fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
             if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
@@ -2805,7 +2816,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
-            .cmdAddCompletedHandler = null,
+            .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -2971,10 +2982,10 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         const t0 = try sched.beginRound();
         var cb0 = try qs.CommandBuffer.begin(mock_stream, false);
         errdefer cb0.release();
-        try sched.submitAsync(t0, &cb0);
-
         Mock.fail_wait = true;
         defer Mock.fail_wait = false;
+        try sched.submitAsync(t0, &cb0);
+
         try std.testing.expectError(qs.Error.CommandBufferExecutionFailed, sched.waitSlot(0));
         try std.testing.expect(sched.poisoned);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
@@ -4316,6 +4327,9 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
         fn encSetBy(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
         fn encSetS(_: *anyopaque, _: usize, _: u32) void {}
         fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdAddCompletedHandler(_: *anyopaque, _: qs.backend.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {
+            return qs.Error.UnsupportedOperation;
+        }
         fn cmdCommit(_: *anyopaque) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
@@ -4366,7 +4380,7 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .encLaunchBlocks = encLaunch,
                 .encLaunchThreads = encLaunch,
                 .encEnd = noopRel,
-                .cmdAddCompletedHandler = null,
+                .cmdAddCompletedHandler = cmdAddCompletedHandler,
                 .cmdCommitAsync = cmdCommit,
                 .cmdWait = cmdWait,
                 .cmdCommitAndWait = cmdWait,
@@ -4617,10 +4631,24 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             calls += 1;
             enc_end_calls += 1;
         }
+        var pending_fn: ?qs.backend.CmdCompletedFn = null;
+        var pending_ctx: ?*anyopaque = null;
+        fn cmdAddCompletedHandler(_: *anyopaque, f: qs.backend.CmdCompletedFn, ctx: ?*anyopaque) qs.Error!void {
+            pending_fn = f;
+            pending_ctx = ctx;
+        }
         fn cmdCommitAsync(_: *anyopaque) qs.Error!void {
             calls += 1;
             commit_async_calls += 1;
-            if (fail_commit_async) return qs.Error.CommandBufferCommitFailed;
+            if (fail_commit_async) {
+                pending_fn = null;
+                return qs.Error.CommandBufferCommitFailed;
+            }
+            if (pending_fn) |f| {
+                const c = pending_ctx;
+                pending_fn = null;
+                f(c, 0);
+            }
         }
         fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
             calls += 1;
@@ -4681,7 +4709,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
-            .cmdAddCompletedHandler = null,
+            .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -4944,7 +4972,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         try std.testing.expectError(qs.Error.UnsupportedOperation, cb_w_copy.commitAsync());
 
         Counting.reset();
-        Counting.fail_commit_wait = true;
+        Counting.fail_wait = true;
         var cb_cw = try qs.CommandBuffer.begin(stream, false);
         const cb_cw_copy = cb_cw;
         try std.testing.expectError(qs.Error.CommandBufferExecutionFailed, cb_cw.commitAndWait());
@@ -4999,12 +5027,15 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             }
         }
         Counting.reset();
+        const step_hc = try qs.HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit);
+        defer step_hc.destroy();
         var ctx = qs.Context{
             .allocator = std.testing.allocator,
             .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
             .queue = stream,
             .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.buffer.WrapCache.initWithVTable(std.testing.allocator, &Counting.vt),
+            .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Counting.vt, step_hc),
+            .hold_ctx = step_hc,
         };
         defer ctx.pipelines.deinit();
         defer ctx.wraps.deinit();
@@ -5101,8 +5132,19 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
         fn encEnd(_: *anyopaque) void {
             backend_calls += 1;
         }
+        var pending_fn: ?qs.backend.CmdCompletedFn = null;
+        var pending_ctx: ?*anyopaque = null;
+        fn cmdAddCompletedHandler(_: *anyopaque, f: qs.backend.CmdCompletedFn, ctx: ?*anyopaque) qs.Error!void {
+            pending_fn = f;
+            pending_ctx = ctx;
+        }
         fn cmdCommitAsync(_: *anyopaque) qs.Error!void {
             backend_calls += 1;
+            if (pending_fn) |f| {
+                const c = pending_ctx;
+                pending_fn = null;
+                f(c, 0);
+            }
         }
         fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
             backend_calls += 1;
@@ -5154,7 +5196,7 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
             .encLaunchBlocks = encLaunch,
             .encLaunchThreads = encLaunch,
             .encEnd = encEnd,
-            .cmdAddCompletedHandler = null,
+            .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdWait,
@@ -5855,7 +5897,12 @@ test "kernel_groups: devmatch.seal failures at freeze() keep registry .building"
         // freeze() must fail closed via devmatch.seal and leave registry .building.
         try std.testing.expectError(qs.Error.InvalidShape, reg.freeze());
         try std.testing.expectEqual(qs.ext.RegistryPhase.building, reg.phase());
-        try std.testing.expect(qs.ext.lastRegistryError().len > 0);
+        const err_msg = qs.ext.lastRegistryError();
+        try std.testing.expect(err_msg.len > 0);
+        if (std.mem.eql(u8, tc.label, "missing_fallback")) {
+            try std.testing.expect(std.mem.indexOf(u8, err_msg, "'m5-child' requires fallback 'nonexistent-parent', which is missing from the recipe set") != null);
+            try std.testing.expect(std.mem.indexOf(u8, err_msg, "between") == null);
+        }
         try reg.shutdown();
     }
 }
@@ -6410,7 +6457,19 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
             dispatched[dispatched_len] = current_kernel;
             dispatched_len += 1;
         }
-        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
+        var pending_fn: ?qs.backend.CmdCompletedFn = null;
+        var pending_ctx: ?*anyopaque = null;
+        fn cmdAddCompletedHandler(_: *anyopaque, f: qs.backend.CmdCompletedFn, ctx: ?*anyopaque) qs.Error!void {
+            pending_fn = f;
+            pending_ctx = ctx;
+        }
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {
+            if (pending_fn) |f| {
+                const c = pending_ctx;
+                pending_fn = null;
+                f(c, 0);
+            }
+        }
         fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
             return .{};
         }
@@ -6460,7 +6519,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = noop1,
-            .cmdAddCompletedHandler = null,
+            .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,
@@ -6469,12 +6528,16 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         };
     };
 
+    const fus_queue: qs.Stream = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) };
+    const fus_hc = try qs.HoldContext.createForQueue(fus_queue.raw, fus_queue.vt.residencyAdd, fus_queue.vt.residencyRemove, fus_queue.vt.residencyCommit);
+    defer fus_hc.destroy();
     var ctx = qs.Context{
         .allocator = std.testing.allocator,
         .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
-        .queue = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) },
+        .queue = fus_queue,
         .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
-        .wraps = qs.buffer.WrapCache.initWithVTable(std.testing.allocator, &Mock.vt_metal),
+        .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Mock.vt_metal, fus_hc),
+        .hold_ctx = fus_hc,
     };
     defer ctx.pipelines.deinit();
     defer ctx.wraps.deinit();
@@ -6638,12 +6701,16 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
 
     // 9. Flush-on-error: compile failure during `flushPending` aborts recording cleanly.
     {
+        const fresh_q: qs.Stream = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) };
+        const fresh_hc = try qs.HoldContext.createForQueue(fresh_q.raw, fresh_q.vt.residencyAdd, fresh_q.vt.residencyRemove, fresh_q.vt.residencyCommit);
+        defer fresh_hc.destroy();
         var fresh_ctx = qs.Context{
             .allocator = std.testing.allocator,
             .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
-            .queue = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) },
+            .queue = fresh_q,
             .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.buffer.WrapCache.initWithVTable(std.testing.allocator, &Mock.vt_metal),
+            .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Mock.vt_metal, fresh_hc),
+            .hold_ctx = fresh_hc,
         };
         defer fresh_ctx.pipelines.deinit();
         defer fresh_ctx.wraps.deinit();

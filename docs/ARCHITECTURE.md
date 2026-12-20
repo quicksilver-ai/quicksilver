@@ -43,12 +43,12 @@ flowchart TD
 `src/backend/backend.zig` defines a single `VTable` contract for GPU backends. The contract covers device setup, stream creation, buffer allocation, zero-copy host wrapping, kernel compilation, events, command encoding, and optional native graph replay.
 
 Four backend kinds exist (`BackendKind`):
-- `metal` (`quickmetal`): Live production backend built directly into `libquicksilver` for Apple Metal 3.2 and Metal 4.x, including Apple10 Neural Accelerator (NAX) Metal Performance Primitives (MPP). Dynamic Metal backend plugins are refused with `PluginRefused` until the versioned backend plugin vtable lands; Apple Silicon uses the built-in Metal backend.
+- `metal` (`quickmetal`): Live production backend built into `libquicksilver` for Apple Metal 3.2 and Metal 4.x, including Apple10 Neural Accelerator (NAX) Metal Performance Primitives (MPP). Metal backend plugins (`libquickmetal.dylib`) also load dynamically under ABI 2 through `QsBackendVTable`.
 - `cuda` (`quickcuda`): Portable VTable contract stub for NVIDIA CUDA and NVIDIA Runtime Compilation (NVRTC). Currently returns `Error.UnsupportedOperation`.
 - `rdna4_hsa` (`quickrdna4`): Portable VTable contract stub for direct AMD RDNA 4 (`gfx1200`/`gfx1201`) `/dev/kfd` HSA-AQL queues and HSACO binaries. Currently returns `Error.UnsupportedOperation`.
 - `hip` (`quickhip`): Portable VTable contract stub for AMD ROCm/HIP and hipRTC. Currently returns `Error.UnsupportedOperation`.
 
-Non-Metal backends compile as independent shared libraries (`libquickcuda.so`, `libquickrdna4.so`, `libquickhip.so`). The core runtime discovers backend plugins from `.quickpack/backends/` or `QUICKSILVER_BACKEND_PATH` through `qs_backend_plugin_init` (`include/quicksilver_backend.h`). A library with a Metal plugin filename (`libquickmetal.dylib` / `libquickmetal.so`) is refused with `PluginRefused` before it is loaded, and any other library reporting Metal kind is refused after `qs_backend_plugin_init` returns and is never registered.
+Backends can compile as independent shared libraries (`libquickmetal.dylib`, `libquickcuda.so`, `libquickrdna4.so`, `libquickhip.so`). The core runtime discovers backend plugins from `.quickpack/backends/` or `QUICKSILVER_BACKEND_PATH` through `qs_backend_plugin_init` (`include/quicksilver_backend.h`). Metal plugins load under ABI 2 through `QsBackendVTable`; a wrong ABI version, wrong `struct_size`, or missing mandatory slot fails with `PluginAbiMismatch`, and a failed load poisons the backend kind with no silent fallback.
 
 ### Layer 2: Core Execution Primitives (`src/*.zig`)
 

@@ -666,3 +666,143 @@ test "patcher (round 2): trailing header space (B1), out-of-order/overlap hunks 
         patcher.applyHunks(alloc, "a\nb\n", &r5_hunks),
     );
 }
+
+test "patcher #697: hunk header starts/counts above i64 max fail closed without panic or wrap" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/src/value.txt", .data = "original\n" });
+
+    var pkg_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const pkg_len = try tmp.dir.realPathFile(io, "pkg", &pkg_buf);
+    const pkg_dir = pkg_buf[0..pkg_len];
+
+    // Case 1: old_start and new_start == 2^63 (> maxInt(i64)) must refuse cleanly with R2.
+    {
+        const diff =
+            \\--- a/src/value.txt
+            \\+++ b/src/value.txt
+            \\@@ -9223372036854775808,1 +9223372036854775808,1 @@
+            \\-original
+            \\+patched
+            \\
+        ;
+        var diag: patcher.Diagnostic = .{};
+        try std.testing.expectError(
+            patcher.PatchError.PatchContextMismatch,
+            patcher.applyUnifiedDiffTextDiag(alloc, io, pkg_dir, diff, &diag),
+        );
+        try std.testing.expectEqualStrings("R2", diag.ruleId());
+    }
+
+    // Case 2: new_start == maxInt(u64) must refuse cleanly with R2a.
+    {
+        const diff =
+            \\--- a/src/value.txt
+            \\+++ b/src/value.txt
+            \\@@ -1,1 +18446744073709551615,1 @@
+            \\-original
+            \\+patched
+            \\
+        ;
+        var diag: patcher.Diagnostic = .{};
+        try std.testing.expectError(
+            patcher.PatchError.InvalidPatchFormat,
+            patcher.applyUnifiedDiffTextDiag(alloc, io, pkg_dir, diff, &diag),
+        );
+        try std.testing.expectEqualStrings("R2a", diag.ruleId());
+    }
+
+    // Case 3: insertion hunk with old_count == 0 and old_start == maxInt(u64).
+    // With i64 wrapping, (-1) + 1 == 0 would spuriously match new_start == 0 and skip R2a.
+    {
+        const diff =
+            \\--- a/src/value.txt
+            \\+++ b/src/value.txt
+            \\@@ -18446744073709551615,0 +0,1 @@
+            \\+added
+            \\
+        ;
+        var diag: patcher.Diagnostic = .{};
+        try std.testing.expectError(
+            patcher.PatchError.InvalidPatchFormat,
+            patcher.applyUnifiedDiffTextDiag(alloc, io, pkg_dir, diff, &diag),
+        );
+        try std.testing.expectEqualStrings("R2a", diag.ruleId());
+    }
+
+    // Case 4: insertion hunk with old_count == 0 and old_start == maxInt(i64)
+    // (old_start + 1 == 2^63 overflows i64 even though old_start fits in i64).
+    {
+        const diff =
+            \\--- a/src/value.txt
+            \\+++ b/src/value.txt
+            \\@@ -9223372036854775807,0 +9223372036854775808,1 @@
+            \\+added
+            \\
+        ;
+        var diag: patcher.Diagnostic = .{};
+        try std.testing.expectError(
+            patcher.PatchError.PatchContextMismatch,
+            patcher.applyUnifiedDiffTextDiag(alloc, io, pkg_dir, diff, &diag),
+        );
+        try std.testing.expectEqualStrings("R2", diag.ruleId());
+    }
+
+    // Case 5: direct applyHunksDiag call with huge old_count must not overflow start_pos + old_count.
+    // With a 1-line file and old_start == 2, start_pos == 1 passes R2 position bounds while
+    // `start_pos + maxInt(usize)` overflows usize in the old addition check.
+    {
+        const hunks = [_]patcher.Hunk{.{
+            .old_start = 2,
+            .old_count = std.math.maxInt(usize),
+            .new_start = 2,
+            .new_count = 1,
+            .header_line = 3,
+            .lines = &.{},
+        }};
+        var diag: patcher.Diagnostic = .{};
+        try std.testing.expectError(
+            patcher.PatchError.PatchContextMismatch,
+            patcher.applyHunksDiag(alloc, "original\n", &hunks, &diag),
+        );
+        try std.testing.expectEqualStrings("R2", diag.ruleId());
+    }
+
+    // Case 6: direct applyHunksDiag call with new_count == maxInt(usize) updates line_delta
+    // without @intCast panic/wrap and causes the second hunk to fail R2a cleanly.
+    {
+        const hunks = [_]patcher.Hunk{
+            .{
+                .old_start = 1,
+                .old_count = 1,
+                .new_start = 1,
+                .new_count = std.math.maxInt(usize),
+                .header_line = 3,
+                .lines = &.{.{ .kind = .ctx, .bytes = "a\n" }},
+            },
+            .{
+                .old_start = 2,
+                .old_count = 1,
+                .new_start = 2,
+                .new_count = 1,
+                .header_line = 5,
+                .lines = &.{.{ .kind = .ctx, .bytes = "b\n" }},
+            },
+        };
+        var diag: patcher.Diagnostic = .{};
+        try std.testing.expectError(
+            patcher.PatchError.InvalidPatchFormat,
+            patcher.applyHunksDiag(alloc, "a\nb\n", &hunks, &diag),
+        );
+        try std.testing.expectEqualStrings("R2a", diag.ruleId());
+    }
+
+    // Target file must remain untouched across all refused patches.
+    const unchanged = try tmp.dir.readFileAlloc(io, "pkg/src/value.txt", alloc, .limited(1024));
+    defer alloc.free(unchanged);
+    try std.testing.expectEqualStrings("original\n", unchanged);
+}

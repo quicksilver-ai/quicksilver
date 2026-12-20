@@ -389,6 +389,9 @@ test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated
         {
             @compileError("QsBackendBarrierMode mismatch between registry.zig and quicksilver_backend.h");
         }
+        if (hal.CMD_STATUS_NOT_TERMINAL != c_backend.QS_BACKEND_CMD_STATUS_NOT_TERMINAL) {
+            @compileError("QS_BACKEND_CMD_STATUS_NOT_TERMINAL mismatch between backend.zig and quicksilver_backend.h");
+        }
     }
 
     try testing.expectEqual(@as(u32, 3), reg.QS_BACKEND_ABI_VERSION);
