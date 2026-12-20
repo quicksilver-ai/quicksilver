@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Portable C++14 qs.llm kernel group (Slice 1: greedy_argmax, gdn_step, combine).
+// Portable C++14 qs.llm kernel group (greedy_argmax, gdn_step, combine).
 // Compiles cleanly on Metal 3.2+, CUDA (NVRTC / Clang PTX), and AMD HIP (Wave32 / Wave64)
 // via `qs_kernel.h` with zero backend-specific namespaces and zero deleted transcendentals.
 #include "qs_kernel.h"
