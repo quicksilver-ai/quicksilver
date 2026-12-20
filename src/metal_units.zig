@@ -175,7 +175,7 @@ pub const units = [_]Unit{
     .{
         .id = .qs_mlx_nax_sdpa,
         .name = "qs_mlx_nax_sdpa.metal",
-        .source = @embedFile("metal/qs_mlx_nax_sdpa.metal"),
+        .source = kg_nax.SDPA_MSL,
         .modes = &.{.precise},
         .metal_std = .metal4_0,
     },

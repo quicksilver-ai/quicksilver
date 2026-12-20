@@ -12,22 +12,26 @@ const kg_nax = @import("quickgroup_nax");
 fn hasKernelDef(msl: []const u8, entry: []const u8, buf: []u8) !bool {
     const sig = try std.fmt.bufPrint(buf, "kernel void {s}(", .{entry});
     if (std.mem.indexOf(u8, msl, sig) != null) return true;
+    const attr_sig = try std.fmt.bufPrint(buf, "]]\nvoid {s}(", .{entry});
+    if (std.mem.indexOf(u8, msl, attr_sig) != null) return true;
     const inst = try std.fmt.bufPrint(buf, "QS_INSTANTIATE_KERNEL(\"{s}\",", .{entry});
     return std.mem.indexOf(u8, msl, inst) != null;
 }
 
-test "quickgroup-nax: Slice 1 units, manifests, templates, and host bindings are single-owner" {
+test "quickgroup-nax: Slice 1-2 units, manifests, templates, and host bindings are single-owner" {
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.PACKAGE_MANIFEST, "name: quickgroup-nax") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_nax_ops.metal\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm.metal\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm_thin.metal\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm_splitk.metal\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm_fused.metal\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_sdpa.metal\tmetal\tprecise") != null);
 
     // Host modules embed the exact single-owner bytes from quickgroup-nax.
     try std.testing.expectEqualStrings(kg_nax.NAX_OPS_MSL, qs.ops.NAX_OPS_MSL);
     try std.testing.expectEqualStrings(kg_nax.GEMM_COMMON_MSL, qs.mlx_nax_gemm.SOURCE);
     try std.testing.expectEqualStrings(kg_nax.GEMM_THIN_MSL, qs.mlx_nax_gemm.THIN_SOURCE);
+    try std.testing.expectEqualStrings(kg_nax.SDPA_MSL, qs.mlx_nax_sdpa.SOURCE);
 
     // Template files contain their shared primitives and entry templates.
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.GEMM_COMMON_MSL, "#define QS_INSTANTIATE_KERNEL") != null);
@@ -41,6 +45,7 @@ test "quickgroup-nax: Slice 1 units, manifests, templates, and host bindings are
     const units = [_]Unit{
         .{ .msl = kg_nax.NAX_OPS_MSL, .entries = &kg_nax.NAX_OPS_ENTRIES },
         .{ .msl = kg_nax.GEMM_THIN_MSL, .entries = &kg_nax.GEMM_THIN_ENTRIES },
+        .{ .msl = kg_nax.SDPA_MSL, .entries = &kg_nax.SDPA_ENTRIES },
     };
 
     var seen = std.StringHashMap(void).init(std.testing.allocator);
@@ -53,5 +58,6 @@ test "quickgroup-nax: Slice 1 units, manifests, templates, and host bindings are
             try std.testing.expect(try hasKernelDef(u.msl, entry, &buf));
         }
     }
-    try std.testing.expectEqual(@as(usize, 14), seen.count());
+    try std.testing.expectEqual(@as(usize, 23), seen.count());
+    try std.testing.expect(!try hasKernelDef(kg_nax.SDPA_MSL, "row_reduce", &buf));
 }

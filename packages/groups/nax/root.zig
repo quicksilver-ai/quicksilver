@@ -12,6 +12,7 @@ pub const GEMM_COMMON_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm.meta
 pub const GEMM_THIN_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm_thin.metal");
 pub const GEMM_SPLITK_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm_splitk.metal");
 pub const GEMM_FUSED_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm_fused.metal");
+pub const SDPA_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_sdpa.metal");
 
 pub const NAX_OPS_ENTRIES = [_][:0]const u8{
     "qs_bf16_gemm_nt_nax",
@@ -31,4 +32,16 @@ pub const GEMM_THIN_ENTRIES = [_][:0]const u8{
     "qs_mlx_gemm_thin_nax_nt_sn1_ank_bf16",
     "qs_mlx_gemm_thin_nax_nn_sn2_ank_bf16",
     "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16",
+};
+
+pub const SDPA_ENTRIES = [_][:0]const u8{
+    "qs_mlx_attn_nax_dsplit_bf16_d256",
+    "qs_mlx_attn_nax_bf16_d128",
+    "qs_mlx_attn_nax_bf16_d64",
+    "qs_mlx_attn_split_nax_bf16_d256",
+    "qs_mlx_attn_split_nax_bf16_d128",
+    "qs_mlx_attn_split_nax_bf16_d64",
+    "qs_mlx_sdpa_split_reduce_bf16_d256",
+    "qs_mlx_sdpa_split_reduce_bf16_d128",
+    "qs_mlx_sdpa_split_reduce_bf16_d64",
 };
