@@ -54,6 +54,14 @@ const CliEnv = struct {
         return self.cfg.get(.path);
     }
 
+    fn runEnv(self: CliEnv) runner.RunEnv {
+        return .{
+            .target = self.targetEnv(),
+            .home = self.homeEnv(),
+            .build_path = self.buildPath(),
+        };
+    }
+
     fn toolEnv(self: CliEnv) tools.EnvLookup {
         return tools.EnvLookup.fromEnvironMapWithConfig(self.raw_map, self.cfg.get(.path), self.cfg.get(.hf_token));
     }
@@ -226,7 +234,7 @@ fn collectAndApplyRecipes(
 ) !RecipeContext {
     const cwd_path = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd_path);
-    var decl = try declaration.classifyFromEnv(allocator, .{
+    var decl = try declaration.classify(allocator, .{
         .endpoint = explicit_ep,
         .device = explicit_device,
         .recipes = cli_recipes,
@@ -832,7 +840,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     const cwd_path = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd_path);
-    var decl = try declaration.classifyFromEnv(allocator, .{
+    var decl = try declaration.classify(allocator, .{
         .endpoint = explicit_ep,
         .device = explicit_dev,
         .recipes = cli_recipes,
@@ -986,7 +994,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     const cwd_path = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd_path);
-    var decl = try declaration.classifyFromEnv(allocator, .{
+    var decl = try declaration.classify(allocator, .{
         .endpoint = explicit_ep,
         .device = explicit_dev,
         .recipes = cli_recipes,
@@ -1130,7 +1138,6 @@ fn cmdRecipeApply(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn cmdRecipeInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
-    const env_map = ctx.env;
     const recipe_path = parsed.positional(0).?;
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
@@ -1142,7 +1149,7 @@ fn cmdRecipeInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
     defer r.deinit();
 
-    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, env_map);
+    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, ctx.cli_env.targetEnv());
     defer probe.deinit(allocator);
     const match_res = recipe.matchTargetSpec(&r.target, probe.asProbe());
     if (match_res.mismatch_predicate) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
@@ -2784,7 +2791,7 @@ fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         gpa,
         io,
         ctx.env,
-        ctx.cli_env.homeEnv(),
+        ctx.cli_env.runEnv(),
         &m,
         script_name,
         parsed.passthrough.items,

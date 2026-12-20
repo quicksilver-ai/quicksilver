@@ -426,13 +426,15 @@ pub fn resolveDeclarationWithIoAlloc(
     return out;
 }
 
+pub const TargetEnv = declaration.EnvInput;
+
 pub fn detectHostProbeAlloc(
     allocator: Allocator,
     explicit_endpoint: ?[]const u8,
     explicit_device: ?[]const u8,
-    env_map: ?*const std.process.Environ.Map,
+    target_env: TargetEnv,
 ) !OwnedHostProbe {
-    return detectHostProbeWithIoAlloc(allocator, null, explicit_endpoint, explicit_device, env_map);
+    return detectHostProbeWithIoAlloc(allocator, null, explicit_endpoint, explicit_device, target_env);
 }
 
 pub fn detectHostProbeWithIoAlloc(
@@ -440,14 +442,14 @@ pub fn detectHostProbeWithIoAlloc(
     io_opt: ?std.Io,
     explicit_endpoint: ?[]const u8,
     explicit_device: ?[]const u8,
-    env_map: ?*const std.process.Environ.Map,
+    target_env: TargetEnv,
 ) !OwnedHostProbe {
     const cwd_opt = if (io_opt) |io| try std.process.currentPathAlloc(io, allocator) else null;
     defer if (cwd_opt) |c| allocator.free(c);
     var decl = try declaration.classify(allocator, .{
         .endpoint = explicit_endpoint,
         .device = explicit_device,
-    }, env_map, cwd_opt orelse "");
+    }, target_env, cwd_opt orelse "");
     defer decl.deinit(allocator);
     return resolveDeclarationWithIoAlloc(allocator, io_opt, &decl);
 }

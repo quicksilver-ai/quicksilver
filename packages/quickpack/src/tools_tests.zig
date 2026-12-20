@@ -1064,13 +1064,13 @@ test "tools (TL-2 T8): runner maps signals to 128+sig and script_env is refused 
     );
     defer m.deinit();
 
-    const sig_rc = try runner.runScript(alloc, io, &base_env, &m, "kill-term", &.{});
+    const sig_rc = try runner.runScript(alloc, io, &base_env, .{ .build_path = "/usr/bin:/bin" }, &m, "kill-term", &.{});
     try std.testing.expectEqual(@as(u8, 143), sig_rc);
 
-    const exit_rc = try runner.runScript(alloc, io, &base_env, &m, "exit-seven", &.{});
+    const exit_rc = try runner.runScript(alloc, io, &base_env, .{ .build_path = "/usr/bin:/bin" }, &m, "exit-seven", &.{});
     try std.testing.expectEqual(@as(u8, 7), exit_rc);
 
-    const ok_rc = try runner.runScript(alloc, io, &base_env, &m, "ok-env", &.{});
+    const ok_rc = try runner.runScript(alloc, io, &base_env, .{ .build_path = "/usr/bin:/bin" }, &m, "ok-env", &.{});
     try std.testing.expectEqual(@as(u8, 0), ok_rc);
 }
 
