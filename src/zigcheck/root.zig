@@ -168,6 +168,7 @@ pub const LiteralArg = struct {
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
     names_only_in_owners: NamesOnlyInOwners,
+    strings_only_in_owners: []const []const u8,
     no_binop_on_field: NoBinopOnField,
     fn_requires: FnRequires,
     forbid_names_in_decls: ForbidNamesInDecls,
