@@ -4577,7 +4577,13 @@ pub fn mlx_array_new_data(
         } else |_| {}
     }
 
-    const box = allocHostBox(dims[0..nd], dt) catch return .{ .ctx = null };
+    // Route medium/large host-data copies (>= 64 KiB, e.g. dense model weights, scales, tables)
+    // to exact-sized unpooled buffers instead of `SlabPool` size classes to avoid 1.0x/1.5x slab
+    // rounding bloat (~13 GB on DeepSeek-V4.1) and avoid polluting the inference slab cache.
+    const box = (if (nb >= 64 * 1024)
+        allocExactHostBox(dims[0..nd], dt)
+    else
+        allocHostBox(dims[0..nd], dt)) catch return .{ .ctx = null };
     if (nb > 0) {
         const src_bytes = src_ptr.?;
         if (box.tensor.host_ptr) |hp| {
