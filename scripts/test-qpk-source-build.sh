@@ -74,22 +74,29 @@ qdev_t1b_out=$("$install_dir/quickdevice" --version 2>&1)
 grep -Fq "quickdevice $device" <<<"$qdev_t1b_out"
 echo "PASS T1b: install-qpk.sh --from-source succeeds on tag-style archive ($target)"
 
-# T2: Package-graph isolation — building ONLY packages/{quickpack,quickdevice,qsyaml,fsopen} succeeds,
-#     and adding a `b.path("../../src/x")` reference inside packages/quickpack/build.zig fails the build.
+# T2: Package-graph isolation — building ONLY the qpk package closure (from single-owner
+#     scripts/qpk-source-archive.sh --print-packages) succeeds with zero root files, and adding
+#     a `b.path("../../src/x")` reference inside packages/quickpack/build.zig fails the build.
+qpk_packages=()
+while IFS= read -r pkg; do
+  [[ -n "$pkg" ]] && qpk_packages+=("$pkg")
+done < <(scripts/qpk-source-archive.sh --print-packages)
+[[ ${#qpk_packages[@]} -gt 0 ]] || { echo "FAIL T2: empty package list from scripts/qpk-source-archive.sh" >&2; exit 1; }
+
 mkdir -p "$work/t2/packages" "$work/t2-prefix" "$work/t2-cache"
-for pkg in quickpack quickdevice qsyaml fsopen; do
+for pkg in "${qpk_packages[@]}"; do
   cp -R "$top_dir/packages/$pkg" "$work/t2/packages/$pkg"
 done
 (
   cd "$work/t2/packages/quickpack"
   ZIG_GLOBAL_CACHE_DIR="$work/t2-cache" "$zig_bin" build --prefix "$work/t2-prefix"
 )
-echo "PASS T2a: packages/{quickpack,quickdevice,qsyaml,fsopen} builds with zero root files"
+echo "PASS T2a: packages/{${qpk_packages[*]}} builds with zero root files"
 
 # T2c (PG-Q S1): Building quickpack inside a foreign git repository (or vendored subdir)
 #                must fall back to `rev: main`, never leaking the foreign repo's HEAD SHA.
 mkdir -p "$work/t2-foreign/vendor/quicksilver/packages" "$work/t2-foreign-prefix" "$work/t2-foreign-consumer"
-for pkg in quickpack quickdevice qsyaml fsopen; do
+for pkg in "${qpk_packages[@]}"; do
   cp -R "$top_dir/packages/$pkg" "$work/t2-foreign/vendor/quicksilver/packages/$pkg"
 done
 (
