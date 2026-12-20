@@ -211,30 +211,29 @@ pub const EngineHost = struct {
     }
 
     /// Tokenize `text` via the engine's own tokenizer hook.
-    /// Returns `error.TokenizerUnavailable` if `!ownsTokenizer()`.
+    /// Treats `n >= cap` as potential truncation and grows up to `max(context_window + 1, 65536)`
+    /// rather than silently accepting a truncated prompt.
     pub fn tokenizeAlloc(self: *const EngineHost, allocator: Allocator, text: []const u8, specials: bool) ![]u32 {
         if (!self.ownsTokenizer()) return error.TokenizerUnavailable;
         const tok_fn = self.table.tokenize orelse return error.TokenizerUnavailable;
         if (text.len == 0) return allocator.alloc(u32, 0);
 
-        const initial_cap: usize = @max(text.len + 16, 64);
-        var buf = try allocator.alloc(u32, initial_cap);
-        errdefer allocator.free(buf);
+        const max_cap: usize = @max(@as(usize, self.info.context_window) + 1, 65536);
+        var cap: usize = @min(@max(text.len + 16, 64), max_cap);
+        while (true) {
+            const buf = try allocator.alloc(u32, cap);
+            errdefer allocator.free(buf);
 
-        const n = tok_fn(self.handle, qe.Str.of(text), specials, buf.ptr, buf.len);
-        if (n <= buf.len) {
-            if (n == buf.len) return buf;
-            const exact = try allocator.realloc(buf, n);
-            return exact;
+            const n = tok_fn(self.handle, qe.Str.of(text), specials, buf.ptr, buf.len);
+            if (n < buf.len) {
+                if (n == buf.len) return buf;
+                return allocator.realloc(buf, n);
+            }
+            allocator.free(buf);
+            if (cap >= max_cap) return error.TokenizerOverflow;
+            const next_cap = @max(n + 1, cap * 2);
+            cap = @min(next_cap, max_cap);
         }
-
-        // Engine reported total required token count > initial_cap; allocate exact buffer and re-run.
-        allocator.free(buf);
-        buf = try allocator.alloc(u32, n);
-        const n2 = tok_fn(self.handle, qe.Str.of(text), specials, buf.ptr, buf.len);
-        if (n2 > buf.len) return error.TokenizerOverflow;
-        if (n2 == buf.len) return buf;
-        return allocator.realloc(buf, n2);
     }
 
     pub fn tokenBytes(self: *const EngineHost, token: u32) ?[]const u8 {

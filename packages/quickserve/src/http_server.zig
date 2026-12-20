@@ -2,10 +2,12 @@
 //!
 //! Guarantees:
 //! - Bounded active connections (`max_connections`); excess connections receive `503` and close immediately.
-//! - Bounded request body reads (`max_body_bytes`); oversized payloads receive `413 Payload Too Large`.
+//! - Bounded request body reads (`max_body_bytes`); oversized payloads receive `413 Payload Too Large`
+//!   with `keep_alive = false` so oversized bodies are never drained.
 //! - Optional constant-time Bearer API key authentication (`--api-key`) on `/v1/*` routes.
-//! - Graceful shutdown drain: stops accepting new connections, cancels every in-flight engine
-//!   request, and waits for all worker threads to exit before returning.
+//! - Graceful shutdown drain: stops accepting new connections, shuts down all tracked live
+//!   client sockets to unblock idle keep-alive `receiveHead()` reads, cancels every in-flight
+//!   engine request, and waits under `self.mu` until all worker threads exit before returning.
 
 const std = @import("std");
 const engine_host = @import("engine_host.zig");
@@ -40,10 +42,11 @@ pub const HttpServer = struct {
     bound_port: u16,
 
     shutting_down: std.atomic.Value(bool) = .init(false),
-    active_connections: std.atomic.Value(u32) = .init(0),
 
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
+    active_connections: u32 = 0,
+    live_sockets: std.ArrayList(std.posix.fd_t) = .empty,
     inflight: std.ArrayList(InflightEntry) = .empty,
 
     pub fn bind(allocator: Allocator, io: std.Io, host: *engine_host.EngineHost, config: ServerConfig) !HttpServer {
@@ -68,15 +71,20 @@ pub const HttpServer = struct {
     }
 
     /// Initiate graceful shutdown: mark draining, close listening socket to unblock `accept`,
-    /// cancel all in-flight engine requests, and wait until all active connection handlers finish.
+    /// shut down every tracked live client socket (unblocking idle keep-alive `receiveHead`),
+    /// and cancel all in-flight engine requests.
     pub fn stop(self: *HttpServer) void {
         if (self.shutting_down.swap(true, .acq_rel)) return;
 
-        // Close listener socket to unblock `serve()`'s accept loop.
+        // Shut down and close listener socket to unblock `serve()`'s accept loop on all OSes.
+        _ = std.c.shutdown(self.listener.socket.handle, std.posix.SHUT.RDWR);
         self.listener.socket.close(self.io);
 
-        // Cancel every in-flight engine request so active handlers exit promptly.
+        // Shut down live client sockets and cancel every in-flight engine request under `mu`.
         self.mu.lockUncancelable(self.io);
+        for (self.live_sockets.items) |fd| {
+            _ = std.c.shutdown(fd, std.posix.SHUT.RDWR);
+        }
         for (self.inflight.items) |entry| {
             entry.bridge.requestCancel();
             self.host.cancel(entry.req_id);
@@ -88,13 +96,14 @@ pub const HttpServer = struct {
     pub fn deinit(self: *HttpServer) void {
         self.stop();
         self.waitConnectionsDrained();
+        self.live_sockets.deinit(self.allocator);
         self.inflight.deinit(self.allocator);
         self.* = undefined;
     }
 
     pub fn waitConnectionsDrained(self: *HttpServer) void {
         self.mu.lockUncancelable(self.io);
-        while (self.active_connections.load(.acquire) > 0) {
+        while (self.active_connections > 0) {
             self.cond.waitUncancelable(self.io, &self.mu);
         }
         self.mu.unlock(self.io);
@@ -111,31 +120,32 @@ pub const HttpServer = struct {
                 }
             };
 
+            const max_conn = @max(self.config.max_connections, 1);
+            const fd = stream.socket.handle;
+
+            self.mu.lockUncancelable(self.io);
             if (self.shutting_down.load(.acquire)) {
+                self.mu.unlock(self.io);
                 sendQuick503AndClose(self.io, stream, "server is shutting down");
                 continue;
             }
-
-            // Enforce bounded concurrent connections atomically.
-            const max_conn = @max(self.config.max_connections, 1);
-            var acquired = false;
-            var cur = self.active_connections.load(.acquire);
-            while (cur < max_conn) {
-                if (self.active_connections.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire)) |actual| {
-                    cur = actual;
-                } else {
-                    acquired = true;
-                    break;
-                }
-            }
-            if (!acquired) {
+            if (self.active_connections >= max_conn) {
+                self.mu.unlock(self.io);
                 sendQuick503AndClose(self.io, stream, "too many concurrent connections");
                 continue;
             }
+            self.live_sockets.append(self.allocator, fd) catch {
+                self.mu.unlock(self.io);
+                sendQuick503AndClose(self.io, stream, "out of memory tracking connection");
+                continue;
+            };
+            self.active_connections += 1;
+            self.mu.unlock(self.io);
 
             const t = std.Thread.spawn(.{}, connectionThreadMain, .{ self, stream }) catch {
+                self.unregisterSocket(fd);
+                stream.close(self.io);
                 self.releaseConnection();
-                sendQuick503AndClose(self.io, stream, "unable to spawn connection worker");
                 continue;
             };
             t.detach();
@@ -143,13 +153,27 @@ pub const HttpServer = struct {
         self.waitConnectionsDrained();
     }
 
-    fn releaseConnection(self: *HttpServer) void {
-        const prev = self.active_connections.fetchSub(1, .acq_rel);
-        if (prev == 1) {
-            self.mu.lockUncancelable(self.io);
-            self.cond.broadcast(self.io);
-            self.mu.unlock(self.io);
+    fn unregisterSocket(self: *HttpServer, fd: std.posix.fd_t) void {
+        self.mu.lockUncancelable(self.io);
+        for (self.live_sockets.items, 0..) |entry_fd, i| {
+            if (entry_fd == fd) {
+                _ = self.live_sockets.swapRemove(i);
+                break;
+            }
         }
+        self.mu.unlock(self.io);
+    }
+
+    /// Decrement `active_connections` and broadcast under `self.mu` so
+    /// `waitConnectionsDrained()` cannot return while a worker thread still references `self`.
+    fn releaseConnection(self: *HttpServer) void {
+        const io = self.io;
+        self.mu.lockUncancelable(io);
+        self.active_connections -= 1;
+        if (self.active_connections == 0) {
+            self.cond.broadcast(io);
+        }
+        self.mu.unlock(io);
     }
 
     fn registerInflight(ctx: *anyopaque, req_id: u64, bridge: *stream_bridge.RequestBridge) Allocator.Error!void {
@@ -188,7 +212,9 @@ pub const HttpServer = struct {
     }
 
     fn connectionThreadMain(self: *HttpServer, stream: std.Io.net.Stream) void {
+        const fd = stream.socket.handle;
         defer {
+            self.unregisterSocket(fd);
             stream.close(self.io);
             self.releaseConnection();
         }
@@ -203,14 +229,16 @@ pub const HttpServer = struct {
             var req = http_srv.receiveHead() catch |err| switch (err) {
                 error.HttpConnectionClosing => return,
                 error.HttpHeadersOversize => {
-                    const resp =
+                    const body = "{\"error\":{\"message\":\"headers too large\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}\n";
+                    sw.interface.print(
                         "HTTP/1.1 431 Request Header Fields Too Large\r\n" ++
-                        "content-type: application/json\r\n" ++
-                        "connection: close\r\n" ++
-                        "content-length: 84\r\n\r\n" ++
-                        "{\"error\":{\"message\":\"headers too large\",\"type\":\"invalid_request_error\",\"param\":null}}\n";
-                    sw.interface.writeAll(resp) catch {};
+                            "content-type: application/json\r\n" ++
+                            "connection: close\r\n" ++
+                            "content-length: {d}\r\n\r\n{s}",
+                        .{ body.len, body },
+                    ) catch {};
                     sw.interface.flush() catch {};
+                    gracefulHalfClose(fd);
                     return;
                 },
                 else => return,
@@ -429,7 +457,6 @@ fn readBodyBounded(
 ) BodyReadError![]u8 {
     if (content_length) |cl| {
         if (cl > max_body_bytes) {
-            // Mark connection non-keep-alive because we refuse to read oversized body.
             req.head.keep_alive = false;
             return error.PayloadTooLarge;
         }
@@ -455,6 +482,21 @@ fn readBodyBounded(
     return out.items;
 }
 
+fn gracefulHalfClose(fd: std.posix.fd_t) void {
+    // Half-close write side (FIN) and briefly drain buffered client bytes so the kernel
+    // does not emit TCP RST on close() and discard an in-flight 431/503 response.
+    _ = std.c.shutdown(fd, std.posix.SHUT.WR);
+    var drain: [4096]u8 = undefined;
+    var rounds: usize = 0;
+    while (rounds < 8) : (rounds += 1) {
+        var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&pfd, 10) catch break;
+        if (ready <= 0) break;
+        const n = std.c.read(fd, &drain, drain.len);
+        if (n <= 0) break;
+    }
+}
+
 fn sendQuick503AndClose(io: std.Io, stream: std.Io.net.Stream, reason: []const u8) void {
     defer stream.close(io);
     var wbuf: [512]u8 = undefined;
@@ -470,4 +512,5 @@ fn sendQuick503AndClose(io: std.Io, stream: std.Io.net.Stream, reason: []const u
         .{ body.len, body },
     ) catch return;
     sw.interface.flush() catch {};
+    gracefulHalfClose(stream.socket.handle);
 }

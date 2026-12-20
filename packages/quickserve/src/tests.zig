@@ -18,6 +18,7 @@ const FakeEngineMode = enum {
     busy,
     slow_stream,
     fail_midstream,
+    overflow_burst,
 };
 
 const FakeJob = struct {
@@ -55,13 +56,17 @@ const FakeEngineState = struct {
     last_freq_penalty: f32 = 0,
     last_pres_penalty: f32 = 0,
     last_bias_count: usize = 0,
+    last_eos_count: usize = 0,
     last_max_tokens: u32 = 0,
     cancel_count: std.atomic.Value(u32) = .init(0),
+    running_cancel_observed: std.atomic.Value(u32) = .init(0),
     finished_count: std.atomic.Value(u32) = .init(0),
 
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     closing: bool = false,
+    running_job_id: ?u64 = null,
+    running_cancelled: bool = false,
     jobs: std.ArrayList(FakeJob) = .empty,
     worker: ?std.Thread = null,
 
@@ -109,9 +114,16 @@ const FakeEngineState = struct {
                 return;
             }
             const job = self.jobs.orderedRemove(0);
+            self.running_job_id = job.id;
+            self.running_cancelled = job.cancelled;
             self.mu.unlock(self.io);
 
             self.runJob(job);
+
+            self.mu.lockUncancelable(self.io);
+            self.running_job_id = null;
+            self.running_cancelled = false;
+            self.mu.unlock(self.io);
         }
     }
 
@@ -119,6 +131,7 @@ const FakeEngineState = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (self.closing) return true;
+        if (self.running_job_id == id and self.running_cancelled) return true;
         for (self.jobs.items) |j| {
             if (j.id == id and j.cancelled) return true;
         }
@@ -164,6 +177,23 @@ const FakeEngineState = struct {
             return;
         }
 
+        if (self.mode == .overflow_burst) {
+            var burst: [qs.stream_bridge.RING_CAPACITY + 76]u32 = @splat(200);
+            const ev: qe.Event = .{
+                .kind = .tokens,
+                .tokens = qe.span(u32, &burst),
+            };
+            _ = job.sink.event(job.sink.ctx, job.id, &ev);
+            const fin: qe.Event = .{
+                .kind = .finished,
+                .reason = .stop,
+                .prompt_tokens = job.prompt_len,
+            };
+            _ = job.sink.event(job.sink.ctx, job.id, &fin);
+            _ = self.finished_count.fetchAdd(1, .acq_rel);
+            return;
+        }
+
         const seq: []const u32 = switch (self.mode) {
             .normal => &.{ 200, 201, 202, 203 },
             .split_utf8 => &.{ 200, 204, 205, 203 },
@@ -183,6 +213,7 @@ const FakeEngineState = struct {
                 self.io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
             }
             if (self.isJobCancelled(job.id)) {
+                _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
                 reason = .cancelled;
                 break;
             }
@@ -200,6 +231,7 @@ const FakeEngineState = struct {
             };
             emitted += 1;
             if (job.sink.event(job.sink.ctx, job.id, &ev) == .stop) {
+                _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
                 reason = .stop;
                 break;
             }
@@ -239,6 +271,7 @@ fn fakeOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*
         out.* = qe.Verdict.refuse(.failed, "spawn failed");
         return null;
     };
+    const fake_eos = [_]u32{255};
     info.* = .{
         .name = qe.Str.of(st.model_name),
         .version = qe.Str.of("0.1.0"),
@@ -247,7 +280,7 @@ fn fakeOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*
         .context_window = st.context_window,
         .max_concurrent = 8,
         .embedding_dims = 0,
-        .eos = .{},
+        .eos = qe.span(u32, &fake_eos),
         .startup = qe.Str.of("fake"),
         .vocab_size = st.vocab_size,
     };
@@ -286,6 +319,7 @@ fn fakeSubmit(e: *anyopaque, id: u64, r: *const qe.Request, sink: qe.Sink) callc
     st.last_freq_penalty = r.sampling.frequency_penalty;
     st.last_pres_penalty = r.sampling.presence_penalty;
     st.last_bias_count = r.sampling.logit_bias.len;
+    st.last_eos_count = r.eos.len;
     st.last_max_tokens = r.max_tokens;
 
     st.jobs.append(st.gpa, .{
@@ -304,6 +338,9 @@ fn fakeCancel(e: *anyopaque, id: u64) callconv(.c) void {
     _ = st.cancel_count.fetchAdd(1, .acq_rel);
     st.mu.lockUncancelable(st.io);
     defer st.mu.unlock(st.io);
+    if (st.running_job_id == id) {
+        st.running_cancelled = true;
+    }
     for (st.jobs.items) |*j| {
         if (j.id == id) j.cancelled = true;
     }
@@ -613,6 +650,7 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
         try testing.expectApproxEqAbs(@as(f32, 0.25), fake.last_freq_penalty, 1e-5);
         try testing.expectApproxEqAbs(@as(f32, 1.1), fake.last_repeat_penalty, 1e-5);
         try testing.expectEqual(@as(usize, 1), fake.last_bias_count);
+        try testing.expectEqual(@as(usize, 1), fake.last_eos_count);
     }
 
     // 4. Validation & fail-closed error paths
@@ -864,10 +902,9 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
                 return;
             };
             // Read just enough to get response headers / first chunk, then abruptly drop TCP!
-            var rbuf: [128]u8 = undefined;
+            var rbuf: [256]u8 = undefined;
             var sr = stream.reader(io_arg, &rbuf);
-            var sink_buf: [64]u8 = undefined;
-            _ = sr.interface.readSliceShort(&sink_buf) catch {};
+            _ = sr.interface.peekGreedy(1) catch {};
             stream.close(io_arg);
         }
     };
@@ -886,6 +923,217 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
     srv.deinit();
 
     try testing.expectEqual(@as(u32, 2), ok_count.load(.acquire));
-    // Every submitted job must have delivered its terminal `finished` event cleanly.
-    try testing.expect(fake.finished_count.load(.acquire) >= 2);
+    // All 4 submitted jobs must deliver `finished`, and disconnect paths must invoke cancel.
+    try testing.expectEqual(@as(u32, 4), fake.finished_count.load(.acquire));
+    try testing.expect(fake.cancel_count.load(.acquire) >= 4);
+}
+
+test "http: ring overflow fails closed (500 non-streaming, error finish_reason on SSE)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .overflow_burst,
+        .context_window = 4096,
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "ovf-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, .{ .host = "127.0.0.1", .port = 0 });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // Non-streaming must return 500 stream_overflow (never 200 stop).
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"ovf-model\",\"prompt\":\"go\",\"max_tokens\":2000}", null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 500), r.status);
+        try testing.expect(std.mem.indexOf(u8, r.body, "stream_overflow") != null);
+    }
+
+    // Streaming SSE must emit finish_reason:"error" (never finish_reason:"stop").
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"ovf-model\",\"prompt\":\"go\",\"max_tokens\":2000,\"stream\":true}", null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"error\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") == null);
+    }
+}
+
+test "http: SSE streaming with logprobs emits token_logprobs and top_logprobs" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "lp-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, .{ .host = "127.0.0.1", .port = 0 });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"lp-model\",\"prompt\":\"hi\",\"stream\":true,\"logprobs\":2}", null);
+    defer r.deinit(gpa);
+    try testing.expectEqual(@as(u16, 200), r.status);
+    try testing.expect(std.mem.indexOf(u8, r.body, "\"token_logprobs\":[-0.25]") != null);
+    try testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[{\"Hello\":-0.25}]") != null);
+}
+
+test "http: max_connections returns 503, idle keep-alive and in-flight shutdown drain cleanly, 431 valid JSON" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .slow_stream };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "drain-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    // 1. max_connections=1 rejects 2nd connection with 503 AND idle keep-alive unblocks on stop()
+    {
+        var srv = try qs.HttpServer.bind(gpa, io, &host, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .max_connections = 1,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        var srv_cleaned = false;
+        defer if (!srv_cleaned) {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        };
+
+        // Client 1: open keep-alive connection, read 200 OK, and hold socket open idle.
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const ka_stream = try addr.connect(io, .{ .mode = .stream });
+        defer ka_stream.close(io);
+        var wbuf: [256]u8 = undefined;
+        var sw = ka_stream.writer(io, &wbuf);
+        try sw.interface.print("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: keep-alive\r\n\r\n", .{port});
+        try sw.interface.flush();
+
+        var rbuf: [512]u8 = undefined;
+        var sr = ka_stream.reader(io, &rbuf);
+        const got = try sr.interface.peekGreedy(12);
+        try testing.expect(std.mem.indexOf(u8, got, "200 OK") != null);
+
+        // Client 2 while Client 1 holds the sole slot -> must receive 503 server_busy.
+        var r503 = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
+        defer r503.deinit(gpa);
+        try testing.expectEqual(@as(u16, 503), r503.status);
+        try testing.expect(std.mem.indexOf(u8, r503.body, "server_busy") != null);
+
+        // Explicitly stop and drain BEFORE `ka_stream.close(io)` runs, proving an open
+        // idle keep-alive socket unblocks promptly on shutdown.
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+        srv_cleaned = true;
+    }
+
+    // 2. Shutdown with an in-flight slow streaming request cancels and drains cleanly, plus 431 JSON test.
+    {
+        var srv = try qs.HttpServer.bind(gpa, io, &host, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .max_connections = 4,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        var srv2_cleaned = false;
+        defer if (!srv2_cleaned) {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        };
+
+        // 431 oversized header returns valid complete JSON with exact Content-Length.
+        {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+            const s431 = try addr.connect(io, .{ .mode = .stream });
+            defer s431.close(io);
+            var w431_buf: [1024]u8 = undefined;
+            var sw = s431.writer(io, &w431_buf);
+            try sw.interface.print("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Big: ", .{port});
+            const pad: [1024]u8 = @splat('A');
+            for (0..20) |_| {
+                sw.interface.writeAll(&pad) catch break;
+            }
+            sw.interface.writeAll("\r\n\r\n") catch {};
+            sw.interface.flush() catch {};
+
+            var r431_buf: [1024]u8 = undefined;
+            var sr = s431.reader(io, &r431_buf);
+            var all: std.ArrayList(u8) = .empty;
+            defer all.deinit(gpa);
+            var chunk: [512]u8 = undefined;
+            while (true) {
+                const rn = sr.interface.readSliceShort(&chunk) catch break;
+                if (rn == 0) break;
+                try all.appendSlice(gpa, chunk[0..rn]);
+            }
+            try testing.expect(std.mem.indexOf(u8, all.items, "431 Request Header Fields Too Large") != null);
+            const sep = std.mem.indexOf(u8, all.items, "\r\n\r\n") orelse return error.MalformedResponse;
+            const json_body = all.items[sep + 4 ..];
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_body, .{});
+            defer parsed.deinit();
+            try testing.expect(parsed.value == .object);
+        }
+
+        // Start in-flight slow streaming request, read initial bytes, then call srv.stop().
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const st = try addr.connect(io, .{ .mode = .stream });
+        defer st.close(io);
+        var wbuf: [512]u8 = undefined;
+        var sw = st.writer(io, &wbuf);
+        const body = "{\"model\":\"drain-model\",\"prompt\":\"go\",\"stream\":true}";
+        try sw.interface.print(
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, body.len, body },
+        );
+        try sw.interface.flush();
+
+        var rbuf: [512]u8 = undefined;
+        var sr = st.reader(io, &rbuf);
+        const first = try sr.interface.peekGreedy(1);
+        try testing.expect(first.len > 0);
+
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+        srv2_cleaned = true;
+        try testing.expectEqual(@as(u32, 1), fake.finished_count.load(.acquire));
+        try testing.expect(fake.running_cancel_observed.load(.acquire) >= 1);
+    }
 }

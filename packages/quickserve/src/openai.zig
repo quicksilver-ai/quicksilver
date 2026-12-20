@@ -87,10 +87,12 @@ pub fn writeErrorJson(allocator: Allocator, err: ErrorResponse) Allocator.Error!
 
 pub fn respondError(req: *std.http.Server.Request, allocator: Allocator, err: ErrorResponse) void {
     const body = writeErrorJson(allocator, err) catch "{\"error\":{\"message\":\"out of memory\",\"type\":\"server_error\",\"param\":null,\"code\":null}}\n";
-    const keep_alive = req.head.keep_alive and err.status != .payload_too_large;
+    // Close the connection on error responses so `std.http.Server.discardBody` never drains
+    // arbitrary unauthenticated or oversized request bodies off the wire.
+    req.head.keep_alive = false;
     req.respond(body, .{
         .status = err.status,
-        .keep_alive = keep_alive,
+        .keep_alive = false,
         .extra_headers = &.{
             .{ .name = "content-type", .value = "application/json" },
         },
@@ -713,8 +715,9 @@ pub fn mapVerdictError(verdict: qe.Verdict) ErrorResponse {
     };
 }
 
-fn finishReasonToString(reason: qe.Reason, stopped_by_sequence: bool) []const u8 {
+fn finishReasonToString(reason: qe.Reason, stopped_by_sequence: bool, overflowed: bool) []const u8 {
     if (stopped_by_sequence) return qst.FinishReason.stop.toOpenAiString().?;
+    if (overflowed) return qst.FinishReason.error_.toOpenAiString().?;
     const mapped: qst.FinishReason = switch (reason) {
         .stop => .stop,
         .length => .length,
@@ -763,10 +766,13 @@ fn writeCompletionLogprobsJson(
 
 fn writeCompletionSseChunk(
     bw: *std.http.BodyWriter,
+    host: *const engine_host.EngineHost,
     id: []const u8,
     created: i64,
     model: []const u8,
     text: []const u8,
+    logprob: ?stream_bridge.LogprobSnapshot,
+    text_offset: usize,
     finish_reason: ?[]const u8,
 ) !void {
     const w = &bw.writer;
@@ -776,7 +782,15 @@ fn writeCompletionSseChunk(
     try std.json.Stringify.encodeJsonString(model, .{}, w);
     try w.writeAll(",\"choices\":[{\"text\":");
     try std.json.Stringify.encodeJsonString(text, .{}, w);
-    try w.writeAll(",\"index\":0,\"logprobs\":null,\"finish_reason\":");
+    try w.writeAll(",\"index\":0,\"logprobs\":");
+    if (logprob) |lp| {
+        const snaps = [_]stream_bridge.LogprobSnapshot{lp};
+        const offs = [_]usize{text_offset};
+        try writeCompletionLogprobsJson(w, host, &snaps, &offs);
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(",\"finish_reason\":");
     if (finish_reason) |fr| {
         try std.json.Stringify.encodeJsonString(fr, .{}, w);
     } else {
@@ -834,8 +848,8 @@ pub fn handleCompletions(
         },
     };
 
-    // Tokenize prompt using the engine's tokenizer (QS-2 adds tokenizer.json fallback).
-    const prompt_tokens = host.tokenizeAlloc(arena, comp_req.prompt, true) catch |err| {
+    // Tokenize raw completion prompt without special-token parsing (specials=false).
+    const prompt_tokens = host.tokenizeAlloc(arena, comp_req.prompt, false) catch |err| {
         switch (err) {
             error.TokenizerUnavailable => respondError(req, arena, .{
                 .status = .bad_request,
@@ -921,6 +935,7 @@ pub fn handleCompletions(
             .presence_penalty = comp_req.presence_penalty,
             .logit_bias = qe.span(qe.Bias, comp_req.logit_bias),
         },
+        .eos = host.info.eos,
         .logprobs = comp_req.logprobs,
     };
 
@@ -1013,8 +1028,10 @@ pub fn handleCompletions(
             },
         }) catch return;
 
+        var emitted_bytes: usize = 0;
         if (comp_req.echo) {
-            writeCompletionSseChunk(&bw, cmpl_id, created, comp_req.model, comp_req.prompt, null) catch return;
+            writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, comp_req.prompt, null, 0, null) catch return;
+            emitted_bytes += comp_req.prompt.len;
         }
 
         var completion_tokens: u32 = 0;
@@ -1026,16 +1043,27 @@ pub fn handleCompletions(
                 .token => |tok| {
                     completion_tokens += 1;
                     const raw = host.tokenBytes(tok.ev.token_id) orelse "";
-                    if (raw.len == 0) continue;
+                    if (raw.len == 0) {
+                        if (tok.logprob) |lp| {
+                            writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, "", lp, emitted_bytes, null) catch return;
+                        }
+                        continue;
+                    }
 
                     const valid_utf8 = utf8_buf.push(raw) catch return;
-                    if (valid_utf8.len == 0) continue;
+                    if (valid_utf8.len == 0) {
+                        if (tok.logprob) |lp| {
+                            writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, "", lp, emitted_bytes, null) catch return;
+                        }
+                        continue;
+                    }
 
                     var chk = stop_matcher.checkAndHold(valid_utf8) catch return;
                     defer chk.deinit();
 
-                    if (chk.emit.len > 0) {
-                        writeCompletionSseChunk(&bw, cmpl_id, created, comp_req.model, chk.emit, null) catch return;
+                    if (chk.emit.len > 0 or tok.logprob != null) {
+                        writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, chk.emit, tok.logprob, emitted_bytes, null) catch return;
+                        emitted_bytes += chk.emit.len;
                     }
                     if (chk.matched_stop != null) {
                         stopped_by_seq = true;
@@ -1052,26 +1080,28 @@ pub fn handleCompletions(
             }
         }
 
-        if (!stopped_by_seq) {
+        if (!stopped_by_seq and !terminal.overflowed) {
             const rem_utf8 = utf8_buf.flushRemainder() catch return;
             if (rem_utf8.len > 0) {
                 var chk = stop_matcher.checkAndHold(rem_utf8) catch return;
                 defer chk.deinit();
                 if (chk.emit.len > 0) {
-                    writeCompletionSseChunk(&bw, cmpl_id, created, comp_req.model, chk.emit, null) catch return;
+                    writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, chk.emit, null, emitted_bytes, null) catch return;
+                    emitted_bytes += chk.emit.len;
                 }
                 if (chk.matched_stop != null) stopped_by_seq = true;
             }
             if (!stopped_by_seq) {
                 const rem_stop = stop_matcher.flush() catch return;
                 if (rem_stop.len > 0) {
-                    writeCompletionSseChunk(&bw, cmpl_id, created, comp_req.model, rem_stop, null) catch return;
+                    writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, rem_stop, null, emitted_bytes, null) catch return;
+                    emitted_bytes += rem_stop.len;
                 }
             }
         }
 
-        const fr = finishReasonToString(terminal.reason, stopped_by_seq);
-        writeCompletionSseChunk(&bw, cmpl_id, created, comp_req.model, "", fr) catch return;
+        const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
+        writeCompletionSseChunk(&bw, host, cmpl_id, created, comp_req.model, "", null, emitted_bytes, fr) catch return;
 
         if (comp_req.include_usage) {
             const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else prompt_len_u32;
@@ -1148,6 +1178,16 @@ pub fn handleCompletions(
         }
     }
 
+    if (terminal.overflowed and !stopped_by_seq) {
+        respondError(req, arena, .{
+            .status = .internal_server_error,
+            .message = "output stream buffer overflowed",
+            .err_type = "server_error",
+            .code = "stream_overflow",
+        });
+        return;
+    }
+
     if (terminal.reason == .failed and !stopped_by_seq) {
         respondError(req, arena, mapVerdictError(terminal.verdict));
         return;
@@ -1187,7 +1227,7 @@ pub fn handleCompletions(
     }
 
     const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else prompt_len_u32;
-    const fr = finishReasonToString(terminal.reason, stopped_by_seq);
+    const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
 
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
