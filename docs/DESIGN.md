@@ -198,7 +198,7 @@ Apple Metal shim safety rules (`src/c/qs_metal.h`, `src/c/qs_metal.m`):
 | `src/types.zig` | Scalar `DType` (packed formats travel as raw `uint32`/`uint8`/`int8` buffers), `Tensor` (`patch_id`, `patch_rel_offset`), and IEEE-754 round-to-nearest-even conversion between float32 and bfloat16. |
 | `src/device.zig`, `src/buffer.zig`, `src/arena.zig`, `src/encoder.zig` | `Device`, `Stream`, `Event`, `PipelineCache` (length-prefixed Wyhash), `Buffer` (`copyFromHost`/`copyToHost`), `WrapCache` (`wrapTensor`, `wrapReadOnlyInline`, draining `invalidateRange`), `Arena`, and `Encoder` (with `attachRecorder`). |
 | `src/custom_kernel.zig`, `src/ops.zig`, `src/replay.zig` | MLX-compatible MSL wrapper (`dispatchWithInit`), 18 typed `ops` wrappers over `KernelBundle`, and zero-allocation `ReplayGraph`. |
-| `src/tests.zig`, `src/gpu_tests.zig` | Headless CPU unit suite and live Apple Silicon Metal + NAX + `quicksilver.mlx` parity suite. |
+| `src/tests.zig`, `src/gpu_tests.zig`, `src/gpu_tests/*.zig` | Headless CPU unit suite and live Apple Silicon Metal + NAX + `quicksilver.mlx` parity suite. New GPU tests go in the matching `src/gpu_tests/<area>.zig` file. |
 
 </details>
 

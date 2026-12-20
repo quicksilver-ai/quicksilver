@@ -341,7 +341,6 @@ class RunGpuTestsUnit(unittest.TestCase):
 
     def test_checked_in_allowlist_valid_and_matches_gpu_tests_zig(self) -> None:
         allow_path = REPO_ROOT / "src" / "gpu_tests_skip_allowlist.txt"
-        gpu_tests_src = (REPO_ROOT / "src" / "gpu_tests.zig").read_text(encoding="utf-8")
         entries = []
         seen = set()
         for raw in allow_path.read_text(encoding="utf-8").splitlines():
@@ -352,10 +351,15 @@ class RunGpuTestsUnit(unittest.TestCase):
             seen.add(line)
             entries.append(line)
         self.assertGreater(len(entries), 0)
-        prefix = "gpu_tests.test."
+        # Zig names a test by its file: `gpu_tests.test.<name>` is in src/gpu_tests.zig and
+        # `gpu_tests.<area>.test.<name>` is in src/gpu_tests/<area>.zig.
         for entry in entries:
-            self.assertTrue(entry.startswith(prefix), f"unexpected prefix: {entry}")
-            test_name = entry[len(prefix):]
+            module, sep, test_name = entry.partition(".test.")
+            parts = module.split(".")
+            self.assertTrue(sep and parts[0] == "gpu_tests" and len(parts) <= 2, f"unexpected prefix: {entry}")
+            src_path = REPO_ROOT / "src" / ("/".join(parts) + ".zig")
+            self.assertTrue(src_path.is_file(), f"allow-list entry names no file: {entry}")
+            gpu_tests_src = src_path.read_text(encoding="utf-8")
             self.assertIn(f'test "{test_name}"', gpu_tests_src, f"stale allow-list entry: {entry}")
 
 
