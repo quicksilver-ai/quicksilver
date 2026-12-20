@@ -197,7 +197,8 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     try sched.submitAsync(ticket, &cb);
     _ = try sched.waitSlot(ticket.slot);
 
-    // Verify EVERY element of EVERY output against independent `qs.llm_ref` CPU references!
+    // Verify EVERY element of EVERY output against independent `qs.llm_ref` CPU references
+    // using analytical Higham floors (no hand-picked constant tolerances).
     // 1. rmsNormResidual
     const ref_xout = try std.testing.allocator.alloc(u16, @intCast(d_rm.M * d_rm.H));
     defer std.testing.allocator.free(ref_xout);
@@ -205,22 +206,22 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     defer std.testing.allocator.free(ref_normed);
     try ref.rmsNormResidual(try x.logical(u16), try res.logical(u16), try nw.logical(u16), ref_xout, ref_normed, @intCast(d_rm.M), @intCast(d_rm.H), 1e-6);
     try x_out.expectEqual(u16, ref_xout);
-    try normed.expectNear(u16, ref_normed, 0.03, 0.03);
+    try normed.expectBf16Rel(ref_normed, BF16_2ULP_REL);
 
-    // 2. fusedSwiglu
+    // 2. fusedSwiglu (elementwise silu(g) * u: floor 0, 1 BF16 ULP relative)
     const ref_act = try std.testing.allocator.alloc(u16, @intCast(d_sw.M * d_sw.I));
     defer std.testing.allocator.free(ref_act);
     try ref.gated(try gu.logical(u16), ref_act, @intCast(d_sw.M), @intCast(d_sw.I), .silu);
-    try act.expectNear(u16, ref_act, 0.02, 0.02);
+    try act.expectBf16Rel(ref_act, BF16_1ULP_REL);
 
-    // 3. moeRouteTopK
+    // 3. moeRouteTopK (8u FP32 relative on non-negative softmax weights)
     const ref_mids = try std.testing.allocator.alloc(i32, @intCast(d_moe.M * d_moe.K));
     defer std.testing.allocator.free(ref_mids);
     const ref_mw = try std.testing.allocator.alloc(f32, @intCast(d_moe.M * d_moe.K));
     defer std.testing.allocator.free(ref_mw);
     try ref.moeRouteTopK(try moe_logits.logical(u16), null, ref_mids, ref_mw, @intCast(d_moe.M), @intCast(d_moe.E), .{ .top_k = @intCast(d_moe.K) });
     try moe_ids.expectEqual(i32, ref_mids);
-    try moe_w.expectNear(f32, ref_mw, 1e-4, 1e-4);
+    try moe_w.expectF32Rel(ref_mw, test_operands.MOE_ROUTE_F32_REL);
 
     // 4. greedyArgmax (including row 0 tie-break: 100, NOT 500, and arg_vals checked!)
     const ref_aids = try std.testing.allocator.alloc(i32, @intCast(d_arg.B));
@@ -233,15 +234,20 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     try arg_ids.expectEqual(i32, ref_aids);
     try arg_vals.expectEqual(f32, ref_avals);
 
-    // 5. ropePagedKvAppend + pagedGqaAttention
+    // 5. ropePagedKvAppend + pagedGqaAttention (analytical RoPE and attention floors)
+    const qkv_s = try qkv.logical(u16);
+    const pos_s = try pos.logical(i32);
+    const slots_s = try slots.logical(i32);
+    const bt_s = try bt.logical(i32);
+    const sl_s = try seq_lens.logical(i32);
     const ref_qrot = try std.testing.allocator.alloc(u16, kv_M * kv_HQ * kv_D);
     defer std.testing.allocator.free(ref_qrot);
     try ref.ropePagedKvAppend(
-        try qkv.logical(u16),
+        qkv_s,
         null,
         null,
-        try pos.logical(i32),
-        try slots.logical(i32),
+        pos_s,
+        slots_s,
         ref_qrot,
         k_pool_ref,
         v_pool_ref,
@@ -249,12 +255,43 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
         total_slots,
         .{ .hq = @intCast(kv_HQ), .hkv = @intCast(kv_HKV), .head_dim = @intCast(kv_D), .rope_dims = @intCast(kv_D) },
     );
-    try q_rot.expectNear(u16, ref_qrot, 0.03, 0.03);
+    const qrot_floors = try std.testing.allocator.alloc(f32, kv_M * kv_HQ * kv_D);
+    defer std.testing.allocator.free(qrot_floors);
+    {
+        const log_theta: f64 = @log(@as(f64, 10000.0));
+        for (0..kv_M) |mi| {
+            const row = qkv_s[mi * (kv_HQ + 2 * kv_HKV) * kv_D ..][0 .. (kv_HQ + 2 * kv_HKV) * kv_D];
+            const pos_f: f64 = @floatFromInt(pos_s[mi]);
+            for (0..kv_HQ) |hi| {
+                const src = row[hi * kv_D ..][0..kv_D];
+                for (0..kv_D) |dd| {
+                    qrot_floors[(mi * kv_HQ + hi) * kv_D + dd] = ropeDimsFloor(src, null, dd, kv_D, false, pos_f, log_theta);
+                }
+            }
+        }
+    }
+    try q_rot.expectBf16Floors(ref_qrot, qrot_floors, BF16_2ULP_REL);
     try std.testing.expectEqualSlices(u16, v_pool_ref, v_flat_t.hostSlice(u16).?);
-    for (k_pool_ref, k_flat_t.hostSlice(u16).?) |want_k, got_k| {
-        const wf = qs.bf16ToF32(want_k);
-        const gf = qs.bf16ToF32(got_k);
-        try std.testing.expect(@abs(wf - gf) <= 0.03 + 0.03 * @abs(wf));
+    {
+        const k_got = k_flat_t.hostSlice(u16).?;
+        const log_theta: f64 = @log(@as(f64, 10000.0));
+        const k_floors = try std.testing.allocator.alloc(f32, total_slots * kv_HKV * kv_D);
+        defer std.testing.allocator.free(k_floors);
+        @memset(k_floors, 0.0);
+        for (0..kv_M) |mi| {
+            const slot = slots_s[mi];
+            if (slot < 0 or slot >= total_slots) continue;
+            const pos_f: f64 = @floatFromInt(pos_s[mi]);
+            for (0..kv_HKV) |hi| {
+                const src = qkv_s[mi * (kv_HQ + 2 * kv_HKV) * kv_D + (kv_HQ + hi) * kv_D ..][0..kv_D];
+                for (0..kv_D) |dd| {
+                    k_floors[(@as(usize, @intCast(slot)) * kv_HKV + hi) * kv_D + dd] = ropeDimsFloor(src, null, dd, kv_D, false, pos_f, log_theta);
+                }
+            }
+        }
+        for (k_pool_ref, k_got, k_floors) |want_k, got_k, fl| {
+            try expectBf16Near(want_k, got_k, fl, BF16_2ULP_REL);
+        }
     }
     const ref_attn = try std.testing.allocator.alloc(u16, kv_B * kv_SQ * kv_HQ * kv_D);
     defer std.testing.allocator.free(ref_attn);
@@ -262,8 +299,8 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
         ref_qrot,
         k_pool_ref,
         v_pool_ref,
-        try bt.logical(i32),
-        try seq_lens.logical(i32),
+        bt_s,
+        sl_s,
         ref_attn,
         kv_B,
         kv_SQ,
@@ -274,26 +311,73 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
         kv_MP,
         .{ .page_size = @intCast(kv_PS), .scale = 1.0 / 8.0, .is_causal = true },
     );
-    try attn_out.expectNear(u16, ref_attn, 0.03, 0.03);
+    const attn_floors = try std.testing.allocator.alloc(f32, kv_B * kv_SQ * kv_HQ * kv_D);
+    defer std.testing.allocator.free(attn_floors);
+    for (0..kv_B) |bi| {
+        const seq_len: usize = @intCast(sl_s[bi]);
+        const bt_row = bt_s[bi * kv_MP ..][0..kv_MP];
+        for (0..kv_SQ) |si| {
+            const q_pos: usize = if (seq_len >= kv_SQ) seq_len - kv_SQ + si else si;
+            const max_k: usize = @min(seq_len, q_pos + 1);
+            for (0..kv_HQ) |hi| {
+                const hkv = hi / (kv_HQ / kv_HKV);
+                const q_off = ((bi * kv_SQ + si) * kv_HQ + hi) * kv_D;
+                var dot_sum_max: f64 = 0;
+                var sum_abs_v: [64]f64 = @splat(0);
+                var max_abs_v: [64]f64 = @splat(0);
+                var nk: usize = 0;
+                for (0..max_k) |ki| {
+                    const page_idx = ki / kv_PS;
+                    const phys = bt_row[page_idx];
+                    const slot_kv = @as(usize, @intCast(phys)) * kv_PS + (ki - page_idx * kv_PS);
+                    const kv_off = (slot_kv * kv_HKV + hkv) * kv_D;
+                    var dot_abs: f64 = 0;
+                    for (0..kv_D) |dd| {
+                        dot_abs += @abs(@as(f64, qs.bf16ToF32(ref_qrot[q_off + dd])) * qs.bf16ToF32(k_pool_ref[kv_off + dd]));
+                        const av = @abs(@as(f64, qs.bf16ToF32(v_pool_ref[kv_off + dd])));
+                        sum_abs_v[dd] += av;
+                        if (av > max_abs_v[dd]) max_abs_v[dd] = av;
+                    }
+                    if (dot_abs > dot_sum_max) dot_sum_max = dot_abs;
+                    nk += 1;
+                }
+                // GPU `q_rot` and `k_pool` come from GPU `ropePagedKvAppend` (up to 2 BF16 ULP from host `ref_qrot`/`k_pool_ref`),
+                // contributing at most `2 * BF16_2ULP_REL * scale * dot_sum_max` to score before softmax.
+                for (0..kv_D) |dd| {
+                    const base_fl = attentionWeightsFloor(nk, kv_D, 1.0 / 8.0, dot_sum_max, sum_abs_v[dd], 0.0, max_abs_v[dd], false);
+                    const rope_prop: f32 = @floatCast(2.0 * @as(f64, BF16_2ULP_REL) * (1.0 / 8.0) * dot_sum_max * sum_abs_v[dd]);
+                    attn_floors[q_off + dd] = base_fl + rope_prop;
+                }
+            }
+        }
+    }
+    try attn_out.expectBf16Floors(ref_attn, attn_floors, BF16_1ULP_REL);
 
-    // 6. gdnStep
-    const ref_gout = try std.testing.allocator.alloc(u16, @intCast(d_gdn.B * d_gdn.H * d_gdn.DV));
+    // 6. gdnStep (exact Higham forward-error floors on both gout and gstate)
+    const gdn_B: usize = @intCast(d_gdn.B);
+    const gdn_H: usize = @intCast(d_gdn.H);
+    const gdn_DK: usize = @intCast(d_gdn.DK);
+    const gdn_DV: usize = @intCast(d_gdn.DV);
+    const pre_gstate = try std.testing.allocator.dupe(f32, gstate_ref);
+    defer std.testing.allocator.free(pre_gstate);
+    const ref_gout = try std.testing.allocator.alloc(u16, gdn_B * gdn_H * gdn_DV);
     defer std.testing.allocator.free(ref_gout);
-    try ref.gdnStep(
-        try gq.logical(u16),
-        try gk.logical(u16),
-        try gv.logical(u16),
-        try gdec.logical(f32),
-        try gbeta.logical(f32),
-        gstate_ref,
-        ref_gout,
-        @intCast(d_gdn.B),
-        @intCast(d_gdn.H),
-        @intCast(d_gdn.DK),
-        @intCast(d_gdn.DV),
-    );
-    try gout.expectNear(u16, ref_gout, 0.05, 0.03);
-    try gstate.expectNear(f32, gstate_ref, 1e-3, 1e-3);
+    const gq_s = try gq.logical(u16);
+    const gk_s = try gk.logical(u16);
+    const gv_s = try gv.logical(u16);
+    const gdec_s = try gdec.logical(f32);
+    const gbeta_s = try gbeta.logical(f32);
+    try ref.gdnStep(gq_s, gk_s, gv_s, gdec_s, gbeta_s, gstate_ref, ref_gout, gdn_B, gdn_H, gdn_DK, gdn_DV);
+    const gdn_state_err = try std.testing.allocator.alloc(f64, gdn_B * gdn_H * gdn_DV * gdn_DK);
+    defer std.testing.allocator.free(gdn_state_err);
+    @memset(gdn_state_err, 0.0);
+    const gdn_out_floors = try std.testing.allocator.alloc(f32, gdn_B * gdn_H * gdn_DV);
+    defer std.testing.allocator.free(gdn_out_floors);
+    const gdn_state_floors = try std.testing.allocator.alloc(f32, gdn_B * gdn_H * gdn_DV * gdn_DK);
+    defer std.testing.allocator.free(gdn_state_floors);
+    test_operands.gdnStepFloors(gq_s, gk_s, gv_s, gdec_s, gbeta_s, pre_gstate, gdn_state_err, gdn_out_floors, gdn_state_floors, gdn_B, gdn_H, gdn_DK, gdn_DV);
+    try gout.expectBf16Floors(ref_gout, gdn_out_floors, BF16_1ULP_REL);
+    try gstate.expectF32Floors(gstate_ref, gdn_state_floors, 0.0);
 
     try case.finish();
 }
@@ -891,6 +975,8 @@ test "gpu: L1.3 gdnStep multi-step parity vs llm_ref" {
         defer std.testing.allocator.free(ref_out);
         const out_floors = try std.testing.allocator.alloc(f32, B * H * DV);
         defer std.testing.allocator.free(out_floors);
+        const state_floors = try std.testing.allocator.alloc(f32, B * H * DV * DK);
+        defer std.testing.allocator.free(state_floors);
 
         for (step_tags) |st| {
             const q = try case.input(st.qn, .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .q, .metal) });
@@ -919,53 +1005,16 @@ test "gpu: L1.3 gdnStep multi-step parity vs llm_ref" {
 
             const pre_state = try std.testing.allocator.dupe(f32, ref_state);
             defer std.testing.allocator.free(pre_state);
-            const pre_err = try std.testing.allocator.dupe(f64, state_err);
-            defer std.testing.allocator.free(pre_err);
             const q_s = try q.logical(u16);
             const k_s = try k.logical(u16);
             const v_s = try v.logical(u16);
             const decay_s = try decay.logical(f32);
             const beta_s = try beta.logical(f32);
             try ref.gdnStep(q_s, k_s, v_s, decay_s, beta_s, ref_state, ref_out, B, H, DK, DV);
-
-            const gamma_dk: f64 = @as(f64, fp32Gamma(DK));
-            const state_s = try state.logical(f32);
-            for (0..B * H) |bh| {
-                const g_val: f64 = decay_s[bh];
-                const b_val: f64 = beta_s[bh];
-                for (0..DV) |dvi| {
-                    const row_off = (bh * DV + dvi) * DK;
-                    const s_row = pre_state[row_off..][0..DK];
-                    const e_row = pre_err[row_off..][0..DK];
-                    const v_val: f64 = qs.bf16ToF32(v_s[bh * DV + dvi]);
-                    var sum_pred: f64 = 0;
-                    var err_pred_prev: f64 = 0;
-                    for (0..DK) |i| {
-                        const ak = @abs(@as(f64, qs.bf16ToF32(k_s[bh * DK + i])));
-                        sum_pred += @abs(s_row[i] * g_val) * ak;
-                        err_pred_prev += e_row[i] * @abs(g_val) * ak;
-                    }
-                    const delta_abs: f64 = @abs(b_val) * (@abs(v_val) + sum_pred * (1.0 + gamma_dk));
-                    const err_delta: f64 = @abs(b_val) * (err_pred_prev + gamma_dk * sum_pred + 2.0 * FP32_U * (@abs(v_val) + sum_pred));
-                    var sum_out: f64 = 0;
-                    var err_out_from_state: f64 = 0;
-                    for (0..DK) |i| {
-                        const ak = @abs(@as(f64, qs.bf16ToF32(k_s[bh * DK + i])));
-                        const aq = @abs(@as(f64, qs.bf16ToF32(q_s[bh * DK + i])));
-                        const sd = s_row[i] * g_val;
-                        const s_new_abs = @abs(sd) + ak * delta_abs;
-                        const step_err = @abs(g_val) * e_row[i] + ak * err_delta + 4.0 * FP32_U * s_new_abs;
-                        state_err[row_off + i] = step_err;
-                        try std.testing.expectApproxEqAbs(ref_state[row_off + i], state_s[row_off + i], @as(f32, @floatCast(step_err)));
-                        sum_out += s_new_abs * aq;
-                        err_out_from_state += step_err * aq;
-                    }
-                    out_floors[bh * DV + dvi] = @floatCast(err_out_from_state + gamma_dk * sum_out + 4.0 * FP32_U * sum_out);
-                }
-            }
+            test_operands.gdnStepFloors(q_s, k_s, v_s, decay_s, beta_s, pre_state, state_err, out_floors, state_floors, B, H, DK, DV);
             try out.expectBf16Floors(ref_out, out_floors, BF16_1ULP_REL);
+            try state.expectF32Floors(ref_state, state_floors, 0.0);
         }
-        try state.expectNear(f32, ref_state, 1e-3, 1e-3);
         try case.finish();
     }
 }
@@ -1876,6 +1925,10 @@ test "gpu: L1.4 qs.llm.Step.groupedLinear, combine, topK, recurrent parity vs ll
         @memset(state_err, 0.0);
         const ref_out = try std.testing.allocator.alloc(u16, RB * RH * RDV);
         defer std.testing.allocator.free(ref_out);
+        const r_out_floors = try std.testing.allocator.alloc(f32, RB * RH * RDV);
+        defer std.testing.allocator.free(r_out_floors);
+        const r_state_floors = try std.testing.allocator.alloc(f32, RB * RH * RDV * RDK);
+        defer std.testing.allocator.free(r_state_floors);
 
         var scalar_rng = test_operands.Rng.init(0x5d9a_2402);
         const r_tags = [_]struct { qn: []const u8, kn: []const u8, vn: []const u8, dn: []const u8, bn: []const u8 }{
@@ -1908,54 +1961,20 @@ test "gpu: L1.4 qs.llm.Step.groupedLinear, combine, topK, recurrent parity vs ll
 
             const pre_state = try std.testing.allocator.dupe(f32, ref_state);
             defer std.testing.allocator.free(pre_state);
-            const pre_err = try std.testing.allocator.dupe(f64, state_err);
-            defer std.testing.allocator.free(pre_err);
             const q_s = try q.logical(u16);
             const k_s = try k.logical(u16);
             const v_s = try v.logical(u16);
             const dec_s = try decay.logical(f32);
             const beta_s = try beta.logical(f32);
             try ref.gdnStep(q_s, k_s, v_s, dec_s, beta_s, ref_state, ref_out, RB, RH, RDK, RDV);
+            test_operands.gdnStepFloors(q_s, k_s, v_s, dec_s, beta_s, pre_state, state_err, r_out_floors, r_state_floors, RB, RH, RDK, RDV);
 
-            const gamma_dk: f64 = @as(f64, fp32Gamma(RDK));
             const yr_s = yr.hostSlice(u16).?;
-            const state_s = try state.logical(f32);
-            for (0..RB * RH) |bh| {
-                const g_val: f64 = dec_s[bh];
-                const b_val: f64 = beta_s[bh];
-                for (0..RDV) |dvi| {
-                    const row_off = (bh * RDV + dvi) * RDK;
-                    const s_row = pre_state[row_off..][0..RDK];
-                    const e_row = pre_err[row_off..][0..RDK];
-                    const v_val: f64 = qs.bf16ToF32(v_s[bh * RDV + dvi]);
-                    var sum_pred: f64 = 0;
-                    var err_pred_prev: f64 = 0;
-                    for (0..RDK) |i| {
-                        const ak = @abs(@as(f64, qs.bf16ToF32(k_s[bh * RDK + i])));
-                        sum_pred += @abs(s_row[i] * g_val) * ak;
-                        err_pred_prev += e_row[i] * @abs(g_val) * ak;
-                    }
-                    const delta_abs: f64 = @abs(b_val) * (@abs(v_val) + sum_pred * (1.0 + gamma_dk));
-                    const err_delta: f64 = @abs(b_val) * (err_pred_prev + gamma_dk * sum_pred + 2.0 * FP32_U * (@abs(v_val) + sum_pred));
-                    var sum_out: f64 = 0;
-                    var err_out_from_state: f64 = 0;
-                    for (0..RDK) |i| {
-                        const ak = @abs(@as(f64, qs.bf16ToF32(k_s[bh * RDK + i])));
-                        const aq = @abs(@as(f64, qs.bf16ToF32(q_s[bh * RDK + i])));
-                        const sd = s_row[i] * g_val;
-                        const s_new_abs = @abs(sd) + ak * delta_abs;
-                        const step_err = @abs(g_val) * e_row[i] + ak * err_delta + 4.0 * FP32_U * s_new_abs;
-                        state_err[row_off + i] = step_err;
-                        try std.testing.expectApproxEqAbs(ref_state[row_off + i], state_s[row_off + i], @as(f32, @floatCast(step_err)));
-                        sum_out += s_new_abs * aq;
-                        err_out_from_state += step_err * aq;
-                    }
-                    const floor: f32 = @floatCast(err_out_from_state + gamma_dk * sum_out + 4.0 * FP32_U * sum_out);
-                    try expectBf16Near(ref_out[bh * RDV + dvi], yr_s[bh * RDV + dvi], floor, BF16_1ULP_REL);
-                }
+            for (ref_out, yr_s, r_out_floors) |eo, go, fl| {
+                try expectBf16Near(eo, go, fl, BF16_1ULP_REL);
             }
+            try state.expectF32Floors(ref_state, r_state_floors, 0.0);
         }
-        try state.expectNear(f32, ref_state, 1e-3, 1e-3);
         try rcase.finish();
     }
 }

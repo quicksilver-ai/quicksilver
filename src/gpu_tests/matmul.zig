@@ -1301,7 +1301,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         defer std.testing.allocator.free(ref_normed);
         try qs.llm_ref.rmsNormResidual(try x.logical(u16), try res.logical(u16), try w_contig.logical(u16), ref_xout, ref_normed, M_u, H_u, 1e-5);
         try x_out.expectEqual(u16, ref_xout);
-        try normed.expectNear(u16, ref_normed, 0.03, 0.03);
+        try normed.expectBf16Rel(ref_normed, test_operands.BF16_2ULP_REL);
         try case.finish();
     }
     {
@@ -1362,23 +1362,30 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         enc_ok.end();
         _ = try cb_ok.commitAndWait();
 
-        const ref_out = try std.testing.allocator.alloc(u16, @intCast(d.B * d.H * d.DV));
+        const B_u: usize = @intCast(d.B);
+        const H_u: usize = @intCast(d.H);
+        const DK_u: usize = @intCast(d.DK);
+        const DV_u: usize = @intCast(d.DV);
+        const pre_state = try std.testing.allocator.dupe(f32, state_before);
+        defer std.testing.allocator.free(pre_state);
+        const q_l = try q.logical(u16);
+        const k_l = try k.logical(u16);
+        const v_l = try v.logical(u16);
+        const d_l = try d_contig.logical(f32);
+        const b_l = try b_contig.logical(f32);
+        const ref_out = try std.testing.allocator.alloc(u16, B_u * H_u * DV_u);
         defer std.testing.allocator.free(ref_out);
-        try qs.llm_ref.gdnStep(
-            try q.logical(u16),
-            try k.logical(u16),
-            try v.logical(u16),
-            try d_contig.logical(f32),
-            try b_contig.logical(f32),
-            state_before,
-            ref_out,
-            @intCast(d.B),
-            @intCast(d.H),
-            @intCast(d.DK),
-            @intCast(d.DV),
-        );
-        try out.expectNear(u16, ref_out, 0.05, 0.03);
-        try state.expectNear(f32, state_before, 1e-3, 1e-3);
+        try qs.llm_ref.gdnStep(q_l, k_l, v_l, d_l, b_l, state_before, ref_out, B_u, H_u, DK_u, DV_u);
+        const gdn_err = try std.testing.allocator.alloc(f64, B_u * H_u * DV_u * DK_u);
+        defer std.testing.allocator.free(gdn_err);
+        @memset(gdn_err, 0.0);
+        const out_floors = try std.testing.allocator.alloc(f32, B_u * H_u * DV_u);
+        defer std.testing.allocator.free(out_floors);
+        const state_floors = try std.testing.allocator.alloc(f32, B_u * H_u * DV_u * DK_u);
+        defer std.testing.allocator.free(state_floors);
+        test_operands.gdnStepFloors(q_l, k_l, v_l, d_l, b_l, pre_state, gdn_err, out_floors, state_floors, B_u, H_u, DK_u, DV_u);
+        try out.expectBf16Floors(ref_out, out_floors, test_operands.BF16_1ULP_REL);
+        try state.expectF32Floors(state_before, state_floors, 0.0);
         try case.finish();
     }
 }

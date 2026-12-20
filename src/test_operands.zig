@@ -698,8 +698,8 @@ pub fn attentionWeightsFloor(
     return @floatCast(w_err * sum_abs_v + p_round);
 }
 
-/// Analytical additive floor for one dense-attention output element `(bi, hi, si, dd)`.
-pub fn denseAttentionFloor(
+/// Analytical additive floor for one dense-attention output element `(bi, hi, si, dd)` with optional softcap.
+pub fn denseAttentionFloorWithSoftcap(
     q: []const u16,
     k: []const u16,
     v: []const u16,
@@ -712,6 +712,7 @@ pub fn denseAttentionFloor(
     causal: bool,
     causal_offset: usize,
     window: usize,
+    softcap: f32,
     bi: usize,
     hi: usize,
     si: usize,
@@ -737,7 +738,98 @@ pub fn denseAttentionFloor(
         if (av > max_abs_v) max_abs_v = av;
         nk += 1;
     }
-    return attentionWeightsFloor(nk, d, scale, dot_sum_max, sum_abs_v, 0, max_abs_v, bf16_weights);
+    return attentionWeightsFloor(nk, d, scale, dot_sum_max, sum_abs_v, softcap, max_abs_v, bf16_weights);
+}
+
+/// Analytical additive floor for one dense-attention output element `(bi, hi, si, dd)` (softcap = 0).
+pub fn denseAttentionFloor(
+    q: []const u16,
+    k: []const u16,
+    v: []const u16,
+    hq: usize,
+    hkv: usize,
+    sq: usize,
+    sk: usize,
+    d: usize,
+    scale: f32,
+    causal: bool,
+    causal_offset: usize,
+    window: usize,
+    bi: usize,
+    hi: usize,
+    si: usize,
+    dd: usize,
+    bf16_weights: bool,
+) f32 {
+    return denseAttentionFloorWithSoftcap(q, k, v, hq, hkv, sq, sk, d, scale, causal, causal_offset, window, 0.0, bi, hi, si, dd, bf16_weights);
+}
+
+/// Higham cancellation floor `γ_k · Σ|a_i · b_i|` for an FP32 dot product of length `k`.
+pub fn dotFloor(k: usize, abs_dot_sum: f64) f32 {
+    return @floatCast(@as(f64, fp32Gamma(k)) * abs_dot_sum);
+}
+
+/// Analytical additive floor for one rotated RoPE pair `(x0, x1)` at angle `|pos * freq|`.
+/// Fast trig / exp2 contributes at most `8u · (1 + |angle|)` absolute error plus `4u · |x0|`.
+pub fn ropePairFloor(x0: f64, x1: f64, max_angle: f64) f32 {
+    const trig: f64 = 8.0 * FP32_U * (1.0 + max_angle);
+    return @floatCast(trig * (@abs(x0) + @abs(x1)) + 4.0 * FP32_U * @abs(x0));
+}
+
+/// Analytical relative bound for FP32 MoE softmax/sigmoid top-K weights (8u relative, floor 0).
+pub const MOE_ROUTE_F32_REL: f32 = @floatCast(8.0 * FP32_U);
+
+/// Compute exact multi-step Higham forward-error floors for `gdnStep` output (`out_floors`) and
+/// updated FP32 state (`state_err` updated in-place from `pre_err`, copied to `state_floors`).
+pub fn gdnStepFloors(
+    q: []const u16,
+    k: []const u16,
+    v: []const u16,
+    decay: []const f32,
+    beta: []const f32,
+    pre_state: []const f32,
+    state_err: []f64,
+    out_floors: []f32,
+    state_floors: []f32,
+    B: usize,
+    H: usize,
+    DK: usize,
+    DV: usize,
+) void {
+    const gamma_dk: f64 = @as(f64, fp32Gamma(DK));
+    for (0..B * H) |bh| {
+        const g_val: f64 = decay[bh];
+        const b_val: f64 = beta[bh];
+        for (0..DV) |dvi| {
+            const row_off = (bh * DV + dvi) * DK;
+            const s_row = pre_state[row_off..][0..DK];
+            const e_row = state_err[row_off..][0..DK];
+            const v_val: f64 = qs.bf16ToF32(v[bh * DV + dvi]);
+            var sum_pred: f64 = 0;
+            var err_pred_prev: f64 = 0;
+            for (0..DK) |i| {
+                const ak = @abs(@as(f64, qs.bf16ToF32(k[bh * DK + i])));
+                sum_pred += @abs(s_row[i] * g_val) * ak;
+                err_pred_prev += e_row[i] * @abs(g_val) * ak;
+            }
+            const delta_abs: f64 = @abs(b_val) * (@abs(v_val) + sum_pred * (1.0 + gamma_dk));
+            const err_delta: f64 = @abs(b_val) * (err_pred_prev + gamma_dk * sum_pred + 2.0 * FP32_U * (@abs(v_val) + sum_pred));
+            var sum_out: f64 = 0;
+            var err_out_from_state: f64 = 0;
+            for (0..DK) |i| {
+                const ak = @abs(@as(f64, qs.bf16ToF32(k[bh * DK + i])));
+                const aq = @abs(@as(f64, qs.bf16ToF32(q[bh * DK + i])));
+                const sd = s_row[i] * g_val;
+                const s_new_abs = @abs(sd) + ak * delta_abs;
+                const step_err = @abs(g_val) * e_row[i] + ak * err_delta + 4.0 * FP32_U * s_new_abs;
+                e_row[i] = step_err;
+                state_floors[row_off + i] = @floatCast(step_err);
+                sum_out += s_new_abs * aq;
+                err_out_from_state += step_err * aq;
+            }
+            out_floors[bh * DV + dvi] = @floatCast(err_out_from_state + gamma_dk * sum_out + 4.0 * FP32_U * sum_out);
+        }
+    }
 }
 
 pub const Operand = struct {
@@ -938,6 +1030,91 @@ pub const Operand = struct {
                     );
                     return Error.ValueMismatch;
                 }
+            }
+        }
+        try self.checkPads();
+        self.checked = true;
+    }
+
+    /// Relative-only BF16 ULP bound (zero additive floor) for elementwise / positive-reduction ops,
+    /// plus pad check. Marks `self` as checked for `case.finish()`.
+    pub fn expectBf16Rel(self: *Operand, want: []const u16, rel_tol: f32) Error!void {
+        if (self.dtype != .bfloat16) return Error.UnsupportedDType;
+        if (want.len != self.layout.logical_elems) return Error.LengthMismatch;
+        const raw = self.rawBytes();
+        for (want, 0..) |w, i| {
+            const off = self.logicalByteOffset(i);
+            var got: u16 = undefined;
+            @memcpy(std.mem.asBytes(&got), raw[off .. off + 2]);
+            const gf: f64 = qs.bf16ToF32(got);
+            const wf: f64 = qs.bf16ToF32(w);
+            if (std.math.isNan(gf) or std.math.isNan(wf)) return Error.ValueMismatch;
+            if (!std.math.isFinite(gf) or !std.math.isFinite(wf)) {
+                if (got != w) return Error.ValueMismatch;
+            } else if (@abs(gf - wf) > @as(f64, rel_tol) * @abs(wf)) {
+                std.debug.print(
+                    "[qs_test_operands] '{s}' bf16 rel mismatch at {d}: got={d:.6} want={d:.6} (rel={e})\n",
+                    .{ self.name, i, gf, wf, rel_tol },
+                );
+                return Error.ValueMismatch;
+            }
+        }
+        try self.checkPads();
+        self.checked = true;
+    }
+
+    /// Per-element analytical floor + relative bound check for FP32 operands, plus pad check.
+    /// Rejects NaN and requires exact bit equality on ±inf. Marks `self` as checked for `case.finish()`.
+    pub fn expectF32Floors(self: *Operand, want: []const f32, floors: []const f32, rel_tol: f32) Error!void {
+        if (self.dtype != .float32) return Error.UnsupportedDType;
+        if (want.len != self.layout.logical_elems or floors.len != self.layout.logical_elems) {
+            return Error.LengthMismatch;
+        }
+        const raw = self.rawBytes();
+        for (want, floors, 0..) |w, floor, i| {
+            const off = self.logicalByteOffset(i);
+            var got: f32 = undefined;
+            @memcpy(std.mem.asBytes(&got), raw[off .. off + 4]);
+            const gf: f64 = got;
+            const wf: f64 = w;
+            if (std.math.isNan(gf) or std.math.isNan(wf)) return Error.ValueMismatch;
+            if (!std.math.isFinite(gf) or !std.math.isFinite(wf)) {
+                if (@as(u32, @bitCast(got)) != @as(u32, @bitCast(w))) return Error.ValueMismatch;
+            } else {
+                const tol: f64 = @as(f64, floor) + @as(f64, rel_tol) * @abs(wf);
+                if (@abs(gf - wf) > tol) {
+                    std.debug.print(
+                        "[qs_test_operands] '{s}' f32 floor mismatch at {d}: got={d:.8} want={d:.8} (floor={e} rel={e} tol={e})\n",
+                        .{ self.name, i, gf, wf, floor, rel_tol, tol },
+                    );
+                    return Error.ValueMismatch;
+                }
+            }
+        }
+        try self.checkPads();
+        self.checked = true;
+    }
+
+    /// Relative-only FP32 bound (zero additive floor) plus pad check. Marks `self` as checked.
+    pub fn expectF32Rel(self: *Operand, want: []const f32, rel_tol: f32) Error!void {
+        if (self.dtype != .float32) return Error.UnsupportedDType;
+        if (want.len != self.layout.logical_elems) return Error.LengthMismatch;
+        const raw = self.rawBytes();
+        for (want, 0..) |w, i| {
+            const off = self.logicalByteOffset(i);
+            var got: f32 = undefined;
+            @memcpy(std.mem.asBytes(&got), raw[off .. off + 4]);
+            const gf: f64 = got;
+            const wf: f64 = w;
+            if (std.math.isNan(gf) or std.math.isNan(wf)) return Error.ValueMismatch;
+            if (!std.math.isFinite(gf) or !std.math.isFinite(wf)) {
+                if (@as(u32, @bitCast(got)) != @as(u32, @bitCast(w))) return Error.ValueMismatch;
+            } else if (@abs(gf - wf) > @as(f64, rel_tol) * @abs(wf)) {
+                std.debug.print(
+                    "[qs_test_operands] '{s}' f32 rel mismatch at {d}: got={d:.8} want={d:.8} (rel={e})\n",
+                    .{ self.name, i, gf, wf, rel_tol },
+                );
+                return Error.ValueMismatch;
             }
         }
         try self.checkPads();
@@ -1828,6 +2005,19 @@ test "qs_test_operands: expectEqual, expectUlp, expectNear, and expectSameAs rej
     try std.testing.expectError(Error.ValueMismatch, obf.expectBf16Floors(&bf_inf, &zero_floors, BF16_1ULP_REL));
     try obf.expectBf16Floors(&base_bf, &zero_floors, BF16_1ULP_REL);
     obf.checked = false;
+    try std.testing.expectError(Error.ValueMismatch, obf.expectBf16Rel(&bad_bf, BF16_1ULP_REL));
+    try std.testing.expectError(Error.ValueMismatch, obf.expectBf16Rel(&bf_inf, BF16_1ULP_REL));
+    try obf.expectBf16Rel(&base_bf, BF16_1ULP_REL);
+    obf.checked = false;
+
+    // 5. FP32 floor & relative checks reject wrong values and ±inf mismatch.
+    try std.testing.expectError(Error.ValueMismatch, of32.expectF32Floors(&bad_near, &zero_floors, MOE_ROUTE_F32_REL));
+    try std.testing.expectError(Error.ValueMismatch, of32.expectF32Floors(&inf_want, &zero_floors, MOE_ROUTE_F32_REL));
+    try of32.expectF32Floors(&base_f32, &zero_floors, MOE_ROUTE_F32_REL);
+    of32.checked = false;
+    try std.testing.expectError(Error.ValueMismatch, of32.expectF32Rel(&bad_near, MOE_ROUTE_F32_REL));
+    try of32.expectF32Rel(&base_f32, MOE_ROUTE_F32_REL);
+    of32.checked = false;
 
     // Mark all outputs checked with their true values and finish cleanly.
     try of32.expectEqual(f32, &base_f32);

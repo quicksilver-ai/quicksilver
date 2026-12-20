@@ -95,7 +95,55 @@ test "native llm: feed-forward prefill and decode match direct dispatch" {
         for (0..M * H) |i| {
             ref_out[i] = qs.f32ToBf16(qs.bf16ToF32(x_s[i]) + qs.bf16ToF32(ref_proj[i]));
         }
-        try expected.expectNear(u16, ref_out, 0.25, 0.05);
+        // Analytical forward-error floor propagated across the 5-stage feed-forward chain:
+        // rmsNorm (2 BF16 ULP) -> up linear (γ_H) -> gated SiLU (|d silu/dg| ≤ 1.1, 1 ULP) -> down linear (γ_H) -> add (1 ULP).
+        const out_floors = try std.testing.allocator.alloc(f32, M * H);
+        defer std.testing.allocator.free(out_floors);
+        const h_err = try std.testing.allocator.alloc(f64, H);
+        defer std.testing.allocator.free(h_err);
+        const pair_err = try std.testing.allocator.alloc(f64, I2);
+        defer std.testing.allocator.free(pair_err);
+        const act_err = try std.testing.allocator.alloc(f64, H);
+        defer std.testing.allocator.free(act_err);
+        const gamma_h: f64 = test_operands.fp32Gamma(H);
+        const u_bf1: f64 = test_operands.BF16_1ULP_REL;
+        const u_bf2: f64 = test_operands.BF16_2ULP_REL;
+        for (0..M) |m| {
+            for (0..H) |k| {
+                h_err[k] = u_bf2 * @abs(@as(f64, qs.bf16ToF32(ref_h[m * H + k])));
+            }
+            for (0..I2) |i| {
+                var prop: f64 = 0;
+                var abs_sum: f64 = 0;
+                for (0..H) |k| {
+                    const aw = @abs(@as(f64, qs.bf16ToF32(up_s[i * H + k])));
+                    prop += h_err[k] * aw;
+                    abs_sum += @abs(@as(f64, qs.bf16ToF32(ref_h[m * H + k]))) * aw;
+                }
+                pair_err[i] = prop + gamma_h * abs_sum + u_bf1 * @abs(@as(f64, qs.bf16ToF32(ref_pair[m * I2 + i])));
+            }
+            for (0..H) |i| {
+                const gv: f64 = qs.bf16ToF32(ref_pair[m * I2 + i]);
+                const uv: f64 = qs.bf16ToF32(ref_pair[m * I2 + H + i]);
+                const sig: f64 = 1.0 / (1.0 + @exp(-gv));
+                const silu_g: f64 = gv * sig;
+                const d_silu: f64 = @abs(sig * (1.0 + gv * (1.0 - sig)));
+                act_err[i] = d_silu * @abs(uv) * pair_err[i] + @abs(silu_g) * pair_err[H + i] +
+                    u_bf1 * @abs(@as(f64, qs.bf16ToF32(ref_act[m * H + i])));
+            }
+            for (0..H) |o| {
+                var prop: f64 = 0;
+                var abs_sum: f64 = 0;
+                for (0..H) |k| {
+                    const aw = @abs(@as(f64, qs.bf16ToF32(down_s[o * H + k])));
+                    prop += act_err[k] * aw;
+                    abs_sum += @abs(@as(f64, qs.bf16ToF32(ref_act[m * H + k]))) * aw;
+                }
+                const proj_err = prop + gamma_h * abs_sum + u_bf1 * @abs(@as(f64, qs.bf16ToF32(ref_proj[m * H + o])));
+                out_floors[m * H + o] = @floatCast(proj_err);
+            }
+        }
+        try expected.expectBf16Floors(ref_out, out_floors, test_operands.BF16_1ULP_REL);
     }
     try std.testing.expectEqual(17, scratch.used());
     var cancelled = try qs.llm.Step.begin(&ctx, &scratch);
@@ -321,7 +369,7 @@ test "native llm: gather, cast, route and update caller-owned recurrent state" {
         }
     }
 
-    // 2. Verify topK ids AND per-element weights against `llm_ref.moeRouteTopK` (kills `probs[my_id] -> probs[0]`).
+    // 2. Verify topK ids AND per-element weights against `llm_ref.moeRouteTopK` (8u FP32 relative).
     const ref_ids = try std.testing.allocator.alloc(i32, M_u * K_u);
     defer std.testing.allocator.free(ref_ids);
     const ref_w = try std.testing.allocator.alloc(f32, M_u * K_u);
@@ -330,24 +378,39 @@ test "native llm: gather, cast, route and update caller-owned recurrent state" {
     try std.testing.expectEqualSlices(i32, ref_ids, routes.ids.hostSlice(i32).?);
     const got_w = routes.weights.hostSlice(f32).?;
     for (ref_w, got_w) |ew, gw| {
-        try std.testing.expectApproxEqAbs(ew, gw, 1e-4);
+        try std.testing.expect(@abs(ew - gw) <= test_operands.MOE_ROUTE_F32_REL * @abs(ew));
     }
 
-    // 3. Verify recurrent output AND updated caller-owned state against `llm_ref.gdnStep`.
+    // 3. Verify recurrent output AND updated caller-owned state against `llm_ref.gdnStep` (exact Higham floors).
     const B_u: usize = @intCast(rd.B);
     const H_u: usize = @intCast(rd.H);
     const DK_u: usize = @intCast(rd.DK);
     const DV_u: usize = @intCast(rd.DV);
+    const pre_state = try std.testing.allocator.dupe(f32, ref_state);
+    defer std.testing.allocator.free(pre_state);
+    const rq_s = try rq.logical(u16);
+    const rk_s = try rk.logical(u16);
+    const rv_s = try rv.logical(u16);
+    const dec_s = try decay.logical(f32);
+    const beta_s = try beta.logical(f32);
     const ref_y = try std.testing.allocator.alloc(u16, B_u * H_u * DV_u);
     defer std.testing.allocator.free(ref_y);
-    try ref.gdnStep(try rq.logical(u16), try rk.logical(u16), try rv.logical(u16), try decay.logical(f32), try beta.logical(f32), ref_state, ref_y, B_u, H_u, DK_u, DV_u);
+    try ref.gdnStep(rq_s, rk_s, rv_s, dec_s, beta_s, ref_state, ref_y, B_u, H_u, DK_u, DV_u);
+    const gdn_err = try std.testing.allocator.alloc(f64, B_u * H_u * DV_u * DK_u);
+    defer std.testing.allocator.free(gdn_err);
+    @memset(gdn_err, 0.0);
+    const y_floors = try std.testing.allocator.alloc(f32, B_u * H_u * DV_u);
+    defer std.testing.allocator.free(y_floors);
+    const s_floors = try std.testing.allocator.alloc(f32, B_u * H_u * DV_u * DK_u);
+    defer std.testing.allocator.free(s_floors);
+    test_operands.gdnStepFloors(rq_s, rk_s, rv_s, dec_s, beta_s, pre_state, gdn_err, y_floors, s_floors, B_u, H_u, DK_u, DV_u);
     const got_y = y.hostSlice(u16).?;
-    for (ref_y, got_y) |ey, gy| {
-        const ef = qs.bf16ToF32(ey);
-        const gf = qs.bf16ToF32(gy);
-        try std.testing.expect(@abs(ef - gf) <= 0.05 + 0.03 * @abs(ef));
+    for (ref_y, got_y, y_floors) |ey, gy, fl| {
+        const ef: f64 = qs.bf16ToF32(ey);
+        const gf: f64 = qs.bf16ToF32(gy);
+        try std.testing.expect(@abs(ef - gf) <= @as(f64, fl) + @as(f64, test_operands.BF16_1ULP_REL) * @abs(ef));
     }
-    try state.expectNear(f32, ref_state, 1e-3, 1e-3);
+    try state.expectF32Floors(ref_state, s_floors, 0.0);
     try case.finish();
 }
 
@@ -406,26 +469,50 @@ test "native llm: grouped projections preserve token-major route order" {
     const bi_s = try biases.logical(u16);
     const ids_s = try ids.logical(i32);
     const wt_s = try weights.logical(f32);
-    _ = G_u;
 
     try ref.groupedLinear(x_s, .{ .format = .bf16_nt, .weight = w_s }, ids_s, ref_dense, T, R, K, N, null);
     try ref.groupedLinear(x_s, .{ .format = .q4_g64_affine, .codes = c_s, .scales = sc_s, .biases = bi_s }, ids_s, ref_q4, T, R, K, N, null);
     try ref.combine(dense.hostSlice(u16).?, wt_s, ref_out, T, R, N);
 
-    for (ref_dense, dense.hostSlice(u16).?) |e, g| {
-        const ef = qs.bf16ToF32(e);
-        const gf = qs.bf16ToF32(g);
-        try std.testing.expect(@abs(ef - gf) <= 0.1 + 0.03 * @abs(ef));
-    }
-    for (ref_q4, q4.hostSlice(u16).?) |e, g| {
-        const ef = qs.bf16ToF32(e);
-        const gf = qs.bf16ToF32(g);
-        try std.testing.expect(@abs(ef - gf) <= 0.25 + 0.03 * @abs(ef));
-    }
-    for (ref_out, out.hostSlice(u16).?) |e, g| {
-        const ef = qs.bf16ToF32(e);
-        const gf = qs.bf16ToF32(g);
-        try std.testing.expect(@abs(ef - gf) <= 0.1 + 0.03 * @abs(ef));
+    const dense_s = dense.hostSlice(u16).?;
+    const q4_s = q4.hostSlice(u16).?;
+    const out_s = out.hostSlice(u16).?;
+    // Analytical Higham dot-product floors γ_K · Σ|x·w| + 1 BF16 ULP relative on every element.
+    for (0..T) |t| {
+        for (0..R) |r| {
+            const e: usize = @intCast(ids_s[t * R + r]);
+            for (0..N) |n| {
+                var abs_dense: f64 = 0;
+                var abs_q4: f64 = 0;
+                for (0..K) |k| {
+                    const ax = @abs(@as(f64, qs.bf16ToF32(x_s[t * K + k])));
+                    abs_dense += ax * @abs(@as(f64, qs.bf16ToF32(w_s[(e * N + n) * K + k])));
+                    const word = c_s[(e * N + n) * (K / 8) + (k / 8)];
+                    const nib: f64 = @floatFromInt((word >> @intCast((k % 8) * 4)) & 0xF);
+                    const g = k / 64;
+                    const s_val: f64 = qs.bf16ToF32(sc_s[(e * N + n) * G_u + g]);
+                    const b_val: f64 = qs.bf16ToF32(bi_s[(e * N + n) * G_u + g]);
+                    abs_q4 += ax * @abs(nib * s_val + b_val);
+                }
+                const idx = (t * R + r) * N + n;
+                const ed: f64 = qs.bf16ToF32(ref_dense[idx]);
+                const gd: f64 = qs.bf16ToF32(dense_s[idx]);
+                try std.testing.expect(@abs(ed - gd) <= @as(f64, test_operands.dotFloor(K, abs_dense)) + @as(f64, test_operands.BF16_1ULP_REL) * @abs(ed));
+
+                const eq: f64 = qs.bf16ToF32(ref_q4[idx]);
+                const gq: f64 = qs.bf16ToF32(q4_s[idx]);
+                try std.testing.expect(@abs(eq - gq) <= @as(f64, test_operands.dotFloor(K, abs_q4)) + @as(f64, test_operands.BF16_1ULP_REL) * @abs(eq));
+            }
+        }
+        for (0..N) |n| {
+            var abs_comb: f64 = 0;
+            for (0..R) |r| {
+                abs_comb += @abs(@as(f64, qs.bf16ToF32(dense_s[(t * R + r) * N + n])) * @as(f64, wt_s[t * R + r]));
+            }
+            const ec: f64 = qs.bf16ToF32(ref_out[t * N + n]);
+            const gc: f64 = qs.bf16ToF32(out_s[t * N + n]);
+            try std.testing.expect(@abs(ec - gc) <= @as(f64, test_operands.dotFloor(R, abs_comb)) + @as(f64, test_operands.BF16_1ULP_REL) * @abs(ec));
+        }
     }
     _ = E;
     try case.finish();
@@ -477,6 +564,10 @@ test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/
     defer std.testing.allocator.free(ref_bf_pad);
     const ref_f32_pad = try std.testing.allocator.alloc(f32, B * H * S * D);
     defer std.testing.allocator.free(ref_f32_pad);
+    const bf_pad_floors = try std.testing.allocator.alloc(f32, B * H * S * D);
+    defer std.testing.allocator.free(bf_pad_floors);
+    const f32_pad_floors = try std.testing.allocator.alloc(f32, B * H * S * D);
+    defer std.testing.allocator.free(f32_pad_floors);
 
     for ([_]bool{ false, true }) |traditional| {
         const cfg_bhsd: qs.ext.llm.RopePositionsConfig = .{
@@ -532,35 +623,47 @@ test "native llm: per-token ropePositions matches CPU ref and static rope (BF16/
 
                         const bx0: f64 = qs.bf16ToF32(xb[off_bhsd + d0]);
                         const bx1: f64 = qs.bf16ToF32(xb[off_bhsd + d1]);
-                        try std.testing.expectApproxEqAbs(bx0 * c - bx1 * sn, @as(f64, qs.bf16ToF32(yb[off_bhsd + d0])), 0.03);
-                        try std.testing.expectApproxEqAbs(bx0 * sn + bx1 * c, @as(f64, qs.bf16ToF32(yb[off_bhsd + d1])), 0.03);
+                        const bw0: f64 = bx0 * c - bx1 * sn;
+                        const bw1: f64 = bx0 * sn + bx1 * c;
+                        const bfl: f64 = test_operands.ropePairFloor(bx0, bx1, @abs(ang));
+                        try std.testing.expect(@abs(bw0 - @as(f64, qs.bf16ToF32(yb[off_bhsd + d0]))) <= bfl + @as(f64, test_operands.BF16_2ULP_REL) * @abs(bw0));
+                        try std.testing.expect(@abs(bw1 - @as(f64, qs.bf16ToF32(yb[off_bhsd + d1]))) <= bfl + @as(f64, test_operands.BF16_2ULP_REL) * @abs(bw1));
 
                         const fx0: f64 = xf[off_bshd + d0];
                         const fx1: f64 = xf[off_bshd + d1];
-                        try std.testing.expectApproxEqAbs(fx0 * c - fx1 * sn, @as(f64, yf[off_bshd + d0]), 1e-4);
-                        try std.testing.expectApproxEqAbs(fx0 * sn + fx1 * c, @as(f64, yf[off_bshd + d1]), 1e-4);
+                        const ffl: f64 = test_operands.ropePairFloor(fx0, fx1, @abs(ang));
+                        try std.testing.expect(@abs((fx0 * c - fx1 * sn) - @as(f64, yf[off_bshd + d0])) <= ffl);
+                        try std.testing.expect(@abs((fx0 * sn + fx1 * c) - @as(f64, yf[off_bshd + d1])) <= ffl);
 
                         const pbx0: f64 = qs.bf16ToF32(xbp[off_bhsd + d0]);
                         const pbx1: f64 = qs.bf16ToF32(xbp[off_bhsd + d1]);
                         ref_bf_pad[off_bhsd + d0] = qs.f32ToBf16(@floatCast(pbx0 * c - pbx1 * sn));
                         ref_bf_pad[off_bhsd + d1] = qs.f32ToBf16(@floatCast(pbx0 * sn + pbx1 * c));
+                        const pbfl = test_operands.ropePairFloor(pbx0, pbx1, @abs(ang));
+                        bf_pad_floors[off_bhsd + d0] = pbfl;
+                        bf_pad_floors[off_bhsd + d1] = pbfl;
 
                         const pfx0: f64 = xfp[off_bshd + d0];
                         const pfx1: f64 = xfp[off_bshd + d1];
                         ref_f32_pad[off_bshd + d0] = @floatCast(pfx0 * c - pfx1 * sn);
                         ref_f32_pad[off_bshd + d1] = @floatCast(pfx0 * sn + pfx1 * c);
+                        const pffl = test_operands.ropePairFloor(pfx0, pfx1, @abs(ang));
+                        f32_pad_floors[off_bshd + d0] = pffl;
+                        f32_pad_floors[off_bshd + d1] = pffl;
                     }
                     for (dims..D) |dd| {
                         try std.testing.expectEqual(xb[off_bhsd + dd], yb[off_bhsd + dd]);
                         try std.testing.expectEqual(xf[off_bshd + dd], yf[off_bshd + dd]);
                         ref_bf_pad[off_bhsd + dd] = xbp[off_bhsd + dd];
                         ref_f32_pad[off_bshd + dd] = xfp[off_bshd + dd];
+                        bf_pad_floors[off_bhsd + dd] = 0.0;
+                        f32_pad_floors[off_bshd + dd] = 0.0;
                     }
                 }
             }
         }
-        try y_bf_pad.expectNear(u16, ref_bf_pad, 0.02, test_operands.BF16_2ULP_REL);
-        try y_f32_pad.expectNear(f32, ref_f32_pad, 1e-4, 1e-4);
+        try y_bf_pad.expectBf16Floors(ref_bf_pad, bf_pad_floors, test_operands.BF16_2ULP_REL);
+        try y_f32_pad.expectF32Floors(ref_f32_pad, f32_pad_floors, 0.0);
     }
 
     // 0-ULP agreement with static Step.rope on sequential positions [5..5+S).
@@ -677,14 +780,29 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
                     }
                     var denom: f64 = 0.0;
                     for (min_k..max_k) |ki| denom += @exp(scores[ki] - max_s);
+                    var dot_sum_max: f64 = 0.0;
+                    for (min_k..max_k) |ki| {
+                        var dot_abs: f64 = 0.0;
+                        for (0..D) |di| {
+                            dot_abs += @abs(@as(f64, qs.bf16ToF32(qs_s[((bi * HQ + hq) * c.sq_len + sq) * D + di])) *
+                                @as(f64, qs.bf16ToF32(ks_s[((bi * HKV + hkv) * cap + ki) * D + di])));
+                        }
+                        if (dot_abs > dot_sum_max) dot_sum_max = dot_abs;
+                    }
                     for (0..D) |di| {
                         var acc: f64 = 0.0;
+                        var sum_abs_v: f64 = 0.0;
+                        var max_abs_v: f64 = 0.0;
                         for (min_k..max_k) |ki| {
                             const w = @exp(scores[ki] - max_s) / denom;
-                            acc += w * @as(f64, qs.bf16ToF32(vs_s[((bi * HKV + hkv) * cap + ki) * D + di]));
+                            const vv: f64 = qs.bf16ToF32(vs_s[((bi * HKV + hkv) * cap + ki) * D + di]);
+                            acc += w * vv;
+                            sum_abs_v += @abs(vv);
+                            if (@abs(vv) > max_abs_v) max_abs_v = @abs(vv);
                         }
+                        const fl: f64 = test_operands.attentionWeightsFloor(max_k - min_k, D, scale, dot_sum_max, sum_abs_v, softcap, max_abs_v, false);
                         const got: f64 = qs.bf16ToF32(os_s[((bi * HQ + hq) * c.sq_len + sq) * D + di]);
-                        try std.testing.expect(@abs(acc - got) <= 0.015 + @as(f64, test_operands.BF16_2ULP_REL) * @abs(acc));
+                        try std.testing.expect(@abs(acc - got) <= fl + @as(f64, test_operands.BF16_1ULP_REL) * @abs(acc));
                     }
                 }
             }
@@ -705,16 +823,43 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
     enc_p.end();
     _ = try cb_p.commitAndWait();
 
+    const q_log = try q.logical(u16);
+    const kp_log = try k_pad.logical(u16);
+    const vp_log = try v_pad.logical(u16);
     const ref_pad = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
     defer std.testing.allocator.free(ref_pad);
-    try qs.llm_ref.attention(try q.logical(u16), try k_pad.logical(u16), try v_pad.logical(u16), ref_pad, B, HQ, HKV, SQ, @intCast(d.LEN), D, .{
+    try qs.llm_ref.attention(q_log, kp_log, vp_log, ref_pad, B, HQ, HKV, SQ, @intCast(d.LEN), D, .{
         .scale = scale,
         .causal = true,
         .causal_offset = pad_off,
         .window_size = window_size,
         .softcap = softcap,
     });
-    try out_pad.expectNear(u16, ref_pad, 0.015, test_operands.BF16_2ULP_REL);
+    const pad_floors = try std.testing.allocator.alloc(f32, B * HQ * SQ * D);
+    defer std.testing.allocator.free(pad_floors);
+    for (0..B) |bi| for (0..HQ) |hi| for (0..SQ) |si| for (0..D) |di| {
+        pad_floors[((bi * HQ + hi) * SQ + si) * D + di] = test_operands.denseAttentionFloorWithSoftcap(
+            q_log,
+            kp_log,
+            vp_log,
+            HQ,
+            HKV,
+            SQ,
+            @intCast(d.LEN),
+            D,
+            scale,
+            true,
+            pad_off,
+            window_size,
+            softcap,
+            bi,
+            hi,
+            si,
+            di,
+            false,
+        );
+    };
+    try out_pad.expectBf16Floors(ref_pad, pad_floors, test_operands.BF16_1ULP_REL);
     try case.finish();
 }
 
@@ -1245,6 +1390,10 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         defer std.testing.allocator.free(ref_bf);
         const ref_f32 = try std.testing.allocator.alloc(f32, B * H * S * D);
         defer std.testing.allocator.free(ref_f32);
+        const bf_floors = try std.testing.allocator.alloc(f32, B * H * S * D);
+        defer std.testing.allocator.free(bf_floors);
+        const f32_floors = try std.testing.allocator.alloc(f32, B * H * S * D);
+        defer std.testing.allocator.free(f32_floors);
 
         for ([_]bool{ true, false }) |traditional| {
             const cfg_bf: qs.ext.llm.RopePositionsConfig = .{
@@ -1292,23 +1441,31 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
                             const bx1: f64 = qs.bf16ToF32(xb[off_bhsd + d1]);
                             ref_bf[off_bhsd + d0] = qs.f32ToBf16(@floatCast(bx0 * c - bx1 * sn));
                             ref_bf[off_bhsd + d1] = qs.f32ToBf16(@floatCast(bx0 * sn + bx1 * c));
+                            const bfl = test_operands.ropePairFloor(bx0, bx1, @abs(ang));
+                            bf_floors[off_bhsd + d0] = bfl;
+                            bf_floors[off_bhsd + d1] = bfl;
 
                             const fx0: f64 = xf[off_bshd + d0];
                             const fx1: f64 = xf[off_bshd + d1];
                             ref_f32[off_bshd + d0] = @floatCast(fx0 * c - fx1 * sn);
                             ref_f32[off_bshd + d1] = @floatCast(fx0 * sn + fx1 * c);
+                            const ffl = test_operands.ropePairFloor(fx0, fx1, @abs(ang));
+                            f32_floors[off_bshd + d0] = ffl;
+                            f32_floors[off_bshd + d1] = ffl;
                         }
                         for (64..D) |dd| {
                             ref_bf[off_bhsd + dd] = xb[off_bhsd + dd];
                             ref_f32[off_bshd + dd] = xf[off_bshd + dd];
+                            bf_floors[off_bhsd + dd] = 0.0;
+                            f32_floors[off_bshd + dd] = 0.0;
                         }
                     }
                 }
             }
-            try o_bf1.expectNear(u16, ref_bf, 0.05, 0.03);
-            try o_bf2.expectNear(u16, ref_bf, 0.05, 0.03);
-            try o_f32_1.expectNear(f32, ref_f32, 1e-4, 1e-4);
-            try o_f32_2.expectNear(f32, ref_f32, 1e-4, 1e-4);
+            try o_bf1.expectBf16Floors(ref_bf, bf_floors, test_operands.BF16_2ULP_REL);
+            try o_bf2.expectBf16Floors(ref_bf, bf_floors, test_operands.BF16_2ULP_REL);
+            try o_f32_1.expectF32Floors(ref_f32, f32_floors, 0.0);
+            try o_f32_2.expectF32Floors(ref_f32, f32_floors, 0.0);
         }
         try case.finish();
     }
@@ -1500,12 +1657,15 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
             .layout = test_operands.LayoutSpec.fromContract(qs.ext.llm.dense_gqa_attn_contract, .out, .metal),
         });
 
+        const q_l = try q.logical(u16);
+        const k_l = try k.logical(u16);
+        const v_l = try v.logical(u16);
         const ref_out = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
         defer std.testing.allocator.free(ref_out);
         try qs.llm_ref.attention(
-            try q.logical(u16),
-            try k.logical(u16),
-            try v.logical(u16),
+            q_l,
+            k_l,
+            v_l,
             ref_out,
             B,
             HQ,
@@ -1530,9 +1690,33 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         enc.end();
         _ = try cb.commitAndWait();
 
+        const da_floors = try std.testing.allocator.alloc(f32, B * HQ * SQ * D);
+        defer std.testing.allocator.free(da_floors);
+        for (0..B) |bi| for (0..HQ) |hi| for (0..SQ) |si| for (0..D) |di| {
+            da_floors[((bi * HQ + hi) * SQ + si) * D + di] = test_operands.denseAttentionFloorWithSoftcap(
+                q_l,
+                k_l,
+                v_l,
+                HQ,
+                HKV,
+                SQ,
+                SK,
+                D,
+                0.5,
+                true,
+                4,
+                4,
+                1.5,
+                bi,
+                hi,
+                si,
+                di,
+                false,
+            );
+        };
         try out1.expectSameAs(u16, out2);
-        try out1.expectNear(u16, ref_out, 0.015, test_operands.BF16_2ULP_REL);
-        try out2.expectNear(u16, ref_out, 0.015, test_operands.BF16_2ULP_REL);
+        try out1.expectBf16Floors(ref_out, da_floors, test_operands.BF16_1ULP_REL);
+        try out2.expectBf16Floors(ref_out, da_floors, test_operands.BF16_1ULP_REL);
         try case.finish();
     }
 
