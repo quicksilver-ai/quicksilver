@@ -17,10 +17,30 @@ const ast = @import("ast.zig");
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
 
+fn rowExtraOwnerCount(row: root.Row) usize {
+    return switch (row.rule) {
+        .untrusted_git_subcommands => |spec| spec.verify_owners.len + spec.listing_owners.len + spec.clone_owners.len + spec.excluded_sites.len,
+        else => 0,
+    };
+}
+
+fn rowExtraOwnerAt(row: root.Row, idx: usize) root.Site {
+    const spec = row.rule.untrusted_git_subcommands;
+    var i = idx;
+    if (i < spec.verify_owners.len) return spec.verify_owners[i];
+    i -= spec.verify_owners.len;
+    if (i < spec.listing_owners.len) return spec.listing_owners[i];
+    i -= spec.listing_owners.len;
+    if (i < spec.clone_owners.len) return spec.clone_owners[i];
+    i -= spec.clone_owners.len;
+    return spec.excluded_sites[i];
+}
+
 /// Mutable cross-file state tracking matched scopes, seen owners, and allowlist hit counts.
 pub const RunState = struct {
     row_file_hits: []usize,
     owner_seen: [][]bool,
+    extra_owner_seen: [][]bool,
     allow_hits: [][]u32,
     computed_hits: []u32,
 
@@ -43,6 +63,16 @@ pub const RunState = struct {
             init_owners += 1;
         }
 
+        const extra_owner_seen = try allocator.alloc([]bool, rows.len);
+        errdefer allocator.free(extra_owner_seen);
+        var init_extra: usize = 0;
+        errdefer for (extra_owner_seen[0..init_extra]) |s| allocator.free(s);
+        for (rows, 0..) |row, i| {
+            extra_owner_seen[i] = try allocator.alloc(bool, rowExtraOwnerCount(row));
+            @memset(extra_owner_seen[i], false);
+            init_extra += 1;
+        }
+
         const allow_hits = try allocator.alloc([]u32, rows.len);
         errdefer allocator.free(allow_hits);
         var init_allows: usize = 0;
@@ -60,6 +90,7 @@ pub const RunState = struct {
         return .{
             .row_file_hits = row_file_hits,
             .owner_seen = owner_seen,
+            .extra_owner_seen = extra_owner_seen,
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
         };
@@ -69,6 +100,8 @@ pub const RunState = struct {
         allocator.free(self.row_file_hits);
         for (self.owner_seen) |s| allocator.free(s);
         allocator.free(self.owner_seen);
+        for (self.extra_owner_seen) |s| allocator.free(s);
+        allocator.free(self.extra_owner_seen);
         for (self.allow_hits) |s| allocator.free(s);
         allocator.free(self.allow_hits);
         allocator.free(self.computed_hits);
@@ -92,6 +125,17 @@ pub const RunState = struct {
             }
             for (row.owners, 0..) |owner, oi| {
                 if (!self.owner_seen[ri][oi]) {
+                    const msg = if (owner.decl) |d|
+                        try std.fmt.allocPrint(allocator, "row '{s}' owner declaration '{s}' not found", .{ row.id, d })
+                    else
+                        try std.fmt.allocPrint(allocator, "row '{s}' owner path not found", .{row.id});
+                    defer allocator.free(msg);
+                    try report.addFinding(allocator, owner.path, 1, 1, "ZC-SCOPE", msg, owner.decl orelse "");
+                }
+            }
+            for (0..rowExtraOwnerCount(row)) |ei| {
+                if (!self.extra_owner_seen[ri][ei]) {
+                    const owner = rowExtraOwnerAt(row, ei);
                     const msg = if (owner.decl) |d|
                         try std.fmt.allocPrint(allocator, "row '{s}' owner declaration '{s}' not found", .{ row.id, d })
                     else
@@ -261,11 +305,12 @@ const Walker = struct {
     has_name_rule: bool = false,
     has_position_rule: bool = false,
     has_fn_requires_rule: bool = false,
+    has_untrusted_git_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
     in_test: bool = false,
-    // Per-token context tables populated only when `has_name_rule == true`.
+    // Per-token context tables populated when `has_name_rule or has_untrusted_git_rule`.
     decl_names: std.ArrayListUnmanaged([]const u8) = .empty,
     tok_decl_id: []u32 = &.{},
     tok_in_test: []bool = &.{},
@@ -274,7 +319,7 @@ const Walker = struct {
     pub_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn initTokenTables(self: *Walker) !void {
-        if (!self.has_name_rule) return;
+        if (!self.has_name_rule and !self.has_untrusted_git_rule) return;
         try self.decl_names.append(self.scratch, "");
         self.tok_decl_id = try self.scratch.alloc(u32, self.tree.tokens.len);
         @memset(self.tok_decl_id, 0);
@@ -296,7 +341,7 @@ const Walker = struct {
     }
 
     fn stampTokenSpan(self: *Walker, node: Ast.Node.Index, mark_test: bool, mark_decl: bool) !void {
-        if (!self.has_name_rule or self.tree.tokens.len == 0) return;
+        if ((!self.has_name_rule and !self.has_untrusted_git_rule) or self.tree.tokens.len == 0) return;
         const first: usize = @intCast(self.tree.firstToken(node));
         const last_raw: usize = @intCast(self.tree.lastToken(node));
         if (first >= self.tree.tokens.len) return;
@@ -340,6 +385,17 @@ const Walker = struct {
                     }
                 } else if (sitePathMatches(self.rel_path, owner.path)) {
                     self.state.owner_seen[ri][oi] = true;
+                }
+            }
+            for (0..rowExtraOwnerCount(row)) |ei| {
+                if (self.state.extra_owner_seen[ri][ei]) continue;
+                const owner = rowExtraOwnerAt(row, ei);
+                if (owner.decl) |d| {
+                    if (sitePathMatches(self.rel_path, owner.path) and std.mem.eql(u8, cur_decl, d)) {
+                        self.state.extra_owner_seen[ri][ei] = true;
+                    }
+                } else if (sitePathMatches(self.rel_path, owner.path)) {
+                    self.state.extra_owner_seen[ri][ei] = true;
                 }
             }
         }
@@ -581,7 +637,7 @@ const Walker = struct {
                                     try self.emitRowHit(ri, main_tok, bname, msg);
                                 }
                             },
-                            .names_only_in_owners, .no_binop_on_field, .fn_requires => {},
+                            .names_only_in_owners, .no_binop_on_field, .fn_requires, .untrusted_git_subcommands => {},
                         }
                     }
                 }
@@ -684,7 +740,7 @@ const Walker = struct {
                             }
                         }
                     },
-                    .no_builtin, .fn_requires => {},
+                    .no_builtin, .fn_requires, .untrusted_git_subcommands => {},
                 }
             }
         }
@@ -830,7 +886,392 @@ const Walker = struct {
             }
         }
     }
+
+    fn evalUntrustedGitRules(self: *Walker) !void {
+        if (!self.has_untrusted_git_rule) return;
+
+        var pm = try ast.buildParents(self.scratch, self.tree);
+        defer pm.deinit(self.scratch);
+
+        var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+        defer stack.deinit(self.scratch);
+        var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+        defer child_buf.deinit(self.scratch);
+
+        try stack.append(self.scratch, .root);
+        while (stack.pop()) |n| {
+            switch (self.tree.nodeTag(n)) {
+                .enum_literal => {
+                    const tok = self.tree.nodeMainToken(n);
+                    const lit_name = try ast.decodeIdent(self.scratch, self.tree.tokenSlice(tok));
+                    const tok_idx: usize = @intCast(tok);
+                    const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+                    const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                        self.decl_names.items[self.tok_decl_id[tok_idx]]
+                    else
+                        "";
+
+                    for (self.rows, 0..) |row, ri| {
+                        const spec = switch (row.rule) {
+                            .untrusted_git_subcommands => |s| s,
+                            else => continue,
+                        };
+                        if (!self.rowActiveHere(ri, in_test)) continue;
+                        if (!listContains(spec.tool_rows, lit_name)) continue;
+                        if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
+
+                        if (try checkUntrustedGitEnumLiteral(self.scratch, self.tree, &pm, n, self.rel_path, cur_decl, spec)) |fail_msg| {
+                            try self.emitRowHitAtDecl(ri, tok, cur_decl, lit_name, fail_msg);
+                        }
+                    }
+                },
+                .field_access => {
+                    const ftok = self.tree.nodeData(n).node_and_token[1];
+                    const field_name = try ast.decodeIdent(self.scratch, self.tree.tokenSlice(ftok));
+                    const tok_idx: usize = @intCast(ftok);
+                    const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+                    const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                        self.decl_names.items[self.tok_decl_id[tok_idx]]
+                    else
+                        "";
+
+                    for (self.rows, 0..) |row, ri| {
+                        const spec = switch (row.rule) {
+                            .untrusted_git_subcommands => |s| s,
+                            else => continue,
+                        };
+                        if (!self.rowActiveHere(ri, in_test)) continue;
+                        if (!listContains(spec.tool_rows, field_name)) continue;
+                        if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
+
+                        try self.emitRowHitAtDecl(
+                            ri,
+                            ftok,
+                            cur_decl,
+                            field_name,
+                            "untrusted git tool row must use a direct enum literal (field access spelling is forbidden)",
+                        );
+                    }
+                },
+                .identifier => {
+                    const tok = self.tree.nodeMainToken(n);
+                    const ident_name = try ast.decodeIdent(self.scratch, self.tree.tokenSlice(tok));
+                    const tok_idx: usize = @intCast(tok);
+                    const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+                    const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                        self.decl_names.items[self.tok_decl_id[tok_idx]]
+                    else
+                        "";
+
+                    for (self.rows, 0..) |row, ri| {
+                        const spec = switch (row.rule) {
+                            .untrusted_git_subcommands => |s| s,
+                            else => continue,
+                        };
+                        if (!self.rowActiveHere(ri, in_test)) continue;
+                        if (!listContains(spec.tool_rows, ident_name)) continue;
+                        if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
+
+                        try self.emitRowHitAtDecl(
+                            ri,
+                            tok,
+                            cur_decl,
+                            ident_name,
+                            "untrusted git tool row must use a direct enum literal (bare identifier spelling is forbidden)",
+                        );
+                    }
+                },
+                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                    const btok = self.tree.nodeMainToken(n);
+                    const bname = self.tree.tokenSlice(btok);
+                    if (std.mem.eql(u8, bname, "@field")) {
+                        var pbuf: [2]Ast.Node.Index = undefined;
+                        const params = self.tree.builtinCallParams(&pbuf, n) orelse &.{};
+                        if (params.len >= 2) {
+                            const inner = ast.unwrapNameExpr(self.tree, params[1]);
+                            if (try ast.decodeStringNode(self.scratch, self.tree, inner)) |field_name| {
+                                const tok_idx: usize = @intCast(btok);
+                                const in_test = if (tok_idx < self.tok_in_test.len) self.tok_in_test[tok_idx] else false;
+                                const cur_decl = if (tok_idx < self.tok_decl_id.len)
+                                    self.decl_names.items[self.tok_decl_id[tok_idx]]
+                                else
+                                    "";
+
+                                for (self.rows, 0..) |row, ri| {
+                                    const spec = switch (row.rule) {
+                                        .untrusted_git_subcommands => |s| s,
+                                        else => continue,
+                                    };
+                                    if (!self.rowActiveHere(ri, in_test)) continue;
+                                    if (!listContains(spec.tool_rows, field_name)) continue;
+                                    if (siteListMatches(self.rel_path, cur_decl, spec.excluded_sites)) continue;
+
+                                    try self.emitRowHitAtDecl(
+                                        ri,
+                                        btok,
+                                        cur_decl,
+                                        field_name,
+                                        "untrusted git tool row must use a direct enum literal (@field spelling is forbidden)",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+
+            const kids = try ast.children(self.tree, n, &child_buf, self.scratch);
+            var ci: usize = kids.len;
+            while (ci > 0) {
+                ci -= 1;
+                try stack.append(self.scratch, kids[ci]);
+            }
+        }
+    }
 };
+
+fn siteListMatches(rel_path: []const u8, cur_decl: []const u8, sites: []const root.Site) bool {
+    for (sites) |site| {
+        if (siteMatches(rel_path, cur_decl, site)) return true;
+    }
+    return false;
+}
+
+const GitArgsSlice = struct {
+    elements: []const Ast.Node.Index,
+    is_dynamic: bool,
+};
+
+fn findFieldInitValue(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    opts_node: Ast.Node.Index,
+    want_field: []const u8,
+) !?Ast.Node.Index {
+    const unwrapped = ast.unwrapParens(tree, opts_node);
+    var sbuf: [2]Ast.Node.Index = undefined;
+    const si = tree.fullStructInit(&sbuf, unwrapped) orelse return null;
+    for (si.ast.fields) |val_node| {
+        const val_first = tree.firstToken(val_node);
+        if (val_first < 2) continue;
+        if (tree.tokenTag(val_first - 1) != .equal) continue;
+        const field_tok = val_first - 2;
+        if (tree.tokenTag(field_tok) != .identifier) continue;
+        const field_name = try ast.decodeIdent(scratch, tree.tokenSlice(field_tok));
+        if (std.mem.eql(u8, field_name, want_field)) return val_node;
+    }
+    return null;
+}
+
+fn extractDynamicArrayListInitialSlice(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    pm: *const ast.ParentMap,
+    call_node: Ast.Node.Index,
+    var_name: []const u8,
+) !?[]const Ast.Node.Index {
+    // Walk up to the enclosing fn_decl body.
+    var cur = call_node;
+    var fn_body: ?Ast.Node.Index = null;
+    while (pm.parents[@intFromEnum(cur)].unwrap()) |p| {
+        if (tree.nodeTag(p) == .fn_decl) {
+            fn_body = tree.nodeData(p).node_and_node[1];
+            break;
+        }
+        cur = p;
+    }
+    const body = fn_body orelse return null;
+    const call_tok = tree.firstToken(call_node);
+
+    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+    defer stack.deinit(scratch);
+    var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+    defer child_buf.deinit(scratch);
+
+    var saw_empty_decl = false;
+    var first_slice_tok: ?Ast.TokenIndex = null;
+    var first_slice_elems: ?[]const Ast.Node.Index = null;
+
+    try stack.append(scratch, body);
+    while (stack.pop()) |n| {
+        const n_first = tree.firstToken(n);
+        if (n_first >= call_tok) continue;
+
+        switch (tree.nodeTag(n)) {
+            .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                const vd = tree.fullVarDecl(n).?;
+                const vname = try ast.decodeIdent(scratch, tree.tokenSlice(vd.ast.mut_token + 1));
+                if (std.mem.eql(u8, vname, var_name)) {
+                    const init_n = vd.ast.init_node.unwrap() orelse return null;
+                    const unwrapped = ast.unwrapParens(tree, init_n);
+                    if (tree.nodeTag(unwrapped) == .enum_literal) {
+                        const ename = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(unwrapped)));
+                        if (std.mem.eql(u8, ename, "empty")) saw_empty_decl = true;
+                    }
+                }
+            },
+            .assign => {
+                const pair = tree.nodeData(n).node_and_node;
+                const lhs = ast.unwrapParens(tree, pair[0]);
+                if (tree.nodeTag(lhs) == .identifier) {
+                    const lname = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(lhs)));
+                    if (std.mem.eql(u8, lname, var_name)) return null;
+                }
+            },
+            .call, .call_comma, .call_one, .call_one_comma => {
+                var cbuf: [1]Ast.Node.Index = undefined;
+                const c = tree.fullCall(&cbuf, n).?;
+                const callee = ast.unwrapParens(tree, c.ast.fn_expr);
+                if (tree.nodeTag(callee) == .field_access) {
+                    const pair = tree.nodeData(callee).node_and_token;
+                    const base = ast.unwrapParens(tree, pair[0]);
+                    if (tree.nodeTag(base) == .identifier) {
+                        const bname = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(base)));
+                        if (std.mem.eql(u8, bname, var_name)) {
+                            const mname = try ast.decodeIdent(scratch, tree.tokenSlice(pair[1]));
+                            if (std.mem.eql(u8, mname, "deinit")) {
+                                // ignore defer var.deinit(...)
+                            } else if (std.mem.eql(u8, mname, "appendSlice")) {
+                                if (first_slice_tok == null or n_first < first_slice_tok.?) {
+                                    if (c.ast.params.len == 0) return null;
+                                    const slice_arg = ast.unwrapNameSlice(tree, c.ast.params[c.ast.params.len - 1]);
+                                    var abuf: [2]Ast.Node.Index = undefined;
+                                    const ai = tree.fullArrayInit(&abuf, slice_arg) orelse return null;
+                                    const elems_copy = try scratch.dupe(Ast.Node.Index, ai.ast.elements);
+                                    first_slice_tok = n_first;
+                                    first_slice_elems = elems_copy;
+                                }
+                            } else if (std.mem.eql(u8, mname, "append")) {
+                                // Only allowed strictly after the proven leading appendSlice.
+                                if (first_slice_tok == null or n_first < first_slice_tok.?) return null;
+                            } else {
+                                // Any mutating/clearing method fails closed.
+                                return null;
+                            }
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+
+        const kids = try ast.children(tree, n, &child_buf, scratch);
+        var ci: usize = kids.len;
+        while (ci > 0) {
+            ci -= 1;
+            try stack.append(scratch, kids[ci]);
+        }
+    }
+
+    if (!saw_empty_decl) return null;
+    return first_slice_elems;
+}
+
+fn checkUntrustedGitEnumLiteral(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    pm: *const ast.ParentMap,
+    lit_node: Ast.Node.Index,
+    rel_path: []const u8,
+    cur_decl: []const u8,
+    spec: root.UntrustedGitSubcommands,
+) !?[]const u8 {
+    // Climb past grouped_expression to find direct enclosing call.
+    var arg_node = lit_node;
+    while (pm.parents[@intFromEnum(arg_node)].unwrap()) |p| {
+        if (tree.nodeTag(p) == .grouped_expression) {
+            arg_node = p;
+        } else break;
+    }
+    const call_node = pm.parents[@intFromEnum(arg_node)].unwrap() orelse
+        return "untrusted git tool row must be passed directly to tools.run/runVoid with a literal options struct";
+
+    var cbuf: [1]Ast.Node.Index = undefined;
+    const call = tree.fullCall(&cbuf, call_node) orelse
+        return "untrusted git tool row must be passed directly to tools.run/runVoid with a literal options struct";
+
+    var arg_idx: ?usize = null;
+    for (call.ast.params, 0..) |param, idx| {
+        if (param == arg_node) {
+            arg_idx = idx;
+            break;
+        }
+    }
+    const row_idx = arg_idx orelse
+        return "untrusted git tool row must be passed directly as a call argument";
+    if (row_idx + 1 >= call.ast.params.len) {
+        return "untrusted git call missing options struct argument";
+    }
+
+    const opts_node = call.ast.params[row_idx + 1];
+    const git_args_val = (try findFieldInitValue(scratch, tree, opts_node, "git_args")) orelse
+        return "untrusted git call options must be a literal struct init with .git_args";
+
+    const unwrapped_args = ast.unwrapNameSlice(tree, git_args_val);
+    var abuf: [2]Ast.Node.Index = undefined;
+    const parsed_args: GitArgsSlice = if (tree.fullArrayInit(&abuf, unwrapped_args)) |ai|
+        .{ .elements = try scratch.dupe(Ast.Node.Index, ai.ast.elements), .is_dynamic = false }
+    else if (tree.nodeTag(unwrapped_args) == .field_access) blk_dyn: {
+        const pair = tree.nodeData(unwrapped_args).node_and_token;
+        const base = ast.unwrapParens(tree, pair[0]);
+        const field = try ast.decodeIdent(scratch, tree.tokenSlice(pair[1]));
+        if (tree.nodeTag(base) != .identifier or !std.mem.eql(u8, field, "items")) {
+            return "untrusted git .git_args must be a literal tuple/array or proven ArrayList.items";
+        }
+        const vname = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(base)));
+        const elems = (try extractDynamicArrayListInitialSlice(scratch, tree, pm, call_node, vname)) orelse
+            return "cannot statically prove untrusted git subcommand from dynamic .git_args";
+        break :blk_dyn .{ .elements = elems, .is_dynamic = true };
+    } else {
+        return "untrusted git .git_args must be a literal tuple/array or proven ArrayList.items";
+    };
+
+    var subcmd_opt: ?[]const u8 = null;
+    for (parsed_args.elements) |elem| {
+        const inner = ast.unwrapNameExpr(tree, elem);
+        const s = (try ast.decodeStringNode(scratch, tree, inner)) orelse
+            return "untrusted git subcommand must be a string literal";
+        if (listContains(spec.allowed_leading_flags, s)) continue;
+        subcmd_opt = s;
+        break;
+    }
+    const subcmd = subcmd_opt orelse return "empty untrusted git .git_args";
+
+    if (listContains(spec.verify_subcommands, subcmd)) {
+        if (!siteListMatches(rel_path, cur_decl, spec.verify_owners)) {
+            return try std.fmt.allocPrint(scratch, "untrusted git subcommand '{s}' is only allowed in verifyCheckout", .{subcmd});
+        }
+        return null;
+    }
+    if (listContains(spec.listing_subcommands, subcmd)) {
+        if (!siteListMatches(rel_path, cur_decl, spec.listing_owners)) {
+            return try std.fmt.allocPrint(scratch, "untrusted git subcommand '{s}' is only allowed in GitListingCache", .{subcmd});
+        }
+        return null;
+    }
+    if (std.mem.eql(u8, subcmd, "clone")) {
+        if (!siteListMatches(rel_path, cur_decl, spec.clone_owners)) {
+            return "untrusted git 'clone' is only allowed in fetchCheckout";
+        }
+        if (parsed_args.is_dynamic or parsed_args.elements.len < 2) {
+            return "untrusted git 'clone' must use a literal .git_args targeting staging";
+        }
+        const dst = ast.unwrapParens(tree, parsed_args.elements[parsed_args.elements.len - 1]);
+        if (tree.nodeTag(dst) != .identifier) {
+            return try std.fmt.allocPrint(scratch, "untrusted git 'clone' must target staging identifier '{s}'", .{spec.clone_target_ident});
+        }
+        const dst_name = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(dst)));
+        if (!std.mem.eql(u8, dst_name, spec.clone_target_ident)) {
+            return try std.fmt.allocPrint(scratch, "untrusted git 'clone' must target staging identifier '{s}', not '{s}'", .{ spec.clone_target_ident, dst_name });
+        }
+        return null;
+    }
+    if (listContains(spec.allowed_subcommands, subcmd)) {
+        return null;
+    }
+    return try std.fmt.allocPrint(scratch, "untrusted git subcommand '{s}' is not in the allowlist", .{subcmd});
+}
 
 fn findFileScopePubFn(pub_fns: []const Walker.PubFnDecl, name: []const u8) ?usize {
     for (pub_fns, 0..) |pfn, idx| {
@@ -1365,6 +1806,12 @@ pub fn checkBytes(
                 state.owner_seen[ri][oi] = true;
             }
         }
+        for (0..rowExtraOwnerCount(row)) |ei| {
+            const owner = rowExtraOwnerAt(row, ei);
+            if (owner.decl == null and sitePathMatches(rel_path, owner.path)) {
+                state.extra_owner_seen[ri][ei] = true;
+            }
+        }
     }
 
     const source_z = try allocator.allocSentinel(u8, bytes.len, 0);
@@ -1451,9 +1898,14 @@ pub fn checkBytes(
     var has_name_rule = false;
     var has_position_rule = false;
     var has_fn_requires_rule = false;
+    var has_untrusted_git_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
         for (row.owners) |owner| {
+            if (owner.decl != null and sitePathMatches(rel_path, owner.path)) has_decl_owners = true;
+        }
+        for (0..rowExtraOwnerCount(row)) |ei| {
+            const owner = rowExtraOwnerAt(row, ei);
             if (owner.decl != null and sitePathMatches(rel_path, owner.path)) has_decl_owners = true;
         }
         if (!pathInScope(rel_path, row.scope)) continue;
@@ -1466,10 +1918,11 @@ pub fn checkBytes(
                 has_position_rule = true;
             },
             .fn_requires => has_fn_requires_rule = true,
+            .untrusted_git_subcommands => has_untrusted_git_rule = true,
         }
     }
 
-    // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then name/position/fn_requires rules.
+    // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then name/position/fn_requires/untrusted_git rules.
     var walker: Walker = .{
         .allocator = allocator,
         .scratch = scratch,
@@ -1484,6 +1937,7 @@ pub fn checkBytes(
         .has_name_rule = has_name_rule,
         .has_position_rule = has_position_rule,
         .has_fn_requires_rule = has_fn_requires_rule,
+        .has_untrusted_git_rule = has_untrusted_git_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();
@@ -1492,4 +1946,5 @@ pub fn checkBytes(
     try ast.walk(scratch, &tree, &walker, Walker);
     try walker.evalNameRules();
     try walker.evalFnRequiresRules();
+    try walker.evalUntrustedGitRules();
 }

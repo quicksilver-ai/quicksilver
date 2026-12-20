@@ -73,12 +73,29 @@ pub const FnRequires = struct {
     forbid_vt_kind_after: bool = true,
 };
 
+/// Enforces an allowlist of git subcommands on untrusted-git tool calls (`.git_untrusted_meta`
+/// and `.git_untrusted_fetch`), confining `rev-parse` to `verifyCheckout`, `ls-remote` to the
+/// listing owner, and `clone` to `fetchCheckout` targeting the staging directory identifier.
+pub const UntrustedGitSubcommands = struct {
+    tool_rows: []const []const u8,
+    allowed_subcommands: []const []const u8,
+    verify_owners: []const Site,
+    verify_subcommands: []const []const u8,
+    listing_owners: []const Site,
+    listing_subcommands: []const []const u8,
+    clone_owners: []const Site,
+    clone_target_ident: []const u8,
+    allowed_leading_flags: []const []const u8 = &.{"--literal-pathspecs"},
+    excluded_sites: []const Site = &.{},
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
     names_only_in_owners: NamesOnlyInOwners,
     no_binop_on_field: NoBinopOnField,
     fn_requires: FnRequires,
+    untrusted_git_subcommands: UntrustedGitSubcommands,
 };
 
 /// One owner-rule row in `table.zig`.

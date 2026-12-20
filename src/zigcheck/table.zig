@@ -3050,6 +3050,42 @@ pub const rows = [_]Row{
         },
     },
     .{
+        .id = "QPK-1",
+        .added_by = "qpk-tag-verify",
+        .scope = &.{"packages/quickpack/src/"},
+        .include_tests = false,
+        .rule = .{
+            .untrusted_git_subcommands = .{
+                .tool_rows = &.{ "git_untrusted_meta", "git_untrusted_fetch" },
+                .allowed_subcommands = &.{
+                    "clone",
+                    "init",
+                    "fetch",
+                    "checkout",
+                    "sparse-checkout",
+                    "update-ref",
+                    "ls-tree",
+                },
+                .verify_owners = &.{
+                    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyCheckout" },
+                },
+                .verify_subcommands = &.{"rev-parse"},
+                .listing_owners = &.{
+                    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GitListingCache" },
+                },
+                .listing_subcommands = &.{"ls-remote"},
+                .clone_owners = &.{
+                    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "fetchCheckout" },
+                },
+                .clone_target_ident = "stage_dir",
+                .excluded_sites = &.{
+                    .{ .path = "packages/quickpack/src/tools.zig" },
+                    .{ .path = "packages/quickpack/src/runtime.zig" },
+                },
+            },
+        },
+    },
+    .{
         .id = "TL-1",
         .added_by = "TL-Z",
         .scope = &.{ "packages/", "src/" },
