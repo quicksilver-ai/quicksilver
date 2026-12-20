@@ -5,6 +5,7 @@ const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const recipe = @import("recipe.zig");
 const adapter = @import("adapter.zig");
+const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
 const Allocator = std.mem.Allocator;
 
@@ -104,39 +105,21 @@ pub fn hasEnvTargetOrRecipes(env_map: *const std.process.Environ.Map) bool {
     return false;
 }
 
-fn sha256AdapterRecipeHex(a: Allocator, path: []const u8) ![64]u8 {
-    if (path.len == 0) return error.InvalidAdapter;
-    if (path[0] == '/') {
-        const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.InvalidAdapter;
-        const parent = if (slash == 0) "/" else path[0..slash];
-        const leaf = path[slash + 1 ..];
-        var pdir = try fsopen.openDir(a, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 });
-        defer pdir.close();
-        const bytes = try fsopen.readAlloc(a, pdir.fd, leaf, .{
-            .source = .field,
-            .max_bytes = adapter.adapter_max_bytes,
-        });
-        defer a.free(bytes);
-        return fsopen.sha256BytesHex(bytes);
-    }
-    const bytes = try fsopen.readAlloc(a, fsopen.CWD, path, .{
-        .source = .field,
-        .max_bytes = adapter.adapter_max_bytes,
-    });
-    defer a.free(bytes);
-    return fsopen.sha256BytesHex(bytes);
-}
-
 /// Computes the resolution input digest from pre-computed recipe SHA-256 hex digests
 /// (hashed from the exact bytes parsed by `Recipe.loadFromFileWithDigest`, closing #348's
-/// double-open bug) plus each dependency's `adapter_recipe` read once via `fsopen`.
-pub fn prepareWithRecipeDigests(m: *manifest.Manifest, recipe_digests: []const [64]u8) ![32]u8 {
-    return prepareWithRecipeDigestsOrder(m, recipe_digests, true);
+/// double-open bug) plus each dependency's `adapter_recipe` read once via `patchsrc` (`fsopen`).
+pub fn prepareWithRecipeDigests(
+    m: *manifest.Manifest,
+    recipe_digests: []const [64]u8,
+    recipe_dirs: []const []const u8,
+) ![32]u8 {
+    return prepareWithRecipeDigestsOrder(m, recipe_digests, recipe_dirs, true);
 }
 
 pub fn prepareWithRecipeDigestsOrder(
     m: *manifest.Manifest,
     recipe_digests: []const [64]u8,
+    recipe_dirs: []const []const u8,
     sort_recipes: bool,
 ) ![32]u8 {
     std.mem.sort(manifest.DepSpec, m.deps.items, {}, struct {
@@ -158,7 +141,18 @@ pub fn prepareWithRecipeDigestsOrder(
     for (ordered) |*rd| hash.update(rd);
     for (m.deps.items, 0..) |d, i| {
         if (i > 0 and std.mem.eql(u8, d.name, m.deps.items[i - 1].name)) return error.DuplicateDependency;
-        if (d.adapter_recipe) |path| hash.update(&(try sha256AdapterRecipeHex(m.allocator, path)));
+        if (d.adapter_recipe) |path| {
+            var src = patchsrc.readWithMax(m.allocator, fsopen.CWD, path, recipe_dirs, adapter.adapter_max_bytes) catch |err| switch (err) {
+                patchsrc.Error.OutOfMemory => return error.OutOfMemory,
+                patchsrc.Error.PathEscape => return error.PathEscape,
+                patchsrc.Error.NotRegular => return fsopen.Error.NotRegular,
+                patchsrc.Error.TooLarge => return fsopen.Error.TooLarge,
+                patchsrc.Error.NotFound => return fsopen.Error.NotFound,
+                else => return error.InvalidAdapter,
+            };
+            defer src.deinit(m.allocator);
+            hash.update(&src.sha256);
+        }
     }
     var digest: [32]u8 = undefined;
     hash.final(&digest);
@@ -211,6 +205,7 @@ pub fn checkFingerprintWithRecipeDigests(
     device: ?[]const u8,
     fixed_builds: ?bool,
     recipe_digests: []const [64]u8,
+    recipe_dirs: []const []const u8,
     command: []const u8,
 ) !FingerprintMatch {
     const locked = lf.resolution orelse {
@@ -222,12 +217,12 @@ pub fn checkFingerprintWithRecipeDigests(
         return error.IncompleteResolution;
     };
 
-    const canonical_inputs = try prepareWithRecipeDigestsOrder(m, recipe_digests, true);
+    const canonical_inputs = try prepareWithRecipeDigestsOrder(m, recipe_digests, recipe_dirs, true);
     if (try matchFingerprintWithInputs(lf, &locked, m, endpoint, device, fixed_builds, canonical_inputs, true)) |hit| {
         return hit;
     }
 
-    const legacy_inputs = try prepareWithRecipeDigestsOrder(m, recipe_digests, false);
+    const legacy_inputs = try prepareWithRecipeDigestsOrder(m, recipe_digests, recipe_dirs, false);
     if (!std.mem.eql(u8, &legacy_inputs, &canonical_inputs)) {
         if (try matchFingerprintWithInputs(lf, &locked, m, endpoint, device, fixed_builds, legacy_inputs, false)) |hit| {
             return hit;
@@ -279,6 +274,7 @@ pub fn preflight(
     endpoint: []const u8,
     expected: [64]u8,
     offline: bool,
+    recipe_dirs: []const []const u8,
 ) !Replay {
     _ = io;
     const locked = lf.resolution orelse {
@@ -303,13 +299,14 @@ pub fn preflight(
     for (lf.entries.items) |*e| {
         const expected_hex = try manifest.validateLockedPin(e);
         for (e.patches.items) |patch| {
-            const actual = fetcher.sha256File(lf.allocator, patch.path) catch {
-                std.debug.print("qpk: unavailable patch {s} sha256={s} for ", .{ patch.path, patch.sha256 });
+            const outcome = try patchsrc.verifyLockedPatch(lf.allocator, fsopen.CWD, patch.path, patch.sha256, recipe_dirs);
+            if (outcome != .ok) {
+                patchsrc.printMismatch("qpk: ", patch.path, outcome == .recipe_required);
+                std.debug.print(": sha256={s} for ", .{patch.sha256});
                 try report(lf, e, m.name);
                 std.debug.print("\n", .{});
-                return error.PatchMissing;
-            };
-            if (!std.ascii.eqlIgnoreCase(&actual, patch.sha256)) return error.PatchDrift;
+                return error.PatchDrift;
+            }
         }
         var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
             error.NotInstalled => {

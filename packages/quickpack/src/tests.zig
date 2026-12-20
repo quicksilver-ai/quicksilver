@@ -13,6 +13,7 @@ const adapter = @import("adapter.zig");
 const license = @import("license.zig");
 const toml = @import("toml.zig");
 const patcher = @import("patcher.zig");
+const patchsrc = @import("patchsrc.zig");
 const recipe = @import("recipe.zig");
 const activation = @import("activation.zig");
 const quickdevice = @import("quickdevice");
@@ -3971,7 +3972,7 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
         // `resolution.preflight` refuses the locked entry without a full commit SHA.
         try std.testing.expectError(
             error.UnpinnedLockEntry,
-            resolution.preflight(io, &lf_branch, &m_locked, "metal", sha64[0..64].*, false),
+            resolution.preflight(io, &lf_branch, &m_locked, "metal", sha64[0..64].*, false, &.{}),
         );
         // `fetcher.installDepWithOptions` refuses the bad locked entry instead of falling back to `rev: main`.
         try std.testing.expectError(
@@ -6372,33 +6373,33 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     defer lf.deinit();
 
     // Canonical prepareWithRecipeDigests() is order-independent across recipe orderings.
-    const d_ab = try resolution.prepareWithRecipeDigests(&m, &.{ la.sha256, lb.sha256 });
-    const d_ba = try resolution.prepareWithRecipeDigests(&m, &.{ lb.sha256, la.sha256 });
+    const d_ab = try resolution.prepareWithRecipeDigests(&m, &.{ la.sha256, lb.sha256 }, &.{});
+    const d_ba = try resolution.prepareWithRecipeDigests(&m, &.{ lb.sha256, la.sha256 }, &.{});
     try std.testing.expectEqualSlices(u8, &d_ab, &d_ba);
 
     // Canonical lock matches any recipe order via checkFingerprintWithRecipeDigests, and rejects drift.
     lf.resolution = try lf.fingerprint(&m, "cpu", "dev-a", false, d_ab);
-    const hit_ba = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", null, &.{ lb.sha256, la.sha256 }, "qpk verify");
+    const hit_ba = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", null, &.{ lb.sha256, la.sha256 }, &.{}, "qpk verify");
     try std.testing.expect(hit_ba.sort_recipes);
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-b", null, &.{ la.sha256, lb.sha256 }, "qpk verify"),
+        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-b", null, &.{ la.sha256, lb.sha256 }, &.{}, "qpk verify"),
     );
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", true, &.{ la.sha256, lb.sha256 }, "qpk"),
+        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", true, &.{ la.sha256, lb.sha256 }, &.{}, "qpk"),
     );
 
     // Legacy input-order lock (written before canonical recipe sorting) still matches unchanged inputs.
-    const legacy_ab = try resolution.prepareWithRecipeDigestsOrder(&m, &.{ la.sha256, lb.sha256 }, false);
+    const legacy_ab = try resolution.prepareWithRecipeDigestsOrder(&m, &.{ la.sha256, lb.sha256 }, &.{}, false);
     const non_canonical_order: [2][64]u8 = if (!std.mem.eql(u8, &legacy_ab, &d_ab))
         .{ la.sha256, lb.sha256 }
     else
         .{ lb.sha256, la.sha256 };
-    const non_canonical_inputs = try resolution.prepareWithRecipeDigestsOrder(&m, &non_canonical_order, false);
+    const non_canonical_inputs = try resolution.prepareWithRecipeDigestsOrder(&m, &non_canonical_order, &.{}, false);
     try std.testing.expect(!std.mem.eql(u8, &non_canonical_inputs, &d_ab));
     lf.resolution = try lf.fingerprint(&m, "cpu", "dev-a", false, non_canonical_inputs);
-    const hit_legacy = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", false, &non_canonical_order, "qpk");
+    const hit_legacy = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", false, &non_canonical_order, &.{}, "qpk");
     try std.testing.expect(!hit_legacy.sort_recipes);
 
     // Env target/recipe detection for verify (#412).
@@ -6600,6 +6601,101 @@ test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field
             const got_v = probe.overrides.get(kv.key) orelse return error.TestUnexpectedResult;
             try std.testing.expectEqualStrings(kv.value, got_v);
         }
+    }
+}
+
+test "#437: license SPDX scan fails closed when directory nesting exceeds depth 32" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // Build a 33-level nested directory tree under a MIT-licensed package with a GPL header at depth 33.
+    try tmp.dir.createDirPath(io, "deep_pkg");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "deep_pkg/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    var sub_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer sub_buf.deinit(alloc);
+    try sub_buf.appendSlice(alloc, "deep_pkg");
+    for (0..33) |_| {
+        try sub_buf.appendSlice(alloc, "/d");
+    }
+    try tmp.dir.createDirPath(io, sub_buf.items);
+    const gpl_rel = try std.fmt.allocPrint(alloc, "{s}/hidden.c", .{sub_buf.items});
+    defer alloc.free(gpl_rel);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = gpl_rel,
+        .data = "// SPDX-License-Identifier: GPL-3.0-only\nint f(void) { return 0; }\n",
+    });
+
+    const deep_dir_path = try std.fmt.allocPrint(alloc, "{s}/deep_pkg", .{root});
+    defer alloc.free(deep_dir_path);
+    var deep_dir = try store_mod.Dir.openPath(alloc, deep_dir_path);
+    defer deep_dir.close();
+
+    // Default policy MUST block fail-closed instead of silently skipping depth > 32.
+    var rep = try license.checkPackageLicense(alloc, io, &deep_dir, true, null);
+    defer rep.deinit();
+    try std.testing.expect(rep.blocked);
+    try std.testing.expect(rep.block_reason != null);
+    try std.testing.expect(std.mem.indexOf(u8, rep.block_reason.?, "32") != null);
+
+    // Control: depth 32 (within limit) with clean MIT source passes; GPL at depth 32 is caught directly.
+    try tmp.dir.createDirPath(io, "ok_pkg");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ok_pkg/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    sub_buf.clearRetainingCapacity();
+    try sub_buf.appendSlice(alloc, "ok_pkg");
+    for (0..32) |_| {
+        try sub_buf.appendSlice(alloc, "/d");
+    }
+    try tmp.dir.createDirPath(io, sub_buf.items);
+    const ok_rel = try std.fmt.allocPrint(alloc, "{s}/ok.c", .{sub_buf.items});
+    defer alloc.free(ok_rel);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ok_rel,
+        .data = "// SPDX-License-Identifier: MIT\nint ok(void) { return 1; }\n",
+    });
+    const ok_dir_path = try std.fmt.allocPrint(alloc, "{s}/ok_pkg", .{root});
+    defer alloc.free(ok_dir_path);
+    var ok_dir = try store_mod.Dir.openPath(alloc, ok_dir_path);
+    defer ok_dir.close();
+    var ok_rep = try license.checkPackageLicense(alloc, io, &ok_dir, true, null);
+    defer ok_rep.deinit();
+    try std.testing.expect(!ok_rep.blocked);
+
+    // Unreadable (mode 000) source file must also fail closed rather than silently skipping SPDX scan.
+    if (std.c.geteuid() != 0) {
+        try tmp.dir.createDirPath(io, "unreadable_pkg");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "unreadable_pkg/LICENSE",
+            .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+        });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "unreadable_pkg/secret.c",
+            .data = "// SPDX-License-Identifier: GPL-3.0-only\nint s(void) { return 0; }\n",
+        });
+        const secret_z = try std.fmt.allocPrintSentinel(alloc, "{s}/unreadable_pkg/secret.c", .{root}, 0);
+        defer alloc.free(secret_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(secret_z.ptr, 0));
+        defer _ = std.c.chmod(secret_z.ptr, 0o644);
+
+        const ur_dir_path = try std.fmt.allocPrint(alloc, "{s}/unreadable_pkg", .{root});
+        defer alloc.free(ur_dir_path);
+        var ur_dir = try store_mod.Dir.openPath(alloc, ur_dir_path);
+        defer ur_dir.close();
+        var ur_rep = try license.checkPackageLicense(alloc, io, &ur_dir, true, null);
+        defer ur_rep.deinit();
+        try std.testing.expect(ur_rep.blocked);
+        try std.testing.expect(ur_rep.block_reason != null);
+        try std.testing.expect(std.mem.indexOf(u8, ur_rep.block_reason.?, "could not be read") != null);
     }
 }
 
@@ -7343,7 +7439,7 @@ test "#348: loadFromFileWithDigest hashes exact parsed bytes and prepareWithReci
     );
     defer m.deinit();
 
-    const got = try resolution.prepareWithRecipeDigests(&m, &.{loaded.sha256});
+    const got = try resolution.prepareWithRecipeDigests(&m, &.{loaded.sha256}, &.{});
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(&expected_hex);
     var expected_digest: [32]u8 = undefined;
@@ -7358,6 +7454,7 @@ test {
     std.testing.refAllDecls(license);
     std.testing.refAllDecls(toml);
     std.testing.refAllDecls(patcher);
+    std.testing.refAllDecls(patchsrc);
     std.testing.refAllDecls(recipe);
     std.testing.refAllDecls(activation);
     std.testing.refAllDecls(golden_tests);

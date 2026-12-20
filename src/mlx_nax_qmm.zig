@@ -26,7 +26,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 
-pub const SOURCE: []const u8 = @embedFile("metal/qs_mlx_nax_qmm.metal");
+pub const SOURCE: []const u8 = kg_nax.QMM_MSL;
 const NAX_OPS_SOURCE: []const u8 = kg_nax.NAX_OPS_MSL;
 
 pub const DeviceClass = enum {

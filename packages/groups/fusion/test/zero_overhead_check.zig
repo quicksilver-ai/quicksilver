@@ -671,6 +671,8 @@ pub fn main(init: std.process.Init) !void {
                     const direct_nax_tail =
                         \\struct QsDirectNaxBinding {
                         \\    typedef ::qs_gen__nax_gemm_i8_b256f_bf16__metal::Binding::Tile Tile;
+                        \\    typedef ::qs_hooks::Int8DenseActLoader act_t;
+                        \\    typedef ::qs_hooks::Int8TileWeightLoader weight_t;
                         \\    typedef ::qs_hooks::B256fScaleFold k_fold_t;
                         \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
                         \\};

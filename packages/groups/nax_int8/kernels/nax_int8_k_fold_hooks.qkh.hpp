@@ -1,23 +1,164 @@
 // SPDX-License-Identifier: Apache-2.0
-// Portable C++14 NAX Matmul weight loader & X6 K-block accumulator fold hooks for quickgroup-fusion.
+// Portable C++14 NAX INT8 Matmul activation/weight tile loaders & X6 K-block accumulator fold
+// hooks for quickgroup-nax-int8.
 // Templated on narrowed `CtxT` for strict host `CheckSig` verification; zero-overhead TG scale
-// staging and single-FMA cooperative-tensor fold helpers on Apple Metal 4.0 NAX MPP.
+// staging, direct metal::tensor tile loaders, and single-FMA cooperative-tensor fold helpers on
+// Apple Metal 4.0 NAX MPP.
 // Requires `qs_kernel.h` to be concatenated/included before this unit.
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 
 namespace qs_hooks {
 
+struct Int8DenseActLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_q[ctx.col_idx];
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device int8_t* data_ptr(QS_CONST_REF(Bindings) b) {
+        return reinterpret_cast<const device int8_t*>(b.qs__op_x_q);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline> make_tensor(
+        QS_CONST_REF(Bindings) b,
+        int m0,
+        size_t k_offset,
+        int rows,
+        int k_extent,
+        int K_stride
+    ) {
+        return metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>(
+            const_cast<device int8_t*>(data_ptr(b)) + (size_t)m0 * (size_t)K_stride + k_offset,
+            metal::dextents<int32_t, 2>((int32_t)k_extent, (int32_t)rows),
+            metal::array<int32_t, 2>({1, (int32_t)K_stride})
+        );
+    }
+#endif
+};
+
+struct Bf16DenseActLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[ctx.col_idx];
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device bfloat* data_ptr(QS_CONST_REF(Bindings) b) {
+        return reinterpret_cast<const device bfloat*>(b.qs__op_x_rot);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> make_tensor(
+        QS_CONST_REF(Bindings) b,
+        int m0,
+        size_t k_offset,
+        int rows,
+        int k_extent,
+        int K_stride
+    ) {
+        return metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline>(
+            const_cast<device bfloat*>(data_ptr(b)) + (size_t)m0 * (size_t)K_stride + k_offset,
+            metal::dextents<int32_t, 2>((int32_t)k_extent, (int32_t)rows),
+            metal::array<int32_t, 2>({1, (int32_t)K_stride})
+        );
+    }
+#endif
+};
+
 struct Int8TileWeightLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
+
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_w_q[ctx.col_idx];
     }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device int8_t* data_ptr(QS_CONST_REF(Bindings) b) {
+        return reinterpret_cast<const device int8_t*>(b.qs__op_w_q);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline> make_tensor(
+        QS_CONST_REF(Bindings) b,
+        int n0,
+        size_t k_offset,
+        int cols,
+        int k_extent,
+        int K_stride
+    ) {
+        return metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>(
+            const_cast<device int8_t*>(data_ptr(b)) + (size_t)n0 * (size_t)K_stride + k_offset,
+            metal::dextents<int32_t, 2>((int32_t)k_extent, (int32_t)cols),
+            metal::array<int32_t, 2>({1, (int32_t)K_stride})
+        );
+    }
+
+    template <int KStep, int BN, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::tensor<device int8_t, metal::extents<int, KStep, BN>, metal::tensor_inline> make_fixed_tensor(
+        QS_CONST_REF(Bindings) b,
+        int n0,
+        size_t k_offset,
+        int K_stride
+    ) {
+        return metal::tensor<device int8_t, metal::extents<int, KStep, BN>, metal::tensor_inline>(
+            const_cast<device int8_t*>(data_ptr(b)) + (size_t)n0 * (size_t)K_stride + k_offset,
+            metal::extents<int, KStep, BN>(),
+            metal::array<int, 2>{1, K_stride}
+        );
+    }
+#endif
 };
 
 struct W8a16Int8WeightLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
+
     template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        return (float)ctx.qs__op_w_q[ctx.col_idx];
+    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_w_q[ctx.col_idx];
     }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device int8_t* data_ptr(QS_CONST_REF(Bindings) b) {
+        return reinterpret_cast<const device int8_t*>(b.qs__op_w_q);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline> make_tensor(
+        QS_CONST_REF(Bindings) b,
+        int n0,
+        size_t k_offset,
+        int cols,
+        int k_extent,
+        int K_stride
+    ) {
+        return metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>(
+            const_cast<device int8_t*>(data_ptr(b)) + (size_t)n0 * (size_t)K_stride + k_offset,
+            metal::dextents<int32_t, 2>((int32_t)k_extent, (int32_t)cols),
+            metal::array<int32_t, 2>({1, (int32_t)K_stride})
+        );
+    }
+#endif
 };
 
 struct W8a16B256fScaleFold {
@@ -55,10 +196,58 @@ struct W8a16B256fScaleFold {
 };
 
 struct Int8PairedGateUpLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
+
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_w_gu[ctx.col_idx];
     }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device int8_t* data_ptr(QS_CONST_REF(Bindings) b) {
+        return reinterpret_cast<const device int8_t*>(b.qs__op_w_gu);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline> make_tensor(
+        QS_CONST_REF(Bindings) b,
+        int row_offset,
+        size_t k_offset,
+        int cols,
+        int k_extent,
+        int K_stride
+    ) {
+        return metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>(
+            const_cast<device int8_t*>(data_ptr(b)) + (size_t)row_offset * (size_t)K_stride + k_offset,
+            metal::dextents<int32_t, 2>((int32_t)k_extent, (int32_t)cols),
+            metal::array<int32_t, 2>({1, (int32_t)K_stride})
+        );
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline> make_gate_tensor(
+        QS_CONST_REF(Bindings) b,
+        int n_base,
+        int cols,
+        int K_stride
+    ) {
+        return make_tensor(b, n_base, (size_t)0, cols, K_stride, K_stride);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline> make_up_tensor(
+        QS_CONST_REF(Bindings) b,
+        int inter,
+        int n_base,
+        int cols,
+        int K_stride
+    ) {
+        return make_tensor(b, inter + n_base, (size_t)0, cols, K_stride, K_stride);
+    }
+#endif
 };
 
 /// X6 K-block fold (WROW=0, B256F): stages per-block activation scales `x_s [K/FG, M]` and

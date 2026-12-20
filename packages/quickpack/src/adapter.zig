@@ -16,6 +16,7 @@ const devmatch = @import("quickdevice").devmatch;
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
+const patchsrc = @import("patchsrc.zig");
 const semver = @import("semver.zig");
 const license = @import("license.zig");
 const toml = @import("toml.zig");
@@ -547,15 +548,23 @@ pub const AdapterOverlay = struct {
         return parseFromMap(a, root_map);
     }
 
+    pub fn loadRecipeFileWithDirs(
+        a: Allocator,
+        recipe_path: []const u8,
+        recipe_dirs: []const []const u8,
+    ) !AdapterOverlay {
+        var src = patchsrc.readWithMax(a, fsopen.CWD, recipe_path, recipe_dirs, adapter_max_bytes) catch |err| switch (err) {
+            patchsrc.Error.OutOfMemory => return error.OutOfMemory,
+            patchsrc.Error.PathEscape => return error.PathEscape,
+            else => return error.InvalidAdapter,
+        };
+        defer src.deinit(a);
+        return parseFromYaml(a, src.bytes);
+    }
+
     pub fn loadRecipeFile(a: Allocator, io: std.Io, recipe_path: []const u8) !AdapterOverlay {
         _ = io;
-        if (!manifest.isSafeRelPath(recipe_path)) return error.InvalidAdapter;
-        const text = fsopen.readAlloc(a, fsopen.CWD, recipe_path, .{
-            .source = .field,
-            .max_bytes = adapter_max_bytes,
-        }) catch return error.InvalidAdapter;
-        defer a.free(text);
-        return parseFromYaml(a, text);
+        return loadRecipeFileWithDirs(a, recipe_path, &.{});
     }
 
     pub fn serializeInto(self: *const AdapterOverlay, w: *std.Io.Writer, a: Allocator, base_indent: []const u8) !void {
