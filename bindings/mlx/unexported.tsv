@@ -1,9 +1,9 @@
 mlx_c	cxx	fallback	omlx
-mlx_all_axes	all	mlx_all	yes
+mlx_all_axes	all	-	yes
 mlx_all_axis	all	-	yes
 mlx_allclose	allclose	-	-
 mlx_any	any	-	yes
-mlx_any_axis	any	mlx_any_axes	yes
+mlx_any_axis	any	-	yes
 mlx_arccos	arccos	-	-
 mlx_arccosh	arccosh	-	-
 mlx_arcsin	arcsin	-	-
@@ -136,7 +136,7 @@ mlx_logcumsumexp	logcumsumexp	-	-
 mlx_logcumsumexp_axis	logcumsumexp	-	-
 mlx_logical_xor	logical_xor	-	-
 mlx_logsumexp	logsumexp	-	yes
-mlx_logsumexp_axes	logsumexp	mlx_logsumexp_axis	yes
+mlx_logsumexp_axes	logsumexp	-	yes
 mlx_map_string_to_array_iterator_free	src/io.cpp	-	load-only
 mlx_map_string_to_array_iterator_new	src/io.cpp	-	load-only
 mlx_map_string_to_array_iterator_next	src/io.cpp	-	load-only
@@ -146,7 +146,7 @@ mlx_map_string_to_string_iterator_new	src/io.cpp	-	load-only
 mlx_map_string_to_string_iterator_next	src/io.cpp	-	load-only
 mlx_masked_scatter	masked_scatter	-	yes
 mlx_matrix_transpose	matrix_transpose	-	-
-mlx_max_axes	max	mlx_max_axis,mlx_max	yes
+mlx_max_axes	max	-	yes
 mlx_median	median	-	load-only
 mlx_median_axes	median	-	load-only
 mlx_median_axis	median	-	load-only
@@ -155,7 +155,7 @@ mlx_metal_set_metallib_path	metal::set_metallib_path	-	-
 mlx_metal_start_capture	metal::start_capture	-	-
 mlx_metal_stop_capture	metal::stop_capture	-	-
 mlx_min	min	-	yes
-mlx_min_axes	min	mlx_min_axis	yes
+mlx_min_axes	min	-	yes
 mlx_moveaxis	moveaxis	-	load-only
 mlx_nan_to_num	nan_to_num	-	-
 mlx_not_equal	not_equal	-	yes
@@ -217,7 +217,7 @@ mlx_stream_get_index	src/stream.cpp	-	yes
 mlx_stream_new_thread_unsafe	src/stream.cpp	-	-
 mlx_stream_thread_local_new	src/stream.cpp	-	load-only
 mlx_stream_tostring	src/dtype_bridge.cpp	-	-
-mlx_sum_axes	sum	mlx_sum_axis,mlx_sum	yes
+mlx_sum_axes	sum	-	yes
 mlx_synchronize_thread_local	src/stream.cpp	-	-
 mlx_tan	tan	-	-
 mlx_tensordot	tensordot	-	-

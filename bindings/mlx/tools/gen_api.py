@@ -247,73 +247,14 @@ RESULT = {
 }
 
 
-# Families whose MLX definitions make the variants equal (mlx/ops.cpp): F(a, axis) is
-# F(a, {axis}), and F(a) is F(a, {0, ..., ndim-1}). squeeze(a) drops every size-1 axis, so
-# only its single-axis form is equal; transpose and roll variants differ and are not listed.
-SINGLE_AXIS = {"all", "any", "sum", "prod", "max", "min", "mean", "logsumexp", "var", "std",
-               "softmax", "count_nonzero", "median", "flip", "squeeze"}
-ALL_AXES = SINGLE_AXIS - {"squeeze"}
+def call_lines(rec, fill):
+    """The MLXC_CALL of `rec`. There is no fallback to a sibling mlx-c function: a function the
+    library does not export raises "<fn>: not exported by <library>" (src/bridge.cpp)."""
+    args = ", ".join(fill[p] for p, _ in rec["params"])
+    return [f"MLXC_CALL({rec['name']}{', ' if args else ''}{args});"]
 
 
-def call_lines(rec, fill, src, by_name):
-    """The MLXC_CALL of `rec`, with fallbacks to sibling mlx-c functions that compute the same
-    result for the given arguments, taken only when the library does not export `rec`:
-      mlx_F_axes(a, axes, ...) -> mlx_F_axis(a, axes[0], ...) when axes has one element,
-                               -> mlx_F(a, ...) when axes is 0, 1, ..., ndim-1;
-      mlx_F_axis(a, axis, ...) -> mlx_F_axes(a, {axis}, ...).
-    MLX defines F(a, axis) and F(a) as F(a, {axis}) and F(a, all axes), so the result is the
-    same array."""
-    cparams = [p for p, _ in rec["params"]]
-    ctypes = dict(rec["params"])
-    name = rec["name"]
-
-    def call(r, extra):
-        ps = [p for p, _ in r["params"]]
-        for p, t in r["params"]:
-            if p in extra:
-                continue
-            if p not in fill or ctypes.get(p) != t:
-                return None
-        args = ", ".join(extra.get(p, fill.get(p)) for p in ps)
-        return f"MLXC_CALL({r['name']}{', ' if args else ''}{args});"
-
-    alts = []
-    m = re.fullmatch(r"(mlx_\w+)_axes", name)
-    family = m and m.group(1)[len("mlx_"):]
-    if m and "axes" in src and "a" in src and family in SINGLE_AXIS:
-        vec, arr = src["axes"], src["a"]
-        sib = by_name.get(m.group(1) + "_axis")
-        if sib:
-            c = call(sib, {"axis": f"{vec}[0]"})
-            if c:
-                alts.append((f"{vec}.size() == 1", sib["name"], c))
-        sib = by_name.get(m.group(1)) if family in ALL_AXES else None
-        if sib:
-            c = call(sib, {})
-            if c:
-                alts.append((f"bridge::all_axes({vec}, {arr}.ndim())", sib["name"], c))
-    m = re.fullmatch(r"(mlx_\w+)_axis", name)
-    if m and "axis" in src and m.group(1)[len("mlx_"):] in SINGLE_AXIS:
-        sib = by_name.get(m.group(1) + "_axes")
-        if sib:
-            c = call(sib, {"axes": f"&{src['axis']}", "axes_num": "1"})
-            if c:
-                alts.append(("true", sib["name"], c))
-    primary = call(rec, {})
-    if not alts:
-        return [primary]
-    lines = []
-    for k, (cond, sib, c) in enumerate(alts):
-        kw = "if" if k == 0 else "} else if"
-        lines.append(f"{kw} (!MLXC_HAS({name}) && {cond} && MLXC_HAS({sib})) {{")
-        lines.append(f"  {c}")
-    lines.append("} else {")
-    lines.append(f"  {primary}")
-    lines.append("}")
-    return lines
-
-
-def generate(rec, by_name):
+def generate(rec):
     core = rec["calls"]
     if rec["file"] in HAND:
         raise Skip(HAND[rec["file"]])
@@ -331,7 +272,7 @@ def generate(rec, by_name):
     ctypes = dict(rec["params"])
     outs = [p for p in cparams if re.fullmatch(r"res(_\d+)?", p or "")]
     ins = [p for p in cparams if p not in outs]
-    fill, checks, src = {}, [], {}
+    fill, checks = {}, []
     sig = []
     for k, (pt, arg) in enumerate(zip(ptypes, call["args"])):
         pname = f"p{k}"
@@ -343,7 +284,6 @@ def generate(rec, by_name):
             if cp in fill:
                 raise Skip(f"C parameter {cp} fed twice")
             fill[cp] = expr
-            src[cp] = pname
     missing = [p for p in ins if p not in fill]
     if missing:
         raise Skip(f"C parameters not fed: {missing}")
@@ -352,7 +292,7 @@ def generate(rec, by_name):
     if rnorm == "void":
         if outs:
             raise Skip("void with outputs")
-        body.extend(call_lines(rec, fill, src, by_name))
+        body.extend(call_lines(rec, fill))
     elif rnorm in RESULT:
         kind, n = RESULT[rnorm]
         if len(outs) != n:
@@ -363,7 +303,7 @@ def generate(rec, by_name):
         for k in range(n):
             body.append(f"{kind} r{k};")
             fill[outs[k]] = f"r{k}.out()"
-        body.extend(call_lines(rec, fill, src, by_name))
+        body.extend(call_lines(rec, fill))
         takes = [f"r{k}.take()" for k in range(n)]
         body.append(f"return {takes[0]};" if n == 1 else f"return {{{', '.join(takes)}}};")
     elif rnorm in ("size_t", "bool", "int"):
@@ -371,7 +311,7 @@ def generate(rec, by_name):
             raise Skip(f"{rnorm} result through {[ctypes.get(o) for o in outs]}")
         body.append(f"{rnorm} r0{{}};")
         fill[outs[0]] = "&r0"
-        body.extend(call_lines(rec, fill, src, by_name))
+        body.extend(call_lines(rec, fill))
         body.append("return r0;")
     else:
         raise Skip(f"return type {ret}")
@@ -386,10 +326,9 @@ def main():
     stage = pathlib.Path(args[0]).resolve()
     recs = extract(stage)
     defs, rows, seen = {}, [], {}
-    by_name = {r["name"]: r for r in recs}
     for rec in sorted(recs, key=lambda r: (r["file"], r["name"])):
         try:
-            ns, sig, body, cxx = generate(rec, by_name)
+            ns, sig, body, cxx = generate(rec)
         except Skip as e:
             cxx = rec["calls"][0]["qual"].rstrip("(").strip() if len(rec["calls"]) == 1 else "-"
             rows.append((rec["name"], cxx, "manual", str(e)))

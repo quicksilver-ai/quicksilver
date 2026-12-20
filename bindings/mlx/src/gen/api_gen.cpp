@@ -117,24 +117,14 @@ array all(const array & p0, bool p1, StreamOrDevice p2) {
 // mlx_all_axes
 array all(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_all_axes) && p1.size() == 1 && MLXC_HAS(mlx_all_axis)) {
-    MLXC_CALL(mlx_all_axis, r0.out(), bridge::H(p0), p1[0], p2, bridge::S(p3));
-  } else if (!MLXC_HAS(mlx_all_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_all)) {
-    MLXC_CALL(mlx_all, r0.out(), bridge::H(p0), p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_all_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_all_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
   return r0.take();
 }
 
 // mlx_all_axis
 array all(const array & p0, int p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_all_axis) && true && MLXC_HAS(mlx_all_axes)) {
-    MLXC_CALL(mlx_all_axes, r0.out(), bridge::H(p0), &p1, 1, p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_all_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_all_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
   return r0.take();
 }
 
@@ -155,24 +145,14 @@ array any(const array & p0, bool p1, StreamOrDevice p2) {
 // mlx_any_axes
 array any(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_any_axes) && p1.size() == 1 && MLXC_HAS(mlx_any_axis)) {
-    MLXC_CALL(mlx_any_axis, r0.out(), bridge::H(p0), p1[0], p2, bridge::S(p3));
-  } else if (!MLXC_HAS(mlx_any_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_any)) {
-    MLXC_CALL(mlx_any, r0.out(), bridge::H(p0), p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_any_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_any_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
   return r0.take();
 }
 
 // mlx_any_axis
 array any(const array & p0, int p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_any_axis) && true && MLXC_HAS(mlx_any_axes)) {
-    MLXC_CALL(mlx_any_axes, r0.out(), bridge::H(p0), &p1, 1, p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_any_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_any_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
   return r0.take();
 }
 
@@ -515,24 +495,14 @@ array count_nonzero(const array & p0, bool p1, StreamOrDevice p2) {
 // mlx_count_nonzero_axes
 array count_nonzero(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_count_nonzero_axes) && p1.size() == 1 && MLXC_HAS(mlx_count_nonzero_axis)) {
-    MLXC_CALL(mlx_count_nonzero_axis, r0.out(), bridge::H(p0), p1[0], p2, bridge::S(p3));
-  } else if (!MLXC_HAS(mlx_count_nonzero_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_count_nonzero)) {
-    MLXC_CALL(mlx_count_nonzero, r0.out(), bridge::H(p0), p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_count_nonzero_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_count_nonzero_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
   return r0.take();
 }
 
 // mlx_count_nonzero_axis
 array count_nonzero(const array & p0, int p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_count_nonzero_axis) && true && MLXC_HAS(mlx_count_nonzero_axes)) {
-    MLXC_CALL(mlx_count_nonzero_axes, r0.out(), bridge::H(p0), &p1, 1, p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_count_nonzero_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_count_nonzero_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
   return r0.take();
 }
 
@@ -728,24 +698,14 @@ array flip(const array & p0, StreamOrDevice p1) {
 // mlx_flip_axes
 array flip(const array & p0, const std::vector<int> & p1, StreamOrDevice p2) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_flip_axes) && p1.size() == 1 && MLXC_HAS(mlx_flip_axis)) {
-    MLXC_CALL(mlx_flip_axis, r0.out(), bridge::H(p0), p1[0], bridge::S(p2));
-  } else if (!MLXC_HAS(mlx_flip_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_flip)) {
-    MLXC_CALL(mlx_flip, r0.out(), bridge::H(p0), bridge::S(p2));
-  } else {
-    MLXC_CALL(mlx_flip_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), bridge::S(p2));
-  }
+  MLXC_CALL(mlx_flip_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), bridge::S(p2));
   return r0.take();
 }
 
 // mlx_flip_axis
 array flip(const array & p0, int p1, StreamOrDevice p2) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_flip_axis) && true && MLXC_HAS(mlx_flip_axes)) {
-    MLXC_CALL(mlx_flip_axes, r0.out(), bridge::H(p0), &p1, 1, bridge::S(p2));
-  } else {
-    MLXC_CALL(mlx_flip_axis, r0.out(), bridge::H(p0), p1, bridge::S(p2));
-  }
+  MLXC_CALL(mlx_flip_axis, r0.out(), bridge::H(p0), p1, bridge::S(p2));
   return r0.take();
 }
 
@@ -1032,24 +992,14 @@ array logsumexp(const array & p0, bool p1, StreamOrDevice p2) {
 // mlx_logsumexp_axes
 array logsumexp(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_logsumexp_axes) && p1.size() == 1 && MLXC_HAS(mlx_logsumexp_axis)) {
-    MLXC_CALL(mlx_logsumexp_axis, r0.out(), bridge::H(p0), p1[0], p2, bridge::S(p3));
-  } else if (!MLXC_HAS(mlx_logsumexp_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_logsumexp)) {
-    MLXC_CALL(mlx_logsumexp, r0.out(), bridge::H(p0), p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_logsumexp_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_logsumexp_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
   return r0.take();
 }
 
 // mlx_logsumexp_axis
 array logsumexp(const array & p0, int p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_logsumexp_axis) && true && MLXC_HAS(mlx_logsumexp_axes)) {
-    MLXC_CALL(mlx_logsumexp_axes, r0.out(), bridge::H(p0), &p1, 1, p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_logsumexp_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_logsumexp_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
   return r0.take();
 }
 
@@ -1084,24 +1034,14 @@ array max(const array & p0, bool p1, StreamOrDevice p2) {
 // mlx_max_axes
 array max(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_max_axes) && p1.size() == 1 && MLXC_HAS(mlx_max_axis)) {
-    MLXC_CALL(mlx_max_axis, r0.out(), bridge::H(p0), p1[0], p2, bridge::S(p3));
-  } else if (!MLXC_HAS(mlx_max_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_max)) {
-    MLXC_CALL(mlx_max, r0.out(), bridge::H(p0), p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_max_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_max_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
   return r0.take();
 }
 
 // mlx_max_axis
 array max(const array & p0, int p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_max_axis) && true && MLXC_HAS(mlx_max_axes)) {
-    MLXC_CALL(mlx_max_axes, r0.out(), bridge::H(p0), &p1, 1, p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_max_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_max_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
   return r0.take();
 }
 
@@ -1122,24 +1062,14 @@ array mean(const array & p0, bool p1, StreamOrDevice p2) {
 // mlx_mean_axes
 array mean(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_mean_axes) && p1.size() == 1 && MLXC_HAS(mlx_mean_axis)) {
-    MLXC_CALL(mlx_mean_axis, r0.out(), bridge::H(p0), p1[0], p2, bridge::S(p3));
-  } else if (!MLXC_HAS(mlx_mean_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_mean)) {
-    MLXC_CALL(mlx_mean, r0.out(), bridge::H(p0), p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_mean_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_mean_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
   return r0.take();
 }
 
 // mlx_mean_axis
 array mean(const array & p0, int p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_mean_axis) && true && MLXC_HAS(mlx_mean_axes)) {
-    MLXC_CALL(mlx_mean_axes, r0.out(), bridge::H(p0), &p1, 1, p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_mean_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_mean_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
   return r0.take();
 }
 
@@ -1153,24 +1083,14 @@ array median(const array & p0, bool p1, StreamOrDevice p2) {
 // mlx_median_axes
 array median(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_median_axes) && p1.size() == 1 && MLXC_HAS(mlx_median_axis)) {
-    MLXC_CALL(mlx_median_axis, r0.out(), bridge::H(p0), p1[0], p2, bridge::S(p3));
-  } else if (!MLXC_HAS(mlx_median_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_median)) {
-    MLXC_CALL(mlx_median, r0.out(), bridge::H(p0), p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_median_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_median_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
   return r0.take();
 }
 
 // mlx_median_axis
 array median(const array & p0, int p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_median_axis) && true && MLXC_HAS(mlx_median_axes)) {
-    MLXC_CALL(mlx_median_axes, r0.out(), bridge::H(p0), &p1, 1, p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_median_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_median_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
   return r0.take();
 }
 
@@ -1191,24 +1111,14 @@ array min(const array & p0, bool p1, StreamOrDevice p2) {
 // mlx_min_axes
 array min(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_min_axes) && p1.size() == 1 && MLXC_HAS(mlx_min_axis)) {
-    MLXC_CALL(mlx_min_axis, r0.out(), bridge::H(p0), p1[0], p2, bridge::S(p3));
-  } else if (!MLXC_HAS(mlx_min_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_min)) {
-    MLXC_CALL(mlx_min, r0.out(), bridge::H(p0), p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_min_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_min_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
   return r0.take();
 }
 
 // mlx_min_axis
 array min(const array & p0, int p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_min_axis) && true && MLXC_HAS(mlx_min_axes)) {
-    MLXC_CALL(mlx_min_axes, r0.out(), bridge::H(p0), &p1, 1, p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_min_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_min_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
   return r0.take();
 }
 
@@ -1341,24 +1251,14 @@ array prod(const array & p0, bool p1, StreamOrDevice p2) {
 // mlx_prod_axes
 array prod(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_prod_axes) && p1.size() == 1 && MLXC_HAS(mlx_prod_axis)) {
-    MLXC_CALL(mlx_prod_axis, r0.out(), bridge::H(p0), p1[0], p2, bridge::S(p3));
-  } else if (!MLXC_HAS(mlx_prod_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_prod)) {
-    MLXC_CALL(mlx_prod, r0.out(), bridge::H(p0), p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_prod_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_prod_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
   return r0.take();
 }
 
 // mlx_prod_axis
 array prod(const array & p0, int p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_prod_axis) && true && MLXC_HAS(mlx_prod_axes)) {
-    MLXC_CALL(mlx_prod_axes, r0.out(), bridge::H(p0), &p1, 1, p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_prod_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_prod_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
   return r0.take();
 }
 
@@ -1632,13 +1532,7 @@ array softmax(const array & p0, bool p1, StreamOrDevice p2) {
 // mlx_softmax_axes
 array softmax(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_softmax_axes) && p1.size() == 1 && MLXC_HAS(mlx_softmax_axis)) {
-    MLXC_CALL(mlx_softmax_axis, r0.out(), bridge::H(p0), p1[0], p2, bridge::S(p3));
-  } else if (!MLXC_HAS(mlx_softmax_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_softmax)) {
-    MLXC_CALL(mlx_softmax, r0.out(), bridge::H(p0), p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_softmax_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_softmax_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
   return r0.take();
 }
 
@@ -1694,22 +1588,14 @@ array squeeze(const array & p0, StreamOrDevice p1) {
 // mlx_squeeze_axes
 array squeeze(const array & p0, const std::vector<int> & p1, StreamOrDevice p2) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_squeeze_axes) && p1.size() == 1 && MLXC_HAS(mlx_squeeze_axis)) {
-    MLXC_CALL(mlx_squeeze_axis, r0.out(), bridge::H(p0), p1[0], bridge::S(p2));
-  } else {
-    MLXC_CALL(mlx_squeeze_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), bridge::S(p2));
-  }
+  MLXC_CALL(mlx_squeeze_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), bridge::S(p2));
   return r0.take();
 }
 
 // mlx_squeeze_axis
 array squeeze(const array & p0, int p1, StreamOrDevice p2) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_squeeze_axis) && true && MLXC_HAS(mlx_squeeze_axes)) {
-    MLXC_CALL(mlx_squeeze_axes, r0.out(), bridge::H(p0), &p1, 1, bridge::S(p2));
-  } else {
-    MLXC_CALL(mlx_squeeze_axis, r0.out(), bridge::H(p0), p1, bridge::S(p2));
-  }
+  MLXC_CALL(mlx_squeeze_axis, r0.out(), bridge::H(p0), p1, bridge::S(p2));
   return r0.take();
 }
 
@@ -1737,24 +1623,14 @@ array std(const array & p0, bool p1, int p2, StreamOrDevice p3) {
 // mlx_std_axes
 array std(const array & p0, const std::vector<int> & p1, bool p2, int p3, StreamOrDevice p4) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_std_axes) && p1.size() == 1 && MLXC_HAS(mlx_std_axis)) {
-    MLXC_CALL(mlx_std_axis, r0.out(), bridge::H(p0), p1[0], p2, p3, bridge::S(p4));
-  } else if (!MLXC_HAS(mlx_std_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_std)) {
-    MLXC_CALL(mlx_std, r0.out(), bridge::H(p0), p2, p3, bridge::S(p4));
-  } else {
-    MLXC_CALL(mlx_std_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, p3, bridge::S(p4));
-  }
+  MLXC_CALL(mlx_std_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, p3, bridge::S(p4));
   return r0.take();
 }
 
 // mlx_std_axis
 array std(const array & p0, int p1, bool p2, int p3, StreamOrDevice p4) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_std_axis) && true && MLXC_HAS(mlx_std_axes)) {
-    MLXC_CALL(mlx_std_axes, r0.out(), bridge::H(p0), &p1, 1, p2, p3, bridge::S(p4));
-  } else {
-    MLXC_CALL(mlx_std_axis, r0.out(), bridge::H(p0), p1, p2, p3, bridge::S(p4));
-  }
+  MLXC_CALL(mlx_std_axis, r0.out(), bridge::H(p0), p1, p2, p3, bridge::S(p4));
   return r0.take();
 }
 
@@ -1782,24 +1658,14 @@ array sum(const array & p0, bool p1, StreamOrDevice p2) {
 // mlx_sum_axes
 array sum(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_sum_axes) && p1.size() == 1 && MLXC_HAS(mlx_sum_axis)) {
-    MLXC_CALL(mlx_sum_axis, r0.out(), bridge::H(p0), p1[0], p2, bridge::S(p3));
-  } else if (!MLXC_HAS(mlx_sum_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_sum)) {
-    MLXC_CALL(mlx_sum, r0.out(), bridge::H(p0), p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_sum_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_sum_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, bridge::S(p3));
   return r0.take();
 }
 
 // mlx_sum_axis
 array sum(const array & p0, int p1, bool p2, StreamOrDevice p3) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_sum_axis) && true && MLXC_HAS(mlx_sum_axes)) {
-    MLXC_CALL(mlx_sum_axes, r0.out(), bridge::H(p0), &p1, 1, p2, bridge::S(p3));
-  } else {
-    MLXC_CALL(mlx_sum_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
-  }
+  MLXC_CALL(mlx_sum_axis, r0.out(), bridge::H(p0), p1, p2, bridge::S(p3));
   return r0.take();
 }
 
@@ -1981,24 +1847,14 @@ array var(const array & p0, bool p1, int p2, StreamOrDevice p3) {
 // mlx_var_axes
 array var(const array & p0, const std::vector<int> & p1, bool p2, int p3, StreamOrDevice p4) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_var_axes) && p1.size() == 1 && MLXC_HAS(mlx_var_axis)) {
-    MLXC_CALL(mlx_var_axis, r0.out(), bridge::H(p0), p1[0], p2, p3, bridge::S(p4));
-  } else if (!MLXC_HAS(mlx_var_axes) && bridge::all_axes(p1, p0.ndim()) && MLXC_HAS(mlx_var)) {
-    MLXC_CALL(mlx_var, r0.out(), bridge::H(p0), p2, p3, bridge::S(p4));
-  } else {
-    MLXC_CALL(mlx_var_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, p3, bridge::S(p4));
-  }
+  MLXC_CALL(mlx_var_axes, r0.out(), bridge::H(p0), p1.data(), p1.size(), p2, p3, bridge::S(p4));
   return r0.take();
 }
 
 // mlx_var_axis
 array var(const array & p0, int p1, bool p2, int p3, StreamOrDevice p4) {
   bridge::OutArray r0;
-  if (!MLXC_HAS(mlx_var_axis) && true && MLXC_HAS(mlx_var_axes)) {
-    MLXC_CALL(mlx_var_axes, r0.out(), bridge::H(p0), &p1, 1, p2, p3, bridge::S(p4));
-  } else {
-    MLXC_CALL(mlx_var_axis, r0.out(), bridge::H(p0), p1, p2, p3, bridge::S(p4));
-  }
+  MLXC_CALL(mlx_var_axis, r0.out(), bridge::H(p0), p1, p2, p3, bridge::S(p4));
   return r0.take();
 }
 

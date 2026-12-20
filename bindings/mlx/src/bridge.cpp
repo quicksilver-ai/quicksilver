@@ -230,19 +230,6 @@ std::vector<array> OutVec::take() {
   return from_vector(v_);
 }
 
-bool all_axes(const std::vector<int>& axes, size_t ndim) {
-  if (axes.size() != ndim) {
-    return false;
-  }
-  for (size_t i = 0; i < ndim; ++i) {
-    int a = axes[i] < 0 ? axes[i] + static_cast<int>(ndim) : axes[i];
-    if (a != static_cast<int>(i)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 std::vector<array> from_vector(mlx_vector_array v) {
   size_t n = MLXC_FN(mlx_vector_array_size)(v);
   std::vector<array> out;

@@ -120,10 +120,6 @@ class OutVec {
   mlx_vector_array v_;
 };
 
-// True if `axes` is 0, 1, ..., ndim-1 (negative axes count from the end): the axes MLX's
-// all-axes overloads pass.
-bool all_axes(const std::vector<int>& axes, size_t ndim);
-
 // C++ arrays from an mlx_vector_array the caller keeps owning.
 std::vector<array> from_vector(mlx_vector_array v);
 
