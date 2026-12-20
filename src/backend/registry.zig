@@ -274,19 +274,21 @@ pub fn validatePluginVTable(
     expected_kind: ?BackendKind,
     diag_out: ?*[MAX_DISCOVERY_DIAG_BYTES]u8,
 ) Error!BackendKind {
-    const id = pluginIdentity(c_vt);
+    // Check `struct_size` strictly BEFORE spanning plugin `name`/`version` pointers (B05):
+    // a mismatched-size vtable does not share our layout and its pointer fields cannot be trusted.
     const host_size: u32 = @sizeOf(QsBackendVTable);
     if (c_vt.struct_size != host_size) {
         if (diag_out) |out| {
             const msg = std.fmt.bufPrint(
                 out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
-                "backend plugin struct_size mismatch (PluginAbiMismatch, plugin={s} version={s} host_abi={d} plugin_size={d} host_size={d}; rebuild plugin or remove it)",
-                .{ id.name, id.version, QS_BACKEND_ABI_VERSION, c_vt.struct_size, host_size },
+                "backend plugin struct_size mismatch (PluginAbiMismatch, host_abi={d} plugin_size={d} host_size={d}; rebuild plugin or remove it)",
+                .{ QS_BACKEND_ABI_VERSION, c_vt.struct_size, host_size },
             ) catch "backend plugin struct_size mismatch (PluginAbiMismatch)";
             _ = sanitizeDiagInPlace(out, msg.len);
         }
         return Error.PluginAbiMismatch;
     }
+    const id = pluginIdentity(c_vt);
     const kind = std.enums.fromInt(BackendKind, c_vt.kind) orelse {
         if (diag_out) |out| {
             const msg = std.fmt.bufPrint(
