@@ -586,30 +586,57 @@ metal_mm_flags_for_mode() {
     esac
 }
 
-# Portable (CUDA / HIP / AMDGPU) flags for non-Metal runtime modes.
-# `mlx_safe` is Metal-only; portable rows whose Metal graph uses `mlx_safe` compile under `precise`.
+# Portable (CUDA / NVPTX / NVRTC) modes: strictly a superset of main's baseline (`precise`)
+# unioned with every non-`mlx_safe` runtime mode declared for the unit/header (`mlx_safe`
+# is Metal-only and maps to `precise` on non-Metal).
 resolve_non_metal_modes() {
     local mode_list="$1"
-    local out=""
-    local had_mlx_safe=0
+    local out="precise"
     local old_ifs="$IFS"
     IFS=','
     for mm in $mode_list; do
-        if [ "$mm" = "mlx_safe" ]; then
-            had_mlx_safe=1
+        if [ "$mm" = "mlx_safe" ] || [ "$mm" = "precise" ]; then
             continue
         fi
         case ",${out}," in
             *",${mm},"*) ;;
-            *) out="${out:+${out},}${mm}" ;;
+            *) out="${out},${mm}" ;;
         esac
     done
     IFS="$old_ifs"
-    if [ -z "$out" ] && [ "$had_mlx_safe" -eq 1 ]; then
-        out="precise"
-    fi
     printf '%s\n' "$out"
 }
+
+# AMDGPU modes: strictly a superset of main's baseline (`precise` + `fast` for Wave32/Wave64)
+# unioned with every non-`mlx_safe` runtime mode declared for the unit/header.
+resolve_amdgpu_modes() {
+    local mode_list="$1"
+    local out="precise,fast"
+    local old_ifs="$IFS"
+    IFS=','
+    for mm in $mode_list; do
+        if [ "$mm" = "mlx_safe" ] || [ "$mm" = "precise" ] || [ "$mm" = "fast" ]; then
+            continue
+        fi
+        case ",${out}," in
+            *",${mm},"*) ;;
+            *) out="${out},${mm}" ;;
+        esac
+    done
+    IFS="$old_ifs"
+    printf '%s\n' "$out"
+}
+
+if [ "$(resolve_non_metal_modes "fast")" != "precise,fast" ] || \
+   [ "$(resolve_non_metal_modes "fast,mlx_safe")" != "precise,fast" ] || \
+   [ "$(resolve_non_metal_modes "mlx_safe")" != "precise" ] || \
+   [ "$(resolve_non_metal_modes "precise")" != "precise" ] || \
+   [ "$(resolve_amdgpu_modes "precise")" != "precise,fast" ] || \
+   [ "$(resolve_amdgpu_modes "mlx_safe")" != "precise,fast" ] || \
+   [ "$(resolve_amdgpu_modes "fast,mlx_safe")" != "precise,fast" ]; then
+    echo "[kg-aot] ERROR: non-Metal mode union self-check failed" >&2
+    exit 1
+fi
 
 portable_clang_mm_flags_for_mode() {
     local mode="$1"
@@ -926,6 +953,7 @@ else
         KSRC="${KERNEL_SRCS[$i]}"
         KBE="${KERNEL_BACKENDS[$i]}"
         KMM="$(resolve_non_metal_modes "${KERNEL_MATH_MODES[$i]}")"
+        KMM_AMD="$(resolve_amdgpu_modes "${KERNEL_MATH_MODES[$i]}")"
         KTAG="k$((i + 1))_$(basename "$KSRC" .qk.hpp)"
         added=0
         if backends_has "$KBE" cuda; then
@@ -937,7 +965,7 @@ else
         if backends_has "$KBE" hip || backends_has "$KBE" rdna4_hsa; then
             AMDGPU_SRCS+=("$KSRC")
             AMDGPU_TAGS+=("$KTAG")
-            AMDGPU_MODES+=("$KMM")
+            AMDGPU_MODES+=("$KMM_AMD")
             added=1
         fi
         if [ "$added" -eq 1 ]; then
@@ -952,6 +980,7 @@ else
         QSRC="${QKH_PATHS[$i]}"
         QBE="${QKH_BACKENDS[$i]}"
         QMM="$(resolve_non_metal_modes "${QKH_MATH_MODES[$i]}")"
+        QMM_AMD="$(resolve_amdgpu_modes "${QKH_MATH_MODES[$i]}")"
         QTAG="qkh$((i + 1))_$(basename "$QSRC" .qkh.hpp)"
         WRAP="${TMP_DIR}/${QTAG}.qk.hpp"
         added=0
@@ -966,7 +995,7 @@ else
             [ -f "$WRAP" ] || make_qkh_wrapper "$QSRC" "$WRAP"
             AMDGPU_SRCS+=("$WRAP")
             AMDGPU_TAGS+=("$QTAG")
-            AMDGPU_MODES+=("$QMM")
+            AMDGPU_MODES+=("$QMM_AMD")
             added=1
         fi
         if [ "$added" -eq 1 ]; then
@@ -985,6 +1014,7 @@ else
         FSRC="${UNIT_PATHS[$i]}"
         FBE="${UNIT_BACKENDS[$i]}"
         FMM="$(resolve_non_metal_modes "${UNIT_MATH_MODES[$i]}")"
+        FMM_AMD="$(resolve_amdgpu_modes "${UNIT_MATH_MODES[$i]}")"
         FTAG="fus$((i + 1))_$(basename "$FSRC" .metal)"
         added=0
         if backends_has "$FBE" cuda; then
@@ -996,7 +1026,7 @@ else
         if backends_has "$FBE" hip || backends_has "$FBE" rdna4_hsa; then
             AMDGPU_SRCS+=("$FSRC")
             AMDGPU_TAGS+=("$FTAG")
-            AMDGPU_MODES+=("$FMM")
+            AMDGPU_MODES+=("$FMM_AMD")
             added=1
         fi
         if [ "$added" -eq 1 ]; then
