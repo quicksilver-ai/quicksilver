@@ -410,8 +410,10 @@ pub const SlabPool = struct {
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
-    /// Acquire a GPU-idle exact-sized unpooled buffer (for large stacked host-mmap weight banks
-    /// so large expert banks do not waste memory on power-of-two size-class rounding).
+    /// Acquire a GPU-idle exact-sized unpooled buffer (for static weight loads and fusions so
+    /// large weight banks do not waste memory on power-of-two/1.5x size-class rounding).
+    /// Intentionally skips the pooled-cache backpressure loop: these allocations are long-lived
+    /// static weights that bypass `SlabPool` buckets and are never recycled into `live_pooled_bytes`.
     pub fn acquireExactIdle(self: *SlabPool, exact_bytes: usize) types.Error!PooledBuf {
         var alloc_hc: *hold.HoldContext = undefined;
         {

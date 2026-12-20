@@ -2292,7 +2292,14 @@ fn wrapPooledBox(
     dims: []const i32,
     dt: ext.DType,
 ) ext.Error!*ArrayBox {
-    errdefer rt.pool.release(pb);
+    errdefer {
+        if (pb.wide_gen == 0) {
+            rt.pool.release(pb);
+        } else {
+            const freed_wide = rt.pool.releaseReportingWideFreed(pb);
+            if (freed_wide > 0) noteFreeBytes(freed_wide);
+        }
+    }
     const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
     errdefer std.heap.c_allocator.destroy(box);
     const t = try pb.buf.asTensor(dims, dt);
@@ -4676,9 +4683,10 @@ fn adviseDontNeedInteriorPages(ptr: [*]const u8, len: usize) void {
 }
 
 /// Creates a zero-MTLBuffer host-only `mmap` view backed by `dtor(payload)`.
-/// Intended for temporary weight shards stacked via `mlx_stack_axis(axis=0)`: avoids creating
-/// persistent `newBufferWithBytesNoCopy` Metal buffers and lets `mlx_stack_axis` copy directly
-/// from `mmap` into a single GPU bank.
+/// Valid ONLY as an axis-0 `mlx_stack_axis` input (its `mtl_buf` is `null`, so passing it to
+/// GPU ops returns an error). Intended for temporary weight shards stacked via
+/// `mlx_stack_axis(axis=0)`: avoids creating persistent `newBufferWithBytesNoCopy` Metal buffers
+/// and lets `mlx_stack_axis` copy directly from `mmap` into a single GPU bank.
 pub fn qsArrayFromHostMmap(
     data: ?*anyopaque,
     shape: ?[*]const c_int,
@@ -6443,7 +6451,40 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
             n_prep = i + 1;
             if (!b.tensor.isRowContiguous()) all_contig = false;
         }
+        var all_exact_weights = (tls_session == null and out_tmp.nbytes() >= 64 * 1024);
+        if (all_exact_weights) {
+            for (in_boxes[0..n_in]) |ib| {
+                const rb = ib.rootBox();
+                const is_exact_weight = switch (rb.storage) {
+                    .managed_payload => true,
+                    .pooled_buf => |p| p.pb.class_idx == root.pool.UNPOOLED_CLASS,
+                    else => false,
+                };
+                if (!is_exact_weight) {
+                    all_exact_weights = false;
+                    break;
+                }
+            }
+        }
         if (all_contig and out_dt.byteSize() <= 4 and std.math.cast(u32, out_tmp.elemCount()) != null) {
+            if (all_exact_weights) {
+                // Static weight fusions (e.g. DeepSeek-V4.1 `fuseRows` concatenating 2x 135 MiB
+                // expert scale banks -> 270 MiB across 40 layers) have all inputs as exact/unpooled
+                // weight buffers. Allocate exact-sized unpooled storage instead of SlabPool 1.0x/1.5x
+                // buckets to avoid ~7-8 GB of permanent slab rounding bloat.
+                const RunnerFastExact = struct {
+                    fn run(ctx: *root.Context, enc: *ext.Encoder, ins: []const ext.Tensor, ot: ext.Tensor, axis_u: usize) ext.Error!void {
+                        return ext.ops.concatAxis(ctx.dev, &ctx.pipelines, enc, ins, ot, axis_u);
+                    }
+                };
+                const out = allocExactHostBox(out_dims[0..nd], out_dt) catch return -1;
+                encodeOp(in_boxes[0..n_in], &.{out}, RunnerFastExact.run, .{ in_tensors[0..n_in], out.tensor, ax }) catch {
+                    out.release();
+                    return -1;
+                };
+                assignResult(res, out);
+                return 0;
+            }
             const RunnerFast = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, ins: []const ext.Tensor, axis_u: usize) ext.Error!void {
                     return ext.ops.concatAxis(ctx.dev, &ctx.pipelines, enc, ins, outs[0].tensor, axis_u);
