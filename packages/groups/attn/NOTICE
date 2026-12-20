@@ -1,0 +1,63 @@
+Quicksilver `quickgroup-attn` Third-Party Notices
+
+This package is licensed under the Apache License, Version 2.0, and incorporates
+or adapts Metal kernel primitives from the following open-source projects:
+
+--------------------------------------------------------------------------------
+MLX (https://github.com/ml-explore/mlx)
+Copyright (c) 2023-2025 Apple Inc.
+Licensed under the MIT License (below).
+
+`kernels/shared/attn_tiles.h` and `kernels/bf16/attn_dense_nax_bf16.metal` adapt
+NAX 16x16 cooperative tile primitives and steel NAX flash-attention scheduling
+from Apple MLX (`steel/attn/nax.h`, `steel/gemm/nax.h`, `steel_attention_nax.h`).
+
+--------------------------------------------------------------------------------
+oMLX (https://github.com/jundot/omlx)
+Copyright oMLX contributors
+Licensed under the Apache License, Version 2.0.
+
+`kernels/bf16/attn_dense_nax_bf16.metal` adapts separate value head-dim support,
+key-range multi-pass state handoff, and head-dim split scheduling from oMLX.
+
+--------------------------------------------------------------------------------
+TensorFold (https://github.com/ashhart/TensorFold)
+Copyright (c) 2026 TensorFold contributors
+Licensed under the MIT License (below).
+
+`kernels/bf16/attn_lane_bf16.metal` and `kernels/shared/attn_merge.qk.hpp` adapt
+row-invariant chunked split-KV lane attention from TensorFold's
+`lane_attention.py` and `stream_attention.py`.
+
+--------------------------------------------------------------------------------
+Inco Splash (https://github.com/incoai/splash)
+Licensed under the Apache License, Version 2.0.
+
+mlx-serve (https://github.com/ddalcu/mlx-serve)
+Copyright (c) 2026 David Dalcu
+Licensed under the MIT License (below).
+
+`kernels/bf16/attn_qkv_packed_bf16.metal` adapts packed-page affine quantized KV
+`matmul2d` attention and online-softmax split reduction from Inco Splash's
+`q8_attention_tile.h` and mlx-serve's `qkv_mpp.metal`.
+
+--------------------------------------------------------------------------------
+MIT License Text (applies to MIT-licensed upstream components above):
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
