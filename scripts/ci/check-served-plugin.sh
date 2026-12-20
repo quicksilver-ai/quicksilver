@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Gate owner for served-plugin API compatibility: compiles the pinned served plugin
-# (`plugins/qwen4_hint8` by default) against this Quicksilver checkout via semantic analysis
-# (`zig build check -Dquicksilver=true -Dprecompile-metal=false`) and proves the bridge was
-# actually compiled via the `pub const ext` canary.
+# Single owner for served-plugin pin validation, branch reachability, kit/deps cache keys,
+# Zig package seeding (`zig build --fetch=all`), semantic check, and `pub const ext` bridge canary.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -11,27 +9,39 @@ source "$ROOT/scripts/ci/test-lib.sh"
 
 MODE="pr"
 REPO_URL=""
-SERVED_BRANCH="feat/quicksilver-metal"
+SERVED_BRANCH=""
 PIN_FILE="$ROOT/tests/consumer/served-plugin.pin"
 QS_DIR="$ROOT"
 PLUGIN_SUBDIR="plugins/qwen4_hint8"
 KIT_DIR_OVERRIDE=""
 TURBONAX_DIR_OVERRIDE=""
+CHECKOUT_DIR=""
+RESOLVED_SHA_ARG=""
+KEY_OS="macOS"
+KEY_ARCH="ARM64"
+OUTPUT_FILE=""
 REPORT_FILE=""
+ZIG_GLOBAL_CACHE_OVERRIDE=""
 
 usage() {
   cat >&2 <<'EOF'
-Usage: scripts/ci/check-served-plugin.sh --repo-url <url> [options]
+Usage: scripts/ci/check-served-plugin.sh --mode pr|drift|resolve|seed-deps [options]
 Options:
-  --mode pr|drift          PR gate (default) or main-push drift check
-  --repo-url <url>         Fixed plugin repository URL (required; never read from pin file)
-  --served-branch <name>   Served branch for --mode drift (default: feat/quicksilver-metal)
-  --pin-file <path>        Pin file containing only a 40-hex commit (default: tests/consumer/served-plugin.pin)
-  --quicksilver-dir <path> Quicksilver checkout to compile against (default: repo root)
-  --plugin-subdir <rel>    Plugin subdirectory inside plugin repo (default: plugins/qwen4_hint8)
-  --kit-dir <path>         Pre-staged kit directory (default: run plugin's scripts/fetch-kit.sh)
-  --turbonax-dir <path>    Local TurboNAX checkout for offline tests (-Dturbonax=<path>)
-  --report-file <path>     Optional markdown report output (used by drift mode)
+  --mode <mode>              pr (default), drift, resolve, or seed-deps
+  --repo-url <url>           Fixed plugin repository URL (never read from pin file)
+  --served-branch <name>     Served branch (default for drift: feat/quicksilver-metal)
+  --pin-file <path>          Pin file holding only a 40-hex commit (default: tests/consumer/served-plugin.pin)
+  --quicksilver-dir <path>   Quicksilver checkout (default: repo root)
+  --plugin-subdir <rel>      Plugin subdir inside plugin repo (default: plugins/qwen4_hint8)
+  --kit-dir <path>           Pre-staged kit directory (default: run plugin's scripts/fetch-kit.sh)
+  --turbonax-dir <path>      Local TurboNAX checkout for offline tests (-Dturbonax=<path>)
+  --checkout-dir <path>      Plugin git checkout directory (output for resolve; reused by seed-deps/pr/drift)
+  --resolved-sha <sha>       Exact resolved commit SHA from --mode resolve (for drift/pr reuse)
+  --key-os <os>              Runner OS token for cache keys (default: macOS)
+  --key-arch <arch>          Runner arch token for cache keys (default: ARM64)
+  --output-file <path>       Write key=value outputs (for --mode resolve)
+  --report-file <path>       Write markdown status/error report (for drift/resolve)
+  --zig-global-cache <path>  Override ZIG_GLOBAL_CACHE_DIR (used by seed-deps/pr/drift)
 EOF
 }
 
@@ -45,26 +55,48 @@ while [ "$#" -gt 0 ]; do
     --plugin-subdir) PLUGIN_SUBDIR="${2:?missing value for --plugin-subdir}"; shift 2 ;;
     --kit-dir) KIT_DIR_OVERRIDE="${2:?missing value for --kit-dir}"; shift 2 ;;
     --turbonax-dir) TURBONAX_DIR_OVERRIDE="${2:?missing value for --turbonax-dir}"; shift 2 ;;
+    --checkout-dir) CHECKOUT_DIR="${2:?missing value for --checkout-dir}"; shift 2 ;;
+    --resolved-sha) RESOLVED_SHA_ARG="${2:?missing value for --resolved-sha}"; shift 2 ;;
+    --key-os) KEY_OS="${2:?missing value for --key-os}"; shift 2 ;;
+    --key-arch) KEY_ARCH="${2:?missing value for --key-arch}"; shift 2 ;;
+    --output-file) OUTPUT_FILE="${2:?missing value for --output-file}"; shift 2 ;;
     --report-file) REPORT_FILE="${2:?missing value for --report-file}"; shift 2 ;;
+    --zig-global-cache) ZIG_GLOBAL_CACHE_OVERRIDE="${2:?missing value for --zig-global-cache}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "FAIL: unknown option: $1" >&2; usage; exit 2 ;;
   esac
 done
 
 case "$MODE" in
-  pr|drift) ;;
-  *) echo "FAIL: invalid --mode '$MODE' (expected pr or drift)" >&2; exit 2 ;;
+  pr|drift|resolve|seed-deps) ;;
+  *) echo "FAIL: invalid --mode '$MODE' (expected pr, drift, resolve, or seed-deps)" >&2; exit 2 ;;
 esac
 
-if [ -z "$REPO_URL" ]; then
-  echo "FAIL: --repo-url is required (repo URL must be fixed by caller, never read from pin file)" >&2
-  exit 2
+if [ "$MODE" = "drift" ] && [ -z "$SERVED_BRANCH" ]; then
+  SERVED_BRANCH="feat/quicksilver-metal"
 fi
 
-if [ ! -d "$QS_DIR" ]; then
-  echo "FAIL: quicksilver directory does not exist: $QS_DIR" >&2
-  exit 2
-fi
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-served-plugin.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+write_report() {
+  local text="$1"
+  if [ -n "$REPORT_FILE" ]; then
+    mkdir -p "$(dirname "$REPORT_FILE")"
+    printf '%s\n' "$text" > "$REPORT_FILE"
+  fi
+}
+
+fail_with_report() {
+  local msg="$1"
+  echo "FAIL: $msg" >&2
+  write_report "Served plugin check failed: $msg"
+  exit 1
+}
+
+relpath_py() {
+  python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])))' "$1" "$2"
+}
 
 read_pin_sha() {
   local file="$1"
@@ -98,28 +130,24 @@ PY
   printf '%s\n' "$sha"
 }
 
-PIN_SHA="$(read_pin_sha "$PIN_FILE")"
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-served-plugin.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
-
-PLUGIN_DIR="$TMP/plugin"
-git -C "$TMP" init -q plugin
-git -C "$PLUGIN_DIR" fetch -q --no-tags "$REPO_URL" "+refs/heads/*:refs/remotes/origin/*"
-
-GLOBAL_CACHE="${ZIG_GLOBAL_CACHE_DIR:-$TMP/zig-global-cache}"
-mkdir -p "$GLOBAL_CACHE"
-
-write_report() {
-  local text="$1"
-  if [ -n "$REPORT_FILE" ]; then
-    mkdir -p "$(dirname "$REPORT_FILE")"
-    printf '%s\n' "$text" > "$REPORT_FILE"
-  fi
+fetch_plugin_branches() {
+  local dest="$1"
+  rm -rf "$dest"
+  mkdir -p "$dest"
+  git -C "$dest" init -q
+  git -C "$dest" fetch -q --no-tags "$REPO_URL" "+refs/heads/*:refs/remotes/origin/*"
 }
 
-relpath_py() {
-  python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])))' "$1" "$2"
+verify_branch_reachable() {
+  local repo="$1" sha="$2"
+  local branches=""
+  if git -C "$repo" rev-parse --verify --quiet "${sha}^{commit}" >/dev/null; then
+    branches="$(git -C "$repo" branch -r --contains "$sha" 2>/dev/null || true)"
+  fi
+  if [ -z "$branches" ]; then
+    return 1
+  fi
+  return 0
 }
 
 stage_kit_for_checkout() {
@@ -171,13 +199,15 @@ p.write_text("".join(kept), encoding="utf-8")
 PY
 }
 
-# Runs semantic check + `pub const ext` bridge canary on the currently checked-out plugin commit.
-# Sets CHECK_ERR_MSG on failure and returns non-zero.
+GLOBAL_CACHE="${ZIG_GLOBAL_CACHE_OVERRIDE:-${ZIG_GLOBAL_CACHE_DIR:-$TMP/zig-global-cache}}"
+mkdir -p "$GLOBAL_CACHE"
+
 CHECK_ERR_MSG=""
 run_check_and_canary() {
-  local commit_sha="$1"
-  local tag="$2"
-  local plugin_build_dir="$PLUGIN_DIR/$PLUGIN_SUBDIR"
+  local plugin_repo="$1"
+  local commit_sha="$2"
+  local tag="$3"
+  local plugin_build_dir="$plugin_repo/$PLUGIN_SUBDIR"
   if [ ! -f "$plugin_build_dir/build.zig" ]; then
     CHECK_ERR_MSG="served plugin $commit_sha is missing $PLUGIN_SUBDIR/build.zig"
     echo "FAIL: $CHECK_ERR_MSG" >&2
@@ -185,7 +215,7 @@ run_check_and_canary() {
   fi
 
   local kit_dir=""
-  if ! kit_dir="$(stage_kit_for_checkout "$PLUGIN_DIR")"; then
+  if ! kit_dir="$(stage_kit_for_checkout "$plugin_repo")"; then
     CHECK_ERR_MSG="failed to stage mlx-serve plugin kit for served plugin $commit_sha"
     echo "FAIL: $CHECK_ERR_MSG" >&2
     return 1
@@ -218,7 +248,6 @@ run_check_and_canary() {
     return 1
   fi
 
-  # Canary (B1 + bridge-location check): remove `pub const ext` in a scratch copy of Quicksilver.
   local canary_qs="$TMP/qs-canary-$tag"
   prepare_canary_quicksilver "$QS_DIR" "$canary_qs"
   local rel_canary_qs=""
@@ -254,56 +283,145 @@ run_check_and_canary() {
   return 0
 }
 
-if [ "$MODE" = "pr" ]; then
-  # Fetch the pinned commit if it wasn't already fetched via refs/heads/*, then require branch reachability.
-  if ! git -C "$PLUGIN_DIR" rev-parse --verify --quiet "${PIN_SHA}^{commit}" >/dev/null; then
-    git -C "$PLUGIN_DIR" fetch -q --no-tags --depth=1 "$REPO_URL" "$PIN_SHA" >/dev/null 2>&1 || true
+if [ "$MODE" = "seed-deps" ]; then
+  if [ -z "$CHECKOUT_DIR" ] || [ ! -d "$CHECKOUT_DIR" ]; then
+    fail_with_report "--mode seed-deps requires an existing --checkout-dir"
   fi
-  branches=""
-  if git -C "$PLUGIN_DIR" rev-parse --verify --quiet "${PIN_SHA}^{commit}" >/dev/null; then
-    branches="$(git -C "$PLUGIN_DIR" branch -r --contains "$PIN_SHA" 2>/dev/null || true)"
+  if [ ! -d "$QS_DIR" ]; then
+    fail_with_report "quicksilver directory does not exist: $QS_DIR"
   fi
-  if [ -z "$branches" ]; then
-    echo "FAIL: pinned commit $PIN_SHA is not reachable from any branch of $REPO_URL" >&2
-    exit 1
+  plugin_build_dir="$CHECKOUT_DIR/$PLUGIN_SUBDIR"
+  if [ ! -f "$plugin_build_dir/build.zig" ] || [ ! -f "$plugin_build_dir/build.zig.zon" ]; then
+    fail_with_report "missing $PLUGIN_SUBDIR/build.zig or build.zig.zon in $CHECKOUT_DIR"
   fi
-  git -C "$PLUGIN_DIR" checkout -q --detach "$PIN_SHA"
-  run_check_and_canary "$PIN_SHA" "pr"
+  kit_dir="$(stage_kit_for_checkout "$CHECKOUT_DIR")"
+  rel_qs="$(relpath_py "$QS_DIR" "$plugin_build_dir")"
+  # Clear local zig-pkg so Zig always populates $GLOBAL_CACHE/p/ with the verified package archives.
+  rm -rf "$plugin_build_dir/zig-pkg"
+  (
+    cd "$plugin_build_dir"
+    ZIG_GLOBAL_CACHE_DIR="$GLOBAL_CACHE" \
+      zig build --fetch=all \
+        --fork="$rel_qs" \
+        -Dquicksilver=true \
+        -Dprecompile-metal=false \
+        -Dmlx-serve-kit="$kit_dir" \
+        --cache-dir "$TMP/cache-fetch"
+  )
+  echo "PASS served-plugin-seed-deps: populated $GLOBAL_CACHE/p via zig build --fetch=all"
+elif [ "$MODE" = "resolve" ]; then
+  if [ -z "$REPO_URL" ]; then
+    fail_with_report "--repo-url is required (repo URL must be fixed by caller, never read from pin file)"
+  fi
+  if [ -z "$CHECKOUT_DIR" ]; then
+    fail_with_report "--mode resolve requires --checkout-dir"
+  fi
+  if ! PIN_SHA="$(read_pin_sha "$PIN_FILE" 2>&1)"; then
+    fail_with_report "$PIN_SHA"
+  fi
+  if ! fetch_plugin_branches "$CHECKOUT_DIR"; then
+    fail_with_report "failed to fetch branches from $REPO_URL"
+  fi
+  if [ -n "$SERVED_BRANCH" ]; then
+    if ! RESOLVED_SHA="$(git -C "$CHECKOUT_DIR" rev-parse --verify --quiet "refs/remotes/origin/${SERVED_BRANCH}^{commit}")"; then
+      fail_with_report "served branch '$SERVED_BRANCH' not found in $REPO_URL"
+    fi
+  else
+    if ! verify_branch_reachable "$CHECKOUT_DIR" "$PIN_SHA"; then
+      fail_with_report "pinned commit $PIN_SHA is not reachable from any branch of $REPO_URL"
+    fi
+    RESOLVED_SHA="$PIN_SHA"
+  fi
+  git -C "$CHECKOUT_DIR" checkout -q --detach "$RESOLVED_SHA"
+
+  for req_meta in KIT_VERSION MLX_SERVE_REF "$PLUGIN_SUBDIR/build.zig.zon"; do
+    if [ ! -f "$CHECKOUT_DIR/$req_meta" ]; then
+      fail_with_report "resolved commit $RESOLVED_SHA is missing required file $req_meta"
+    fi
+  done
+  kit_ver="$(tr -d '[:space:]' < "$CHECKOUT_DIR/KIT_VERSION")"
+  kit_ref="$(tr -d '[:space:]' < "$CHECKOUT_DIR/MLX_SERVE_REF")"
+  if [ -z "$kit_ver" ] || ! grep -Eq '^[0-9a-f]{40}$' <<< "$kit_ref"; then
+    fail_with_report "resolved commit $RESOLVED_SHA has invalid KIT_VERSION ('$kit_ver') or MLX_SERVE_REF ('$kit_ref')"
+  fi
+  zon_sha="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()[:16])' "$CHECKOUT_DIR/$PLUGIN_SUBDIR/build.zig.zon")"
+  kit_key="qs-served-plugin-kit-${kit_ver}-${kit_ref}-${KEY_OS}-${KEY_ARCH}"
+  deps_key="qs-served-plugin-zgc-${zon_sha}-${KEY_OS}-${KEY_ARCH}"
+
+  kv_out="$(printf 'pin_sha=%s\nresolved_sha=%s\nkit_key=%s\ndeps_key=%s\n' "$PIN_SHA" "$RESOLVED_SHA" "$kit_key" "$deps_key")"
+  if [ -n "$OUTPUT_FILE" ]; then
+    mkdir -p "$(dirname "$OUTPUT_FILE")"
+    printf '%s\n' "$kv_out" > "$OUTPUT_FILE"
+  fi
+  printf '%s\n' "$kv_out"
 else
-  # Drift mode (push to main): verify (1) pin is an ancestor of served branch, and (2) served branch head
-  # passes the same semantic check + bridge canary against main.
-  if ! SERVED_SHA="$(git -C "$PLUGIN_DIR" rev-parse --verify --quiet "refs/remotes/origin/${SERVED_BRANCH}^{commit}")"; then
-    msg="served branch '$SERVED_BRANCH' not found in $REPO_URL"
-    echo "FAIL: $msg" >&2
-    write_report "Served plugin drift check failed on Quicksilver main: $msg."
-    exit 1
+  if [ -z "$REPO_URL" ]; then
+    echo "FAIL: --repo-url is required (repo URL must be fixed by caller, never read from pin file)" >&2
+    exit 2
+  fi
+  if [ ! -d "$QS_DIR" ]; then
+    echo "FAIL: quicksilver directory does not exist: $QS_DIR" >&2
+    exit 2
+  fi
+  PIN_SHA="$(read_pin_sha "$PIN_FILE")"
+
+  if [ -n "$CHECKOUT_DIR" ]; then
+    PLUGIN_DIR="$CHECKOUT_DIR"
+    if [ ! -d "$PLUGIN_DIR/.git" ]; then
+      fail_with_report "--checkout-dir is not a git repository: $PLUGIN_DIR"
+    fi
+  else
+    PLUGIN_DIR="$TMP/plugin"
+    fetch_plugin_branches "$PLUGIN_DIR"
   fi
 
-  drift_failures=()
-  if ! git -C "$PLUGIN_DIR" rev-parse --verify --quiet "${PIN_SHA}^{commit}" >/dev/null \
-     || ! git -C "$PLUGIN_DIR" merge-base --is-ancestor "$PIN_SHA" "$SERVED_SHA"; then
-    drift_failures+=("Pinned commit \`$PIN_SHA\` (from \`tests/consumer/served-plugin.pin\`) is not an ancestor of served branch \`$SERVED_BRANCH\` (\`$SERVED_SHA\`).")
-  fi
+  if [ "$MODE" = "pr" ]; then
+    if ! verify_branch_reachable "$PLUGIN_DIR" "$PIN_SHA"; then
+      echo "FAIL: pinned commit $PIN_SHA is not reachable from any branch of $REPO_URL" >&2
+      exit 1
+    fi
+    git -C "$PLUGIN_DIR" checkout -q --detach "$PIN_SHA"
+    run_check_and_canary "$PLUGIN_DIR" "$PIN_SHA" "pr"
+  else
+    if [ -n "$RESOLVED_SHA_ARG" ]; then
+      if ! SERVED_SHA="$(git -C "$PLUGIN_DIR" rev-parse --verify --quiet "${RESOLVED_SHA_ARG}^{commit}")"; then
+        fail_with_report "resolved served commit '$RESOLVED_SHA_ARG' not found in $PLUGIN_DIR"
+      fi
+    else
+      if ! SERVED_SHA="$(git -C "$PLUGIN_DIR" rev-parse --verify --quiet "refs/remotes/origin/${SERVED_BRANCH}^{commit}")"; then
+        msg="served branch '$SERVED_BRANCH' not found in $REPO_URL"
+        echo "FAIL: $msg" >&2
+        write_report "Served plugin drift check failed on Quicksilver main: $msg."
+        exit 1
+      fi
+    fi
 
-  git -C "$PLUGIN_DIR" checkout -q --detach "$SERVED_SHA"
-  if ! run_check_and_canary "$SERVED_SHA" "drift"; then
-    drift_failures+=("Served branch \`$SERVED_BRANCH\` (\`$SERVED_SHA\`) failed semantic check against Quicksilver main: $CHECK_ERR_MSG")
-  fi
+    drift_failures=()
+    if ! git -C "$PLUGIN_DIR" rev-parse --verify --quiet "${PIN_SHA}^{commit}" >/dev/null \
+       || ! git -C "$PLUGIN_DIR" merge-base --is-ancestor "$PIN_SHA" "$SERVED_SHA"; then
+      drift_failures+=("Pinned commit \`$PIN_SHA\` (from \`tests/consumer/served-plugin.pin\`) is not an ancestor of served branch \`$SERVED_BRANCH\` (\`$SERVED_SHA\`).")
+    fi
 
-  if [ "${#drift_failures[@]}" -gt 0 ]; then
-    qs_head="$(git -C "$QS_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
-    report_lines="Served plugin drift detected on Quicksilver \`main\` (\`$qs_head\`):"$'\n'
-    report_lines+="- Repo: \`$REPO_URL\`"$'\n'
-    report_lines+="- Served branch: \`$SERVED_BRANCH\` (\`$SERVED_SHA\`)"$'\n'
-    report_lines+="- Pinned commit: \`$PIN_SHA\`"$'\n\n'"### Findings"$'\n'
-    for item in "${drift_failures[@]}"; do
-      report_lines+="- $item"$'\n'
-    done
-    write_report "$report_lines"
-    printf '%s\n' "$report_lines" >&2
-    exit 1
-  fi
+    git -C "$PLUGIN_DIR" checkout -q --detach "$SERVED_SHA"
+    if ! run_check_and_canary "$PLUGIN_DIR" "$SERVED_SHA" "drift"; then
+      drift_failures+=("Served branch \`$SERVED_BRANCH\` (\`$SERVED_SHA\`) failed semantic check against Quicksilver main: $CHECK_ERR_MSG")
+    fi
 
-  write_report "OK: pin \`$PIN_SHA\` is an ancestor of \`$SERVED_BRANCH\` (\`$SERVED_SHA\`), and \`$SERVED_BRANCH\` passed semantic check and bridge canary."
-  echo "PASS served-plugin-drift: pin $PIN_SHA is ancestor of $SERVED_BRANCH ($SERVED_SHA) and served head compiles"
+    if [ "${#drift_failures[@]}" -gt 0 ]; then
+      qs_head="$(git -C "$QS_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+      report_lines="Served plugin drift detected on Quicksilver \`main\` (\`$qs_head\`):"$'\n'
+      report_lines+="- Repo: \`$REPO_URL\`"$'\n'
+      report_lines+="- Served branch: \`$SERVED_BRANCH\` (\`$SERVED_SHA\`)"$'\n'
+      report_lines+="- Pinned commit: \`$PIN_SHA\`"$'\n\n'"### Findings"$'\n'
+      for item in "${drift_failures[@]}"; do
+        report_lines+="- $item"$'\n'
+      done
+      write_report "$report_lines"
+      printf '%s\n' "$report_lines" >&2
+      exit 1
+    fi
+
+    write_report "OK: pin \`$PIN_SHA\` is an ancestor of \`$SERVED_BRANCH\` (\`$SERVED_SHA\`), and \`$SERVED_BRANCH\` passed semantic check and bridge canary."
+    echo "PASS served-plugin-drift: pin $PIN_SHA is ancestor of $SERVED_BRANCH ($SERVED_SHA) and served head compiles"
+  fi
 fi
