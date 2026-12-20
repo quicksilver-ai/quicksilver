@@ -73,10 +73,18 @@ pub fn main(init: std.process.Init) !void {
     defer host.close();
 
     var tok = qs.Tokenizer.init(&host) catch |err| {
-        std.debug.print("quickserve: engine does not provide a tokenizer ({s})\n", .{@errorName(err)});
+        std.debug.print("qsr: engine does not provide a tokenizer ({s})\n", .{@errorName(err)});
         std.process.exit(1);
     };
     defer tok.deinit();
+
+    const sampling_defaults: qs.openai.SamplingDefaults = if (parsed.use_generation_config)
+        qs.openai.loadGenerationConfig(gpa, parsed.model_dir, host.info.vocab_size) catch |err| {
+            std.debug.print("qsr: failed to load generation_config.json from '{s}' ({s})\n", .{ parsed.model_dir, @errorName(err) });
+            std.process.exit(1);
+        }
+    else
+        .{};
 
     var server = qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = parsed.host,
@@ -84,6 +92,7 @@ pub fn main(init: std.process.Init) !void {
         .max_connections = parsed.max_connections,
         .max_body_bytes = parsed.max_body_bytes,
         .api_key = parsed.api_key,
+        .sampling_defaults = sampling_defaults,
     }) catch |err| {
         std.debug.print("qsr: failed to bind {s}:{d} ({s})\n", .{ parsed.host, parsed.port, @errorName(err) });
         std.process.exit(1);

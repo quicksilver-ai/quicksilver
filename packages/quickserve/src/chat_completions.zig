@@ -178,6 +178,7 @@ pub fn parseChatRequest(
     body: []const u8,
     served_model: []const u8,
     vocab_size: u32,
+    defaults: openai.SamplingDefaults,
 ) Allocator.Error!ParseChatResult {
     const root = switch (openai.parseJsonObject(arena, body)) {
         .ok => |obj| obj,
@@ -285,7 +286,7 @@ pub fn parseChatRequest(
         .err => |e| return .{ .err = e },
     }
 
-    out.sampling = switch (try openai.parseSamplingParams(arena, root, vocab_size)) {
+    out.sampling = switch (try openai.parseSamplingParams(arena, root, vocab_size, defaults)) {
         .ok => |sp| sp,
         .err => |e| return .{ .err = e },
     };
@@ -494,9 +495,10 @@ pub fn handleChatCompletions(
     host: *engine_host.EngineHost,
     tok: *const tokenizer.Tokenizer,
     body: []const u8,
+    defaults: openai.SamplingDefaults,
     tracker: ?openai.InflightTracker,
 ) void {
-    const parsed_res = parseChatRequest(arena, body, host.servedModelName(), host.info.vocab_size) catch {
+    const parsed_res = parseChatRequest(arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
         openai.respondError(req, arena, .{
             .status = .internal_server_error,
             .message = "out of memory parsing chat request",

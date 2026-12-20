@@ -17,6 +17,7 @@ const FakeEngineMode = enum {
     stop_seq,
     busy,
     slow_stream,
+    disconnect_stream,
     fail_midstream,
     overflow_burst,
 };
@@ -58,6 +59,7 @@ const FakeEngineState = struct {
     last_bias_count: usize = 0,
     last_eos_count: usize = 0,
     last_max_tokens: u32 = 0,
+    last_logprobs: u8 = 0,
     last_render_json: ?[]u8 = null,
     cancel_count: std.atomic.Value(u32) = .init(0),
     running_cancel_observed: std.atomic.Value(u32) = .init(0),
@@ -200,6 +202,12 @@ const FakeEngineState = struct {
             .split_utf8 => &.{ 200, 204, 205, 203 },
             .stop_seq => &.{ 200, 201, 206, 207, 207, 207, 207, 207, 207, 207, 207, 207, 207, 207, 207 },
             .slow_stream => &.{ 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203 },
+            .disconnect_stream => &.{
+                200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203,
+                200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203,
+                200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203,
+                200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203,
+            },
             else => &.{ 200, 203 },
         };
 
@@ -212,6 +220,8 @@ const FakeEngineState = struct {
             }
             if (self.mode == .slow_stream) {
                 self.io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+            } else if (self.mode == .disconnect_stream and emitted >= 1) {
+                self.io.sleep(std.Io.Duration.fromMilliseconds(15), .awake) catch {};
             } else if (self.mode == .stop_seq and emitted >= 3) {
                 self.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
             }
@@ -328,6 +338,7 @@ fn fakeSubmit(e: *anyopaque, id: u64, r: *const qe.Request, sink: qe.Sink) callc
     st.last_bias_count = r.sampling.logit_bias.len;
     st.last_eos_count = r.eos.len;
     st.last_max_tokens = r.max_tokens;
+    st.last_logprobs = r.logprobs;
 
     st.jobs.append(st.gpa, .{
         .id = id,
@@ -661,6 +672,7 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
         try testing.expectApproxEqAbs(@as(f32, 1.1), fake.last_repeat_penalty, 1e-5);
         try testing.expectEqual(@as(usize, 1), fake.last_bias_count);
         try testing.expectEqual(@as(usize, 1), fake.last_eos_count);
+        try testing.expectEqual(@as(u8, 1), fake.last_logprobs);
     }
 
     // 4. Validation & fail-closed error paths
@@ -1454,11 +1466,11 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
     {
         var pa = std.heap.ArenaAllocator.init(gpa);
         defer pa.deinit();
-        const res = try qs.openai.parseCompletionRequest(pa.allocator(), "{\"model\":\"m\",\"prompt\":\"a\",\"logit_bias\":{\"1\":1.0}}", "m", 0);
+        const res = try qs.openai.parseCompletionRequest(pa.allocator(), "{\"model\":\"m\",\"prompt\":\"a\",\"logit_bias\":{\"1\":1.0}}", "m", 0, .{});
         try testing.expect(res == .err);
         try testing.expectEqual(std.http.Status.bad_request, res.err.status);
 
-        const res_tk = try qs.openai.parseCompletionRequest(pa.allocator(), "{\"model\":\"m\",\"prompt\":\"a\",\"top_k\":1000001}", "m", 0);
+        const res_tk = try qs.openai.parseCompletionRequest(pa.allocator(), "{\"model\":\"m\",\"prompt\":\"a\",\"top_k\":1000001}", "m", 0, .{});
         try testing.expect(res_tk == .err);
         try testing.expectEqual(std.http.Status.bad_request, res_tk.err.status);
     }
@@ -1637,7 +1649,7 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
     // max_completion_tokens precedence over max_tokens, and ALL forwarded sampling parameters.
     {
         const req_json =
-            \\{"model":"chat-model","messages":[{"role":"user","content":[{"type":"text","text":"Hi"},{"type":"text","text":" there"}]},{"role":"assistant"}],"tools":[{"type":"function","function":{"name":"ping"}}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":50,"max_completion_tokens":10,"temperature":0.4,"top_p":0.85,"top_k":32,"min_p":0.05,"presence_penalty":0.3,"frequency_penalty":-0.2,"repetition_penalty":1.15,"logit_bias":{"65":1.5},"seed":18446744073709551615,"logprobs":true,"top_logprobs":1}
+            \\{"model":"chat-model","messages":[{"role":"user","content":[{"type":"text","text":"Hi"},{"type":"text","text":" there"}]},{"role":"assistant"}],"tools":[{"type":"function","function":{"name":"ping"}}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":50,"max_completion_tokens":10,"temperature":0.4,"top_p":0.85,"top_k":32,"min_p":0.05,"presence_penalty":0.3,"frequency_penalty":-0.2,"repetition_penalty":1.15,"logit_bias":{"65":1.5},"seed":18446744073709551615,"logprobs":true,"top_logprobs":3}
         ;
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_json, null);
         defer r.deinit(gpa);
@@ -1676,6 +1688,7 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
         try testing.expectApproxEqAbs(@as(f32, 1.15), fake.last_repeat_penalty, 1e-5);
         try testing.expectEqual(@as(usize, 1), fake.last_bias_count);
         try testing.expectEqual(@as(usize, 1), fake.last_eos_count);
+        try testing.expectEqual(@as(u8, 3), fake.last_logprobs);
     }
 
     // 2b. SSE streaming chat completion with initial role delta, logprobs, stream_options.include_usage, [DONE]
@@ -1788,5 +1801,298 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
         defer r5.deinit(gpa);
         try testing.expectEqual(@as(u16, 400), r5.status);
         try testing.expect(std.mem.indexOf(u8, r5.body, "unsupported_capability") != null);
+    }
+}
+
+test "stop: collectNonStreaming and drainStream cancel and drain engine before ActiveGeneration.deinit" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .stop_seq,
+        .context_window = 128,
+        .vocab_size = 512,
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 1700000000, null);
+    defer host.close();
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    const prompt = [_]u32{ 10, 20 };
+    const stops = [_][]const u8{"END"};
+
+    // 1. collectNonStreaming must cancel and drain while `gen` is still alive (before `gen.deinit()`).
+    {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+
+        const before_cancel = fake.running_cancel_observed.load(.acquire);
+        const before_fin = fake.finished_count.load(.acquire);
+
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0)) {
+            .ok => |g| g,
+            .err => return error.TestUnexpectedResult,
+        };
+        defer gen.deinit();
+
+        const collected = switch (qs.openai.collectNonStreaming(arena_state.allocator(), &gen, &tok, &stops, "")) {
+            .ok => |c| c,
+            .err => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqualStrings("Hello, ", collected.text);
+        try testing.expectEqualStrings("stop", collected.finish_reason);
+        // Assert cancel+drain already completed BEFORE `gen.deinit()` runs.
+        try testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
+        try testing.expect(fake.finished_count.load(.acquire) > before_fin);
+    }
+
+    // 2. drainStream must cancel and drain while `gen` is still alive (before `gen.deinit()`).
+    {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        var emitted: std.ArrayList(u8) = .empty;
+        const SinkEmitter = struct {
+            arena: Allocator,
+            buf: *std.ArrayList(u8),
+            pub fn emit(self: @This(), text: []const u8, _: ?qs.stream_bridge.LogprobSnapshot, _: usize) !void {
+                try self.buf.appendSlice(self.arena, text);
+            }
+        };
+
+        const before_cancel = fake.running_cancel_observed.load(.acquire);
+        const before_fin = fake.finished_count.load(.acquire);
+
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0)) {
+            .ok => |g| g,
+            .err => return error.TestUnexpectedResult,
+        };
+        defer gen.deinit();
+
+        const summary = try qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &stops, 0, SinkEmitter{
+            .arena = arena_state.allocator(),
+            .buf = &emitted,
+        });
+        try testing.expectEqualStrings("Hello, ", emitted.items);
+        try testing.expectEqualStrings("stop", summary.finish_reason);
+        // Assert cancel+drain already completed BEFORE `gen.deinit()` runs.
+        try testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
+        try testing.expect(fake.finished_count.load(.acquire) > before_fin);
+    }
+}
+
+test "http: SSE client disconnect cancels active generation on /v1/completions and /v1/chat/completions" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .disconnect_stream,
+        .context_window = 128,
+        .vocab_size = 512,
+        .caps = .{
+            .owns_tokenizer = true,
+            .owns_template = true,
+        },
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table_with_render, .{
+        .model_dir = "m",
+        .served_model_name = "dc-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const cases = [_]struct { path: []const u8, body: []const u8 }{
+        .{ .path = "/v1/completions", .body = "{\"model\":\"dc-model\",\"prompt\":\"go\",\"stream\":true}" },
+        .{ .path = "/v1/chat/completions", .body = "{\"model\":\"dc-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"stream\":true}" },
+    };
+
+    for (cases) |c| {
+        const before_cancel = fake.running_cancel_observed.load(.acquire);
+        const before_fin = fake.finished_count.load(.acquire);
+
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const st = try addr.connect(io, .{ .mode = .stream });
+        var wbuf: [1024]u8 = undefined;
+        var sw = st.writer(io, &wbuf);
+        try sw.interface.print(
+            "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ c.path, port, c.body.len, c.body },
+        );
+        try sw.interface.flush();
+
+        // Read headers + initial SSE chunk, then abruptly drop the client connection mid-stream.
+        var rbuf: [1024]u8 = undefined;
+        var sr = st.reader(io, &rbuf);
+        var chunk: [256]u8 = undefined;
+        const n = try sr.interface.readSliceShort(&chunk);
+        try testing.expect(n > 0);
+        st.close(io);
+
+        // Wait bounded time for the server to detect disconnect, cancel the engine, and drain `finished`.
+        var observed = false;
+        for (0..400) |_| {
+            if (fake.running_cancel_observed.load(.acquire) > before_cancel and
+                fake.finished_count.load(.acquire) > before_fin)
+            {
+                observed = true;
+                break;
+            }
+            io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+        }
+        try testing.expect(observed);
+    }
+}
+
+test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds, do_sample=false, and HTTP defaults/override" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // 1. CLI flag parsing (accepted + duplicate rejected)
+    {
+        const args_ok = [_][]const u8{ "--model", "/tmp/m", "--use-generation-config" };
+        const parsed = try qs.cli.parseArgs(&args_ok);
+        try testing.expect(parsed.use_generation_config);
+
+        const args_dup = [_][]const u8{ "--model", "/tmp/m", "--use-generation-config", "--use-generation-config" };
+        try testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&args_dup));
+    }
+
+    // 2. Pure parser: do_sample=false forces temperature=0.0; invalid values fail closed
+    {
+        var pa = std.heap.ArenaAllocator.init(gpa);
+        defer pa.deinit();
+
+        const greedy = try qs.openai.parseGenerationConfigJson(
+            pa.allocator(),
+            "{\"do_sample\":false,\"temperature\":0.7,\"top_p\":0.9,\"bos_token_id\":1}",
+            512,
+        );
+        try testing.expectApproxEqAbs(@as(f32, 0.0), greedy.temperature, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 0.9), greedy.top_p, 1e-6);
+
+        try testing.expectError(error.InvalidJson, qs.openai.parseGenerationConfigJson(pa.allocator(), "{not-json", 512));
+        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"temperature\":-0.1}", 512));
+        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"top_k\":513}", 512));
+        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"repetition_penalty\":101.0}", 512));
+        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"do_sample\":\"yes\"}", 512));
+    }
+
+    // 3. fsopen loader from temp model directory (valid, missing, symlink fail-closed)
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(dir_path);
+
+    // Missing generation_config.json fails closed.
+    try testing.expectError(error.NotFound, qs.openai.loadGenerationConfig(gpa, dir_path, 512));
+
+    // Symlinked generation_config.json (as in HuggingFace Hub snapshot caches) loads cleanly,
+    // while a dangling symlink fails closed.
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_gen.json", .data = "{\"temperature\":0.5}\n" });
+    try tmp.dir.symLink(io, "real_gen.json", "generation_config.json", .{});
+    const sym_defaults = try qs.openai.loadGenerationConfig(gpa, dir_path, 512);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), sym_defaults.temperature, 1e-5);
+    try tmp.dir.deleteFile(io, "generation_config.json");
+
+    try tmp.dir.symLink(io, "does_not_exist.json", "generation_config.json", .{});
+    try testing.expectError(error.NotFound, qs.openai.loadGenerationConfig(gpa, dir_path, 512));
+    try tmp.dir.deleteFile(io, "generation_config.json");
+
+    // Regular generation_config.json loads cleanly and applies to both /v1/completions and /v1/chat/completions.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "generation_config.json",
+        .data =
+        \\{"do_sample":true,"temperature":0.6,"top_p":0.9,"top_k":40,"min_p":0.05,"repetition_penalty":1.1,"presence_penalty":0.2,"frequency_penalty":-0.1,"eos_token_id":2}
+        ,
+    });
+    const loaded_defaults = try qs.openai.loadGenerationConfig(gpa, dir_path, 512);
+    try testing.expectApproxEqAbs(@as(f32, 0.6), loaded_defaults.temperature, 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.9), loaded_defaults.top_p, 1e-5);
+    try testing.expectEqual(@as(u32, 40), loaded_defaults.top_k);
+    try testing.expectApproxEqAbs(@as(f32, 0.05), loaded_defaults.min_p, 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.1), loaded_defaults.repetition_penalty, 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.2), loaded_defaults.presence_penalty, 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, -0.1), loaded_defaults.frequency_penalty, 1e-5);
+
+    // 4. HTTP server with sampling_defaults: omitted fields inherit defaults, explicit fields override.
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .normal,
+        .context_window = 128,
+        .vocab_size = 512,
+        .caps = .{
+            .penalties = true,
+            .owns_tokenizer = true,
+            .owns_template = true,
+        },
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table_with_render, .{
+        .model_dir = dir_path,
+        .served_model_name = "gc-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .sampling_defaults = loaded_defaults,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // /v1/completions inherits defaults when omitted
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gc-model\",\"prompt\":\"hi\"}", null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expectApproxEqAbs(@as(f32, 0.6), fake.last_temp, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 0.9), fake.last_top_p, 1e-5);
+        try testing.expectEqual(@as(u32, 40), fake.last_top_k);
+        try testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 1.1), fake.last_repeat_penalty, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 0.2), fake.last_pres_penalty, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, -0.1), fake.last_freq_penalty, 1e-5);
+    }
+
+    // /v1/chat/completions overrides explicit fields while preserving remaining defaults
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"gc-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.25,\"top_k\":8}", null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expectApproxEqAbs(@as(f32, 0.25), fake.last_temp, 1e-5);
+        try testing.expectEqual(@as(u32, 8), fake.last_top_k);
+        try testing.expectApproxEqAbs(@as(f32, 0.9), fake.last_top_p, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
     }
 }

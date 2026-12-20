@@ -28,6 +28,7 @@ pub const ServerConfig = struct {
     max_connections: u32 = DEFAULT_MAX_CONNECTIONS,
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
     api_key: ?[]const u8 = null,
+    sampling_defaults: openai.SamplingDefaults = .{},
 };
 
 const InflightEntry = struct {
@@ -53,6 +54,15 @@ pub const HttpServer = struct {
     inflight: std.ArrayList(InflightEntry) = .empty,
 
     pub fn bind(allocator: Allocator, io: std.Io, host: *engine_host.EngineHost, tok: *const tokenizer.Tokenizer, config: ServerConfig) !HttpServer {
+        // Ignore SIGPIPE so client disconnects mid-SSE write surface as BrokenPipe rather than killing the process.
+        if (@hasDecl(std.posix, "sigaction") and @hasDecl(std.posix.SIG, "PIPE")) {
+            const ign: std.posix.Sigaction = .{
+                .handler = .{ .handler = std.posix.SIG.IGN },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            std.posix.sigaction(std.posix.SIG.PIPE, &ign, null);
+        }
         const addr = try std.Io.net.IpAddress.parse(config.host, config.port);
         const listener = try addr.listen(io, .{ .reuse_address = true });
         const port = switch (listener.socket.address) {
@@ -377,7 +387,7 @@ pub const HttpServer = struct {
                 return;
             }
             const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
-            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.tracker());
+            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker());
             return;
         }
 
@@ -401,7 +411,7 @@ pub const HttpServer = struct {
                 return;
             }
             const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
-            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.tracker());
+            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker());
             return;
         }
 
