@@ -138,4 +138,136 @@ pub const AIR_PROOFS = [_]Metal4AirProofSpec{
         .ll_dir = "zo_nax_q80_dir_air.ll",
         .ll_mut = "zo_nax_q80_mut_air.ll",
     },
+    .{
+        .label = "metal4-air-nax-int8-mxfp4",
+        .graph_id = "nax_int8_gemm_mxfp4_bf16",
+        .generated_filename = "nax_int8_gemm_mxfp4_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_gemm_mxfp4_bf16(",
+        .gen_fn = "qs_fus__nax_int8_gemm_mxfp4_bf16",
+        .dir_fn = "qs_direct__nax_int8_gemm_mxfp4_bf16",
+        .direct_tail =
+        \\struct QsDirectNaxMxfp4Binding {
+        \\    typedef ::qs_gen__nax_int8_gemm_mxfp4_bf16__metal::Binding::Tile Tile;
+        \\    typedef ::qs_hooks::Int8DenseActLoader act_t;
+        \\    typedef ::qs_hooks::Mxfp4Int8TgpWeightLoader weight_t;
+        \\    typedef ::qs_hooks::Mxfp4Int8InlineScaleFold k_fold_t;
+        \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_gemm_mxfp4_bf16(
+        \\    QS_BUF_IN(qs_i8, qs__op_x_q, 0),
+        \\    QS_BUF_IN(qs_u8, qs__op_w_packed, 1),
+        \\    QS_BUF_IN(float, qs__op_x_scale, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 3),
+        \\    QS_PARAM(::qs_gen__nax_int8_gemm_mxfp4_bf16__metal::Params, p, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_gemm_mxfp4_bf16__metal::Bindings b;
+        \\    b.qs__op_x_q = qs__op_x_q;
+        \\    b.qs__op_w_packed = qs__op_w_packed;
+        \\    b.qs__op_x_scale = qs__op_x_scale;
+        \\    b.qs__op_y_out = qs__op_y_out;
+        \\    threadgroup qs_u8 qs__tg_smem[qs_cores::NaxMatmulCore::smem_bytes<QsDirectNaxMxfp4Binding>()] __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxMatmulCore::run<QsDirectNaxMxfp4Binding>(b, p, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "return metal::fma(c_val * sxb[r], swb[n], acc);",
+        .mut_replacement = "return metal::fma(c_val * sxb[r], swb[n], acc) + 1.0f;",
+        .file_gen = "zo_nax_mxfp4_gen.metal",
+        .file_dir = "zo_nax_mxfp4_dir.metal",
+        .file_mut = "zo_nax_mxfp4_mut.metal",
+        .ll_gen = "zo_nax_mxfp4_gen_air.ll",
+        .ll_dir = "zo_nax_mxfp4_dir_air.ll",
+        .ll_mut = "zo_nax_mxfp4_mut_air.ll",
+    },
+    .{
+        .label = "metal4-air-nax-int8-moe-b256f",
+        .graph_id = "nax_int8_moe_i8_b256f_bf16",
+        .generated_filename = "nax_int8_moe_i8_b256f_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_i8_b256f_bf16(",
+        .gen_fn = "qs_fus__nax_int8_moe_i8_b256f_bf16",
+        .dir_fn = "qs_direct__nax_int8_moe_i8_b256f_bf16",
+        .direct_tail =
+        \\struct QsDirectNaxMoeB256fBinding {
+        \\    typedef ::qs_gen__nax_int8_moe_i8_b256f_bf16__metal::Binding::Tile Tile;
+        \\    typedef ::qs_hooks::Int8DenseActLoader act_t;
+        \\    typedef ::qs_hooks::Int8TileWeightLoader weight_t;
+        \\    typedef ::qs_hooks::B256fScaleFold k_fold_t;
+        \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_moe_i8_b256f_bf16(
+        \\    QS_BUF_IN(qs_u32, qs__op_expert_offsets, 0),
+        \\    QS_BUF_IN(qs_u32, qs__op_token_indices, 1),
+        \\    QS_BUF_IN(qs_i8, qs__op_x_q, 2),
+        \\    QS_BUF_IN(qs_i8, qs__op_w_q, 3),
+        \\    QS_BUF_IN(float, qs__op_x_s, 4),
+        \\    QS_BUF_IN(float, qs__op_w_s, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 6),
+        \\    QS_PARAM(::qs_gen__nax_int8_moe_i8_b256f_bf16__metal::Params, p, 7)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_moe_i8_b256f_bf16__metal::Bindings b;
+        \\    b.qs__op_expert_offsets = qs__op_expert_offsets;
+        \\    b.qs__op_token_indices = qs__op_token_indices;
+        \\    b.qs__op_x_q = qs__op_x_q;
+        \\    b.qs__op_w_q = qs__op_w_q;
+        \\    b.qs__op_x_s = qs__op_x_s;
+        \\    b.qs__op_w_s = qs__op_w_s;
+        \\    b.qs__op_y_out = qs__op_y_out;
+        \\    threadgroup qs_u8 qs__tg_smem[qs_cores::NaxInt8MoeCore::smem_bytes<QsDirectNaxMoeB256fBinding>()] __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxInt8MoeCore::run<QsDirectNaxMoeB256fBinding>(b, p, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "return metal::fma(c_val, sxb[r] * swb[n], acc);",
+        .mut_replacement = "return metal::fma(c_val, sxb[r] * swb[n], acc) + 1.0f;",
+        .file_gen = "zo_nax_moe_gen.metal",
+        .file_dir = "zo_nax_moe_dir.metal",
+        .file_mut = "zo_nax_moe_mut.metal",
+        .ll_gen = "zo_nax_moe_gen_air.ll",
+        .ll_dir = "zo_nax_moe_dir_air.ll",
+        .ll_mut = "zo_nax_moe_mut_air.ll",
+    },
+    .{
+        .label = "metal4-air-nax-int8-gemv-b256f-m1",
+        .graph_id = "nax_int8_gemv_i8_b256f_m1_bf16",
+        .generated_filename = "nax_int8_gemv_i8_b256f_m1_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_gemv_i8_b256f_m1_bf16(",
+        .gen_fn = "qs_fus__nax_int8_gemv_i8_b256f_m1_bf16",
+        .dir_fn = "qs_direct__nax_int8_gemv_i8_b256f_m1_bf16",
+        .direct_tail =
+        \\struct QsDirectNaxGemvB256fBinding {
+        \\    typedef ::qs_gen__nax_int8_gemv_i8_b256f_m1_bf16__metal::Binding::Tile Tile;
+        \\    typedef ::qs_hooks::Bf16GemvM1ActLoader act_t;
+        \\    typedef ::qs_hooks::Int8TileWeightLoader weight_t;
+        \\    typedef ::qs_hooks::W8a16B256fScaleFold k_fold_t;
+        \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_gemv_i8_b256f_m1_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_rot, 0),
+        \\    QS_BUF_IN(qs_i8, qs__op_w_q, 1),
+        \\    QS_BUF_IN(float, qs__op_w_s, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 3),
+        \\    QS_PARAM(::qs_gen__nax_int8_gemv_i8_b256f_m1_bf16__metal::Params, p, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_gemv_i8_b256f_m1_bf16__metal::Bindings b;
+        \\    b.qs__op_x_rot = qs__op_x_rot;
+        \\    b.qs__op_w_q = qs__op_w_q;
+        \\    b.qs__op_w_s = qs__op_w_s;
+        \\    b.qs__op_y_out = qs__op_y_out;
+        \\    threadgroup qs_u8 qs__tg_smem[qs_cores::NaxInt8GemvCore::smem_bytes<QsDirectNaxGemvB256fBinding>()] __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxInt8GemvCore::run<QsDirectNaxGemvB256fBinding>(b, p, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "return metal::fma(d, ws, acc);",
+        .mut_replacement = "return metal::fma(d, ws, acc) + 1.0f;",
+        .file_gen = "zo_nax_gemv_gen.metal",
+        .file_dir = "zo_nax_gemv_dir.metal",
+        .file_mut = "zo_nax_gemv_mut.metal",
+        .ll_gen = "zo_nax_gemv_gen_air.ll",
+        .ll_dir = "zo_nax_gemv_dir_air.ll",
+        .ll_mut = "zo_nax_gemv_mut_air.ll",
+    },
 };
