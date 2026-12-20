@@ -500,7 +500,7 @@ metal_mm_flags_for_mode() {
 if [ "$MODE" = "metal" ]; then
     FETCH_PINNED="${ROOT_DIR}/scripts/ci/fetch-pinned.sh"
     VERIFY_OUT="$(bash "$FETCH_PINNED" --verify metal-toolchain)"
-    IFS=$'\t' read -r METAL_BIN METALLIB_BIN _ METAL_FULL_VER _ <<< "$VERIFY_OUT"
+    IFS=$'\t' read -r METAL_BIN METALLIB_BIN _ METAL_FULL_VER _ _ <<< "$VERIFY_OUT"
     if [ -z "$METAL_BIN" ] || [ -z "$METALLIB_BIN" ] || [ -z "$METAL_FULL_VER" ]; then
         echo "[kg-aot] ERROR: fetch-pinned.sh --verify metal-toolchain returned incomplete output" >&2
         exit 1

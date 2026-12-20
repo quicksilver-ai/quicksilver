@@ -1,6 +1,6 @@
 # Quicksilver YAML Subset (`packages/qsyaml`)
 
-`packages/qsyaml` is the single YAML parser for all Quicksilver product code and repository tooling. It parses a strict, documented subset of YAML 1.1/1.2 with zero C dependencies (`std`-only) and refuses everything outside the subset. Every accepted input produces identical parse events and scalar values under `libyaml` (checked continuously by the CI oracle).
+`packages/qsyaml` is the single YAML parser for all Quicksilver product code and repository tooling. It parses a strict, documented subset of YAML 1.1/1.2 with zero C dependencies (`std`-only) and refuses everything outside the subset. Every accepted input produces identical parse events and scalar values under the libyaml and Psych of every admitted CI runner (checked continuously by the CI oracle).
 
 ## Normative Subset Table
 

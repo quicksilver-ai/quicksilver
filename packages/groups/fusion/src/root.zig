@@ -1240,7 +1240,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         }
     }
     try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
-    try std.testing.expectEqual(@as(usize, 9), dev_smoke);
+    try std.testing.expectEqual(@as(usize, 17), dev_smoke);
 
     var aot_qwen4: usize = 0;
     var aot_smoke: usize = 0;
@@ -1257,7 +1257,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         }
     }
     try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
-    try std.testing.expectEqual(@as(usize, 30), aot_smoke);
+    try std.testing.expectEqual(@as(usize, 38), aot_smoke);
 }
 
 test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizontal validation" {
@@ -1487,4 +1487,157 @@ test "composable NAX DAG contracts: K-quantum guard and .tile_2d .act source_loa
         tree.RuleId.rule1_role_and_arity,
         (tree.validateEdge("nax_act_bad", .act, act_slot, &bad_act_loader, .fast_lossless) orelse return error.ExpectedFailure).rule,
     );
+}
+
+test "fusion Class-B extensions X8, X9, X11-X16: fail-closed contract refusals" {
+    // X8: route_histogram without i32 indexed_list route_ids (missing or u32) fails closed.
+    var bad_x8 = graphs.node_x8_route_histogram_loader;
+    bad_x8.contract.operands = &.{};
+    try std.testing.expectEqual(
+        tree.RuleId.rule5_operands_and_bindings,
+        (tree.validateEdge("x8", .map_in, graphs.graph_x8_route_histogram.single.map.slot_contracts.in, &bad_x8, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+    const bad_x8_u32_ops = [_]contract.OperandDecl{
+        .{
+            .name = "route_ids",
+            .spec = .{ .buffer_ro = .{ .value_type = .{ .dtype = .uint32 }, .addr_space = .device_global, .index_domain = .indexed_list } },
+            .required = true,
+        },
+    };
+    var bad_x8_u32 = graphs.node_x8_route_histogram_loader;
+    bad_x8_u32.contract.operands = &bad_x8_u32_ops;
+    try std.testing.expectEqual(
+        tree.RuleId.rule5_operands_and_bindings,
+        (tree.validateEdge("x8_u32", .map_in, graphs.graph_x8_route_histogram.single.map.slot_contracts.in, &bad_x8_u32, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+
+    // X9: fixed_point_scatter without dst_row_ovf/n_out, with u32 index, or with i32 accumulator fails closed.
+    var bad_x9 = graphs.node_x9_fixed_point_scatter;
+    bad_x9.contract.operands = graphs.node_x9_fixed_point_scatter.contract.operands[0..4];
+    try std.testing.expectEqual(
+        tree.RuleId.rule5_operands_and_bindings,
+        (tree.validateEdge("x9", .store, graphs.graph_x9_fixed_point_scatter.single.map.slot_contracts.store, &bad_x9, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+    const bad_x9_u32_idx_ops = [_]contract.OperandDecl{
+        .{
+            .name = "scatter_idx",
+            .spec = .{ .buffer_ro = .{ .value_type = .{ .dtype = .uint32 }, .addr_space = .device_global, .index_domain = .indexed_list } },
+            .required = true,
+        },
+        graphs.node_x9_fixed_point_scatter.contract.operands[1],
+        graphs.node_x9_fixed_point_scatter.contract.operands[2],
+        graphs.node_x9_fixed_point_scatter.contract.operands[3],
+        graphs.node_x9_fixed_point_scatter.contract.operands[4],
+        graphs.node_x9_fixed_point_scatter.contract.operands[5],
+        graphs.node_x9_fixed_point_scatter.contract.operands[6],
+    };
+    var bad_x9_u32_idx = graphs.node_x9_fixed_point_scatter;
+    bad_x9_u32_idx.contract.operands = &bad_x9_u32_idx_ops;
+    try std.testing.expectEqual(
+        tree.RuleId.rule5_operands_and_bindings,
+        (tree.validateEdge("x9_u32_idx", .store, graphs.graph_x9_fixed_point_scatter.single.map.slot_contracts.store, &bad_x9_u32_idx, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+    const bad_x9_i32_acc_ops = [_]contract.OperandDecl{
+        graphs.node_x9_fixed_point_scatter.contract.operands[0],
+        .{
+            .name = "dst_fp_acc",
+            .spec = .{ .buffer_rw = .{ .value_type = .{ .dtype = .int32 }, .addr_space = .device_global, .index_domain = .element } },
+            .required = true,
+        },
+        graphs.node_x9_fixed_point_scatter.contract.operands[2],
+        graphs.node_x9_fixed_point_scatter.contract.operands[3],
+        graphs.node_x9_fixed_point_scatter.contract.operands[4],
+        graphs.node_x9_fixed_point_scatter.contract.operands[5],
+        graphs.node_x9_fixed_point_scatter.contract.operands[6],
+    };
+    var bad_x9_i32_acc = graphs.node_x9_fixed_point_scatter;
+    bad_x9_i32_acc.contract.operands = &bad_x9_i32_acc_ops;
+    try std.testing.expectEqual(
+        tree.RuleId.rule5_operands_and_bindings,
+        (tree.validateEdge("x9_i32_acc", .store, graphs.graph_x9_fixed_point_scatter.single.map.slot_contracts.store, &bad_x9_i32_acc, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+
+    // X11: mask_hook without row_idx or without .mask domain buffer fails closed; standard slot denies .mask domain.
+    var bad_x11_ctx = graphs.node_x11_tree_window_mask;
+    bad_x11_ctx.contract.needs_context.row_idx = false;
+    try std.testing.expectEqual(
+        tree.RuleId.rule4_context_availability,
+        (tree.validateEdge("x11", .map_in, graphs.graph_x11_tree_window_mask.single.map.slot_contracts.in, &bad_x11_ctx, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+    var x11_no_mask_slot = graphs.graph_x11_tree_window_mask.single.map.slot_contracts.in;
+    x11_no_mask_slot.operand_constraints.allowed_index_domains.mask = false;
+    try std.testing.expectEqual(
+        tree.RuleId.rule5_operands_and_bindings,
+        (tree.validateEdge("x11_deny", .map_in, x11_no_mask_slot, &graphs.node_x11_tree_window_mask, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+
+    // X12: stencil_conv without writable .stencil_state buffer OR with f32 .stencil_state buffer fails closed.
+    var bad_x12 = graphs.node_x12_causal_conv_stencil;
+    bad_x12.contract.operands = graphs.node_x12_causal_conv_stencil.contract.operands[0..2];
+    try std.testing.expectEqual(
+        tree.RuleId.rule5_operands_and_bindings,
+        (tree.validateEdge("x12", .map_in, graphs.graph_x12_causal_conv_stencil.single.map.slot_contracts.in, &bad_x12, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+    const bad_x12_f32_ops = [_]contract.OperandDecl{
+        graphs.node_x12_causal_conv_stencil.contract.operands[0],
+        graphs.node_x12_causal_conv_stencil.contract.operands[1],
+        .{
+            .name = "conv_state",
+            .spec = .{ .buffer_rw = .{ .value_type = .{ .dtype = .float32 }, .addr_space = .device_global, .index_domain = .stencil_state } },
+            .required = true,
+        },
+    };
+    var bad_x12_f32 = graphs.node_x12_causal_conv_stencil;
+    bad_x12_f32.contract.operands = &bad_x12_f32_ops;
+    try std.testing.expectEqual(
+        tree.RuleId.rule3_type_pair_width_transform,
+        (tree.validateEdge("x12_f32_state", .map_in, graphs.graph_x12_causal_conv_stencil.single.map.slot_contracts.in, &bad_x12_f32, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+
+    // X13: dual_loader with < 2 read-only buffers fails closed.
+    var bad_x13 = graphs.node_x13_dual_stream_loader;
+    bad_x13.contract.operands = graphs.node_x13_dual_stream_loader.contract.operands[0..1];
+    try std.testing.expectEqual(
+        tree.RuleId.rule5_operands_and_bindings,
+        (tree.validateEdge("x13", .map_in, graphs.graph_x13_dual_stream_loader.single.map.slot_contracts.in, &bad_x13, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+
+    // X14: row_select_epilogue without row_len fails closed.
+    var bad_x14 = graphs.node_x14_row_argmax;
+    bad_x14.contract.needs_context.row_len = false;
+    try std.testing.expectEqual(
+        tree.RuleId.rule4_context_availability,
+        (tree.validateEdge("x14", .store, graphs.graph_x14_row_argmax.single.map.slot_contracts.store, &bad_x14, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+
+    // X15: bounded_topk without per-row bound buffer fails closed.
+    var bad_x15 = graphs.node_x15_bounded_topk;
+    bad_x15.contract.operands = graphs.node_x15_bounded_topk.contract.operands[1..];
+    try std.testing.expectEqual(
+        tree.RuleId.rule5_operands_and_bindings,
+        (tree.validateEdge("x15", .store, graphs.graph_x15_bounded_topk.single.map.slot_contracts.store, &bad_x15, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+
+    // X16: int8_attn_quant without per-channel scale buffer fails closed.
+    var bad_x16 = graphs.node_x16_int8_dequant;
+    bad_x16.contract.operands = graphs.node_x16_int8_dequant.contract.operands[0..1];
+    try std.testing.expectEqual(
+        tree.RuleId.rule5_operands_and_bindings,
+        (tree.validateEdge("x16", .map_in, graphs.graph_x16_int8_per_channel.single.map.slot_contracts.in, &bad_x16, .fast_lossless) orelse return error.ExpectedFailure).rule,
+    );
+
+    // Verify all new X8/X11/X14/X15 cores emit minimal Metal attributes (zero 6-arg QS_METAL_ATTRS).
+    inline for (.{
+        graphs.graph_x8_route_histogram.single,
+        graphs.graph_x11_tree_window_mask.single,
+        graphs.graph_x14_row_argmax.single,
+        graphs.graph_x15_bounded_topk.single,
+    }) |min_root| {
+        try std.testing.expect(min_root.map.minimal_metal_attrs);
+        const min_abi = comptime params.deriveRootAbiLayout(min_root, .metal);
+        const min_body = try codegen.emitDeviceKernelBody(std.testing.allocator, min_root, min_abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(min_body);
+        try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_MIN_ATTRS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_ATTRS") == null);
+    }
 }

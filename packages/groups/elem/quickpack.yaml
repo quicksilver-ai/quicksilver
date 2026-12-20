@@ -1,0 +1,14 @@
+package:
+  name: quickgroup-elem
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Metal elementwise kernel group (single-owner kernels)"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal

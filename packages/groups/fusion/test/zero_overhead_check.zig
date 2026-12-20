@@ -277,8 +277,8 @@ const MetalVerifyResult = union(enum) {
     absent: struct { rc: u8, stderr: []u8 },
 };
 
-/// Parses exact 5-field single-line TSV stdout from `fetch-pinned.sh --verify metal-toolchain`:
-/// `metal_bin \t metallib_bin \t admitted_ver \t full_ver \t installed_dir`.
+/// Parses exact 6-field single-line TSV stdout from `fetch-pinned.sh --verify metal-toolchain`:
+/// `metal_bin \t metallib_bin \t admitted_ver \t full_ver \t installed_dir \t developer_dir`.
 fn parseMetalVerifyStdout(stdout: []const u8) ![]const u8 {
     const trimmed = std.mem.trim(u8, stdout, " \t\r\n");
     if (std.mem.indexOfAny(u8, trimmed, "\r\n") != null) return error.MalformedMetalVerifyOutput;
@@ -288,8 +288,9 @@ fn parseMetalVerifyStdout(stdout: []const u8) ![]const u8 {
     _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
     _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
     _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
+    const dev_dir = fields.next() orelse return error.MalformedMetalVerifyOutput;
     if (fields.next() != null) return error.MalformedMetalVerifyOutput;
-    if (metal_bin.len == 0) return error.MalformedMetalVerifyOutput;
+    if (metal_bin.len == 0 or dev_dir.len == 0) return error.MalformedMetalVerifyOutput;
     return metal_bin;
 }
 
@@ -777,53 +778,53 @@ test "zero-overhead: verifyPinnedMetalToolchain refuses 6-field and multi-line v
     const a = std.testing.allocator;
     const io = std.testing.io;
 
-    // Direct parser checks: valid 5 fields pass; 4 fields, 6 fields, empty field 0, and multi-line fail.
+    // Direct parser checks: valid 6 fields pass; 5 fields, 7 fields, empty field 0, and multi-line fail.
     try std.testing.expectEqualStrings(
         "/usr/bin/true",
-        try parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\n"),
+        try parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\n"),
     );
     try std.testing.expectError(
         error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\n"),
+        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\n"),
     );
     try std.testing.expectError(
         error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\tEXTRA\n"),
+        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\tEXTRA\n"),
     );
     try std.testing.expectError(
         error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\n"),
+        parseMetalVerifyStdout("\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\n"),
     );
     try std.testing.expectError(
         error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\nsecond-line\n"),
+        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\nsecond-line\n"),
     );
     try std.testing.expectError(
         error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\r\nsecond-line\r\n"),
+        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\r\nsecond-line\r\n"),
     );
 
     // End-to-end verifyPinnedMetalToolchain with fake --verify scripts printing a real executable
-    // path in field 0: 6 fields and multi-line must both fail directly with MalformedMetalVerifyOutput.
+    // path in field 0: 7 fields and multi-line must both fail directly with MalformedMetalVerifyOutput.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(tmp_abs);
 
     try tmp.dir.writeFile(io, .{
-        .sub_path = "fake_6fields.sh",
-        .data = "#!/usr/bin/env bash\nprintf '/usr/bin/true\\t/usr/bin/true\\t32023.921\\t32023.921.5\\t/tmp\\tEXTRA\\n'\n",
+        .sub_path = "fake_7fields.sh",
+        .data = "#!/usr/bin/env bash\nprintf '/usr/bin/true\\t/usr/bin/true\\t32023.921\\t32023.921.5\\t/tmp\\t/dev\\tEXTRA\\n'\n",
     });
-    const fake_6 = try std.fs.path.join(a, &.{ tmp_abs, "fake_6fields.sh" });
-    defer a.free(fake_6);
+    const fake_7 = try std.fs.path.join(a, &.{ tmp_abs, "fake_7fields.sh" });
+    defer a.free(fake_7);
     try std.testing.expectError(
         error.MalformedMetalVerifyOutput,
-        verifyPinnedMetalToolchain(a, io, fake_6),
+        verifyPinnedMetalToolchain(a, io, fake_7),
     );
 
     try tmp.dir.writeFile(io, .{
         .sub_path = "fake_multiline.sh",
-        .data = "#!/usr/bin/env bash\nprintf '/usr/bin/true\\t/usr/bin/true\\t32023.921\\t32023.921.5\\t/tmp\\nline2\\n'\n",
+        .data = "#!/usr/bin/env bash\nprintf '/usr/bin/true\\t/usr/bin/true\\t32023.921\\t32023.921.5\\t/tmp\\t/dev\\nline2\\n'\n",
     });
     const fake_ml = try std.fs.path.join(a, &.{ tmp_abs, "fake_multiline.sh" });
     defer a.free(fake_ml);
@@ -834,7 +835,7 @@ test "zero-overhead: verifyPinnedMetalToolchain refuses 6-field and multi-line v
 
     try tmp.dir.writeFile(io, .{
         .sub_path = "fake_ok.sh",
-        .data = "#!/usr/bin/env bash\nprintf '/usr/bin/true\\t/usr/bin/true\\t32023.921\\t32023.921.5\\t/tmp\\n'\n",
+        .data = "#!/usr/bin/env bash\nprintf '/usr/bin/true\\t/usr/bin/true\\t32023.921\\t32023.921.5\\t/tmp\\t/dev\\n'\n",
     });
     const fake_ok = try std.fs.path.join(a, &.{ tmp_abs, "fake_ok.sh" });
     defer a.free(fake_ok);

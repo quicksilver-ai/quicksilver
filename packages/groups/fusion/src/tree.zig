@@ -658,29 +658,52 @@ fn roleAllowedInSlot(role: c.NodeRole, in_arity: u8, slot: c.SlotKind, slot_gran
         .weight, .map_in => (role == .source_loader and in_arity == 0) or
             (role == .hook_prologue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
-            (role == .indexed_gather and (in_arity == 0 or in_arity == 1)),
+            (role == .indexed_gather and (in_arity == 0 or in_arity == 1)) or
+            (role == .route_histogram and in_arity == 0) or
+            (role == .mask_hook and in_arity == 1) or
+            (role == .stencil_conv and (in_arity == 0 or in_arity == 1)) or
+            (role == .dual_loader and in_arity == 0) or
+            (role == .int8_attn_quant and (in_arity == 0 or in_arity == 1)),
         .act => (role == .source_loader and in_arity == 0 and slot_granularity == .tile_2d) or
             (role == .hook_prologue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
-            (role == .indexed_gather and in_arity == 1),
-        .act_prepass => role == .prepass_reduce and in_arity == 1,
+            (role == .indexed_gather and in_arity == 1) or
+            (role == .mask_hook and in_arity == 1) or
+            (role == .stencil_conv and in_arity == 1) or
+            (role == .int8_attn_quant and in_arity == 1),
+        .act_prepass => (role == .prepass_reduce and in_arity == 1) or
+            (role == .route_histogram and in_arity == 1),
         .k_fold => role == .k_fold and in_arity == 1,
         .store, .rope_epilogue => (role == .hook_epilogue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
             (role == .prepass_reduce and in_arity == 1) or
             (role == .tee_store and in_arity == 1) or
             (role == .indexed_scatter and in_arity == 1) or
-            (role == .grouped_reduce and in_arity == 1),
+            (role == .grouped_reduce and in_arity == 1) or
+            (role == .fixed_point_scatter and in_arity == 1) or
+            (role == .mask_hook and in_arity == 1) or
+            (role == .row_select_epilogue and in_arity == 1) or
+            (role == .bounded_topk and in_arity == 1) or
+            (role == .int8_attn_quant and in_arity == 1),
         .prologue_chain => (role == .source_loader and in_arity == 0) or
             (role == .hook_prologue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
-            (role == .indexed_gather and (in_arity == 0 or in_arity == 1)),
+            (role == .indexed_gather and (in_arity == 0 or in_arity == 1)) or
+            (role == .mask_hook and in_arity == 1) or
+            (role == .stencil_conv and (in_arity == 0 or in_arity == 1)) or
+            (role == .dual_loader and in_arity == 0) or
+            (role == .int8_attn_quant and (in_arity == 0 or in_arity == 1)),
         .epilogue_chain => (role == .hook_epilogue and in_arity == 1) or
             (role == .block_encoder and in_arity == 1) or
             (role == .prepass_reduce and in_arity == 1) or
             (role == .tee_store and in_arity == 1) or
             (role == .indexed_scatter and in_arity == 1) or
-            (role == .grouped_reduce and in_arity == 1),
+            (role == .grouped_reduce and in_arity == 1) or
+            (role == .fixed_point_scatter and in_arity == 1) or
+            (role == .mask_hook and in_arity == 1) or
+            (role == .row_select_epilogue and in_arity == 1) or
+            (role == .bounded_topk and in_arity == 1) or
+            (role == .int8_attn_quant and in_arity == 1),
         .root_core => false,
     };
 }
@@ -763,18 +786,20 @@ fn corePairCompatibleWithSlot(core_tp: c.TypePair, slot_kind: c.SlotKind, child_
 }
 
 /// Check that every writable buffer (`buffer_rw` or `buffer_wo`) operand declared on a node
-/// matches the node's output `ValueType`.
+/// matches the node's `TypePair` (`.stencil_state` rolling state buffers match `pair.in`;
+/// all other writable output buffers match `pair.out`).
 fn checkWritableBuffersMatchOutputType(
     parent_id: []const u8,
     node_id: []const u8,
     slot_kind: c.SlotKind,
     operands: []const c.OperandDecl,
-    output_type: c.ValueType,
+    pair: c.TypePair,
 ) ?ValidationFailure {
     for (operands) |op| {
         if (op.spec.role().isWritten()) {
             const buf = op.spec.buffer() orelse unreachable;
-            if (!buf.value_type.eql(output_type)) {
+            const expected_vt = if (buf.index_domain == .stencil_state) pair.in else pair.out;
+            if (!buf.value_type.eql(expected_vt)) {
                 return .{
                     .parent = parent_id,
                     .child = node_id,
@@ -990,6 +1015,137 @@ fn checkNodeSelf(
             return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "grouped_reduce (X5) requires a read-only buffer operand with index_domain == .group" };
         }
     }
+    if (nc.role == .route_histogram) {
+        var has_routes = false;
+        for (nc.operands) |op| {
+            if (std.mem.eql(u8, op.name, "route_ids") and op.spec == .buffer_ro and
+                op.spec.buffer_ro.index_domain == .indexed_list and
+                op.spec.buffer_ro.value_type.eql(.{ .dtype = .int32 }))
+            {
+                has_routes = true;
+                break;
+            }
+        }
+        if (!has_routes) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "route_histogram (X8) requires read-only i32 indexed_list operand route_ids" };
+        }
+    }
+    if (nc.role == .fixed_point_scatter) {
+        var has_idx = false;
+        var has_acc = false;
+        var has_hi = false;
+        var has_ovf = false;
+        var has_row_ovf = false;
+        var has_table_len = false;
+        var has_n_out = false;
+        for (nc.operands) |op| {
+            if (std.mem.eql(u8, op.name, "scatter_idx") and op.spec == .buffer_ro and
+                op.spec.buffer_ro.index_domain == .indexed_list and
+                op.spec.buffer_ro.value_type.eql(.{ .dtype = .int32 })) has_idx = true;
+            if (op.spec.role().isWritten()) {
+                const buf = op.spec.buffer() orelse unreachable;
+                if (buf.value_type.eql(.{ .dtype = .uint32 })) {
+                    if (std.mem.eql(u8, op.name, "dst_fp_acc")) has_acc = true;
+                    if (std.mem.eql(u8, op.name, "dst_fp_hi")) has_hi = true;
+                    if (std.mem.eql(u8, op.name, "dst_ovf_flags")) has_ovf = true;
+                    if (std.mem.eql(u8, op.name, "dst_row_ovf")) has_row_ovf = true;
+                }
+            }
+            if (std.mem.eql(u8, op.name, "dst_table_len") and op.spec == .scalar_u32) has_table_len = true;
+            if (std.mem.eql(u8, op.name, "n_out") and op.spec == .scalar_u32) has_n_out = true;
+        }
+        if (!has_idx or !has_acc or !has_hi or !has_ovf or !has_row_ovf or !has_table_len or !has_n_out) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "fixed_point_scatter (X9) requires scatter_idx, dst_fp_acc/dst_fp_hi/dst_ovf_flags/dst_row_ovf u32 rw buffers, and dst_table_len/n_out scalar_u32" };
+        }
+    }
+    if (nc.role == .mask_hook) {
+        if (!nc.needs_context.row_idx or !nc.needs_context.col_idx) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule4_context_availability, .reason = "mask_hook (X11) must require row_idx and col_idx" };
+        }
+        var has_mask = false;
+        for (nc.operands) |op| {
+            if (op.spec == .buffer_ro and op.spec.buffer_ro.index_domain == .mask) {
+                has_mask = true;
+                break;
+            }
+        }
+        if (!has_mask) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "mask_hook (X11) requires a read-only mask buffer with index_domain == .mask" };
+        }
+    }
+    if (nc.role == .stencil_conv) {
+        var has_state = false;
+        for (nc.operands) |op| {
+            if (op.spec.role().isWritten()) {
+                const buf = op.spec.buffer() orelse unreachable;
+                if (buf.index_domain == .stencil_state) {
+                    has_state = true;
+                    break;
+                }
+            }
+        }
+        if (!has_state) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "stencil_conv (X12) requires a writable state-carry buffer with index_domain == .stencil_state" };
+        }
+    }
+    if (nc.role == .dual_loader) {
+        var ro_bufs: u8 = 0;
+        for (nc.operands) |op| {
+            if (op.spec == .buffer_ro) ro_bufs += 1;
+        }
+        if (ro_bufs < 2) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "dual_loader (X13) requires at least 2 read-only buffer operands" };
+        }
+    }
+    if (nc.role == .row_select_epilogue) {
+        if (!nc.needs_context.row_len) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule4_context_availability, .reason = "row_select_epilogue (X14) must require needs_context.row_len" };
+        }
+        var has_out = false;
+        for (nc.operands) |op| {
+            if (op.spec.role().isWritten()) has_out = true;
+        }
+        if (!has_out) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "row_select_epilogue (X14) requires a writable output buffer" };
+        }
+    }
+    if (nc.role == .bounded_topk) {
+        if (!nc.needs_context.row_len) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule4_context_availability, .reason = "bounded_topk (X15) must require needs_context.row_len" };
+        }
+        var has_bound = false;
+        var has_ids_out = false;
+        var has_max_k = false;
+        for (nc.operands) |op| {
+            if (std.mem.eql(u8, op.name, "row_k_bounds") and op.spec == .buffer_ro and op.spec.buffer_ro.index_domain == .row) has_bound = true;
+            if (std.mem.eql(u8, op.name, "topk_ids") and op.spec.role().isWritten()) {
+                const buf = op.spec.buffer() orelse unreachable;
+                if (buf.value_type.eql(.{ .dtype = .int32 })) has_ids_out = true;
+            }
+            if (std.mem.eql(u8, op.name, "max_k") and op.spec == .scalar_u32) has_max_k = true;
+        }
+        if (!has_bound or !has_ids_out or !has_max_k) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "bounded_topk (X15) requires row_k_bounds (.row), writable i32 topk_ids, and scalar_u32 max_k" };
+        }
+    }
+    if (nc.role == .int8_attn_quant) {
+        var has_i8 = false;
+        var has_scales = false;
+        var has_means = false;
+        var has_head_dim = false;
+        var has_num_heads = false;
+        for (nc.operands) |op| {
+            if (std.mem.eql(u8, op.name, "head_dim") and op.spec == .scalar_u32) has_head_dim = true;
+            if (std.mem.eql(u8, op.name, "num_heads") and op.spec == .scalar_u32) has_num_heads = true;
+            const buf = op.spec.buffer() orelse continue;
+            if (std.mem.eql(u8, op.name, "q_i8") and buf.value_type.eql(.{ .dtype = .int8 })) has_i8 = true;
+            if (std.mem.eql(u8, op.name, "ch_scales") and buf.value_type.eql(.{ .dtype = .float32 }) and (buf.index_domain == .col or buf.index_domain == .row)) has_scales = true;
+            if (std.mem.eql(u8, op.name, "ch_means") and buf.value_type.eql(.{ .dtype = .float32 }) and (buf.index_domain == .col or buf.index_domain == .row)) has_means = true;
+        }
+        if (!has_i8 or !has_scales or !has_means or !has_head_dim or !has_num_heads) {
+            return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule5_operands_and_bindings, .reason = "int8_attn_quant (X16) requires q_i8, ch_scales, ch_means, head_dim, and num_heads operands" };
+        }
+    }
     if (nc.supported_tiles.len == 0) {
         return .{ .parent = parent_id, .child = node_id, .slot = slot_kind, .rule = .rule2_granularity_and_tile, .reason = "empty supported_tiles" };
     }
@@ -1063,7 +1219,7 @@ pub fn validateEdge(
             .reason = "no matching (in -> out) TypePair",
         };
     };
-    if (checkWritableBuffersMatchOutputType(parent_id, child.id, slot_kind, nc.operands, matched_tp.out)) |fail| return fail;
+    if (checkWritableBuffersMatchOutputType(parent_id, child.id, slot_kind, nc.operands, matched_tp)) |fail| return fail;
     if (!nc.width_ratio.eql(slot.accepted_width_ratio)) {
         return .{
             .parent = parent_id,
@@ -1371,7 +1527,7 @@ const ValidateVisitor = struct {
 
         self.pair_stack[info.depth] = matched_pair;
 
-        if (checkWritableBuffersMatchOutputType(info.parent_id, info.node.id, info.slot_kind, info.node.contract.operands, matched_pair.out)) |fail| {
+        if (checkWritableBuffersMatchOutputType(info.parent_id, info.node.id, info.slot_kind, info.node.contract.operands, matched_pair)) |fail| {
             self.failure = fail;
             return false;
         }
@@ -1463,7 +1619,7 @@ fn validateRoot(
     var any_core_pair_fits = false;
     var first_mismatch: ?ValidationFailure = null;
     for (core_contract.type_pairs) |core_tp| {
-        if (checkWritableBuffersMatchOutputType(root.id(), root.id(), .root_core, core_contract.operands, core_tp.out)) |buf_fail| {
+        if (checkWritableBuffersMatchOutputType(root.id(), root.id(), .root_core, core_contract.operands, core_tp)) |buf_fail| {
             if (first_mismatch == null) first_mismatch = buf_fail;
             continue;
         }

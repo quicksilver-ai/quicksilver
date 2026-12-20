@@ -275,12 +275,13 @@ struct KvRingStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
         const qs_bf16 out = qs_bf16_from_f32_hw(v);
-        const qs_u32 ring_head = (qs_u32)ctx.qs__op_ring_meta[0];
-        const qs_u32 ring_cap = (qs_u32)ctx.qs__op_ring_meta[2];
-        const qs_u32 wp = ring_head + ctx.row_idx;
-        const qs_u32 pos = (wp >= ring_cap) ? (wp - ring_cap) : wp;
-        const qs_u64 off = ((qs_u64)ctx.head_idx * (qs_u64)ring_cap + (qs_u64)pos) * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx;
-        ctx.qs__op_kv_ring[off] = out;
+        const qs_i32 ring_head = ctx.qs__op_ring_meta[0];
+        const qs_i32 ring_cap = ctx.qs__op_ring_meta[2];
+        const QsRingDstPos dst = qs_ring_dst_pos(ring_head, ctx.row_idx, ring_cap);
+        if (dst.valid) {
+            const qs_u64 off = ((qs_u64)ctx.head_idx * (qs_u64)ring_cap + (qs_u64)dst.pos) * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx;
+            ctx.qs__op_kv_ring[off] = out;
+        }
         return out;
     }
 };

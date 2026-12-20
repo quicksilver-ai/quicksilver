@@ -11,7 +11,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
-const devmatch = @import("devmatch");
+const quickdevice = @import("quickdevice");
+const devmatch = quickdevice.devmatch;
 const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
 const adapter = @import("adapter.zig");
@@ -20,7 +21,6 @@ const semver = @import("semver.zig");
 const Allocator = std.mem.Allocator;
 
 pub const recipe_max_bytes: usize = 1 * 1024 * 1024;
-pub const profile_max_bytes: usize = 256 * 1024;
 pub const RECIPE_SCHEMA_VERSION: i64 = 1;
 
 pub const OVERRIDE_SECTION_KEYS = manifest.DepKind.SECTION_KEYS;
@@ -82,19 +82,6 @@ pub fn targetMatches(spec: *const devmatch.Target, probe: HostProbe) bool {
 
 pub fn targetMismatchReason(spec: *const devmatch.Target, probe: HostProbe) ?[]const u8 {
     return matchTargetSpec(spec, probe).mismatch_predicate;
-}
-
-fn normalizeArch(a: []const u8) []const u8 {
-    if (std.ascii.eqlIgnoreCase(a, "aarch64") or std.ascii.eqlIgnoreCase(a, "arm64")) return "arm64";
-    if (std.ascii.eqlIgnoreCase(a, "amd64") or std.ascii.eqlIgnoreCase(a, "x86_64") or std.ascii.eqlIgnoreCase(a, "x64")) return "x86_64";
-    return a;
-}
-
-fn normalizeOs(o: []const u8) []const u8 {
-    if (std.ascii.eqlIgnoreCase(o, "darwin") or std.ascii.eqlIgnoreCase(o, "macos") or std.ascii.eqlIgnoreCase(o, "osx")) return "macos";
-    if (std.ascii.eqlIgnoreCase(o, "linux")) return "linux";
-    if (std.ascii.eqlIgnoreCase(o, "windows") or std.ascii.eqlIgnoreCase(o, "win32")) return "windows";
-    return o;
 }
 
 fn endpointMatchesOne(pattern: []const u8, candidate: []const u8) bool {
@@ -284,161 +271,12 @@ fn appendConstUnique(a: Allocator, list: *std.ArrayListUnmanaged([]const u8), it
     try list.append(a, d);
 }
 
-fn parseStringListOrMapInto(
-    a: Allocator,
-    v: *const qsyaml.Node,
-    out: *std.ArrayListUnmanaged([]const u8),
-) !void {
-    switch (v.*) {
-        .null_ => {},
-        .scalar => {
-            const s = v.asString(null, null) catch return error.InvalidDeviceProfile;
-            try appendConstUnique(a, out, s);
-        },
-        .list => |arr| {
-            for (arr.items.items) |item| {
-                const s = item.asString(null, null) catch return error.InvalidDeviceProfile;
-                try appendConstUnique(a, out, s);
-            }
-        },
-        .map => |*m| {
-            var it = m.entries.iterator();
-            while (it.next()) |kv| {
-                if (kv.value_ptr.asBool(kv.key_ptr.*, null)) |b| {
-                    if (b) try appendConstUnique(a, out, kv.key_ptr.*);
-                } else |_| if (kv.value_ptr.asInt(i64, kv.key_ptr.*, null)) |n| {
-                    if (n != 0) try appendConstUnique(a, out, kv.key_ptr.*);
-                } else |_| if (kv.value_ptr.asString(kv.key_ptr.*, null)) |s| {
-                    if (std.ascii.eqlIgnoreCase(s, "true") or std.mem.eql(u8, s, "1")) {
-                        try appendConstUnique(a, out, kv.key_ptr.*);
-                    }
-                } else |_| {}
-            }
-        },
-    }
-}
-
-fn parseNonNegU64(v: *const qsyaml.Node) ?u64 {
-    if (v.asInt(u64, null, null)) |iv| return iv else |_| {}
-    if (v.asString(null, null)) |s| {
-        const trimmed = std.mem.trim(u8, s, " \t");
-        if (trimmed.len == 0) return null;
-        return std.fmt.parseInt(u64, trimmed, 10) catch null;
-    } else |_| {}
-    return null;
-}
-
-fn known(value: []const u8) bool {
-    return value.len != 0 and !std.ascii.eqlIgnoreCase(value, "unknown");
-}
-
 fn observe(a: Allocator, slot: *?[]u8, raw: []const u8) !void {
     const value = std.mem.trim(u8, raw, " \t\r\n");
-    if (!known(value)) return;
+    if (!devmatch.isKnown(value)) return;
     if (slot.*) |prior| {
         if (!std.mem.eql(u8, prior, value)) return error.ConflictingDeviceProfile;
     } else slot.* = try a.dupe(u8, value);
-}
-
-fn observeCount(slot: *?u64, value: *const qsyaml.Node) !void {
-    const n = parseNonNegU64(value) orelse return error.InvalidDeviceProfile;
-    if (n > std.math.maxInt(u32)) return error.InvalidDeviceProfile;
-    if (n == 0) return;
-    if (slot.* != null and slot.*.? != n) return error.ConflictingDeviceProfile;
-    slot.* = n;
-}
-
-fn ingestDeviceMap(a: Allocator, m: *const qsyaml.Map, out: *OwnedHostProbe, preferred: *?[]u8, source_path_opt: ?[]const u8) !void {
-    if (m.getOptionalInt(i64, "schema_version", null) catch return error.InvalidDeviceProfile) |version| {
-        if (version != profile_schema_version)
-            return error.UnsupportedDeviceSchema;
-    }
-    // Overlay-only keys cannot appear in a device profile. A file passed with `--device` is a
-    // complete target description, never an additive overlay on the host.
-    inline for (.{ "add_features", "remove_features", "add_tags", "remove_tags", "add_endpoints", "remove_endpoints" }) |key| {
-        if (m.get(key) != null) return error.InvalidDeviceProfile;
-    }
-    inline for (.{ "cpu_cores", "memory_bandwidth_gbs", "shared_mem_kb", "max_threads_per_group" }) |field| {
-        if (m.get(field)) |v| try observeCount(&@field(out, field), v);
-    }
-    inline for (.{ "name", "os_version", "device_id", "chip", "vendor", "arch", "os", "gpu_family", "driver_version", "runtime_abi" }) |field| {
-        if (m.getOptionalString(field, null) catch return error.InvalidDeviceProfile) |v| {
-            const canonical = if (std.mem.eql(u8, field, "arch"))
-                normalizeArch(v)
-            else if (std.mem.eql(u8, field, "os"))
-                normalizeOs(v)
-            else if (std.mem.eql(u8, field, "vendor") and std.ascii.eqlIgnoreCase(v, "ati"))
-                "amd"
-            else
-                v;
-            try observe(a, &@field(out, field), canonical);
-        }
-    }
-    if (m.getOptionalString("id", null) catch return error.InvalidDeviceProfile) |v| try observe(a, &out.device_id, v);
-    if (m.getOptionalString("model", null) catch return error.InvalidDeviceProfile) |v| try observe(a, &out.chip, v);
-    if (m.getOptionalString("family", null) catch return error.InvalidDeviceProfile) |v| try observe(a, &out.gpu_family, v);
-    if (m.get("device")) |dev_v| {
-        if (dev_v.* == .scalar) {
-            const v = dev_v.asString("device", null) catch return error.InvalidDeviceProfile;
-            try observe(a, &out.device, v);
-        }
-    }
-    inline for (.{ "endpoint", "default_endpoint" }) |key| {
-        if (m.getOptionalString(key, null) catch return error.InvalidDeviceProfile) |v| try observe(a, preferred, v);
-    }
-    inline for (.{ "endpoints", "supported_endpoints" }) |key| {
-        if (m.get(key)) |v| {
-            const start = out.endpoints.items.len;
-            try parseStringListOrMapInto(a, v, &out.endpoints);
-            // Preserve declared list order. A capability map has no preferred order.
-            if (v.* == .map) {
-                std.mem.sort([]const u8, out.endpoints.items[start..], {}, struct {
-                    fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                        return std.mem.lessThan(u8, lhs, rhs);
-                    }
-                }.less);
-            }
-        }
-    }
-    inline for (.{ "vram_gb", "vram_gib", "memory_gib", "memory_gb", "total_gb" }) |key| {
-        if (m.get(key)) |v| try observeCount(&out.memory_gib, v);
-    }
-    inline for (.{ "gpu_cores", "cores" }) |key| {
-        if (m.get(key)) |v| try observeCount(&out.gpu_cores, v);
-    }
-    if (m.getOptionalBool("unified_memory", null) catch return error.InvalidDeviceProfile) |value| {
-        if (out.unified_memory != null and out.unified_memory.? != value) return error.ConflictingDeviceProfile;
-        out.unified_memory = value;
-    }
-    // `capabilities:` is refused by `quickdevice` profile parsing; refuse it here too so both
-    // tools accept and refuse the same profile YAML.
-    if (m.get("capabilities") != null) return error.InvalidDeviceProfile;
-    if (m.get("features")) |fv| {
-        const skip_nested = switch (fv.*) {
-            .map => |*fm| fm.get("features") != null,
-            else => false,
-        };
-        if (!skip_nested)
-            try parseStringListOrMapInto(a, fv, &out.features);
-    }
-    if (m.get("tags")) |v| try parseStringListOrMapInto(a, v, &out.tags);
-    if (m.get("overrides")) |raw| {
-        const map = raw.asMap("overrides", null) catch return error.InvalidDeviceProfile;
-        var it = map.entries.iterator();
-        while (it.next()) |kv| {
-            const key = kv.key_ptr.*;
-            if (!manifest.isSafeCIdent(key)) return error.InvalidDeviceProfile;
-            try checkNotReservedOutputKey(key, "device profile", source_path_opt);
-            const val = valueToStringAlloc(a, kv.value_ptr) catch return error.InvalidDeviceProfile;
-            defer a.free(val);
-            if (!isSafeEnvVal(val)) return error.InvalidDeviceProfile;
-            if (out.overrides.get(key)) |prev| {
-                if (!std.mem.eql(u8, prev, val)) return error.ConflictingDeviceProfile;
-            }
-            if (isEndpointOverride(key)) try observe(a, preferred, val);
-            try AppliedRecipes.putOverwrite(a, &out.overrides, key, val);
-        }
-    }
 }
 
 /// Single owner for output-only environment keys computed and exported by `qpk run`.
@@ -462,8 +300,81 @@ fn isEndpointOverride(key: []const u8) bool {
     return std.mem.eql(u8, key, "QUICKSILVER_ENDPOINT");
 }
 
-/// Parses a `quickdevice.yaml` capability profile (supports both flat top-level fields and
-/// nested `device:`, `host:`, `hardware:`, `gpu:`, `memory:` sections).
+/// Projects a parsed `quickdevice.DeviceProfile` onto `qpk`'s `OwnedHostProbe` and applies
+/// `qpk`'s run-time rules (reserved output keys, `QUICKSILVER_ENDPOINT`, active endpoint
+/// selection and compatibility, and treating literal `unknown` / zero counts as absent).
+fn ownedHostProbeFromDeviceProfile(
+    allocator: Allocator,
+    dp: *const devmatch.DeviceProfile,
+    source_path_opt: ?[]const u8,
+    fallback_endpoint: []const u8,
+    allow_endpoint_override: bool,
+) !OwnedHostProbe {
+    var next: OwnedHostProbe = .{
+        .schema_version = dp.schema_version,
+        .endpoint = try allocator.dupe(u8, if (allow_endpoint_override) "default" else fallback_endpoint),
+    };
+    errdefer next.deinit(allocator);
+
+    if (devmatch.isKnown(dp.name)) next.name = try allocator.dupe(u8, dp.name);
+    if (devmatch.isKnown(dp.os_version)) next.os_version = try allocator.dupe(u8, dp.os_version);
+    if (devmatch.isKnown(dp.driver_version)) next.driver_version = try allocator.dupe(u8, dp.driver_version);
+    if (devmatch.isKnown(dp.runtime_abi)) next.runtime_abi = try allocator.dupe(u8, dp.runtime_abi);
+    if (devmatch.isKnown(dp.device_id)) next.device_id = try allocator.dupe(u8, dp.device_id);
+    if (devmatch.isKnown(dp.chip)) next.chip = try allocator.dupe(u8, dp.chip);
+    if (devmatch.isKnown(dp.gpu_family)) next.gpu_family = try allocator.dupe(u8, dp.gpu_family);
+    if (dp.vendor != .unknown) next.vendor = try allocator.dupe(u8, dp.vendor.asString());
+    if (dp.arch != .unknown) next.arch = try allocator.dupe(u8, dp.arch.asString());
+    if (dp.os != .unknown) next.os = try allocator.dupe(u8, dp.os.asString());
+
+    if (dp.cpu_cores > 0) next.cpu_cores = dp.cpu_cores;
+    if (dp.memory_bandwidth_gbs > 0) next.memory_bandwidth_gbs = dp.memory_bandwidth_gbs;
+    if (dp.shared_mem_kb > 0) next.shared_mem_kb = dp.shared_mem_kb;
+    if (dp.max_threads_per_group > 0) next.max_threads_per_group = dp.max_threads_per_group;
+    if (dp.vram_gb > 0) next.memory_gib = dp.vram_gb;
+    if (dp.gpu_cores > 0) next.gpu_cores = dp.gpu_cores;
+    if (dp.provenance.unified_memory != .missing) next.unified_memory = dp.unified_memory;
+
+    for (dp.endpoints) |ep| try appendConstUnique(allocator, &next.endpoints, ep);
+    for (dp.features) |f| try appendConstUnique(allocator, &next.features, f);
+    for (dp.tags) |t| try appendConstUnique(allocator, &next.tags, t);
+
+    var preferred: ?[]u8 = null;
+    defer if (preferred) |ep| allocator.free(ep);
+
+    for (dp.overrides) |kv| {
+        try checkNotReservedOutputKey(kv.key, "device profile", source_path_opt);
+        if (isEndpointOverride(kv.key)) try observe(allocator, &preferred, kv.value);
+        try AppliedRecipes.putOverwrite(allocator, &next.overrides, kv.key, kv.value);
+    }
+
+    if (next.device == null) {
+        if (next.device_id orelse next.chip) |id| try setOptDup(allocator, &next.device, id);
+    }
+    if (preferred) |ep| {
+        if (!manifest.isSafeEndpointName(ep) or !devmatch.isKnown(ep)) return error.InvalidEndpoint;
+        if (next.endpoints.items.len == 0) try appendConstUnique(allocator, &next.endpoints, ep);
+    }
+    if (allow_endpoint_override and next.endpoints.items.len != 0) {
+        const selected = try allocator.dupe(u8, preferred orelse next.endpoints.items[0]);
+        allocator.free(next.endpoint);
+        next.endpoint = selected;
+    }
+    var supported = next.endpoints.items.len == 0;
+    for (next.endpoints.items) |ep| {
+        if (endpointMatchesOne(ep, next.endpoint)) supported = true;
+    }
+    if (!supported) return error.IncompatibleDeviceEndpoint;
+    if (preferred) |requested| {
+        for (next.endpoints.items) |ep| {
+            if (endpointMatchesOne(ep, requested)) break;
+        } else return error.ConflictingDeviceProfile;
+    }
+    return next;
+}
+
+/// Parses a complete `quickdevice.yaml` capability profile through the single
+/// `quickdevice` reader (`devmatch.yaml.parseCompleteProfile`, #620 S1).
 pub fn parseDeviceProfileYaml(
     allocator: Allocator,
     text: []const u8,
@@ -480,75 +391,32 @@ pub fn parseDeviceProfileYamlAt(
     out: *OwnedHostProbe,
     allow_endpoint_override: bool,
 ) !void {
-    var doc = qsyaml.parse(allocator, text, .{ .max_bytes = profile_max_bytes }) catch return error.InvalidDeviceProfile;
-    defer doc.deinit();
-    const root_map = doc.asMap(null) catch return error.InvalidDeviceProfile;
+    var diag: devmatch.yaml.ProfileDiagnostic = .{};
+    var dp = devmatch.yaml.parseCompleteProfile(allocator, text, &diag) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (diag.hasMessage()) {
+            std.debug.print("qpk: invalid device profile '{s}' (key '{s}'): {s}\n", .{
+                source_path_opt orelse "<inline>",
+                diag.key(),
+                diag.reason(),
+            });
+        } else {
+            std.debug.print("qpk: invalid device profile '{s}': {s}\n", .{
+                source_path_opt orelse "<inline>",
+                @errorName(err),
+            });
+        }
+        return error.InvalidDeviceProfile;
+    };
+    defer dp.deinit(allocator);
 
-    // A file describes a complete target. Never fill missing fields from the build host.
-    var next: OwnedHostProbe = .{ .endpoint = try allocator.dupe(u8, if (allow_endpoint_override) "default" else out.endpoint) };
-    errdefer next.deinit(allocator);
-    var preferred: ?[]u8 = null;
-    defer if (preferred) |ep| allocator.free(ep);
-    try ingestDeviceMap(allocator, root_map, &next, &preferred, source_path_opt);
-    const sub_sections = [_][]const u8{ "host", "hardware", "device", "gpu", "memory" };
-    for (sub_sections) |sec| {
-        if (root_map.get(sec)) |sv| {
-            if (sv.* == .map) try ingestDeviceMap(allocator, &sv.map, &next, &preferred, source_path_opt);
-        }
-    }
-    const wrapped_version = if (root_map.get("device")) |dv| (if (dv.* == .map) dv.map.get("schema_version") else null) else null;
-    if (root_map.get("schema_version") != null or wrapped_version != null) {
-        if (next.arch) |arch| {
-            if (!std.mem.eql(u8, arch, "arm64") and !std.mem.eql(u8, arch, "x86_64")) return error.InvalidDeviceProfile;
-        }
-        if (next.os) |os| {
-            if (!std.mem.eql(u8, os, "linux") and !std.mem.eql(u8, os, "macos") and !std.mem.eql(u8, os, "windows")) return error.InvalidDeviceProfile;
-        }
-        if (next.vendor) |vendor| {
-            for ([_][]const u8{ "apple", "amd", "nvidia", "intel" }) |allowed| {
-                if (std.ascii.eqlIgnoreCase(vendor, allowed)) break;
-            } else return error.InvalidDeviceProfile;
-        }
-    }
-    if (next.device_id == null) {
-        if (next.name orelse next.chip) |label| {
-            var slug: std.ArrayListUnmanaged(u8) = .empty;
-            defer slug.deinit(allocator);
-            var separator = false;
-            for (label) |ch| {
-                if (std.ascii.isAlphanumeric(ch)) {
-                    if (separator) try slug.append(allocator, '-');
-                    try slug.append(allocator, std.ascii.toLower(ch));
-                    separator = false;
-                } else separator = slug.items.len != 0;
-            }
-            try observe(allocator, &next.device_id, slug.items);
-        }
-    }
-    if (next.device == null) {
-        if (next.device_id orelse next.chip) |id| try setOptDup(allocator, &next.device, id);
-    }
-    if (preferred) |ep| {
-        if (!manifest.isSafeEndpointName(ep) or !known(ep)) return error.InvalidEndpoint;
-        if (next.endpoints.items.len == 0) try appendConstUnique(allocator, &next.endpoints, ep);
-    }
-    if (allow_endpoint_override and next.endpoints.items.len != 0) {
-        const selected = try allocator.dupe(u8, preferred orelse next.endpoints.items[0]);
-        allocator.free(next.endpoint);
-        next.endpoint = selected;
-    }
-    var supported = next.endpoints.items.len == 0;
-    for (next.endpoints.items) |ep| {
-        if (!manifest.isSafeEndpointName(ep) or !known(ep)) return error.InvalidDeviceProfile;
-        if (std.ascii.eqlIgnoreCase(ep, "default")) return error.InvalidDeviceProfile;
-        if (endpointMatchesOne(ep, next.endpoint)) supported = true;
-    }
-    if (!supported) return error.IncompatibleDeviceEndpoint;
-    if (preferred) |requested| {
-        for (next.endpoints.items) |ep| {
-            if (endpointMatchesOne(ep, requested)) break;
-        } else return error.ConflictingDeviceProfile;
-    }
+    const next = try ownedHostProbeFromDeviceProfile(
+        allocator,
+        &dp,
+        source_path_opt,
+        out.endpoint,
+        allow_endpoint_override,
+    );
     out.deinit(allocator);
     out.* = next;
 }
@@ -563,7 +431,7 @@ pub fn loadDeviceProfileFile(
     _ = io;
     const text = fsopen.readAlloc(allocator, fsopen.CWD, file_path, .{
         .source = .typed,
-        .max_bytes = 1024 * 1024,
+        .max_bytes = devmatch.yaml.COMPLETE_PROFILE_MAX_BYTES,
     }) catch |err| switch (err) {
         fsopen.Error.NotFound => return error.DeviceProfileNotFound,
         else => return err,
@@ -685,12 +553,7 @@ pub const DepOverride = struct {
     }
 };
 
-fn isSafeEnvVal(s: []const u8) bool {
-    for (s) |c| {
-        if (c == 0 or c == '\n' or c == '\r') return false;
-    }
-    return true;
-}
+const isSafeEnvVal = devmatch.isSafeEnvVal;
 
 fn setOptDup(a: Allocator, slot: *?[]u8, val: []const u8) Allocator.Error!void {
     const dup = try a.dupe(u8, val);
@@ -1040,7 +903,14 @@ pub const Recipe = struct {
         return r;
     }
 
-    pub fn loadFromFile(allocator: Allocator, io: std.Io, file_path: []const u8) !Recipe {
+    pub const LoadedRecipe = struct {
+        recipe: Recipe,
+        sha256: [64]u8,
+    };
+
+    /// Opens and reads `file_path` once through `fsopen`, computing the SHA-256 of the
+    /// exact parsed bytes so callers never reopen the recipe file for fingerprinting (#348).
+    pub fn loadFromFileWithDigest(allocator: Allocator, io: std.Io, file_path: []const u8) !LoadedRecipe {
         const text = fsopen.readAlloc(allocator, fsopen.CWD, file_path, .{
             .source = .typed,
             .max_bytes = recipe_max_bytes,
@@ -1049,7 +919,14 @@ pub const Recipe = struct {
             else => return err,
         };
         defer allocator.free(text);
-        return parseFromYamlWithIo(allocator, io, text, file_path);
+        const sha = fsopen.sha256BytesHex(text);
+        const r = try parseFromYamlWithIo(allocator, io, text, file_path);
+        return .{ .recipe = r, .sha256 = sha };
+    }
+
+    pub fn loadFromFile(allocator: Allocator, io: std.Io, file_path: []const u8) !Recipe {
+        const loaded = try loadFromFileWithDigest(allocator, io, file_path);
+        return loaded.recipe;
     }
 };
 
@@ -1274,14 +1151,11 @@ pub fn applyRecipeChain(
     }
     var conflict: devmatch.SealConflict = undefined;
     const sealed = devmatch.seal(entries, &conflict) catch |err| {
-        if (conflict.second_name.len > 0) {
-            std.debug.print("qpk: recipe set refused ({s}): '{s}' conflicts with '{s}'", .{
-                @errorName(err), conflict.first_name, conflict.second_name,
-            });
-            if (conflict.field) |f| std.debug.print(" on field {s}", .{f});
-            std.debug.print("\n", .{});
-        } else {
-            std.debug.print("qpk: recipe set refused ({s}): '{s}'\n", .{ @errorName(err), conflict.first_name });
+        if (devmatch.describeSealConflict(allocator, conflict)) |detail| {
+            defer allocator.free(detail);
+            std.debug.print("qpk: recipe set refused ({s}): {s}\n", .{ @errorName(err), detail });
+        } else |_| {
+            std.debug.print("qpk: recipe set refused ({s}): {s}\n", .{ @errorName(err), conflict.first_name });
         }
         return err;
     };
@@ -1430,4 +1304,139 @@ pub fn applyMatchedRecipe(
     }
 
     return true;
+}
+
+test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfile, and qpk OwnedHostProbe" {
+    const alloc = std.testing.allocator;
+    const ScalarField = devmatch.profile.ScalarField;
+
+    const checkAgreement = struct {
+        fn run(a: Allocator, yaml_text: []const u8) !void {
+            var diag: devmatch.yaml.ProfileDiagnostic = .{};
+            var dp = try devmatch.yaml.parseCompleteProfile(a, yaml_text, &diag);
+            defer dp.deinit(a);
+            const mp = devmatch.MatchProfile.fromDeviceProfile(&dp);
+            var hp = try ownedHostProbeFromDeviceProfile(a, &dp, null, "default", true);
+            defer hp.deinit(a);
+
+            inline for (std.enums.values(ScalarField)) |f| {
+                const qd_present = dp.present(f);
+                const qpk_present = switch (f) {
+                    .name => hp.name != null,
+                    .device_id => hp.device_id != null,
+                    .chip => hp.chip != null,
+                    .vendor => hp.vendor != null,
+                    .arch => hp.arch != null,
+                    .os => hp.os != null,
+                    .gpu_family => hp.gpu_family != null,
+                    .gpu_cores => hp.gpu_cores != null,
+                    .cpu_cores => hp.cpu_cores != null,
+                    .vram_gb => hp.memory_gib != null,
+                    .unified_memory => hp.unified_memory != null,
+                    .memory_bandwidth_gbs => hp.memory_bandwidth_gbs != null,
+                    .shared_mem_kb => hp.shared_mem_kb != null,
+                    .max_threads_per_group => hp.max_threads_per_group != null,
+                    .driver_version => hp.driver_version != null,
+                    .runtime_abi => hp.runtime_abi != null,
+                    .os_version => hp.os_version != null,
+                };
+                try std.testing.expectEqual(qd_present, qpk_present);
+
+                const dm_present: ?bool = switch (f) {
+                    .device_id => devmatch.isKnown(mp.device_id),
+                    .chip => devmatch.isKnown(mp.chip),
+                    .gpu_family => devmatch.isKnown(mp.gpu_family),
+                    .runtime_abi => devmatch.isKnown(mp.runtime_abi),
+                    .driver_version => devmatch.isKnown(mp.driver_version),
+                    .vendor => mp.vendor != .unknown,
+                    .arch => mp.arch != .unknown,
+                    .os => mp.os != .unknown,
+                    .vram_gb => mp.memory_gb != null,
+                    .gpu_cores => mp.gpu_cores != null,
+                    .cpu_cores => mp.cpu_cores != null,
+                    .shared_mem_kb => mp.shared_mem_kb != null,
+                    .unified_memory => mp.unified_memory != null,
+                    .name, .memory_bandwidth_gbs, .max_threads_per_group, .os_version => null,
+                };
+                if (dm_present) |dp_m| {
+                    try std.testing.expectEqual(qd_present, dp_m);
+                }
+            }
+        }
+    }.run;
+
+    // Missing (all fields absent)
+    try checkAgreement(alloc, "schema_version: 1\n");
+
+    // Per-field real values and unset values ("", unknown, UNKNOWN, 0, false/true)
+    inline for (std.enums.values(ScalarField)) |f| {
+        const fname = @tagName(f);
+        const FT = devmatch.profile.ScalarFieldType(f);
+        const docs: []const []const u8 = if (FT == []const u8)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": real-val\n",
+                "schema_version: 1\n" ++ fname ++ ": \"\"\n",
+                "schema_version: 1\n" ++ fname ++ ": unknown\n",
+                "schema_version: 1\n" ++ fname ++ ": UNKNOWN\n",
+            }
+        else if (FT == u32)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": 16\n",
+                "schema_version: 1\n" ++ fname ++ ": 0\n",
+            }
+        else if (FT == devmatch.Vendor)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": apple\n",
+                "schema_version: 1\n" ++ fname ++ ": unknown\n",
+            }
+        else if (FT == devmatch.Arch)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": arm64\n",
+                "schema_version: 1\n" ++ fname ++ ": unknown\n",
+            }
+        else if (FT == devmatch.Os)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": macos\n",
+                "schema_version: 1\n" ++ fname ++ ": unknown\n",
+            }
+        else if (FT == bool)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": true\n",
+                "schema_version: 1\n" ++ fname ++ ": false\n",
+            }
+        else
+            @compileError("unexpected Provenance field type");
+
+        for (docs) |doc| {
+            try checkAgreement(alloc, doc);
+        }
+    }
+
+    // Single string-unset rule parity: `devmatch.isKnown` and `profile.isUnsetString` must agree
+    // on every unset and known string, and direct caller-built profiles with `"unknown"` must be
+    // read as absent by both `MatchProfile` and `ownedHostProbeFromDeviceProfile`.
+    for ([_][]const u8{ "", "unknown", "UNKNOWN", "Unknown", "real-val" }) |s| {
+        try std.testing.expectEqual(!devmatch.profile.isUnsetString(s), devmatch.isKnown(s));
+    }
+    const raw_unknown: devmatch.DeviceProfile = .{
+        .name = "unknown",
+        .device_id = "UNKNOWN",
+        .chip = "Unknown",
+        .gpu_family = "unknown",
+        .driver_version = "unknown",
+        .runtime_abi = "unknown",
+        .os_version = "unknown",
+    };
+    const raw_mp = devmatch.MatchProfile.fromDeviceProfile(&raw_unknown);
+    var raw_hp = try ownedHostProbeFromDeviceProfile(alloc, &raw_unknown, null, "default", true);
+    defer raw_hp.deinit(alloc);
+    try std.testing.expect(!devmatch.isKnown(raw_mp.device_id));
+    try std.testing.expect(!devmatch.isKnown(raw_mp.chip));
+    try std.testing.expect(raw_hp.name == null);
+    try std.testing.expect(raw_hp.device_id == null);
+    try std.testing.expect(raw_hp.chip == null);
+    try std.testing.expect(raw_hp.gpu_family == null);
+    try std.testing.expect(raw_hp.driver_version == null);
+    try std.testing.expect(raw_hp.runtime_abi == null);
+    try std.testing.expect(raw_hp.os_version == null);
 }

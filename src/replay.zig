@@ -6,7 +6,6 @@
 
 const std = @import("std");
 const op_contract = @import("op_contract");
-const qs_metal_c = @import("qs_metal_c");
 const types = @import("types.zig");
 const hal = @import("backend/backend.zig");
 const device = @import("device.zig");
@@ -280,11 +279,11 @@ pub const ReplayGraph = struct {
 
     pub const BarrierMode = enum(u8) {
         /// Emit `memoryBarrierBuffers()` only on scheduled wave transitions (`cmd.barrier_before`).
-        scheduled = @intCast(qs_metal_c.QS_METAL_BARRIER_SCHEDULED),
+        scheduled = @intCast(hal.registry.QS_BACKEND_BARRIER_SCHEDULED),
         /// Emit zero barriers (caller owns a serial compute encoder).
-        none = @intCast(qs_metal_c.QS_METAL_BARRIER_NONE),
+        none = @intCast(hal.registry.QS_BACKEND_BARRIER_NONE),
         /// Emit a barrier before every dispatch `ci > 0` (conservative fallback for unmodeled aliasing).
-        every_cmd = @intCast(qs_metal_c.QS_METAL_BARRIER_ALL),
+        every_cmd = @intCast(hal.registry.QS_BACKEND_BARRIER_ALL),
     };
 
     /// Replay every recorded dispatch onto `enc` with zero allocations.
@@ -300,6 +299,22 @@ pub const ReplayGraph = struct {
         barrier_mode: BarrierMode,
     ) Error!void {
         try enc.checkLive();
+        if (enc.raw != null) {
+            for (patch_tensors) |pt| {
+                if (pt.owner) |own| {
+                    try enc.addHoldForBuf(own, pt.mtl_buf);
+                } else if (pt.mtl_buf) |mb| {
+                    enc.recordUnboundBufForDebug(mb);
+                }
+            }
+            if (!enc.hasGraphHoldForDebug()) {
+                for (self.bindings.items) |b| {
+                    if (b.kind == .buffer) {
+                        if (b.mtl_buf) |mb| enc.recordUnboundBufForDebug(mb);
+                    }
+                }
+            }
+        }
         if (self.baked_valid and
             enc.raw != null and
             enc.recorder == null and
@@ -436,7 +451,7 @@ pub const ReplayGraph = struct {
             } else {
                 for (self.bindings.items[start..end]) |b| {
                     switch (b.kind) {
-                        .buffer => try enc.setBuffer(b.mtl_buf.?, b.offset_or_len, b.slot),
+                        .buffer => try enc.setBufferFromReplay(b.mtl_buf.?, b.offset_or_len, b.slot),
                         .inline_bytes => {
                             const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
                             try enc.setBytes(slice.ptr, slice.len, b.slot);

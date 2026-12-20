@@ -13,7 +13,8 @@ ref_output = {}
 for fixture, expected in expected_chain.items():
     args = ['--file', f'src/fixtures/{fixture}.yaml', '--json']
     profile = json.loads(subprocess.check_output([cli, 'show', *args]))
-    assert profile['provenance']['device_id'] == 'declared'
+    expected_prov = 'missing' if fixture == 'unknown' else 'declared'
+    assert profile['provenance']['device_id'] == expected_prov, (fixture, profile['provenance']['device_id'])
     for order in itertools.permutations(recipes):
         result = subprocess.run([cli, 'check', *args, *[v for r in order for v in ('--recipe', r)]],
                                 stdout=subprocess.PIPE)

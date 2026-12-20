@@ -2,6 +2,7 @@
 //! writer lock. A reader may lease a slot or its store with acquireShared.
 //! Store locks follow the directory inode across atomic exchanges.
 const std = @import("std");
+const fsopen = @import("fsopen");
 const activation = @import("activation.zig");
 const Allocator = std.mem.Allocator;
 const history = ".qpk-history";
@@ -31,19 +32,24 @@ fn child(a: Allocator, dir: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0);
 }
 
-fn kind(io: std.Io, path: []const u8) !?std.Io.File.Kind {
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return null,
+fn kind(a: Allocator, path: []const u8) !?fsopen.Kind {
+    const st = fsopen.statNoFollow(a, fsopen.CWD, path) catch |err| switch (err) {
+        fsopen.Error.NotFound => return null,
         else => return err,
     };
-    return stat.kind;
+    return st.kind;
 }
 
-fn previous(a: Allocator, io: std.Io, store: []const u8) !?[]const u8 {
+fn previous(a: Allocator, store: []const u8) !?[]const u8 {
     const path = try child(a, store, ".qpk-previous");
-    const ty = try kind(io, path) orelse return null;
-    if (ty != .file) return error.InvalidHistory;
-    const id = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(128));
+    const id = fsopen.readAlloc(a, fsopen.CWD, path, .{
+        .source = .project,
+        .max_bytes = 128,
+    }) catch |err| switch (err) {
+        fsopen.Error.NotFound => return null,
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidHistory,
+    };
     if (!validId(id)) return error.InvalidHistory;
     return id;
 }
@@ -76,17 +82,18 @@ const Locks = struct {
 // retained. Only published snapshots have an embedded lock. After rollback
 // the displaced store can point to its own slot, so reachability starts
 // exclusively from real roots, never from every predecessor reference.
-fn inspect(a: Allocator, io: std.Io, path: [:0]const u8) !Slot {
+fn inspect(a: Allocator, path: [:0]const u8) !Slot {
     var slot = Slot{ .path = path, .parent = null, .keep = true };
     const store = try child(a, path, "store");
-    if (try kind(io, store) != .directory) return slot;
-    slot.parent = try previous(a, io, store);
-    if (try kind(io, try child(a, store, ".qpk-lock")) != .file) return slot;
-    if (try kind(io, try child(a, store, ".pin")) != null) return slot;
-    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
+    if (try kind(a, store) != .directory) return slot;
+    slot.parent = try previous(a, store);
+    if (try kind(a, try child(a, store, ".qpk-lock")) != .file) return slot;
+    if (try kind(a, try child(a, store, ".pin")) != null) return slot;
+    var dir = try fsopen.openDir(a, fsopen.CWD, path, .{ .source = .project, .max_bytes = 0 });
+    defer dir.close();
+    var it = try fsopen.iterate(a, dir.fd);
+    defer it.deinit();
+    while (try it.next()) |entry| {
         if (std.mem.eql(u8, entry.name, "store")) continue;
         if (entry.kind != .file or (!std.mem.eql(u8, entry.name, "lock") and
             !std.mem.eql(u8, entry.name, "digest"))) return slot;
@@ -105,21 +112,22 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
     defer {
         for (locks.fds.items) |fd| activation.release(fd);
     }
-    const ty = try kind(io, history) orelse return .{};
+    const ty = try kind(a, history) orelse return .{};
     if (ty != .directory) return error.InvalidHistory;
-    if (try kind(io, history ++ "/pending") != null or try kind(io, history ++ "/journal") != null) return error.RecoveryRequired;
+    if (try kind(a, history ++ "/pending") != null or try kind(a, history ++ "/journal") != null) return error.RecoveryRequired;
     // No active pointer, no safe basis for deleting history.
-    if (try kind(io, live) != .directory) return error.MissingActiveStore;
-    const head = try previous(a, io, live) orelse return error.MissingActiveGeneration;
+    if (try kind(a, live) != .directory) return error.MissingActiveStore;
+    const head = try previous(a, live) orelse return error.MissingActiveGeneration;
     var slots: Slots = .empty;
-    var dir = try std.Io.Dir.cwd().openDir(io, history, .{ .iterate = true });
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
+    var dir = try fsopen.openDir(a, fsopen.CWD, history, .{ .source = .project, .max_bytes = 0 });
+    defer dir.close();
+    var it = try fsopen.iterate(a, dir.fd);
+    defer it.deinit();
+    while (try it.next()) |entry| {
         if (entry.kind != .directory or !validId(entry.name)) continue;
         const id = try a.dupe(u8, entry.name);
         const path = try child(a, history, id);
-        try slots.put(a, id, try inspect(a, io, path));
+        try slots.put(a, id, try inspect(a, path));
     }
     // Complete all checks and mark every protected chain before unlinking.
     try protect(&slots, head);

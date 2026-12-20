@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# MG-1 core resolved build-graph audit regression suite (C0-C8).
+# Runs on an isolated temporary copy of the working tree so the repository is never mutated.
+# Proves:
+#   C0a/C0b: clean tree passes `mg1-graph-audit` under both `-Dprecompile-metal=false` and `=true`.
+#   C1: duplicate module rooted at `src/root.zig` outside `quicksilverModules` fails (`MG-1:`).
+#   C2: relative alias root (`@import("types.zig")`) compiled outside `quicksilverModules` fails (`MG-1:`).
+#   C3: root `build.zig` re-declaring a package-owned leaf (`packages/qsyaml/src/qsyaml.zig`) fails (`MG-1:`).
+#   C4a/C4b: duplicate `scripts/qs_aot.zig` module and (on macOS) duplicate `src/c/qs_metal.m` fail (`MG-1:`).
+#   C5: `WriteFiles.addCopyFile(b.path("src/root.zig"), ...)` fails (`MG-1:`).
+#   C6: duplicate `addTranslateC("src/c/qs_metal.h")` outside `quicksilverModules` fails (`MG-1:`).
+#   C7: `b.createModule("src/root.zig")` reached only via a `b.addTest` top-level step fails (`MG-1:`).
+#   C8: PG-Q control — `packages/quickpack/src/manifest.zig` listing `"scripts/qs_aot.zig"` passes `zig build zigcheck`.
+#   C9 (macOS): dropping `-include qs_no_env.h` from `quicksilverModules` `qs_metal.m` flags fails (`MG-1:`).
+#   C10: unresolved `src_path` (`b.path("src/does_not_exist_mg1.zig")`) fails closed (`INCOMPLETE:`).
+#   C11: unsupported `.generated` producer (`addConfigHeader`) fails closed (`INCOMPLETE:`).
+#   C12: unresolved `.cwd_relative` `LazyPath` fails closed (`INCOMPLETE:`).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/ci/test-lib.sh
+source "$ROOT/scripts/ci/test-lib.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-mg1-core.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+TMP_REAL="$(cd "$TMP" && pwd -P)"
+WORK="$TMP_REAL/repo"
+mkdir -p "$WORK" "$TMP_REAL/gc" "$TMP_REAL/cache" "$TMP_REAL/out"
+
+# Copy working tree sources needed to configure `build.zig` and run `zigcheck` without mutating `$ROOT`.
+tar -C "$ROOT" \
+  --exclude='.zig-cache' \
+  --exclude='zig-out' \
+  --exclude='.git' \
+  -cf - build.zig build.zig.zon include scripts src packages | tar -xf - -C "$WORK"
+
+cp "$WORK/build.zig" "$TMP_REAL/build.zig.orig"
+cp "$WORK/packages/quickpack/src/manifest.zig" "$TMP_REAL/manifest.zig.orig"
+
+restore_work() {
+  cp "$TMP_REAL/build.zig.orig" "$WORK/build.zig"
+  cp "$TMP_REAL/manifest.zig.orig" "$WORK/packages/quickpack/src/manifest.zig"
+  rm -f "$WORK/src/_mg1_probe_alias.zig"
+}
+
+inject_before_core_audit() {
+  local snippet="$1"
+  python3 - "$WORK/build.zig" "$snippet" <<'PY'
+import sys
+path, snippet = sys.argv[1], sys.argv[2]
+src = open(path, encoding="utf-8").read()
+anchor = "    if (b.pkg_hash.len == 0) {"
+idx = src.rfind(anchor)
+assert idx != -1, "missing core audit anchor in build.zig"
+open(path, "w", encoding="utf-8").write(src[:idx] + snippet + "\n" + src[idx:])
+PY
+}
+
+run_case() {
+  local label="$1"
+  local expect="$2"
+  local needle="$3"
+  local step="$4"
+  shift 4
+  local out rc=0
+  out="$(cd "$WORK" && ZIG_GLOBAL_CACHE_DIR="$TMP_REAL/gc" zig build "$step" \
+    --cache-dir "$TMP_REAL/cache" \
+    --prefix "$TMP_REAL/out" \
+    "$@" 2>&1)" || rc=$?
+  if [ "$expect" = "pass" ]; then
+    if [ "$rc" -ne 0 ]; then
+      echo "FAIL [$label]: expected PASS, got rc=$rc" >&2
+      printf '%s\n' "$out" >&2
+      exit 1
+    fi
+    echo "PASS [$label] (expected PASS)"
+  else
+    if [ "$rc" -eq 0 ]; then
+      echo "FAIL [$label]: expected FAIL ($needle), but passed rc=0!" >&2
+      exit 1
+    fi
+    if ! grep -Fq "$needle" <<< "$out"; then
+      echo "FAIL [$label]: failed rc=$rc but missing expected diagnostic '$needle'" >&2
+      printf '%s\n' "$out" >&2
+      exit 1
+    fi
+    echo "PASS [$label] (caught: $needle)"
+  fi
+}
+
+# C0a & C0b: clean baseline under both precompile-metal settings.
+run_case "C0a: clean baseline (-Dprecompile-metal=false)" pass "" mg1-graph-audit -Dprecompile-metal=false
+run_case "C0b: clean baseline (-Dprecompile-metal=true)" pass "" mg1-graph-audit -Dprecompile-metal=true
+
+# C1: duplicate module rooted at src/root.zig outside quicksilverModules.
+restore_work
+inject_before_core_audit '    _ = b.addModule("rogue_root", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });'
+run_case "C1: duplicate src/root.zig module" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+
+# C2: relative alias root (@import("types.zig")) compiled outside quicksilverModules.
+restore_work
+cat > "$WORK/src/_mg1_probe_alias.zig" <<'ZIG'
+pub const T = @import("types.zig");
+ZIG
+inject_before_core_audit '    _ = b.addModule("rogue_alias", .{ .root_source_file = b.path("src/_mg1_probe_alias.zig"), .target = target, .optimize = optimize });'
+run_case "C2: relative alias root importing src/types.zig" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+
+# C3: root build.zig re-declaring package-owned leaf (packages/qsyaml/src/qsyaml.zig).
+restore_work
+inject_before_core_audit '    _ = b.addModule("rogue_qsyaml", .{ .root_source_file = b.path("packages/qsyaml/src/qsyaml.zig"), .target = target, .optimize = optimize });'
+run_case "C3: duplicate package-owned leaf (qsyaml)" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+
+# C4a: duplicate scripts/qs_aot.zig module outside quicksilverModules.
+restore_work
+inject_before_core_audit '    _ = b.addModule("rogue_aot", .{ .root_source_file = b.path("scripts/qs_aot.zig"), .target = target, .optimize = optimize });'
+run_case "C4a: duplicate scripts/qs_aot.zig module" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+
+# C4b (macOS): duplicate C/ObjC compile of src/c/qs_metal.m outside quicksilverModules.
+if [ "$(uname -s)" = "Darwin" ]; then
+  restore_work
+  inject_before_core_audit '    const rogue_m = b.addModule("rogue_metal", .{ .target = target, .optimize = optimize }); rogue_m.addCSourceFile(.{ .file = b.path("src/c/qs_metal.m"), .flags = &.{} });'
+  run_case "C4b: duplicate src/c/qs_metal.m compile" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+fi
+
+# C5: WriteFiles copy of src/root.zig compiled as a module outside quicksilverModules.
+restore_work
+inject_before_core_audit '    const rogue_wf = b.addWriteFiles(); const rogue_cp = rogue_wf.addCopyFile(b.path("src/root.zig"), "copied_root.zig"); _ = b.addModule("rogue_wf_mod", .{ .root_source_file = rogue_cp, .target = target, .optimize = optimize });'
+run_case "C5: WriteFiles copy of src/root.zig" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+
+# C6: duplicate addTranslateC of src/c/qs_metal.h outside quicksilverModules.
+restore_work
+inject_before_core_audit '    const rogue_tc = b.addTranslateC(.{ .root_source_file = b.path("src/c/qs_metal.h"), .target = target, .optimize = optimize }); _ = b.addModule("rogue_tc_mod", .{ .root_source_file = rogue_tc.getOutput(), .target = target, .optimize = optimize });'
+run_case "C6: duplicate TranslateC of src/c/qs_metal.h" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+
+# C7: createModule(src/root.zig) reached only through a b.addTest top-level step.
+restore_work
+inject_before_core_audit '    const rogue_tm = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize }); const rogue_te = b.addTest(.{ .name = "rogue-test", .root_module = rogue_tm }); b.step("rogue-test-only", "rogue").dependOn(&rogue_te.step);'
+run_case "C7: createModule reached only through b.addTest step" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+
+# C8: PG-Q control — non-build source literal "scripts/qs_aot.zig" in manifest.zig MUST NOT be flagged.
+restore_work
+printf '\npub const mg1_pg_q_probe = [_][]const u8{"scripts/qs_aot.zig"};\n' >> "$WORK/packages/quickpack/src/manifest.zig"
+run_case "C8: PG-Q manifest.zig listing scripts/qs_aot.zig passes zigcheck" pass "" zigcheck -Dprecompile-metal=false
+
+# C9 (macOS): dropping `-include qs_no_env.h` from `quicksilverModules` `qs_metal.m` flags fails (`MG-1:`).
+if [ "$(uname -s)" = "Darwin" ]; then
+  restore_work
+  python3 - "$WORK/build.zig" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+needle = "quickdevice_build.objcFlagsForDep(b, qdev_dep, opts.test_probes)"
+assert needle in s, "missing objcFlagsForDep in build.zig"
+open(p, "w", encoding="utf-8").write(s.replace(needle, '&.{ "-fobjc-arc" }', 1))
+PY
+  run_case "C9: dropping -include qs_no_env.h from quicksilverModules qs_metal.m" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+fi
+
+# C10: unresolved src_path fails closed (`INCOMPLETE:`).
+restore_work
+inject_before_core_audit '    _ = b.addModule("rogue_missing", .{ .root_source_file = b.path("src/does_not_exist_mg1.zig"), .target = target, .optimize = optimize });'
+run_case "C10: unresolved src_path fails closed" fail "INCOMPLETE:" mg1-graph-audit -Dprecompile-metal=false
+
+# C11 (G): unsupported `.generated` producer (config_header) fails closed (`INCOMPLETE:`).
+restore_work
+inject_before_core_audit '    const rogue_ch = b.addConfigHeader(.{}, .{ .MG1_PROBE = 1 }); _ = b.addModule("rogue_ch_mod", .{ .root_source_file = rogue_ch.getOutputFile(), .target = target, .optimize = optimize });'
+run_case "C11: unsupported generated producer (config_header) fails closed" fail "INCOMPLETE:" mg1-graph-audit -Dprecompile-metal=false
+
+# C12 (H): unresolved `.cwd_relative` LazyPath fails closed (`INCOMPLETE:`).
+restore_work
+inject_before_core_audit '    _ = b.addModule("rogue_cwd_missing", .{ .root_source_file = .{ .cwd_relative = "/nonexistent/mg1_missing_cwd.zig" }, .target = target, .optimize = optimize });'
+run_case "C12: unresolved cwd_relative LazyPath fails closed" fail "INCOMPLETE:" mg1-graph-audit -Dprecompile-metal=false
+
+restore_work
+echo "PASS MG-1 core resolved-graph suite: all cases verified (C0a-C12)"
