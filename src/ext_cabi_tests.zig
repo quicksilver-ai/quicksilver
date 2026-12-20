@@ -729,3 +729,123 @@ test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incompl
     try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.metal));
     try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), "missing mandatory slot") != null);
 }
+
+test "ext_cabi: 26 qs_mlx_fast_metal_kernel_set_write_mask validates handle/mask and clears stale error" {
+    const m = qs.mlx;
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(null, 0));
+    try expectFreshError();
+
+    const in_names = [_][*:0]const u8{ "a", "b" };
+    const out_names = [_][*:0]const u8{"out"};
+    const in_vec = m.mlx_vector_string_new_data(&in_names, in_names.len);
+    defer _ = m.mlx_vector_string_free(in_vec);
+    const out_vec = m.mlx_vector_string_new_data(&out_names, out_names.len);
+    defer _ = m.mlx_vector_string_free(out_vec);
+
+    // Heuristic sees conservative all-writable mask on raw const_cast; explicit setter overrides it.
+    const k = m.mlx_fast_metal_kernel_new(
+        "cabi_mask_test",
+        in_vec,
+        out_vec,
+        "float* pa = const_cast<device float*>(a); out[0] = pa[0] + b[0];",
+        "",
+        true,
+        false,
+    );
+    defer _ = m.mlx_fast_metal_kernel_free(k);
+    try std.testing.expect(k.ctx != null);
+    const initial_mask = try m.getFastMetalKernelWriteMask(k.ctx);
+    try std.testing.expect(initial_mask != 0);
+
+    // Bit 31 without 0xFFFF_FFFF sentinel is refused with a fresh error and leaves mask untouched.
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, 0x8000_0001));
+    try expectFreshError();
+    try std.testing.expectEqual(initial_mask, try m.getFastMetalKernelWriteMask(k.ctx));
+
+    // Explicit read-only (0), specific bitmask (0b10), and conservative 0xFFFF_FFFF succeed and clear error.
+    for ([_]u32{ 0, 0b0010, 0xFFFF_FFFF }) |mask| {
+        seedStale();
+        try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, mask));
+        try expectCleared();
+        try std.testing.expectEqual(mask, try m.getFastMetalKernelWriteMask(k.ctx));
+    }
+}
+
+test "ext_cabi: 27 qs_ext_register_op and qs_ext_invoke_op enforce MAX_OP_INPUTS / MAX_OP_OUTPUTS (#785)" {
+    ensureGlobalBuilding();
+    defer ensureGlobalBuilding();
+
+    const Dummy = struct {
+        fn invoke(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+    };
+
+    // Over-cap max_inputs is refused at registration with a fresh error naming MAX_OP_INPUTS.
+    const over_in: ext.QsOpDesc = .{
+        .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+        .backends_mask = ext.QS_BACKEND_MASK_ALL,
+        .min_inputs = 0,
+        .max_inputs = ext.MAX_OP_INPUTS + 1,
+        .num_outputs = 1,
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+        .name = "cabi.test.cap.over_in",
+        .invoke = Dummy.invoke,
+    };
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_register_op(&over_in));
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "MAX_OP_INPUTS") != null);
+
+    // Over-cap num_outputs is refused at registration with a fresh error naming MAX_OP_OUTPUTS.
+    const over_out: ext.QsOpDesc = .{
+        .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+        .backends_mask = ext.QS_BACKEND_MASK_ALL,
+        .min_inputs = 0,
+        .max_inputs = 1,
+        .num_outputs = ext.MAX_OP_OUTPUTS + 1,
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+        .name = "cabi.test.cap.over_out",
+        .invoke = Dummy.invoke,
+    };
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_register_op(&over_out));
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "MAX_OP_OUTPUTS") != null);
+
+    // Variadic-output op (num_outputs = 0) at exact MAX_OP_INPUTS cap registers cleanly.
+    const variadic: ext.QsOpDesc = .{
+        .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+        .backends_mask = ext.QS_BACKEND_MASK_ALL,
+        .min_inputs = 0,
+        .max_inputs = ext.MAX_OP_INPUTS,
+        .num_outputs = 0,
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+        .name = "cabi.test.cap.variadic",
+        .invoke = Dummy.invoke,
+    };
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_register_op(&variadic));
+    try expectCleared();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_freeze());
+
+    var out_views: [ext.MAX_OP_OUTPUTS + 1]ext.QsTensorView = @splat(.{});
+    var ok_ctx: ext.QsOpContext = .{
+        .abi_version = ext.QS_PLUGIN_ABI_VERSION,
+        .backend_kind = 0,
+        .outputs = &out_views,
+        .num_outputs = ext.MAX_OP_OUTPUTS,
+    };
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_ext_invoke_op("cabi.test.cap.variadic", &ok_ctx));
+    try expectCleared();
+
+    var over_ctx = ok_ctx;
+    over_ctx.num_outputs = ext.MAX_OP_OUTPUTS + 1;
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_ext_invoke_op("cabi.test.cap.variadic", &over_ctx));
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "MAX_OP_OUTPUTS") != null);
+}

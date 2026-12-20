@@ -1,4 +1,4 @@
-# NEON’s Qwen4 port to Quicksilver Metal
+# Qwen4 port to Quicksilver Metal
 
 The port keeps the stock mlx-serve plugin contract and Qwen4 model code. It changes **which runtime receives calls from the model and its TurboNAX kernels**. Both use one Zig adapter. That lets the team migrate the drafter, target model and persistent state at different times without maintaining three copies of Qwen4.
 
@@ -6,13 +6,13 @@ The port keeps the stock mlx-serve plugin contract and Qwen4 model code. It chan
 
 ## Where the switch lives
 
-The external plugin worktree is `.worktrees/cs/feat-quicksilver-metal/plugins/qwen4_hint8/` relative to the organization root. This diagram follows commit `c6c09604` plus its working changes on December 15. The commit introduces the bridge. Native blocks, weights and cache files were untracked when inspected. This is a source walkthrough, with no end-to-end performance or parity claim.
+The external Qwen4 plugin lives at `plugins/qwen4_hint8/` in the plugins repository and consumes Quicksilver through `build.zig.zon` (`-Dquicksilver=true`, or `--fork=<relative-path> -Dquicksilver=true` for a local checkout). This architecture walkthrough describes the bridge and native paths introduced in December 2026, with no end-to-end performance or parity claim.
 
 The plugin's `build.zig` wires `src/sdk_mlx_wrap.zig` into both the Qwen4 plugin and TurboNAX. The wrapper reads a cached mode flag. The host still calls the same plugin. Three paths explain the migration.
 
 | Path | What changes | How to recognize it |
 |---|---|---|
-| Reference | The raw plugin kit owns MLX arrays and executes the model. The earlier patched MLX graph API can be used where available. | Legacy default. Without `-Dquicksilver=<path>` the bridge is a stub |
+| Reference | The raw plugin kit owns MLX arrays and executes the model. The earlier patched MLX graph API can be used where available. | Default. Without `-Dquicksilver=true` the bridge is a stub |
 | Bridge | The plugin can capture selected DFlash2 or target segments into Quicksilver replay graphs while retaining host arrays. | `MLX_SERVE_QWEN4_QUICKSILVER_DF2`, `_TRUNK` or the combined `MLX_SERVE_QWEN4_QUICKSILVER` |
 | Native | The wrapper selects `qs.mlx`, native blocks, mapped weights, per-slot state and native graph replay. The host still owns its external arrays. | Build with Quicksilver and set `MLX_SERVE_QWEN4_ZERO_MLX=1`. The native graph branch takes precedence over the bridge |
 
@@ -69,13 +69,13 @@ Within Quicksilver, follow [NativeGraph](../src/mlx_compat/mlx.zig), [dispatch r
 
 ## Rechecking the native path
 
-The verification build uses the NEON plugin sources unmodified, Zig 0.17.1 ReleaseFast, the Quicksilver checkout, precompiled Metal disabled, and the 26.11.4 kit matching the host. The plugin manifest pins TurboNAX `aa009195`, which lacks `q4_gemv` and `SOLO_LAZY_MAX_TL` used in this worktree. The isolated build supplied `-Dturbonax=<checkout>` at `d9fe6de1e89556d875701f6dfa4732da64af374b`. The plugin manifest and inventory baseline are unchanged.
+The verification build uses the Qwen4 plugin sources unmodified, Zig 0.17.1 ReleaseFast, Quicksilver via `build.zig.zon` (`-Dquicksilver=true`, or `--fork=<relative-path> -Dquicksilver=true` for a local checkout), and the plugin kit matching the host. The earlier December 2026 snapshot supplied `-Dturbonax=<checkout>` to pick up `q4_gemv` and `SOLO_LAZY_MAX_TL` ahead of the manifest pin. The plugin manifest and inventory baseline are unchanged.
 
-Use the same plugin binary in both run1 homes with the HINT4L pub7a70dfb1 model, DFlash2 and seed 1234. The stock arm has `MLX_SERVE_QWEN4_ZERO_MLX=0`. The native arm sets `MLX_SERVE_QWEN4_ZERO_MLX=1 QUICKSILVER_MATH_ORDER=mlx MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=0`. Check the two receipts with `python3 scripts/abi/check-qwen4.py <stock-run> <native-run>`. This compares request bytes, loaded plugin identity, validity, runtime mode, token counts and generated text hashes. Model paths must agree. The checker does not hash model files or compare logits.
+Use the same plugin binary in both test runs with the HINT4L quantized model weights, DFlash2 and seed 1234. The stock arm has `MLX_SERVE_QWEN4_ZERO_MLX=0`. The native arm sets `MLX_SERVE_QWEN4_ZERO_MLX=1 QUICKSILVER_MATH_ORDER=mlx MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=0`. Check the two receipts with `python3 scripts/abi/check-qwen4.py <stock-run> <native-run>`. This compares request bytes, loaded plugin identity, validity, runtime mode, token counts and generated text hashes. Model paths must agree. The checker does not hash model files or compare logits.
 
 ### 2026-12-15 verification
 
-Both runs in `qs-verify.mZV6Qc/p01.ltmhb1` on qualification-host-1 passed harness validation with 17,725 input tokens and 1,024 generated tokens. The native log reported Zero-MLX mode active. The checker also rejected the stock receipt when deliberately supplied as both inputs.
+Both stock and native runs on Apple Silicon passed harness validation with 17,725 input tokens and 1,024 generated tokens. The native log reported Zero-MLX mode active. The checker also rejected the stock receipt when deliberately supplied as both inputs.
 
 | SHA-256 | Value |
 |---|---|

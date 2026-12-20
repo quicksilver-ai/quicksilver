@@ -400,7 +400,8 @@ kernel void qs_bitonic_extract(
 
 // ---------------------------------------------------------------------------
 // 9. Affine Quantize & Dequantize (exact MLX bit-for-bit affine format)
-//    group_size in {32, 64, 128}, bits in {2, 4, 8}.
+//    group_size in {32, 64, 128}. Quantize packs bits in {2, 4, 8}; the decoders read the
+//    contiguous bitstream for bits in {2, 3, 4, 5, 6, 8}. quantAdmit (mlx.zig) admits both.
 // ---------------------------------------------------------------------------
 struct QsQuantParams {
     uint rows;
@@ -409,69 +410,9 @@ struct QsQuantParams {
     uint bits;
 };
 
-kernel void qs_quantize_affine_bf16(
-    const device bfloat16_t* w [[buffer(0)]],
-    device uint* w_q           [[buffer(1)]],
-    device bfloat16_t* scales  [[buffer(2)]],
-    device bfloat16_t* biases  [[buffer(3)]],
-    constant QsQuantParams& p  [[buffer(4)]],
-    uint2 gid                  [[thread_position_in_grid]]) {
-    const uint ng = p.K / p.group_size;
-    const uint g = gid.x;
-    const uint r = gid.y;
-    if (r >= p.rows || g >= ng) return;
-
-    const size_t w_base = size_t(r) * size_t(p.K) + size_t(g) * size_t(p.group_size);
-    float w_min = INFINITY;
-    float w_max = -INFINITY;
-    for (uint i = 0u; i < p.group_size; ++i) {
-        const float v = float(w[w_base + i]);
-        w_min = metal::fmin(w_min, v);
-        w_max = metal::fmax(w_max, v);
-    }
-
-    const float n_bins = float((1u << p.bits) - 1u);
-    constexpr float eps = 1e-7f;
-    float scale;
-    float bias;
-    if (p.bits == 1u) {
-        scale = metal::max(w_max - w_min, eps);
-        bias = w_min;
-    } else {
-        // Match Stock MLX affine_quantize (quantized.h): snap 0.0f onto the
-        // integer grid, anchor at the dominant outlier edge, and quantize with
-        // FP32 scale/bias using round-half-away-from-zero before storing BF16.
-        scale = metal::max((w_max - w_min) / n_bins, eps);
-        const bool side = metal::abs(w_min) > metal::abs(w_max);
-        scale = side ? scale : -scale;
-        const float edge = side ? w_min : w_max;
-        const float q0 = metal::round(edge / scale);
-        const bool at_zero = (q0 == 0.0f);
-        scale = at_zero ? scale : (edge / q0);
-        bias = at_zero ? 0.0f : edge;
-    }
-
-    const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
-    scales[sb_off] = bfloat16_t(scale);
-    biases[sb_off] = bfloat16_t(bias);
-
-    const uint pack = 32u / p.bits;
-    const uint words_per_group = p.group_size / pack;
-    const uint words_per_row = p.K / pack;
-    const uint mask = (1u << p.bits) - 1u;
-    const size_t q_base = size_t(r) * size_t(words_per_row) + size_t(g) * size_t(words_per_group);
-
-    for (uint w_i = 0u; w_i < words_per_group; ++w_i) {
-        uint packed = 0u;
-        for (uint j = 0u; j < pack; ++j) {
-            const float v = float(w[w_base + w_i * pack + j]);
-            const float qf = metal::clamp(metal::round((v - bias) / scale), 0.0f, n_bins);
-            packed |= (uint(qf) & mask) << (j * p.bits);
-        }
-        w_q[q_base + w_i] = packed;
-    }
-}
-
+// Stock MLX affine_quantize (quantized.h): computes in f32, snaps 0.0f onto the integer grid,
+// anchors at the dominant outlier edge and rounds half away from zero. The caller casts scales and
+// biases to w's dtype afterwards, as stock stores them.
 kernel void qs_quantize_affine_f32(
     const device float* w     [[buffer(0)]],
     device uint* w_q          [[buffer(1)]],
@@ -532,6 +473,19 @@ kernel void qs_quantize_affine_f32(
     }
 }
 
+// Code k of a row stored as MLX's contiguous LSB-first bitstream. Exact for bits in
+// {2, 3, 4, 5, 6, 8}; for 2, 4 and 8 a code never crosses a word.
+inline uint qs_unpack_affine_bits(const device uint* w_row, uint k, uint bits, uint mask) {
+    const uint bit_pos = k * bits;
+    const uint word_idx = bit_pos >> 5;
+    const uint bit_off = bit_pos & 31u;
+    uint q = (w_row[word_idx] >> bit_off) & mask;
+    if (bit_off + bits > 32u) {
+        q |= (w_row[word_idx + 1u] << (32u - bit_off)) & mask;
+    }
+    return q;
+}
+
 kernel void qs_dequantize_affine_bf16(
     const device uint* w_q          [[buffer(0)]],
     const device bfloat16_t* scales [[buffer(1)]],
@@ -542,13 +496,11 @@ kernel void qs_dequantize_affine_bf16(
     const uint k = gid.x;
     const uint r = gid.y;
     if (r >= p.rows || k >= p.K) return;
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) >> 5;
     const uint ng = p.K / p.group_size;
     const uint g = k / p.group_size;
-    const uint word = w_q[size_t(r) * size_t(words_per_row) + size_t(k / pack)];
-    const uint shift = (k % pack) * p.bits;
-    const uint q = (word >> shift) & ((1u << p.bits) - 1u);
+    const uint mask = (1u << p.bits) - 1u;
+    const uint q = qs_unpack_affine_bits(w_q + size_t(r) * size_t(words_per_row), k, p.bits, mask);
     const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
     out[size_t(r) * size_t(p.K) + size_t(k)] = scales[sb_off] * bfloat16_t(q) + biases[sb_off];
 }
@@ -563,15 +515,33 @@ kernel void qs_dequantize_affine_f32(
     const uint k = gid.x;
     const uint r = gid.y;
     if (r >= p.rows || k >= p.K) return;
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) >> 5;
     const uint ng = p.K / p.group_size;
     const uint g = k / p.group_size;
-    const uint word = w_q[size_t(r) * size_t(words_per_row) + size_t(k / pack)];
-    const uint shift = (k % pack) * p.bits;
-    const uint q = (word >> shift) & ((1u << p.bits) - 1u);
+    const uint mask = (1u << p.bits) - 1u;
+    const uint q = qs_unpack_affine_bits(w_q + size_t(r) * size_t(words_per_row), k, p.bits, mask);
     const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
     out[size_t(r) * size_t(p.K) + size_t(k)] = float(q) * scales[sb_off] + biases[sb_off];
+}
+
+// Stock's affine_dequantize with T = half: q * scale + bias, fused, rounded once to half.
+kernel void qs_dequantize_affine_f16(
+    const device uint* w_q     [[buffer(0)]],
+    const device half* scales  [[buffer(1)]],
+    const device half* biases  [[buffer(2)]],
+    device half* out           [[buffer(3)]],
+    constant QsQuantParams& p  [[buffer(4)]],
+    uint2 gid                  [[thread_position_in_grid]]) {
+    const uint k = gid.x;
+    const uint r = gid.y;
+    if (r >= p.rows || k >= p.K) return;
+    const uint words_per_row = (p.K * p.bits) >> 5;
+    const uint ng = p.K / p.group_size;
+    const uint g = k / p.group_size;
+    const uint mask = (1u << p.bits) - 1u;
+    const uint q = qs_unpack_affine_bits(w_q + size_t(r) * size_t(words_per_row), k, p.bits, mask);
+    const size_t sb_off = size_t(r) * size_t(ng) + size_t(g);
+    out[size_t(r) * size_t(p.K) + size_t(k)] = metal::fma(half(q), scales[sb_off], biases[sb_off]);
 }
 
 // ---------------------------------------------------------------------------
@@ -828,8 +798,7 @@ kernel void qs_gather_qmm_affine_bf16(
         ? qs_read_idx(rhs_idx, m, p.E, p.rhs_is_u32)
         : (m % p.E);
 
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) >> 5;
     const uint ng = p.K / p.group_size;
     const uint mask = (1u << p.bits) - 1u;
 
@@ -842,8 +811,7 @@ kernel void qs_gather_qmm_affine_bf16(
     float acc = 0.0f;
     for (uint k = lk; k < p.K; k += 8u) {
         const uint g = k / p.group_size;
-        const uint word = w_row[k / pack];
-        const uint q = (word >> ((k % pack) * p.bits)) & mask;
+        const uint q = qs_unpack_affine_bits(w_row, k, p.bits, mask);
         const float wv = float(q) * float(s_row[g]) + float(b_row[g]);
         acc = float(x_row[k]) * wv + acc;
     }
@@ -853,7 +821,7 @@ kernel void qs_gather_qmm_affine_bf16(
     if (lk == 0u) out[size_t(m) * size_t(p.N) + size_t(n)] = bfloat16_t(acc);
 }
 
-// General affine quantized matmul (transpose_w=true, any group_size in {32,64,128}, bits in {2,4,8})
+// General affine quantized matmul (transpose_w=true, group_size in {32,64,128}, bits in {2,3,4,5,6,8})
 kernel void qs_qmm_affine_gen_bf16(
     const device bfloat16_t* x      [[buffer(0)]],
     const device uint* w_q          [[buffer(1)]],
@@ -869,8 +837,7 @@ kernel void qs_qmm_affine_gen_bf16(
     const uint lk = lane & 7u;
     if (m >= p.M || n >= p.N) return;
 
-    const uint pack = 32u / p.bits;
-    const uint words_per_row = p.K / pack;
+    const uint words_per_row = (p.K * p.bits) >> 5;
     const uint ng = p.K / p.group_size;
     const uint mask = (1u << p.bits) - 1u;
 
@@ -882,8 +849,7 @@ kernel void qs_qmm_affine_gen_bf16(
     float acc = 0.0f;
     for (uint k = lk; k < p.K; k += 8u) {
         const uint g = k / p.group_size;
-        const uint word = w_row[k / pack];
-        const uint q = (word >> ((k % pack) * p.bits)) & mask;
+        const uint q = qs_unpack_affine_bits(w_row, k, p.bits, mask);
         const float wv = float(q) * float(s_row[g]) + float(b_row[g]);
         acc = float(x_row[k]) * wv + acc;
     }

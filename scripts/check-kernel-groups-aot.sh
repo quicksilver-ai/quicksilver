@@ -336,7 +336,7 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
         fi
     done < <(find "$FUSION_DIR" -maxdepth 1 -type f -name '*.metal' | sort)
 
-    # Fail closed if any .qkh.hpp header on disk is missing from manifest.tsv.
+    # Fail closed if any .qkh.hpp header on disk under packages/groups/ is missing from manifest.tsv.
     while IFS= read -r disk_hdr; do
         [ -z "$disk_hdr" ] && continue
         found=0
@@ -350,7 +350,7 @@ if [ -n "$FUSION_DIR" ] || [ -d "${ROOT_DIR}/packages/groups/fusion" ]; then
             echo "ERROR: .qkh.hpp header missing from manifest.tsv: ${disk_hdr}" >&2
             exit 1
         fi
-    done < <(find "$FUSION_HDR_INC_DIR" -type f -name '*.qkh.hpp' | sort)
+    done < <(find "${ROOT_DIR}/packages/groups" -type f -name '*.qkh.hpp' | sort)
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qs_kg_aot.XXXXXX")"
@@ -565,9 +565,10 @@ EOF
         MSL_FILE="${TMP_DIR}/${QTAG}.metal"
         AIR_FILE="${TMP_DIR}/${QTAG}.air"
         LIB_FILE="${TMP_DIR}/${QTAG}.metallib"
+        QDIR="$(dirname "$QSRC")"
         make_qkh_wrapper "$QSRC" "$MSL_FILE"
         "$METAL_BIN" -std="$MSTD" -O2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 \
-            -I"$INC_DIR" -I"$FUSION_HDR_INC_DIR" -c "$MSL_FILE" -o "$AIR_FILE"
+            -I"$INC_DIR" -I"$FUSION_HDR_INC_DIR" -I"$QDIR" -c "$MSL_FILE" -o "$AIR_FILE"
         "$METALLIB_BIN" "$AIR_FILE" -o "$LIB_FILE"
         test -s "$LIB_FILE"
         METAL_QKH_COUNT=$((METAL_QKH_COUNT + 1))

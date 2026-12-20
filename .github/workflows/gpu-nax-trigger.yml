@@ -1,0 +1,147 @@
+name: GPU NAX Trigger (Lane B)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full 40-character commit SHA to queue on Lane B NAX hardware
+        required: true
+        type: string
+      context:
+        description: Status context (quicksilver/gpu-nax or quicksilver/gpu-nax-main)
+        required: false
+        default: quicksilver/gpu-nax
+        type: choice
+        options:
+          - quicksilver/gpu-nax
+          - quicksilver/gpu-nax-main
+
+permissions:
+  contents: read
+  statuses: write
+
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+
+jobs:
+  trigger:
+    name: Queue or skip Lane B GPU NAX status
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Refuse fork pull requests before checkout
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # Note: GitHub downgrades GITHUB_TOKEN to read-only on fork pull_request runs, so this
+          # POST typically fails with HTTP 403 and fails the job without posting a green status (fail-closed).
+          python3 -I - <<'PY'
+          import json, os, urllib.request
+          url = f"{os.environ['GITHUB_API_URL'].rstrip('/')}/repos/{os.environ['REPO']}/statuses/{os.environ['HEAD_SHA']}"
+          body = json.dumps({
+              "state": "failure",
+              "context": "quicksilver/gpu-nax",
+              "description": "gpu-nax: fork PRs are not run on the box",
+              "target_url": os.environ["TARGET_URL"],
+          }).encode("utf-8")
+          req = urllib.request.Request(
+              url,
+              data=body,
+              method="POST",
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+                  "Content-Type": "application/json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              assert 200 <= resp.status < 300, f"HTTP {resp.status}"
+          PY
+
+      - name: Checkout base ref (pull_request) so a PR cannot override its own path filter
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Checkout commit (push / workflow_dispatch)
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Run path-filter unit tests and post Lane B commit status
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_SHA: ${{ github.sha }}
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_CONTEXT: ${{ inputs.context }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags origin "$PR_HEAD_SHA"
+            if [ ! -f scripts/ci/gpu-nax-trigger.py ] || [ ! -f scripts/ci/gpu-nax-paths.txt ]; then
+              # Bootstrap only: base commit does not yet contain Lane B trigger files.
+              git checkout "$PR_HEAD_SHA" -- scripts/ci/gpu-nax-paths.txt scripts/ci/gpu-nax-trigger.py scripts/ci/test-gpu-nax-trigger.py
+            fi
+          fi
+          python3 -I scripts/ci/test-gpu-nax-trigger.py -v
+          case "$EVENT_NAME" in
+            pull_request)
+              python3 -I scripts/ci/gpu-nax-trigger.py \
+                --event pull_request \
+                --sha "$PR_HEAD_SHA" \
+                --base-sha "$PR_BASE_SHA" \
+                --repo "$REPO" \
+                --head-repo "$HEAD_REPO" \
+                --paths-file scripts/ci/gpu-nax-paths.txt \
+                --git-diff \
+                --target-url "$TARGET_URL" \
+                --post
+              ;;
+            push)
+              python3 -I scripts/ci/gpu-nax-trigger.py \
+                --event push \
+                --sha "$PUSH_SHA" \
+                --repo "$REPO" \
+                --paths-file scripts/ci/gpu-nax-paths.txt \
+                --target-url "$TARGET_URL" \
+                --post
+              ;;
+            workflow_dispatch)
+              python3 -I scripts/ci/gpu-nax-trigger.py \
+                --event workflow_dispatch \
+                --sha "$INPUT_SHA" \
+                --context "$INPUT_CONTEXT" \
+                --repo "$REPO" \
+                --paths-file scripts/ci/gpu-nax-paths.txt \
+                --target-url "$TARGET_URL" \
+                --post
+              ;;
+            *)
+              echo "gpu-nax-trigger: unexpected event '$EVENT_NAME'" >&2
+              exit 2
+              ;;
+          esac

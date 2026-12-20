@@ -2,7 +2,9 @@
 
 **Proposal.** This refines the decode flow in [DESIGN.md](DESIGN.md) for Apple Silicon. Keep direct Zig encoding, flat CPU replay and the existing MLX boundary. Put lifetime and validation decisions in one submission layer shared by eager execution and replay. The types below describe proposed internal contracts.
 
-See [NEON’s Qwen4 port](QWEN4-PORT.md) for the implementation map and Metal-only fallback policy.
+See the [Qwen4 port](QWEN4-PORT.md) for the implementation map and Metal-only fallback policy.
+
+Today [CommandBuffer and Encoder](../src/encoder.zig) call the backend only through the vtable of the stream that created them. A submission layer built on them serves both the built-in Metal backend and the `libquickmetal.dylib` plugin. [ARCHITECTURE.md](ARCHITECTURE.md#backend-plugins) describes the vtable and the plugin rules.
 
 ## Submission and ownership
 
@@ -16,7 +18,7 @@ Charge live allocations once per device, including persistent weights, state, sc
 
 ## Replay validity and ordering
 
-Extend [ReplayGraph](../src/replay.zig) with an immutable binding schema. Capture through `Encoder.attachRecorder` and publish only after the first execution succeeds. Key by device, model and pipeline generations, math order, specialization, quantization, shapes or validated buckets, layouts, state pool generation and speculative mode. Include baked constants. Compare full descriptors on hash hits. Bind arena offsets relative to the acquired slot or restrict a graph with absolute scratch addresses to its original arena generation.
+Extend [ReplayGraph](../src/replay.zig) with an immutable binding schema. Capture through `Encoder.attachRecorder` on a record-only encoder (`raw == null`, enforcing `live XOR recording`) and publish only after capture completes cleanly. Key by device, model and pipeline generations, math order, specialization, quantization, shapes or validated buckets, layouts, state pool generation and speculative mode. Include baked constants. Compare full descriptors on hash hits. Bind arena offsets relative to the acquired slot or restrict a graph with absolute scratch addresses to its original arena generation.
 
 Before encoding any dispatch, validate every patch ID, device, dtype, shape, stride, alignment, access mode and byte range using checked arithmetic including relative offsets. Compare actual overlap against captured alias groups, including external buffers, following [MLX capture](../src/mlx_compat/mlx.zig). Reject malformed inputs. For legal mismatches, encode eagerly and recapture. Never replay a partially submitted state update.
 

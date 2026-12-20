@@ -69,7 +69,7 @@ This layer runs on the host CPU to compile multi-target kernels and replay recor
 
 - `PipelineCache` (`src/device.zig`) compiles `KernelBundle` sources (`.msl`, `.cuda_c`, `.hip_c`, or `.hsaco`) inside a thread-safe Wyhash map. On macOS, `qs_metal.m` picks Metal 4.1 on macOS 27+, Metal 4.0 on macOS 26+, Metal 3.2 on macOS 15, and Metal 3.1 otherwise.
 - `custom_kernel` (`src/custom_kernel.zig`) generates MLX-compatible Metal Shading Language (MSL) wrappers (`bfloat16_t`, `float16_t`, `Limits<T>`, `elem_to_loc`, identifier-bounded shape/stride params, and 20 Metal attributes). It also handles MLX's `set_init_value` pre-fill via `dispatchWithInit` so `turbonax` and `qwen4_hint8` kernel bodies run without MSL rewrites.
-- `ReplayGraph` (`src/replay.zig`) stores a flat array of `DispatchCmd` records with static buffer slots, inline constants, shared memory sizes, and patchable I/O slot IDs. Calling `enc.attachRecorder(&graph)` records dispatches automatically during step 1, and `graph.replay()` encodes repeat steps with zero allocations.
+- `ReplayGraph` (`src/replay.zig`) stores a flat array of `DispatchCmd` records with static buffer slots, inline constants, shared memory sizes, and patchable I/O slot IDs. Under the `live XOR recording` encoder invariant, calling `try rec_enc.attachRecorder(&graph)` on a record-only encoder (`raw == null`) captures dispatches without executing on live buffers, and `graph.replay()` encodes execution steps with zero allocations.
 
 - `quicksilver.ext.llm` (`src/ext/llm.zig`, `packages/groups/llm/`), `KvPool` (`src/ext/kv_pool.zig`), and `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) add 8 LLM-specific fused GPU kernels and managers: fused residual-add RMSNorm, fused SwiGLU/GeGLU, fused QK-RMSNorm + RoPE + in-place Paged KV append, deterministic Paged GQA FlashAttention (causal, sliding window, softcap), deterministic Softmax/Sigmoid MoE Top-K router, parallel lowest-index greedy argmax, GDN/DeltaNet recurrent step, paged KV block allocator, and ping-pong async round overlap.
 
@@ -100,7 +100,7 @@ The diagram and numbered steps below use matching step numbers to trace one deco
 
 1. The engine binds inputs on the CPU. Persistent weights and KV pools stay resident in `Buffer` objects or cached `WrapCache` entries, while small read-only step inputs (1 to 4,096 bytes) bind inline via `wrapReadOnlyInline`.
 2. The engine opens one command buffer with `ctx.beginCommandBuffer(true)`. If prior MLX or prefill work is still running, `cb.waitSharedEvent(ev, v)` orders the GPU queues without blocking the CPU. The engine then opens one compute encoder with `cb.beginCompute()`.
-3. On the first step for a `(batch_size, query_len, context_bucket)` shape, the engine attaches `enc.attachRecorder(&graph)` and runs the layer loop once against static `Arena` scratch offsets. Each dispatch compiles missing shaders into `PipelineCache`, encodes immediately onto `enc` to execute step 1 on the GPU, and appends its `DispatchCmd` to `graph`.
+3. On the first step for a `(batch_size, query_len, context_bucket)` shape, the engine creates a record-only `Encoder` (`raw = null`), attaches `rec_enc.attachRecorder(&graph)`, and runs the layer loop once against static `Arena` scratch offsets (compiles missing shaders into `PipelineCache` and appends each `DispatchCmd` to `graph` without encoding onto a live Metal command encoder), then replays `graph` onto the live `enc` to execute step 1 on the GPU.
 4. On repeat steps for the same shape, the engine skips both the layer loop and `Arena` bump allocation. It calls `graph.replay(&enc, patch_tensors)` to patch dynamic I/O slots and encode every kernel directly onto the reused `Arena` offsets.
 5. The engine closes the encoder with `enc.end()`, optionally encodes `cb.signalSharedEvent(ev, v + 1)`, and submits work via `cb.commitAsync()` (pipelined overlap) or `cb.commitAndWait()` (synchronous finish).
 6. On unified memory, the host reads token IDs or logits directly via `tensor.hostSlice(...)`, or returns a zero-copy array to stock `mlx-serve` via `mlx_array_new_data_managed_payload`. On discrete GPUs, the host calls `Buffer.copyToHost`. The engine calls `arena.reset()` when switching to a different shape so that new shapes reuse the scratch buffer from offset 0.
@@ -153,7 +153,7 @@ Six gaps separate today's Phase 1 runtime from production serving across Apple, 
 <details>
 <summary>1. Extended M5 Ultra Baseline Table and Run Log IDs</summary>
 
-Additional 2026-12-14 baselines measured on `qualification-host-1` (80-core Apple M5 Ultra, 512 GB):
+Additional 2026-12-14 baselines measured on an 80-core Apple M5 Ultra (512 GB):
 
 | Comparable Workload | Control (`oMLX 0.8.5 · oQ4e-mtp`) | Current Patched Target (`PR 1785`) | Quicksilver Target | Source Run IDs |
 |---|---|---|---|---|
@@ -163,8 +163,6 @@ Additional 2026-12-14 baselines measured on `qualification-host-1` (80-core Appl
 | **1M (`1,032,192`) Prefill (Greedy)** | 5,734 tok/s | 12,764 tok/s | >= 12,764 tok/s | `000000874`, `000000882` |
 | **1M (`1,032,192`) Decode (Greedy)** | 83.8 tok/s | 223.9 tok/s | >= 223.9 tok/s | `000000874`, `000000882` |
 | **GPU Compute Util (`B=64`)** | Not measured | 99.04% (`xctrace`) | >= 99.0% | `qwen4_hint4l.env` |
-
-Queued Phase 1 remote M5 Ultra test job: `boxq` job `000000901-quicksilver-phase1-gputest`.
 
 </details>
 
@@ -244,4 +242,4 @@ Apple Metal shim safety rules (`src/c/qs_metal.h`, `src/c/qs_metal.m`):
 - `qwen4_hint8` plugin (`opt-wave23-stacked` & `feat/quicksilver-metal`): `plugins/qwen4_hint8/` in a local Quicksilver checkout
 - `turbonax` kernel library (`opt-gdn-inplace`): a local `turbonax` checkout on the `opt-gdn-inplace` branch
 - Precedent Obj-C Metal shim in CI: `plugins/turboexl3_glm53f/build.zig` and `plugins/turboexl3_glm53f/src/csrc/glm53f_gpu_warm.m`
-- M5 Ultra 512 GB baseline config and runs (`qualification-host-1`, 2026-12-14): `qwen4_hint4l.env` and `qualification-host-1:~/qwen4-work/final-bench/results/` (`000000870`, `000000874`, `000000875`, `000000877`, `000000878`, `000000882`, `000000883`)
+- M5 Ultra 512 GB baseline runs (2026-12-14): external benchmark receipts (not committed in this repository)

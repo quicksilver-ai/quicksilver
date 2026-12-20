@@ -1,0 +1,69 @@
+# QuickMetal
+
+QuickMetal is the Apple Metal backend of Quicksilver. The same Metal code ships in two forms:
+
+- `libquicksilver` contains it as the built-in Metal backend.
+- `libquickmetal.dylib` contains it as a backend plugin. `src/plugin.zig` exports `qs_backend_plugin_init`, which returns the built-in Metal vtable as a `QsBackendVTable`.
+
+When the runtime finds `libquickmetal.dylib` in a directory that it scans, it uses the plugin instead of the built-in backend. [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md#backend-plugins) describes the C ABI, how the runtime finds and checks plugins, and when the runtime uses a plugin instead of the built-in backend.
+
+## Build from a checkout
+
+Run this from the repository root on macOS:
+
+```sh
+zig build quickmetal -Doptimize=ReleaseFast
+```
+
+The build writes `zig-out/lib/libquickmetal.dylib`. On macOS the build precompiles the Metal kernels and embeds them in the library. This step needs the pinned Metal toolchain, which ARCHITECTURE.md describes. Pass `-Dprecompile-metal=false` to skip it. [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md#metal-kernels-are-build-outputs) describes the precompile step.
+
+To use the plugin, put it in a directory that the runtime scans. The runtime scans `QUICKSILVER_BACKEND_PATH` first, then `.quickpack/backends/` in the working directory. For example:
+
+```sh
+QUICKSILVER_BACKEND_PATH="$PWD/zig-out/lib" <your program>
+```
+
+## Install with qpk
+
+`qpk add backend:metal` adds this package from `quicksilver-ai/quicksilver`. Use Apple Silicon, Zig 0.17.1, and the pinned Metal toolchain. Start in an empty directory with `qpk` on `PATH`. Builds are denied by default, so approve the build before you install:
+
+```sh
+qpk init consumer
+qpk add backend:metal
+qpk resolve quickmetal --endpoint metal
+# Review the selected source and build command before granting permission.
+qpk approve quickmetal --endpoint metal
+qpk install --endpoint metal --allow-builds
+qpk verify
+qpk install --endpoint metal --allow-builds --offline
+```
+
+### Which revision qpk installs
+
+Without `@<rev>`, `backend:metal` uses the revision of the checkout that `qpk` itself was built from. Nobody maintains this revision by hand. The `qpk` build sets it as follows:
+
+1. If you pass `-Dhost-rev=<rev>` to the `qpk` build, it uses that revision. The root `build.zig` forwards this option to `packages/quickpack`.
+2. Otherwise it runs `git rev-parse HEAD` in `packages/quickpack`. It uses the result only when the checkout is this repository, which it checks by the `packages/quickpack/` prefix and the presence of `packages/backends/quickmetal/quickpack.yaml`. The result must be a full 40-character hexadecimal commit hash.
+3. In all other cases, for example a build from a source archive without git metadata, it uses `main`.
+
+`qpk add` writes the selected revision into `quickpack.yaml` and the commit into `quickpack.lock`. `backend:metal@<rev>` selects another revision. That revision must have the same file layout and license files.
+
+`backend:cuda` is different. Without `@<rev>` it uses `main`.
+
+### What qpk stages and builds
+
+qpk does not fetch the whole repository. It stages only the files that the build needs. These include the root `build.zig` and `build.zig.zon`, `include`, `src`, this package, the leaf packages that the build imports, the Metal precompiler `scripts/qs_aot.zig`, the toolchain pin script and table under `scripts/ci/`, and `THIRD-PARTY-MLX.txt`. The full list is `metal_backend_files` in `packages/quickpack/src/manifest.zig`.
+
+The build command is `zig build quickmetal -Doptimize=ReleaseFast` with the compiler cache in `$TMPDIR`. It uses the default precompile setting, so on macOS it precompiles the Metal kernels and needs the pinned Metal toolchain.
+
+qpk builds the library at `.quickpack/backends/quickmetal/zig-out/lib/libquickmetal.dylib` and copies it to `.quickpack/backends/libquickmetal.dylib`, where the runtime finds it. `qpk verify`, offline replay and rollback check that copy against the locked package. `qpk remove quickmetal` deletes it. Run your program from the directory where you ran `qpk install`, or point `QUICKSILVER_BACKEND_PATH` at `.quickpack/backends`. `qpk run` sets that variable for you.
+
+Do not install `github:quicksilver-ai/quicksilver//packages/backends/quickmetal`. That subdirectory alone does not contain the root build that compiles the plugin.
+
+## Tests
+
+| Command | GPU | What it checks |
+| --- | --- | --- |
+| `zig build metal-plugin-gpu-test` | Yes | Builds `libquickmetal.dylib`, loads it through `QUICKSILVER_BACKEND_PATH`, and runs residency, `SlabPool`, concurrent encoders, batch replay and error reporting through the plugin vtable. |
+| `zig build metal-plugin-abi-guard` | No | Builds `zig-out/bin/metal-plugin-abi-guard`. Run it as `metal-plugin-abi-guard <plugin-path>`. The tool loads a built plugin into the current host with no GPU calls. `--expect-abi-mismatch` passes only when the host refuses the plugin with `PluginAbiMismatch`. |
+| `scripts/ci/run-test scripts/test-qpk-metal.sh` | No | Needs a built `qpk`. Checks that `backend:metal` resolves to the checkout `HEAD`, installs and builds the plugin offline, loads it with the ABI guard, checks that an ABI 1 plugin is refused, and removes it. Without the pinned Metal toolchain it skips the build, except in the macOS CI job. |

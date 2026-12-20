@@ -45,7 +45,7 @@ For CI, run `scripts/ci/run-test scripts/test-adapters.sh` after building qpk. T
 
 For Git, GitHub and local path sources, `files` is a list of literal root-relative paths. Directories retain their internal layout. Do not combine this list with `subdir`. Missing paths, overlaps, traversal and symlinked roots are rejected. Quickpack preserves root license and notice files and scans the entire installed selection. The adapter's include path only describes the consumer include root.
 
-On qualification-host-1, a historical manual host run recorded the Metal revision passing two clean workspaces with two installs each; this is not CI gate evidence (`device: unverified, no GPU runner`). Each replay compared the synthesized manifest, lock, notices and complete inventory. A direct GitHub installation also passed verification and offline replay.
+On an Apple M5 Ultra host, a historical manual run recorded the Metal revision passing two clean workspaces with two installs each; this is not CI gate evidence (`device: unverified, no GPU runner`). Each replay compared the synthesized manifest, lock, notices and complete inventory. A direct GitHub installation also passed verification and offline replay.
 
 | Target | Selection | Inventory entries | Installed SHA-256 |
 | --- | --- | ---: | --- |
@@ -63,7 +63,7 @@ RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 scripts/ci/run-test scripts/test-adapters.sh
 
 This verifies the reinstalled package and checks the SHA-256 of the installed SwiGLU body before compiling it into a minimal Metal kernel. The CPU reference uses the same half-precision sigmoid table and rounds after each multiplication. The probe checks every output and the unused end of the buffer. The evidence directory contains `metal two/metal-result.txt` alongside the manifest, lock, notices and inventories.
 
-At the pinned revision on qualification-host-1 (Apple M5 Ultra), a historical manual host run recorded that all 2,035 results matched bit-for-bit; reassociating the two multiplications changed 592 reference results. This is a historical manual host observation, not CI gate evidence (`device: unverified, no GPU runner`). All 13 guard elements were unchanged and package verification passed after dispatch. This checks one primitive and its operation order. It does not validate the entire model or the upstream runtime.
+At the pinned revision on an Apple M5 Ultra host, a historical manual run recorded that all 2,035 results matched bit-for-bit; reassociating the two multiplications changed 592 reference results. This is a historical manual host observation, not CI gate evidence (`device: unverified, no GPU runner`). All 13 guard elements were unchanged and package verification passed after dispatch. This checks one primitive and its operation order. It does not validate the entire model or the upstream runtime.
 
 ## Override a kernel from another repository
 
@@ -85,19 +85,4 @@ Use your repository and a published tag. Choose one selector. `tag` resolves an 
 
 ## QuickMetal installation
 
-On Apple Silicon with Zig 0.17.1 and Xcode available, start in an empty directory with `qpk` on `PATH`.
-
-```sh
-qpk init consumer
-qpk add backend:metal
-qpk resolve quickmetal --endpoint metal
-# Review the selected source and build command before granting permission.
-qpk approve quickmetal --endpoint metal
-qpk install --endpoint metal --allow-builds
-qpk verify
-qpk install --endpoint metal --allow-builds --offline
-```
-
-`backend:metal` derives its default revision from the host checkout it was built with (with no separate hand-maintained pin) and stages the minimal root Zig build, Metal shader precompiler, runtime, leaf packages, headers, MLX notices, and QuickMetal package. An explicit `@<rev>` must provide this layout and license metadata. The loader copy at `.quickpack/backends/libquickmetal.dylib` is checked against the locked package during verification, offline replay, and rollback.
-
-Run `scripts/ci/run-test scripts/test-qpk-metal.sh` from the checkout after building `qpk` and `metal-plugin-abi-guard` to exercise offline installation, plugin build, headless ABI verification, and removal.
+`qpk add backend:metal` installs the Metal backend plugin `libquickmetal.dylib`. The [QuickMetal README](../packages/backends/quickmetal/README.md) gives the commands, how qpk selects the revision, which files it stages, and the tests.
