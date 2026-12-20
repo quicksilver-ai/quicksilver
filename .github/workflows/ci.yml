@@ -59,6 +59,15 @@ jobs:
           QS_EAGER_V2=1 zig build qsenv-test test
           zig build registry-tsan-test
           QS_EAGER_V2=1 zig build registry-tsan-test
+          zig build slice-a-tsan-test
+          zig build residency-tsan-test
+          QS_EAGER_V2=1 zig build residency-hold-test -Doptimize=ReleaseSafe
+
+      - name: Consumer dependency fixture (path + .paths-filtered archive + Metal precompile)
+        run: |
+          scripts/ci/run-test scripts/test-consumer-fixture.sh
+          scripts/ci/run-test scripts/test-mg1-core-graph.sh
+          zig build mg1-graph-audit -Dprecompile-metal=false
 
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
         run: zig build quickengine-tsan-test
@@ -120,13 +129,41 @@ jobs:
           done
 
       - name: VL-D C and AOT gate regression tests (`scripts/test-vl-d-c-gates.sh`)
-        run: scripts/ci/run-test scripts/test-vl-d-c-gates.sh
+        run: |
+          scripts/ci/run-test scripts/test-vl-d-c-gates.sh
+          scripts/ci/run-test scripts/test-toolchain-identity.sh
 
-      - name: External consumer createModule & build.zig.zon .paths smoke (`scripts/test-createmodule-consumer.sh`)
-        run: scripts/ci/run-test scripts/test-createmodule-consumer.sh
+      - name: Standalone quickgroup-common unit tests
+        run: (cd packages/groups/common && zig build test)
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
-        run: zig build gpu-test-build -Doptimize=ReleaseFast
+        run: zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
+
+      - name: Run Metal GPU test binary with skip allow-list (Lane A)
+        run: |
+          zig test scripts/ci/gpu-test-runner-fixture.zig --test-no-exec -femit-bin="$RUNNER_TEMP/gpu-runner-fixture"
+          QS_GPU_RUNNER_FIXTURE_BIN="$RUNNER_TEMP/gpu-runner-fixture" python3 -I scripts/ci/test-run-gpu-tests.py -v
+          python3 -I scripts/ci/run-gpu-tests.py \
+            --binary ./zig-out/bin/quicksilver-gpu-test \
+            --allowlist src/gpu_tests_skip_allowlist.txt \
+            --summary-out "$RUNNER_TEMP/gpu-test-summary.txt" \
+            --log-out "$RUNNER_TEMP/gpu-test.log"
+
+      - name: Upload GPU test summary artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gpu-test-summary-macos
+          path: |
+            ${{ runner.temp }}/gpu-test-summary.txt
+            ${{ runner.temp }}/gpu-test.log
+
+      - name: Build and run Metal plugin E2E test (`metal-plugin-gpu-test`, PG-V3 T8)
+        run: |
+          zig build metal-plugin-gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
+          plugin_dir=$(mktemp -d "$RUNNER_TEMP/metal-plugin.XXXXXX")
+          cp zig-out/lib/libquickmetal.dylib "$plugin_dir/libquickmetal.dylib"
+          QUICKSILVER_BACKEND_PATH="$plugin_dir" ./zig-out/bin/metal-plugin-e2e-test
 
   fsopen-linux:
     name: fsopen Linux tests

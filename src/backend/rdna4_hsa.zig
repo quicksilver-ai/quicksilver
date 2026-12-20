@@ -113,6 +113,10 @@ fn unimplCommit(_: *anyopaque) Error!void {
 fn unimplWait(_: *anyopaque) Error!hal.Timing {
     return Error.UnsupportedOperation;
 }
+fn unimplAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
+    // no completion hook (#295)
+    return Error.UnsupportedOperation;
+}
 fn lastError() []const u8 {
     return "Direct AMD RDNA 4 (GFX12: gfx1200/gfx1201) HSA-AQL backend is not enabled in this build (compile on Linux RDNA 4 host with /dev/kfd / libhsa-runtime64)";
 }
@@ -155,7 +159,7 @@ pub const vtable: hal.VTable = .{
     .encLaunchBlocks = noopLaunch,
     .encLaunchThreads = noopLaunch,
     .encEnd = noopRelease,
-    .cmdAddCompletedHandler = null,
+    .cmdAddCompletedHandler = unimplAddCompletedHandler,
     .cmdCommitAsync = unimplCommit,
     .cmdWait = unimplWait,
     .cmdCommitAndWait = unimplWait,

@@ -10,8 +10,8 @@ const registry = @import("registry.zig");
 const safetensors_meta = @import("containers/safetensors_meta.zig");
 const gguf = @import("containers/gguf.zig");
 const manifest = @import("containers/manifest.zig");
-const row_codec = @import("codecs/row_codec.zig");
 const decode_cpu = @import("decode_cpu.zig");
+const layout = @import("layout.zig");
 
 pub const MAX_DIMS: usize = safetensors_meta.MAX_DIMS;
 pub const DTypeTag = safetensors_meta.DTypeTag;
@@ -168,33 +168,13 @@ pub const Encoding = struct {
     }
 
     /// True iff `decode_cpu.WeightPlan` implements CPU reference decoding for this exact
-    /// encoding (format, storage, orientation, group_size, block_m, scale_layout, scale_dtype,
-    /// zero_point, transform, pack_order). Refuses any layout field not implemented by
-    /// `decode_cpu.WeightPlan` / `row_codec.dequantizeRow`, and refuses all split layouts until `#183`.
+    /// encoding (format, storage, and every fixed field in `layout.rule`). Refuses any layout
+    /// field not implemented by `decode_cpu.WeightPlan` / `row_codec.dequantizeRow`, and refuses
+    /// all split layouts until `#183`.
     pub fn canDecodeCpu(self: Encoding) bool {
-        if (self.orientation != .row_major_nt) return false;
-        if (self.pack_order != .default) return false;
-        if (self.block_m != 1) return false;
-        return switch (self.format) {
-            .dense => |tag| self.storage == .raw_dense and
-                decode_cpu.WeightPlan.isSupportedDenseTag(tag) and
-                self.group_size == 0 and
-                self.scale_layout == .none and
-                self.scale_dtype == .none and
-                self.zero_point == .none and
-                self.transform == .none,
-            .quant => |qf| blk: {
-                if (self.storage != .interleaved_blocks) break :blk false;
-                const spec = row_codec.interleavedSpec(qf);
-                const want_scale_layout: ScaleLayout = if (spec.is_dense_float) .none else .inline_block;
-                break :blk self.group_size == spec.group_size and
-                    self.scale_layout == want_scale_layout and
-                    self.scale_dtype == spec.scale_dtype and
-                    self.zero_point == spec.zero_point and
-                    self.transform == spec.transform;
-            },
-            .int8_sym => false,
-        };
+        if (!layout.cpuSupportsPair(self.format, self.storage)) return false;
+        const r = layout.rule(self.format, self.storage) orelse return false;
+        return layout.matchesRuleFixed(self, r);
     }
 };
 
@@ -237,12 +217,12 @@ pub const WeightDescriptor = struct {
         if (end > shard.len) return error.InvalidShape;
 
         const width = std.math.cast(usize, self.logical_shape[self.logical_ndim - 1]) orelse return error.InvalidShape;
-        const layout: decode_cpu.WeightPlan.Layout = switch (self.encoding.format) {
+        const plan_layout: decode_cpu.WeightPlan.Layout = switch (self.encoding.format) {
             .dense => |tag| decode_cpu.WeightPlan.layoutForDTypeTag(tag) catch return error.UnsupportedDecodeLayout,
             .quant => |qf| .{ .blocks = qf },
             .int8_sym => return error.UnsupportedDecodeLayout,
         };
-        return decode_cpu.WeightPlan.init(layout, width, shard[start..end]);
+        return decode_cpu.WeightPlan.init(plan_layout, width, shard[start..end]);
     }
 };
 
@@ -276,12 +256,25 @@ pub fn scaleDTypeMatchesSafetensors(scale_dtype: ScaleDType, tag: DTypeTag) bool
     };
 }
 
-/// Convert a Safetensors scale companion `DTypeTag` to `ScaleDType` when unambiguous.
-pub fn scaleDTypeFromFloatTag(tag: DTypeTag) ?ScaleDType {
+/// Single-owner Safetensors scale companion `DTypeTag -> ScaleDType` observation.
+/// Maps `uint8` to `.e8m0`; the per-format `layout.Rule` observed set resolves whether
+/// `.e8m0` is permitted (no observed set contains both `.e8m0` and LUT selector tags).
+pub fn observeScaleDTypeTag(tag: DTypeTag) ?ScaleDType {
     return switch (tag) {
         .float32 => .f32,
         .bfloat16 => .bf16,
         .float16 => .f16,
+        .uint8 => .e8m0,
+        .f8_e4m3 => .fp8_e4m3,
+        else => null,
+    };
+}
+
+/// Filter `observeScaleDTypeTag` to IEEE/bfloat floating-point scale companions (`f32`/`bf16`/`f16`).
+pub fn scaleDTypeFromFloatTag(tag: DTypeTag) ?ScaleDType {
+    const dt = observeScaleDTypeTag(tag) orelse return null;
+    return switch (dt) {
+        .f32, .bf16, .f16 => dt,
         else => null,
     };
 }

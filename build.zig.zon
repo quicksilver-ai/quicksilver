@@ -21,8 +21,10 @@
     },
     .dependencies = .{
         .fsopen = .{ .path = "packages/fsopen" },
+        .qsenv = .{ .path = "packages/qsenv" },
         .qsyaml = .{ .path = "packages/qsyaml" },
         .quickdevice = .{ .path = "packages/quickdevice" },
+        .quickgroup_common = .{ .path = "packages/groups/common" },
         .quickpack = .{ .path = "packages/quickpack", .lazy = true },
     },
 }

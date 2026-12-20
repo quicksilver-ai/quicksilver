@@ -1,3 +1,7 @@
+//! Opt-in CUDA ops hardware tests.
+//! Note (Residency rev 2.7 D3): `commitAndWait()` calls below (`:51`, `:139`, `:199`) currently
+//! return `Error.UnsupportedOperation` on the built-in CUDA backend until CUDA implements a
+//! completion-thread hook (#295).
 const std = @import("std");
 const device = @import("device.zig");
 const Buffer = @import("buffer.zig").Buffer;
