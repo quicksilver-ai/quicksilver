@@ -4,6 +4,7 @@
 const std = @import("std");
 const op_contract = @import("op_contract");
 const kg_ops = @import("quickgroup_ops");
+const kg_nax = @import("quickgroup_nax");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -19,7 +20,7 @@ const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 
 pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
-pub const NAX_OPS_MSL = @embedFile("metal/qs_nax_ops.metal");
+pub const NAX_OPS_MSL = kg_nax.NAX_OPS_MSL;
 
 const QsEmbedParams = extern struct {
     M: u32,

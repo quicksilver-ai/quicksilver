@@ -539,6 +539,12 @@ def main() -> int:
     )
     ap.add_argument("--repo-root", default=".", help="repository root containing packages/groups and src/")
     ap.add_argument("--kernels", nargs="+", required=True, help="unit:kernel_name pairs")
+    ap.add_argument(
+        "--metal-std",
+        choices=("both", "metal3.2", "metal4.0"),
+        default="both",
+        help="Metal language standard(s) to compile and compare (default: both)",
+    )
     ap.add_argument("--skip-negative", action="store_true", help="skip negative fixtures")
     args = ap.parse_args()
 
@@ -589,8 +595,8 @@ def main() -> int:
             if not run_negative_fixtures(tmp, cand_metal_m):
                 return 1
 
-        base_ll = compile_to_air_ll(baseline_msl, tmp, "baseline", std="metal3.2")
-        base_ll4 = compile_to_air_ll(baseline_msl, tmp, "baseline", std="metal4.0")
+        stds = ("metal3.2", "metal4.0") if args.metal_std == "both" else (args.metal_std,)
+        base_lls: dict[str, str] = {std: compile_to_air_ll(baseline_msl, tmp, "baseline", std=std) for std in stds}
         compiled_units: dict[tuple[str, str], str] = {}
 
         for spec in args.kernels:
@@ -605,7 +611,7 @@ def main() -> int:
                 if extract_compile_tuple(cand_host_zig, cand_metal_m, dfn_pre, cand_manifest_modes)["math_mode"] == "mlx_safe":
                     cand_defines = ["-DQS_FP_CONTRACT_ON=1"]
             unit_key = (unit, tuple(cand_defines))
-            for std in ("metal3.2", "metal4.0"):
+            for std in stds:
                 if (unit_key, std) not in compiled_units:
                     unit_src = read_text(unit_paths[unit])
                     msl = assemble_portable(hdr_src, unit_src) if '#include "qs_kernel.h"' in unit_src else unit_src
@@ -613,10 +619,18 @@ def main() -> int:
                         msl, tmp, f"{unit}_{len(cand_defines)}", std=std, extra_defines=cand_defines
                     )
 
-            ok3, diff3, n_base, n_cand = compare_kernel(base_ll, compiled_units[(unit_key, "metal3.2")], fn_name)
-            ok4, diff4, _, _ = compare_kernel(base_ll4, compiled_units[(unit_key, "metal4.0")], fn_name)
-            ok = ok3 and ok4
-            diff = diff3 if not ok3 else diff4
+            ok = True
+            diff: list[str] = []
+            n_base = 0
+            n_cand = 0
+            for std in stds:
+                ok_s, diff_s, nb_s, nc_s = compare_kernel(base_lls[std], compiled_units[(unit_key, std)], fn_name)
+                if n_base == 0:
+                    n_base, n_cand = nb_s, nc_s
+                if not ok_s and ok:
+                    ok = False
+                    diff = diff_s
+                    n_base, n_cand = nb_s, nc_s
 
             extra_info = ""
             if fn_name in KERNEL_TO_HOST_DISPATCH:
@@ -642,8 +656,9 @@ def main() -> int:
                     print(f"  candidate: {format_compile(cand_compile)}")
                     continue
 
+            std_label = "+".join(stds)
             if ok:
-                print(f"[PASS] {unit}:{fn_name} (AIR+attrs+!air.kernel identical metal3.2+metal4.0, {n_base} IR lines{extra_info})")
+                print(f"[PASS] {unit}:{fn_name} (AIR+attrs+!air.kernel identical {std_label}, {n_base} IR lines{extra_info})")
             else:
                 all_ok = False
                 print(f"[FAIL] {unit}:{fn_name} (baseline={n_base}, candidate={n_cand}, diff={len(diff)} lines)")
