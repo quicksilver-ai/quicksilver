@@ -1221,10 +1221,14 @@ pub fn build(b: *std.Build) void {
         .name = "qsyaml-oracle",
         .root_module = qsyaml_oracle_mod,
     });
+    const run_qsyaml_oracle_self_test = b.addSystemCommand(&.{"ruby"});
+    run_qsyaml_oracle_self_test.addFileArg(b.path("packages/qsyaml/test_oracle.rb"));
+    run_qsyaml_oracle_self_test.addFileArg(b.path("packages/qsyaml/oracle.rb"));
     const run_qsyaml_oracle = b.addRunArtifact(qsyaml_oracle_exe);
     run_qsyaml_oracle.addFileArg(b.path("packages/qsyaml/oracle.rb"));
     run_qsyaml_oracle.addDirectoryArg(b.path("."));
     const qsyaml_oracle_step = b.step("qsyaml-oracle", "Run 10k-case Ruby Psych event and ScalarScanner oracle against qsyaml");
+    qsyaml_oracle_step.dependOn(&run_qsyaml_oracle_self_test.step);
     qsyaml_oracle_step.dependOn(&run_qsyaml_oracle.step);
     test_step.dependOn(qsyaml_oracle_step);
 
