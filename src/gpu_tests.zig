@@ -11850,7 +11850,7 @@ test "gpu: function constants specialize one function into separate cached pipel
         defer cb.release();
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso);
-        try enc.setBuffer(out_buf.raw, 0, 0);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
