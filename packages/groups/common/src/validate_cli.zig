@@ -4,17 +4,40 @@
 //! Reports concrete parsed facts on stdout. Never prints "OK" or any precision/bit-exact verdict.
 //! Usage:
 //!   qs-kg-validate metallib <file> <entries_csv>
+//!   qs-kg-validate parse-verify   (reads raw 6-field TSV record from stdin, emits named key=value lines)
 
 const std = @import("std");
+const metal_verify_record = @import("metal_verify_record");
 const validators = @import("validators.zig");
+
+const MAX_VERIFY_STDIN_BYTES: usize = 16 * 1024;
 
 fn usage() noreturn {
     std.debug.print(
         "usage:\n" ++
-            "  qs-kg-validate metallib <file> <entries_csv>\n",
+            "  qs-kg-validate metallib <file> <entries_csv>\n" ++
+            "  qs-kg-validate parse-verify\n",
         .{},
     );
     std.process.exit(2);
+}
+
+fn readStdinBounded(allocator: std.mem.Allocator, io: std.Io, max_bytes: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const stdin_file = std.Io.File.stdin();
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        var iov = [_][]u8{&chunk};
+        const n = stdin_file.readStreaming(io, &iov) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        if (out.items.len + n > max_bytes) return error.StreamTooLong;
+        try out.appendSlice(allocator, chunk[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 fn fail(mode: []const u8, err: anyerror) noreturn {
@@ -48,6 +71,16 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len < 2) usage();
     const mode = args[1];
+    if (std.mem.eql(u8, mode, "parse-verify")) {
+        if (args.len != 2) usage();
+        const raw = readStdinBounded(allocator, init.io, MAX_VERIFY_STDIN_BYTES) catch |err| fail(mode, err);
+        defer allocator.free(raw);
+        const rec = metal_verify_record.parse(raw) catch |err| fail(mode, err);
+        const formatted = try metal_verify_record.formatNamedFields(allocator, rec);
+        defer allocator.free(formatted);
+        try std.Io.File.stdout().writeStreamingAll(init.io, formatted);
+        return;
+    }
     if (!std.mem.eql(u8, mode, "metallib")) {
         std.debug.print("unknown mode: {s}\n", .{mode});
         std.process.exit(2);
@@ -221,4 +254,68 @@ test "validate_cli: CLI exit codes 0, 1, 2, 3 and stdout/stderr separation" {
     try std.testing.expect(r0.term == .exited and r0.term.exited == 0);
     try std.testing.expect(std.mem.indexOf(u8, r0.stdout, "[qs-kg-validate] status=parsed mode=metallib") != null);
     try std.testing.expect(std.mem.indexOf(u8, r0.stdout, "symbols=3") != null);
+}
+
+test "validate_cli: parse-verify conforms to metal_verify_record single-owner rules" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cli_path = @import("kg_cli_test_opts").validate_cli_path;
+
+    for (metal_verify_record.conformance_cases) |tc| {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ cli_path, "parse-verify" },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        });
+        if (tc.input.len > 0) {
+            try child.stdin.?.writeStreamingAll(io, tc.input);
+        }
+        child.stdin.?.close(io);
+        child.stdin = null;
+
+        var stdout_buf: std.ArrayList(u8) = .empty;
+        defer stdout_buf.deinit(allocator);
+        var chunk: [4096]u8 = undefined;
+        while (true) {
+            var iov = [_][]u8{&chunk};
+            const n = child.stdout.?.readStreaming(io, &iov) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (n == 0) break;
+            try stdout_buf.appendSlice(allocator, chunk[0..n]);
+        }
+
+        var stderr_buf: std.ArrayList(u8) = .empty;
+        defer stderr_buf.deinit(allocator);
+        while (true) {
+            var iov = [_][]u8{&chunk};
+            const n = child.stderr.?.readStreaming(io, &iov) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (n == 0) break;
+            try stderr_buf.appendSlice(allocator, chunk[0..n]);
+        }
+
+        const term = try child.wait(io);
+        if (tc.expected_error) |want_err| {
+            try std.testing.expect(term == .exited and term.exited == 1);
+            try std.testing.expectEqual(@as(usize, 0), stdout_buf.items.len);
+            try std.testing.expect(std.mem.indexOf(u8, stderr_buf.items, @errorName(want_err)) != null);
+        } else {
+            try std.testing.expect(term == .exited and term.exited == 0);
+            try std.testing.expectEqual(@as(usize, 0), stderr_buf.items.len);
+            try std.testing.expectEqualStrings(
+                "metal_bin=/tc/bin/metal\n" ++
+                    "metallib_bin=/tc/bin/metallib\n" ++
+                    "admitted_ver=32023.922\n" ++
+                    "full_ver=32023.922.4\n" ++
+                    "installed_dir=/tc/bin\n" ++
+                    "developer_dir=/dev/dir\n",
+                stdout_buf.items,
+            );
+        }
+    }
 }

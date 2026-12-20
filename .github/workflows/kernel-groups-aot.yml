@@ -88,7 +88,7 @@ jobs:
 
       - name: Compile all .qk.hpp, .qkh.hpp, and generated fusion kernels to Metal metallibs
         run: |
-          zig build quickgroup-common-test quickgroup-nax-int8-test quickgroup-nax-bf16-test qs-fusion-gen
+          zig build quickgroup-common-test quickgroup-nax-int8-test quickgroup-nax-bf16-test qs-fusion-gen qs-kg-validate
           (cd packages/groups/common && zig build test)
           FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
           rm -rf "${FUSION_OUT}"

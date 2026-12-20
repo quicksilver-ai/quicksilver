@@ -6,7 +6,8 @@
 //!    `smoke_rope_empty`) with the row's own `MathOrder` -> `MathMode` flags:
 //!    - Always on (macOS + Linux CI): freestanding NVPTX LLVM IR via `zig c++`.
 //!    - On macOS: pinned Apple `metal` resolved strictly via
-//!      `scripts/ci/fetch-pinned.sh --verify metal-toolchain` (5-field TSV; field 0 = `metal`).
+//!      `scripts/ci/fetch-pinned.sh --verify metal-toolchain` (6-field TSV parsed by
+//!      `quickgroup_common.metal_verify_record.parse`; field 0 = `metal`).
 //!      Under `CI`, any non-zero `--verify` exit fails closed (never skips). Outside `CI`,
 //!      absence prints an explicit `SKIP` line.
 //! 2. Zero-overhead proofs (both NVPTX LLVM IR and Apple Metal AIR via `metal -S -emit-llvm`):
@@ -279,21 +280,12 @@ const MetalVerifyResult = union(enum) {
     absent: struct { rc: u8, stderr: []u8 },
 };
 
-/// Parses exact 6-field single-line TSV stdout from `fetch-pinned.sh --verify metal-toolchain`:
-/// `metal_bin \t metallib_bin \t admitted_ver \t full_ver \t installed_dir \t developer_dir`.
+/// Parses exact 6-field single-line TSV stdout from `fetch-pinned.sh --verify metal-toolchain`
+/// via the single-owner `quickgroup_common.metal_verify_record.parse` parser.
 fn parseMetalVerifyStdout(stdout: []const u8) ![]const u8 {
-    const trimmed = std.mem.trim(u8, stdout, " \t\r\n");
-    if (std.mem.indexOfAny(u8, trimmed, "\r\n") != null) return error.MalformedMetalVerifyOutput;
-    var fields = std.mem.splitScalar(u8, trimmed, '\t');
-    const metal_bin = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    const dev_dir = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    if (fields.next() != null) return error.MalformedMetalVerifyOutput;
-    if (metal_bin.len == 0 or dev_dir.len == 0) return error.MalformedMetalVerifyOutput;
-    return metal_bin;
+    const rec = kg_common.metal_verify_record.parse(stdout) catch
+        return error.MalformedMetalVerifyOutput;
+    return rec.metal_bin;
 }
 
 fn verifyPinnedMetalToolchain(
@@ -758,35 +750,17 @@ test "zero-overhead: mutant detector catches identical IR and passes on differin
     try std.testing.expectError(error.EmptyHookOverheadDetected, checkPairAndMutant("unit-overhead", base_ir, diff_ir, diff_ir));
 }
 
-test "zero-overhead: verifyPinnedMetalToolchain refuses 6-field and multi-line verify stdout" {
+test "zero-overhead: verifyPinnedMetalToolchain conforms to metal_verify_record single-owner rules" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
-    // Direct parser checks: valid 6 fields pass; 5 fields, 7 fields, empty field 0, and multi-line fail.
-    try std.testing.expectEqualStrings(
-        "/usr/bin/true",
-        try parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\n"),
-    );
-    try std.testing.expectError(
-        error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\n"),
-    );
-    try std.testing.expectError(
-        error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\tEXTRA\n"),
-    );
-    try std.testing.expectError(
-        error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\n"),
-    );
-    try std.testing.expectError(
-        error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\nsecond-line\n"),
-    );
-    try std.testing.expectError(
-        error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\r\nsecond-line\r\n"),
-    );
+    for (kg_common.metal_verify_record.conformance_cases) |tc| {
+        if (tc.expected_error != null) {
+            try std.testing.expectError(error.MalformedMetalVerifyOutput, parseMetalVerifyStdout(tc.input));
+        } else {
+            try std.testing.expectEqualStrings("/tc/bin/metal", try parseMetalVerifyStdout(tc.input));
+        }
+    }
 
     // End-to-end verifyPinnedMetalToolchain with fake --verify scripts printing a real executable
     // path in field 0: 7 fields and multi-line must both fail directly with MalformedMetalVerifyOutput.

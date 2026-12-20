@@ -17,13 +17,17 @@ fn addValidateCli(
     optimize: std.builtin.OptimizeMode,
     root_source: std.Build.LazyPath,
     cli_smoke_msl_mod: *std.Build.Module,
+    metal_verify_mod: *std.Build.Module,
     val_opts: *std.Build.Step.Options,
 ) *std.Build.Step.Compile {
     const cli_mod = b.createModule(.{
         .root_source_file = root_source,
         .target = b.graph.host,
         .optimize = optimize,
-        .imports = &.{.{ .name = "quickgroup_common_smoke_msl", .module = cli_smoke_msl_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_common_smoke_msl", .module = cli_smoke_msl_mod },
+            .{ .name = "metal_verify_record", .module = metal_verify_mod },
+        },
     });
     cli_mod.addOptions("kg_val_opts", val_opts);
     return b.addExecutable(.{
@@ -59,6 +63,11 @@ pub fn build(b: *std.Build) void {
     const hdr_mod = b.addModule("quickgroup_common_header", .{
         .root_source_file = b.path("header.zig"),
     });
+    const metal_verify_mod = b.addModule("metal_verify_record", .{
+        .root_source_file = b.path("src/metal_verify_record.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const smoke_msl_mod = b.addModule("quickgroup_common_smoke_msl", .{
         .root_source_file = b.path("smoke_msl.zig"),
         .imports = &.{.{ .name = "quickgroup_common_header", .module = hdr_mod }},
@@ -70,12 +79,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quickgroup_common_header", .module = hdr_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = smoke_msl_mod },
+            .{ .name = "metal_verify_record", .module = metal_verify_mod },
         },
     });
     mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = ptx_out });
     mod.addOptions("kg_val_opts", val_opts);
 
-    const val_cli = addValidateCli(b, optimize, b.path("src/validate_cli.zig"), smoke_msl_mod, val_opts);
+    const val_cli = addValidateCli(b, optimize, b.path("src/validate_cli.zig"), smoke_msl_mod, metal_verify_mod, val_opts);
     b.installArtifact(val_cli);
     mod.addOptions("kg_cli_test_opts", addCliTestOptions(b, val_cli));
 
@@ -84,6 +94,11 @@ pub fn build(b: *std.Build) void {
         .root_module = mod,
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
+    const metal_verify_tests = b.addTest(.{
+        .name = "metal-verify-record-test",
+        .root_module = metal_verify_mod,
+    });
+    const run_metal_verify_tests = b.addRunArtifact(metal_verify_tests);
 
     // Compile and run the REAL `qs_kernel.h` HIP/AMDGCN branch in both precise and fast modes for Wave32 & Wave64.
     const w64_precise_mod = b.createModule(.{
@@ -118,6 +133,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run quickgroup-common unit tests");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_metal_verify_tests.step);
     test_step.dependOn(&b.addRunArtifact(w64_precise_exe).step);
     test_step.dependOn(&b.addRunArtifact(w64_fast_exe).step);
 }

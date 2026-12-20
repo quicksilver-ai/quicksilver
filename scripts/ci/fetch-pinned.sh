@@ -480,8 +480,12 @@ verify_metal_toolchain() {
     echo "fetch-pinned: Metal compiler not found via xcrun -sdk macosx --find metal" >&2
     return 3
   fi
-  if [[ "$metal_bin" == *$'\t'* ]] || [[ "$metal_bin" == *$'\n'* ]]; then
+  if [[ "$metal_bin" == *$'\t'* ]] || [[ "$metal_bin" == *$'\n'* ]] || [[ "$metal_bin" == *$'\r'* ]]; then
     echo "fetch-pinned: metal path contains tab or newline (refused)" >&2
+    return 1
+  fi
+  if [[ "$metal_bin" != /* ]]; then
+    echo "fetch-pinned: metal path must be absolute (got '${metal_bin}')" >&2
     return 1
   fi
   if [ ! -x "$metal_bin" ]; then
@@ -531,8 +535,12 @@ verify_metal_toolchain() {
   local tool_dir metallib_bin sib sib_path sib_out sib_ver first_sib_ver=""
   tool_dir="$(dirname -- "$metal_bin")"
   metallib_bin="${tool_dir}/metallib"
-  if [[ "$metallib_bin" == *$'\t'* ]] || [[ "$metallib_bin" == *$'\n'* ]]; then
+  if [[ "$metallib_bin" == *$'\t'* ]] || [[ "$metallib_bin" == *$'\n'* ]] || [[ "$metallib_bin" == *$'\r'* ]]; then
     echo "fetch-pinned: metallib path contains tab or newline (refused)" >&2
+    return 1
+  fi
+  if [[ "$metallib_bin" != /* ]]; then
+    echo "fetch-pinned: metallib path must be absolute (got '${metallib_bin}')" >&2
     return 1
   fi
   if [ ! -f "$metallib_bin" ] || [ ! -x "$metallib_bin" ]; then
@@ -591,8 +599,12 @@ verify_metal_toolchain() {
 
   local installed_dir=""
   installed_dir="$(parse_metal_installed_dir "$ver_out")"
-  if [[ "$installed_dir" == *$'\t'* ]] || [[ "$installed_dir" == *$'\n'* ]]; then
+  if [[ "$installed_dir" == *$'\t'* ]] || [[ "$installed_dir" == *$'\n'* ]] || [[ "$installed_dir" == *$'\r'* ]]; then
     echo "fetch-pinned: InstalledDir contains tab or newline (refused)" >&2
+    return 1
+  fi
+  if [ -z "$installed_dir" ] || [[ "$installed_dir" != /* ]]; then
+    echo "fetch-pinned: cannot resolve absolute InstalledDir from '${metal_bin} --version' (got '${installed_dir}')" >&2
     return 1
   fi
 
@@ -600,12 +612,12 @@ verify_metal_toolchain() {
   if [ -z "$effective_dev_dir" ] && command -v xcode-select >/dev/null 2>&1; then
     effective_dev_dir="$(xcode-select -p 2>/dev/null || true)"
   fi
-  if [ -z "$effective_dev_dir" ] || [[ "$effective_dev_dir" != /* ]]; then
-    echo "fetch-pinned: cannot resolve absolute DEVELOPER_DIR (got '${effective_dev_dir}')" >&2
+  if [[ "$effective_dev_dir" == *$'\t'* ]] || [[ "$effective_dev_dir" == *$'\n'* ]] || [[ "$effective_dev_dir" == *$'\r'* ]]; then
+    echo "fetch-pinned: DEVELOPER_DIR contains tab or newline (refused)" >&2
     return 1
   fi
-  if [[ "$effective_dev_dir" == *$'\t'* ]] || [[ "$effective_dev_dir" == *$'\n'* ]]; then
-    echo "fetch-pinned: DEVELOPER_DIR contains tab or newline (refused)" >&2
+  if [ -z "$effective_dev_dir" ] || [[ "$effective_dev_dir" != /* ]]; then
+    echo "fetch-pinned: cannot resolve absolute DEVELOPER_DIR (got '${effective_dev_dir}')" >&2
     return 1
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$metal_bin" "$metallib_bin" "$metal_ver" "$full_ver" "$installed_dir" "$effective_dev_dir"
