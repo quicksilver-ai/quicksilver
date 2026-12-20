@@ -5,6 +5,7 @@
 //! `.quickpack/runtime` for per-project `toolchain: quicksilver:` pinning.
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const activation = @import("activation.zig");
 const approval = @import("approval.zig");
 const fetcher = @import("fetcher.zig");
@@ -444,21 +445,19 @@ pub fn useVersion(allocator: Allocator, io: std.Io, version: []const u8) !void {
 pub fn listVersions(allocator: Allocator) !void {
     const root = try toolchainsRoot(allocator);
     defer allocator.free(root);
-    const root_z = try allocator.dupeSentinel(u8, root, 0);
-    defer allocator.free(root_z);
-
-    const dir = std.c.opendir(root_z.ptr) orelse {
+    var dir = fsopen.openDir(allocator, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 }) catch {
         std.debug.print("qpk: no Quicksilver runtimes installed yet (run `qpk runtime install main`)\n", .{});
         return;
     };
-    defer _ = std.c.closedir(dir);
+    defer dir.close();
 
     std.debug.print("Installed Quicksilver runtimes ({s}):\n", .{root});
     var found: usize = 0;
-    while (std.c.readdir(dir)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
-        if (name[0] == '.') continue;
-        std.debug.print("  - {s}\n", .{name});
+    var it = fsopen.iterate(allocator, dir.fd) catch return;
+    defer it.deinit();
+    while (it.next() catch null) |ent| {
+        if (ent.name[0] == '.') continue;
+        std.debug.print("  - {s}\n", .{ent.name});
         found += 1;
     }
     if (found == 0) {
@@ -481,17 +480,25 @@ pub fn rollbackVersion(allocator: Allocator, io: std.Io, version: []const u8) !v
     const installed = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, version }, 0);
     try recoverRuntime(a, io, versions, installed);
     const current_epoch = try activation.readEpoch(a, io, versions);
-    const marker = try std.fmt.allocPrint(a, "{s}/.qpk-previous", .{installed});
-    const record = try cwd.readFileAlloc(io, marker, a, .limited(256));
+    var inst_dir = try fsopen.openDir(a, fsopen.CWD, installed, .{ .source = .typed, .max_bytes = 0 });
+    defer inst_dir.close();
+    const record = try fsopen.readAlloc(a, inst_dir.fd, ".qpk-previous", .{
+        .source = .project,
+        .max_bytes = 256,
+    });
     const split = std.mem.indexOfScalar(u8, record, '\n') orelse return error.InvalidSnapshot;
     const id = record[0..split];
     if (!manifest.isSafeName(id) or !std.mem.startsWith(u8, id, "qpk-")) return error.InvalidSnapshot;
     const previous = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ versions, id }, 0);
     const digest = try fetcher.sha256Path(allocator, previous);
     if (!std.mem.eql(u8, &digest, record[split + 1 ..])) return error.HashMismatch;
-    const prev_state_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ previous, STATE_MARKER });
-    const prev_state = cwd.readFileAlloc(io, prev_state_path, a, .limited(4096)) catch |err| switch (err) {
-        error.FileNotFound => null,
+    var prev_dir = try fsopen.openDir(a, fsopen.CWD, previous, .{ .source = .typed, .max_bytes = 0 });
+    defer prev_dir.close();
+    const prev_state = fsopen.readAlloc(a, prev_dir.fd, STATE_MARKER, .{
+        .source = .project,
+        .max_bytes = 4096,
+    }) catch |err| switch (err) {
+        fsopen.Error.NotFound => null,
         else => return err,
     };
     try fetcher.checkpoint("crash:runtime-rollback-ready");

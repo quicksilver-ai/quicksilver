@@ -15,6 +15,7 @@ pub fn main(init: std.process.Init) !void {
     while (it.next()) |a| try args.append(gpa, a);
 
     var root_dir: ?[]const u8 = null;
+    var resolved_graph_manifest: ?[]const u8 = null;
     var walk_opts: zigcheck.walk.WalkOptions = .{};
     var report_only = false;
 
@@ -23,6 +24,13 @@ pub fn main(init: std.process.Init) !void {
         const arg = args.items[i];
         if (std.mem.eql(u8, arg, "--report-only")) {
             report_only = true;
+        } else if (std.mem.eql(u8, arg, "--resolved-graph")) {
+            if (i + 1 >= args.items.len) {
+                std.debug.print("usage: zigcheck --resolved-graph <manifest.tsv>\n", .{});
+                std.process.exit(1);
+            }
+            i += 1;
+            resolved_graph_manifest = args.items[i];
         } else if (std.mem.eql(u8, arg, "--skip-root-dir")) {
             if (i + 1 >= args.items.len) {
                 std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>] [--report-only]\n", .{});
@@ -46,8 +54,26 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (resolved_graph_manifest) |manifest_path| {
+        if (root_dir != null) {
+            std.debug.print("zigcheck: --resolved-graph cannot be combined with positional <repo_root>\n", .{});
+            std.process.exit(1);
+        }
+        var report = try zigcheck.resolved_graph.checkManifestFile(gpa, io, manifest_path);
+        defer report.deinit(gpa);
+        if (report.findings.items.len > 0) {
+            for (report.findings.items) |*f| {
+                const line = try f.formatLine(gpa);
+                defer gpa.free(line);
+                std.debug.print("{s}\n", .{line});
+            }
+            if (!report_only) std.process.exit(1);
+        }
+        return;
+    }
+
     const dir = root_dir orelse {
-        std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>] [--report-only]\n", .{});
+        std.debug.print("usage: zigcheck <repo_root> [--skip-root-dir <single_root_dir>] [--report-only] | --resolved-graph <manifest.tsv>\n", .{});
         std.process.exit(1);
     };
 

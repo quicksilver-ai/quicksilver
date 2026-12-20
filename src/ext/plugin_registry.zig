@@ -339,44 +339,18 @@ const KernelState = struct {
 
             var conflict: dm.SealConflict = undefined;
             const sealed_set = dm.seal(slice, &conflict) catch |err| {
-                const field_str: []const u8 = conflict.field orelse "";
-                if (conflict.second_name.len > 0 and field_str.len > 0) {
-                    ErrSlot.setFmt(
-                        "freeze: devmatch seal failed for op '{s}' ({s} v{d}): {s} between '{s}' and '{s}' (field '{s}')",
-                        .{
-                            grp.op_id,
-                            grp.backend.endpointName(),
-                            grp.contract_major,
-                            @errorName(err),
-                            conflict.first_name,
-                            conflict.second_name,
-                            field_str,
-                        },
-                    );
-                } else if (conflict.second_name.len > 0) {
-                    ErrSlot.setFmt(
-                        "freeze: devmatch seal failed for op '{s}' ({s} v{d}): {s} between '{s}' and '{s}'",
-                        .{
-                            grp.op_id,
-                            grp.backend.endpointName(),
-                            grp.contract_major,
-                            @errorName(err),
-                            conflict.first_name,
-                            conflict.second_name,
-                        },
-                    );
-                } else {
-                    ErrSlot.setFmt(
-                        "freeze: devmatch seal failed for op '{s}' ({s} v{d}): {s} on '{s}'",
-                        .{
-                            grp.op_id,
-                            grp.backend.endpointName(),
-                            grp.contract_major,
-                            @errorName(err),
-                            conflict.first_name,
-                        },
-                    );
-                }
+                const detail = dm.describeSealConflict(allocator, conflict) catch return Error.OutOfMemory;
+                defer allocator.free(detail);
+                ErrSlot.setFmt(
+                    "freeze: devmatch seal failed for op '{s}' ({s} v{d}): {s}: {s}",
+                    .{
+                        grp.op_id,
+                        grp.backend.endpointName(),
+                        grp.contract_major,
+                        @errorName(err),
+                        detail,
+                    },
+                );
                 return Error.InvalidShape;
             };
             pending[gi].set = sealed_set;
@@ -1101,17 +1075,11 @@ pub const Registry = struct {
         self.phase_state.store(.frozen, .release);
     }
 
-    /// Fallible content teardown and deallocation (matches `qs_ext_shutdown`).
-    /// CASes `readers` from `0` to `CLOSED_BIT`; if any reader or build call is live, returns
-    /// `Error.Busy` without modifying or freeing any state. If already closed, returns `Error.Closed`.
-    /// On success: drops process-wide userdata holds (running `deinit_fn(userdata)` outside locks
-    /// only when a hold reaches 0), tears down `kernel_state`, releases image claims, and frees all
-    /// owned content containers without ever unloading mapped images.
-    /// Leaves `CLOSED_BIT` set permanently on both heap and global registries so late racing
-    /// readers and subsequent calls receive `Error.Closed` (rev 4 addendum 7b). For heap
-    /// registries, keeps `self` intact until infallible `deinit()` is called after all threads
-    /// that can reach `self` have joined.
-    pub fn shutdown(self: *Registry) Error!void {
+    /// Phase 1 of fallible registry shutdown (T01): CASes `readers` from `0` to `CLOSED_BIT`.
+    /// If any reader or build call is live, returns `Error.Busy` without modifying or freeing any
+    /// state. If already closed, returns `Error.Closed`. On success, caller MUST invoke
+    /// `finishShutdownContent()` (optionally after quiescing GPU streams/handlers first).
+    pub fn beginShutdown(self: *Registry) Error!void {
         clearLastRegistryError();
         if (self.readers.cmpxchgStrong(0, CLOSED_BIT, .acq_rel, .acquire)) |observed| {
             if ((observed & CLOSED_BIT) != 0) {
@@ -1121,6 +1089,14 @@ pub const Registry = struct {
             setLastRegistryErrorFmt("registry is busy: active readers prevent shutdown", .{});
             return Error.Busy;
         }
+    }
+
+    /// Phase 2 of registry shutdown (T01): drops userdata holds in LIFO order (running
+    /// `deinit_fn(userdata)` outside locks at zero), tears down `kernel_state`, releases image
+    /// ownership claims, and frees op entries without unloading mapped images.
+    /// Precondition: `beginShutdown()` succeeded on `self` (`readers == CLOSED_BIT`).
+    pub fn finishShutdownContent(self: *Registry) void {
+        std.debug.assert(self.readers.load(.acquire) == CLOSED_BIT);
 
         // 1. Drop userdata holds in LIFO order; run `deinit_fn(userdata)` outside locks at zero.
         const values = self.ops.values();
@@ -1147,6 +1123,12 @@ pub const Registry = struct {
 
         // 5. Both heap and global registries remain permanently CLOSED after `shutdown()` (rev 4
         //    addendum 7b). Heap registries are freed via `deinit()` after threads join.
+    }
+
+    /// Combined fallible content teardown and deallocation (for standalone/heap registries).
+    pub fn shutdown(self: *Registry) Error!void {
+        try self.beginShutdown();
+        self.finishShutdownContent();
     }
 
     /// Infallibly frees a heap-allocated `Registry` struct after `shutdown()` has succeeded and
@@ -1457,6 +1439,23 @@ pub const Registry = struct {
         params: ?[]const u8,
     ) Error!void {
         if (inputs.len > 31 or outputs.len > 16) return Error.InvalidShape;
+        // Take holds on all input/output tensors and the arena BEFORE handing off to the plugin op
+        // so the command buffer retains every resource until GPU completion.
+        if (enc) |e| {
+            for (inputs) |t| {
+                if (t.owner) |own| {
+                    if (t.mtl_buf) |b| try e.addHoldForBuf(own, b) else try e.addHold(own);
+                }
+            }
+            for (outputs) |t| {
+                if (t.owner) |own| {
+                    if (t.mtl_buf) |b| try e.addHoldForBuf(own, b) else try e.addHold(own);
+                }
+            }
+            if (arena) |a| {
+                if (a.ownerHold()) |ah| try e.addHoldForBuf(ah, a.buf.raw);
+            }
+        }
         var in_views: [31]QsTensorView = undefined;
         for (inputs, 0..) |t, i| in_views[i] = QsTensorView.fromTensor(t);
         var out_views: [16]QsTensorView = undefined;
@@ -1480,9 +1479,12 @@ pub const Registry = struct {
         for (0..outputs.len) |i| {
             const prev_pid = outputs[i].patch_id;
             const prev_rel = outputs[i].patch_rel_offset;
+            const prev_buf = outputs[i].mtl_buf;
+            const prev_owner = outputs[i].owner;
             var nt = try out_views[i].toTensor();
             nt.patch_id = prev_pid;
             nt.patch_rel_offset = prev_rel;
+            if (nt.mtl_buf == prev_buf) nt.owner = prev_owner;
             outputs[i] = nt;
         }
     }
@@ -1506,6 +1508,20 @@ pub fn globalRegistry() *Registry {
         };
     }
     return &g_reg.?;
+}
+
+/// Phase 1 of global registry teardown (T01): CASes `readers` from `0` to `CLOSED_BIT`.
+/// Returns `Error.Busy` if any reader is live or `Error.Closed` if already shut down.
+pub fn beginShutdownGlobalRegistry() Error!void {
+    const reg_ptr = globalRegistry();
+    try reg_ptr.beginShutdown();
+}
+
+/// Phase 2 of global registry teardown (T01): invokes plugin `deinit_fn`s and frees registry
+/// content strictly after `beginShutdownGlobalRegistry()` and Runtime GPU quiesce.
+pub fn finishShutdownGlobalRegistry() void {
+    const reg_ptr = globalRegistry();
+    reg_ptr.finishShutdownContent();
 }
 
 /// Tears down the global registry via `shutdown()`, returning `Error.Busy` if any reader is live

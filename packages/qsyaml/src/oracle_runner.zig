@@ -6,8 +6,8 @@
 //! 3. >= 10,000 generated cases over a deterministic fixed seed list combining a
 //!    structure-aware YAML generator with mutations from every Section 2 refuse byte class.
 //!
-//! Fails closed (never skips) if Ruby/Psych is missing, libyaml version is unpinned,
-//! `qsyaml` accepts an input that `libyaml` refuses, or any parse event / scalar value diverges.
+//! Fails closed (never skips) if Ruby/Psych is missing, the startup known-answer check detects
+//! reference drift, `qsyaml` accepts an input that `libyaml` refuses, or any parse event / scalar value diverges.
 
 const std = @import("std");
 const qsyaml = @import("qsyaml");

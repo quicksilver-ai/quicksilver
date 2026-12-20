@@ -56,12 +56,20 @@ typedef enum QsMathOrder {
 /* Bit (1u << 3) is reserved and forbidden: ops cannot override an existing name. */
 
 // Select active backend before first op (`QS_BACKEND_METAL`, `QS_BACKEND_CUDA`, `QS_BACKEND_HIP`, `QS_BACKEND_RDNA4_HSA`).
+// Existing arrays may be freed after `qs_ext_init_backend` returns (as on main), but an array free
+// must not run concurrently with `qs_ext_init_backend`.
 int qs_ext_init_backend(int backend_kind);
-// Close the global registry first, then shut down the active backend runtime only on success.
+// Close the global registry first, quiesce the active runtime streams and handlers, run plugin
+// `deinit` callbacks, and then destroy the runtime.
 // Concurrency contract: `qs_ext_register_op`, `qs_ext_freeze`, and `qs_ext_shutdown` must not
 // run concurrently with each other or with `qs_ext_invoke_op`; the caller serializes them
-// (normally one thread for setup and teardown). `deinit` runs once per `userdata` under that
-// contract.
+// (normally one thread for setup and teardown). `deinit` runs once per `userdata` under the
+// runtime teardown lock (with the runtime already quiesced): `deinit` may only free host memory
+// and existing `mlx_array` handles, and must not call `qs_ext_shutdown`, `qs_ext_init_backend`,
+// or any `mlx_*` op that re-enters runtime initialization.
+// Any caller session invoking plugin ops on a standalone Context must finish before
+// `qs_ext_shutdown`. Arrays may be freed after `qs_ext_shutdown` returns, but an array free must
+// not run concurrently with `qs_ext_shutdown`.
 // Returns 0 on success; -1 while readers are still live (leaving both the frozen registry and the
 // active runtime untouched so the call may be safely retried) or if already shut down.
 // On success, the global registry stays permanently Closed; subsequent registry calls
@@ -92,7 +100,21 @@ uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
 // (`mlx_array_eval` and scalar item reads return non-zero, and `mlx_array_data_*` returns NULL);
 // `mlx_synchronize` returns non-zero the first time it covers a failed/aborted epoch on the stream.
 
+// Managed payload destructors (`mlx_array_new_data_managed_payload`):
+// A payload destructor may run on any thread (including a backend command-buffer completion
+// thread) once the last host and GPU reference drops, and must not call `mlx_*` APIs.
+
 // Static bump-pointer scratch Arena (256-byte aligned, zero per-step malloc).
+// Lifetime contract:
+// - `qs_ext_arena_reset` waits for committed Quicksilver command buffers holding the arena to
+//   complete, and refuses (leaving the arena offset unchanged and setting `qs_ext_last_error()`)
+//   if an uncommitted Quicksilver command buffer currently holds it, or if the owning context
+//   was permanently lost while GPU holds remained elevated (recreate the context to recover).
+// - A caller that binds Quicksilver buffers or arenas to its own foreign command buffer (for
+//   example via `qs_ext_invoke_op` with a caller-owned `encoder_raw`) must keep those buffers
+//   and arenas alive—and must not call `qs_ext_arena_reset` or `qs_ext_arena_destroy`—until
+//   that command buffer completes. A command buffer not begun by the active stream pins any
+//   pooled slabs it binds until that command buffer completes.
 void* qs_ext_arena_create(size_t capacity_bytes);
 void qs_ext_arena_destroy(void* arena);
 void qs_ext_arena_reset(void* arena);
@@ -153,6 +175,8 @@ typedef struct QsOpContext {
     // `encoder_raw`, `arena_raw`, and `replay_graph_raw` are host-image-private opaque pointers:
     // foreign or separately core-linked images must treat them strictly as opaque and must never
     // cast or dereference them as internal Zig struct pointers across image boundaries.
+    // When `encoder_raw` belongs to a foreign command buffer, the caller must keep all bound
+    // Quicksilver buffers and arenas alive (and avoid arena reset/destroy) until it completes.
     void* encoder_raw;
     void* arena_raw;
     void* replay_graph_raw;

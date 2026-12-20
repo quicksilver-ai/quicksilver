@@ -628,6 +628,31 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     try testing.expect(std.mem.indexOf(u8, cf_text, "AmbiguousOffChain") != null);
     try testing.expect(std.mem.indexOf(u8, cf_text, "seal AmbiguousOffChain: a conflicts with b") != null);
 
+    // #442: MissingFallback reports a missing fallback requirement rather than a value conflict.
+    const lone_child =
+        \\recipe:
+        \\  name: apple-nax
+        \\  fallback: apple-metal
+        \\target:
+        \\  vendor: apple
+        \\  arch: arm64
+        \\
+    ;
+    const mf_docs = [_][*]const u8{lone_child.ptr};
+    const mf_lens = [_]usize{lone_child.len};
+    var mf_idx: usize = 0;
+    var mf_reason: ?[*:0]u8 = null;
+    try testing.expectEqual(
+        @as(c_int, @intFromEnum(qd.c_abi.Status.invalid_arg)),
+        qd.c_abi.qs_device_select_yaml(handle, &mf_docs, &mf_lens, 1, &mf_idx, &mf_reason),
+    );
+    const mf_text = std.mem.span(mf_reason.?);
+    defer qd.c_abi.qs_device_free_string(mf_reason);
+    try testing.expectEqualStrings(
+        "seal MissingFallback: 'apple-nax' requires fallback 'apple-metal', which is missing from the recipe set",
+        mf_text,
+    );
+
     // Unnamed recipes get the same content-derived `unnamed-<8 hex>` name as the other tools.
     const unnamed_apple =
         \\target:
@@ -3310,6 +3335,29 @@ test "YAML PR 2 (#617 F1): refuse device: wrapper with siblings and unread map/l
     // Unread root list key and nested `device:` inside `device:` must also fail closed.
     try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "schema_version: 1\nextra_list: [a, b]\n"));
     try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "device:\n  device:\n    name: nested\n"));
+
+    // #620 r3: overlay mode keeps strict plain-null refusal while complete profile mode accepts
+    // `overrides: null` and `features: null`; DuplicateKey reports the exact duplicated key without UAF.
+    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "overrides: null\n"));
+    try testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "features: null\n"));
+    var complete_null = try qd.parseCompleteProfile(a, "device_id: ok\nendpoints: [metal]\nfeatures: null\noverrides: null\n", null);
+    defer complete_null.deinit(a);
+    try testing.expectEqual(@as(usize, 0), complete_null.features.len);
+    try testing.expectEqual(@as(usize, 0), complete_null.overrides.len);
+
+    var dup_diag: qd.ProfileDiagnostic = .{};
+    try testing.expectError(
+        error.InvalidValue,
+        qd.parseCompleteProfile(a, "device_id: a\nchip: m5\nchip: m5\n", &dup_diag),
+    );
+    try testing.expectEqualStrings("chip", dup_diag.key());
+
+    var dup_flow_diag: qd.ProfileDiagnostic = .{};
+    try testing.expectError(
+        error.InvalidValue,
+        qd.parseCompleteProfile(a, "device_id: a\noverrides: {k1: v1, k1: v2}\n", &dup_flow_diag),
+    );
+    try testing.expectEqualStrings("k1", dup_flow_diag.key());
 }
 
 test "quickdevice #340: hasObservedFeature and hasObservedNaxProvenance require live Metal observation" {

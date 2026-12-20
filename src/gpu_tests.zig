@@ -46,6 +46,53 @@ fn requireNax(info: qs.backend.DeviceInfo, test_label: []const u8) !void {
     }
 }
 
+fn checkResidencySetsWithMode(
+    supported: bool,
+    mode: RequireNaxMode,
+    test_label: []const u8,
+    dev_name: []const u8,
+) !void {
+    if (supported) return;
+    switch (mode) {
+        .required => {
+            std.debug.print("[quicksilver] FAIL {s}: QS_REQUIRE_NAX=1 requires MTLResidencySet support, but device '{s}' lacks it\n", .{ test_label, dev_name });
+            return error.ResidencySetUnsupported;
+        },
+        .optional => {
+            std.debug.print("[quicksilver] Skipping {s} (MTLResidencySet unsupported on device '{s}')\n", .{ test_label, dev_name });
+            return error.SkipZigTest;
+        },
+    }
+}
+
+/// Single owner of the `MTLResidencySet` capability gate for residency-set GPU tests.
+/// Probes `MTLDevice` directly (independent of `qs_queue_create`) so:
+/// - non-macOS, dynamic Metal plugins, macOS < 15, or GPUs without Metal 3
+///   `MTLResidencySet` support (e.g. Apple Paravirtual Apple5 GPU) skip loudly with
+///   a reason (unless `QS_REQUIRE_NAX=1`, which fails closed);
+/// - Metal 3 / Apple Silicon macOS 15+ hardware never skips: if `qs_queue_create`
+///   fails to create `QsQueueState.rs`, the test still fails hard.
+fn requireResidencySets(test_label: []const u8) !void {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .macos) {
+        std.debug.print("[quicksilver] Skipping {s} (MTLResidencySet requires macOS 15+)\n", .{test_label});
+        return error.SkipZigTest;
+    }
+    if (qs.BackendRegistry.isDynamicallyLoaded(.metal)) {
+        std.debug.print("[quicksilver] Skipping {s} (dynamic Metal plugin does not expose internal test probes)\n", .{test_label});
+        return error.SkipZigTest;
+    }
+    var dev = try qs.Device.initBackend(.metal);
+    defer dev.deinit();
+    const mode = try requireNaxFromEnv();
+    try checkResidencySetsWithMode(
+        qs.backend.metal.supportsResidencySetsForTest(dev.raw),
+        mode,
+        test_label,
+        dev.info.name(),
+    );
+}
+
 fn handleMissingDeviceWithMode(err: anyerror, mode: RequireNaxMode) anyerror {
     return switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => switch (mode) {
@@ -84,6 +131,11 @@ test "gpu: QS_REQUIRE_NAX policy fails closed on missing NAX or device and refus
     try std.testing.expectEqual(error.BackendUnavailable, handleMissingDeviceWithMode(error.BackendUnavailable, .required));
     try std.testing.expectEqual(error.OutOfMemory, handleMissingDeviceWithMode(error.OutOfMemory, .optional));
     try std.testing.expectEqual(error.OutOfMemory, handleMissingDeviceWithMode(error.OutOfMemory, .required));
+
+    try checkResidencySetsWithMode(true, .optional, "rset-policy", "Apple M5 Max");
+    try checkResidencySetsWithMode(true, .required, "rset-policy", "Apple M5 Max");
+    try std.testing.expectError(error.SkipZigTest, checkResidencySetsWithMode(false, .optional, "rset-policy", "Apple Paravirtual device"));
+    try std.testing.expectError(error.ResidencySetUnsupported, checkResidencySetsWithMode(false, .required, "rset-policy", "Apple Paravirtual device"));
 }
 
 test "gpu: QS_REQUIRE_NAX env integration obeys process environment" {
@@ -717,7 +769,7 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
     var graph = ext.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
 
-    // Retained CB for `ActiveSession` so overwriting an `.owned_buf` array keeps its `MTLBuffer` alive until completion.
+    // Retained CB for `ActiveSession` so overwriting a pooled array keeps its `MTLBuffer` alive until completion.
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     enc.attachRecorder(&graph);
@@ -1866,7 +1918,7 @@ test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) Mat
         const m_u: usize = @intCast(M);
         for (n_vals) |N| {
             const n_u: usize = @intCast(N);
-            arena.reset();
+            try arena.reset();
 
             const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
             const wq = try arena.allocTensor(&.{ N, K / 8 }, .uint32);
@@ -1957,7 +2009,7 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
 
     for (m_vals) |M| {
         const m_u: usize = @intCast(M);
-        arena.reset();
+        try arena.reset();
 
         const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
         const w = try arena.allocTensor(&.{ N, K }, .bfloat16);
@@ -2282,7 +2334,7 @@ test "gpu: Wave 6 bf16GemmNn small-N MoE router shapes (M=4,8 x N=256,512 x K=20
         const m_u: usize = @intCast(M);
         for (n_vals) |N| {
             const n_u: usize = @intCast(N);
-            arena.reset();
+            try arena.reset();
 
             const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
             const w = try arena.allocTensor(&.{ K, N }, .bfloat16);
@@ -3107,7 +3159,7 @@ test "gpu: Wave 16 zero-copy strided mlx_reshape view + cross-boundary fallback 
 test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_pool hits" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
 
     // budget == 0 is a strict no-op.
@@ -3133,7 +3185,7 @@ test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_
     var held: [warmed_classes.len]qs.PooledBuf = undefined;
     var held_n: usize = 0;
     errdefer {
-        for (held[0..held_n]) |pb| pool.release(pb, 0);
+        for (held[0..held_n]) |pb| pool.release(pb);
     }
 
     for (warmed_classes, 0..) |sz, i| {
@@ -3149,7 +3201,7 @@ test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_
         held_n += 1;
     }
 
-    for (held[0..held_n]) |pb| pool.release(pb, 0);
+    for (held[0..held_n]) |pb| pool.release(pb);
     try std.testing.expectEqual(warmed, pool.pooledBytes());
 
     pool.clearCache();
@@ -3159,7 +3211,7 @@ test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_
 test "gpu: SlabPool custom warmSpecs respects counts, budget, and cache limit" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
 
     const specs = [_]qs.SlabPool.WarmSpec{
@@ -3178,13 +3230,13 @@ test "gpu: SlabPool custom warmSpecs respects counts, budget, and cache limit" {
 
     // 3x 256 KiB slabs hit the pool; a 4th simultaneous acquire misses (`from_pool == false`).
     const a0 = try pool.acquire(256 * 1024);
-    defer pool.release(a0, 0);
+    defer pool.release(a0);
     const a1 = try pool.acquire(256 * 1024);
-    defer pool.release(a1, 0);
+    defer pool.release(a1);
     const a2 = try pool.acquire(256 * 1024);
-    defer pool.release(a2, 0);
+    defer pool.release(a2);
     const a3 = try pool.acquire(256 * 1024);
-    defer pool.release(a3, 0);
+    defer pool.release(a3);
     try std.testing.expect(a0.from_pool);
     try std.testing.expect(a1.from_pool);
     try std.testing.expect(a2.from_pool);
@@ -3192,14 +3244,14 @@ test "gpu: SlabPool custom warmSpecs respects counts, budget, and cache limit" {
 
     // 2x 2 MiB slabs hit the pool immediately.
     const b0 = try pool.acquireForGpu(2 * 1024 * 1024);
-    defer pool.release(b0, 0);
+    defer pool.release(b0);
     const b1 = try pool.acquireForGpu(2 * 1024 * 1024);
-    defer pool.release(b1, 0);
+    defer pool.release(b1);
     try std.testing.expect(b0.from_pool);
     try std.testing.expect(b1.from_pool);
 
     // Verify `max_pool_bytes` cap is strictly respected even when `budget_bytes` is larger.
-    var capped = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    var capped = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer capped.deinit();
     _ = capped.setCacheLimit(3 * 1024 * 1024);
     const cap_specs = [_]qs.SlabPool.WarmSpec{
@@ -3338,61 +3390,83 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
     }
 }
 
-test "gpu: Wave 20 SlabPool purge-on-evict, pendingFreeBytes, committed-epoch backpressure, and residency commit" {
+test "gpu: Wave 20 SlabPool purge-on-evict, hold-based backpressure, and residency commit" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
 
     const MiB: usize = 1024 * 1024;
-    // Cap pool at 32 MiB so 3x 16 MiB slabs trigger eviction/pending_free + purgeBuffer cleanly.
+    // Cap pool at 32 MiB so 3x 16 MiB slabs trigger eviction + purgeBuffer cleanly.
     _ = pool.setCacheLimit(32 * MiB);
 
-    const WaitTracker = struct {
-        ev: qs.Event,
-        submitted: std.atomic.Value(u64) = .init(0),
-        waits: usize = 0,
-
-        fn onWait(raw: *anyopaque, target_epochs: qs.pool.EpochVec) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.waits += 1;
-            if (target_epochs[0] > 0) {
-                self.ev.signalCpu(target_epochs[0]);
-            }
-        }
-    };
-
-    var tracker = WaitTracker{ .ev = pool.event };
-    pool.registerStreamSubmittedEpoch(0, &tracker.submitted);
-    pool.setBackpressureWaiter(&tracker, &WaitTracker.onWait);
-    defer {
-        pool.setBackpressureWaiter(null, null);
-        pool.registerStreamSubmittedEpoch(0, null);
-    }
-
-    // Acquire three 16 MiB slabs and retire them with committed GPU epochs (1, 2, 3).
     const s1 = try pool.acquireForGpu(16 * MiB);
     const s2 = try pool.acquireForGpu(16 * MiB);
     const s3 = try pool.acquireForGpu(16 * MiB);
-    tracker.submitted.store(3, .release);
 
-    pool.release(s1, 1); // enters bucket (live=16 MiB)
-    pool.release(s2, 2); // enters bucket (live=32 MiB)
-    pool.release(s3, 3); // exceeds 32 MiB while in-flight -> enters pending_free (16 MiB)
+    pool.release(s1); // enters bucket (live=16 MiB)
+    pool.release(s2); // enters bucket (live=32 MiB)
+    pool.release(s3); // evicts oldest 16 MiB slab immediately (live=32 MiB)
     try std.testing.expectEqual(@as(usize, 32 * MiB), pool.pooledBytes());
-    try std.testing.expectEqual(@as(usize, 16 * MiB), pool.pendingFreeBytes());
 
-    // Acquiring a different 24 MiB class (>= 16 MiB miss) triggers committed-epoch backpressure,
-    // advancing epoch 3 -> reaping pending_free (purgeBuffer + deinit) & evicting completed buckets.
+    // Hold-based backpressure: simulate an in-flight CB holding a 24 MiB slab while
+    // `active_bytes + 24 MiB > mem_limit`. `acquireForGpu(24 MiB)` must flush/wait on
+    // `ctx.hold_ctx` until the simulated completion handler drops the slab back into the pool,
+    // then reuse that exact slab (`from_pool == true`)!
+    const s_held = try pool.acquireForGpu(24 * MiB);
+    var active_bytes: std.atomic.Value(usize) = .init(24 * MiB);
+    var mem_limit: std.atomic.Value(usize) = .init(32 * MiB);
+
+    const BackpressureSim = struct {
+        extern "c" fn usleep(usec: c_uint) c_int;
+        pool: *qs.SlabPool,
+        hc: *qs.HoldContext,
+        active: *std.atomic.Value(usize),
+        slab: qs.PooledBuf,
+        flushed: std.atomic.Value(bool) = .init(false),
+        worker: ?std.Thread = null,
+
+        fn onFlush(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.flushed.swap(true, .acq_rel)) return;
+            _ = self.hc.beginHandler();
+            self.worker = std.Thread.spawn(.{}, runHandler, .{self}) catch {
+                self.hc.endHandler();
+                return;
+            };
+        }
+
+        fn runHandler(self: *@This()) void {
+            _ = usleep(10_000);
+            self.pool.release(self.slab);
+            _ = self.active.fetchSub(self.slab.capacity, .acq_rel);
+            self.hc.notifyDrops();
+            self.hc.endHandler();
+        }
+    };
+
+    var sim = BackpressureSim{
+        .pool = &pool,
+        .hc = ctx.hold_ctx.?,
+        .active = &active_bytes,
+        .slab = s_held,
+    };
+    pool.setBackpressure(&active_bytes, &mem_limit, &sim, &BackpressureSim.onFlush);
+    defer {
+        pool.setBackpressure(null, null, null, null);
+        if (sim.worker) |w| w.join();
+    }
+
     const s4 = try pool.acquireForGpu(24 * MiB);
-    defer pool.release(s4, 0);
-    try std.testing.expect(tracker.waits >= 1);
-    try std.testing.expectEqual(@as(usize, 0), pool.pendingFreeBytes());
-    try std.testing.expect(pool.pooledBytes() <= 8 * MiB);
+    defer pool.release(s4);
+    try std.testing.expect(sim.flushed.load(.acquire));
+    try std.testing.expect(pool.backpressureWaitCount() >= 1);
+    try std.testing.expect(s4.from_pool);
+    try std.testing.expectEqual(s_held.buf.raw, s4.buf.raw);
 
     // Verify `topUpSpecs` sums colliding same-class specs minus initial existing slabs.
-    var topup = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    var topup = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer topup.deinit();
     _ = topup.warmSpecs(&.{.{ .bytes = 1 * MiB, .count = 1 }}, 8 * MiB);
     // Both 900 KiB and 1 MiB round to the 1 MiB class; total target = 2 + 3 = 5, existing = 1 -> need 4.
@@ -3426,21 +3500,21 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
 
     // 1. Huge-first eviction: an older 1 MiB small slab MUST survive when a newer 64 MiB huge
     //    slab is evicted to satisfy a 32 MiB cache limit.
-    var pool = try qs.SlabPool.init(std.testing.allocator, ctx.dev, ctx.queue);
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
     defer pool.deinit();
     _ = pool.setCacheLimit(96 * MiB);
 
     const small_s = try pool.acquireForGpu(1 * MiB);
-    pool.release(small_s, 0); // older lru_seq (1 MiB)
+    pool.release(small_s); // older lru_seq (1 MiB)
     const huge_s = try pool.acquireForGpu(64 * MiB);
-    pool.release(huge_s, 0); // newer lru_seq (64 MiB)
+    pool.release(huge_s); // newer lru_seq (64 MiB)
     try std.testing.expectEqual(@as(usize, 65 * MiB), pool.pooledBytes());
 
     _ = pool.setCacheLimit(32 * MiB);
     // Huge 64 MiB slab must be evicted first, leaving the older 1 MiB slab intact!
     try std.testing.expectEqual(@as(usize, 1 * MiB), pool.pooledBytes());
     const small_reuse = try pool.acquireForGpu(1 * MiB);
-    defer pool.release(small_reuse, 0);
+    defer pool.release(small_reuse);
     try std.testing.expectEqual(small_s.buf.raw, small_reuse.buf.raw);
 
     // 2. `mlx_empty` + `mlx_slice_update_inplace` roundtrip (zero GPU fill dispatch).
@@ -5595,7 +5669,7 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
     //     on Apple Silicon FP32 ALUs, while normal outputs (0x0080 * 2.0 -> 0x0100, 0x0100 * 0.5 -> 0x0080)
     //     remain exact IEEE-754.
     {
-        arena.reset();
+        try arena.reset();
         const sub_x = [_]u16{
             0x0001, // smallest BF16 subnormal (2^-133)
             0x0080, // smallest positive normal BF16 (2^-126)
@@ -5653,7 +5727,7 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
 
     // 2. Device & threadgroup fences, barriers, 32-lane OR, and device atomics on live Metal.
     {
-        arena.reset();
+        try arena.reset();
         const gsrc = try arena.allocTensor(&.{32}, .uint32);
         const gdst = try arena.allocTensor(&.{1}, .uint32);
         const gacc = try arena.allocTensor(&.{1}, .uint32);
@@ -5686,7 +5760,7 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
     const scale: f32 = 1.25;
     const rows: u32 = 4;
     for ([_]u32{ 1, 17, 32, 33, 129, 513 }) |width| {
-        arena.reset();
+        try arena.reset();
         const rows_i: i32 = @intCast(rows);
         const width_i: i32 = @intCast(width);
         const gx = try arena.allocTensor(&.{ rows_i, width_i }, .bfloat16);
@@ -6271,14 +6345,14 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
         defer cb.release();
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso_dyn);
-        try enc.setBuffer(out_buf.raw, 0, 0);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
         try enc.setThreadgroupMemory(24 * 1024, 0);
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         // Second dispatch on same PSO preserves slot 0 (no MTL_DEBUG_LAYER missing-binding abort).
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
 
         try enc.bindPipeline(tt, pso_static);
-        try enc.setBuffer(out_buf.raw, 0, 0);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
@@ -6294,7 +6368,7 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
         {
             var enc1 = try cb.beginCompute();
             try enc1.bindPipeline(tt, pso_dyn);
-            try enc1.setBuffer(out_buf.raw, 0, 0);
+            try enc1.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
             try enc1.setThreadgroupMemory(24 * 1024, 0);
             try enc1.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
             enc1.end();
@@ -6302,7 +6376,7 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
         {
             var enc2 = try cb.beginCompute();
             try enc2.bindPipeline(tt, pso_dyn); // must NOT be skipped across encoders!
-            try enc2.setBuffer(out_buf.raw, 0, 0);
+            try enc2.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
             try enc2.setThreadgroupMemory(4 * 1024, 0);
             try enc2.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
             enc2.end();
@@ -6331,9 +6405,10 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
+        try enc.addHoldForBuf(out_buf.ownerHold().?, out_buf.raw);
         try graph.replay(&enc, &.{});
         try enc.bindPipeline(tt, pso_static);
-        try enc.setBuffer(out_buf.raw, 0, 0);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
@@ -6343,12 +6418,18 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
 }
 
 test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits" {
+    try requireResidencySets("T-P0-RSET-LOCK");
+
     var dev = try qs.Device.initBackend(.metal);
     defer dev.deinit();
 
     var q_primary = try dev.createStream();
     var q_primary_released = false;
     defer if (!q_primary_released) q_primary.deinit();
+
+    // On devices supporting MTLResidencySet (macOS 15+ Metal 3), a missing residency set is a hard test failure, never a skip.
+    const st_before_workers = qs.backend.metal.residencyStatsForTest(q_primary.raw) orelse return error.MissingResidencySet;
+    try std.testing.expectEqual(@as(u32, 1), st_before_workers.refs);
 
     var b1 = try qs.Buffer.alloc(dev, 4096);
     defer b1.deinit();
@@ -6376,14 +6457,13 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     t1.join();
     t2.join();
 
-    // B6: skip explicitly when residency set or Debug test probes are unavailable.
-    const st_init = qs.backend.metal.residencyStatsForTest(q_primary.raw) orelse return error.SkipZigTest;
+    const st_init = qs.backend.metal.residencyStatsForTest(q_primary.raw) orelse return error.MissingResidencySet;
     try std.testing.expectEqual(@as(u32, 1), st_init.refs);
 
-    // Commit-path dirty residency flush + GPU drain test (B3 mutant killer):
-    // Mark `b2` resident WITHOUT calling `commitResidency` manually, verify `refs` rises
-    // to 2 when `cb` begins (CB holds its own ref), commit async (asserting `commits` bumps
-    // by +1 and `dirty` clears to false on CB commit), release `q_primary` BEFORE `cb.wait()`,
+    // Commit-path dirty residency flush + Context-owned residency lifetime:
+    // Mark `b2` resident WITHOUT calling `commitResidency` manually, verify `refs` stays 1
+    // (no per-CB residency ref; residency lives with queues/Context and is never detached),
+    // commit async (asserting `commits` bumps by +1 and `dirty` clears to false on CB commit),
     // then wait and verify output.
     const msl =
         \\#include <metal_stdlib>
@@ -6405,12 +6485,11 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
 
     var cb = try qs.CommandBuffer.begin(q_primary, false);
     const st_cb = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
-    // Kills "release drops before drain": CB retains its own ref on QsResidencyState.
-    try std.testing.expectEqual(@as(u32, 2), st_cb.refs);
+    try std.testing.expectEqual(@as(u32, 1), st_cb.refs);
     const tt = qs.op_contract.mintTestTicket();
     var enc = try cb.beginCompute();
     try enc.bindPipeline(tt, pso);
-    try enc.setBuffer(b2.raw, 0, 0);
+    try enc.setBufferHeld(b2.raw, b2.ownerHold().?, 0, 0);
     try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
     enc.end();
     try cb.commitAsync();
@@ -6420,19 +6499,16 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     try std.testing.expectEqual(commits_before + 1, st_after_commit.commits);
     try std.testing.expect(!st_after_commit.dirty);
 
-    // Drop the queue handle while `cb` is in flight: `QsResidencyState` stays alive
-    // until `cb.wait()` drains the GPU!
+    // Wait for GPU completion, then release the queue (which never detaches the residency set).
+    _ = try cb.wait();
+    try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out_u32[0]);
     q_primary_released = true;
     q_primary.deinit();
 
-    _ = try cb.wait();
-    try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out_u32[0]);
-
-    // B4 / R2 regression: two committed CBs (A and B) after queue teardown.
-    // A waits on a shared event signalled by a background thread after ~20 ms, with a flag
-    // set immediately before signalling. Releasing A at refs == 2 MUST block until the event
-    // fires and A completes — asserting `signaled_flag == true` immediately after `cb_a.release()`
-    // kills any `refs == 1` drain mutant!
+    // Context teardown waits on `HoldContext.inflight_handlers == 0` while `cb_a.release()` is
+    // non-blocking: CB A waits on a shared event signaled after ~20 ms; releasing `cb_a` returns
+    // immediately, and `ctx_two.deinit()` waits until CB A's completed handler finishes BEFORE
+    // releasing the queue, residency set, and device!
     {
         const DelaySignaler = struct {
             extern "c" fn usleep(usec: c_uint) c_int;
@@ -6445,28 +6521,33 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
             }
         };
 
-        var q_two = try dev.createStream();
-        q_two.makeBufferResident(b2.raw);
-        var gate_ev = try dev.createSharedEvent();
-        defer gate_ev.deinit();
-        out_u32[0] = 0;
+        var ctx_two = try qs.Context.initBackend(std.testing.allocator, .metal);
+        var out_buf = try ctx_two.allocBuffer(4096);
+        const out2_u32 = out_buf.sliceAs(u32, 4).?;
+        out2_u32[0] = 0;
+        ctx_two.makeBufferResident(out_buf.raw);
 
-        var cb_a = try qs.CommandBuffer.begin(q_two, false);
+        const pso_two = try ctx_two.pipelines.getOrCompile(ctx_two.dev, msl, "rset_write_k", .precise);
+        var gate_ev = try ctx_two.dev.createSharedEvent();
+        defer gate_ev.deinit();
+
+        var cb_a = try ctx_two.beginCommandBuffer(false);
         try cb_a.waitSharedEvent(gate_ev, 1);
         var enc_a = try cb_a.beginCompute();
-        try enc_a.bindPipeline(tt, pso);
-        try enc_a.setBuffer(b2.raw, 0, 0);
+        try enc_a.bindPipeline(tt, pso_two);
+        try enc_a.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
         try enc_a.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         enc_a.end();
         try cb_a.commitAsync();
 
-        var cb_b = try qs.CommandBuffer.begin(q_two, false);
+        var cb_b = try ctx_two.beginCommandBuffer(false);
         var enc_b = try cb_b.beginCompute();
         enc_b.end();
         try cb_b.commitAsync();
 
-        const st_two = qs.backend.metal.residencyStatsForTest(q_two.raw).?;
-        try std.testing.expectEqual(@as(u32, 3), st_two.refs);
+        const st_two = qs.backend.metal.residencyStatsForTest(ctx_two.queue.raw).?;
+        try std.testing.expectEqual(@as(u32, 1), st_two.refs);
+        try std.testing.expect(ctx_two.hold_ctx.?.inflightHandlers() >= 1);
 
         var signaled_flag: std.atomic.Value(bool) = .init(false);
         const sig_t = try std.Thread.spawn(.{}, DelaySignaler.run, .{DelaySignaler{
@@ -6475,13 +6556,17 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
         }});
         defer sig_t.join();
 
-        q_two.deinit();
-        // Release A first (refs 2 -> 1): MUST drain A (blocking until sig_t signals after ~20 ms)
-        // before dropping its residency ref so releasing B next can never free the set under A.
+        // Release both CB handles AND drop CPU ref on `out_buf` while CB A is still gated:
+        // neither call blocks!
         cb_a.release();
-        try std.testing.expect(signaled_flag.load(.acquire));
-        try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out_u32[0]);
         cb_b.release();
+        // Keep a snapshot pointer? No — keep `out_buf` alive until after `ctx_two.deinit()` to verify output,
+        // OR check `signaled_flag` right after `ctx_two.deinit()`!
+        // `ctx_two.deinit()` MUST wait until CB A's completion handler finishes!
+        ctx_two.deinit();
+        try std.testing.expect(signaled_flag.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out2_u32[0]);
+        out_buf.deinit();
     }
 }
 
@@ -6521,7 +6606,7 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
     var enc = try cb.beginCompute();
     try enc.bindPipeline(tt, pso);
     try enc.bindPipeline(tt, pso); // deduped when eager_v2=1, re-emitted when eager_v2=0
-    try enc.setBuffer(out_buf.raw, 0, 0);
+    try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
     try enc.setBytes(&addend, @sizeOf(u32), 1);
     enc.memoryBarrierBuffers();
     try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
@@ -6681,7 +6766,7 @@ test "gpu: #392 slice A Metal status mapping and wrapping-vtable error handler p
         fn wrapAddHandler(cmd: *anyopaque, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) qs.ext.Error!void {
             real_fn = fn_ptr;
             real_ctx = ctx;
-            const real_hook = hal.metal.vtable.cmdAddCompletedHandler.?;
+            const real_hook = hal.metal.vtable.cmdAddCompletedHandler;
             return real_hook(cmd, onRealMetalDone, null);
         }
 
@@ -7376,7 +7461,7 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
             .{ .sq = 32, .sk = 64, .d = 128, .off = 32 },
             .{ .sq = 32, .sk = 64, .d = 64, .off = 32 },
         }) |cs| {
-            arena.reset();
+            try arena.reset();
             const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cs.d)));
             const q = try arena.allocTensor(&.{ 1, 16, cs.sq, cs.d }, .bfloat16);
             const k = try arena.allocTensor(&.{ 1, 2, cs.sk, cs.d }, .bfloat16);
@@ -7430,7 +7515,7 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
         //     Keys past offset + SQ = 72 are fully masked, so `flashSdpaPrefillBf16` on SK=128
         //     with offset=40 must match `fullSdpaMlxNax` on K/V sliced to the first 72 keys bit for bit.
         for ([_]i32{ 64, 128, 256 }) |d| {
-            arena.reset();
+            try arena.reset();
             const sq: i32 = 32;
             const sk_full: i32 = 128;
             const off: u32 = 40;
@@ -7497,7 +7582,7 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
 
     // 3. Portable fallback for non-{64,128,256} D=96 prefill (SQ=32, SK=32 causal).
     {
-        arena.reset();
+        try arena.reset();
         const scale: f32 = 1.0 / @sqrt(@as(f32, 96.0));
         const q = try arena.allocTensor(&.{ 1, 4, 32, 96 }, .bfloat16);
         const k = try arena.allocTensor(&.{ 1, 2, 32, 96 }, .bfloat16);
@@ -8888,7 +8973,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         .{ .M = 3, .H = 300, .has_w = true, .in_place = false },
         .{ .M = 3, .H = 300, .has_w = false, .in_place = false },
     }) |cfg| {
-        arena.reset();
+        try arena.reset();
         const M: usize = cfg.M;
         const H: usize = cfg.H;
         const eps: f32 = 1e-5;
@@ -8952,7 +9037,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
 
     // 10. pagedGqaAttention (B=2, SQ=3, HQ=4, HKV=2, D=64, causal + sliding window + active softcap + seq_len=0): parity + repeat determinism.
     {
-        arena.reset();
+        try arena.reset();
         const B: usize = 2;
         const SQ: usize = 3;
         const HQ: usize = 4;
@@ -9026,7 +9111,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
 
     // 11. denseGqaAttention (B=2, HQ=4, HKV=2, SQ=3, SK=9, D=64, causal_offset=4, sliding window=4, active softcap=1.5): parity + repeat determinism.
     {
-        arena.reset();
+        try arena.reset();
         const B: usize = 2;
         const HQ: usize = 4;
         const HKV: usize = 2;
@@ -9091,7 +9176,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
     //     offset x/residual by 2 bytes so `(xr & 15) != 0` while outputs/w stay 16-byte aligned;
     //     must be 0-ULP bit-identical to aligned rmsNormResidual.
     {
-        arena.reset();
+        try arena.reset();
         const M: usize = 3;
         const H: usize = 64;
         const x_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
@@ -9139,7 +9224,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
 
     // 13. pagedGqaAttention at served head dim D=128 with multi-batch distinct block_tables + OOB page_idx guard.
     {
-        arena.reset();
+        try arena.reset();
         const B: usize = 3;
         const SQ: usize = 2;
         const HQ: usize = 4;
@@ -9217,7 +9302,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
 
     // 14. denseGqaAttention at served head dim D=128 with strided K/V (`SK_alloc=16`, logical `SK=9`).
     {
-        arena.reset();
+        try arena.reset();
         const B: usize = 2;
         const HQ: usize = 4;
         const HKV: usize = 2;
@@ -9336,27 +9421,30 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         defer std.testing.allocator.free(ref_norm);
 
         for ([_]usize{ 0, 2 }) |byte_off| {
-            const x = try qs.Tensor.initContiguous(
+            var x = try qs.Tensor.initContiguous(
                 x_backing.mtl_buf,
                 x_backing.byte_offset + byte_off,
                 if (x_backing.host_ptr) |hp| hp + byte_off else null,
                 &.{ m_rows, h_dim },
                 .bfloat16,
             );
-            const r = try qs.Tensor.initContiguous(
+            x.owner = x_backing.owner;
+            var r = try qs.Tensor.initContiguous(
                 r_backing.mtl_buf,
                 r_backing.byte_offset + byte_off,
                 if (r_backing.host_ptr) |hp| hp + byte_off else null,
                 &.{ m_rows, h_dim },
                 .bfloat16,
             );
-            const w = try qs.Tensor.initContiguous(
+            r.owner = r_backing.owner;
+            var w = try qs.Tensor.initContiguous(
                 w_backing.mtl_buf,
                 w_backing.byte_offset + byte_off,
                 if (w_backing.host_ptr) |hp| hp + byte_off else null,
                 &.{h_dim},
                 .bfloat16,
             );
+            w.owner = w_backing.owner;
 
             for ([_]?qs.Tensor{ w, null }) |maybe_w| {
                 // Ground truth: UNFUSED `Step.begin` (`add`, then `rmsNorm`).
@@ -9419,10 +9507,14 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         const n_un_b = try arena_unfused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
         const s_fu_b = try arena_fused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
         const n_fu_b = try arena_fused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
-        const s_un = try qs.Tensor.initContiguous(s_un_b.mtl_buf, s_un_b.byte_offset + 2, s_un_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
-        const n_un = try qs.Tensor.initContiguous(n_un_b.mtl_buf, n_un_b.byte_offset + 2, n_un_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
-        const s_fu = try qs.Tensor.initContiguous(s_fu_b.mtl_buf, s_fu_b.byte_offset + 2, s_fu_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
-        const n_fu = try qs.Tensor.initContiguous(n_fu_b.mtl_buf, n_fu_b.byte_offset + 2, n_fu_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
+        var s_un = try qs.Tensor.initContiguous(s_un_b.mtl_buf, s_un_b.byte_offset + 2, s_un_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
+        s_un.owner = s_un_b.owner;
+        var n_un = try qs.Tensor.initContiguous(n_un_b.mtl_buf, n_un_b.byte_offset + 2, n_un_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
+        n_un.owner = n_un_b.owner;
+        var s_fu = try qs.Tensor.initContiguous(s_fu_b.mtl_buf, s_fu_b.byte_offset + 2, s_fu_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
+        s_fu.owner = s_fu_b.owner;
+        var n_fu = try qs.Tensor.initContiguous(n_fu_b.mtl_buf, n_fu_b.byte_offset + 2, n_fu_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
+        n_fu.owner = n_fu_b.owner;
 
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
@@ -9576,9 +9668,9 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso);
-            try enc.setBuffer(b_raw.raw, 0, 0);
-            try enc.setBuffer(b_sc.raw, 0, 1);
-            try enc.setBuffer(b_out.raw, 0, 2);
+            try enc.setBufferHeld(b_raw.raw, b_raw.ownerHold().?, 0, 0);
+            try enc.setBufferHeld(b_sc.raw, b_sc.ownerHold().?, 0, 1);
+            try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 2);
             try enc.setValue(kg_fmt.Fp8E5M2DecodeParams, &p, 3);
             try enc.dispatchThreads(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
             enc.end();
@@ -9633,8 +9725,8 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
-        try enc.setBuffer(b_in.raw, 0, 0);
-        try enc.setBuffer(b_out.raw, 0, 1);
+        try enc.setBufferHeld(b_in.raw, b_in.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 1);
         try enc.setValue(kg_fmt.GgufDecodeParams, &p, 2);
         switch (gc.geo.kind) {
             .threads => try enc.dispatchThreads(.{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
@@ -9690,8 +9782,8 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
-        try enc.setBuffer(b_in.raw, 0, 0);
-        try enc.setBuffer(b_out.raw, 0, 1);
+        try enc.setBufferHeld(b_in.raw, b_in.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 1);
         try enc.setValue(kg_fmt.GgufDecodeParams, &p, 2);
         try enc.dispatchThreadgroups(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
         enc.end();
@@ -9767,9 +9859,9 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
-        try enc.setBuffer(bs.raw, 0, 0);
-        try enc.setBuffer(bx.raw, 0, 1);
-        try enc.setBuffer(bo.raw, 0, 2);
+        try enc.setBufferHeld(bs.raw, bs.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(bo.raw, bo.ownerHold().?, 0, 2);
         try enc.setValue(g.X1Fwht256QuantI8Params, &p, 3);
         try enc.dispatchThreadgroups(.{ n_blocks, 1, 1 }, .{ 32, 1, 1 });
         enc.end();
@@ -9832,9 +9924,9 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
-        try enc.setBuffer(bx.raw, 0, 0);
-        try enc.setBuffer(bw.raw, 0, 1);
-        try enc.setBuffer(bo.raw, 0, 2);
+        try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(bw.raw, bw.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(bo.raw, bo.ownerHold().?, 0, 2);
         try enc.setValue(g.X2RowPrepassRmsNormParams, &p, 3);
         try enc.dispatchThreadgroups(.{ rows, 1, 1 }, .{ 256, 1, 1 });
         enc.end();
@@ -9902,9 +9994,9 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
-        try enc.setBuffer(bx.raw, 0, 0);
-        try enc.setBuffer(bo1.raw, 0, 1);
-        try enc.setBuffer(bo2.raw, 0, 2);
+        try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(bo1.raw, bo1.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(bo2.raw, bo2.ownerHold().?, 0, 2);
         try enc.setValue(g.X3TeeStoreParams, &p, 3);
         try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
         enc.end();
@@ -9954,10 +10046,10 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso);
-            try enc.setBuffer(bx.raw, 0, 0);
-            try enc.setBuffer(b_scaled.raw, 0, 1);
-            try enc.setBuffer(b_p1.raw, 0, 2);
-            try enc.setBuffer(b_p2.raw, 0, 3);
+            try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, 0);
+            try enc.setBufferHeld(b_scaled.raw, b_scaled.ownerHold().?, 0, 1);
+            try enc.setBufferHeld(b_p1.raw, b_p1.ownerHold().?, 0, 2);
+            try enc.setBufferHeld(b_p2.raw, b_p2.ownerHold().?, 0, 3);
             try enc.setValue(g.X3HorizontalSiblingParams, &p, 4);
             try enc.dispatchThreadgroups(.{ grid_x, 1, 1 }, .{ 64, 1, 1 });
             enc.end();
@@ -10022,10 +10114,10 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
-        try enc.setBuffer(b_src.raw, 0, 0);
-        try enc.setBuffer(b_gidx.raw, 0, 1);
-        try enc.setBuffer(b_sidx.raw, 0, 2);
-        try enc.setBuffer(b_dst.raw, 0, 3);
+        try enc.setBufferHeld(b_src.raw, b_src.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_gidx.raw, b_gidx.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(b_sidx.raw, b_sidx.ownerHold().?, 0, 2);
+        try enc.setBufferHeld(b_dst.raw, b_dst.ownerHold().?, 0, 3);
         try enc.setValue(g.X4IndexedGatherScatterParams, &p, 4);
         try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
         enc.end();
@@ -10079,9 +10171,9 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
-        try enc.setBuffer(b_gin.raw, 0, 0);
-        try enc.setBuffer(b_gw.raw, 0, 1);
-        try enc.setBuffer(b_out.raw, 0, 2);
+        try enc.setBufferHeld(b_gin.raw, b_gin.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_gw.raw, b_gw.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 2);
         try enc.setValue(g.X5GroupedCombineParams, &p, 3);
         try enc.dispatchThreadgroups(.{ (total_out + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
         enc.end();
@@ -10124,9 +10216,9 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
             var cb_e = try ctx.beginCommandBuffer(true);
             var enc_e = try cb_e.beginCompute();
             enc_e.setPipeline(pso);
-            try enc_e.setBuffer(b_gin.raw, 0, 0);
-            try enc_e.setBuffer(b_gw.raw, 0, 1);
-            try enc_e.setBuffer(b_out.raw, 0, 2);
+            try enc_e.setBufferHeld(b_gin.raw, b_gin.ownerHold().?, 0, 0);
+            try enc_e.setBufferHeld(b_gw.raw, b_gw.ownerHold().?, 0, 1);
+            try enc_e.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 2);
             try enc_e.setValue(g.X5GroupedCombineParams, &empty_p, 3);
             try enc_e.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
             enc_e.end();
@@ -10134,6 +10226,1119 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
             for (out_h) |v| try std.testing.expectEqual(empty_sentinel, v);
         }
     }
+}
+
+test "gpu: residency #528 non-blocking free of in-flight Buffer, Arena, managed_payload, and NativeGraph weight" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+
+    // 1. NativeGraph capturing a `.managed_payload` weight whose CPU handle is dropped BEFORE replay:
+    //    GraphResources must retain the weight box so replay AND immediate `ng.deinit()` stay live
+    //    until the Metal completion handler drops the graph hold.
+    const WeightPayload = struct {
+        data: []align(16384) f32,
+        dtor_count: *std.atomic.Value(u32),
+
+        fn dtor(raw: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return));
+            _ = self.dtor_count.fetchAdd(1, .acq_rel);
+            std.heap.page_allocator.free(self.data);
+            std.heap.c_allocator.destroy(self);
+        }
+    };
+
+    var weight_dtor_count: std.atomic.Value(u32) = .init(0);
+    const w_buf = try std.heap.page_allocator.alignedAlloc(f32, .fromByteUnits(16384), 4096);
+    for (w_buf) |*v| v.* = 3.0;
+    const w_payload = try std.heap.c_allocator.create(WeightPayload);
+    w_payload.* = .{ .data = w_buf, .dtor_count = &weight_dtor_count };
+
+    const sh = [_]c_int{64};
+    var w_arr = m.mlx_array_new_data_managed_payload(
+        @ptrCast(w_buf.ptr),
+        &sh,
+        1,
+        .float32,
+        @ptrCast(w_payload),
+        WeightPayload.dtor,
+    );
+    try std.testing.expect(w_arr.ctx != null);
+
+    var x_data: [64]f32 = undefined;
+    for (&x_data, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+    const x_arr = m.mlx_array_new_data(@ptrCast(&x_data), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(x_arr);
+
+    var ng = m.NativeGraph.init(std.testing.allocator);
+    try ng.beginCapture(1024 * 1024, 64 * 1024);
+    const dyn_x = try ng.bindDynamic(x_arr);
+    defer _ = m.mlx_array_free(dyn_x);
+    var cap_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cap_out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&cap_out, dyn_x, w_arr, gs));
+    try ng.finalizeCapture(&.{cap_out});
+
+    // Drop the caller's weight reference BEFORE replay: weight MUST remain alive inside `GraphResources`!
+    _ = m.mlx_array_free(w_arr);
+    w_arr = .{ .ctx = null };
+    try std.testing.expectEqual(@as(u32, 0), weight_dtor_count.load(.acquire));
+
+    // Replay asynchronously, then IMMEDIATELY deinit `ng` without waiting on the GPU!
+    var out_arrs = [_]m.mlx_array{m.mlx_array_new()};
+    defer _ = m.mlx_array_free(out_arrs[0]);
+    _ = try ng.replayIntoOpenStreamAndFlush(&.{x_arr}, &out_arrs);
+    ng.deinit();
+
+    // Synchronize stream and verify output bit-for-bit AND that weight dtor fired via handler.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    const got = m.mlx_array_data_float32(out_arrs[0]).?;
+    for (0..64) |i| {
+        try std.testing.expectEqual(@as(f32, @floatFromInt(i + 1)) + 3.0, got[i]);
+    }
+    try std.testing.expectEqual(@as(u32, 1), weight_dtor_count.load(.acquire));
+
+    // 2. Non-blocking free of in-flight Buffer + Arena while Metal CB is gated on a shared event.
+    var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
+    defer ctx.deinit();
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void hold_copy_k(const device uint* src [[buffer(0)]], device uint* dst [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
+        \\    if (tid < 64u) dst[tid] = src[tid] + 10u;
+        \\}
+    ;
+    const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl, "hold_copy_k", .precise);
+    var gate_ev = try ctx.dev.createSharedEvent();
+    defer gate_ev.deinit();
+
+    var src_arena = try ctx.createArena(64 * 1024);
+    const src_t = try src_arena.allocTensor(&.{64}, .uint32);
+    const src_u32: [*]u32 = @ptrCast(@alignCast(src_t.host_ptr.?));
+    for (0..64) |i| src_u32[i] = @intCast(i * 3);
+
+    var dst_buf = try ctx.allocBuffer(4096);
+    defer dst_buf.deinit();
+    const dst_t = try dst_buf.asTensor(&.{64}, .uint32);
+    const dst_u32: [*]u32 = @ptrCast(@alignCast(dst_t.host_ptr.?));
+    @memset(dst_u32[0..64], 0);
+
+    const tt = qs.op_contract.mintTestTicket();
+    var cb = try ctx.beginCommandBuffer(false);
+    try cb.waitSharedEvent(gate_ev, 1);
+    var enc = try cb.beginCompute();
+    try enc.bindPipeline(tt, pso);
+    try enc.setTensorReadOnly(src_t, 0);
+    try enc.setTensor(dst_t, 1);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 64, 1, 1 });
+    enc.end();
+    try cb.commitAsync();
+
+    // Free `src_arena` while the Metal CB is still blocked on `gate_ev`: must NOT block or UAF!
+    src_arena.deinit();
+    gate_ev.signalCpu(1);
+    _ = try cb.wait();
+    ctx.waitForInflightHandlers();
+    for (0..64) |i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i * 3 + 10)), dst_u32[i]);
+    }
+}
+
+test "gpu: residency #528 host write gate mlx_array_data_raw and Arena reset" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    const sh = [_]c_int{64};
+
+    var x_vals: [64]f32 = undefined;
+    for (&x_vals, 0..) |*v, i| v.* = @floatFromInt(i);
+    const x = m.mlx_array_new_data(@ptrCast(&x_vals), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(x);
+    const one = m.mlx_array_new_float(1.0);
+    defer _ = m.mlx_array_free(one);
+
+    // Inside an open NativeDirectSession reading `x`, `x` has `open_holds > 0`:
+    // - mutable `mlx_array_data_raw(x)` MUST refuse (return null) to prevent WAR / self-deadlock;
+    // - read-only `mlx_array_data_float32(x)` MUST still succeed;
+    // - `arena.reset()` MUST return `Error.Busy`.
+    const ctx = try m.getContext();
+    var sess_arena = try ctx.createArena(256 * 1024);
+    defer sess_arena.deinit();
+
+    var ds = m.NativeDirectSession.init();
+    try ds.begin(&sess_arena);
+    var y = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y, x, one, gs));
+
+    try std.testing.expect(m.mlx_array_data_raw(x) == null);
+    try std.testing.expect(m.mlx_array_data_float32(x) != null);
+    try std.testing.expectError(qs.Error.Busy, sess_arena.reset());
+
+    _ = try ds.commitAsync();
+
+    // After commitAsync: `mlx_array_data_raw(x)` and `sess_arena.reset()` wait for the
+    // committed GPU CB's handler to drop holds and then succeed cleanly!
+    const raw_mut = m.mlx_array_data_raw(x);
+    try std.testing.expect(raw_mut != null);
+    try sess_arena.reset();
+    try std.testing.expectEqual(@as(usize, 0), sess_arena.used());
+}
+
+test "gpu: residency #528 Metal handler runs on queue-released CB with residency eviction and verify_graph catches unheld setBuffer" {
+    const builtin = @import("builtin");
+    var dev = try qs.Device.initBackend(.metal);
+    defer dev.deinit();
+
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void probe_write_k(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+        \\    if (tid == 0u) out[0] = 0x5280BEEFu;
+        \\}
+    ;
+    var pipes = qs.PipelineCache.init(std.testing.allocator);
+    defer pipes.deinit();
+    const pso = try pipes.getOrCompile(dev, msl, "probe_write_k", .precise);
+
+    const tt = qs.op_contract.mintTestTicket();
+    // 1. Debug verify_graph: raw unheld setBuffer is refused at commit on Metal.
+    if (comptime builtin.mode == .debug) {
+        var q_v = try dev.createStream();
+        defer q_v.deinit();
+        var tmp = try qs.Buffer.alloc(dev, 4096);
+        defer tmp.deinit();
+        var cb_v = try qs.CommandBuffer.begin(q_v, false);
+        defer cb_v.release();
+        var enc_v = try cb_v.beginCompute();
+        try enc_v.bindPipeline(tt, pso);
+        try enc_v.setBuffer(tmp.raw, 0, 0);
+        try enc_v.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc_v.end();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, cb_v.commitAsync());
+    }
+
+    // 2. Box probe: queue released while CB is in flight still delivers Metal completed handler,
+    //    which safely evicts residency and releases the MTLBuffer inside Metal's handler thread.
+    const ProbeHold = struct {
+        hold: qs.Hold,
+        buf: qs.Buffer,
+        q_res: qs.Stream,
+        ran: *std.atomic.Value(bool),
+
+        fn onDrop(h: *qs.Hold) void {
+            const self: *@This() = @fieldParentPtr("hold", h);
+            self.q_res.evictBufferResident(self.buf.raw);
+            self.q_res.commitResidency();
+            self.buf.deinit();
+            self.ran.store(true, .release);
+            std.heap.c_allocator.destroy(self);
+        }
+    };
+
+    // Primary queue holds the residency set alive until after handler drain; CB queue
+    // is released BEFORE the CB finishes.
+    var q_primary = try dev.createStream();
+    defer q_primary.deinit();
+    var q_cb = try dev.createStream();
+
+    const hc = try qs.HoldContext.createForQueue(q_cb.raw, q_cb.vt.residencyAdd, q_cb.vt.residencyRemove, q_cb.vt.residencyCommit);
+    defer hc.destroy();
+
+    const buf = try qs.Buffer.alloc(dev, 4096);
+    q_primary.makeBufferResident(buf.raw);
+
+    var handler_ran: std.atomic.Value(bool) = .init(false);
+    const ph = try std.heap.c_allocator.create(ProbeHold);
+    ph.* = .{
+        .hold = qs.Hold.init(ProbeHold.onDrop, hc),
+        .buf = buf,
+        .q_res = q_primary,
+        .ran = &handler_ran,
+    };
+
+    var cb = try qs.CommandBuffer.beginWithHoldContext(q_cb, false, hc);
+    var enc = try cb.beginCompute();
+    try enc.bindPipeline(tt, pso);
+    try enc.setBufferHeld(buf.raw, &ph.hold, 0, 0);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    enc.end();
+    try cb.commitAsync();
+
+    // Drop CPU ref on `ph`, release CB handle, AND release `q_cb` while CB is in flight!
+    ph.hold.release();
+    cb.release();
+    q_cb.deinit();
+
+    // `hc.waitForInflightHandlers()` waits until Metal delivers the completed handler and drops `ph`.
+    hc.waitForInflightHandlers();
+    try std.testing.expect(handler_ran.load(.acquire));
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Residency rev 3.0 (Option v) live Metal GPU tests: T0, T1b, T2/Rule 2, T5, T13, T1
+// ══════════════════════════════════════════════════════════════════════════════
+
+test "gpu: residency rev3.0 T0 (V10): MemPool Metal slabs are hazard-tracked and not heap-allocated" {
+    const builtin = @import("builtin");
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
+    defer ctx.deinit();
+
+    var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    defer pool.deinit();
+
+    const pb = try pool.acquireForGpu(16 * 1024);
+    defer pool.release(pb);
+
+    const info = qs.backend.metal.bufferTrackingInfoForTest(pb.buf.raw) orelse return error.MissingTrackingProbe;
+    try std.testing.expect(!info.is_untracked);
+    try std.testing.expect(!info.has_heap);
+}
+
+test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle, timeline reuses immediately at CPU 0, foreign CB blocks reuse" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    // Use a distinctive 64 KiB shape (`16384 * f32`) so no unrelated bucket collides.
+    const sh = [_]c_int{16384};
+
+    var a_vals: [16384]f32 = undefined;
+    var b_vals: [16384]f32 = undefined;
+    for (&a_vals, &b_vals, 0..) |*av, *bv, i| {
+        av.* = @floatFromInt(i % 97);
+        bv.* = 3.0;
+    }
+    const a = m.mlx_array_new_data(@ptrCast(&a_vals), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_data(@ptrCast(&b_vals), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(b);
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    m.clearPoolCacheForTest();
+
+    // 1. T1b (B1): timeline CB `e` produces `x` and reads `x` -> `mlx_array_free(x)` returns slab X to MemPool
+    //    while `e` is still open. `mlx_empty` MUST return a DIFFERENT slab (`!= X`) so a foreign CB writing it
+    //    cannot corrupt `e`!
+    {
+        var x = m.mlx_array_new();
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, a, b, gs));
+        const x_raw = m.arrayTensorForTest(x).?.mtl_buf.?;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y, x, b, gs));
+        // Drop CPU ref on `x` while stream 0's timeline CB `e` still holds `x`'s slab!
+        _ = m.mlx_array_free(x);
+
+        var emp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(emp);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&emp, &sh, 1, .float32, gs));
+        const emp_raw = m.arrayTensorForTest(emp).?.mtl_buf.?;
+        try std.testing.expect(emp_raw != x_raw);
+
+        // Overwrite `emp` from a foreign Context CB and commit BEFORE `e` flushes: `y` MUST remain uncorrupted!
+        var ctx_f = try qs.Context.initBackend(std.testing.allocator, .metal);
+        defer ctx_f.deinit();
+        const emp_t = m.arrayTensorForTest(emp).?;
+        var cb_f = try ctx_f.beginCommandBuffer(false);
+        {
+            var enc_f = try cb_f.beginCompute();
+            try qs.ops.fillAny(ctx_f.dev, &ctx_f.pipelines, &enc_f, emp_t, -999.0);
+            enc_f.end();
+        }
+        _ = try cb_f.commitAndWait();
+        cb_f.release();
+
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        const yp = m.mlx_array_data_float32(y).?;
+        try std.testing.expectApproxEqAbs(@as(f32, 6.0), yp[0], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 16.0), yp[10], 1e-4);
+    }
+
+    // 1b. T1b (B1) in-flight CB variant (open CB avoid list is EMPTY because CB `e` is already
+    //     committed in flight on GPU): `mlx_empty` MUST STILL return a DIFFERENT slab (`!= X`),
+    //     killing Mutant M2b where `allocFreshPooledBox` uses `.timeline`!
+    {
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        m.clearPoolCacheForTest();
+
+        const in_names = m.mlx_vector_string_new_data(&.{"x"}, 1);
+        defer _ = m.mlx_vector_string_free(in_names);
+        const out_names = m.mlx_vector_string_new_data(&.{"y"}, 1);
+        defer _ = m.mlx_vector_string_free(out_names);
+        const slow_k = m.mlx_fast_metal_kernel_new(
+            "rev3_t1b_slow_read",
+            in_names,
+            out_names,
+            \\uint i = thread_position_in_grid.x;
+            \\if (i < 16384u) {
+            \\    float acc = x[i];
+            \\    for (uint r = 0u; r < 2048u; ++r) { acc = acc * 1.0000001f + 0.0f; }
+            \\    y[i] = x[i] + (acc - acc);
+            \\}
+        ,
+            "",
+            true,
+            false,
+        );
+        defer _ = m.mlx_fast_metal_kernel_free(slow_k);
+        const cfg = m.mlx_fast_metal_kernel_config_new();
+        defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .float32));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 16384, 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+
+        var x = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, a, b, gs));
+        const x_raw = m.arrayTensorForTest(x).?.mtl_buf.?;
+        const x_hold = m.arrayTensorForTest(x).?.owner.?;
+
+        var in_v = m.mlx_vector_array_new_value(x);
+        defer if (in_v.ctx != null) { _ = m.mlx_vector_array_free(in_v); };
+        var outs_y = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs_y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs_y, slow_k, in_v, cfg, gs));
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y, outs_y, 0));
+
+        // Commit CB `e` asynchronously so `avoid_dirty`/`avoid_reads` are EMPTY while `e` runs on GPU.
+        const ev = m.mlx_vector_array_new_value(y);
+        defer _ = m.mlx_vector_array_free(ev);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_async_eval(ev));
+
+        // Release all CPU refs on `x` while CB `e` is in flight on GPU.
+        _ = m.mlx_vector_array_free(in_v);
+        in_v.ctx = null;
+        _ = m.mlx_array_free(x);
+
+        // If `e` is still in flight on GPU (`gpuCount() > 0`), `mlx_empty` MUST NOT return `x_raw`!
+        const still_inflight = (x_hold.gpuCount() > 0);
+        var emp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(emp);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&emp, &sh, 1, .float32, gs));
+        const emp_raw = m.arrayTensorForTest(emp).?.mtl_buf.?;
+        try std.testing.expect(still_inflight);
+        try std.testing.expect(emp_raw != x_raw);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    }
+
+    // 2. Rule 2 (`tensor.owner = pb.buf.ownerHold()`): CPU-free returns `.pooled_buf` immediately while
+    //    an open/in-flight timeline CB still binds it, so the next timeline op reuses X FIFO (kills Mutant #8!).
+    {
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        m.clearPoolCacheForTest();
+
+        var x = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, a, b, gs));
+        const x_raw = m.arrayTensorForTest(x).?.mtl_buf.?;
+        const x_hold = m.arrayTensorForTest(x).?.owner.?;
+        // Flush `x`'s CB asynchronously (stays in flight briefly, or at least held before free)
+        // and ALSO bind `x` into a fresh open timeline CB so `open_holds >= 1` when `mlx_array_free(x)` runs!
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y, x, b, gs));
+        try std.testing.expect(x_hold.openCount() >= 1 or x_hold.gpuCount() >= 1);
+        // Drop CPU ref on `x` while timeline CB still holds `x_hold` -> X returns to MemPool immediately!
+        _ = m.mlx_array_free(x);
+        // Flush CB 1 asynchronously so `x_raw` is no longer in the open CB's avoid list, while still in flight
+        // or completed on timeline; next timeline op (`mlx_add`) MUST pop X from the empty bucket (reusing `x_raw`)!
+        const v = m.mlx_vector_array_new_value(y);
+        defer _ = m.mlx_vector_array_free(v);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_async_eval(v));
+
+        var z = m.mlx_array_new();
+        defer _ = m.mlx_array_free(z);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&z, a, b, gs));
+        const z_raw = m.arrayTensorForTest(z).?.mtl_buf.?;
+        try std.testing.expectEqual(x_raw, z_raw);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    }
+
+    // 3. T2 (G015 live Metal): foreign Context CB binds X and stays open; CPU frees X ->
+    //    timeline `mlx_add` MUST NOT reuse X until the foreign CB completes!
+    {
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        m.clearPoolCacheForTest();
+
+        var x = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, a, b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        const x_t = m.arrayTensorForTest(x).?;
+        const x_raw = x_t.mtl_buf.?;
+
+        var ctx_f = try qs.Context.initBackend(std.testing.allocator, .metal);
+        defer ctx_f.deinit();
+        var cb_f = try ctx_f.beginCommandBuffer(false);
+        var enc_f = try cb_f.beginCompute();
+        try enc_f.setTensorReadOnly(x_t, 0);
+
+        // Drop CPU ref on `x` while foreign CB holds `x_t.owner` (`foreign_holds == 1`)!
+        _ = m.mlx_array_free(x);
+        try std.testing.expectEqual(@as(u32, 1), x_t.owner.?.foreignCount());
+
+        var z = m.mlx_array_new();
+        defer _ = m.mlx_array_free(z);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&z, a, b, gs));
+        const z_raw = m.arrayTensorForTest(z).?.mtl_buf.?;
+        try std.testing.expect(z_raw != x_raw);
+
+        enc_f.end();
+        cb_f.release();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    }
+}
+
+test "gpu: residency rev3.0 T5 (G020, G021, G023): managed_payload dtor and tiny_const stay pinned until timeline CB completes" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    const sh = [_]c_int{256};
+
+    const DtorProbe = struct {
+        var g_freed: std.atomic.Value(bool) = .init(false);
+        fn dtor(ptr: ?*anyopaque) callconv(.c) void {
+            g_freed.store(true, .release);
+            if (ptr) |p| {
+                const slice: [*]f32 = @ptrCast(@alignCast(p));
+                std.heap.c_allocator.free(slice[0..256]);
+            }
+        }
+    };
+    DtorProbe.g_freed.store(false, .release);
+
+    const backing = try std.heap.c_allocator.alloc(f32, 256);
+    for (backing, 0..) |*v, i| v.* = @floatFromInt(i);
+    const managed_arr = m.mlx_array_new_data_managed(@ptrCast(backing.ptr), &sh, 1, .float32, DtorProbe.dtor);
+    try std.testing.expect(managed_arr.ctx != null);
+
+    // Also create a `tiny_const` scalar (uses `TinyConstRing`, must stay pinned until CB completes).
+    const scalar_arr = m.mlx_array_new_float(2.5);
+    try std.testing.expect(scalar_arr.ctx != null);
+    const scalar_slot = m.tinyConstSlotIdxForTest(scalar_arr) orelse return error.MissingTinyConstSlot;
+    try std.testing.expect(m.isTinyConstSlotInUseForTest(scalar_slot));
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, managed_arr, scalar_arr, gs));
+
+    // Free BOTH CPU arrays while the timeline CB is still open (unflushed)!
+    _ = m.mlx_array_free(managed_arr);
+    _ = m.mlx_array_free(scalar_arr);
+
+    // Neither `managed_payload` destructor nor `tiny_const` slot may be released while CB is open!
+    try std.testing.expect(!DtorProbe.g_freed.load(.acquire));
+    try std.testing.expect(m.isTinyConstSlotInUseForTest(scalar_slot));
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    try std.testing.expect(DtorProbe.g_freed.load(.acquire));
+    try std.testing.expect(!m.isTinyConstSlotInUseForTest(scalar_slot));
+    const p = m.mlx_array_data_float32(out).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 12.5), p[10], 1e-4);
+}
+
+test "gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set" {
+    try requireResidencySets("residency rev3.0 T13 (#668)");
+
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    const sh = [_]c_int{256};
+
+    var a_vals: [256]f32 = undefined;
+    var b_vals: [256]f32 = undefined;
+    for (&a_vals, &b_vals, 0..) |*av, *bv, i| {
+        av.* = @floatFromInt(i);
+        bv.* = 1.0;
+    }
+    const a = m.mlx_array_new_data(@ptrCast(&a_vals), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_data(@ptrCast(&b_vals), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(b);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+
+    const q_stream = m.runtimeQueueForTest() orelse return error.MissingRuntimeQueue;
+    const q_raw = q_stream.raw;
+
+    // 1. Direct membership probe sanity check (`residencyContainsForTest`): add -> true, evict -> false.
+    {
+        var dev = try qs.Device.initBackend(.metal);
+        defer dev.deinit();
+        var buf = try qs.Buffer.alloc(dev, 4096);
+        defer buf.deinit();
+        q_stream.makeBufferResident(buf.raw);
+        q_stream.commitResidency();
+        const contains_after_add = qs.backend.metal.residencyContainsForTest(q_raw, buf.raw) orelse return error.MissingResidencyProbe;
+        try std.testing.expect(contains_after_add);
+        q_stream.evictBufferResident(buf.raw);
+        q_stream.commitResidency();
+        const contains_after_evict = qs.backend.metal.residencyContainsForTest(q_raw, buf.raw) orelse return error.MissingResidencyProbe;
+        try std.testing.expect(!contains_after_evict);
+    }
+
+    // 2. Capture a 2-op chain (`tmp = a + b; out = tmp + b`) so `compacted_hw > 0` (exec_arena allocated
+    //    and registered resident) AND `cs.retained` is non-empty (`b` is retained). Inject OOM via
+    //    `FailingAllocator` on the exact allocation right AFTER `exec_arena` is created & made resident!
+    var triggered_oom_after_exec_arena = false;
+    var fail_idx: usize = 0;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+        var ng = m.NativeGraph.init(fa.allocator());
+        var ng_deinited = false;
+        defer if (!ng_deinited) ng.deinit();
+
+        try ng.beginCapture(1024 * 1024, 64 * 1024);
+        const dyn_a = try ng.bindDynamic(a);
+        defer _ = m.mlx_array_free(dyn_a);
+        var tmp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tmp);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&tmp, dyn_a, b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, tmp, b, gs));
+
+        // Arm `FailingAllocator` to fail on `fail_idx`-th allocation inside `finalizeCapture`.
+        fa.fail_index = fa.alloc_index + fail_idx;
+        const fin_res = ng.finalizeCapture(&.{out});
+        fa.fail_index = std.math.maxInt(usize);
+
+        if (fin_res) |_| {
+            // Reached clean success; verify `exec_arena` IS resident while finalized and leaves
+            // the residency set on `ng.deinit()`.
+            if (ng.last_exec_arena_raw_for_test) |exec_raw| {
+                const resident_while_live = qs.backend.metal.residencyContainsForTest(q_raw, exec_raw) orelse return error.MissingResidencyProbe;
+                try std.testing.expect(resident_while_live);
+                ng.deinit();
+                ng_deinited = true;
+                const resident_after_deinit = qs.backend.metal.residencyContainsForTest(q_raw, exec_raw) orelse return error.MissingResidencyProbe;
+                try std.testing.expect(!resident_after_deinit);
+            }
+            break;
+        } else |err| {
+            try std.testing.expectEqual(qs.Error.OutOfMemory, err);
+            if (ng.last_exec_arena_raw_for_test) |exec_raw| {
+                triggered_oom_after_exec_arena = true;
+                // Critical (#668): `exec_arena` MUST be evicted from `MTLResidencySet` on failure!
+                const still_resident = qs.backend.metal.residencyContainsForTest(q_raw, exec_raw) orelse return error.MissingResidencyProbe;
+                try std.testing.expect(!still_resident);
+            }
+        }
+    }
+    try std.testing.expect(triggered_oom_after_exec_arena);
+}
+
+test "gpu: residency rev3.0 T1 (G035 characterization probe): 1000 rounds of FIFO timeline slab reuse across async CBs" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    const N: c_int = 4096;
+    const sh = [_]c_int{N};
+
+    const in_names_write = m.mlx_vector_string_new_data(&.{"seed"}, 1);
+    defer _ = m.mlx_vector_string_free(in_names_write);
+    const out_names_write = m.mlx_vector_string_new_data(&.{"x"}, 1);
+    defer _ = m.mlx_vector_string_free(out_names_write);
+    // Slow writer kernel so CB 1 stays busy on GPU while CPU frees X and submits CB 2 reusing X!
+    const write_k = m.mlx_fast_metal_kernel_new(
+        "rev3_t1_slow_write",
+        in_names_write,
+        out_names_write,
+        \\uint i = thread_position_in_grid.x;
+        \\if (i < 4096u) {
+        \\    uint v = seed[0] ^ (i * 2654435761u);
+        \\    for (uint r = 0u; r < 64u; ++r) { v = v * 1664525u + 1013904223u; }
+        \\    x[i] = seed[0] + i;
+        \\}
+    ,
+        "",
+        true,
+        false,
+    );
+    defer _ = m.mlx_fast_metal_kernel_free(write_k);
+
+    const in_names_copy = m.mlx_vector_string_new_data(&.{"x"}, 1);
+    defer _ = m.mlx_vector_string_free(in_names_copy);
+    const out_names_copy = m.mlx_vector_string_new_data(&.{"y"}, 1);
+    defer _ = m.mlx_vector_string_free(out_names_copy);
+    const copy_k = m.mlx_fast_metal_kernel_new(
+        "rev3_t1_copy",
+        in_names_copy,
+        out_names_copy,
+        \\uint i = thread_position_in_grid.x;
+        \\if (i < 4096u) {
+        \\    uint v = x[i];
+        \\    for (uint r = 0u; r < 64u; ++r) { v = v * 1664525u + 1013904223u; }
+        \\    y[i] = x[i];
+        \\}
+    ,
+        "",
+        true,
+        false,
+    );
+    defer _ = m.mlx_fast_metal_kernel_free(copy_k);
+
+    const cfg = m.mlx_fast_metal_kernel_config_new();
+    defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .uint32));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(N), 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+
+    const sh1 = [_]c_int{1};
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    m.clearPoolCacheForTest();
+
+    var reuse_hits: usize = 0;
+    const ROUNDS: usize = 1000;
+    for (0..ROUNDS) |round| {
+        const pat_a: u32 = @intCast(0x1000_0000 + round * 13);
+        const pat_b: u32 = @intCast(0x9000_0000 + round * 29);
+
+        const seed_a = m.mlx_array_new_data(@ptrCast(&pat_a), &sh1, 1, .uint32);
+        defer _ = m.mlx_array_free(seed_a);
+        const seed_b = m.mlx_array_new_data(@ptrCast(&pat_b), &sh1, 1, .uint32);
+        defer _ = m.mlx_array_free(seed_b);
+
+        // CB 1: write pattern A into X, copy X into Y, then flush CB 1 async (still running on GPU!).
+        const in_a = m.mlx_vector_array_new_value(seed_a);
+        defer _ = m.mlx_vector_array_free(in_a);
+        var outs_x = m.mlx_vector_array_new();
+        defer if (outs_x.ctx != null) { _ = m.mlx_vector_array_free(outs_x); };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs_x, write_k, in_a, cfg, gs));
+        var x = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&x, outs_x, 0));
+        const x_raw = m.arrayTensorForTest(x).?.mtl_buf.?;
+
+        var in_x = m.mlx_vector_array_new_value(x);
+        defer if (in_x.ctx != null) { _ = m.mlx_vector_array_free(in_x); };
+        var outs_y = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs_y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs_y, copy_k, in_x, cfg, gs));
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y, outs_y, 0));
+
+        // Flush CB 1 asynchronously (ZERO host wait).
+        const eval_vec = m.mlx_vector_array_new_value(y);
+        defer _ = m.mlx_vector_array_free(eval_vec);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_async_eval(eval_vec));
+
+        // Free X immediately on CPU while CB 1 is in flight on GPU!
+        // Note: `outs_x` and `in_x` also hold refs on `x`, so free them before releasing `x`!
+        _ = m.mlx_vector_array_free(in_x);
+        in_x.ctx = null;
+        _ = m.mlx_vector_array_free(outs_x);
+        outs_x.ctx = null;
+        _ = m.mlx_array_free(x);
+
+        // CB 2: eager timeline op allocates X's class FIFO and overwrites it with pattern B!
+        const in_b = m.mlx_vector_array_new_value(seed_b);
+        defer _ = m.mlx_vector_array_free(in_b);
+        var outs_x2 = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs_x2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs_x2, write_k, in_b, cfg, gs));
+        var x2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&x2, outs_x2, 0));
+        if (m.arrayTensorForTest(x2).?.mtl_buf.? == x_raw) {
+            reuse_hits += 1;
+        }
+
+        // Synchronize and assert Y equals pattern A (NOT overwritten by CB 2's pattern B!).
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        const yp = m.mlx_array_data_uint32(y).?;
+        try std.testing.expectEqual(pat_a, yp[0]);
+        try std.testing.expectEqual(pat_a + 1024, yp[1024]);
+        try std.testing.expectEqual(pat_a + 4095, yp[4095]);
+    }
+    // Verify FIFO slab reuse actually exercised the cross-CB hazard path!
+    try std.testing.expect(reuse_hits >= ROUNDS / 2);
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Teardown Design r3 live Metal GPU tests: G1 through G5 (run with MallocScribble=1)
+// ══════════════════════════════════════════════════════════════════════════════
+
+test "gpu: teardown r3 G1 (P07): tiny-const array in foreign CB and CPU free survive mlx.shutdown" {
+    const m = qs.mlx;
+    const tt = qs.op_contract.mintTestTicket();
+    defer m.shutdown();
+
+    const copy_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void copy_f32_g1(
+        \\    const device float* inp [[buffer(0)]],
+        \\    device float* out [[buffer(1)]],
+        \\    uint gid [[thread_position_in_grid]])
+        \\{
+        \\    if (gid == 0) out[0] = inp[0];
+        \\}
+    ;
+
+    // Variant 1: tiny-const array bound in a foreign standalone Context CB, CPU freed,
+    // `mlx.shutdown()` destroys and poisons Runtime + closes ConstRing, THEN foreign CB runs!
+    {
+        const a = m.mlx_array_new_float(42.5);
+        try std.testing.expect(m.tinyConstSlotIdxForTest(a) != null);
+        const a_tensor = m.arrayTensorForTest(a) orelse return error.TestUnexpectedResult;
+
+        var ctx_b = try qs.Context.initBackend(std.testing.allocator, .metal);
+        defer ctx_b.deinit();
+        var pso = try ctx_b.dev.compileKernel(.msl, copy_src, "copy_f32_g1", .fast);
+        defer pso.deinit();
+        var out_buf = try ctx_b.allocBuffer(16);
+        defer out_buf.deinit();
+        out_buf.sliceAs(f32, 4).?[0] = -1.0;
+
+        var cb_b = try ctx_b.beginCommandBuffer(false);
+        {
+            var enc = try cb_b.beginCompute();
+            try enc.bindPipeline(tt, pso);
+            try enc.setTensor(a_tensor, 0);
+            try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 1);
+            try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+            enc.end();
+        }
+
+        // Drop CPU ref on `a` (foreign CB holds the last ref!) and shut down the mlx Runtime.
+        _ = m.mlx_array_free(a);
+        m.shutdown();
+
+        // Now execute the foreign CB on Metal and drain its handler.
+        _ = try cb_b.commitAndWait();
+        ctx_b.waitForInflightHandlers();
+        try std.testing.expectApproxEqAbs(@as(f32, 42.5), out_buf.sliceAs(f32, 4).?[0], 1e-5);
+    }
+
+    // Variant 2: CPU free of a tiny-const array AFTER `mlx.shutdown()`.
+    {
+        const a2 = m.mlx_array_new_float(7.25);
+        try std.testing.expect(m.tinyConstSlotIdxForTest(a2) != null);
+        m.shutdown();
+        _ = m.mlx_array_free(a2);
+    }
+}
+
+test "gpu: teardown r3 G2 (P17): ConstRing buffer free ordered strictly after foreign unretained CB completion" {
+    const m = qs.mlx;
+    const tt = qs.op_contract.mintTestTicket();
+    defer m.shutdown();
+
+    const Probe = struct {
+        var ring_destroyed: std.atomic.Value(bool) = .init(false);
+        fn onRingDestroy() void {
+            ring_destroyed.store(true, .release);
+        }
+    };
+    Probe.ring_destroyed.store(false, .release);
+    m.setTestConstRingDestroyHookForTest(Probe.onRingDestroy);
+    defer m.setTestConstRingDestroyHookForTest(null);
+
+    const copy_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void copy_f32_g2(
+        \\    const device float* inp [[buffer(0)]],
+        \\    device float* out [[buffer(1)]],
+        \\    uint gid [[thread_position_in_grid]])
+        \\{
+        \\    if (gid == 0) out[0] = inp[0];
+        \\}
+    ;
+
+    const a = m.mlx_array_new_float(3.25);
+    try std.testing.expect(m.tinyConstSlotIdxForTest(a) != null);
+    const a_tensor = m.arrayTensorForTest(a) orelse return error.TestUnexpectedResult;
+
+    var ctx_b = try qs.Context.initBackend(std.testing.allocator, .metal);
+    defer ctx_b.deinit();
+    var pso = try ctx_b.dev.compileKernel(.msl, copy_src, "copy_f32_g2", .fast);
+    defer pso.deinit();
+    var out_buf = try ctx_b.allocBuffer(16);
+    defer out_buf.deinit();
+    out_buf.sliceAs(f32, 4).?[0] = -9.0;
+
+    // Unretained CB (exercises P17: Metal does NOT retain the ring MTLBuffer; only ConstRingCore does!).
+    var cb_b = try ctx_b.beginCommandBuffer(true);
+    {
+        var enc = try cb_b.beginCompute();
+        try enc.bindPipeline(tt, pso);
+        try enc.setTensor(a_tensor, 0);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 1);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc.end();
+    }
+
+    // Drop CPU ref on `a` and shut down Runtime: ConstRingCore MUST NOT destroy its buffer yet!
+    _ = m.mlx_array_free(a);
+    // Reset `ring_destroyed`? Note: `med_ring` had 0 live slots so `med_ring` destroyed during shutdown;
+    // keep a live med_ring array too OR count destroys? Better: hold one tier-1 (med) array across
+    // shutdown or count `destroy_count`! Let's hold a tier-0 array AND check `a`'s buffer stays valid!
+    const med_pin = blk: {
+        var buf: [128]f32 = @splat(1.0);
+        const sh = [_]c_int{128};
+        break :blk m.mlx_array_new_data(&buf, &sh, 1, .float32);
+    };
+    defer _ = m.mlx_array_free(med_pin);
+
+    Probe.ring_destroyed.store(false, .release);
+    m.shutdown();
+    // Neither `tiny_ring` (pinned by foreign CB) nor `med_ring` (pinned by `med_pin`) may be freed yet!
+    try std.testing.expect(!Probe.ring_destroyed.load(.acquire));
+
+    // Commit and complete foreign unretained CB -> reads valid ring buffer AND triggers `tiny_ring` destroy!
+    _ = try cb_b.commitAndWait();
+    ctx_b.waitForInflightHandlers();
+    try std.testing.expectApproxEqAbs(@as(f32, 3.25), out_buf.sliceAs(f32, 4).?[0], 1e-5);
+    try std.testing.expect(Probe.ring_destroyed.load(.acquire));
+}
+
+test "gpu: teardown r3 G3 (P08, P11): pooled array, view, and graph-retained pooled array freed after mlx.shutdown" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    const sh = [_]c_int{1024};
+    var data_a: [1024]f32 = @splat(1.5);
+    var data_b: [1024]f32 = @splat(2.5);
+
+    // Variant 1: pooled array + view (`P08` / `P11`) freed on CPU after `mlx.shutdown()`.
+    {
+        const a = m.mlx_array_new_data(&data_a, &sh, 1, .float32);
+        const b = m.mlx_array_new_data(&data_b, &sh, 1, .float32);
+        var p = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&p, a, b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+
+        // Probe residency membership while Runtime is alive.
+        if (m.runtimeQueueForTest()) |q_stream| {
+            if (m.arrayTensorForTest(p)) |pt| {
+                if (pt.mtl_buf) |raw| {
+                    if (qs.backend.metal.residencyContainsForTest(q_stream.raw, raw)) |is_res| {
+                        try std.testing.expect(is_res);
+                    }
+                }
+            }
+        }
+
+        // Create view `v` of `p`, drop `p`/`a`/`b`, shut down Runtime, then free `v`!
+        var v = m.mlx_array_new();
+        const vsh = [_]c_int{ 32, 32 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&v, p, &vsh, 2, gs));
+        _ = m.mlx_array_free(p);
+        _ = m.mlx_array_free(a);
+        _ = m.mlx_array_free(b);
+
+        m.shutdown();
+        _ = m.mlx_array_free(v);
+    }
+
+    // Variant 2: graph-retained pooled array freed via `NativeGraph.deinit()` after `mlx.shutdown()`.
+    {
+        const a = m.mlx_array_new_data(&data_a, &sh, 1, .float32);
+        defer _ = m.mlx_array_free(a);
+        const b = m.mlx_array_new_data(&data_b, &sh, 1, .float32);
+        var p2 = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&p2, a, b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        _ = m.mlx_array_free(b);
+
+        var ng = m.NativeGraph.init(std.testing.allocator);
+        try ng.beginCapture(1024 * 1024, 64 * 1024);
+        const dyn_a = try ng.bindDynamic(a);
+        defer _ = m.mlx_array_free(dyn_a);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, dyn_a, p2, gs));
+        try ng.finalizeCapture(&.{out});
+        _ = m.mlx_array_free(p2); // Graph holds the last ref on pooled `p2`!
+
+        m.shutdown();
+        ng.deinit(); // Cascades `GraphResources.dropHold` -> `p2.release()` -> closed MemPool core!
+    }
+}
+
+test "gpu: teardown r3 G4 (P09, P18): resident managed-payload array survives qs_ext_shutdown, initBackend swap, and cross-Runtime use" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    const DtorProbe = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        fn onDtor(_: ?*anyopaque) callconv(.c) void {
+            _ = calls.fetchAdd(1, .acq_rel);
+        }
+    };
+    const sh = [_]c_int{4096};
+    const backing = try std.testing.allocator.alignedAlloc(f32, .fromByteUnits(qs.types.APPLE_PAGE_SIZE), 4096);
+    defer std.testing.allocator.free(backing);
+    @memset(backing, 3.0);
+
+    // Variant 1 (L5): `mlx_array_free` after `qs_ext_shutdown()` (via `shutdownWithGlobalRegistry`).
+    {
+        DtorProbe.calls.store(0, .release);
+        const w1 = m.mlx_array_new_data_managed_payload(backing.ptr, &sh, 1, .float32, null, DtorProbe.onDtor);
+        try std.testing.expect(w1.ctx != null);
+        m.makeArrayResident(w1);
+        m.commitResidency();
+        if (m.runtimeQueueForTest()) |q_stream| {
+            if (m.arrayTensorForTest(w1)) |wt| {
+                if (qs.backend.metal.residencyContainsForTest(q_stream.raw, wt.mtl_buf.?)) |is_res| {
+                    try std.testing.expect(is_res);
+                }
+            }
+        }
+        try m.shutdownWithGlobalRegistry();
+        qs.ext.resetGlobalRegistryForTest();
+        _ = m.mlx_array_free(w1);
+        try std.testing.expectEqual(@as(u32, 1), DtorProbe.calls.load(.acquire));
+    }
+
+    // Variant 2: `mlx_array_free` after `initBackend(.metal)` Runtime swap (destroys & poisons old Runtime).
+    {
+        DtorProbe.calls.store(0, .release);
+        const w2 = m.mlx_array_new_data_managed_payload(backing.ptr, &sh, 1, .float32, null, DtorProbe.onDtor);
+        try std.testing.expect(w2.ctx != null);
+        m.makeArrayResident(w2);
+        m.commitResidency();
+        try m.initBackend(.metal);
+        _ = m.mlx_array_free(w2);
+        try std.testing.expectEqual(@as(u32, 1), DtorProbe.calls.load(.acquire));
+    }
+
+    // Variant 3 (P18): managed-payload created on old Runtime (NOT yet resident):
+    // (a) after `mlx.shutdown()` (old queue freed & scribbled), `makeArrayResident(w3)` skips
+    //     the closed gate without touching the dead queue and leaves `resident == false`;
+    // (b) after `initBackend(.metal)` swaps to a new Runtime, using `w3` in a GPU op on the new
+    //     Runtime skips adding to the closed old queue, leaves `resident == false`, and computes
+    //     the exact output.
+    {
+        DtorProbe.calls.store(0, .release);
+        const w3 = m.mlx_array_new_data_managed_payload(backing.ptr, &sh, 1, .float32, null, DtorProbe.onDtor);
+        try std.testing.expect(w3.ctx != null);
+        try std.testing.expect(!m.arrayIsResidentForTest(w3));
+        m.shutdown();
+        m.makeArrayResident(w3);
+        try std.testing.expect(!m.arrayIsResidentForTest(w3));
+
+        try m.initBackend(.metal);
+
+        const ones = m.mlx_array_new_float(1.0);
+        defer _ = m.mlx_array_free(ones);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, w3, ones, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        try std.testing.expect(!m.arrayIsResidentForTest(w3));
+        const op = m.mlx_array_data_float32(out).?;
+        try std.testing.expectApproxEqAbs(@as(f32, 4.0), op[0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 4.0), op[4095], 1e-5);
+
+        _ = m.mlx_array_free(w3);
+        try std.testing.expectEqual(@as(u32, 1), DtorProbe.calls.load(.acquire));
+    }
+}
+
+test "gpu: teardown r3 G5 (P12, P13): graph capture, abort, finalize, and deinit after mlx.shutdown with residency probe" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    const sh = [_]c_int{256};
+    var data_a: [256]f32 = @splat(1.0);
+    var data_b: [256]f32 = @splat(2.0);
+    const a = m.mlx_array_new_data(&data_a, &sh, 1, .float32);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_data(&data_b, &sh, 1, .float32);
+    defer _ = m.mlx_array_free(b);
+
+    const q_raw = (m.runtimeQueueForTest() orelse return error.TestUnexpectedResult).raw;
+
+    // 1. Live capture + finalize -> `exec_arena` enters residency set, then leaves on `deinit()`.
+    {
+        var ng = m.NativeGraph.init(std.testing.allocator);
+        try ng.beginCapture(1024 * 1024, 64 * 1024);
+        const dyn_a = try ng.bindDynamic(a);
+        defer _ = m.mlx_array_free(dyn_a);
+        var tmp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tmp);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&tmp, dyn_a, b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, tmp, b, gs));
+        try ng.finalizeCapture(&.{out});
+        const exec_raw = ng.last_exec_arena_raw_for_test orelse return error.TestUnexpectedResult;
+        if (qs.backend.metal.residencyContainsForTest(q_raw, exec_raw)) |is_res| {
+            try std.testing.expect(is_res);
+        }
+        ng.deinit();
+        if (qs.backend.metal.residencyContainsForTest(q_raw, exec_raw)) |is_res| {
+            try std.testing.expect(!is_res);
+        }
+    }
+
+    // 2. Capture + abort while Runtime is alive -> clean eviction, zero leak.
+    {
+        var ng = m.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        try ng.beginCapture(1024 * 1024, 64 * 1024);
+        const dyn_a = try ng.bindDynamic(a);
+        defer _ = m.mlx_array_free(dyn_a);
+        var tmp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tmp);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&tmp, dyn_a, b, gs));
+        ng.abortCapture();
+    }
+
+    // 3. Finalized graph deinited AFTER `mlx.shutdown()` (P13 -> SAFE via `withOwner` gate).
+    {
+        var ng2 = m.NativeGraph.init(std.testing.allocator);
+        try ng2.beginCapture(1024 * 1024, 64 * 1024);
+        const dyn_a = try ng2.bindDynamic(a);
+        defer _ = m.mlx_array_free(dyn_a);
+        var tmp = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tmp);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&tmp, dyn_a, b, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, tmp, b, gs));
+        try ng2.finalizeCapture(&.{out});
+
+        // Also start an unfinalized capture `ng3` (record_only session, not `.external`), then shut down!
+        var ng3 = m.NativeGraph.init(std.testing.allocator);
+        try ng3.beginCapture(512 * 1024, 64 * 1024);
+
+        m.shutdown();
+        ng3.deinit(); // Exercises `abortCapture` after shutdown via `withOwner`!
+        ng2.deinit(); // Exercises `GraphResources.dropHold` after shutdown via `withOwner`!
+    }
+}
+
+test "gpu: teardown r3.1: mlx_split(x, 40000) creates 40,000 live views without refcount overflow panic" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    const N: usize = 40_000;
+    const data = try std.testing.allocator.alloc(f32, N);
+    defer std.testing.allocator.free(data);
+    for (data, 0..) |*v, i| v.* = @floatFromInt(i);
+    const sh = [_]c_int{@intCast(N)};
+    const x = m.mlx_array_new_data(data.ptr, &sh, 1, .float32);
+    defer _ = m.mlx_array_free(x);
+
+    var splits = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(splits);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_split(&splits, x, @intCast(N), 0, gs));
+    try std.testing.expectEqual(N, m.mlx_vector_array_size(splits));
+
+    // Spot-check first and last view values after sync.
+    var first = m.mlx_array_new();
+    defer _ = m.mlx_array_free(first);
+    var last = m.mlx_array_new();
+    defer _ = m.mlx_array_free(last);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&first, splits, 0));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&last, splits, N - 1));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), m.mlx_array_data_float32(first).?[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(N - 1)), m.mlx_array_data_float32(last).?[0], 1e-5);
 }
 
 test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-group units (G01-G04)" {
@@ -10471,6 +11676,433 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
         }
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+const GuardedOutTensor = struct {
+    const GUARD_BYTES: usize = 64;
+    const SENTINEL: u8 = 0xA5;
+
+    buf: qs.Buffer,
+    tensor: qs.Tensor,
+    out_bytes: usize,
+
+    fn init(dev: qs.Device, dims: []const i32, dtype: qs.DType) !GuardedOutTensor {
+        var elems: usize = 1;
+        for (dims) |d| {
+            try std.testing.expect(d >= 0);
+            elems *= @intCast(d);
+        }
+        const out_bytes = elems * dtype.byteSize();
+        var buf = try qs.Buffer.alloc(dev, out_bytes + GUARD_BYTES);
+        errdefer buf.deinit();
+        @memset(buf.bytes().?, SENTINEL);
+        const tensor = try qs.Tensor.initContiguous(buf.raw, 0, buf.ptr, dims, dtype);
+        return .{ .buf = buf, .tensor = tensor, .out_bytes = out_bytes };
+    }
+
+    fn deinit(self: *GuardedOutTensor) void {
+        self.buf.deinit();
+    }
+
+    fn expectGuardIntact(self: *const GuardedOutTensor) !void {
+        const tail = self.buf.bytes().?[self.out_bytes .. self.out_bytes + GUARD_BYTES];
+        for (tail) |b| {
+            try std.testing.expectEqual(SENTINEL, b);
+        }
+    }
+};
+
+test "gpu: #667 qs_ops_copy concat2 u8/u16/u32/vec16 bit-exact + guard tail" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. qs_concat2_u8: outer=3, a_dim=2, b_dim=4, inner=5 (inner_bytes=5, scalar u8 path).
+    const u8_a = try arena.allocTensor(&.{ 3, 2, 5 }, .uint8);
+    const u8_b = try arena.allocTensor(&.{ 3, 4, 5 }, .uint8);
+    var u8_o = try GuardedOutTensor.init(ctx.dev, &.{ 3, 6, 5 }, .uint8);
+    defer u8_o.deinit();
+    for (u8_a.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((i * 7 + 3) & 0xff);
+    for (u8_b.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((i * 11 + 129) & 0xff);
+
+    // 2. qs_concat2_u16: outer=3, a_dim=2, b_dim=3, inner=5 (inner_bytes=10, scalar u16 path).
+    // Guard tail immediately after out_bytes catches u32-for-u16 width overrun.
+    const u16_a = try arena.allocTensor(&.{ 3, 2, 5 }, .bfloat16);
+    const u16_b = try arena.allocTensor(&.{ 3, 3, 5 }, .bfloat16);
+    var u16_o = try GuardedOutTensor.init(ctx.dev, &.{ 3, 5, 5 }, .bfloat16);
+    defer u16_o.deinit();
+    for (u16_a.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x1000 + i * 13);
+    for (u16_b.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x4000 + i * 17);
+
+    // 3. qs_concat2_u32: outer=2, a_dim=3, b_dim=2, inner=3 (inner_bytes=12, scalar u32 path).
+    const u32_a = try arena.allocTensor(&.{ 2, 3, 3 }, .uint32);
+    const u32_b = try arena.allocTensor(&.{ 2, 2, 3 }, .uint32);
+    var u32_o = try GuardedOutTensor.init(ctx.dev, &.{ 2, 5, 3 }, .uint32);
+    defer u32_o.deinit();
+    for (u32_a.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x1100_0000 + i * 23);
+    for (u32_b.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x2200_0000 + i * 31);
+
+    // 4. qs_concat2_vec16: outer=2, a_dim=2, b_dim=3, inner=24 bf16 (inner_bytes=48 -> inner_v=3,
+    //    so vx=0,1,2 are all exercised and dropping vx in index math fails).
+    const v16_a = try arena.allocTensor(&.{ 2, 2, 24 }, .bfloat16);
+    const v16_b = try arena.allocTensor(&.{ 2, 3, 24 }, .bfloat16);
+    var v16_o = try GuardedOutTensor.init(ctx.dev, &.{ 2, 5, 24 }, .bfloat16);
+    defer v16_o.deinit();
+    for (v16_a.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x3000 + i * 5);
+    for (v16_b.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x6000 + i * 7);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.concatAxis2(ctx.dev, &ctx.pipelines, &enc, u8_a, u8_b, u8_o.tensor, 3, 2, 4, 5);
+    try qs.ops.concatAxis2(ctx.dev, &ctx.pipelines, &enc, u16_a, u16_b, u16_o.tensor, 3, 2, 3, 5);
+    try qs.ops.concatAxis2(ctx.dev, &ctx.pipelines, &enc, u32_a, u32_b, u32_o.tensor, 2, 3, 2, 3);
+    try qs.ops.concatAxis2(ctx.dev, &ctx.pipelines, &enc, v16_a, v16_b, v16_o.tensor, 2, 2, 3, 24);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    for (0..3) |o| {
+        for (0..6) |ax| {
+            for (0..5) |in_i| {
+                const exp = if (ax < 2) u8_a.hostSlice(u8).?[(o * 2 + ax) * 5 + in_i] else u8_b.hostSlice(u8).?[(o * 4 + (ax - 2)) * 5 + in_i];
+                try std.testing.expectEqual(exp, u8_o.tensor.hostSlice(u8).?[(o * 6 + ax) * 5 + in_i]);
+            }
+        }
+    }
+    try u8_o.expectGuardIntact();
+
+    for (0..3) |o| {
+        for (0..5) |ax| {
+            for (0..5) |in_i| {
+                const exp = if (ax < 2) u16_a.hostSlice(u16).?[(o * 2 + ax) * 5 + in_i] else u16_b.hostSlice(u16).?[(o * 3 + (ax - 2)) * 5 + in_i];
+                try std.testing.expectEqual(exp, u16_o.tensor.hostSlice(u16).?[(o * 5 + ax) * 5 + in_i]);
+            }
+        }
+    }
+    try u16_o.expectGuardIntact();
+
+    for (0..2) |o| {
+        for (0..5) |ax| {
+            for (0..3) |in_i| {
+                const exp = if (ax < 3) u32_a.hostSlice(u32).?[(o * 3 + ax) * 3 + in_i] else u32_b.hostSlice(u32).?[(o * 2 + (ax - 3)) * 3 + in_i];
+                try std.testing.expectEqual(exp, u32_o.tensor.hostSlice(u32).?[(o * 5 + ax) * 3 + in_i]);
+            }
+        }
+    }
+    try u32_o.expectGuardIntact();
+
+    for (0..2) |o| {
+        for (0..5) |ax| {
+            for (0..24) |in_i| {
+                const exp = if (ax < 2) v16_a.hostSlice(u16).?[(o * 2 + ax) * 24 + in_i] else v16_b.hostSlice(u16).?[(o * 3 + (ax - 2)) * 24 + in_i];
+                try std.testing.expectEqual(exp, v16_o.tensor.hostSlice(u16).?[(o * 5 + ax) * 24 + in_i]);
+            }
+        }
+    }
+    try v16_o.expectGuardIntact();
+}
+
+test "gpu: #667 qs_ops_copy fill bf16/u32/f32 scalar and vec4/vec8/vec16 bit-exact + guard tail" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+
+    var bf16_scalar = try GuardedOutTensor.init(ctx.dev, &.{5}, .bfloat16); // < 8 -> qs_fill_bf16
+    defer bf16_scalar.deinit();
+    var bf16_vec8 = try GuardedOutTensor.init(ctx.dev, &.{19}, .bfloat16); // >= 8, 2*8+3 -> qs_fill_bf16_vec8 (vec + tail)
+    defer bf16_vec8.deinit();
+
+    var u32_scalar = try GuardedOutTensor.init(ctx.dev, &.{3}, .uint32); // < 4 -> qs_fill_u32
+    defer u32_scalar.deinit();
+    var u32_vec4 = try GuardedOutTensor.init(ctx.dev, &.{13}, .uint32); // 4..63, 3*4+1 -> qs_fill_u32_vec4 (vec + tail)
+    defer u32_vec4.deinit();
+    var u32_vec16 = try GuardedOutTensor.init(ctx.dev, &.{75}, .uint32); // >= 64, 4*16+2*4+3 -> qs_fill_u32_vec16
+    defer u32_vec16.deinit();
+
+    var f32_scalar = try GuardedOutTensor.init(ctx.dev, &.{3}, .float32); // < 4 -> qs_fill_f32
+    defer f32_scalar.deinit();
+    var f32_vec4 = try GuardedOutTensor.init(ctx.dev, &.{15}, .float32); // 4..63, 3*4+3 -> qs_fill_f32_vec4 (vec + tail)
+    defer f32_vec4.deinit();
+    var f32_vec16 = try GuardedOutTensor.init(ctx.dev, &.{71}, .float32); // >= 64 -> qs_fill_u32_vec16 via fillF32
+    defer f32_vec16.deinit();
+
+    // Non-exact f32 values whose IEEE-754 RNE bf16 rounding differs from truncation:
+    // -2.01171875 (0xc000c000: trunc 0xc000 vs RNE 0xc001) and 1.01171875 (0x3f818000: tie-to-even UP 0x3f82 vs trunc 0x3f81).
+    const bf16_s_val: f32 = -2.01171875;
+    const bf16_v_val: f32 = 1.01171875;
+    const u32_s_val: u32 = 0xDEAD_BEEF;
+    const u32_v4_val: u32 = 0xCAFE_BABE;
+    const u32_v16_val: u32 = 0x1357_9BDF;
+    const f32_s_val: f32 = -3.375;
+    const f32_v4_val: f32 = 11.625;
+    const f32_v16_val: f32 = -7.125;
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.fillBf16(ctx.dev, &ctx.pipelines, &enc, bf16_scalar.tensor, bf16_s_val);
+    try qs.ops.fillBf16(ctx.dev, &ctx.pipelines, &enc, bf16_vec8.tensor, bf16_v_val);
+    try qs.ops.fillU32(ctx.dev, &ctx.pipelines, &enc, u32_scalar.tensor, u32_s_val);
+    try qs.ops.fillU32(ctx.dev, &ctx.pipelines, &enc, u32_vec4.tensor, u32_v4_val);
+    try qs.ops.fillU32(ctx.dev, &ctx.pipelines, &enc, u32_vec16.tensor, u32_v16_val);
+    try qs.ops.fillF32(ctx.dev, &ctx.pipelines, &enc, f32_scalar.tensor, f32_s_val);
+    try qs.ops.fillF32(ctx.dev, &ctx.pipelines, &enc, f32_vec4.tensor, f32_v4_val);
+    try qs.ops.fillF32(ctx.dev, &ctx.pipelines, &enc, f32_vec16.tensor, f32_v16_val);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    for (bf16_scalar.tensor.hostSlice(u16).?) |got| try std.testing.expectEqual(qs.f32ToBf16(bf16_s_val), got);
+    try bf16_scalar.expectGuardIntact();
+    for (bf16_vec8.tensor.hostSlice(u16).?) |got| try std.testing.expectEqual(qs.f32ToBf16(bf16_v_val), got);
+    try bf16_vec8.expectGuardIntact();
+
+    for (u32_scalar.tensor.hostSlice(u32).?) |got| try std.testing.expectEqual(u32_s_val, got);
+    try u32_scalar.expectGuardIntact();
+    for (u32_vec4.tensor.hostSlice(u32).?) |got| try std.testing.expectEqual(u32_v4_val, got);
+    try u32_vec4.expectGuardIntact();
+    for (u32_vec16.tensor.hostSlice(u32).?) |got| try std.testing.expectEqual(u32_v16_val, got);
+    try u32_vec16.expectGuardIntact();
+
+    for (f32_scalar.tensor.hostSlice(u32).?) |got| try std.testing.expectEqual(@as(u32, @bitCast(f32_s_val)), got);
+    try f32_scalar.expectGuardIntact();
+    for (f32_vec4.tensor.hostSlice(u32).?) |got| try std.testing.expectEqual(@as(u32, @bitCast(f32_v4_val)), got);
+    try f32_vec4.expectGuardIntact();
+    for (f32_vec16.tensor.hostSlice(u32).?) |got| try std.testing.expectEqual(@as(u32, @bitCast(f32_v16_val)), got);
+    try f32_vec16.expectGuardIntact();
+}
+
+test "gpu: #667 qs_ops_copy copyStrided u8/u16/u32 generic N-D bit-exact + guard tail" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. qs_copy_strided_u16: 4D reversed-axis view [2, 3, 2, 3] with strides [1, 2, 6, 12]
+    //    (cannot coalesce below 4D and innermost stride != 1 -> skips vec16/bf16x4/transpose/2d/3d).
+    const u16_backing = try arena.allocTensor(&.{36}, .uint16);
+    for (u16_backing.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x1000 + i * 17);
+    var u16_src = u16_backing;
+    u16_src.ndim = 4;
+    u16_src.shape = .{ 2, 3, 2, 3, 0, 0, 0, 0 };
+    u16_src.strides = .{ 1, 2, 6, 12, 0, 0, 0, 0 };
+    var u16_dst = try GuardedOutTensor.init(ctx.dev, &.{ 2, 3, 2, 3 }, .uint16);
+    defer u16_dst.deinit();
+
+    // 2. qs_copy_strided_u8: 3D non-coalescing non-contiguous view [2, 3, 5] with strides [1, 12, 2]
+    //    (strides[1]=12 != strides[2]*shape[2]=10, so all 3 dims stay distinct; skips vec16).
+    const u8_backing = try arena.allocTensor(&.{36}, .uint8);
+    for (u8_backing.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((i * 29 + 7) & 0xff);
+    var u8_src = u8_backing;
+    u8_src.ndim = 3;
+    u8_src.shape = .{ 2, 3, 5, 0, 0, 0, 0, 0 };
+    u8_src.strides = .{ 1, 12, 2, 0, 0, 0, 0, 0 };
+    var u8_dst = try GuardedOutTensor.init(ctx.dev, &.{ 2, 3, 5 }, .uint8);
+    defer u8_dst.deinit();
+
+    // 3. qs_copy_strided_u32: 3D non-coalescing non-contiguous view [2, 3, 5] with strides [1, 12, 2].
+    const u32_backing = try arena.allocTensor(&.{36}, .uint32);
+    for (u32_backing.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x2000_0000 + i * 97);
+    var u32_src = u32_backing;
+    u32_src.ndim = 3;
+    u32_src.shape = .{ 2, 3, 5, 0, 0, 0, 0, 0 };
+    u32_src.strides = .{ 1, 12, 2, 0, 0, 0, 0, 0 };
+    var u32_dst = try GuardedOutTensor.init(ctx.dev, &.{ 2, 3, 5 }, .uint32);
+    defer u32_dst.deinit();
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, u16_src, u16_dst.tensor);
+    try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, u8_src, u8_dst.tensor);
+    try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, u32_src, u32_dst.tensor);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const u16_s = u16_backing.hostSlice(u16).?;
+    const u16_d = u16_dst.tensor.hostSlice(u16).?;
+    var idx16: usize = 0;
+    for (0..2) |d0| {
+        for (0..3) |d1| {
+            for (0..2) |d2| {
+                for (0..3) |d3| {
+                    const off = d0 * 1 + d1 * 2 + d2 * 6 + d3 * 12;
+                    try std.testing.expectEqual(u16_s[off], u16_d[idx16]);
+                    idx16 += 1;
+                }
+            }
+        }
+    }
+    try u16_dst.expectGuardIntact();
+
+    const u8_s = u8_backing.hostSlice(u8).?;
+    const u8_d = u8_dst.tensor.hostSlice(u8).?;
+    const u32_s = u32_backing.hostSlice(u32).?;
+    const u32_d = u32_dst.tensor.hostSlice(u32).?;
+    var idx3d: usize = 0;
+    for (0..2) |d0| {
+        for (0..3) |d1| {
+            for (0..5) |d2| {
+                const off = d0 * 1 + d1 * 12 + d2 * 2;
+                try std.testing.expectEqual(u8_s[off], u8_d[idx3d]);
+                try std.testing.expectEqual(u32_s[off], u32_d[idx3d]);
+                idx3d += 1;
+            }
+        }
+    }
+    try u8_dst.expectGuardIntact();
+    try u32_dst.expectGuardIntact();
+}
+
+test "gpu: #667 qs_ops_copy cast all 7 dtype pairs bit-exact + guard tail" {
+    // Reference semantics: exact IEEE-754 RNE for integer/float -> f32/bf16 and truncation toward
+    // zero for finite in-range f32/bf16 -> i32 (matching Metal/MLX on all tested inputs).
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. qs_cast_u32_to_u32 (int32 -> uint32 and uint32 -> int32).
+    const u32_vals = [_]u32{ 0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x1234_5678 };
+    const i32_as_src = try arena.allocTensor(&.{u32_vals.len}, .int32);
+    @memcpy(i32_as_src.hostSlice(u32).?, &u32_vals);
+    var u32_from_i32 = try GuardedOutTensor.init(ctx.dev, &.{u32_vals.len}, .uint32);
+    defer u32_from_i32.deinit();
+    const u32_as_src = try arena.allocTensor(&.{u32_vals.len}, .uint32);
+    @memcpy(u32_as_src.hostSlice(u32).?, &u32_vals);
+    var i32_from_u32 = try GuardedOutTensor.init(ctx.dev, &.{u32_vals.len}, .int32);
+    defer i32_from_u32.deinit();
+
+    // 2. qs_cast_i32_to_f32 (includes 2^24+1 tie-down and 2^24+3=16_777_219 tie-up under RNE).
+    const i32_f32_vals = [_]i32{ -16_777_219, -16_777_217, -16_777_216, -42, -1, 0, 1, 42, 16_777_216, 16_777_217, 16_777_219, 2_147_483_520 };
+    const i32_src_f = try arena.allocTensor(&.{i32_f32_vals.len}, .int32);
+    @memcpy(i32_src_f.hostSlice(i32).?, &i32_f32_vals);
+    var f32_from_i32 = try GuardedOutTensor.init(ctx.dev, &.{i32_f32_vals.len}, .float32);
+    defer f32_from_i32.deinit();
+
+    // 3. qs_cast_f32_to_i32 (truncation toward zero) and qs_cast_f32_to_bf16 (includes 1.01171875 RNE tie-up).
+    const f32_i32_vals = [_]f32{ -123.75, -1.9, -0.5, -0.0, 0.0, 0.9, 1.01171875, 1.1, 42.75, 1_000_000.0 };
+    const f32_src_i = try arena.allocTensor(&.{f32_i32_vals.len}, .float32);
+    @memcpy(f32_src_i.hostSlice(f32).?, &f32_i32_vals);
+    var i32_from_f32 = try GuardedOutTensor.init(ctx.dev, &.{f32_i32_vals.len}, .int32);
+    defer i32_from_f32.deinit();
+
+    // 4. qs_cast_i32_to_bf16 (RNE rounding ties: 257 ties down, 259/-259/511/16_777_215 round up vs truncation).
+    const i32_bf_vals = [_]i32{ -1024, -259, -257, -256, -13, -1, 0, 1, 13, 255, 256, 257, 258, 259, 511, 1024, 65536, 16_777_215 };
+    const i32_src_bf = try arena.allocTensor(&.{i32_bf_vals.len}, .int32);
+    @memcpy(i32_src_bf.hostSlice(i32).?, &i32_bf_vals);
+    var bf16_from_i32 = try GuardedOutTensor.init(ctx.dev, &.{i32_bf_vals.len}, .bfloat16);
+    defer bf16_from_i32.deinit();
+
+    // 5. qs_cast_bf16_to_i32 (truncation toward zero).
+    const bf_i32_floats = [_]f32{ -128.0, -3.5, -0.5, -0.0, 0.0, 0.75, 1.5, 42.0, 1024.0 };
+    const bf_src_i = try arena.allocTensor(&.{bf_i32_floats.len}, .bfloat16);
+    for (bf_i32_floats, 0..) |fv, i| bf_src_i.hostSlice(u16).?[i] = qs.f32ToBf16(fv);
+    var i32_from_bf16 = try GuardedOutTensor.init(ctx.dev, &.{bf_i32_floats.len}, .int32);
+    defer i32_from_bf16.deinit();
+
+    // 6 & 7. qs_cast_bf16_to_f32 and qs_cast_f32_to_bf16.
+    var f32_from_bf16 = try GuardedOutTensor.init(ctx.dev, &.{bf_i32_floats.len}, .float32);
+    defer f32_from_bf16.deinit();
+    var bf16_from_f32 = try GuardedOutTensor.init(ctx.dev, &.{f32_i32_vals.len}, .bfloat16);
+    defer bf16_from_f32.deinit();
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, i32_as_src, u32_from_i32.tensor);
+    try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, u32_as_src, i32_from_u32.tensor);
+    try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, i32_src_f, f32_from_i32.tensor);
+    try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, f32_src_i, i32_from_f32.tensor);
+    try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, i32_src_bf, bf16_from_i32.tensor);
+    try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, bf_src_i, i32_from_bf16.tensor);
+    try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, bf_src_i, f32_from_bf16.tensor);
+    try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, f32_src_i, bf16_from_f32.tensor);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    try std.testing.expectEqualSlices(u32, &u32_vals, u32_from_i32.tensor.hostSlice(u32).?);
+    try u32_from_i32.expectGuardIntact();
+    try std.testing.expectEqualSlices(u32, &u32_vals, i32_from_u32.tensor.hostSlice(u32).?);
+    try i32_from_u32.expectGuardIntact();
+
+    for (i32_f32_vals, 0..) |iv, i| {
+        const exp: f32 = @floatFromInt(iv);
+        try std.testing.expectEqual(@as(u32, @bitCast(exp)), f32_from_i32.tensor.hostSlice(u32).?[i]);
+    }
+    try f32_from_i32.expectGuardIntact();
+
+    for (f32_i32_vals, 0..) |fv, i| {
+        const exp: i32 = @intFromFloat(fv);
+        try std.testing.expectEqual(exp, i32_from_f32.tensor.hostSlice(i32).?[i]);
+    }
+    try i32_from_f32.expectGuardIntact();
+
+    for (i32_bf_vals, 0..) |iv, i| {
+        const exp = qs.f32ToBf16(@floatFromInt(iv));
+        try std.testing.expectEqual(exp, bf16_from_i32.tensor.hostSlice(u16).?[i]);
+    }
+    try bf16_from_i32.expectGuardIntact();
+
+    for (bf_i32_floats, 0..) |_, i| {
+        const bf = bf_src_i.hostSlice(u16).?[i];
+        const exp_f = qs.bf16ToF32(bf);
+        const exp_i: i32 = @intFromFloat(exp_f);
+        try std.testing.expectEqual(exp_i, i32_from_bf16.tensor.hostSlice(i32).?[i]);
+        try std.testing.expectEqual(@as(u32, @bitCast(exp_f)), f32_from_bf16.tensor.hostSlice(u32).?[i]);
+    }
+    try i32_from_bf16.expectGuardIntact();
+    try f32_from_bf16.expectGuardIntact();
+
+    for (f32_i32_vals, 0..) |fv, i| {
+        try std.testing.expectEqual(qs.f32ToBf16(fv), bf16_from_f32.tensor.hostSlice(u16).?[i]);
+    }
+    try bf16_from_f32.expectGuardIntact();
+}
+
+test "gpu: #667 qs_ops_copy takeAxisVec16Bf16 negative wrap and int32/uint32 OOB clamp bit-exact" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const V: usize = 5;
+    const D: usize = 32; // multiple of 16 -> 2 x uint4 per row
+    const table = try arena.allocTensor(&.{ V, D }, .bfloat16);
+    const tbl = table.hostSlice(u16).?;
+    for (0..V) |r| {
+        for (0..D) |c| {
+            tbl[r * D + c] = @intCast(0x3800 + r * 64 + c);
+        }
+    }
+
+    const i32_ids_vals = [_]i32{ 0, 2, 4, -1, -5, -6, -99, 5, 100 };
+    const i32_exp_rows = [_]usize{ 0, 2, 4, 4, 0, 0, 0, 0, 0 };
+    const i32_ids = try arena.allocTensor(&.{i32_ids_vals.len}, .int32);
+    @memcpy(i32_ids.hostSlice(i32).?, &i32_ids_vals);
+    var i32_out = try GuardedOutTensor.init(ctx.dev, &.{ i32_ids_vals.len, D }, .bfloat16);
+    defer i32_out.deinit();
+
+    const u32_ids_vals = [_]u32{ 4, 1, 0, 5, 99, 0xFFFF_FFFF };
+    const u32_exp_rows = [_]usize{ 4, 1, 0, 0, 0, 0 };
+    const u32_ids = try arena.allocTensor(&.{u32_ids_vals.len}, .uint32);
+    @memcpy(u32_ids.hostSlice(u32).?, &u32_ids_vals);
+    var u32_out = try GuardedOutTensor.init(ctx.dev, &.{ u32_ids_vals.len, D }, .bfloat16);
+    defer u32_out.deinit();
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.takeAxisVec16Bf16(ctx.dev, &ctx.pipelines, &enc, table, i32_ids, i32_out.tensor);
+    try qs.ops.takeAxisVec16Bf16(ctx.dev, &ctx.pipelines, &enc, table, u32_ids, u32_out.tensor);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const i32_got = i32_out.tensor.hostSlice(u16).?;
+    for (i32_exp_rows, 0..) |exp_r, m| {
+        try std.testing.expectEqualSlices(u16, tbl[exp_r * D .. (exp_r + 1) * D], i32_got[m * D .. (m + 1) * D]);
+    }
+    try i32_out.expectGuardIntact();
+
+    const u32_got = u32_out.tensor.hostSlice(u16).?;
+    for (u32_exp_rows, 0..) |exp_r, m| {
+        try std.testing.expectEqualSlices(u16, tbl[exp_r * D .. (exp_r + 1) * D], u32_got[m * D .. (m + 1) * D]);
+    }
+    try u32_out.expectGuardIntact();
 }
 
 test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU writes and contiguous controls stay bit-exact" {

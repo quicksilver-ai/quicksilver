@@ -45,6 +45,15 @@ pub fn layout(fmt: registry.QuantFormat) ?common.CodecLayout {
     };
 }
 
+pub const SPLIT_RULE: common.SplitLayoutSpec = .{
+    .group_size = .format_block_size,
+    .block_m = .{ .fixed = 1 },
+    .scale_layout = .per_group,
+    .scale_dtype = .{ .observed = &.{ .f32, .bf16, .f16 } },
+    .zero_point = .affine,
+    .transform = .none,
+};
+
 /// Quantize one MLX affine block for `fmt` using its `affineSpec`.
 pub fn quantizeFormatBlock(comptime fmt: registry.QuantFormat, src: []const f32, out_bytes: []u8) void {
     const sp = comptime affineSpec(fmt) orelse @compileError("non-MLX QuantFormat");

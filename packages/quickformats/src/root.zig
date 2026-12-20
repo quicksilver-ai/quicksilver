@@ -24,6 +24,7 @@ pub const manifest = @import("containers/manifest.zig");
 pub const codecs = @import("codecs/root.zig");
 pub const decode_cpu = @import("decode_cpu.zig");
 pub const descriptor = @import("descriptor.zig");
+pub const layout = @import("layout.zig");
 pub const detect = @import("detect.zig");
 pub const collections = @import("collections.zig");
 pub const grid = codecs.grid;

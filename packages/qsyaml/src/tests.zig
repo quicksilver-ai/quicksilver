@@ -267,7 +267,25 @@ test "qsyaml: Map.expectOnly, Diagnostic line/col/key, and size/depth limits" {
     try testing.expectError(qsyaml.Error.UnknownKey, m.expectOnly(&.{"a"}, &diag));
     try testing.expectEqual(@as(usize, 2), diag.line);
     try testing.expectEqual(@as(usize, 1), diag.col);
-    try testing.expectEqualStrings("unknown_field", diag.key.?);
+    try testing.expectEqualStrings("unknown_field", diag.keyName().?);
+
+    // DuplicateKey in block and flow maps must keep an owned key copy after the parser
+    // frees its temporary key allocation (regression test against Diagnostic.key UAF).
+    var dup_block: qsyaml.Diagnostic = .{};
+    try testing.expectError(
+        qsyaml.Error.DuplicateKey,
+        qsyaml.parseWithDiag(alloc, "alpha_key: 1\nalpha_key: 2\n", .{}, &dup_block),
+    );
+    try testing.expectEqual(@as(usize, 2), dup_block.line);
+    try testing.expectEqualStrings("alpha_key", dup_block.keyName().?);
+
+    var dup_flow: qsyaml.Diagnostic = .{};
+    try testing.expectError(
+        qsyaml.Error.DuplicateKey,
+        qsyaml.parseWithDiag(alloc, "m: {beta_key: 1, beta_key: 2}\n", .{}, &dup_flow),
+    );
+    try testing.expectEqual(@as(usize, 1), dup_flow.line);
+    try testing.expectEqualStrings("beta_key", dup_flow.keyName().?);
 
     // max_bytes enforced directly inside parse().
     try testing.expectError(qsyaml.Error.MaxBytesExceeded, qsyaml.parse(alloc, "a: 1234567890\n", .{ .max_bytes = 8 }));

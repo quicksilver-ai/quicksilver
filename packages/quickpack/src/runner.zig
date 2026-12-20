@@ -154,7 +154,7 @@ pub fn runScript(
 
 const LockCheck = struct {
     manifest: *manifest.Manifest,
-    cli_recipes: []const []const u8,
+    recipe_digests: []const [64]u8,
 };
 
 /// Runs `script_name` with recipe overrides and enforces `quickpack.lock`'s resolution
@@ -168,7 +168,7 @@ pub fn runScriptWithRecipes(
     extra_args: []const []const u8,
     explicit_endpoint: ?[]const u8,
     explicit_device: ?[]const u8,
-    cli_recipes: []const []const u8,
+    recipe_digests: []const [64]u8,
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
     recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
 ) !u8 {
@@ -183,7 +183,7 @@ pub fn runScriptWithRecipes(
         explicit_device,
         recipe_env,
         recipe_settings,
-        .{ .manifest = m, .cli_recipes = cli_recipes },
+        .{ .manifest = m, .recipe_digests = recipe_digests },
         defaultNaxObserver,
     );
 }
@@ -392,14 +392,13 @@ fn runScriptImpl(
         var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk run", true, "");
         defer lf.deinit();
         if (lf.entries.items.len > 0 or lf.resolution != null) {
-            _ = try resolution.checkFingerprint(
+            _ = try resolution.checkFingerprintWithRecipeDigests(
                 &lf,
                 lc.manifest,
                 active_endpoint,
                 probe.device,
                 null,
-                base_env.get(recipe.RECIPES_ENV_VAR) orelse "",
-                lc.cli_recipes,
+                lc.recipe_digests,
                 "qpk run",
             );
         }

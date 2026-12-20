@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const devmatch = @import("quickdevice").devmatch;
 const qsyaml = @import("qsyaml");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
@@ -149,26 +150,12 @@ pub fn isSafeName(s: []const u8) bool {
 
 /// Validates safe lowercase endpoint identifiers (`default`, `metal`, `rdna4`, `rdna4-gfx1201`, `cuda`, `hip`, `cpu`):
 /// non-empty, `<= 64` chars, lowercase ASCII `[a-z0-9_-]`, not starting with `-`.
-pub fn isSafeEndpointName(s: []const u8) bool {
-    if (s.len == 0 or s.len > 64) return false;
-    if (!isSafeName(s)) return false;
-    for (s) |c| {
-        const is_lower_alpha = c >= 'a' and c <= 'z';
-        const is_digit = c >= '0' and c <= '9';
-        if (!(is_lower_alpha or is_digit or c == '_' or c == '-')) return false;
-    }
-    return true;
-}
+/// Re-exported from `quickdevice` (`profile.zig`), the single validator owner (#620).
+pub const isSafeEndpointName = devmatch.isSafeEndpointName;
 
 /// Validates safe C symbol identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
-pub fn isSafeCIdent(s: []const u8) bool {
-    if (s.len == 0 or s.len > 128) return false;
-    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
-    for (s[1..]) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
-    }
-    return true;
-}
+/// Re-exported from `quickdevice` (`profile.zig`), the single validator owner (#620).
+pub const isSafeCIdent = devmatch.isSafeCIdent;
 
 /// Validates a resolved patch source file path (either safe relative path or clean absolute path
 /// produced by resolving a relative patch path against an external `--recipe /abs/path/recipe.yaml`).
