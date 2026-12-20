@@ -1530,11 +1530,29 @@ pub fn build(b: *std.Build) void {
         .name = "qsyaml-test",
         .root_module = qsyaml_test_mod,
     });
+    const qsyaml_doc_parity_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qsyaml/src/doc_parity_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
+    });
+    const qsyaml_doc_parity_tests = b.addTest(.{
+        .name = "qsyaml-doc-parity-test",
+        .root_module = qsyaml_doc_parity_mod,
+    });
     const run_qsyaml_unit = b.addRunArtifact(qsyaml_unit_tests);
     const run_qsyaml_suite = b.addRunArtifact(qsyaml_suite_tests);
+    const run_qsyaml_doc_parity = b.addRunArtifact(qsyaml_doc_parity_tests);
+    run_qsyaml_doc_parity.setCwd(b.path("."));
+    run_qsyaml_doc_parity.has_side_effects = true;
     const qsyaml_test_step = b.step("qsyaml-test", "Run qsyaml strict-subset unit, fixture, round-trip, and fuzz tests");
     qsyaml_test_step.dependOn(&run_qsyaml_unit.step);
     qsyaml_test_step.dependOn(&run_qsyaml_suite.step);
+    qsyaml_test_step.dependOn(&run_qsyaml_doc_parity.step);
     test_step.dependOn(qsyaml_test_step);
 
     const qsyaml_oracle_mod = b.createModule(.{
