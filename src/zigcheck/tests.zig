@@ -2845,11 +2845,13 @@ fn checkWithEnvRows(
     return r;
 }
 
-test "ENV-Z V6: ENV-1, ENV-2, ENV-2b, ENV-3 catch every env read/write/lookup/plugin bypass outside owners and pass inside owners" {
+test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-2b, ENV-3 catch every env read/write/lookup/plugin bypass outside owners and pass inside owners" {
     const a = std.testing.allocator;
     // Strip allowlist entries so fixtures test pure owner enforcement of the production rows.
-    var env1 = findTableRow("ENV-1");
-    env1.allow = &.{};
+    var env1a = findTableRow("ENV-1a");
+    env1a.allow = &.{};
+    var env1b = findTableRow("ENV-1b");
+    env1b.allow = &.{};
     var env2 = findTableRow("ENV-2");
     env2.allow = &.{};
     var env2b = findTableRow("ENV-2b");
@@ -2857,84 +2859,98 @@ test "ENV-Z V6: ENV-1, ENV-2, ENV-2b, ENV-3 catch every env read/write/lookup/pl
     var env3 = findTableRow("ENV-3");
     env3.allow = &.{};
 
-    const env1_only = [_]zc.Row{env1};
+    const env1a_only = [_]zc.Row{env1a};
+    const env1b_only = [_]zc.Row{env1b};
     const env2_only = [_]zc.Row{env2};
     const env2b_only = [_]zc.Row{env2b};
     const env3_only = [_]zc.Row{env3};
 
-    // V6.1: std.c.getenv outside owners -> ENV-1 hit; inside qsenv owner -> PASS.
+    // V6.1: std.c.getenv outside ENV-1a owners (including tools.zig and CLI mains!) -> ENV-1a hit; inside qsenv -> PASS.
     {
         const src = "const std = @import(\"std\");\npub fn f() ?[*:0]const u8 { return std.c." ++ "get" ++ "env" ++ "(\"FOO\"); }\n";
         try expectCleanParse(a, src);
-        var r_bad = try checkWithEnvRows(a, &env1_only, "src/ops.zig", src);
+        var r_bad = try checkWithEnvRows(a, &env1a_only, "src/ops.zig", src);
         defer r_bad.deinit(a);
-        try std.testing.expect(hasFindingId(&r_bad, "ENV-1"));
+        try std.testing.expect(hasFindingId(&r_bad, "ENV-1a"));
 
-        var r_ok = try checkWithEnvRows(a, &env1_only, "packages/qsenv/src/qsenv.zig", src);
+        // S1: spawn helper and CLI mains cannot call std.c.getenv either.
+        var r_tools = try checkWithEnvRows(a, &env1a_only, "packages/quickpack/src/tools.zig", src);
+        defer r_tools.deinit(a);
+        try std.testing.expect(hasFindingId(&r_tools, "ENV-1a"));
+
+        var r_qpk_main = try checkWithEnvRows(a, &env1a_only, "packages/quickpack/src/main.zig", src);
+        defer r_qpk_main.deinit(a);
+        try std.testing.expect(hasFindingId(&r_qpk_main, "ENV-1a"));
+
+        var r_ok = try checkWithEnvRows(a, &env1a_only, "packages/qsenv/src/qsenv.zig", src);
         defer r_ok.deinit(a);
-        try std.testing.expect(!hasFindingId(&r_ok, "ENV-1"));
+        try std.testing.expect(!hasFindingId(&r_ok, "ENV-1a"));
     }
 
-    // V6.2: std.posix.getenv outside owners -> ENV-1 hit.
+    // V6.2: std.posix.getenv outside owners -> ENV-1a hit.
     {
         const src = "const std = @import(\"std\");\npub fn f() ?[]const u8 { return std.posix." ++ "get" ++ "env" ++ "(\"FOO\"); }\n";
         try expectCleanParse(a, src);
-        var r_bad = try checkWithEnvRows(a, &env1_only, "src/pool.zig", src);
+        var r_bad = try checkWithEnvRows(a, &env1a_only, "src/pool.zig", src);
         defer r_bad.deinit(a);
-        try std.testing.expect(hasFindingId(&r_bad, "ENV-1"));
+        try std.testing.expect(hasFindingId(&r_bad, "ENV-1a"));
     }
 
-    // V6.3: @field(std.c, "getenv") outside owners -> ENV-1 AND ENV-3 hit.
+    // V6.3: @field(std.c, "getenv") outside owners -> ENV-1a AND ENV-3 hit.
     {
         const src = "const std = @import(\"std\");\npub fn f() ?[*:0]const u8 { return @field(std.c, \"" ++ "get" ++ "env" ++ "\")(\"FOO\"); }\n";
         try expectCleanParse(a, src);
-        var r1 = try checkWithEnvRows(a, &env1_only, "src/types.zig", src);
+        var r1 = try checkWithEnvRows(a, &env1a_only, "src/types.zig", src);
         defer r1.deinit(a);
-        try std.testing.expect(hasFindingId(&r1, "ENV-1"));
+        try std.testing.expect(hasFindingId(&r1, "ENV-1a"));
 
         var r3 = try checkWithEnvRows(a, &env3_only, "src/types.zig", src);
         defer r3.deinit(a);
         try std.testing.expect(hasFindingId(&r3, "ENV-3"));
     }
 
-    // V6.4: Environ.Map parameter outside owners -> ENV-1 hit; inside qpk main.zig owner -> PASS.
+    // V6.4: Environ.Map parameter outside ENV-1b owners -> ENV-1b hit; inside qpk main.zig / tools.zig -> PASS.
     {
         const src = "const std = @import(\"std\");\npub fn f(m: *const std.process." ++ "Env" ++ "iron" ++ ".Map) void { _ = m; }\n";
         try expectCleanParse(a, src);
-        var r_bad = try checkWithEnvRows(a, &env1_only, "packages/quickdevice/src/probe.zig", src);
+        var r_bad = try checkWithEnvRows(a, &env1b_only, "packages/quickdevice/src/probe.zig", src);
         defer r_bad.deinit(a);
-        try std.testing.expect(hasFindingId(&r_bad, "ENV-1"));
+        try std.testing.expect(hasFindingId(&r_bad, "ENV-1b"));
 
-        var r_ok = try checkWithEnvRows(a, &env1_only, "packages/quickpack/src/main.zig", src);
+        var r_ok = try checkWithEnvRows(a, &env1b_only, "packages/quickpack/src/main.zig", src);
         defer r_ok.deinit(a);
-        try std.testing.expect(!hasFindingId(&r_ok, "ENV-1"));
+        try std.testing.expect(!hasFindingId(&r_ok, "ENV-1b"));
+
+        var r_tools = try checkWithEnvRows(a, &env1b_only, "packages/quickpack/src/tools.zig", src);
+        defer r_tools.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_tools, "ENV-1b"));
     }
 
-    // V6.5: extern "c" fn setenv (including inside a test block, include_tests=true) -> ENV-1 hit.
+    // V6.5: extern "c" fn setenv (including inside a test block, include_tests=true) -> ENV-1a hit.
     {
         const src = "extern \"c\" fn " ++ "set" ++ "env" ++ "(n: [*:0]const u8, v: [*:0]const u8, o: c_int) c_int;\ntest \"t\" { _ = " ++ "set" ++ "env" ++ "(\"A\", \"1\", 1); }\n";
         try expectCleanParse(a, src);
-        var r_bad = try checkWithEnvRows(a, &env1_only, "packages/quickdevice/src/tests.zig", src);
+        var r_bad = try checkWithEnvRows(a, &env1a_only, "packages/quickdevice/src/tests.zig", src);
         defer r_bad.deinit(a);
-        try std.testing.expect(hasFindingId(&r_bad, "ENV-1"));
+        try std.testing.expect(hasFindingId(&r_bad, "ENV-1a"));
     }
 
-    // V6.6: secure_getenv outside owners -> ENV-1 hit.
+    // V6.6: secure_getenv outside owners -> ENV-1a hit.
     {
         const src = "extern \"c\" fn " ++ "secure_get" ++ "env" ++ "(n: [*:0]const u8) ?[*:0]const u8;\npub fn f() ?[*:0]const u8 { return " ++ "secure_get" ++ "env" ++ "(\"A\"); }\n";
         try expectCleanParse(a, src);
-        var r_bad = try checkWithEnvRows(a, &env1_only, "src/ops.zig", src);
+        var r_bad = try checkWithEnvRows(a, &env1a_only, "src/ops.zig", src);
         defer r_bad.deinit(a);
-        try std.testing.expect(hasFindingId(&r_bad, "ENV-1"));
+        try std.testing.expect(hasFindingId(&r_bad, "ENV-1a"));
     }
 
-    // V6.7: @extern(..., .{ .name = "getenv" }) outside owners -> ENV-1 AND ENV-3 hit.
+    // V6.7: @extern(..., .{ .name = "getenv" }) outside owners -> ENV-1a AND ENV-3 hit.
     {
         const src = "pub fn f() *const anyopaque { return @extern(*const anyopaque, .{ .name = \"" ++ "get" ++ "env" ++ "\" }); }\n";
         try expectCleanParse(a, src);
-        var r1 = try checkWithEnvRows(a, &env1_only, "src/ops.zig", src);
+        var r1 = try checkWithEnvRows(a, &env1a_only, "src/ops.zig", src);
         defer r1.deinit(a);
-        try std.testing.expect(hasFindingId(&r1, "ENV-1"));
+        try std.testing.expect(hasFindingId(&r1, "ENV-1a"));
 
         var r3 = try checkWithEnvRows(a, &env3_only, "src/ops.zig", src);
         defer r3.deinit(a);
