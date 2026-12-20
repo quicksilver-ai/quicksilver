@@ -39,8 +39,8 @@ const USAGE =
     \\  qpk add <spec> [--name <n>] [--kind <k>] [--subdir <p>] [--version <range>] [--sha256 <hex>] [--build <cmd>] [--endpoint <ep>] [--no-install]
     \\                                           Add backend/weight/kernel/model/lib/asset & install
     \\    Specs (support monorepo `//<subdir>` and npm SemVer `@^0.2.0`, `@~1.2.3`, `@1.2.x`, `@*`):
-    \\      backend:cuda[@ref|^range]
-    \\                                           Quicksilver GPU engine backend extension (quickcuda; Metal uses built-in backend until #531)
+    \\      backend:<metal|cuda>[@ref|^range]
+    \\                                           Quicksilver GPU backend plugin (quickmetal, quickcuda)
     \\      hf://org/model[//subdir][@rev]       Hugging Face repo (weights)
     \\      github:owner/repo[//subdir][@ref|^range]
     \\                                           GitHub repo, monorepo subdir & SemVer range/tag (kernels/libs/backends)
@@ -123,6 +123,8 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
             std.debug.print("qpk: AMD backends are excluded from this release\n", .{});
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk: invalid monorepo 'subdir' path in '{s}' (traversal, absolute path, backslash, NUL, or .git rejected)\n", .{manifest.MANIFEST_FILE});
+        } else if (err == error.InvalidKind) {
+            std.debug.print("qpk: backend:* shorthand in '{s}' requires kind: backend\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidVersion) {
             std.debug.print("qpk: invalid SemVer version range in '{s}'\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidAdapter) {
@@ -319,7 +321,7 @@ fn cmdAdd(
     args: []const []const u8,
 ) !void {
     if (args.len == 0) {
-        std.debug.print("qpk add: missing package spec (e.g. backend:cuda, hf://org/model@main, or github:owner/repo@v1)\n", .{});
+        std.debug.print("qpk add: missing package spec (e.g. backend:metal, backend:cuda, hf://org/model@main, or github:owner/repo@v1)\n", .{});
         return error.InvalidArgs;
     }
     const spec_str = args[0];
@@ -382,6 +384,8 @@ fn cmdAdd(
             std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk add: invalid monorepo subdir in '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{spec_str});
+        } else if (err == error.InvalidKind) {
+            std.debug.print("qpk add: backend:* shorthand requires --kind backend\n", .{});
         } else if (err == error.InvalidVersion) {
             std.debug.print("qpk add: invalid SemVer version range in '{s}'\n", .{spec_str});
         }
