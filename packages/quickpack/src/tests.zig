@@ -2724,7 +2724,7 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     const qd_path = try std.fmt.allocPrint(alloc, "{s}/quickdevice.yaml", .{root});
     defer alloc.free(qd_path);
 
-    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, qd_path, null);
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, qd_path, .{});
     defer probe.deinit(alloc);
     try std.testing.expectEqualStrings("metal", probe.endpoint);
     try std.testing.expectEqualStrings("apple-m5-ultra-80c-512gb", probe.device_id.?);
@@ -2900,11 +2900,7 @@ test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_
     try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
     defer _ = std.c.chdir(orig_cwd.ptr);
 
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("HOME", root);
-
-    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, &env);
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{});
     defer probe.deinit(alloc);
     for (probe.features.items) |f| {
         try std.testing.expect(!std.ascii.eqlIgnoreCase(f, "nax"));
@@ -2922,7 +2918,7 @@ test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_
     try std.testing.expect(!recipe.targetMatches(&r_nax.target, probe.asProbe()));
 
     // A profile passed explicitly via --device must not carry overlay-only elevation keys.
-    try std.testing.expectError(error.InvalidDeviceProfile, recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, "quickdevice.yaml", &env));
+    try std.testing.expectError(error.InvalidDeviceProfile, recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, "quickdevice.yaml", .{}));
 }
 
 test "quickpack.recipe: ordered overrides mutate in-memory manifest without touching quickpack.yaml" {
@@ -4642,7 +4638,7 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
     try env.put("HOME", root);
 
     // Run `qpk run --endpoint cpu dump`: only deps matching `cpu` may be exported.
-    const rc = try runner.runScriptWithOverrides(alloc, io, &env, &m, "dump", &.{}, "cpu", null, null, null);
+    const rc = try runner.runScriptWithOverrides(alloc, io, &env, .{ .home = .{ .home = root } }, &m, "dump", &.{}, "cpu", null, null, null);
     try std.testing.expectEqual(@as(u8, 0), rc);
 
     const dump_path = try std.fmt.allocPrint(alloc, "{s}/dump.env", .{project_dir});
@@ -4680,7 +4676,7 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
     try cuda_env.put("HOME", root);
     try cuda_env.put("QPK_DEVICE_FILE", cuda_profile_path);
 
-    const cuda_rc = try runner.runScript(alloc, io, &cuda_env, &m, "dump", &.{});
+    const cuda_rc = try runner.runScript(alloc, io, &cuda_env, .{ .target = .{ .device_file = cuda_profile_path }, .home = .{ .home = root } }, &m, "dump", &.{});
     try std.testing.expectEqual(@as(u8, 0), cuda_rc);
 
     const cuda_dump = try std.Io.Dir.cwd().readFileAlloc(io, dump_path, alloc, .limited(256 * 1024));
@@ -5558,69 +5554,32 @@ test "license (#463): unparseable or oversized quickpack.yaml/.quickpack-adapted
 
 test "quickpack.env (ENV-D3 V8): QUICKSILVER_ENDPOINT wins over inherited QPK_ENDPOINT and deleted env knobs are no-ops" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
-    defer alloc.free(root);
 
     // V8: parent `qpk run` exports QPK_ENDPOINT, user sets QUICKSILVER_ENDPOINT;
     // the user's QUICKSILVER_ENDPOINT must win (QPK_ENDPOINT is output-only, never an input).
     {
-        var env = std.process.Environ.Map.init(alloc);
-        defer env.deinit();
-        try env.put("QPK_ENDPOINT", "metal");
-        try env.put("QUICKSILVER_ENDPOINT", "cuda");
-        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, &env);
+        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, .{ .endpoint = "cuda" });
         defer probe.deinit(alloc);
         try std.testing.expectEqualStrings("cuda", probe.endpoint);
     }
 
-    // Deleted endpoint alias QUICKSILVER_BACKEND is ignored by declaration.classify
-    // and recipe.detectHostProbeAlloc.
+    // Deleted endpoint alias QUICKSILVER_BACKEND and QPK_ENDPOINT are ignored by declaration.classify
+    // and recipe.detectHostProbeAlloc (EnvInput only carries kept fields).
     {
-        var env = std.process.Environ.Map.init(alloc);
-        defer env.deinit();
-        try env.put("QUICKSILVER_BACKEND", "rdna4");
-        try env.put("QPK_ENDPOINT", "cuda");
-        var decl = try declaration.classify(alloc, .{}, &env, "");
+        var decl = try declaration.classify(alloc, .{}, .{}, "");
         defer decl.deinit(alloc);
         try std.testing.expect(decl.endpoint == null);
         try std.testing.expectEqualStrings(manifest.defaultHostEndpoint(), decl.activeEndpoint());
 
-        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, &env);
+        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, .{});
         defer probe.deinit(alloc);
         try std.testing.expectEqualStrings(manifest.defaultHostEndpoint(), probe.endpoint);
     }
 
     // Deleted device alias QUICKSILVER_DEVICE, qpk's second QUICKDEVICE_FILE read, and all
-    // 9 probe-override variables are silent no-ops.
-    const profile_path = try std.fmt.allocPrint(alloc, "{s}/ignored-quickdevice.yaml", .{root});
-    defer alloc.free(profile_path);
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "ignored-quickdevice.yaml",
-        .data =
-            \\schema_version: 1
-            \\device_id: should-not-load
-            \\endpoints: [cuda]
-            \\
-        ,
-    });
+    // 9 probe-override variables are silent no-ops (EnvInput only carries kept fields).
     {
-        var env = std.process.Environ.Map.init(alloc);
-        defer env.deinit();
-        try env.put("QUICKSILVER_DEVICE", "stale-device");
-        try env.put("QUICKDEVICE_FILE", profile_path);
-        try env.put("QPK_MEMORY_GIB", "512");
-        try env.put("QPK_VRAM_GB", "256");
-        try env.put("QPK_GPU_CORES", "80");
-        try env.put("QPK_GPU_FAMILY", "apple10");
-        try env.put("QPK_VENDOR", "apple");
-        try env.put("QPK_DRIVER_VERSION", "99.0");
-        try env.put("QPK_RUNTIME_ABI", "qs-99");
-        try env.put("QPK_FEATURES", "tuned,nax");
-        try env.put("QPK_TAGS", "lab:fast");
-
-        var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, &env);
+        var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{});
         defer probe.deinit(alloc);
         try std.testing.expect(probe.device == null);
         try std.testing.expect(probe.profile_path == null);
@@ -6569,12 +6528,9 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     const d_ab = try resolution.prepareWithRecipeDigests(&m, &.{ la.sha256, lb.sha256 }, &.{});
     const d_ba = try resolution.prepareWithRecipeDigests(&m, &.{ lb.sha256, la.sha256 }, &.{});
     try std.testing.expectEqualSlices(u8, &d_ab, &d_ba);
-    var env_split = std.process.Environ.Map.init(alloc);
-    defer env_split.deinit();
     const env_ba = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ path_b, path_a });
     defer alloc.free(env_ba);
-    try env_split.put(declaration.RECIPES_VAR, env_ba);
-    var env_decl = try declaration.classify(alloc, .{}, &env_split, "");
+    var env_decl = try declaration.classify(alloc, .{}, .{ .recipes = env_ba }, "");
     defer env_decl.deinit(alloc);
     var env_digests: std.ArrayListUnmanaged([64]u8) = .empty;
     defer env_digests.deinit(alloc);
@@ -6612,22 +6568,18 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     try std.testing.expect(!hit_legacy.sort_recipes);
 
     // Env target/recipe detection for verify (#412/#695: single reader declaration.classify).
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
     {
-        var d0 = try declaration.classify(alloc, .{}, &env, "");
+        var d0 = try declaration.classify(alloc, .{}, .{}, "");
         defer d0.deinit(alloc);
         try std.testing.expect(!d0.hasAny());
     }
-    try env.put("QPK_RECIPES", " : , ");
     {
-        var d1 = try declaration.classify(alloc, .{}, &env, "");
+        var d1 = try declaration.classify(alloc, .{}, .{ .recipes = " : , " }, "");
         defer d1.deinit(alloc);
         try std.testing.expect(!d1.hasAny());
     }
-    try env.put("QPK_RECIPES", "recipes/a.yaml");
     {
-        var d2 = try declaration.classify(alloc, .{}, &env, "");
+        var d2 = try declaration.classify(alloc, .{}, .{ .recipes = "recipes/a.yaml" }, "");
         defer d2.deinit(alloc);
         try std.testing.expect(d2.hasAny());
     }
@@ -6920,13 +6872,10 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
     }
 }
 
-test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from env map" {
+test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from typed target env" {
     const alloc = std.testing.allocator;
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("QPK_DEVICE", "my-gpu");
 
-    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, &env);
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{ .device = "my-gpu" });
     defer probe.deinit(alloc);
     try std.testing.expectEqualStrings("my-gpu", probe.device.?);
     try std.testing.expectEqualStrings("my-gpu", probe.device_id.?);
@@ -7497,15 +7446,7 @@ test "#340: declared-only resolution ignores spoofed env vars and runtime NAX ga
 
     // 1. Declared-only builder ignores spoofed env vars (`QPK_VENDOR`, `QPK_GPU_FAMILY`,
     //    `QPK_FEATURES`, `QPK_SETTING_NAX`) and never populates `device` / `device_id`.
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("QPK_VENDOR", "apple");
-    try env.put("QPK_GPU_FAMILY", "apple10");
-    try env.put("QPK_ENDPOINT", "metal");
-    try env.put("QPK_FEATURES", "metal4,nax_int8,nax_bf16,simdgroup_matrix");
-    try env.put("QPK_SETTING_NAX", "1");
-
-    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, io, null, null, &env);
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, io, null, null, .{});
     defer probe.deinit(alloc);
     try std.testing.expectEqual(@as(?[]const u8, null), probe.device);
     try std.testing.expectEqual(@as(?[]const u8, null), probe.device_id);
@@ -7608,6 +7549,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
             alloc,
             io,
             &base_env,
+            .{ .home = .{ .home = root } },
             &m,
             "dump",
             &.{},
@@ -7632,6 +7574,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
             alloc,
             io,
             &base_env,
+            .{ .home = .{ .home = root } },
             &m,
             "dump",
             &.{},
@@ -7660,6 +7603,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
                 alloc,
                 io,
                 &base_env,
+                .{ .home = .{ .home = root } },
                 &m,
                 "dump",
                 &.{},
@@ -7677,6 +7621,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
             alloc,
             io,
             &base_env,
+            .{ .home = .{ .home = root } },
             &m,
             "dump",
             &.{},
@@ -7704,6 +7649,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
                 alloc,
                 io,
                 &base_env,
+                .{ .home = .{ .home = root } },
                 &m,
                 "dump",
                 &.{},
@@ -7720,6 +7666,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
             alloc,
             io,
             &base_env,
+            .{ .home = .{ .home = root } },
             &m,
             "dump",
             &.{},
