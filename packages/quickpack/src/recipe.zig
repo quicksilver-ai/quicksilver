@@ -1305,3 +1305,138 @@ pub fn applyMatchedRecipe(
 
     return true;
 }
+
+test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfile, and qpk OwnedHostProbe" {
+    const alloc = std.testing.allocator;
+    const ScalarField = devmatch.profile.ScalarField;
+
+    const checkAgreement = struct {
+        fn run(a: Allocator, yaml_text: []const u8) !void {
+            var diag: devmatch.yaml.ProfileDiagnostic = .{};
+            var dp = try devmatch.yaml.parseCompleteProfile(a, yaml_text, &diag);
+            defer dp.deinit(a);
+            const mp = devmatch.MatchProfile.fromDeviceProfile(&dp);
+            var hp = try ownedHostProbeFromDeviceProfile(a, &dp, null, "default", true);
+            defer hp.deinit(a);
+
+            inline for (std.enums.values(ScalarField)) |f| {
+                const qd_present = dp.present(f);
+                const qpk_present = switch (f) {
+                    .name => hp.name != null,
+                    .device_id => hp.device_id != null,
+                    .chip => hp.chip != null,
+                    .vendor => hp.vendor != null,
+                    .arch => hp.arch != null,
+                    .os => hp.os != null,
+                    .gpu_family => hp.gpu_family != null,
+                    .gpu_cores => hp.gpu_cores != null,
+                    .cpu_cores => hp.cpu_cores != null,
+                    .vram_gb => hp.memory_gib != null,
+                    .unified_memory => hp.unified_memory != null,
+                    .memory_bandwidth_gbs => hp.memory_bandwidth_gbs != null,
+                    .shared_mem_kb => hp.shared_mem_kb != null,
+                    .max_threads_per_group => hp.max_threads_per_group != null,
+                    .driver_version => hp.driver_version != null,
+                    .runtime_abi => hp.runtime_abi != null,
+                    .os_version => hp.os_version != null,
+                };
+                try std.testing.expectEqual(qd_present, qpk_present);
+
+                const dm_present: ?bool = switch (f) {
+                    .device_id => devmatch.isKnown(mp.device_id),
+                    .chip => devmatch.isKnown(mp.chip),
+                    .gpu_family => devmatch.isKnown(mp.gpu_family),
+                    .runtime_abi => devmatch.isKnown(mp.runtime_abi),
+                    .driver_version => devmatch.isKnown(mp.driver_version),
+                    .vendor => mp.vendor != .unknown,
+                    .arch => mp.arch != .unknown,
+                    .os => mp.os != .unknown,
+                    .vram_gb => mp.memory_gb != null,
+                    .gpu_cores => mp.gpu_cores != null,
+                    .cpu_cores => mp.cpu_cores != null,
+                    .shared_mem_kb => mp.shared_mem_kb != null,
+                    .unified_memory => mp.unified_memory != null,
+                    .name, .memory_bandwidth_gbs, .max_threads_per_group, .os_version => null,
+                };
+                if (dm_present) |dp_m| {
+                    try std.testing.expectEqual(qd_present, dp_m);
+                }
+            }
+        }
+    }.run;
+
+    // Missing (all fields absent)
+    try checkAgreement(alloc, "schema_version: 1\n");
+
+    // Per-field real values and unset values ("", unknown, UNKNOWN, 0, false/true)
+    inline for (std.enums.values(ScalarField)) |f| {
+        const fname = @tagName(f);
+        const FT = devmatch.profile.ScalarFieldType(f);
+        const docs: []const []const u8 = if (FT == []const u8)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": real-val\n",
+                "schema_version: 1\n" ++ fname ++ ": \"\"\n",
+                "schema_version: 1\n" ++ fname ++ ": unknown\n",
+                "schema_version: 1\n" ++ fname ++ ": UNKNOWN\n",
+            }
+        else if (FT == u32)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": 16\n",
+                "schema_version: 1\n" ++ fname ++ ": 0\n",
+            }
+        else if (FT == devmatch.Vendor)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": apple\n",
+                "schema_version: 1\n" ++ fname ++ ": unknown\n",
+            }
+        else if (FT == devmatch.Arch)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": arm64\n",
+                "schema_version: 1\n" ++ fname ++ ": unknown\n",
+            }
+        else if (FT == devmatch.Os)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": macos\n",
+                "schema_version: 1\n" ++ fname ++ ": unknown\n",
+            }
+        else if (FT == bool)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": true\n",
+                "schema_version: 1\n" ++ fname ++ ": false\n",
+            }
+        else
+            @compileError("unexpected Provenance field type");
+
+        for (docs) |doc| {
+            try checkAgreement(alloc, doc);
+        }
+    }
+
+    // Single string-unset rule parity: `devmatch.isKnown` and `profile.isUnsetString` must agree
+    // on every unset and known string, and direct caller-built profiles with `"unknown"` must be
+    // read as absent by both `MatchProfile` and `ownedHostProbeFromDeviceProfile`.
+    for ([_][]const u8{ "", "unknown", "UNKNOWN", "Unknown", "real-val" }) |s| {
+        try std.testing.expectEqual(!devmatch.profile.isUnsetString(s), devmatch.isKnown(s));
+    }
+    const raw_unknown: devmatch.DeviceProfile = .{
+        .name = "unknown",
+        .device_id = "UNKNOWN",
+        .chip = "Unknown",
+        .gpu_family = "unknown",
+        .driver_version = "unknown",
+        .runtime_abi = "unknown",
+        .os_version = "unknown",
+    };
+    const raw_mp = devmatch.MatchProfile.fromDeviceProfile(&raw_unknown);
+    var raw_hp = try ownedHostProbeFromDeviceProfile(alloc, &raw_unknown, null, "default", true);
+    defer raw_hp.deinit(alloc);
+    try std.testing.expect(!devmatch.isKnown(raw_mp.device_id));
+    try std.testing.expect(!devmatch.isKnown(raw_mp.chip));
+    try std.testing.expect(raw_hp.name == null);
+    try std.testing.expect(raw_hp.device_id == null);
+    try std.testing.expect(raw_hp.chip == null);
+    try std.testing.expect(raw_hp.gpu_family == null);
+    try std.testing.expect(raw_hp.driver_version == null);
+    try std.testing.expect(raw_hp.runtime_abi == null);
+    try std.testing.expect(raw_hp.os_version == null);
+}
