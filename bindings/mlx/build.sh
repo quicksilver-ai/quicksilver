@@ -14,8 +14,10 @@
 #           makes dtype_rules.h from it and fails if it is missing or malformed: the binding
 #           carries no dtype table of its own.
 # One extension is built and packaged once per backend given, into
-#   <out>/qs/mlx     (with mlx/lib/libquicksilver.dylib)
-#   <out>/stock/mlx  (with mlx/lib/libmlxc.dylib, libmlx.dylib, mlx.metallib)
+#   <out>/qs/mlx     (with mlx/lib/libquicksilver.dylib), version <MLX>+quicksilver
+#   <out>/stock/mlx  (with mlx/lib/libmlxc.dylib, libmlx.dylib), version <MLX>
+# each with mlx/include and mlx/lib/mlx.metallib from the pinned mlx-metal wheel and an
+# mlx-<version>.dist-info beside it.
 # Put <out>/<backend> on PYTHONPATH to `import mlx.core`. No MLX source build: the C++ layer
 # calls mlx-c, and MLX's python/src is compiled against it.
 set -euo pipefail
@@ -50,6 +52,33 @@ ext=$("$python" -I -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUF
 
 obj="$out/obj"
 mkdir -p "$obj" "$out/gen"
+
+# The pinned mlx-metal 0.33.0 wheel (scripts/ci/pins.tsv, fetched and SHA-checked by
+# scripts/ci/fetch-pinned.sh) supplies the install-tree files oMLX reads beside mlx.core:
+# mlx/include/ and mlx/lib/mlx.metallib. Its version is the package version.
+wheel_sha=$(bash "$repo/scripts/ci/fetch-pinned.sh" --sha256 mlx-metal)
+if [[ ! -f "$out/wheel/.sha256" || $(cat "$out/wheel/.sha256") != "$wheel_sha" ]]; then
+  rm -rf "$out/wheel" "$out/mlx_metal.whl"
+  if [[ -n ${CI:-} ]]; then
+    bash "$repo/scripts/ci/fetch-pinned.sh" --offline mlx-metal "$out/mlx_metal.whl"
+  else
+    bash "$repo/scripts/ci/fetch-pinned.sh" mlx-metal "$out/mlx_metal.whl"
+  fi
+  "$python" -I -m zipfile -e "$out/mlx_metal.whl" "$out/wheel"
+  echo "$wheel_sha" > "$out/wheel/.sha256"
+fi
+info=$(cd "$out/wheel" && ls -d mlx_metal-*.dist-info)
+mlx_version=${info#mlx_metal-}
+mlx_version=${mlx_version%.dist-info}
+[[ -d $out/wheel/mlx/include && -f $out/wheel/mlx/lib/mlx.metallib ]] || {
+  echo "build.sh: the mlx-metal wheel has no mlx/include or mlx/lib/mlx.metallib" >&2; exit 1; }
+qs_version="$mlx_version+quicksilver"
+printf '#pragma once\n#define MLX_BINDING_VERSION_QUICKSILVER "%s"\n' "$qs_version" > "$out/gen/binding_version.h.new"
+if ! cmp -s "$out/gen/binding_version.h.new" "$out/gen/binding_version.h"; then
+  mv "$out/gen/binding_version.h.new" "$out/gen/binding_version.h"
+else
+  rm "$out/gen/binding_version.h.new"
+fi
 "$python" -I "$here/tools/gen_dtype_rules.py" "$rules" "$out/gen/dtype_rules.h.new"
 if ! cmp -s "$out/gen/dtype_rules.h.new" "$out/gen/dtype_rules.h"; then
   mv "$out/gen/dtype_rules.h.new" "$out/gen/dtype_rules.h"
@@ -107,21 +136,31 @@ while IFS=$'\t' read -r _ o _; do objs+=("$o"); done < "$jobs_file"
 core="$obj/core$ext"
 clang++ -bundle -o "$core" "${objs[@]}" -Wl,@"$nb/cmake/darwin-ld-cpython.sym"
 
+# package <backend> <version> <lib dir> <libs...>: <out>/<backend>/mlx and its mlx-<version>.dist-info,
+# so importlib.metadata.version("mlx") reports the version mx.__version__ reports.
 package() {
-  local backend=$1 libdir=$2; shift 2
+  local backend=$1 version=$2 libdir=$3; shift 3
   local pkg="$out/$backend/mlx"
   rm -rf "$out/$backend"
   mkdir -p "$pkg/lib"
   cp -R "$here/vendor/python/mlx/." "$pkg/"
   find "$pkg" -name __pycache__ -prune -exec rm -rf {} +
   for f in "$@"; do cp "$libdir/$f" "$pkg/lib/$f"; done
+  cp -R "$out/wheel/mlx/include" "$pkg/include"
+  cp "$out/wheel/mlx/lib/mlx.metallib" "$pkg/lib/mlx.metallib"
   cp "$core" "$pkg/core$ext"
-  echo "build.sh: $pkg"
+  local di="$out/$backend/mlx-$version.dist-info"
+  mkdir -p "$di"
+  printf 'Metadata-Version: 2.1\nName: mlx\nVersion: %s\nSummary: MLX Python API over the mlx-c ABI (%s)\n' \
+    "$version" "$backend" > "$di/METADATA"
+  echo mlx > "$di/top_level.txt"
+  (cd "$out/$backend" && find mlx "$(basename "$di")" -type f | LC_ALL=C sort | sed 's/$/,,/') > "$di/RECORD"
+  echo "build.sh: $pkg ($version)"
 }
 if [[ -n $qs ]]; then
   [[ $(basename "$qs") == libquicksilver.dylib ]] || { echo "build.sh: --qs must name libquicksilver.dylib" >&2; exit 1; }
-  package qs "$(dirname "$qs")" libquicksilver.dylib
+  package qs "$qs_version" "$(dirname "$qs")" libquicksilver.dylib
 fi
 if [[ -n $stock ]]; then
-  package stock "$stock/lib" libmlxc.dylib libmlx.dylib libjaccl.dylib mlx.metallib
+  package stock "$mlx_version" "$stock/lib" libmlxc.dylib libmlx.dylib libjaccl.dylib
 fi

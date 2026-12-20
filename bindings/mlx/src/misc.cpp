@@ -9,10 +9,18 @@
 #include "mlx/transforms.h"
 #include "mlx/version.h"
 
+#include "binding_version.h"
+
 namespace mlx::core {
 
+// mx.__version__. Over libquicksilver it is the package version build.sh writes into the mlx
+// dist-info (MLX's version with the +quicksilver label, binding_version.h); over stock libmlxc
+// it is that library's own MLX version.
 const char* version() {
   static std::string v = [] {
+    if (bridge::library_name() == "libquicksilver") {
+      return std::string(MLX_BINDING_VERSION_QUICKSILVER);
+    }
     mlx_string s = MLXC_FN(mlx_string_new)();
     int rc = MLXC_FN(mlx_version)(&s);
     std::string out = rc == 0 ? MLXC_FN(mlx_string_data)(s) : "";
