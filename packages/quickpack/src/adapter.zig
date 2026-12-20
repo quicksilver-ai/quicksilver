@@ -925,7 +925,7 @@ fn toSnakeLibNameAlloc(a: Allocator, raw: []const u8) Allocator.Error![]u8 {
 }
 
 fn defaultSharedLibExt() []const u8 {
-    return if (builtin.os.tag == .macos) ".dylib" else ".so";
+    return builtin.target.dynamicLibSuffix();
 }
 
 // ── Adapted Package Output & 3-Tier Synthesis ────────────────────────────────

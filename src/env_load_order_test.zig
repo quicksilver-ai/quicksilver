@@ -89,7 +89,7 @@ test "ENV-O L6: Device.initDefault twice with QS_EAGER_V2=1 succeeds with eager-
         fn devRel(_: *anyopaque) callconv(.c) void {}
     };
     const base_vt = if (comptime builtin.os.tag == .macos) &qs.backend.metal.vtable else &qs.backend.cuda.vtable;
-    var c_vt = reg.exportZigVTable(base_vt, "env_l6_mock", "0.1.0");
+    var c_vt = reg.exportZigVTable(base_vt, "0.1.0");
     c_vt.device_init_default = MockC.devInit;
     c_vt.device_release = MockC.devRel;
     reg.registerCBridgeForTest(default_kind, &c_vt);

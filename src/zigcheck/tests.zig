@@ -3215,8 +3215,8 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
         }
     }
     // Shrink-only exact pin on temporary `"routed in a follow-up"` entries across FS-1/FS-2/FS-D:
-    // 6 OUT-W writer entries (#369) + 3 quickpack helper entries (#752).
-    try std.testing.expectEqual(@as(usize, 9), temp_follow_up_count);
+    // 6 OUT-W writer entries (#369).
+    try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
 
     // store.zig and license.zig must carry zero raw FS-1 / FS-2 allow entries.
     for ([_]zc.Row{ fs1_live, fs2_live }) |row| {

@@ -431,15 +431,6 @@ fn hashMapErr(err: store.OpenError) FetchError {
     };
 }
 
-fn readlinkAllocZ(allocator: Allocator, path_z: [*:0]const u8) FetchError![]u8 {
-    var buf: [4096]u8 = undefined;
-    const n = std.c.readlink(path_z, &buf, buf.len);
-    if (n < 0) return FetchError.IoFailed;
-    const len: usize = @intCast(n);
-    if (len >= buf.len) return FetchError.PathEscape;
-    return try allocator.dupe(u8, buf[0..len]);
-}
-
 pub var test_fail_readdir: bool = false;
 
 const AdmitChild = struct {
@@ -2717,7 +2708,7 @@ pub fn installDepWithOptions(
             const entry = dep.resolveEntrypoint(active_endpoint) orelse
                 if (effective_pkg_manifest) |pm| pm.resolveEntrypoint(active_endpoint) else null;
             if (entry) |ep| {
-                const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+                const suffix = builtin.target.dynamicLibSuffix();
                 if (manifest.isSafeRelPath(ep.library) and std.mem.endsWith(u8, ep.library, suffix)) {
                     built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, ep.library });
                 }
@@ -4447,7 +4438,7 @@ fn wireSharedLibsIn(
     install_rel: []const u8,
     target_subdir: []const u8,
 ) FetchError!void {
-    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const suffix = builtin.target.dynamicLibSuffix();
     var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
     defer pkg.close();
     var files = try collectFilesInDir(allocator, &pkg);
@@ -5149,7 +5140,7 @@ fn runtimeLibrariesImpl(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const suffix = builtin.target.dynamicLibSuffix();
     var st_opt: ?store.Store = store.Store.openRoot(a, root) catch |err| switch (err) {
         error.NotInstalled => null,
         error.PathEscape => return error.PathEscape,

@@ -358,6 +358,11 @@ pub const Engine = extern struct {
     tokenize: ?*const fn (e: *anyopaque, text: Str, specials: bool, out: [*]u32, cap: usize) callconv(.c) usize,
     token_bytes: ?*const fn (e: *anyopaque, token: u32) callconv(.c) Str,
     chat_template: ?*const fn (e: *anyopaque) callconv(.c) Str,
+    /// Render a normalized chat-template input JSON object into prompt token IDs.
+    /// `chat_json` is a JSON object:
+    ///   {"messages":[{"role":"...","content":"..."|null,...},...],"add_generation_prompt":true,"tools":[...],"chat_template_kwargs":{...}}
+    /// `messages` has text-part arrays flattened to a single string and omitted `content`
+    /// defaulted to `""`; `tools` and `chat_template_kwargs` are omitted when not supplied.
     render: ?*const fn (e: *anyopaque, chat_json: Str, out: [*]u32, cap: usize) callconv(.c) usize,
 
     // host_gpu_thread admission (null for own_thread engines)

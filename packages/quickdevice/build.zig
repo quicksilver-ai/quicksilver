@@ -9,6 +9,9 @@
 
 const std = @import("std");
 
+/// Build-script-time access to the single-owner backend extension catalog (#787).
+pub const backend_catalog = @import("src/backend_catalog.zig");
+
 /// Single authoritative Objective-C compile flags shared across all `.m` translation units
 /// (`packages/quickdevice/src/c/qd_metal.m` and root `src/c/qs_metal.m`). Forces inclusion
 /// of `qs_no_env.h` to poison direct environment reads in Objective-C.
@@ -79,6 +82,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Zero-import single-owner backend extension catalog module (#787).
+    const backend_catalog_mod = b.addModule("backend_catalog", .{
+        .root_source_file = b.path("src/backend_catalog.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Single strict-subset YAML owner (`qsyaml`: std-only).
     const qsyaml_dep = b.dependency("qsyaml", .{
         .target = target,
@@ -117,6 +127,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "backend_catalog", .module = backend_catalog_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "qsenv", .module = qsenv_mod },

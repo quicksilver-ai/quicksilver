@@ -971,13 +971,6 @@ pub const rows = [_]Row{
                 .remover = "none: transactional activation rename/exchange",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "hasPendingRecovery" },
-                .name = "statFile",
-                .count = 2,
-                .reason = "routed in a follow-up",
-                .remover = "#752: route hasPendingRecovery via fsopen.statNoFollow",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "link" },
                 .name = "deleteTree",
                 .count = 1,
@@ -1193,13 +1186,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "process-created staging, extraction, and store pruning directory operations",
                 .remover = "none: process-created staging/store lifecycle",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "readlinkAllocZ" },
-                .name = "readlink",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#752: route readlinkAllocZ via fsopen.readLinkAt",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "realpathAlloc" },
@@ -1854,13 +1840,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "atomic directory/symlink publish rename and exchange",
                 .remover = "none: transactional activation rename/exchange",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "hasPendingRecovery" },
-                .name = "Io.Dir",
-                .count = 2,
-                .reason = "routed in a follow-up",
-                .remover = "#752: route hasPendingRecovery via fsopen.statNoFollow",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "link" },

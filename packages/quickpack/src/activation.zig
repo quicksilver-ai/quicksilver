@@ -42,22 +42,43 @@ pub fn downgradeToShared(fd: c_int) !void {
 }
 
 pub fn hasPendingRecovery(io: std.Io, history_dir: []const u8) bool {
-    var pending_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const pending = std.fmt.bufPrint(&pending_buf, "{s}/pending", .{history_dir}) catch return true;
-    if (std.Io.Dir.cwd().statFile(io, pending, .{ .follow_symlinks = false })) |_| {
-        return true;
-    } else |err| switch (err) {
-        error.FileNotFound, error.NotDir => {},
-        else => return true,
+    _ = io;
+    var alloc_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+    if (history_dir.len > 0 and history_dir[0] == '/') {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        for ([_][]const u8{ "pending", "journal" }) |name| {
+            const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ history_dir, name }) catch return true;
+            var fba = std.heap.FixedBufferAllocator.init(&alloc_buf);
+            if (fsopen.statNoFollow(fba.allocator(), fsopen.CWD, path)) |_| {
+                return true;
+            } else |err| switch (err) {
+                fsopen.Error.NotFound, fsopen.Error.NotDir => {},
+                else => return true,
+            }
+        }
+        return false;
     }
-    var journal_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const journal = std.fmt.bufPrint(&journal_buf, "{s}/journal", .{history_dir}) catch return true;
-    if (std.Io.Dir.cwd().statFile(io, journal, .{ .follow_symlinks = false })) |_| {
-        return true;
-    } else |err| switch (err) {
-        error.FileNotFound, error.NotDir => return false,
+
+    var fba = std.heap.FixedBufferAllocator.init(&alloc_buf);
+    var dir = fsopen.openDir(fba.allocator(), fsopen.CWD, history_dir, .{
+        .source = .project,
+        .max_bytes = 0,
+    }) catch |err| switch (err) {
+        fsopen.Error.NotFound, fsopen.Error.NotDir => return false,
         else => return true,
+    };
+    defer dir.close();
+
+    for ([_][]const u8{ "pending", "journal" }) |name| {
+        fba.reset();
+        if (fsopen.statNoFollow(fba.allocator(), dir.fd, name)) |_| {
+            return true;
+        } else |err| switch (err) {
+            fsopen.Error.NotFound, fsopen.Error.NotDir => {},
+            else => return true,
+        }
     }
+    return false;
 }
 
 pub const RecoverFn = *const fn (ctx: *anyopaque, io: std.Io) anyerror!void;

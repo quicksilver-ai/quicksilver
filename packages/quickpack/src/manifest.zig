@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const devmatch = @import("quickdevice").devmatch;
+const backend_catalog = @import("backend_catalog");
 const qsyaml = @import("qsyaml");
 const qpk_build_opts = @import("qpk_build_opts");
 const semver = @import("semver.zig");
@@ -1430,17 +1431,18 @@ pub fn parseShorthandSpec(
         const at = std.mem.lastIndexOfScalar(u8, rest, '@');
         const bname = if (at) |i| rest[0..i] else rest;
         const ref_opt: ?[]const u8 = if (at) |i| rest[i + 1 ..] else null;
-        if (std.mem.eql(u8, bname, "rdna")) {
+        if (std.mem.eql(u8, bname, backend_catalog.UNSUPPORTED_RDNA_ALIAS)) {
             return error.UnsupportedBackendRdna;
         }
-        const metal = std.mem.eql(u8, bname, "metal");
-        if (!(metal or std.mem.eql(u8, bname, "cuda"))) {
+        const entry = backend_catalog.byShorthand(bname) orelse return error.InvalidSpec;
+        if (!entry.qpk_shorthand_supported) {
             return error.InvalidSpec;
         }
         if (explicit_kind) |ek| {
             if (ek != .backend) return error.InvalidKind;
         }
-        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try std.fmt.allocPrint(a, "quick{s}", .{bname});
+        const metal = entry.kind == .metal;
+        const nm = if (explicit_name) |en| try a.dupe(u8, en) else try a.dupe(u8, entry.lib_name);
         var dep: DepSpec = .{ .name = nm, .kind = .backend, .source = .github };
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, "quicksilver-ai/quicksilver");
@@ -1451,19 +1453,17 @@ pub fn parseShorthandSpec(
                 errdefer a.free(copy);
                 try dep.files.append(a, copy);
             }
-            const ep = try a.dupe(u8, "metal");
+            const ep = try a.dupe(u8, entry.shorthand);
             errdefer a.free(ep);
-            const lib = try a.dupe(u8, "zig-out/lib/libquickmetal.dylib");
+            const lib = try std.fmt.allocPrint(a, "zig-out/lib/{s}.dylib", .{entry.lib_stem});
             errdefer a.free(lib);
             const symbol = try a.dupe(u8, "qs_backend_plugin_init");
             errdefer a.free(symbol);
             // Keep compiler caches out of the installed package and its scan.
-            dep.build_cmd = try a.dupe(u8,
-                \\zig build quickmetal -Doptimize=ReleaseFast --cache-dir "$TMPDIR/zig"
-            );
+            dep.build_cmd = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast --cache-dir \"$TMPDIR/zig\"", .{entry.lib_name});
             try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
         } else {
-            dep.build_cmd = try std.fmt.allocPrint(a, "zig build quick{s} -Doptimize=ReleaseFast", .{bname});
+            dep.build_cmd = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
         }
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;

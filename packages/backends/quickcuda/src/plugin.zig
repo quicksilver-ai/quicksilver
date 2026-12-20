@@ -6,7 +6,7 @@ const reg = qs.BackendRegistry;
 
 const version = @import("version.zig");
 
-const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.cuda.vtable, "quickcuda", version.VERSION);
+const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.cuda.vtable, version.VERSION);
 
 pub export fn qs_backend_plugin_init(
     out_vt_opt: ?*?*const reg.QsBackendVTable,
