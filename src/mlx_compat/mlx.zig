@@ -6952,12 +6952,15 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
 }
 
 pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_dtype, _: mlx_stream) callconv(.c) c_int {
-    if (!std.math.isFinite(start) or !std.math.isFinite(stop) or !std.math.isFinite(step) or step == 0.0) return -1;
+    // Stock's checks and length (ops.cpp arange): an infinite step toward stop gives one element,
+    // start; a length above INT_MAX is refused.
+    if (!std.math.isFinite(start) or !std.math.isFinite(stop) or std.math.isNan(step) or step == 0.0) return -1;
     const dt = toQsDType(dtype) catch return -1;
-    const diff = (stop - start) / step;
-    if (!std.math.isFinite(diff)) return -1;
-    const n_i64: i64 = if (diff <= 0.0) 0 else safeFloatToInt(i64, @ceil(diff));
-    const count: u32 = std.math.cast(u32, n_i64) orelse return -1;
+    const toward_stop = (step > 0 and start < stop) or (step < 0 and start > stop);
+    const one_step = std.math.isInf(step) and toward_stop;
+    const real_size = if (one_step) 1.0 else @ceil((stop - start) / step);
+    if (!(real_size <= std.math.maxInt(i32))) return -1;
+    const count: u32 = if (real_size <= 0) 0 else @intFromFloat(real_size);
     const dims = [_]i32{@intCast(count)};
     if (count == 0) {
         const out_empty = allocOutputBox(&dims, dt) catch return -1;
@@ -6978,7 +6981,7 @@ pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_
         .uint64 => "qs_arange_u64",
         .bool_ => return -1,
     };
-    const scalars = arangeScalars(dt, start, step);
+    const scalars = arangeScalars(dt, start, if (one_step) 0 else step);
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, s: [2]u64, n: u32, nm: [:0]const u8) ext.Error!void {
             const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
