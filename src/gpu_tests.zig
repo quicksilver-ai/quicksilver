@@ -11686,17 +11686,18 @@ const GuardedOutTensor = struct {
     tensor: qs.Tensor,
     out_bytes: usize,
 
-    fn init(dev: qs.Device, dims: []const i32, dtype: qs.DType) !GuardedOutTensor {
+    fn init(ctx: *qs.Context, dims: []const i32, dtype: qs.DType) !GuardedOutTensor {
         var elems: usize = 1;
         for (dims) |d| {
             try std.testing.expect(d >= 0);
             elems *= @intCast(d);
         }
         const out_bytes = elems * dtype.byteSize();
-        var buf = try qs.Buffer.alloc(dev, out_bytes + GUARD_BYTES);
+        var buf = try ctx.allocBuffer(out_bytes + GUARD_BYTES);
         errdefer buf.deinit();
         @memset(buf.bytes().?, SENTINEL);
-        const tensor = try qs.Tensor.initContiguous(buf.raw, 0, buf.ptr, dims, dtype);
+        var tensor = try qs.Tensor.initContiguous(buf.raw, 0, buf.ptr, dims, dtype);
+        tensor.owner = buf.ownerHold();
         return .{ .buf = buf, .tensor = tensor, .out_bytes = out_bytes };
     }
 
@@ -11721,7 +11722,7 @@ test "gpu: #667 qs_ops_copy concat2 u8/u16/u32/vec16 bit-exact + guard tail" {
     // 1. qs_concat2_u8: outer=3, a_dim=2, b_dim=4, inner=5 (inner_bytes=5, scalar u8 path).
     const u8_a = try arena.allocTensor(&.{ 3, 2, 5 }, .uint8);
     const u8_b = try arena.allocTensor(&.{ 3, 4, 5 }, .uint8);
-    var u8_o = try GuardedOutTensor.init(ctx.dev, &.{ 3, 6, 5 }, .uint8);
+    var u8_o = try GuardedOutTensor.init(&ctx, &.{ 3, 6, 5 }, .uint8);
     defer u8_o.deinit();
     for (u8_a.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((i * 7 + 3) & 0xff);
     for (u8_b.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((i * 11 + 129) & 0xff);
@@ -11730,7 +11731,7 @@ test "gpu: #667 qs_ops_copy concat2 u8/u16/u32/vec16 bit-exact + guard tail" {
     // Guard tail immediately after out_bytes catches u32-for-u16 width overrun.
     const u16_a = try arena.allocTensor(&.{ 3, 2, 5 }, .bfloat16);
     const u16_b = try arena.allocTensor(&.{ 3, 3, 5 }, .bfloat16);
-    var u16_o = try GuardedOutTensor.init(ctx.dev, &.{ 3, 5, 5 }, .bfloat16);
+    var u16_o = try GuardedOutTensor.init(&ctx, &.{ 3, 5, 5 }, .bfloat16);
     defer u16_o.deinit();
     for (u16_a.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x1000 + i * 13);
     for (u16_b.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x4000 + i * 17);
@@ -11738,7 +11739,7 @@ test "gpu: #667 qs_ops_copy concat2 u8/u16/u32/vec16 bit-exact + guard tail" {
     // 3. qs_concat2_u32: outer=2, a_dim=3, b_dim=2, inner=3 (inner_bytes=12, scalar u32 path).
     const u32_a = try arena.allocTensor(&.{ 2, 3, 3 }, .uint32);
     const u32_b = try arena.allocTensor(&.{ 2, 2, 3 }, .uint32);
-    var u32_o = try GuardedOutTensor.init(ctx.dev, &.{ 2, 5, 3 }, .uint32);
+    var u32_o = try GuardedOutTensor.init(&ctx, &.{ 2, 5, 3 }, .uint32);
     defer u32_o.deinit();
     for (u32_a.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x1100_0000 + i * 23);
     for (u32_b.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x2200_0000 + i * 31);
@@ -11747,7 +11748,7 @@ test "gpu: #667 qs_ops_copy concat2 u8/u16/u32/vec16 bit-exact + guard tail" {
     //    so vx=0,1,2 are all exercised and dropping vx in index math fails).
     const v16_a = try arena.allocTensor(&.{ 2, 2, 24 }, .bfloat16);
     const v16_b = try arena.allocTensor(&.{ 2, 3, 24 }, .bfloat16);
-    var v16_o = try GuardedOutTensor.init(ctx.dev, &.{ 2, 5, 24 }, .bfloat16);
+    var v16_o = try GuardedOutTensor.init(&ctx, &.{ 2, 5, 24 }, .bfloat16);
     defer v16_o.deinit();
     for (v16_a.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x3000 + i * 5);
     for (v16_b.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x6000 + i * 7);
@@ -11806,23 +11807,23 @@ test "gpu: #667 qs_ops_copy fill bf16/u32/f32 scalar and vec4/vec8/vec16 bit-exa
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
 
-    var bf16_scalar = try GuardedOutTensor.init(ctx.dev, &.{5}, .bfloat16); // < 8 -> qs_fill_bf16
+    var bf16_scalar = try GuardedOutTensor.init(&ctx, &.{5}, .bfloat16); // < 8 -> qs_fill_bf16
     defer bf16_scalar.deinit();
-    var bf16_vec8 = try GuardedOutTensor.init(ctx.dev, &.{19}, .bfloat16); // >= 8, 2*8+3 -> qs_fill_bf16_vec8 (vec + tail)
+    var bf16_vec8 = try GuardedOutTensor.init(&ctx, &.{19}, .bfloat16); // >= 8, 2*8+3 -> qs_fill_bf16_vec8 (vec + tail)
     defer bf16_vec8.deinit();
 
-    var u32_scalar = try GuardedOutTensor.init(ctx.dev, &.{3}, .uint32); // < 4 -> qs_fill_u32
+    var u32_scalar = try GuardedOutTensor.init(&ctx, &.{3}, .uint32); // < 4 -> qs_fill_u32
     defer u32_scalar.deinit();
-    var u32_vec4 = try GuardedOutTensor.init(ctx.dev, &.{13}, .uint32); // 4..63, 3*4+1 -> qs_fill_u32_vec4 (vec + tail)
+    var u32_vec4 = try GuardedOutTensor.init(&ctx, &.{13}, .uint32); // 4..63, 3*4+1 -> qs_fill_u32_vec4 (vec + tail)
     defer u32_vec4.deinit();
-    var u32_vec16 = try GuardedOutTensor.init(ctx.dev, &.{75}, .uint32); // >= 64, 4*16+2*4+3 -> qs_fill_u32_vec16
+    var u32_vec16 = try GuardedOutTensor.init(&ctx, &.{75}, .uint32); // >= 64, 4*16+2*4+3 -> qs_fill_u32_vec16
     defer u32_vec16.deinit();
 
-    var f32_scalar = try GuardedOutTensor.init(ctx.dev, &.{3}, .float32); // < 4 -> qs_fill_f32
+    var f32_scalar = try GuardedOutTensor.init(&ctx, &.{3}, .float32); // < 4 -> qs_fill_f32
     defer f32_scalar.deinit();
-    var f32_vec4 = try GuardedOutTensor.init(ctx.dev, &.{15}, .float32); // 4..63, 3*4+3 -> qs_fill_f32_vec4 (vec + tail)
+    var f32_vec4 = try GuardedOutTensor.init(&ctx, &.{15}, .float32); // 4..63, 3*4+3 -> qs_fill_f32_vec4 (vec + tail)
     defer f32_vec4.deinit();
-    var f32_vec16 = try GuardedOutTensor.init(ctx.dev, &.{71}, .float32); // >= 64 -> qs_fill_u32_vec16 via fillF32
+    var f32_vec16 = try GuardedOutTensor.init(&ctx, &.{71}, .float32); // >= 64 -> qs_fill_u32_vec16 via fillF32
     defer f32_vec16.deinit();
 
     // Non-exact f32 values whose IEEE-754 RNE bf16 rounding differs from truncation:
@@ -11883,7 +11884,7 @@ test "gpu: #667 qs_ops_copy copyStrided u8/u16/u32 generic N-D bit-exact + guard
     u16_src.ndim = 4;
     u16_src.shape = .{ 2, 3, 2, 3, 0, 0, 0, 0 };
     u16_src.strides = .{ 1, 2, 6, 12, 0, 0, 0, 0 };
-    var u16_dst = try GuardedOutTensor.init(ctx.dev, &.{ 2, 3, 2, 3 }, .uint16);
+    var u16_dst = try GuardedOutTensor.init(&ctx, &.{ 2, 3, 2, 3 }, .uint16);
     defer u16_dst.deinit();
 
     // 2. qs_copy_strided_u8: 3D non-coalescing non-contiguous view [2, 3, 5] with strides [1, 12, 2]
@@ -11894,7 +11895,7 @@ test "gpu: #667 qs_ops_copy copyStrided u8/u16/u32 generic N-D bit-exact + guard
     u8_src.ndim = 3;
     u8_src.shape = .{ 2, 3, 5, 0, 0, 0, 0, 0 };
     u8_src.strides = .{ 1, 12, 2, 0, 0, 0, 0, 0 };
-    var u8_dst = try GuardedOutTensor.init(ctx.dev, &.{ 2, 3, 5 }, .uint8);
+    var u8_dst = try GuardedOutTensor.init(&ctx, &.{ 2, 3, 5 }, .uint8);
     defer u8_dst.deinit();
 
     // 3. qs_copy_strided_u32: 3D non-coalescing non-contiguous view [2, 3, 5] with strides [1, 12, 2].
@@ -11904,7 +11905,7 @@ test "gpu: #667 qs_ops_copy copyStrided u8/u16/u32 generic N-D bit-exact + guard
     u32_src.ndim = 3;
     u32_src.shape = .{ 2, 3, 5, 0, 0, 0, 0, 0 };
     u32_src.strides = .{ 1, 12, 2, 0, 0, 0, 0, 0 };
-    var u32_dst = try GuardedOutTensor.init(ctx.dev, &.{ 2, 3, 5 }, .uint32);
+    var u32_dst = try GuardedOutTensor.init(&ctx, &.{ 2, 3, 5 }, .uint32);
     defer u32_dst.deinit();
 
     var cb = try ctx.beginCommandBuffer(true);
@@ -11962,45 +11963,45 @@ test "gpu: #667 qs_ops_copy cast all 7 dtype pairs bit-exact + guard tail" {
     const u32_vals = [_]u32{ 0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x1234_5678 };
     const i32_as_src = try arena.allocTensor(&.{u32_vals.len}, .int32);
     @memcpy(i32_as_src.hostSlice(u32).?, &u32_vals);
-    var u32_from_i32 = try GuardedOutTensor.init(ctx.dev, &.{u32_vals.len}, .uint32);
+    var u32_from_i32 = try GuardedOutTensor.init(&ctx, &.{u32_vals.len}, .uint32);
     defer u32_from_i32.deinit();
     const u32_as_src = try arena.allocTensor(&.{u32_vals.len}, .uint32);
     @memcpy(u32_as_src.hostSlice(u32).?, &u32_vals);
-    var i32_from_u32 = try GuardedOutTensor.init(ctx.dev, &.{u32_vals.len}, .int32);
+    var i32_from_u32 = try GuardedOutTensor.init(&ctx, &.{u32_vals.len}, .int32);
     defer i32_from_u32.deinit();
 
     // 2. qs_cast_i32_to_f32 (includes 2^24+1 tie-down and 2^24+3=16_777_219 tie-up under RNE).
     const i32_f32_vals = [_]i32{ -16_777_219, -16_777_217, -16_777_216, -42, -1, 0, 1, 42, 16_777_216, 16_777_217, 16_777_219, 2_147_483_520 };
     const i32_src_f = try arena.allocTensor(&.{i32_f32_vals.len}, .int32);
     @memcpy(i32_src_f.hostSlice(i32).?, &i32_f32_vals);
-    var f32_from_i32 = try GuardedOutTensor.init(ctx.dev, &.{i32_f32_vals.len}, .float32);
+    var f32_from_i32 = try GuardedOutTensor.init(&ctx, &.{i32_f32_vals.len}, .float32);
     defer f32_from_i32.deinit();
 
     // 3. qs_cast_f32_to_i32 (truncation toward zero) and qs_cast_f32_to_bf16 (includes 1.01171875 RNE tie-up).
     const f32_i32_vals = [_]f32{ -123.75, -1.9, -0.5, -0.0, 0.0, 0.9, 1.01171875, 1.1, 42.75, 1_000_000.0 };
     const f32_src_i = try arena.allocTensor(&.{f32_i32_vals.len}, .float32);
     @memcpy(f32_src_i.hostSlice(f32).?, &f32_i32_vals);
-    var i32_from_f32 = try GuardedOutTensor.init(ctx.dev, &.{f32_i32_vals.len}, .int32);
+    var i32_from_f32 = try GuardedOutTensor.init(&ctx, &.{f32_i32_vals.len}, .int32);
     defer i32_from_f32.deinit();
 
     // 4. qs_cast_i32_to_bf16 (RNE rounding ties: 257 ties down, 259/-259/511/16_777_215 round up vs truncation).
     const i32_bf_vals = [_]i32{ -1024, -259, -257, -256, -13, -1, 0, 1, 13, 255, 256, 257, 258, 259, 511, 1024, 65536, 16_777_215 };
     const i32_src_bf = try arena.allocTensor(&.{i32_bf_vals.len}, .int32);
     @memcpy(i32_src_bf.hostSlice(i32).?, &i32_bf_vals);
-    var bf16_from_i32 = try GuardedOutTensor.init(ctx.dev, &.{i32_bf_vals.len}, .bfloat16);
+    var bf16_from_i32 = try GuardedOutTensor.init(&ctx, &.{i32_bf_vals.len}, .bfloat16);
     defer bf16_from_i32.deinit();
 
     // 5. qs_cast_bf16_to_i32 (truncation toward zero).
     const bf_i32_floats = [_]f32{ -128.0, -3.5, -0.5, -0.0, 0.0, 0.75, 1.5, 42.0, 1024.0 };
     const bf_src_i = try arena.allocTensor(&.{bf_i32_floats.len}, .bfloat16);
     for (bf_i32_floats, 0..) |fv, i| bf_src_i.hostSlice(u16).?[i] = qs.f32ToBf16(fv);
-    var i32_from_bf16 = try GuardedOutTensor.init(ctx.dev, &.{bf_i32_floats.len}, .int32);
+    var i32_from_bf16 = try GuardedOutTensor.init(&ctx, &.{bf_i32_floats.len}, .int32);
     defer i32_from_bf16.deinit();
 
     // 6 & 7. qs_cast_bf16_to_f32 and qs_cast_f32_to_bf16.
-    var f32_from_bf16 = try GuardedOutTensor.init(ctx.dev, &.{bf_i32_floats.len}, .float32);
+    var f32_from_bf16 = try GuardedOutTensor.init(&ctx, &.{bf_i32_floats.len}, .float32);
     defer f32_from_bf16.deinit();
-    var bf16_from_f32 = try GuardedOutTensor.init(ctx.dev, &.{f32_i32_vals.len}, .bfloat16);
+    var bf16_from_f32 = try GuardedOutTensor.init(&ctx, &.{f32_i32_vals.len}, .bfloat16);
     defer bf16_from_f32.deinit();
 
     var cb = try ctx.beginCommandBuffer(true);
@@ -12075,14 +12076,14 @@ test "gpu: #667 qs_ops_copy takeAxisVec16Bf16 negative wrap and int32/uint32 OOB
     const i32_exp_rows = [_]usize{ 0, 2, 4, 4, 0, 0, 0, 0, 0 };
     const i32_ids = try arena.allocTensor(&.{i32_ids_vals.len}, .int32);
     @memcpy(i32_ids.hostSlice(i32).?, &i32_ids_vals);
-    var i32_out = try GuardedOutTensor.init(ctx.dev, &.{ i32_ids_vals.len, D }, .bfloat16);
+    var i32_out = try GuardedOutTensor.init(&ctx, &.{ i32_ids_vals.len, D }, .bfloat16);
     defer i32_out.deinit();
 
     const u32_ids_vals = [_]u32{ 4, 1, 0, 5, 99, 0xFFFF_FFFF };
     const u32_exp_rows = [_]usize{ 4, 1, 0, 0, 0, 0 };
     const u32_ids = try arena.allocTensor(&.{u32_ids_vals.len}, .uint32);
     @memcpy(u32_ids.hostSlice(u32).?, &u32_ids_vals);
-    var u32_out = try GuardedOutTensor.init(ctx.dev, &.{ u32_ids_vals.len, D }, .bfloat16);
+    var u32_out = try GuardedOutTensor.init(&ctx, &.{ u32_ids_vals.len, D }, .bfloat16);
     defer u32_out.deinit();
 
     var cb = try ctx.beginCommandBuffer(true);
