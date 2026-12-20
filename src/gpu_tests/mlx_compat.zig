@@ -1416,3 +1416,112 @@ test "gpu: #667 qs_elem_slice4a scatter_add_axis (f32, bf16, i32) colliding + sc
         try std.testing.expectEqualSlices(i32, &ref_sc, try elemSlice4aEvalAndRead(i32, out_sc, O * A * I));
     }
 }
+
+test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 stack (small + >=1 MiB exact)" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    // 1. Wide reserve: arm 2x 2 MiB slabs, survive mlx_clear_cache, observe hits, unified active bytes, disarm.
+    const sizes = [_]usize{ 2 * 1024 * 1024, 2 * 1024 * 1024 };
+    try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(1024 * 1024, &sizes, sizes.len));
+    defer _ = m.qsWideReserve(0, null, 0);
+
+    _ = m.mlx_clear_cache();
+    var stats: [7]usize = @splat(0);
+    m.qsWideReserveStats(&stats, stats.len);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), stats[0]);
+    try std.testing.expectEqual(@as(usize, 2), stats[1]);
+    try std.testing.expect(stats[2] >= 4 * 1024 * 1024);
+    try std.testing.expectEqual(stats[2], stats[3]);
+
+    const big_sh = [_]c_int{ 512 * 1024 }; // 2 MiB f32
+    var act_before: usize = 0;
+    _ = m.mlx_get_active_memory(&act_before);
+    var u_arr = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&u_arr, &big_sh, 1, .float32, gs));
+    var act_during: usize = 0;
+    _ = m.mlx_get_active_memory(&act_during);
+    try std.testing.expectEqual(act_before, act_during);
+    m.qsWideReserveStats(&stats, stats.len);
+    try std.testing.expectEqual(@as(usize, 1), stats[4]); // hits == 1
+    _ = m.mlx_array_free(u_arr);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    m.qsWideReserveStats(&stats, stats.len);
+    try std.testing.expectEqual(stats[2], stats[3]);
+
+    // 2. qsSliceUpdateDonate: sole-owner donates in place; aliased clone falls back to COW.
+    const N: usize = 2048;
+    const sh = [_]c_int{@intCast(N)};
+    const init_vals: [N]f32 = @splat(1.0);
+    const dst = m.mlx_array_new_data(&init_vals, &sh, 1, .float32);
+    defer _ = m.mlx_array_free(dst);
+    const patch_vals = [_]f32{ 9.0, 9.0, 9.0, 9.0 };
+    const patch_sh = [_]c_int{4};
+    const patch = m.mlx_array_new_data(&patch_vals, &patch_sh, 1, .float32);
+    defer _ = m.mlx_array_free(patch);
+    const st0 = [_]c_int{0};
+    const sp4 = [_]c_int{4};
+    const str1 = [_]c_int{1};
+
+    const orig_ptr = m.arrayTensorForTest(dst).?.mtl_buf.?;
+    var donated = m.mlx_array_new();
+    defer _ = m.mlx_array_free(donated);
+    try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&donated, dst, patch, &st0, 1, &sp4, 1, &str1, 1, gs));
+    try std.testing.expectEqual(orig_ptr, m.arrayTensorForTest(donated).?.mtl_buf.?);
+
+    const patch2_vals = [_]f32{ 7.0, 7.0, 7.0, 7.0 };
+    const patch2 = m.mlx_array_new_data(&patch2_vals, &patch_sh, 1, .float32);
+    defer _ = m.mlx_array_free(patch2);
+    var cow_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cow_out);
+    try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&cow_out, dst, patch2, &st0, 1, &sp4, 1, &str1, 1, gs));
+    try std.testing.expect(orig_ptr != m.arrayTensorForTest(cow_out).?.mtl_buf.?);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), m.mlx_array_data_float32(donated).?[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 7.0), m.mlx_array_data_float32(cow_out).?[0], 1e-5);
+
+    // 3a. Small `qsArrayFromHostMmap` + `mlx_stack_axis(axis=0)`.
+    var h0 = [_]f32{ 1, 2, 3, 4 };
+    var h1 = [_]f32{ 5, 6, 7, 8 };
+    const hsh = [_]c_int{4};
+    const hm0 = m.qsArrayFromHostMmap(&h0, &hsh, 1, .float32, null, null);
+    defer _ = m.mlx_array_free(hm0);
+    const hm1 = m.qsArrayFromHostMmap(&h1, &hsh, 1, .float32, null, null);
+    defer _ = m.mlx_array_free(hm1);
+    const hv = m.mlx_vector_array_new_data(&[_]m.mlx_array{ hm0, hm1 }, 2);
+    defer _ = m.mlx_vector_array_free(hv);
+    var stacked = m.mlx_array_new();
+    defer _ = m.mlx_array_free(stacked);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&stacked, hv, 0, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(stacked));
+    const sp = m.mlx_array_data_float32(stacked).?;
+    for ([_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }, 0..) |want, i| {
+        try std.testing.expectEqual(want, sp[i]);
+    }
+
+    // 3b. Large (>= 2 MiB) `qsArrayFromHostMmap` + `mlx_stack_axis(axis=0)` exercises `allocExactHostBox`.
+    const part_n: usize = 256 * 1024; // 1 MiB per part -> 2 MiB total
+    const big0 = try std.testing.allocator.alloc(f32, part_n);
+    defer std.testing.allocator.free(big0);
+    const big1 = try std.testing.allocator.alloc(f32, part_n);
+    defer std.testing.allocator.free(big1);
+    for (big0, 0..) |*v, i| v.* = @floatFromInt(i & 1023);
+    for (big1, 0..) |*v, i| v.* = @floatFromInt((i & 1023) + 2000);
+    const bsh = [_]c_int{@intCast(part_n)};
+    const bhm0 = m.qsArrayFromHostMmap(big0.ptr, &bsh, 1, .float32, null, null);
+    defer _ = m.mlx_array_free(bhm0);
+    const bhm1 = m.qsArrayFromHostMmap(big1.ptr, &bsh, 1, .float32, null, null);
+    defer _ = m.mlx_array_free(bhm1);
+    const bhv = m.mlx_vector_array_new_data(&[_]m.mlx_array{ bhm0, bhm1 }, 2);
+    defer _ = m.mlx_vector_array_free(bhv);
+    var bstacked = m.mlx_array_new();
+    defer _ = m.mlx_array_free(bstacked);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&bstacked, bhv, 0, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(bstacked));
+    const bsp = m.mlx_array_data_float32(bstacked).?;
+    try std.testing.expectEqual(big0[0], bsp[0]);
+    try std.testing.expectEqual(big0[part_n - 1], bsp[part_n - 1]);
+    try std.testing.expectEqual(big1[0], bsp[part_n]);
+    try std.testing.expectEqual(big1[part_n - 1], bsp[2 * part_n - 1]);
+}
