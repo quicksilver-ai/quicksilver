@@ -39,7 +39,13 @@ fn createHostRevModule(
     const gen = b.addSystemCommand(&.{
         "/bin/sh",
         "-c",
-        \\rev=$(git -C "$1" rev-parse HEAD 2>/dev/null || true)
+        \\prefix=$(git -C "$1" rev-parse --show-prefix 2>/dev/null || true)
+        \\top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || true)
+        \\if [ "$prefix" = "packages/quickpack/" ] && [ -f "$top/packages/backends/quickmetal/quickpack.yaml" ]; then
+        \\  rev=$(git -C "$1" rev-parse HEAD 2>/dev/null || true)
+        \\else
+        \\  rev=main
+        \\fi
         \\case "$rev" in
         \\  [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
         \\  *) rev=main ;;

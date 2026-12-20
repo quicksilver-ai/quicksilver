@@ -15,10 +15,16 @@ qpk="$root/zig-out/bin/qpk"
 test -x "$qpk"
 
 host_head=$(git -C "$root" rev-parse HEAD)
+os_name=$(uname -s)
+if [ "$os_name" = "Darwin" ]; then
+  dylib_ext=".dylib"
+else
+  dylib_ext=".so"
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-(cd "$root" && zig build metal-plugin-abi-guard -Doptimize=ReleaseFast --prefix "$tmp/guard-out")
+(cd "$root" && zig build metal-plugin-abi-guard -Doptimize=ReleaseFast -Dprecompile-metal=false --prefix "$tmp/guard-out")
 guard="$tmp/guard-out/bin/metal-plugin-abi-guard"
 test -x "$guard"
 
@@ -40,21 +46,24 @@ grep -Fq "commit: $host_head" quickpack.lock
 "$qpk" resolve quickmetal --endpoint metal > plan 2>&1
 grep -Fq "libquickmetal.dylib" plan
 
-# 2. Approve and build `libquickmetal.dylib` from the filtered `dep.files` subset.
-"$qpk" approve quickmetal --endpoint metal
-"$qpk" install --endpoint metal --allow-builds
-"$qpk" verify
-
-built_lib=".quickpack/backends/quickmetal/zig-out/lib/libquickmetal.dylib"
 active_lib=".quickpack/backends/libquickmetal.dylib"
-test -f "$built_lib"
-test -f "$active_lib"
-cmp "$built_lib" "$active_lib"
+if [ "$os_name" = "Darwin" ]; then
+  # 2. Approve and build `libquickmetal.dylib` from the filtered `dep.files` subset (macOS only).
+  "$qpk" approve quickmetal --endpoint metal
+  "$qpk" install --endpoint metal --allow-builds
+  "$qpk" verify
 
-# 3. Load the qpk-built plugin into the HEAD host with zero GPU calls.
-"$guard" "$PWD/$active_lib"
+  built_lib=".quickpack/backends/quickmetal/zig-out/lib/libquickmetal.dylib"
+  test -f "$built_lib"
+  test -f "$active_lib"
+  cmp "$built_lib" "$active_lib"
 
-# 4. Negative check: an ABI-1 Metal plugin must be refused with PluginAbiMismatch.
+  # 3. Load the qpk-built plugin into the HEAD host with zero GPU calls.
+  "$guard" "$PWD/$active_lib"
+fi
+
+# 4. Negative checks: an ABI-1 Metal plugin must be refused with PluginAbiMismatch,
+#    and `--expect-abi-mismatch` must reject other load errors (e.g. missing file).
 cat > "$tmp/fake_abi1_metal.c" <<'EOF'
 #include "quicksilver_backend.h"
 static QsBackendVTable g_vt = {
@@ -70,11 +79,15 @@ int qs_backend_plugin_init(const QsBackendVTable **out_vtable, uint32_t *out_abi
 }
 EOF
 cc -shared -fPIC -std=c11 -Wall -Wextra -Werror -I"$root/include" \
-  "$tmp/fake_abi1_metal.c" -o "$tmp/libfake_abi1_metal.dylib"
-"$guard" --expect-abi-mismatch "$tmp/libfake_abi1_metal.dylib"
+  "$tmp/fake_abi1_metal.c" -o "$tmp/libfake_abi1_metal$dylib_ext"
+"$guard" --expect-abi-mismatch "$tmp/libfake_abi1_metal$dylib_ext"
+if "$guard" --expect-abi-mismatch "$tmp/does-not-exist$dylib_ext" >/dev/null 2>&1; then
+  echo "metal-plugin-abi-guard --expect-abi-mismatch accepted a non-PluginAbiMismatch error" >&2
+  exit 1
+fi
 
 # 5. Remove cleans the installed plugin copy.
 "$qpk" remove quickmetal
 test ! -e "$active_lib"
 
-echo "PASS test-qpk-metal (host_rev=$host_head)"
+echo "PASS test-qpk-metal (host_rev=$host_head, os=$os_name)"
