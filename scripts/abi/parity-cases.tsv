@@ -348,3 +348,8 @@ omlx.argsort.routes	mlx_argsort_axis	argsort_ties	-	uint32	65536	23
 omlx.smoke.qmm_f16	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b4g64	32	float16	4x64	4,3
 omlx.smoke.linear_f32	mlx_transpose+mlx_addmm	linear_bias	8	float32	2x64	14,12,13
 omlx.smoke.qlinear_f32	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul+mlx_add	qlinear_b8g64	8	float32	2x64	12,14,13
+omlx.sdpa.fused_prefill.kv16384	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused	8192	bfloat16	1x2x16384x256	11,19,31
+omlx.sdpa.fused_prefill.kv24576	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused	8192	bfloat16	1x2x24576x256	11,19,31
+omlx.sdpa.fused_tail.r17	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused	17	bfloat16	1x2x16401x256	11,19,31
+omlx.sdpa.fused_prefill.kv16384.sinks	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused_sinks	8192	bfloat16	1x2x16384x256	11,19,31,7
+omlx.sdpa.fused_refusal.q_gt_k	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused_refusal	32	bfloat16	1x2x16x256	11,19,31

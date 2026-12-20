@@ -710,19 +710,35 @@ static void f_gather_qmm_routes(const row *r) {
 }
 // Grouped-query attention, 8 query heads per kv head: k, v are the row (B,Hkv,Lk,D) (seeds[0],
 // seeds[2]); q is (B,8*Hkv,param=Lq,D) (seeds[1]); scale D^-0.5; causal when Lq > 1, else no mask.
-static void f_sdpa_gqa8_causal(const row *r) {
+// The call itself; returns its rc. sinks may be none.
+static int sdpa_call(mlx_array q,mlx_array k,mlx_array v,float scale,const char *mask,mlx_array sinks,bool fused) {
+#ifdef OLD_SDPA
+    return mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,mask,none,sinks,fused,s);
+#else
+    return mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,-1,mask,none,sinks,fused,s);
+#endif
+}
+// Grouped-query inputs: k, v are the row (B,Hkv,Lk,D) (seeds[0], seeds[2]); q is
+// (B,8*Hkv,param=Lq,D) (seeds[1]); sinks, when sinks_seed >= 0, are one bf16 logit per query head.
+static void sdpa_gqa8(const row *r,bool fused,int sinks_seed,bool refusal) {
     const int *d=r->dims;
-    mlx_array k=signed_in(r,0),v=signed_in(r,2);
+    mlx_array k=signed_in(r,0),v=signed_in(r,2),sinks=none;
     mlx_array q=make_with(r->dt,(int[]){d[0],8*d[1],r->param,d[3]},4,r->seeds[1],signed_value);
+    if(sinks_seed>=0) sinks=make_with(r->dt,(int[]){8*d[1]},1,sinks_seed,signed_value);
     float scale=(float)(1.0/sqrt((double)d[3]));
     const char *mask=r->param>1 ? "causal" : "";
-#ifdef OLD_SDPA
-    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,mask,none,none,false,s));
-#else
-    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,-1,mask,none,none,false,s));
-#endif
+    if(refusal) REFUSAL(sdpa_call(q,k,v,scale,mask,sinks,fused));
+    else RUN(sdpa_call(q,k,v,scale,mask,sinks,fused));
     release(q); release(k); release(v);
+    if(sinks_seed>=0) release(sinks);
 }
+static void f_sdpa_gqa8_causal(const row *r) { sdpa_gqa8(r,false,-1,false); }
+// sdpa256_attention.py:277-284 (oMLX's head_dim 256 prefill route): force_fused=True.
+static void f_sdpa_gqa8_fused(const row *r) { sdpa_gqa8(r,true,-1,false); }
+static void f_sdpa_gqa8_fused_sinks(const row *r) { sdpa_gqa8(r,true,r->seeds[3],false); }
+// More queries than keys under the causal mask: the layout sdpa256_attention.py:264-268 keeps
+// away from the fused kernel. The row compares whether each provider refuses it.
+static void f_sdpa_gqa8_fused_refusal(const row *r) { sdpa_gqa8(r,true,-1,true); }
 // Depthwise conv1d, kernel 4, stride 1, no padding, dilation param: x (1,L,C) is the row (seeds[0]);
 // w (C,4,1) seeds[1].
 static void f_conv1d_dw_k4(const row *r) {

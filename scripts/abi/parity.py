@@ -103,6 +103,8 @@ FORMS.update({
     'qlinear_b8g64': (3, (2, 2), (8,)), 'linear_bias': (3, (2, 2), (8,)),
     'gather_qmm_canary': (2, (3, 3), (128,)), 'gather_qmm_routes': (2, (3, 3), (1024, 2048)),
     'sdpa_gqa8_causal': (3, (4, 4), (1, 2051)), 'conv1d_dw_k4': (2, (3, 3), (1, 3)),
+    'sdpa_gqa8_fused': (3, (4, 4), (17, 8192)), 'sdpa_gqa8_fused_sinks': (4, (4, 4), (17, 8192)),
+    'sdpa_gqa8_fused_refusal': (3, (4, 4), (32,)),
     'argpartition_last': (1, ANY, (8, 512)), 'put_along_axis_perm': (1, (1, 1), None),
     'take_along_axis_k8': (2, (2, 2), None), 'take_rows': (2, (2, 2), (1, 4, 8192)),
     'subtract_rows': (2, (2, 2), None), 'tile_reps': (1, ANY, (4,)),
