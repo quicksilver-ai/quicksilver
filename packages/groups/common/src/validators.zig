@@ -57,9 +57,9 @@ pub const ParsedVerifyOutput = struct {
     installed_dir: []const u8,
 };
 
-/// Parse the 5-field TSV line from `fetch-pinned.sh --verify metal-toolchain`:
-/// `<metal_bin>\t<metallib_bin>\t<admitted_ver>\t<full_ver>\t<installed_dir>`.
-/// Rejects multi-line output, wrong field count (must be exactly 5), or empty required fields.
+/// Parse the 6-field TSV line from `fetch-pinned.sh --verify metal-toolchain`:
+/// `<metal_bin>\t<metallib_bin>\t<admitted_ver>\t<full_ver>\t<installed_dir>\t<developer_dir>`.
+/// Rejects multi-line output, wrong field count (must be exactly 6), or empty required fields.
 pub fn parseVerifyOutput(stdout: []const u8) ValidationError!ParsedVerifyOutput {
     var line = stdout;
     if (line.len > 0 and line[line.len - 1] == '\n') {
@@ -72,7 +72,7 @@ pub fn parseVerifyOutput(stdout: []const u8) ValidationError!ParsedVerifyOutput 
         return ValidationError.MetalToolchainVersionMismatch;
     }
 
-    var fields: [5][]const u8 = undefined;
+    var fields: [6][]const u8 = undefined;
     var count: usize = 0;
     var it = std.mem.splitScalar(u8, line, '\t');
     while (it.next()) |field| {
@@ -82,7 +82,7 @@ pub fn parseVerifyOutput(stdout: []const u8) ValidationError!ParsedVerifyOutput 
     }
     if (count != fields.len) return ValidationError.MetalToolchainVersionMismatch;
 
-    if (fields[0].len == 0 or fields[1].len == 0 or fields[2].len == 0 or fields[3].len == 0) {
+    if (fields[0].len == 0 or fields[1].len == 0 or fields[2].len == 0 or fields[3].len == 0 or fields[5].len == 0) {
         return ValidationError.MetalToolchainVersionMismatch;
     }
     const tool_dir = std.fs.path.dirname(fields[0]) orelse
@@ -487,7 +487,7 @@ pub fn compileSmokeMetallibForTest(
         if (!builtin.is_test) @compileError("compileSmokeMetallibForTest is test-only");
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "qs_kernel.h", .data = @import("quickgroup_common_header").QS_KERNEL_HEADER });
-    try tmp.dir.writeFile(io, .{ .sub_path = "qs_smoke_kernel.qk.hpp", .data = @embedFile("qs_smoke_kernel.qk.hpp") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "qs_smoke_kernel.qk.hpp", .data = @import("quickgroup_common_smoke_msl").QS_SMOKE_KERNEL_SRC });
     const tmp_dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(tmp_dir_path);
     const src_path = try std.fmt.allocPrint(allocator, "{s}/qs_smoke_kernel.qk.hpp", .{tmp_dir_path});
@@ -519,8 +519,8 @@ pub fn compileSmokeMetallibForTest(
     return mtlb_path;
 }
 
-test "validators: parseVerifyOutput requires exact 5 TSV fields and rejects malformed output" {
-    const ok = try parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\n");
+test "validators: parseVerifyOutput requires exact 6 TSV fields and rejects malformed output" {
+    const ok = try parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\t/dev/dir\n");
     try std.testing.expectEqualStrings("/tc/bin/metal", ok.metal_bin);
     try std.testing.expectEqualStrings("/tc/bin/metallib", ok.metallib_bin);
     try std.testing.expectEqualStrings("/tc/bin", ok.tool_dir);
@@ -528,16 +528,16 @@ test "validators: parseVerifyOutput requires exact 5 TSV fields and rejects malf
     try std.testing.expectEqualStrings("32023.921.6", ok.full_ver);
     try std.testing.expectEqualStrings("/tc/bin", ok.installed_dir);
 
-    const ok_empty_dir = try parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.922\t32023.922.4\t\n");
+    const ok_empty_dir = try parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.922\t32023.922.4\t\t/dev/dir\n");
     try std.testing.expectEqualStrings("32023.922.4", ok_empty_dir.full_ver);
     try std.testing.expectEqualStrings("", ok_empty_dir.installed_dir);
 
-    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t32023.921.6\n"));
-    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\textra\n"));
-    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\nsecond\n"));
+    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\n"));
+    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\t/dev/dir\textra\n"));
+    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\t/dev/dir\nsecond\n"));
     try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput(""));
-    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t\t/tc/bin\n"));
-    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("bare_metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\n"));
+    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t\t/tc/bin\t/dev/dir\n"));
+    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("bare_metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\t/dev/dir\n"));
 }
 
 test "validators: parseUniqueDefinedSymbols and verifyReadobjHeader reject duplicates, prefixes, and size mismatches" {
@@ -573,8 +573,8 @@ test "validators: verifier error codes, signals, empty/overflow output, and post
         .{ .name = "sig.sh", .body = "#!/bin/bash\nkill -9 $$\n", .expected = ValidationError.MetalToolchainVersionMismatch },
         .{ .name = "empty.sh", .body = "#!/bin/bash\nexit 0\n", .expected = ValidationError.MetalToolchainVersionMismatch },
         .{ .name = "overflow.sh", .body = "#!/bin/bash\nhead -c 16384 /dev/zero | tr '\\0' 'a'\n", .expected = ValidationError.MetalToolchainVersionMismatch },
-        .{ .name = "four.sh", .body = "#!/bin/bash\nprintf '/tc/metal\\t/tc/metallib\\t32023.921\\t32023.921.6\\n'\n", .expected = ValidationError.MetalToolchainVersionMismatch },
-        .{ .name = "six.sh", .body = "#!/bin/bash\nprintf '/tc/metal\\t/tc/metallib\\t32023.921\\t32023.921.6\\t/tc\\textra\\n'\n", .expected = ValidationError.MetalToolchainVersionMismatch },
+        .{ .name = "five.sh", .body = "#!/bin/bash\nprintf '/tc/metal\\t/tc/metallib\\t32023.921\\t32023.921.6\\t/tc\\n'\n", .expected = ValidationError.MetalToolchainVersionMismatch },
+        .{ .name = "seven.sh", .body = "#!/bin/bash\nprintf '/tc/metal\\t/tc/metallib\\t32023.921\\t32023.921.6\\t/tc\\t/dev\\textra\\n'\n", .expected = ValidationError.MetalToolchainVersionMismatch },
     };
     for (scripts) |sc| {
         try tmp.dir.writeFile(io, .{ .sub_path = sc.name, .data = sc.body });
@@ -608,7 +608,7 @@ test "validators: verifier error codes, signals, empty/overflow output, and post
     try tmp.dir.createDir(io, "t_missing_ro", .default_dir);
     const t_missing_ro_dir = try tmp.dir.realPathFileAlloc(io, "t_missing_ro", allocator);
     defer allocator.free(t_missing_ro_dir);
-    const v_missing_ro = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ t_missing_ro_dir, t_missing_ro_dir, t_missing_ro_dir });
+    const v_missing_ro = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\t/dev\\n'\n", .{ t_missing_ro_dir, t_missing_ro_dir, t_missing_ro_dir });
     defer allocator.free(v_missing_ro);
     try tmp.dir.writeFile(io, .{ .sub_path = "v_missing_ro.sh", .data = v_missing_ro });
     const v_missing_ro_path = try tmp.dir.realPathFileAlloc(io, "v_missing_ro.sh", allocator);
@@ -629,7 +629,7 @@ test "validators: verifier error codes, signals, empty/overflow output, and post
         .data = "#!/bin/sh\necho 'nm boom' >&2\nexit 1\n",
         .flags = .{ .permissions = .executable_file },
     });
-    const v_fail_nm = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ t_fail_nm_dir, t_fail_nm_dir, t_fail_nm_dir });
+    const v_fail_nm = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\t/dev\\n'\n", .{ t_fail_nm_dir, t_fail_nm_dir, t_fail_nm_dir });
     defer allocator.free(v_fail_nm);
     try tmp.dir.writeFile(io, .{ .sub_path = "v_fail_nm.sh", .data = v_fail_nm });
     const v_fail_nm_path = try tmp.dir.realPathFileAlloc(io, "v_fail_nm.sh", allocator);
@@ -655,7 +655,7 @@ test "validators: verifier error codes, signals, empty/overflow output, and post
         .data = "#!/bin/sh\nprintf 'not-bitcode'\nexit 0\n",
         .flags = .{ .permissions = .executable_file },
     });
-    const v_fail_oc = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ t_fail_oc_dir, t_fail_oc_dir, t_fail_oc_dir });
+    const v_fail_oc = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\t/dev\\n'\n", .{ t_fail_oc_dir, t_fail_oc_dir, t_fail_oc_dir });
     defer allocator.free(v_fail_oc);
     try tmp.dir.writeFile(io, .{ .sub_path = "v_fail_oc.sh", .data = v_fail_oc });
     const v_fail_oc_path = try tmp.dir.realPathFileAlloc(io, "v_fail_oc.sh", allocator);
@@ -676,7 +676,7 @@ test "validators: verifier error codes, signals, empty/overflow output, and post
         .data = "#!/bin/sh\nprintf 'k\\n'\n",
         .flags = .{ .permissions = .executable_file },
     });
-    const v_ro_nz = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ t_ro_nz_dir, t_ro_nz_dir, t_ro_nz_dir });
+    const v_ro_nz = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\t/dev\\n'\n", .{ t_ro_nz_dir, t_ro_nz_dir, t_ro_nz_dir });
     defer allocator.free(v_ro_nz);
     try tmp.dir.writeFile(io, .{ .sub_path = "v_ro_nz.sh", .data = v_ro_nz });
     const v_ro_nz_path = try tmp.dir.realPathFileAlloc(io, "v_ro_nz.sh", allocator);
@@ -697,7 +697,7 @@ test "validators: verifier error codes, signals, empty/overflow output, and post
         .data = "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=5 2>/dev/null\n",
         .flags = .{ .permissions = .executable_file },
     });
-    const v_nm_ovf = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ t_nm_ovf_dir, t_nm_ovf_dir, t_nm_ovf_dir });
+    const v_nm_ovf = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\t/dev\\n'\n", .{ t_nm_ovf_dir, t_nm_ovf_dir, t_nm_ovf_dir });
     defer allocator.free(v_nm_ovf);
     try tmp.dir.writeFile(io, .{ .sub_path = "v_nm_ovf.sh", .data = v_nm_ovf });
     const v_nm_ovf_path = try tmp.dir.realPathFileAlloc(io, "v_nm_ovf.sh", allocator);
@@ -721,7 +721,7 @@ test "validators: verifier error codes, signals, empty/overflow output, and post
         .data = "#!/bin/sh\nprintf 'fedcba9876543210' > \"$4\"\nprintf 'k\\n'\n",
         .flags = .{ .permissions = .executable_file },
     });
-    const v_mut_bytes = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ t_mut_bytes_dir, t_mut_bytes_dir, t_mut_bytes_dir });
+    const v_mut_bytes = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\t/dev\\n'\n", .{ t_mut_bytes_dir, t_mut_bytes_dir, t_mut_bytes_dir });
     defer allocator.free(v_mut_bytes);
     try tmp.dir.writeFile(io, .{ .sub_path = "v_mut_bytes.sh", .data = v_mut_bytes });
     const v_mut_bytes_path = try tmp.dir.realPathFileAlloc(io, "v_mut_bytes.sh", allocator);
@@ -745,7 +745,7 @@ test "validators: verifier error codes, signals, empty/overflow output, and post
         .data = "#!/bin/sh\nprintf '0123456789abcdefX' > \"$4\"\nprintf 'k\\n'\n",
         .flags = .{ .permissions = .executable_file },
     });
-    const v_mut_size = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\n'\n", .{ t_mut_size_dir, t_mut_size_dir, t_mut_size_dir });
+    const v_mut_size = try std.fmt.allocPrint(allocator, "#!/bin/bash\nprintf '{s}/metal\\t{s}/metallib\\t32023.921\\t32023.921.6\\t{s}\\t/dev\\n'\n", .{ t_mut_size_dir, t_mut_size_dir, t_mut_size_dir });
     defer allocator.free(v_mut_size);
     try tmp.dir.writeFile(io, .{ .sub_path = "v_mut_size.sh", .data = v_mut_size });
     const v_mut_size_path = try tmp.dir.realPathFileAlloc(io, "v_mut_size.sh", allocator);
