@@ -91,7 +91,7 @@ pub const KernelDesc = struct {
     write_inputs: ?u32 = null,
 };
 
-/// Unforgeable witness token confined by `zigcheck` rule `WS-1` to `WriteSet.resolve`.
+/// Witness token constructed only by `WriteSet.resolve`.
 pub const WriteSetWitness = struct {};
 
 /// Single owner of custom-kernel written-input resolution (#875).

@@ -101,7 +101,6 @@ uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
 // callers that mutate a small host-created array must copy it first).
 // Refuses any mask with bits set at or above `num_inputs` (or bit 31 when != `0xFFFFFFFFu`),
 // and refuses calls after the kernel's first `apply`.
-// Under `-Dverify-write-set`, declared masks are checked against compiled AIR on first dispatch.
 // Returns 0 on success, -1 on invalid arguments or post-apply call (sets `qs_ext_last_error()`).
 int qs_mlx_fast_metal_kernel_set_write_mask(void* kernel_ctx, uint32_t write_in_mask);
 
