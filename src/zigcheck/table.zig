@@ -208,13 +208,6 @@ pub const computed_allow = [_]Allow{
         .remover = "none: quickformats single-owner layout verification (#710)",
     },
     .{
-        .site = .{ .path = "packages/quickpack/src/recipe.zig", .decl = "ingestDeviceMap" },
-        .name = "@field",
-        .count = 2,
-        .reason = "comptime target field ingestion",
-        .remover = "overrides PR 2",
-    },
-    .{
         .site = .{ .path = "packages/quickpack/src/recipe.zig", .decl = "AppliedRecipes.deinit" },
         .name = "@field",
         .count = 1,
@@ -1737,6 +1730,25 @@ pub const rows = [_]Row{
         } },
     },
     .{
+        .id = "MG-1",
+        .added_by = "plugin-modgraph",
+        .scope = &.{ "build.zig", "packages/" },
+        .owners = &.{
+            .{ .path = "build.zig", .decl = "quicksilverModules" },
+            .{ .path = "packages/quickdevice/build.zig", .decl = "objcFlagsForDep" },
+            .{ .path = "packages/quickdevice/build.zig", .decl = "attachMetal" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .strings_only_in_owners = .{
+                .derive_suffixes = &.{ ".zig", ".m", ".h" },
+                .derive_dep_modules = true,
+                .forbid_alias_roots_from = "src/root.zig",
+            },
+        },
+    },
+    .{
         .id = "OA-V1",
         .added_by = "op-args-1b",
         .scope = &op_args_scope,
@@ -3085,6 +3097,72 @@ pub const rows = [_]Row{
         },
     },
     .{
+        .id = "QPK-1",
+        .added_by = "qpk-tag-verify",
+        .scope = &.{"packages/quickpack/src/"},
+        .include_tests = false,
+        .rule = .{
+            .untrusted_git_subcommands = .{
+                .tool_rows = &.{ "git_untrusted_meta", "git_untrusted_fetch" },
+                .allowed_subcommands = &.{
+                    "clone",
+                    "init",
+                    "fetch",
+                    "checkout",
+                    "sparse-checkout",
+                    "update-ref",
+                    "ls-tree",
+                },
+                .verify_owners = &.{
+                    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyCheckout" },
+                },
+                .verify_subcommands = &.{"rev-parse"},
+                .listing_owners = &.{
+                    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GitListingCache" },
+                },
+                .listing_subcommands = &.{"ls-remote"},
+                .clone_owners = &.{
+                    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "fetchCheckout" },
+                },
+                .clone_target_ident = "stage_dir",
+                .excluded_sites = &.{
+                    .{ .path = "packages/quickpack/src/tools.zig" },
+                    .{ .path = "packages/quickpack/src/runtime.zig" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "QPK-2",
+        .added_by = "qpk-observed-vs-declared",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "probeHost" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "QPK-3",
+        .added_by = "qpk-observed-vs-declared",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/runner.zig", .decl = "defaultNaxObserver" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "observeHostNax" },
+                },
+            },
+        },
+    },
+    .{
         .id = "TL-1",
         .added_by = "TL-Z",
         .scope = &.{ "packages/", "src/" },
@@ -3257,6 +3335,23 @@ pub const rows = [_]Row{
                     .{ .exact = "posix_spawnp" },
                     .{ .exact = "popen" },
                     .{ .exact = "_popen" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "TP-1",
+        .added_by = "#681",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/backend/metal.zig" },
+        },
+        .include_tests = true,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "has_test_probes" },
+                    .{ .exact = "has_is_precompiled" },
                 },
             },
         },

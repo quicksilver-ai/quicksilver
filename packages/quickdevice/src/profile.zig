@@ -11,6 +11,42 @@ const Allocator = std.mem.Allocator;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
+/// Validates safe lowercase endpoint identifiers (`default`, `metal`, `rdna4`, `rdna4-gfx1201`,
+/// `cuda`, `hip`, `cpu`): non-empty, `<= 64` chars, lowercase ASCII `[a-z0-9_-]`, not starting with `-`.
+/// Single owner shared by `quickdevice` and `quickpack` (`devmatch` re-exports it).
+/// Note: `default` is accepted here because manifests use `default` as an entrypoint key;
+/// complete device profiles refuse `default` and `unknown` separately in `validateCompleteProfile`.
+pub fn isSafeEndpointName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    if (s[0] == '-') return false;
+    for (s) |c| {
+        const is_lower_alpha = c >= 'a' and c <= 'z';
+        const is_digit = c >= '0' and c <= '9';
+        if (!(is_lower_alpha or is_digit or c == '_' or c == '-')) return false;
+    }
+    return true;
+}
+
+/// Validates safe C symbol / environment variable identifiers (`[A-Za-z_][A-Za-z0-9_]*`, `<= 128` chars).
+/// Single owner shared by `quickdevice` and `quickpack`.
+pub fn isSafeCIdent(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
+    for (s[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+/// Validates safe environment variable / override values: refuses NUL, CR, and LF.
+/// Single owner shared by `quickdevice` and `quickpack`.
+pub fn isSafeEnvVal(s: []const u8) bool {
+    for (s) |c| {
+        if (c == 0 or c == '\n' or c == '\r') return false;
+    }
+    return true;
+}
+
 pub const Vendor = enum(u8) {
     unknown = 0,
     apple = 1,
@@ -294,6 +330,29 @@ pub const DeviceProfile = struct {
         return false;
     }
 
+    /// Returns true iff `feature` is present AND was directly observed from hardware
+    /// (`.metal` or `.host`), never solely from catalog, derived, declared, or overlay sources.
+    pub fn hasObservedFeature(self: *const DeviceProfile, feature: []const u8) bool {
+        if (feature.len == 0) return false;
+        for (self.features, 0..) |feat, idx| {
+            if (!std.ascii.eqlIgnoreCase(feat, feature)) continue;
+            if (idx >= self.features_origins.items.len) return false;
+            const origin = self.features_origins.items[idx];
+            return origin == .metal or origin == .host;
+        }
+        return false;
+    }
+
+    /// Returns true iff this profile carries live hardware-observed Apple10 + Metal 4 + NAX
+    /// provenance from `probeHost` (never from declared YAML or environment variables).
+    pub fn hasObservedNaxProvenance(self: *const DeviceProfile) bool {
+        return self.provenance.gpu_family == .metal and
+            std.ascii.eqlIgnoreCase(self.gpu_family, "apple10") and
+            self.hasObservedFeature("metal4") and
+            self.hasObservedFeature("nax_int8") and
+            self.hasObservedFeature("nax_bf16");
+    }
+
     pub fn hasTag(self: *const DeviceProfile, tag: []const u8) bool {
         if (tag.len == 0) return false;
         for (self.tags) |t| {
@@ -388,6 +447,12 @@ pub const DeviceProfile = struct {
     pub fn removeFeature(self: *DeviceProfile, allocator: Allocator, feature: []const u8) !void {
         if (!self.hasFeature(feature)) return;
         try removeListItem(allocator, &self.features, &self.features_origins, feature);
+    }
+
+    /// Removes `tag` (case-insensitive) from the tag list and its origin entry.
+    pub fn removeTag(self: *DeviceProfile, allocator: Allocator, tag: []const u8) !void {
+        if (!self.hasTag(tag)) return;
+        try removeListItem(allocator, &self.tags, &self.tags_origins, tag);
     }
 
     pub fn replaceEndpoints(self: *DeviceProfile, allocator: Allocator, items: []const []const u8) !void {
