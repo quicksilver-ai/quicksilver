@@ -2454,7 +2454,7 @@ test "residency #528 (D4): NOT_TERMINAL marks every distinct HoldContext faulted
 // ══════════════════════════════════════════════════════════════════════════════
 // Residency rev 3.0 (Option v — MemPool same-stream FIFO reuse + lifetime holds)
 // Tests in review order: T0, T1b, T2 (3 variants), T7, T7b, T3, T4, T5, T6, T8, T9, T10, T11, T12.
-// (Live Metal GPU T0, T1, T1b, T2/Rule 2, T5, and T13 live in src/gpu_tests.zig.)
+// (Live Metal GPU T0, T1, T1b, T2/Rule 2, T5, and T13 live in src/gpu_tests/residency.zig.)
 // ══════════════════════════════════════════════════════════════════════════════
 
 // ── Test 25 (T0 / V10): Metal buffer allocation stays hazard-tracked, no MTLHeap ──

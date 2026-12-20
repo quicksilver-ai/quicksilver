@@ -57,13 +57,13 @@ Report B=16 client wall throughput as generated tokens divided by elapsed time f
 ## Original migration plan for Quicksilver (`davidtai/quicksilver`) — Direct Apple Metal Compute Runtime
 
 > [!IMPORTANT]
-> **Standing Guardrail**: Keep `ddalcu/mlx-serve#1785` **OPEN** throughout Phases 1–3. Only retire `#1785` once Phase 3 (`Quicksilver` 40-layer trunk decode + DFlash2) passes the parity, repeat determinism (`identical=yes`), and matches/beats `#1785` live throughput gates on **`qualification-host-1`** running **100% stock, unpatched `mlx-serve`**. These gates are qualification targets and narrowed as unverified: `device: unverified, no GPU runner`.
+> **Standing Guardrail**: Keep `ddalcu/mlx-serve#1785` **OPEN** throughout Phases 1–3. Only retire `#1785` once Phase 3 (`Quicksilver` 40-layer trunk decode + DFlash2) passes the parity, repeat determinism (`identical=yes`), and matches/beats `#1785` live throughput gates on an **Apple Silicon GPU qualification host** running **100% stock, unpatched `mlx-serve`**. These gates are qualification targets and narrowed as unverified: `device: unverified, no GPU runner`.
 
 ---
 
 ## 1. Mission & Strategic Context
 
-During our Qwen4-35B-A3B HINT4L / HINT8 optimization campaign on M5 Ultra 512 GB (`qualification-host-1`), we already replaced >99% of decode compute FLOPs with custom Apple Silicon NAX / Metal kernels (`turbonax` + `qwen4_hint8`), pushing `B=64` Website decode to **5,049 tok/s**, Hard TUI to **3,140 tok/s**, and solo `B=1` to **427 tok/s** at **99.5% GPU utilization**.
+During our Qwen4-35B-A3B HINT4L / HINT8 optimization campaign on an Apple M5 Ultra (512 GB), we already replaced >99% of decode compute FLOPs with custom Apple Silicon NAX / Metal kernels (`turbonax` + `qwen4_hint8`), pushing `B=64` Website decode to **5,049 tok/s**, Hard TUI to **3,140 tok/s**, and solo `B=1` to **427 tok/s** at **99.5% GPU utilization**.
 
 The **only** remaining reason we needed a C++ patch in `mlx` / `mlx-c` (`ddalcu/mlx-serve#1785`) was to bypass MLX's eager graph-builder, `allocator::malloc` churn, and per-op CPU dispatch overhead (`~8–14 ms/round`) when re-issuing our own custom Metal kernels.
 
@@ -149,7 +149,7 @@ Every ABI requirement below is a source-reading observation against the `Communi
     - `qs_concat_axis` (2-input axis concatenation for PLE `conv_cat` & dense KV)
     - `qs_elemwise` (`add`, `mul`, `silu`, `fill`, `copy_strided`)
     - `qs_dense_sdpa` (deterministic causal/tree dense GQA SDPA for short-context `< 2048` QSA)
-  - **Verification Gate (Remote `qualification-host-1` ONLY)**:
+  - **Verification Gate (Apple Silicon GPU host)**:
     - Headless `zig build test` (all CPU/metadata/signature-gen/arena tests pass without GPU).
     - GPU `zig build gpu-test` target (narrowed/unverified: `device: unverified, no GPU runner`): compiles & executes both `qs_ops.metal` AND a real NAX `MetalPerformancePrimitives` (`mpp::tensor_ops::matmul2d`) kernel under Metal 4.0, comparing outputs and repeated determinism (`identical=yes`). This is a qualification target, not a pass; the max-error oracles lack a NaN guard and device claims are withdrawn as gate evidence (rows C32, C33, C35, C45 in #239).
 
@@ -166,7 +166,7 @@ Every ABI requirement below is a source-reading observation against the `Communi
   5. Strided 3D draft-row slice `[B, 1:1+E_d, 2048]` → `qs.ops.stridedSliceCopy`
   - All 9 existing custom Metal kernels (`dyn_conv_v2`, `dyn_conv_finish_rmsnorm_v2`, `qkv_norm_rope[_batch]`, `attn_{sp,part,pool,merge}`, `swiglu`, `tnx_q2_g64_nax*` + `rerank`, `greedy_select[_fork]_batch`, `gather_taps5`, `ring_write_batch`) dispatch verbatim via `qs.CustomKernel` inside the **same `QsEncoder`**!
   - Contiguous slices (`kv_buf`, LM head chunking) become **0-LOC byte-offset subviews**!
-- **Acceptance Gate (Remote `qualification-host-1`)**:
+- **Acceptance Gate (Apple Silicon GPU host)**:
   - `gpu-test` DFlash2 parity target (`B=1` & `B=64`), narrowed/unverified (`device: unverified, no GPU runner`): candidate tokens compared with the MLX reference.
   - CPU submission time `< 0.05 ms` per draft round (vs `~1.8–4.0 ms` in stock MLX).
   - Zero regression on live `B=1` and `B=64` decode.
@@ -185,7 +185,7 @@ Every ABI requirement below is a source-reading observation against the `Communi
     - All ~22 solo custom Metal kernels execute verbatim via `qs.CustomKernel`.
 - **Async CPU/GPU Overlap**:
   - Uses `HostGpu.event_metal` (`MTLSharedEvent`) on stock `mlx-serve` for zero-CPU-stall boundary handoff with tokenizer/sampler, and preserves our pipelined `N -> N+1` round overlap (drafting/verifying in 1 continuous CB with zero CPU drain bubbles!).
-- **Acceptance Gate (Remote `qualification-host-1`, 100% Stock Unpatched `mlx-serve`)**:
+- **Acceptance Gate (Apple Silicon GPU host, 100% Stock Unpatched `mlx-serve`)**:
   - Logit comparison target on 257-token & 8,192-token prompt dumps (`identical=yes` across repeats), narrowed/unverified (`device: unverified, no GPU runner`).
   - Greedy decode `text_sha256` comparison target vs `#1785` across `p01/p14/p21`, `simple_web`, Hard TUI, and Website, narrowed/unverified (`device: unverified, no GPU runner`).
   - **Live Speed Parity / Win on Stock `mlx-serve`**:
@@ -194,7 +194,7 @@ Every ABI requirement below is a source-reading observation against the `Communi
     - `B=1` Solo Decode: **`>= 427 tok/s`**
     - GPU Utilization: **`>= 99.5%`** (targeting elimination of even the remaining `0.48 ms` `#1785` final idle gap!).
   - **Adversarial Code Audit**: Read-only audit rounds to `CLEAN` (zero P0/P1/P2 findings).
-  - **Milestone**: Only AFTER all gates pass on `qualification-host-1` do we close/retire `ddalcu/mlx-serve#1785`!
+  - **Milestone**: Only AFTER all gates pass on the Apple Silicon GPU qualification host do we close/retire `ddalcu/mlx-serve#1785`!
 
 ---
 
@@ -205,7 +205,7 @@ Every ABI requirement below is a source-reading observation against the `Communi
   - Migrate prefill HC (`hcNormWriteDownSiluQuantRfPrefill` / `hcUpMixPrefill`), GDN chunked recurrence (`gdnPrefill*`), MoE prefill NAX (`moePrefill*`), QSA prefill (`qsaScorePrefill` / `qsaGatherSdpaPrefill` / dense causal FlashAttention NAX), and PLE prefill onto `Quicksilver`.
   - Own persistent weight tensors (`mmap` safetensors -> 16 KB page-aligned zero-copy `QsBuffer`), KV pools (`GROUP_KV_POOL`), GDN conv/state pools, and DFlash2 ring pools directly in `Quicksilver` (no MLX buffer cache fragmentation at `512K–1M` context!).
   - Keep a tiny 1-tensor zero-copy `mlx_array_new_data_managed_payload` adapter ONLY at the `mlx-serve` plugin ABI boundary (returning logits/token IDs to stock `mlx-serve`'s sampler).
-- **Acceptance Gate (Remote `qualification-host-1`)**:
+- **Acceptance Gate (Apple Silicon GPU host)**:
   - Full `1K → 1M` prefill sweep target: matches or beats `#1785` (`>= 20,409 tok/s` @ `16K`, `>= 12,764 tok/s` @ `1M`) with equal or lower peak memory (`<= 170.1 GB` @ `1M`), logits match, and `identical=yes` repeat determinism. Narrowed/unverified: `device: unverified, no GPU runner`.
 
 ---
@@ -220,7 +220,7 @@ Every ABI requirement below is a source-reading observation against the `Communi
 | **Headless CI (`macos-26`) fails if Metal init runs at load time** | `MTLCreateSystemDefaultDevice()` is strictly lazy (never called in `init`/ctor/`mlx-free-test`). |
 | **KV pool resize invalidates cached buffer pointers** | `QsWrapCache` keys by `(base_ptr, byte_len, generation)` and supports explicit `invalidate(ptr)` on pool growth/realloc. |
 | **Hidden nondeterminism (float atomics / unordered reductions)** | Zero float atomics allowed in any promoted kernel; repeat-run determinism gate target (`identical=yes` on 257t & 8192t logits + greedy `text_sha256`), narrowed as unverified (`device: unverified, no GPU runner`). |
-| **Host discipline (`GEMINI.md`)** | **ZERO local builds/tests/benchmarks** — 100% remote on **`qualification-host-1`** (`qualification-host-2` strictly untouched). |
+| **Benchmarking discipline** | Run benchmarks and live GPU qualification gates on a dedicated Apple Silicon GPU host rather than a shared development laptop. |
 
 ## Inference extensions
 

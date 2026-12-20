@@ -156,7 +156,7 @@ mlx_map_string_to_array_insert	stock comparison, ABI smoke	-
 mlx_map_string_to_array_new	stock comparison, ABI smoke	-
 mlx_map_string_to_string_free	stock comparison, ABI smoke	-
 mlx_map_string_to_string_new	stock comparison, ABI smoke	-
-mlx_matmul	stock comparison	gemv.f32,gemv.bf16
+mlx_matmul	stock comparison	gemv.f32,gemv.bf16,matmul_mlx.bf16.dot,matmul_mlx.bf16.wide_nv2_kl32,matmul_mlx.bf16.wide_nv3_kl32,matmul_mlx.bf16.wide_nv5_kl32,matmul_mlx.bf16.wide_nv3_kl16,matmul_mlx.bf16.wide_nv5_kl16,matmul_mlx.bf16.gemv_s_tm1,matmul_mlx.bf16.gemv_s_tm4,matmul_mlx.bf16.gemv_bn8_tm1,matmul_mlx.bf16.gemv_bn8_tm4,matmul_mlx.bf16.gemv_bm8,matmul_mlx.bf16.gemv_bm4,matmul_mlx.bf16.gemv_t_bm4,matmul_mlx.bf16.gemv_t_bn8_large,matmul_mlx.bf16.gemv_t_bn16_sn8,matmul_mlx.bf16.gemv_t_bn16_sn4,matmul_mlx.bf16.gemv_t_bn4,matmul_mlx.bf16.gemv_t_bn2_tn1,matmul_mlx.bf16.gemv_t_bn2_tn4
 mlx_max	stock comparison	mlx_max
 mlx_max_axis	stock comparison	mlx_max_axis
 mlx_maximum	stock comparison	mlx_maximum
@@ -241,7 +241,7 @@ mlx_tile	stock comparison	mlx_tile
 mlx_to_fp8	stock comparison, Metal checks	mlx_to_fp8,mlx_from_fp8
 mlx_topk	stock comparison	mlx_topk
 mlx_topk_axis	stock comparison	mlx_topk_axis
-mlx_transpose	stock comparison	mlx_transpose,transpose.add,transpose.contiguous,mlx_segmented_mm,mlx_block_masked_mm,gemv.f32,gemv.bf16
+mlx_transpose	stock comparison	mlx_transpose,transpose.add,transpose.contiguous,mlx_segmented_mm,mlx_block_masked_mm,gemv.f32,gemv.bf16,matmul_mlx.bf16.wide_nv2_kl32,matmul_mlx.bf16.wide_nv3_kl32,matmul_mlx.bf16.wide_nv5_kl32,matmul_mlx.bf16.wide_nv3_kl16,matmul_mlx.bf16.wide_nv5_kl16,matmul_mlx.bf16.gemv_s_tm1,matmul_mlx.bf16.gemv_s_tm4,matmul_mlx.bf16.gemv_bn8_tm1,matmul_mlx.bf16.gemv_bn8_tm4,matmul_mlx.bf16.gemv_bm8,matmul_mlx.bf16.gemv_bm4
 mlx_transpose_axes	stock comparison	mlx_transpose_axes
 mlx_vector_array_append_value	stock comparison, ABI smoke	-
 mlx_vector_array_free	stock comparison, ABI smoke, Metal checks	closure.depends,custom.add,split.concat,split.stack,gated.output,gated.state,quantize.packed,quantize.scales,quantize.bias,qmm.bf16,mlx_gather_qmm,dequant.bf16

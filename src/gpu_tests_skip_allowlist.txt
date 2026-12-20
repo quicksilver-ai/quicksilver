@@ -8,16 +8,17 @@
 #
 # Rules:
 # - Exact Zig test names only (one per line; no wildcards or regexes).
-# - Every entry must correspond to a real `test "..."` in `src/gpu_tests.zig`.
+# - Every entry must correspond to a real `test "..."` in the file its prefix names:
+#   `gpu_tests.<area>.test.<name>` is in `src/gpu_tests/<area>.zig`.
 # - Any skipped test NOT listed here fails the Lane A run.
 
 # Metal 4.0 NAX tests (unsupported on paravirtual / pre-M5 GPUs where supportsNax() == false):
-gpu_tests.test.gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)
-gpu_tests.test.gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)
-gpu_tests.test.gpu: NAX int8->int32 Q4-G64 accumulator boundary
-gpu_tests.test.gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determinism & accuracy
-gpu_tests.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE-11 SwiGLU/FWHT256/Quant)
+gpu_tests.device_nax.test.gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)
+gpu_tests.device_nax.test.gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)
+gpu_tests.device_nax.test.gpu: NAX int8->int32 Q4-G64 accumulator boundary
+gpu_tests.device_nax.test.gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determinism & accuracy
+gpu_tests.fusion.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE-11 SwiGLU/FWHT256/Quant)
 
 # Metal 3 MTLResidencySet tests (unsupported on Apple Paravirtual Apple5 GPU):
-gpu_tests.test.gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits
-gpu_tests.test.gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set
+gpu_tests.runtime.test.gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits
+gpu_tests.residency.test.gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set

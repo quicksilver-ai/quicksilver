@@ -4,17 +4,17 @@ Quicksilver is a standalone multi-backend Zig GPU compute runtime and modular `q
 
 Start with the [Metal and Quickpack epics](docs/EPIC.md). Read the full architecture and ABI guide in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). See [docs/DESIGN.md](docs/DESIGN.md) for design background and target baselines, and [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for the complete table of environment variables.
 
-See [NEON’s Qwen4 port](docs/QWEN4-PORT.md) for the architecture diagram, execution paths and Metal-only fallback policy.
+See the [Qwen4 port](docs/QWEN4-PORT.md) for the architecture diagram, execution paths and Metal-only fallback policy.
 
 ## Core Runtime and MLX-Compatible ABI
 
 - **`quicksilver`** (`src/root.zig`, `libquicksilver`):
-  - **Multi-Backend Hardware Abstraction Layer (HAL, `src/backend/`)**: Portable `QsBackendVTable` (`QS_BACKEND_ABI_VERSION = 2`) with dynamic backend discovery.
+  - **Multi-Backend Hardware Abstraction Layer (HAL, `src/backend/`)**: Portable `QsBackendVTable` (`QS_BACKEND_ABI_VERSION = 2`) with dynamic discovery of backend plugins. See [backend plugins](docs/ARCHITECTURE.md#backend-plugins).
   - **Zero-Overhead Execution**: `SlabPool`, 256-byte-aligned `Arena`, 16 KB zero-copy `WrapCache`, `Encoder`, `ReplayGraph`, `custom_kernel` (`KernelDesc`/`GeneratedKernel`), `KernelBundle`, and zero-copy `mmap` Safetensors loaders (`SafetensorsFile`, `ShardedSafetensors`).
   - **High-Level Ops**: 36 tensor ops (`src/ops.zig`) plus 8 fused LLM primitives (`src/ext/llm.zig`: `rmsNormResidual`, `fusedGateUp`, `ropePagedKvAppend`, `pagedGqaAttention`, `moeRouteTopK`, `greedyArgmax`, `gdnStep`, `quantLinear`).
   - **MLX-Compatible ABI**:
     - `quicksilver.mlx` (`src/mlx_compat/mlx.zig`) provides MLX-style Zig calls with zero `libmlxc` linkage.
-    - `zig build lib -Dexport-mlx-abi=true` exports **34** `qs_*` symbols (`include/quicksilver.h` and `include/quicksilver_ext.h`) plus **257** `mlx_*` C ABI symbols in `libquicksilver`.
+    - `zig build lib -Dexport-mlx-abi=true` exports the Quicksilver C ABI (`include/quicksilver.h` and `include/quicksilver_ext.h`) plus a partial `mlx_*` C ABI in `libquicksilver`. [ARCHITECTURE.md](docs/ARCHITECTURE.md#2-mlx-compatible-abi) lists the symbols.
   - **Language Bindings**: Swift (`bindings/swift/`) and Python (`bindings/python/`).
 
 ## SlabPool Warmbuffer
@@ -35,9 +35,9 @@ Quicksilver's `SlabPool` includes a generic, budgeted **Warmbuffer** pre-allocat
 
 ## Modular GPU Backend Extensions (`packages/backends/`)
 
-Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Dependency and entrypoint builds are denied by default: `qpk install` stages sources without running them. Review the inputs, run `qpk approve <name>` with the same endpoint, device, and recipes, then run `qpk install --allow-builds` to execute approved builds and install a shared library into `.quickpack/backends/`. Each direct and transitive package needs its own permit, and changing the command, source, patch, or `PATH` requires fresh approval. The RDNA and HIP stubs below remain source build targets.
+Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Builds are denied by default. Approve each build with `qpk approve`, then run `qpk install --allow-builds`, as in the [Quickstart](#quickstart-qpk-and-quickdevice). [QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval rules. The RDNA and HIP stubs below remain source build targets.
 
-- **`quickmetal`** (`libquickmetal.dylib`, live): Apple Metal 3.2 and Metal 4.x Neural Accelerator (NAX) Metal Performance Primitives (MPP), `MTLSharedEvent`, and tiled BF16/quantized GEMMs.
+- **`quickmetal`** (live): Apple Metal 3.2 and Metal 4.x Neural Accelerator (NAX) Metal Performance Primitives (MPP), `MTLSharedEvent`, and tiled BF16/quantized GEMMs. It is built into `libquicksilver` and also builds as the plugin `libquickmetal.dylib`. See the [QuickMetal README](packages/backends/quickmetal/README.md).
 - **`quickcuda`** uses the Linux CUDA driver and NVRTC. Native fast-lossless preflight accepts FP32 and BF16 RMSNorm and BF16 SwiGLU and GeGLU. A full CUDA decoder still requires additional operations.
 - **`quickrdna4`** (`libquickrdna4.{so,dylib}`, VTable stub): Direct AMD RDNA 4 (`gfx1200`/`gfx1201`) `/dev/kfd` HSA-AQL and HSACO contract stub.
 - **`quickhip`** (`libquickhip.{so,dylib}`, VTable stub): AMD ROCm/HIP and hipRTC contract stub.
@@ -57,7 +57,7 @@ Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Depe
 ```sh
 quickdevice init                           # Probe this machine -> quickdevice.yaml
 qpk init my-llm-app
-qpk add backend:metal                      # Stage quickmetal at the host library's revision (no build)
+qpk add backend:metal                      # Stage quickmetal at the revision qpk was built from (no build)
 qpk add github:davidtai/turbonax@9392872688c4f6f79f021165c8f8227e6983b8bc
 qpk install --recipe recipes/m5-ultra-512.yaml   # Stage all inputs; builds stay denied
 qpk approve quickmetal --endpoint metal --recipe recipes/m5-ultra-512.yaml
@@ -74,7 +74,7 @@ Run builds and GPU tests on the target GPU host:
 zig build test                                   # Headless CPU tests across all packages
 zig build backends -Doptimize=ReleaseFast        # Build quickmetal, quickcuda, quickrdna4, quickhip
 zig build lib -Doptimize=ReleaseFast \
-    -Dexport-mlx-abi=true                        # Build libquicksilver (34 qs_* + 257 mlx_* C symbols)
+    -Dexport-mlx-abi=true                        # Build libquicksilver (Quicksilver and partial mlx_* C ABI)
 zig build qpk -Doptimize=ReleaseFast             # Build Quickpack (qpk) CLI
 zig build qquant -Doptimize=ReleaseFast          # Build Quickquant (qquant) CLI
 zig build quickdevice -Doptimize=ReleaseFast     # Build Quickdevice CLI
