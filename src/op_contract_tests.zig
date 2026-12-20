@@ -168,6 +168,9 @@ const CountingMock = struct {
     fn cmdWait(_: *anyopaque) Error!hal.Timing {
         return .{};
     }
+    fn cmdAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
+        return Error.UnsupportedOperation;
+    }
     fn cmdCommitAndWait(_: *anyopaque) Error!hal.Timing {
         return .{};
     }
@@ -215,7 +218,7 @@ const CountingMock = struct {
             .encLaunchBlocks = encLaunchBlocks,
             .encLaunchThreads = encLaunchThreads,
             .encEnd = encEnd,
-            .cmdAddCompletedHandler = null,
+            .cmdAddCompletedHandler = cmdAddCompletedHandler,
             .cmdCommitAsync = cmdCommitAsync,
             .cmdWait = cmdWait,
             .cmdCommitAndWait = cmdCommitAndWait,

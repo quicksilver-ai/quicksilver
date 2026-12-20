@@ -17,6 +17,14 @@ const ast = @import("ast.zig");
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
 
+fn ruleTargetDecls(rule: root.Rule) []const []const u8 {
+    return switch (rule) {
+        .forbid_names_in_decls => |s| s.decls,
+        .no_self_after_rmw => |s| s.decls,
+        else => &.{},
+    };
+}
+
 fn rowExtraOwnerCount(row: root.Row) usize {
     return switch (row.rule) {
         .untrusted_git_subcommands => |spec| spec.verify_owners.len + spec.listing_owners.len + spec.clone_owners.len + spec.excluded_sites.len,
@@ -68,11 +76,12 @@ pub const ExportedModule = struct {
     }
 };
 
-/// Mutable cross-file state tracking matched scopes, seen owners, allowlist hit counts,
-/// and cross-file string/import data for `strings_only_in_owners`.
+/// Mutable cross-file state tracking matched scopes, seen owners, seen rule target decls,
+/// allowlist hit counts, and cross-file string/import data for `strings_only_in_owners`.
 pub const RunState = struct {
     row_file_hits: []usize,
     owner_seen: [][]bool,
+    rule_decl_seen: [][]bool,
     extra_owner_seen: [][]bool,
     allow_hits: [][]u32,
     computed_hits: []u32,
@@ -105,6 +114,17 @@ pub const RunState = struct {
             owner_seen[i] = try allocator.alloc(bool, row.owners.len);
             @memset(owner_seen[i], false);
             init_owners += 1;
+        }
+
+        const rule_decl_seen = try allocator.alloc([]bool, rows.len);
+        errdefer allocator.free(rule_decl_seen);
+        var init_rule_decls: usize = 0;
+        errdefer for (rule_decl_seen[0..init_rule_decls]) |s| allocator.free(s);
+        for (rows, 0..) |row, i| {
+            const decls = ruleTargetDecls(row.rule);
+            rule_decl_seen[i] = try allocator.alloc(bool, decls.len);
+            @memset(rule_decl_seen[i], false);
+            init_rule_decls += 1;
         }
 
         const extra_owner_seen = try allocator.alloc([]bool, rows.len);
@@ -146,6 +166,7 @@ pub const RunState = struct {
         return .{
             .row_file_hits = row_file_hits,
             .owner_seen = owner_seen,
+            .rule_decl_seen = rule_decl_seen,
             .extra_owner_seen = extra_owner_seen,
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
@@ -159,6 +180,8 @@ pub const RunState = struct {
         allocator.free(self.row_file_hits);
         for (self.owner_seen) |s| allocator.free(s);
         allocator.free(self.owner_seen);
+        for (self.rule_decl_seen) |s| allocator.free(s);
+        allocator.free(self.rule_decl_seen);
         for (self.extra_owner_seen) |s| allocator.free(s);
         allocator.free(self.extra_owner_seen);
         for (self.allow_hits) |s| allocator.free(s);
@@ -443,8 +466,10 @@ pub const RunState = struct {
         }
     }
 
-    /// Evaluates cross-file `strings_only_in_owners` rules, then emits `ZC-SCOPE` for empty scopes
-    /// or unseen owners, and `ZC-STALE` for allowlist entries whose hit count fell below `count`.
+    /// Evaluates cross-file `strings_only_in_owners` rules, then emits `ZC-SCOPE` for empty scopes,
+    /// unseen owners, or unseen rule target decls (preventing `forbid_names_in_decls` and
+    /// `no_self_after_rmw` from failing open on renames), and `ZC-STALE` for allowlist entries
+    /// whose hit count fell below `count`.
     pub fn finalize(
         self: *RunState,
         allocator: std.mem.Allocator,
@@ -454,10 +479,10 @@ pub const RunState = struct {
     ) !void {
         try self.evalStringsOnlyInOwners(allocator, rows, report);
         for (rows, 0..) |row, ri| {
+            const scope_path = if (row.scope.len > 0 and row.scope[0].len > 0) row.scope[0] else ".";
             if (self.row_file_hits[ri] == 0) {
                 const msg = try std.fmt.allocPrint(allocator, "row '{s}' scope matched zero files", .{row.id});
                 defer allocator.free(msg);
-                const scope_path = if (row.scope.len > 0 and row.scope[0].len > 0) row.scope[0] else ".";
                 try report.addFinding(allocator, scope_path, 1, 1, "ZC-SCOPE", msg, "");
             }
             for (row.owners, 0..) |owner, oi| {
@@ -468,6 +493,17 @@ pub const RunState = struct {
                         try std.fmt.allocPrint(allocator, "row '{s}' owner path not found", .{row.id});
                     defer allocator.free(msg);
                     try report.addFinding(allocator, owner.path, 1, 1, "ZC-SCOPE", msg, owner.decl orelse "");
+                }
+            }
+            for (ruleTargetDecls(row.rule), 0..) |target_decl, di| {
+                if (!self.rule_decl_seen[ri][di]) {
+                    const msg = try std.fmt.allocPrint(
+                        allocator,
+                        "row '{s}' target declaration '{s}' not found",
+                        .{ row.id, target_decl },
+                    );
+                    defer allocator.free(msg);
+                    try report.addFinding(allocator, scope_path, 1, 1, "ZC-SCOPE", msg, target_decl);
                 }
             }
             for (0..rowExtraOwnerCount(row)) |ei| {
@@ -718,6 +754,7 @@ const Walker = struct {
     has_name_rule: bool = false,
     has_position_rule: bool = false,
     has_fn_requires_rule: bool = false,
+    has_no_self_after_rmw_rule: bool = false,
     has_untrusted_git_rule: bool = false,
     has_string_rule: bool = false,
     has_alias_root_rule: bool = false,
@@ -733,6 +770,8 @@ const Walker = struct {
     // Collected for `fn_requires` when `has_fn_requires_rule == true`.
     type_aliases: std.ArrayListUnmanaged(TypeAliasDecl) = .empty,
     pub_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
+    // Collected for `no_self_after_rmw` when `has_no_self_after_rmw_rule == true`.
+    all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn initTokenTables(self: *Walker) !void {
         if (!self.has_name_rule and !self.has_untrusted_git_rule) return;
@@ -749,6 +788,7 @@ const Walker = struct {
         self.decl_names.deinit(self.scratch);
         self.type_aliases.deinit(self.scratch);
         self.pub_fns.deinit(self.scratch);
+        self.all_fns.deinit(self.scratch);
     }
 
     fn currentDeclAlloc(self: *const Walker) ![]u8 {
@@ -801,6 +841,18 @@ const Walker = struct {
                     }
                 } else if (sitePathMatches(self.rel_path, owner.path)) {
                     self.state.owner_seen[ri][oi] = true;
+                }
+            }
+            if (self.rowActiveHere(ri, self.in_test)) {
+                switch (row.rule) {
+                    .forbid_names_in_decls => |spec| {
+                        for (spec.decls, 0..) |d, di| {
+                            if (!self.state.rule_decl_seen[ri][di] and std.mem.eql(u8, cur_decl, d)) {
+                                self.state.rule_decl_seen[ri][di] = true;
+                            }
+                        }
+                    },
+                    else => {},
                 }
             }
             for (0..rowExtraOwnerCount(row)) |ei| {
@@ -990,6 +1042,18 @@ const Walker = struct {
                             .in_test = self.in_test,
                         });
                     }
+                    if (self.has_no_self_after_rmw_rule) {
+                        const decl_path = try std.mem.join(self.scratch, ".", self.decl_stack.items);
+                        try self.all_fns.append(self.scratch, .{
+                            .proto_node = pair[0],
+                            .body_node = pair[1],
+                            .name_tok = ntok,
+                            .fn_name = try self.scratch.dupe(u8, fn_name),
+                            .decl_path = decl_path,
+                            .is_file_scope = is_file_scope,
+                            .in_test = self.in_test,
+                        });
+                    }
                 }
             },
             .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
@@ -1053,7 +1117,7 @@ const Walker = struct {
                                     try self.emitRowHit(ri, main_tok, bname, msg);
                                 }
                             },
-                            .names_only_in_owners, .no_binop_on_field, .fn_requires, .untrusted_git_subcommands, .strings_only_in_owners => {},
+                            .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .strings_only_in_owners => {},
                         }
                     }
                 }
@@ -1300,7 +1364,162 @@ const Walker = struct {
                             }
                         }
                     },
-                    .no_builtin, .fn_requires, .untrusted_git_subcommands, .strings_only_in_owners => {},
+                    .forbid_names_in_decls => |spec| {
+                        var in_target_decl = false;
+                        for (spec.decls) |target_decl| {
+                            if (declMatches(cur_decl, target_decl)) {
+                                in_target_decl = true;
+                                break;
+                            }
+                        }
+                        if (in_target_decl and matchersMatch(spec.names, nt.name)) {
+                            const msg = try std.fmt.allocPrint(
+                                self.allocator,
+                                "forbidden name '{s}' inside restricted declaration '{s}'",
+                                .{ nt.name, cur_decl },
+                            );
+                            defer self.allocator.free(msg);
+                            try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
+                        }
+                    },
+                    .no_builtin, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .strings_only_in_owners => {},
+                }
+            }
+        }
+    }
+
+    fn evalNoSelfAfterRmwRules(self: *Walker) !void {
+        if (!self.has_no_self_after_rmw_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            const spec = switch (row.rule) {
+                .no_self_after_rmw => |s| s,
+                else => continue,
+            };
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+            if (!row.include_tests and self.is_test_file) continue;
+
+            for (self.all_fns.items) |f| {
+                if (!row.include_tests and f.in_test) continue;
+                const matched_idx: ?usize = for (spec.decls, 0..) |d, di| {
+                    if (std.mem.eql(u8, f.decl_path, d)) break di;
+                } else null;
+                const di = matched_idx orelse continue;
+                const body = f.body_node orelse continue;
+                self.state.rule_decl_seen[ri][di] = true;
+
+                var sbuf: [2]Ast.Node.Index = undefined;
+                const stmts = self.tree.blockStatements(&sbuf, body) orelse continue;
+
+                var rmw_idx: ?usize = null;
+                for (stmts, 0..) |stmt, si| {
+                    if (subtreeContainsMethodAccess(self.tree, stmt, spec.rmw_method)) {
+                        rmw_idx = si;
+                        break;
+                    }
+                }
+                const rmw_si = rmw_idx orelse {
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "release function '{s}' missing atomic RMW '{s}'",
+                        .{ f.decl_path, spec.rmw_method },
+                    );
+                    defer self.allocator.free(msg);
+                    try self.emitRowHitAtDecl(ri, f.name_tok, f.decl_path, spec.rmw_method, msg);
+                    continue;
+                };
+
+                // Pre-RMW tightening: forbid `defer`/`errdefer` capturing `self` (which would run
+                // after the RMW!) and forbid aliasing `self` (`const h = self`).
+                for (stmts[0..rmw_si]) |pre_stmt| {
+                    const tag = self.tree.nodeTag(pre_stmt);
+                    if (tag == .@"defer" or tag == .@"errdefer") {
+                        if (findFirstIdentInSubtree(self.tree, pre_stmt, spec.receiver)) |bad_tok| {
+                            const msg = try std.fmt.allocPrint(
+                                self.allocator,
+                                "forbidden defer/errdefer referencing '{s}' before release RMW",
+                                .{spec.receiver},
+                            );
+                            defer self.allocator.free(msg);
+                            try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                        }
+                    } else if (self.tree.fullVarDecl(pre_stmt)) |vd| {
+                        if (vd.ast.init_node.unwrap()) |init_n| {
+                            if (self.tree.nodeTag(init_n) == .identifier and
+                                std.mem.eql(u8, self.tree.tokenSlice(self.tree.nodeMainToken(init_n)), spec.receiver))
+                            {
+                                const msg = try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "forbidden alias of '{s}' before release RMW",
+                                    .{spec.receiver},
+                                );
+                                defer self.allocator.free(msg);
+                                try self.emitRowHitAtDecl(ri, self.tree.nodeMainToken(init_n), f.decl_path, spec.receiver, msg);
+                            }
+                        }
+                    }
+                }
+
+                const start_after = rmw_si + 1;
+
+                for (stmts[start_after..]) |stmt| {
+                    if (self.tree.fullIf(stmt)) |full_if| {
+                        if (isDropGuardCondition(self.tree, full_if.ast.cond_expr, spec.drop_guard_var)) {
+                            // Sole-drop branch (`if (prev_refs == 1) { ... }`): allow `then_expr`
+                            // ONLY up to the `drop_fn` call (nothing may touch `self` after `drop_fn`
+                            // frees the Hold!), and still forbid `self` in `cond_expr` / `else_expr`.
+                            if (findFirstIdentInSubtree(self.tree, full_if.ast.cond_expr, spec.receiver)) |bad_tok| {
+                                const msg = try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "forbidden '{s}' access in post-RMW condition",
+                                    .{spec.receiver},
+                                );
+                                defer self.allocator.free(msg);
+                                try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                            }
+                            var drop_sbuf: [2]Ast.Node.Index = undefined;
+                            if (self.tree.blockStatements(&drop_sbuf, full_if.ast.then_expr)) |then_stmts| {
+                                var saw_drop = false;
+                                for (then_stmts) |ts| {
+                                    if (saw_drop) {
+                                        if (findFirstIdentInSubtree(self.tree, ts, spec.receiver)) |bad_tok| {
+                                            const msg = try std.fmt.allocPrint(
+                                                self.allocator,
+                                                "forbidden '{s}' access after drop_fn inside sole-drop branch",
+                                                .{spec.receiver},
+                                            );
+                                            defer self.allocator.free(msg);
+                                            try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                                        }
+                                    } else if (subtreeContainsMethodAccess(self.tree, ts, "drop_fn")) {
+                                        saw_drop = true;
+                                    }
+                                }
+                            }
+                            if (full_if.ast.else_expr.unwrap()) |else_node| {
+                                if (findFirstIdentInSubtree(self.tree, else_node, spec.receiver)) |bad_tok| {
+                                    const msg = try std.fmt.allocPrint(
+                                        self.allocator,
+                                        "forbidden '{s}' access in post-RMW else branch",
+                                        .{spec.receiver},
+                                    );
+                                    defer self.allocator.free(msg);
+                                    try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    if (findFirstIdentInSubtree(self.tree, stmt, spec.receiver)) |bad_tok| {
+                        const msg = try std.fmt.allocPrint(
+                            self.allocator,
+                            "forbidden '{s}' access after release RMW outside '{s} == 1' drop branch",
+                            .{ spec.receiver, spec.drop_guard_var },
+                        );
+                        defer self.allocator.free(msg);
+                        try self.emitRowHitAtDecl(ri, bad_tok, f.decl_path, spec.receiver, msg);
+                    }
                 }
             }
         }
@@ -2466,6 +2685,7 @@ pub fn checkBytes(
     var has_name_rule = false;
     var has_position_rule = false;
     var has_fn_requires_rule = false;
+    var has_no_self_after_rmw_rule = false;
     var has_untrusted_git_rule = false;
     var has_string_rule = false;
     var has_alias_root_rule = false;
@@ -2493,17 +2713,22 @@ pub fn checkBytes(
         switch (row.rule) {
             .no_builtin => has_builtin_rule = true,
             .names_only_in_owners => has_name_rule = true,
+            .forbid_names_in_decls => {
+                has_name_rule = true;
+                has_decl_owners = true;
+            },
             .no_binop_on_field => {
                 has_name_rule = true;
                 has_position_rule = true;
             },
             .fn_requires => has_fn_requires_rule = true,
+            .no_self_after_rmw => has_no_self_after_rmw_rule = true,
             .untrusted_git_subcommands => has_untrusted_git_rule = true,
             .strings_only_in_owners => has_string_rule = true,
         }
     }
 
-    // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then name/position/fn_requires/untrusted_git rules.
+    // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then name/position/fn_requires/rmw/untrusted_git rules.
     var walker: Walker = .{
         .allocator = allocator,
         .scratch = scratch,
@@ -2518,6 +2743,7 @@ pub fn checkBytes(
         .has_name_rule = has_name_rule,
         .has_position_rule = has_position_rule,
         .has_fn_requires_rule = has_fn_requires_rule,
+        .has_no_self_after_rmw_rule = has_no_self_after_rmw_rule,
         .has_untrusted_git_rule = has_untrusted_git_rule,
         .has_string_rule = has_string_rule,
         .has_alias_root_rule = has_alias_root_rule,
@@ -2530,5 +2756,50 @@ pub fn checkBytes(
     try ast.walk(scratch, &tree, &walker, Walker);
     try walker.evalNameRules();
     try walker.evalFnRequiresRules();
+    try walker.evalNoSelfAfterRmwRules();
     try walker.evalUntrustedGitRules();
+}
+
+fn subtreeContainsMethodAccess(tree: *const Ast, node: Ast.Node.Index, method_name: []const u8) bool {
+    const first: usize = @intCast(tree.firstToken(node));
+    const last: usize = @intCast(tree.lastToken(node));
+    if (first >= tree.tokens.len) return false;
+    const end = @min(last + 1, tree.tokens.len);
+    var ti: usize = first;
+    while (ti + 1 < end) : (ti += 1) {
+        if (tree.tokenTag(@intCast(ti)) == .period and tree.tokenTag(@intCast(ti + 1)) == .identifier) {
+            if (std.mem.eql(u8, tree.tokenSlice(@intCast(ti + 1)), method_name)) return true;
+        }
+    }
+    return false;
+}
+
+fn findFirstIdentInSubtree(tree: *const Ast, node: Ast.Node.Index, ident_name: []const u8) ?Ast.TokenIndex {
+    const first: usize = @intCast(tree.firstToken(node));
+    const last: usize = @intCast(tree.lastToken(node));
+    if (first >= tree.tokens.len) return null;
+    const end = @min(last + 1, tree.tokens.len);
+    var ti: usize = first;
+    while (ti < end) : (ti += 1) {
+        const tok: Ast.TokenIndex = @intCast(ti);
+        if (tree.tokenTag(tok) == .identifier) {
+            // Skip `.field` names (`x.self`) — only match standalone identifier references.
+            if (ti > 0 and tree.tokenTag(@intCast(ti - 1)) == .period) continue;
+            if (std.mem.eql(u8, tree.tokenSlice(tok), ident_name)) return tok;
+        }
+    }
+    return null;
+}
+
+fn isDropGuardCondition(tree: *const Ast, cond: Ast.Node.Index, var_name: []const u8) bool {
+    if (tree.nodeTag(cond) != .equal_equal) return false;
+    const pair = tree.nodeData(cond).node_and_node;
+    const lhs = pair[0];
+    const rhs = pair[1];
+    const lhs_var = tree.nodeTag(lhs) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), var_name);
+    const rhs_one = tree.nodeTag(rhs) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "1");
+    if (lhs_var and rhs_one) return true;
+    const rhs_var = tree.nodeTag(rhs) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), var_name);
+    const lhs_one = tree.nodeTag(lhs) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "1");
+    return rhs_var and lhs_one;
 }

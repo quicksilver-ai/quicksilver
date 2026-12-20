@@ -39,6 +39,12 @@ const c_impl = struct {
             out_timer_fires: ?*u64,
             out_dirty: ?*c_int,
         ) c_int;
+        pub extern "c" fn qs_queue_residency_contains(queue: ?*anyopaque, buf: ?*anyopaque) c_int;
+        pub extern "c" fn qs_buffer_tracking_info(
+            buf: ?*anyopaque,
+            out_is_untracked: ?*c_int,
+            out_has_heap: ?*c_int,
+        ) c_int;
         pub extern "c" fn qs_library_is_precompiled(
             dev: ?*anyopaque,
             source: [*]const u8,
@@ -95,13 +101,10 @@ const c_impl = struct {
     ) ?*anyopaque;
     pub extern "c" fn qs_pipeline_release(pso: ?*anyopaque) void;
 
-    pub const QsEventNotifyFn = *const fn (?*anyopaque) callconv(.c) void;
-
     pub extern "c" fn qs_shared_event_create(dev: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_shared_event_release(ev: ?*anyopaque) void;
     pub extern "c" fn qs_shared_event_value(ev: ?*anyopaque) u64;
     pub extern "c" fn qs_shared_event_signal_cpu(ev: ?*anyopaque, value: u64) void;
-    pub extern "c" fn qs_shared_event_notify(ev: ?*anyopaque, value: u64, fn_ptr: QsEventNotifyFn, ctx: ?*anyopaque) c_int;
 
     pub extern "c" fn qs_cmdbuf_begin(queue: ?*anyopaque, unretained: c_int) ?*anyopaque;
     pub extern "c" fn qs_cmdbuf_wait_shared_event(cb: ?*anyopaque, shared_event: ?*anyopaque, value: u64) c_int;
@@ -168,8 +171,12 @@ var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZE
 
 // ── Temporary #528 Legacy `pub` Allow-List ─────────────────────────────────────────────────────
 // No new `pub` free functions may be added here; new backend operations MUST be `hal.VTable` slots.
-// Remaining item is emptied by its named follow-up PR:
-//   - #528:     `notifySharedEvent`
+// PG-V2a emptied `purgeBuffer`, `deviceArchName`, `registerPrecompiledLibraries`, and `latchEagerV2`.
+// ENV-D1 emptied `fenceCreate`, `fenceRelease`, `encoderWaitFence`, and `encoderUpdateFence`.
+// ENV-D1b emptied `streamCreateSharingResidency`.
+// PG-V2b emptied `makeBufferResident`, `evictBufferResident`, and `commitResidency`.
+// #528 emptied `notifySharedEvent`.
+// Temporary migration list is now empty; no legacy `pub` free functions remain.
 
 /// Register all build-time AOT precompiled `.metallib` archives with the Metal C runtime.
 /// Zero Metal API calls; safe before `MTLCreateSystemDefaultDevice()`, thread-safe, and idempotent.
@@ -259,13 +266,6 @@ fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
     return "";
 }
 
-pub fn notifySharedEvent(ev_raw: *anyopaque, value: u64, fn_ptr: c_impl.QsEventNotifyFn, ctx: ?*anyopaque) bool {
-    if (comptime is_macos) {
-        return c_impl.qs_shared_event_notify(ev_raw, value, fn_ptr, ctx) == 0;
-    }
-    return false;
-}
-
 fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
     if (comptime is_macos) {
         c_impl.qs_queue_make_resident(stream_raw, buf_raw);
@@ -340,6 +340,36 @@ pub fn residencyStatsForTest(stream_raw: *anyopaque) ?ResidencyStats {
             .commits = commits,
             .timer_fires = timer_fires,
             .dirty = dirty != 0,
+        };
+    }
+    return null;
+}
+
+pub fn residencyContainsForTest(stream_raw: *anyopaque, buf_raw: *anyopaque) ?bool {
+    comptime {
+        if (!builtin.is_test) @compileError("residencyContainsForTest is test-only");
+    }
+    if (hal.registry.isDynamicallyLoaded(.metal)) return null;
+    if (comptime is_macos and c_impl.has_test_probes) {
+        const rc = c_impl.test_probes.qs_queue_residency_contains(stream_raw, buf_raw);
+        if (rc < 0) return null;
+        return rc != 0;
+    }
+    return null;
+}
+
+pub fn bufferTrackingInfoForTest(buf_raw: *anyopaque) ?struct { is_untracked: bool, has_heap: bool } {
+    comptime {
+        if (!builtin.is_test) @compileError("bufferTrackingInfoForTest is test-only");
+    }
+    if (hal.registry.isDynamicallyLoaded(.metal)) return null;
+    if (comptime is_macos and c_impl.has_test_probes) {
+        var untracked: c_int = 0;
+        var has_heap: c_int = 0;
+        if (c_impl.test_probes.qs_buffer_tracking_info(buf_raw, &untracked, &has_heap) != 0) return null;
+        return .{
+            .is_untracked = untracked != 0,
+            .has_heap = has_heap != 0,
         };
     }
     return null;
@@ -784,6 +814,9 @@ fn stubCommit(_: *anyopaque) Error!void {
 fn stubWait(_: *anyopaque) Error!hal.Timing {
     return Error.UnsupportedOperation;
 }
+fn stubAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
+    return Error.UnsupportedOperation;
+}
 fn stubLastError() []const u8 {
     return "Apple Metal backend is only available on macOS";
 }
@@ -826,7 +859,7 @@ const stub_vtable: hal.VTable = .{
     .encLaunchBlocks = stubLaunch,
     .encLaunchThreads = stubLaunch,
     .encEnd = stubRelease,
-    .cmdAddCompletedHandler = null,
+    .cmdAddCompletedHandler = stubAddCompletedHandler,
     .cmdCommitAsync = stubCommit,
     .cmdWait = stubWait,
     .cmdCommitAndWait = stubWait,
@@ -846,14 +879,13 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "ResidencyStats",
     "setResidencyRefreshMsOverrideForTest",
     "residencyStatsForTest",
+    "residencyContainsForTest",
+    "bufferTrackingInfoForTest",
     "resetEagerImpHitsForTest",
     "eagerImpHitsForTest",
 };
 
-const TEMP_MIGRATION_PUB_DECLS = [_][]const u8{
-    // #528
-    "notifySharedEvent",
-};
+const TEMP_MIGRATION_PUB_DECLS = [_][]const u8{};
 
 comptime {
     @setEvalBranchQuota(10_000);

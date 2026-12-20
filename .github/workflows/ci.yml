@@ -59,6 +59,9 @@ jobs:
           QS_EAGER_V2=1 zig build qsenv-test test
           zig build registry-tsan-test
           QS_EAGER_V2=1 zig build registry-tsan-test
+          zig build slice-a-tsan-test
+          zig build residency-tsan-test
+          QS_EAGER_V2=1 zig build residency-hold-test -Doptimize=ReleaseSafe
 
       - name: Consumer dependency fixture (path + .paths-filtered archive + Metal precompile)
         run: scripts/ci/run-test scripts/test-consumer-fixture.sh
