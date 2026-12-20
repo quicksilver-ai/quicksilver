@@ -389,6 +389,35 @@ static void f_rms_norm(const row *r) {
     RUN(mlx_fast_rms_norm(&y,x,w,1e-5f,s));
     release(x); release(w);
 }
+// Non-dyadic, mixed-sign, multi-scale host values sensitive to f32 accumulation and w*(x*inv_rms) reassociation.
+static mlx_array make_rms_sensitive(mlx_dtype dt,const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    float *data=malloc(n*sizeof(float));
+    for(size_t i=0;i<n;i++) {
+        float sign=((i+(size_t)seed)&1u) ? -1.f : 1.f;
+        float mant=1.f+(float)(((int64_t)i*seed+13)%97)/37.f;
+        float scale=(float)(1u<<(((unsigned)i*3u+(unsigned)seed)%7u))/8.f;
+        data[i]=sign*mant*scale;
+    }
+    mlx_array x=mlx_array_new_data(data,dims,rank,dt);
+    free(data);
+    return x;
+}
+static void f_rms_norm_mlx_w(const row *r) {
+    note_input(r,r->dt);
+    mlx_array x=make_rms_sensitive(r->dt,r->dims,r->rank,r->seeds[0]);
+    int h=r->dims[r->rank-1];
+    mlx_array w=make_rms_sensitive(r->dt,&h,1,r->seeds[1]);
+    RUN(mlx_fast_rms_norm(&y,x,w,1e-5f,s));
+    release(x); release(w);
+}
+static void f_rms_norm_mlx_nw(const row *r) {
+    note_input(r,r->dt);
+    mlx_array x=make_rms_sensitive(r->dt,r->dims,r->rank,r->seeds[0]);
+    RUN(mlx_fast_rms_norm(&y,x,none,1e-5f,s));
+    release(x);
+}
 static const mlx_optional_float rope_base={10000,true};
 X_FORM(f_rope,mlx_fast_rope(&y,x,r->dims[3],false,rope_base,1,13,none,s))
 static void f_rope_dynamic(const row *r) {
@@ -396,7 +425,96 @@ static void f_rope_dynamic(const row *r) {
     RUN(mlx_fast_rope_dynamic(&y,x,r->dims[3],false,rope_base,1,offset,none,s));
     release(x); release(offset);
 }
+// Partial RoPE with dims = D - 8 (odd half_d for D = 22 -> dims = 14, half_d = 7) and non-unit scale 0.75.
+// param: 0 = NeoX, 1 = traditional.
+static void f_rope_partial(const row *r) {
+    mlx_array x=in(r,0);
+    int dims=r->dims[3]-8;
+    RUN(mlx_fast_rope(&y,x,dims,r->param!=0,rope_base,0.75f,13,none,s));
+    release(x);
+}
+// Partial dynamic RoPE: param bit 0 = traditional, bit 1 = per-batch offsets (else broadcast scalar).
+static void f_rope_dynamic_partial(const row *r) {
+    mlx_array x=in(r,0);
+    int dims=r->dims[3]-8;
+    mlx_array offset;
+    if(r->param&2) {
+        int b=r->dims[0];
+        int32_t *offs=malloc((size_t)b*sizeof(int32_t));
+        for(int i=0;i<b;i++) offs[i]=5+i*14;
+        offset=mlx_array_new_data(offs,&b,1,MLX_INT32);
+        free(offs);
+    } else {
+        offset=mlx_array_new_int(13);
+    }
+    RUN(mlx_fast_rope_dynamic(&y,x,dims,(r->param&1)!=0,rope_base,0.75f,offset,none,s));
+    release(x); release(offset);
+}
+// Non-associative bf16 rows ([1024, 2, 2, 2] repeating in block 0, 2 in extra tail) for sum/mean.
+// param bit 0: 0 = sum, 1 = mean; bit 1: 0 = last axis (inner==1), 1 = axis 1 (inner>1).
+static void f_reduce_mlx_bf16(const row *r) {
+    note_input(r,r->dt);
+    int axis=(r->param&2) ? 1 : (r->rank-1);
+    size_t outer=1,inner=1,R=(size_t)r->dims[axis];
+    for(int d=0;d<axis;d++) outer*=(size_t)r->dims[d];
+    for(int d=axis+1;d<r->rank;d++) inner*=(size_t)r->dims[d];
+    size_t n=outer*R*inner;
+    uint16_t *data=malloc(n*sizeof(uint16_t));
+    for(size_t o=0;o<outer;o++) {
+        for(size_t k=0;k<R;k++) {
+            for(size_t i=0;i<inner;i++) {
+                float v;
+                if(R<=32) v=(k==0) ? ((o==0) ? 1024.f : 512.f) : ((o==0) ? 2.f : 1.f);
+                else if(k>=4096) v=2.f;
+                else if((k&3u)==0u) v=(o==0) ? 1024.f : 512.f;
+                else v=(o==0) ? 2.f : 1.f;
+                data[(o*R+k)*inner+i]=bf16_bits(v);
+            }
+        }
+    }
+    mlx_array x=mlx_array_new_data(data,r->dims,r->rank,r->dt);
+    free(data);
+    if(r->param&1) RUN(mlx_mean_axis(&y,x,axis,false,s));
+    else RUN(mlx_sum_axis(&y,x,axis,false,s));
+    release(x);
+}
 X_FORM(f_softmax_last,mlx_softmax_axis(&y,x,-1,true,s))
+// +100.0-shifted logits spanning non-integer negative deltas; chunk 1 (k>=4096) shifts up by +1.5
+// so looped softmax exercises online max rescaling, fast::exp vs precise::exp, and bf16 reciprocal multiply.
+// param: 0 = precise=false, 1 = precise=true.
+static void f_softmax_shifted(const row *r) {
+    note_input(r,r->dt);
+    size_t outer=1,R=(size_t)r->dims[r->rank-1];
+    for(int d=0;d<r->rank-1;d++) outer*=(size_t)r->dims[d];
+    size_t n=outer*R;
+    int seed=r->seeds[0];
+    mlx_array x;
+    if(r->dt==MLX_FLOAT32) {
+        float *data=malloc(n*sizeof(float));
+        for(size_t o=0;o<outer;o++) {
+            for(size_t k=0;k<R;k++) {
+                float delta=(float)(((int64_t)(k+o*17)*seed+5)%73)*0.11f;
+                float bump=(k>=4096) ? 1.5f : 0.f;
+                data[o*R+k]=100.f+bump-delta;
+            }
+        }
+        x=mlx_array_new_data(data,r->dims,r->rank,r->dt);
+        free(data);
+    } else {
+        uint16_t *data=malloc(n*sizeof(uint16_t));
+        for(size_t o=0;o<outer;o++) {
+            for(size_t k=0;k<R;k++) {
+                float delta=(float)(((int64_t)(k+o*17)*seed+5)%73)*0.11f;
+                float bump=(k>=4096) ? 1.5f : 0.f;
+                data[o*R+k]=bf16_bits(100.f+bump-delta);
+            }
+        }
+        x=mlx_array_new_data(data,r->dims,r->rank,r->dt);
+        free(data);
+    }
+    RUN(mlx_softmax_axis(&y,x,-1,r->param!=0,s));
+    release(x);
+}
 // k: (B,H,T,D) seeds[0]; q: (B,H,1,D) seeds[1]; v: like k, seeds[2].
 static void f_sdpa(const row *r) {
     const int *d=r->dims;
