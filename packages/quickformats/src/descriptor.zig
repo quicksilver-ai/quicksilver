@@ -256,18 +256,9 @@ pub fn scaleDTypeMatchesSafetensors(scale_dtype: ScaleDType, tag: DTypeTag) bool
     };
 }
 
-/// Convert a Safetensors scale companion `DTypeTag` to `ScaleDType` when unambiguous.
-pub fn scaleDTypeFromFloatTag(tag: DTypeTag) ?ScaleDType {
-    return switch (tag) {
-        .float32 => .f32,
-        .bfloat16 => .bf16,
-        .float16 => .f16,
-        else => null,
-    };
-}
-
-/// Observe the container-level `ScaleDType` corresponding to a Safetensors scale companion tag
-/// (before per-format allowed-set filtering in `layout.admit`).
+/// Single-owner Safetensors scale companion `DTypeTag -> ScaleDType` observation.
+/// Maps `uint8` to `.e8m0`; the per-format `layout.Rule` observed set resolves whether
+/// `.e8m0` is permitted (no observed set contains both `.e8m0` and LUT selector tags).
 pub fn observeScaleDTypeTag(tag: DTypeTag) ?ScaleDType {
     return switch (tag) {
         .float32 => .f32,
@@ -275,6 +266,15 @@ pub fn observeScaleDTypeTag(tag: DTypeTag) ?ScaleDType {
         .float16 => .f16,
         .uint8 => .e8m0,
         .f8_e4m3 => .fp8_e4m3,
+        else => null,
+    };
+}
+
+/// Filter `observeScaleDTypeTag` to IEEE/bfloat floating-point scale companions (`f32`/`bf16`/`f16`).
+pub fn scaleDTypeFromFloatTag(tag: DTypeTag) ?ScaleDType {
+    const dt = observeScaleDTypeTag(tag) orelse return null;
+    return switch (dt) {
+        .f32, .bf16, .f16 => dt,
         else => null,
     };
 }

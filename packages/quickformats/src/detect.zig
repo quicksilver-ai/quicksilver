@@ -518,16 +518,29 @@ fn makeDenseDescriptorWithEncoding(
     };
 }
 
-fn makeDenseDescriptor(
+fn appendDenseDescriptor(
     a: Allocator,
+    diags: *std.ArrayListUnmanaged(Diagnostic),
+    weights: *std.ArrayListUnmanaged(WeightDescriptor),
     entry: IndexedTensor,
-) !?WeightDescriptor {
-    const r = layout.rule(.{ .dense = entry.header.dtype }, .raw_dense) orelse return null;
+) !void {
+    const t = entry.header;
+    const r = layout.rule(.{ .dense = t.dtype }, .raw_dense) orelse {
+        try addDiag(a, diags, t.name, "storage", "dense tensor dtype has no defined layout rule");
+        return;
+    };
     const encoding = switch (layout.admit(r, .{}, .{})) {
         .ok => |enc| enc,
-        .mismatch => return null,
+        .mismatch => |field| {
+            try addDiag(a, diags, t.name, field, "dense tensor layout disagrees with rule");
+            return;
+        },
     };
-    return makeDenseDescriptorWithEncoding(a, entry, encoding);
+    const wd = (try makeDenseDescriptorWithEncoding(a, entry, encoding)) orelse {
+        try addDiag(a, diags, t.name, "shape", "tensor rank exceeds MAX_DIMS");
+        return;
+    };
+    try weights.append(a, wd);
 }
 
 fn resolveManifestTensor(
@@ -787,16 +800,18 @@ fn resolveManifestTensor(
                         return;
                     }
 
-                    // Enforce permitted companion slots before claiming anything.
-                    const is_mxfp = ocp_mx.mxfpDataBytesPerBlock(qf) != null;
-                    const fp8_want_tag = float_fp8.fp8DTypeForQuantFormat(qf);
-                    const mlx_params = mlx_affine.affineSpec(qf);
-                    if (is_mxfp or fp8_want_tag != null) {
-                        if (!try refuseUnexpectedCompanions(a, diags, t.name, ov, .{ .scales = true })) return;
-                    } else if (mlx_params != null) {
-                        if (!try refuseUnexpectedCompanions(a, diags, t.name, ov, .{ .scales = true, .biases_or_zeros = true })) return;
-                    } else {
-                        unreachable;
+                    // Enforce permitted companion slots before claiming anything (single split-family owner).
+                    const family = layout.splitFamily(qf) orelse {
+                        try addDiag(a, diags, t.name, "storage", "split_tensors manifest format has no verified layout validator");
+                        return;
+                    };
+                    switch (family) {
+                        .mxfp, .fp8 => {
+                            if (!try refuseUnexpectedCompanions(a, diags, t.name, ov, .{ .scales = true })) return;
+                        },
+                        .mlx => {
+                            if (!try refuseUnexpectedCompanions(a, diags, t.name, ov, .{ .scales = true, .biases_or_zeros = true })) return;
+                        },
                     }
 
                     const scale_idx = blk: {
@@ -834,17 +849,16 @@ fn resolveManifestTensor(
                         return;
                     };
 
-                    const artifact: layout.ArtifactFacts = if (is_mxfp)
-                        .{}
-                    else if (fp8_want_tag != null)
-                        .{
+                    const artifact: layout.ArtifactFacts = switch (family) {
+                        .mxfp => .{},
+                        .fp8 => .{
                             .scale_dtype = desc.observeScaleDTypeTag(sc.dtype),
                             .scale_shape_class = if ((ov.block_size orelse 1) > 1) .block_2d else .per_row_or_group,
-                        }
-                    else
-                        .{
+                        },
+                        .mlx => .{
                             .scale_dtype = desc.observeScaleDTypeTag(sc.dtype),
-                        };
+                        },
+                    };
 
                     const encoding = switch (layout.admit(r, decl, artifact)) {
                         .ok => |enc| enc,
@@ -861,103 +875,107 @@ fn resolveManifestTensor(
                     var biases_ref: ?TensorSliceRef = null;
 
                     // Checked byte-length and remainder verification per split format family.
-                    if (ocp_mx.mxfpDataBytesPerBlock(qf)) |data_bytes_per_block_usize| {
-                        const mxfp_bs: u64 = @intCast(qf.blockSize());
-                        const data_bytes_per_block: u64 = @intCast(data_bytes_per_block_usize);
-                        if (qf == .mxfp8_e4m3) {
-                            if (t.dtype != .f8_e4m3 and t.dtype != .uint8) {
-                                try addDiag(a, diags, t.name, "dtype", "mxfp8_e4m3 split weight must have F8_E4M3 or U8 dtype");
+                    switch (family) {
+                        .mxfp => {
+                            const mxfp_bs: u64 = @intCast(qf.blockSize());
+                            const data_bytes_per_block: u64 = @intCast(ocp_mx.mxfpDataBytesPerBlock(qf).?);
+                            if (qf == .mxfp8_e4m3) {
+                                if (t.dtype != .f8_e4m3 and t.dtype != .uint8) {
+                                    try addDiag(a, diags, t.name, "dtype", "mxfp8_e4m3 split weight must have F8_E4M3 or U8 dtype");
+                                    return;
+                                }
+                            } else if (t.dtype != .uint8) {
+                                try addDiag(a, diags, t.name, "dtype", "packed MXFP split weight must have U8 dtype");
                                 return;
                             }
-                        } else if (t.dtype != .uint8) {
-                            try addDiag(a, diags, t.name, "dtype", "packed MXFP split weight must have U8 dtype");
-                            return;
-                        }
-                        const packed_cols = t.shape[t.shape.len - 1];
-                        if (packed_cols == 0 or packed_cols % data_bytes_per_block != 0) {
-                            try addDiag(a, diags, t.name, "byte_len", "MXFP split weight width is not an exact multiple of block payload bytes");
-                            return;
-                        }
-                        const n_blocks = packed_cols / data_bytes_per_block;
-                        const logical_k = std.math.mul(u64, n_blocks, mxfp_bs) catch {
-                            try addDiag(a, diags, t.name, "shape", "MXFP logical K overflow");
-                            return;
-                        };
-                        const expected_bytes = std.math.mul(u64, rows, packed_cols) catch {
-                            try addDiag(a, diags, t.name, "byte_len", "MXFP byte length overflow");
-                            return;
-                        };
-                        if (t.byteLen() != expected_bytes) {
-                            try addDiag(a, diags, t.name, "byte_len", "MXFP split weight byte_len disagrees with shape");
-                            return;
-                        }
-                        if (sc.shape.len != t.shape.len or
-                            !sameShape(sc.shape[0 .. sc.shape.len - 1], t.shape[0 .. t.shape.len - 1]) or
-                            sc.shape[sc.shape.len - 1] != n_blocks)
-                        {
-                            try addDiag(a, diags, t.name, "scales.shape", "MXFP scales companion shape disagrees with weight block count");
-                            return;
-                        }
-                        logical_fixed.dims[logical_fixed.ndim - 1] = logical_k;
-                    } else if (fp8_want_tag) |want_tag| {
-                        if (t.dtype != want_tag) {
-                            try addDiag(a, diags, t.name, "dtype", "FP8 manifest format disagrees with tensor dtype");
-                            return;
-                        }
-                        if (encoding.scale_layout == .block_2d) {
-                            if (!checkFp8Block2dScaleShape(t.shape, sc.shape, encoding.block_m, encoding.group_size)) {
-                                try addDiag(a, diags, t.name, "scales.shape", "FP8 2D block scale shape mismatch");
+                            const packed_cols = t.shape[t.shape.len - 1];
+                            if (packed_cols == 0 or packed_cols % data_bytes_per_block != 0) {
+                                try addDiag(a, diags, t.name, "byte_len", "MXFP split weight width is not an exact multiple of block payload bytes");
                                 return;
                             }
-                        } else if (!checkScaleShapeMatchesPerRowOrGroup(t.shape, sc.shape, encoding.group_size)) {
-                            try addDiag(a, diags, t.name, "scales.shape", "FP8 group scale shape mismatch");
-                            return;
-                        }
-                    } else if (mlx_params) |mb| {
-                        if (t.dtype != .uint32) {
-                            try addDiag(a, diags, t.name, "dtype", "MLX split weight must have U32 dtype");
-                            return;
-                        }
-                        const bname = ov.biases_or_zeros orelse {
-                            try addDiag(a, diags, t.name, "biases_or_zeros", "MLX split manifest entry requires biases_or_zeros companion");
-                            return;
-                        };
-                        const bidx = index.get(bname) orelse {
-                            try addDiag(a, diags, t.name, "biases_or_zeros", "manifest biases_or_zeros companion missing from shards");
-                            return;
-                        };
-                        if (!try claimEntry(a, diags, entries, bidx, t.name)) return;
-                        const b_ref = (try sliceRefFromIndexed(a, entries[bidx])) orelse {
-                            try addDiag(a, diags, t.name, "biases_or_zeros", "biases companion rank exceeds MAX_DIMS");
-                            return;
-                        };
-                        biases_ref = b_ref;
-                        if (!sameShape(b_ref.shapeSlice(), sc.shape) or !b_ref.storage_dtype.eql(.{ .safetensors = sc.dtype })) {
-                            try addDiag(a, diags, t.name, "biases", "MLX biases shape or dtype disagrees with scales");
-                            return;
-                        }
-                        if (sc.shape.len != t.shape.len or
-                            !sameShape(sc.shape[0 .. sc.shape.len - 1], t.shape[0 .. t.shape.len - 1]))
-                        {
-                            try addDiag(a, diags, t.name, "scales.shape", "MLX scales outer dimensions disagree with weight");
-                            return;
-                        }
-                        const n_groups = sc.shape[sc.shape.len - 1];
-                        const logical_k = std.math.mul(u64, n_groups, mb.group_size) catch {
-                            try addDiag(a, diags, t.name, "shape", "MLX logical K overflow");
-                            return;
-                        };
-                        const total_bits = std.math.mul(u64, logical_k, mb.bits) catch {
-                            try addDiag(a, diags, t.name, "shape", "MLX bit width overflow");
-                            return;
-                        };
-                        if (total_bits % 32 != 0 or t.shape[t.shape.len - 1] != total_bits / 32) {
-                            try addDiag(a, diags, t.name, "shape", "MLX packed U32 width disagrees with scales shape, bits, and group_size");
-                            return;
-                        }
-                        logical_fixed.dims[logical_fixed.ndim - 1] = logical_k;
-                    } else {
-                        unreachable;
+                            const n_blocks = packed_cols / data_bytes_per_block;
+                            const logical_k = std.math.mul(u64, n_blocks, mxfp_bs) catch {
+                                try addDiag(a, diags, t.name, "shape", "MXFP logical K overflow");
+                                return;
+                            };
+                            const expected_bytes = std.math.mul(u64, rows, packed_cols) catch {
+                                try addDiag(a, diags, t.name, "byte_len", "MXFP byte length overflow");
+                                return;
+                            };
+                            if (t.byteLen() != expected_bytes) {
+                                try addDiag(a, diags, t.name, "byte_len", "MXFP split weight byte_len disagrees with shape");
+                                return;
+                            }
+                            if (sc.shape.len != t.shape.len or
+                                !sameShape(sc.shape[0 .. sc.shape.len - 1], t.shape[0 .. t.shape.len - 1]) or
+                                sc.shape[sc.shape.len - 1] != n_blocks)
+                            {
+                                try addDiag(a, diags, t.name, "scales.shape", "MXFP scales companion shape disagrees with weight block count");
+                                return;
+                            }
+                            logical_fixed.dims[logical_fixed.ndim - 1] = logical_k;
+                        },
+                        .fp8 => {
+                            const want_tag = float_fp8.fp8DTypeForQuantFormat(qf).?;
+                            if (t.dtype != want_tag) {
+                                try addDiag(a, diags, t.name, "dtype", "FP8 manifest format disagrees with tensor dtype");
+                                return;
+                            }
+                            if (encoding.scale_layout == .block_2d) {
+                                if (!checkFp8Block2dScaleShape(t.shape, sc.shape, encoding.block_m, encoding.group_size)) {
+                                    try addDiag(a, diags, t.name, "scales.shape", "FP8 2D block scale shape mismatch");
+                                    return;
+                                }
+                            } else if (!checkScaleShapeMatchesPerRowOrGroup(t.shape, sc.shape, encoding.group_size)) {
+                                try addDiag(a, diags, t.name, "scales.shape", "FP8 group scale shape mismatch");
+                                return;
+                            }
+                        },
+                        .mlx => {
+                            const mb = mlx_affine.affineSpec(qf).?;
+                            if (t.dtype != .uint32) {
+                                try addDiag(a, diags, t.name, "dtype", "MLX split weight must have U32 dtype");
+                                return;
+                            }
+                            const bname = ov.biases_or_zeros orelse {
+                                try addDiag(a, diags, t.name, "biases_or_zeros", "MLX split manifest entry requires biases_or_zeros companion");
+                                return;
+                            };
+                            const bidx = index.get(bname) orelse {
+                                try addDiag(a, diags, t.name, "biases_or_zeros", "manifest biases_or_zeros companion missing from shards");
+                                return;
+                            };
+                            if (!try claimEntry(a, diags, entries, bidx, t.name)) return;
+                            const b_ref = (try sliceRefFromIndexed(a, entries[bidx])) orelse {
+                                try addDiag(a, diags, t.name, "biases_or_zeros", "biases companion rank exceeds MAX_DIMS");
+                                return;
+                            };
+                            biases_ref = b_ref;
+                            if (!sameShape(b_ref.shapeSlice(), sc.shape) or !b_ref.storage_dtype.eql(.{ .safetensors = sc.dtype })) {
+                                try addDiag(a, diags, t.name, "biases", "MLX biases shape or dtype disagrees with scales");
+                                return;
+                            }
+                            if (sc.shape.len != t.shape.len or
+                                !sameShape(sc.shape[0 .. sc.shape.len - 1], t.shape[0 .. t.shape.len - 1]))
+                            {
+                                try addDiag(a, diags, t.name, "scales.shape", "MLX scales outer dimensions disagree with weight");
+                                return;
+                            }
+                            const n_groups = sc.shape[sc.shape.len - 1];
+                            const logical_k = std.math.mul(u64, n_groups, mb.group_size) catch {
+                                try addDiag(a, diags, t.name, "shape", "MLX logical K overflow");
+                                return;
+                            };
+                            const total_bits = std.math.mul(u64, logical_k, mb.bits) catch {
+                                try addDiag(a, diags, t.name, "shape", "MLX bit width overflow");
+                                return;
+                            };
+                            if (total_bits % 32 != 0 or t.shape[t.shape.len - 1] != total_bits / 32) {
+                                try addDiag(a, diags, t.name, "shape", "MLX packed U32 width disagrees with scales shape, bits, and group_size");
+                                return;
+                            }
+                            logical_fixed.dims[logical_fixed.ndim - 1] = logical_k;
+                        },
                     }
 
                     const data_ref = (try sliceRefFromIndexed(a, entry)) orelse {
@@ -1009,11 +1027,7 @@ fn resolveMlxTensor(
     if (layer_ov) |ov| {
         if (ov.kind == .unquantized) {
             if (decode_cpu.WeightPlan.isSupportedDenseTag(t.dtype)) {
-                const wd = (try makeDenseDescriptor(a, entry)) orelse {
-                    try addDiag(a, diags, t.name, "shape", "tensor rank exceeds MAX_DIMS");
-                    return;
-                };
-                try weights.append(a, wd);
+                try appendDenseDescriptor(a, diags, weights, entry);
                 return;
             }
             try addDiag(a, diags, t.name, "encoding", "MLX unquantized layer override has non-float tensor dtype");
@@ -1024,11 +1038,7 @@ fn resolveMlxTensor(
     const maybe_scales = try findBySuffix(a, index, stem, ".scales");
     if (maybe_scales == null) {
         if (decode_cpu.WeightPlan.isSupportedDenseTag(t.dtype)) {
-            const wd = (try makeDenseDescriptor(a, entry)) orelse {
-                try addDiag(a, diags, t.name, "shape", "tensor rank exceeds MAX_DIMS");
-                return;
-            };
-            try weights.append(a, wd);
+            try appendDenseDescriptor(a, diags, weights, entry);
             return;
         }
         try addDiag(a, diags, t.name, "encoding", "non-float tensor in MLX checkpoint has no .scales companion");
@@ -1160,11 +1170,7 @@ fn resolveFp8Tensor(
 
     const qf = float_fp8.fp8QuantFormatFromDType(t.dtype) orelse {
         if (decode_cpu.WeightPlan.isSupportedDenseTag(t.dtype)) {
-            const wd = (try makeDenseDescriptor(a, entry)) orelse {
-                try addDiag(a, diags, t.name, "shape", "tensor rank exceeds MAX_DIMS");
-                return;
-            };
-            try weights.append(a, wd);
+            try appendDenseDescriptor(a, diags, weights, entry);
             return;
         }
         try addDiag(a, diags, t.name, "encoding", "non-float non-FP8 tensor in FP8 checkpoint has no encoding metadata");
@@ -1188,9 +1194,13 @@ fn resolveFp8Tensor(
 
     const r = layout.rule(.{ .quant = qf }, .split_tensors).?;
 
-    // Derive scale dtype from the artifact (companion tensor's safetensors header dtype);
-    // when config.json explicitly declares `scale_fmt`, require exact agreement via `admit`.
-    const scale_dt = float_fp8.fp8ScaleDTypeFromTag(sc.dtype) orelse {
+    // Derive scale dtype from the artifact (companion tensor's safetensors header dtype)
+    // filtered by the single-owner rule; when config.json explicitly declares `scale_fmt`,
+    // require exact agreement via `admit`.
+    const scale_dt = blk: {
+        const obs = desc.observeScaleDTypeTag(sc.dtype) orelse break :blk null;
+        break :blk if (layout.scaleDTypeAllowed(r, obs)) obs else null;
+    } orelse {
         try addDiag(a, diags, t.name, "scales.dtype", "unsupported FP8 scale companion dtype");
         return;
     };
@@ -1308,11 +1318,7 @@ fn resolveCompressedTensorsTensor(
 
     if (isInListExact(ct.ignore, t.name, stem)) {
         if (decode_cpu.WeightPlan.isSupportedDenseTag(t.dtype)) {
-            const wd = (try makeDenseDescriptor(a, entry)) orelse {
-                try addDiag(a, diags, t.name, "shape", "tensor rank exceeds MAX_DIMS");
-                return;
-            };
-            try weights.append(a, wd);
+            try appendDenseDescriptor(a, diags, weights, entry);
             return;
         }
         try addDiag(a, diags, t.name, "encoding", "ignored compressed-tensors tensor has non-float dtype");
@@ -1321,11 +1327,7 @@ fn resolveCompressedTensorsTensor(
 
     // Unquantized dense float layers (norms, embeddings, biases) remain dense float.
     if (decode_cpu.WeightPlan.isSupportedDenseTag(t.dtype)) {
-        const wd = (try makeDenseDescriptor(a, entry)) orelse {
-            try addDiag(a, diags, t.name, "shape", "tensor rank exceeds MAX_DIMS");
-            return;
-        };
-        try weights.append(a, wd);
+        try appendDenseDescriptor(a, diags, weights, entry);
         return;
     }
 
@@ -1652,11 +1654,7 @@ pub fn detectSafetensors(
             ),
             .none => {
                 if (decode_cpu.WeightPlan.isSupportedDenseTag(t.dtype)) {
-                    const wd = (try makeDenseDescriptor(a, entries[idx])) orelse {
-                        try addDiag(a, &diags, t.name, "shape", "tensor rank exceeds MAX_DIMS");
-                        continue;
-                    };
-                    try weights.append(a, wd);
+                    try appendDenseDescriptor(a, &diags, &weights, entries[idx]);
                 } else {
                     try addDiag(a, &diags, t.name, "encoding", "ambiguous or unsupported raw tensor dtype without encoding metadata");
                 }

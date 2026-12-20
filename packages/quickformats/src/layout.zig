@@ -136,6 +136,20 @@ fn ruleFromSplitSpec(qf: registry.QuantFormat, spec: common.SplitLayoutSpec, for
     };
 }
 
+/// Single-owner split-tensor family classification shared by `rule()` and `detect`.
+pub const SplitFamily = enum {
+    mxfp,
+    fp8,
+    mlx,
+};
+
+pub fn splitFamily(qf: registry.QuantFormat) ?SplitFamily {
+    if (ocp_mx.mxfpDataBytesPerBlock(qf) != null) return .mxfp;
+    if (float_fp8.fp8DTypeForQuantFormat(qf) != null) return .fp8;
+    if (mlx_affine.affineSpec(qf) != null) return .mlx;
+    return null;
+}
+
 /// Single-owner layout rule lookup for a `(format, storage)` pair.
 /// Returns `null` when the owner defines no layout for this pair.
 pub fn rule(format: FormatSpec, storage: StorageLayout) ?Rule {
@@ -190,17 +204,10 @@ pub fn rule(format: FormatSpec, storage: StorageLayout) ?Rule {
                     .precision_sensitive = .{ .policy = true },
                 };
             },
-            .split_tensors => blk: {
-                if (ocp_mx.mxfpDataBytesPerBlock(qf) != null) {
-                    break :blk ruleFromSplitSpec(qf, ocp_mx.SPLIT_RULE, @intCast(qf.blockSize()));
-                }
-                if (float_fp8.fp8DTypeForQuantFormat(qf) != null) {
-                    break :blk ruleFromSplitSpec(qf, float_fp8.SPLIT_RULE, @intCast(qf.blockSize()));
-                }
-                if (mlx_affine.affineSpec(qf)) |sp| {
-                    break :blk ruleFromSplitSpec(qf, mlx_affine.SPLIT_RULE, sp.group_size);
-                }
-                break :blk null;
+            .split_tensors => switch (splitFamily(qf) orelse return null) {
+                .mxfp => ruleFromSplitSpec(qf, ocp_mx.SPLIT_RULE, @intCast(qf.blockSize())),
+                .fp8 => ruleFromSplitSpec(qf, float_fp8.SPLIT_RULE, @intCast(qf.blockSize())),
+                .mlx => ruleFromSplitSpec(qf, mlx_affine.SPLIT_RULE, mlx_affine.affineSpec(qf).?.group_size),
             },
             .raw_dense, .sidecar_container => null,
         },

@@ -173,6 +173,13 @@ pub const computed_allow = [_]Allow{
         .remover = "quickengine refactor",
     },
     .{
+        .site = .{ .path = "packages/quickformats/src/containers/manifest.zig", .decl = "TensorOverride.declared" },
+        .name = "@field",
+        .count = 2,
+        .reason = "reflective 1-to-1 copy from TensorOverride into layout.Declared driven by TENSOR_KEYS",
+        .remover = "none: quickformats single-owner manifest key mapping (#710)",
+    },
+    .{
         .site = .{ .path = "packages/quickformats/src/layout.zig", .decl = "Declared" },
         .name = "@Struct",
         .count = 1,

@@ -3367,3 +3367,271 @@ test "quickformats.layout: admit enforces observed allowed set, declared_confirm
         qf.layout.admit(r_i8, .{ .scale_layout = .per_row }, .{ .scale_dtype = .f32, .scale_shape_class = .per_row_or_group }).mismatch,
     );
 }
+
+test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding across all strategies" {
+    const a = std.testing.allocator;
+    const ConfigCase = struct {
+        label: []const u8,
+        st_json: []const u8,
+        data_len: u64,
+        cfg_json: []const u8,
+        expected: qf.Encoding,
+    };
+
+    const cases = [_]ConfigCase{
+        // 1. compressed-tensors INT8 channel
+        .{
+            .label = "ct-int8-channel",
+            .st_json =
+                \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "F32", "shape": [4, 1], "data_offsets": [256, 272]}}
+            ,
+            .data_len = 272,
+            .cfg_json =
+                \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "int", "num_bits": 8, "symmetric": true, "strategy": "channel"}}}}}
+            ,
+            .expected = .{
+                .format = .int8_sym,
+                .storage = .split_tensors,
+                .orientation = .row_major_nt,
+                .group_size = 0,
+                .block_m = 1,
+                .scale_layout = .per_row,
+                .scale_dtype = .f32,
+                .zero_point = .symmetric,
+                .transform = .none,
+                .pack_order = .default,
+                .precision_sensitive = true,
+            },
+        },
+        // 2. compressed-tensors INT8 group (kills Md: dropping decl.group_size = gs)
+        .{
+            .label = "ct-int8-group",
+            .st_json =
+                \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "F32", "shape": [4, 2], "data_offsets": [256, 288]}}
+            ,
+            .data_len = 288,
+            .cfg_json =
+                \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "int", "num_bits": 8, "symmetric": true, "strategy": "group", "group_size": 32}}}}}
+            ,
+            .expected = .{
+                .format = .int8_sym,
+                .storage = .split_tensors,
+                .orientation = .row_major_nt,
+                .group_size = 32,
+                .block_m = 1,
+                .scale_layout = .per_group,
+                .scale_dtype = .f32,
+                .zero_point = .symmetric,
+                .transform = .none,
+                .pack_order = .default,
+                .precision_sensitive = true,
+            },
+        },
+        // 3. compressed-tensors INT8 tensor
+        .{
+            .label = "ct-int8-tensor",
+            .st_json =
+                \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "F32", "shape": [1], "data_offsets": [256, 260]}}
+            ,
+            .data_len = 260,
+            .cfg_json =
+                \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "int", "num_bits": 8, "symmetric": true, "strategy": "tensor"}}}}}
+            ,
+            .expected = .{
+                .format = .int8_sym,
+                .storage = .split_tensors,
+                .orientation = .row_major_nt,
+                .group_size = 0,
+                .block_m = 1,
+                .scale_layout = .per_tensor,
+                .scale_dtype = .f32,
+                .zero_point = .symmetric,
+                .transform = .none,
+                .pack_order = .default,
+                .precision_sensitive = true,
+            },
+        },
+        // 4. compressed-tensors FP8 block (kills Mf: setting decl.block_m = 1 instead of bs[0])
+        .{
+            .label = "ct-fp8-block",
+            .st_json =
+                \\{"w.weight": {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]}, "w.weight_scale": {"dtype": "F32", "shape": [2, 2], "data_offsets": [8192, 8208]}}
+            ,
+            .data_len = 8208,
+            .cfg_json =
+                \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "float", "num_bits": 8, "strategy": "block", "block_structure": [32, 64]}}}}}
+            ,
+            .expected = .{
+                .format = .{ .quant = .fp8_e4m3 },
+                .storage = .split_tensors,
+                .orientation = .row_major_nt,
+                .group_size = 64,
+                .block_m = 32,
+                .scale_layout = .block_2d,
+                .scale_dtype = .f32,
+                .zero_point = .none,
+                .transform = .none,
+                .pack_order = .default,
+                .precision_sensitive = true,
+            },
+        },
+        // 5. compressed-tensors FP8 channel
+        .{
+            .label = "ct-fp8-channel",
+            .st_json =
+                \\{"w.weight": {"dtype": "F8_E4M3", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "BF16", "shape": [4, 1], "data_offsets": [256, 264]}}
+            ,
+            .data_len = 264,
+            .cfg_json =
+                \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "float", "num_bits": 8, "strategy": "channel"}}}}}
+            ,
+            .expected = .{
+                .format = .{ .quant = .fp8_e4m3 },
+                .storage = .split_tensors,
+                .orientation = .row_major_nt,
+                .group_size = 0,
+                .block_m = 1,
+                .scale_layout = .per_row,
+                .scale_dtype = .bf16,
+                .zero_point = .none,
+                .transform = .none,
+                .pack_order = .default,
+                .precision_sensitive = true,
+            },
+        },
+        // 6. compressed-tensors FP8 tensor
+        .{
+            .label = "ct-fp8-tensor",
+            .st_json =
+                \\{"w.weight": {"dtype": "F8_E5M2", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "F16", "shape": [1], "data_offsets": [256, 258]}}
+            ,
+            .data_len = 258,
+            .cfg_json =
+                \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "float", "num_bits": 8, "strategy": "tensor"}}}}}
+            ,
+            .expected = .{
+                .format = .{ .quant = .fp8_e5m2 },
+                .storage = .split_tensors,
+                .orientation = .row_major_nt,
+                .group_size = 0,
+                .block_m = 1,
+                .scale_layout = .per_tensor,
+                .scale_dtype = .f16,
+                .zero_point = .none,
+                .transform = .none,
+                .pack_order = .default,
+                .precision_sensitive = true,
+            },
+        },
+        // 7. MLX config.json
+        .{
+            .label = "mlx-q4-g64",
+            .st_json =
+                \\{"w.weight": {"dtype": "U32", "shape": [4, 16], "data_offsets": [0, 256]}, "w.scales": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [256, 272]}, "w.biases": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [272, 288]}}
+            ,
+            .data_len = 288,
+            .cfg_json =
+                \\{"quantization": {"bits": 4, "group_size": 64}}
+            ,
+            .expected = .{
+                .format = .{ .quant = .mlx_q4_g64 },
+                .storage = .split_tensors,
+                .orientation = .row_major_nt,
+                .group_size = 64,
+                .block_m = 1,
+                .scale_layout = .per_group,
+                .scale_dtype = .bf16,
+                .zero_point = .affine,
+                .transform = .none,
+                .pack_order = .default,
+                .precision_sensitive = true,
+            },
+        },
+        // 8. FP8 config.json block_2d
+        .{
+            .label = "fp8-block-2d",
+            .st_json =
+                \\{"w.weight": {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]}, "w.weight_scale_inv": {"dtype": "U8", "shape": [2, 2], "data_offsets": [8192, 8196]}}
+            ,
+            .data_len = 8196,
+            .cfg_json =
+                \\{"quantization_config": {"quant_method": "fp8", "weight_block_size": [32, 64], "scale_fmt": "ue8m0"}}
+            ,
+            .expected = .{
+                .format = .{ .quant = .fp8_e4m3 },
+                .storage = .split_tensors,
+                .orientation = .row_major_nt,
+                .group_size = 64,
+                .block_m = 32,
+                .scale_layout = .block_2d,
+                .scale_dtype = .e8m0,
+                .zero_point = .none,
+                .transform = .none,
+                .pack_order = .default,
+                .precision_sensitive = true,
+            },
+        },
+        // 9. FP8 config.json per_row
+        .{
+            .label = "fp8-per-row",
+            .st_json =
+                \\{"w.weight": {"dtype": "F8_E4M3", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale_inv": {"dtype": "F32", "shape": [4, 1], "data_offsets": [256, 272]}}
+            ,
+            .data_len = 272,
+            .cfg_json =
+                \\{"quantization_config": {"quant_method": "fp8"}}
+            ,
+            .expected = .{
+                .format = .{ .quant = .fp8_e4m3 },
+                .storage = .split_tensors,
+                .orientation = .row_major_nt,
+                .group_size = 0,
+                .block_m = 1,
+                .scale_layout = .per_row,
+                .scale_dtype = .f32,
+                .zero_point = .none,
+                .transform = .none,
+                .pack_order = .default,
+                .precision_sensitive = true,
+            },
+        },
+        // 10. FP8 config.json per_tensor
+        .{
+            .label = "fp8-per-tensor",
+            .st_json =
+                \\{"w.weight": {"dtype": "F8_E4M3", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale_inv": {"dtype": "F32", "shape": [1], "data_offsets": [256, 260]}}
+            ,
+            .data_len = 260,
+            .cfg_json =
+                \\{"quantization_config": {"quant_method": "fp8"}}
+            ,
+            .expected = .{
+                .format = .{ .quant = .fp8_e4m3 },
+                .storage = .split_tensors,
+                .orientation = .row_major_nt,
+                .group_size = 0,
+                .block_m = 1,
+                .scale_layout = .per_tensor,
+                .scale_dtype = .f32,
+                .zero_point = .none,
+                .transform = .none,
+                .pack_order = .default,
+                .precision_sensitive = true,
+            },
+        },
+    };
+
+    for (cases) |c| {
+        var hdr = try qf.parseHeaderJson(a, c.st_json, c.data_len);
+        defer hdr.deinit();
+        var cfg = try qf.config_json.Config.parse(a, c.cfg_json);
+        defer cfg.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, &cfg, null);
+        defer res.deinit();
+        try std.testing.expect(res.isOk());
+        const wd = res.findWeight("w.weight") orelse return error.MissingWeight;
+        try std.testing.expectEqual(c.expected, wd.encoding);
+        try std.testing.expect(std.meta.eql(c.expected, wd.encoding));
+        _ = c.label;
+    }
+}

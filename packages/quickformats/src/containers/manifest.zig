@@ -140,19 +140,22 @@ pub const TensorOverride = struct {
     g_idx: ?[]const u8 = null,
     quant_map: ?[]const u8 = null,
 
-    /// Map manifest override fields 1-to-1 into `layout.Declared` independent of the detect arm.
-    /// Absent fields remain `null` so the layout rule supplies fixed values or defaults.
+    /// Map manifest override fields 1-to-1 into `layout.Declared` directly from `TENSOR_KEYS`,
+    /// independent of the detect arm. Absent fields remain `null` so the layout rule supplies
+    /// fixed values or defaults.
     pub fn declared(self: TensorOverride) layout.Declared {
-        return .{
-            .orientation = self.orientation,
-            .group_size = self.group_size,
-            .block_m = self.block_size,
-            .scale_dtype = self.scale_dtype,
-            .zero_point = self.zero_point,
-            .transform = self.transform,
-            .pack_order = self.pack_order,
-            .precision_sensitive = self.precision_sensitive,
-        };
+        var out: layout.Declared = .{};
+        inline for (TENSOR_KEYS) |entry| {
+            const maybe_target: ?[]const u8 = switch (entry.class) {
+                .declared => |target| target,
+                .policy => |target| target,
+                else => null,
+            };
+            if (maybe_target) |target| {
+                @field(out, target) = @field(self, entry.key);
+            }
+        }
+        return out;
     }
 };
 
@@ -263,7 +266,6 @@ comptime {
             @compileError("TensorOverride field '" ++ fname ++ "' missing from manifest.TENSOR_KEYS");
         }
     }
-    var mapped_declared_count: usize = 0;
     for (TENSOR_KEYS, 0..) |entry, i| {
         for (TENSOR_KEYS[i + 1 ..]) |other| {
             if (std.mem.eql(u8, entry.key, other.key)) {
@@ -272,7 +274,6 @@ comptime {
         }
         switch (entry.class) {
             .declared => |target| {
-                mapped_declared_count += 1;
                 var target_ok = false;
                 for (decl_names) |dfname| {
                     if (std.mem.eql(u8, dfname, target)) {
@@ -285,7 +286,6 @@ comptime {
                 }
             },
             .policy => |target| {
-                mapped_declared_count += 1;
                 var target_ok = false;
                 for (decl_names) |dfname| {
                     if (std.mem.eql(u8, dfname, target)) {
@@ -299,9 +299,6 @@ comptime {
             },
             else => {},
         }
-    }
-    if (mapped_declared_count != 8) {
-        @compileError("manifest.TENSOR_KEYS declared/policy count changed; update TensorOverride.declared()");
     }
 }
 

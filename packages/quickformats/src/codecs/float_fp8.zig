@@ -57,17 +57,6 @@ pub fn fp8DTypeForQuantFormat(qf: registry.QuantFormat) ?safetensors_meta.DTypeT
     };
 }
 
-/// Single-owner FP8 scale companion `DTypeTag -> ScaleDType` mapping (artifact header dtype).
-pub fn fp8ScaleDTypeFromTag(tag: safetensors_meta.DTypeTag) ?manifest.ScaleDType {
-    return switch (tag) {
-        .float32 => .f32,
-        .bfloat16 => .bf16,
-        .float16 => .f16,
-        .uint8 => .e8m0,
-        else => null,
-    };
-}
-
 pub const FloatDType = enum {
     float32,
     float16,
