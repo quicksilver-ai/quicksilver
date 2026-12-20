@@ -214,7 +214,7 @@ pub const SlabPool = struct {
             .event = ev,
             .alloc_hold_ctx = alloc_hc,
             .is_heap_core = true,
-            .max_pool_bytes = resolveDefaultMaxPoolBytes(),
+            .max_pool_bytes = DEFAULT_MAX_POOL_BYTES,
         };
         return core;
     }

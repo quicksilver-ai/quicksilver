@@ -8087,6 +8087,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
             .has_unified_memory = false,
             .matrix_accel = .none,
         },
+        .env = try qs.config.snapshot(),
     };
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Readback(f32).initWithHoldContext(discrete_dev, hc, 4));
 
@@ -8099,6 +8100,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
             .has_unified_memory = true,
             .matrix_accel = .none,
         },
+        .env = try qs.config.snapshot(),
     };
     FakeRb.buf_released = 0;
     var rb = try qs.Readback(u32).initWithHoldContext(uma_dev, hc, 4);

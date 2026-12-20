@@ -882,7 +882,7 @@ fn addEnvPluginNegChecks(
         .name = "env-plugin-neg-snapshot",
         .root_module = neg_mod,
     });
-    neg_obj.expect_errors = .{ .contains = "backend plugin images must never load process environment variables" };
+    neg_obj.expect_errors = .{ .contains = "quicksilver: backend plugin images must never load process environment variables; pass values from host via BackendConfig" };
     step.dependOn(&neg_obj.step);
 
     const pos_src = wf.add("plugin_env_read_positive.zig",
@@ -1624,9 +1624,12 @@ pub fn build(b: *std.Build) void {
     const qsenv_gen_docs_mod = b.createModule(.{
         .root_source_file = b.path("packages/qsenv/src/gen_docs.zig"),
         .target = b.graph.host,
-        .optimize = .ReleaseFast,
+        .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "qsenv", .module = qsenv_mod }},
+        .imports = &.{
+            .{ .name = "qsenv", .module = core_host.qsenv },
+            .{ .name = "fsopen", .module = core_host.fsopen },
+        },
     });
     const qsenv_gen_docs_exe = b.addExecutable(.{
         .name = "qsenv-gen-docs",

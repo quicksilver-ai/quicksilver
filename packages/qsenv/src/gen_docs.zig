@@ -2,10 +2,10 @@
 //! Host generator that renders `docs/ENVIRONMENT.md` deterministically from `qsenv.formatDocs()`.
 const std = @import("std");
 const qsenv = @import("qsenv");
+const fsopen = @import("fsopen");
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
-    const io = init.io;
 
     var arg_list: std.ArrayListUnmanaged([]const u8) = .empty;
     defer arg_list.deinit(gpa);
@@ -21,5 +21,5 @@ pub fn main(init: std.process.Init) !void {
     const md = try qsenv.formatDocs(gpa);
     defer gpa.free(md);
 
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = md });
+    try fsopen.replaceFile(gpa, fsopen.CWD, out_path, md, .{ .source = .project, .expect = .file });
 }

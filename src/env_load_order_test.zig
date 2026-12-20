@@ -19,7 +19,7 @@ test "ENV-O L1+L7: lastError then Context.init then discoverBackendsChecked load
     // 2. `Context.init` runs next. On headless CI without a GPU, accept missing-device errors
     //    but NEVER `InvalidEnvValue` or `PluginLoadFailed`.
     var ctx_opt: ?qs.Context = qs.Context.init(std.testing.allocator) catch |err| switch (err) {
-        qs.Error.NoMetalDevice, qs.Error.NoCudaDevice, qs.Error.BackendUnavailable => null,
+        qs.Error.NoMetalDevice, qs.Error.BackendUnavailable, qs.Error.UnsupportedOperation => null,
         else => return err,
     };
     defer if (ctx_opt) |*c| c.deinit();

@@ -3947,7 +3947,7 @@ pub fn mlx_metal_is_available(res: *bool) callconv(.c) c_int {
     }
     const ctx = getContext() catch |err| {
         res.* = false;
-        if (err == qs.Error.InvalidEnvValue) return -1;
+        if (err == root.Error.InvalidEnvValue) return -1;
         return 0;
     };
     res.* = (ctx.dev.info.backend == .metal);
