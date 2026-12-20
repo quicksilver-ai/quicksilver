@@ -30,12 +30,6 @@ fn createHostRevModule(
             return opts.createModule();
         }
     }
-    const root_sub = if (b.root.sub_path.len == 0) "." else b.root.sub_path;
-    const pkg_dir = b.root.root_dir.handle.realPathFileAlloc(b.graph.io, root_sub, b.allocator) catch {
-        const opts = b.addOptions();
-        opts.addOption([]const u8, "host_metal_backend_rev", "main");
-        return opts.createModule();
-    };
     const gen = b.addSystemCommand(&.{
         "/bin/sh",
         "-c",
@@ -56,7 +50,7 @@ fn createHostRevModule(
     });
     gen.setName("qpk-host-rev");
     gen.has_side_effects = true;
-    gen.addArg(pkg_dir);
+    gen.addDirectoryArg(b.path("."));
     const out_file = gen.addOutputFileArg("qpk_host_rev.zig");
     return b.createModule(.{
         .root_source_file = out_file,
