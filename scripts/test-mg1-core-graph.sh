@@ -11,6 +11,8 @@
 #   C6: duplicate `addTranslateC("src/c/qs_metal.h")` outside `quicksilverModules` fails (`MG-1:`).
 #   C7: `b.createModule("src/root.zig")` reached only via a `b.addTest` top-level step fails (`MG-1:`).
 #   C8: PG-Q control — `packages/quickpack/src/manifest.zig` listing `"scripts/qs_aot.zig"` passes `zig build zigcheck`.
+#   C9 (macOS): dropping `-include qs_no_env.h` from `quicksilverModules` `qs_metal.m` flags fails (`MG-1:`).
+#   C10: unresolved `src_path` (`b.path("src/does_not_exist_mg1.zig")`) fails closed (`INCOMPLETE:`).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -139,5 +141,24 @@ restore_work
 printf '\npub const mg1_pg_q_probe = [_][]const u8{"scripts/qs_aot.zig"};\n' >> "$WORK/packages/quickpack/src/manifest.zig"
 run_case "C8: PG-Q manifest.zig listing scripts/qs_aot.zig passes zigcheck" pass "" zigcheck -Dprecompile-metal=false
 
+# C9 (macOS): dropping `-include qs_no_env.h` from `quicksilverModules` `qs_metal.m` flags fails (`MG-1:`).
+if [ "$(uname -s)" = "Darwin" ]; then
+  restore_work
+  python3 - "$WORK/build.zig" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+needle = "quickdevice_build.objcFlagsForDep(b, qdev_dep, opts.test_probes)"
+assert needle in s, "missing objcFlagsForDep in build.zig"
+open(p, "w", encoding="utf-8").write(s.replace(needle, '&.{ "-fobjc-arc" }', 1))
+PY
+  run_case "C9: dropping -include qs_no_env.h from quicksilverModules qs_metal.m" fail "MG-1:" mg1-graph-audit -Dprecompile-metal=false
+fi
+
+# C10: unresolved src_path fails closed (`INCOMPLETE:`).
 restore_work
-echo "PASS MG-1 core resolved-graph suite: all cases verified (C0a-C8)"
+inject_before_core_audit '    _ = b.addModule("rogue_missing", .{ .root_source_file = b.path("src/does_not_exist_mg1.zig"), .target = target, .optimize = optimize });'
+run_case "C10: unresolved src_path fails closed" fail "INCOMPLETE:" mg1-graph-audit -Dprecompile-metal=false
+
+restore_work
+echo "PASS MG-1 core resolved-graph suite: all cases verified (C0a-C10)"
