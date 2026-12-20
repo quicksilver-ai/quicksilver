@@ -2,8 +2,9 @@
 
 //! Real-model Zig golden replay suite for `packages/quicktok`.
 //!
-//! Consumes `golden_manifest.json` produced by `scripts/quicktok/gen_golden.py --export-zig-dir`
-//! and replays all 4 pinned Apache-2.0 HuggingFace models directly through Zig's `Library`,
+//! Consumes `golden_manifest.json` produced by `scripts/quicktok/gen_golden.py --export-zig-dir`,
+//! verifies exact 1-to-1 SHA-256 bijection with `packages/quicktok/rust/src/allowlist.rs`, and
+//! replays all pinned Apache-2.0 HuggingFace models directly through Zig's `Library`,
 //! `Tokenizer.openModelDir`, `DecodeStream`, `normalizeChatRequestAlloc`, and `Template.openModelDir`.
 //! Run via `zig build quicktok-golden-test -Dquicktok-lib=<path> -Dquicktok-golden-manifest=<path>`.
 
@@ -12,6 +13,7 @@ const fsopen = @import("fsopen");
 const qt = @import("quicktok");
 const opts = @import("quicktok_golden_opts");
 
+const allowlist_rs_src = @embedFile("allowlist_rs");
 const testing = std.testing;
 
 const EncodeCase = struct {
@@ -49,8 +51,48 @@ const GoldenManifest = struct {
     models: []const ModelManifest,
 };
 
-test "quicktok golden: replay real HF models through Zig Tokenizer, DecodeStream, normalizer, and Template" {
+fn isHex64(s: []const u8) bool {
+    if (s.len != 64) return false;
+    for (s) |c| {
+        const ok = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Extract every `sha256_hex: "<64 lowercase hex>"` from `allowlist.rs`.
+fn parseAllowlistShas(allocator: std.mem.Allocator) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(allocator);
+
+    const needle = "sha256_hex:";
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, allowlist_rs_src, pos, needle)) |idx| {
+        pos = idx + needle.len;
+        while (pos < allowlist_rs_src.len and (allowlist_rs_src[pos] == ' ' or allowlist_rs_src[pos] == '\t' or allowlist_rs_src[pos] == '\n' or allowlist_rs_src[pos] == '\r')) {
+            pos += 1;
+        }
+        // Skip the struct field declaration (`pub sha256_hex: &'static str,`).
+        if (pos >= allowlist_rs_src.len or allowlist_rs_src[pos] != '"') continue;
+        const q2 = std.mem.indexOfScalarPos(u8, allowlist_rs_src, pos + 1, '"') orelse return error.InvalidAllowlistSha;
+        const hex = allowlist_rs_src[pos + 1 .. q2];
+        pos = q2 + 1;
+        if (!isHex64(hex)) return error.InvalidAllowlistSha;
+        // Refuse duplicate SHA-256 entries in allowlist.rs.
+        for (list.items) |prev| {
+            if (std.mem.eql(u8, prev, hex)) return error.DuplicateAllowlistSha;
+        }
+        try list.append(allocator, hex);
+    }
+    if (list.items.len == 0) return error.EmptyAllowlist;
+    return list.toOwnedSlice(allocator);
+}
+
+test "quicktok golden: allowlist bijection and replay of real HF models through Zig Tokenizer, DecodeStream, normalizer, and Template" {
     const gpa = testing.allocator;
+
+    const allowlist_shas = try parseAllowlistShas(gpa);
+    defer gpa.free(allowlist_shas);
 
     const raw_manifest = try fsopen.readAlloc(gpa, fsopen.CWD, opts.golden_manifest_path, .{
         .source = .typed,
@@ -63,13 +105,22 @@ test "quicktok golden: replay real HF models through Zig Tokenizer, DecodeStream
     });
     defer parsed.deinit();
 
-    // Refuse empty or truncated manifests (4 pinned Apache-2.0 models expected).
-    try testing.expect(parsed.value.models.len >= 4);
+    // Enforce exact 1-to-1 bijection between `allowlist.rs` and `golden_manifest.json`:
+    // an extra unverified allowlist entry or duplicate/missing manifest entry fails closed.
+    try testing.expectEqual(allowlist_shas.len, parsed.value.models.len);
+    for (allowlist_shas) |expected_sha| {
+        var count: usize = 0;
+        for (parsed.value.models) |m| {
+            if (std.mem.eql(u8, m.sha256, expected_sha)) count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), count);
+    }
 
     var lib = try qt.Library.open(opts.quicktok_lib_path);
     defer lib.close();
 
     for (parsed.value.models) |m| {
+        try testing.expect(isHex64(m.sha256));
         try testing.expect(m.encode_cases.len > 0);
         try testing.expect(m.decode_stream_cases.len > 0);
         try testing.expect(m.chat_cases.len > 0);

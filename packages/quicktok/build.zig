@@ -130,6 +130,9 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quicktok_golden_opts", .module = golden_opts.createModule() },
             },
         });
+        golden_mod.addAnonymousImport("allowlist_rs", .{
+            .root_source_file = b.path("rust/src/allowlist.rs"),
+        });
         const golden_tests = b.addTest(.{
             .name = "quicktok-golden-test",
             .root_module = golden_mod,

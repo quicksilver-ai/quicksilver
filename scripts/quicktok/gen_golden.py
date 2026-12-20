@@ -23,11 +23,15 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import importlib.metadata
 import json
 import os
+import re
 import sys
 import tempfile
+from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path
 
 import coverage
 import huggingface_hub
@@ -42,8 +46,10 @@ EXPECTED_MINIJINJA_VER = "2.24.0"
 EXPECTED_REGEX_BACKEND = "onig"
 EXPECTED_ABI_REV = 2
 EXPECTED_JINJA2_VER = "3.1.6"
+EXPECTED_MARKUPSAFE_VER = "3.0.4"
 EXPECTED_TRANSFORMERS_VER = "4.57.3"
 EXPECTED_COVERAGE_VER = "7.6.12"
+EXPECTED_HF_HUB_VER = "0.36.2"
 
 QT_OK = 0
 QT_ERR_INVALID_ARG = 1
@@ -62,13 +68,15 @@ MODELS = [
         "sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
         "injection_token": "<|im_end|>",
         "injection_token_id": 151645,
-        # Unreached Jinja2-compiled lines that are provably unreachable:
+        "expected_error_cases": frozenset({"tool_call_with_content_and_args_dict"}),
+        # Exact (stripped_compiled_line, missing_arc_count) -> occurrence count.
+        # Both unexpected unreached arcs AND stale excuses (a branch becoming reachable) fail the gate:
         # - Jinja2 compiler Namespace guard (`isinstance(..., Namespace)`)
         # - `tool_call.arguments is string` (D10 normalizer always parses JSON string arguments to objects)
-        "allowed_unreached_substrings": (
-            "isinstance(l_0_ns, Namespace)",
-            "environment.getattr(l_2_tool_call, 'arguments')",
-        ),
+        "expected_unreached": Counter({
+            ("if not isinstance(l_0_ns, Namespace):", 1): 2,
+            ("if t_5(environment.getattr(l_2_tool_call, 'arguments')):", 1): 1,
+        }),
     },
     {
         "name": "qwen3.5-0.8b",
@@ -79,27 +87,29 @@ MODELS = [
         "sha256": "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80",
         "injection_token": "<|im_end|>",
         "injection_token_id": 248046,
-        # Unreached Jinja2-compiled lines that are provably unreachable under D10:
+        "expected_error_cases": frozenset({"mid_system", "no_user_query", "developer_role"}),
+        # Exact (stripped_compiled_line, missing_arc_count) -> occurrence count under D10:
         # - Jinja2 compiler macro-arg & Namespace guards
         # - Multimodal list content (`render_content` list/image/video/text-item loop): D10 flattens
         #   text-part arrays to string and refuses non-text parts (QT_ERR_UNSUPPORTED_CONTENT_PART)
         # - Non-string/non-null/non-list content & empty messages: refused by D10 (QT_ERR_INVALID_ARG)
-        "allowed_unreached_substrings": (
-            "is missing:",
-            "isinstance(l_0_ns, Namespace)",
-            "isinstance(l_0_image_count, Namespace)",
-            "isinstance(l_0_video_count, Namespace)",
-            "elif (t_8(l_1_content) and (not t_9(l_1_content))):",
-            "for l_2_item in l_1_content:",
-            "'image' in l_2_item",
-            "'video' in l_2_item",
-            "'text' in l_2_item",
-            "if l_1_is_system_content:",
-            "if l_1_do_vision_count:",
-            "add_vision_id",
-            "elif (t_10(l_1_content) or t_14(l_1_content)):",
-            "if (not (undefined(name='messages')",
-        ),
+        "expected_unreached": Counter({
+            ("elif ('text' in l_2_item):", 2): 1,
+            ("elif (('video' in l_2_item) or (environment.getattr(l_2_item, 'type') == 'video')):", 2): 1,
+            ("elif (t_10(l_1_content) or t_14(l_1_content)):", 1): 1,
+            ("elif (t_8(l_1_content) and (not t_9(l_1_content))):", 1): 1,
+            ("for l_2_item in l_1_content:", 2): 1,
+            ("if ((('image' in l_2_item) or ('image_url' in l_2_item)) or (environment.getattr(l_2_item, 'type') == 'image')):", 2): 1,
+            ("if (not (undefined(name='messages') if l_0_messages is missing else l_0_messages)):", 1): 1,
+            ("if (undefined(name='add_vision_id') if l_2_add_vision_id is missing else l_2_add_vision_id):", 2): 2,
+            ("if l_1_content is missing:", 1): 1,
+            ("if l_1_do_vision_count is missing:", 1): 1,
+            ("if l_1_do_vision_count:", 2): 2,
+            ("if l_1_is_system_content:", 2): 2,
+            ("if not isinstance(l_0_image_count, Namespace):", 2): 1,
+            ("if not isinstance(l_0_ns, Namespace):", 1): 2,
+            ("if not isinstance(l_0_video_count, Namespace):", 2): 1,
+        }),
     },
     {
         "name": "smollm2-135m",
@@ -110,7 +120,8 @@ MODELS = [
         "sha256": "872be49dbb638044ad01b60388f48d469ff2980e5f0dccdc22ec907db54d0788",
         "injection_token": "<|im_end|>",
         "injection_token_id": 2,
-        "allowed_unreached_substrings": (),
+        "expected_error_cases": frozenset({"tool_call_null_content_and_reasoning"}),
+        "expected_unreached": Counter(),
     },
     {
         "name": "tinyllama-1.1b",
@@ -121,7 +132,8 @@ MODELS = [
         "sha256": "66291cf0045c2425a3a667cf3cbb7af2b11f09e025c02f97245323ab79119362",
         "injection_token": "</s>",
         "injection_token_id": 2,
-        "allowed_unreached_substrings": (),
+        "expected_error_cases": frozenset({"tool_call_null_content_and_reasoning"}),
+        "expected_unreached": Counter(),
     },
 ]
 
@@ -321,11 +333,36 @@ def verify_python_versions() -> None:
         ("tokenizers", tokenizers.__version__, EXPECTED_TOKENIZERS_VER),
         ("transformers", transformers.__version__, EXPECTED_TRANSFORMERS_VER),
         ("jinja2", jinja2.__version__, EXPECTED_JINJA2_VER),
+        ("markupsafe", importlib.metadata.version("MarkupSafe"), EXPECTED_MARKUPSAFE_VER),
         ("coverage", coverage.__version__, EXPECTED_COVERAGE_VER),
+        ("huggingface_hub", huggingface_hub.__version__, EXPECTED_HF_HUB_VER),
     ]
     for name, actual, expected in checks:
         if actual != expected:
             raise RuntimeError(f"pinned wheel mismatch for {name}: got {actual}, expected {expected}")
+
+
+def verify_allowlist_bijection() -> None:
+    """Prove every SHA-256 in `packages/quicktok/rust/src/allowlist.rs` has a golden entry here."""
+    allowlist_rs = Path(__file__).resolve().parents[2] / "packages/quicktok/rust/src/allowlist.rs"
+    if not allowlist_rs.is_file():
+        raise FileNotFoundError(f"allowlist source not found at {allowlist_rs}")
+    src = allowlist_rs.read_text(encoding="utf-8")
+    found = re.findall(r'sha256_hex:\s*"([0-9a-f]{64})"', src)
+    if not found:
+        raise AssertionError(f"no sha256_hex entries parsed from {allowlist_rs}")
+    if len(found) != len(set(found)):
+        raise AssertionError(f"duplicate sha256_hex entries in {allowlist_rs}")
+    rust_set = set(found)
+    golden_set = {m["sha256"] for m in MODELS}
+    if rust_set != golden_set:
+        missing_goldens = sorted(rust_set - golden_set)
+        missing_rust = sorted(golden_set - rust_set)
+        raise AssertionError(
+            f"allowlist.rs <-> MODELS sha256 mismatch: "
+            f"unverified_in_allowlist={missing_goldens}, absent_from_allowlist={missing_rust}"
+        )
+    print(f"[PASS] allowlist.rs <-> golden MODELS bijection ({len(rust_set)}/{len(rust_set)} sha256 entries)")
 
 
 def verify_d10_request_refusals(qt: QtLib) -> None:
@@ -521,6 +558,7 @@ def main() -> int:
     args = ap.parse_args()
 
     verify_python_versions()
+    verify_allowlist_bijection()
     qt = QtLib(args.lib)
     verify_d10_request_refusals(qt)
 
@@ -659,6 +697,7 @@ def main() -> int:
                     code = compile(py_src, py_file, "exec")
                     cov_tpl = jinja2.Template.from_code(env, code, env.make_globals(None), None)
 
+                    actual_error_cases: set[str] = set()
                     for cname, raw_req in chat_cases:
                         norm_json = qt.normalize(raw_req)
                         norm_obj = json.loads(norm_json)
@@ -689,11 +728,18 @@ def main() -> int:
                         if tools is not None:
                             ctx["tools"] = tools
                         try:
-                            _ = cov_tpl.render(**ctx)
-                        except Exception:
-                            pass
+                            cov_out = cov_tpl.render(**ctx)
+                            cov_err = None
+                        except Exception as e:
+                            cov_out = None
+                            cov_err = str(e)
 
                         if hf_err is not None:
+                            actual_error_cases.add(cname)
+                            if cov_err is None:
+                                raise AssertionError(
+                                    f"{m['name']} case {cname}: transformers raised {hf_err!r} but coverage template succeeded"
+                                )
                             if qt_rc != QT_ERR_TEMPLATE_ERROR:
                                 raise AssertionError(
                                     f"{m['name']} case {cname}: transformers raised {hf_err!r} but quicktok returned rc={qt_rc}"
@@ -704,6 +750,15 @@ def main() -> int:
                                 "expect_error": True,
                             })
                         else:
+                            if cov_err is not None:
+                                raise AssertionError(
+                                    f"{m['name']} case {cname}: coverage template raised {cov_err!r} while transformers succeeded"
+                                )
+                            if cov_out != hf_out:
+                                raise AssertionError(
+                                    f"{m['name']} case {cname}: coverage template output differs from transformers:\n"
+                                    f"  HF:  {hf_out!r}\n  COV: {cov_out!r}"
+                                )
                             if qt_rc != QT_OK:
                                 raise AssertionError(
                                     f"{m['name']} case {cname}: quicktok failed rc={qt_rc} ({qt_out!r}) while transformers succeeded"
@@ -732,23 +787,33 @@ def main() -> int:
                                 "token_ids": qt_e2e_ids,
                             })
 
+                    if actual_error_cases != m["expected_error_cases"]:
+                        raise AssertionError(
+                            f"{m['name']} error-case set mismatch: "
+                            f"actual={sorted(actual_error_cases)} expected={sorted(m['expected_error_cases'])}"
+                        )
+
                     cov.stop()
                     analysis = cov._analyze(py_file)
                     py_lines = py_src.splitlines()
                     missing_branches = sorted(analysis.missing_branch_arcs().items())
-                    unexpected = []
-                    for ln, arcs in missing_branches:
-                        src_ln = py_lines[ln - 1].strip() if 0 < ln <= len(py_lines) else ""
-                        if not any(sub in src_ln for sub in m["allowed_unreached_substrings"]):
-                            unexpected.append((ln, arcs, src_ln))
-                    if unexpected:
-                        details = "\n".join(f"  L{ln} -> {arcs}: {s}" for ln, arcs, s in unexpected)
+                    observed_unreached = Counter(
+                        (py_lines[ln - 1].strip() if 0 < ln <= len(py_lines) else "", len(arcs))
+                        for ln, arcs in missing_branches
+                    )
+                    expected_unreached = m["expected_unreached"]
+                    if observed_unreached != expected_unreached:
+                        extra = observed_unreached - expected_unreached
+                        stale = expected_unreached - observed_unreached
                         raise AssertionError(
-                            f"{m['name']} has {len(unexpected)} unreached reachable template branches:\n{details}"
+                            f"{m['name']} branch coverage mismatch:\n"
+                            f"  unreached_not_excused={dict(extra)}\n"
+                            f"  stale_excuses_now_reached={dict(stale)}"
                         )
                     print(
                         f"  [PASS] {len(chat_cases)}/{len(chat_cases)} transformers.apply_chat_template byte-exact + "
-                        f"double-BOS 0 diffs + 100% reachable branch coverage ({len(missing_branches)} audited compiler/D10 guards)"
+                        f"coverage render parity + double-BOS 0 diffs + exact error set ({len(actual_error_cases)}) + "
+                        f"100% reachable branch coverage ({sum(observed_unreached.values())} exact compiler/D10 guards)"
                     )
             finally:
                 qt.lib.qt_tpl_free(qt_tpl)
