@@ -3772,6 +3772,78 @@ test "quickpack.activation: reader lease shares project, pins store across relea
     try std.testing.expectEqual(@as(usize, 1), state.recovered);
 }
 
+test "quickpack.activation: hasPendingRecovery handles missing, regular, symlink, FIFO, and non-dir history" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const missing_hist = try std.fmt.allocPrint(alloc, "{s}/does-not-exist", .{root});
+    defer alloc.free(missing_hist);
+    try std.testing.expect(!activation.hasPendingRecovery(io, missing_hist));
+
+    // Non-directory history_dir -> false (NotDir).
+    const file_hist = try std.fmt.allocPrint(alloc, "{s}/not-a-dir", .{root});
+    defer alloc.free(file_hist);
+    try cwd.writeFile(io, .{ .sub_path = file_hist, .data = "x" });
+    try std.testing.expect(!activation.hasPendingRecovery(io, file_hist));
+
+    // Empty history dir -> false.
+    const hist = try std.fmt.allocPrint(alloc, "{s}/.qpk-history", .{root});
+    defer alloc.free(hist);
+    try cwd.createDirPath(io, hist);
+    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+
+    // Symlinked history_dir -> true (fail closed so exclusive recovery refuses symlink).
+    const sym_hist = try std.fmt.allocPrint(alloc, "{s}/sym-history", .{root});
+    defer alloc.free(sym_hist);
+    try cwd.symLink(io, ".qpk-history", sym_hist, .{});
+    try std.testing.expect(activation.hasPendingRecovery(io, sym_hist));
+
+    // Regular pending file -> true, then removed -> false.
+    const pending = try std.fmt.allocPrint(alloc, "{s}/pending", .{hist});
+    defer alloc.free(pending);
+    try cwd.writeFile(io, .{ .sub_path = pending, .data = "p" });
+    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try cwd.deleteFile(io, pending);
+    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+
+    // Regular journal file -> true, then removed -> false.
+    const journal = try std.fmt.allocPrint(alloc, "{s}/journal", .{hist});
+    defer alloc.free(journal);
+    try cwd.writeFile(io, .{ .sub_path = journal, .data = "j" });
+    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try cwd.deleteFile(io, journal);
+    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+
+    // Dangling symlink pending -> true (no-follow stat sees the symlink itself).
+    try cwd.symLink(io, "nonexistent-target", pending, .{});
+    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try cwd.deleteFile(io, pending);
+
+    // FIFO pending -> true without blocking.
+    const pending_z = try alloc.dupeSentinel(u8, pending, 0);
+    defer alloc.free(pending_z);
+    const c_fifo = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    try std.testing.expectEqual(@as(c_int, 0), c_fifo.mkfifo(pending_z.ptr, 0o600));
+    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try cwd.deleteFile(io, pending);
+
+    // Absolute history_dir path -> false when empty, true when journal exists (even dangling symlink).
+    const abs_hist = try cwd.realPathFileAlloc(io, hist, alloc);
+    defer alloc.free(abs_hist);
+    try std.testing.expect(!activation.hasPendingRecovery(io, abs_hist));
+    try cwd.symLink(io, "missing-journal-target", journal, .{});
+    try std.testing.expect(activation.hasPendingRecovery(io, abs_hist));
+    try cwd.deleteFile(io, journal);
+    try std.testing.expect(!activation.hasPendingRecovery(io, abs_hist));
+}
+
 test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned locks, and floating defaults" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -7377,6 +7449,26 @@ test "qpk-tag-verify: HEAD is exact-only and never falls back to refs/tags/HEAD 
         defer r.deinit(alloc);
         try std.testing.expectEqualStrings("HEAD", r.ref);
         try std.testing.expectEqualStrings(head_sha, r.expected.slice());
+    }
+
+    // 4. Case/prefix lookalikes ("head", "HEADS") are ordinary shorthand refs, not exact "HEAD".
+    const lower_head_sha = "5555555555555555555555555555555555555555";
+    const heads_branch_sha = "6666666666666666666666666666666666666666";
+    const with_lookalikes =
+        head_sha ++ "\tHEAD\n" ++
+        lower_head_sha ++ "\trefs/heads/head\n" ++
+        heads_branch_sha ++ "\trefs/heads/HEADS\n";
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, with_lookalikes, "head", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/head", r.ref);
+        try std.testing.expectEqualStrings(lower_head_sha, r.expected.slice());
+    }
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, with_lookalikes, "HEADS", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/HEADS", r.ref);
+        try std.testing.expectEqualStrings(heads_branch_sha, r.expected.slice());
     }
 }
 
