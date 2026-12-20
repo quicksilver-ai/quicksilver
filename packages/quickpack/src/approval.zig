@@ -1,6 +1,7 @@
 //! Build permits are local to this user and project. Never accept permits from
 //! a downloaded lockfile, manifest or package.
 const std = @import("std");
+const fsopen = @import("fsopen");
 const Sha = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 const manifest = @import("manifest.zig");
@@ -59,26 +60,27 @@ pub fn runtimeDigest(repo_url: []const u8, version: []const u8, commit_sha: []co
 }
 
 pub fn check(a: Allocator, io: std.Io, token: [64]u8, grant: bool) !void {
+    _ = io;
     const home = try @import("runtime.zig").quickpackHome(a);
     defer a.free(home);
     if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
     const dir = try std.fmt.allocPrint(a, "{s}/approvals", .{home});
     defer a.free(dir);
-    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, &token });
-    defer a.free(path);
-    const cwd = std.Io.Dir.cwd();
+    var dir_h = if (grant)
+        try fsopen.makeDirBeneath(a, fsopen.CWD, dir, .{ .source = .typed, .max_bytes = 0 })
+    else
+        try fsopen.openDir(a, fsopen.CWD, dir, .{ .source = .typed, .max_bytes = 0 });
+    defer dir_h.close();
     if (grant) {
-        try cwd.createDirPath(io, dir);
-        const file = cwd.createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
-            error.PathAlreadyExists => null,
+        const exists = if (fsopen.statNoFollow(a, dir_h.fd, &token)) |_| true else |err| switch (err) {
+            fsopen.Error.NotFound => false,
             else => return err,
         };
-        if (file) |f| {
-            defer f.close(io);
-            try f.writeStreamingAll(io, &token);
+        if (!exists) {
+            try fsopen.replaceFile(a, dir_h.fd, &token, &token, .{ .source = .project, .max_bytes = 0 });
         }
     }
-    const got = try cwd.readFileAlloc(io, path, a, .limited(65));
+    const got = try fsopen.readAlloc(a, dir_h.fd, &token, .{ .source = .project, .max_bytes = 65 });
     defer a.free(got);
     if (!std.mem.eql(u8, got, &token)) return error.InvalidPermit;
 }

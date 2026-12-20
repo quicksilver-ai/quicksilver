@@ -76,11 +76,10 @@ struct RingCopyCore {
             const qs_i32 p_rows = b.qs__op_ring_meta[1];
             const qs_i32 cap = b.qs__op_ring_meta[2];
             if (kh >= hkv2 || (qs_i32)m >= p_rows) return;
-            qs_i32 dst_pos = write_start + (qs_i32)m;
-            if (dst_pos >= cap) dst_pos -= cap;
-            if (dst_pos >= 0 && dst_pos < cap) {
+            const QsRingDstPos dst = qs_ring_dst_pos(write_start, m, cap);
+            if (dst.valid) {
                 src_linear_row = kh * (qs_u32)p_rows + m;
-                dst_linear_row = kh * (qs_u32)cap + (qs_u32)dst_pos;
+                dst_linear_row = kh * (qs_u32)cap + (qs_u32)dst.pos;
                 valid_src = 1u;
                 valid_dst = 1u;
             }

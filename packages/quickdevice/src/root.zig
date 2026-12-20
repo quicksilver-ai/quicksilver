@@ -20,10 +20,17 @@ pub const Os = profile.Os;
 pub const KeyValue = profile.KeyValue;
 pub const DeviceProfile = profile.DeviceProfile;
 pub const slugifyAlloc = profile.slugifyAlloc;
+pub const isSafeEndpointName = profile.isSafeEndpointName;
+pub const isSafeCIdent = profile.isSafeCIdent;
+pub const isSafeEnvVal = profile.isSafeEnvVal;
 
 pub const YamlError = yaml.YamlError;
+pub const ProfileDiagnostic = yaml.ProfileDiagnostic;
+pub const COMPLETE_PROFILE_MAX_BYTES = yaml.COMPLETE_PROFILE_MAX_BYTES;
 pub const ProfileOverlay = yaml.ProfileOverlay;
 pub const parseProfileYaml = yaml.parseProfileYaml;
+pub const parseCompleteProfile = yaml.parseCompleteProfile;
+pub const validateCompleteProfile = yaml.validateCompleteProfile;
 pub const parseOverlayYaml = yaml.parseOverlayYaml;
 pub const mergeDeclared = yaml.mergeDeclared;
 pub const mergeDeclaredYaml = yaml.mergeDeclaredYaml;
@@ -34,6 +41,7 @@ pub const ProbeOptions = probe.ProbeOptions;
 pub const CatalogEntry = probe.CatalogEntry;
 pub const CATALOG = &probe.CATALOG;
 pub const probeHost = probe.probeHost;
+pub const observeHostNax = probe.observeHostNax;
 
 pub const TargetSpec = matcher.TargetSpec;
 pub const Entry = matcher.Entry;

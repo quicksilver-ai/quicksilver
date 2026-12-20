@@ -79,6 +79,9 @@ FAKE_ZIG="$TMP/fake-zig"
 cat > "$FAKE_ZIG" <<'SH'
 #!/bin/sh
 set -eu
+if [ -n "${FAKE_ZIG_ARGS_LOG:-}" ]; then
+  printf '%s\n' "$@" > "$FAKE_ZIG_ARGS_LOG"
+fi
 prefix=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--prefix" ]; then
@@ -195,6 +198,53 @@ if [ "$rc" -ne 0 ] && [ ! -e "$native_archive" ] && grep -Fq "header does not ma
   pass "P6 mismatched header refused for native target ($NATIVE_TARGET) before exec"
 else
   fail "P6 mismatched header must fail closed for $NATIVE_TARGET" "rc=$rc out=$out"
+fi
+
+# P7 & P8 (Darwin-arm64): darwin-arm64 build passes -Dtarget=aarch64-macos.15.0 and enforces LC_BUILD_VERSION minos 15.0 via otool -l.
+if [ "$HOST_KEY" = "Darwin-arm64" ]; then
+  ZIG_ARGS_LOG="$TMP/darwin-zig-args.txt"
+  OTOOL_BIN="$TMP/otool-bin"
+  mkdir -p "$OTOOL_BIN"
+  cat > "$OTOOL_BIN/otool" <<'SH'
+#!/bin/sh
+cat <<EOF
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos ${MOCK_MINOS:-27.0}
+      sdk ${MOCK_SDK:-27.2}
+   ntools 1
+EOF
+SH
+  chmod 755 "$OTOOL_BIN/otool"
+
+  # P7 + P8a: darwin-arm64 must pass -Dtarget=aarch64-macos.15.0 and refuse minos != 15.0 (even when sdk == 15.0) before writing the archive.
+  rm -rf "$SANDBOX/zig-out" "$ZIG_ARGS_LOG"
+  rc_m=0
+  out_m="$(PATH="$OTOOL_BIN:$NO_FILE_BIN" MOCK_MINOS="27.0" MOCK_SDK="15.0" ZIG="$FAKE_ZIG" FAKE_ZIG_BIN="$FIXTURES/macho-arm64" FAKE_ZIG_ARGS_LOG="$ZIG_ARGS_LOG" \
+    "$NO_FILE_BIN/bash" "$SANDBOX/scripts/package-qpk.sh" darwin-arm64 2>&1)" || rc_m=$?
+  if [ -f "$ZIG_ARGS_LOG" ] && grep -Fqx -- "-Dtarget=aarch64-macos.15.0" "$ZIG_ARGS_LOG"; then
+    pass "P7 package-qpk.sh darwin-arm64 passes explicit -Dtarget=aarch64-macos.15.0"
+  else
+    fail "P7 package-qpk.sh darwin-arm64 must pass -Dtarget=aarch64-macos.15.0" "args=$(cat "$ZIG_ARGS_LOG" 2>/dev/null || echo missing)"
+  fi
+  if [ "$rc_m" -ne 0 ] && [ ! -e "$native_archive" ] && grep -Fq "minos is '27.0', expected '15.0'" <<< "$out_m"; then
+    pass "P8a package-qpk.sh darwin-arm64 refuses binary with minos 27.0 (sdk 15.0) before writing archive"
+  else
+    fail "P8a package-qpk.sh darwin-arm64 must refuse wrong minos" "rc=$rc_m out=$out_m"
+  fi
+
+  # P8b: passing case — minos 15.0 with distinct sdk 27.2 passes the minos gate for both binaries.
+  rm -rf "$SANDBOX/zig-out"
+  out_ok="$(PATH="$OTOOL_BIN:$NO_FILE_BIN" MOCK_MINOS="15.0" MOCK_SDK="27.2" ZIG="$FAKE_ZIG" FAKE_ZIG_BIN="$FIXTURES/macho-arm64" \
+    "$NO_FILE_BIN/bash" "$SANDBOX/scripts/package-qpk.sh" darwin-arm64 2>&1)" || true
+  if grep -Fq "qpk: minos 15.0" <<< "$out_ok" \
+     && grep -Fq "quickdevice: minos 15.0" <<< "$out_ok" \
+     && ! grep -Fq "minos is" <<< "$out_ok"; then
+    pass "P8b package-qpk.sh darwin-arm64 accepts minos 15.0 with distinct sdk 27.2 for both binaries"
+  else
+    fail "P8b package-qpk.sh darwin-arm64 must accept minos 15.0" "out=$out_ok"
+  fi
 fi
 
 echo "package-qpk tests: ${PASS} passed, ${FAIL} failed"
