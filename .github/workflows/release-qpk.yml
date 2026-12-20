@@ -66,6 +66,9 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
           tar -xf zig.tar.xz
           echo "$PWD/$dist" >> "$GITHUB_PATH"
+          if [ "${{ matrix.host }}" = "Darwin-arm64" ]; then
+            bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" --verify metal-toolchain
+          fi
       - name: Run native Quickpack and Quickdevice tests
         run: |
           test "$(zig version)" = 0.17.1
