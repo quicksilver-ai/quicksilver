@@ -41,6 +41,7 @@ const CoreModules = struct {
     quickdevice_dep: *std.Build.Dependency,
     quickgroup_common_header: *std.Build.Module,
     quickgroup_common_smoke_msl: *std.Build.Module,
+    metal_verify_record: *std.Build.Module,
     quickgroup_formats_msl: *std.Build.Module,
     quickgroup_attn_msl: *std.Build.Module,
     quickgroup_elem: *std.Build.Module,
@@ -79,6 +80,7 @@ const CoreModules = struct {
             self.quickdevice,
             self.quickgroup_common_header,
             self.quickgroup_common_smoke_msl,
+            self.metal_verify_record,
             self.quickgroup_formats_msl,
             self.quickgroup_attn_msl,
             self.quickgroup_elem,
@@ -170,6 +172,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     });
     const kg_common_hdr_mod = kg_common_dep.module("quickgroup_common_header");
     const kg_common_smoke_msl_mod = kg_common_dep.module("quickgroup_common_smoke_msl");
+    const metal_verify_record_mod = kg_common_dep.module("metal_verify_record");
     const kg_formats_msl_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/formats/msl.zig"),
         .target = opts.target,
@@ -261,6 +264,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         });
         const kg_hdr_host = kg_common_host_dep.module("quickgroup_common_header");
         const kg_smoke_host = kg_common_host_dep.module("quickgroup_common_smoke_msl");
+        const metal_verify_host = kg_common_host_dep.module("metal_verify_record");
         const kg_formats_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/formats/msl.zig"),
             .target = host,
@@ -305,11 +309,15 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .root_source_file = b.path("scripts/qs_aot.zig"),
             .target = host,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "metal_units", .module = metal_units_host }},
+            .imports = &.{
+                .{ .name = "metal_units", .module = metal_units_host },
+                .{ .name = "metal_verify_record", .module = metal_verify_host },
+            },
         });
         qs_aot_modules = b.allocator.dupe(*std.Build.Module, &.{
             kg_hdr_host,
             kg_smoke_host,
+            metal_verify_host,
             kg_formats_host,
             kg_llm_host,
             kg_ops_host,
@@ -491,6 +499,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickdevice_dep = qdev_dep,
         .quickgroup_common_header = kg_common_hdr_mod,
         .quickgroup_common_smoke_msl = kg_common_smoke_msl_mod,
+        .metal_verify_record = metal_verify_record_mod,
         .quickgroup_formats_msl = kg_formats_msl_mod,
         .quickgroup_attn_msl = kg_attn_msl_mod,
         .quickgroup_elem = kg_elem_mod,
@@ -1734,7 +1743,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/groups/common/src/validate_cli.zig"),
         .target = b.graph.host,
         .optimize = optimize,
-        .imports = &.{.{ .name = "quickgroup_common_smoke_msl", .module = core_host.quickgroup_common_smoke_msl }},
+        .imports = &.{
+            .{ .name = "quickgroup_common_smoke_msl", .module = core_host.quickgroup_common_smoke_msl },
+            .{ .name = "metal_verify_record", .module = core_host.metal_verify_record },
+        },
     });
     kg_val_cli_mod.addOptions("kg_val_opts", kg_val_opts);
     const kg_val_exe = b.addExecutable(.{
@@ -1751,6 +1763,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = core.quickgroup_common_smoke_msl },
+            .{ .name = "metal_verify_record", .module = core.metal_verify_record },
         },
     });
     kg_common_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
@@ -1838,6 +1851,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quickgroup_common_header", .module = kg_hdr_host_mod },
             .{ .name = "quickgroup_common_smoke_msl", .module = core_host.quickgroup_common_smoke_msl },
+            .{ .name = "metal_verify_record", .module = core_host.metal_verify_record },
         },
     });
     kg_common_host_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
@@ -2207,6 +2221,12 @@ pub fn build(b: *std.Build) void {
     const qs_aot_exe_shared = core.qs_aot_exe.?;
     const qs_aot_install = b.addInstallArtifact(qs_aot_exe_shared, .{});
     b.step("qs-aot-build", "Build the host AOT Metal precompiler CLI (qs-aot)").dependOn(&qs_aot_install.step);
+    const run_qs_aot_unit = b.addRunArtifact(b.addTest(.{
+        .name = "qs-aot-unit-test",
+        .filters = filters,
+        .root_module = qs_aot_exe_shared.root_module,
+    }));
+    test_step.dependOn(&run_qs_aot_unit.step);
 
     // Direct 3-step Metal AOT precompiler step (identity -> probes -> metallibs), exercised by scripts/test-toolchain-identity.sh.
     const precompile_metallibs_step = b.step("precompile-metallibs", "Run the 3-step Metal AOT precompiler (identity -> probes -> metallibs)");

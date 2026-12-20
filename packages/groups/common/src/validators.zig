@@ -16,6 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const kg_val_opts = @import("kg_val_opts");
+const metal_verify_record = @import("metal_verify_record");
 
 pub const MAX_ENTRIES: usize = 64;
 
@@ -55,46 +56,22 @@ pub const ParsedVerifyOutput = struct {
     admitted_ver: []const u8,
     full_ver: []const u8,
     installed_dir: []const u8,
+    developer_dir: []const u8,
 };
 
-/// Parse the 6-field TSV line from `fetch-pinned.sh --verify metal-toolchain`:
-/// `<metal_bin>\t<metallib_bin>\t<admitted_ver>\t<full_ver>\t<installed_dir>\t<developer_dir>`.
-/// Rejects multi-line output, wrong field count (must be exactly 6), or empty required fields.
+/// Parse the 6-field TSV line from `fetch-pinned.sh --verify metal-toolchain` via the
+/// single-owner `metal_verify_record.parse` parser.
 pub fn parseVerifyOutput(stdout: []const u8) ValidationError!ParsedVerifyOutput {
-    var line = stdout;
-    if (line.len > 0 and line[line.len - 1] == '\n') {
-        line = line[0 .. line.len - 1];
-        if (line.len > 0 and line[line.len - 1] == '\r') {
-            line = line[0 .. line.len - 1];
-        }
-    }
-    if (line.len == 0 or std.mem.indexOfAny(u8, line, "\r\n") != null) {
+    const rec = metal_verify_record.parse(stdout) catch
         return ValidationError.MetalToolchainVersionMismatch;
-    }
-
-    var fields: [6][]const u8 = undefined;
-    var count: usize = 0;
-    var it = std.mem.splitScalar(u8, line, '\t');
-    while (it.next()) |field| {
-        if (count >= fields.len) return ValidationError.MetalToolchainVersionMismatch;
-        fields[count] = field;
-        count += 1;
-    }
-    if (count != fields.len) return ValidationError.MetalToolchainVersionMismatch;
-
-    if (fields[0].len == 0 or fields[1].len == 0 or fields[2].len == 0 or fields[3].len == 0 or fields[5].len == 0) {
-        return ValidationError.MetalToolchainVersionMismatch;
-    }
-    const tool_dir = std.fs.path.dirname(fields[0]) orelse
-        return ValidationError.MetalToolchainVersionMismatch;
-
     return .{
-        .metal_bin = fields[0],
-        .metallib_bin = fields[1],
-        .tool_dir = tool_dir,
-        .admitted_ver = fields[2],
-        .full_ver = fields[3],
-        .installed_dir = fields[4],
+        .metal_bin = rec.metal_bin,
+        .metallib_bin = rec.metallib_bin,
+        .tool_dir = rec.toolDir(),
+        .admitted_ver = rec.admitted_ver,
+        .full_ver = rec.full_ver,
+        .installed_dir = rec.installed_dir,
+        .developer_dir = rec.developer_dir,
     };
 }
 
@@ -519,25 +496,21 @@ pub fn compileSmokeMetallibForTest(
     return mtlb_path;
 }
 
-test "validators: parseVerifyOutput requires exact 6 TSV fields and rejects malformed output" {
-    const ok = try parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\t/dev/dir\n");
-    try std.testing.expectEqualStrings("/tc/bin/metal", ok.metal_bin);
-    try std.testing.expectEqualStrings("/tc/bin/metallib", ok.metallib_bin);
-    try std.testing.expectEqualStrings("/tc/bin", ok.tool_dir);
-    try std.testing.expectEqualStrings("32023.921", ok.admitted_ver);
-    try std.testing.expectEqualStrings("32023.921.6", ok.full_ver);
-    try std.testing.expectEqualStrings("/tc/bin", ok.installed_dir);
-
-    const ok_empty_dir = try parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.922\t32023.922.4\t\t/dev/dir\n");
-    try std.testing.expectEqualStrings("32023.922.4", ok_empty_dir.full_ver);
-    try std.testing.expectEqualStrings("", ok_empty_dir.installed_dir);
-
-    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\n"));
-    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\t/dev/dir\textra\n"));
-    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\t/dev/dir\nsecond\n"));
-    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput(""));
-    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("/tc/bin/metal\t/tc/bin/metallib\t32023.921\t\t/tc/bin\t/dev/dir\n"));
-    try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput("bare_metal\t/tc/bin/metallib\t32023.921\t32023.921.6\t/tc/bin\t/dev/dir\n"));
+test "validators: parseVerifyOutput conforms to metal_verify_record single-owner rules" {
+    for (metal_verify_record.conformance_cases) |tc| {
+        if (tc.expected_error != null) {
+            try std.testing.expectError(ValidationError.MetalToolchainVersionMismatch, parseVerifyOutput(tc.input));
+        } else {
+            const ok = try parseVerifyOutput(tc.input);
+            try std.testing.expectEqualStrings("/tc/bin/metal", ok.metal_bin);
+            try std.testing.expectEqualStrings("/tc/bin/metallib", ok.metallib_bin);
+            try std.testing.expectEqualStrings("/tc/bin", ok.tool_dir);
+            try std.testing.expectEqualStrings("32023.922", ok.admitted_ver);
+            try std.testing.expectEqualStrings("32023.922.4", ok.full_ver);
+            try std.testing.expectEqualStrings("/tc/bin", ok.installed_dir);
+            try std.testing.expectEqualStrings("/dev/dir", ok.developer_dir);
+        }
+    }
 }
 
 test "validators: parseUniqueDefinedSymbols and verifyReadobjHeader reject duplicates, prefixes, and size mismatches" {
