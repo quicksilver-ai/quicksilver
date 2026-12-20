@@ -157,9 +157,9 @@ test "ZC1 test 3: bad escape sequences in string literals and quoted idents fail
     try std.testing.expectEqual(@as(usize, 0), r_ml.findings.items.len);
 }
 
-// ── Test 4: Violation after a `test` block fails; `*_test.zig` skipped while `*_tests.zig` checked ──
+// ── Test 4: Violation after a `test` block fails; `*_test.zig` and `*_tests.zig` are both checked ──
 
-test "ZC1 test 4: violation after a test block fails; *_test.zig skipped while *_tests.zig is checked" {
+test "ZC1 test 4: violation after a test block fails; *_test.zig and *_tests.zig are both checked" {
     const a = std.testing.allocator;
     const rows = [_]zc.Row{.{
         .id = "POST-TEST",
@@ -180,12 +180,11 @@ test "ZC1 test 4: violation after a test block fails; *_test.zig skipped while *
     defer r.deinit(a);
     try expectSingleFinding(&r, "POST-TEST", 5, 9, "afterTest");
 
-    // F6: `*_tests.zig` is NOT exempted when `include_tests = false`; `*_test.zig` IS exempted.
+    // Neither `*_tests.zig` nor `*_test.zig` is exempted by filename; only `test` blocks are skipped.
     var r_tests = try zc.checkSource(a, "src/foo_tests.zig", src, &rows, NO_ALLOW);
     defer r_tests.deinit(a);
     try expectSingleFinding(&r_tests, "POST-TEST", 5, 9, "afterTest");
 
-    // `*_test.zig` is skipped for this rule (with a clean non-test file in scope so ZC-SCOPE doesn't fire).
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -197,7 +196,66 @@ test "ZC1 test 4: violation after a test block fails; *_test.zig skipped while *
 
     var r_test = try zc.checkTree(a, io, tree_path, &rows, NO_ALLOW);
     defer r_test.deinit(a);
-    try std.testing.expectEqual(@as(usize, 0), r_test.findings.items.len);
+    try expectSingleFinding(&r_test, "POST-TEST", 5, 9, "afterTest");
+
+    // A `*_test.zig` whose violation lives strictly inside a `test` block is still skipped when `include_tests = false`.
+    const test_block_only =
+        "test \"inside test block only\" {\n" ++
+        "    _ = @" ++ "cImport({});\n" ++
+        "}\n";
+    var r_block_only = try zc.checkSource(a, "src/only_test.zig", test_block_only, &rows, NO_ALLOW);
+    defer r_block_only.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r_block_only.findings.items.len);
+}
+
+test "zigcheck (#861): src/x_test.zig with extern \"c\" fn dlopen gives PLG-DLOPEN finding" {
+    const a = std.testing.allocator;
+
+    var plg_dlopen: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "PLG-DLOPEN")) plg_dlopen = row;
+    }
+    var dl_row = plg_dlopen orelse return error.MissingPlgDlopenRow;
+    try std.testing.expect(!dl_row.include_tests);
+    dl_row.allow = &.{};
+    const single = [_]zc.Row{dl_row};
+
+    const bad_test_file =
+        "extern \"c\" fn dlopen([*:0]const u8, c_int) ?*anyopaque;\n" ++
+        "pub fn load() ?*anyopaque { return dlopen(\"x\", 0); }\n";
+    const owner_ok = "const std = @import(\"std\");\npub fn load() ?*anyopaque { return std.c.dlopen(null, .{}); }\n";
+
+    var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st.deinit(a);
+    var rep: zc.Report = .{};
+    defer rep.deinit(a);
+    try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "src/backend/registry.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "src/ext/plugin_registry.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "src/x_test.zig", bad_test_file, &single, NO_ALLOW, &st, &rep);
+    try st.finalize(a, &single, NO_ALLOW, &rep);
+    try std.testing.expect(hasFindingId(&rep, "PLG-DLOPEN"));
+    for (rep.findings.items) |f| {
+        try std.testing.expectEqualStrings("PLG-DLOPEN", f.row_id);
+        try std.testing.expectEqualStrings("src/x_test.zig", f.path);
+    }
+
+    // Code strictly inside a `test` block in `src/x_test.zig` remains skipped when `include_tests = false`.
+    const inside_test_only =
+        "test \"test-only dlopen probe\" {\n" ++
+        "    const std = @import(\"std\");\n" ++
+        "    _ = std.c.dlopen;\n" ++
+        "}\n";
+    var st2 = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st2.deinit(a);
+    var rep2: zc.Report = .{};
+    defer rep2.deinit(a);
+    try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
+    try zc.rules.checkBytes(a, "src/backend/registry.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
+    try zc.rules.checkBytes(a, "src/ext/plugin_registry.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
+    try zc.rules.checkBytes(a, "src/x_test.zig", inside_test_only, &single, NO_ALLOW, &st2, &rep2);
+    try st2.finalize(a, &single, NO_ALLOW, &rep2);
+    try std.testing.expectEqual(@as(usize, 0), rep2.findings.items.len);
 }
 
 // ── Test 5: Fail-closed self-test (ZC-PARSE, ZC-BYTES, ZC-SYMLINK, ZC-READ, ZC-SCOPE, ZC-STALE) ──
