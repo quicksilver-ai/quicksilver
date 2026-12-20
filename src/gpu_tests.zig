@@ -12463,6 +12463,114 @@ test "gpu: gather owner kernels give the same bytes from the precompiled and run
     }
 }
 
+test "gpu: gather owner keeps stock's astype layout, takes its empty exits, and refuses out-of-range indices with a message" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+    var err_buf: [256]u8 = undefined;
+    const E = 3;
+    const K = 8;
+    const N = 4;
+
+    // Stock's astype keeps a dense view's strides (copy.h:37-41): an f16 bank seen through
+    // swapaxes stays a transposed view in f32, so gather_mm reads it as b.T (gemv_gather).
+    var bt16: [E * N * K]f16 = undefined; // [e][n][k]
+    for (&bt16, 0..) |*v, i| v.* = @floatFromInt(@as(i64, @intCast(i % 7)) - 3);
+    const bt_sh = [_]c_int{ E, N, K };
+    const bt_store = m.mlx_array_new_data(@ptrCast(&bt16), &bt_sh, 3, .float16);
+    defer _ = m.mlx_array_free(bt_store);
+    var b_view = m.mlx_array_new();
+    defer _ = m.mlx_array_free(b_view);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&b_view, bt_store, 1, 2, s));
+    const view_box: *m.ArrayBox = @ptrCast(@alignCast(b_view.ctx.?));
+    const cast_box = try m.castBoxKeepStrides(view_box, .float32);
+    defer cast_box.release();
+    try std.testing.expectEqualSlices(i64, view_box.tensor.stridesSlice(), cast_box.tensor.stridesSlice());
+    try std.testing.expectEqual(qs.DType.float32, cast_box.tensor.dtype);
+
+    var a32: [2 * K]f32 = undefined;
+    for (&a32, 0..) |*v, i| v.* = @floatFromInt(@as(i64, @intCast(i % 5)) - 2);
+    const a_sh = [_]c_int{ 2, 1, K };
+    const a_arr = m.mlx_array_new_data(@ptrCast(&a32), &a_sh, 3, .float32);
+    defer _ = m.mlx_array_free(a_arr);
+    const idx_host = [_]u32{ 2, 0 };
+    const idx_sh = [_]c_int{2};
+    const idx = m.mlx_array_new_data(@ptrCast(&idx_host), &idx_sh, 1, .uint32);
+    defer _ = m.mlx_array_free(idx);
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_mm(&out, a_arr, b_view, none, idx, false, s));
+        const got = m.mlx_array_data_float32(out).?;
+        for (0..2) |r| for (0..N) |n| {
+            var want: f64 = 0;
+            for (0..K) |k| want += a32[r * K + k] * @as(f64, bt16[(idx_host[r] * N + n) * K + k]);
+            try std.testing.expectEqual(want, @as(f64, got[r * N + n]));
+        };
+    }
+
+    // Empty exits (matmul.cpp:3012-3023): an empty output keeps stock's shape, M included; an
+    // empty operand gives zeros.
+    const Empty = struct { a: []const c_int, b: []const c_int, want: []const c_int, zeros: bool };
+    const empties = [_]Empty{
+        .{ .a = &.{ 2, 3, K }, .b = &.{ E, K, 0 }, .want = &.{ 2, 3, 0 }, .zeros = false },
+        .{ .a = &.{ 2, 0, K }, .b = &.{ E, K, N }, .want = &.{ 2, 0, N }, .zeros = false },
+        .{ .a = &.{ 2, 1, 0 }, .b = &.{ E, 0, N }, .want = &.{ 2, 1, N }, .zeros = true },
+    };
+    const zero_store: [64]f32 = @splat(0);
+    for (empties) |c| {
+        const ea = m.mlx_array_new_data(@ptrCast(&zero_store), c.a.ptr, @intCast(c.a.len), .float32);
+        defer _ = m.mlx_array_free(ea);
+        const eb = m.mlx_array_new_data(@ptrCast(&zero_store), c.b.ptr, @intCast(c.b.len), .float32);
+        defer _ = m.mlx_array_free(eb);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const rc = m.mlx_gather_mm(&out, ea, eb, none, idx, false, s);
+        if (rc != 0) {
+            std.debug.print("[quicksilver] gather_mm a {any} b {any}: rc {d}: {s}\n", .{ c.a, c.b, rc, m.takeError(&err_buf) orelse "" });
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqualSlices(c_int, c.want, m.mlx_array_shape(out)[0..m.mlx_array_ndim(out)]);
+        if (c.zeros) for (m.mlx_array_data_float32(out).?[0..m.mlx_array_size(out)]) |v| try std.testing.expectEqual(@as(f32, 0), v);
+    }
+
+    // G5: an index outside the experts is refused with a message, by both entry points.
+    const bad_host = [_]u32{ 0, E };
+    const bad = m.mlx_array_new_data(@ptrCast(&bad_host), &idx_sh, 1, .uint32);
+    defer _ = m.mlx_array_free(bad);
+    const b32: [E * K * N]f32 = @splat(1);
+    const b_sh = [_]c_int{ E, K, N };
+    const b_arr = m.mlx_array_new_data(@ptrCast(&b32), &b_sh, 3, .float32);
+    defer _ = m.mlx_array_free(b_arr);
+    const KQ = 32;
+    const wq32: [E * N * KQ / 8]u32 = @splat(0x11111111);
+    const wq32_sh = [_]c_int{ E, N, KQ / 8 };
+    const wq_arr = m.mlx_array_new_data(@ptrCast(&wq32), &wq32_sh, 3, .uint32);
+    defer _ = m.mlx_array_free(wq_arr);
+    const sc: [E * N]f32 = @splat(1);
+    const sc_sh = [_]c_int{ E, N, 1 };
+    const sc_arr = m.mlx_array_new_data(@ptrCast(&sc), &sc_sh, 3, .float32);
+    defer _ = m.mlx_array_free(sc_arr);
+    const xq: [2 * KQ]f32 = @splat(1);
+    const xq_sh = [_]c_int{ 2, 1, KQ };
+    const xq_arr = m.mlx_array_new_data(@ptrCast(&xq), &xq_sh, 3, .float32);
+    defer _ = m.mlx_array_free(xq_arr);
+    for ([_]bool{ false, true }) |quantized| {
+        _ = m.takeError(&err_buf);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const rc = if (quantized)
+            m.mlx_gather_qmm(&out, xq_arr, wq_arr, sc_arr, sc_arr, none, bad, true, m.mlx_optional_int.some(32), m.mlx_optional_int.some(4), "affine", none, false, s)
+        else
+            m.mlx_gather_mm(&out, a_arr, b_arr, none, bad, false, s);
+        try std.testing.expectEqual(@as(c_int, -1), rc);
+        const msg = m.takeError(&err_buf) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, msg, "out of range") != null);
+    }
+}
+
 test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, not bf16" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();

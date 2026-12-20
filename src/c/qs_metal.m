@@ -822,27 +822,30 @@ QS_HIDDEN int qs_library_fn_constant_indices(
     MTLLanguageVersion lang_ver = detect_metal_version();
     uint8_t src_sha[CC_SHA256_DIGEST_LENGTH];
     compute_source_sha256(source, source_len, src_sha);
-    id<MTLLibrary> lib = nil;
+    int res = -1;
     pthread_mutex_lock(&g_lib_cache_mu);
     for (int i = 0; i < g_lib_cache_count; ++i) {
         if (g_lib_cache[i].dev == dev &&
             g_lib_cache[i].lang_ver == (uint32_t)lang_ver &&
             g_lib_cache[i].math_mode == (int32_t)math_mode &&
             memcmp(g_lib_cache[i].sha, src_sha, CC_SHA256_DIGEST_LENGTH) == 0) {
-            lib = (__bridge id<MTLLibrary>)g_lib_cache[i].lib;
+            id<MTLLibrary> lib = (__bridge id<MTLLibrary>)g_lib_cache[i].lib;
+            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:fn_name]];
+            if (fn != nil) {
+                res = 0;
+                for (NSString* key in fn.functionConstantsDictionary) {
+                    if (res == cap) {
+                        res = -1;
+                        break;
+                    }
+                    out_indices[res++] = (uint32_t)fn.functionConstantsDictionary[key].index;
+                }
+            }
             break;
         }
     }
     pthread_mutex_unlock(&g_lib_cache_mu);
-    if (lib == nil) return -1;
-    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:fn_name]];
-    if (fn == nil) return -1;
-    int n = 0;
-    for (NSString* key in fn.functionConstantsDictionary) {
-        if (n == cap) return -1;
-        out_indices[n++] = (uint32_t)fn.functionConstantsDictionary[key].index;
-    }
-    return n;
+    return res;
 }
 #endif
 

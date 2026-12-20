@@ -5456,21 +5456,39 @@ pub const rows = [_]Row{
         .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .prefix = "kg_gather_" }} } },
     },
     .{
-        // The gather entry points hand the operands to the owner: no take-then-matmul and no
-        // dequantized weight bank on these paths.
+        // Every function on the gather path hands the operands to the owner's kernels: no
+        // take-then-matmul and no dequantized weight bank, written in place or through the
+        // deleted helpers.
         .id = "GA-3",
         .added_by = "gather owner step 1a",
-        .scope = &.{"src/mlx_compat/mlx.zig"},
+        .scope = &.{ "src/mlx_compat/mlx.zig", "src/mlx_compat/gather.zig" },
         .include_tests = false,
         .rule = .{ .forbid_names_in_decls = .{
-            .decls = &.{ "mlx_gather_mm", "mlx_gather_qmm" },
+            .decls = &.{
+                "mlx_gather_mm",    "mlx_gather_qmm", "gatherMmViaOwner", "gatherQmmViaOwner", "gatherMm",
+                "gatherMmRhs",      "gatherMv",       "gatherQmm",        "gatherQmv",         "gatherQmmRhs",
+            },
             .names = &.{
                 .{ .exact = "mlx_take_axis" },
                 .{ .exact = "mlx_matmul" },
                 .{ .exact = "mlx_dequantize" },
                 .{ .exact = "dequantizeAdmitted" },
+                .{ .exact = "gatherMatmulRows" },
+                .{ .exact = "gatherDequantizeSelected" },
             },
         } },
+    },
+    .{
+        // The copying gather helpers stay deleted (gather owner step 1a).
+        .id = "GA-4",
+        .added_by = "gather owner step 1a",
+        .scope = &.{"src/"},
+        .owners = &.{},
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{ .names = &.{
+            .{ .exact = "gatherMatmulRows" },
+            .{ .exact = "gatherDequantizeSelected" },
+        } } },
     },
     .{
         .id = "VER-1",

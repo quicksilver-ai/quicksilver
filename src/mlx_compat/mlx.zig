@@ -2658,7 +2658,7 @@ fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox, w
     }
 }
 
-fn allocOutputBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
+pub fn allocOutputBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
     return allocBoxWithPolicy(dims, dt, true);
 }
 
@@ -5680,6 +5680,50 @@ fn castBox(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
     return encodeOpAlloc1(&.{src}, .{ .dims = src.tensor.shapeSlice(), .dt = target_dt }, RunnerAny.run, .{ src.tensor, params });
 }
 
+/// Stock's astype (gpu/primitives.cpp:40-42 with common/copy.h:37-41): a dense input in any stride
+/// order is cast element for element and keeps its strides; any other layout comes out row-major,
+/// as castBox makes it.
+pub fn castBoxKeepStrides(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
+    const t = src.tensor;
+    if (t.dtype == target_dt or t.isRowContiguous() or !isDense(t)) return castBox(src, target_dt);
+    var flat = t;
+    flat.ndim = 1;
+    flat.shape = @splat(0);
+    flat.strides = @splat(0);
+    flat.shape[0] = @intCast(t.elemCount());
+    flat.strides[0] = 1;
+    const flat_view = try makeViewBox(src, flat);
+    defer flat_view.release();
+    const cast_flat = try castBox(flat_view, target_dt);
+    defer cast_flat.release();
+    var out = cast_flat.tensor;
+    out.ndim = t.ndim;
+    out.shape = t.shape;
+    out.strides = t.strides;
+    return makeViewBox(cast_flat, out);
+}
+
+/// True when the elements fill a block of exactly elemCount slots: the strides of the dims longer
+/// than 1, sorted, are the running products of their extents (MLX's `flags().contiguous`).
+fn isDense(t: ext.Tensor) bool {
+    var dims: [ext.types.MAX_DIMS]usize = undefined;
+    var n: usize = 0;
+    for (0..t.ndim) |i| {
+        if (t.shape[i] <= 1) continue;
+        if (t.strides[i] <= 0) return false;
+        var at = n;
+        while (at > 0 and t.strides[dims[at - 1]] > t.strides[i]) : (at -= 1) dims[at] = dims[at - 1];
+        dims[at] = i;
+        n += 1;
+    }
+    var want: i64 = 1;
+    for (dims[0..n]) |i| {
+        if (t.strides[i] != want) return false;
+        want *= t.shape[i];
+    }
+    return true;
+}
+
 const BcastInfo2 = struct {
     ndim: usize,
     shape: [ext.types.MAX_DIMS]i32 = @splat(0),
@@ -6892,7 +6936,7 @@ pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_
     return mlx_reshape(res, bcast, &out_shape, nd, s);
 }
 
-fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits_opt: ?u64) ext.Error!*ArrayBox {
+pub fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits_opt: ?u64) ext.Error!*ArrayBox {
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
     const total: u32 = std.math.cast(u32, tmp_t.elemCount()) orelse return ext.Error.InvalidShape;
     if (total == 0) return allocOutputBox(dims, dt);
@@ -10141,6 +10185,33 @@ fn gatherOutDims(gi: GatherIndices, n_dim: i32) ?[ext.types.MAX_DIMS]i32 {
     return dims;
 }
 
+/// f16/f32 gather_mm as stock's ops.cpp builds it before eval (astype of a and b to the result
+/// dtype, the index broadcast, output gi.shape + [M, N]), then the gather owner.
+fn gatherMmViaOwner(res: *mlx_array, a_raw: *ArrayBox, b_raw: *ArrayBox, out_dt: ext.DType, lhs: ?*ArrayBox, rhs: ?*ArrayBox, sorted_indices: bool) c_int {
+    const ab = castBoxKeepStrides(a_raw, out_dt) catch return -1;
+    defer ab.release();
+    const bb = castBoxKeepStrides(b_raw, out_dt) catch return -1;
+    defer bb.release();
+    const at = ab.tensor;
+    const bt = bb.tensor;
+    if (at.ndim < 2 or at.shape[at.ndim - 1] != bt.shape[1]) return failErr("mlx_gather_mm: a.shape[-1] must equal b.shape[-2]");
+    const gi = gatherBroadcastIndices(lhs, rhs, at.shape[0 .. at.ndim - 2], bt.shape[0..1]) catch {
+        return failErr("mlx_gather_mm: indices must be integer and broadcast together");
+    };
+    defer gi.release();
+    if (gi.ndim + 2 > ext.types.MAX_DIMS) return failErr("mlx_gather_mm: output ndim exceeds MAX_DIMS");
+    var out_dims = gi.shape;
+    out_dims[gi.ndim] = at.shape[at.ndim - 2];
+    out_dims[gi.ndim + 1] = bt.shape[2];
+    return gather_owner.gatherMm(res, .{
+        .a = ab,
+        .b = bb,
+        .gi = gi,
+        .right_sorted = sorted_indices and lhs == null,
+        .out_dims = out_dims[0 .. gi.ndim + 2],
+    });
+}
+
 pub fn mlx_gather_mm(
     res: *mlx_array,
     a: mlx_array,
@@ -10157,17 +10228,12 @@ pub fn mlx_gather_mm(
     if (ab_raw.storage == .empty or bb_raw.storage == .empty or bb_raw.tensor.ndim != 3) return -1;
     const out_dt = promoteDType(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
     if (!isFloatDType(out_dt)) return failErr("mlx_gather_mm: the result dtype must be a real floating type");
-    // f16 and f32 go to the gather owner, which reads a and b in their own layouts as stock does;
-    // bf16 keeps the bf16 kernel until gather step 3.
-    const owner = !bf16KernelAdmits(out_dt);
+    // f16 and f32 go to the gather owner; bf16 keeps the bf16 kernel until gather step 3.
+    if (!bf16KernelAdmits(out_dt)) return gatherMmViaOwner(res, ab_raw, bb_raw, out_dt, optionalBox(lhs_indices), optionalBox(rhs_indices), sorted_indices);
 
-    if (owner) {
-        ab_raw.retain();
-        bb_raw.retain();
-    }
-    const ab_c = if (owner) ab_raw else ensureContiguousBox(ab_raw) catch return -1;
+    const ab_c = ensureContiguousBox(ab_raw) catch return -1;
     defer ab_c.release();
-    const bb_c = if (owner) bb_raw else ensureContiguousBox(bb_raw) catch return -1;
+    const bb_c = ensureContiguousBox(bb_raw) catch return -1;
     defer bb_c.release();
     const ab = castBox(ab_c, out_dt) catch return -1;
     defer ab.release();
@@ -10178,7 +10244,7 @@ pub fn mlx_gather_mm(
     const K: u32 = @intCast(bb.tensor.shape[1]);
     const N: u32 = @intCast(bb.tensor.shape[2]);
     if (K == 0 or E == 0 or ab.tensor.ndim < 2 or ab.tensor.shape[ab.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
-    if (!owner and ab.tensor.shape[ab.tensor.ndim - 2] != 1) return failErr("mlx_gather_mm: indexed gather_mm requires a.shape[-2] == 1");
+    if (ab.tensor.shape[ab.tensor.ndim - 2] != 1) return failErr("mlx_gather_mm: indexed gather_mm requires a.shape[-2] == 1");
     const lhs_rows: u32 = @intCast(ab.tensor.elemCount() / K);
 
     const gi = gatherBroadcastIndices(optionalBox(lhs_indices), optionalBox(rhs_indices), ab.tensor.shape[0 .. ab.tensor.ndim - 2], bb.tensor.shape[0..1]) catch {
@@ -10186,16 +10252,6 @@ pub fn mlx_gather_mm(
     };
     defer gi.release();
     const out_dims = gatherOutDims(gi, bb.tensor.shape[2]) orelse return failErr("mlx_gather_mm: output ndim exceeds MAX_DIMS");
-
-    if (owner and gi.count > 0 and N > 0) {
-        return gather_owner.gatherMm(res, .{
-            .a = ab,
-            .b = bb,
-            .gi = gi,
-            .right_sorted = sorted_indices and optionalBox(lhs_indices) == null,
-            .out_dims = out_dims[0 .. gi.ndim + 2],
-        });
-    }
 
     const out: *ArrayBox = if (gi.count > 0 and N > 0) blk: {
         if (lhs_rows == 0) return -1;
@@ -10235,6 +10291,38 @@ pub fn mlx_gather_mm(
     return 0;
 }
 
+/// f16/f32 gather_qmm as stock's ops.cpp builds it (astype of x, scales and biases to the result
+/// dtype, the index broadcast), then the gather owner.
+fn gatherQmmViaOwner(res: *mlx_array, qd: QuantDims, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, lhs: ?*ArrayBox, rhs: ?*ArrayBox, sorted_indices: bool, transpose: bool) c_int {
+    const xb = castBoxKeepStrides(boxFromArr(x).?, qd.out_dtype) catch return -1;
+    defer xb.release();
+    const sc = castBoxKeepStrides(boxFromArr(scales).?, qd.out_dtype) catch return -1;
+    defer sc.release();
+    const bi = castBoxKeepStrides(boxFromArr(biases).?, qd.out_dtype) catch return -1;
+    defer bi.release();
+    const wt = boxFromArr(w).?.tensor;
+    const gi = gatherBroadcastIndices(lhs, rhs, xb.tensor.shape[0 .. xb.tensor.ndim - 2], wt.shape[0..1]) catch {
+        return failErr("mlx_gather_qmm: indices must be integer and broadcast together");
+    };
+    defer gi.release();
+    const out_dims = gatherOutDims(gi, qd.n_dim) orelse return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
+    return gather_owner.gatherQmm(res, .{
+        .x = xb,
+        .w = boxFromArr(w).?,
+        .scales = sc,
+        .biases = bi,
+        .gi = gi,
+        .right_sorted = sorted_indices and lhs == null,
+        .transpose = transpose,
+        .group_size = @intCast(qd.group_size),
+        .bits = @intCast(qd.bits),
+        .K = qd.k_dim,
+        .N = qd.n_dim,
+        .E = wt.shape[0],
+        .out_dims = out_dims[0 .. gi.ndim + 2],
+    });
+}
+
 pub fn mlx_gather_qmm(
     res: *mlx_array,
     x: mlx_array,
@@ -10267,14 +10355,13 @@ pub fn mlx_gather_qmm(
         .transpose = transpose_w,
         .has_indices = has_indices,
     }) orelse return -1;
-    // f16 and f32 go to the gather owner, which reads x in its own layout as stock does; bf16
-    // keeps the bf16 kernel until gather step 3.
-    const owner = !bf16KernelAdmits(qd.out_dtype);
-    if (owner and !has_indices) return failErr("mlx_gather_qmm: without indices stock calls quantized_matmul with a batched w, which is unsupported");
+    // f16 and f32 go to the gather owner; bf16 keeps the bf16 kernel until gather step 3.
+    if (!bf16KernelAdmits(qd.out_dtype)) {
+        if (!has_indices) return failErr("mlx_gather_qmm: without indices stock calls quantized_matmul with a batched w, which is unsupported");
+        return gatherQmmViaOwner(res, qd, x, w, scales, biases, optionalBox(lhs_indices), optionalBox(rhs_indices), sorted_indices, transpose_w);
+    }
 
-    const x_raw = boxFromArr(x).?;
-    if (owner) x_raw.retain();
-    const xb_c = if (owner) x_raw else ensureContiguousBox(x_raw) catch return -1;
+    const xb_c = ensureContiguousBox(boxFromArr(x).?) catch return -1;
     defer xb_c.release();
     const xb = castBox(xb_c, qd.out_dtype) catch return -1;
     defer xb.release();
@@ -10286,28 +10373,6 @@ pub fn mlx_gather_qmm(
     defer gi.release();
     const out_dims = gatherOutDims(gi, qd.n_dim) orelse return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
     if (gi.count > 0 and qd.n_len > 0 and qd.x_rows == 0) return failErr("mlx_gather_qmm: indices select rows of an empty x");
-
-    if (owner and gi.count > 0 and qd.n_len > 0) {
-        const sc = castBox(boxFromArr(scales).?, qd.out_dtype) catch return -1;
-        defer sc.release();
-        const bi = castBox(boxFromArr(biases).?, qd.out_dtype) catch return -1;
-        defer bi.release();
-        return gather_owner.gatherQmm(res, .{
-            .x = xb,
-            .w = boxFromArr(w).?,
-            .scales = sc,
-            .biases = bi,
-            .gi = gi,
-            .right_sorted = sorted_indices and optionalBox(lhs_indices) == null,
-            .transpose = transpose_w,
-            .group_size = @intCast(qd.group_size),
-            .bits = @intCast(qd.bits),
-            .K = qd.k_dim,
-            .N = qd.n_dim,
-            .E = wt.shape[0],
-            .out_dims = out_dims[0 .. gi.ndim + 2],
-        });
-    }
 
     const wb = ensureContiguousBox(boxFromArr(w).?) catch return -1;
     defer wb.release();
