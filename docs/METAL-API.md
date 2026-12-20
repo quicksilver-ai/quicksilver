@@ -21,19 +21,19 @@ The SDK contains 32 explicit zero-mode error returns among the upstream names. N
 
 ## Fallback contract
 
-An unsupported name is never enough to authorize fallback. For a non-LLM operation such as a standalone FFT, let the existing MLX host own the inputs, call, stream and outputs. A missing LLM operation is a visible porting issue. If a future LLM requires an operation in the candidate list, promote that use to native review. Do not send Quicksilver-owned handles into upstream functions or switch providers in a captured graph. This policy adds no loader or fallback implementation.
+An unsupported name is never enough to authorize fallback. For a non-LLM operation such as a standalone FFT, let the existing MLX host own the inputs, call, stream and outputs. A missing LLM operation is a visible porting issue. If a future LLM requires an operation in the candidate list, promote that use to native review. Do not send Quicksilver-owned handles into upstream functions or switch providers in a captured graph. This policy adds no loader or fallback implementation. Inside Quicksilver, the `mlx_*` exports and the native operations call the same backend vtable. [ARCHITECTURE.md](ARCHITECTURE.md#one-image-one-set-of-c-globals) explains why a handle stays with the backend that created it.
 
 ## Evidence and limits
 
 The inventory uses the pinned MLX-C header manifest, Qwen4 worktree at `c6c09604` plus local edits, and TurboNAX `aa0091957f28c48d1923234ad29e6eeda053dca2` from the plugin manifest. Regenerate from Quicksilver with the following command.
 
 ```sh
-python3 scripts/abi/scope.py ../.worktrees/cs/feat-quicksilver-metal/plugins/qwen4_hint8 ../turbonax > docs/METAL-API.tsv
+python3 scripts/abi/scope.py <plugins-checkout>/plugins/qwen4_hint8 <turbonax-checkout> > docs/METAL-API.tsv
 ```
 
 The scan counts direct Zig call spellings in model sources and separately identifies wrapper delegation, explicit refusals and TurboNAX references. It omits dedicated test files, the SDK wrapper, host Metal launch and bridge internals from the model column. Inline tests and inactive paths can appear. Indirect dispatch, aliases and runtime frequencies require tracing. The TurboNAX column covers the library, including code outside Qwen4. A zero indicates no matching pattern in this scan.
 
-Existing M1 receipts under `~/qwen4-work/run-zero-mlx-smoke1/runs` show identical P01 text SHA-256 for `W12_DET_STOCK`, `W12_DET_QS_PG0` and `W12_DET_QS_PG1` with the same plugin digest prefix `ba0fbedccac6`, 17,725 prompt tokens and 1,024 completion tokens. The output hash was `87ee1b39ed94758fd6ca5b9d22424c381830d81b874713ba2a5794eb5c773fd7`. A different build (`6b2c4164c17d`) diverged in `W12_QS_P01_FULL` and matched in `W12_OK_P01_FULL` with precompilation disabled. Preserve build and flags with each parity claim. Text hashes do not establish logit equivalence.
+Existing local M1 receipts, which are not in this repository, show identical P01 text SHA-256 for `W12_DET_STOCK`, `W12_DET_QS_PG0` and `W12_DET_QS_PG1` with the same plugin digest prefix `ba0fbedccac6`, 17,725 prompt tokens and 1,024 completion tokens. The output hash was `87ee1b39ed94758fd6ca5b9d22424c381830d81b874713ba2a5794eb5c773fd7`. A different build (`6b2c4164c17d`) diverged in `W12_QS_P01_FULL` and matched in `W12_OK_P01_FULL` with precompilation disabled. Preserve build and flags with each parity claim. Text hashes do not establish logit equivalence.
 
 ## Native verification
 
