@@ -1105,7 +1105,11 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
             }
             try testing.expect(std.mem.indexOf(u8, all.items, "431 Request Header Fields Too Large") != null);
             const sep = std.mem.indexOf(u8, all.items, "\r\n\r\n") orelse return error.MalformedResponse;
+            const hdrs_431 = all.items[0..sep];
             const json_body = all.items[sep + 4 ..];
+            var expected_cl_buf: [64]u8 = undefined;
+            const expected_cl = try std.fmt.bufPrint(&expected_cl_buf, "content-length: {d}", .{json_body.len});
+            try testing.expect(std.mem.endsWith(u8, hdrs_431, expected_cl));
             const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_body, .{});
             defer parsed.deinit();
             try testing.expect(parsed.value == .object);
@@ -1136,4 +1140,22 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
         try testing.expectEqual(@as(u32, 1), fake.finished_count.load(.acquire));
         try testing.expect(fake.running_cancel_observed.load(.acquire) >= 1);
     }
+}
+
+test "engine_host: tokenizeAlloc returns TokenizerOverflow cleanly without double-free" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .context_window = 128 };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 0, null);
+    defer host.close();
+
+    const oversized = try gpa.alloc(u8, 70_000);
+    defer gpa.free(oversized);
+    @memset(oversized, 'a');
+
+    try testing.expectError(error.TokenizerOverflow, host.tokenizeAlloc(gpa, oversized, false));
 }

@@ -222,12 +222,12 @@ pub const EngineHost = struct {
         var cap: usize = @min(@max(text.len + 16, 64), max_cap);
         while (true) {
             const buf = try allocator.alloc(u32, cap);
-            errdefer allocator.free(buf);
-
             const n = tok_fn(self.handle, qe.Str.of(text), specials, buf.ptr, buf.len);
             if (n < buf.len) {
-                if (n == buf.len) return buf;
-                return allocator.realloc(buf, n);
+                return allocator.realloc(buf, n) catch |err| {
+                    allocator.free(buf);
+                    return err;
+                };
             }
             allocator.free(buf);
             if (cap >= max_cap) return error.TokenizerOverflow;
