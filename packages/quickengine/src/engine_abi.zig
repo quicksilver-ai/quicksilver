@@ -103,6 +103,20 @@ pub const Host = extern struct {
     progress: ?*const fn (ctx: *anyopaque, what: Progress, n: i64) callconv(.c) void = null,
 };
 
+/// Engine open parameters (pinned 112-byte `mlx_serve_engine_v1` C-ABI layout).
+///
+/// Both `settings_json` (offset 72) and `options_json` (offset 88) are retained in the ABI
+/// layout for binary compatibility with `mlx_serve_engine_v1` plugins:
+/// - `settings_json`: optional JSON object of host/model-level settings defined by external
+///   `mlx_serve_engine_v1` hosts (pass empty `Str{}` when unused). Engines that do not separate
+///   host settings from engine options accept empty `settings_json` and must fail closed
+///   (`Verdict.code = .unsupported`) on unrecognized keys when non-empty.
+/// - `options_json`: canonical JSON object for engine-owned open-time tuning options (the
+///   single channel targeted by `qsr` serving recipes' `serve.engine_options` and
+///   `--engine-options`). Each engine owns its `options_json` schema and must fail closed
+///   (`Verdict.code = .unsupported`) on unknown keys when non-empty.
+///
+/// Distinct from `Request.options_json`, which carries per-request engine options on `submit`.
 pub const Open = extern struct {
     size: u32 = @sizeOf(Open),
     model_dir: Str,
@@ -111,7 +125,9 @@ pub const Open = extern struct {
     context: u32,
     max_concurrent: u32,
     memory_budget: u64,
+    /// Optional host/model-level settings JSON (ABI-pinned at offset 72; empty when unused).
     settings_json: Str,
+    /// Canonical engine-owned open-time options JSON (ABI-pinned at offset 88; fail closed on unknown keys).
     options_json: Str,
     host: *const Host,
 };
@@ -207,6 +223,7 @@ pub const Request = extern struct {
     tool_gate: ?*const ToolGate = null,
     cache: CacheHint = .{},
     background: bool = false,
+    /// Per-request engine-owned options JSON (distinct from open-time `Open.options_json`).
     options_json: Str = .{},
     no_drafts: bool = false,
     prompt_logprobs: bool = false,
