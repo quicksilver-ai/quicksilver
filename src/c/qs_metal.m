@@ -910,6 +910,12 @@ QS_HIDDEN void* qs_pipeline_compile_metallib(
     }
 }
 
+QS_HIDDEN uint32_t qs_pipeline_static_tg_memory_length(void* pso) {
+    if (pso == NULL) return 0u;
+    id<MTLComputePipelineState> p = (__bridge id<MTLComputePipelineState>)pso;
+    return (uint32_t)p.staticThreadgroupMemoryLength;
+}
+
 QS_HIDDEN void qs_pipeline_release(void* pso) {
     if (pso == NULL) return;
     @autoreleasepool {

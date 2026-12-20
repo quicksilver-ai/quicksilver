@@ -698,6 +698,9 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
                 .raw = ck.raw orelse return Error.PipelineCompileFailed,
                 .max_threads_per_block = ck.max_threads_per_block,
                 .warp_size = ck.warp_size,
+                // ABI v2 QsBackendCompiledKernel does not carry static threadgroup memory length;
+                // set explicitly to null so occupancy-floor gates fail closed.
+                .static_tg_memory_bytes = null,
             };
         }
         fn callEventValue(ev: *anyopaque) u64 {
