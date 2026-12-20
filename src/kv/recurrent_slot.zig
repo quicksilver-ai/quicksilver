@@ -21,7 +21,7 @@
 
 const std = @import("std");
 const types = @import("../types.zig");
-const lifecycle_handle = @import("../lifecycle/handle.zig");
+const lifecycle_handle = @import("lifecycle_handle");
 const ledger = @import("ledger.zig");
 
 const Allocator = std.mem.Allocator;

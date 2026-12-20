@@ -116,6 +116,12 @@ int qs_mlx_fast_metal_kernel_set_write_mask(void* kernel_ctx, uint32_t write_in_
 // A payload destructor may run on any thread (including a backend command-buffer completion
 // thread) once the last host and GPU reference drops, and must not call `mlx_*` APIs.
 
+// Zero-copy host-writable staging contract (`mlx_empty` + `mlx_array_data_raw`):
+// Outside a Zig `tls_session`, `mlx_empty` returns a GPU-idle pooled slab. Host-scatter callers
+// must acquire a writable pointer via `mlx_array_data_raw` (never by casting read-only typed
+// accessors such as `mlx_array_data_uint8`) and overwrite every byte later read by GPU ops
+// (warm pooled slabs have unspecified contents).
+
 // Static bump-pointer scratch Arena (256-byte aligned, zero per-step malloc).
 // Lifetime contract:
 // - `qs_ext_arena_reset` waits for committed Quicksilver command buffers holding the arena to

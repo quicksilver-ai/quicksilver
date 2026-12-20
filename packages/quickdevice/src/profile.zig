@@ -220,13 +220,14 @@ pub const Provenance = struct {
     unified_memory: Origin = .missing,
     memory_bandwidth_gbs: Origin = .missing,
     shared_mem_kb: Origin = .missing,
+    slc_exclusive_bytes: Origin = .missing,
     max_threads_per_group: Origin = .missing,
     driver_version: Origin = .missing,
     runtime_abi: Origin = .missing,
     os_version: Origin = .missing,
 };
 
-/// Enum of the 17 scalar fields owned by `Provenance` (in `Provenance` declaration order).
+/// Enum of the 18 scalar fields owned by `Provenance` (in `Provenance` declaration order).
 pub const ScalarField = std.meta.FieldEnum(Provenance);
 
 /// Field value type for a scalar field `f` in `DeviceProfile`.
@@ -242,14 +243,14 @@ pub fn isUnsetString(s: []const u8) bool {
 
 /// Single scalar-unset rule for every field in `Provenance` (Invariant 2):
 /// - `[]const u8`: `""` or `"unknown"` (any case)
-/// - `u32`: `0`
+/// - `u32` / `u64`: `0`
 /// - `Vendor` / `Arch` / `Os`: `.unknown`
 /// - `bool` (`unified_memory`): no unset value (presence is provenance-only; missing holds `false`)
 pub fn isUnset(comptime f: ScalarField, value: ScalarFieldType(f)) bool {
     const T = ScalarFieldType(f);
     return switch (T) {
         []const u8 => isUnsetString(value),
-        u32 => value == 0,
+        u32, u64 => value == 0,
         Vendor, Arch, Os => value == .unknown,
         bool => false,
         else => @compileError("unsupported DeviceProfile scalar field type for " ++ @tagName(f)),
@@ -261,7 +262,7 @@ pub fn canonicalUnset(comptime f: ScalarField) ScalarFieldType(f) {
     const T = ScalarFieldType(f);
     return switch (T) {
         []const u8 => "",
-        u32 => 0,
+        u32, u64 => 0,
         Vendor, Arch, Os => .unknown,
         bool => false,
         else => @compileError("unsupported DeviceProfile scalar field type for " ++ @tagName(f)),
@@ -458,6 +459,9 @@ pub const DeviceProfile = struct {
     unified_memory: bool = false,
     memory_bandwidth_gbs: u32 = 0,
     shared_mem_kb: u32 = 0,
+    /// Optional static chip SLC exclusive budget (bytes; 0 = unset / `.missing`).
+    /// Schema v1 optional field (Lane Q ruling: uncited SKUs remain 0; `QsDeviceSummary` untouched).
+    slc_exclusive_bytes: u64 = 0,
     max_threads_per_group: u32 = 0,
     driver_version: []const u8 = "",
     os_version: []const u8 = "",
@@ -499,6 +503,7 @@ pub const DeviceProfile = struct {
             .unified_memory = self.unified_memory,
             .memory_bandwidth_gbs = self.memory_bandwidth_gbs,
             .shared_mem_kb = self.shared_mem_kb,
+            .slc_exclusive_bytes = self.slc_exclusive_bytes,
             .max_threads_per_group = self.max_threads_per_group,
         };
         errdefer copy.deinit(allocator);

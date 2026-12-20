@@ -82,6 +82,12 @@ pub const DoubleBufferedScheduler = struct {
         return initWithHoldContext(dev, arena_capacity_bytes, hold_mod.fallbackContext());
     }
 
+    /// Context-owned constructor (Epic #464 Rev 2.8 §4.2): binds both ping-pong arenas directly
+    /// to `ctx.holdContext()` so D4 context-lost faults stay scoped to `ctx` (never `fallbackContext()`).
+    pub fn initWithContext(ctx: anytype, arena_capacity_bytes: usize) Error!DoubleBufferedScheduler {
+        return initWithHoldContext(ctx.dev, arena_capacity_bytes, ctx.holdContext());
+    }
+
     pub fn initWithHoldContext(
         dev: device.Device,
         arena_capacity_bytes: usize,

@@ -1228,7 +1228,7 @@ pub const EngineRuntime = struct {
             const req = lane.req;
             const rem = req.max_tokens - req.emitted;
             if (!req.no_drafts and req.logprobs == 0 and rem > 1) {
-                if (self.trySpeculativeRound(lanes, idx, rem, verify_logits_flat, scratch)) {
+                if (self.applyVerdict(lanes, idx, rem, verify_logits_flat, scratch)) {
                     return;
                 }
             }
@@ -1321,9 +1321,10 @@ pub const EngineRuntime = struct {
         }
     }
 
-    /// Attempts one speculative draft+verify round for `lanes.items[idx]`.
+    /// Single verdict owner for speculative draft+verify rounds on `lanes.items[idx]`
+    /// (Area 6 Rev 2.8 §4.2: replaces `trySpeculativeRound`; zero coexisting verdict paths).
     /// Returns `true` if handled (including completion/failure); `false` to fall back to plain decode.
-    fn trySpeculativeRound(
+    fn applyVerdict(
         self: *EngineRuntime,
         lanes: *std.ArrayListUnmanaged(ActiveLane),
         idx: usize,

@@ -2933,14 +2933,10 @@ test "residency rev3.0 T4 (G016): user session (.idle) acquiring X's class while
     try std.testing.expectEqual(@as(u32, 1), pb_x.buf.ownerHold().?.openCount());
     try std.testing.expectEqual(@as(u32, 0), pb_x.buf.ownerHold().?.foreignCount());
 
-    // User session uses condition (b) (`.idle`: `acquireForGpu` / `acquireForGpuAvoiding`).
+    // User session uses condition (b) (`.idle`: `acquireForGpu`).
     const pb_sess = try pool.acquireForGpu(4096);
     try std.testing.expect(pb_sess.buf.raw != x_raw);
     pool.release(pb_sess);
-
-    const pb_sess_av = try pool.acquireForGpuAvoiding(4096, &.{}, &.{});
-    try std.testing.expect(pb_sess_av.buf.raw != x_raw);
-    pool.release(pb_sess_av);
 
     enc.end();
     cb_tl.release();

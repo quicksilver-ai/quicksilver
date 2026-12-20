@@ -3571,7 +3571,7 @@ test "#415 (Test 1): round-trip presence over every field in Provenance" {
             defer p.deinit(a);
             if (FT == []const u8) {
                 try p.setField(a, f, "real-value", .declared);
-            } else if (FT == u32) {
+            } else if (FT == u32 or FT == u64) {
                 try p.setField(a, f, 42, .declared);
             } else if (FT == qd.Vendor) {
                 try p.setField(a, f, .apple, .declared);
@@ -3596,7 +3596,7 @@ test "#415 (Test 1): round-trip presence over every field in Provenance" {
         const FT = qd.profile.ScalarFieldType(f);
         const unset_lines: []const []const u8 = if (FT == []const u8)
             &.{ "schema_version: 1\n" ++ fname ++ ": \"\"\n", "schema_version: 1\n" ++ fname ++ ": unknown\n", "schema_version: 1\n" ++ fname ++ ": UNKNOWN\n" }
-        else if (FT == u32)
+        else if (FT == u32 or FT == u64)
             &.{"schema_version: 1\n" ++ fname ++ ": 0\n"}
         else if (FT == qd.Vendor or FT == qd.Arch or FT == qd.Os)
             &.{"schema_version: 1\n" ++ fname ++ ": unknown\n"}
@@ -4897,4 +4897,56 @@ test "#826 S1 F6/F7/F8: forced refusal diagnostic, --device file overlay + catal
         var det_buf: [128]u8 = undefined;
         try testing.expectEqualStrings("nax_int8 (declared)", sel.mismatches[0].outcome.formatDetail(&det_buf).?);
     }
+}
+
+test "quickdevice: slc_exclusive_bytes optional u64 parsing, 0-omission, round-trip, and negative refusals (Lane Q / #483)" {
+    const a = testing.allocator;
+
+    // 1. Default profile has slc_exclusive_bytes == 0 and provenance == .missing; serializer omits key.
+    var base: qd.DeviceProfile = .{};
+    defer base.deinit(a);
+    try testing.expectEqual(@as(u64, 0), base.slc_exclusive_bytes);
+    try testing.expectEqual(qd.profile.Origin.missing, base.provenance.slc_exclusive_bytes);
+    const base_yaml = try qd.serializeYaml(a, &base);
+    defer a.free(base_yaml);
+    try testing.expect(std.mem.indexOf(u8, base_yaml, "slc_exclusive_bytes") == null);
+
+    // 2. Valid non-zero u64 parses cleanly, sets provenance, serializes, and round-trips.
+    const slc_yaml =
+        \\schema_version: 1
+        \\name: m5-test
+        \\slc_exclusive_bytes: 100663296
+        \\
+    ;
+    var parsed = try qd.mergeDeclaredYaml(a, &base, slc_yaml);
+    defer parsed.deinit(a);
+    try testing.expectEqual(@as(u64, 100_663_296), parsed.slc_exclusive_bytes);
+    try testing.expectEqual(qd.profile.Origin.declared, parsed.provenance.slc_exclusive_bytes);
+
+    const emitted = try qd.serializeYaml(a, &parsed);
+    defer a.free(emitted);
+    try testing.expect(std.mem.indexOf(u8, emitted, "slc_exclusive_bytes: 100663296\n") != null);
+
+    var roundtrip = try qd.mergeDeclaredYaml(a, &base, emitted);
+    defer roundtrip.deinit(a);
+    try testing.expectEqual(@as(u64, 100_663_296), roundtrip.slc_exclusive_bytes);
+
+    // 3. Zero parses cleanly as u64 = 0 and is omitted on serialization.
+    var parsed_zero = try qd.mergeDeclaredYaml(a, &base, "schema_version: 1\nslc_exclusive_bytes: 0\n");
+    defer parsed_zero.deinit(a);
+    try testing.expectEqual(@as(u64, 0), parsed_zero.slc_exclusive_bytes);
+    const emitted_zero = try qd.serializeYaml(a, &parsed_zero);
+    defer a.free(emitted_zero);
+    try testing.expect(std.mem.indexOf(u8, emitted_zero, "slc_exclusive_bytes") == null);
+
+    // 4. Reject negative, float, string, and u64 overflow fail-closed.
+    try testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "schema_version: 1\nslc_exclusive_bytes: -1\n"));
+    try testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "schema_version: 1\nslc_exclusive_bytes: 12.5\n"));
+    try testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "schema_version: 1\nslc_exclusive_bytes: 96MiB\n"));
+    try testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "schema_version: 1\nslc_exclusive_bytes: 18446744073709551616\n"));
+
+    // 5. Project overlay cannot elevate slc_exclusive_bytes.
+    var proj_ov = try qd.parseOverlayYaml(a, "schema_version: 1\nslc_exclusive_bytes: 67108864\n");
+    defer proj_ov.deinit(a);
+    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &base, &proj_ov, .project));
 }

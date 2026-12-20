@@ -3532,15 +3532,21 @@ test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len rea
     try std.testing.expectEqualSlices(i32, &.{4}, v1_ro.seq_lens);
     try std.testing.expectEqual(@as(u32, 4), v1_ro.entries[0].start_pos);
 
+    // Area 6 ruling (Rev 2.8 §4.2): writing bind (append > 0) is refused with `ActiveLease` while
+    // any tail lease on `h1` is non-terminal (`l1` or `l1_ro`), then succeeds once terminal.
     const t1_more = [_]i32{ 5, 6 };
+    try std.testing.expectError(kv.Error.ActiveLease, ledger.bind(0xAAA1, &.{.{ .seq = h1, .append = 2, .tokens = &t1_more }}, .{}));
+
+    try ledger.complete(l1, .ok);
+    try std.testing.expectEqual(@as(u32, 4), try ledger.seqLen(h1));
+    // Still refused while read-only tail lease `l1_ro` is non-terminal.
+    try std.testing.expectError(kv.Error.ActiveLease, ledger.bind(0xAAA1, &.{.{ .seq = h1, .append = 2, .tokens = &t1_more }}, .{}));
+    try ledger.complete(l1_ro, .ok);
+
     const l1_next = try ledger.bind(0xAAA1, &.{.{ .seq = h1, .append = 2, .tokens = &t1_more }}, .{});
     const v1_next = ledger.leaseView(l1_next).?;
     try std.testing.expectEqualSlices(i32, &.{6}, v1_next.seq_lens);
     try std.testing.expectEqual(@as(u32, 4), v1_next.entries[0].start_pos);
-
-    try ledger.complete(l1, .ok);
-    try std.testing.expectEqual(@as(u32, 4), try ledger.seqLen(h1));
-    try ledger.complete(l1_ro, .ok);
     try ledger.complete(l1_next, .ok);
     try std.testing.expectEqual(@as(u32, 6), try ledger.seqLen(h1));
     try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4, 5, 6 }, try ledger.seqTokens(h1));
@@ -3650,17 +3656,22 @@ test "kv ledger C01: contiguous_mode caps sequences to one page and pins until c
     const pid = (try ledger.seqPages(h))[0];
     try std.testing.expectEqual(@as(u32, 1), try ledger.pagePins(pid));
 
-    // Appending 4 more exceeds contiguous capacity 8 -> refused without mutating state.
+    // Area 6 Rule 1: a second writing bind while `l1` is non-terminal is refused with ActiveLease.
     const t4 = [_]i32{ 6, 7, 8, 9 };
+    try std.testing.expectError(kv.Error.ActiveLease, ledger.bind(1, &.{.{ .seq = h, .append = 4, .tokens = &t4 }}, .{}));
+
+    try ledger.complete(l1, .ok);
+    try std.testing.expectEqual(@as(u32, 0), try ledger.pagePins(pid));
+
+    // Appending 4 more exceeds contiguous capacity 8 -> refused without mutating state.
     try std.testing.expectError(kv.Error.SequenceTooLong, ledger.bind(1, &.{.{ .seq = h, .append = 4, .tokens = &t4 }}, .{}));
 
     // Appending 3 more fits capacity 8 in the same single page.
     const t3 = [_]i32{ 6, 7, 8 };
     const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 3, .tokens = &t3 }}, .{});
     try std.testing.expectEqual(@as(usize, 1), (try ledger.seqPages(h)).len);
-    try std.testing.expectEqual(@as(u32, 2), try ledger.pagePins(pid));
+    try std.testing.expectEqual(@as(u32, 1), try ledger.pagePins(pid));
 
-    try ledger.complete(l1, .ok);
     try ledger.complete(l2, .ok);
     try std.testing.expectEqual(@as(u32, 0), try ledger.pagePins(pid));
     try std.testing.expectEqual(@as(u32, 8), try ledger.seqLen(h));
@@ -3940,13 +3951,15 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
     });
     defer ledger.deinit();
 
-    // Case 1: N+1 completes OK before N fails -> len stays at N's start (0), sequence becomes failed.
+    // Case 1: Area 6 Rule 1 refuses overlapping writer (`Error.ActiveLease`); read-only `l2`
+    // completing OK before writer `l1` fails keeps len at 0 and poisons sequence to `.failed`.
     {
         const h = try ledger.open();
         const t1 = [_]i32{ 1, 2 };
         const t2 = [_]i32{ 3, 4 };
         const l1 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
-        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        try std.testing.expectError(kv.Error.ActiveLease, ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{}));
+        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 0 }}, .{});
 
         try ledger.complete(l2, .ok);
         // l1 is still open at head -> len MUST remain 0.
@@ -3965,17 +3978,21 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         try std.testing.expect(er.finalized);
     }
 
-    // Case 2: N+1 completes OK before N completes OK -> len advances by N + (N+1) once N completes.
+    // Case 2: trailing reader `l2` completes OK before writer `l1` completes OK -> len advances
+    // only once `l1` completes, then next writer `l3` is admitted and advances len cleanly.
     {
         const h = try ledger.open();
         const t1 = [_]i32{ 10, 20 };
         const t2 = [_]i32{ 30, 40 };
         const l1 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
-        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 0 }}, .{});
 
         try ledger.complete(l2, .ok);
         try std.testing.expectEqual(@as(u32, 0), try ledger.seqLen(h));
         try ledger.complete(l1, .ok);
+        try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(h));
+        const l3 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        try ledger.complete(l3, .ok);
         try std.testing.expectEqual(@as(u32, 4), try ledger.seqLen(h));
         try std.testing.expectEqualSlices(i32, &.{ 10, 20, 30, 40 }, try ledger.seqTokens(h));
         _ = try ledger.end(h, 0, null);
@@ -3985,9 +4002,8 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
     {
         const h = try ledger.open();
         const t1 = [_]i32{ 1, 2 };
-        const t2 = [_]i32{ 3, 4 };
         const l1 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
-        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 0 }}, .{});
 
         try ledger.complete(l1, .cancelled);
         try std.testing.expectEqual(kv.SeqState.failed, try ledger.seqState(h));
@@ -8433,4 +8449,246 @@ test "lifecycle.hold: non-test process exit emits zero stderr diagnostic noise" 
 
 comptime {
     _ = qs.kv.recurrent_slot;
+}
+
+test "pool: setSlcBudget stores static chip SLC budget without quickdevice import (Rev 2.8 §4.4)" {
+    const FakeSlc = struct {
+        var queue_raw: u8 = 0;
+        var dev_raw: u8 = 0;
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = undefined,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = undefined,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    const dev: qs.Device = .{
+        .vt = &FakeSlc.vt,
+        .raw = @ptrCast(&FakeSlc.dev_raw),
+        .info = .{
+            .backend = .metal,
+            .has_unified_memory = true,
+            .matrix_accel = .none,
+        },
+        .env = try qs.config.snapshot(),
+    };
+    const queue: qs.Stream = .{ .vt = &FakeSlc.vt, .raw = @ptrCast(&FakeSlc.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null);
+    defer hc.destroy();
+
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    defer pool.deinit();
+
+    try std.testing.expectEqual(@as(usize, 0), pool.slcBudget());
+    pool.setSlcBudget(96 * 1024 * 1024);
+    try std.testing.expectEqual(@as(usize, 96 * 1024 * 1024), pool.slcBudget());
+    pool.setSlcBudget(0);
+    try std.testing.expectEqual(@as(usize, 0), pool.slcBudget());
+}
+
+test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter under headroom + backpressure under tight limit" {
+    const FakeOpt0 = struct {
+        var dev_raw: u8 = 0;
+        var queue_raw: u8 = 0;
+        var alloc_count: std.atomic.Value(usize) = .init(0);
+        var flush_calls: std.atomic.Value(usize) = .init(0);
+
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            _ = alloc_count.fetchAdd(1, .monotonic);
+            const slice = std.heap.c_allocator.alloc(u8, len) catch return qs.Error.OutOfMemory;
+            @memset(slice, 0);
+            return .{
+                .raw = @ptrCast(slice.ptr),
+                .host_ptr = slice.ptr,
+                .len = len,
+                .domain = domain,
+            };
+        }
+        fn bufRelease(raw: *anyopaque) void {
+            // Length is not passed to bufferRelease; leak-free tests track backing via BackingMap.
+            _ = raw;
+        }
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = bufRelease,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    const dev: qs.Device = .{
+        .vt = &FakeOpt0.vt,
+        .raw = @ptrCast(&FakeOpt0.dev_raw),
+        .info = .{
+            .backend = .metal,
+            .has_unified_memory = true,
+            .matrix_accel = .none,
+        },
+        .env = try qs.config.snapshot(),
+    };
+    const queue: qs.Stream = .{ .vt = &FakeOpt0.vt, .raw = @ptrCast(&FakeOpt0.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null);
+    defer hc.destroy();
+
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    defer pool.deinit();
+
+    var active_bytes = std.atomic.Value(usize).init(0);
+    var memory_limit = std.atomic.Value(usize).init(1024 * 1024 * 1024); // ample headroom (1 GiB)
+
+    const FlushHook = struct {
+        fn flush(_: *anyopaque) void {
+            _ = FakeOpt0.flush_calls.fetchAdd(1, .monotonic);
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    pool.setBackpressure(&active_bytes, &memory_limit, @ptrCast(&dummy_ctx), FlushHook.flush);
+
+    // ── Test 1 (under headroom): in-flight slab held by GPU op 1 never blocks parallel CPU scatter ──
+    const SLAB_BYTES: usize = 64 * 1024;
+    const pb1 = try pool.acquireForGpu(SLAB_BYTES);
+    defer std.heap.c_allocator.free(pb1.buf.ptr.?[0..pb1.buf.len]);
+    const h1 = pb1.buf.ownerHold().?;
+    // Fill op 1's slab with deterministic pattern 0xA5 and hold it in flight on GPU.
+    @memset(pb1.buf.ptr.?[0..SLAB_BYTES], 0xA5);
+    h1.acquireOpen();
+    h1.promoteOpenToGpu();
+    pool.release(pb1); // Returned to bucket while still GPU-held!
+
+    // While op 1 is still in flight (`gpu_holds == 1`), `.idle` acquire MUST NOT reuse pb1 or wait.
+    const pb2 = try pool.acquireForGpu(SLAB_BYTES);
+    defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
+    try std.testing.expect(pb2.buf.raw != pb1.buf.raw);
+    try std.testing.expectEqual(@as(u64, 0), pool.backpressureWaitCount());
+    try std.testing.expect(pb2.buf.ownerHold().?.isIdle());
+    try pb2.buf.ownerHold().?.waitForReuse(); // Instant no-op on fresh idle slab.
+
+    // Parallel CPU scatter across 4 disjoint worker threads into pb2 while op 1 stays gated in flight.
+    const ScatterArgs = struct { dst: [*]u8, start: usize, end: usize, val: u8 };
+    const ScatterWorker = struct {
+        fn run(a: ScatterArgs) void {
+            @memset(a.dst[a.start..a.end], a.val);
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    const chunk = SLAB_BYTES / 4;
+    for (0..4) |ti| {
+        threads[ti] = try std.Thread.spawn(.{}, ScatterWorker.run, .{ScatterArgs{
+            .dst = pb2.buf.ptr.?,
+            .start = ti * chunk,
+            .end = (ti + 1) * chunk,
+            .val = @intCast(0x10 + ti),
+        }});
+    }
+    for (&threads) |t| t.join();
+
+    // Release op 1's GPU hold and verify ZERO WAR corruption in op 1 AND exact scatter in pb2.
+    _ = h1.releaseGpu();
+    for (pb1.buf.ptr.?[0..SLAB_BYTES]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
+    for (0..4) |ti| {
+        const expected: u8 = @intCast(0x10 + ti);
+        for (pb2.buf.ptr.?[ti * chunk .. (ti + 1) * chunk]) |b| try std.testing.expectEqual(expected, b);
+    }
+    pool.release(pb2);
+
+    // ── Test 2 (under tight memory limit): >= 16 MiB miss enters backpressure wait & wakes cleanly ──
+    const BIG_BYTES: usize = 16 * 1024 * 1024;
+    active_bytes.store(BIG_BYTES, .release);
+    memory_limit.store(BIG_BYTES, .release); // active + BIG_BYTES > limit -> over pressure!
+    _ = hc.beginHandler() orelse return error.TestUnexpectedResult;
+
+    const Releaser = struct {
+        extern "c" fn usleep(usec: c_uint) c_int;
+        fn run(ctx_hc: *qs.HoldContext, act: *std.atomic.Value(usize)) void {
+            _ = usleep(5_000);
+            act.store(0, .release);
+            ctx_hc.endHandler();
+        }
+    };
+    const rel_t = try std.Thread.spawn(.{}, Releaser.run, .{ hc, &active_bytes });
+    defer rel_t.join();
+
+    const pb_big = try pool.acquireForGpu(BIG_BYTES);
+    defer std.heap.c_allocator.free(pb_big.buf.ptr.?[0..pb_big.buf.len]);
+    try std.testing.expect(pool.backpressureWaitCount() >= 1);
+    pool.release(pb_big);
 }

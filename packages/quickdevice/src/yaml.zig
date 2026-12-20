@@ -123,6 +123,7 @@ pub const ProfileOverlay = struct {
     unified_memory: ?bool = null,
     memory_bandwidth_gbs: ?u32 = null,
     shared_mem_kb: ?u32 = null,
+    slc_exclusive_bytes: ?u64 = null,
     max_threads_per_group: ?u32 = null,
     runtime_abi: ?[]const u8 = null,
     driver_version: ?[]const u8 = null,
@@ -431,6 +432,11 @@ fn parseOverlayYamlWithMode(
             };
         } else if (std.mem.eql(u8, key, "shared_mem_kb")) {
             ov.shared_mem_kb = val.asInt(u32, key, null) catch |e| {
+                setDiag(diag, key, "must be a plain non-negative integer");
+                return mapQsyamlError(e);
+            };
+        } else if (std.mem.eql(u8, key, "slc_exclusive_bytes")) {
+            ov.slc_exclusive_bytes = val.asInt(u64, key, null) catch |e| {
                 setDiag(diag, key, "must be a plain non-negative integer");
                 return mapQsyamlError(e);
             };
@@ -769,6 +775,7 @@ pub fn mergeDeclaredProfile(
                 .unified_memory => ov.unified_memory = val,
                 .memory_bandwidth_gbs => ov.memory_bandwidth_gbs = val,
                 .shared_mem_kb => ov.shared_mem_kb = val,
+                .slc_exclusive_bytes => ov.slc_exclusive_bytes = val,
                 .max_threads_per_group => ov.max_threads_per_group = val,
                 .driver_version => ov.driver_version = val,
                 .os_version => ov.os_version = val,
@@ -880,7 +887,7 @@ pub fn serializeYaml(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
                     try w.writeByte('\n');
                 },
                 Vendor, Arch, Os => try w.print("{s}: {s}\n", .{ fname, val.asString() }),
-                u32 => try w.print("{s}: {d}\n", .{ fname, val }),
+                u32, u64 => try w.print("{s}: {d}\n", .{ fname, val }),
                 bool => try w.print("{s}: {s}\n", .{ fname, if (val) "true" else "false" }),
                 else => @compileError("unsupported DeviceProfile scalar field type for " ++ fname),
             }

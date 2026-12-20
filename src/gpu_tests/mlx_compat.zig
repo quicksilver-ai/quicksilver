@@ -1467,3 +1467,79 @@ test "gpu: #667 qs_elem_slice4a scatter_add_axis (f32, bf16, i32) colliding + sc
         try std.testing.expectEqualSlices(i32, &ref_sc, try elemSlice4aEvalAndRead(i32, out_sc, O * A * I));
     }
 }
+
+test "gpu: Option 0 host-writable staging (mlx_empty + mlx_array_data_raw parallel scatter, warm reuse, R1 active memory)" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    const N: usize = 16384; // 64 KiB f32 tensor
+    const sh = [_]c_int{@intCast(N)};
+
+    // Keep an in-flight Metal workload touching a same-size pooled tensor.
+    const ones_data = try std.testing.allocator.alloc(f32, N);
+    defer std.testing.allocator.free(ones_data);
+    @memset(ones_data, 2.0);
+    const a = m.mlx_array_new_data(ones_data.ptr, &sh, 1, .float32);
+    defer _ = m.mlx_array_free(a);
+    var in_flight = m.mlx_array_new();
+    defer _ = m.mlx_array_free(in_flight);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&in_flight, a, a, gs));
+
+    // R1 active memory check around Option 0 `mlx_empty` + `mlx_array_data_raw` parallel CPU scatter.
+    var mem_before: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&mem_before));
+    var host_arr = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&host_arr, &sh, 1, .float32, gs));
+    var mem_after_alloc: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&mem_after_alloc));
+    try std.testing.expect(mem_after_alloc >= mem_before + N * @sizeOf(f32));
+
+    const raw_ptr = m.mlx_array_data_raw(host_arr) orelse return error.TestUnexpectedResult;
+    const dst_f32: [*]f32 = @ptrCast(@alignCast(raw_ptr));
+
+    const Scatter = struct {
+        fn run(ptr: [*]f32, start: usize, end: usize) void {
+            for (start..end) |i| ptr[i] = @floatFromInt(i % 251);
+        }
+    };
+    var workers: [4]std.Thread = undefined;
+    const chunk = N / 4;
+    for (0..4) |w| {
+        workers[w] = try std.Thread.spawn(.{}, Scatter.run, .{ dst_f32, w * chunk, (w + 1) * chunk });
+    }
+    for (&workers) |t| t.join();
+
+    // Consumer GPU op reads the scattered tensor; verify bit-exact 0-ULP output and in-flight op integrity.
+    var sum = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sum);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&sum, host_arr, a, gs));
+    const sum_ptr = m.mlx_array_data_float32(sum).?;
+    const inf_ptr = m.mlx_array_data_float32(in_flight).?;
+    for (0..N) |i| {
+        try std.testing.expectEqual(@as(f32, 4.0), inf_ptr[i]);
+        try std.testing.expectEqual(@as(f32, @floatFromInt(i % 251)) + 2.0, sum_ptr[i]);
+    }
+
+    // Free host_arr (returns slab to bucket) and confirm R1 active memory drops by >= N * 4 bytes.
+    var mem_before_free: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&mem_before_free));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(host_arr));
+    var mem_after_free: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&mem_after_free));
+    try std.testing.expect(mem_after_free + N * @sizeOf(f32) <= mem_before_free);
+
+    // Warm reuse + unspecified contents overwrite contract (R7): acquire again, overwrite every byte,
+    // and assert 0-ULP bit-exact GPU consumer output.
+    var warm_arr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(warm_arr);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&warm_arr, &sh, 1, .float32, gs));
+    const warm_raw = m.mlx_array_data_raw(warm_arr) orelse return error.TestUnexpectedResult;
+    const warm_f32: [*]f32 = @ptrCast(@alignCast(warm_raw));
+    for (0..N) |i| warm_f32[i] = 9.5;
+    var warm_sum = m.mlx_array_new();
+    defer _ = m.mlx_array_free(warm_sum);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&warm_sum, warm_arr, a, gs));
+    const ws_ptr = m.mlx_array_data_float32(warm_sum).?;
+    for (0..N) |i| try std.testing.expectEqual(@as(f32, 11.5), ws_ptr[i]);
+}
