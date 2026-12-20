@@ -25,3 +25,8 @@ gpu_tests.attn.test.gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV 
 # Metal 3 MTLResidencySet tests (unsupported on Apple Paravirtual Apple5 GPU):
 gpu_tests.runtime.test.gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits
 gpu_tests.residency.test.gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set
+
+# Host-dependent @llvm.fmuladd contraction in JIT-compiled qs_qq_dot on Apple Paravirtual GPUs
+# (owning issue: #667, introduced in #854; removed once the fp32-precise/contraction option-A PR
+# lands and qs_qq_* parity runs against stock MLX 0.33.0 on the same runner, #544):
+gpu_tests.matmul.test.gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + gather 0-ULP

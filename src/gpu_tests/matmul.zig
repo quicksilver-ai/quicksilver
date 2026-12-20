@@ -1910,6 +1910,17 @@ test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
 }
 
 test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + gather 0-ULP" {
+    // Host-dependent @llvm.fmuladd.f32 contraction in JIT-compiled qs_qq_dot (qs_elem_nn_sdpa.qk.hpp)
+    // causes 2-ULP drift against the CPU @mulAdd reference on Apple Paravirtual GPUs (Lane A,
+    // supportsNax() == false). Owning issue: #667 (introduced in #854). Remove this Lane A skip
+    // once the fp32-precise/contraction option-A PR lands and qs_qq_* parity runs against stock
+    // MLX 0.33.0 on the same runner (#544).
+    {
+        var dev = qs.Device.initBackend(.metal) catch |err| return handleMissingDevice(err);
+        defer dev.deinit();
+        try common.requireNax(dev.info, "#667 qs_qq_groups/qs_qq_dot (paravirtual fmuladd contraction)");
+    }
+
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
