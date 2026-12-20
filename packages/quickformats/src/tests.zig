@@ -3634,4 +3634,122 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         try std.testing.expect(std.meta.eql(c.expected, wd.encoding));
         _ = c.label;
     }
+
+    // 11. GGUF dense F32 / F16 / BF16 whole-Encoding parity (kills GGUF f32->f16 and dense block_m mutants).
+    {
+        var gw = qf.GgufWriter.init(a);
+        defer gw.deinit();
+        var f32_bytes: [4 * 4]u8 = @splat(0);
+        var f16_bytes: [4 * 2]u8 = @splat(0);
+        var bf16_bytes: [4 * 2]u8 = @splat(0);
+        try gw.addTensor(.{ .name = "t.f32", .dims = &.{4}, .ggml_type = .f32, .data = &f32_bytes });
+        try gw.addTensor(.{ .name = "t.f16", .dims = &.{4}, .ggml_type = .f16, .data = &f16_bytes });
+        try gw.addTensor(.{ .name = "t.bf16", .dims = &.{4}, .ggml_type = .bf16, .data = &bf16_bytes });
+
+        const raw = try gw.toBytes(a);
+        defer a.free(raw);
+        var gf = try qf.GgufFile.parseBuffer(a, raw);
+        defer gf.deinit();
+        var res = try qf.detectGguf(a, &gf);
+        defer res.deinit();
+        try std.testing.expect(res.isOk());
+
+        for ([_]struct { name: []const u8, tag: qf.DTypeTag }{
+            .{ .name = "t.f32", .tag = .float32 },
+            .{ .name = "t.f16", .tag = .float16 },
+            .{ .name = "t.bf16", .tag = .bfloat16 },
+        }) |dc| {
+            const want: qf.Encoding = .{
+                .format = .{ .dense = dc.tag },
+                .storage = .raw_dense,
+                .orientation = .row_major_nt,
+                .group_size = 0,
+                .block_m = 1,
+                .scale_layout = .none,
+                .scale_dtype = .none,
+                .zero_point = .none,
+                .transform = .none,
+                .pack_order = .default,
+                .precision_sensitive = true,
+            };
+            const wd = res.findWeight(dc.name) orelse return error.MissingWeight;
+            try std.testing.expectEqual(want, wd.encoding);
+            try std.testing.expect(std.meta.eql(want, wd.encoding));
+        }
+    }
+
+    // 12. Safetensors dense F32 / F16 / BF16 whole-Encoding parity (no config/manifest).
+    {
+        const st_dense =
+            \\{
+            \\  "d.f32":  {"dtype": "F32",  "shape": [2, 4], "data_offsets": [0, 32]},
+            \\  "d.f16":  {"dtype": "F16",  "shape": [2, 4], "data_offsets": [32, 48]},
+            \\  "d.bf16": {"dtype": "BF16", "shape": [2, 4], "data_offsets": [48, 64]}
+            \\}
+        ;
+        var hdr = try qf.parseHeaderJson(a, st_dense, 64);
+        defer hdr.deinit();
+        var res = try qf.detectSafetensorsSingle(a, &hdr, null, null);
+        defer res.deinit();
+        try std.testing.expect(res.isOk());
+
+        for ([_]struct { name: []const u8, tag: qf.DTypeTag }{
+            .{ .name = "d.f32", .tag = .float32 },
+            .{ .name = "d.f16", .tag = .float16 },
+            .{ .name = "d.bf16", .tag = .bfloat16 },
+        }) |dc| {
+            const want: qf.Encoding = .{
+                .format = .{ .dense = dc.tag },
+                .storage = .raw_dense,
+                .orientation = .row_major_nt,
+                .group_size = 0,
+                .block_m = 1,
+                .scale_layout = .none,
+                .scale_dtype = .none,
+                .zero_point = .none,
+                .transform = .none,
+                .pack_order = .default,
+                .precision_sensitive = true,
+            };
+            const wd = res.findWeight(dc.name) orelse return error.MissingWeight;
+            try std.testing.expectEqual(want, wd.encoding);
+            try std.testing.expect(std.meta.eql(want, wd.encoding));
+        }
+    }
+
+    // 13. Policy field precision_sensitive: explicit false, explicit true, and omitted default (true).
+    {
+        const policy_cases = [_]struct { ov_json: []const u8, want: bool }{
+            .{
+                .ov_json =
+                    \\{"w.weight": {"format": "bf16", "storage": "raw_dense", "precision_sensitive": false}}
+                ,
+                .want = false,
+            },
+            .{
+                .ov_json =
+                    \\{"w.weight": {"format": "bf16", "storage": "raw_dense", "precision_sensitive": true}}
+                ,
+                .want = true,
+            },
+            .{
+                .ov_json =
+                    \\{"w.weight": {"format": "bf16", "storage": "raw_dense"}}
+                ,
+                .want = true,
+            },
+        };
+        var hdr = try qf.parseHeaderJson(a, QFLM_BF16, 64);
+        defer hdr.deinit();
+        for (policy_cases) |pc| {
+            var ov = try qf.manifest.parseOverrides(a, pc.ov_json);
+            defer ov.deinit();
+            var res = try qf.detectSafetensorsSingle(a, &hdr, null, &ov);
+            defer res.deinit();
+            try std.testing.expect(res.isOk());
+            const wd = res.findWeight("w.weight") orelse return error.MissingWeight;
+            try std.testing.expectEqual(pc.want, wd.encoding.precision_sensitive);
+            try std.testing.expectEqual(@as(u32, 1), wd.encoding.block_m);
+        }
+    }
 }
