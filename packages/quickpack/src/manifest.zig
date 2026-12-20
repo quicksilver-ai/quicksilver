@@ -1387,11 +1387,9 @@ pub fn parseShorthandSpec(
             errdefer a.free(lib);
             const symbol = try a.dupe(u8, "qs_backend_plugin_init");
             errdefer a.free(symbol);
-            // Keep compiler caches out of the installed package and its scan, and skip
-            // AOT metallib precompilation (the host library owns precompiled shaders;
-            // quickmetal only exports the backend vtable).
+            // Keep compiler caches out of the installed package and its scan.
             dep.build_cmd = try a.dupe(u8,
-                \\zig build quickmetal -Doptimize=ReleaseFast -Dprecompile-metal=false --cache-dir "$TMPDIR/zig"
+                \\zig build quickmetal -Doptimize=ReleaseFast --cache-dir "$TMPDIR/zig"
             );
             try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
         } else {

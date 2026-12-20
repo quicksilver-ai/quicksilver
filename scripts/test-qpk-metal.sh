@@ -48,18 +48,25 @@ grep -Fq "libquickmetal.dylib" plan
 
 active_lib=".quickpack/backends/libquickmetal.dylib"
 if [ "$os_name" = "Darwin" ]; then
-  # 2. Approve and build `libquickmetal.dylib` from the filtered `dep.files` subset (macOS only).
-  "$qpk" approve quickmetal --endpoint metal
-  "$qpk" install --endpoint metal --allow-builds
-  "$qpk" verify
+  if bash "$root/scripts/ci/fetch-pinned.sh" --verify metal-toolchain >/dev/null 2>&1; then
+    # 2. Approve and build `libquickmetal.dylib` with AOT precompilation from the filtered `dep.files` subset.
+    "$qpk" approve quickmetal --endpoint metal
+    "$qpk" install --endpoint metal --allow-builds
+    "$qpk" verify
 
-  built_lib=".quickpack/backends/quickmetal/zig-out/lib/libquickmetal.dylib"
-  test -f "$built_lib"
-  test -f "$active_lib"
-  cmp "$built_lib" "$active_lib"
+    built_lib=".quickpack/backends/quickmetal/zig-out/lib/libquickmetal.dylib"
+    test -f "$built_lib"
+    test -f "$active_lib"
+    cmp "$built_lib" "$active_lib"
 
-  # 3. Load the qpk-built plugin into the HEAD host with zero GPU calls.
-  "$guard" "$PWD/$active_lib"
+    # 3. Load the qpk-built plugin into the HEAD host with zero GPU calls.
+    "$guard" "$PWD/$active_lib"
+  elif [ "${GITHUB_JOB:-}" = "build-and-test-macos" ]; then
+    echo "FAIL T10: pinned Metal toolchain missing in build-and-test-macos" >&2
+    exit 1
+  else
+    echo "SKIP T10 plugin build: pinned Metal toolchain absent"
+  fi
 fi
 
 # 4. Negative checks: an ABI-1 Metal plugin must be refused with PluginAbiMismatch,
