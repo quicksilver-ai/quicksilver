@@ -7,10 +7,14 @@ const kg_common = @import("quickgroup_common");
 const fusion = @import("quickgroup_fusion");
 
 pub const NAX_BF16_CORE_SOURCE: []const u8 = @embedFile("nax_bf16_matmul_core.qkh.hpp");
+pub const NAX_BF16_MLX_AFFINE_LOADERS_SOURCE: []const u8 = @embedFile("nax_bf16_mlx_affine_loaders.qkh.hpp");
 pub const BACKENDS_TSV: []const u8 = @embedFile("backends.tsv");
 
 pub const graph_gemm_nt_bf16 = fusion.graphs.graph_nax_bf16_gemm_nt_bf16;
 pub const graph_gemm_nn_bf16 = fusion.graphs.graph_nax_bf16_gemm_nn_bf16;
+pub const graph_gemm_q4_g64_bf16 = fusion.graphs.graph_nax_bf16_gemm_q4_g64_bf16;
+pub const graph_gemm_q8_g64_bf16 = fusion.graphs.graph_nax_bf16_gemm_q8_g64_bf16;
+pub const graph_gemm_q2_g64_bf16 = fusion.graphs.graph_nax_bf16_gemm_q2_g64_bf16;
 pub const NaxBf16GemmParams = fusion.graphs.NaxBf16GemmParams;
 
 /// Single-owner Metal dispatch geometry for `NaxBf16MatmulCore` (zero defaults).
@@ -171,5 +175,58 @@ test "quickgroup-nax-bf16: launchGeometry and embedded kernel hygiene" {
     try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_CORE_SOURCE, "struct NaxBf16StoreBf16") != null);
     try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_CORE_SOURCE, "QS_FP_CONTRACT_ON") == null);
     try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV, "kernels/nax_bf16_matmul_core.qkh.hpp\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV, "kernels/nax_bf16_mlx_affine_loaders.qkh.hpp\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_MLX_AFFINE_LOADERS_SOURCE, "struct MlxAffineQ4G64WeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_MLX_AFFINE_LOADERS_SOURCE, "struct MlxAffineQ8G64WeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_MLX_AFFINE_LOADERS_SOURCE, "struct MlxAffineQ2G64WeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_MLX_AFFINE_LOADERS_SOURCE, "QS_FP_CONTRACT_ON") == null);
     try std.testing.expect(kg_common.QS_KERNEL_HEADER.len > 0);
+}
+
+test "quickgroup-nax-bf16: swappable MLX affine Q4/Q8/Q2 weight loaders validate, share ABI, and emit Tile FG=32" {
+    const quant_graphs = .{
+        .{ .g = graph_gemm_q4_g64_bf16, .id = "nax_bf16_gemm_q4_g64_bf16", .sym = "MlxAffineQ4G64WeightLoader" },
+        .{ .g = graph_gemm_q8_g64_bf16, .id = "nax_bf16_gemm_q8_g64_bf16", .sym = "MlxAffineQ8G64WeightLoader" },
+        .{ .g = graph_gemm_q2_g64_bf16, .id = "nax_bf16_gemm_q2_g64_bf16", .sym = "MlxAffineQ2G64WeightLoader" },
+    };
+
+    inline for (quant_graphs) |entry| {
+        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, fusion.graphs.graphGroup(entry.id));
+        switch (fusion.tree.validateGraph(entry.g, .fast_lossless, .metal)) {
+            .ok => {},
+            .err => return error.UnexpectedValidationFailure,
+        }
+        inline for (.{ fusion.contract.BackendKind.cuda, fusion.contract.BackendKind.hip, fusion.contract.BackendKind.rdna4_hsa }) |be| {
+            switch (fusion.tree.checkBackendAvailability(entry.g, be)) {
+                .missing => {},
+                .ok => return error.ExpectedMetalOnlyRefusal,
+            }
+        }
+
+        const abi = comptime fusion.params.deriveRootAbiLayout(entry.g.single, .metal);
+        try std.testing.expectEqual(@as(usize, 12), abi.params_size);
+        try std.testing.expectEqual(@as(usize, 5), abi.buffers.len);
+        try std.testing.expectEqualStrings("x_in", abi.buffers[0].name);
+        try std.testing.expectEqual(@as(u8, 0), abi.buffers[0].index);
+        try std.testing.expectEqualStrings("w_q", abi.buffers[1].name);
+        try std.testing.expectEqual(@as(u8, 1), abi.buffers[1].index);
+        try std.testing.expectEqualStrings("w_scales", abi.buffers[2].name);
+        try std.testing.expectEqual(@as(u8, 2), abi.buffers[2].index);
+        try std.testing.expectEqualStrings("w_biases", abi.buffers[3].name);
+        try std.testing.expectEqual(@as(u8, 3), abi.buffers[3].index);
+        try std.testing.expectEqualStrings("y_out", abi.buffers[4].name);
+        try std.testing.expectEqual(@as(u8, 4), abi.buffers[4].index);
+        try std.testing.expectEqual(@as(u8, 5), abi.params_buffer_index);
+
+        const hdr = try fusion.codegen.emitRootHeaderBody(std.testing.allocator, entry.g.single, abi, .fast_lossless, .metal);
+        defer std.testing.allocator.free(hdr);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_CONSTEXPR bool TRANSPOSE_B = true;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_CONSTEXPR qs_u32 BM = 64u;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_CONSTEXPR qs_u32 BN = 64u;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_CONSTEXPR qs_u32 FG = 32u;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_CONSTEXPR qs_u32 NSG = 4u;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "::QsIdentityHook") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, "NaxBf16ActLoader") != null);
+        try std.testing.expect(std.mem.indexOf(u8, hdr, entry.sym) != null);
+    }
 }

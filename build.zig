@@ -1895,6 +1895,7 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x1_x5_extensions.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x8_x17_extensions.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp"));
 
     const kg_fusion_generated_test_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
@@ -1947,6 +1948,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_rope_empty_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_gemm_i8_b256f_bf16_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_bf16_gemm_nt_bf16_metal.metal"));
+    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_bf16_gemm_q4_g64_bf16_metal.metal"));
     _ = run_kg_fusion_zo.addOutputFileArg("zero_overhead.ok");
 
     const kg_fusion_cpp_mod = b.createModule(.{
@@ -2253,6 +2255,9 @@ pub fn build(b: *std.Build) void {
     });
     kg_nax_bf16_mod.addAnonymousImport("nax_bf16_matmul_core.qkh.hpp", .{
         .root_source_file = b.path("packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp"),
+    });
+    kg_nax_bf16_mod.addAnonymousImport("nax_bf16_mlx_affine_loaders.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp"),
     });
     kg_nax_bf16_mod.addAnonymousImport("backends.tsv", .{
         .root_source_file = b.path("packages/groups/nax_bf16/backends.tsv"),
