@@ -63,7 +63,7 @@ libs:
     source: path
     path: upstream
 YAML
-"$qpk" install --endpoint cpu --device dev-a
+"$qpk" install --endpoint cpu --device apple-m4
 cp quickpack.lock good.lock
 
 # Parse refusals: every reader refuses a non-canonical install_path before any
@@ -146,8 +146,8 @@ if grep -q OUTSIDE-MARKER log; then
 fi
 rm .quickpack
 cp -Rp "$work/outside/quickpack" .quickpack
-"$qpk" verify --endpoint cpu --device dev-a
-"$qpk" run --endpoint cpu --device dev-a hello >log 2>&1
+"$qpk" verify --endpoint cpu --device apple-m4
+"$qpk" run --endpoint cpu --device apple-m4 hello >log 2>&1
 grep -Fq "RAN-HELLO" log
 
 # Publish symlink refusals in a git worktree: `.quickpack/libs`, `.quickpack/libs/fixture`,
@@ -232,9 +232,9 @@ check_pub_symlink_case "$work/pub_sym_root"
 # Missing package folder table: verify, publish, patch edit, path, licenses,
 # notices, licenses --write-notices, scan, install --frozen/--offline.
 rm -rf .quickpack/libs/fixture
-"$qpk" run --endpoint cpu --device dev-a hello >log 2>&1
+"$qpk" run --endpoint cpu --device apple-m4 hello >log 2>&1
 grep -Fq "RAN-HELLO" log
-reject "$qpk" verify --endpoint cpu --device dev-a
+reject "$qpk" verify --endpoint cpu --device apple-m4
 grep -Fq "qpk verify: FAIL fixture: package folder is not installed" log
 mkdir -p "$work/pub_missing/.quickpack/libs"
 printf 'Apache License\nVersion 2.0, January 2004\n' > "$work/pub_missing/LICENSE"
@@ -271,10 +271,10 @@ reject "$qpk" notices --write="$work/notices-d.md"
 test ! -e "$work/notices-d.md"
 reject_code 2 "$qpk" scan .quickpack
 grep -Fq "package-missing" log
-reject "$qpk" install --offline --frozen --endpoint cpu --device dev-a
+reject "$qpk" install --offline --frozen --endpoint cpu --device apple-m4
 grep -Fq "StoreMiss" log
-"$qpk" install --frozen --endpoint cpu --device dev-a
-"$qpk" verify --endpoint cpu --device dev-a
+"$qpk" install --frozen --endpoint cpu --device apple-m4
+"$qpk" verify --endpoint cpu --device apple-m4
 
 # In-package links: the scanner refuses symlinks during install (unchanged);
 # once installed, `qpk verify` and frozen preflight refuse a swapped-in link,
@@ -295,16 +295,16 @@ libs:
     source: path
     path: upstream
 YAML
-"$qpk" install --endpoint cpu --device dev-a
-"$qpk" verify --endpoint cpu --device dev-a
+"$qpk" install --endpoint cpu --device apple-m4
+"$qpk" verify --endpoint cpu --device apple-m4
 rm .quickpack/libs/fixture/libfoo.dylib
 ln -s libfoo.dylib .quickpack/libs/fixture/libfoo.1.dylib
-reject "$qpk" verify --endpoint cpu --device dev-a
-reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+reject "$qpk" verify --endpoint cpu --device apple-m4
+reject "$qpk" install --frozen --offline --endpoint cpu --device apple-m4
 rm .quickpack/libs/fixture/libfoo.1.dylib
 ln -s /tmp/escaping.dylib .quickpack/libs/fixture/libfoo.dylib
-reject "$qpk" verify --endpoint cpu --device dev-a
-reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+reject "$qpk" verify --endpoint cpu --device apple-m4
+reject "$qpk" install --frozen --offline --endpoint cpu --device apple-m4
 
 # Publish a sub-package with its own lock reads the sub-package's store, not
 # the caller's cwd store; an empty sub lock is refused (no root-lock fallback).
@@ -372,7 +372,7 @@ libs:
     source: path
     path: upstream
 YAML
-"$qpk" install --endpoint cpu --device dev-a
+"$qpk" install --endpoint cpu --device apple-m4
 cp quickpack.yaml quickpack.yaml.before
 reject "$qpk" patch edit fixture bigdata
 grep -q FileTooBig log
@@ -390,14 +390,14 @@ package:
   version: 0.1.0
   license: MIT
 YAML
-"$qpk" lock --endpoint cpu --device dev-a
+"$qpk" lock --endpoint cpu --device apple-m4
 rm -rf .quickpack
-"$qpk" install --frozen --offline --endpoint cpu --device dev-a >log 2>&1
+"$qpk" install --frozen --offline --endpoint cpu --device apple-m4 >log 2>&1
 grep -Fq "verified 0 locked packages" log
-"$qpk" install --frozen --endpoint cpu --device dev-a >log 2>&1
+"$qpk" install --frozen --endpoint cpu --device apple-m4 >log 2>&1
 grep -Fq "verified 0 locked packages" log
 ln -s "$work/outside" .quickpack
-reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+reject "$qpk" install --frozen --offline --endpoint cpu --device apple-m4
 grep -q PathEscape log
 
 # `qpk run` exports QPK_ENTRY_*_LIB/_SYMBOL from an installed package's own
@@ -429,8 +429,8 @@ libs:
     source: path
     path: upstream
 YAML
-"$qpk" install --endpoint cpu --device dev-a
-"$qpk" run --endpoint cpu --device dev-a show_entry >log 2>&1
+"$qpk" install --endpoint cpu --device apple-m4
+"$qpk" run --endpoint cpu --device apple-m4 show_entry >log 2>&1
 grep -Fq ".quickpack/libs/fixture/lib/libfrompkg.dylib:pkg_entry_sym" log
 
 # Oversize (> 4 MiB) installed dep manifest fails `qpk run` closed instead of
@@ -439,7 +439,7 @@ grep -Fq ".quickpack/libs/fixture/lib/libfrompkg.dylib:pkg_entry_sym" log
     printf 'package:\n  name: fixture\n  version: 0.1.0\n  license: MIT\n# '
     dd if=/dev/zero bs=1048576 count=4 2>/dev/null | tr '\0' 'x'
 } > .quickpack/libs/fixture/quickpack.yaml
-reject "$qpk" run --endpoint cpu --device dev-a show_entry
+reject "$qpk" run --endpoint cpu --device apple-m4 show_entry
 grep -q FileTooBig log
 if grep -Fq "pkg_entry_sym" log; then
     echo "qpk run executed script despite oversize dep manifest" >&2
@@ -897,7 +897,7 @@ libs:
 YAML
 cd "$work/scan692_lock"
 lock_proj_real=$(pwd -P)
-"$qpk" install --endpoint cpu --device dev-a
+"$qpk" install --endpoint cpu --device apple-m4
 cp quickpack.lock good.lock
 "$qpk" scan .quickpack >log 2>&1
 "$qpk" scan . >log 2>&1

@@ -219,7 +219,7 @@ cat >"$work/rec-spark-id.yaml" <<'YAML'
 recipe:
   name: rec-spark-id
 target:
-  device_id: spark-1
+  device_id: nvidia-rtx-3090
 env:
   SPARK_ID_ACTIVE: "1"
 YAML
@@ -251,12 +251,12 @@ scripts:
   ci: 'qpk install --frozen'
   postci: 'printf "%s\n" "\${QUICKSILVER_ENDPOINT-unset}" > post.txt'
 YAML
-expect_ok "B01-lock" "$p" "$qpk" lock --endpoint cuda
-expect_ok "B01-run" "$p" "$qpk" run --endpoint cuda ci
-if [ "$(cat "$p/pre.txt" 2>/dev/null || true)" = "cuda" ] && [ "$(cat "$p/post.txt" 2>/dev/null || true)" = "cuda" ]; then
+expect_ok "B01-lock" "$p" "$qpk" lock --endpoint cpu
+expect_ok "B01-run" "$p" "$qpk" run --endpoint cpu ci
+if [ "$(cat "$p/pre.txt" 2>/dev/null || true)" = "cpu" ] && [ "$(cat "$p/post.txt" 2>/dev/null || true)" = "cpu" ]; then
     note_pass
 else
-    note_fail "B01-hooks" "expected QUICKSILVER_ENDPOINT=cuda in pre/post hooks, got pre='$(cat "$p/pre.txt" 2>/dev/null || true)' post='$(cat "$p/post.txt" 2>/dev/null || true)'"
+    note_fail "B01-hooks" "expected QUICKSILVER_ENDPOINT=cpu in pre/post hooks, got pre='$(cat "$p/pre.txt" 2>/dev/null || true)' post='$(cat "$p/post.txt" 2>/dev/null || true)'"
 fi
 
 # ── B02: stale inherited QUICKSILVER_ENDPOINT replaced by --endpoint ─────────
@@ -267,17 +267,17 @@ package:
   name: b02-app
   version: 0.1.0
 entrypoints:
-  cuda:
-    library: libcuda.so
+  cpu:
+    library: libcpu.so
   metal:
     library: libmetal.dylib
 scripts:
   ci: 'qpk resolve > resolved.txt'
 YAML
-if clean_run "$p" QUICKSILVER_ENDPOINT=metal "$qpk" run --endpoint cuda ci && grep -Fq "endpoint: cuda" "$p/resolved.txt" && grep -Fq "library: libcuda.so" "$p/resolved.txt"; then
+if clean_run "$p" QUICKSILVER_ENDPOINT=metal "$qpk" run --endpoint cpu ci && grep -Fq "endpoint: cpu" "$p/resolved.txt" && grep -Fq "library: libcpu.so" "$p/resolved.txt"; then
     note_pass
 else
-    note_fail "B02" "expected child to resolve cuda over stale QUICKSILVER_ENDPOINT=metal, got: $(cat "$p/resolved.txt" 2>/dev/null || true)"
+    note_fail "B02" "expected child to resolve cpu over stale QUICKSILVER_ENDPOINT=metal, got: $(cat "$p/resolved.txt" 2>/dev/null || true)"
 fi
 
 # ── B04: profile endpoint from --device spark.yaml survives into nested qpk ──
@@ -343,7 +343,7 @@ libs:
 YAML
 expect_ok "B07-lock" "$p/sub" "$qpk" lock
 expect_ok "B07-install" "$p/sub" "$qpk" install
-expect_fail "B07-nested-verify" "ResolutionDrift" "$p" "$qpk" run --endpoint cuda ci
+expect_fail "B07-nested-verify" "ResolutionDrift" "$p" "$qpk" run --device "$work/spark.yaml" --endpoint cuda ci
 
 # ── B10 & D2 outputs: --device apple10.yaml keeps profile fields in child ────
 p="$work/b10"
@@ -394,7 +394,7 @@ else
     note_fail "B11" "QPK_DEVICE=<file> failed round trip: env='$(cat "$p/env.txt" 2>/dev/null || true)'"
 fi
 
-# ── B12: --device spark-1 removes stale inherited QPK_DEVICE_FILE ────────────
+# ── B12: --device nvidia-rtx-3090 removes stale inherited QPK_DEVICE_FILE ────
 p="$work/b12"
 mkdir -p "$p"
 cat >"$p/quickpack.yaml" <<'YAML'
@@ -404,8 +404,8 @@ package:
 scripts:
   ci: 'printf "DEV=%s ID=%s FILE=%s\n" "${QPK_DEVICE-unset}" "${QPK_DEVICE_ID-unset}" "${QPK_DEVICE_FILE-unset}" > env.txt && qpk list > list.txt 2>&1'
 YAML
-if clean_run "$p" QPK_DEVICE_FILE="$work/m4.yaml" "$qpk" run --device spark-1 --recipe "$work/rec-m4.yaml" --recipe "$work/rec-spark-id.yaml" ci \
-    && grep -Fq "DEV=spark-1 ID=spark-1 FILE=unset" "$p/env.txt" \
+if clean_run "$p" QPK_DEVICE_FILE="$work/m4.yaml" "$qpk" run --device nvidia-rtx-3090 --recipe "$work/rec-m4.yaml" --recipe "$work/rec-spark-id.yaml" ci \
+    && grep -Fq "DEV=nvidia-rtx-3090 ID=nvidia-rtx-3090 FILE=unset" "$p/env.txt" \
     && grep -Fxq "Active recipes: rec-spark-id" "$p/list.txt" \
     && ! grep -Fq "applied recipe 'rec-m4'" "$p/list.txt"; then
     note_pass
@@ -872,14 +872,16 @@ package:
 entrypoints:
   cuda:
     library: libcuda.so
+  metal:
+    library: libmetal.dylib
   cpu:
     library: libcpu.so
 scripts:
   override_ep: 'QUICKSILVER_ENDPOINT=cpu qpk resolve > resolved.txt'
-  override_dev_flag: 'qpk list --device spark-1 > list.txt 2>&1'
-  conflict_dev_env: 'QPK_DEVICE=spark-1 qpk list'
+  override_dev_flag: 'qpk list --device nvidia-rtx-3090 > list.txt 2>&1'
+  conflict_dev_env: 'QPK_DEVICE=nvidia-rtx-3090 qpk list'
 YAML
-if clean_run "$p" "$qpk" run --endpoint cuda override_ep && grep -Fq "endpoint: cpu" "$p/resolved.txt"; then
+if clean_run "$p" "$qpk" run --device "$work/pref-ep.yaml" --endpoint cuda override_ep && grep -Fq "endpoint: cpu" "$p/resolved.txt"; then
     note_pass
 else
     note_fail "D1-script-override-ep" "script override QUICKSILVER_ENDPOINT=cpu did not take effect: $(cat "$p/resolved.txt" 2>/dev/null || true)"
@@ -897,6 +899,77 @@ expect_fail "D2-script-dual-device" "" "$p" "$qpk" run --device "$work/m4.yaml" 
 # D2: top-level dual device in env (id + file, and path + file) -> refused
 expect_fail "D2-env-id-and-file" "" "$p" QPK_DEVICE=spark-1 QPK_DEVICE_FILE="$work/spark.yaml" "$qpk" list
 expect_fail "D2-env-path-and-file" "" "$p" QPK_DEVICE="$work/m4.yaml" QPK_DEVICE_FILE="$work/spark.yaml" "$qpk" list
+
+# ── F8 (#826): nested qpk inside qpk run with --device <catalog id> and with no flags ──
+live_os="macos"
+if [ "$(uname -s)" = "Linux" ]; then
+    live_os="linux"
+fi
+cat >"$work/rec-live-any.yaml" <<YAML
+recipe:
+  name: rec-live-any
+target:
+  os: $live_os
+env:
+  LIVE_ANY: "1"
+YAML
+
+# F8a: --device <catalog id> inside qpk run: nested qpk gets same backend + recipe chain,
+# with no UnknownDeviceId (and on Metal 4 macOS, same-platform catalog id keeps observed metal4).
+p="$work/f8-catalog-id"
+mkdir -p "$p"
+cat >"$p/quickpack.yaml" <<'YAML'
+package:
+  name: f8-catalog-app
+  version: 0.1.0
+scripts:
+  outer: 'printf "P_EP=%s P_DEV=%s P_ID=%s P_REC=%s\n" "${QPK_ENDPOINT-unset}" "${QPK_DEVICE-unset}" "${QPK_DEVICE_ID-unset}" "${SPARK_ID_ACTIVE-unset}" > parent.txt && qpk list > list.txt 2>&1 && qpk run inner'
+  inner: 'printf "C_EP=%s C_DEV=%s C_ID=%s C_REC=%s\n" "${QPK_ENDPOINT-unset}" "${QPK_DEVICE-unset}" "${QPK_DEVICE_ID-unset}" "${SPARK_ID_ACTIVE-unset}" > child.txt'
+YAML
+if clean_run "$p" "$qpk" run --device nvidia-rtx-3090 --recipe "$work/rec-spark-id.yaml" outer \
+    && grep -Fxq "P_EP=cuda P_DEV=nvidia-rtx-3090 P_ID=nvidia-rtx-3090 P_REC=1" "$p/parent.txt" \
+    && grep -Fxq "C_EP=cuda C_DEV=nvidia-rtx-3090 C_ID=nvidia-rtx-3090 C_REC=1" "$p/child.txt" \
+    && grep -Fxq "Active recipes: rec-spark-id" "$p/list.txt" \
+    && ! grep -Fq "UnknownDeviceId" "$p/list.txt"; then
+    note_pass
+else
+    note_fail "F8a-nested-catalog-id" "nested qpk with --device <catalog id> drifted: parent='$(cat "$p/parent.txt" 2>/dev/null || true)' child='$(cat "$p/child.txt" 2>/dev/null || true)' list='$(cat "$p/list.txt" 2>/dev/null || true)'"
+fi
+
+# F8b: no flags inside qpk run (backend-agnostic manifest -> live GPU on Mac, cpu fallback on 0-GPU Linux):
+# QPK_DEVICE stays unset (probe id never leaks into input QPK_DEVICE), and nested qpk resolves live
+# to the exact same backend and recipe chain.
+p="$work/f8-live-no-flags"
+mkdir -p "$p/f8dep-src"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' >"$p/f8dep-src/LICENSE"
+printf 'f8-ok\n' >"$p/f8dep-src/data.txt"
+cat >"$p/quickpack.yaml" <<'YAML'
+package:
+  name: f8-live-app
+  version: 0.1.0
+libs:
+  f8dep:
+    source: path
+    path: ./f8dep-src
+scripts:
+  outer: 'printf "%s\n" "${QPK_ENDPOINT-unset}" > parent_ep.txt && printf "%s\n" "${QPK_DEVICE-unset}" > parent_dev.txt && printf "%s\n" "${LIVE_ANY-unset}" > parent_rec.txt && qpk list > list.txt 2>&1 && qpk install --frozen > frozen.txt 2>&1 && qpk run inner'
+  inner: 'printf "%s\n" "${QPK_ENDPOINT-unset}" > child_ep.txt && printf "%s\n" "${QPK_DEVICE-unset}" > child_dev.txt && printf "%s\n" "${LIVE_ANY-unset}" > child_rec.txt'
+YAML
+if clean_run "$p" "$qpk" lock --recipe "$work/rec-live-any.yaml" \
+    && clean_run "$p" "$qpk" run --recipe "$work/rec-live-any.yaml" outer \
+    && test "$(cat "$p/parent_dev.txt")" = "unset" \
+    && test "$(cat "$p/child_dev.txt")" = "unset" \
+    && test -n "$(cat "$p/parent_ep.txt")" \
+    && test "$(cat "$p/parent_ep.txt")" != "unset" \
+    && test "$(cat "$p/parent_ep.txt")" = "$(cat "$p/child_ep.txt")" \
+    && test "$(cat "$p/parent_rec.txt")" = "1" \
+    && test "$(cat "$p/child_rec.txt")" = "1" \
+    && grep -Fxq "Active recipes: rec-live-any" "$p/list.txt" \
+    && ! grep -Fq "UnknownDeviceId" "$p/list.txt"; then
+    note_pass
+else
+    note_fail "F8b-nested-no-flags" "nested qpk with no flags drifted: p_ep='$(cat "$p/parent_ep.txt" 2>/dev/null || true)' c_ep='$(cat "$p/child_ep.txt" 2>/dev/null || true)' p_dev='$(cat "$p/parent_dev.txt" 2>/dev/null || true)' c_dev='$(cat "$p/child_dev.txt" 2>/dev/null || true)' list='$(cat "$p/list.txt" 2>/dev/null || true)' frozen='$(cat "$p/frozen.txt" 2>/dev/null || true)'"
+fi
 
 echo "qpk-boundary tests: $pass_count passed, $fail_count failed"
 if [ "$fail_count" -ne 0 ]; then

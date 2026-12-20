@@ -470,11 +470,6 @@ pub fn resolveDepEntrypoint(
 ) ?EntrypointSpec {
     return if (resolveDepEntrypointWithSource(dep_opt, pkg_opt, endpoint)) |r| r.spec else null;
 }
-
-pub fn defaultHostEndpoint() []const u8 {
-    return if (builtin.os.tag == .macos) "metal" else "cpu";
-}
-
 pub fn normalizeEndpointAlloc(allocator: Allocator, raw: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     const lower = try allocator.alloc(u8, trimmed.len);
@@ -808,6 +803,7 @@ pub const Manifest = struct {
     license: ?[]u8 = null,
     license_policy: ?license.LicensePolicy = null,
     toolchain: ?ToolchainSpec = null,
+    endpoints: std.ArrayListUnmanaged([]u8) = .empty,
     entrypoints: EntrypointMap = .empty,
     scripts: std.ArrayListUnmanaged(ScriptEntry) = .empty,
     deps: std.ArrayListUnmanaged(DepSpec) = .empty,
@@ -831,6 +827,8 @@ pub const Manifest = struct {
         if (self.license) |l| a.free(l);
         if (self.license_policy) |*lp| lp.deinit(a);
         if (self.toolchain) |*tc| tc.deinit(a);
+        for (self.endpoints.items) |ep| a.free(ep);
+        self.endpoints.deinit(a);
         deinitEntrypointMap(&self.entrypoints, a);
         for (self.scripts.items) |*s| s.deinit(a);
         self.scripts.deinit(a);
@@ -967,6 +965,9 @@ pub const Manifest = struct {
             for (eps) |item| {
                 const ep_s = item.asString("endpoints", null) catch return error.InvalidEndpoint;
                 if (!isSafeEndpointName(ep_s)) return error.InvalidEndpoint;
+                const dup_ep = try allocator.dupe(u8, ep_s);
+                errdefer allocator.free(dup_ep);
+                try m.endpoints.append(allocator, dup_ep);
             }
         }
 

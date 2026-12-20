@@ -676,9 +676,27 @@ pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *
 
     if (declared.features_set) {
         try merged.replaceFeatures(allocator, &.{});
-        for (declared.features) |f| try merged.addFeature(allocator, f);
+        for (declared.features) |f| {
+            if (prof.isAttestedFeature(f)) {
+                if (probed.featureOrigin(f)) |orig| {
+                    if (orig.isProbed()) {
+                        try merged.addFeatureWithOrigin(allocator, f, orig);
+                        continue;
+                    }
+                }
+                // Overlays onto a probed profile may remove an attested feature, never add one (#826).
+                // Standalone declared profiles (`source == .declared` on an empty baseline) retain the
+                // token with `.declared` origin for YAML round-trips; `devmatch.accepts` still refuses
+                // attested features without `.host`/`.metal` origin.
+                if (source != .declared) continue;
+            }
+            try merged.addFeatureWithOrigin(allocator, f, source);
+        }
     }
-    for (declared.add_features) |f| try merged.addFeature(allocator, f);
+    for (declared.add_features) |f| {
+        if (prof.isAttestedFeature(f) and !probed.hasProbedFeature(f) and source != .declared) continue;
+        try merged.addFeatureWithOrigin(allocator, f, source);
+    }
     for (declared.remove_features) |f| try merged.removeFeature(allocator, f);
 
     if (declared.tags_set) {
@@ -711,6 +729,96 @@ pub fn mergeDeclaredYaml(
     var ov = try parseOverlayYaml(allocator, overlay_yaml);
     defer ov.deinit(allocator);
     return mergeDeclared(allocator, probed, &ov);
+}
+
+/// Single-owner F7 merge: overlays a parsed declared `DeviceProfile` (`--device <file>` or
+/// catalog `--device <id>`) onto `probed` through `mergeFrom` + `ScalarField` (#826).
+/// - An explicitly empty/unknown declared fixture (all scalar fields unset and all lists empty,
+///   e.g. `fixtures/unknown.yaml`) returns a clone of `declared` without inheriting live GPU facts.
+/// - A cross-vendor or cross-OS declaration starts from a clean host-only baseline (preserving
+///   unoverridden host `os`/`os_version`/`arch`/`cpu_cores`) so host GPU features never leak
+///   onto a different vendor's declared device.
+/// - Same-platform declarations merge directly via `mergeFrom(allocator, probed, &ov, .declared)`,
+///   preserving live observed host facts and live `.host`/`.metal` attested feature origins in
+///   one single place.
+pub fn mergeDeclaredProfile(
+    allocator: Allocator,
+    probed: *const DeviceProfile,
+    declared: *const DeviceProfile,
+) OverlayError!DeviceProfile {
+    var ov: ProfileOverlay = .{ .schema_version = declared.schema_version };
+    var any_set = false;
+
+    inline for (std.enums.values(prof.ScalarField)) |f| {
+        const orig = declared.getOrigin(f);
+        const val = declared.getField(f);
+        const is_set = (orig != .missing) or (@TypeOf(val) != bool and !prof.isUnset(f, val));
+        if (is_set) {
+            switch (f) {
+                .runtime_abi => ov.runtime_abi = val,
+                .name => ov.name = val,
+                .device_id => ov.device_id = val,
+                .chip => ov.chip = val,
+                .vendor => ov.vendor = val,
+                .arch => ov.arch = val,
+                .os => ov.os = val,
+                .gpu_family => ov.gpu_family = val,
+                .gpu_cores => ov.gpu_cores = val,
+                .cpu_cores => ov.cpu_cores = val,
+                .vram_gb => ov.vram_gb = val,
+                .unified_memory => ov.unified_memory = val,
+                .memory_bandwidth_gbs => ov.memory_bandwidth_gbs = val,
+                .shared_mem_kb => ov.shared_mem_kb = val,
+                .max_threads_per_group => ov.max_threads_per_group = val,
+                .driver_version => ov.driver_version = val,
+                .os_version => ov.os_version = val,
+            }
+            any_set = true;
+        }
+    }
+
+    if (declared.endpoints.len > 0) {
+        ov.endpoints = declared.endpoints;
+        ov.endpoints_set = true;
+        any_set = true;
+    }
+    if (declared.features.len > 0) {
+        ov.features = declared.features;
+        ov.features_set = true;
+        any_set = true;
+    }
+    if (declared.tags.len > 0) {
+        ov.tags = declared.tags;
+        ov.tags_set = true;
+        any_set = true;
+    }
+    if (declared.overrides.len > 0) {
+        ov.overrides = declared.overrides;
+        any_set = true;
+    }
+
+    if (!any_set) {
+        return declared.clone(allocator);
+    }
+
+    const same_hw_platform =
+        (declared.vendor == .unknown or probed.vendor == .unknown or declared.vendor == probed.vendor) and
+        (declared.os == .unknown or probed.os == .unknown or declared.os == probed.os);
+
+    if (same_hw_platform) {
+        return mergeFrom(allocator, probed, &ov, .declared);
+    }
+
+    // Cross-vendor / cross-OS declaration: carry only host-level OS/arch/CPU facts as baseline.
+    var host_base: DeviceProfile = .{ .schema_version = probed.schema_version };
+    defer host_base.deinit(allocator);
+    inline for (.{ prof.ScalarField.os, prof.ScalarField.os_version, prof.ScalarField.arch, prof.ScalarField.cpu_cores }) |hf| {
+        const horig = probed.getOrigin(hf);
+        if (horig != .missing) {
+            try host_base.setField(allocator, hf, probed.getField(hf), horig);
+        }
+    }
+    return mergeFrom(allocator, &host_base, &ov, .declared);
 }
 
 // ── YAML Emitter (delegates all scalar quoting to `qsyaml.writeScalar`) ─────

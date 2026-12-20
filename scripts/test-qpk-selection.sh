@@ -431,21 +431,31 @@ test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 1
 grep -Fq "build quickmetal -Doptimize=ReleaseFast" "$tmp/fakebin/invoked"
 "$qpk" verify
 
+cat > "$tmp/cuda-device.yaml" <<'YAML'
+schema_version: 1
+device_id: nvidia-rtx-3090
+vendor: nvidia
+os: linux
+arch: x86_64
+gpu_family: sm86
+endpoints: [cuda, cpu]
+YAML
+
 mkdir "$tmp/backend-cuda"
 cd "$tmp/backend-cuda"
 "$qpk" init consumer
-"$qpk" add backend:cuda@main --endpoint cuda
-if "$qpk" install --endpoint cuda --allow-builds > log 2>&1; then
+QPK_DEVICE_FILE="$tmp/cuda-device.yaml" "$qpk" add backend:cuda@main --endpoint cuda
+if QPK_DEVICE_FILE="$tmp/cuda-device.yaml" "$qpk" install --endpoint cuda --allow-builds > log 2>&1; then
   echo "unapproved backend:cuda build was allowed" >&2
   exit 1
 fi
 grep -Fq "unapproved build for quickcuda" log
 test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 1
-"$qpk" approve quickcuda --endpoint cuda
-"$qpk" install --endpoint cuda --allow-builds
+QPK_DEVICE_FILE="$tmp/cuda-device.yaml" "$qpk" approve quickcuda --endpoint cuda
+QPK_DEVICE_FILE="$tmp/cuda-device.yaml" "$qpk" install --endpoint cuda --allow-builds
 test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 2
 grep -Fq "build quickcuda -Doptimize=ReleaseFast" "$tmp/fakebin/invoked"
-"$qpk" verify
+QPK_DEVICE_FILE="$tmp/cuda-device.yaml" "$qpk" verify --endpoint cuda
 
 # qpk-tag-verify route table + per-run ls-remote listing cache:
 # (a) Every fetch shape x variant x ref kind (moved and unmoved) goes through the single
@@ -2463,7 +2473,7 @@ libs:
     source: path
     path: $tmp/g1-b
 YAML
-"$qpk" lock --endpoint metal
+"$qpk" lock --endpoint metal --device apple-m5-max
 # Tamper lock into M22 state: delete b's valid v1.3.0 suffixed slot and point nothing (or untagged HEAD) at b,
 # recomputing `resolution` so preflight reaches the warm transitive check!
 python3 - "$tmp/g6-m22/quickpack.lock" "$tmp/g6-m22/quickpack.yaml" "$qpk" <<'PY'
@@ -2497,7 +2507,7 @@ graph_null, n = re.subn(r'^version: 3\nresolution: "[0-9a-f]{64}"\n', "version: 
 assert n == 1
 h = hashlib.sha256()
 recipes = hashlib.sha256(b"").digest()
-for field in (b"qpk-resolution-v3", proj, b"metal", b"", b"no-build", recipes, graph_null.encode()):
+for field in (b"qpk-resolution-v3", proj, b"metal", b"apple-m5-max", b"no-build", recipes, graph_null.encode()):
     h.update(struct.pack("<Q", len(field)))
     h.update(field)
 new_res = h.hexdigest()
@@ -2507,7 +2517,7 @@ PY
 # Remove the suffixed slot from store so store matches the tampered lock.
 rm -rf .quickpack/libs/x__qpk_*
 : > "$tmp/si-ls.count"
-if PATH="$tmp/si-bin:$PATH" "$qpk" install --frozen --no-build --endpoint metal >m22_warm.log 2>&1; then
+if PATH="$tmp/si-bin:$PATH" "$qpk" install --frozen --no-build --endpoint metal --device apple-m5-max >m22_warm.log 2>&1; then
   echo "Group 6 M22: warm --frozen unexpectedly accepted unbound transitive range edge" >&2
   exit 1
 fi
@@ -2516,7 +2526,7 @@ test "$(wc -l < "$tmp/si-ls.count" | tr -d ' ')" -eq 0
 
 rm -rf .quickpack
 : > "$tmp/si-ls.count"
-if PATH="$tmp/si-bin:$PATH" "$qpk" install --frozen --no-build --endpoint metal >m22_cold.log 2>&1; then
+if PATH="$tmp/si-bin:$PATH" "$qpk" install --frozen --no-build --endpoint metal --device apple-m5-max >m22_cold.log 2>&1; then
   echo "Group 6 M22: cold --frozen unexpectedly accepted unbound transitive range edge" >&2
   exit 1
 fi

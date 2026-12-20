@@ -336,7 +336,7 @@ libs:
       - files/beta.txt
       - files/alpha.txt
 YAML
-"$qpk" install --endpoint cpu --device legacybox
+"$qpk" install --endpoint cpu --device apple-m1
 cp quickpack.lock canonical.lock
 python3 - <<'PY'
 import hashlib, pathlib, re, struct
@@ -373,7 +373,7 @@ def identity_bytes(sort_lists):
 def fingerprint(project, packages):
     h = hashlib.sha256()
     recipes = hashlib.sha256(b"").digest()
-    for field in (b"qpk-resolution-v3", project, b"cpu", b"legacybox", b"no-build", recipes, packages):
+    for field in (b"qpk-resolution-v3", project, b"cpu", b"apple-m1", b"no-build", recipes, packages):
         h.update(struct.pack("<Q", len(field)))
         h.update(field)
     return h.hexdigest()
@@ -419,16 +419,16 @@ if cmp -s canonical.lock quickpack.lock; then
 fi
 cp quickpack.lock legacy.lock
 ln quickpack.lock lock-inode
-"$qpk" install --frozen --endpoint cpu --device legacybox
+"$qpk" install --frozen --endpoint cpu --device apple-m1
 test quickpack.lock -ef lock-inode
 cmp legacy.lock quickpack.lock
-"$qpk" install --frozen --offline --endpoint cpu --device legacybox
+"$qpk" install --frozen --offline --endpoint cpu --device apple-m1
 test quickpack.lock -ef lock-inode
 cmp legacy.lock quickpack.lock
 # Cold frozen replay from sources rebuilds the same legacy lock bytes.
 mv .quickpack old-store
 mv .qpk-history old-history
-"$qpk" install --frozen --endpoint cpu --device legacybox
+"$qpk" install --frozen --endpoint cpu --device apple-m1
 test quickpack.lock -ef lock-inode
 cmp legacy.lock quickpack.lock
 "$qpk" verify
@@ -443,7 +443,7 @@ if grep -Fq "all 0 package(s) verified" log; then
     echo "empty lockfile reported 0 packages verified" >&2
     exit 1
 fi
-reject "$qpk" verify --device m5
+reject "$qpk" verify --device apple-m5
 if grep -Fq "all 0 package(s) verified" log; then
     echo "empty lockfile with --device reported 0 packages verified" >&2
     exit 1
@@ -462,31 +462,31 @@ libs:
     path: upstream
 YAML
 rm quickpack.lock
-"$qpk" install --endpoint cpu --device dev-a
-"$qpk" verify --endpoint cpu --device dev-a
-reject "$qpk" verify --endpoint cpu --device dev-b
+"$qpk" install --endpoint cpu --device apple-m4
+"$qpk" verify --endpoint cpu --device apple-m4
+reject "$qpk" verify --endpoint cpu --device apple-m5
 grep -q ResolutionDrift log
 
 # R23: nested .git, planted symlink, and mode change inside installed package fail verify and frozen preflight.
 mkdir -p .quickpack/libs/fixture/vendor/.git/hooks
 printf '#!/bin/sh\necho tampered\n' > .quickpack/libs/fixture/vendor/.git/hooks/post-checkout
 reject "$qpk" verify
-reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+reject "$qpk" install --frozen --offline --endpoint cpu --device apple-m4
 rm -rf .quickpack/libs/fixture/vendor
-"$qpk" verify --endpoint cpu --device dev-a
+"$qpk" verify --endpoint cpu --device apple-m4
 
 mkdir -p .quickpack/libs/fixture/lib
 ln -s /tmp/evil.dylib .quickpack/libs/fixture/lib/libx.dylib
 reject "$qpk" verify
-reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+reject "$qpk" install --frozen --offline --endpoint cpu --device apple-m4
 rm -rf .quickpack/libs/fixture/lib
-"$qpk" verify --endpoint cpu --device dev-a
+"$qpk" verify --endpoint cpu --device apple-m4
 
 chmod +x .quickpack/libs/fixture/data
 reject "$qpk" verify
-reject "$qpk" install --frozen --offline --endpoint cpu --device dev-a
+reject "$qpk" install --frozen --offline --endpoint cpu --device apple-m4
 chmod -x .quickpack/libs/fixture/data
-"$qpk" verify --endpoint cpu --device dev-a
+"$qpk" verify --endpoint cpu --device apple-m4
 
 # R23: versioned digest algorithm — unknown algorithm and legacy bare v1 digest fail closed.
 cp quickpack.lock valid.lock
@@ -494,22 +494,22 @@ sed 's/sha256-tree-v2:/sha256-tree-v9:/g' valid.lock > quickpack.lock
 reject "$qpk" verify
 grep -q UnsupportedDigestAlgorithm log
 grep -Fq 'rm quickpack.lock && qpk lock' log
-rm quickpack.lock && "$qpk" lock --endpoint cpu --device dev-a
-"$qpk" verify --endpoint cpu --device dev-a
+rm quickpack.lock && "$qpk" lock --endpoint cpu --device apple-m4
+"$qpk" verify --endpoint cpu --device apple-m4
 sed 's/sha256-tree-v2://g' valid.lock > quickpack.lock
 reject "$qpk" verify
 grep -q LegacyDigest log
 grep -q 'qpk lock' log
 cp valid.lock quickpack.lock
-"$qpk" verify --endpoint cpu --device dev-a
+"$qpk" verify --endpoint cpu --device apple-m4
 
 # P11: resolving commands refuse --allow-builds; inline moving-ref shorthand on install fails closed.
-reject "$qpk" lock --allow-builds --endpoint cpu --device dev-a
-reject "$qpk" update --allow-builds --endpoint cpu --device dev-a
+reject "$qpk" lock --allow-builds --endpoint cpu --device apple-m4
+reject "$qpk" update --allow-builds --endpoint cpu --device apple-m4
 reject "$qpk" add github:fixture/moving@main --allow-builds
-reject "$qpk" install github:fixture/moving@main --endpoint cpu --device dev-a
+reject "$qpk" install github:fixture/moving@main --endpoint cpu --device apple-m4
 grep -q UnboundEdge log
-"$qpk" verify --endpoint cpu --device dev-a
+"$qpk" verify --endpoint cpu --device apple-m4
 
 # #412, #413, #439: shared resolution-fingerprint owner across verify, run, and install --frozen,
 # env-only QPK_RECIPES/QPK_DEVICE_FILE/QPK_DEVICE enforcement in verify, and order-independent recipe hashing.
@@ -585,7 +585,7 @@ reject env QPK_RECIPES="recipes/base.yaml" "$qpk" verify
 grep -q ResolutionDrift log
 reject env QPK_DEVICE_FILE="profiles/dev-b.yaml" QPK_RECIPES="recipes/base.yaml:recipes/child.yaml" "$qpk" verify
 grep -q ResolutionDrift log
-reject env QPK_DEVICE="dev-b" "$qpk" verify
+reject env QPK_DEVICE="apple-m5" "$qpk" verify
 grep -q ResolutionDrift log
 reject env QUICKSILVER_ENDPOINT="metal" "$qpk" verify
 grep -q ResolutionDrift log

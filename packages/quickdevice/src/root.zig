@@ -10,6 +10,8 @@ pub const yaml = @import("yaml.zig");
 pub const probe = @import("probe.zig");
 pub const devmatch = @import("devmatch.zig");
 pub const matcher = @import("matcher.zig");
+pub const resolve = @import("resolve.zig");
+pub const recipes = @import("recipes.zig");
 pub const c_abi = @import("c_abi.zig");
 pub const backend_catalog = @import("backend_catalog");
 
@@ -18,6 +20,10 @@ pub const CURRENT_SCHEMA_VERSION = profile.CURRENT_SCHEMA_VERSION;
 pub const Vendor = profile.Vendor;
 pub const Arch = profile.Arch;
 pub const Os = profile.Os;
+pub const Origin = profile.Origin;
+pub const FeatureSpec = profile.FeatureSpec;
+pub const FEATURE_CATALOG = &profile.FEATURE_CATALOG;
+pub const isAttestedFeature = profile.isAttestedFeature;
 pub const KeyValue = profile.KeyValue;
 pub const DeviceProfile = profile.DeviceProfile;
 pub const ScalarField = profile.ScalarField;
@@ -48,8 +54,35 @@ pub const toJson = yaml.toJson;
 pub const ProbeOptions = probe.ProbeOptions;
 pub const CatalogEntry = probe.CatalogEntry;
 pub const CATALOG = &probe.CATALOG;
+pub const ProbedGpu = probe.ProbedGpu;
+pub const HostProbe = probe.HostProbe;
+pub const LinuxDrmCard = probe.LinuxDrmCard;
 pub const probeHost = probe.probeHost;
+pub const probeHostDevices = probe.probeHostDevices;
 pub const observeHostNax = probe.observeHostNax;
+
+pub const ResolveOptions = resolve.ResolveOptions;
+pub const DeviceResolution = resolve.DeviceResolution;
+pub const DeviceChoice = resolve.DeviceChoice;
+pub const DeviceBackends = resolve.DeviceBackends;
+pub const BackendChoicePrompt = resolve.BackendChoicePrompt;
+pub const SavedChoice = resolve.SavedChoice;
+pub const SelectionRule = resolve.SelectionRule;
+pub const resolveDevice = resolve.resolveDevice;
+pub const saveBackendChoice = resolve.saveBackendChoice;
+pub const loadBackendChoice = resolve.loadBackendChoice;
+
+pub const LoadedRecipe = recipes.LoadedRecipe;
+pub const RecipeSet = recipes.RecipeSet;
+pub const ChainRule = recipes.ChainRule;
+pub const RecipeMismatch = recipes.RecipeMismatch;
+pub const SelectDiagnostic = recipes.SelectDiagnostic;
+pub const Selection = recipes.Selection;
+pub const loadRecipes = recipes.loadRecipes;
+pub const selectChain = recipes.selectChain;
+pub const findCatalogEntryById = probe.findCatalogEntryById;
+pub const formatCatalogIds = probe.formatCatalogIds;
+pub const catalogEntryToProfile = probe.catalogEntryToProfile;
 
 pub const TargetSpec = matcher.TargetSpec;
 pub const Entry = matcher.Entry;
@@ -66,11 +99,9 @@ pub const select = matcher.select;
 pub const selectWithEndpoint = matcher.selectWithEndpoint;
 pub const chain = matcher.chain;
 pub const chainWithEndpoint = matcher.chainWithEndpoint;
-pub const resolveDeviceEndpoint = matcher.resolveDeviceEndpoint;
-
-comptime {
-    c_abi.forceExports();
-}
+pub const resolveBackend = devmatch.resolveBackend;
+pub const isKnownBackendName = devmatch.isKnownBackendName;
+pub const canonicalBackendName = devmatch.canonicalBackendName;
 
 test {
     _ = profile;
@@ -78,5 +109,7 @@ test {
     _ = probe;
     _ = devmatch;
     _ = matcher;
+    _ = resolve;
+    _ = recipes;
     _ = c_abi;
 }
