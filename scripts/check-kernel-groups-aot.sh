@@ -12,6 +12,10 @@
 # Modes: --zig-cuda | --metal | default (Linux CI Clang + NVRTC + AMDGPU COv6 + LLVM IR).
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/ci/test-lib.sh
+source "${ROOT_DIR}/scripts/ci/test-lib.sh"
+
 MODE="clang"
 FUSION_DIR=""
 while [ "$#" -gt 0 ]; do
@@ -46,9 +50,6 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-# shellcheck source=scripts/ci/test-lib.sh
-source "${ROOT_DIR}/scripts/ci/test-lib.sh"
 INC_DIR="${ROOT_DIR}/packages/groups/common/include"
 FUSION_HDR_INC_DIR="${ROOT_DIR}/packages/groups/fusion/kernels"
 ZIG_BIN="${ZIG_BIN:-zig}"
