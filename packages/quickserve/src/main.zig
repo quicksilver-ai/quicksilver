@@ -72,7 +72,13 @@ pub fn main(init: std.process.Init) !void {
         };
     defer host.close();
 
-    var server = qs.HttpServer.bind(gpa, io, &host, .{
+    var tok = qs.Tokenizer.init(&host) catch |err| {
+        std.debug.print("quickserve: engine does not provide a tokenizer ({s})\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    defer tok.deinit();
+
+    var server = qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = parsed.host,
         .port = parsed.port,
         .max_connections = parsed.max_connections,

@@ -410,6 +410,9 @@ typedef struct MlxServeEngine {
     size_t (*tokenize)(void* e, MlxServeStr text, bool specials, uint32_t* out, size_t cap);
     MlxServeStr (*token_bytes)(void* e, uint32_t token);
     MlxServeStr (*chat_template)(void* e);
+    /* Render normalized chat input JSON {"messages":[...],"add_generation_prompt":true,
+       "tools"?:[...],"chat_template_kwargs"?:{...}} into prompt token IDs (text-part
+       arrays flattened to strings, omitted content defaulted to ""). */
     size_t (*render)(void* e, MlxServeStr chat_json, uint32_t* out, size_t cap);
 
     /* host_gpu_thread admission (NULL for own_thread engines) */
