@@ -1181,33 +1181,40 @@ fn matchesAnyPattern(patterns: []const []u8, path: []const u8) bool {
     return false;
 }
 
-/// Selects the build command to execute for `dep` on `active_endpoint`:
-/// 1. Consumer endpoint-specific `entrypoints:` / `endpoint_overrides:` `.build`
-/// 2. Dependency's own `<store_path>/quickpack.yaml` endpoint-specific `.build`
-/// 3. `dep.build_cmd`
-/// 4. Consumer `default.build`
-/// 5. Dependency's own `default.build`
+/// Selects the build command to execute for `dep` on `active_endpoint` using
+/// the canonical dependency entrypoint selector (`manifest.resolveDepEntrypointWithSource`):
+/// - Consumer-selected entrypoints (`consumer_specific`, `consumer_default`) and
+///   package endpoint-specific entrypoints (`package_specific`) use the selected
+///   entrypoint's `.build`, falling back to `dep.build_cmd`.
+/// - When only the package `default` entrypoint matches (`package_default`),
+///   consumer-level `dep.build_cmd` takes precedence over the package's generic
+///   `default.build`.
+/// - When no entrypoint matches, `dep.build_cmd` is used.
 pub fn selectBuildCommand(
     dep: *const manifest.DepSpec,
     pkg_manifest: ?*const manifest.Manifest,
     active_endpoint: []const u8,
 ) ?[]const u8 {
-    if (manifest.resolveSpecificEntrypointFromMap(&dep.entrypoints, active_endpoint)) |ep| {
-        if (ep.build) |b| return b;
-    }
-    if (pkg_manifest) |pm| {
-        if (manifest.resolveSpecificEntrypointFromMap(&pm.entrypoints, active_endpoint)) |ep| {
-            if (ep.build) |b| return b;
-        }
-    }
-    if (dep.build_cmd) |b| return b;
-    if (dep.entrypoints.get("default")) |ep| {
-        if (ep.build) |b| return b;
-    }
-    if (pkg_manifest) |pm| {
-        if (pm.entrypoints.get("default")) |ep| {
-            if (ep.build) |b| return b;
-        }
+    const resolved = manifest.resolveDepEntrypointWithSource(dep, pkg_manifest, active_endpoint) orelse
+        return dep.build_cmd;
+    return switch (resolved.source) {
+        .consumer_specific, .package_specific, .consumer_default => resolved.spec.build orelse dep.build_cmd,
+        .package_default => dep.build_cmd orelse resolved.spec.build,
+    };
+}
+
+/// Returns the relative library path (within the installed package directory)
+/// expected from an approved backend build, using the canonical dependency
+/// entrypoint selector (`manifest.resolveDepEntrypoint`).
+pub fn selectExpectedBuiltLibraryRel(
+    dep: *const manifest.DepSpec,
+    pkg_manifest: ?*const manifest.Manifest,
+    active_endpoint: []const u8,
+) ?[]const u8 {
+    const ep = manifest.resolveDepEntrypoint(dep, pkg_manifest, active_endpoint) orelse return null;
+    const suffix = builtin.target.dynamicLibSuffix();
+    if (manifest.isSafeRelPath(ep.library) and std.mem.endsWith(u8, ep.library, suffix)) {
+        return ep.library;
     }
     return null;
 }
@@ -2701,13 +2708,8 @@ pub fn installDepWithOptions(
         var built_library: ?[]u8 = null;
         defer if (built_library) |path| allocator.free(path);
         if (ran_build and options.enforce_approval and dep.kind == .backend) {
-            const entry = dep.resolveEntrypoint(active_endpoint) orelse
-                if (effective_pkg_manifest) |pm| pm.resolveEntrypoint(active_endpoint) else null;
-            if (entry) |ep| {
-                const suffix = builtin.target.dynamicLibSuffix();
-                if (manifest.isSafeRelPath(ep.library) and std.mem.endsWith(u8, ep.library, suffix)) {
-                    built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, ep.library });
-                }
+            if (selectExpectedBuiltLibraryRel(dep, effective_pkg_manifest, active_endpoint)) |lib_rel| {
+                built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, lib_rel });
             }
         }
         try scanPackage(allocator, install_rel, dep.name, built_library);
