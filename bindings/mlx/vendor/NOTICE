@@ -12,6 +12,6 @@ What is vendored:
 - vendor/python/mlx: MLX's pure-Python package (nn, optimizers, utils, ...), unchanged.
 - vendor/mlx: MLX public C++ headers that the C++ layer uses as written (declarations
   and inline helpers). Headers the binding must implement differently (array.h,
-  device.h, stream.h, allocator.h, ...) are hand-written in bindings/mlx/include.
-- vendor/mlx-src: MLX C++ sources for host-only helpers with no mlx-c route (dtype
-  promotion, finfo/iinfo, array printing). No libmlx is built.
+  compile_impl.h, mlx.h) are hand-written in bindings/mlx/include.
+No other MLX source is compiled: python/src is the only MLX source the binding builds.
+No libmlx is built.

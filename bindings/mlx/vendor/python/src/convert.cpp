@@ -11,8 +11,6 @@
 #include "python/src/convert.h"
 #include "python/src/utils.h"
 
-#include "mlx/allocator.h"
-#include "mlx/backend/common/utils.h"
 #include "mlx/backend/cuda/cuda.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/dtype_utils.h"
@@ -80,22 +78,6 @@ size_t strided_storage_size(
   return storage_size;
 }
 
-auto get_strided_layout(
-    const nb::ndarray<nb::ro>& nd_array,
-    const mx::Shape& shape) {
-  auto strides = get_strides(nd_array);
-  auto storage_size = strided_storage_size(shape, strides);
-  auto [no_bsx_size, is_row_contiguous, is_col_contiguous] = shape.empty()
-      ? std::make_tuple(storage_size, true, true)
-      : mx::check_contiguity(shape, strides);
-  mx::array::Flags flags{
-      no_bsx_size == storage_size,
-      is_row_contiguous,
-      is_col_contiguous,
-  };
-  return std::make_tuple(storage_size, std::move(strides), flags);
-}
-
 template <typename F>
 auto dispatch_dlpack_dtype(
     nb::dlpack::dtype type,
@@ -152,119 +134,61 @@ nb::dlpack::dtype mlx_dtype_to_dl_dtype(mx::Dtype dtype) {
   return result;
 }
 
+// mlx-c binding: an mlx array is created from host data with mlx_array_new_data, which
+// copies. The source is gathered into a row-major buffer of the destination type (the same
+// element conversion MLX's std::copy does) and handed to the array constructor.
 template <typename SrcT>
 mx::array cpu_nd_array_to_mlx(
     nb::ndarray<nb::ro> nd_array,
     const mx::Shape& shape,
     mx::Dtype dst_dtype) {
-  auto out = mx::array(shape, dst_dtype, nullptr, {});
-  auto [storage_size, strides, flags] = get_strided_layout(nd_array, shape);
-  out.set_data(
-      mx::allocator::malloc(storage_size * mx::size_of(dst_dtype)),
-      storage_size,
-      std::move(strides),
-      flags);
-  if (storage_size > 0) {
-    dispatch_all_types(
-        dst_dtype, [&, storage_size = storage_size](auto type_tag) {
-          using DstT = MLX_GET_TYPE(type_tag);
-          auto src = static_cast<const SrcT*>(nd_array.data());
-          auto dst = out.data<DstT>();
-          std::copy(src, src + storage_size, dst);
-        });
-    mx::allocator::move_to_device_memory(out.buffer());
+  auto strides = get_strides(nd_array);
+  strided_storage_size(shape, strides); // rejects negative strides as MLX does
+  size_t n = 1;
+  for (auto d : shape) {
+    n *= d;
   }
-  out.set_status(mx::array::Status::available);
-  return out;
+  std::optional<mx::array> out;
+  dispatch_all_types(dst_dtype, [&](auto type_tag) {
+    using DstT = MLX_GET_TYPE(type_tag);
+    std::unique_ptr<DstT[]> dst(new DstT[n > 0 ? n : 1]);
+    auto src = static_cast<const SrcT*>(nd_array.data());
+    std::vector<int64_t> idx(shape.size(), 0);
+    for (size_t k = 0; k < n; ++k) {
+      int64_t off = 0;
+      for (size_t d = 0; d < shape.size(); ++d) {
+        off += idx[d] * strides[d];
+      }
+      dst[k] = src[off];
+      for (int d = static_cast<int>(shape.size()) - 1; d >= 0; --d) {
+        if (++idx[d] < shape[d]) {
+          break;
+        }
+        idx[d] = 0;
+      }
+    }
+    out.emplace(dst.get(), shape, dst_dtype);
+  });
+  return *out;
 }
 
-// Try to adopt a CPU host buffer as an mlx array without copying. On unified
-// memory the host pointer is GPU-addressable, so we wrap it directly via the
-// allocator instead of copying. The bytes are reinterpreted rather than
-// converted, so the source dtype must already match the destination dtype.
-// The source ndarray is kept alive for the lifetime of the returned array.
-//
-// Returns std::nullopt when the buffer cannot be adopted (no Metal backend,
-// dtype mismatch, a pointer not aligned to the item size, or a pointer
-// the platform will not wrap), so the caller can fall back to a copy or raise.
+// mlx-c binding: the ABI cannot adopt caller memory or a Metal buffer, so these imports
+// always copy (copy=False raises).
 std::optional<mx::array> cpu_nd_array_to_mlx_no_copy(
-    nb::ndarray<nb::ro> nd_array,
-    const mx::Shape& shape,
-    mx::Dtype src_dtype,
-    mx::Dtype dst_dtype) {
-  // GPU kernels need aligned data
-  auto ptr = reinterpret_cast<uintptr_t>(nd_array.data());
-  if (!mx::metal::is_available() || src_dtype != dst_dtype ||
-      nd_array.itemsize() != mx::size_of(dst_dtype) ||
-      ptr % nd_array.itemsize() != 0) {
-    return std::nullopt;
-  }
-
-  auto [storage_size, strides, flags] = get_strided_layout(nd_array, shape);
-  auto buf = mx::allocator::make_buffer(
-      const_cast<void*>(nd_array.data()),
-      storage_size * mx::size_of(dst_dtype));
-  // make_buffer returns a null buffer when the pointer cannot be wrapped, e.g.
-  // when its alignment is not accepted by the platform.
-  if (buf.ptr() == nullptr) {
-    return std::nullopt;
-  }
-
-  auto byte_offset = nd_array.byte_offset();
-  mx::array out(shape, dst_dtype, nullptr, {});
-  out.set_data(
-      // The buffer wraps caller-owned memory, so release the wrapper rather
-      // than returning it to the allocator's reuse pool, which must only
-      // recycle buffers it allocated itself.
-      mx::allocator::Data(
-          buf,
-          [owner = std::move(nd_array)](mx::allocator::Buffer b) {
-            mx::allocator::release(b);
-          }),
-      storage_size,
-      std::move(strides),
-      flags,
-      byte_offset);
-  out.set_status(mx::array::Status::available);
-  return out;
+    nb::ndarray<nb::ro>,
+    const mx::Shape&,
+    mx::Dtype,
+    mx::Dtype) {
+  return std::nullopt;
 }
 
 mx::array metal_nd_array_to_mlx(
-    nb::ndarray<nb::ro> nd_array,
-    mx::Dtype src_dtype,
-    mx::Dtype dst_dtype,
-    bool copy) {
-  if (!mx::metal::is_available()) {
-    throw std::invalid_argument("Metal DLPack import is not available.");
-  }
-  auto shape = get_shape(nd_array);
-  if (nd_array.itemsize() != mx::size_of(src_dtype)) {
-    throw std::invalid_argument(
-        "Cannot convert Metal DLPack dtype to mlx dtype.");
-  }
-  auto [storage_size, strides, flags] = get_strided_layout(nd_array, shape);
-  auto data_handle = nd_array.data_handle();
-  auto byte_offset = nd_array.byte_offset();
-  mx::array out(shape, src_dtype, nullptr, {});
-  out.set_data(
-      mx::allocator::Data(
-          mx::allocator::Buffer(data_handle),
-          [owner = std::move(nd_array)](mx::allocator::Buffer) {}),
-      storage_size,
-      std::move(strides),
-      flags,
-      byte_offset);
-  out.set_status(mx::array::Status::available);
-
-  if (copy) {
-    auto result = mx::astype(out, dst_dtype, true, mx::Device::gpu);
-    {
-      nb::gil_scoped_release nogil;
-      result.eval();
-    }
-    return result;
-  }
-  return out;
+    nb::ndarray<nb::ro>,
+    mx::Dtype,
+    mx::Dtype,
+    bool) {
+  throw std::invalid_argument(
+      "[convert] Metal DLPack import has no route through the mlx-c ABI.");
 }
 
 mx::array nd_array_to_mlx(
@@ -314,8 +238,7 @@ mx::array nd_array_to_mlx(
     case nb::device::metal::value: {
       // A Metal buffer can be adopted without a copy only if the active
       // allocator recognizes it.
-      bool can_reuse_buffer =
-          mx::allocator::can_reuse_alien_buffer(nd_array.data_handle());
+      bool can_reuse_buffer = false; // mlx-c binding: no allocator in the ABI
       if (no_copy && !can_reuse_buffer) {
         throw std::invalid_argument(
             "[convert] Cannot import a private Metal buffer without a copy.");
@@ -337,9 +260,8 @@ template <typename... NDParams>
 nb::ndarray<NDParams...> mlx_to_nd_array(
     const mx::array& a,
     std::optional<std::tuple<int, int>> dl_device) {
-  auto default_device = mx::metal::is_available()
-      ? std::tuple{nb::device::metal::value, 0}
-      : std::tuple{nb::device::cpu::value, 0};
+  // mlx-c binding: arrays export as host memory; the ABI gives no Metal buffer.
+  auto default_device = std::tuple{nb::device::cpu::value, 0};
   auto [device_type, device_id] = dl_device.value_or(default_device);
 
   if (device_type == nb::device::cuda::value ||
@@ -351,8 +273,9 @@ nb::ndarray<NDParams...> mlx_to_nd_array(
     throw nb::buffer_error(
         "Cannot export mlx array to requested DLPack device.");
   }
-  if (device_type == nb::device::metal::value && !mx::metal::is_available()) {
-    throw nb::buffer_error("Metal DLPack export is not available.");
+  if (device_type == nb::device::metal::value) {
+    throw nb::buffer_error(
+        "Metal DLPack export has no route through the mlx-c ABI.");
   }
 
   auto arr = a;
@@ -362,9 +285,7 @@ nb::ndarray<NDParams...> mlx_to_nd_array(
     nb::gil_scoped_release nogil;
     arr.eval();
   }
-  data = device_type == nb::device::cpu::value ? arr.buffer().raw_ptr()
-                                               : arr.buffer().ptr();
-  byte_offset = arr.offset();
+  data = arr.data<void>(); // mlx-c binding: host pointer of the first element
 
   std::vector<size_t> shape(arr.shape().begin(), arr.shape().end());
   auto owner = nb::cast(arr);
