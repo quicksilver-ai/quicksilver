@@ -527,10 +527,11 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
 
     try testing.expectEqual(@as(usize, 4), catalog.ENTRIES.len);
     for (catalog.ENTRIES) |entry| {
-        // 1. BackendKind enum values and endpointName() agree 1:1 with catalog.Kind.
+        // 1. BackendKind enum values, endpointName(), and fromEndpointName() round-trip 1:1 with catalog.Kind.
         const bk = qs.BackendKind.fromCatalogKind(entry.kind);
         try testing.expectEqual(@intFromEnum(entry.kind), @intFromEnum(bk));
         try testing.expectEqualStrings(entry.shorthand, bk.endpointName());
+        try testing.expectEqual(@as(?qs.BackendKind, bk), qs.BackendKind.fromEndpointName(bk.endpointName()));
         try testing.expectEqualStrings(entry.lib_name, catalog.byShorthand(entry.shorthand).?.lib_name);
 
         // 2. Registry filename stem resolution agrees for canonical, bare, and legacy stems.
@@ -574,12 +575,20 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
         }
         try testing.expect(ep_count >= 1);
 
-        // 4. `plugin.zig` exists and derives its vtable name from `qs.backend.catalog.byKind`.
-        const plugin_bytes = try cwd.readFileAlloc(io, entry.plugin_src, allocator, .limited(1024 * 1024));
-        defer allocator.free(plugin_bytes);
-        const expected_call = try std.fmt.allocPrint(allocator, "qs.backend.catalog.byKind(.{s}).lib_name", .{@tagName(entry.kind)});
-        defer allocator.free(expected_call);
-        try testing.expect(std.mem.indexOf(u8, plugin_bytes, expected_call) != null);
+        // 4. `plugin.zig` exists at the catalog-derived path (exported vtable name is derived
+        //    from `vt.kind` inside `exportZigVTable` by construction).
+        try cwd.access(io, entry.plugin_src, .{});
+    }
+
+    // `exportZigVTable` derives the exact canonical catalog name for every backend kind.
+    inline for ([_]struct { vt: *const qs.backend.VTable, kind: catalog.Kind }{
+        .{ .vt = &qs.backend.metal.vtable, .kind = .metal },
+        .{ .vt = &qs.backend.cuda.vtable, .kind = .cuda },
+        .{ .vt = &qs.backend.hip.vtable, .kind = .hip },
+        .{ .vt = &qs.backend.rdna4_hsa.vtable, .kind = .rdna4_hsa },
+    }) |pair| {
+        const exp = reg.exportZigVTable(pair.vt, "0.0.0");
+        try testing.expectEqualStrings(catalog.byKind(pair.kind).lib_name, std.mem.span(exp.name.?));
     }
 
     // Generic `libquickrdna.so` remains explicitly rejected.

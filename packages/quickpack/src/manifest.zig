@@ -1456,7 +1456,7 @@ pub fn parseShorthandSpec(
         const at = std.mem.lastIndexOfScalar(u8, rest, '@');
         const bname = if (at) |i| rest[0..i] else rest;
         const ref_opt: ?[]const u8 = if (at) |i| rest[i + 1 ..] else null;
-        if (std.mem.eql(u8, bname, "rdna")) {
+        if (std.mem.eql(u8, bname, backend_catalog.UNSUPPORTED_RDNA_ALIAS)) {
             return error.UnsupportedBackendRdna;
         }
         const entry = backend_catalog.byShorthand(bname) orelse return error.InvalidSpec;

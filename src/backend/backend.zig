@@ -45,10 +45,8 @@ pub const BackendKind = enum(u8) {
     /// Parse a canonical backend endpoint name (`"metal"`, `"cuda"`, `"hip"`, `"rdna4"`, `"rdna4_hsa"`).
     /// Explicitly rejects generic `"rdna"` and older `"rdna3"`.
     pub fn fromEndpointName(name: []const u8) ?BackendKind {
-        if (std.mem.eql(u8, name, "metal")) return .metal;
-        if (std.mem.eql(u8, name, "cuda")) return .cuda;
-        if (std.mem.eql(u8, name, "hip")) return .hip;
-        if (std.mem.eql(u8, name, "rdna4") or std.mem.eql(u8, name, "rdna4_hsa")) return .rdna4_hsa;
+        if (catalog.byShorthand(name)) |entry| return fromCatalogKind(entry.kind);
+        if (std.mem.eql(u8, name, "rdna4_hsa")) return .rdna4_hsa;
         return null;
     }
 };

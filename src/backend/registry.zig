@@ -1057,16 +1057,16 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
 
 /// Build a C ABI `QsBackendVTable` exporter from any Zig `hal.VTable` (used by all 4
 /// standalone backend extension `.dylib`/`.so` packages: `quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`).
-/// Derived solely from `SLOT_MAP`.
+/// Derived solely from `SLOT_MAP`, with `out.name` derived directly from `vt.kind` via
+/// `hal.catalog` so exported plugin names cannot drift from the single-owner catalog (#787).
 pub fn exportZigVTable(
     comptime vt: *const VTable,
-    comptime pkg_name: [:0]const u8,
     comptime pkg_version: [:0]const u8,
 ) QsBackendVTable {
     var out: QsBackendVTable = undefined;
     out.struct_size = @sizeOf(QsBackendVTable);
     out.kind = @backingInt(vt.kind);
-    out.name = pkg_name.ptr;
+    out.name = hal.catalog.byKind(vt.kind.toCatalogKind()).lib_name.ptr;
     out.version = pkg_version.ptr;
     inline for (SLOT_MAP) |row| {
         @field(out, row.c_name) = expSlotAdapter(vt, row);
@@ -1134,7 +1134,7 @@ comptime {
     // 3. Both `makeDynamicVTable` and `exportZigVTable` must forward every slot in SLOT_MAP.
     //    Dropping or nulling any forwarded slot in either trampoline is a compile error (T1).
     const full_dyn = g_dyn_vtable_templates[@backingInt(BackendKind.metal)];
-    const full_c = exportZigVTable(&g_dyn_vtable_templates[@backingInt(BackendKind.metal)], "comptime-check", "0.0.0");
+    const full_c = exportZigVTable(&g_dyn_vtable_templates[@backingInt(BackendKind.metal)], "0.0.0");
     for (SLOT_MAP) |row| {
         if (isOptionalHalSlot(row)) {
             if (@field(full_dyn, row.hal_name) == null) {
