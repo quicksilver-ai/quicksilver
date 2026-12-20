@@ -13661,3 +13661,402 @@ test "gpu: #667 qs_ops_matmul bf16GemmNt bm8, bf16Gemv n1, and non-NAX bf16GemmN
         }
     }
 }
+
+fn refSafeSigmoidF32(x: f32) f32 {
+    if (x >= 0.0) return 1.0 / (1.0 + @exp(-x));
+    const ex = @exp(x);
+    return ex / (1.0 + ex);
+}
+
+fn layoutUlpDiffF32(a: f32, b: f32) u32 {
+    if (std.math.isNan(a) or std.math.isNan(b)) return std.math.maxInt(u32);
+    const ua: u32 = @bitCast(a);
+    const ub: u32 = @bitCast(b);
+    const oa: u32 = if ((ua & 0x8000_0000) != 0) ~ua else (ua | 0x8000_0000);
+    const ob: u32 = if ((ub & 0x8000_0000) != 0) ~ub else (ub | 0x8000_0000);
+    return if (oa >= ob) oa - ob else ob - oa;
+}
+
+test "gpu: #667 qs_ops_layout sigmoid fast_lossless (bf16 + f32) exact + guard tail" {
+    defer qs.types.setMathOrder(null);
+
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const vals = [_]f32{ -100.0, -10.0, -3.5, -1.25, -0.5, -0.0, 0.0, 0.5, 1.25, 3.5, 10.0, 100.0 };
+    const f32_src = try arena.allocTensor(&.{vals.len}, .float32);
+    @memcpy(f32_src.hostSlice(f32).?, &vals);
+    const bf16_src = try arena.allocTensor(&.{vals.len}, .bfloat16);
+    for (vals, 0..) |v, i| bf16_src.hostSlice(u16).?[i] = qs.f32ToBf16(v);
+
+    var bf16_fl = try GuardedOutTensor.init(&ctx, &.{vals.len}, .bfloat16);
+    defer bf16_fl.deinit();
+    var f32_fl = try GuardedOutTensor.init(&ctx, &.{vals.len}, .float32);
+    defer f32_fl.deinit();
+
+    qs.types.setMathOrder(.fast_lossless);
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, bf16_src, bf16_fl.tensor);
+    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, f32_src, f32_fl.tensor);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    for (vals, 0..) |v, i| {
+        const bf_in = bf16_src.hostSlice(u16).?[i];
+        try std.testing.expectEqual(qs.f32ToBf16(refSafeSigmoidF32(qs.bf16ToF32(bf_in))), bf16_fl.tensor.hostSlice(u16).?[i]);
+
+        const got_fl = f32_fl.tensor.hostSlice(f32).?[i];
+        if (v <= -88.0) {
+            // Metal flushes subnormal exp(-100) to 0.0; verify exact finite zero (no NaN/Inf).
+            try std.testing.expectEqual(@as(f32, 0.0), got_fl);
+        } else if (v >= 88.0) {
+            try std.testing.expectEqual(@as(f32, 1.0), got_fl);
+        } else {
+            // qs_sigmoid_f32 uses MathMode.fast `metal::exp` (<= 3 f32 ULP vs CPU libm `@exp`).
+            const want = refSafeSigmoidF32(v);
+            const ulp = layoutUlpDiffF32(want, got_fl);
+            if (ulp > 3) {
+                std.debug.print("sigmoid fast f32 idx={d} x={d} got={d} (0x{x:0>8}) want={d} (0x{x:0>8}) ulp={d}\n", .{ i, v, got_fl, @as(u32, @bitCast(got_fl)), want, @as(u32, @bitCast(want)), ulp });
+                return error.TestExpectedEqual;
+            }
+        }
+    }
+    try bf16_fl.expectGuardIntact();
+    try f32_fl.expectGuardIntact();
+}
+
+test "gpu: #667 qs_ops_layout elemwiseBroadcast 3D asymmetric bf16/f32 bit-exact + guard tail" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // Asymmetric 3D broadcast: a [2, 1, 5] sub b [1, 3, 5] -> out [2, 3, 5].
+    // Exact multiples of 0.25 give 0-ULP bit-exact results for both bf16 and f32 and kill
+    // a_strides/b_strides swap mutants in qs_elemwise_bcast_{bf16,f32}.
+    const a_bf = try arena.allocTensor(&.{ 2, 1, 5 }, .bfloat16);
+    const b_bf = try arena.allocTensor(&.{ 1, 3, 5 }, .bfloat16);
+    const a_f32 = try arena.allocTensor(&.{ 2, 1, 5 }, .float32);
+    const b_f32 = try arena.allocTensor(&.{ 1, 3, 5 }, .float32);
+
+    for (0..10) |i| {
+        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i)) + 1)) * 0.5;
+        a_bf.hostSlice(u16).?[i] = qs.f32ToBf16(v);
+        a_f32.hostSlice(f32).?[i] = v;
+    }
+    for (0..15) |i| {
+        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i)) * 3 - 20)) * 0.25;
+        b_bf.hostSlice(u16).?[i] = qs.f32ToBf16(v);
+        b_f32.hostSlice(f32).?[i] = v;
+    }
+
+    var out_bf = try GuardedOutTensor.init(&ctx, &.{ 2, 3, 5 }, .bfloat16);
+    defer out_bf.deinit();
+    var out_f32 = try GuardedOutTensor.init(&ctx, &.{ 2, 3, 5 }, .float32);
+    defer out_f32.deinit();
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_bf, b_bf, out_bf.tensor, .sub);
+    try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_f32, b_f32, out_f32.tensor, .sub);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const got_bf = out_bf.tensor.hostSlice(u16).?;
+    const got_f32 = out_f32.tensor.hostSlice(f32).?;
+    for (0..2) |d0| {
+        for (0..3) |d1| {
+            for (0..5) |d2| {
+                const idx = (d0 * 3 + d1) * 5 + d2;
+                const fa_bf = qs.bf16ToF32(a_bf.hostSlice(u16).?[d0 * 5 + d2]);
+                const fb_bf = qs.bf16ToF32(b_bf.hostSlice(u16).?[d1 * 5 + d2]);
+                try std.testing.expectEqual(qs.f32ToBf16(fa_bf - fb_bf), got_bf[idx]);
+
+                const fa_f = a_f32.hostSlice(f32).?[d0 * 5 + d2];
+                const fb_f = b_f32.hostSlice(f32).?[d1 * 5 + d2];
+                try std.testing.expectEqual(@as(u32, @bitCast(fa_f - fb_f)), @as(u32, @bitCast(got_f32[idx])));
+            }
+        }
+    }
+    try out_bf.expectGuardIntact();
+    try out_f32.expectGuardIntact();
+}
+
+test "gpu: #667 qs_ops_layout sliceUpdate scalar u8/u16/u32 bit-exact + guard tail" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. qs_slice_update_u8: dst [3,4,5], update [2,2,3] at starts [1,1,2] (inner_bytes=3 -> scalar).
+    var u8_dst = try GuardedOutTensor.init(&ctx, &.{ 3, 4, 5 }, .uint8);
+    defer u8_dst.deinit();
+    for (u8_dst.tensor.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((i + 10) & 0xff);
+    const u8_upd = try arena.allocTensor(&.{ 2, 2, 3 }, .uint8);
+    for (u8_upd.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((200 + i * 3) & 0xff);
+
+    // 2. qs_slice_update_u16: dst [3,4,5], update [2,2,3] at starts [1,2,1] (inner_bytes=6 -> scalar).
+    var u16_dst = try GuardedOutTensor.init(&ctx, &.{ 3, 4, 5 }, .uint16);
+    defer u16_dst.deinit();
+    for (u16_dst.tensor.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x1000 + i);
+    const u16_upd = try arena.allocTensor(&.{ 2, 2, 3 }, .uint16);
+    for (u16_upd.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x5000 + i * 7);
+
+    // 3. qs_slice_update_u32: dst [3,4,5], update [2,2,3] at starts [1,1,2] (inner_bytes=12 -> scalar).
+    var u32_dst = try GuardedOutTensor.init(&ctx, &.{ 3, 4, 5 }, .uint32);
+    defer u32_dst.deinit();
+    for (u32_dst.tensor.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x1100_0000 + i);
+    const u32_upd = try arena.allocTensor(&.{ 2, 2, 3 }, .uint32);
+    for (u32_upd.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x2200_0000 + i * 11);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, u8_dst.tensor, u8_upd, &.{ 1, 1, 2 });
+    try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, u16_dst.tensor, u16_upd, &.{ 1, 2, 1 });
+    try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, u32_dst.tensor, u32_upd, &.{ 1, 1, 2 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    for (0..3) |d0| {
+        for (0..4) |d1| {
+            for (0..5) |d2| {
+                const flat = (d0 * 4 + d1) * 5 + d2;
+                const exp_u8: u8 = if (d0 >= 1 and d0 < 3 and d1 >= 1 and d1 < 3 and d2 >= 2 and d2 < 5)
+                    u8_upd.hostSlice(u8).?[((d0 - 1) * 2 + (d1 - 1)) * 3 + (d2 - 2)]
+                else
+                    @intCast((flat + 10) & 0xff);
+                try std.testing.expectEqual(exp_u8, u8_dst.tensor.hostSlice(u8).?[flat]);
+
+                const exp_u16: u16 = if (d0 >= 1 and d0 < 3 and d1 >= 2 and d1 < 4 and d2 >= 1 and d2 < 4)
+                    u16_upd.hostSlice(u16).?[((d0 - 1) * 2 + (d1 - 2)) * 3 + (d2 - 1)]
+                else
+                    @intCast(0x1000 + flat);
+                try std.testing.expectEqual(exp_u16, u16_dst.tensor.hostSlice(u16).?[flat]);
+
+                const exp_u32: u32 = if (d0 >= 1 and d0 < 3 and d1 >= 1 and d1 < 3 and d2 >= 2 and d2 < 5)
+                    u32_upd.hostSlice(u32).?[((d0 - 1) * 2 + (d1 - 1)) * 3 + (d2 - 2)]
+                else
+                    @intCast(0x1100_0000 + flat);
+                try std.testing.expectEqual(exp_u32, u32_dst.tensor.hostSlice(u32).?[flat]);
+            }
+        }
+    }
+    try u8_dst.expectGuardIntact();
+    try u16_dst.expectGuardIntact();
+    try u32_dst.expectGuardIntact();
+}
+
+test "gpu: #667 qs_ops_layout concatAxis 3-way concat_place u8/u16/u32/vec16 bit-exact + guard tail" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 3 inputs forces concat_place_* (inputs.len == 2 routes to concatAxis2).
+    // 1. qs_concat_place_u8: [2,2,5] + [2,3,5] + [2,1,5] along axis=1.
+    const u8_0 = try arena.allocTensor(&.{ 2, 2, 5 }, .uint8);
+    const u8_1 = try arena.allocTensor(&.{ 2, 3, 5 }, .uint8);
+    const u8_2 = try arena.allocTensor(&.{ 2, 1, 5 }, .uint8);
+    var u8_o = try GuardedOutTensor.init(&ctx, &.{ 2, 6, 5 }, .uint8);
+    defer u8_o.deinit();
+    for (u8_0.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((1 + i) & 0xff);
+    for (u8_1.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((60 + i) & 0xff);
+    for (u8_2.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((150 + i) & 0xff);
+
+    // 2. qs_concat_place_u16: [2,2,5] + [2,3,5] + [2,1,5] along axis=1.
+    const u16_0 = try arena.allocTensor(&.{ 2, 2, 5 }, .bfloat16);
+    const u16_1 = try arena.allocTensor(&.{ 2, 3, 5 }, .bfloat16);
+    const u16_2 = try arena.allocTensor(&.{ 2, 1, 5 }, .bfloat16);
+    var u16_o = try GuardedOutTensor.init(&ctx, &.{ 2, 6, 5 }, .bfloat16);
+    defer u16_o.deinit();
+    for (u16_0.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x1000 + i);
+    for (u16_1.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x2000 + i);
+    for (u16_2.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x3000 + i);
+
+    // 3. qs_concat_place_u32: [2,2,3] + [2,3,3] + [2,1,3] along axis=1.
+    const u32_0 = try arena.allocTensor(&.{ 2, 2, 3 }, .uint32);
+    const u32_1 = try arena.allocTensor(&.{ 2, 3, 3 }, .uint32);
+    const u32_2 = try arena.allocTensor(&.{ 2, 1, 3 }, .uint32);
+    var u32_o = try GuardedOutTensor.init(&ctx, &.{ 2, 6, 3 }, .uint32);
+    defer u32_o.deinit();
+    for (u32_0.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x1000_0000 + i);
+    for (u32_1.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x2000_0000 + i);
+    for (u32_2.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x3000_0000 + i);
+
+    // 4. qs_concat_place_vec16: [2,2,8] + [2,3,8] + [2,1,8] bf16 along axis=1 (inner_bytes=16).
+    const v16_0 = try arena.allocTensor(&.{ 2, 2, 8 }, .bfloat16);
+    const v16_1 = try arena.allocTensor(&.{ 2, 3, 8 }, .bfloat16);
+    const v16_2 = try arena.allocTensor(&.{ 2, 1, 8 }, .bfloat16);
+    var v16_o = try GuardedOutTensor.init(&ctx, &.{ 2, 6, 8 }, .bfloat16);
+    defer v16_o.deinit();
+    for (v16_0.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x4000 + i);
+    for (v16_1.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x5000 + i);
+    for (v16_2.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x6000 + i);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.concatAxis(ctx.dev, &ctx.pipelines, &enc, &.{ u8_0, u8_1, u8_2 }, u8_o.tensor, 1);
+    try qs.ops.concatAxis(ctx.dev, &ctx.pipelines, &enc, &.{ u16_0, u16_1, u16_2 }, u16_o.tensor, 1);
+    try qs.ops.concatAxis(ctx.dev, &ctx.pipelines, &enc, &.{ u32_0, u32_1, u32_2 }, u32_o.tensor, 1);
+    try qs.ops.concatAxis(ctx.dev, &ctx.pipelines, &enc, &.{ v16_0, v16_1, v16_2 }, v16_o.tensor, 1);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    for (0..2) |o| {
+        for (0..6) |ax| {
+            for (0..5) |k| {
+                const exp_u8 = if (ax < 2) u8_0.hostSlice(u8).?[(o * 2 + ax) * 5 + k] else if (ax < 5) u8_1.hostSlice(u8).?[(o * 3 + (ax - 2)) * 5 + k] else u8_2.hostSlice(u8).?[(o * 1 + (ax - 5)) * 5 + k];
+                try std.testing.expectEqual(exp_u8, u8_o.tensor.hostSlice(u8).?[(o * 6 + ax) * 5 + k]);
+                const exp_u16 = if (ax < 2) u16_0.hostSlice(u16).?[(o * 2 + ax) * 5 + k] else if (ax < 5) u16_1.hostSlice(u16).?[(o * 3 + (ax - 2)) * 5 + k] else u16_2.hostSlice(u16).?[(o * 1 + (ax - 5)) * 5 + k];
+                try std.testing.expectEqual(exp_u16, u16_o.tensor.hostSlice(u16).?[(o * 6 + ax) * 5 + k]);
+            }
+            for (0..3) |k| {
+                const exp_u32 = if (ax < 2) u32_0.hostSlice(u32).?[(o * 2 + ax) * 3 + k] else if (ax < 5) u32_1.hostSlice(u32).?[(o * 3 + (ax - 2)) * 3 + k] else u32_2.hostSlice(u32).?[(o * 1 + (ax - 5)) * 3 + k];
+                try std.testing.expectEqual(exp_u32, u32_o.tensor.hostSlice(u32).?[(o * 6 + ax) * 3 + k]);
+            }
+            for (0..8) |k| {
+                const exp_v16 = if (ax < 2) v16_0.hostSlice(u16).?[(o * 2 + ax) * 8 + k] else if (ax < 5) v16_1.hostSlice(u16).?[(o * 3 + (ax - 2)) * 8 + k] else v16_2.hostSlice(u16).?[(o * 1 + (ax - 5)) * 8 + k];
+                try std.testing.expectEqual(exp_v16, v16_o.tensor.hostSlice(u16).?[(o * 6 + ax) * 8 + k]);
+            }
+        }
+    }
+    try u8_o.expectGuardIntact();
+    try u16_o.expectGuardIntact();
+    try u32_o.expectGuardIntact();
+    try v16_o.expectGuardIntact();
+}
+
+test "gpu: #667 qs_ops_layout copyStrided bf16x4/nd_vec16/transpose_tiled/2d_u16/3d_u16 bit-exact + guard tail" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. qs_copy_strided_nd_vec16: 3D bf16 [2, 3, 8] with swapped outer strides [8, 16, 1]
+    //    (row_bytes=16, collapsible_2d=false; shape 2!=3 vs strides 8!=16 kills shape-for-stride mutant).
+    const ndv16_backing = try arena.allocTensor(&.{ 3, 2, 8 }, .bfloat16);
+    for (ndv16_backing.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x1000 + i * 3);
+    var ndv16_src = ndv16_backing;
+    ndv16_src.ndim = 3;
+    ndv16_src.shape = .{ 2, 3, 8, 0, 0, 0, 0, 0 };
+    ndv16_src.strides = .{ 8, 16, 1, 0, 0, 0, 0, 0 };
+    var ndv16_dst = try GuardedOutTensor.init(&ctx, &.{ 2, 3, 8 }, .bfloat16);
+    defer ndv16_dst.deinit();
+
+    // 2. qs_copy_strided_2d_bf16x4: 2D bf16 [5, 4] with strides [7, 1] (cols=4 -> row_bytes=8, skips vec16).
+    const b2d_backing = try arena.allocTensor(&.{35}, .bfloat16);
+    for (b2d_backing.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x2000 + i * 5);
+    var b2d_src = b2d_backing;
+    b2d_src.ndim = 2;
+    b2d_src.shape = .{ 5, 4, 0, 0, 0, 0, 0, 0 };
+    b2d_src.strides = .{ 7, 1, 0, 0, 0, 0, 0, 0 };
+    var b2d_dst = try GuardedOutTensor.init(&ctx, &.{ 5, 4 }, .bfloat16);
+    defer b2d_dst.deinit();
+
+    // 3. qs_copy_strided_nd_bf16x4: 3D bf16 [2, 3, 4] with swapped outer strides [4, 8, 1].
+    const bnd_backing = try arena.allocTensor(&.{ 3, 2, 4 }, .bfloat16);
+    for (bnd_backing.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x3000 + i * 7);
+    var bnd_src = bnd_backing;
+    bnd_src.ndim = 3;
+    bnd_src.shape = .{ 2, 3, 4, 0, 0, 0, 0, 0 };
+    bnd_src.strides = .{ 4, 8, 1, 0, 0, 0, 0, 0 };
+    var bnd_dst = try GuardedOutTensor.init(&ctx, &.{ 2, 3, 4 }, .bfloat16);
+    defer bnd_dst.deinit();
+
+    // 4a. qs_transpose_tiled_u16 (2D): non-square [35, 11] with padded stride [1, 37] (>1 tile, R!=C, stride_c!=R).
+    const tr2_backing = try arena.allocTensor(&.{ 11, 37 }, .uint16);
+    for (tr2_backing.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x4000 + i);
+    var tr2_src = tr2_backing;
+    tr2_src.ndim = 2;
+    tr2_src.shape = .{ 35, 11, 0, 0, 0, 0, 0, 0 };
+    tr2_src.strides = .{ 1, 37, 0, 0, 0, 0, 0, 0 };
+    var tr2_dst = try GuardedOutTensor.init(&ctx, &.{ 35, 11 }, .uint16);
+    defer tr2_dst.deinit();
+
+    // 4b. qs_transpose_tiled_u16 (batched 3D): [2, 13, 9] with non-packed strides [150, 1, 15]
+    //     (stride_b=150 != R*C=117, stride_c=15 != R=13; kills b*R*C and c*R mutants).
+    const tr3_backing = try arena.allocTensor(&.{ 2, 10, 15 }, .uint16);
+    for (tr3_backing.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x5000 + i);
+    var tr3_src = tr3_backing;
+    tr3_src.ndim = 3;
+    tr3_src.shape = .{ 2, 13, 9, 0, 0, 0, 0, 0 };
+    tr3_src.strides = .{ 150, 1, 15, 0, 0, 0, 0, 0 };
+    var tr3_dst = try GuardedOutTensor.init(&ctx, &.{ 2, 13, 9 }, .uint16);
+    defer tr3_dst.deinit();
+
+    // 5. qs_copy_strided_2d_u16: [5, 7] with padded strides [1, 6] (R<8 -> skips tiled transpose, hits 2d_u16).
+    const u2d_backing = try arena.allocTensor(&.{ 7, 6 }, .uint16);
+    for (u2d_backing.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x6000 + i * 11);
+    var u2d_src = u2d_backing;
+    u2d_src.ndim = 2;
+    u2d_src.shape = .{ 5, 7, 0, 0, 0, 0, 0, 0 };
+    u2d_src.strides = .{ 1, 6, 0, 0, 0, 0, 0, 0 };
+    var u2d_dst = try GuardedOutTensor.init(&ctx, &.{ 5, 7 }, .uint16);
+    defer u2d_dst.deinit();
+
+    // 6. qs_copy_strided_3d_u16: [2, 5, 7] with non-packed strides [48, 1, 6]
+    //    (d1<8 -> hits 3d_u16; stride0=48 != d1*d2=35 kills gid.z*d1*d2 mutant).
+    const u3d_backing = try arena.allocTensor(&.{ 2, 8, 6 }, .uint16);
+    for (u3d_backing.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x7000 + i * 13);
+    var u3d_src = u3d_backing;
+    u3d_src.ndim = 3;
+    u3d_src.shape = .{ 2, 5, 7, 0, 0, 0, 0, 0 };
+    u3d_src.strides = .{ 48, 1, 6, 0, 0, 0, 0, 0 };
+    var u3d_dst = try GuardedOutTensor.init(&ctx, &.{ 2, 5, 7 }, .uint16);
+    defer u3d_dst.deinit();
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, ndv16_src, ndv16_dst.tensor);
+    try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, b2d_src, b2d_dst.tensor);
+    try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, bnd_src, bnd_dst.tensor);
+    try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, tr2_src, tr2_dst.tensor);
+    try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, tr3_src, tr3_dst.tensor);
+    try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, u2d_src, u2d_dst.tensor);
+    try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, u3d_src, u3d_dst.tensor);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    // Verify 1: nd_vec16
+    for (0..2) |d0| for (0..3) |d1| for (0..8) |d2| {
+        try std.testing.expectEqual(ndv16_backing.hostSlice(u16).?[d0 * 8 + d1 * 16 + d2], ndv16_dst.tensor.hostSlice(u16).?[(d0 * 3 + d1) * 8 + d2]);
+    };
+    try ndv16_dst.expectGuardIntact();
+
+    // Verify 2: 2d_bf16x4
+    for (0..5) |r| for (0..4) |c| {
+        try std.testing.expectEqual(b2d_backing.hostSlice(u16).?[r * 7 + c], b2d_dst.tensor.hostSlice(u16).?[r * 4 + c]);
+    };
+    try b2d_dst.expectGuardIntact();
+
+    // Verify 3: nd_bf16x4
+    for (0..2) |d0| for (0..3) |d1| for (0..4) |d2| {
+        try std.testing.expectEqual(bnd_backing.hostSlice(u16).?[d0 * 4 + d1 * 8 + d2], bnd_dst.tensor.hostSlice(u16).?[(d0 * 3 + d1) * 4 + d2]);
+    };
+    try bnd_dst.expectGuardIntact();
+
+    // Verify 4a & 4b: transpose_tiled_u16
+    for (0..35) |r| for (0..11) |c| {
+        try std.testing.expectEqual(tr2_backing.hostSlice(u16).?[r + c * 37], tr2_dst.tensor.hostSlice(u16).?[r * 11 + c]);
+    };
+    try tr2_dst.expectGuardIntact();
+    for (0..2) |b| for (0..13) |r| for (0..9) |c| {
+        try std.testing.expectEqual(tr3_backing.hostSlice(u16).?[b * 150 + r + c * 15], tr3_dst.tensor.hostSlice(u16).?[(b * 13 + r) * 9 + c]);
+    };
+    try tr3_dst.expectGuardIntact();
+
+    // Verify 5: 2d_u16
+    for (0..5) |r| for (0..7) |c| {
+        try std.testing.expectEqual(u2d_backing.hostSlice(u16).?[r + c * 6], u2d_dst.tensor.hostSlice(u16).?[r * 7 + c]);
+    };
+    try u2d_dst.expectGuardIntact();
+
+    // Verify 6: 3d_u16
+    for (0..2) |b| for (0..5) |r| for (0..7) |c| {
+        try std.testing.expectEqual(u3d_backing.hostSlice(u16).?[b * 48 + r + c * 6], u3d_dst.tensor.hostSlice(u16).?[(b * 5 + r) * 7 + c]);
+    };
+    try u3d_dst.expectGuardIntact();
+}
