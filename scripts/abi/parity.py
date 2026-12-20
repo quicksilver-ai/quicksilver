@@ -150,6 +150,10 @@ FORMS = {
     'mxfp_qmm': (2, (2, 2), tuple(range(14))),
     'mxfp_gather_qmm': (2, (2, 2), (0, 1, 2, 3)),
     'mxfp_refusals': (1, (2, 2), None),
+    'moveaxis': (1, (3, 3), (0, 1, 2)),
+    # param: the fixture tensor (st_tensors in parity.c) or the .npy case (npy_cases).
+    'load_safetensors': (0, (0, 0), tuple(range(14))), 'load_safetensors_maps': (0, (0, 0), None),
+    'load_npy': (0, (0, 0), tuple(range(19))),
 }
 # make() builds host bits for these dtypes, so a dtype cell or an astype target is one of them.
 BUILT = [d for d in DTYPES if d not in ('float64', 'complex64')]
