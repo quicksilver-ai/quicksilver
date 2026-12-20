@@ -2201,7 +2201,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(kg_common_step);
 
     // Zero-Overhead Fusion (#223 / FUS-1): comptime KernelNode tree, 6-rule validator, host Params & C++14 codegen.
-    _ = b.addModule("quickgroup_fusion", .{
+    const kg_fusion_pkg_mod = b.addModule("quickgroup_fusion", .{
         .root_source_file = b.path("packages/groups/fusion/src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -2297,6 +2297,14 @@ pub fn build(b: *std.Build) void {
         run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/" ++ unit));
     }
 
+    const kg_fusion_generated_pkg_mod = b.createModule(.{
+        .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
+        },
+    });
     const kg_fusion_generated_test_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
         .target = target,
@@ -2632,27 +2640,43 @@ pub fn build(b: *std.Build) void {
         precompile_metallibs_step.dependOn(ps);
     }
 
-    // Composable Apple Metal 4.0 NAX INT8 MatmulCore, loaders, scale folds, and epilogues.
-    const kg_nax_int8_mod = b.createModule(.{
+    // Composable Apple Metal 4.0 NAX INT8 MatmulCore, MoE, GEMV, loaders, scale folds, and epilogues.
+    const kg_nax_int8_mod = b.addModule("quickgroup_nax_int8", .{
         .root_source_file = b.path("packages/groups/nax_int8/src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .imports = &.{
-            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_pkg_mod },
         },
     });
-    inline for (nax_int8_units.KERNEL_UNITS) |unit| {
-        kg_nax_int8_mod.addAnonymousImport(unit, .{
-            .root_source_file = b.path("packages/groups/nax_int8/kernels/" ++ unit),
+    const kg_nax_int8_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_int8/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
+        },
+    });
+    for ([_]*std.Build.Module{ kg_nax_int8_mod, kg_nax_int8_test_mod }) |m| {
+        inline for (nax_int8_units.KERNEL_UNITS) |unit| {
+            m.addAnonymousImport(unit, .{
+                .root_source_file = b.path("packages/groups/nax_int8/kernels/" ++ unit),
+            });
+        }
+        m.addAnonymousImport("backends.tsv", .{
+            .root_source_file = b.path("packages/groups/nax_int8/backends.tsv"),
         });
     }
-    kg_nax_int8_mod.addAnonymousImport("backends.tsv", .{
-        .root_source_file = b.path("packages/groups/nax_int8/backends.tsv"),
-    });
     const kg_nax_int8_tests = b.addTest(.{
         .filters = filters,
         .name = "quickgroup-nax-int8-test",
-        .root_module = kg_nax_int8_mod,
+        .root_module = kg_nax_int8_test_mod,
     });
     const run_kg_nax_int8 = b.addRunArtifact(kg_nax_int8_tests);
     const kg_nax_int8_step = b.step("quickgroup-nax-int8-test", "Run quickgroup-nax-int8 composable NAX INT8 contract and header tests");
@@ -2739,6 +2763,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_attn", .module = kg_attn_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
             .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_mod },
+            .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
             .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },
