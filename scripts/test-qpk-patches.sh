@@ -473,7 +473,10 @@ cd "$root/rec-repro2/proj"
 ln -s ../other/sub foo
 "$qpk" install --endpoint cpu --recipe foo/../recipes/r-patch.yaml
 grep -qx from-other-kernel-recipe .quickpack/libs/demo/src/value.txt
-! grep -q DECOY .quickpack/libs/demo/src/value.txt
+if grep -q DECOY .quickpack/libs/demo/src/value.txt; then
+  echo "FAIL: decoy patch applied" >&2
+  exit 1
+fi
 grep -q 'recipe: kernel-dir-patch' quickpack.lock
 "$qpk" verify --endpoint cpu --recipe foo/../recipes/r-patch.yaml
 "$qpk" install --frozen --offline --endpoint cpu --recipe foo/../recipes/r-patch.yaml
