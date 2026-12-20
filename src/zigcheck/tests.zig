@@ -3036,6 +3036,62 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
         try std.testing.expectEqual(@as(usize, 1), r_nct.findings.items.len);
         try std.testing.expectEqualStrings("MG-1", r_nct.findings.items[0].row_id);
     }
+
+    // 8. #884: unreadable or missing non-seed file imported by either a CORE_ROOT or a
+    //    NON_CORE_ROOT must fail closed with ZC-READ (never skipped silently).
+    {
+        // 8a. Core seed imports a non-seed directory (IsDir) and a missing file (FileNotFound).
+        try tmp.dir.createDirPath(io, "src/unreadable_core_sub.zig");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "src/core_imports_dir.zig",
+            .data = "pub const sub = @import(\"unreadable_core_sub.zig\");\n",
+        });
+        const m_core_dir = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/src/core_imports_dir.zig\n", .{root_abs});
+        defer a.free(m_core_dir);
+        var r_cdir = try zc.resolved_graph.checkManifestBytes(a, io, "core_dir.tsv", m_core_dir);
+        defer r_cdir.deinit(a);
+        try std.testing.expect(hasFindingId(&r_cdir, "ZC-READ"));
+
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "src/core_imports_missing.zig",
+            .data = "pub const sub = @import(\"no_such_core_sub.zig\");\n",
+        });
+        const m_core_miss = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/src/core_imports_missing.zig\n", .{root_abs});
+        defer a.free(m_core_miss);
+        var r_cmiss = try zc.resolved_graph.checkManifestBytes(a, io, "core_miss.tsv", m_core_miss);
+        defer r_cmiss.deinit(a);
+        try std.testing.expect(hasFindingId(&r_cmiss, "ZC-READ"));
+
+        // 8b. Non-core seed imports a non-seed directory (IsDir) and a missing file (FileNotFound).
+        try tmp.dir.createDirPath(io, "consumer/unreadable_nc_sub.zig");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "consumer/nc_imports_dir.zig",
+            .data = "pub const sub = @import(\"unreadable_nc_sub.zig\");\n",
+        });
+        const m_nc_dir = try std.fmt.allocPrint(
+            a,
+            "CORE_ROOT\t{s}/src/root.zig\nNON_CORE_ROOT\t{s}/consumer/nc_imports_dir.zig\n",
+            .{ root_abs, root_abs },
+        );
+        defer a.free(m_nc_dir);
+        var r_ncdir = try zc.resolved_graph.checkManifestBytes(a, io, "nc_dir.tsv", m_nc_dir);
+        defer r_ncdir.deinit(a);
+        try std.testing.expect(hasFindingId(&r_ncdir, "ZC-READ"));
+
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "consumer/nc_imports_missing.zig",
+            .data = "pub const sub = @import(\"no_such_nc_sub.zig\");\n",
+        });
+        const m_nc_miss = try std.fmt.allocPrint(
+            a,
+            "CORE_ROOT\t{s}/src/root.zig\nNON_CORE_ROOT\t{s}/consumer/nc_imports_missing.zig\n",
+            .{ root_abs, root_abs },
+        );
+        defer a.free(m_nc_miss);
+        var r_ncmiss = try zc.resolved_graph.checkManifestBytes(a, io, "nc_miss.tsv", m_nc_miss);
+        defer r_ncmiss.deinit(a);
+        try std.testing.expect(hasFindingId(&r_ncmiss, "ZC-READ"));
+    }
 }
 
 // ── Test 16: PG-V3 (#531) T7 — PLG-DLOPEN & PLG-METAL-C negative fixtures ─────

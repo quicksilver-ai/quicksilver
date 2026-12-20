@@ -111,6 +111,7 @@ QS_HIDDEN void* qs_pipeline_compile_metallib(
     const char* fn_name,
     uint32_t* out_max_tg_threads,
     uint32_t* out_simd_width);
+QS_HIDDEN uint32_t qs_pipeline_static_tg_memory_length(void* pso);
 QS_HIDDEN void qs_pipeline_release(void* pso);
 
 QS_HIDDEN void* qs_shared_event_create(void* dev);

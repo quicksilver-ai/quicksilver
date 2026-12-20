@@ -76,6 +76,7 @@ pub const node_nax_store_splitk_partials = fusion.graphs.node_nax_store_splitk_p
 pub const node_splitk_reduce_loader = fusion.graphs.node_splitk_reduce_loader;
 pub const node_nax_swiglu_fwht_scale = fusion.graphs.node_nax_swiglu_fwht_scale;
 pub const node_nax_swiglu_fwht_quant_store = fusion.graphs.node_nax_swiglu_fwht_quant_store;
+pub const dispatch = @import("dispatch.zig");
 
 pub const NAX_INT8_SINGLE_GRAPHS = [_]fusion.tree.Graph{
     fusion.graphs.graph_nax_gemm_i8_b256f_bf16,
@@ -285,4 +286,8 @@ test "quickgroup-nax-int8: all NAX INT8 graphs bind .act source_loader, use nax_
     const s1_abi = comptime fusion.params.deriveRootAbiLayout(s1, .metal);
     try std.testing.expectEqualStrings("x_q", s1_abi.buffers[0].name);
     try std.testing.expectEqualStrings("w_q", s1_abi.buffers[1].name);
+}
+
+test {
+    _ = dispatch;
 }

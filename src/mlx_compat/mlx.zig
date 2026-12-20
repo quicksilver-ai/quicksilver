@@ -1795,9 +1795,7 @@ const Runtime = struct {
     }
 
     fn finishDestroyAfterQuiesce(self: *Runtime) void {
-        // 5. Dump `[qs-mem-diag]` once per Runtime after all handlers have drained.
-        root.lifecycle.hold.dumpMemDiagForRuntime();
-        // 6. Destroy stream, ring cores, MemPool core, and Context (owner teardown).
+        // 5. Destroy stream, ring cores, MemPool core, and Context (owner teardown).
         self.streams[0].deinit();
         if (self.med_ring) |mr| {
             mr.closeAndRelease(&self.ctx);

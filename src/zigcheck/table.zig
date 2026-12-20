@@ -2583,6 +2583,34 @@ pub const rows = [_]Row{
                 .remover = "none: audited entry source",
             },
             .{
+                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Template.openFile" },
+                .name = "typed",
+                .count = 1,
+                .reason = "caller-supplied --chat-template file path (allowlist-verified at load)",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Template.openModelDir" },
+                .name = "typed",
+                .count = 1,
+                .reason = "caller-supplied model directory anchor for chat template and tokenizer config",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "openOptionalSubdir" },
+                .name = "entry",
+                .count = 1,
+                .reason = "single-component additional_chat_templates subdirectory inside model directory",
+                .remover = "none: audited entry source",
+            },
+            .{
+                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "readOptionalEntry" },
+                .name = "entry",
+                .count = 1,
+                .reason = "single-component chat_template.jinja / tokenizer_config.json / special_tokens_map.json inside model directory (supports HF Hub snapshot blob symlinks)",
+                .remover = "none: audited entry source",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/patch_probe.zig", .decl = "main" },
                 .name = "typed",
                 .count = 2,
@@ -2685,6 +2713,13 @@ pub const rows = [_]Row{
                 .name = "typed",
                 .count = 2,
                 .reason = "CLI input safetensors/model file paths",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/engine_host.zig", .decl = "EngineHost.openDynamic" },
+                .name = "typed",
+                .count = 1,
+                .reason = "CLI / host explicit dynamic engine plugin library path",
                 .remover = "none: audited typed source",
             },
             .{

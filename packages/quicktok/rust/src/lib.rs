@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! C-ABI runtime dylib (`libquicktok`) binding pinned HuggingFace `tokenizers` (`=0.22.1`)
-//! with the `onig` regex backend and stateful `DecodeStream`.
-//!
-//! Every exported `extern "C"` entry point catches Rust panics at the FFI boundary and
-//! records diagnostics in thread-local storage (`qt_last_error`).
+//! C-ABI runtime dylib (`libquicktok`) binding pinned HuggingFace `tokenizers` (`=0.22.1`,
+//! `onig` regex backend, stateful `DecodeStream`), pinned `minijinja` (`=2.24.0`, Python-compatible
+//! shims + D4 SHA-256 candidate allowlist), and D10 single-owner OpenAI chat request normalizer.
 
 #[cfg(not(feature = "onig"))]
 compile_error!("quicktok must be built with the `onig` regex backend enabled");
+
+mod allowlist;
+mod normalize;
+mod pycompat;
+mod template;
 
 use std::cell::RefCell;
 use std::ffi::CStr;
@@ -19,8 +22,12 @@ use std::sync::Arc;
 
 use tokenizers::{DecodeStream, Tokenizer};
 
-pub const QT_ABI_VERSION: u32 = 1;
+use crate::normalize::NormalizeError;
+use crate::template::{QtTemplate, RenderError, TemplateOpenError};
+
+pub const QT_ABI_VERSION: u32 = 2;
 static TOKENIZERS_VERSION_CSTR: &[u8] = concat!(env!("QT_TOKENIZERS_VERSION"), "\0").as_bytes();
+static MINIJINJA_VERSION_CSTR: &[u8] = concat!(env!("QT_MINIJINJA_VERSION"), "\0").as_bytes();
 static REGEX_BACKEND_CSTR: &[u8] = concat!(env!("QT_REGEX_BACKEND"), "\0").as_bytes();
 
 #[repr(u32)]
@@ -34,6 +41,11 @@ pub enum QtStatus {
     DecodeFailed = 5,
     NotFound = 6,
     Panic = 7,
+    TemplateNotAllowlisted = 8,
+    TemplateUnsupported = 9,
+    TemplateError = 10,
+    UnsupportedFeature = 11,
+    UnsupportedContentPart = 12,
 }
 
 #[repr(C)]
@@ -42,6 +54,7 @@ pub struct QtInfo {
     pub abi_version: u32,
     pub tokenizers_version: *const c_char,
     pub regex_backend: *const c_char,
+    pub minijinja_version: *const c_char,
 }
 
 /// Immutable, thread-safe (`Send + Sync`) tokenizer handle holding both
@@ -59,6 +72,7 @@ pub struct QtTokenizer {
 const _: () = {
     fn assert_send_sync<T: Send + Sync>() {}
     let _ = assert_send_sync::<QtTokenizer>;
+    let _ = assert_send_sync::<QtTemplate>;
 };
 
 /// Per-request stateful decode stream wrapping `tokenizers::DecodeStream`.
@@ -113,12 +127,25 @@ where
     }
 }
 
+fn write_owned_bytes(s: String, out_bytes: *mut *mut u8, out_len: *mut usize) {
+    let mut boxed: Box<[u8]> = s.into_bytes().into_boxed_slice();
+    let len = boxed.len();
+    if len > 0 {
+        let p = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+        unsafe {
+            *out_bytes = p;
+            *out_len = len;
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn qt_abi_version() -> u32 {
     QT_ABI_VERSION
 }
 
-/// Populate `out` with ABI revision, pinned `tokenizers` version, and regex backend (`"onig"`).
+/// Populate `out` with ABI revision, pinned `tokenizers` / `minijinja` versions, and regex backend.
 ///
 /// # Safety
 /// `out` must be null or point to a writable `QtInfo` with `struct_size` initialized.
@@ -138,6 +165,8 @@ pub unsafe extern "C" fn qt_info(out: *mut QtInfo) -> QtStatus {
         info.tokenizers_version =
             CStr::from_bytes_with_nul(TOKENIZERS_VERSION_CSTR).unwrap().as_ptr();
         info.regex_backend = CStr::from_bytes_with_nul(REGEX_BACKEND_CSTR).unwrap().as_ptr();
+        info.minijinja_version =
+            CStr::from_bytes_with_nul(MINIJINJA_VERSION_CSTR).unwrap().as_ptr();
         QtStatus::Ok
     })
 }
@@ -194,7 +223,6 @@ pub unsafe extern "C" fn qt_tok_open_json(
                 return QtStatus::LoadFailed;
             }
         };
-        // Match transformers reference call: disable truncation and padding at load.
         let _ = tok_match.with_truncation(None);
         tok_match.with_padding(None);
         tok_match.set_encode_special_tokens(false);
@@ -318,10 +346,10 @@ pub unsafe extern "C" fn qt_tok_encode(
         let mut ids: Box<[u32]> = encoding.get_ids().to_vec().into_boxed_slice();
         let len = ids.len();
         if len > 0 {
-            let ptr = ids.as_mut_ptr();
+            let p = ids.as_mut_ptr();
             std::mem::forget(ids);
             unsafe {
-                *out_ids = ptr;
+                *out_ids = p;
                 *out_len = len;
             }
         }
@@ -332,7 +360,7 @@ pub unsafe extern "C" fn qt_tok_encode(
 /// Free a `u32` buffer previously returned by `qt_tok_encode` (null-safe).
 ///
 /// # Safety
-/// `(ptr_ids, len)` must be null/0 or the exact pair returned by `qt_tok_encode` not yet freed.
+/// `(ptr_ids, len)` must be null/0 or the exact pair returned by `qt_tok_encode`.
 #[no_mangle]
 pub unsafe extern "C" fn qt_u32_free(ptr_ids: *mut u32, len: usize) {
     if ptr_ids.is_null() || len == 0 {
@@ -344,10 +372,11 @@ pub unsafe extern "C" fn qt_u32_free(ptr_ids: *mut u32, len: usize) {
     }));
 }
 
-/// Free a byte buffer previously returned by `qt_tok_decode` or `qt_tok_id_to_token` (null-safe).
+/// Free a byte buffer returned by `qt_tok_decode`, `qt_tok_id_to_token`,
+/// `qt_normalize_chat_request`, or `qt_tpl_render` (null-safe).
 ///
 /// # Safety
-/// `(ptr_bytes, len)` must be null/0 or an exact pair returned by `qt_tok_decode` / `qt_tok_id_to_token`.
+/// `(ptr_bytes, len)` must be null/0 or an exact pair returned by a quicktok byte-allocating FFI call.
 #[no_mangle]
 pub unsafe extern "C" fn qt_bytes_free(ptr_bytes: *mut u8, len: usize) {
     if ptr_bytes.is_null() || len == 0 {
@@ -359,11 +388,11 @@ pub unsafe extern "C" fn qt_bytes_free(ptr_bytes: *mut u8, len: usize) {
     }));
 }
 
-/// Batch-decode a slice of token IDs into an owned UTF-8 byte buffer freed with `qt_bytes_free`.
+/// Batch-decode token IDs into an owned UTF-8 byte buffer freed with `qt_bytes_free`.
 ///
 /// # Safety
 /// `handle` must be a valid `QtTokenizer`; `ids` must be readable for `ids_len` elements when
-/// `ids_len > 0`; `out_bytes` and `out_len` must be valid writable pointers.
+/// `ids_len > 0`; `out_bytes` and `out_len` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn qt_tok_decode(
     handle: *const QtTokenizer,
@@ -399,25 +428,15 @@ pub unsafe extern "C" fn qt_tok_decode(
                 return QtStatus::DecodeFailed;
             }
         };
-        let mut boxed: Box<[u8]> = decoded.into_bytes().into_boxed_slice();
-        let len = boxed.len();
-        if len > 0 {
-            let p = boxed.as_mut_ptr();
-            std::mem::forget(boxed);
-            unsafe {
-                *out_bytes = p;
-                *out_len = len;
-            }
-        }
+        write_owned_bytes(decoded, out_bytes, out_len);
         QtStatus::Ok
     })
 }
 
 /// Look up the vocabulary token string for `id` (owned buffer freed with `qt_bytes_free`).
-/// Returns `QT_ERR_NOT_FOUND` if `id` is out of range.
 ///
 /// # Safety
-/// `handle` must be a valid `QtTokenizer`; `out_bytes` and `out_len` must be writable pointers.
+/// `handle` must be a valid `QtTokenizer`; `out_bytes` and `out_len` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn qt_tok_id_to_token(
     handle: *const QtTokenizer,
@@ -438,16 +457,7 @@ pub unsafe extern "C" fn qt_tok_id_to_token(
         let Some(tok_str) = qt.tok_match_special.id_to_token(id) else {
             return QtStatus::NotFound;
         };
-        let mut boxed: Box<[u8]> = tok_str.into_bytes().into_boxed_slice();
-        let len = boxed.len();
-        if len > 0 {
-            let p = boxed.as_mut_ptr();
-            std::mem::forget(boxed);
-            unsafe {
-                *out_bytes = p;
-                *out_len = len;
-            }
-        }
+        write_owned_bytes(tok_str, out_bytes, out_len);
         QtStatus::Ok
     })
 }
@@ -491,8 +501,6 @@ pub unsafe extern "C" fn qt_decode_stream_new(
 }
 
 /// Push one token ID into `stream`.
-/// Sets `*out_ptr` / `*out_len` to a slice owned by `stream` valid until the next
-/// `qt_decode_stream_step` or `qt_decode_stream_free` call (`*out_len == 0` when buffering).
 ///
 /// # Safety
 /// `stream` must be a valid live `QtDecodeStream`; `out_ptr` and `out_len` must be writable.
@@ -536,7 +544,7 @@ pub unsafe extern "C" fn qt_decode_stream_step(
 /// Free a `QtDecodeStream` previously returned by `qt_decode_stream_new` (null-safe).
 ///
 /// # Safety
-/// `stream` must be null or a valid pointer returned by `qt_decode_stream_new` not yet freed.
+/// `stream` must be null or a valid pointer returned by `qt_decode_stream_new`.
 #[no_mangle]
 pub unsafe extern "C" fn qt_decode_stream_free(stream: *mut QtDecodeStream) {
     if stream.is_null() {
@@ -544,5 +552,245 @@ pub unsafe extern "C" fn qt_decode_stream_free(stream: *mut QtDecodeStream) {
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         drop(unsafe { Box::from_raw(stream) });
+    }));
+}
+
+// ── D10 Single-Owner OpenAI Request Normalizer ──────────────────────────────
+
+/// Normalize an OpenAI chat completion JSON request into the canonical template input JSON
+/// (`{"messages":[...],"add_generation_prompt":...,"tools"?:...,"chat_template_kwargs"?:...}`).
+/// Output buffer is owned and must be freed via `qt_bytes_free`.
+///
+/// # Safety
+/// `req_json` must be readable for `req_len` bytes; `out_bytes` and `out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn qt_normalize_chat_request(
+    req_json: *const u8,
+    req_len: usize,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> QtStatus {
+    ffi_guard(|| {
+        if req_json.is_null() || req_len == 0 || out_bytes.is_null() || out_len.is_null() {
+            set_last_error("qt_normalize_chat_request: null or empty argument");
+            return QtStatus::InvalidArg;
+        }
+        unsafe {
+            *out_bytes = ptr::null_mut();
+            *out_len = 0;
+        }
+        let raw = unsafe { slice::from_raw_parts(req_json, req_len) };
+        let s = match std::str::from_utf8(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error(format!("invalid UTF-8 request JSON: {e}"));
+                return QtStatus::InvalidUtf8;
+            }
+        };
+        match normalize::normalize_chat_request_json(s) {
+            Ok(out) => {
+                write_owned_bytes(out, out_bytes, out_len);
+                QtStatus::Ok
+            }
+            Err(NormalizeError::InvalidArg(m)) => {
+                set_last_error(m);
+                QtStatus::InvalidArg
+            }
+            Err(NormalizeError::UnsupportedFeature(m)) => {
+                set_last_error(m);
+                QtStatus::UnsupportedFeature
+            }
+            Err(NormalizeError::UnsupportedContentPart(m)) => {
+                set_last_error(m);
+                QtStatus::UnsupportedContentPart
+            }
+        }
+    })
+}
+
+// ── D4 Allowlisted Chat Template Renderer ───────────────────────────────────
+
+/// Check whether `tpl_bytes` has a SHA-256 on the compiled-in allowlist.
+/// When `out_sha256_hex` is non-null, writes the 64 lowercase ASCII hex digits.
+///
+/// # Safety
+/// `tpl_bytes` must be readable for `tpl_len` bytes when `tpl_len > 0`; when non-null,
+/// `out_sha256_hex` must be writable for at least 64 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn qt_tpl_is_allowlisted(
+    tpl_bytes: *const u8,
+    tpl_len: usize,
+    out_sha256_hex: *mut u8,
+) -> bool {
+    if tpl_len > 0 && tpl_bytes.is_null() {
+        return false;
+    }
+    let slice_bytes = if tpl_len == 0 {
+        &[][..]
+    } else {
+        unsafe { slice::from_raw_parts(tpl_bytes, tpl_len) }
+    };
+    let hex = allowlist::sha256_hex(slice_bytes);
+    if !out_sha256_hex.is_null() {
+        unsafe {
+            ptr::copy_nonoverlapping(hex.as_ptr(), out_sha256_hex, 64);
+        }
+    }
+    allowlist::is_allowlisted(&hex)
+}
+
+/// Compile an allowlisted Jinja2 chat template with optional special-token JSON globals.
+/// Refuses unlisted templates (`QT_ERR_TEMPLATE_NOT_ALLOWLISTED`) and `{% generation %}`
+/// (`QT_ERR_TEMPLATE_UNSUPPORTED`) at load.
+///
+/// # Safety
+/// `tpl_bytes` must be readable for `tpl_len` bytes; `special_tokens_json` must be readable
+/// for `special_len` bytes when `special_len > 0`; `out_handle` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn qt_tpl_open(
+    tpl_bytes: *const u8,
+    tpl_len: usize,
+    special_tokens_json: *const u8,
+    special_len: usize,
+    out_handle: *mut *mut QtTemplate,
+) -> QtStatus {
+    ffi_guard(|| {
+        if tpl_bytes.is_null() || tpl_len == 0 || out_handle.is_null() {
+            set_last_error("qt_tpl_open: null or empty template");
+            return QtStatus::InvalidArg;
+        }
+        unsafe {
+            *out_handle = ptr::null_mut();
+        }
+        let tpl_raw = unsafe { slice::from_raw_parts(tpl_bytes, tpl_len) };
+        let tpl_str = match std::str::from_utf8(tpl_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error(format!("template is not valid UTF-8: {e}"));
+                return QtStatus::InvalidUtf8;
+            }
+        };
+
+        let special_str = if special_len == 0 {
+            None
+        } else {
+            if special_tokens_json.is_null() {
+                set_last_error("qt_tpl_open: null special_tokens_json with non-zero length");
+                return QtStatus::InvalidArg;
+            }
+            let sraw = unsafe { slice::from_raw_parts(special_tokens_json, special_len) };
+            match std::str::from_utf8(sraw) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    set_last_error(format!("special_tokens_json is not valid UTF-8: {e}"));
+                    return QtStatus::InvalidUtf8;
+                }
+            }
+        };
+
+        match QtTemplate::open(tpl_str, special_str) {
+            Ok(tpl) => {
+                unsafe {
+                    *out_handle = Box::into_raw(Box::new(tpl));
+                }
+                QtStatus::Ok
+            }
+            Err(TemplateOpenError::NotAllowlisted(m)) => {
+                set_last_error(m);
+                QtStatus::TemplateNotAllowlisted
+            }
+            Err(TemplateOpenError::UnsupportedConstruct(m)) => {
+                set_last_error(m);
+                QtStatus::TemplateUnsupported
+            }
+            Err(TemplateOpenError::InvalidConfig(m)) => {
+                set_last_error(m);
+                QtStatus::InvalidArg
+            }
+            Err(TemplateOpenError::CompileFailed(m)) => {
+                set_last_error(m);
+                QtStatus::LoadFailed
+            }
+        }
+    })
+}
+
+/// Render a normalized chat request JSON object (`qt_normalize_chat_request` output) into
+/// prompt UTF-8 bytes freed with `qt_bytes_free`.
+/// When `has_now_unix` is `true`, `strftime_now` uses fixed UTC timestamp `now_unix_secs`.
+///
+/// # Safety
+/// `handle` must be a valid `QtTemplate`; `req_json` must be readable for `req_len` bytes;
+/// `out_bytes` and `out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn qt_tpl_render(
+    handle: *const QtTemplate,
+    req_json: *const u8,
+    req_len: usize,
+    now_unix_secs: i64,
+    has_now_unix: bool,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> QtStatus {
+    ffi_guard(|| {
+        if handle.is_null()
+            || req_json.is_null()
+            || req_len == 0
+            || out_bytes.is_null()
+            || out_len.is_null()
+        {
+            set_last_error("qt_tpl_render: null or empty argument");
+            return QtStatus::InvalidArg;
+        }
+        unsafe {
+            *out_bytes = ptr::null_mut();
+            *out_len = 0;
+        }
+        let raw = unsafe { slice::from_raw_parts(req_json, req_len) };
+        let s = match std::str::from_utf8(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error(format!("invalid UTF-8 render input: {e}"));
+                return QtStatus::InvalidUtf8;
+            }
+        };
+        let tpl = unsafe { &*handle };
+        let now_opt = if has_now_unix { Some(now_unix_secs) } else { None };
+        match tpl.render(s, now_opt) {
+            Ok(rendered) => {
+                write_owned_bytes(rendered, out_bytes, out_len);
+                QtStatus::Ok
+            }
+            Err(RenderError::Normalize(NormalizeError::InvalidArg(m))) => {
+                set_last_error(m);
+                QtStatus::InvalidArg
+            }
+            Err(RenderError::Normalize(NormalizeError::UnsupportedFeature(m))) => {
+                set_last_error(m);
+                QtStatus::UnsupportedFeature
+            }
+            Err(RenderError::Normalize(NormalizeError::UnsupportedContentPart(m))) => {
+                set_last_error(m);
+                QtStatus::UnsupportedContentPart
+            }
+            Err(RenderError::Template(m)) => {
+                set_last_error(m);
+                QtStatus::TemplateError
+            }
+        }
+    })
+}
+
+/// Free a `QtTemplate` previously returned by `qt_tpl_open` (null-safe).
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `qt_tpl_open`.
+#[no_mangle]
+pub unsafe extern "C" fn qt_tpl_free(handle: *mut QtTemplate) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        drop(unsafe { Box::from_raw(handle) });
     }));
 }
