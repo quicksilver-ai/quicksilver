@@ -1121,7 +1121,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quickengine", .module = qe_mod },
             .{ .name = "quickstream", .module = qst_serve_mod },
         },
@@ -1755,7 +1754,6 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
-            .{ .name = "fsopen", .module = core_tsan.fsopen },
             .{ .name = "quickengine", .module = qe_tsan_mod },
             .{ .name = "quickstream", .module = qs_serve_tsan_qst_mod },
         },

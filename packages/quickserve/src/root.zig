@@ -15,7 +15,6 @@ pub const EngineHost = engine_host.EngineHost;
 pub const OpenConfig = engine_host.OpenConfig;
 pub const RequestBridge = stream_bridge.RequestBridge;
 pub const Tokenizer = tokenizer.Tokenizer;
-pub const HfTokenizer = tokenizer.HfTokenizer;
 pub const TokenizerError = tokenizer.TokenizerError;
 pub const HttpServer = http_server.HttpServer;
 pub const ServerConfig = http_server.ServerConfig;

@@ -2023,20 +2023,6 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/tokenizer.zig", .decl = "HfTokenizer.loadFromDir" },
-                .name = "typed",
-                .count = 1,
-                .reason = "CLI --model directory path opened to read tokenizer.json via .entry",
-                .remover = "none: audited typed source",
-            },
-            .{
-                .site = .{ .path = "packages/quickserve/src/tokenizer.zig", .decl = "HfTokenizer.loadFromDir" },
-                .name = "entry",
-                .count = 1,
-                .reason = "reads single component tokenizer.json below audited --model directory",
-                .remover = "none: audited entry source",
-            },
-            .{
                 .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "cmdCheck" },
                 .name = "typed",
                 .count = 1,

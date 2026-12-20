@@ -588,7 +588,7 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent-dir-never-opened");
+    var tok = try qs.Tokenizer.init(&host);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -758,7 +758,7 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent-dir-never-opened");
+    var tok = try qs.Tokenizer.init(&host);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
@@ -837,7 +837,7 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent-dir-never-opened");
+    var tok = try qs.Tokenizer.init(&host);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -933,7 +933,7 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent-dir-never-opened");
+    var tok = try qs.Tokenizer.init(&host);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -1016,7 +1016,7 @@ test "http: ring overflow fails closed (500 non-streaming, error finish_reason o
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent");
+    var tok = try qs.Tokenizer.init(&host);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
@@ -1060,7 +1060,7 @@ test "http: SSE streaming with logprobs emits token_logprobs and top_logprobs" {
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent");
+    var tok = try qs.Tokenizer.init(&host);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
@@ -1093,7 +1093,7 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent");
+    var tok = try qs.Tokenizer.init(&host);
     defer tok.deinit();
 
     // 1. max_connections=1 rejects 2nd connection with 503 AND idle keep-alive unblocks on stop()
@@ -1247,348 +1247,41 @@ test "stream_bridge: requestCancel causes Sink.event to return .stop" {
     try testing.expectEqual(qe.Action.stop, s.event(s.ctx, 1, &ev));
 }
 
-// ── QS-2 Tokenizer Bridge Tests ──────────────────────────────────────────────
+// ── QS-2 Single-Owner Tokenizer Bridge Tests ─────────────────────────────────
 
-test "tokenizer: Caps.owns_tokenizer delegates to engine and never opens tokenizer.json" {
+test "tokenizer: Caps.owns_tokenizer delegates to engine and fails closed when false" {
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .caps = .{ .owns_tokenizer = true } };
-    g_fake_state = &fake;
-    defer g_fake_state = null;
+    // 1. Caps.owns_tokenizer == true delegates directly to EngineHost.
+    {
+        var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .caps = .{ .owns_tokenizer = true } };
+        g_fake_state = &fake;
+        defer g_fake_state = null;
 
-    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "/definitely/missing/dir" }, 0, null);
-    defer host.close();
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "/definitely/missing/dir" }, 0, null);
+        defer host.close();
 
-    var tok = try qs.Tokenizer.init(gpa, &host, "/definitely/missing/dir");
-    defer tok.deinit();
-    try testing.expect(tok == .engine);
+        var tok = try qs.Tokenizer.init(&host);
+        defer tok.deinit();
 
-    const ids = try tok.encodeAlloc(gpa, "Hi", true);
-    defer gpa.free(ids);
-    try testing.expectEqualSlices(u32, &.{ 'H', 'i' }, ids);
-    try testing.expectEqualStrings("Hello", tok.tokenBytes(200).?);
-}
-
-test "tokenizer: HF ByteLevel BPE round-trip, array merges, and special added tokens" {
-    const gpa = testing.allocator;
-
-    // Synthetic HF tokenizer.json covering ByteLevel ('Ġ' = U+0120 for space),
-    // both string ("h e") and pair-array (["he", "ll"]) merges, and special added tokens.
-    const fixture_full =
-        \\{
-        \\  "added_tokens": [
-        \\    {"id": 100, "content": "<|im_start|>", "special": true, "lstrip": false, "rstrip": false},
-        \\    {"id": 101, "content": "<|im_end|>", "special": true, "lstrip": true, "rstrip": false}
-        \\  ],
-        \\  "pre_tokenizer": {
-        \\    "type": "Sequence",
-        \\    "pretokenizers": [
-        \\      {"type": "ByteLevel", "add_prefix_space": false, "use_regex": true}
-        \\    ]
-        \\  },
-        \\  "decoder": {"type": "ByteLevel"},
-        \\  "model": {
-        \\    "type": "BPE",
-        \\    "vocab": {
-        \\      "h": 1, "e": 2, "l": 3, "o": 4, "w": 5, "r": 6, "d": 7,
-        \\      "Ġ": 8, "<": 9, "|": 10, "i": 11, "m": 12, "_": 13, "s": 14, "t": 15, "a": 16, ">": 17, "n": 18,
-        \\      "he": 20, "ll": 21, "hell": 22, "hello": 23,
-        \\      "Ġw": 24, "Ġwo": 25, "Ġwor": 26, "Ġworl": 27, "Ġworld": 28
-        \\    },
-        \\    "merges": [
-        \\      "h e",
-        \\      "l l",
-        \\      ["he", "ll"],
-        \\      ["hell", "o"],
-        \\      "Ġ w",
-        \\      "Ġw o",
-        \\      "Ġwo r",
-        \\      "Ġwor l",
-        \\      "Ġworl d"
-        \\    ]
-        \\  }
-        \\}
-    ;
-    var hf = try qs.HfTokenizer.parseFromSlice(gpa, fixture_full);
-    defer hf.deinit();
-
-    // 1. With specials=true: added tokens matched, lstrip removes space before <|im_end|>
-    const ids = try hf.encodeAlloc(gpa, "<|im_start|>hello world <|im_end|>", true);
-    defer gpa.free(ids);
-    try testing.expectEqualSlices(u32, &.{ 100, 23, 28, 101 }, ids);
-
-    // 2. Decode round-trip via O(1) tokenBytes
-    var decoded: std.ArrayList(u8) = .empty;
-    defer decoded.deinit(gpa);
-    for (ids) |id| {
-        try decoded.appendSlice(gpa, hf.tokenBytes(id).?);
-    }
-    try testing.expectEqualStrings("<|im_start|>hello world<|im_end|>", decoded.items);
-
-    // 3. With specials=false: "<|im_start|>" is NOT matched as special ID 100
-    const no_spec = try hf.encodeAlloc(gpa, "<|im_start|>", false);
-    defer gpa.free(no_spec);
-    for (no_spec) |id| {
-        try testing.expect(id != 100);
+        const ids = try tok.encodeAlloc(gpa, "Hi", true);
+        defer gpa.free(ids);
+        try testing.expectEqualSlices(u32, &.{ 'H', 'i' }, ids);
+        try testing.expectEqualStrings("Hello", tok.tokenBytes(200).?);
     }
 
-    // 4. Exact Llama 3 Split + ByteLevel(use_regex=false) keeps "(foo" as one pre-token (Probe C),
-    //    while arbitrary unrecognized Split regexes fail closed with UnsupportedPreTokenizer.
-    const llama3_split =
-        \\{
-        \\  "pre_tokenizer": {
-        \\    "type": "Sequence",
-        \\    "pretokenizers": [
-        \\      {"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}, "behavior": "Isolated", "invert": false},
-        \\      {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
-        \\    ]
-        \\  },
-        \\  "decoder": {"type": "ByteLevel"},
-        \\  "model": {
-        \\    "type": "BPE",
-        \\    "ignore_merges": true,
-        \\    "vocab": {"(": 1, "f": 2, "o": 3, "(f": 4, "(fo": 5, "(foo": 6, "fo": 7, "foo": 8},
-        \\    "merges": ["( f", "(f o", "(fo o", "f o", "fo o"]
-        \\  }
-        \\}
-    ;
-    var hf_llama3 = try qs.HfTokenizer.parseFromSlice(gpa, llama3_split);
-    defer hf_llama3.deinit();
-    const l3_ids = try hf_llama3.encodeAlloc(gpa, "(foo", false);
-    defer gpa.free(l3_ids);
-    try testing.expectEqualSlices(u32, &.{6}, l3_ids);
+    // 2. Caps.owns_tokenizer == false fails closed with error.TokenizerUnavailable.
+    {
+        var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .caps = .{ .owns_tokenizer = false } };
+        g_fake_state = &fake;
+        defer g_fake_state = null;
 
-    // Arbitrary Split regex fails closed.
-    try testing.expectError(
-        error.UnsupportedPreTokenizer,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"Regex\":\".*\"},\"behavior\":\"Isolated\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
-    );
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 0, null);
+        defer host.close();
 
-    // ignore_merges=false (default) runs BPE merges rather than taking direct vocab shortcut.
-    const no_ignore_merges =
-        \\{"model":{"type":"BPE","ignore_merges":false,"vocab":{"a":1,"b":2,"ab":3},"merges":[]}}
-    ;
-    var hf_no_im = try qs.HfTokenizer.parseFromSlice(gpa, no_ignore_merges);
-    defer hf_no_im.deinit();
-    const nim_ids = try hf_no_im.encodeAlloc(gpa, "ab", false);
-    defer gpa.free(nim_ids);
-    try testing.expectEqualSlices(u32, &.{ 1, 2 }, nim_ids);
-}
-
-test "tokenizer: HF Metaspace + ByteFallback decodes UTF-8 multi-byte bytes cleanly" {
-    const gpa = testing.allocator;
-
-    const fixture =
-        \\{
-        \\  "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always"},
-        \\  "decoder": {
-        \\    "type": "Sequence",
-        \\    "decoders": [
-        \\      {"type": "ByteFallback"},
-        \\      {"type": "Metaspace", "replacement": "▁"}
-        \\    ]
-        \\  },
-        \\  "model": {
-        \\    "type": "BPE",
-        \\    "byte_fallback": true,
-        \\    "vocab": {
-        \\      "▁": 1, "h": 2, "i": 3, "▁h": 4, "▁hi": 5,
-        \\      "<0xF0>": 10, "<0x9F>": 11, "<0x98>": 12, "<0x80>": 13
-        \\    },
-        \\    "merges": ["▁ h", "▁h i"]
-        \\  }
-        \\}
-    ;
-
-    var hf = try qs.HfTokenizer.parseFromSlice(gpa, fixture);
-    defer hf.deinit();
-
-    // Encode "hi" + U+1F600 emoji (falls back to <0xF0><0x9F><0x98><0x80>)
-    const ids = try hf.encodeAlloc(gpa, "hi\xF0\x9F\x98\x80", true);
-    defer gpa.free(ids);
-    try testing.expectEqualSlices(u32, &.{ 5, 10, 11, 12, 13 }, ids);
-
-    // Probe A: Metaspace prepend_scheme=always with leading space must NOT emit double U+2581.
-    const lead_space = try hf.encodeAlloc(gpa, " hi", false);
-    defer gpa.free(lead_space);
-    try testing.expectEqualSlices(u32, &.{5}, lead_space);
-
-    // Metaspace split=true (default MergedWithNext) splits on replacement boundaries.
-    const two_words = try hf.encodeAlloc(gpa, "hi hi", false);
-    defer gpa.free(two_words);
-    try testing.expectEqualSlices(u32, &.{ 5, 5 }, two_words);
-
-    // Probe B: Llama-2-style normalizer (Sequence([Prepend("▁"), Replace(" ", "▁")])) with pre_tokenizer=null.
-    const llama2_norm =
-        \\{
-        \\  "normalizer": {"type": "Sequence", "normalizers": [
-        \\    {"type": "Prepend", "prepend": "▁"},
-        \\    {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}
-        \\  ]},
-        \\  "pre_tokenizer": null,
-        \\  "decoder": {"type": "Sequence", "decoders": [
-        \\    {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
-        \\    {"type": "ByteFallback"},
-        \\    {"type": "Fuse"},
-        \\    {"type": "Strip", "content": " ", "start": 1, "stop": 0}
-        \\  ]},
-        \\  "model": {"type": "BPE", "byte_fallback": true, "vocab": {"▁": 1, "h": 2, "i": 3, "▁h": 4, "▁hi": 5, "<0x20>": 6}, "merges": ["▁ h", "▁h i"]}
-        \\}
-    ;
-    var hf_l2 = try qs.HfTokenizer.parseFromSlice(gpa, llama2_norm);
-    defer hf_l2.deinit();
-    const l2_ids = try hf_l2.encodeAlloc(gpa, "hi", false);
-    defer gpa.free(l2_ids);
-    try testing.expectEqualSlices(u32, &.{5}, l2_ids);
-
-    var utf8 = qst.Utf8StreamBuffer.init(gpa);
-    defer utf8.deinit();
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    for (ids) |id| {
-        const piece = try utf8.push(hf.tokenBytes(id).?);
-        defer gpa.free(piece);
-        try out.appendSlice(gpa, piece);
+        try testing.expectError(error.TokenizerUnavailable, qs.Tokenizer.init(&host));
     }
-    try testing.expectEqualStrings(" hi\xF0\x9F\x98\x80", out.items);
-}
-
-test "tokenizer: fail-closed on missing, malformed, unsupported model, and unknown token" {
-    const gpa = testing.allocator;
-
-    try testing.expectError(error.TokenizerNotFound, qs.HfTokenizer.loadFromDir(gpa, "/nonexistent/model/dir"));
-    try testing.expectError(error.InvalidTokenizerJson, qs.HfTokenizer.parseFromSlice(gpa, "{not json"));
-    try testing.expectError(error.InvalidTokenizerJson, qs.HfTokenizer.parseFromSlice(gpa, "{}"));
-    try testing.expectError(
-        error.UnsupportedTokenizerModel,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"type\":\"WordLevel\",\"vocab\":{\"a\":1}}}"),
-    );
-    try testing.expectError(
-        error.UnsupportedPreTokenizer,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"pre_tokenizer\":{\"type\":\"CustomUnknown\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
-    );
-    try testing.expectError(
-        error.UnsupportedPreTokenizer,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"pre_tokenizer\":{\"type\":\"Digits\",\"individual_digits\":true},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
-    );
-    // Missing model.type fails closed (never silently defaults to BPE).
-    try testing.expectError(
-        error.InvalidTokenizerJson,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"vocab\":{\"a\":1},\"merges\":[]}}"),
-    );
-    // Unsupported normalizer (NFC, Regex Replace) fails closed.
-    try testing.expectError(
-        error.UnsupportedNormalizer,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"normalizer\":{\"type\":\"NFC\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
-    );
-    try testing.expectError(
-        error.UnsupportedNormalizer,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"normalizer\":{\"type\":\"Replace\",\"pattern\":{\"Regex\":\"a+\"},\"content\":\"b\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
-    );
-    // Probe D: unknown decoder type and Regex Replace decoder fail closed.
-    try testing.expectError(
-        error.UnsupportedDecoder,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
-    );
-    try testing.expectError(
-        error.UnsupportedDecoder,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"decoder\":{\"type\":\"Replace\",\"pattern\":{\"Regex\":\"a+\"},\"content\":\"b\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
-    );
-    // Probe E: unsupported BPE model options fail closed.
-    try testing.expectError(
-        error.UnsupportedModelOption,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"type\":\"BPE\",\"end_of_word_suffix\":\"</w>\",\"vocab\":{\"a</w>\":1,\"a\":2},\"merges\":[]}}"),
-    );
-    try testing.expectError(
-        error.UnsupportedModelOption,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"type\":\"BPE\",\"continuing_subword_prefix\":\"##\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
-    );
-    try testing.expectError(
-        error.UnsupportedModelOption,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"type\":\"BPE\",\"dropout\":0.1,\"vocab\":{\"a\":1},\"merges\":[]}}"),
-    );
-    // Unsupported post_processor (TemplateProcessing) fails closed; ByteLevel post_processor allowed.
-    try testing.expectError(
-        error.UnsupportedPostProcessor,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"post_processor\":{\"type\":\"TemplateProcessing\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
-    );
-    // unk_token missing from vocab fails closed.
-    try testing.expectError(
-        error.InvalidTokenizerJson,
-        qs.HfTokenizer.parseFromSlice(gpa, "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"vocab\":{\"a\":1},\"merges\":[]}}"),
-    );
-
-    var minimal = try qs.HfTokenizer.parseFromSlice(gpa, "{\"post_processor\":{\"type\":\"ByteLevel\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]}}");
-    defer minimal.deinit();
-    try testing.expectError(error.UnknownToken, minimal.encodeAlloc(gpa, "z", true));
-
-    // Oversized BPE piece fails closed with PieceTooLong (guards against O(n^2) DoS).
-    const huge_piece = try gpa.alloc(u8, qs.tokenizer.MAX_BPE_PIECE_BYTES + 1);
-    defer gpa.free(huge_piece);
-    @memset(huge_piece, 'a');
-    try testing.expectError(error.PieceTooLong, minimal.encodeAlloc(gpa, huge_piece, false));
-}
-
-test "http: /v1/completions with Caps.owns_tokenizer=false uses HfTokenizer fallback end-to-end" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    // Write a temporary tokenizer.json inside testing tmpDir and load via fsopen.
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const tok_json =
-        \\{
-        \\  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
-        \\  "decoder": {"type": "ByteLevel"},
-        \\  "model": {
-        \\    "type": "BPE",
-        \\    "vocab": {
-        \\      "H": 1, "i": 2, "Hi": 3,
-        \\      "Hello": 200, ",Ġ": 201, "world": 202, "!": 203
-        \\    },
-        \\    "merges": ["H i"]
-        \\  }
-        \\}
-    ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = tok_json });
-    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(tmp_path);
-
-    var fake: FakeEngineState = .{
-        .gpa = gpa,
-        .io = io,
-        .mode = .normal,
-        .caps = .{ .owns_tokenizer = false },
-    };
-    g_fake_state = &fake;
-    defer g_fake_state = null;
-
-    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
-        .model_dir = tmp_path,
-        .served_model_name = "hf-fallback-model",
-    }, 1700000000, null);
-    defer host.close();
-
-    var tok = try qs.Tokenizer.init(gpa, &host, tmp_path);
-    defer tok.deinit();
-    try testing.expect(tok == .hf);
-
-    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
-    const port = srv.boundPort();
-    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
-    defer {
-        srv.stop();
-        srv_thread.join();
-        srv.deinit();
-    }
-
-    var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"hf-fallback-model\",\"prompt\":\"Hi\"}", null);
-    defer r.deinit(gpa);
-    try testing.expectEqual(@as(u16, 200), r.status);
-    try testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"Hello, world!\"") != null);
-    try testing.expect(std.mem.indexOf(u8, r.body, "\"prompt_tokens\":1") != null);
 }
 
 test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, seed u64, bounds, TokenizerOverflow 400)" {
@@ -1611,7 +1304,7 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(gpa, &host, "nonexistent");
+    var tok = try qs.Tokenizer.init(&host);
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -1774,7 +1467,7 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
 
         var host0 = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "ctx0-model" }, 1700000000, null);
         defer host0.close();
-        var tok0 = try qs.Tokenizer.init(gpa, &host0, "nonexistent");
+        var tok0 = try qs.Tokenizer.init(&host0);
         defer tok0.deinit();
         var srv0 = try qs.HttpServer.bind(gpa, io, &host0, &tok0, .{ .host = "127.0.0.1", .port = 0 });
         const port0 = srv0.boundPort();

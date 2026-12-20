@@ -876,14 +876,14 @@ pub fn handleCompletions(
     // Tokenize raw completion prompt without special-token parsing (specials=false).
     const prompt_tokens = tok.encodeAlloc(arena, comp_req.prompt, false) catch |err| {
         switch (err) {
-            error.TokenizerOverflow, error.PieceTooLong => respondError(req, arena, .{
+            error.TokenizerOverflow => respondError(req, arena, .{
                 .status = .bad_request,
                 .message = "prompt exceeds maximum token length",
                 .err_type = "invalid_request_error",
                 .param = "prompt",
                 .code = "context_length_exceeded",
             }),
-            error.TokenizerUnavailable, error.UnknownToken => respondError(req, arena, .{
+            error.TokenizerUnavailable => respondError(req, arena, .{
                 .status = .bad_request,
                 .message = "failed to tokenize prompt with active tokenizer",
                 .err_type = "invalid_request_error",

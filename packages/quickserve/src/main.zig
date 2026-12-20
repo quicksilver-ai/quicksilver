@@ -72,8 +72,8 @@ pub fn main(init: std.process.Init) !void {
         };
     defer host.close();
 
-    var tok = qs.Tokenizer.init(gpa, &host, parsed.model_dir) catch |err| {
-        std.debug.print("quickserve: failed to initialize tokenizer for '{s}' ({s})\n", .{ parsed.model_dir, @errorName(err) });
+    var tok = qs.Tokenizer.init(&host) catch |err| {
+        std.debug.print("quickserve: engine does not provide a tokenizer ({s})\n", .{@errorName(err)});
         std.process.exit(1);
     };
     defer tok.deinit();
