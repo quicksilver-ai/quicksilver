@@ -413,8 +413,8 @@ mlx_map_string_to_array_iterator_next	defer	int (const char **, mlx_array *, mlx
 mlx_map_string_to_array_new	retain-native	mlx_map_string_to_array (void)	native	fn() callconv(.c) mlx_map_string_to_array	-	scripts/abi/parity.c:scalar_and_container_checks,scripts/mlx-abi-smoke.c:scalar_and_container_checks	device	none
 mlx_map_string_to_array_set	defer	int (mlx_map_string_to_array *, const mlx_map_string_to_array)	missing	-	-	-	none	none
 mlx_map_string_to_string_free	retain-native	int (mlx_map_string_to_string)	native	fn(mlx_map_string_to_string) callconv(.c) c_int	-	scripts/abi/parity.c:scalar_and_container_checks,scripts/mlx-abi-smoke.c:scalar_and_container_checks	device	none
-mlx_map_string_to_string_get	defer	int (const char **, const mlx_map_string_to_string, const char *)	missing	-	-	-	none	none
-mlx_map_string_to_string_insert	defer	int (mlx_map_string_to_string, const char *, const char *)	missing	-	-	-	none	none
+mlx_map_string_to_string_get	retain-native	int (const char **, const mlx_map_string_to_string, const char *)	native	fn(*?[*:0]const u8, mlx_map_string_to_string, [*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:scalar_and_container_checks,scripts/mlx-abi-smoke.c:scalar_and_container_checks	device	none
+mlx_map_string_to_string_insert	retain-native	int (mlx_map_string_to_string, const char *, const char *)	native	fn(mlx_map_string_to_string, [*:0]const u8, [*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:scalar_and_container_checks,scripts/mlx-abi-smoke.c:scalar_and_container_checks	device	none
 mlx_map_string_to_string_iterator_free	defer	int (mlx_map_string_to_string_iterator)	missing	-	-	-	none	none
 mlx_map_string_to_string_iterator_new	defer	mlx_map_string_to_string_iterator (mlx_map_string_to_string)	missing	-	-	-	none	none
 mlx_map_string_to_string_iterator_next	defer	int (const char **, const char **, mlx_map_string_to_string_iterator)	missing	-	-	-	none	none
@@ -507,7 +507,7 @@ mlx_round	retain-native	int (mlx_array *, const mlx_array, int, const mlx_stream
 mlx_rsqrt	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_save	defer	int (const char *, const mlx_array)	missing	-	-	-	none	none
 mlx_save_gguf	defer	int (const char *, mlx_io_gguf)	missing	-	-	-	none	none
-mlx_save_safetensors	defer	int (const char *, const mlx_map_string_to_array, const mlx_map_string_to_string)	missing	-	-	-	none	none
+mlx_save_safetensors	retain-native	int (const char *, const mlx_map_string_to_array, const mlx_map_string_to_string)	native	fn([*:0]const u8, mlx_map_string_to_array, mlx_map_string_to_string) callconv(.c) c_int	-	scripts/abi/parity.c:scalar_and_container_checks,scripts/mlx-abi-smoke.c:scalar_and_container_checks	device	none
 mlx_save_safetensors_writer	defer	int (mlx_io_writer, const mlx_map_string_to_array, const mlx_map_string_to_string)	missing	-	-	-	none	none
 mlx_save_writer	defer	int (mlx_io_writer, const mlx_array)	missing	-	-	-	none	none
 mlx_scatter	defer	int (mlx_array *, const mlx_array, const mlx_vector_array, const mlx_array, const int *, size_t, const mlx_stream)	missing	-	-	-	none	none
