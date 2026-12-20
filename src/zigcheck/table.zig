@@ -5388,7 +5388,7 @@ pub const rows = [_]Row{
         .owners = &.{
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "QuantKernel" },
             // Unquantized gather_mm shares the gather kernel's param struct with group_size and bits 0.
-            .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_gather_mm" },
+            .{ .path = "src/mlx_compat/mlx.zig", .decl = "gatherMmBf16" },
         },
         .include_tests = false,
         .rule = .{
@@ -5467,6 +5467,7 @@ pub const rows = [_]Row{
             .decls = &.{
                 "mlx_gather_mm",    "mlx_gather_qmm", "gatherMmViaOwner", "gatherQmmViaOwner", "gatherMm",
                 "gatherMmRhs",      "gatherMv",       "gatherQmm",        "gatherQmv",         "gatherQmmRhs",
+                "gatherMmBf16",     "gatherQmmBf16",
             },
             .names = &.{
                 .{ .exact = "mlx_take_axis" },
@@ -5479,27 +5480,38 @@ pub const rows = [_]Row{
         } },
     },
     .{
-        // Between admission and the owner, f16/f32 gather changes no operand's layout: the only
-        // cast is the cast owner's stride-keeping one (stock's astype rule), and every copy,
-        // gather or dequantize is the owner's, made as stock's eval_gpu makes it.
+        // The gather entry points do admission and dispatch, and nothing else: f16/f32 go to the
+        // owner path, bf16 to its kernel until step 3. An allowlist, so a helper under a new name
+        // fails too. `runMatmulImpl` is stock's route when no indices are given (ops.cpp:6369).
         .id = "GA-5",
         .added_by = "gather owner step 1a",
         .scope = &.{"src/mlx_compat/mlx.zig"},
         .include_tests = false,
-        .rule = .{ .forbid_names_in_decls = .{
+        .rule = .{ .calls_only_in_decls = .{
+            .decls = &.{ "mlx_gather_mm", "mlx_gather_qmm" },
+            .calls = &.{
+                .{ .exact = "optionalBox" },       .{ .exact = "boxFromArr" },    .{ .exact = "failErr" },
+                .{ .exact = "promoteDType" },      .{ .exact = "isFloatDType" },  .{ .exact = "quantAdmit" },
+                .{ .exact = "bf16KernelAdmits" },  .{ .exact = "runMatmulImpl" }, .{ .exact = "gatherMmViaOwner" },
+                .{ .exact = "gatherQmmViaOwner" }, .{ .exact = "gatherMmBf16" },  .{ .exact = "gatherQmmBf16" },
+            },
+        } },
+    },
+    .{
+        // Between admission and the owner, f16/f32 gather changes no operand's layout: the only
+        // cast is the cast owner's stride-keeping one (stock's astype rule), and every copy,
+        // gather or dequantize is the owner's, made as stock's eval_gpu makes it. An allowlist:
+        // castBox, ensureContiguousBox, take, matmul and dequantize are not on it under any name.
+        .id = "GA-6",
+        .added_by = "gather owner step 1a",
+        .scope = &.{"src/mlx_compat/mlx.zig"},
+        .include_tests = false,
+        .rule = .{ .calls_only_in_decls = .{
             .decls = &.{ "gatherMmViaOwner", "gatherQmmViaOwner" },
-            .names = &.{
-                .{ .exact = "castBox" },
-                .{ .exact = "ensureContiguousBox" },
-                .{ .exact = "copyBoxContiguous" },
-                .{ .exact = "mlx_astype" },
-                .{ .exact = "mlx_contiguous" },
-                .{ .exact = "mlx_take_axis" },
-                .{ .exact = "mlx_take" },
-                .{ .exact = "mlx_matmul" },
-                .{ .exact = "mlx_dequantize" },
-                .{ .exact = "dequantizeAdmitted" },
-                .{ .exact = "runMatmulImpl" },
+            .calls = &.{
+                .{ .exact = "castBoxKeepStrides" },     .{ .exact = "boxFromArr" },       .{ .exact = "release" },
+                .{ .exact = "gatherBroadcastIndices" }, .{ .exact = "gatherDimsFitInt" }, .{ .exact = "failErr" },
+                .{ .exact = "gatherMm" },               .{ .exact = "gatherQmm" },
             },
         } },
     },

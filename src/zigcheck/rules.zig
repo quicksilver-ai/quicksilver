@@ -20,6 +20,7 @@ pub const decodeStringNode = ast.decodeStringNode;
 fn ruleTargetDecls(rule: root.Rule) []const []const u8 {
     return switch (rule) {
         .forbid_names_in_decls => |s| s.decls,
+        .calls_only_in_decls => |s| s.decls,
         .no_self_after_rmw => |s| s.decls,
         else => &.{},
     };
@@ -342,6 +343,7 @@ const Walker = struct {
     has_position_rule: bool = false,
     has_fn_requires_rule: bool = false,
     has_no_self_after_rmw_rule: bool = false,
+    has_calls_only_rule: bool = false,
     has_untrusted_git_rule: bool = false,
     has_receiver_calls_rule: bool = false,
     has_literal_arg_rule: bool = false,
@@ -356,7 +358,7 @@ const Walker = struct {
     // Collected for `fn_requires` when `has_fn_requires_rule == true`.
     type_aliases: std.ArrayListUnmanaged(TypeAliasDecl) = .empty,
     pub_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
-    // Collected for `no_self_after_rmw` when `has_no_self_after_rmw_rule == true`.
+    // Collected for `no_self_after_rmw` and `calls_only_in_decls`.
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn needsTokenTables(self: *const Walker) bool {
@@ -444,15 +446,15 @@ const Walker = struct {
                 }
             }
             if (self.rowActiveHere(ri, self.in_test)) {
-                switch (row.rule) {
-                    .forbid_names_in_decls => |spec| {
-                        for (spec.decls, 0..) |d, di| {
-                            if (!self.state.rule_decl_seen[ri][di] and std.mem.eql(u8, cur_decl, d)) {
-                                self.state.rule_decl_seen[ri][di] = true;
-                            }
-                        }
-                    },
-                    else => {},
+                const target_decls: []const []const u8 = switch (row.rule) {
+                    .forbid_names_in_decls => |spec| spec.decls,
+                    .calls_only_in_decls => |spec| spec.decls,
+                    else => &.{},
+                };
+                for (target_decls, 0..) |d, di| {
+                    if (!self.state.rule_decl_seen[ri][di] and std.mem.eql(u8, cur_decl, d)) {
+                        self.state.rule_decl_seen[ri][di] = true;
+                    }
                 }
             }
             for (0..rowExtraOwnerCount(row)) |ei| {
@@ -642,7 +644,7 @@ const Walker = struct {
                             .in_test = self.in_test,
                         });
                     }
-                    if (self.has_no_self_after_rmw_rule) {
+                    if (self.has_no_self_after_rmw_rule or self.has_calls_only_rule) {
                         const decl_path = try std.mem.join(self.scratch, ".", self.decl_stack.items);
                         try self.all_fns.append(self.scratch, .{
                             .proto_node = pair[0],
@@ -717,7 +719,7 @@ const Walker = struct {
                                     try self.emitRowHit(ri, main_tok, bname, msg);
                                 }
                             },
-                            .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
+                            .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .calls_only_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
                         }
                     }
                 }
@@ -828,10 +830,41 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
+                    .calls_only_in_decls => |spec| {
+                        const in_target_decl = for (spec.decls) |target_decl| {
+                            if (declMatches(cur_decl, target_decl)) break true;
+                        } else false;
+                        if (!in_target_decl or matchersMatch(spec.calls, nt.name)) continue;
+                        const pos = ast.tokenPosition(self.tree, pm_opt.?, nt.tok);
+                        const bare = nt.tok == 0 or self.tree.tokenTag(nt.tok - 1) != .period;
+                        const kind: ?[]const u8 = if (pos == .call_callee)
+                            "call to"
+                        else if (bare and pos != .decl_other and self.isFileScopeFn(nt.name))
+                            "function value"
+                        else
+                            null;
+                        if (kind) |k| {
+                            const msg = try std.fmt.allocPrint(
+                                self.allocator,
+                                "{s} '{s}' is not on the allowlist of declaration '{s}'",
+                                .{ k, nt.name, cur_decl },
+                            );
+                            defer self.allocator.free(msg);
+                            try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
+                        }
+                    },
                     .no_builtin, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
                 }
             }
         }
+    }
+
+    /// True when `name` is a function declared at file scope in this file (from `all_fns`).
+    fn isFileScopeFn(self: *const Walker, name: []const u8) bool {
+        for (self.all_fns.items) |f| {
+            if (f.is_file_scope and std.mem.eql(u8, f.fn_name, name)) return true;
+        }
+        return false;
     }
 
     fn evalNoSelfAfterRmwRules(self: *Walker) !void {
@@ -3347,6 +3380,7 @@ pub fn checkBytes(
     var has_position_rule = false;
     var has_fn_requires_rule = false;
     var has_no_self_after_rmw_rule = false;
+    var has_calls_only_rule = false;
     var has_untrusted_git_rule = false;
     var has_receiver_calls_rule = false;
     var has_literal_arg_rule = false;
@@ -3367,6 +3401,12 @@ pub fn checkBytes(
             .forbid_names_in_decls => {
                 has_name_rule = true;
                 has_decl_owners = true;
+            },
+            .calls_only_in_decls => {
+                has_name_rule = true;
+                has_decl_owners = true;
+                has_position_rule = true;
+                has_calls_only_rule = true;
             },
             .no_binop_on_field => {
                 has_name_rule = true;
@@ -3396,6 +3436,7 @@ pub fn checkBytes(
         .has_position_rule = has_position_rule,
         .has_fn_requires_rule = has_fn_requires_rule,
         .has_no_self_after_rmw_rule = has_no_self_after_rmw_rule,
+        .has_calls_only_rule = has_calls_only_rule,
         .has_untrusted_git_rule = has_untrusted_git_rule,
         .has_receiver_calls_rule = has_receiver_calls_rule,
         .has_literal_arg_rule = has_literal_arg_rule,

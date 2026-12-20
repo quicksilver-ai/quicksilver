@@ -10247,12 +10247,17 @@ pub fn mlx_gather_mm(
     if (optionalBox(lhs_indices) == null and optionalBox(rhs_indices) == null) return runMatmulImpl(res, a, b, null, 1.0, 0.0);
     const ab_raw = boxFromArr(a) orelse return -1;
     const bb_raw = boxFromArr(b) orelse return -1;
-    if (ab_raw.storage == .empty or bb_raw.storage == .empty or bb_raw.tensor.ndim != 3) return -1;
+    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
+    if (bb_raw.tensor.ndim != 3) return failErr("mlx_gather_mm: b must be 3-D (a batch of more than one dim is unsupported)");
     const out_dt = promoteDType(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
     if (!isFloatDType(out_dt)) return failErr("mlx_gather_mm: the result dtype must be a real floating type");
     // f16 and f32 go to the gather owner; bf16 keeps the bf16 kernel until gather step 3.
     if (!bf16KernelAdmits(out_dt)) return gatherMmViaOwner(res, ab_raw, bb_raw, out_dt, optionalBox(lhs_indices), optionalBox(rhs_indices), sorted_indices);
+    return gatherMmBf16(res, ab_raw, bb_raw, out_dt, lhs_indices, rhs_indices);
+}
 
+/// bf16 gather_mm on the qs_gather_mm_bf16 kernel, until gather step 3 moves bf16 to the owner.
+fn gatherMmBf16(res: *mlx_array, ab_raw: *ArrayBox, bb_raw: *ArrayBox, out_dt: ext.DType, lhs_indices: mlx_array, rhs_indices: mlx_array) c_int {
     const ab_c = ensureContiguousBox(ab_raw) catch return -1;
     defer ab_c.release();
     const bb_c = ensureContiguousBox(bb_raw) catch return -1;
@@ -10388,7 +10393,11 @@ pub fn mlx_gather_qmm(
         if (!has_indices) return failErr("mlx_gather_qmm: without indices stock calls quantized_matmul with a batched w, which is unsupported");
         return gatherQmmViaOwner(res, qd, x, w, scales, biases, optionalBox(lhs_indices), optionalBox(rhs_indices), sorted_indices, transpose_w);
     }
+    return gatherQmmBf16(res, qd, x, w, scales, biases, lhs_indices, rhs_indices);
+}
 
+/// bf16 gather_qmm on the qs_gather_qmm_affine_bf16 kernel, until gather step 3 moves bf16 to the owner.
+fn gatherQmmBf16(res: *mlx_array, qd: QuantDims, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array) c_int {
     const xb_c = ensureContiguousBox(boxFromArr(x).?) catch return -1;
     defer xb_c.release();
     const xb = castBox(xb_c, qd.out_dtype) catch return -1;

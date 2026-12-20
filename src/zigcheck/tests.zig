@@ -3761,3 +3761,53 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
         }
     }
 }
+
+// ── Test 20: `calls_only_in_decls` allowlist: renamed helpers, function values, member calls ──
+
+test "calls_only_in_decls: a call or function value off the allowlist fails; allowlisted calls and other decls pass" {
+    const a = std.testing.allocator;
+    const rows = [_]zc.Row{.{
+        .id = "X-1",
+        .added_by = "test",
+        .scope = &.{"src/"},
+        .rule = .{ .calls_only_in_decls = .{
+            .decls = &.{"via"},
+            .calls = &.{ .{ .exact = "allowedHelper" }, .{ .exact = "run" } },
+        } },
+    }};
+    const head =
+        \\const owner = @import("owner.zig");
+        \\fn allowedHelper() void {}
+        \\fn rowsTakeMatmul() void {}
+        \\pub fn other() void {
+        \\    rowsTakeMatmul();
+        \\}
+        \\pub fn via(x: u32) u32 {
+        \\    allowedHelper();
+        \\
+    ;
+    const Case = struct { body: []const u8, findings: usize, line: u32 = 0, col: u32 = 0 };
+    const cases = [_]Case{
+        // Allowlisted calls only; `other` calls the helper but is not a target decl.
+        .{ .body = "    return owner.run(x);\n}\n", .findings = 0 },
+        // A helper under a new name.
+        .{ .body = "    rowsTakeMatmul();\n    return owner.run(x);\n}\n", .findings = 1, .line = 9, .col = 5 },
+        // A member call off the allowlist.
+        .{ .body = "    return owner.other(x);\n}\n", .findings = 1, .line = 9, .col = 18 },
+        // The helper taken as a value, then called through a local: both are hits.
+        .{ .body = "    const f = rowsTakeMatmul;\n    f();\n    return owner.run(x);\n}\n", .findings = 2 },
+    };
+    for (cases) |c| {
+        const src = try std.mem.concat(a, u8, &.{ head, c.body });
+        defer a.free(src);
+        try expectCleanParse(a, src);
+        var r = try zc.checkSource(a, "src/via.zig", src, &rows, NO_ALLOW);
+        defer r.deinit(a);
+        if (c.findings == 1) {
+            try expectSingleFinding(&r, "X-1", c.line, c.col, "via");
+        } else {
+            try std.testing.expectEqual(c.findings, r.findings.items.len);
+            for (r.findings.items) |f| try std.testing.expectEqualStrings("X-1", f.row_id);
+        }
+    }
+}

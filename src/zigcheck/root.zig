@@ -82,6 +82,15 @@ pub const ForbidNamesInDecls = struct {
     names: []const NameMatcher,
 };
 
+/// Allowlist form of `forbid_names_in_decls`: inside the listed dotted declarations (and their
+/// nested declarations), every call's callee name (the identifier, or the last member of a
+/// field access) must match `calls`, and every bare reference to a file-scope function of the
+/// same file must match it too, so a helper cannot be reached under a new name or as a value.
+pub const CallsOnlyInDecls = struct {
+    decls: []const []const u8,
+    calls: []const NameMatcher,
+};
+
 /// Enforces Teardown Clause 3 (`OG-4`): inside each listed release function, no statement after
 /// the atomic release RMW (`rmw_method` on `receiver`) may reference `receiver` except inside
 /// the sole-drop branch `if (<drop_guard_var> == 1) { ... }`.
@@ -171,6 +180,7 @@ pub const Rule = union(enum) {
     no_binop_on_field: NoBinopOnField,
     fn_requires: FnRequires,
     forbid_names_in_decls: ForbidNamesInDecls,
+    calls_only_in_decls: CallsOnlyInDecls,
     no_self_after_rmw: NoSelfAfterRmw,
     untrusted_git_subcommands: UntrustedGitSubcommands,
     receiver_aware_calls: ReceiverAwareCalls,
