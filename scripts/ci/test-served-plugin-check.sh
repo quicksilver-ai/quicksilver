@@ -386,11 +386,25 @@ rc=0; out="$(/bin/bash "$RUN_TEST" "$CHECK_SCRIPT" \
   --mode resolve \
   --repo-url "$BARE" \
   --pin-file "$PIN" \
+  --key-os macOS \
+  --key-arch ARM64 \
   --checkout-dir "$TMP/res-fork" 2>&1)" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq "not reachable from any branch" <<< "$out"; then
   pass "S11b --mode resolve refuses non-branch (fork/PR ref) commit"
 else
   fail "S11b --mode resolve fork" "rc=$rc out=$out"
+fi
+
+printf '%s\n' "$GOOD_SHA" > "$PIN"
+rc=0; out="$(/bin/bash "$RUN_TEST" "$CHECK_SCRIPT" \
+  --mode resolve \
+  --repo-url "$BARE" \
+  --pin-file "$PIN" \
+  --checkout-dir "$TMP/res-no-keys" 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && grep -Fq -- "--key-os and --key-arch" <<< "$out"; then
+  pass "S11c --mode resolve requires explicit --key-os and --key-arch"
+else
+  fail "S11c missing key-os/key-arch" "rc=$rc out=$out"
 fi
 
 git -C "$WORK" checkout -q -B feat/drift-pinned "$GOOD_SHA"
@@ -401,6 +415,8 @@ rc=0; out="$(/bin/bash "$RUN_TEST" "$CHECK_SCRIPT" \
   --repo-url "$BARE" \
   --served-branch feat/drift-pinned \
   --pin-file "$PIN" \
+  --key-os macOS \
+  --key-arch ARM64 \
   --checkout-dir "$TMP/drift-pinned-co" \
   --output-file "$TMP/drift-pinned.env" 2>&1)" || rc=$?
 git -C "$WORK" checkout -q feat/drift-pinned
@@ -415,14 +431,13 @@ if [ "$rc" -eq 0 ]; then
     --served-branch feat/drift-pinned \
     --pin-file "$PIN" \
     --checkout-dir "$TMP/drift-pinned-co" \
-    --resolved-sha "$GOOD_SHA" \
     --quicksilver-dir "$QS_DIR" \
     --kit-dir "$KIT_DIR" \
     --turbonax-dir "$TNX_DIR" 2>&1)" || rc2=$?
   if [ "$rc2" -eq 0 ] && grep -Fq "PASS served-plugin-drift" <<< "$out2"; then
-    pass "S14 --mode drift with --checkout-dir + --resolved-sha checks resolved commit without racing remote"
+    pass "S14 --mode drift with --checkout-dir checks resolved checkout HEAD without re-fetching remote"
   else
-    fail "S14 drift resolved-sha" "rc=$rc2 out=$out2"
+    fail "S14 drift checkout-dir reuse" "rc=$rc2 out=$out2"
   fi
 else
   fail "S14 resolve setup" "rc=$rc out=$out"
@@ -439,12 +454,35 @@ rc=0; out="$(/bin/bash "$RUN_TEST" "$CHECK_SCRIPT" \
   --repo-url "$BARE" \
   --served-branch feat/no-kit-ver \
   --pin-file "$PIN" \
+  --key-os macOS \
+  --key-arch ARM64 \
   --checkout-dir "$TMP/res-no-kit" \
   --report-file "$TMP/report-no-kit.md" 2>&1)" || rc=$?
 if [ "$rc" -ne 0 ] && [ -s "$TMP/report-no-kit.md" ] && grep -Fq "KIT_VERSION" "$TMP/report-no-kit.md"; then
   pass "S12 --mode resolve writes report naming missing KIT_VERSION"
 else
   fail "S12 missing KIT_VERSION report" "rc=$rc out=$out report=$(cat "$TMP/report-no-kit.md" 2>/dev/null || true)"
+fi
+
+git -C "$WORK" checkout -q -B feat/bad-mlx-ref "$GOOD_SHA"
+printf 'short123\n' > "$WORK/MLX_SERVE_REF"
+git -C "$WORK" add -A
+git -C "$WORK" commit -q -m "short MLX_SERVE_REF"
+git -C "$WORK" push -q "$BARE" feat/bad-mlx-ref
+printf '%s\n' "$GOOD_SHA" > "$PIN"
+rc=0; out="$(/bin/bash "$RUN_TEST" "$CHECK_SCRIPT" \
+  --mode resolve \
+  --repo-url "$BARE" \
+  --served-branch feat/bad-mlx-ref \
+  --pin-file "$PIN" \
+  --key-os macOS \
+  --key-arch ARM64 \
+  --checkout-dir "$TMP/res-bad-ref" \
+  --report-file "$TMP/report-bad-ref.md" 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ -s "$TMP/report-bad-ref.md" ] && grep -Fq "MLX_SERVE_REF" "$TMP/report-bad-ref.md"; then
+  pass "S12b --mode resolve refuses invalid short MLX_SERVE_REF and writes report"
+else
+  fail "S12b invalid MLX_SERVE_REF" "rc=$rc out=$out report=$(cat "$TMP/report-bad-ref.md" 2>/dev/null || true)"
 fi
 
 TNX_PKG="$TMP/tnx-pkg"
@@ -570,6 +608,8 @@ printf '%s\n' "$URL_DEP_SHA" > "$PIN"
   --mode resolve \
   --repo-url "$BARE" \
   --pin-file "$PIN" \
+  --key-os macOS \
+  --key-arch ARM64 \
   --checkout-dir "$TMP/seed-co" >/dev/null
 SEEDED_ZGC="$TMP/seeded-zgc"
 rc=0; out="$(/bin/bash "$RUN_TEST" "$CHECK_SCRIPT" \

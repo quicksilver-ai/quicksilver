@@ -16,9 +16,8 @@ PLUGIN_SUBDIR="plugins/qwen4_hint8"
 KIT_DIR_OVERRIDE=""
 TURBONAX_DIR_OVERRIDE=""
 CHECKOUT_DIR=""
-RESOLVED_SHA_ARG=""
-KEY_OS="macOS"
-KEY_ARCH="ARM64"
+KEY_OS=""
+KEY_ARCH=""
 OUTPUT_FILE=""
 REPORT_FILE=""
 ZIG_GLOBAL_CACHE_OVERRIDE=""
@@ -36,9 +35,8 @@ Options:
   --kit-dir <path>           Pre-staged kit directory (default: run plugin's scripts/fetch-kit.sh)
   --turbonax-dir <path>      Local TurboNAX checkout for offline tests (-Dturbonax=<path>)
   --checkout-dir <path>      Plugin git checkout directory (output for resolve; reused by seed-deps/pr/drift)
-  --resolved-sha <sha>       Exact resolved commit SHA from --mode resolve (for drift/pr reuse)
-  --key-os <os>              Runner OS token for cache keys (default: macOS)
-  --key-arch <arch>          Runner arch token for cache keys (default: ARM64)
+  --key-os <os>              Runner OS token for cache keys (required for --mode resolve)
+  --key-arch <arch>          Runner arch token for cache keys (required for --mode resolve)
   --output-file <path>       Write key=value outputs (for --mode resolve)
   --report-file <path>       Write markdown status/error report (for drift/resolve)
   --zig-global-cache <path>  Override ZIG_GLOBAL_CACHE_DIR (used by seed-deps/pr/drift)
@@ -56,7 +54,6 @@ while [ "$#" -gt 0 ]; do
     --kit-dir) KIT_DIR_OVERRIDE="${2:?missing value for --kit-dir}"; shift 2 ;;
     --turbonax-dir) TURBONAX_DIR_OVERRIDE="${2:?missing value for --turbonax-dir}"; shift 2 ;;
     --checkout-dir) CHECKOUT_DIR="${2:?missing value for --checkout-dir}"; shift 2 ;;
-    --resolved-sha) RESOLVED_SHA_ARG="${2:?missing value for --resolved-sha}"; shift 2 ;;
     --key-os) KEY_OS="${2:?missing value for --key-os}"; shift 2 ;;
     --key-arch) KEY_ARCH="${2:?missing value for --key-arch}"; shift 2 ;;
     --output-file) OUTPUT_FILE="${2:?missing value for --output-file}"; shift 2 ;;
@@ -316,6 +313,9 @@ elif [ "$MODE" = "resolve" ]; then
   if [ -z "$CHECKOUT_DIR" ]; then
     fail_with_report "--mode resolve requires --checkout-dir"
   fi
+  if [ -z "$KEY_OS" ] || [ -z "$KEY_ARCH" ]; then
+    fail_with_report "--mode resolve requires --key-os and --key-arch"
+  fi
   if ! PIN_SHA="$(read_pin_sha "$PIN_FILE" 2>&1)"; then
     fail_with_report "$PIN_SHA"
   fi
@@ -383,9 +383,9 @@ else
     git -C "$PLUGIN_DIR" checkout -q --detach "$PIN_SHA"
     run_check_and_canary "$PLUGIN_DIR" "$PIN_SHA" "pr"
   else
-    if [ -n "$RESOLVED_SHA_ARG" ]; then
-      if ! SERVED_SHA="$(git -C "$PLUGIN_DIR" rev-parse --verify --quiet "${RESOLVED_SHA_ARG}^{commit}")"; then
-        fail_with_report "resolved served commit '$RESOLVED_SHA_ARG' not found in $PLUGIN_DIR"
+    if [ -n "$CHECKOUT_DIR" ]; then
+      if ! SERVED_SHA="$(git -C "$PLUGIN_DIR" rev-parse --verify --quiet "HEAD^{commit}")"; then
+        fail_with_report "--checkout-dir has no valid HEAD commit: $PLUGIN_DIR"
       fi
     else
       if ! SERVED_SHA="$(git -C "$PLUGIN_DIR" rev-parse --verify --quiet "refs/remotes/origin/${SERVED_BRANCH}^{commit}")"; then
