@@ -729,15 +729,39 @@ if clean_run "$p" QPK_SETTING_NAX=1 "$qpk" run show && grep -Fq "NAX=unset" "$p/
 else
     note_fail "B31-nax-strip" "inherited QPK_SETTING_NAX=1 was not stripped: $(cat "$p/nax.txt" 2>/dev/null || true)"
 fi
-# B31: --device apple10.yaml + apple-nax recipe reaches nested qpk list via QPK_DEVICE_FILE
-qd_recipes="$repo_root/packages/quickdevice/recipes"
-if [ -f "$qd_recipes/apple-metal.yaml" ] && [ -f "$qd_recipes/apple-nax.yaml" ]; then
-    if clean_run "$p" "$qpk" run --device "$work/apple10.yaml" --recipe "$qd_recipes/apple-metal.yaml" --recipe "$qd_recipes/apple-nax.yaml" nested_list \
-        && grep -Fq "Active recipes: apple-metal apple-nax" "$p/list.txt"; then
-        note_pass
-    else
-        note_fail "B31-nested-apple10" "nested qpk lost apple10/apple-nax via --device: $(cat "$p/list.txt" 2>/dev/null || true)"
-    fi
+# B31: --device apple10.yaml + chained apple10 recipes reach nested qpk list via QPK_DEVICE_FILE
+# (Use a benign setting instead of shipped apple-nax.yaml's settings.nax="1", which #688/#340
+# rightly refuses to export from declared profiles on non-Apple10 hosts such as Linux CI.)
+cat >"$p/apple-base.yaml" <<'YAML'
+recipe:
+  name: apple-base
+target:
+  vendor: apple
+  os: macos
+  arch: arm64
+  endpoint: metal
+settings:
+  tile: "64"
+YAML
+cat >"$p/apple-10.yaml" <<'YAML'
+recipe:
+  name: apple-10
+  fallback: apple-base
+target:
+  vendor: apple
+  os: macos
+  arch: arm64
+  endpoint: metal
+  gpu_family: apple10
+  required_features: [metal4, nax_int8]
+settings:
+  tile: "128"
+YAML
+if clean_run "$p" "$qpk" run --device "$work/apple10.yaml" --recipe "$p/apple-base.yaml" --recipe "$p/apple-10.yaml" nested_list \
+    && grep -Fq "Active recipes: apple-base apple-10" "$p/list.txt"; then
+    note_pass
+else
+    note_fail "B31-nested-apple10" "nested qpk lost apple10/apple-10 via --device: $(cat "$p/list.txt" 2>/dev/null || true)"
 fi
 
 # ── B32: nested qpk run lock check succeeds with --device file & --recipe ────
