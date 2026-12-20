@@ -5,6 +5,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
+const qsenv = @import("qsenv");
 const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
@@ -29,10 +30,48 @@ const gc_mod = @import("gc.zig");
 const version = @import("version.zig");
 const SKILL_MD = @embedFile("quickpack_skill");
 
+const CliEnv = struct {
+    cfg: qsenv.Config,
+    raw_map: *const std.process.Environ.Map,
+
+    fn targetEnv(self: CliEnv) declaration.EnvInput {
+        return .{
+            .endpoint = self.cfg.get(.endpoint),
+            .device = self.cfg.get(.qpk_device),
+            .device_file = self.cfg.get(.qpk_device_file),
+            .recipes = self.cfg.get(.qpk_recipes),
+        };
+    }
+
+    fn homeEnv(self: CliEnv) runtime_mod.HomeEnv {
+        return .{
+            .quickpack_home = self.cfg.get(.quickpack_home),
+            .home = self.cfg.get(.home),
+        };
+    }
+
+    fn buildPath(self: CliEnv) []const u8 {
+        return self.cfg.get(.path);
+    }
+
+    fn runEnv(self: CliEnv) runner.RunEnv {
+        return .{
+            .target = self.targetEnv(),
+            .home = self.homeEnv(),
+            .build_path = self.buildPath(),
+        };
+    }
+
+    fn toolEnv(self: CliEnv) tools.EnvLookup {
+        return tools.EnvLookup.fromEnvironMapWithConfig(self.raw_map, self.cfg.get(.path), self.cfg.get(.hf_token));
+    }
+};
+
 const Ctx = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
+    cli_env: CliEnv,
 };
 
 const Handler = *const fn (*Ctx, *const cli_args.Parsed) anyerror!void;
@@ -187,7 +226,7 @@ fn applyClassifiedDeclaration(
 fn collectAndApplyRecipes(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env_map: *const std.process.Environ.Map,
+    target_env: declaration.EnvInput,
     m: *manifest.Manifest,
     cli_recipes: []const []const u8,
     explicit_ep: ?[]const u8,
@@ -199,7 +238,7 @@ fn collectAndApplyRecipes(
         .endpoint = explicit_ep,
         .device = explicit_device,
         .recipes = cli_recipes,
-    }, env_map, cwd_path);
+    }, target_env, cwd_path);
     errdefer decl.deinit(allocator);
 
     const res = try applyClassifiedDeclaration(allocator, io, &decl, m);
@@ -404,7 +443,6 @@ fn saveAndInstall(
 fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
-    const env = ctx.env;
     const dep_name = parsed.positional(0).?;
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
@@ -436,7 +474,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .max_bytes = 0,
     }) catch {};
     if (lock.findEntry(dep_name) != null) {
-        var rc = try collectAndApplyRecipes(allocator, io, env, &m, cli_recipes, explicit_ep, explicit_dev);
+        var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
         const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", rc.decl.recipes.items);
         defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
@@ -447,6 +485,9 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .expected_epoch = observed_epoch,
             .recipe_digest = inputs,
             .recipe_dirs = recipe_dirs,
+            .tool_env = ctx.cli_env.toolEnv(),
+            .home_env = ctx.cli_env.homeEnv(),
+            .build_path = ctx.cli_env.buildPath(),
         });
     }
     std.debug.print("qpk: removed '{s}' from {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
@@ -534,7 +575,6 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
-    const env_map = ctx.env;
     const mode = opts.mode;
     const allow_update = mode == .update;
     const allow_resolution = mode != .install;
@@ -617,7 +657,7 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
         });
     }
 
-    var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes, explicit_ep, explicit_dev);
+    var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
     // A direct approval should resolve just that root and its dependencies.
@@ -693,6 +733,9 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
             .sort_lists = sort_lists,
             .recipe_env = if (rc.applied.env.count() > 0) &rc.applied.env else null,
             .recipe_dirs = recipe_dirs,
+            .tool_env = ctx.cli_env.toolEnv(),
+            .home_env = ctx.cli_env.homeEnv(),
+            .build_path = ctx.cli_env.buildPath(),
         },
     );
 
@@ -786,7 +829,6 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
-    const env_map = ctx.env;
     const dep_opt = parsed.positional(0);
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
@@ -802,7 +844,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .endpoint = explicit_ep,
         .device = explicit_dev,
         .recipes = cli_recipes,
-    }, env_map, cwd_path);
+    }, ctx.cli_env.targetEnv(), cwd_path);
     defer decl.deinit(allocator);
 
     var probe = try recipe.resolveDeclarationWithIoAlloc(allocator, io, &decl);
@@ -929,7 +971,6 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
-    const env_map = ctx.env;
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
     const cli_recipes = try parsed.getAllAlloc(allocator, "--recipe");
@@ -957,7 +998,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         .endpoint = explicit_ep,
         .device = explicit_dev,
         .recipes = cli_recipes,
-    }, env_map, cwd_path);
+    }, ctx.cli_env.targetEnv(), cwd_path);
     defer decl.deinit(allocator);
 
     const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", decl.recipes.items);
@@ -1097,7 +1138,6 @@ fn cmdRecipeApply(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn cmdRecipeInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
-    const env_map = ctx.env;
     const recipe_path = parsed.positional(0).?;
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
@@ -1109,7 +1149,7 @@ fn cmdRecipeInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
     defer r.deinit();
 
-    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, env_map);
+    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, ctx.cli_env.targetEnv());
     defer probe.deinit(allocator);
     const match_res = recipe.matchTargetSpec(&r.target, probe.asProbe());
     if (match_res.mismatch_predicate) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
@@ -2101,7 +2141,6 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
-    const env_map = ctx.env;
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
     const cli_recipes = try parsed.getAllAlloc(allocator, "--recipe");
@@ -2113,7 +2152,7 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var m = try readManifest(allocator, io);
     defer m.deinit();
 
-    var rc = try collectAndApplyRecipes(allocator, io, env_map, &m, cli_recipes, explicit_ep, explicit_dev);
+    var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
     const resolution = @import("resolution.zig");
@@ -2207,22 +2246,22 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdRuntimeList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    try runtime_mod.listVersions(ctx.gpa);
+    try runtime_mod.listVersions(ctx.gpa, ctx.cli_env.homeEnv());
 }
 
 fn cmdRuntimeWhich(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    const cur = try runtime_mod.activeRuntimeDir(ctx.gpa);
+    const cur = try runtime_mod.activeRuntimeDir(ctx.gpa, ctx.cli_env.homeEnv());
     defer ctx.gpa.free(cur);
     std.debug.print("{s}\n", .{cur});
 }
 
 fn cmdRuntimeUse(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    try runtime_mod.useVersion(ctx.gpa, ctx.io, parsed.positional(0).?);
+    try runtime_mod.useVersion(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), parsed.positional(0).?);
 }
 
 fn cmdRuntimeRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    return runtime_mod.rollbackVersion(ctx.gpa, ctx.io, parsed.positional(0).?);
+    return runtime_mod.rollbackVersion(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), parsed.positional(0).?);
 }
 
 fn cmdRuntimeApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -2244,7 +2283,7 @@ fn cmdRuntimeApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         std.debug.print("qpk runtime approve: --commit <40-char-sha> is required\n", .{});
         return error.InvalidCommitPin;
     };
-    try runtime_mod.approveVersion(allocator, io, ver, repo, sha);
+    try runtime_mod.approveVersion(allocator, io, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath(), ver, repo, sha);
 }
 
 fn cmdRuntimeInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -2267,9 +2306,9 @@ fn cmdRuntimeInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         std.debug.print("Runtime compilation requires --allow-builds and a commit-bound approval (--commit <sha> or `qpk runtime approve <version> --commit <sha>`).\n", .{});
         return error.BuildApprovalRequired;
     }
-    const installed_dir = try runtime_mod.installVersion(allocator, io, ver, repo, expected_commit);
+    const installed_dir = try runtime_mod.installVersion(allocator, io, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath(), ver, repo, expected_commit, ctx.cli_env.toolEnv());
     allocator.free(installed_dir);
-    try runtime_mod.useVersion(allocator, io, ver);
+    try runtime_mod.useVersion(allocator, io, ctx.cli_env.homeEnv(), ver);
 }
 
 fn trimTrailingSlashes(path: []const u8) []const u8 {
@@ -2705,8 +2744,7 @@ fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dst_dir = if (local)
         try gpa.dupe(u8, ".agents/skills/quickpack")
     else blk_h: {
-        const home_c = std.c.getenv("HOME") orelse return error.MissingHome;
-        const home = std.mem.span(home_c);
+        const home = ctx.cli_env.homeEnv().home orelse return error.MissingHome;
         if (home.len == 0) return error.MissingHome;
         break :blk_h try std.fmt.allocPrint(gpa, "{s}/.agents/skills/quickpack", .{home});
     };
@@ -2747,12 +2785,13 @@ fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     var m = try readManifest(gpa, io);
     defer m.deinit();
-    var rc = try collectAndApplyRecipes(gpa, io, ctx.env, &m, cli_recipes, explicit_ep, explicit_dev);
+    var rc = try collectAndApplyRecipes(gpa, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
     defer rc.deinit(gpa);
     const exit_code = try runner.runScriptWithDeclaration(
         gpa,
         io,
         ctx.env,
+        ctx.cli_env.runEnv(),
         &m,
         script_name,
         parsed.passthrough.items,
@@ -2815,6 +2854,19 @@ fn handlerFor(id: cli_args.CommandId) Handler {
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
+    var env_diag: qsenv.ParseDiagnostic = .{};
+    const env_cfg = qsenv.Config.initForImageFromMap(.qpk, init.environ_map, &env_diag) catch {
+        std.debug.print("qpk: invalid environment variable {s}=\"{s}\" (expected {s})\n", .{
+            env_diag.var_name,
+            env_diag.raw_value,
+            env_diag.expected,
+        });
+        std.process.exit(2);
+    };
+    const cli_env: CliEnv = .{
+        .cfg = env_cfg,
+        .raw_map = init.environ_map,
+    };
 
     var arg_list: std.ArrayListUnmanaged([]const u8) = .empty;
     defer arg_list.deinit(gpa);
@@ -2832,7 +2884,7 @@ pub fn main(init: std.process.Init) !void {
 
     const cmd = raw_args[1];
     const rest = raw_args[2..];
-    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = init.environ_map };
+    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = init.environ_map, .cli_env = cli_env };
     var diag: cli_args.Diagnostic = .{};
 
     if (cli_args.lookupCommand(cmd)) |top_spec| {

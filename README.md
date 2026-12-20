@@ -2,7 +2,7 @@
 
 Quicksilver is a standalone multi-backend Zig GPU compute runtime and modular `quick*` large language model (LLM) serving ecosystem. It replaces MLX with direct native GPU backends, zero graph overhead, strict math parity, and an optional partial `mlx-c` Application Binary Interface (ABI).
 
-Start with the [Metal and Quickpack epics](docs/EPIC.md). Read the full architecture and ABI guide in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). See [docs/DESIGN.md](docs/DESIGN.md) for design background and target baselines.
+Start with the [Metal and Quickpack epics](docs/EPIC.md). Read the full architecture and ABI guide in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). See [docs/DESIGN.md](docs/DESIGN.md) for design background and target baselines, and [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for the complete table of environment variables.
 
 See the [Qwen4 port](docs/QWEN4-PORT.md) for the architecture diagram, execution paths and Metal-only fallback policy.
 
@@ -22,7 +22,7 @@ See the [Qwen4 port](docs/QWEN4-PORT.md) for the architecture diagram, execution
 Quicksilver's `SlabPool` includes a generic, budgeted **Warmbuffer** pre-allocator that pre-allocates size-class slabs, touches every 16 KiB unified-memory VM page (`WARM_PAGE_STRIDE`), and commits Metal `MTLResidencySet` entries in a single batch. This eliminates first-request `newBufferWithLength`, residency ioctl, and macOS VM zero-fill page-fault stalls for any model or caller without per-plugin `mlx_zeros` workarounds.
 
 - **Environment Variable**:
-  - `QUICKSILVER_WARM_POOL_MB`: Startup warmbuffer budget in MiB for `quicksilver.mlx` (default: `64` MiB across a balanced `64 KiB .. 64 MiB` ladder; `0` disables automatic startup prewarm).
+  - See [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for `QUICKSILVER_WARM_POOL_MB` (default: `64` MiB across a balanced `64 KiB .. 64 MiB` ladder; `0` disables automatic startup prewarm).
 - **Zig API**:
   - `qs.SlabPool.warmBufferPool(budget_bytes)` / `qs.SlabPool.warmSpecs(specs, budget_bytes)` using `qs.SlabPool.WarmSpec` (`{ .bytes, .count }`).
   - `qs.mlx.prewarmPool(budget_bytes)` / `qs.mlx.prewarmPoolSpecs(specs, budget_bytes)`.

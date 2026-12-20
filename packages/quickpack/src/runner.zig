@@ -141,16 +141,24 @@ fn runShellCommand(
     return tools.statusToExitCode(res.status);
 }
 
+/// Typed environment values resolved once at CLI startup via `qsenv` and forwarded to `runner`.
+pub const RunEnv = struct {
+    target: recipe.TargetEnv = .{},
+    home: runtime_mod.HomeEnv = .{},
+    build_path: ?[]const u8 = null,
+};
+
 /// Runs `script_name` from `m.scripts` (with `pre<script_name>` and `post<script_name>` hooks).
 pub fn runScript(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
+    run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
 ) !u8 {
-    return runScriptWithOverrides(allocator, io, base_env, m, script_name, extra_args, null, null, null, null);
+    return runScriptWithOverrides(allocator, io, base_env, run_env, m, script_name, extra_args, null, null, null, null);
 }
 
 const LockCheck = struct {
@@ -164,6 +172,7 @@ pub fn runScriptWithDeclaration(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
+    run_env: RunEnv,
     m: *manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
@@ -177,6 +186,7 @@ pub fn runScriptWithDeclaration(
         allocator,
         io,
         base_env,
+        run_env,
         m,
         script_name,
         extra_args,
@@ -195,6 +205,7 @@ pub fn runScriptWithOverrides(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
+    run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
@@ -207,6 +218,7 @@ pub fn runScriptWithOverrides(
         allocator,
         io,
         base_env,
+        run_env,
         m,
         script_name,
         extra_args,
@@ -224,6 +236,7 @@ pub fn runScriptWithOverridesAndObserver(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
+    run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
@@ -238,7 +251,7 @@ pub fn runScriptWithOverridesAndObserver(
     var decl = try declaration.classify(allocator, .{
         .endpoint = explicit_endpoint,
         .device = explicit_device,
-    }, base_env, cwd_path);
+    }, run_env.target, cwd_path);
     defer decl.deinit(allocator);
     var target = try recipe.resolveDeclarationWithIoAlloc(allocator, io, &decl);
     defer target.deinit(allocator);
@@ -246,6 +259,7 @@ pub fn runScriptWithOverridesAndObserver(
         allocator,
         io,
         base_env,
+        run_env,
         m,
         script_name,
         extra_args,
@@ -262,6 +276,7 @@ fn runScriptImpl(
     allocator: Allocator,
     io: std.Io,
     base_env: *const std.process.Environ.Map,
+    run_env: RunEnv,
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
@@ -305,7 +320,7 @@ fn runScriptImpl(
         try env.put(declaration.QUICKSILVER_BACKEND_PATH_VAR, backend_dir);
     }
 
-    const active_rt = runtime_mod.activeRuntimeDir(allocator) catch null;
+    const active_rt = runtime_mod.activeRuntimeDir(allocator, run_env.home) catch null;
     defer if (active_rt) |r| allocator.free(r);
     if (active_rt) |rt| {
         try env.put(declaration.QUICKSILVER_HOME_VAR, rt);
@@ -313,7 +328,7 @@ fn runScriptImpl(
 
     const local_bin = try std.fmt.allocPrint(allocator, "{s}/bin", .{qp_root});
     defer allocator.free(local_bin);
-    const old_path = env.get("PATH") orelse "/usr/bin:/bin";
+    const old_path = run_env.build_path orelse (env.get("PATH") orelse "/usr/bin:/bin");
     const new_path = if (active_rt) |rt|
         try std.fmt.allocPrint(allocator, "{s}:{s}/{s}:{s}", .{ local_bin, rt, runtime_mod.BIN_SUBDIR, old_path })
     else

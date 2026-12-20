@@ -471,23 +471,7 @@ const InflightCb = struct {
     cb: ?ext.CommandBuffer = null,
 };
 
-var g_unretained_cb_env: std.atomic.Value(i8) = .init(-1);
-
 const WEIGHT_RESIDENCY_MAX_BYTES: usize = 8 * 1024 * 1024 * 1024; // 8 GiB cap (wires GPU weights/shards, never 38 GiB CPU tables)
-
-fn isUnretainedCbEnabled() bool {
-    const cached = g_unretained_cb_env.load(.acquire);
-    if (cached >= 0) return cached != 0;
-    var enabled: bool = false;
-    if (std.c.getenv("QUICKSILVER_UNRETAINED_CB")) |p| {
-        const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "on")) {
-            enabled = true;
-        }
-    }
-    g_unretained_cb_env.store(if (enabled) 1 else 0, .release);
-    return enabled;
-}
 
 inline fn boxToWaveRef(b: *const ArrayBox, is_write: bool) root.wave_engine.BufferRef {
     const is_inline = (b.tensor.mtl_buf == null and (b.tensor.inline_ptr != null or b.tensor.elemCount() == 0));
@@ -748,6 +732,7 @@ const ActiveStream = struct {
     session_early_kick_dispatches: u32 = 0,
     session_early_kicked: bool = false,
     session_total_dispatches: u32 = 0,
+    unretained_cb: bool = false,
     external_session: ActiveSession = undefined,
 
     fn initInPlace(
@@ -755,6 +740,7 @@ const ActiveStream = struct {
         queue: ext.Stream,
         residency_stream: ?ext.Stream,
         event: ext.Event,
+        unretained_cb: bool,
         hold_ctx: *ext.HoldContext,
     ) void {
         self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
@@ -762,6 +748,7 @@ const ActiveStream = struct {
         self.queue = queue;
         self.residency_stream = residency_stream;
         self.event = event;
+        self.unretained_cb = unretained_cb;
         self.hold_ctx = hold_ctx;
         self.owns_test_hold_ctx = false;
         self.next_epoch_counter = .init(EPOCH_NONE);
@@ -1162,7 +1149,7 @@ const ActiveStream = struct {
             return;
         }
 
-        var cb = try ext.CommandBuffer.beginTimelineWithHoldContext(self.queue, isUnretainedCbEnabled(), self.hold_ctx);
+        var cb = try ext.CommandBuffer.beginTimelineWithHoldContext(self.queue, self.unretained_cb, self.hold_ctx);
         errdefer cb.release();
 
         const use_concurrent = true;
@@ -1223,7 +1210,7 @@ const ActiveStream = struct {
         try self.onExternalSessionAcquired();
         errdefer self.onExternalSessionReleased();
 
-        var cb = try ext.CommandBuffer.beginWithHoldContext(self.queue, isUnretainedCbEnabled(), self.hold_ctx);
+        var cb = try ext.CommandBuffer.beginWithHoldContext(self.queue, self.unretained_cb, self.hold_ctx);
         errdefer cb.release();
         const enc = if (use_concurrent)
             try cb.beginComputeConcurrent()
@@ -1303,7 +1290,7 @@ const ActiveStream = struct {
         }
 
         // Open replacement CB at `cur_ep + 1`.
-        var next_cb = ext.CommandBuffer.beginWithHoldContext(self.queue, isUnretainedCbEnabled(), self.hold_ctx) catch |e| {
+        var next_cb = ext.CommandBuffer.beginWithHoldContext(self.queue, self.unretained_cb, self.hold_ctx) catch |e| {
             self.clearOpenSlotLocked();
             self.onExternalSessionReleased();
             _ = std.c.pthread_cond_broadcast(&self.open_cv);
@@ -1778,7 +1765,7 @@ const Runtime = struct {
         errdefer self.ctx.deinit();
         self.pool = try self.ctx.createPool(std.heap.c_allocator);
         errdefer self.pool.closeAndRelease();
-        _ = self.pool.warmBufferPool(root.pool.resolveDefaultWarmPoolBytes());
+        _ = self.pool.warmBufferPool(self.ctx.dev.env.warm_pool_bytes);
         self.tiny_ring = ConstRingCore.create(&self.ctx, TINY_CONST_SLOT_BYTES, TINY_CONST_NUM_SLOTS);
         errdefer if (self.tiny_ring) |tr| tr.closeAndRelease(&self.ctx);
         self.med_ring = ConstRingCore.create(&self.ctx, MED_CONST_SLOT_BYTES, MED_CONST_NUM_SLOTS);
@@ -1788,12 +1775,12 @@ const Runtime = struct {
         self.memory_limit = .init(memory_default);
         self.wired_limit = .init(0);
         // MLX's default cache limit is its memory limit (max_pool_size_ = block_limit_).
-        // QUICKSILVER_POOL_MAX_MB still overrides it.
-        if (root.pool.maxPoolBytesOverride() == null) _ = self.pool.setCacheLimit(memory_default);
+        _ = self.pool.setCacheLimit(memory_default);
         self.streams[0].initInPlace(
             self.ctx.queue,
             self.ctx.queue,
             self.pool.event,
+            self.ctx.dev.env.unretained_cb,
             self.ctx.holdContext(),
         );
         self.pool.setBackpressure(
@@ -3957,8 +3944,9 @@ pub fn mlx_metal_is_available(res: *bool) callconv(.c) c_int {
         res.* = false;
         return 0;
     }
-    const ctx = getContext() catch {
+    const ctx = getContext() catch |err| {
         res.* = false;
+        if (err == root.Error.InvalidEnvValue) return -1;
         return 0;
     };
     res.* = (ctx.dev.info.backend == .metal);
@@ -7207,7 +7195,8 @@ pub fn mlx_sigmoid(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_
     const ab = boxFromArr(a) orelse return -1;
     if (ab.storage == .empty) return -1;
     if (ab.tensor.dtype == .bfloat16 or ab.tensor.dtype == .float32) {
-        const use_ops = ab.tensor.isRowContiguous() or (ab.tensor.dtype == .bfloat16 and root.types.isMlxMathOrder());
+        const rt_sig = getRuntime() catch return -1;
+        const use_ops = ab.tensor.isRowContiguous() or (ab.tensor.dtype == .bfloat16 and rt_sig.ctx.dev.isMlxMathOrder());
         if (use_ops) {
             const src_box = if (ab.tensor.isRowContiguous()) blk: {
                 ab.retain();
@@ -9366,7 +9355,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                     return 0;
                 }
                 const fast_out_spec: OutputSpec = .{ .dims = fast_out_dims[0..out_nd_fast], .dt = .bfloat16 };
-                if (total_m == 1 and N == 1 and root.types.isMlxMathOrder() and
+                if (total_m == 1 and N == 1 and rt.ctx.dev.isMlxMathOrder() and
                     ab_fast.tensor.isRowContiguous() and bb.tensor.isRowContiguous())
                 {
                     const RunnerDot = struct {
@@ -9378,7 +9367,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                     assignResult(res, out);
                     return 0;
                 }
-                const use_mlx_nax = (root.types.isMlxMathOrder() or rt.ctx.dev.vt.kind == .metal) and rt.ctx.dev.info.supportsNax() and
+                const use_mlx_nax = (rt.ctx.dev.isMlxMathOrder() or rt.ctx.dev.vt.kind == .metal) and rt.ctx.dev.info.supportsNax() and
                     total_m > 1 and N > 1 and
                     !(b_is_nt and !a_was_transposed and ext.ops.canUseBf16GemvWideMlx(total_m, N, K, ab_fast.tensor.byte_offset, bb.tensor.byte_offset, K, K, 0, 0));
                 if (use_mlx_nax) {
@@ -9621,12 +9610,12 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     // 2) `gemv_wide` (`!a_nt && b_nt && canUseBf16GemvWideMlx(...)`, critical for unfused SDPA `Q @ K^T`!)
     // 3) `gemv` (`M == 1 || N == 1`)
     // 4) `steel_matmul_regular_axpby_nax` (`M > 1 && N > 1` on NAX GPUs)
-    const is_metal_fast_nax = blk_mn: {
-        const rt_mn = getRuntime() catch break :blk_mn false;
-        break :blk_mn rt_mn.ctx.dev.vt.kind == .metal;
+    const use_bf16_fast_path = blk_mn: {
+        const rt_mn = getRuntime() catch return -1;
+        break :blk_mn rt_mn.ctx.dev.isMlxMathOrder() or rt_mn.ctx.dev.vt.kind == .metal;
     };
     if (dt == .bfloat16 and c_box == null and alpha == 1.0 and beta == 0.0 and
-        K > 0 and (root.types.isMlxMathOrder() or is_metal_fast_nax))
+        K > 0 and use_bf16_fast_path)
     {
         var a_t0 = a_work.tensor;
         var a_sm = a_t0.strides[a_t0.ndim - 2];
@@ -10654,7 +10643,8 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     }
 
     const causal_offset: u32 = if (is_causal and SK >= SQ) SK - SQ else 0;
-    const mlx_order = root.types.isMlxMathOrder();
+    const rt_sdpa = getRuntime() catch return -1;
+    const mlx_order = rt_sdpa.ctx.dev.isMlxMathOrder();
 
     // Stock MLX `scaled_dot_product_attention.cpp:1233-1271,1736-1776` unfused fallback
     // (applies to BOTH unmasked/causal AND array-masked BF16 SDPA when `!force_fused` and `!has_sinks`):
@@ -11565,6 +11555,7 @@ pub fn mlx_fast_metal_kernel_apply(
     for (kb.input_names, 0..) |nm, i| in_name_slices[i] = nm;
     for (kb.output_names, 0..) |nm, i| out_name_slices[i] = nm;
 
+    const rt_ck = getRuntime() catch return -1;
     const desc: ext.custom_kernel.KernelDesc = .{
         .name = kb.name,
         .input_names = in_name_slices[0..kb.input_names.len],
@@ -11572,7 +11563,7 @@ pub fn mlx_fast_metal_kernel_apply(
         .source = kb.source,
         .header = kb.header,
         .atomic_outputs = kb.atomic_outputs,
-        .math_mode = if (root.types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (rt_ck.ctx.dev.isMlxMathOrder()) .precise else .fast,
     };
 
     // Fast O(1) specialization cache on KernelBox: skips 30 KB MSL source generation & scanning on hit!
@@ -11928,7 +11919,8 @@ pub fn mlx_softmax_axes(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n:
         if (reduce[d]) return -1;
         reduce[d] = true;
     }
-    if (n == shape.len and x.tensor.dtype == .float32 and root.types.isMlxMathOrder() and
+    const rt_sm = getRuntime() catch return -1;
+    if (n == shape.len and x.tensor.dtype == .float32 and rt_sm.ctx.dev.isMlxMathOrder() and
         x.tensor.elemCount() != shape[shape.len - 1]) {
         var parts: [4]mlx_array = @splat(.{});
         defer for (parts) |part| { _ = mlx_array_free(part); };
@@ -12357,14 +12349,14 @@ pub const slice_a_test = struct {
             queue.vt.residencyRemove,
             queue.vt.residencyCommit,
         );
-        self.initInPlace(queue, null, event, hc);
+        self.initInPlace(queue, null, event, false, hc);
         self.owns_test_hold_ctx = true;
     }
 
     pub fn initInPlaceWithHoldContext(self: *EpochStream, queue: ext.Stream, event: ext.Event, hold_ctx: ?*ext.HoldContext) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         if (hold_ctx) |hc| {
-            self.initInPlace(queue, null, event, hc);
+            self.initInPlace(queue, null, event, false, hc);
         } else {
             const hc = try ext.HoldContext.createForQueue(
                 queue.raw,
@@ -12372,7 +12364,7 @@ pub const slice_a_test = struct {
                 queue.vt.residencyRemove,
                 queue.vt.residencyCommit,
             );
-            self.initInPlace(queue, null, event, hc);
+            self.initInPlace(queue, null, event, false, hc);
             self.owns_test_hold_ctx = true;
         }
     }
@@ -12390,7 +12382,7 @@ pub const slice_a_test = struct {
             queue.vt.residencyRemove,
             queue.vt.residencyCommit,
         );
-        self.initInPlace(queue, residency_stream, event, hc);
+        self.initInPlace(queue, residency_stream, event, false, hc);
         self.owns_test_hold_ctx = true;
     }
 

@@ -1022,7 +1022,7 @@ test "registry_lifecycle (#427): real dlopen loadBackendPluginRecorded supersede
     try std.testing.expect(!reg.hasLoadFailure(.cuda));
     const vt = try reg.resolveVTable(.cuda);
     try std.testing.expectEqual(vt, try qs.backend.getVTable(.cuda));
-    try std.testing.expectEqual(reg.lookupRegistered(.cuda).?, vt);
+    try std.testing.expectEqual((try reg.lookupRegistered(.cuda)).?, vt);
     try std.testing.expectEqualStrings("", reg.lastDiscoveryError());
 }
 
@@ -1868,9 +1868,19 @@ test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while si
     vt.encLaunchThreads = FakeVTable.encDispatchT;
     vt.encEnd = FakeVTable.encEnd;
 
-    // Latch the single process-wide QS_EAGER_V2 toggle on the main thread BEFORE spawning
-    // worker threads (single-process rule: workers only read `device.isEagerV2Enabled()`).
-    _ = try qs.device.latchEagerV2FromEnv();
+    // Latch the single process-wide QS_EAGER_V2 toggle on the main thread via Device.initWithVTable
+    // BEFORE spawning worker threads (single-process rule: workers only read `device.isEagerV2Enabled()`).
+    const DevMock = struct {
+        var fake_dev: u8 = 0;
+        fn devInit(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
+            return @ptrCast(&fake_dev);
+        }
+        fn devRel(_: *anyopaque) void {}
+    };
+    vt.deviceInitDefault = DevMock.devInit;
+    vt.deviceRelease = DevMock.devRel;
+    var init_dev = try qs.Device.initWithVTable(&vt);
+    defer init_dev.deinit();
     var pso_raw: u8 = 0;
     var buf_raw: u8 = 0;
     var stream_raw: u8 = 0;

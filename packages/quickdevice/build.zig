@@ -113,6 +113,13 @@ pub fn build(b: *std.Build) void {
     });
     const fsopen_mod = fsopen_dep.module("fsopen");
 
+    // Leaf environment owner (`qsenv`: std + libc only).
+    const qsenv_dep = b.dependency("qsenv", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const qsenv_mod = qsenv_dep.module("qsenv");
+
     const qd_mod = b.addModule("quickdevice", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -123,6 +130,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "backend_catalog", .module = backend_catalog_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "qsenv", .module = qsenv_mod },
         },
     });
     attachMetal(b, qd_mod, target);
@@ -146,6 +154,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quickdevice", .module = qd_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsenv", .module = qsenv_mod },
         },
     });
     const cli_exe = b.addExecutable(.{

@@ -414,7 +414,7 @@ fn getPsoFrom(dev: Device, cache: *PipelineCache, src: []const u8, fn_name_z: [:
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = src,
-        .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }

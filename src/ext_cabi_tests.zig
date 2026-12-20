@@ -189,6 +189,7 @@ test "ext_cabi: 14b qs_ext_arena_reset reports execution failure after context f
         .vt = &vt,
         .raw = @ptrFromInt(0x1000),
         .info = .{ .backend = .metal, .has_unified_memory = true },
+        .env = try qs.config.snapshot(),
     };
     var arena = try ext.Arena.initWithHoldContext(dev, 4096, hc);
     defer arena.deinit();

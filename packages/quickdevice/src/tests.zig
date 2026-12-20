@@ -2261,11 +2261,6 @@ test "devmatch rev 3 property: sealed forest root-path uniqueness & permutation 
 
 // ── Shared C-ABI Last-Error Contract (Audit + Per-Export Tests) ─────────────
 
-const c_env = struct {
-    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-};
-
 fn lastErrSlice() []const u8 {
     return std.mem.span(qd.c_abi.qs_device_last_error());
 }
@@ -2318,7 +2313,7 @@ test "c_abi last_error: qs_device_abi_version clears stale error on entry" {
     try testing.expectEqualStrings("", lastErrSlice());
 }
 
-test "c_abi last_error: qs_device_probe clears on success and sets error on failure" {
+test "c_abi last_error: qs_device_probe clears on success and qs_device_load_file + probeHost report missing overlay without setenv" {
     seedStaleError();
     const h = qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL | qd.c_abi.PROBE_NO_OVERLAY) orelse {
         return error.TestUnexpectedResult;
@@ -2326,24 +2321,41 @@ test "c_abi last_error: qs_device_probe clears on success and sets error on fail
     defer qd.c_abi.qs_device_free(h);
     try testing.expectEqualStrings("", lastErrSlice());
 
-    // Trigger a deterministic overlay failure without calling Metal.
-    const prev_env = std.c.getenv("QUICKDEVICE_FILE");
-    var prev_copy: ?[:0]u8 = null;
-    if (prev_env) |p| prev_copy = try testing.allocator.dupeSentinel(u8, std.mem.span(p), 0);
-    defer {
-        if (prev_copy) |pc| {
-            _ = c_env.setenv("QUICKDEVICE_FILE", pc.ptr, 1);
-            testing.allocator.free(pc);
-        } else {
-            _ = c_env.unsetenv("QUICKDEVICE_FILE");
-        }
-    }
-    try testing.expectEqual(@as(c_int, 0), c_env.setenv("QUICKDEVICE_FILE", ".zig-cache/nonexistent-qd-probe-overlay.yaml", 1));
+    // C ABI last-error failure path via `qs_device_load_file` on a missing path (zero setenv).
     seedStaleError();
-    try testing.expect(qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL) == null);
+    const missing = ".zig-cache/nonexistent-qd-probe-overlay.yaml";
+    try testing.expect(qd.c_abi.qs_device_load_file(missing.ptr) == null);
     try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_probe") != null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "FileNotFound") != null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_load_file") != null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "read failed") != null);
+    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "NotFound") != null);
+
+    // Explicit overlay and env overlay failure checks pass ProbeOptions directly (zero setenv).
+    try testing.expectError(error.FileNotFound, qd.probeHost(testing.allocator, .{
+        .query_metal = false,
+        .load_overlays = false,
+        .explicit_overlay_path = missing,
+    }));
+    try testing.expectError(error.FileNotFound, qd.probeHost(testing.allocator, .{
+        .query_metal = false,
+        .load_overlays = true,
+        .overlay_path = missing,
+    }));
+
+    // Whitespace-padded QUICKDEVICE_FILE env overlay path is trimmed before opening (#740).
+    var trim_tmp = std.testing.tmpDir(.{});
+    defer trim_tmp.cleanup();
+    try trim_tmp.dir.writeFile(std.testing.io, .{ .sub_path = "env_overlay.yaml", .data = "name: Trimmed Env Host\n" });
+    const padded_overlay = try std.fmt.allocPrint(testing.allocator, "  .zig-cache/tmp/{s}/env_overlay.yaml \t\n", .{&trim_tmp.sub_path});
+    defer testing.allocator.free(padded_overlay);
+    var trimmed_prof = try qd.probeHost(testing.allocator, .{
+        .query_metal = false,
+        .load_overlays = true,
+        .overlay_path = padded_overlay,
+    });
+    defer trimmed_prof.deinit(testing.allocator);
+    try testing.expectEqualStrings("Trimmed Env Host", trimmed_prof.name);
+    try testing.expect(trimmed_prof.provenance.name == .environment);
 }
 
 test "c_abi last_error: qs_device_load_yaml clears on success and sets error on every failure" {

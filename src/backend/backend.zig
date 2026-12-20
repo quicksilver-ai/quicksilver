@@ -347,7 +347,7 @@ pub fn defaultVTableChecked() Error!*const VTable {
         return getVTableChecked(.metal);
     }
     inline for (.{ .cuda, .rdna4_hsa, .hip }) |kind| {
-        if (registry.lookupRegistered(kind)) |vt| return vt;
+        if (try registry.lookupRegistered(kind)) |vt| return vt;
         if (registry.loadFailureError(kind)) |err| return err;
     }
     return &cuda.vtable;

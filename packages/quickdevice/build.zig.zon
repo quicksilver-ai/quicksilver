@@ -13,5 +13,6 @@
     .dependencies = .{
         .fsopen = .{ .path = "../fsopen" },
         .qsyaml = .{ .path = "../qsyaml" },
+        .qsenv = .{ .path = "../qsenv" },
     },
 }

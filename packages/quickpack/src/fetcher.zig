@@ -18,6 +18,7 @@ const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
 const approval = @import("approval.zig");
+const runtime_mod = @import("runtime.zig");
 const patcher = @import("patcher.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
@@ -368,8 +369,11 @@ pub const InstallOptions = struct {
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8) = null,
     /// Normalized absolute recipe directories for lexical containment of absolute patch source paths.
     recipe_dirs: []const []const u8 = &.{},
-    /// Parent-environment lookup forwarded to `tools.zig` (defaults to process env; tests inject maps).
+    /// Parent-environment lookup forwarded to `tools.zig` (tests inject maps).
     tool_env: tools.EnvLookup = .{},
+    /// Typed home/path settings resolved once at CLI startup via `qsenv` (for build permits).
+    home_env: runtime_mod.HomeEnv = .{},
+    build_path: []const u8 = "",
     /// Optional per-run in-memory `git ls-remote` listing cache shared across deps in one run.
     git_listings: ?*GitListingCache = null,
     /// Optional per-run in-memory HF revision cache shared across restarts.
@@ -2653,14 +2657,14 @@ pub fn installDepWithOptions(
             const project = try realpathAlloc(allocator, ".");
             defer allocator.free(project);
             const id = try manifest.baseIdentityDigest(allocator, dep);
-            const token = approval.digest(project, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, options.device, &options.recipe_digest, overlay_ptr, options.recipe_env, applied_patches.items);
+            const token = approval.digest(options.build_path, project, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, options.device, &options.recipe_digest, overlay_ptr, options.recipe_env, applied_patches.items);
             if (options.request) |request| {
                 if (std.mem.eql(u8, request.name, slot_name)) {
                     request.digest = token;
                     std.debug.print("qpk: {s} build {s} ({s})\n", .{ slot_name, bcmd, &token });
                 }
             } else {
-                approval.check(allocator, io, token, false) catch {
+                approval.check(allocator, io, options.home_env, token, false) catch {
                     std.debug.print("qpk: unapproved build for {s}. Review inputs and run qpk approve {s} with the same target and recipes.\n", .{ slot_name, slot_name });
                     return FetchError.BuildApprovalRequired;
                 };
@@ -3775,6 +3779,8 @@ const GraphResolver = struct {
                     .recipe_env = self.options.recipe_env,
                     .recipe_dirs = self.options.recipe_dirs,
                     .tool_env = self.options.tool_env,
+                    .home_env = self.options.home_env,
+                    .build_path = self.options.build_path,
                     .git_listings = self.gitListings(),
                     .hf_revisions = self.hfRevisions(),
                 });
@@ -3820,6 +3826,8 @@ const GraphResolver = struct {
                 .recipe_env = self.options.recipe_env,
                 .recipe_dirs = self.options.recipe_dirs,
                 .tool_env = self.options.tool_env,
+                .home_env = self.options.home_env,
+                .build_path = self.options.build_path,
                 .git_listings = self.gitListings(),
                 .hf_revisions = self.hfRevisions(),
             });
@@ -5442,7 +5450,7 @@ pub fn installTransactional(
     try verifyGeneration(allocator, stage, lf);
 
     if (options.request) |request| {
-        try approval.check(allocator, io, request.digest orelse return error.NoMatchingBuild, true);
+        try approval.check(allocator, io, options.home_env, request.digest orelse return error.NoMatchingBuild, true);
         return count;
     }
 

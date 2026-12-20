@@ -239,10 +239,9 @@ fn makeStridedTensor(buf_addr: usize, offset: usize, dims: []const i32, strides:
 }
 
 test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden aliases with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
@@ -342,10 +341,9 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
 }
 
 test "op_contract E01 (A8 & single-clause table): every violated clause fails with typed error and zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
@@ -561,7 +559,7 @@ test "op_contract E01 (A8 & single-clause table): every violated clause fails wi
     for ([_]hal.BackendKind{ .cuda, .hip, .rdna4_hsa }) |bk| {
         CountingMock.resetCounts();
         const bvt = CountingMock.makeVTable(bk);
-        const bdev: qs.Device = .{ .vt = &bvt, .raw = @ptrFromInt(0x1000), .info = .{} };
+        const bdev: qs.Device = .{ .vt = &bvt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
         try testing.expectError(Error.UnsupportedOperation, qs.ext.llm.rmsNormResidual(bdev, &cache, &enc, x, residual, weight, x_out, normed, 1e-5));
         try testing.expectEqual(@as(usize, 0), CountingMock.compile_calls);
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -577,12 +575,11 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
     const normed = makeBufTensor(0x50000, 0, &.{ 2, 8 }, .bfloat16);
 
     for (std.enums.values(qs.ext.llm.RmsNormResidualRoute)) |route| {
-        _ = try qs.device.latchEagerV2FromEnv();
-        const bk: hal.BackendKind = switch (route) {
+            const bk: hal.BackendKind = switch (route) {
             .metal => .metal,
         };
         const vt = CountingMock.makeVTable(bk);
-        const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+        const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
         var cache = qs.PipelineCache.init(testing.allocator);
         defer cache.deinit();
@@ -611,10 +608,9 @@ test "op_contract E01 route-to-kernel table: every route binds only a kernel lis
 }
 
 test "op_contract DispatchTicket: bindPipeline enforces route kernel IDs with zero vtable calls on refusal" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     var cb = try qs.CommandBuffer.begin(stream, true);
@@ -838,18 +834,17 @@ test "op_contract: Tensor.isRowContiguous agrees with op_contract.layoutOf acros
 }
 
 test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and bad backends with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
 
     const cuda_vt = CountingMock.makeVTable(.cuda);
-    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const hip_vt = CountingMock.makeVTable(.hip);
-    const hip_dev: qs.Device = .{ .vt = &hip_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const hip_dev: qs.Device = .{ .vt = &hip_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
 
     var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
@@ -1180,16 +1175,15 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
 }
 
 test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-family pipelines with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
 
     const cuda_vt = CountingMock.makeVTable(.cuda);
-    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
 
     var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
@@ -1296,10 +1290,9 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
 }
 
 test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads via mintReplayTicket" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     const pso_compiled = try dev.compileKernel(.msl, "", "replay_k0", .precise);
@@ -1334,13 +1327,13 @@ test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads vi
 }
 
 test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and refuses unlisted pipelines with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
     const dev: qs.Device = .{
         .vt = &vt,
         .raw = @ptrFromInt(0x1000),
         .info = .{ .backend = .metal, .matrix_accel = .apple_nax },
+        .env = try qs.config.snapshot(),
     };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
@@ -1423,7 +1416,7 @@ fn expectDispatchedInList(dispatched: []const []const u8, allowed: []const [:0]c
 
 const expectAllInKernelList = expectDispatchedInList;
 
-fn makeNamedNaxDev(vt: *const hal.VTable, dev_name: []const u8, supports_nax: bool) qs.Device {
+fn makeNamedNaxDev(vt: *const hal.VTable, dev_name: []const u8, supports_nax: bool) qs.Error!qs.Device {
     var info: hal.DeviceInfo = .{
         .backend = .metal,
         .matrix_accel = if (supports_nax) .apple_nax else .none,
@@ -1431,19 +1424,18 @@ fn makeNamedNaxDev(vt: *const hal.VTable, dev_name: []const u8, supports_nax: bo
     const n = @min(dev_name.len, info.name_buf.len);
     @memcpy(info.name_buf[0..n], dev_name[0..n]);
     info.name_len = @intCast(n);
-    return .{ .vt = vt, .raw = @ptrFromInt(0x1000), .info = info };
+    return .{ .vt = vt, .raw = @ptrFromInt(0x1000), .info = info, .env = try qs.config.snapshot() };
 }
 
 test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least extents, raw-stride OOB, and zero dispatches" {
     defer qs.types.setMathOrder(null);
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
 
     const vt = CountingMock.makeVTable(.metal);
-    const dev_non_nax = makeNamedNaxDev(&vt, "Apple M3", false);
-    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const dev_non_nax = try makeNamedNaxDev(&vt, "Apple M3", false);
+    const dev_nax = try makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
     const cuda_vt = CountingMock.makeVTable(.cuda);
-    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     var cache = qs.PipelineCache.init(testing.allocator);
@@ -1663,12 +1655,11 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
 
 test "op_contract GEMM/QMM route-to-kernel table: every route binds only kernels listed for that route" {
     defer qs.types.setMathOrder(null);
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
 
     const vt = CountingMock.makeVTable(.metal);
-    const dev_non_nax = makeNamedNaxDev(&vt, "Apple M3", false);
-    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const dev_non_nax = try makeNamedNaxDev(&vt, "Apple M3", false);
+    const dev_nax = try makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     var cache = qs.PipelineCache.init(testing.allocator);
@@ -1919,7 +1910,6 @@ test "op_contract GEMM/QMM route-to-kernel table: every route binds only kernels
 
 test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validate without UnvalidatedDispatch" {
     defer qs.types.setMathOrder(null);
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
 
     const FailNaxCompile = struct {
@@ -1942,7 +1932,7 @@ test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validat
 
     var vt = CountingMock.makeVTable(.metal);
     vt.kernelCompile = FailNaxCompile.compile;
-    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const dev_nax = try makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     var cache = qs.PipelineCache.init(testing.allocator);
@@ -1998,7 +1988,6 @@ test "op_contract GEMM/QMM: NAX pipeline lookup fallback resolves before validat
 
 test "op_contract checkStridedAccess: exact span boundary accepted and +1 element past end refused" {
     defer qs.types.setMathOrder(null);
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
 
     // Direct unit checks at exact span.byte_hi and one element past span.byte_hi.
@@ -2014,8 +2003,8 @@ test "op_contract checkStridedAccess: exact span boundary accepted and +1 elemen
 
     // End-to-end checks via bf16GemvMlx and matmulFusedBatched at exact boundary vs +1 element past end.
     const vt = CountingMock.makeVTable(.metal);
-    const dev_non_nax = makeNamedNaxDev(&vt, "Apple M3", false);
-    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const dev_non_nax = try makeNamedNaxDev(&vt, "Apple M3", false);
+    const dev_nax = try makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     var cache = qs.PipelineCache.init(testing.allocator);
@@ -2058,11 +2047,10 @@ test "op_contract checkStridedAccess: exact span boundary accepted and +1 elemen
 
 test "op_contract mlx_nax_qmm: q4G64Mlx and q2G64Mlx refuse non-row-contiguous layout on each operand" {
     defer qs.types.setMathOrder(null);
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
 
     const vt = CountingMock.makeVTable(.metal);
-    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const dev_nax = try makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     var cache = qs.PipelineCache.init(testing.allocator);
@@ -2141,12 +2129,11 @@ test "op_contract mlx_nax_qmm: q4G64Mlx and q2G64Mlx refuse non-row-contiguous l
 
 test "op_contract GEMM/GEMV strided access: isolated per-argument OOB checks refuse with zero dispatches" {
     defer qs.types.setMathOrder(null);
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
 
     const vt = CountingMock.makeVTable(.metal);
-    const dev_non_nax = makeNamedNaxDev(&vt, "Apple M3", false);
-    const dev_nax = makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
+    const dev_non_nax = try makeNamedNaxDev(&vt, "Apple M3", false);
+    const dev_nax = try makeNamedNaxDev(&vt, "Apple M5 Ultra", true);
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
 
     var cache = qs.PipelineCache.init(testing.allocator);
@@ -2218,10 +2205,9 @@ test "op_contract GEMM/GEMV strided access: isolated per-argument OOB checks ref
 }
 
 test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layout, alias, and forward checks" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
@@ -2365,7 +2351,7 @@ test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layo
     for ([_]hal.BackendKind{ .cuda, .hip, .rdna4_hsa }) |bk| {
         CountingMock.resetCounts();
         const bvt = CountingMock.makeVTable(bk);
-        const bdev: qs.Device = .{ .vt = &bvt, .raw = @ptrFromInt(0x1000), .info = .{} };
+        const bdev: qs.Device = .{ .vt = &bvt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
         try testing.expectError(Error.UnsupportedOperation, qs.ops.denseSdpaSplitKBf16(bdev, &cache, &enc, q, k, v, pm, pl, po, out, 0.125, false, 0, n_splits));
         try testing.expectEqual(@as(usize, 0), CountingMock.compile_calls);
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -2373,11 +2359,10 @@ test "op_contract SDPA: denseSdpaSplitKBf16 single-clause, at_least extent, layo
 }
 
 test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf16, sdpa, and mlx_nax_sdpa route-to-kernel table" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
     const vt = CountingMock.makeVTable(.metal);
-    const dev_non_nax: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
-    const dev_nax: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal, .matrix_accel = .apple_nax } };
+    const dev_non_nax: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
+    const dev_nax: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal, .matrix_accel = .apple_nax }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
@@ -2551,15 +2536,14 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
 }
 
 test "op_contract: ops rmsNorm and embedTakeTile refuse strided views and aliases with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     defer qs.types.setMathOrder(null);
     CountingMock.resetAll();
 
     const metal_vt = CountingMock.makeVTable(.metal);
-    const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
     const cuda_vt = CountingMock.makeVTable(.cuda);
-    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
 
@@ -2625,11 +2609,10 @@ test "op_contract: ops rmsNorm and embedTakeTile refuse strided views and aliase
 }
 
 test "op_contract: ops tileBf16 refuses strided layouts, short extents, bad dtypes, and aliasing with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
 
     const metal_vt = CountingMock.makeVTable(.metal);
-    const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
@@ -2657,11 +2640,10 @@ test "op_contract: ops tileBf16 refuses strided layouts, short extents, bad dtyp
 }
 
 test "op_contract: ops elemwiseBroadcast refuses strided output, shape mismatch, bad dtypes, and forbidden aliases with zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     CountingMock.resetAll();
 
     const metal_vt = CountingMock.makeVTable(.metal);
-    const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
@@ -2722,17 +2704,16 @@ fn expectDispatchedInRoute(comptime Contract: type, contract: *const Contract, r
 }
 
 test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least extents, aliasing, and zero dispatches" {
-    _ = try qs.device.latchEagerV2FromEnv();
     defer qs.types.setMathOrder(null);
     CountingMock.resetAll();
 
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     const cuda_vt = CountingMock.makeVTable(.cuda);
-    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const hip_vt = CountingMock.makeVTable(.hip);
-    const hip_dev: qs.Device = .{ .vt = &hip_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const hip_dev: qs.Device = .{ .vt = &hip_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
 
@@ -2938,15 +2919,14 @@ test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least exte
 }
 
 test "op_contract ops route-to-kernel table: every route binds and dispatches only kernels declared for that route" {
-    _ = try qs.device.latchEagerV2FromEnv();
     defer qs.types.setMathOrder(null);
     CountingMock.resetAll();
 
     const vt = CountingMock.makeVTable(.metal);
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     const cuda_vt = CountingMock.makeVTable(.cuda);
-    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
     var cache = qs.PipelineCache.init(testing.allocator);
     defer cache.deinit();
 

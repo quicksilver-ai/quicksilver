@@ -72,7 +72,6 @@ const FakeBackend = struct {
     var w_tail: usize = 0;
 
     fn reset() void {
-        _ = qs.device.latchEagerV2FromEnv() catch {};
         g_fail_hook.store(false, .release);
         g_fail_commit.store(false, .release);
         g_fail_wait.store(false, .release);
@@ -669,7 +668,7 @@ test "residency #528 (D3 Test 4): commitAndWait routes through completion hook, 
         }
     };
 
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     // Case A: success status (0) — commitAndWait returns backend timing, holds drop via the hook,
@@ -892,7 +891,7 @@ test "residency #528: Arena reset/restore refuse Busy while open, wait while in-
     const hc = try createFakeHc();
     defer hc.destroy();
 
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     var arena = try qs.Arena.initWithHoldContext(dev, 4096, hc);
@@ -960,7 +959,7 @@ test "residency #528: WrapCache wrapped tensor stays live across invalidateRange
     const hc = try createFakeHc();
     defer hc.destroy();
 
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     var wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc);
@@ -996,7 +995,7 @@ test "residency #528: cross-context Arena.reset wakes cleanly across distinct Ho
     const hc_cb = try createFakeHc();
     defer hc_cb.destroy();
 
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     // 1. Arena owned by Context A (`hc_arena`), bound on CB owned by Context B (`hc_cb`).
@@ -1154,7 +1153,7 @@ test "residency #528: Context.deinit waits for pending handler before freeing wr
     const hc = try createFakeHc();
     var ctx: qs.Context = .{
         .allocator = std.testing.allocator,
-        .dev = .{ .vt = &OrderFake.vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } },
+        .dev = .{ .vt = &OrderFake.vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
         .queue = .{ .vt = &OrderFake.vt, .raw = @ptrFromInt(0x2000) },
         .pipelines = qs.PipelineCache.init(std.testing.allocator),
         .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &OrderFake.vt, hc),
@@ -1200,7 +1199,7 @@ test "residency #528: Context.deinit waits for pending handler before freeing wr
 // ── Test 11: Completion-thread hook wakes blocked waitForReuse across commitAndWait and commitAsync ──
 
 test "residency #528: commitAndWait and commitAsync wake blocked waitForReuse via completion hook" {
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     inline for (.{ true, false }) |use_commit_and_wait| {
@@ -1250,7 +1249,7 @@ test "residency #528: commitAndWait and commitAsync wake blocked waitForReuse vi
 // ── Test 12: NOT_TERMINAL completion leaves holds held, faults every touched HoldContext, and wakes sleepers ──
 
 test "residency #528: NOT_TERMINAL completion leaks holds safely, marks all touched HoldContexts faulted, and wakes sleeping waiters" {
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     inline for (.{ true, false }) |use_commit_and_wait| {
@@ -1341,7 +1340,7 @@ test "residency #528: cross-context Hold keeps owner HoldContext alive past owne
     const hc_b = try createFakeHc();
     defer hc_b.destroy();
 
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     var ctx_a: qs.Context = .{
@@ -1381,7 +1380,7 @@ test "residency #528: cross-context Hold keeps owner HoldContext alive past owne
 // ── Test 14: Single completion sequence & duplicate addCompletedHandler refusal ──
 
 test "residency #528: duplicate addCompletedHandler is refused and commitAndWait/commitAsync run completion sequence via hook" {
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     const SeqState = struct {
@@ -1483,7 +1482,7 @@ test "residency #528: endHandler delay between decrement and unlock races Contex
         const hc = try createFakeHc();
         var ctx: qs.Context = .{
             .allocator = std.testing.allocator,
-            .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } },
+            .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
             .queue = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) },
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
             .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
@@ -1525,7 +1524,7 @@ test "residency #528: endHandler delay between decrement and unlock races Contex
         const hc = try createFakeHc();
         const ctx_val: qs.Context = .{
             .allocator = std.testing.allocator,
-            .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda } },
+            .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = try qs.config.snapshot() },
             .queue = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) },
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
             .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
@@ -1564,7 +1563,7 @@ test "residency #528: llm.Step.begin and Step.finish refuse Busy without leaking
     defer hc.destroy();
     var ctx: qs.Context = .{
         .allocator = std.testing.allocator,
-        .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } },
+        .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
         .queue = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) },
         .pipelines = qs.PipelineCache.init(std.testing.allocator),
         .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
@@ -1632,7 +1631,7 @@ test "residency #528: WrapCache.wrapExternal releases HoldContext ref on map.put
         var wraps = qs.WrapCache.initWithVTableAndHoldContext(failing.allocator(), &FakeBackend.vt_with_handler, hc);
         defer wraps.deinit();
 
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         var data: [16]f32 align(64) = @splat(1.0);
         try std.testing.expectError(Error.OutOfMemory, wraps.wrapExternal(dev, &data, @sizeOf(@TypeOf(data))));
         try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_buf_releases.load(.acquire));
@@ -1651,7 +1650,7 @@ test "residency #528: WrapCache.wrapExternal releases HoldContext ref on map.put
         defer hc.destroy();
         var ctx: qs.Context = .{
             .allocator = std.testing.allocator,
-            .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } },
+            .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
             .queue = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) },
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
             .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
@@ -1803,7 +1802,7 @@ test "residency #528: commitAsync waitForCapacity bounds in-flight CBs to MAX_IN
     defer hc.destroy();
     SlowWorker.reset(hc);
 
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda } };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
     var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
     defer pool.deinit();
@@ -2123,7 +2122,7 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
     const hc = try createFakeHc();
     const ctx_val: qs.Context = .{
         .allocator = std.testing.allocator,
-        .dev = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda } },
+        .dev = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = try qs.config.snapshot() },
         .queue = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) },
         .pipelines = qs.PipelineCache.init(std.testing.allocator),
         .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &vt, hc),
@@ -2319,7 +2318,7 @@ test "residency #528 (D4): Context.allocBuffer binds to Context hold_ctx so recr
     const fallback = qs.lifecycle.hold.fallbackContext();
     try std.testing.expect(!fallback.isFaulted());
 
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     // 1. Context A allocates a buffer via `ctx_a.allocBuffer`, binds it into a CB, and suffers NOT_TERMINAL.
@@ -2482,7 +2481,7 @@ test "residency rev3.0 T1b (B1): non-timeline acquire (.idle) skips timeline-bou
     FakeBackend.reset();
     const hc = try createFakeHc();
     defer hc.destroy();
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
@@ -2538,7 +2537,7 @@ test "residency rev3.0 T1b (B1): non-timeline acquire (.idle) skips timeline-bou
 
 test "residency rev3.0 T2 (G015, V-P05): foreign session CB, llm.Step, and foreign Context CB block timeline reuse" {
     FakeBackend.reset();
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     const hc_a = try createFakeHc();
@@ -2668,7 +2667,7 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
     FakeBackend.reset();
     const hc = try createFakeHc();
     defer hc.destroy();
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
@@ -2796,7 +2795,7 @@ test "residency rev3.0 T7b (S2, TSan): foreign Context CB drops Runtime MemPool 
         defer std.heap.c_allocator.destroy(fq);
         FakeBackend.g_tracked_queue.store(fq, .release);
 
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrCast(fq) };
         const stream_b: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2008) };
 
@@ -2849,7 +2848,7 @@ test "residency rev3.0 T3 (V5): foreign CB between promotion and cmdCommitAsync 
     FakeBackend.reset();
     const hc = try createFakeHc();
     defer hc.destroy();
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
@@ -2913,7 +2912,7 @@ test "residency rev3.0 T4 (G016): user session (.idle) acquiring X's class while
     FakeBackend.reset();
     const hc = try createFakeHc();
     defer hc.destroy();
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
@@ -3004,7 +3003,7 @@ test "residency rev3.0 T6 (V6): CPU acquire never returns a slab with in-flight 
     FakeBackend.reset();
     const hc = try createFakeHc();
     defer hc.destroy();
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
@@ -3047,7 +3046,7 @@ test "residency rev3.0 T8 (G037): host OOM on bucket append with busy slab defer
     FakeBackend.reset();
     const hc = try createFakeHc();
     defer hc.destroy();
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     // Fail the very first allocator request (the bucket ArrayList growth inside `pool.release`).
@@ -3091,7 +3090,7 @@ test "residency rev3.0 T9 (G038): faulted context refuses timeline reuse and dei
     FakeBackend.reset();
     const hc = try createFakeHc();
     defer hc.destroy();
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
@@ -3150,7 +3149,7 @@ test "residency rev3.0 T10 (G039, V9): backpressure enters loop at >=16 MiB, wai
 
     const hc = try createFakeHc();
     defer hc.destroy();
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
@@ -3225,7 +3224,7 @@ test "residency rev3.0 T11 (V3): NOT_TERMINAL on Context A MemPool leaves Contex
     const fallback = qs.lifecycle.hold.fallbackContext();
     try std.testing.expect(!fallback.isFaulted());
 
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     const hc_a = try createFakeHc();
@@ -3308,7 +3307,7 @@ test "residency rev3.0 Rule 5a: inflight_dead_bytes triggers backpressure wait o
 
         const hc = try createFakeHc();
         defer hc.destroy();
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
         var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
@@ -3359,7 +3358,7 @@ test "residency rev3.0 Rule 5a: inflight_dead_bytes triggers backpressure wait o
 
         const hc = try createFakeHc();
         defer hc.destroy();
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
         var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
@@ -3405,7 +3404,7 @@ test "residency rev3.0 Rule 2 (V2 headless): wrapPooledBox binds slab BufferHold
     defer FakeBackend.g_virtual_alloc.store(false, .release);
 
     const hc = try createFakeHc();
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     const ctx_val: qs.Context = .{
@@ -3469,7 +3468,7 @@ test "residency rev3.0 B1 stress (TSan): foreign CB single-RMW release races Mem
 
     const hc = try createFakeHc();
     defer hc.destroy();
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
     var pool = try qs.pool.SlabPool.initWithHoldContext(std.testing.allocator, dev, stream, hc);
@@ -3517,7 +3516,7 @@ test "residency rev3.0 fast paths: foreign raise, deferred drop_epoch, depth cap
         FakeBackend.reset();
         const hc = try createFakeHc();
         defer hc.destroy();
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
         var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
@@ -3607,7 +3606,7 @@ test "residency rev3.0 fast paths: foreign raise, deferred drop_epoch, depth cap
         FakeBackend.reset();
         const hc = try createFakeHc();
         defer hc.destroy();
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
         var bufs: [32]qs.Buffer = undefined;
@@ -3656,7 +3655,7 @@ test "residency rev3.0 fast paths: foreign raise, deferred drop_epoch, depth cap
         FakeBackend.reset();
         const hc = try createFakeHc();
         defer hc.destroy();
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
         var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
@@ -3682,7 +3681,7 @@ test "residency rev3.0 fast paths: foreign raise, deferred drop_epoch, depth cap
         defer hc_a.destroy();
         const hc_b = try createFakeHc();
         defer hc_b.destroy();
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
 
         var buf_b = try qs.Buffer.allocWithHoldContext(dev, 4096, hc_b);
@@ -3748,7 +3747,7 @@ test "teardown r3 H1 (P05): WrapEntry evicts+commits while owner alive and skips
         defer std.heap.c_allocator.destroy(fq);
         FakeBackend.g_tracked_queue.store(fq, .release);
 
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrCast(fq) };
         const stream_b: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2008) };
 
@@ -3800,7 +3799,7 @@ test "teardown r3 H1 (P05): WrapEntry evicts+commits while owner alive and skips
         defer std.heap.c_allocator.destroy(fq);
         FakeBackend.g_tracked_queue.store(fq, .release);
 
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrCast(fq) };
         const stream_b: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2008) };
 
@@ -3876,7 +3875,7 @@ test "teardown r3 H2 (T01): shutdownWithGlobalRegistry runs plugin deinit_fn str
     const hc = try createFakeHc();
     const ctx_val: qs.Context = .{
         .allocator = std.testing.allocator,
-        .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda } },
+        .dev = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = try qs.config.snapshot() },
         .queue = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) },
         .pipelines = qs.PipelineCache.init(std.testing.allocator),
         .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc),
@@ -3946,7 +3945,7 @@ test "teardown r3 H3 (P16, C01): commitAsync after Context.deinit returns Comman
     defer std.heap.c_allocator.destroy(fq);
     FakeBackend.g_tracked_queue.store(fq, .release);
 
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrCast(fq) };
     const hc = try createQueueHc(stream);
     var ctx: qs.Context = .{
@@ -4027,7 +4026,7 @@ test "teardown r3 H4 (gate / T7b): active withOwner blocks Runtime.deinitInPlace
     defer std.heap.c_allocator.destroy(fq);
     FakeBackend.g_tracked_queue.store(fq, .release);
 
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrCast(fq) };
     const stream_b: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2008) };
 
@@ -4142,7 +4141,7 @@ test "teardown r3 H4 (gate / T7b): active withOwner blocks Runtime.deinitInPlace
 
 test "teardown r3 H5 (T07, 1c): beginWithHoldContext and SlabPool refuse mismatched queue and HoldContext" {
     FakeBackend.reset();
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream_a: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
     const stream_b: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2008) };
 
@@ -4193,7 +4192,7 @@ test "teardown r3 H6 (order): commit paused before beginHandler while Context.de
     defer std.heap.c_allocator.destroy(fq);
     FakeBackend.g_tracked_queue.store(fq, .release);
 
-    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+    const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
     const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrCast(fq) };
     const hc = try createQueueHc(stream);
     var ctx: qs.Context = .{
@@ -4278,7 +4277,7 @@ test "teardown r3 H7 (cores): SlabPool core and ConstRingCore stay alive until l
     // Part A: Heap SlabPool core.
     {
         FakeBackend.reset();
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
         const hc = try createQueueHc(stream);
         defer hc.destroy();
@@ -4308,7 +4307,7 @@ test "teardown r3 H7 (cores): SlabPool core and ConstRingCore stay alive until l
     {
         FakeBackend.reset();
         const sa = qs.mlx.slice_a_test;
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal, .has_unified_memory = true } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal, .has_unified_memory = true }, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
         const hc = try createQueueHc(stream);
         var ctx: qs.Context = .{
@@ -4428,7 +4427,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
     // 1. Kills mutant a4 (`SlabPool.acquireImpl` errdefer leaks `checked_out` on failed fresh alloc).
     {
         FakeBackend.reset();
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
         const hc = try createQueueHc(stream);
         defer hc.destroy();
@@ -4446,7 +4445,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
     // 2. Kills mutant a5 (`SlabPool.closeAndRelease` / `deinitBucketSlabLocked` skips evict+commit before purge).
     {
         FakeBackend.reset();
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
         const hc = try createQueueHc(stream);
         defer hc.destroy();
@@ -4513,7 +4512,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
     //    `Buffer.deinitSoleIdlePurge()` skips `bufferPurge` while still releasing the buffer.
     {
         FakeBackend.reset();
-        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal } };
+        const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() };
         const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
         const hc = try createQueueHc(stream);
         defer hc.destroy();

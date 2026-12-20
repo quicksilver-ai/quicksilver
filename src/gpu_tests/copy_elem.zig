@@ -111,7 +111,7 @@ fn refSigmoidMlxBf16(bits: u16) u16 {
 test "gpu: Wave 5 sigmoid MathOrder.mlx exact across all 65,536 BF16 bit patterns" {
     defer qs.types.setMathOrder(null);
     qs.types.setMathOrder(.mlx);
-    try std.testing.expect(qs.types.isMlxMathOrder());
+    try std.testing.expect(try qs.types.isMlxMathOrder());
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();

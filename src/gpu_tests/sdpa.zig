@@ -483,7 +483,7 @@ test "gpu: Wave 5 denseSdpaBf16 (B=1, HQ=16, HKV=2, SQ=15, SK=15, D=256 causal) 
     const orders = [_]qs.types.MathOrder{ .fast_lossless, .mlx };
     for (orders) |ord| {
         qs.types.setMathOrder(ord);
-        try std.testing.expectEqual(ord, qs.types.getMathOrder());
+        try std.testing.expectEqual(ord, try qs.types.getMathOrder());
 
         inline for (.{ o1, o2 }) |dst| {
             var cb = try ctx.beginCommandBuffer(true);

@@ -1069,6 +1069,7 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
             .max_buffer_bytes = 256 * 1024 * 1024 * 1024,
             .has_unified_memory = true,
         },
+        .env = try @import("config.zig").snapshot(),
     };
 
     const hdr0 =
@@ -1142,6 +1143,7 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
             .max_buffer_bytes = 32768,
             .has_unified_memory = true,
         },
+        .env = try @import("config.zig").snapshot(),
     };
 
     const big_bufs = [_][]align(std.heap.page_size_min) const u8{big_buf};
@@ -1304,6 +1306,7 @@ test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
             .backend = .metal,
             .has_unified_memory = true,
         },
+        .env = try @import("config.zig").snapshot(),
     };
 
     var arena = AlignedWeightArena.init(alloc);

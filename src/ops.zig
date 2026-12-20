@@ -283,7 +283,7 @@ fn getGroupOpsMatmulFastPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]c
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.MATMUL_MSL,
-        .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -301,7 +301,7 @@ fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Erro
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_MSL,
-        .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -792,8 +792,8 @@ pub const rms_norm_contract: op_contract.OpContract(
 
 fn rmsNormRoute(dev: Device) Error!RmsNormRoute {
     return switch (dev.vt.kind) {
-        .metal => if (types.isMlxMathOrder()) .metal_mlx else .metal_fast,
-        .cuda => if (types.isMlxMathOrder()) Error.UnsupportedOperation else .cuda,
+        .metal => if (dev.isMlxMathOrder()) .metal_mlx else .metal_fast,
+        .cuda => if (dev.isMlxMathOrder()) Error.UnsupportedOperation else .cuda,
         .hip, .rdna4_hsa => Error.UnsupportedOperation,
     };
 }
@@ -858,9 +858,8 @@ fn dispatchRmsNormCuda(
         .float32 => "qs_rms_norm_f32",
         else => unreachable,
     };
-    const formula = if (std.c.getenv("QPK_SETTING_CUDA_RMS_THREADS")) |p| std.mem.span(p) else null;
-    const cuda_threads = try @import("cuda/tuning.zig").threads(dev.info.name(), v.dims.H, formula);
-    if (std.c.getenv("QS_TRACE_CUDA") != null) {
+    const cuda_threads = dev.env.cuda_rms_formula.select(dev.info.name(), v.dims.H);
+    if (dev.env.trace_cuda) {
         std.debug.print("CUDA {s} {s} width={d} threads={d}\n", .{ dev.info.name(), fn_name, v.dims.H, cuda_threads });
     }
     const params: QsRmsNormParams = .{
@@ -1829,7 +1828,7 @@ fn bf16GemmNtRoute(
     y: Tensor,
 ) Error!Bf16GemmNtRoute {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
-    const is_mlx = types.isMlxMathOrder();
+    const is_mlx = dev.isMlxMathOrder();
     const d = tryExtractBf16GemmMnk(x, w_nk, true) orelse {
         return if (is_mlx) .mlx_fallback else .fast_base;
     };
@@ -1988,7 +1987,7 @@ fn bf16GemmNnRoute(
     y: Tensor,
 ) Error!Bf16GemmNnRoute {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
-    const is_mlx = types.isMlxMathOrder();
+    const is_mlx = dev.isMlxMathOrder();
     const d = tryExtractBf16GemmMnk(x, w_kn, false) orelse {
         return if (is_mlx) .mlx_fallback else .fast_base;
     };
@@ -2376,7 +2375,7 @@ fn q4G64GemmRoute(
     const N = d.N;
     const K = d.K;
 
-    if (types.isMlxMathOrder()) return .mlx_qmm;
+    if (dev.isMlxMathOrder()) return .mlx_qmm;
     if (dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
         (scratch_opt != null or mlx_nax_qmm.scratchBytesNeeded(
             dev,
@@ -2538,7 +2537,7 @@ fn q2G64GemmRoute(
     const N = d.N;
     const K = d.K;
 
-    if (types.isMlxMathOrder()) return .mlx_qmm;
+    if (dev.isMlxMathOrder()) return .mlx_qmm;
     if (dev.info.supportsNax() and (M >= 16 or (N >= 512 and K >= 1024)) and
         (scratch_opt != null or mlx_nax_qmm.scratchBytesNeeded(
             dev,
@@ -4187,7 +4186,7 @@ pub const sigmoid_contract: op_contract.OpContract(
 fn sigmoidRoute(dev: Device, src: Tensor) Error!SigmoidRoute {
     return switch (dev.vt.kind) {
         .metal => blk: {
-            const use_mlx = types.isMlxMathOrder();
+            const use_mlx = dev.isMlxMathOrder();
             break :blk switch (src.dtype) {
                 .bfloat16 => if (use_mlx) .metal_mlx_bf16 else .metal_fast_bf16,
                 .float32 => if (use_mlx) .metal_mlx_f32 else .metal_fast_f32,
@@ -5793,7 +5792,7 @@ pub const SdpaScalars = struct {
 
 fn sdpaRoute(dev: Device, q: Tensor) Error!SdpaRoute {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
-    if (q.ndim == 4 and q.shape[2] >= 16 and !types.isMlxMathOrder()) {
+    if (q.ndim == 4 and q.shape[2] >= 16 and !dev.isMlxMathOrder()) {
         if (q.shape[3] > 0) {
             const d: u32 = @intCast(q.shape[3]);
             if (dev.info.supportsNax() and mlx_nax_sdpa.supportsFullNax(d)) {
@@ -6198,7 +6197,7 @@ pub const rope_dynamic_contract: op_contract.OpContract(
 fn ropeRoute(dev: Device, x: Tensor) Error!RopeRoute {
     return switch (dev.vt.kind) {
         .metal => switch (x.dtype) {
-            .bfloat16 => if (types.isMlxMathOrder()) .metal_mlx_bf16 else .metal_fast_bf16,
+            .bfloat16 => if (dev.isMlxMathOrder()) .metal_mlx_bf16 else .metal_fast_bf16,
             .float32 => .metal_f32,
             else => Error.InvalidDType,
         },
@@ -6476,7 +6475,7 @@ fn reduceAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, op: Reduc
                 const dim_u = op_contract.checkedDimU32(src.shape[d]) catch break :blk .tree;
                 inner_u = op_contract.checkedMulU64(inner_u, dim_u) catch break :blk .tree;
             }
-            if (types.isMlxMathOrder() and src.dtype == .bfloat16 and dst.dtype == .bfloat16 and (op == .sum or op == .mean)) {
+            if (dev.isMlxMathOrder() and src.dtype == .bfloat16 and dst.dtype == .bfloat16 and (op == .sum or op == .mean)) {
                 if (inner_u > 1 or reduce_len <= 32) break :blk .mlx_small_bf16;
                 break :blk .mlx_row_bf16;
             }
@@ -6681,7 +6680,7 @@ fn softmaxAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize) Error!So
                 const dim_u = op_contract.checkedDimU32(src.shape[d]) catch break :blk .tree;
                 inner_u = op_contract.checkedMulU64(inner_u, dim_u) catch break :blk .tree;
             }
-            if (types.isMlxMathOrder() and inner_u == 1 and src.dtype == dst.dtype and (src.dtype == .bfloat16 or src.dtype == .float32)) {
+            if (dev.isMlxMathOrder() and inner_u == 1 and src.dtype == dst.dtype and (src.dtype == .bfloat16 or src.dtype == .float32)) {
                 break :blk .mlx_row;
             }
             if (reduce_len <= 32) break :blk .small;
@@ -6752,7 +6751,7 @@ fn dispatchSoftmaxAxisMetal(
 
 /// Deterministic numerically stable softmax along arbitrary `axis` (`bf16 -> bf16`, `bf16 -> f32`, `f32 -> f32`),
 /// with explicit `precise` flag matching Stock MLX (`precise = true` accumulates in f32; `precise = false` accumulates
-/// in `bfloat16_t` when `types.isMlxMathOrder()` and `inner == 1`).
+/// in `bfloat16_t` when `dev.isMlxMathOrder()` and `inner == 1`).
 pub fn softmaxAxisPrecise(
     dev: Device,
     cache: *PipelineCache,

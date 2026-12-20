@@ -93,7 +93,6 @@ pub const SharedEvent = device.SharedEvent;
 pub const Pipeline = device.Pipeline;
 pub const PipelineCache = device.PipelineCache;
 pub const EnvConfig = qsenv.Config;
-pub const envConfig = config.envConfig;
 pub const Buffer = buffer.Buffer;
 pub const WrapCache = buffer.WrapCache;
 pub const SlabPool = pool.SlabPool;

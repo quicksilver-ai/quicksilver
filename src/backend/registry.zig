@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const config = @import("../config.zig");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
 
@@ -1280,20 +1281,26 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     return kind;
 }
 
-/// Discover and load backend extensions from `QUICKSILVER_BACKEND_PATH` (colon-separated dirs)
-/// and `.quickpack/backends/` (installed by `qpk`). Returns count of newly loaded backends.
-pub fn discoverBackends() usize {
+/// Test-only seam to reset discovery state so a test can re-run discovery against a new
+/// test config installed via `config.setForTest(...)`.
+pub fn resetDiscoveryForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("resetDiscoveryForTest is test-only");
     _ = std.c.pthread_mutex_lock(&g_discover_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
-    return discoverLocked();
+    g_discovered = false;
 }
 
-/// Like `discoverBackends`, but returns the recorded load error when any discovered backend
-/// library failed to load instead of treating the run as clean.
+/// Discover and load backend extensions from `config.backendSearchPath()` (colon-separated dirs)
+/// and `.quickpack/backends/` (installed by `qpk`). Returns count of newly loaded backends,
+/// or `0` if loading the environment config failed.
+pub fn discoverBackends() usize {
+    return discoverWithEnvCheck() catch 0;
+}
+
+/// Like `discoverBackends`, but returns the environment error or the recorded plugin load error
+/// when discovery or any discovered backend library failed instead of treating the run as clean.
 pub fn discoverBackendsChecked() Error!usize {
-    _ = std.c.pthread_mutex_lock(&g_discover_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
-    const loaded = discoverLocked();
+    const loaded = try discoverWithEnvCheck();
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     if (g_discovery_failures > 0) {
@@ -1302,12 +1309,18 @@ pub fn discoverBackendsChecked() Error!usize {
     return loaded;
 }
 
-fn discoverLocked() usize {
+fn discoverWithEnvCheck() Error!usize {
+    _ = std.c.pthread_mutex_lock(&g_discover_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
+    return discoverLocked();
+}
+
+fn discoverLocked() Error!usize {
     if (g_discovered) return 0;
+    const search_path = try config.backendSearchPath();
 
     var loaded: usize = 0;
-    if (std.c.getenv("QUICKSILVER_BACKEND_PATH")) |env_p| {
-        const span = std.mem.span(env_p);
+    if (search_path) |span| {
         var it = std.mem.splitScalar(u8, span, ':');
         while (it.next()) |dir| {
             if (dir.len > 0) loaded += scanBackendDir(dir, false);
@@ -1462,8 +1475,9 @@ pub fn registerCBridgeForTest(kind: BackendKind, c_vt: ?*const QsBackendVTable) 
     }
 }
 
-/// Clears recorded load-failure diagnostics between tests.
+/// Clears recorded load-failure diagnostics between tests (comptime-gated to test builds).
 pub fn clearDiscoveryFailuresForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("clearDiscoveryFailuresForTest is test-only");
     _ = std.c.pthread_mutex_lock(&g_discover_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
     _ = std.c.pthread_mutex_lock(&g_mu);
@@ -1483,11 +1497,12 @@ pub fn scanBackendDirForTest(dir_path: []const u8) usize {
 }
 
 /// Returns a dynamically registered backend VTable for `kind`, if one has been loaded.
+/// Propagates `Error.InvalidEnvValue` if loading the environment config failed.
 /// Returns null when no plugin for `kind` was registered or when its plugin failed to load,
 /// so callers that must not silently substitute a built-in backend (see `resolveVTable`)
 /// can tell the two cases apart via `hasLoadFailure(kind)`.
-pub fn lookupRegistered(kind: BackendKind) ?*const VTable {
-    _ = discoverBackends();
+pub fn lookupRegistered(kind: BackendKind) Error!?*const VTable {
+    _ = try discoverWithEnvCheck();
     const idx = @backingInt(kind);
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
@@ -1495,10 +1510,10 @@ pub fn lookupRegistered(kind: BackendKind) ?*const VTable {
     return g_registered_vtables[idx];
 }
 
-/// Resolve the VTable for `kind` without silent fallback: a plugin that failed to load
-/// returns its recorded error instead of resolving to the built-in backend.
+/// Resolve the VTable for `kind` without silent fallback: an environment error or a plugin
+/// that failed to load returns its error instead of resolving to the built-in backend.
 pub fn resolveVTable(kind: BackendKind) Error!*const VTable {
-    _ = discoverBackends();
+    _ = try discoverWithEnvCheck();
     const idx = @backingInt(kind);
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
