@@ -107,11 +107,11 @@ pub const Host = extern struct {
 ///
 /// There is only ONE active open-time JSON option channel (`options_json`); `settings_json`
 /// stays in the struct solely to preserve binary layout compatibility with `mlx_serve_engine_v1`:
-/// - `settings_json` (offset 72): **reserved**. Hosts (including `qsr`) pass empty `Str{}` and
+/// - `settings_json` (offset 72): **reserved**. Hosts (including `qsrv`) pass empty `Str{}` and
 ///   never expose a separate `engine_settings` channel. `qs_engine_v1` refuses any non-empty
 ///   `settings_json` with `Verdict.code = .unsupported`.
 /// - `options_json` (offset 88): **single canonical channel** for engine-owned open-time tuning
-///   options (targeted by `qsr` serving recipes' `serve.engine_options` and `--engine-options`).
+///   options (targeted by `qsrv` serving recipes' `serve.engine_options` and `--engine-options`).
 ///   Each engine owns its `options_json` schema and must fail closed (`Verdict.code = .unsupported`)
 ///   on any unknown key when non-empty. `qs_engine_v1` currently supports zero open-time option
 ///   keys and refuses any non-empty `options_json` with `.unsupported` until a real reader lands.

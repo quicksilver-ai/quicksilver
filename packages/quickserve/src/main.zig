@@ -1,4 +1,4 @@
-//! `qsr` (`quickserve`) CLI entrypoint.
+//! `qsrv` (`quickserve`) CLI entrypoint.
 
 const std = @import("std");
 const qe = @import("quickengine");
@@ -43,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
 
     const cli_args = if (arg_list.items.len > 1) arg_list.items[1..] else &.{};
     const parsed = qs.cli.parseArgs(cli_args) catch |err| {
-        std.debug.print("qsr: {s}\n\n{s}", .{ @errorName(err), qs.cli.USAGE });
+        std.debug.print("qsrv: {s}\n\n{s}", .{ @errorName(err), qs.cli.USAGE });
         std.process.exit(2);
     };
     if (parsed.help) {
@@ -62,18 +62,18 @@ pub fn main(init: std.process.Init) !void {
     var verdict: qe.Verdict = .{};
     var host = if (std.mem.eql(u8, parsed.engine, "builtin"))
         qs.EngineHost.open(gpa, &qe.qs_engine_v1, open_cfg, created, &verdict) catch |err| {
-            std.debug.print("qsr: failed to open builtin engine ({s}): {s}\n", .{ @errorName(err), qe.items(u8, verdict.why) });
+            std.debug.print("qsrv: failed to open builtin engine ({s}): {s}\n", .{ @errorName(err), qe.items(u8, verdict.why) });
             std.process.exit(1);
         }
     else
         qs.EngineHost.openDynamic(gpa, parsed.engine, open_cfg, created, &verdict) catch |err| {
-            std.debug.print("qsr: failed to open engine '{s}' ({s}): {s}\n", .{ parsed.engine, @errorName(err), qe.items(u8, verdict.why) });
+            std.debug.print("qsrv: failed to open engine '{s}' ({s}): {s}\n", .{ parsed.engine, @errorName(err), qe.items(u8, verdict.why) });
             std.process.exit(1);
         };
     defer host.close();
 
     var tok = qs.Tokenizer.init(&host) catch |err| {
-        std.debug.print("qsr: engine does not provide a tokenizer ({s})\n", .{@errorName(err)});
+        std.debug.print("qsrv: engine does not provide a tokenizer ({s})\n", .{@errorName(err)});
         std.process.exit(1);
     };
     defer tok.deinit();
@@ -82,14 +82,14 @@ pub fn main(init: std.process.Init) !void {
         var bad_param: ?[]const u8 = null;
         const d = qs.openai.loadGenerationConfig(gpa, parsed.model_dir, host.info.vocab_size, &bad_param) catch |err| {
             if (bad_param) |field| {
-                std.debug.print("qsr: invalid '{s}' in generation_config.json from '{s}' ({s})\n", .{ field, parsed.model_dir, @errorName(err) });
+                std.debug.print("qsrv: invalid '{s}' in generation_config.json from '{s}' ({s})\n", .{ field, parsed.model_dir, @errorName(err) });
             } else {
-                std.debug.print("qsr: failed to load generation_config.json from '{s}' ({s})\n", .{ parsed.model_dir, @errorName(err) });
+                std.debug.print("qsrv: failed to load generation_config.json from '{s}' ({s})\n", .{ parsed.model_dir, @errorName(err) });
             }
             std.process.exit(1);
         };
         if (qs.openai.checkDefaultsAgainstCaps(host.info.caps, d)) |cap_verdict| {
-            std.debug.print("qsr: generation_config.json requires unsupported engine capability: {s}\n", .{qe.items(u8, cap_verdict.why)});
+            std.debug.print("qsrv: generation_config.json requires unsupported engine capability: {s}\n", .{qe.items(u8, cap_verdict.why)});
             std.process.exit(1);
         }
         break :blk d;
@@ -103,7 +103,7 @@ pub fn main(init: std.process.Init) !void {
         .api_key = parsed.api_key,
         .sampling_defaults = sampling_defaults,
     }) catch |err| {
-        std.debug.print("qsr: failed to bind {s}:{d} ({s})\n", .{ parsed.host, parsed.port, @errorName(err) });
+        std.debug.print("qsrv: failed to bind {s}:{d} ({s})\n", .{ parsed.host, parsed.port, @errorName(err) });
         std.process.exit(1);
     };
 
@@ -131,7 +131,7 @@ pub fn main(init: std.process.Init) !void {
         server.deinit();
     }
 
-    std.log.info("qsr listening on http://{s}:{d} (model={s})", .{
+    std.log.info("qsrv listening on http://{s}:{d} (model={s})", .{
         parsed.host,
         server.boundPort(),
         host.servedModelName(),

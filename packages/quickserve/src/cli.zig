@@ -4,10 +4,10 @@ const std = @import("std");
 const http_server = @import("http_server.zig");
 
 pub const USAGE =
-    \\qsr — Minimalistic OpenAI-Compatible HTTP Server for Quicksilver (quickserve)
+    \\qsrv — Minimalistic OpenAI-Compatible HTTP Server for Quicksilver (quickserve)
     \\
     \\Usage:
-    \\  qsr --model <dir> [options]
+    \\  qsrv --model <dir> [options]
     \\
     \\Options:
     \\  --model <dir>               Model directory (required)

@@ -178,10 +178,10 @@ typedef struct MlxServeHost {
  * Pinned 112-byte (on 64-bit targets) `mlx_serve_engine_v1` open parameters.
  * There is only ONE active open-time JSON option channel (`options_json`); `settings_json`
  * stays in the struct solely for `mlx_serve_engine_v1` C-ABI binary layout compatibility:
- *   - `settings_json` (offset 72): RESERVED. Hosts (including `qsr`) pass empty `Str{}`;
+ *   - `settings_json` (offset 72): RESERVED. Hosts (including `qsrv`) pass empty `Str{}`;
  *     `qs_engine_v1` refuses any non-empty value with MLX_SERVE_VERDICT_UNSUPPORTED.
  *   - `options_json` (offset 88): canonical engine-owned open-time tuning options JSON
- *     (targeted by `qsr` serving recipes' `serve.engine_options` and `--engine-options`).
+ *     (targeted by `qsrv` serving recipes' `serve.engine_options` and `--engine-options`).
  *     Each engine owns its schema and must fail closed on unknown keys; `qs_engine_v1`
  *     currently supports zero open-time keys and refuses non-empty values until a reader lands.
  * Distinct from `MlxServeRequest.options_json`, which carries per-request options on submit.
