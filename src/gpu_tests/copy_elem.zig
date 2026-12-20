@@ -1935,3 +1935,309 @@ test "gpu: #667 qs_elem_slice1 copy_strided_u64 (uint64 + int64) padded 3D trans
         try std.testing.expectEqual(i64_backing[src_idx], got_i64[dst_idx]);
     };
 }
+
+test "gpu: op_contract embedTakeTile refuses strided views on contiguous-only routes" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+    defer qs.types.setMathOrder(null);
+
+    // ops.embedTakeTile: column-slice strided table (f32, bf16 scalar H%16!=0, bf16 vec16 H%16==0)
+    // must be refused with InvalidShape, while contiguous controls gather bit-exact rows.
+    qs.types.setMathOrder(.fast_lossless);
+    {
+        const V: usize = 4;
+        const Hf32: usize = 8;
+        const t_backing = try arena.allocTensor(&.{ @intCast(V), @intCast(2 * Hf32) }, .float32);
+        const t_contig = try arena.allocTensor(&.{ @intCast(V), @intCast(Hf32) }, .float32);
+        const ids = try arena.allocTensor(&.{2}, .int32);
+        const out = try arena.allocTensor(&.{ 2, @intCast(Hf32) }, .float32);
+
+        const tb = t_backing.hostSlice(f32).?;
+        const tc = t_contig.hostSlice(f32).?;
+        for (0..V) |r| {
+            for (0..Hf32) |c| {
+                const v: f32 = @floatFromInt(r * 100 + c);
+                tb[r * (2 * Hf32) + c] = v;
+                tb[r * (2 * Hf32) + Hf32 + c] = -555.0;
+                tc[r * Hf32 + c] = v;
+            }
+        }
+        ids.hostSlice(i32).?[0] = 2;
+        ids.hostSlice(i32).?[1] = 1;
+
+        var t_strided = t_backing;
+        t_strided.shape[1] = @intCast(Hf32);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, t_strided, ids, out, 1));
+        try qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, t_contig, ids, out, 1);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got = out.hostSlice(f32).?;
+        for (0..Hf32) |c| {
+            try std.testing.expectEqual(@as(f32, @floatFromInt(200 + c)), got[c]);
+            try std.testing.expectEqual(@as(f32, @floatFromInt(100 + c)), got[Hf32 + c]);
+        }
+    }
+    // BF16 scalar (H=12, not multiple of 16) and vec16 (H=16) routes
+    for ([_]usize{ 12, 16 }) |h_bf| {
+        try arena.reset();
+        const V: usize = 4;
+        const t_backing = try arena.allocTensor(&.{ @intCast(V), @intCast(2 * h_bf) }, .bfloat16);
+        const t_contig = try arena.allocTensor(&.{ @intCast(V), @intCast(h_bf) }, .bfloat16);
+        const ids = try arena.allocTensor(&.{2}, .int32);
+        const out = try arena.allocTensor(&.{ 2, @intCast(h_bf) }, .bfloat16);
+
+        const tb = t_backing.hostSlice(u16).?;
+        const tc = t_contig.hostSlice(u16).?;
+        for (0..V) |r| {
+            for (0..h_bf) |c| {
+                const v = qs.f32ToBf16(@floatFromInt(r * 32 + c + 1));
+                tb[r * (2 * h_bf) + c] = v;
+                tb[r * (2 * h_bf) + h_bf + c] = qs.f32ToBf16(-999.0);
+                tc[r * h_bf + c] = v;
+            }
+        }
+        ids.hostSlice(i32).?[0] = 3;
+        ids.hostSlice(i32).?[1] = 0;
+
+        var t_strided = t_backing;
+        t_strided.shape[1] = @intCast(h_bf);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, t_strided, ids, out, 1));
+        try qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, t_contig, ids, out, 1);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got = out.hostSlice(u16).?;
+        try std.testing.expectEqualSlices(u16, tc[3 * h_bf .. 4 * h_bf], got[0..h_bf]);
+        try std.testing.expectEqualSlices(u16, tc[0..h_bf], got[h_bf .. 2 * h_bf]);
+    }
+}
+
+test "gpu: op_contract tileBf16 and elemwiseBroadcast refuse forbidden aliases and strided outputs" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. tileBf16: aliasing src/dst and strided src refused; valid contiguous tile succeeds bit-exact.
+    {
+        const src_backing = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
+        const src = try arena.allocTensor(&.{ 2, 4 }, .bfloat16);
+        const dst = try arena.allocTensor(&.{ 2, 3, 4 }, .bfloat16);
+        const alias_buf = try arena.allocTensor(&.{ 2, 3, 4 }, .bfloat16);
+
+        const s = src.hostSlice(u16).?;
+        for (s, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 1)) * 0.5);
+
+        var src_strided = src_backing;
+        src_strided.shape[1] = 4;
+
+        var src_alias = alias_buf;
+        src_alias.ndim = 2;
+        src_alias.shape = .{ 2, 4, 0, 0, 0, 0, 0, 0 };
+        src_alias.strides = .{ 4, 1, 0, 0, 0, 0, 0, 0 };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.tileBf16(ctx.dev, &ctx.pipelines, &enc, src_strided, dst, 2, 4, 3));
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.tileBf16(ctx.dev, &ctx.pipelines, &enc, src_alias, alias_buf, 2, 4, 3));
+        try qs.ops.tileBf16(ctx.dev, &ctx.pipelines, &enc, src, dst, 2, 4, 3);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const d = dst.hostSlice(u16).?;
+        for (0..2) |o| {
+            for (0..3) |r| {
+                for (0..4) |k| {
+                    try std.testing.expectEqual(s[o * 4 + k], d[(o * 3 + r) * 4 + k]);
+                }
+            }
+        }
+    }
+
+    // 2. elemwiseBroadcast: out aliasing b, strided out, and out aliasing broadcast a refused;
+    //    strided input a with contiguous non-aliasing out and exact in-place out == a succeed.
+    try arena.reset();
+    {
+        const a_backing = try arena.allocTensor(&.{ 2, 16 }, .bfloat16);
+        const b = try arena.allocTensor(&.{ 1, 8 }, .bfloat16);
+        const out = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
+        const out_backing = try arena.allocTensor(&.{ 2, 16 }, .bfloat16);
+        const b_same = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
+        const a_inplace = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
+
+        const ab = a_backing.hostSlice(u16).?;
+        const bh = b.hostSlice(u16).?;
+        const bsh = b_same.hostSlice(u16).?;
+        const aih = a_inplace.hostSlice(u16).?;
+        for (0..2) |r| {
+            for (0..8) |c| {
+                const va = qs.f32ToBf16(@as(f32, @floatFromInt(r * 8 + c + 1)) * 0.25);
+                ab[r * 16 + c] = va;
+                ab[r * 16 + 8 + c] = qs.f32ToBf16(-99.0);
+                aih[r * 8 + c] = va;
+                bsh[r * 8 + c] = qs.f32ToBf16(@as(f32, @floatFromInt(c + 1)) * 0.5);
+            }
+        }
+        for (0..8) |c| bh[c] = qs.f32ToBf16(@as(f32, @floatFromInt(c + 1)) * 0.5);
+
+        var a_strided = a_backing;
+        a_strided.shape[1] = 8;
+
+        var out_strided = out_backing;
+        out_strided.shape[1] = 8;
+
+        var a_bcast_alias = out;
+        a_bcast_alias.shape = .{ 1, 8, 0, 0, 0, 0, 0, 0 };
+        a_bcast_alias.strides = .{ 8, 1, 0, 0, 0, 0, 0, 0 };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_inplace, b_same, b_same, .sub));
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_bcast_alias, b, out, .add));
+        try std.testing.expectError(qs.Error.InvalidShape, qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_inplace, b_same, out_strided, .add));
+        try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_strided, b, out, .add);
+        try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_inplace, b_same, a_inplace, .sub);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const oh = out.hostSlice(u16).?;
+        for (0..2) |r| {
+            for (0..8) |c| {
+                const fa = qs.bf16ToF32(ab[r * 16 + c]);
+                const fb = qs.bf16ToF32(bh[c]);
+                try std.testing.expectApproxEqAbs(fa + fb, qs.bf16ToF32(oh[r * 8 + c]), 2e-2);
+                try std.testing.expectApproxEqAbs(fa - fb, qs.bf16ToF32(aih[r * 8 + c]), 2e-2);
+            }
+        }
+    }
+}
+
+test "gpu: op_contract stride-capable sliceUpdate and copyStrided accept strided inputs bit-exact" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. sliceUpdate scalar route: update with inner stride 2 into contiguous dst.
+    {
+        const dst = try arena.allocTensor(&.{ 4, 8 }, .bfloat16);
+        const upd_backing = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
+        const dst_s = dst.hostSlice(u16).?;
+        const upd_s = upd_backing.hostSlice(u16).?;
+        for (0..32) |i| dst_s[i] = qs.f32ToBf16(@floatFromInt(i + 1));
+        for (0..16) |i| upd_s[i] = qs.f32ToBf16(@floatFromInt(100 + i));
+
+        var upd_strided = upd_backing;
+        upd_strided.shape[0] = 2;
+        upd_strided.shape[1] = 4;
+        upd_strided.strides[0] = 8;
+        upd_strided.strides[1] = 2;
+
+        var want: [32]u16 = undefined;
+        @memcpy(&want, dst_s);
+        for (0..2) |r| {
+            for (0..4) |c| {
+                want[(r + 1) * 8 + (c + 2)] = upd_s[r * 8 + c * 2];
+            }
+        }
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, dst, upd_strided, &.{ 1, 2 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, &want, dst_s);
+    }
+
+    // 2. sliceUpdate vec16 route: inner-unit update (stride[1]==1, outer stride 32, 16B aligned).
+    try arena.reset();
+    {
+        const dst = try arena.allocTensor(&.{ 4, 32 }, .bfloat16);
+        const upd_backing = try arena.allocTensor(&.{ 2, 32 }, .bfloat16);
+        const dst_s = dst.hostSlice(u16).?;
+        const upd_s = upd_backing.hostSlice(u16).?;
+        for (0..128) |i| dst_s[i] = qs.f32ToBf16(@floatFromInt(i + 1));
+        for (0..64) |i| upd_s[i] = qs.f32ToBf16(@floatFromInt(200 + i));
+
+        var upd_inner_unit = upd_backing;
+        upd_inner_unit.shape[0] = 2;
+        upd_inner_unit.shape[1] = 16;
+        upd_inner_unit.strides[0] = 32;
+        upd_inner_unit.strides[1] = 1;
+
+        var want: [128]u16 = undefined;
+        @memcpy(&want, dst_s);
+        for (0..2) |r| {
+            for (0..16) |c| {
+                want[(r + 1) * 32 + (c + 8)] = upd_s[r * 32 + c];
+            }
+        }
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, dst, upd_inner_unit, &.{ 1, 8 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, &want, dst_s);
+    }
+
+    // 3. copyStrided: strided src (inner stride 2 AND transposed view) into contiguous dst.
+    try arena.reset();
+    {
+        const src_backing = try arena.allocTensor(&.{ 8, 12 }, .bfloat16);
+        const dst_trans = try arena.allocTensor(&.{ 12, 8 }, .bfloat16);
+        const dst_step2 = try arena.allocTensor(&.{ 8, 6 }, .bfloat16);
+        const sb = src_backing.hostSlice(u16).?;
+        for (0..96) |i| sb[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i)) * 0.5);
+
+        var src_trans = src_backing;
+        src_trans.shape[0] = 12;
+        src_trans.shape[1] = 8;
+        src_trans.strides[0] = 1;
+        src_trans.strides[1] = 12;
+
+        var src_step2 = src_backing;
+        src_step2.shape[0] = 8;
+        src_step2.shape[1] = 6;
+        src_step2.strides[0] = 12;
+        src_step2.strides[1] = 2;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_trans, dst_trans);
+        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_step2, dst_step2);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const dt = dst_trans.hostSlice(u16).?;
+        for (0..12) |r| {
+            for (0..8) |c| {
+                try std.testing.expectEqual(sb[c * 12 + r], dt[r * 8 + c]);
+            }
+        }
+        const ds2 = dst_step2.hostSlice(u16).?;
+        for (0..8) |r| {
+            for (0..6) |c| {
+                try std.testing.expectEqual(sb[r * 12 + c * 2], ds2[r * 6 + c]);
+            }
+        }
+    }
+}

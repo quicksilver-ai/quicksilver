@@ -7260,6 +7260,7 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
 test "llm preflight: every capability_only built-in is a subset of its launcher OpContract (or named unmigrated ops.* exception)" {
     const llm = qs.llm;
     const ext_llm = qs.ext.llm;
+    const ops_mod = qs.ops;
     const DTypeSet = qs.op_contract.DTypeSet;
 
     const Check = struct {
@@ -7272,20 +7273,24 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
             switch (spec.backend) {
                 .metal => switch (spec.op) {
                     .gather => {
-                        // Named unmigrated launcher exception: Step.gather dispatches `ops.embedTake`
-                        // (unmigrated in src/ops.zig; supports bfloat16 and float32).
-                        try expectSubset(caps.dtypes, DTypeSet.fromSlice(&.{ .bfloat16, .float32 }));
+                        // Migrated launcher: Step.gather -> `ops.embedTake` (`embed_take_tile_contract`).
+                        try std.testing.expect(ops_mod.embed_take_tile_contract.kernels.get(.vec16_bf16).len > 0);
+                        try std.testing.expect(ops_mod.embed_take_tile_contract.kernels.get(.scalar_bf16).len > 0);
+                        try std.testing.expect(ops_mod.embed_take_tile_contract.kernels.get(.scalar_f32).len > 0);
+                        try expectSubset(caps.dtypes, ops_mod.embed_take_tile_contract.args.get(.table).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .rms_norm => {
-                        // Two launchers on Metal:
-                        // 1. Migrated fused launcher `ext.llm.rmsNormResidual` (`rms_norm_residual_contract`: bfloat16).
-                        // 2. Named unmigrated launcher exception: `ops.rmsNorm` (unmigrated in src/ops.zig: bfloat16 + float32).
+                        // Two migrated launchers on Metal:
+                        // 1. `ext.llm.rmsNormResidual` (`rms_norm_residual_contract`: bfloat16).
+                        // 2. `ops.rmsNorm` (`rms_norm_contract`: bfloat16 + float32).
                         const fused_dt = ext_llm.rms_norm_residual_contract.args.get(.x).dtypes;
                         try expectSubset(fused_dt, caps.dtypes);
                         try std.testing.expect(ext_llm.rms_norm_residual_contract.kernels.get(.metal).len > 0);
-                        const unmigrated_ops_rms_norm_dt = DTypeSet.fromSlice(&.{ .bfloat16, .float32 });
-                        try expectSubset(caps.dtypes, .{ .mask = fused_dt.mask | unmigrated_ops_rms_norm_dt.mask });
+                        try std.testing.expect(ops_mod.rms_norm_contract.kernels.get(.metal_fast).len > 0);
+                        try std.testing.expect(ops_mod.rms_norm_contract.kernels.get(.metal_mlx).len > 0);
+                        const ops_rms_dt = ops_mod.rms_norm_contract.args.get(.x).dtypes;
+                        try expectSubset(caps.dtypes, .{ .mask = fused_dt.mask | ops_rms_dt.mask });
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .linear => {
@@ -7307,18 +7312,23 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .add => {
-                        // Named unmigrated launcher exception: Step.add / Step.elemwiseBinary -> `ops.elemwiseBf16`
-                        // (unmigrated in src/ops.zig; bfloat16 only).
-                        try expectSubset(caps.dtypes, DTypeSet.only(.bfloat16));
+                        // Migrated launcher: Step.add / Step.elemwiseBinary -> `ops.elemwiseBf16` (`elemwise_bf16_contract`).
+                        try std.testing.expect(ops_mod.elemwise_bf16_contract.kernels.get(.metal_v8).len > 0);
+                        try std.testing.expect(ops_mod.elemwise_bf16_contract.kernels.get(.metal_scalar).len > 0);
+                        try expectSubset(caps.dtypes, ops_mod.elemwise_bf16_contract.args.get(.a).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .rope => {
-                        // Two launchers on Metal:
-                        // 1. Migrated launcher `ext.llm.ropePositions` (`rope_positions_contract`: bfloat16 + float32).
-                        // 2. Named unmigrated launcher exception: `ops.rope` (unmigrated in src/ops.zig: bfloat16 + float32).
+                        // Two migrated launchers on Metal:
+                        // 1. `ext.llm.ropePositions` (`rope_positions_contract`: bfloat16 + float32).
+                        // 2. `ops.rope` (`rope_contract`: bfloat16 + float32).
                         try std.testing.expect(ext_llm.rope_positions_contract.kernels.get(.metal_bf16).len > 0);
                         try std.testing.expect(ext_llm.rope_positions_contract.kernels.get(.metal_f32).len > 0);
+                        try std.testing.expect(ops_mod.rope_contract.kernels.get(.metal_fast_bf16).len > 0);
+                        try std.testing.expect(ops_mod.rope_contract.kernels.get(.metal_mlx_bf16).len > 0);
+                        try std.testing.expect(ops_mod.rope_contract.kernels.get(.metal_f32).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.rope_positions_contract.args.get(.x).dtypes);
+                        try expectSubset(caps.dtypes, ops_mod.rope_contract.args.get(.x).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .attention => {
@@ -7335,11 +7345,14 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .append_kv => {
-                        // Two launchers on Metal:
-                        // 1. Migrated paged KV launcher `ext.llm.ropePagedKv` (`rope_paged_kv_contract`).
-                        // 2. Named unmigrated launcher exception: `ops.kvAppendPairBf16` (unmigrated in src/ops.zig; bfloat16).
+                        // Two migrated launchers on Metal:
+                        // 1. Paged KV launcher `ext.llm.ropePagedKv` (`rope_paged_kv_contract`).
+                        // 2. Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
                         try std.testing.expect(ext_llm.rope_paged_kv_contract.kernels.get(.metal).len > 0);
+                        try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.fused).len > 0);
+                        try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.split).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.rope_paged_kv_contract.args.get(.qkv).dtypes);
+                        try expectSubset(caps.dtypes, ops_mod.kv_append_pair_contract.args.get(.k_src).dtypes);
                         const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
@@ -7377,17 +7390,18 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .cast => {
-                        // Named unmigrated launcher exception: Step.cast -> `ops.cast`
-                        // (unmigrated in src/ops.zig; bfloat16 and float32).
-                        try expectSubset(caps.dtypes, DTypeSet.fromSlice(&.{ .bfloat16, .float32 }));
+                        // Migrated launcher: Step.cast -> `ops.cast` (`cast_contract`).
+                        try std.testing.expect(ops_mod.cast_contract.kernels.get(.bf16_to_f32).len > 0);
+                        try std.testing.expect(ops_mod.cast_contract.kernels.get(.f32_to_bf16).len > 0);
+                        try expectSubset(caps.dtypes, ops_mod.cast_contract.args.get(.src).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                 },
                 .cuda => switch (spec.op) {
                     .rms_norm => {
-                        // Named unmigrated launcher exception: Step.rmsNorm -> `ops.rmsNorm` CUDA route
-                        // (unmigrated in src/ops.zig; bfloat16 and float32).
-                        try expectSubset(caps.dtypes, DTypeSet.fromSlice(&.{ .bfloat16, .float32 }));
+                        // Migrated launcher: Step.rmsNorm -> `ops.rmsNorm` (`rms_norm_contract`, CUDA route).
+                        try std.testing.expect(ops_mod.rms_norm_contract.kernels.get(.cuda).len > 0);
+                        try expectSubset(caps.dtypes, ops_mod.rms_norm_contract.args.get(.x).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .gated => {

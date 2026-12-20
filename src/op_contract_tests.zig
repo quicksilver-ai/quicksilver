@@ -2549,3 +2549,694 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         }
     }
 }
+
+test "op_contract: ops rmsNorm and embedTakeTile refuse strided views and aliases with zero dispatches" {
+    _ = try qs.device.latchEagerV2FromEnv();
+    defer qs.types.setMathOrder(null);
+    CountingMock.resetAll();
+
+    const metal_vt = CountingMock.makeVTable(.metal);
+    const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
+    const cuda_vt = CountingMock.makeVTable(.cuda);
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(metal_stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. ops.rmsNorm: strided x, strided weight, strided out must fail with InvalidShape and 0 dispatches
+    //    on Metal fast_lossless, Metal mlx, and CUDA routes.
+    for ([_]DType{ .bfloat16, .float32 }) |dt| {
+        const x_ok = makeBufTensor(0x10000, 0, &.{ 2, 8 }, dt);
+        const w_ok = makeBufTensor(0x20000, 0, &.{8}, dt);
+        const o_ok = makeBufTensor(0x30000, 0, &.{ 2, 8 }, dt);
+        const x_str = makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, dt);
+        const w_str = makeStridedTensor(0x20000, 0, &.{8}, &.{2}, dt);
+        const o_str = makeStridedTensor(0x30000, 0, &.{ 2, 8 }, &.{ 16, 1 }, dt);
+
+        for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+            qs.types.setMathOrder(ord);
+            CountingMock.resetCounts();
+            try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(metal_dev, &cache, &enc, x_str, w_ok, o_ok, 1e-5));
+            try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(metal_dev, &cache, &enc, x_ok, w_str, o_ok, 1e-5));
+            try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(metal_dev, &cache, &enc, x_ok, w_ok, o_str, 1e-5));
+            try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        }
+
+        // CUDA route: strided inputs must return InvalidShape (not UnsupportedOperation) with 0 dispatches.
+        qs.types.setMathOrder(.fast_lossless);
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x_str, w_ok, o_ok, 1e-5));
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x_ok, w_str, o_ok, 1e-5));
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x_ok, w_ok, o_str, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // 2. ops.embedTakeTile: strided table/ids/out and aliasing refused with InvalidShape and 0 dispatches
+    //    across vec16 bf16, scalar bf16, and scalar f32 routes.
+    qs.types.setMathOrder(.fast_lossless);
+    const EmbedCase = struct { dt: DType, h: i32, tc: u32 };
+    for ([_]EmbedCase{
+        .{ .dt = .bfloat16, .h = 16, .tc = 1 },
+        .{ .dt = .bfloat16, .h = 12, .tc = 1 },
+        .{ .dt = .bfloat16, .h = 16, .tc = 2 },
+        .{ .dt = .float32, .h = 8, .tc = 1 },
+    }) |ec| {
+        const t_ok = makeBufTensor(0x40000, 0, &.{ 4, ec.h }, ec.dt);
+        const t_str = makeStridedTensor(0x40000, 0, &.{ 4, ec.h }, &.{ @as(i64, ec.h) * 2, 1 }, ec.dt);
+        const ids_ok = makeBufTensor(0x50000, 0, &.{2}, .int32);
+        const ids_str = makeStridedTensor(0x50000, 0, &.{2}, &.{2}, .int32);
+        const out_w: i32 = ec.h * @as(i32, @intCast(ec.tc));
+        const out_ok = makeBufTensor(0x60000, 0, &.{ 2, out_w }, ec.dt);
+        const out_str = makeStridedTensor(0x60000, 0, &.{ 2, out_w }, &.{ @as(i64, out_w) * 2, 1 }, ec.dt);
+        const out_alias = makeBufTensor(0x40000, 0, &.{ 2, out_w }, ec.dt);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_str, ids_ok, out_ok, ec.tc));
+        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_ok, ids_str, out_ok, ec.tc));
+        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_ok, ids_ok, out_str, ec.tc));
+        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(metal_dev, &cache, &enc, t_ok, ids_ok, out_alias, ec.tc));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+}
+
+test "op_contract: ops tileBf16 refuses strided layouts, short extents, bad dtypes, and aliasing with zero dispatches" {
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    const metal_vt = CountingMock.makeVTable(.metal);
+    const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(metal_stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    const s_ok = makeBufTensor(0x70000, 0, &.{ 2, 4 }, .bfloat16);
+    const d_ok = makeBufTensor(0x80000, 0, &.{ 2, 3, 4 }, .bfloat16);
+    const s_str = makeStridedTensor(0x70000, 0, &.{ 2, 4 }, &.{ 8, 1 }, .bfloat16);
+    const d_str = makeStridedTensor(0x80000, 0, &.{ 2, 3, 4 }, &.{ 24, 8, 1 }, .bfloat16);
+    const d_alias = makeBufTensor(0x70000, 0, &.{ 2, 3, 4 }, .bfloat16);
+    const s_f32 = makeBufTensor(0x70000, 0, &.{ 2, 4 }, .float32);
+
+    CountingMock.resetCounts();
+    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_str, d_ok, 2, 4, 3));
+    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_ok, d_str, 2, 4, 3));
+    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, makeBufTensor(0x70000, 0, &.{7}, .bfloat16), d_ok, 2, 4, 3));
+    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_ok, makeBufTensor(0x80000, 0, &.{23}, .bfloat16), 2, 4, 3));
+    try testing.expectError(Error.InvalidDType, qs.ops.tileBf16(metal_dev, &cache, &enc, s_f32, d_ok, 2, 4, 3));
+    try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(metal_dev, &cache, &enc, s_ok, d_alias, 2, 4, 3));
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+}
+
+test "op_contract: ops elemwiseBroadcast refuses strided output, shape mismatch, bad dtypes, and forbidden aliases with zero dispatches" {
+    _ = try qs.device.latchEagerV2FromEnv();
+    CountingMock.resetAll();
+
+    const metal_vt = CountingMock.makeVTable(.metal);
+    const metal_dev: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(metal_stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    for ([_]DType{ .bfloat16, .float32 }) |dt| {
+        const a = makeBufTensor(0x90000, 0, &.{ 2, 8 }, dt);
+        const b = makeBufTensor(0xa0000, 0, &.{ 2, 8 }, dt);
+        const out = makeBufTensor(0xb0000, 0, &.{ 2, 8 }, dt);
+        const a_bcast = makeBufTensor(0x90000, 0, &.{ 1, 8 }, dt);
+        const out_str = makeStridedTensor(0xb0000, 0, &.{ 2, 8 }, &.{ 16, 1 }, dt);
+        const out_partial_a = makeBufTensor(0x90000, 4, &.{ 2, 8 }, dt);
+        const out_alias_a_bcast = makeBufTensor(0x90000, 0, &.{ 2, 8 }, dt);
+        const a_bad = makeBufTensor(0x90000, 0, &.{ 2, 3 }, dt);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a, b, out_str, .add));
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a_bad, b, out, .add));
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a, b, b, .sub));
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a, b, out_partial_a, .sub));
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(metal_dev, &cache, &enc, a_bcast, b, out_alias_a_bcast, .add));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    CountingMock.resetCounts();
+    try testing.expectError(
+        Error.InvalidDType,
+        qs.ops.elemwiseBroadcast(
+            metal_dev,
+            &cache,
+            &enc,
+            makeBufTensor(0x90000, 0, &.{ 2, 8 }, .float16),
+            makeBufTensor(0xa0000, 0, &.{ 2, 8 }, .float16),
+            makeBufTensor(0xb0000, 0, &.{ 2, 8 }, .float16),
+            .add,
+        ),
+    );
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+}
+
+fn expectDispatchedInRoute(comptime Contract: type, contract: *const Contract, route: Contract.RouteType, dispatched: []const []const u8) !void {
+    try testing.expect(dispatched.len > 0);
+    const allowed = contract.kernels.get(route);
+    for (dispatched) |name| {
+        var found = false;
+        for (allowed) |k| {
+            if (std.mem.eql(u8, name, k)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return error.UnexpectedKernelForRoute;
+    }
+}
+
+test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least extents, aliasing, and zero dispatches" {
+    _ = try qs.device.latchEagerV2FromEnv();
+    defer qs.types.setMathOrder(null);
+    CountingMock.resetAll();
+
+    const vt = CountingMock.makeVTable(.metal);
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+    const cuda_vt = CountingMock.makeVTable(.cuda);
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const hip_vt = CountingMock.makeVTable(.hip);
+    const hip_dev: qs.Device = .{ .vt = &hip_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. rmsNorm: at_least weight & out, exact in-place x==out, partial overlap, CUDA capability & alignment.
+    {
+        qs.types.setMathOrder(.fast_lossless);
+        const x = makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16);
+        const w = makeBufTensor(0x20000, 0, &.{8}, .bfloat16);
+        const out = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        // Short weight (7 < 8) and short out (15 < 16) refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{7}, .bfloat16), out, 1e-5));
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x30000, 0, &.{15}, .bfloat16), 1e-5));
+        // Partial overlap out/x and out overlapping weight refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x10000, 2, &.{ 2, 8 }, .bfloat16), 1e-5));
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16), 1e-5));
+        // Wrong dtype, rank 0, H == 0 refused.
+        try testing.expectError(Error.InvalidDType, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float16), null, makeBufTensor(0x30000, 0, &.{ 2, 8 }, .float16), 1e-5));
+        try testing.expectError(Error.InvalidDType, qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{8}, .float32), out, 1e-5));
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{}, .bfloat16), null, out, 1e-5));
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 0 }, .bfloat16), null, out, 1e-5));
+        // CUDA misaligned byte_offset -> InvalidShape; CUDA inline -> UnsupportedOperation; CUDA mlx order -> UnsupportedOperation; HIP -> UnsupportedOperation.
+        try testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(cuda_dev, &cache, &enc, makeBufTensor(0x10000, 1, &.{ 2, 8 }, .bfloat16), w, out, 1e-5));
+        var inline_w_data = [_]u16{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        const w_inline = try Tensor.initInline(&inline_w_data, &.{8}, .bfloat16);
+        try testing.expectError(Error.UnsupportedOperation, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x, w_inline, out, 1e-5));
+        try testing.expectError(Error.UnsupportedOperation, qs.ops.rmsNorm(hip_dev, &cache, &enc, x, w, out, 1e-5));
+        qs.types.setMathOrder(.mlx);
+        try testing.expectError(Error.UnsupportedOperation, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x, w, out, 1e-5));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // Larger weight (12 >= 8), larger out (24 >= 16), and exact in-place out == x accepted.
+        qs.types.setMathOrder(.fast_lossless);
+        CountingMock.resetCounts();
+        try qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{12}, .bfloat16), makeBufTensor(0x30000, 0, &.{24}, .bfloat16), 1e-5);
+        try qs.ops.rmsNorm(dev, &cache, &enc, x, w, x, 1e-5);
+        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+    }
+
+    // 2. embedTakeTile / takeAxisVec16Bf16: at_least out extent, alias, bad dtypes, tile_copies == 0, H%16!=0.
+    {
+        const tbl = makeBufTensor(0x10000, 0, &.{ 4, 16 }, .bfloat16);
+        const ids = makeBufTensor(0x20000, 0, &.{2}, .int32);
+        const out = makeBufTensor(0x30000, 0, &.{ 2, 16 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(dev, &cache, &enc, tbl, ids, makeBufTensor(0x30000, 0, &.{31}, .bfloat16), 1));
+        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(dev, &cache, &enc, tbl, ids, out, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.embedTakeTile(dev, &cache, &enc, tbl, ids, makeBufTensor(0x10000, 0, &.{ 2, 16 }, .bfloat16), 1));
+        try testing.expectError(Error.InvalidDType, qs.ops.embedTakeTile(dev, &cache, &enc, tbl, makeBufTensor(0x20000, 0, &.{2}, .uint32), out, 1));
+        try testing.expectError(Error.InvalidShape, qs.ops.takeAxisVec16Bf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 12 }, .bfloat16), ids, out));
+        try testing.expectError(Error.InvalidShape, qs.ops.takeAxisVec16Bf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 4, 16 }, &.{ 32, 1 }, .bfloat16), ids, out));
+        try testing.expectError(Error.UnsupportedOperation, qs.ops.takeAxisVec16Bf16(cuda_dev, &cache, &enc, tbl, ids, out));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // Larger out accepted.
+        CountingMock.resetCounts();
+        try qs.ops.embedTakeTile(dev, &cache, &enc, tbl, ids, makeBufTensor(0x30000, 0, &.{40}, .bfloat16), 1);
+        try qs.ops.takeAxisVec16Bf16(dev, &cache, &enc, tbl, makeBufTensor(0x20000, 0, &.{2}, .uint32), makeBufTensor(0x30000, 0, &.{40}, .bfloat16));
+        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+    }
+
+    // 3. stridedSliceCopyBf16 & tileBf16: strided refused, alias refused, at_least short refused / larger accepted.
+    {
+        const s = makeBufTensor(0x10000, 0, &.{ 2, 4, 8 }, .bfloat16);
+        const d = makeBufTensor(0x20000, 0, &.{ 4, 8 }, .bfloat16);
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 4, 8 }, &.{ 64, 8, 1 }, .bfloat16), d, 2, 4, 1, 2, 8));
+        try testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, s, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), 2, 4, 1, 2, 8));
+        try testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{63}, .bfloat16), d, 2, 4, 1, 2, 8));
+        try testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, s, makeBufTensor(0x20000, 0, &.{31}, .bfloat16), 2, 4, 1, 2, 8));
+        try testing.expectError(Error.InvalidShape, qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, s, d, 2, 4, 3, 2, 8));
+        try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 4 }, &.{ 8, 1 }, .bfloat16), d, 2, 4, 3));
+        try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{7}, .bfloat16), d, 2, 4, 3));
+        try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{8}, .bfloat16), makeBufTensor(0x20000, 0, &.{23}, .bfloat16), 2, 4, 3));
+        try testing.expectError(Error.InvalidShape, qs.ops.tileBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{8}, .bfloat16), makeBufTensor(0x10000, 0, &.{24}, .bfloat16), 2, 4, 3));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        CountingMock.resetCounts();
+        try qs.ops.stridedSliceCopyBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{70}, .bfloat16), makeBufTensor(0x20000, 0, &.{40}, .bfloat16), 2, 4, 1, 2, 8);
+        try qs.ops.tileBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{12}, .bfloat16), makeBufTensor(0x20000, 0, &.{30}, .bfloat16), 2, 4, 3);
+        try testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+    }
+
+    // 4. concatAxis2 & concatAxis: aliasing (incl. 3rd input overlapping out), strided, at_least extents.
+    {
+        const a = makeBufTensor(0x10000, 0, &.{ 2, 3, 8 }, .bfloat16);
+        const b = makeBufTensor(0x20000, 0, &.{ 2, 5, 8 }, .bfloat16);
+        const c = makeBufTensor(0x30000, 0, &.{ 2, 2, 8 }, .bfloat16);
+        const out2 = makeBufTensor(0x40000, 0, &.{ 2, 8, 8 }, .bfloat16);
+        const out3 = makeBufTensor(0x50000, 0, &.{ 2, 10, 8 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try testing.expectError(Error.InvalidShape, qs.ops.concatAxis2(dev, &cache, &enc, a, b, makeBufTensor(0x20000, 0, &.{ 2, 8, 8 }, .bfloat16), 2, 3, 5, 8));
+        try testing.expectError(Error.InvalidShape, qs.ops.concatAxis2(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{47}, .bfloat16), b, out2, 2, 3, 5, 8));
+        try testing.expectError(Error.InvalidShape, qs.ops.concatAxis2(dev, &cache, &enc, a, b, makeBufTensor(0x40000, 0, &.{127}, .bfloat16), 2, 3, 5, 8));
+        try testing.expectError(Error.InvalidDType, qs.ops.concatAxis2(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 3, 8 }, .int64), makeBufTensor(0x20000, 0, &.{ 2, 5, 8 }, .int64), makeBufTensor(0x40000, 0, &.{ 2, 8, 8 }, .int64), 2, 3, 5, 8));
+        // 3rd input overlapping out must be refused before ANY dispatch!
+        const c_alias_out = makeBufTensor(0x50000, 16, &.{ 2, 2, 8 }, .bfloat16);
+        try testing.expectError(Error.InvalidShape, qs.ops.concatAxis(dev, &cache, &enc, &.{ a, b, c_alias_out }, out3, 1));
+        try testing.expectError(Error.InvalidShape, qs.ops.concatAxis(dev, &cache, &enc, &.{}, out3, 1));
+        try testing.expectError(Error.InvalidShape, qs.ops.concatAxis(dev, &cache, &enc, &.{ a, makeStridedTensor(0x20000, 0, &.{ 2, 5, 8 }, &.{ 80, 8, 1 }, .bfloat16), c }, out3, 1));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        CountingMock.resetCounts();
+        try qs.ops.concatAxis2(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{50}, .bfloat16), makeBufTensor(0x20000, 0, &.{90}, .bfloat16), makeBufTensor(0x40000, 0, &.{140}, .bfloat16), 2, 3, 5, 8);
+        try qs.ops.concatAxis(dev, &cache, &enc, &.{ a, b, c }, out3, 1);
+        try testing.expectEqual(@as(usize, 4), CountingMock.dispatch_calls);
+    }
+
+    // 5. elemwiseBf16, elemwiseBroadcast, cast, sigmoid, fill*, copyStrided.
+    {
+        const a = makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16);
+        const b = makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16);
+        const out = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
+        const out_f32 = makeBufTensor(0x40000, 0, &.{ 2, 8 }, .float32);
+
+        CountingMock.resetCounts();
+        // Partial overlap on elemwiseBf16 refused; out == b refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBf16(dev, &cache, &enc, a, b, makeBufTensor(0x10000, 2, &.{ 2, 8 }, .bfloat16), .add));
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBf16(dev, &cache, &enc, a, b, b, .add));
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), b, out, .add));
+        // elemwiseBroadcast: strided out refused; incompatible broadcast shape refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(dev, &cache, &enc, a, b, makeStridedTensor(0x30000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), .add));
+        try testing.expectError(Error.InvalidShape, qs.ops.elemwiseBroadcast(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 3 }, .bfloat16), b, out, .add));
+        // cast: bf16 -> f32 aliasing src refused; unsupported dtype pair refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.cast(dev, &cache, &enc, a, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float32)));
+        try testing.expectError(Error.InvalidDType, qs.ops.cast(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float16), out_f32));
+        // sigmoid: partial overlap refused; strided refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.sigmoid(dev, &cache, &enc, a, makeBufTensor(0x10000, 2, &.{ 2, 8 }, .bfloat16)));
+        try testing.expectError(Error.InvalidShape, qs.ops.sigmoid(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), out));
+        // fillAny: NaN / negative for uint32 refused; strided fill refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.fillAny(dev, &cache, &enc, makeBufTensor(0x30000, 0, &.{8}, .uint32), -1.0));
+        try testing.expectError(Error.InvalidShape, qs.ops.fillAny(dev, &cache, &enc, makeBufTensor(0x30000, 0, &.{8}, .int32), std.math.nan(f32)));
+        try testing.expectError(Error.InvalidShape, qs.ops.fillBf16(dev, &cache, &enc, makeStridedTensor(0x30000, 0, &.{8}, &.{2}, .bfloat16), 1.0));
+        // copyStrided: in-place transpose (dst == src buffer) refused; strided dst refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.copyStrided(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 8, 8 }, &.{ 1, 8 }, .bfloat16), makeBufTensor(0x10000, 0, &.{ 8, 8 }, .bfloat16)));
+        try testing.expectError(Error.InvalidShape, qs.ops.copyStrided(dev, &cache, &enc, a, makeStridedTensor(0x30000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16)));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // Exact in-place out == a on elemwiseBf16, elemwiseBroadcast, and dst == src on sigmoid accepted.
+        CountingMock.resetCounts();
+        try qs.ops.elemwiseBf16(dev, &cache, &enc, a, b, a, .add);
+        try qs.ops.elemwiseBroadcast(dev, &cache, &enc, a, b, a, .sub);
+        try qs.ops.sigmoid(dev, &cache, &enc, a, a);
+        try testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
+    }
+
+    // 6. rope, ropeDynamic, reduceAxis, softmaxAxisPrecise, sliceUpdate, kvAppendBf16, kvAppendPairBf16.
+    {
+        const rx = makeBufTensor(0x10000, 0, &.{ 2, 4, 3, 8 }, .bfloat16);
+        const rout = makeBufTensor(0x20000, 0, &.{ 2, 4, 3, 8 }, .bfloat16);
+        const roff = makeBufTensor(0x30000, 0, &.{2}, .int32);
+
+        CountingMock.resetCounts();
+        // rope: inner stride 2 refused, strided out refused, partial overlap refused, odd dims refused, bad base refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 4, 3, 8 }, &.{ 192, 48, 16, 2 }, .bfloat16), rout, 8, false, 10000.0, 1.0, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, rx, makeStridedTensor(0x20000, 0, &.{ 2, 4, 3, 8 }, &.{ 192, 48, 16, 1 }, .bfloat16), 8, false, 10000.0, 1.0, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, rx, makeBufTensor(0x10000, 2, &.{ 2, 4, 3, 8 }, .bfloat16), 8, false, 10000.0, 1.0, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, rx, rout, 7, false, 10000.0, 1.0, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.rope(dev, &cache, &enc, rx, rout, 8, false, 0.0, 1.0, 0));
+        // ropeDynamic: strided offsets refused, bad offsets length refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.ropeDynamic(dev, &cache, &enc, rx, makeStridedTensor(0x30000, 0, &.{2}, &.{2}, .int32), rout, 8, false, 10000.0, 1.0));
+        try testing.expectError(Error.InvalidShape, qs.ops.ropeDynamic(dev, &cache, &enc, rx, makeBufTensor(0x30000, 0, &.{3}, .int32), rout, 8, false, 10000.0, 1.0));
+        // reduceAxis: short dst refused, i32 logsumexp refused, strided src refused, alias refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{1}, .bfloat16), 1, .sum));
+        try testing.expectError(Error.InvalidDType, qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .int32), makeBufTensor(0x20000, 0, &.{2}, .int32), 1, .logsumexp));
+        try testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .sum));
+        try testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x10000, 0, &.{2}, .bfloat16), 1, .sum));
+        // softmaxAxisPrecise: wrong dst count, strided src, alias refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.softmaxAxisPrecise(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 7 }, .bfloat16), 1, true));
+        try testing.expectError(Error.InvalidShape, qs.ops.softmaxAxisPrecise(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16), 1, true));
+        try testing.expectError(Error.InvalidShape, qs.ops.softmaxAxisPrecise(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), 1, true));
+        // sliceUpdate: out-of-bounds start and alias dst==update refused.
+        try testing.expectError(Error.InvalidShape, qs.ops.sliceUpdate(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 4 }, .bfloat16), &.{ 3, 0 }));
+        try testing.expectError(Error.InvalidShape, qs.ops.sliceUpdate(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), makeBufTensor(0x10000, 0, &.{ 2, 4 }, .bfloat16), &.{ 0, 0 }));
+        // kvAppendBf16 & kvAppendPairBf16: src/dst overlap, k_dst/v_dst overlap, inner stride 2, step OOB, split-route bad V with 0 dispatches!
+        const ks = makeBufTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, .bfloat16);
+        const vs = makeBufTensor(0x20000, 0, &.{ 1, 2, 2, 8 }, .bfloat16);
+        const kd = makeBufTensor(0x30000, 0, &.{ 1, 2, 4, 8 }, .bfloat16);
+        const vd = makeBufTensor(0x40000, 0, &.{ 1, 2, 4, 8 }, .bfloat16);
+        try testing.expectError(Error.InvalidShape, qs.ops.kvAppendBf16(dev, &cache, &enc, ks, makeBufTensor(0x10000, 0, &.{ 1, 2, 4, 8 }, .bfloat16), 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.kvAppendBf16(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, &.{ 64, 32, 16, 2 }, .bfloat16), kd, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.kvAppendBf16(dev, &cache, &enc, ks, kd, 3));
+        try testing.expectError(Error.InvalidShape, qs.ops.kvAppendPairBf16(dev, &cache, &enc, ks, vs, kd, kd, 0));
+        try testing.expectError(Error.InvalidShape, qs.ops.kvAppendPairBf16(dev, &cache, &enc, ks, makeBufTensor(0x20000, 0, &.{ 1, 2, 3, 8 }, .bfloat16), kd, vd, 2));
+        try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+        // Positive: rope exact in-place & inner-unit strided input; reduceAxis larger dst; ropeDynamic valid offsets.
+        CountingMock.resetCounts();
+        try qs.ops.rope(dev, &cache, &enc, rx, rx, 8, false, 10000.0, 1.0, 0);
+        try qs.ops.rope(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 4, 3, 8 }, &.{ 192, 48, 16, 1 }, .bfloat16), rout, 8, false, 10000.0, 1.0, 0);
+        try qs.ops.ropeDynamic(dev, &cache, &enc, rx, roff, rout, 8, false, 10000.0, 1.0);
+        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{8}, .bfloat16), 1, .sum);
+        try testing.expectEqual(@as(usize, 4), CountingMock.dispatch_calls);
+    }
+}
+
+test "op_contract ops route-to-kernel table: every route binds and dispatches only kernels declared for that route" {
+    _ = try qs.device.latchEagerV2FromEnv();
+    defer qs.types.setMathOrder(null);
+    CountingMock.resetAll();
+
+    const vt = CountingMock.makeVTable(.metal);
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+    const cuda_vt = CountingMock.makeVTable(.cuda);
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    var cache = qs.PipelineCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var cb = try qs.CommandBuffer.begin(stream, true);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // 1. embedTakeTile: all 3 routes (vec16_bf16, scalar_bf16, scalar_f32)
+    {
+        const ids = makeBufTensor(0x20000, 0, &.{2}, .int32);
+        CountingMock.resetCounts();
+        try qs.ops.embedTakeTile(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 16 }, .bfloat16), ids, makeBufTensor(0x30000, 0, &.{ 2, 16 }, .bfloat16), 1);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.embed_take_tile_contract), &qs.ops.embed_take_tile_contract, .vec16_bf16, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.embedTakeTile(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 12 }, .bfloat16), ids, makeBufTensor(0x30000, 0, &.{ 2, 12 }, .bfloat16), 1);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.embed_take_tile_contract), &qs.ops.embed_take_tile_contract, .scalar_bf16, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.embedTakeTile(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .float32), ids, makeBufTensor(0x30000, 0, &.{ 2, 8 }, .float32), 1);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.embed_take_tile_contract), &qs.ops.embed_take_tile_contract, .scalar_f32, CountingMock.dispatchedPipelines());
+    }
+
+    // 2. rmsNorm: all 3 routes (metal_fast, metal_mlx, cuda)
+    {
+        const x = makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16);
+        const w = makeBufTensor(0x20000, 0, &.{8}, .bfloat16);
+        const o = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
+
+        qs.types.setMathOrder(.fast_lossless);
+        CountingMock.resetCounts();
+        try qs.ops.rmsNorm(dev, &cache, &enc, x, w, o, 1e-5);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.rms_norm_contract), &qs.ops.rms_norm_contract, .metal_fast, CountingMock.dispatchedPipelines());
+
+        qs.types.setMathOrder(.mlx);
+        CountingMock.resetCounts();
+        try qs.ops.rmsNorm(dev, &cache, &enc, x, w, o, 1e-5);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.rms_norm_contract), &qs.ops.rms_norm_contract, .metal_mlx, CountingMock.dispatchedPipelines());
+
+        qs.types.setMathOrder(.fast_lossless);
+        CountingMock.resetCounts();
+        try qs.ops.rmsNorm(cuda_dev, &cache, &enc, x, w, o, 1e-5);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.rms_norm_contract), &qs.ops.rms_norm_contract, .cuda, CountingMock.dispatchedPipelines());
+    }
+
+    // 3. concatAxis2 (vec16, scalar) & concatAxis (pair, place)
+    {
+        const a16 = makeBufTensor(0x10000, 0, &.{ 2, 3, 8 }, .bfloat16);
+        const b16 = makeBufTensor(0x20000, 0, &.{ 2, 5, 8 }, .bfloat16);
+        const o16 = makeBufTensor(0x30000, 0, &.{ 2, 8, 8 }, .bfloat16);
+        CountingMock.resetCounts();
+        try qs.ops.concatAxis2(dev, &cache, &enc, a16, b16, o16, 2, 3, 5, 8);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.concat_axis2_contract), &qs.ops.concat_axis2_contract, .vec16, CountingMock.dispatchedPipelines());
+
+        const a3 = makeBufTensor(0x10000, 0, &.{ 2, 3, 3 }, .bfloat16);
+        const b3 = makeBufTensor(0x20000, 0, &.{ 2, 5, 3 }, .bfloat16);
+        const o3 = makeBufTensor(0x30000, 0, &.{ 2, 8, 3 }, .bfloat16);
+        CountingMock.resetCounts();
+        try qs.ops.concatAxis2(dev, &cache, &enc, a3, b3, o3, 2, 3, 5, 3);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.concat_axis2_contract), &qs.ops.concat_axis2_contract, .scalar, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.concatAxis(dev, &cache, &enc, &.{ a16, b16 }, o16, 1);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.concat_axis_contract), &qs.ops.concat_axis_contract, .pair, CountingMock.dispatchedPipelines());
+
+        const c16 = makeBufTensor(0x40000, 0, &.{ 2, 2, 8 }, .bfloat16);
+        const o16_3 = makeBufTensor(0x50000, 0, &.{ 2, 10, 8 }, .bfloat16);
+        CountingMock.resetCounts();
+        try qs.ops.concatAxis(dev, &cache, &enc, &.{ a16, b16, c16 }, o16_3, 1);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.concat_axis_contract), &qs.ops.concat_axis_contract, .place, CountingMock.dispatchedPipelines());
+    }
+
+    // 4. elemwiseBf16 (metal_v8, metal_scalar), elemwiseBroadcast (fast_bf16, bcast_bf16, bcast_f32), tileBf16 (metal)
+    {
+        CountingMock.resetCounts();
+        try qs.ops.elemwiseBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{16}, .bfloat16), makeBufTensor(0x20000, 0, &.{16}, .bfloat16), makeBufTensor(0x30000, 0, &.{16}, .bfloat16), .add);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.elemwise_bf16_contract), &qs.ops.elemwise_bf16_contract, .metal_v8, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.elemwiseBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{4}, .bfloat16), makeBufTensor(0x20000, 0, &.{4}, .bfloat16), makeBufTensor(0x30000, 0, &.{4}, .bfloat16), .mul);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.elemwise_bf16_contract), &qs.ops.elemwise_bf16_contract, .metal_scalar, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.elemwiseBroadcast(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16), .add);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.elemwise_broadcast_contract), &qs.ops.elemwise_broadcast_contract, .fast_bf16, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.elemwiseBroadcast(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 1, 8 }, .bfloat16), makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16), .mul);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.elemwise_broadcast_contract), &qs.ops.elemwise_broadcast_contract, .bcast_bf16, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.elemwiseBroadcast(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 1 }, .float32), makeBufTensor(0x20000, 0, &.{ 1, 8 }, .float32), makeBufTensor(0x30000, 0, &.{ 2, 8 }, .float32), .sub);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.elemwise_broadcast_contract), &qs.ops.elemwise_broadcast_contract, .bcast_f32, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.tileBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 3, 4 }, .bfloat16), 2, 4, 3);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.tile_bf16_contract), &qs.ops.tile_bf16_contract, .metal, CountingMock.dispatchedPipelines());
+    }
+
+    // 5. fillBf16, fillU32, fillF32, fillAny, cast, sigmoid
+    {
+        CountingMock.resetCounts();
+        try qs.ops.fillBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{16}, .bfloat16), 1.0);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.fill_bf16_contract), &qs.ops.fill_bf16_contract, .vec8, CountingMock.dispatchedPipelines());
+        CountingMock.resetCounts();
+        try qs.ops.fillBf16(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{4}, .bfloat16), 1.0);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.fill_bf16_contract), &qs.ops.fill_bf16_contract, .scalar, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.fillU32(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{64}, .uint32), 7);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.fill_u32_contract), &qs.ops.fill_u32_contract, .vec16, CountingMock.dispatchedPipelines());
+        CountingMock.resetCounts();
+        try qs.ops.fillU32(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{8}, .uint32), 7);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.fill_u32_contract), &qs.ops.fill_u32_contract, .vec4, CountingMock.dispatchedPipelines());
+        CountingMock.resetCounts();
+        try qs.ops.fillU32(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{3}, .uint32), 7);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.fill_u32_contract), &qs.ops.fill_u32_contract, .scalar, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.fillF32(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{64}, .float32), 1.5);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.fill_f32_contract), &qs.ops.fill_f32_contract, .vec16, CountingMock.dispatchedPipelines());
+        CountingMock.resetCounts();
+        try qs.ops.fillF32(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{8}, .float32), 1.5);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.fill_f32_contract), &qs.ops.fill_f32_contract, .vec4, CountingMock.dispatchedPipelines());
+        CountingMock.resetCounts();
+        try qs.ops.fillF32(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{3}, .float32), 1.5);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.fill_f32_contract), &qs.ops.fill_f32_contract, .scalar, CountingMock.dispatchedPipelines());
+
+        // cast: all 7 routes
+        const cast_pairs = [_]struct { s: DType, d: DType, r: qs.ops.CastRoute }{
+            .{ .s = .bfloat16, .d = .float32, .r = .bf16_to_f32 },
+            .{ .s = .float32, .d = .bfloat16, .r = .f32_to_bf16 },
+            .{ .s = .int32, .d = .uint32, .r = .u32_to_u32 },
+            .{ .s = .int32, .d = .float32, .r = .i32_to_f32 },
+            .{ .s = .float32, .d = .int32, .r = .f32_to_i32 },
+            .{ .s = .int32, .d = .bfloat16, .r = .i32_to_bf16 },
+            .{ .s = .bfloat16, .d = .int32, .r = .bf16_to_i32 },
+        };
+        for (cast_pairs) |cp| {
+            CountingMock.resetCounts();
+            try qs.ops.cast(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{8}, cp.s), makeBufTensor(0x20000, 0, &.{8}, cp.d));
+            try expectDispatchedInRoute(@TypeOf(qs.ops.cast_contract), &qs.ops.cast_contract, cp.r, CountingMock.dispatchedPipelines());
+        }
+
+        // sigmoid: all 4 routes
+        const sig_cases = [_]struct { ord: qs.types.MathOrder, dt: DType, r: qs.ops.SigmoidRoute }{
+            .{ .ord = .fast_lossless, .dt = .bfloat16, .r = .metal_fast_bf16 },
+            .{ .ord = .mlx, .dt = .bfloat16, .r = .metal_mlx_bf16 },
+            .{ .ord = .fast_lossless, .dt = .float32, .r = .metal_fast_f32 },
+            .{ .ord = .mlx, .dt = .float32, .r = .metal_mlx_f32 },
+        };
+        for (sig_cases) |sc| {
+            qs.types.setMathOrder(sc.ord);
+            CountingMock.resetCounts();
+            try qs.ops.sigmoid(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{8}, sc.dt), makeBufTensor(0x20000, 0, &.{8}, sc.dt));
+            try expectDispatchedInRoute(@TypeOf(qs.ops.sigmoid_contract), &qs.ops.sigmoid_contract, sc.r, CountingMock.dispatchedPipelines());
+        }
+    }
+
+    // 6. copyStrided: all 8 routes (including stride-capable strided src)
+    {
+        // vec16_2d
+        CountingMock.resetCounts();
+        try qs.ops.copyStrided(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 8 }, &.{ 16, 1 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16));
+        try expectDispatchedInRoute(@TypeOf(qs.ops.copy_strided_contract), &qs.ops.copy_strided_contract, .vec16_2d, CountingMock.dispatchedPipelines());
+        // vec16_nd
+        CountingMock.resetCounts();
+        try qs.ops.copyStrided(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 3, 8 }, &.{ 100, 16, 1 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 3, 8 }, .bfloat16));
+        try expectDispatchedInRoute(@TypeOf(qs.ops.copy_strided_contract), &qs.ops.copy_strided_contract, .vec16_nd, CountingMock.dispatchedPipelines());
+        // bf16x4_2d
+        CountingMock.resetCounts();
+        try qs.ops.copyStrided(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 4 }, &.{ 8, 1 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 4 }, .bfloat16));
+        try expectDispatchedInRoute(@TypeOf(qs.ops.copy_strided_contract), &qs.ops.copy_strided_contract, .bf16x4_2d, CountingMock.dispatchedPipelines());
+        // bf16x4_nd
+        CountingMock.resetCounts();
+        try qs.ops.copyStrided(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 3, 4 }, &.{ 100, 8, 1 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 3, 4 }, .bfloat16));
+        try expectDispatchedInRoute(@TypeOf(qs.ops.copy_strided_contract), &qs.ops.copy_strided_contract, .bf16x4_nd, CountingMock.dispatchedPipelines());
+        // transpose_tiled_u16
+        CountingMock.resetCounts();
+        try qs.ops.copyStrided(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 8, 8 }, &.{ 1, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 8, 8 }, .bfloat16));
+        try expectDispatchedInRoute(@TypeOf(qs.ops.copy_strided_contract), &qs.ops.copy_strided_contract, .transpose_tiled_u16, CountingMock.dispatchedPipelines());
+        // gen_2d_u16
+        CountingMock.resetCounts();
+        try qs.ops.copyStrided(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 4, 3 }, &.{ 8, 2 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 4, 3 }, .bfloat16));
+        try expectDispatchedInRoute(@TypeOf(qs.ops.copy_strided_contract), &qs.ops.copy_strided_contract, .gen_2d_u16, CountingMock.dispatchedPipelines());
+        // gen_3d_u16
+        CountingMock.resetCounts();
+        try qs.ops.copyStrided(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 3, 3 }, &.{ 40, 8, 2 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 3, 3 }, .bfloat16));
+        try expectDispatchedInRoute(@TypeOf(qs.ops.copy_strided_contract), &qs.ops.copy_strided_contract, .gen_3d_u16, CountingMock.dispatchedPipelines());
+        // generic_nd
+        CountingMock.resetCounts();
+        try qs.ops.copyStrided(dev, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 2, 3 }, &.{ 8, 2 }, .float32), makeBufTensor(0x20000, 0, &.{ 2, 3 }, .float32));
+        try expectDispatchedInRoute(@TypeOf(qs.ops.copy_strided_contract), &qs.ops.copy_strided_contract, .generic_nd, CountingMock.dispatchedPipelines());
+    }
+
+    // 7. rope & ropeDynamic (all 3 routes), reduceAxis (all 4 routes), softmaxAxisPrecise (all 3 routes)
+    {
+        const rope_cases = [_]struct { ord: qs.types.MathOrder, dt: DType, r: qs.ops.RopeRoute }{
+            .{ .ord = .fast_lossless, .dt = .bfloat16, .r = .metal_fast_bf16 },
+            .{ .ord = .mlx, .dt = .bfloat16, .r = .metal_mlx_bf16 },
+            .{ .ord = .fast_lossless, .dt = .float32, .r = .metal_f32 },
+        };
+        const off = makeBufTensor(0x30000, 0, &.{1}, .int32);
+        for (rope_cases) |rc| {
+            qs.types.setMathOrder(rc.ord);
+            CountingMock.resetCounts();
+            try qs.ops.rope(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, rc.dt), makeBufTensor(0x20000, 0, &.{ 1, 2, 2, 8 }, rc.dt), 8, false, 10000.0, 1.0, 0);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.rope_contract), &qs.ops.rope_contract, rc.r, CountingMock.dispatchedPipelines());
+
+            CountingMock.resetCounts();
+            try qs.ops.ropeDynamic(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, rc.dt), off, makeBufTensor(0x20000, 0, &.{ 1, 2, 2, 8 }, rc.dt), 8, false, 10000.0, 1.0);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.rope_dynamic_contract), &qs.ops.rope_dynamic_contract, rc.r, CountingMock.dispatchedPipelines());
+        }
+
+        // reduceAxis: all 4 routes
+        qs.types.setMathOrder(.mlx);
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .sum);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_small_bf16, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .mean);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_row_bf16, CountingMock.dispatchedPipelines());
+
+        qs.types.setMathOrder(.fast_lossless);
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .max);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .small, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float32), makeBufTensor(0x20000, 0, &.{2}, .float32), 1, .sum);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .tree, CountingMock.dispatchedPipelines());
+
+        // softmaxAxisPrecise: all 3 routes
+        qs.types.setMathOrder(.mlx);
+        CountingMock.resetCounts();
+        try qs.ops.softmaxAxisPrecise(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 16 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 16 }, .bfloat16), 1, false);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.softmax_axis_contract), &qs.ops.softmax_axis_contract, .mlx_row, CountingMock.dispatchedPipelines());
+
+        qs.types.setMathOrder(.fast_lossless);
+        CountingMock.resetCounts();
+        try qs.ops.softmaxAxisPrecise(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 16 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 16 }, .bfloat16), 1, true);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.softmax_axis_contract), &qs.ops.softmax_axis_contract, .small, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.softmaxAxisPrecise(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float32), makeBufTensor(0x20000, 0, &.{ 2, 64 }, .float32), 1, true);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.softmax_axis_contract), &qs.ops.softmax_axis_contract, .tree, CountingMock.dispatchedPipelines());
+    }
+
+    // 8. sliceUpdate (vec16 inner_unit & scalar strided), sliceUpdateInplace, kvAppendBf16, kvAppendPairBf16 (fused & split)
+    {
+        qs.types.setMathOrder(.fast_lossless);
+        // vec16 inner_unit update
+        CountingMock.resetCounts();
+        try qs.ops.sliceUpdate(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 32 }, .bfloat16), makeStridedTensor(0x20000, 0, &.{ 2, 16 }, &.{ 32, 1 }, .bfloat16), &.{ 1, 8 });
+        try expectDispatchedInRoute(@TypeOf(qs.ops.slice_update_contract), &qs.ops.slice_update_contract, .vec16, CountingMock.dispatchedPipelines());
+
+        // scalar inner-stride-2 update
+        CountingMock.resetCounts();
+        try qs.ops.sliceUpdate(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), makeStridedTensor(0x20000, 0, &.{ 2, 4 }, &.{ 8, 2 }, .bfloat16), &.{ 1, 2 });
+        try expectDispatchedInRoute(@TypeOf(qs.ops.slice_update_contract), &qs.ops.slice_update_contract, .scalar, CountingMock.dispatchedPipelines());
+
+        // sliceUpdateInplace: kv_append & generic
+        CountingMock.resetCounts();
+        try qs.ops.sliceUpdateInplace(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 2, 4, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 1, 2, 1, 8 }, .bfloat16), &.{ 0, 0, 1, 0 });
+        try expectDispatchedInRoute(@TypeOf(qs.ops.slice_update_inplace_contract), &qs.ops.slice_update_inplace_contract, .kv_append, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.sliceUpdateInplace(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 4, 8 }, .bfloat16), makeStridedTensor(0x20000, 0, &.{ 2, 4 }, &.{ 8, 2 }, .bfloat16), &.{ 1, 2 });
+        try expectDispatchedInRoute(@TypeOf(qs.ops.slice_update_inplace_contract), &qs.ops.slice_update_inplace_contract, .generic, CountingMock.dispatchedPipelines());
+
+        // kvAppendBf16 & kvAppendPairBf16 (fused + split)
+        const ks = makeBufTensor(0x10000, 0, &.{ 1, 2, 1, 8 }, .bfloat16);
+        const vs = makeBufTensor(0x20000, 0, &.{ 1, 2, 1, 8 }, .bfloat16);
+        const kd = makeBufTensor(0x30000, 0, &.{ 1, 2, 4, 8 }, .bfloat16);
+        const vd = makeBufTensor(0x40000, 0, &.{ 1, 2, 4, 8 }, .bfloat16);
+
+        CountingMock.resetCounts();
+        try qs.ops.kvAppendBf16(dev, &cache, &enc, ks, kd, 0);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.kv_append_bf16_contract), &qs.ops.kv_append_bf16_contract, .metal, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.kvAppendPairBf16(dev, &cache, &enc, ks, vs, kd, vd, 0);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.kv_append_pair_contract), &qs.ops.kv_append_pair_contract, .fused, CountingMock.dispatchedPipelines());
+
+        const vs_diff_d = makeBufTensor(0x20000, 0, &.{ 1, 2, 1, 16 }, .bfloat16);
+        const vd_diff_d = makeBufTensor(0x40000, 0, &.{ 1, 2, 4, 16 }, .bfloat16);
+        CountingMock.resetCounts();
+        try qs.ops.kvAppendPairBf16(dev, &cache, &enc, ks, vs_diff_d, kd, vd_diff_d, 0);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.kv_append_pair_contract), &qs.ops.kv_append_pair_contract, .split, CountingMock.dispatchedPipelines());
+    }
+}

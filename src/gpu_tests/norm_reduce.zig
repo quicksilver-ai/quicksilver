@@ -724,3 +724,141 @@ test "gpu: #667 ops_norm_reduce softmaxAxis fast_lossless small/tree (bf16/f32)"
         }
     }
 }
+
+test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    defer qs.types.setMathOrder(null);
+
+    // ops.rmsNorm: strided x (stride[0]=2*H), strided weight (stride[0]=2), and strided out
+    // must be refused with InvalidShape on both Metal fast_lossless and Metal mlx routes,
+    // while contiguous controls succeed and match CPU reference.
+    const M: usize = 2;
+    const H: usize = 8;
+    const eps: f32 = 1e-5;
+
+    for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+        qs.types.setMathOrder(ord);
+        try arena.reset();
+
+        // BF16 cases
+        {
+            const x_backing = try arena.allocTensor(&.{ @intCast(M), @intCast(2 * H) }, .bfloat16);
+            const w_backing = try arena.allocTensor(&.{@intCast(2 * H)}, .bfloat16);
+            const x_contig = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+            const w_contig = try arena.allocTensor(&.{@intCast(H)}, .bfloat16);
+            const out_backing = try arena.allocTensor(&.{ @intCast(M), @intCast(2 * H) }, .bfloat16);
+            const out_contig = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+
+            const xb = x_backing.hostSlice(u16).?;
+            const xc = x_contig.hostSlice(u16).?;
+            for (0..M) |r| {
+                for (0..H) |c| {
+                    const v = qs.f32ToBf16(@as(f32, @floatFromInt(r * H + c + 1)) * 0.25);
+                    xb[r * (2 * H) + c] = v;
+                    xb[r * (2 * H) + H + c] = qs.f32ToBf16(-99.0);
+                    xc[r * H + c] = v;
+                }
+            }
+            const wb = w_backing.hostSlice(u16).?;
+            const wc = w_contig.hostSlice(u16).?;
+            for (0..H) |c| {
+                const v = qs.f32ToBf16(1.0 + @as(f32, @floatFromInt(c)) * 0.125);
+                wb[2 * c] = v;
+                wb[2 * c + 1] = qs.f32ToBf16(-77.0);
+                wc[c] = v;
+            }
+
+            var x_strided = x_backing;
+            x_strided.shape[1] = @intCast(H);
+
+            var w_strided = w_backing;
+            w_strided.shape[0] = @intCast(H);
+            w_strided.strides[0] = 2;
+
+            var out_strided = out_backing;
+            out_strided.shape[1] = @intCast(H);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_strided, w_contig, out_contig, eps));
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig, w_strided, out_contig, eps));
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig, w_contig, out_strided, eps));
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig, w_contig, out_contig, eps);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const got = out_contig.hostSlice(u16).?;
+            for (0..M) |r| {
+                var sum_sq: f32 = 0.0;
+                for (0..H) |c| {
+                    const xf = qs.bf16ToF32(xc[r * H + c]);
+                    sum_sq += xf * xf;
+                }
+                const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(H)) + eps);
+                for (0..H) |c| {
+                    const want = qs.bf16ToF32(xc[r * H + c]) * inv_rms * qs.bf16ToF32(wc[c]);
+                    try std.testing.expectApproxEqAbs(want, qs.bf16ToF32(got[r * H + c]), 0.05);
+                }
+            }
+        }
+
+        // F32 cases
+        {
+            const x_backing = try arena.allocTensor(&.{ @intCast(M), @intCast(2 * H) }, .float32);
+            const w_backing = try arena.allocTensor(&.{@intCast(2 * H)}, .float32);
+            const x_contig = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .float32);
+            const w_contig = try arena.allocTensor(&.{@intCast(H)}, .float32);
+            const out_contig = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .float32);
+
+            const xb = x_backing.hostSlice(f32).?;
+            const xc = x_contig.hostSlice(f32).?;
+            for (0..M) |r| {
+                for (0..H) |c| {
+                    const v: f32 = @as(f32, @floatFromInt(r * H + c + 1)) * 0.25;
+                    xb[r * (2 * H) + c] = v;
+                    xb[r * (2 * H) + H + c] = -99.0;
+                    xc[r * H + c] = v;
+                }
+            }
+            const wb = w_backing.hostSlice(f32).?;
+            const wc = w_contig.hostSlice(f32).?;
+            for (0..H) |c| {
+                const v: f32 = 1.0 + @as(f32, @floatFromInt(c)) * 0.125;
+                wb[2 * c] = v;
+                wb[2 * c + 1] = -77.0;
+                wc[c] = v;
+            }
+
+            var x_strided = x_backing;
+            x_strided.shape[1] = @intCast(H);
+            var w_strided = w_backing;
+            w_strided.shape[0] = @intCast(H);
+            w_strided.strides[0] = 2;
+
+            var cb = try ctx.beginCommandBuffer(true);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_strided, w_contig, out_contig, eps));
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig, w_strided, out_contig, eps));
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig, w_contig, out_contig, eps);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const got = out_contig.hostSlice(f32).?;
+            for (0..M) |r| {
+                var sum_sq: f32 = 0.0;
+                for (0..H) |c| sum_sq += xc[r * H + c] * xc[r * H + c];
+                const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(H)) + eps);
+                for (0..H) |c| {
+                    const want = xc[r * H + c] * inv_rms * wc[c];
+                    try std.testing.expectApproxEqAbs(want, got[r * H + c], 1e-4);
+                }
+            }
+        }
+    }
+}
