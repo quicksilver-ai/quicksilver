@@ -6394,7 +6394,7 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
 
 test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field-by-field" {
     const alloc = std.testing.allocator;
-    const dm = @import("devmatch");
+    const dm = @import("quickdevice").devmatch;
 
     const expectOptEq = struct {
         fn run(want: ?[]const u8, got: ?[]const u8) !void {

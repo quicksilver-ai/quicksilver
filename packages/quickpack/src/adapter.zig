@@ -12,7 +12,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const devmatch = @import("devmatch");
+const devmatch = @import("quickdevice").devmatch;
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");

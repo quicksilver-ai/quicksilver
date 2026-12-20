@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const devmatch = @import("devmatch");
+const devmatch = @import("quickdevice").devmatch;
 const qsyaml = @import("qsyaml");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
