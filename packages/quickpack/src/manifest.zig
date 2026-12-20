@@ -264,13 +264,54 @@ fn decodeFilePath(a: Allocator, path: []const u8) ![]u8 {
     return buf.toOwnedSlice(a);
 }
 
-/// Exact tags always use the tags namespace, even if a branch shares the name.
-pub fn exactTag(a: Allocator, fields: *const qsyaml.Map) !?[]u8 {
-    const tag = (fields.getOptionalString("tag", null) catch return error.InvalidVersion) orelse return null;
-    if (fields.get("rev") != null or fields.get("version") != null) return error.ConflictingRevision;
-    if (!isSafeSubdir(tag) or std.mem.indexOf(u8, tag, "..") != null or
-        std.mem.indexOfAny(u8, tag, " ~^?*[") != null) return error.InvalidVersion;
-    return try std.fmt.allocPrint(a, "refs/tags/{s}", .{tag});
+/// Single owner for Decision 10 selector validation across all four dependency parsers
+/// (`manifest.zig`, `recipe.zig`, `adapter.zig`, `qpk add`).
+/// Applies explicit `version`, `tag`, and/or `rev` selectors onto `(target_version, target_rev)`
+/// which may already hold a shorthand-parsed selector and `ref_from_default` flag:
+/// - Refuses any combination of two explicit selectors (`version`+`rev`, `version`+`tag`,
+///   `rev`+`tag`, or shorthand `@ref`/`@^ver` + explicit `version`/`tag`/`rev`) with
+///   `error.ConflictingRevision`.
+/// - Validates `version` as a SemVer range and `tag` as an exact git tag name (`error.InvalidVersion`).
+/// - Clears a default-filled `rev` (`ref_from_default.* == true`) when an explicit selector is applied.
+pub fn applyExplicitSelectors(
+    a: Allocator,
+    target_version: *?[]u8,
+    target_rev: *?[]u8,
+    ref_from_default: *bool,
+    explicit_version: ?[]const u8,
+    explicit_tag: ?[]const u8,
+    explicit_rev: ?[]const u8,
+) error{ ConflictingRevision, InvalidVersion, OutOfMemory }!void {
+    const new_count: u8 =
+        @as(u8, @intFromBool(explicit_version != null)) +
+        @as(u8, @intFromBool(explicit_tag != null)) +
+        @as(u8, @intFromBool(explicit_rev != null));
+    if (new_count == 0) return;
+    if (new_count > 1) return error.ConflictingRevision;
+
+    const has_explicit_prior = target_version.* != null or (target_rev.* != null and !ref_from_default.*);
+    if (has_explicit_prior) return error.ConflictingRevision;
+
+    if (explicit_version) |v| {
+        var parsed_range = semver.Range.parse(a, v) catch return error.InvalidVersion;
+        parsed_range.deinit(a);
+        try setOptDup(a, target_version, v);
+        if (target_rev.*) |old_rev| {
+            a.free(old_rev);
+            target_rev.* = null;
+        }
+        ref_from_default.* = false;
+    } else if (explicit_tag) |t| {
+        if (!isSafeSubdir(t) or std.mem.indexOf(u8, t, "..") != null or
+            std.mem.indexOfAny(u8, t, " ~^?*[") != null) return error.InvalidVersion;
+        const qualified = try std.fmt.allocPrint(a, "refs/tags/{s}", .{t});
+        if (target_rev.*) |old_rev| a.free(old_rev);
+        target_rev.* = qualified;
+        ref_from_default.* = false;
+    } else if (explicit_rev) |r| {
+        try setOptDup(a, target_rev, r);
+        ref_from_default.* = false;
+    }
 }
 
 fn localSpec(s: []const u8) ?[]const u8 {
@@ -1207,28 +1248,10 @@ fn parseDepFromMap(
         if (!isSafeSubdir(s)) return error.InvalidSubdir;
         try setOptDup(a, &dep.subdir, s);
     }
-    if (entries.get("version") != null and entries.get("rev") != null) return error.ConflictingRevision;
-    if (entries.getOptionalString("version", null) catch return error.InvalidVersion) |v| {
-        var parsed_range = semver.Range.parse(a, v) catch return error.InvalidVersion;
-        parsed_range.deinit(a);
-        if (dep.rev != null and !dep.ref_from_default) return error.ConflictingRevision;
-        try setOptDup(a, &dep.version, v);
-        if (dep.rev) |old_rev| {
-            a.free(old_rev);
-            dep.rev = null;
-        }
-        dep.ref_from_default = false;
-    }
-    if (try exactTag(a, entries)) |tag| {
-        if (dep.version != null) return error.ConflictingRevision;
-        if (dep.rev) |prev| a.free(prev);
-        dep.rev = tag;
-        dep.ref_from_default = false;
-    } else if (entries.getOptionalString("rev", null) catch return error.InvalidVersion) |s| {
-        if (dep.version != null) return error.ConflictingRevision;
-        try setOptDup(a, &dep.rev, s);
-        dep.ref_from_default = false;
-    }
+    const explicit_version = entries.getOptionalString("version", null) catch return error.InvalidVersion;
+    const explicit_tag = entries.getOptionalString("tag", null) catch return error.InvalidVersion;
+    const explicit_rev = entries.getOptionalString("rev", null) catch return error.InvalidVersion;
+    try applyExplicitSelectors(a, &dep.version, &dep.rev, &dep.ref_from_default, explicit_version, explicit_tag, explicit_rev);
     if (entries.getOptionalString("sha256", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.sha256, s);
     if (entries.getOptionalString("build", null) catch return error.InvalidManifest) |s| try setOptDup(a, &dep.build_cmd, s);
     if (entries.getOptionalMap("limits", null) catch return error.InvalidLimits) |lim_map| {
@@ -1554,10 +1577,10 @@ pub fn slotKeyDigest(base_identity: []const u8, commit: ?[]const u8) [32]u8 {
     hashField(&h, "qpk-slot-key-v1");
     hashField(&h, base_identity);
     if (commit) |c| {
+        std.debug.assert(c.len <= 64);
         var lower_buf: [64]u8 = undefined;
-        const len = @min(c.len, lower_buf.len);
-        for (c[0..len], 0..) |ch, i| lower_buf[i] = std.ascii.toLower(ch);
-        hashField(&h, lower_buf[0..len]);
+        for (c, 0..) |ch, i| lower_buf[i] = std.ascii.toLower(ch);
+        hashField(&h, lower_buf[0..c.len]);
     } else {
         hashField(&h, "");
     }
@@ -1743,10 +1766,6 @@ pub const LockEntry = struct {
             if (edge.isRoot()) return false;
         }
         return true;
-    }
-
-    pub fn hasRootEdge(self: *const LockEntry) bool {
-        return !self.isTransitive();
     }
 
     pub fn rootEdge(self: *const LockEntry) ?*const LockEdge {
@@ -1995,7 +2014,7 @@ pub fn parseBaseIdentity(raw: []const u8) error{ LegacyLockfile, InvalidLockfile
     const colon = std.mem.indexOfScalar(u8, raw, ':') orelse return error.InvalidLockfile;
     const tag = raw[0..colon];
     const hex = raw[colon + 1 ..];
-    if (!isSafeName(tag) or hex.len == 0) return error.InvalidLockfile;
+    if (!isSafeName(tag)) return error.InvalidLockfile;
     if (!std.mem.eql(u8, tag, BASE_INPUTS_TAG)) return error.LegacyLockfile;
     if (!isLowerHex64(hex)) return error.InvalidLockfile;
     return .{ .tag = tag, .hex = hex };
@@ -2297,13 +2316,6 @@ pub const Lockfile = struct {
         return std.fmt.bytesToHex(digest, .lower);
     }
 
-    pub fn clearRequesters(self: *Lockfile) void {
-        for (self.entries.items) |*e| {
-            for (e.edges.items) |*edge| edge.deinit(self.allocator);
-            e.edges.clearRetainingCapacity();
-        }
-    }
-
     pub fn pruneUnvisited(self: *Lockfile) void {
         var i = self.entries.items.len;
         while (i > 0) {
@@ -2401,6 +2413,17 @@ pub const Lockfile = struct {
             for (key) |*c| c.* = std.ascii.toLower(c.*);
             if (slots.contains(key)) return error.InvalidLockfile;
             try slots.put(a, key, 0);
+        }
+        if (strict_v3) {
+            // Every transitive edge's `from` must name a slot present in this lockfile
+            // (root markers `root:<project>` were already validated by `validateLockEdge`).
+            for (self.entries.items) |*e| {
+                for (e.edges.items) |*edge| {
+                    if (!edge.isRoot() and self.findEntry(edge.from) == null) {
+                        return error.InvalidLockfile;
+                    }
+                }
+            }
         }
     }
 

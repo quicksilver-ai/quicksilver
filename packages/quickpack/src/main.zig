@@ -399,22 +399,14 @@ fn cmdAdd(
         dep.subdir = dup;
     }
     if (explicit_version) |ver| {
-        if (dep.rev != null and !dep.ref_from_default) {
-            std.debug.print("qpk add: cannot specify both explicit revision '{s}' and --version '{s}'\n", .{ dep.rev.?, ver });
-            return error.ConflictingRevision;
-        }
-        var r = semver.Range.parse(allocator, ver) catch {
-            std.debug.print("qpk add: invalid --version SemVer range '{s}'\n", .{ver});
-            return error.InvalidVersion;
+        manifest.applyExplicitSelectors(allocator, &dep.version, &dep.rev, &dep.ref_from_default, ver, null, null) catch |err| {
+            if (err == error.ConflictingRevision) {
+                std.debug.print("qpk add: cannot specify both explicit revision/version and --version '{s}'\n", .{ver});
+            } else if (err == error.InvalidVersion) {
+                std.debug.print("qpk add: invalid --version SemVer range '{s}'\n", .{ver});
+            }
+            return err;
         };
-        r.deinit(allocator);
-        const dup = try allocator.dupe(u8, ver);
-        if (dep.version) |old| allocator.free(old);
-        dep.version = dup;
-        if (dep.rev) |old_rev| {
-            allocator.free(old_rev);
-            dep.rev = null;
-        }
     }
     if (explicit_sha) |h| {
         const dup = try allocator.dupe(u8, h);

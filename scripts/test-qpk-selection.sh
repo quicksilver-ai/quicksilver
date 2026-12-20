@@ -1048,9 +1048,7 @@ g2x_commit 1.0.0 v1.0.0
 g2x_commit 1.3.0 v1.3.0
 g2x_commit 1.5.0 v1.5.0
 g2x_commit 2.0.0 v2.0.0
-g2x_v100_sha=$(git -C "$tmp/g2x" rev-parse 'v1.0.0^{commit}')
 g2x_v130_sha=$(git -C "$tmp/g2x" rev-parse 'v1.3.0^{commit}')
-g2x_v150_sha=$(git -C "$tmp/g2x" rev-parse 'v1.5.0^{commit}')
 
 # Repo g2p (for stale-edge 1a & late-pin 1b):
 # p@v1.0.0 depends on backend x ^1.3; p@v1.5.0 depends on backend x <1.2.
@@ -1267,7 +1265,7 @@ libs:
   x:
     source: github
     repo: fixture/g1x
-    rev: $short_sha
+    rev: "$short_sha"
 YAML
 if "$qpk" lock >shortsha.log 2>&1; then
   echo "Decision 11: short-SHA rev was unexpectedly accepted" >&2
@@ -1310,7 +1308,7 @@ backends:
   x:
     source: github
     repo: fixture/g2x
-    rev: $g2x_v130_sha
+    rev: "$g2x_v130_sha"
 YAML
 cat > "$tmp/g2-be-tag/quickpack.yaml" <<'YAML'
 package:
@@ -1334,7 +1332,7 @@ libs:
   x:
     source: github
     repo: fixture/g2x
-    rev: $g2x_v130_sha
+    rev: "$g2x_v130_sha"
   p1:
     source: path
     path: $tmp/g2-p1
@@ -1461,7 +1459,7 @@ libs:
   p:
     source: github
     repo: fixture/g2p
-    rev: $g2p_v100_sha
+    rev: "$g2p_v100_sha"
 backends:
   x:
     source: github
@@ -1683,7 +1681,7 @@ libs:
     source: github
     repo: fixture/mono418
     subdir: packages/quickbatch
-    rev: $qb_010_sha
+    rev: "$qb_010_sha"
 YAML
 cat > "$tmp/rev-parents/parent_rev_v020/quickpack.yaml" <<'YAML'
 package:
@@ -1909,7 +1907,7 @@ libs:
   x:
     source: github
     repo: fixture/g2x
-    rev: $g2x_v130_sha
+    rev: "$g2x_v130_sha"
 YAML
 cat > "$tmp/g3/w_v1/quickpack.yaml" <<'YAML'
 package:
@@ -1953,7 +1951,7 @@ backends:
   x:
     source: github
     repo: fixture/g2x
-    rev: $g2x_v130_sha
+    rev: "$g2x_v130_sha"
 YAML
 
 # 3(i) M17: partial `qpk lock yy` == full `qpk lock`, then cold --frozen passes!
@@ -2113,6 +2111,42 @@ done
 cmp "$tmp/g3-iv-part/quickpack.lock" "$tmp/g3-iv-fresh/quickpack.lock"
 (cd "$tmp/g3-iv-part" && test "$(cat .quickpack/backends/x/data.txt)" = v1.3.0 && "$qpk" verify)
 
+# 3(iv-b): Multi-slot (libs) kept range edge rebound by newly added pinned commit:
+# Lock binds lib x ^1.0 (for z) to v1.5.0; add root yy pinning lib x rev:<v1.3.0 sha>.
+# Because libs is multi-slot, `slot()` does not conflict; `checkKeptEdgesRebind` MUST
+# detect that kept `z -> x ^1.0` rebinds under tier (a) and escalate so partial `qpk lock yy`
+# converges to ONE shared slot at v1.3.0, byte-for-byte equal to full `qpk lock`!
+mkdir "$tmp/g3-ivb-part" "$tmp/g3-ivb-full"
+cd "$tmp/g3-ivb-part"
+cat > quickpack.yaml <<YAML
+package:
+  name: g3ivb
+libs:
+  z:
+    source: path
+    path: $tmp/g3/z_v1
+YAML
+"$qpk" lock
+test "$(cat .quickpack/libs/x/data.txt)" = v1.5.0
+cp -Rp . "$tmp/g3-ivb-full/"
+for dir in "$tmp/g3-ivb-part" "$tmp/g3-ivb-full"; do
+  cat > "$dir/quickpack.yaml" <<YAML
+package:
+  name: g3ivb
+libs:
+  z:
+    source: path
+    path: $tmp/g3/z_v1
+  yy:
+    source: path
+    path: $tmp/g3/z_pin13
+YAML
+done
+(cd "$tmp/g3-ivb-part" && "$qpk" lock yy)
+(cd "$tmp/g3-ivb-full" && "$qpk" lock)
+cmp "$tmp/g3-ivb-part/quickpack.lock" "$tmp/g3-ivb-full/quickpack.lock"
+(cd "$tmp/g3-ivb-part" && test "$(find .quickpack/libs -maxdepth 1 -name 'x*' -type d | wc -l)" -eq 1 && z_ivb=$("$qpk" path x --from z) && yy_ivb=$("$qpk" path x --from yy) && test "$z_ivb" = "$yy_ivb" && test "$(cat "$z_ivb/data.txt")" = v1.3.0 && "$qpk" verify)
+
 # 3(v) M18: Lock has transitive x at v1.5.0 kept for z; add root x ^2 and run `qpk lock x` ->
 # escalates, root x owns plain x (v2.0.0), equal to full `qpk lock`!
 mkdir "$tmp/g3-v-part" "$tmp/g3-v-full"
@@ -2217,7 +2251,7 @@ libs:
   x:
     source: github
     repo: fixture/g2x
-    rev: $g2x_v130_sha
+    rev: "$g2x_v130_sha"
   adapted_parent:
     source: path
     path: $tmp/g5-p02/raw_parent
@@ -2240,7 +2274,7 @@ libs:
   x:
     source: github
     repo: fixture/g2x
-    rev: $g2x_v130_sha
+    rev: "$g2x_v130_sha"
   adapted_parent:
     source: path
     path: $tmp/g5-p02/raw_parent
@@ -2273,7 +2307,7 @@ libs:
   x:
     source: github
     repo: fixture/g1x
-    rev: $g1x_head_sha
+    rev: "$g1x_head_sha"
 YAML
 cat > "$tmp/g5-p06/y_v2/quickpack.yaml" <<'YAML'
 package:
@@ -2295,7 +2329,7 @@ libs:
   x:
     source: github
     repo: fixture/g1x
-    rev: $g1x_head_sha
+    rev: "$g1x_head_sha"
   yy:
     source: path
     path: $tmp/g5-p06/y_v1
@@ -2311,7 +2345,7 @@ libs:
   x:
     source: github
     repo: fixture/g1x
-    rev: $g1x_head_sha
+    rev: "$g1x_head_sha"
   yy:
     source: path
     path: $tmp/g5-p06/y_v2
@@ -2334,7 +2368,7 @@ libs:
   x:
     source: github
     repo: fixture/g2x
-    rev: $g2x_v130_sha
+    rev: "$g2x_v130_sha"
   localp:
     source: path
     path: $tmp/nongit-418/dep

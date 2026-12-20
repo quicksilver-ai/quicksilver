@@ -333,10 +333,6 @@ pub const baseIdentitySha256 = manifest.baseIdentitySha256;
 pub const InstallOptions = struct {
     /// Store slot name for `installDepWithOptions` (defaults to `dep.name`).
     store_name: ?[]const u8 = null,
-    /// Optional snapshot lockfile for standalone `installDepWithOptions` calls.
-    snapshot: ?*const manifest.Lockfile = null,
-    /// Requester edge `from` label for standalone `installDepWithOptions` calls.
-    requester_from: []const u8 = "root:standalone",
     /// Pre-bound commit from `bindEdge` (always set by `GraphResolver`).
     bound_commit: ?[]const u8 = null,
     /// Pre-bound fetch ref from `bindEdge` (`refs/tags/<t>`, `refs/heads/<b>`, `HEAD`, or commit SHA).
@@ -1341,10 +1337,6 @@ pub const BoundEdge = struct {
     fetch_ref: ?[]u8 = null,
     /// True when this binding came from a matching snapshot record (excluded from tier (c)).
     from_record: bool = false,
-    /// True for `rev:` / `tag:` / `head` (pinned) edges.
-    is_pinned_edge: bool = false,
-    /// Non-owning snapshot slot name when matched via a snapshot record.
-    matched_slot_name: ?[]const u8 = null,
 
     pub fn deinit(self: *BoundEdge, a: Allocator) void {
         if (self.commit) |c| a.free(c);
@@ -1411,11 +1403,11 @@ pub fn bindEdge(
     // Rule 1: Self-pinned edges bind in any mode with 0 network.
     switch (dep.source) {
         .path => {
-            return .{ .is_pinned_edge = (dep.version == null) };
+            return .{};
         },
         .url => {
             try requireContentPin(dep);
-            return .{ .is_pinned_edge = (dep.version == null) };
+            return .{};
         },
         .github, .git, .hf => {
             if (dep.version == null) {
@@ -1428,7 +1420,6 @@ pub fn bindEdge(
                             .commit = commit_l,
                             .fetch_ref = fetch_r,
                             .from_record = false,
-                            .is_pinned_edge = true,
                         };
                     }
                 }
@@ -1456,8 +1447,6 @@ pub fn bindEdge(
             .tag = tag_d,
             .fetch_ref = fetch_r,
             .from_record = true,
-            .is_pinned_edge = mrec.edge.isPinned(),
-            .matched_slot_name = mrec.slot_name,
         };
     }
 
@@ -1477,8 +1466,6 @@ pub fn bindEdge(
                             .tag = tag_d,
                             .fetch_ref = fetch_r,
                             .from_record = true,
-                            .is_pinned_edge = (dep.version == null),
-                            .matched_slot_name = mrec.slot_name,
                         };
                     }
                 } else |_| {}
@@ -1498,7 +1485,6 @@ pub fn bindEdge(
                 .commit = commit_l,
                 .fetch_ref = fetch_r,
                 .from_record = false,
-                .is_pinned_edge = (dep.version == null),
             };
         }
         // `.github` or `.git` pinned (`rev:` / `tag:` / `head`).
@@ -1514,7 +1500,6 @@ pub fn bindEdge(
             .commit = commit_l,
             .fetch_ref = resolved_ref.ref,
             .from_record = false,
-            .is_pinned_edge = true,
         };
     }
 
@@ -1544,8 +1529,6 @@ pub fn bindEdge(
                 .tag = tag_d,
                 .fetch_ref = fetch_r,
                 .from_record = true,
-                .is_pinned_edge = false,
-                .matched_slot_name = mr.slot_name,
             };
         }
     }
@@ -1573,8 +1556,6 @@ pub fn bindEdge(
                 .tag = tag_d,
                 .fetch_ref = fetch_r,
                 .from_record = same_as_rec,
-                .is_pinned_edge = false,
-                .matched_slot_name = if (same_as_rec) valid_mrec.?.slot_name else null,
             };
         }
     }
@@ -1591,8 +1572,6 @@ pub fn bindEdge(
             .tag = tag_d,
             .fetch_ref = fetch_r,
             .from_record = true,
-            .is_pinned_edge = false,
-            .matched_slot_name = mr.slot_name,
         };
     }
 
@@ -1614,7 +1593,6 @@ pub fn bindEdge(
                 .tag = tag_d,
                 .fetch_ref = fetch_r,
                 .from_record = false,
-                .is_pinned_edge = false,
             };
         }
     }
@@ -1637,7 +1615,6 @@ pub fn bindEdge(
                 .tag = tag_d,
                 .fetch_ref = fetch_r,
                 .from_record = false,
-                .is_pinned_edge = false,
             };
         }
     }
@@ -1659,7 +1636,6 @@ pub fn bindEdge(
             .tag = tag_d,
             .fetch_ref = fetch_r,
             .from_record = false,
-            .is_pinned_edge = false,
         };
     }
 
@@ -2209,15 +2185,14 @@ pub fn installDepWithOptions(
     var standalone_bound: ?BoundEdge = null;
     defer if (standalone_bound) |*b| b.deinit(allocator);
     if (options.bound_commit == null and (dep.source == .github or dep.source == .git or dep.source == .hf)) {
-        const snap_ptr = options.snapshot orelse &empty_snap;
         const allow_res = options.allow_resolution and options.expected_fingerprint == null;
         standalone_bound = try bindEdge(
             allocator,
             io,
-            snap_ptr,
+            &empty_snap,
             dep,
             base_id,
-            options.requester_from,
+            "root:standalone",
             allow_res,
             .{ .update_skip = options.allow_update },
             options.git_listings orelse &standalone_git,
@@ -2813,7 +2788,6 @@ const ResolvedNode = struct {
     kind: manifest.DepKind,
     source: manifest.SourceKind,
     kept: bool = false,
-    is_root_owned: bool = false,
     /// Declared package manifest SemVer string, used ONLY for non-git (`path`/`url`/`hf`)
     /// post-fetch M26 range checks — never for git/github slot identity or sharing.
     non_git_declared_version: ?[]u8 = null,
@@ -3071,8 +3045,6 @@ const GraphResolver = struct {
     update_filter: []const []const u8,
     /// Kept `(from, base_id, want)` records from `detachRoots` (computed against `snapshot`).
     kept_edges: std.StringHashMapUnmanaged(void) = .empty,
-    /// Kept slot names from `detachRoots` (non-empty only when `walk_filter.len > 0`).
-    kept_slots: std.StringHashMapUnmanaged(void) = .empty,
     /// Snapshot tier (a) commits per group (v3 snapshot `rev:`/`head` records not skipped by update).
     snapshot_tier_a: CommitMap = .empty,
     /// Current walk's tier (a) commits per group.
@@ -3148,11 +3120,6 @@ const GraphResolver = struct {
             while (kit.next()) |kp| a.free(kp.*);
             self.kept_edges.deinit(a);
         }
-        {
-            var sit = self.kept_slots.keyIterator();
-            while (sit.next()) |kp| a.free(kp.*);
-            self.kept_slots.deinit(a);
-        }
         freeCommitMap(a, &self.snapshot_tier_a);
         freeCommitMap(a, &self.tier_a);
         {
@@ -3195,7 +3162,7 @@ const GraphResolver = struct {
 
     fn seedSnapshotTiers(self: *GraphResolver) FetchError!void {
         const a = self.allocator;
-        // Compute kept_edges / kept_slots from a temporary detached copy of `snapshot`
+        // Compute kept_edges from a temporary detached copy of `snapshot`
         // whenever a filter is active (partial run or escalated partial update).
         const active_filter = if (self.walk_filter.len > 0) self.walk_filter else self.update_filter;
         if (active_filter.len > 0 and !self.snapshot.isLegacy()) {
@@ -3205,12 +3172,6 @@ const GraphResolver = struct {
             for (detached.entries.items) |*e| {
                 if (e.edges.items.len == 0) continue;
                 const base_id = e.base_identity_sha256 orelse continue;
-                if (self.walk_filter.len > 0) {
-                    const skey = try a.dupe(u8, e.name);
-                    errdefer a.free(skey);
-                    const sgop = try self.kept_slots.getOrPut(a, skey);
-                    if (sgop.found_existing) a.free(skey);
-                }
                 for (e.edges.items) |*ed| {
                     const ek = try KeptEdgeKey.formatAlloc(a, ed.from, base_id, ed.want);
                     errdefer a.free(ek);
@@ -3384,7 +3345,6 @@ const GraphResolver = struct {
                 .kind = e.kind,
                 .source = e.source,
                 .kept = true,
-                .is_root_owned = e.hasRootEdge(),
                 .non_git_declared_version = non_git_ver,
             };
             errdefer node.deinit(a);
@@ -3733,7 +3693,6 @@ const GraphResolver = struct {
             // Non-git M26 check: even when sharing an existing path/url/hf slot, a declared range must hold.
             try self.checkNonGitRangeOnExisting(dep, existing, requester_from);
             try existing.appendRequirement(a, requester_from, want);
-            if (!is_transitive) existing.is_root_owned = true;
             const locked = self.walk_lock.findEntryMut(key) orelse return FetchError.IoFailed;
             const edge_from = try a.dupe(u8, requester_from);
             errdefer a.free(edge_from);
@@ -3914,7 +3873,6 @@ const GraphResolver = struct {
                 .kind = dep.kind,
                 .source = dep.source,
                 .kept = false,
-                .is_root_owned = !is_transitive,
                 .non_git_declared_version = non_git_ver,
             };
         };
@@ -4089,38 +4047,91 @@ const GraphResolver = struct {
         return null;
     }
 
-    /// Partial-run escalation check: after a partial walk finishes, evaluate `bindEdge`
-    /// for every kept record against the final `tier_a`. Escalate if any kept edge would rebind.
+    /// Partial-run escalation check: after a partial walk finishes, evaluate single-owner
+    /// `bindEdge` for every kept record against the final tiers. Escalate if any kept edge
+    /// would rebind to a different commit or tag; never swallow selector or allocation errors.
     fn checkKeptEdgesRebind(self: *GraphResolver) FetchError!bool {
         const a = self.allocator;
-        if (self.walk_filter.len == 0 or self.snapshot.isLegacy()) return false;
+        const allow_res = self.options.allow_resolution and self.options.expected_fingerprint == null;
+        if (!allow_res or self.walk_filter.len == 0 or self.snapshot.isLegacy()) return false;
         for (self.snapshot.entries.items) |*e| {
             const base_id = e.base_identity_sha256 orelse continue;
-            if (e.source != .github and e.source != .git) continue;
+            if (e.source != .github and e.source != .git and e.source != .hf) continue;
             const commit = e.commit orelse continue;
-            const ta = self.tier_a.get(base_id) orelse continue;
-            if (ta.items.len == 0) continue;
 
-            // Derive git URL from v3 clean `resolved` (`git+<url>`).
-            const git_url = if (std.mem.startsWith(u8, e.resolved, "git+"))
-                e.resolved["git+".len..]
-            else
-                continue;
             const base_name = manifest.packageBaseName(e.name);
-            var scope_buf: [2][]const u8 = undefined;
-            const scope_names = depScopeNames(base_name, e.subdir, &scope_buf);
-
-            for (e.edges.items) |*ed| {
-                if (!ed.isRange()) continue;
-                if (!self.isKeptEdge(ed.from, base_id, ed.want)) continue;
-                const ls_out = try self.gitListings().getOrFetch(a, self.io, git_url, self.options.tool_env);
-                var m_opt = semver.selectTagForCommits(a, ls_out, &.{ed.want}, scope_names, ta.items, &.{}) catch continue;
-                if (m_opt) |*tm| {
-                    defer tm.deinit(a);
-                    if (!std.ascii.eqlIgnoreCase(tm.commit_sha, commit)) {
+            var dep_repo: ?[]const u8 = null;
+            var dep_url: ?[]const u8 = null;
+            switch (e.source) {
+                .github => {
+                    const gh_prefix = "git+https://github.com/";
+                    if (!std.mem.startsWith(u8, e.resolved, gh_prefix) or !std.mem.endsWith(u8, e.resolved, ".git")) {
                         return true;
                     }
-                    if (ed.tag == null or !std.mem.eql(u8, ed.tag.?, tm.tag)) {
+                    dep_repo = e.resolved[gh_prefix.len .. e.resolved.len - ".git".len];
+                },
+                .git => {
+                    if (!std.mem.startsWith(u8, e.resolved, "git+")) return true;
+                    dep_url = e.resolved["git+".len..];
+                },
+                .hf => {
+                    if (!std.mem.startsWith(u8, e.resolved, "hf://")) return true;
+                    dep_repo = e.resolved["hf://".len..];
+                },
+                else => continue,
+            }
+
+            const ta_slice: []const []const u8 = if (self.tier_a.get(base_id)) |list| list.items else &.{};
+            const tc_slice: []const []const u8 = if (self.tier_c.get(base_id)) |list| list.items else &.{};
+
+            for (e.edges.items) |*ed| {
+                if (!self.isKeptEdge(ed.from, base_id, ed.want)) continue;
+                var synth_dep: manifest.DepSpec = .{
+                    .name = try a.dupe(u8, base_name),
+                    .kind = e.kind,
+                    .source = e.source,
+                };
+                defer synth_dep.deinit(a);
+                if (dep_repo) |r| synth_dep.repo = try a.dupe(u8, r);
+                if (dep_url) |u| synth_dep.url = try a.dupe(u8, u);
+                if (e.subdir) |sd| synth_dep.subdir = try a.dupe(u8, sd);
+                if (ed.isRange()) {
+                    synth_dep.version = try a.dupe(u8, ed.want);
+                } else if (ed.revRef()) |r| {
+                    synth_dep.rev = try a.dupe(u8, r);
+                }
+                var tb_list = if (ed.isRange() and (e.source == .github or e.source == .git))
+                    try self.collectTierBAlloc(&synth_dep, base_id)
+                else
+                    CommitList.empty;
+                defer freeCommitList(a, &tb_list);
+
+                var bound = try bindEdge(
+                    a,
+                    self.io,
+                    &self.snapshot,
+                    &synth_dep,
+                    base_id,
+                    ed.from,
+                    true,
+                    .{
+                        .tier_a = ta_slice,
+                        .tier_b = tb_list.items,
+                        .tier_c = tc_slice,
+                        .peers = &.{},
+                        .update_skip = false,
+                    },
+                    self.gitListings(),
+                    self.hfRevisions(),
+                    self.options.hf_api_base,
+                    self.options.tool_env,
+                );
+                defer bound.deinit(a);
+
+                const new_commit = bound.commit orelse return true;
+                if (!std.ascii.eqlIgnoreCase(new_commit, commit)) return true;
+                if (ed.isRange()) {
+                    if (ed.tag == null or bound.tag == null or !std.mem.eql(u8, ed.tag.?, bound.tag.?)) {
                         return true;
                     }
                 }

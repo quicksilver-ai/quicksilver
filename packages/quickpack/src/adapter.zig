@@ -307,6 +307,7 @@ fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.
         kind = manifest.DepKind.fromString(ks) orelse return error.InvalidAdapter;
     }
 
+    var ed_ref_from_default = false;
     var ed: ExtraDep = blk_ed: {
         if (dmap.getOptionalString("source", null) catch return error.InvalidSource) |ss| {
             if (manifest.SourceKind.fromString(ss)) |sk| {
@@ -319,6 +320,7 @@ fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.
             if (manifest.looksLikeShorthandSpec(ss)) {
                 var ds = try manifest.parseShorthandSpec(a, ss, dep_name, kind);
                 defer ds.deinit(a);
+                ed_ref_from_default = ds.ref_from_default;
                 break :blk_ed try ExtraDep.fromDepSpec(a, &ds);
             }
             return error.InvalidSource;
@@ -353,26 +355,9 @@ fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.
         if (ed.subdir) |old| a.free(old);
         ed.subdir = d;
     }
-    const has_ver = (dmap.getOptionalNullableString("version", null) catch return error.InvalidVersion) != null;
-    const has_rev = dmap.get("rev") != null;
-    if (has_ver and has_rev) return error.ConflictingRevision;
-    if (dmap.getOptionalNullableString("version", null) catch return error.InvalidVersion) |v| {
-        var r = semver.Range.parse(a, v) catch return error.InvalidVersion;
-        r.deinit(a);
-        const d = try a.dupe(u8, v);
-        if (ed.version) |old| a.free(old);
-        ed.version = d;
-        if (ed.rev) |old| {
-            a.free(old);
-            ed.rev = null;
-        }
-    }
-    if (dmap.getOptionalString("rev", null) catch return error.InvalidAdapter) |s| {
-        if (ed.version != null) return error.ConflictingRevision;
-        const d = try a.dupe(u8, s);
-        if (ed.rev) |old| a.free(old);
-        ed.rev = d;
-    }
+    const explicit_version = dmap.getOptionalNullableString("version", null) catch return error.InvalidVersion;
+    const explicit_rev = dmap.getOptionalString("rev", null) catch return error.InvalidAdapter;
+    try manifest.applyExplicitSelectors(a, &ed.version, &ed.rev, &ed_ref_from_default, explicit_version, null, explicit_rev);
     if (dmap.getOptionalString("sha256", null) catch return error.InvalidAdapter) |s| {
         const d = try a.dupe(u8, s);
         if (ed.sha256) |old| a.free(old);

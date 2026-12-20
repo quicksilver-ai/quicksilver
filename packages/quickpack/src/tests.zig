@@ -4014,12 +4014,16 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
             error.UnpinnedLockEntry,
             resolution.preflight(io, &lf_branch, &m_locked, "metal", sha64[0..64].*, false, &.{}),
         );
-        // `fetcher.installDepWithOptions` refuses the bad locked entry instead of falling back to `rev: main`.
+        // `fetcher.bindEdgeReplay` and `fetcher.installManifestDeps` refuse the bad locked entry
+        // instead of falling back to `rev: main`.
         try std.testing.expectError(
             fetcher.FetchError.UnpinnedLockEntry,
-            fetcher.installDepWithOptions(alloc, io, &m_locked.deps.items[0], "metal", .{
-                .snapshot = &lf_branch,
-                .requester_from = "root:r24",
+            fetcher.bindEdgeReplay(alloc, &lf_branch, &m_locked.deps.items[0], remote_base_id, "root:r24"),
+        );
+        try std.testing.expectError(
+            fetcher.FetchError.UnpinnedLockEntry,
+            fetcher.installManifestDeps(alloc, io, &m_locked, &lf_branch, &.{}, "metal", .{
+                .allow_resolution = false,
             }),
         );
     }
@@ -4230,28 +4234,30 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
     // 5. `allow_resolution = true` (`qpk lock`) resolves `rev: main` -> 40-hex commit_a;
     //    after `main` moves to commit_b, locked install honors commit_a and ignores moved `main`.
     {
-        var dep: manifest.DepSpec = .{
-            .name = try alloc.dupe(u8, "locked_hf"),
-            .kind = .weight,
-            .source = .hf,
-            .repo = try alloc.dupe(u8, "org/good"),
-            .rev = try alloc.dupe(u8, "main"),
-        };
-        defer dep.deinit(alloc);
-        var locked_le = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+        var m_hf = try manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: hf_lock_test
+            \\  version: 0.1.0
+            \\  license: MIT
+            \\weights:
+            \\  locked_hf:
+            \\    source: hf
+            \\    repo: org/good
+            \\    rev: main
+            \\
+        );
+        defer m_hf.deinit();
+
+        var snap_lf = manifest.Lockfile.init(alloc);
+        defer snap_lf.deinit();
+        _ = try fetcher.installManifestDeps(alloc, io, &m_hf, &snap_lf, &.{}, "metal", .{
             .store_root = store,
             .hf_api_base = base_url,
             .allow_resolution = true,
         });
-        try locked_le.addEdge(alloc, .{
-            .from = try alloc.dupe(u8, "root:standalone"),
-            .want = try alloc.dupe(u8, "rev:main"),
-        });
-        try std.testing.expectEqualStrings(commit_a, locked_le.commit.?);
-        var snap_lf = manifest.Lockfile.init(alloc);
-        defer snap_lf.deinit();
-        try snap_lf.upsert(locked_le);
-        const locked_sha = try alloc.dupe(u8, snap_lf.findEntry("locked_hf").?.sha256);
+        const locked_entry = snap_lf.findEntry("locked_hf").?;
+        try std.testing.expectEqualStrings(commit_a, locked_entry.commit.?);
+        const locked_sha = try alloc.dupe(u8, locked_entry.sha256);
         defer alloc.free(locked_sha);
 
         // Move remote `main` to commit_b.
@@ -4264,27 +4270,29 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         // Re-install with v3 snapshot and `allow_resolution = false`: stays at commit_a!
         const store2 = try std.fmt.allocPrint(alloc, "{s}/store2", .{root});
         defer alloc.free(store2);
-        var replayed = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+        var replay_lf = try snap_lf.clone(alloc);
+        defer replay_lf.deinit();
+        _ = try fetcher.installManifestDeps(alloc, io, &m_hf, &replay_lf, &.{}, "metal", .{
             .store_root = store2,
             .hf_api_base = base_url,
-            .snapshot = &snap_lf,
             .allow_resolution = false,
         });
-        defer replayed.deinit(alloc);
+        const replayed = replay_lf.findEntry("locked_hf").?;
         try std.testing.expectEqualStrings(commit_a, replayed.commit.?);
         try std.testing.expectEqualStrings(locked_sha, replayed.sha256);
 
         // Explicit `allow_update = true` (`qpk update`) resolves moved `main` -> commit_b.
         const store3 = try std.fmt.allocPrint(alloc, "{s}/store3", .{root});
         defer alloc.free(store3);
-        var updated = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+        var update_lf = try snap_lf.clone(alloc);
+        defer update_lf.deinit();
+        _ = try fetcher.installManifestDeps(alloc, io, &m_hf, &update_lf, &.{}, "metal", .{
             .store_root = store3,
             .hf_api_base = base_url,
-            .snapshot = &snap_lf,
             .allow_update = true,
             .allow_resolution = true,
         });
-        defer updated.deinit(alloc);
+        const updated = update_lf.findEntry("locked_hf").?;
         try std.testing.expectEqualStrings(commit_b, updated.commit.?);
         try std.testing.expect(!std.mem.eql(u8, locked_sha, updated.sha256));
     }
@@ -6907,6 +6915,14 @@ test "qpk-base-inputs-v1: invariance, sensitivity, default omission, and tag rou
         error.LegacyLockfile,
         manifest.parseBaseIdentity("qpk-base-inputs-v2:future-nonhex-digest"),
     );
+    try std.testing.expectError(
+        error.LegacyLockfile,
+        manifest.parseBaseIdentity("qpk-base-inputs-v2:"),
+    );
+    try std.testing.expectError(
+        error.InvalidLockfile,
+        manifest.parseBaseIdentity("qpk-base-inputs-v1:"),
+    );
     // Uppercase hex must be refused (formatBaseIdentity emits lowercase only).
     try std.testing.expectError(
         error.InvalidLockfile,
@@ -7699,6 +7715,55 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
             \\
         ),
     );
+    // Shorthand `@ref` combined with explicit `version` or `rev` must fail across adapter, manifest, and recipe.
+    try std.testing.expectError(
+        error.ConflictingRevision,
+        adapter.AdapterOverlay.parseFromYaml(alloc,
+            \\kind: cmake
+            \\extra_deps:
+            \\  x:
+            \\    source: "github:o/x@v1.0.0"
+            \\    version: "^1.0"
+            \\
+        ),
+    );
+    try std.testing.expectError(
+        error.ConflictingRevision,
+        adapter.AdapterOverlay.parseFromYaml(alloc,
+            \\kind: cmake
+            \\extra_deps:
+            \\  x:
+            \\    source: "github:o/x@v1.0.0"
+            \\    rev: v1.3.0
+            \\
+        ),
+    );
+    try std.testing.expectError(
+        error.ConflictingRevision,
+        manifest.Manifest.parseFromYaml(alloc,
+            \\package:
+            \\  name: m25
+            \\libs:
+            \\  x:
+            \\    source: "github:o/x@v1.0.0"
+            \\    rev: v1.3.0
+            \\
+        ),
+    );
+    try std.testing.expectError(
+        error.ConflictingRevision,
+        recipe.Recipe.parseFromYaml(alloc,
+            \\name: bad-shorthand-rev
+            \\match:
+            \\  os: macos
+            \\overrides:
+            \\  libs:
+            \\    x:
+            \\      source: "github:o/x@v1.0.0"
+            \\      rev: v1.3.0
+            \\
+        , null),
+    );
 
     // Decision 11 helper: isShortCommitSha accepts 4..39 and 41..63 hex, rejects full 40/64 and non-hex.
     try std.testing.expect(semver.isShortCommitSha("deadbeef"));
@@ -7708,7 +7773,7 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
     try std.testing.expect(!semver.isShortCommitSha("main"));
     try std.testing.expect(!semver.isShortCommitSha("v1.0.0"));
 
-    // resolveRefFromListing peels annotated tags and resolves HEAD/branches/tags.
+    // selectTagForCommits restricts selection to allowed commit SHAs.
     const sha_head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const sha_tag_obj = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const sha_v130 = "cccccccccccccccccccccccccccccccccccccccc";
@@ -7720,18 +7785,6 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
         sha_v130 ++ "\trefs/tags/v1.3.0^{}\n" ++
         sha_v150 ++ "\trefs/tags/v1.5.0\n";
 
-    const r_head = semver.resolveRefFromListing(listing, "HEAD").?;
-    try std.testing.expectEqualStrings(sha_head, r_head.commit_sha);
-    const r_main = semver.resolveRefFromListing(listing, "main").?;
-    try std.testing.expectEqualStrings(sha_head, r_main.commit_sha);
-    try std.testing.expectEqualStrings("refs/heads/main", r_main.canonical_ref);
-    const r_tag = semver.resolveRefFromListing(listing, "refs/tags/v1.3.0").?;
-    try std.testing.expectEqualStrings(sha_v130, r_tag.commit_sha);
-    const r_bare_tag = semver.resolveRefFromListing(listing, "v1.3.0").?;
-    try std.testing.expectEqualStrings(sha_v130, r_bare_tag.commit_sha);
-    try std.testing.expect(semver.resolveRefFromListing(listing, "ccccccc") == null);
-
-    // selectTagForCommits restricts selection to allowed commit SHAs.
     var m_restricted = (try semver.selectTagForCommits(alloc, listing, &.{"^1.0.0"}, &.{"x"}, &.{sha_v130}, &.{})).?;
     defer m_restricted.deinit(alloc);
     try std.testing.expectEqualStrings("v1.3.0", m_restricted.tag);
@@ -7748,6 +7801,16 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
         \\version: 3
         \\resolution: null
         \\packages:
+        \\  b:
+        \\    kind: libs
+        \\    source: path
+        \\    resolved: path:./b
+        \\    base_identity_sha256: "{s}"
+        \\    install_path: .quickpack/libs/b
+        \\    sha256: "sha256-tree-v2:{s}"
+        \\    edges:
+        \\      - from: root:demo
+        \\        want: head
         \\  {s}:
         \\    kind: libs
         \\    source: github
@@ -7761,11 +7824,33 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
         \\        want: "^1.0"
         \\        tag: v1.3.0
         \\
-    , .{ valid_slot, base_id, sha_v130, valid_slot, sha64 });
+    , .{ base_id, sha64, valid_slot, base_id, sha_v130, valid_slot, sha64 });
     defer alloc.free(good_suffixed_v3);
     var parsed_good = try manifest.Lockfile.parseFromYaml(alloc, good_suffixed_v3);
     defer parsed_good.deinit();
     try std.testing.expect(parsed_good.findEntry(valid_slot) != null);
+
+    // Transitive edge `from` that names no slot in the lockfile must fail closed.
+    const ghost_from_v3 = try std.fmt.allocPrint(alloc,
+        \\version: 3
+        \\resolution: null
+        \\packages:
+        \\  {s}:
+        \\    kind: libs
+        \\    source: github
+        \\    resolved: git+https://github.com/o/x.git
+        \\    base_identity_sha256: "{s}"
+        \\    commit: {s}
+        \\    install_path: .quickpack/libs/{s}
+        \\    sha256: "sha256-tree-v2:{s}"
+        \\    edges:
+        \\      - from: ghost
+        \\        want: "^1.0"
+        \\        tag: v1.3.0
+        \\
+    , .{ valid_slot, base_id, sha_v130, valid_slot, sha64 });
+    defer alloc.free(ghost_from_v3);
+    try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.parseFromYaml(alloc, ghost_from_v3));
 }
 
 test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via local hf_api_base" {
