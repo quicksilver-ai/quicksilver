@@ -243,18 +243,20 @@ libs:
     rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 YAML
 cat > "$R_VAL/quickpack.lock" <<'YAML'
-version: 2
+version: 3
 resolution: "0000000000000000000000000000000000000000000000000000000000000000"
 packages:
   dep1:
     kind: libs
     source: github
-    resolved: git+https://github.com/quicksilver-ai/quicksilver.git@5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
-    version: 0.1.0
-    git_ref: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
+    resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+    base_identity_sha256: "qpk-base-inputs-v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     commit: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
     install_path: .quickpack/libs/dep1
     sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    edges:
+      - from: "root:pkg-a"
+        want: "rev:5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 YAML
 git_f "$R_VAL" add -A && git_f "$R_VAL" commit -qm "root lock only"
 rc6b=0

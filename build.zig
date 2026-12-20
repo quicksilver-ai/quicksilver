@@ -1530,11 +1530,29 @@ pub fn build(b: *std.Build) void {
         .name = "qsyaml-test",
         .root_module = qsyaml_test_mod,
     });
+    const qsyaml_doc_parity_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qsyaml/src/doc_parity_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
+    });
+    const qsyaml_doc_parity_tests = b.addTest(.{
+        .name = "qsyaml-doc-parity-test",
+        .root_module = qsyaml_doc_parity_mod,
+    });
     const run_qsyaml_unit = b.addRunArtifact(qsyaml_unit_tests);
     const run_qsyaml_suite = b.addRunArtifact(qsyaml_suite_tests);
+    const run_qsyaml_doc_parity = b.addRunArtifact(qsyaml_doc_parity_tests);
+    run_qsyaml_doc_parity.setCwd(b.path("."));
+    run_qsyaml_doc_parity.has_side_effects = true;
     const qsyaml_test_step = b.step("qsyaml-test", "Run qsyaml strict-subset unit, fixture, round-trip, and fuzz tests");
     qsyaml_test_step.dependOn(&run_qsyaml_unit.step);
     qsyaml_test_step.dependOn(&run_qsyaml_suite.step);
+    qsyaml_test_step.dependOn(&run_qsyaml_doc_parity.step);
     test_step.dependOn(qsyaml_test_step);
 
     const qsyaml_oracle_mod = b.createModule(.{
@@ -2233,6 +2251,26 @@ pub fn build(b: *std.Build) void {
 
     const gpu_step = b.step("gpu-test", "Run live Apple Silicon Metal + NAX GPU verification tests");
     gpu_step.dependOn(&b.addRunArtifact(gpu_tests).step);
+
+    // Quantized mlx_* admission rows (#579): one process per row, so a row that panics fails alone.
+    const quant_rows_exe = b.addExecutable(.{
+        .name = "qs-quant-admit-rows",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/quant_admit_rows.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        }),
+    });
+    gpu_build_step.dependOn(&b.addInstallArtifact(quant_rows_exe, .{}).step);
+    const run_quant_rows = b.addRunArtifact(quant_rows_exe);
+    run_quant_rows.has_side_effects = true;
+    if (b.option([]const u8, "qs-rows", "Run only the quant admission rows whose id contains this text")) |rows_filter| {
+        run_quant_rows.addArg(rows_filter);
+    }
+    b.step("quant-admit-test", "Run the quantized mlx_* admission rows, one process per row").dependOn(&run_quant_rows.step);
+    if (filters.len == 0) gpu_step.dependOn(&run_quant_rows.step);
 
     // Qwen4 class-A kernel-group acceptance tests (26 rows: 21 Metal controls + 5 MLX-oracle-gated).
     // Single pinned davidtai/llm-test-infra import closure providing MLX-free microbench/core.zig (#18, #21).

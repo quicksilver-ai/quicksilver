@@ -1,0 +1,1332 @@
+//! Runtime, command buffers and graphs (CustomKernel, ReplayGraph, NativeGraph, NativeDirectSession, barriers, #481/#392 checks).
+//! New tests go in the matching src/gpu_tests/<area>.zig file.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const common = @import("common.zig");
+const requireResidencySets = common.requireResidencySets;
+const randUniform = common.randUniform;
+
+test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const a = try arena.allocTensor(&.{ 1, 256 }, .float32);
+    const b = try arena.allocTensor(&.{ 1, 256 }, .float32);
+    const out1 = try arena.allocTensor(&.{ 1, 256 }, .float32);
+    const out2 = try arena.allocTensor(&.{ 1, 256 }, .float32);
+
+    for (a.hostSlice(f32).?, 0..) |*v, i| v.* = @floatFromInt(i);
+    for (b.hostSlice(f32).?, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.5 + 1.0;
+
+    const desc: qs.custom_kernel.KernelDesc = .{
+        .name = "axpby_test",
+        .input_names = &.{ "a", "b" },
+        .output_names = &.{"out"},
+        .source =
+        \\  const uint tid = thread_position_in_grid.x;
+        \\  const uint N = uint(a_shape[1]);
+        \\  if (tid < N) {
+        \\    out[tid] = float(SCALE_INT) * a[tid] + b[tid];
+        \\  }
+        ,
+    };
+
+    var ev = try ctx.dev.createSharedEvent();
+    defer ev.deinit();
+
+    // Direct CustomKernel dispatch with SharedEvent signal (value 1).
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.custom_kernel.dispatch(
+            std.testing.allocator,
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            desc,
+            &.{ a, b },
+            &.{out1},
+            &.{.{ .name = "SCALE_INT", .value = .{ .int = 3 } }},
+            .{ 256, 1, 1 },
+            .{ 64, 1, 1 },
+        );
+        enc.end();
+        try cb.signalSharedEvent(ev, 1);
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(u64, 1), ev.signaledValue());
+
+    // Now test ReplayGraph waiting on SharedEvent=1 and signaling SharedEvent=2 with patched output!
+    var gen = try qs.custom_kernel.generateSource(
+        std.testing.allocator,
+        desc,
+        &.{ a, b },
+        &.{out1},
+        &.{.{ .name = "SCALE_INT", .value = .{ .int = 3 } }},
+    );
+    defer gen.deinit(std.testing.allocator);
+    const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .fast);
+
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var cmd = graph.beginCmd();
+    try cmd.bindTensor(0, a);
+    try cmd.bindBytes(1, std.mem.sliceAsBytes(a.shape[0..2]));
+    try cmd.bindTensor(2, b);
+    try cmd.bindPatchSlot(3, 0); // patched output tensor!
+    try cmd.finish(pso, .{ 256, 1, 1 }, .{ 64, 1, 1 }, false, false);
+
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        try cb.waitSharedEvent(ev, 1);
+        var enc = try cb.beginCompute();
+        try graph.replay(&enc, &.{out2});
+        enc.end();
+        try cb.signalSharedEvent(ev, 2);
+        const timing = try cb.commitAndWait();
+        std.debug.print("[quicksilver] ReplayGraph GPU time: {d:.4} ms\n", .{timing.elapsedMs()});
+    }
+    try std.testing.expectEqual(@as(u64, 2), ev.signaledValue());
+
+    const o1 = out1.hostSlice(f32).?;
+    const o2 = out2.hostSlice(f32).?;
+    for (0..256) |i| {
+        const exp: f32 = 3.0 * @as(f32, @floatFromInt(i)) + (@as(f32, @floatFromInt(i)) * 0.5 + 1.0);
+        try std.testing.expectEqual(exp, o1[i]);
+        try std.testing.expectEqual(o1[i], o2[i]);
+    }
+}
+
+test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_slice_update_inplace, TinyConstRing, takeAxisVec16Bf16)" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 1. TinyConstRing: permanent constant survives >512 ephemeral allocations; values match 0-ULP.
+    const perm_vals = [_]i32{ 42, -7, 1337, 99 };
+    const perm_sh = [_]c_int{4};
+    const perm_arr = m.mlx_array_new_data(@ptrCast(&perm_vals), &perm_sh, 1, .int32);
+    defer _ = m.mlx_array_free(perm_arr);
+    for (0..512) |iter| {
+        const tmp_v = [_]i32{ @intCast(iter), @intCast(iter + 1) };
+        const tmp_sh = [_]c_int{2};
+        const tmp = m.mlx_array_new_data(@ptrCast(&tmp_v), &tmp_sh, 1, .int32);
+        try std.testing.expectEqual(@as(i32, @intCast(iter)), m.mlx_array_data_int32(tmp).?[0]);
+        _ = m.mlx_array_free(tmp);
+    }
+    try std.testing.expectEqualSlices(i32, &perm_vals, m.mlx_array_data_int32(perm_arr).?[0..4]);
+
+    // 2. Vectorized `qs_take_axis_vec16_bf16`: 3D PLE gather `[V=16, L=4, D=256]` with uint32 & int32 (neg wrap) ids.
+    const ple_sh = [_]c_int{ 16, 4, 256 };
+    const ple_n = 16 * 4 * 256;
+    const ple_host = try std.testing.allocator.alloc(u16, ple_n);
+    defer std.testing.allocator.free(ple_host);
+    for (ple_host, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((idx % 251) + 1)) * 0.125);
+    const ple_tbl = m.mlx_array_new_data(@ptrCast(ple_host.ptr), &ple_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(ple_tbl);
+
+    const ids_i32_vals = [_]i32{ 0, 5, -1, 12 }; // -1 wraps to 15
+    const ids_sh = [_]c_int{4};
+    const ids_i32 = m.mlx_array_new_data(@ptrCast(&ids_i32_vals), &ids_sh, 1, .int32);
+    defer _ = m.mlx_array_free(ids_i32);
+
+    const ids_u32_vals = [_]u32{ 0, 5, 15, 12 };
+    const ids_u32 = m.mlx_array_new_data(@ptrCast(&ids_u32_vals), &ids_sh, 1, .uint32);
+    defer _ = m.mlx_array_free(ids_u32);
+
+    var ple_out_i = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ple_out_i);
+    var ple_out_u = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ple_out_u);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&ple_out_i, ple_tbl, ids_i32, 0, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&ple_out_u, ple_tbl, ids_u32, 0, s));
+
+    const pi = m.mlx_array_data_bfloat16(ple_out_i).?;
+    const pu = m.mlx_array_data_bfloat16(ple_out_u).?;
+    try std.testing.expectEqualSlices(u16, pi[0 .. 4 * 4 * 256], pu[0 .. 4 * 4 * 256]);
+    for (ids_u32_vals, 0..) |row_u, m_i| {
+        const exp_row = ple_host[row_u * 4 * 256 ..][0 .. 4 * 256];
+        const got_row = pi[m_i * 4 * 256 ..][0 .. 4 * 256];
+        try std.testing.expectEqualSlices(u16, exp_row, got_row);
+    }
+
+    // 3. Fast in-place slice update (`mlx_slice_update_inplace`): 4D KV cache `[1, 2, 32, 256]` bf16.
+    const kv_sh = [_]c_int{ 1, 2, 32, 256 };
+    var kv_cache = m.mlx_array_new();
+    defer _ = m.mlx_array_free(kv_cache);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&kv_cache, &kv_sh, 4, .bfloat16, s));
+    const kv_buf_before = (try m.asTensor(kv_cache)).mtl_buf;
+
+    const upd_sh = [_]c_int{ 1, 2, 3, 256 };
+    const upd_host = try std.testing.allocator.alloc(u16, 2 * 3 * 256);
+    defer std.testing.allocator.free(upd_host);
+    for (upd_host, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((idx % 97) + 1)) * 0.5);
+    const upd_arr = m.mlx_array_new_data(@ptrCast(upd_host.ptr), &upd_sh, 4, .bfloat16);
+    defer _ = m.mlx_array_free(upd_arr);
+
+    const st4 = [_]c_int{ 0, 0, 10, 0 };
+    const sp4 = [_]c_int{ 1, 2, 13, 256 };
+    const sr4 = [_]c_int{ 1, 1, 1, 1 };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(kv_cache, upd_arr, &st4, 4, &sp4, 4, &sr4, 4, s));
+    // Must mutate the exact same underlying GPU buffer in place!
+    try std.testing.expectEqual(kv_buf_before, (try m.asTensor(kv_cache)).mtl_buf);
+    const kv_ptr = m.mlx_array_data_bfloat16(kv_cache).?;
+    for (0..2) |h| {
+        for (0..32) |t_i| {
+            const dst_row = kv_ptr[(h * 32 + t_i) * 256 ..][0..256];
+            if (t_i >= 10 and t_i < 13) {
+                const exp_row = upd_host[(h * 3 + (t_i - 10)) * 256 ..][0..256];
+                try std.testing.expectEqualSlices(u16, exp_row, dst_row);
+            } else {
+                for (dst_row) |elem| try std.testing.expectEqual(@as(u16, 0), elem);
+            }
+        }
+    }
+
+    // 4. NativeDirectSession + 16-entry Epoch Ring wrap-around (18 async sessions) + targeted waitForEpoch.
+    const vec_sh = [_]c_int{ 4, 256 };
+    var a_host: [4 * 256]u16 = undefined;
+    for (&a_host, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((idx % 31) + 1)) * 0.25);
+    const a_arr = m.mlx_array_new_data(@ptrCast(&a_host), &vec_sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(a_arr);
+
+    var ep_first: u64 = 0;
+    var first_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(first_out);
+    for (0..18) |round| {
+        var ds = m.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+        var sum_a = m.mlx_array_new();
+        defer _ = m.mlx_array_free(sum_a);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&sum_a, a_arr, a_arr, s));
+        const ep = try ds.commitAsync();
+        if (round == 0) {
+            ep_first = ep;
+            _ = m.mlx_array_set(&first_out, sum_a);
+        } else if (round == 1) {
+            // Waiting on round 0's epoch waits ONLY on ep_first without blocking on round 1!
+            try m.waitForEpoch(ep_first);
+            try std.testing.expectApproxEqAbs(
+                qs.bf16ToF32(a_host[0]) * 2.0,
+                qs.bf16ToF32(m.mlx_array_data_bfloat16(first_out).?[0]),
+                0.02,
+            );
+        }
+    }
+    try m.syncAll();
+
+    // 5. Record-only NativeGraph (concurrent scheduling + arena compaction + live dynamic patch bindings).
+    const w_sh = [_]c_int{256};
+    var w_host: [256]u16 = undefined;
+    for (&w_host) |*v| v.* = qs.f32ToBf16(1.0);
+    const w_arr = m.mlx_array_new_data(@ptrCast(&w_host), &w_sh, 1, .bfloat16);
+    defer _ = m.mlx_array_free(w_arr);
+
+    var ng = m.NativeGraph.init(std.testing.allocator);
+    defer ng.deinit();
+    try ng.beginCapture(16 * 1024 * 1024, 64 * 1024);
+    const dyn_x = try ng.bindDynamic(a_arr);
+    defer _ = m.mlx_array_free(dyn_x);
+
+    // Parallel independent branches (br1, br2) + join -> concurrent scheduling collapses waves!
+    var br1 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(br1);
+    var br2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(br2);
+    var joined = m.mlx_array_new();
+    defer _ = m.mlx_array_free(joined);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&br1, dyn_x, w_arr, 1e-6, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&br2, dyn_x, dyn_x, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&joined, br1, br2, s));
+    try ng.finalizeCapture(&.{joined});
+
+    try std.testing.expect(ng.isFinalized());
+    try std.testing.expectEqual(@as(usize, 3), ng.cmdCount());
+    try std.testing.expect(ng.waveCount() <= 2); // br1 & br2 scheduled concurrently in wave 0, joined in wave 1!
+
+    // Replay with a DIFFERENT live input tensor (`b_arr`) and compare 0-ULP against NativeDirectSession!
+    var b_host: [4 * 256]u16 = undefined;
+    for (&b_host, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((idx % 17) + 2)) * 0.5);
+    const b_arr = m.mlx_array_new_data(@ptrCast(&b_host), &vec_sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(b_arr);
+
+    var ng_outs = [_]m.mlx_array{m.mlx_array_new()};
+    defer _ = m.mlx_array_free(ng_outs[0]);
+    _ = try ng.replayAndWait(&.{b_arr}, &ng_outs);
+
+    var ref_ds = m.NativeDirectSession.init();
+    defer ref_ds.deinit();
+    try ref_ds.begin(null);
+    var r_br1 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(r_br1);
+    var r_br2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(r_br2);
+    var r_joined = m.mlx_array_new();
+    defer _ = m.mlx_array_free(r_joined);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&r_br1, b_arr, w_arr, 1e-6, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&r_br2, b_arr, b_arr, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&r_joined, r_br1, r_br2, s));
+    _ = try ref_ds.commitAndWait();
+
+    try std.testing.expectEqualSlices(
+        u16,
+        m.mlx_array_data_bfloat16(r_joined).?[0 .. 4 * 256],
+        m.mlx_array_data_bfloat16(ng_outs[0]).?[0 .. 4 * 256],
+    );
+
+    // 6. Verify non-recordable host readback during NativeGraph capture cleanly fails to fallback.
+    var bad_ng = m.NativeGraph.init(std.testing.allocator);
+    defer bad_ng.deinit();
+    try bad_ng.beginCapture(4 * 1024 * 1024, 64 * 1024);
+    const dyn_bad = try bad_ng.bindDynamic(a_arr);
+    defer _ = m.mlx_array_free(dyn_bad);
+    var tmp_bad = m.mlx_array_new();
+    defer _ = m.mlx_array_free(tmp_bad);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&tmp_bad, dyn_bad, dyn_bad, s));
+    _ = m.mlx_array_data_bfloat16(tmp_bad); // host readback of GPU arena tensor -> non-recordable!
+    try std.testing.expectError(qs.Error.UnsupportedOperation, bad_ng.finalizeCapture(&.{tmp_bad}));
+}
+
+test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx_full/mlx_pad + ensureHostReadable 0-ULP vs serial" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const sh = [_]c_int{ 4, 64 };
+    const n_elems = 4 * 64;
+    var x_host: [n_elems]u16 = undefined;
+    var y_host: [n_elems]u16 = undefined;
+    var w_host: [64]u16 = undefined;
+    var rng: u64 = 0x3b11_9988_7766_5544;
+    for (&x_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+    for (&y_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+    for (&w_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+
+    const x_arr = m.mlx_array_new_data(@ptrCast(&x_host), &sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(x_arr);
+    const y_arr = m.mlx_array_new_data(@ptrCast(&y_host), &sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(y_arr);
+    const w_sh = [_]c_int{64};
+    const w_arr = m.mlx_array_new_data(@ptrCast(&w_host), &w_sh, 1, .bfloat16);
+    defer _ = m.mlx_array_free(w_arr);
+
+    const upd_sh = [_]c_int{ 2, 64 };
+    var upd1_host: [2 * 64]u16 = undefined;
+    var upd2_host: [2 * 64]u16 = undefined;
+    for (&upd1_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+    for (&upd2_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+    const upd1_arr = m.mlx_array_new_data(@ptrCast(&upd1_host), &upd_sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(upd1_arr);
+    const upd2_arr = m.mlx_array_new_data(@ptrCast(&upd2_host), &upd_sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(upd2_arr);
+
+    const RunResult = struct {
+        joined: [n_elems]u16,
+        snap_before_mut: [n_elems]u16,
+        mut_final: [n_elems]u16,
+        concat2: [n_elems * 2]u16,
+        concat3: [n_elems * 3]u16,
+        padded: [4 * 72]u16,
+        mid_read_elem0: u16,
+        barriers: u32,
+        dispatches: u32,
+    };
+
+    const Runner = struct {
+        fn run(
+            concurrent_mode: bool,
+            xa: m.mlx_array,
+            ya: m.mlx_array,
+            wa: m.mlx_array,
+            upd_a: m.mlx_array,
+            upd_b: m.mlx_array,
+            st: m.mlx_stream,
+        ) !RunResult {
+            try m.syncAll();
+
+            var ds = m.NativeDirectSession.init();
+            defer ds.deinit();
+            try ds.beginWithOptions(null, concurrent_mode);
+            try std.testing.expectEqual(concurrent_mode, ds.isConcurrent());
+
+            // 1. Four independent parallel dispatches (zero barriers between them in concurrent mode!).
+            var br1 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(br1);
+            var br2 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(br2);
+            var br3 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(br3);
+            var br4 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(br4);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&br1, xa, wa, 1e-6, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&br2, xa, ya, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&br3, xa, ya, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&br4, ya, wa, 1e-6, st));
+
+            // 2. RAW dependency chain merging all 4 parallel branches.
+            var j12 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(j12);
+            var j34 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(j34);
+            var joined = m.mlx_array_new();
+            defer _ = m.mlx_array_free(joined);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&j12, br1, br2, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&j34, br3, br4, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&joined, j12, j34, st));
+
+            // 3. WAR + WAW hazard sequence: copy `mut_buf` -> `snap` (READ), then in-place mutate
+            //    overlapping rows twice (WRITE after READ, then WRITE after WRITE).
+            var mut_buf = m.mlx_array_new();
+            defer _ = m.mlx_array_free(mut_buf);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&mut_buf, joined, st));
+
+            var snap = m.mlx_array_new();
+            defer _ = m.mlx_array_free(snap);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&snap, mut_buf, br1, st));
+
+            const st_a = [_]c_int{ 0, 0 };
+            const sp_a = [_]c_int{ 2, 64 };
+            const st_b = [_]c_int{ 1, 0 };
+            const sp_b = [_]c_int{ 3, 64 };
+            const sr2 = [_]c_int{ 1, 1 };
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(mut_buf, upd_a, &st_a, 2, &sp_a, 2, &sr2, 2, st));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(mut_buf, upd_b, &st_b, 2, &sp_b, 2, &sr2, 2, st));
+
+            // 4. `mlx_concatenate_axis` vec16 fast path (both 2-way single-dispatch and 3-way multi-slice).
+            var c2_items = [_]m.mlx_array{ br1, br2 };
+            const c2_vec = m.mlx_vector_array_new_data(&c2_items, 2);
+            defer _ = m.mlx_vector_array_free(c2_vec);
+            var concat2 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(concat2);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&concat2, c2_vec, 1, st));
+
+            var c3_items = [_]m.mlx_array{ br1, br2, br3 };
+            const c3_vec = m.mlx_vector_array_new_data(&c3_items, 3);
+            defer _ = m.mlx_vector_array_free(c3_vec);
+            var concat3 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(concat3);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&concat3, c3_vec, 1, st));
+
+            // 5. `mlx_full` and `mlx_pad` with host f32 scalar converted to bf16 on CPU inside session.
+            const fill_val = m.mlx_array_new_float(0.75);
+            defer _ = m.mlx_array_free(fill_val);
+            const full_sh = [_]c_int{ 4, 64 };
+            var filled = m.mlx_array_new();
+            defer _ = m.mlx_array_free(filled);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&filled, &full_sh, 2, fill_val, .bfloat16, st));
+
+            const pad_val = m.mlx_array_new_float(-0.5);
+            defer _ = m.mlx_array_free(pad_val);
+            const pad_axes = [_]c_int{1};
+            const pad_lo = [_]c_int{4};
+            const pad_hi = [_]c_int{4};
+            var padded = m.mlx_array_new();
+            defer _ = m.mlx_array_free(padded);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&padded, filled, &pad_axes, 1, &pad_lo, 1, &pad_hi, 1, pad_val, "constant", st));
+
+            // 6. Mid-session host readback (`ensureHostReadable` must flush+wait cleanly and reopen CB!).
+            const mid_ptr = m.mlx_array_data_bfloat16(joined).?;
+            const mid_elem0 = mid_ptr[0];
+
+            // Continue encoding AFTER mid-session readback to verify replacement CB works cleanly.
+            var post_mut = m.mlx_array_new();
+            defer _ = m.mlx_array_free(post_mut);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&post_mut, mut_buf, filled, st));
+
+            const barriers = ds.barrierCount();
+            const dispatches = ds.dispatchCount();
+            _ = try ds.commitAndWait();
+
+            var res: RunResult = undefined;
+            @memcpy(&res.joined, m.mlx_array_data_bfloat16(joined).?[0..n_elems]);
+            @memcpy(&res.snap_before_mut, m.mlx_array_data_bfloat16(snap).?[0..n_elems]);
+            @memcpy(&res.mut_final, m.mlx_array_data_bfloat16(post_mut).?[0..n_elems]);
+            @memcpy(&res.concat2, m.mlx_array_data_bfloat16(concat2).?[0 .. n_elems * 2]);
+            @memcpy(&res.concat3, m.mlx_array_data_bfloat16(concat3).?[0 .. n_elems * 3]);
+            @memcpy(&res.padded, m.mlx_array_data_bfloat16(padded).?[0 .. 4 * 72]);
+            res.mid_read_elem0 = mid_elem0;
+            res.barriers = barriers;
+            res.dispatches = dispatches;
+            return res;
+        }
+    };
+
+    const ref_serial = try Runner.run(false, x_arr, y_arr, w_arr, upd1_arr, upd2_arr, s);
+    const got_conc = try Runner.run(true, x_arr, y_arr, w_arr, upd1_arr, upd2_arr, s);
+
+    // Serial mode must emit zero concurrent-encoder barriers; concurrent mode must emit strictly
+    // fewer barriers than dispatches (parallel overlap!).
+    try std.testing.expectEqual(@as(u32, 0), ref_serial.barriers);
+    try std.testing.expect(got_conc.dispatches >= 12);
+    try std.testing.expect(got_conc.barriers > 0);
+    try std.testing.expect(got_conc.barriers < got_conc.dispatches);
+
+    // Strict 0-ULP bit-for-bit identical results across EVERY hazard and op!
+    try std.testing.expectEqualSlices(u16, &ref_serial.joined, &got_conc.joined);
+    try std.testing.expectEqualSlices(u16, &ref_serial.snap_before_mut, &got_conc.snap_before_mut);
+    try std.testing.expectEqualSlices(u16, &ref_serial.mut_final, &got_conc.mut_final);
+    try std.testing.expectEqualSlices(u16, &ref_serial.concat2, &got_conc.concat2);
+    try std.testing.expectEqualSlices(u16, &ref_serial.concat3, &got_conc.concat3);
+    try std.testing.expectEqualSlices(u16, &ref_serial.padded, &got_conc.padded);
+    try std.testing.expectEqual(ref_serial.joined[0], got_conc.mid_read_elem0);
+    try std.testing.expectEqual(ref_serial.mid_read_elem0, got_conc.mid_read_elem0);
+
+    // Verify `mlx_pad` values directly (`-0.5` border, `0.75` interior).
+    const exp_pad = qs.f32ToBf16(-0.5);
+    const exp_fill = qs.f32ToBf16(0.75);
+    for (0..4) |r| {
+        for (0..72) |c| {
+            const want = if (c < 4 or c >= 68) exp_pad else exp_fill;
+            try std.testing.expectEqual(want, got_conc.padded[r * 72 + c]);
+        }
+    }
+}
+
+test "gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const sh = [_]c_int{ 4, 64 };
+    const n_elems = 4 * 64;
+    var rng: u64 = 0x99aa_bbcc_ddee_ff11;
+
+    var x1_host: [n_elems]u16 = undefined;
+    var x2_host: [n_elems]u16 = undefined;
+    var x3_host: [n_elems]u16 = undefined;
+    var s0_host: [n_elems]u16 = undefined;
+    var w_host: [64]u16 = undefined;
+    for (&x1_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    for (&x2_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    for (&x3_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
+    for (&s0_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+    for (&w_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.7, 1.3));
+
+    const x1_arr = m.mlx_array_new_data(@ptrCast(&x1_host), &sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(x1_arr);
+    const x2_arr = m.mlx_array_new_data(@ptrCast(&x2_host), &sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(x2_arr);
+    const x3_arr = m.mlx_array_new_data(@ptrCast(&x3_host), &sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(x3_arr);
+    const s0_arr = m.mlx_array_new_data(@ptrCast(&s0_host), &sh, 2, .bfloat16);
+    defer _ = m.mlx_array_free(s0_arr);
+    const w_sh = [_]c_int{64};
+    const w_arr = m.mlx_array_new_data(@ptrCast(&w_host), &w_sh, 1, .bfloat16);
+    defer _ = m.mlx_array_free(w_arr);
+
+    // Pre-capture TinyConstRing scalar that will be freed immediately after capture!
+    // NativeGraph must retain it internally so TinyConstRing never recycles/corrupts it.
+    var ext_scale = m.mlx_array_new_float(0.5);
+
+    var r1_outs = [_]m.mlx_array{ m.mlx_array_new(), m.mlx_array_new() };
+    defer for (&r1_outs) |a| {
+        _ = m.mlx_array_free(a);
+    };
+    var r2_outs = [_]m.mlx_array{ m.mlx_array_new(), m.mlx_array_new() };
+    defer for (&r2_outs) |a| {
+        _ = m.mlx_array_free(a);
+    };
+    var r3_outs = [_]m.mlx_array{ m.mlx_array_new(), m.mlx_array_new() };
+    defer for (&r3_outs) |a| {
+        _ = m.mlx_array_free(a);
+    };
+
+    {
+        var ng = m.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+
+        try ng.beginCapture(16 * 1024 * 1024, 64 * 1024);
+        const dyn_x = try ng.bindDynamic(x1_arr);
+        defer _ = m.mlx_array_free(dyn_x);
+        const dyn_s = try ng.bindDynamic(s0_arr);
+        defer _ = m.mlx_array_free(dyn_s);
+
+        // Segment body: parallel branches + `mlx_full` host scalar + recurrent state output.
+        var nx = m.mlx_array_new();
+        defer _ = m.mlx_array_free(nx);
+        var bias = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bias);
+        var scaled_s = m.mlx_array_new();
+        defer _ = m.mlx_array_free(scaled_s);
+        var next_state_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(next_state_f32);
+        var next_state = m.mlx_array_new();
+        defer _ = m.mlx_array_free(next_state);
+        var y_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_out);
+
+        const bias_scalar = m.mlx_array_new_float(0.25);
+        defer _ = m.mlx_array_free(bias_scalar);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&bias, &sh, 2, bias_scalar, .bfloat16, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&nx, dyn_x, w_arr, 1e-6, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&scaled_s, dyn_s, ext_scale, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&next_state_f32, nx, scaled_s, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&next_state, next_state_f32, .bfloat16, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y_out, next_state, bias, s));
+
+        try ng.finalizeCapture(&.{ y_out, next_state });
+        try std.testing.expect(ng.isFinalized());
+
+        // Free pre-capture TinyConstRing scalar and churn 64 TinyConstRing slots!
+        _ = m.mlx_array_free(ext_scale);
+        ext_scale = m.mlx_array_new();
+        for (0..64) |churn| {
+            const tmp_c = m.mlx_array_new_float(@as(f32, @floatFromInt(churn + 10)));
+            _ = m.mlx_array_free(tmp_c);
+        }
+
+        // Round 1 -> Round 2 -> Round 3 back-to-back WITHOUT waiting between rounds!
+        // Round 2 feeds Round 1's `next_state` back into `ng` while Round 1's outputs remain held!
+        _ = try ng.replayAsync(&.{ x1_arr, s0_arr }, &r1_outs);
+        _ = try ng.replayAsync(&.{ x2_arr, r1_outs[1] }, &r2_outs);
+        _ = try ng.replayAndWait(&.{ x3_arr, r2_outs[1] }, &r3_outs);
+        // `ng.deinit()` runs here BEFORE reading r1_outs/r2_outs/r3_outs -> proves zero dangling `exec_arena` refs!
+    }
+
+    // Reference PG=0 (serial NativeDirectSession) over the exact same 3 rounds.
+    const ref_scale = m.mlx_array_new_float(0.5);
+    defer _ = m.mlx_array_free(ref_scale);
+    const ref_bias_s = m.mlx_array_new_float(0.25);
+    defer _ = m.mlx_array_free(ref_bias_s);
+
+    const xs = [_]m.mlx_array{ x1_arr, x2_arr, x3_arr };
+    const ng_all = [_][2]m.mlx_array{ r1_outs, r2_outs, r3_outs };
+    var ref_state = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ref_state);
+    _ = m.mlx_array_set(&ref_state, s0_arr);
+
+    for (0..3) |round| {
+        var ds = m.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.beginWithOptions(null, false);
+        try std.testing.expect(!ds.isConcurrent());
+
+        var nx = m.mlx_array_new();
+        defer _ = m.mlx_array_free(nx);
+        var bias = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bias);
+        var scaled_s = m.mlx_array_new();
+        defer _ = m.mlx_array_free(scaled_s);
+        var next_state_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(next_state_f32);
+        var next_state = m.mlx_array_new();
+        defer _ = m.mlx_array_free(next_state);
+        var y_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_out);
+
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&bias, &sh, 2, ref_bias_s, .bfloat16, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&nx, xs[round], w_arr, 1e-6, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&scaled_s, ref_state, ref_scale, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&next_state_f32, nx, scaled_s, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&next_state, next_state_f32, .bfloat16, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y_out, next_state, bias, s));
+        try std.testing.expectEqual(@as(u32, 0), ds.barrierCount());
+        _ = try ds.commitAndWait();
+
+        // Assert Round 1, Round 2, AND Round 3 outputs are ALL uncorrupted & 0-ULP identical to PG=0!
+        try std.testing.expectEqualSlices(
+            u16,
+            m.mlx_array_data_bfloat16(y_out).?[0..n_elems],
+            m.mlx_array_data_bfloat16(ng_all[round][0]).?[0..n_elems],
+        );
+        try std.testing.expectEqualSlices(
+            u16,
+            m.mlx_array_data_bfloat16(next_state).?[0..n_elems],
+            m.mlx_array_data_bfloat16(ng_all[round][1]).?[0..n_elems],
+        );
+        _ = m.mlx_array_set(&ref_state, next_state);
+    }
+}
+
+test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (scheduled/none/every_cmd + inline_bytes + patch_offset)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    // Two disjoint 128-element slices inside a single patch buffer to exercise non-zero patch_rel_offset.
+    const n_elems: usize = 128;
+    const slice_bytes: usize = n_elems * @sizeOf(u16);
+    const in_t = try arena.allocTensor(&.{ @intCast(n_elems * 2) }, .bfloat16);
+    const ref_t = try arena.allocTensor(&.{ @intCast(n_elems * 2) }, .bfloat16);
+    const baked_t = try arena.allocTensor(&.{ @intCast(n_elems * 2) }, .bfloat16);
+    const mid_t = try arena.allocTensor(&.{ @intCast(n_elems) }, .bfloat16);
+
+    const in_u16: [*]u16 = @ptrCast(@alignCast(in_t.host_ptr.?));
+    for (0..n_elems * 2) |i| {
+        in_u16[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast(i)) - 64)) * 0.125);
+    }
+
+    const src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\struct ScaleParams { uint count; float scale; float bias; };
+        \\kernel void qs_test_scale_bias(
+        \\    const device bfloat* x [[buffer(0)]],
+        \\    device bfloat* y       [[buffer(1)]],
+        \\    constant ScaleParams& p [[buffer(2)]],
+        \\    uint tid [[thread_position_in_grid]]) {
+        \\    if (tid >= p.count) return;
+        \\    y[tid] = bfloat(float(x[tid]) * p.scale + p.bias);
+        \\}
+    ;
+    const pso = try ctx.pipelines.getOrCompile(ctx.dev, src, "qs_test_scale_bias", .fast);
+    const Params = extern struct { count: u32, scale: f32, bias: f32 };
+    const p0: Params = .{ .count = @intCast(n_elems), .scale = 1.5, .bias = 0.25 };
+    const p1: Params = .{ .count = @intCast(n_elems), .scale = -0.75, .bias = 1.0 };
+
+    // Record a 2-dispatch graph:
+    //   cmd 0: patch[0] (+slice_bytes rel_offset) -> mid_t (with inline_bytes p0)
+    //   cmd 1: mid_t -> patch[1] (+slice_bytes rel_offset) (with inline_bytes p1, barrier_before=true)
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    {
+        var b0 = graph.beginCmd();
+        try b0.bindPatchSlotOffset(0, 0, slice_bytes);
+        try b0.bindBuffer(1, mid_t.mtl_buf.?, mid_t.byte_offset);
+        try b0.bindBytes(2, std.mem.asBytes(&p0));
+        try b0.finish(pso, .{ @intCast(n_elems), 1, 1 }, .{ 64, 1, 1 }, false, false);
+
+        var b1 = graph.beginCmd();
+        try b1.bindBuffer(0, mid_t.mtl_buf.?, mid_t.byte_offset);
+        try b1.bindPatchSlotOffset(1, 1, slice_bytes);
+        try b1.bindBytes(2, std.mem.asBytes(&p1));
+        try b1.finish(pso, .{ @intCast(n_elems), 1, 1 }, .{ 64, 1, 1 }, false, true);
+    }
+
+    const modes = [_]qs.ReplayGraph.BarrierMode{ .scheduled, .every_cmd, .none };
+    const ref_u16: [*]u16 = @ptrCast(@alignCast(ref_t.host_ptr.?));
+    const got_u16: [*]u16 = @ptrCast(@alignCast(baked_t.host_ptr.?));
+    for (modes) |mode| {
+        // Poison both output halves before every mode so stale outputs can never mask a missing dispatch,
+        // and untouched prefix [0..n_elems] proves patch_rel_offset == slice_bytes was respected.
+        @memset(ref_u16[0 .. n_elems * 2], 0xA5A5);
+        @memset(got_u16[0 .. n_elems * 2], 0x5A5A);
+
+        // 1) Unbaked reference path
+        graph.baked_valid = false;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = if (mode == .none) try cb.beginCompute() else try cb.beginComputeConcurrent();
+            try graph.replayWithMode(&enc, &.{ in_t, ref_t }, mode);
+            try std.testing.expectEqual(@as(u32, 2), enc.dispatch_count);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        // 2) Baked cached-IMP batch replay path
+        try graph.bakeReplayBatch();
+        try std.testing.expect(graph.baked_valid);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = if (mode == .none) try cb.beginCompute() else try cb.beginComputeConcurrent();
+            try graph.replayWithMode(&enc, &.{ in_t, baked_t }, mode);
+            try std.testing.expectEqual(@as(u32, 2), enc.dispatch_count);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        // Prefix [0..n_elems] must remain untouched poison; suffix [n_elems..n_elems*2] must be 0-ULP identical and non-poison.
+        for (0..n_elems) |i| {
+            try std.testing.expectEqual(@as(u16, 0xA5A5), ref_u16[i]);
+            try std.testing.expectEqual(@as(u16, 0x5A5A), got_u16[i]);
+        }
+        try std.testing.expect(got_u16[n_elems] != 0x5A5A);
+        try std.testing.expectEqualSlices(u16, ref_u16[n_elems .. n_elems * 2], got_u16[n_elems .. n_elems * 2]);
+    }
+}
+
+test "gpu: Area 4 Slice B (#392 K01-K05) Metal CommandBuffer illegal moves return typed errors" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // K02: second commit returns CommandBufferCommitFailed instead of Metal assertion abort.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        try cb.commitAsync();
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        _ = try cb.wait();
+    }
+
+    // K03: second encoder while one is open returns EncoderBeginFailed instead of Metal abort.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try std.testing.expectError(error.EncoderBeginFailed, cb.beginCompute());
+        try std.testing.expectError(error.EncoderBeginFailed, cb.beginComputeConcurrent());
+    }
+
+    // K04: commit with an open encoder returns CommandBufferCommitFailed instead of Metal abort.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAsync());
+        try std.testing.expectError(error.CommandBufferCommitFailed, cb.commitAndWait());
+    }
+
+    // K05: dispatch with no pipeline set returns FunctionNotFound instead of Metal SIGSEGV.
+    {
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try std.testing.expectError(error.FunctionNotFound, enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+        try std.testing.expectError(error.FunctionNotFound, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+    }
+
+    // K01 (placed last so a regression hang cannot block K02-K05): wait before commit returns
+    // CommandBufferExecutionFailed instead of hanging forever.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        try std.testing.expectError(error.CommandBufferExecutionFailed, cb.wait());
+    }
+}
+
+test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dispatches and encoders" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // Kernel A uses dynamic threadgroup memory at index 0 (24 KiB).
+    // Kernel B uses 20 KiB STATIC threadgroup memory and 0 dynamic threadgroup memory.
+    // On PSO switch, Encoder resets stale dynamic slot 0 to 0 while preserving same-PSO loops.
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void dyn_tg_k(
+        \\    device uint* out [[buffer(0)]],
+        \\    threadgroup uint* smem [[threadgroup(0)]],
+        \\    uint tid [[thread_index_in_threadgroup]]) {
+        \\    smem[tid] = tid + 10u;
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (tid == 0u) out[0] = smem[31];
+        \\}
+        \\kernel void static_tg_k(
+        \\    device uint* out [[buffer(0)]],
+        \\    uint tid [[thread_index_in_threadgroup]]) {
+        \\    threadgroup uint big_static[5120]; // 20 KiB static SMEM
+        \\    big_static[tid] = tid + 100u;
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (tid == 0u) out[1] = big_static[31];
+        \\}
+    ;
+
+    const pso_dyn = try ctx.pipelines.getOrCompile(ctx.dev, msl, "dyn_tg_k", .precise);
+    const pso_static = try ctx.pipelines.getOrCompile(ctx.dev, msl, "static_tg_k", .precise);
+    var out_buf = try qs.Buffer.alloc(ctx.dev, 256);
+    defer out_buf.deinit();
+    const out_u32 = out_buf.sliceAs(u32, 4).?;
+    @memset(out_u32[0..4], 0);
+
+    const tt = qs.op_contract.mintTestTicket();
+    // 1. Same encoder: 24 KiB dynamic tgmem -> repeated same-PSO dispatch -> switch to 20 KiB static.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso_dyn);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
+        try enc.setThreadgroupMemory(24 * 1024, 0);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        // Second dispatch on same PSO preserves slot 0 (no MTL_DEBUG_LAYER missing-binding abort).
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+
+        try enc.bindPipeline(tt, pso_static);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(u32, 41), out_u32[0]);
+    try std.testing.expectEqual(@as(u32, 131), out_u32[1]);
+
+    // 2. Two consecutive encoders on one CB with the SAME PSO and different tgmem.
+    @memset(out_u32[0..4], 0);
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        {
+            var enc1 = try cb.beginCompute();
+            try enc1.bindPipeline(tt, pso_dyn);
+            try enc1.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
+            try enc1.setThreadgroupMemory(24 * 1024, 0);
+            try enc1.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+            enc1.end();
+        }
+        {
+            var enc2 = try cb.beginCompute();
+            try enc2.bindPipeline(tt, pso_dyn); // must NOT be skipped across encoders!
+            try enc2.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
+            try enc2.setThreadgroupMemory(4 * 1024, 0);
+            try enc2.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+            enc2.end();
+        }
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(u32, 41), out_u32[0]);
+
+    // 3. ReplayGraph boundary: 24 KiB dynamic tgmem -> 20 KiB static tgmem inside ReplayGraph,
+    //    followed by eager static_tg_k on the same encoder.
+    @memset(out_u32[0..4], 0);
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        {
+            var c0 = graph.beginCmd();
+            try c0.bindBuffer(0, out_buf.raw, 0);
+            c0.setSharedMem(24 * 1024, 0);
+            try c0.finish(pso_dyn, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
+        }
+        {
+            var c1 = graph.beginCmd();
+            try c1.bindBuffer(0, out_buf.raw, 0);
+            try c1.finish(pso_static, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, true);
+        }
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try enc.addHoldForBuf(out_buf.ownerHold().?, out_buf.raw);
+        try graph.replay(&enc, &.{});
+        try enc.bindPipeline(tt, pso_static);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(u32, 41), out_u32[0]);
+    try std.testing.expectEqual(@as(u32, 131), out_u32[1]);
+}
+
+test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits" {
+    try requireResidencySets("T-P0-RSET-LOCK");
+
+    var dev = try qs.Device.initBackend(.metal);
+    defer dev.deinit();
+
+    var q_primary = try dev.createStream();
+    var q_primary_released = false;
+    defer if (!q_primary_released) q_primary.deinit();
+
+    // On devices supporting MTLResidencySet (macOS 15+ Metal 3), a missing residency set is a hard test failure, never a skip.
+    const st_before_workers = qs.backend.metal.residencyStatsForTest(q_primary.raw) orelse return error.MissingResidencySet;
+    try std.testing.expectEqual(@as(u32, 1), st_before_workers.refs);
+
+    var b1 = try qs.Buffer.alloc(dev, 4096);
+    defer b1.deinit();
+    var b2 = try qs.Buffer.alloc(dev, 4096);
+    defer b2.deinit();
+
+    // Concurrent make/evict/commit on one queue's QsResidencyState.
+    const WorkerCtx = struct {
+        q: qs.Stream,
+        buf: *anyopaque,
+    };
+    const worker_fn = struct {
+        fn run(wctx: WorkerCtx) void {
+            for (0..64) |_| {
+                wctx.q.makeBufferResident(wctx.buf);
+                wctx.q.commitResidency();
+                wctx.q.evictBufferResident(wctx.buf);
+                wctx.q.commitResidency();
+            }
+        }
+    }.run;
+
+    const t1 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary, .buf = b1.raw }});
+    const t2 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary, .buf = b2.raw }});
+    t1.join();
+    t2.join();
+
+    const st_init = qs.backend.metal.residencyStatsForTest(q_primary.raw) orelse return error.MissingResidencySet;
+    try std.testing.expectEqual(@as(u32, 1), st_init.refs);
+
+    // Commit-path dirty residency flush + Context-owned residency lifetime:
+    // Mark `b2` resident WITHOUT calling `commitResidency` manually, verify `refs` stays 1
+    // (no per-CB residency ref; residency lives with queues/Context and is never detached),
+    // commit async (asserting `commits` bumps by +1 and `dirty` clears to false on CB commit),
+    // then wait and verify output.
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void rset_write_k(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+        \\    if (tid == 0u) out[0] = 0xCAFEBABEu;
+        \\}
+    ;
+    var pipes = qs.PipelineCache.init(std.testing.allocator);
+    defer pipes.deinit();
+    const pso = try pipes.getOrCompile(dev, msl, "rset_write_k", .precise);
+    const out_u32 = b2.sliceAs(u32, 4).?;
+    out_u32[0] = 0;
+
+    q_primary.makeBufferResident(b2.raw);
+    const st_dirty = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
+    try std.testing.expect(st_dirty.dirty);
+    const commits_before = st_dirty.commits;
+
+    var cb = try qs.CommandBuffer.begin(q_primary, false);
+    const st_cb = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
+    try std.testing.expectEqual(@as(u32, 1), st_cb.refs);
+    const tt = qs.op_contract.mintTestTicket();
+    var enc = try cb.beginCompute();
+    try enc.bindPipeline(tt, pso);
+    try enc.setBufferHeld(b2.raw, b2.ownerHold().?, 0, 0);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    enc.end();
+    try cb.commitAsync();
+
+    // Kills "CB commit skips dirty check": commitAsync synchronously flushed residency.
+    const st_after_commit = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
+    try std.testing.expectEqual(commits_before + 1, st_after_commit.commits);
+    try std.testing.expect(!st_after_commit.dirty);
+
+    // Wait for GPU completion, then release the queue (which never detaches the residency set).
+    _ = try cb.wait();
+    try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out_u32[0]);
+    q_primary_released = true;
+    q_primary.deinit();
+
+    // Context teardown waits on `HoldContext.inflight_handlers == 0` while `cb_a.release()` is
+    // non-blocking: CB A waits on a shared event signaled after ~20 ms; releasing `cb_a` returns
+    // immediately, and `ctx_two.deinit()` waits until CB A's completed handler finishes BEFORE
+    // releasing the queue, residency set, and device!
+    {
+        const DelaySignaler = struct {
+            extern "c" fn usleep(usec: c_uint) c_int;
+            ev: qs.Event,
+            flag: *std.atomic.Value(bool),
+            fn run(self: @This()) void {
+                _ = usleep(20_000);
+                self.flag.store(true, .release);
+                self.ev.signalCpu(1);
+            }
+        };
+
+        var ctx_two = try qs.Context.initBackend(std.testing.allocator, .metal);
+        var out_buf = try ctx_two.allocBuffer(4096);
+        const out2_u32 = out_buf.sliceAs(u32, 4).?;
+        out2_u32[0] = 0;
+        ctx_two.makeBufferResident(out_buf.raw);
+
+        const pso_two = try ctx_two.pipelines.getOrCompile(ctx_two.dev, msl, "rset_write_k", .precise);
+        var gate_ev = try ctx_two.dev.createSharedEvent();
+        defer gate_ev.deinit();
+
+        var cb_a = try ctx_two.beginCommandBuffer(false);
+        try cb_a.waitSharedEvent(gate_ev, 1);
+        var enc_a = try cb_a.beginCompute();
+        try enc_a.bindPipeline(tt, pso_two);
+        try enc_a.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
+        try enc_a.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc_a.end();
+        try cb_a.commitAsync();
+
+        var cb_b = try ctx_two.beginCommandBuffer(false);
+        var enc_b = try cb_b.beginCompute();
+        enc_b.end();
+        try cb_b.commitAsync();
+
+        const st_two = qs.backend.metal.residencyStatsForTest(ctx_two.queue.raw).?;
+        try std.testing.expectEqual(@as(u32, 1), st_two.refs);
+        try std.testing.expect(ctx_two.hold_ctx.?.inflightHandlers() >= 1);
+
+        var signaled_flag: std.atomic.Value(bool) = .init(false);
+        const sig_t = try std.Thread.spawn(.{}, DelaySignaler.run, .{DelaySignaler{
+            .ev = gate_ev,
+            .flag = &signaled_flag,
+        }});
+        defer sig_t.join();
+
+        // Release both CB handles AND drop CPU ref on `out_buf` while CB A is still gated:
+        // neither call blocks!
+        cb_a.release();
+        cb_b.release();
+        // Keep a snapshot pointer? No — keep `out_buf` alive until after `ctx_two.deinit()` to verify output,
+        // OR check `signaled_flag` right after `ctx_two.deinit()`!
+        // `ctx_two.deinit()` MUST wait until CB A's completion handler finishes!
+        ctx_two.deinit();
+        try std.testing.expect(signaled_flag.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out2_u32[0]);
+        out_buf.deinit();
+    }
+}
+
+test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void imp_gate_k(
+        \\    device uint* out [[buffer(0)]],
+        \\    constant uint& addend [[buffer(1)]],
+        \\    uint tid [[thread_position_in_grid]]) {
+        \\    if (tid == 0u) out[0] = 0x100u + addend;
+        \\}
+    ;
+
+    const process_cfg = try qs.envConfig();
+    const eager_v2 = process_cfg.get(.eager_v2);
+
+    var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
+    defer ctx.deinit();
+    try std.testing.expectEqual(eager_v2, qs.device.isEagerV2Enabled());
+
+    const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl, "imp_gate_k", .precise);
+    var out_buf = try qs.Buffer.alloc(ctx.dev, 64);
+    defer out_buf.deinit();
+    const out_u32 = out_buf.sliceAs(u32, 4).?;
+
+    out_u32[0] = 0;
+    const addend: u32 = if (eager_v2) 42 else 7;
+
+    qs.encoder.resetVerifyLiveStatsForTest();
+    qs.backend.metal.resetEagerImpHitsForTest();
+
+    const tt = qs.op_contract.mintTestTicket();
+    var cb = try qs.CommandBuffer.begin(ctx.queue, false);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    try enc.bindPipeline(tt, pso);
+    try enc.bindPipeline(tt, pso); // deduped when eager_v2=1, re-emitted when eager_v2=0
+    try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
+    try enc.setBytes(&addend, @sizeOf(u32), 1);
+    enc.memoryBarrierBuffers();
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    try std.testing.expectEqual(@as(u32, 0x100) + addend, out_u32[0]);
+
+    // Zig Encoder path proof (active in BOTH Debug and ReleaseFast test builds).
+    const vstats = qs.encoder.verifyLiveStatsForTest();
+    if (eager_v2) {
+        try std.testing.expect(vstats.fast_hits > 0);
+        try std.testing.expectEqual(@as(u64, 0), vstats.locked_hits);
+    } else {
+        try std.testing.expectEqual(@as(u64, 0), vstats.fast_hits);
+        try std.testing.expect(vstats.locked_hits > 0);
+    }
+
+    // Metal C eager IMP cache proof (enabled on all test artifacts regardless of optimize mode).
+    const hits = qs.backend.metal.eagerImpHitsForTest() orelse return error.SkipZigTest;
+    if (eager_v2) {
+        // setPipeline (1, 2nd deduped) + setBuffer + setBytes + barrier + dispatch = 5 eager IMP hits.
+        // A mutant dropping `isEagerV2Enabled()` in `Encoder.setPipeline` produces hits == 6 and fails.
+        try std.testing.expectEqual(@as(u64, 5), hits);
+    } else {
+        try std.testing.expectEqual(@as(u64, 0), hits);
+    }
+}
+
+test "gpu: #392 slice A S02 nested NativeDirectSession on same thread is refused" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const a = m.mlx_array_new_float(1.0);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_float(1.0);
+    defer _ = m.mlx_array_free(b);
+
+    var outer = m.NativeDirectSession.init();
+    defer outer.deinit();
+    try outer.begin(null);
+
+    // S02: second NativeDirectSession on the same thread must be refused with UnsupportedOperation.
+    var inner = m.NativeDirectSession.init();
+    defer inner.deinit();
+    try std.testing.expectError(qs.ext.Error.UnsupportedOperation, inner.begin(null));
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, a, b, s));
+    _ = try outer.commitAndWait();
+
+    var got: f32 = 0.0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&got, out));
+    try std.testing.expectEqual(@as(f32, 2.0), got);
+}
+
+test "gpu: #392 slice A S07 aborted NativeDirectSession fails eval, data, item, waitForEpoch, and sync" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const a = m.mlx_array_new_float(3.0);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_float(4.0);
+    defer _ = m.mlx_array_free(b);
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+
+    var aborted_ep: u64 = 0;
+    {
+        var ds = m.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+        aborted_ep = m.slice_a_test.sessionEpoch(&ds);
+        try std.testing.expect(aborted_ep > 0);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, a, b, s));
+        // Scope exits without commit -> ds.deinit() aborts the session (S07).
+    }
+
+    // S07 & D2: every host read and wait on the aborted epoch MUST fail.
+    try std.testing.expectError(qs.ext.Error.CommandBufferExecutionFailed, m.waitForEpoch(aborted_ep));
+    try std.testing.expect(m.mlx_array_eval(out) != 0);
+    try std.testing.expect(m.mlx_array_data_float32(out) == null);
+    var bad_val: f32 = 0.0;
+    try std.testing.expect(m.mlx_array_item_float32(&bad_val, out) != 0);
+    try std.testing.expect(m.mlx_synchronize(s) != 0);
+
+    // Subsequent healthy GPU work succeeds cleanly while the aborted array stays permanently unreadable.
+    var ok_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ok_out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&ok_out, a, b, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+    var ok_val: f32 = 0.0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&ok_val, ok_out));
+    try std.testing.expectEqual(@as(f32, 7.0), ok_val);
+
+    try std.testing.expectError(qs.ext.Error.CommandBufferExecutionFailed, m.waitForEpoch(aborted_ep));
+    try std.testing.expect(m.mlx_array_eval(out) != 0);
+    try std.testing.expect(m.mlx_array_data_float32(out) == null);
+}
+
+test "gpu: #392 slice A S09 NativeGraph capture on top of NativeDirectSession refuses out-of-order commit" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const a = m.mlx_array_new_float(1.5);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_float(2.5);
+    defer _ = m.mlx_array_free(b);
+
+    var ds = m.NativeDirectSession.init();
+    defer ds.deinit();
+    try ds.begin(null);
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, a, b, s));
+
+    var ng = m.NativeGraph.init(std.testing.allocator);
+    defer ng.deinit();
+    try ng.beginCaptureDefault();
+
+    // S09: while capture sits on top of the session stack, committing ds MUST be refused.
+    try std.testing.expectError(qs.ext.Error.UnsupportedOperation, ds.commitAsync());
+    try std.testing.expectError(qs.ext.Error.UnsupportedOperation, ds.commitAndWait());
+
+    // After capture ends, ds is back on top and commits cleanly.
+    ng.abortCapture();
+    _ = try ds.commitAndWait();
+
+    var got: f32 = 0.0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_item_float32(&got, out));
+    try std.testing.expectEqual(@as(f32, 4.0), got);
+}
+
+test "gpu: #392 slice A Metal status mapping and wrapping-vtable error handler path" {
+    const mc = qs.backend.metal.c;
+    // Verify qs_metal_map_cmdbuf_status mapping used by qs_cmdbuf_add_completed_handler:
+    // MTLCommandBufferStatusCompleted (4) -> 0; Error (5) -> 5; NotEnqueued (0) -> -1.
+    try std.testing.expectEqual(@as(c_int, 0), mc.qs_metal_map_cmdbuf_status(4));
+    try std.testing.expectEqual(@as(c_int, 5), mc.qs_metal_map_cmdbuf_status(5));
+    try std.testing.expectEqual(@as(c_int, -1), mc.qs_metal_map_cmdbuf_status(0));
+
+    // Drive ActiveStream's real Metal handler path through a wrapping hal.VTable over
+    // `&qs.backend.metal.vtable` that maps a simulated MTLCommandBufferStatusError (5).
+    const sa = qs.mlx.slice_a_test;
+    const hal = qs.backend;
+    const MetalWrap = struct {
+        var real_fn: ?hal.CmdCompletedFn = null;
+        var real_ctx: ?*anyopaque = null;
+        var vt: hal.VTable = undefined;
+
+        fn wrapAddHandler(cmd: *anyopaque, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) qs.ext.Error!void {
+            real_fn = fn_ptr;
+            real_ctx = ctx;
+            const real_hook = hal.metal.vtable.cmdAddCompletedHandler;
+            return real_hook(cmd, onRealMetalDone, null);
+        }
+
+        fn onRealMetalDone(_: ?*anyopaque, _: c_int) callconv(.c) void {
+            if (real_fn) |f| {
+                f(real_ctx, mc.qs_metal_map_cmdbuf_status(5));
+            }
+        }
+    };
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    MetalWrap.real_fn = null;
+    MetalWrap.real_ctx = null;
+    MetalWrap.vt = hal.metal.vtable;
+    MetalWrap.vt.cmdAddCompletedHandler = MetalWrap.wrapAddHandler;
+
+    var raw_ev = try ctx.dev.createEvent();
+    defer raw_ev.deinit();
+    const wrapped_stream: qs.ext.Stream = .{ .raw = ctx.queue.raw, .vt = &MetalWrap.vt };
+    const wrapped_event: qs.ext.Event = .{ .raw = raw_ev.raw, .vt = &MetalWrap.vt, .owned = false };
+
+    var st: sa.EpochStream = undefined;
+    try sa.initInPlace(&st, wrapped_stream, wrapped_event);
+    defer sa.deinit(&st);
+
+    const ep = try sa.openEager(&st);
+    try std.testing.expectEqual(@as(u64, 1), ep);
+    try sa.flushAsync(&st);
+
+    try std.testing.expectError(qs.ext.Error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, ep));
+    try std.testing.expect(sa.isTerminal(&st, ep));
+    try std.testing.expect(sa.isFailed(&st, ep));
+    try std.testing.expect(!sa.isSucceeded(&st, ep));
+    try std.testing.expectEqual(ep, sa.handledThrough(&st));
+}
+
+test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late GPU drop (Rev 2.8 §3.3)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // 1. Healthy CommandBuffer producer: GPU fills Readback(f32), commitAsync, read() awaits + returns 0-ULP slice.
+    var rb = try qs.Readback(f32).init(&ctx, 16);
+    defer rb.deinit();
+    const rb_t = try rb.tensor();
+
+    var cb = try ctx.beginCommandBuffer(true);
+    errdefer cb.release();
+    var enc = try cb.beginCompute();
+    try qs.ops.fillAny(ctx.dev, &ctx.pipelines, &enc, rb_t, 3.25);
+    rb.attachProducer(.{ .command_buffer = &cb });
+    enc.end();
+    try cb.commitAsync();
+
+    const vals = try rb.read();
+    try std.testing.expectEqual(@as(usize, 16), vals.len);
+    for (vals) |v| try std.testing.expectEqual(@as(f32, 3.25), v);
+
+    // 2. Dropping Readback while CB is in flight keeps GPU buffer alive until completion handler finishes.
+    var rb2 = try qs.Readback(f32).init(&ctx, 16);
+    const rb2_t = try rb2.tensor();
+    var cb2 = try ctx.beginCommandBuffer(true);
+    errdefer cb2.release();
+    var enc2 = try cb2.beginCompute();
+    try qs.ops.fillAny(ctx.dev, &ctx.pipelines, &enc2, rb2_t, 7.5);
+    enc2.end();
+    try cb2.commitAsync();
+    rb2.deinit(); // Drop CPU ref while cb2 is in flight!
+    _ = try cb2.wait();
+    ctx.waitForInflightHandlers();
+}

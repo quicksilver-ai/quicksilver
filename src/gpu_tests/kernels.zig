@@ -1,0 +1,799 @@
+//! Kernel bundles, precompiled metallibs, math modes and quickgroup-common/quickgroup-formats kernels.
+//! New tests go in the matching src/gpu_tests/<area>.zig file.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const common = @import("common.zig");
+const checkOptionalNaxSection = common.checkOptionalNaxSection;
+const randUniform = common.randUniform;
+
+test "gpu: KernelBundle preflight and metallib loader reject missing/empty/precise/corrupt binaries cleanly" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const missing_metal: qs.KernelBundle = .{
+        .fn_name_z = "k_cuda_only",
+        .ptx_source = ".version 8.0\n",
+    };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, ctx.dev.compileBundle(missing_metal));
+
+    const empty_metallib: qs.KernelBundle = .{
+        .fn_name_z = "k_empty_metallib",
+        .metallib_binary = "",
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(empty_metallib));
+
+    // Prebuilt metallib math mode is unknown: `.precise` is unconditionally refused.
+    const precise_metallib: qs.KernelBundle = .{
+        .fn_name_z = "k_precise_metallib",
+        .metallib_binary = "MTLB_UNKNOWN",
+        .math_mode = .precise,
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(precise_metallib));
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.dev.compileKernel(.metallib, "MTLB_UNKNOWN", "k_precise_metallib", .precise),
+    );
+
+    const corrupt_metallib: qs.KernelBundle = .{
+        .fn_name_z = "k_corrupt_metallib",
+        .metallib_binary = "NOT_A_VALID_MTLB_BINARY_PAYLOAD",
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(corrupt_metallib));
+}
+
+test "gpu: KernelBundle prebuilt metallib loader compiles, dispatches, and verifies output on Metal" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const metallib = qs.backend.metal.precompiledMetallibBytes("qs_mlx_nax_qmm.metal") orelse {
+        return error.MissingPrecompiledMetallib;
+    };
+    try std.testing.expect(std.mem.startsWith(u8, metallib, "MTLB"));
+
+    // Valid metallib with a non-existent entry name must fail cleanly.
+    const missing_fn_bundle: qs.KernelBundle = .{
+        .fn_name_z = "qs_no_such_kernel_xyz",
+        .metallib_binary = metallib,
+        .math_mode = .fast,
+    };
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.compileBundle(missing_fn_bundle));
+
+    // Compile strictly from raw prebuilt `.metallib` bytes (no `.msl_source`), dispatch, and check output.
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = "qs_mlx_bf16_copy",
+        .metallib_binary = metallib,
+        .math_mode = .fast,
+    };
+    var pipe = try ctx.dev.compileBundle(bundle);
+    defer pipe.deinit();
+
+    const CopyParams = extern struct {
+        count: u64,
+    };
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    const n: usize = 8;
+    const src = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
+    const dst = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
+
+    const expected_bf16 = [_]u16{ 0x3f80, 0x4000, 0xc040, 0x3f00, 0x0000, 0x8000, 0x7f80, 0x4120 };
+    @memcpy(src.hostSlice(u16).?, &expected_bf16);
+    @memset(dst.hostSlice(u16).?, 0xdead);
+
+    const params: CopyParams = .{ .count = n };
+
+    const tt = qs.op_contract.mintTestTicket();
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try enc.bindPipeline(tt, pipe);
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(CopyParams, &params, 2);
+    try enc.launchThreads(tt, .{ @intCast(n), 1, 1 }, .{ @intCast(n), 1, 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const dst_s = dst.hostSlice(u16).?;
+    for (expected_bf16, 0..) |exp, i| {
+        try std.testing.expectEqual(exp, dst_s[i]);
+    }
+}
+
+test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max/BF16 NaN parity on Metal" {
+    const kg = @import("quickgroup_common");
+    const allocator = std.testing.allocator;
+    const msl = try kg.assembleSmokeMsl(allocator);
+    defer allocator.free(msl);
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    var pipe = try ctx.dev.compileKernel(.msl, msl, "qs_common_smoke_bf16", .precise);
+    defer pipe.deinit();
+    var id_pipe = try ctx.dev.compileKernel(.msl, msl, "qs_common_smoke_identity_bf16", .precise);
+    defer id_pipe.deinit();
+    var sync_pipe = try ctx.dev.compileKernel(.msl, msl, "qs_common_smoke_sync_u32", .precise);
+    defer sync_pipe.deinit();
+
+    // Runtime Metal `.precise` sets `QS_REQUIRE_PRECISE=1`, rejecting `#define QS_FAST_MATH 1`.
+    {
+        const bad_msl = try std.fmt.allocPrint(allocator, "#define QS_FAST_MATH 1\n{s}", .{msl});
+        defer allocator.free(bad_msl);
+        try std.testing.expectError(
+            qs.Error.PipelineCompileFailed,
+            ctx.dev.compileKernel(.msl, bad_msl, "qs_common_smoke_bf16", .precise),
+        );
+    }
+
+    // Exact butterfly XOR reduction CPU reference matching qs_simd32_*_precise bit-for-bit.
+    const ButterflyRef = struct {
+        fn reduce32Sum(lanes: *[32]f32) f32 {
+            @setFloatMode(.strict);
+            var cur = lanes.*;
+            var mask: usize = 16;
+            while (mask > 0) : (mask >>= 1) {
+                var next: [32]f32 = undefined;
+                for (0..32) |i| next[i] = cur[i] + cur[i ^ mask];
+                cur = next;
+            }
+            return cur[0];
+        }
+        fn reduce32Max(lanes: *[32]f32) f32 {
+            @setFloatMode(.strict);
+            var cur = lanes.*;
+            var mask: usize = 16;
+            while (mask > 0) : (mask >>= 1) {
+                var next: [32]f32 = undefined;
+                for (0..32) |i| next[i] = @max(cur[i], cur[i ^ mask]);
+                cur = next;
+            }
+            return cur[0];
+        }
+        fn f32ToBf16Exact(v: f32) u16 {
+            const bits: u32 = @bitCast(v);
+            if ((bits & 0x7fff_ffff) > 0x7f80_0000) return @truncate((bits >> 16) | 0x0040);
+            const bias: u32 = 0x7fff + ((bits >> 16) & 1);
+            return @truncate((bits + bias) >> 16);
+        }
+    };
+
+    // 1. Exact BF16 subnormal & NaN-payload preservation via identity kernel (zero relaxation).
+    {
+        const special_x = [_]u16{
+            0x7fc5, // quiet NaN with payload 5 -> exact 0x7fc5
+            0x7f81, // signaling NaN with payload 1 -> exact quieted 0x7fc1
+            0x8000, // -0.0
+            0x0080, // smallest positive normal BF16 (2^-126)
+            0x7f80, // +Inf
+            0xff80, // -Inf
+            0x4040, // 3.0
+            0x3fc0, // 1.5
+            0x0001, // smallest positive subnormal BF16 (2^-133) -> exact 0x0001 (NOT flushed)
+        };
+        const expected_y = [_]u16{
+            0x7fc5,
+            0x7fc1,
+            0x8000,
+            0x0080,
+            0x7f80,
+            0xff80,
+            0x4040,
+            0x3fc0,
+            0x0001,
+        };
+        const gx = try arena.allocTensor(&.{ 1, @as(i32, special_x.len) }, .bfloat16);
+        const gy = try arena.allocTensor(&.{ 1, @as(i32, special_x.len) }, .bfloat16);
+        const gmax = try arena.allocTensor(&.{1}, .float32);
+        const gsum = try arena.allocTensor(&.{1}, .float32);
+        @memcpy(gx.hostSlice(u16).?, &special_x);
+        @memset(gy.hostSlice(u16).?, 0);
+        gmax.hostSlice(f32).?[0] = 0;
+        gsum.hostSlice(f32).?[0] = 0;
+
+        const tt = qs.op_contract.mintTestTicket();
+        const params: kg.SmokeParams = .{ .rows = 1, .width = special_x.len, .scale = 1.0 };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, id_pipe);
+        try enc.setTensorReadOnly(gx, 0);
+        try enc.setTensor(gy, 1);
+        try enc.setTensor(gmax, 2);
+        try enc.setTensor(gsum, 3);
+        try enc.setValue(kg.SmokeParams, &params, 4);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, &expected_y, gy.hostSlice(u16).?);
+    }
+
+    // 1b. Scaled subnormal & boundary-normal arithmetic on Metal (`MTLMathModeSafe`):
+    //     Verifies the declared Metal FP32 ALU denormal contract (MSL Spec §7.4):
+    //     FP32 subnormal inputs (0x0001) and normal->subnormal underflows (0x0080 * 0.5) flush to 0x0000
+    //     on Apple Silicon FP32 ALUs, while normal outputs (0x0080 * 2.0 -> 0x0100, 0x0100 * 0.5 -> 0x0080)
+    //     remain exact IEEE-754.
+    {
+        try arena.reset();
+        const sub_x = [_]u16{
+            0x0001, // smallest BF16 subnormal (2^-133)
+            0x0080, // smallest positive normal BF16 (2^-126)
+            0x0100, // 2^-125 (normal)
+            0x3f80, // 1.0 (normal)
+        };
+        const gx = try arena.allocTensor(&.{ 1, @as(i32, sub_x.len) }, .bfloat16);
+        const gy = try arena.allocTensor(&.{ 1, @as(i32, sub_x.len) }, .bfloat16);
+        const gmax = try arena.allocTensor(&.{1}, .float32);
+        const gsum = try arena.allocTensor(&.{1}, .float32);
+        @memcpy(gx.hostSlice(u16).?, &sub_x);
+
+        // scale = 2.0f: subnormal input 0x0001 flushes to 0x0000; normals double exactly.
+        {
+            const tt = qs.op_contract.mintTestTicket();
+            @memset(gy.hostSlice(u16).?, 0);
+            const params: kg.SmokeParams = .{ .rows = 1, .width = sub_x.len, .scale = 2.0 };
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(tt, pipe);
+            try enc.setTensorReadOnly(gx, 0);
+            try enc.setTensor(gy, 1);
+            try enc.setTensor(gmax, 2);
+            try enc.setTensor(gsum, 3);
+            try enc.setValue(kg.SmokeParams, &params, 4);
+            try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const exp_x2 = [_]u16{ 0x0000, 0x0100, 0x0180, 0x4000 };
+            try std.testing.expectEqualSlices(u16, &exp_x2, gy.hostSlice(u16).?);
+        }
+
+        // scale = 0.5f: 0x0080 * 0.5 underflows to subnormal -> flushed to 0x0000; 0x0100 * 0.5 -> exact 0x0080.
+        {
+            const tt = qs.op_contract.mintTestTicket();
+            @memset(gy.hostSlice(u16).?, 0);
+            const params: kg.SmokeParams = .{ .rows = 1, .width = sub_x.len, .scale = 0.5 };
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(tt, pipe);
+            try enc.setTensorReadOnly(gx, 0);
+            try enc.setTensor(gy, 1);
+            try enc.setTensor(gmax, 2);
+            try enc.setTensor(gsum, 3);
+            try enc.setValue(kg.SmokeParams, &params, 4);
+            try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const exp_half = [_]u16{ 0x0000, 0x0000, 0x0080, 0x3f00 };
+            try std.testing.expectEqualSlices(u16, &exp_half, gy.hostSlice(u16).?);
+        }
+    }
+
+    // 2. Device & threadgroup fences, barriers, 32-lane OR, and device atomics on live Metal.
+    {
+        try arena.reset();
+        const gsrc = try arena.allocTensor(&.{32}, .uint32);
+        const gdst = try arena.allocTensor(&.{1}, .uint32);
+        const gacc = try arena.allocTensor(&.{1}, .uint32);
+        var expected_or: u32 = 0;
+        for (gsrc.hostSlice(u32).?, 0..) |*slot, i| {
+            const bit: u32 = @as(u32, 1) << @intCast(i % 31);
+            slot.* = bit;
+            expected_or |= bit;
+        }
+        gdst.hostSlice(u32).?[0] = 0;
+        gacc.hostSlice(u32).?[0] = 0;
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, sync_pipe);
+        try enc.setTensorReadOnly(gsrc, 0);
+        try enc.setTensor(gdst, 1);
+        try enc.setTensor(gacc, 2);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(expected_or, gdst.hostSlice(u32).?[0]);
+        try std.testing.expectEqual(expected_or, gacc.hostSlice(u32).?[0]);
+    }
+
+    // 3. Sweep widths verifying 0-ULP bit-exact 32-lane butterfly sum, max, and BF16 output.
+    var rng: u64 = 0x2210_beef_1357_2468;
+    const scale: f32 = 1.25;
+    const rows: u32 = 4;
+    for ([_]u32{ 1, 17, 32, 33, 129, 513 }) |width| {
+        try arena.reset();
+        const rows_i: i32 = @intCast(rows);
+        const width_i: i32 = @intCast(width);
+        const gx = try arena.allocTensor(&.{ rows_i, width_i }, .bfloat16);
+        const gy = try arena.allocTensor(&.{ rows_i, width_i }, .bfloat16);
+        const gmax = try arena.allocTensor(&.{rows_i}, .float32);
+        const gsum = try arena.allocTensor(&.{rows_i}, .float32);
+
+        const xs = gx.hostSlice(u16).?;
+        for (xs) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -3.0, 3.0));
+        @memset(gy.hostSlice(u16).?, 0);
+        @memset(gmax.hostSlice(f32).?, 0);
+        @memset(gsum.hostSlice(f32).?, 0);
+
+        const tg_x: u32 = if (width <= 32) 32 else if (width <= 128) 128 else 256;
+        const params: kg.SmokeParams = .{ .rows = rows, .width = width, .scale = scale };
+
+        const tt = qs.op_contract.mintTestTicket();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pipe);
+        try enc.setTensorReadOnly(gx, 0);
+        try enc.setTensor(gy, 1);
+        try enc.setTensor(gmax, 2);
+        try enc.setTensor(gsum, 3);
+        try enc.setValue(kg.SmokeParams, &params, 4);
+        try enc.launchThreadgroups(tt, .{ rows, 1, 1 }, .{ tg_x, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const ys = gy.hostSlice(u16).?;
+        const maxs = gmax.hostSlice(f32).?;
+        const sums = gsum.hostSlice(f32).?;
+        const nwarps = tg_x / 32;
+        for (0..rows) |r| {
+            var warp_maxs: [32]f32 = @splat(0.0);
+            var warp_sums: [32]f32 = @splat(0.0);
+            for (0..nwarps) |w| {
+                var lane_max: [32]f32 = @splat(0.0);
+                var lane_sum: [32]f32 = @splat(0.0);
+                for (0..32) |l| {
+                    const tid = w * 32 + l;
+                    var c: usize = tid;
+                    while (c < width) : (c += tg_x) {
+                        const idx = r * width + c;
+                        const scaled = qs.bf16ToF32(xs[idx]) * scale;
+                        try std.testing.expectEqual(ButterflyRef.f32ToBf16Exact(scaled), ys[idx]);
+                        lane_max[l] = @max(lane_max[l], @abs(scaled));
+                        lane_sum[l] = lane_sum[l] + scaled;
+                    }
+                }
+                warp_maxs[w] = ButterflyRef.reduce32Max(&lane_max);
+                warp_sums[w] = ButterflyRef.reduce32Sum(&lane_sum);
+            }
+            const exp_max = ButterflyRef.reduce32Max(&warp_maxs);
+            const exp_sum = ButterflyRef.reduce32Sum(&warp_sums);
+            // Exact 0-ULP bit-for-bit equality on both max and butterfly sum!
+            try std.testing.expectEqual(@as(u32, @bitCast(exp_max)), @as(u32, @bitCast(maxs[r])));
+            try std.testing.expectEqual(@as(u32, @bitCast(exp_sum)), @as(u32, @bitCast(sums[r])));
+        }
+    }
+}
+
+test "gpu: MathMode.mlx_safe compiles with MTLMathModeSafe + FMA contraction ON and strict IEEE fdiv" {
+    const kg_common = @import("quickgroup_common");
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const probe_body =
+        \\QS_KERNEL qs_gpu_mlx_safe_probe(
+        \\    QS_BUF_IN(float, in_vals, 0),
+        \\    QS_BUF_OUT(float, out_vals, 1)
+        \\    QS_METAL_ATTRS
+        \\) {
+        \\    if (QS_THREAD_IDX_X() == 0u) {
+        \\        const float a = in_vals[0];
+        \\        const float b = in_vals[1];
+        \\        const float c = in_vals[2];
+        \\        const float num = in_vals[3];
+        \\        const float den = in_vals[4];
+        \\        out_vals[0] = a * b + c;
+        \\        out_vals[1] = num / den;
+        \\    }
+        \\}
+        \\
+    ;
+    const src = try kg_common.assemblePortableUnits(std.testing.allocator, &.{
+        .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER },
+        .{ .name = "mlx_safe_probe.qk.hpp", .source = probe_body },
+    });
+    defer std.testing.allocator.free(src);
+
+    const pso_safe = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_gpu_mlx_safe_probe",
+        .msl_source = src,
+        .math_mode = .mlx_safe,
+    });
+    const pso_prec = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_gpu_mlx_safe_probe",
+        .msl_source = src,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(qs.types.MathMode.mlx_safe, pso_safe.math_mode);
+    try std.testing.expectEqual(qs.types.MathMode.precise, pso_prec.math_mode);
+    try std.testing.expect(pso_safe.raw != pso_prec.raw);
+
+    var bin = try qs.Buffer.alloc(ctx.dev, 5 * @sizeOf(f32));
+    defer bin.deinit();
+    var bout_safe = try qs.Buffer.alloc(ctx.dev, 2 * @sizeOf(f32));
+    defer bout_safe.deinit();
+    var bout_prec = try qs.Buffer.alloc(ctx.dev, 2 * @sizeOf(f32));
+    defer bout_prec.deinit();
+
+    // a = 1 + 2^-23, b = 1 + 2^-23, c = -(1 + 2^-22):
+    //   - FMA (mlx_safe): fma(a, b, c) == 2^-46 (0x28800000)
+    //   - Non-FMA (precise): round(a * b) + c == 0.0 (0x00000000)
+    // num = den = 1.0e38f (normal whose reciprocal 1.0e-38f is subnormal):
+    //   - IEEE safe fdiv (both mlx_safe and precise): num / den == 1.0f (0x3F800000)
+    const in_s = bin.sliceAs(u32, 5).?;
+    in_s[0] = 0x3F800001; // 1 + 2^-23
+    in_s[1] = 0x3F800001; // 1 + 2^-23
+    in_s[2] = 0xBF800002; // -(1 + 2^-22)
+    in_s[3] = @bitCast(@as(f32, 1.0e38));
+    in_s[4] = @bitCast(@as(f32, 1.0e38));
+
+    const tin = try bin.asTensor(&.{5}, .float32);
+    const tsafe = try bout_safe.asTensor(&.{2}, .float32);
+    const tprec = try bout_prec.asTensor(&.{2}, .float32);
+
+    const tt = qs.op_contract.mintTestTicket();
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try enc.bindPipeline(tt, pso_safe);
+    try enc.setTensorReadOnly(tin, 0);
+    try enc.setTensor(tsafe, 1);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    try enc.bindPipeline(tt, pso_prec);
+    try enc.setTensorReadOnly(tin, 0);
+    try enc.setTensor(tprec, 1);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const got_safe = bout_safe.sliceAs(u32, 2).?;
+    const got_prec = bout_prec.sliceAs(u32, 2).?;
+    try std.testing.expectEqual(@as(u32, 0x28800000), got_safe[0]); // 2^-46 (FMA contracted)
+    try std.testing.expectEqual(@as(u32, 0x3F800000), got_safe[1]); // 1.0f (strict IEEE fdiv)
+    try std.testing.expectEqual(@as(u32, 0x00000000), got_prec[0]); // 0.0f (FP_CONTRACT OFF)
+    try std.testing.expectEqual(@as(u32, 0x3F800000), got_prec[1]); // 1.0f (strict IEEE fdiv)
+}
+
+test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against quickformats CPU reference" {
+    const kg_fmt = @import("quickgroup_formats");
+    const qf = @import("quickformats");
+    const allocator = std.testing.allocator;
+    const msl = try kg_fmt.assembleFormatsMsl(allocator);
+    defer allocator.free(msl);
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    // Served LLM weight matrix shape: 4 rows x 2048 cols = 8192 elements (64 FP8-128 blocks,
+    // 256 GGUF Q4_0/Q8_0 blocks, 32 GGUF Q4_K super-blocks).
+    const rows: usize = 4;
+    const cols: usize = 2048;
+    const n_served: usize = rows * cols;
+    const src_f32 = try allocator.alloc(f32, n_served);
+    defer allocator.free(src_f32);
+    for (0..n_served) |i| {
+        const centered: i32 = @as(i32, @intCast((i * 37 + 11) % 257)) - 128;
+        src_f32[i] = @as(f32, @floatFromInt(centered)) * 0.03125;
+    }
+
+    // 1. OCP FP8 E5M2 -> BF16 (served 4x2048, non-multiple-of-4 tail 515, and gs not multiple of 4)
+    {
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_fmt_decode_fp8_e5m2_bf16",
+            .msl_source = msl,
+            .math_mode = .precise,
+        });
+        const cases = [_]struct { n: usize, gs: usize }{
+            .{ .n = n_served, .gs = 128 },
+            .{ .n = 515, .gs = 128 },
+            .{ .n = 135, .gs = 6 },
+        };
+        for (cases) |tc| {
+            const n_groups = (tc.n + tc.gs - 1) / tc.gs;
+            var b_raw = try qs.Buffer.alloc(ctx.dev, tc.n);
+            defer b_raw.deinit();
+            var b_sc = try qs.Buffer.alloc(ctx.dev, n_groups * 4);
+            defer b_sc.deinit();
+            var b_out = try qs.Buffer.alloc(ctx.dev, tc.n * 2);
+            defer b_out.deinit();
+
+            const raw_h = b_raw.sliceAs(u8, tc.n).?;
+            for (0..tc.n) |i| {
+                const v: u8 = @intCast((i * 5 + 3) & 0xFF);
+                // Keep all finite normals, subnormals, signed zeros; avoid Inf/NaN * scale ambiguity.
+                raw_h[i] = if (((v >> 2) & 0x1F) == 0x1F) (v & 0x80) | 0x7B else v;
+            }
+            const sc_h = b_sc.sliceAs(f32, n_groups).?;
+            for (0..n_groups) |g| sc_h[g] = 0.125 * @as(f32, @floatFromInt((g % 7) + 1));
+
+            const p: kg_fmt.Fp8E5M2DecodeParams = .{
+                .num_elems = @intCast(tc.n),
+                .group_size = @intCast(tc.gs),
+            };
+            const geo = kg_fmt.launchGeometryFp8E5M2(@intCast(tc.n));
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pso);
+            try enc.setBufferHeld(b_raw.raw, b_raw.ownerHold().?, 0, 0);
+            try enc.setBufferHeld(b_sc.raw, b_sc.ownerHold().?, 0, 1);
+            try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 2);
+            try enc.setValue(kg_fmt.Fp8E5M2DecodeParams, &p, 3);
+            try enc.dispatchThreads(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const out_h = b_out.sliceAs(u16, tc.n).?;
+            for (0..tc.n) |i| {
+                const fv = qf.codecs.float_fp8.decodeFp8E5M2(raw_h[i]) * sc_h[i / tc.gs];
+                try std.testing.expectEqual(qs.f32ToBf16(fv), out_h[i]);
+            }
+        }
+    }
+
+    // 2-4. GGUF Q4_0, Q8_0, Q4_K -> BF16 (bit-exact against quickformats.decode_cpu.WeightPlan.bf16 on 4x2048)
+    const gguf_cases = [_]struct {
+        fmt: qf.QuantFormat,
+        entry: [:0]const u8,
+        geo: kg_fmt.LaunchGeometry,
+    }{
+        .{ .fmt = .gguf_q4_0, .entry = "qs_fmt_decode_gguf_q4_0_bf16", .geo = kg_fmt.launchGeometryGgufQ4_0(n_served) },
+        .{ .fmt = .gguf_q8_0, .entry = "qs_fmt_decode_gguf_q8_0_bf16", .geo = kg_fmt.launchGeometryGgufQ8_0(n_served) },
+        .{ .fmt = .gguf_q4_k, .entry = "qs_fmt_decode_gguf_q4_k_bf16", .geo = kg_fmt.launchGeometryGgufQ4K(n_served) },
+    };
+    const scratch = try allocator.alloc(f32, cols);
+    defer allocator.free(scratch);
+    const ref_row_bf16 = try allocator.alloc(u16, cols);
+    defer allocator.free(ref_row_bf16);
+
+    for (gguf_cases) |gc| {
+        const total_bytes = try qf.codecs.row_codec.serializedBytes(gc.fmt, n_served);
+        const packed_bytes = try allocator.alloc(u8, total_bytes);
+        defer allocator.free(packed_bytes);
+        _ = try qf.codecs.row_codec.quantizeRow(gc.fmt, src_f32, packed_bytes);
+
+        const plan = try qf.decode_cpu.WeightPlan.init(.{ .blocks = gc.fmt }, cols, packed_bytes);
+        try std.testing.expectEqual(rows, plan.rows);
+
+        var b_in = try qs.Buffer.alloc(ctx.dev, total_bytes);
+        defer b_in.deinit();
+        var b_out = try qs.Buffer.alloc(ctx.dev, n_served * 2);
+        defer b_out.deinit();
+        @memcpy(b_in.sliceAs(u8, total_bytes).?, packed_bytes);
+
+        const p: kg_fmt.GgufDecodeParams = .{
+            .num_elems = n_served,
+        };
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = gc.entry,
+            .msl_source = msl,
+            .math_mode = .precise,
+        });
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBufferHeld(b_in.raw, b_in.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 1);
+        try enc.setValue(kg_fmt.GgufDecodeParams, &p, 2);
+        switch (gc.geo.kind) {
+            .threads => try enc.dispatchThreads(.{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
+            .threadgroups => try enc.dispatchThreadgroups(.{ gc.geo.grid_x, 1, 1 }, .{ gc.geo.tg_x, 1, 1 }),
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const out_h = b_out.sliceAs(u16, n_served).?;
+        for (0..rows) |r| {
+            try plan.bf16(r, ref_row_bf16, scratch);
+            for (0..cols) |c| {
+                try std.testing.expectEqual(ref_row_bf16[c], out_h[r * cols + c]);
+            }
+        }
+    }
+
+    // 5. GGUF Q4_K discriminating fixture: raw-packed super-block with distinct high bits
+    //    (sc[j] >> 4 != mn[j] >> 4 for all sub-blocks j = 4..7) so swapping scale/min high bits fails.
+    {
+        var sb: [144]u8 = @splat(0);
+        // d = 0.5 (f16 0x3800), dmin = 0.25 (f16 0x3400)
+        std.mem.writeInt(u16, sb[0..2], 0x3800, .little);
+        std.mem.writeInt(u16, sb[2..4], 0x3400, .little);
+        const sc = [8]u8{ 11, 22, 33, 44, 0b110101, 0b101011, 0b010110, 0b001101 };
+        const mn = [8]u8{ 5, 19, 27, 41, 0b011010, 0b000101, 0b111001, 0b100010 };
+        for (0..4) |j| {
+            sb[4 + j] = (sc[j] & 63) | (((sc[j + 4] >> 4) & 3) << 6);
+            sb[4 + j + 4] = (mn[j] & 63) | (((mn[j + 4] >> 4) & 3) << 6);
+            sb[4 + j + 8] = (sc[j + 4] & 0x0F) | ((mn[j + 4] & 0x0F) << 4);
+        }
+        for (0..128) |i| {
+            sb[16 + i] = @intCast(((i * 7 + 3) & 0x0F) | (((i * 11 + 5) & 0x0F) << 4));
+        }
+
+        const plan = try qf.decode_cpu.WeightPlan.init(.{ .blocks = .gguf_q4_k }, 256, &sb);
+        var ref_sb: [256]u16 = undefined;
+        try plan.bf16(0, &ref_sb, scratch[0..256]);
+
+        var b_in = try qs.Buffer.alloc(ctx.dev, sb.len);
+        defer b_in.deinit();
+        var b_out = try qs.Buffer.alloc(ctx.dev, 256 * 2);
+        defer b_out.deinit();
+        @memcpy(b_in.sliceAs(u8, sb.len).?, &sb);
+
+        const p: kg_fmt.GgufDecodeParams = .{ .num_elems = 256 };
+        const geo = kg_fmt.launchGeometryGgufQ4K(256);
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_fmt_decode_gguf_q4_k_bf16",
+            .msl_source = msl,
+            .math_mode = .precise,
+        });
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBufferHeld(b_in.raw, b_in.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 1);
+        try enc.setValue(kg_fmt.GgufDecodeParams, &p, 2);
+        try enc.dispatchThreadgroups(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const out_h = b_out.sliceAs(u16, 256).?;
+        for (0..256) |i| {
+            try std.testing.expectEqual(ref_sb[i], out_h[i]);
+        }
+    }
+}
+
+test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-group units (G01-G04)" {
+    const allocator = std.testing.allocator;
+    const kg_common = @import("quickgroup_common");
+    const kg_formats = @import("quickgroup_formats");
+    const kg_ops = @import("quickgroup_ops");
+    const precompiled_metallibs = @import("precompiled_metallibs");
+
+    // Skip explicitly ONLY when built with -Dprecompile-metal=false; never silently pass on missing metallibs.
+    if (!precompiled_metallibs.precompile_enabled) return error.SkipZigTest;
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    // Every declared unit must have non-null embedded metallib bytes (single-owner table walk).
+    for (qs.metal_units.units) |u| {
+        if (u.aot != .precompiled) continue;
+        try std.testing.expect(qs.backend.metal.precompiledMetallibBytes(u.name) != null);
+    }
+
+    var checks_run: usize = 0;
+
+    // 1. quickgroup-ops units (6 units replacing deleted qs_ops.metal) + remaining Metal 3.2 legacy units.
+    const ops_checks = [_]struct { src: []const u8, fn_z: [:0]const u8 }{
+        .{ .src = kg_ops.COPY_MSL, .fn_z = "qs_embed_take_bf16" },
+        .{ .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16" },
+        .{ .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16" },
+        .{ .src = kg_ops.MATMUL_MLX_MSL, .fn_z = "qs_bf16_mlx_gemv_nt_m1_bf16" },
+        .{ .src = kg_ops.MATMUL_MSL, .fn_z = "qs_bf16_gemm_nt" },
+        .{ .src = kg_ops.SDPA_MSL, .fn_z = "qs_dense_sdpa_mlx_bf16" },
+    };
+    for (ops_checks) |chk| {
+        _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = chk.fn_z,
+            .msl_source = chk.src,
+            .math_mode = .precise,
+        });
+        try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+            ctx.dev.raw,
+            chk.src.ptr,
+            chk.src.len,
+            @intFromEnum(qs.metal_units.MathMode.precise),
+        ));
+        checks_run += 1;
+    }
+    const reg_count = qs.backend.metal.c.qs_library_precompiled_count();
+    try std.testing.expectEqual(@as(c_int, @intCast(qs.metal_units.expectedPrecompiledEntryCount())), reg_count);
+
+    // 2. Kernel-group LLM units through production bundle helpers (G01 precise, G02 mlx_safe).
+    const core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, core_b);
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        core_b.msl_source.?.ptr,
+        core_b.msl_source.?.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
+
+    const tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, tr_b);
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        tr_b.msl_source.?.ptr,
+        tr_b.msl_source.?.len,
+        @intFromEnum(qs.metal_units.MathMode.mlx_safe),
+    ));
+    checks_run += 1;
+
+    // 3. Kernel-group formats (G03) and common smoke (G04) via runtime assemble* helpers.
+    const fmt_msl = try kg_formats.assembleFormatsMsl(allocator);
+    defer allocator.free(fmt_msl);
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fmt_decode_fp8_e5m2_bf16",
+        .msl_source = fmt_msl,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        fmt_msl.ptr,
+        fmt_msl.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
+
+    const smoke_msl = try kg_common.assembleSmokeMsl(allocator);
+    defer allocator.free(smoke_msl);
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_common_smoke_bf16",
+        .msl_source = smoke_msl,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        smoke_msl.ptr,
+        smoke_msl.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
+
+    // 4. Metal 4 NAX units (L03/L04, L08, L09, L10, B-T6: metal4.0 hits on >= 4.0 runtimes).
+    var expected_checks: usize = ops_checks.len + 4 + 1;
+    if (try checkOptionalNaxSection(ctx.dev.info, "metal_units precompiled Metal 4 NAX metallibs")) {
+        const nax_checks = [_]struct { src: []const u8, fn_z: [:0]const u8 }{
+            .{ .src = qs.ops.NAX_OPS_MSL, .fn_z = "qs_bf16_gemm_nt_nax" },
+            .{ .src = qs.mlx_nax_qmm.SOURCE, .fn_z = "qs_q4_g64_mlx_qmv_fast_bf16" },
+            .{ .src = qs.mlx_nax_sdpa.SOURCE, .fn_z = "qs_mlx_attn_split_nax_bf16_d256" },
+            .{ .src = qs.mlx_nax_gemm.THIN_SOURCE, .fn_z = "qs_mlx_gemm_thin_nax_nt_sn1_bf16" },
+        };
+        expected_checks += nax_checks.len;
+        for (nax_checks) |chk| {
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+                .fn_name_z = chk.fn_z,
+                .msl_source = chk.src,
+                .math_mode = .precise,
+            });
+            try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+                ctx.dev.raw,
+                chk.src.ptr,
+                chk.src.len,
+                @intFromEnum(qs.metal_units.MathMode.precise),
+            ));
+            checks_run += 1;
+        }
+    }
+
+    // 5. Negative control: uncataloged inline MSL must report JIT (0), not precompiled (1).
+    const inline_msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_precompile_neg_ctrl_noop(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+        \\    if (i == 0) x[0] = x[0];
+        \\}
+    ;
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_precompile_neg_ctrl_noop",
+        .msl_source = inline_msl,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 0), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+        ctx.dev.raw,
+        inline_msl.ptr,
+        inline_msl.len,
+        @intFromEnum(qs.metal_units.MathMode.precise),
+    ));
+    checks_run += 1;
+
+    // Anti-vacuous gate: prove every declared unit + negative control actually executed.
+    try std.testing.expectEqual(expected_checks, checks_run);
+}

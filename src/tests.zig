@@ -551,6 +551,102 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
     try std.testing.expectEqual(@as(usize, 1), st.deinit_calls);
 }
 
+test "ext.Registry: op arity caps (31 inputs, 16 outputs) enforced at registerOp and invokeOp (#785)" {
+    const ext = qs.ext;
+    try std.testing.expectEqual(@as(u32, 31), ext.MAX_OP_INPUTS);
+    try std.testing.expectEqual(@as(u32, 16), ext.MAX_OP_OUTPUTS);
+    try std.testing.expectEqual(ext.MAX_OP_INPUTS, (ext.QsOpDesc{}).max_inputs);
+
+    const reg = try ext.Registry.create(std.testing.allocator);
+    defer {
+        _ = reg.shutdown() catch {};
+        reg.deinit();
+    }
+
+    const noopOp = struct {
+        fn run(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+    };
+
+    // 1. Over-cap max_inputs (32 > MAX_OP_INPUTS) and num_outputs (17 > MAX_OP_OUTPUTS) are refused at registerOp.
+    try std.testing.expectError(qs.Error.InvalidShape, reg.registerOp(.{
+        .name = "acme.too_many_inputs",
+        .min_inputs = 0,
+        .max_inputs = ext.MAX_OP_INPUTS + 1,
+        .num_outputs = 1,
+        .invoke = &noopOp.run,
+    }));
+    try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "MAX_OP_INPUTS") != null);
+    try std.testing.expect(!try reg.hasOp("acme.too_many_inputs"));
+
+    try std.testing.expectError(qs.Error.InvalidShape, reg.registerOp(.{
+        .name = "acme.too_many_outputs",
+        .min_inputs = 0,
+        .max_inputs = 1,
+        .num_outputs = ext.MAX_OP_OUTPUTS + 1,
+        .invoke = &noopOp.run,
+    }));
+    try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "MAX_OP_OUTPUTS") != null);
+    try std.testing.expect(!try reg.hasOp("acme.too_many_outputs"));
+
+    // 2. Exact boundary caps (31 inputs, 16 outputs) and variadic outputs (num_outputs = 0) succeed.
+    try reg.registerOp(.{
+        .name = "acme.at_cap",
+        .min_inputs = ext.MAX_OP_INPUTS,
+        .max_inputs = ext.MAX_OP_INPUTS,
+        .num_outputs = ext.MAX_OP_OUTPUTS,
+        .invoke = &noopOp.run,
+    });
+    try reg.registerOp(.{
+        .name = "acme.var_out",
+        .min_inputs = 0,
+        .max_inputs = ext.MAX_OP_INPUTS,
+        .num_outputs = 0,
+        .invoke = &noopOp.run,
+    });
+    try reg.freeze();
+
+    // 3. Exact boundary (31 inputs, 16 outputs) succeeds on BOTH invokeOp and invokeTensors.
+    var in_views: [ext.MAX_OP_INPUTS + 1]ext.QsTensorView = @splat(.{});
+    var out_views: [ext.MAX_OP_OUTPUTS + 1]ext.QsTensorView = @splat(.{});
+    var cap_ctx: ext.QsOpContext = .{
+        .backend_kind = @intFromEnum(ext.BackendKind.metal),
+        .inputs = &in_views,
+        .num_inputs = ext.MAX_OP_INPUTS,
+        .outputs = &out_views,
+        .num_outputs = ext.MAX_OP_OUTPUTS,
+    };
+    try reg.invokeOp("acme.at_cap", &cap_ctx);
+
+    const sample_t = try qs.Tensor.initContiguous(@ptrFromInt(0x4000), 64, null, &.{ 2, 8 }, .bfloat16);
+    const in_ts: [ext.MAX_OP_INPUTS]qs.Tensor = @splat(sample_t);
+    var out_ts: [ext.MAX_OP_OUTPUTS]qs.Tensor = @splat(sample_t);
+    try reg.invokeTensors("acme.at_cap", null, null, null, null, &in_ts, &out_ts, null);
+
+    // 4. Variadic-output op (num_outputs = 0): 16 outputs succeeds on both paths; 17 outputs is
+    //    refused on BOTH invokeOp and invokeTensors so the two paths never disagree.
+    var var_ok_ctx: ext.QsOpContext = .{
+        .backend_kind = @intFromEnum(ext.BackendKind.metal),
+        .outputs = &out_views,
+        .num_outputs = ext.MAX_OP_OUTPUTS,
+    };
+    try reg.invokeOp("acme.var_out", &var_ok_ctx);
+
+    var var_over_ctx: ext.QsOpContext = .{
+        .backend_kind = @intFromEnum(ext.BackendKind.metal),
+        .outputs = &out_views,
+        .num_outputs = ext.MAX_OP_OUTPUTS + 1,
+    };
+    try std.testing.expectError(qs.Error.InvalidShape, reg.invokeOp("acme.var_out", &var_over_ctx));
+    try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "MAX_OP_OUTPUTS") != null);
+
+    var out_ts_over: [ext.MAX_OP_OUTPUTS + 1]qs.Tensor = @splat(sample_t);
+    try std.testing.expectError(qs.Error.InvalidShape, reg.invokeTensors("acme.var_out", null, null, null, null, &.{}, &out_ts_over, null));
+
+    try reg.shutdown();
+}
+
 test "mlx_compat: exact mlx-c enum values and optional struct ABI layout" {
     try std.testing.expectEqual(@as(c_int, 11), @intFromEnum(qs.mlx.mlx_dtype.float64));
     try std.testing.expectEqual(@as(c_int, 12), @intFromEnum(qs.mlx.mlx_dtype.bfloat16));
@@ -966,12 +1062,15 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     // A C plugin that leaves both device-info warp_size and compiled-kernel warp_size
     // untouched must yield unknown (0), never the former 32 default.
     const UnsetC = struct {
-        fn deviceInit(_: ?*const reg.QsBackendConfig, out_c: *reg.QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
+        fn deviceInit(_: ?*const reg.QsBackendConfig, out_c_opt: ?*reg.QsBackendDeviceInfo, out_dev_opt: ?*?*anyopaque) callconv(.c) c_int {
+            const out_c = out_c_opt orelse return -1;
+            const out_dev = out_dev_opt orelse return -1;
             out_c.backend = @intFromEnum(qs.BackendKind.hip);
             out_dev.* = @ptrFromInt(0x700);
             return 0;
         }
-        fn kernelCompile(_: *anyopaque, _: u8, _: [*]const u8, _: usize, _: [*:0]const u8, _: i32, out_k: *reg.QsBackendCompiledKernel) callconv(.c) c_int {
+        fn kernelCompile(_: *anyopaque, _: u8, _: ?[*]const u8, _: usize, _: ?[*:0]const u8, _: i32, out_k_opt: ?*reg.QsBackendCompiledKernel) callconv(.c) c_int {
+            const out_k = out_k_opt orelse return -1;
             out_k.raw = @ptrFromInt(0x710);
             out_k.max_threads_per_block = 1024;
             return 0;
@@ -1182,9 +1281,11 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             completed_rc = 0;
         }
 
-        fn devInit(cfg_opt: ?*const reg.QsBackendConfig, out_info: *reg.QsBackendDeviceInfo, out_dev: *?*anyopaque) callconv(.c) c_int {
+        fn devInit(cfg_opt: ?*const reg.QsBackendConfig, out_info_opt: ?*reg.QsBackendDeviceInfo, out_dev_opt: ?*?*anyopaque) callconv(.c) c_int {
             dev_init_calls += 1;
             const cfg = cfg_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            const out_info = out_info_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            const out_dev = out_dev_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             dev_init_flags = cfg.flags;
             if ((cfg.flags & ~reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return reg.QS_BACKEND_INIT_ERR_CONFIG;
             out_info.backend = @intFromEnum(qs.BackendKind.metal);
@@ -1218,7 +1319,8 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             purge_calls += 1;
             purge_buf = @intFromPtr(b);
         }
-        fn beginConc(_: *anyopaque, out_enc: *?*anyopaque) callconv(.c) c_int {
+        fn beginConc(_: *anyopaque, out_enc_opt: ?*?*anyopaque) callconv(.c) c_int {
+            const out_enc = out_enc_opt orelse return -1;
             conc_calls += 1;
             out_enc.* = @ptrFromInt(0x6060);
             return 0;
@@ -1247,7 +1349,8 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             replay_barrier = barrier_mode;
             return replay_rc;
         }
-        fn addCompleted(_: *anyopaque, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) callconv(.c) c_int {
+        fn addCompleted(_: *anyopaque, fn_opt: ?hal.CmdCompletedFn, ctx: ?*anyopaque) callconv(.c) c_int {
+            const fn_ptr = fn_opt orelse return -1;
             completed_calls += 1;
             completed_ctx = ctx;
             if (completed_rc == 0) fn_ptr(ctx, 0);
@@ -8026,4 +8129,14 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
     try std.testing.expectEqual(@as(usize, 0), FakeRb.buf_released);
     _ = h.releaseGpu();
     try std.testing.expectEqual(@as(usize, 1), FakeRb.buf_released);
+}
+
+test "backend.metal: probe-enabled macOS test build exposes Metal test probes" {
+    if (comptime @import("builtin").os.tag != .macos) return;
+    comptime {
+        if (@typeInfo(qs.backend.metal.c.test_probes).@"struct".decl_names.len == 0) {
+            @compileError("probe-enabled macOS test build must expose Metal test probes");
+        }
+    }
+    try std.testing.expect(qs.backend.metal.eagerImpHitsForTest() != null);
 }

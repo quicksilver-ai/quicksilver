@@ -70,7 +70,7 @@ check() {
   grep -Fxq "$1 $2" .quickpack/kernels/attention/kernel.txt
   grep -q "recipe: $1" quickpack.lock
   grep -q "$(git -C "$1.git" rev-parse "v$2")" quickpack.lock
-  grep -Fq "fixture/$1.git@" quickpack.lock
+  grep -Fq "fixture/$1.git" quickpack.lock
   cmp original quickpack.yaml
   "$qpk" verify
 }
@@ -79,7 +79,7 @@ if "$qpk" recipe apply one.yaml --endpoint metal --device "$device" >bad 2>&1; t
   echo "ERROR: recipe apply resolved unpinned tag without qpk lock" >&2
   exit 1
 fi
-grep -q UnpinnedDependency bad
+grep -q UnboundEdge bad
 if "$qpk" lock --recipe one.yaml --endpoint metal --device "$device" --allow-builds >bad 2>&1; then
   echo "ERROR: qpk lock accepted --allow-builds" >&2
   exit 1

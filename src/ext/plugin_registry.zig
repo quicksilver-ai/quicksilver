@@ -107,11 +107,16 @@ pub const QsTensorView = extern struct {
 pub const QsOpInvokeFn = *const fn (ctx: *QsOpContext, userdata: ?*anyopaque) callconv(.c) c_int;
 pub const QsOpDeinitFn = *const fn (userdata: ?*anyopaque) callconv(.c) void;
 
+/// Maximum number of input / output tensors accepted by any registered op across both
+/// `Registry.invokeOp` (`qs_ext_invoke_op`) and `Registry.invokeTensors`.
+pub const MAX_OP_INPUTS: u32 = 31;
+pub const MAX_OP_OUTPUTS: u32 = 16;
+
 pub const QsOpDesc = extern struct {
     abi_version: u32 = QS_PLUGIN_ABI_VERSION,
     backends_mask: u32 = QS_BACKEND_MASK_ALL,
     min_inputs: u32 = 0,
-    max_inputs: u32 = 31,
+    max_inputs: u32 = MAX_OP_INPUTS,
     num_outputs: u32 = 1,
     flags: u32 = QS_OP_FLAG_DETERMINISTIC | QS_OP_FLAG_REPLAYABLE,
     name: ?[*:0]const u8 = null,
@@ -1184,6 +1189,14 @@ pub const Registry = struct {
             setLastRegistryErrorFmt("registerOp '{s}': min_inputs ({d}) > max_inputs ({d})", .{ name_slice, desc.min_inputs, desc.max_inputs });
             return Error.InvalidShape;
         }
+        if (desc.max_inputs > MAX_OP_INPUTS) {
+            setLastRegistryErrorFmt("registerOp '{s}': max_inputs ({d}) exceeds MAX_OP_INPUTS ({d})", .{ name_slice, desc.max_inputs, MAX_OP_INPUTS });
+            return Error.InvalidShape;
+        }
+        if (desc.num_outputs > MAX_OP_OUTPUTS) {
+            setLastRegistryErrorFmt("registerOp '{s}': num_outputs ({d}) exceeds MAX_OP_OUTPUTS ({d})", .{ name_slice, desc.num_outputs, MAX_OP_OUTPUTS });
+            return Error.InvalidShape;
+        }
         // Rev 4 addendum 7c: a deinit callback with null userdata has nothing to free and is refused.
         if (desc.deinit != null and desc.userdata == null) {
             setLastRegistryErrorFmt("registerOp '{s}': deinit callback requires non-null userdata", .{name_slice});
@@ -1398,6 +1411,10 @@ pub const Registry = struct {
             setLastRegistryErrorFmt("op '{s}': input count {d} outside [{d}, {d}]", .{ name, ctx.num_inputs, snap.min_inputs, snap.max_inputs });
             return Error.InvalidShape;
         }
+        if (ctx.num_outputs > MAX_OP_OUTPUTS) {
+            setLastRegistryErrorFmt("op '{s}': output count {d} exceeds MAX_OP_OUTPUTS ({d})", .{ name, ctx.num_outputs, MAX_OP_OUTPUTS });
+            return Error.InvalidShape;
+        }
         if (snap.num_outputs > 0 and ctx.num_outputs != snap.num_outputs) {
             setLastRegistryErrorFmt("op '{s}': output count {d} != {d}", .{ name, ctx.num_outputs, snap.num_outputs });
             return Error.InvalidShape;
@@ -1438,7 +1455,14 @@ pub const Registry = struct {
         outputs: []types.Tensor,
         params: ?[]const u8,
     ) Error!void {
-        if (inputs.len > 31 or outputs.len > 16) return Error.InvalidShape;
+        if (inputs.len > MAX_OP_INPUTS) {
+            setLastRegistryErrorFmt("op '{s}': input count {d} exceeds MAX_OP_INPUTS ({d})", .{ name, inputs.len, MAX_OP_INPUTS });
+            return Error.InvalidShape;
+        }
+        if (outputs.len > MAX_OP_OUTPUTS) {
+            setLastRegistryErrorFmt("op '{s}': output count {d} exceeds MAX_OP_OUTPUTS ({d})", .{ name, outputs.len, MAX_OP_OUTPUTS });
+            return Error.InvalidShape;
+        }
         // Take holds on all input/output tensors and the arena BEFORE handing off to the plugin op
         // so the command buffer retains every resource until GPU completion.
         if (enc) |e| {
@@ -1456,9 +1480,9 @@ pub const Registry = struct {
                 if (a.ownerHold()) |ah| try e.addHoldForBuf(ah, a.buf.raw);
             }
         }
-        var in_views: [31]QsTensorView = undefined;
+        var in_views: [MAX_OP_INPUTS]QsTensorView = undefined;
         for (inputs, 0..) |t, i| in_views[i] = QsTensorView.fromTensor(t);
-        var out_views: [16]QsTensorView = undefined;
+        var out_views: [MAX_OP_OUTPUTS]QsTensorView = undefined;
         for (outputs, 0..) |t, i| out_views[i] = QsTensorView.fromTensor(t);
 
         var ctx: QsOpContext = .{

@@ -15,7 +15,7 @@ fn hasKernelDef(msl: []const u8, entry: []const u8, buf: []u8) !bool {
     return std.mem.indexOf(u8, msl, inst) != null;
 }
 
-test "quickgroup-ops: all 124 unit entries are unique, present in unit MSL, and legacy OPS_MSL is retired" {
+test "quickgroup-ops: all 122 unit entries are unique, present in unit MSL, and legacy OPS_MSL is retired" {
     try std.testing.expect(!@hasDecl(qs.ops, "OPS_MSL"));
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.PACKAGE_MANIFEST, "name: quickgroup-ops") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_copy.qk.hpp\tmetal\tprecise") != null);
@@ -48,5 +48,5 @@ test "quickgroup-ops: all 124 unit entries are unique, present in unit MSL, and 
             try std.testing.expect(try hasKernelDef(u.msl, entry, &buf));
         }
     }
-    try std.testing.expectEqual(@as(usize, 124), seen.count());
+    try std.testing.expectEqual(@as(usize, 122), seen.count());
 }

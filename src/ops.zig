@@ -496,7 +496,6 @@ pub const BF16_GEMV_WIDE_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_gemv_wide_nv3_kl32_bf16",
     "qs_bf16_mlx_gemv_wide_nv4_kl32_bf16",
     "qs_bf16_mlx_gemv_wide_nv5_kl32_bf16",
-    "qs_bf16_mlx_gemv_wide_nv2_kl16_bf16",
     "qs_bf16_mlx_gemv_wide_nv3_kl16_bf16",
     "qs_bf16_mlx_gemv_wide_nv4_kl16_bf16",
     "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
@@ -508,7 +507,6 @@ pub const BF16_GEMV_NO_TRANS_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4",
     "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4",
     "qs_bf16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4",
-    "qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm1_tn4",
     "qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4",
 };
 
@@ -876,7 +874,7 @@ fn dispatchBf16GemvWideBatchedMlxMetal(
         4 => "qs_bf16_mlx_gemv_wide_nv4_kl32_bf16",
         else => "qs_bf16_mlx_gemv_wide_nv5_kl32_bf16",
     } else switch (vecs_per_tg) {
-        2 => "qs_bf16_mlx_gemv_wide_nv2_kl16_bf16",
+        // `k_lanes == 16` requires `passes >= 2` (`M >= 6`), where `ceilDiv(M, passes) >= 3` always.
         3 => "qs_bf16_mlx_gemv_wide_nv3_kl16_bf16",
         4 => "qs_bf16_mlx_gemv_wide_nv4_kl16_bf16",
         else => "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
@@ -1169,13 +1167,12 @@ fn dispatchBf16GemvMlxMetal(
                 sm = 1;
                 fn_name = "qs_bf16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4";
             } else {
+                // Reached only when `in_vec_size > 64` and `in_vec_size < 16 * out_vec_size`, so `out_vec_size >= 5` and `tm == 4`.
+                std.debug.assert(tm == 4);
                 bm = 4;
                 bn = 1;
                 sm = 1;
-                fn_name = if (tm == 1)
-                    "qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm1_tn4"
-                else
-                    "qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4";
+                fn_name = "qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4";
             }
             n_out_per_tgp = bm * sm * tm;
         },
