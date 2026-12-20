@@ -65,6 +65,7 @@ jobs:
     runs-on: xcode-27
     outputs:
       kit_key: ${{ steps.kit-pin.outputs.kit_key }}
+      deps_key: ${{ steps.kit-pin.outputs.deps_key }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -90,8 +91,11 @@ jobs:
           git -C "$plugin_dir" checkout -q --detach "$pin_sha"
           kit_ver="$(tr -d '[:space:]' < "$plugin_dir/KIT_VERSION")"
           kit_ref="$(tr -d '[:space:]' < "$plugin_dir/MLX_SERVE_REF")"
+          zon_sha="$(shasum -a 256 "$plugin_dir/plugins/qwen4_hint8/build.zig.zon" | awk '{print substr($1, 1, 16)}')"
           kit_key="qs-served-plugin-kit-${kit_ver}-${kit_ref}-${RUNNER_OS}-${RUNNER_ARCH}"
+          deps_key="qs-served-plugin-zgc-${zon_sha}-${RUNNER_OS}-${RUNNER_ARCH}"
           echo "kit_key=${kit_key}" >> "$GITHUB_OUTPUT"
+          echo "deps_key=${deps_key}" >> "$GITHUB_OUTPUT"
 
       - name: Cache served plugin kit and mlx stage
         id: kit-cache
@@ -111,18 +115,75 @@ jobs:
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
           "$RUNNER_TEMP/plugins/scripts/fetch-kit.sh"
 
-      - name: Verify staged kit exists
+      - name: Cache served plugin Zig package dependencies
+        id: deps-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/served-plugin-zgc/p
+          key: ${{ steps.kit-pin.outputs.deps_key }}
+
+      - name: Fetch pinned Zig package dependencies on cache miss
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          ZIG_VER="0.17.1"
+          zig_dir="$(mktemp -d "$RUNNER_TEMP/zig-seed.XXXXXX")"
+          bash scripts/ci/fetch-pinned.sh zig "$zig_dir/zig.tar.xz"
+          tar -xf "$zig_dir/zig.tar.xz" -C "$zig_dir"
+          ZIG_BIN="$zig_dir/zig-aarch64-macos-${ZIG_VER}/zig"
+          mkdir -p "$RUNNER_TEMP/served-plugin-zgc"
+          python3 - "$RUNNER_TEMP/plugins/plugins/qwen4_hint8/build.zig.zon" "$ZIG_BIN" "$RUNNER_TEMP/served-plugin-zgc" <<'PY'
+          import os, pathlib, re, subprocess, sys
+          zon_text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          zig_bin, zgc = sys.argv[2], sys.argv[3]
+          env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=zgc)
+          deps = re.findall(r'\.(\w+)\s*=\s*\.\{[^}]*?\.url\s*=\s*"([^"]+)"[^}]*?\.hash\s*=\s*"([^"]+)"', zon_text, re.S)
+          fetched = 0
+          for name, url, want_hash in deps:
+              if name == "quicksilver":
+                  continue
+              out = subprocess.check_output([zig_bin, "fetch", url], env=env, text=True).strip()
+              if out != want_hash:
+                  sys.stderr.write(f"FAIL: zig fetch hash mismatch for {name}: got {out}, want {want_hash}\n")
+                  sys.exit(1)
+              fetched += 1
+          if fetched == 0:
+              sys.stderr.write("FAIL: expected at least one non-quicksilver URL dependency in build.zig.zon\n")
+              sys.exit(1)
+          PY
+
+      - name: Verify staged kit and Zig package cache exist
         run: |
           test -f "$RUNNER_TEMP/plugins/.kit/kit/src/kit.zig"
           test -f "$RUNNER_TEMP/plugins/.kit/kit/include/mlx/c/mlx.h"
           test -f "$RUNNER_TEMP/plugins/.kit/kit/lib/mlx_steel_sources.zig"
           test -f "$RUNNER_TEMP/plugins/.kit/kit/mlx.version"
+          python3 - "$RUNNER_TEMP/plugins/plugins/qwen4_hint8/build.zig.zon" "$RUNNER_TEMP/served-plugin-zgc/p" <<'PY'
+          import pathlib, re, sys
+          zon_text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          pkg_dir = pathlib.Path(sys.argv[2])
+          deps = re.findall(r'\.(\w+)\s*=\s*\.\{[^}]*?\.url\s*=\s*"([^"]+)"[^}]*?\.hash\s*=\s*"([^"]+)"', zon_text, re.S)
+          for name, _, want_hash in deps:
+              if name == "quicksilver":
+                  continue
+              p = pkg_dir / want_hash
+              if not p.is_dir():
+                  sys.stderr.write(f"FAIL: missing seeded Zig package directory {p}\n")
+                  sys.exit(1)
+          PY
 
       - name: Upload staged served plugin kit artifact for macOS job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ steps.kit-pin.outputs.kit_key }}
           path: ${{ runner.temp }}/plugins/.kit/kit
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload seeded served plugin Zig package cache for macOS job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.kit-pin.outputs.deps_key }}
+          path: ${{ runner.temp }}/served-plugin-zgc/p
           retention-days: 1
           if-no-files-found: error
 
@@ -199,14 +260,21 @@ jobs:
           name: ${{ needs.seed-served-plugin-kit.outputs.kit_key }}
           path: ${{ runner.temp }}/served-plugin-kit
 
+      - name: Download seeded served plugin Zig package cache
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.seed-served-plugin-kit.outputs.deps_key }}
+          path: ${{ runner.temp }}/served-plugin-zgc/p
+
       - name: Served plugin compatibility check (`served-plugin-check`)
         run: |
           scripts/ci/run-test scripts/ci/test-served-plugin-check.sh
-          scripts/ci/run-test scripts/ci/check-served-plugin.sh \
-            --mode pr \
-            --repo-url https://github.com/davidtai/plugins \
-            --pin-file tests/consumer/served-plugin.pin \
-            --kit-dir "$RUNNER_TEMP/served-plugin-kit"
+          ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/served-plugin-zgc" \
+            scripts/ci/run-test scripts/ci/check-served-plugin.sh \
+              --mode pr \
+              --repo-url https://github.com/davidtai/plugins \
+              --pin-file tests/consumer/served-plugin.pin \
+              --kit-dir "$RUNNER_TEMP/served-plugin-kit"
 
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
         run: zig build quickengine-tsan-test
