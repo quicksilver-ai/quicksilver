@@ -72,7 +72,7 @@ if [ "$os_name" = "Darwin" ]; then
     #    proves `isDynamicallyLoaded(.metal)` does not trigger ambient discovery (`AlreadyLoaded`).
     guard_out="$(env -u QUICKSILVER_BACKEND_PATH "$guard" "$PWD/$active_lib" 2>&1)"
     printf '%s\n' "$guard_out"
-    if printf '%s' "$guard_out" | grep -Fq "AlreadyLoaded"; then
+    if grep -Fq "AlreadyLoaded" <<< "$guard_out"; then
       echo "metal-plugin-abi-guard unexpectedly triggered ambient discovery: $guard_out" >&2
       exit 1
     fi
@@ -114,7 +114,7 @@ set +e
 unknown_err="$(env -u QUICKSILVER_BACKEND_PATH "$guard" --unknown-flag 2>&1 >/dev/null)"
 unknown_rc=$?
 set -e
-if [ "$unknown_rc" -ne 2 ] || ! printf '%s' "$unknown_err" | grep -Fq "unknown option"; then
+if [ "$unknown_rc" -ne 2 ] || ! grep -Fq "unknown option" <<< "$unknown_err"; then
   echo "metal-plugin-abi-guard --unknown-flag exited $unknown_rc (want 2 with 'unknown option'): $unknown_err" >&2
   exit 1
 fi
