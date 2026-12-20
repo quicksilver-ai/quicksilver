@@ -17,6 +17,7 @@ release="$work/staged release"
 mkdir -p "$release" "$QPK_INSTALL_DIR"
 name="qpk-$version-$target.tar.gz"
 cp "zig-out/packages/$name" "$release/"
+scripts/qpk-source-archive.sh --check-workflow
 scripts/qpk-source-archive.sh "$release/qpk-$version-source.tar.gz"
 device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
 printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
