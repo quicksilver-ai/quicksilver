@@ -7616,7 +7616,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
 
     // When precompilation is active (macOS default build), every precompiled unit embeds valid MTLB bytes.
     if (qs.backend.metal.precompiledMetallibBytes(mu.units[0].name) != null) {
-        try std.testing.expectEqual(@as(usize, 20), mu.expectedPrecompiledEntryCount());
+        try std.testing.expectEqual(@as(usize, 24), mu.expectedPrecompiledEntryCount());
         for (mu.units) |u| {
             if (u.aot != .precompiled) continue;
             const bytes = qs.backend.metal.precompiledMetallibBytes(u.name) orelse {

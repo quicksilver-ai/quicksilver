@@ -11931,6 +11931,10 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     // 1. quickgroup-elem + quickgroup-ops units (kg_ops_matmul dual-mode precise+fast) + remaining Metal 3.2 legacy units.
     const ops_checks = [_]struct { src: []const u8, fn_z: [:0]const u8, mode: qs.types.MathMode }{
         .{ .src = kg_elem.UNARY_BINARY_MSL, .fn_z = "qs_unary_bf16", .mode = .precise },
+        .{ .src = kg_elem.MOVEMENT_MSL, .fn_z = "qs_where_u8", .mode = .precise },
+        .{ .src = kg_elem.REDUCE_TILE_MSL, .fn_z = "qs_copy_into_slice_u8", .mode = .precise },
+        .{ .src = kg_elem.INDEX_SORT_QUANT_MSL, .fn_z = "qs_take_axis_u8", .mode = .precise },
+        .{ .src = kg_elem.NN_SDPA_MSL, .fn_z = "qs_elem_rope_bf16", .mode = .precise },
         .{ .src = kg_ops.COPY_MSL, .fn_z = "qs_embed_take_bf16", .mode = .precise },
         .{ .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16", .mode = .precise },
         .{ .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16", .mode = .precise },

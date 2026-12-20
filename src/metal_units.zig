@@ -139,6 +139,10 @@ pub const UnitId = enum {
     qs_mlx_nax_sdpa,
     qs_mlx_nax_gemm_thin,
     kg_elem_unary_binary,
+    kg_elem_movement,
+    kg_elem_reduce_tile,
+    kg_elem_index_sort_quant,
+    kg_elem_nn_sdpa,
     kg_ops_copy,
     kg_ops_layout,
     kg_ops_norm_reduce,
@@ -169,9 +173,9 @@ fn kgLlmMathMode(m: kg_llm.UnitMathMode) MathMode {
 }
 
 /// Single authoritative table of all static Metal compilation units.
-/// Slice 2 adds `.fast` precompilation for all 5 dual-mode units (20 entries total across 15 units,
-/// including `quickgroup_elem`'s `qs_elem_unary_binary.qk.hpp`) and routes all production call sites
-/// through this table.
+/// Slice 2 adds `.fast` precompilation for all 5 dual-mode units and registers all 5
+/// `quickgroup_elem` units (24 entries total across 19 units), routing all static production
+/// call sites through this table.
 pub const units = [_]Unit{
     .{
         .id = .qs_nax_ops,
@@ -205,6 +209,34 @@ pub const units = [_]Unit{
         .id = .kg_elem_unary_binary,
         .name = "qs_elem_unary_binary.qk.hpp",
         .source = kg_elem.UNARY_BINARY_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_movement,
+        .name = "qs_elem_movement.qk.hpp",
+        .source = kg_elem.MOVEMENT_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_reduce_tile,
+        .name = "qs_elem_reduce_tile.qk.hpp",
+        .source = kg_elem.REDUCE_TILE_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_index_sort_quant,
+        .name = "qs_elem_index_sort_quant.qk.hpp",
+        .source = kg_elem.INDEX_SORT_QUANT_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_nn_sdpa,
+        .name = "qs_elem_nn_sdpa.qk.hpp",
+        .source = kg_elem.NN_SDPA_MSL,
         .modes = &.{.precise},
         .metal_std = .metal3_2,
     },
