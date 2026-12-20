@@ -2076,6 +2076,8 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
         .{ .m = 37, .n = 71, .k = 256 }, // unaligned M and N
         .{ .m = 1, .n = 64, .k = 256 }, // narrow M=1
         .{ .m = 64, .n = 64, .k = 1536 }, // multi-chunk K (NB=6 > SG_B=4)
+        .{ .m = 129, .n = 71, .k = 256 }, // multi-tile M > 64 (m0 > 0) + unaligned N
+        .{ .m = 200, .n = 130, .k = 1280 }, // multi-tile M > 64 (m0 > 0) + multi-chunk K (NB=5)
     };
 
     var st: u64 = 0x4147_16A0;
@@ -2277,6 +2279,8 @@ test "gpu: nax_int8 swappable in-TGP HINT8_H256 packed loader bit-exact vs unpac
         .{ .m = 37, .n = 71, .k = 256 }, // unaligned M and N
         .{ .m = 1, .n = 64, .k = 256 }, // narrow M=1
         .{ .m = 64, .n = 64, .k = 1536 }, // multi-chunk K (NB=6 > SG_B=4)
+        .{ .m = 129, .n = 71, .k = 256 }, // multi-tile M > 64 (m0 > 0) + unaligned N
+        .{ .m = 200, .n = 130, .k = 1280 }, // multi-tile M > 64 (m0 > 0) + multi-chunk K (NB=5)
     };
 
     var st: u64 = 0x8256_C0DE;
