@@ -64,19 +64,104 @@ pub fn objcFlagsForDep(
     return objcFlags(b, qdev_dep.builder.root, "src/c/qs_no_env.h", enable_test_probes);
 }
 
+/// Attach the host macOS SDK framework/include/lib paths when targeting a non-native macOS
+/// deployment target (e.g. `-Dtarget=aarch64-macos.15.0` for release packaging).
+pub fn attachMacosSdkPaths(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos and !target.query.isNative()) {
+        const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result) orelse
+            std.debug.panic(
+                "quickdevice: macOS SDK lookup (xcrun --show-sdk-path) failed while configuring non-native macOS target {s}",
+                .{target.query.zigTriple(b.allocator) catch "macos"},
+            );
+        mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System", "Library", "Frameworks" }) });
+        mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
+        mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "lib" }) });
+    }
+}
+
+/// Single owner for export-controlled shared library linking (#863, Part of #562).
+///
+/// - Native macOS: compiles a private static archive (with `compiler_rt`, plus `ubsan_rt` in
+///   `.debug`/`.safe`) and links `lib<name>.dylib` via `/usr/bin/clang -dynamiclib` with
+///   `-target <arch>-apple-macos<min>` from `target.result.os.version_range.semver.min` and
+///   `-Wl,-exported_symbols_list`, so Zig's Mach-O linker never exports `___dso_handle` or
+///   `__mh_dylib_header` and `-Dtarget=aarch64-macos.15.0` preserves `minos 15.0`.
+/// - Linux (ELF): links with `--version-script` exposing only the declared symbol prefixes.
+/// - Cross-compiling a macOS target from a non-macOS host falls back to the plain Zig dynamic
+///   link (not used in macOS CI or release builds).
+pub fn buildExportControlledSharedLib(
+    b: *std.Build,
+    name: []const u8,
+    archive_name: []const u8,
+    mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    export_prefixes: []const []const u8,
+    macos_link_args: []const []const u8,
+) std.Build.LazyPath {
+    if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
+        const archive = b.addLibrary(.{
+            .name = archive_name,
+            .linkage = .static,
+            .root_module = mod,
+        });
+        archive.bundle_compiler_rt = true;
+        if (optimize == .debug or optimize == .safe) archive.bundle_ubsan_rt = true;
+
+        var exp_buf: std.ArrayList(u8) = .empty;
+        for (export_prefixes) |pfx| {
+            exp_buf.appendSlice(b.allocator, "_") catch @panic("OOM");
+            exp_buf.appendSlice(b.allocator, pfx) catch @panic("OOM");
+            exp_buf.appendSlice(b.allocator, "*\n") catch @panic("OOM");
+        }
+        const exp_wf = b.addWriteFiles();
+        const exp_file = exp_wf.add(b.fmt("{s}.exports", .{archive_name}), exp_buf.items);
+
+        const arch_arg: []const u8 = switch (target.result.cpu.arch) {
+            .aarch64 => "arm64",
+            .x86_64 => "x86_64",
+            else => @tagName(target.result.cpu.arch),
+        };
+        const min_os = target.result.os.version_range.semver.min;
+        const clang_target = if (min_os.patch != 0)
+            b.fmt("{s}-apple-macos{d}.{d}.{d}", .{ arch_arg, min_os.major, min_os.minor, min_os.patch })
+        else
+            b.fmt("{s}-apple-macos{d}.{d}", .{ arch_arg, min_os.major, min_os.minor });
+
+        const link_cmd = b.addSystemCommand(&.{ "/usr/bin/clang", "-dynamiclib", "-target", clang_target });
+        link_cmd.addPrefixedArtifactArg("-Wl,-force_load,", archive);
+        link_cmd.addPrefixedFileArg("-Wl,-exported_symbols_list,", exp_file);
+        link_cmd.addArgs(&.{ "-install_name", b.fmt("@rpath/lib{s}.dylib", .{name}) });
+        link_cmd.addArgs(macos_link_args);
+        link_cmd.addArg("-o");
+        return link_cmd.addOutputFileArg(b.fmt("lib{s}.dylib", .{name}));
+    }
+
+    const dyn = b.addLibrary(.{
+        .name = name,
+        .linkage = .dynamic,
+        .root_module = mod,
+    });
+    if (target.result.os.tag == .linux) {
+        var vs_buf: std.ArrayList(u8) = .empty;
+        vs_buf.appendSlice(b.allocator, "{\n  global:\n") catch @panic("OOM");
+        for (export_prefixes) |pfx| {
+            vs_buf.appendSlice(b.allocator, "    ") catch @panic("OOM");
+            vs_buf.appendSlice(b.allocator, pfx) catch @panic("OOM");
+            vs_buf.appendSlice(b.allocator, "*;\n") catch @panic("OOM");
+        }
+        vs_buf.appendSlice(b.allocator, "  local:\n    *;\n};\n") catch @panic("OOM");
+        const vs_wf = b.addWriteFiles();
+        const vs_file = vs_wf.add(b.fmt("{s}.map", .{archive_name}), vs_buf.items);
+        dyn.setVersionScript(vs_file);
+    }
+    return dyn.getEmittedBin();
+}
+
 fn attachObserverMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     mod.addIncludePath(b.path("src/c"));
     if (target.result.os.tag == .macos) {
-        if (b.graph.host.result.os.tag == .macos and !target.query.isNative()) {
-            const sdk = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result) orelse
-                std.debug.panic(
-                    "quickdevice: macOS SDK lookup (xcrun --show-sdk-path) failed while configuring non-native macOS target {s}",
-                    .{target.query.zigTriple(b.allocator) catch "macos"},
-                );
-            mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System", "Library", "Frameworks" }) });
-            mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
-            mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "lib" }) });
-        }
+        attachMacosSdkPaths(b, mod, target);
         mod.addCSourceFile(.{
             .file = b.path("src/c/qd_observe.m"),
             .flags = objcObserverFlags(b, b.root),
@@ -197,54 +282,16 @@ pub fn build(b: *std.Build) void {
         .root_module = qd_cabi_mod,
     });
 
-    // Export-controlled shared library (#863): only `qs_device_*` symbols may be exported so
-    // linker-synthesized symbols such as `___dso_handle` / `__mh_dylib_header` are never
-    // leaked into the dynamic symbol table (which breaks linking C++ consumers on macOS).
-    const shared_lib_path: std.Build.LazyPath = blk: {
-        if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
-            const shared_archive = b.addLibrary(.{
-                .name = "quickdevice_shared_obj",
-                .linkage = .static,
-                .root_module = qd_cabi_mod,
-            });
-            shared_archive.bundle_compiler_rt = true;
-            if (optimize == .debug or optimize == .safe) shared_archive.bundle_ubsan_rt = true;
-
-            const exp_wf = b.addWriteFiles();
-            const exp_list = exp_wf.add("quickdevice.exports", "_qs_device_*\n");
-            const link_cmd = b.addSystemCommand(&.{ "/usr/bin/clang", "-dynamiclib" });
-            const arch_arg: []const u8 = switch (target.result.cpu.arch) {
-                .aarch64 => "arm64",
-                .x86_64 => "x86_64",
-                else => @tagName(target.result.cpu.arch),
-            };
-            link_cmd.addArgs(&.{ "-arch", arch_arg });
-            link_cmd.addPrefixedArtifactArg("-Wl,-force_load,", shared_archive);
-            link_cmd.addPrefixedFileArg("-Wl,-exported_symbols_list,", exp_list);
-            link_cmd.addArgs(&.{
-                "-install_name",
-                "@rpath/libquickdevice.dylib",
-                "-framework",
-                "Metal",
-                "-framework",
-                "Foundation",
-                "-lobjc",
-                "-o",
-            });
-            break :blk link_cmd.addOutputFileArg("libquickdevice.dylib");
-        }
-        const shared_lib = b.addLibrary(.{
-            .name = "quickdevice",
-            .linkage = .dynamic,
-            .root_module = qd_cabi_mod,
-        });
-        if (target.result.os.tag == .linux) {
-            const vs_wf = b.addWriteFiles();
-            const vs_file = vs_wf.add("quickdevice.map", "{\n  global:\n    qs_device_*;\n  local:\n    *;\n};\n");
-            shared_lib.setVersionScript(vs_file);
-        }
-        break :blk shared_lib.getEmittedBin();
-    };
+    const shared_lib_path = buildExportControlledSharedLib(
+        b,
+        "quickdevice",
+        "quickdevice_shared_obj",
+        qd_cabi_mod,
+        target,
+        optimize,
+        &.{"qs_device_"},
+        &.{ "-framework", "Metal", "-framework", "Foundation", "-lobjc" },
+    );
 
     const cli_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

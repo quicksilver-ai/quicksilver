@@ -499,6 +499,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         &.{};
     if (opts.target.result.os.tag == .macos) {
+        quickdevice_build.attachMacosSdkPaths(b, root_mod, opts.target);
         root_mod.addCSourceFile(.{
             .file = b.path("src/c/qs_metal.m"),
             .flags = qs_metal_objc_flags,
@@ -3155,13 +3156,14 @@ pub fn build(b: *std.Build) void {
     const opts = b.addOptions();
     opts.addOption(bool, "export_mlx_abi", export_mlx_abi);
 
-    // Single owner for `libquicksilver` shared library export-list control (#863, Part of #562):
-    // - macOS (native): compiles a private static archive with compiler_rt (+ ubsan_rt in Debug)
-    //   and links `libquicksilver.dylib` via Apple `clang -dynamiclib` with
-    //   `-Wl,-exported_symbols_list` so linker-synthesized symbols (`___dso_handle`,
-    //   `__mh_dylib_header`) are never exported into the dynamic symbol table.
-    // - Linux (ELF): links with `--version-script` exposing only the declared symbol namespace.
+    // Delegate shared-library export-list linking to the single owner in `packages/quickdevice/build.zig`
+    // (#863, Part of #562; handles native macOS `-exported_symbols_list` + deployment target minos,
+    // Linux `--version-script`, and documents the plain-Zig fallback for non-macOS cross-builds).
     const lib_builder = struct {
+        const macos_frameworks = [_][]const u8{ "-framework", "Metal", "-framework", "Foundation", "-lobjc" };
+        const prefixes_ext = [_][]const u8{"qs_"};
+        const prefixes_mlx = [_][]const u8{ "qs_", "mlx_" };
+
         fn buildShared(
             builder: *std.Build,
             archive_name: []const u8,
@@ -3170,59 +3172,16 @@ pub fn build(b: *std.Build) void {
             opt: std.builtin.OptimizeMode,
             with_mlx_abi: bool,
         ) std.Build.LazyPath {
-            if (tgt.result.os.tag == .macos and builder.graph.host.result.os.tag == .macos) {
-                const archive = builder.addLibrary(.{
-                    .name = archive_name,
-                    .linkage = .static,
-                    .root_module = mod,
-                });
-                archive.bundle_compiler_rt = true;
-                if (opt == .debug or opt == .safe) archive.bundle_ubsan_rt = true;
-
-                const exp_wf = builder.addWriteFiles();
-                const exp_patterns: []const u8 = if (with_mlx_abi)
-                    "_qs_*\n_mlx_*\n"
-                else
-                    "_qs_*\n";
-                const exp_file = exp_wf.add(builder.fmt("{s}.exports", .{archive_name}), exp_patterns);
-
-                const link_cmd = builder.addSystemCommand(&.{ "/usr/bin/clang", "-dynamiclib" });
-                const arch_arg: []const u8 = switch (tgt.result.cpu.arch) {
-                    .aarch64 => "arm64",
-                    .x86_64 => "x86_64",
-                    else => @tagName(tgt.result.cpu.arch),
-                };
-                link_cmd.addArgs(&.{ "-arch", arch_arg });
-                link_cmd.addPrefixedArtifactArg("-Wl,-force_load,", archive);
-                link_cmd.addPrefixedFileArg("-Wl,-exported_symbols_list,", exp_file);
-                link_cmd.addArgs(&.{
-                    "-install_name",
-                    "@rpath/libquicksilver.dylib",
-                    "-framework",
-                    "Metal",
-                    "-framework",
-                    "Foundation",
-                    "-lobjc",
-                    "-o",
-                });
-                return link_cmd.addOutputFileArg("libquicksilver.dylib");
-            }
-
-            const dyn = builder.addLibrary(.{
-                .name = "quicksilver",
-                .linkage = .dynamic,
-                .root_module = mod,
-            });
-            if (tgt.result.os.tag == .linux) {
-                const vs_wf = builder.addWriteFiles();
-                const vs_src: []const u8 = if (with_mlx_abi)
-                    "{\n  global:\n    qs_*;\n    mlx_*;\n  local:\n    *;\n};\n"
-                else
-                    "{\n  global:\n    qs_*;\n  local:\n    *;\n};\n";
-                const vs_file = vs_wf.add(builder.fmt("{s}.map", .{archive_name}), vs_src);
-                dyn.setVersionScript(vs_file);
-            }
-            return dyn.getEmittedBin();
+            return quickdevice_build.buildExportControlledSharedLib(
+                builder,
+                "quicksilver",
+                archive_name,
+                mod,
+                tgt,
+                opt,
+                if (with_mlx_abi) &prefixes_mlx else &prefixes_ext,
+                &macos_frameworks,
+            );
         }
     };
 
@@ -3420,6 +3379,41 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mlx_cabi_audit_neg.step);
     cabi_audit_step.dependOn(&run_mlx_cabi_audit_neg.step);
 
+    // macOS deployment-target minos check (#863): proves `buildExportControlledSharedLib` honours
+    // `-Dtarget=aarch64-macos.15.0` (required by `scripts/package-qpk.sh` / `test-package-qpk.sh`)
+    // instead of falling back to host clang's default deployment target.
+    if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
+        const minos15_target = b.resolveTargetQuery(.{
+            .cpu_arch = target.result.cpu.arch,
+            .os_tag = .macos,
+            .os_version_min = .{ .semver = .{ .major = 15, .minor = 0, .patch = 0 } },
+        });
+        const minos15_wf = b.addWriteFiles();
+        const minos15_src = minos15_wf.add(
+            "minos15_probe.zig",
+            "pub export fn qs_minos15_probe() callconv(.c) u32 { return 1; }\n",
+        );
+        const minos15_lib = quickdevice_build.buildExportControlledSharedLib(
+            b,
+            "quicksilver_minos15_probe",
+            "quicksilver_minos15_probe_obj",
+            b.createModule(.{
+                .root_source_file = minos15_src,
+                .target = minos15_target,
+                .optimize = optimize,
+            }),
+            minos15_target,
+            optimize,
+            &.{"qs_"},
+            &.{},
+        );
+        const otool_cmd = b.addSystemCommand(&.{ "/usr/bin/otool", "-l" });
+        otool_cmd.addFileArg(minos15_lib);
+        otool_cmd.expectStdOutMatch("minos 15.0");
+        cabi_audit_step.dependOn(&otool_cmd.step);
+        test_step.dependOn(&otool_cmd.step);
+    }
+
     // C++ shared-library link + runtime test (#863, Part of #562):
     // Builds a C++ shared library containing a static `std::string` (which emits a reference to
     // the image's own `__dso_handle` via `__cxa_atexit`) and links it against `-lquicksilver`
@@ -3434,6 +3428,7 @@ pub fn build(b: *std.Build) void {
             \\#include <string>
             \\extern "C" int qs_abi_version(void);
             \\static std::string g_name = "consumer";
+            \\extern "C" int consumer_abi_version() { return qs_abi_version(); }
             \\extern "C" int consumer_version() { return qs_abi_version() + (int)g_name.size(); }
             \\
         );
@@ -3451,12 +3446,15 @@ pub fn build(b: *std.Build) void {
             \\        std.debug.print("cpp-link-test dlopen failed: {s}\n", .{std.mem.span(dlerror() orelse "unknown")});
             \\        return error.DlopenFailed;
             \\    };
-            \\    const sym = dlsym(h, "consumer_version") orelse return error.DlsymFailed;
-            \\    const fn_ptr: *const fn () callconv(.c) c_int = @ptrCast(@alignCast(sym));
-            \\    const got = fn_ptr();
-            \\    // qs_abi_version() == 2, strlen("consumer") == 8 => 10.
-            \\    if (got != 10) {
-            \\        std.debug.print("cpp-link-test expected 10, got {d}\n", .{got});
+            \\    const abi_sym = dlsym(h, "consumer_abi_version") orelse return error.DlsymFailed;
+            \\    const ver_sym = dlsym(h, "consumer_version") orelse return error.DlsymFailed;
+            \\    const abi_fn: *const fn () callconv(.c) c_int = @ptrCast(@alignCast(abi_sym));
+            \\    const ver_fn: *const fn () callconv(.c) c_int = @ptrCast(@alignCast(ver_sym));
+            \\    const abi = abi_fn();
+            \\    const got = ver_fn();
+            \\    // consumer_version() must equal qs_abi_version() + strlen("consumer") (8), with abi >= 1.
+            \\    if (abi < 1 or got != abi + 8) {
+            \\        std.debug.print("cpp-link-test expected abi>=1 and version==abi+8, got abi={d} version={d}\n", .{ abi, got });
             \\        return error.UnexpectedVersion;
             \\    }
             \\}
