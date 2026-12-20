@@ -16,7 +16,7 @@ Charge live allocations once per device, including persistent weights, state, sc
 
 ## Replay validity and ordering
 
-Extend [ReplayGraph](../src/replay.zig) with an immutable binding schema. Capture through `Encoder.attachRecorder` and publish only after the first execution succeeds. Key by device, model and pipeline generations, math order, specialization, quantization, shapes or validated buckets, layouts, state pool generation and speculative mode. Include baked constants. Compare full descriptors on hash hits. Bind arena offsets relative to the acquired slot or restrict a graph with absolute scratch addresses to its original arena generation.
+Extend [ReplayGraph](../src/replay.zig) with an immutable binding schema. Capture through `Encoder.attachRecorder` on a record-only encoder (`raw == null`, enforcing `live XOR recording`) and publish only after capture completes cleanly. Key by device, model and pipeline generations, math order, specialization, quantization, shapes or validated buckets, layouts, state pool generation and speculative mode. Include baked constants. Compare full descriptors on hash hits. Bind arena offsets relative to the acquired slot or restrict a graph with absolute scratch addresses to its original arena generation.
 
 Before encoding any dispatch, validate every patch ID, device, dtype, shape, stride, alignment, access mode and byte range using checked arithmetic including relative offsets. Compare actual overlap against captured alias groups, including external buffers, following [MLX capture](../src/mlx_compat/mlx.zig). Reject malformed inputs. For legal mismatches, encode eagerly and recapture. Never replay a partially submitted state update.
 

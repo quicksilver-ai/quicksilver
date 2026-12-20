@@ -1075,6 +1075,7 @@ pub fn build(b: *std.Build) void {
     const qf_mod = core.quickformats;
     const devmatch_mod = core.devmatch;
     const kg_common_hdr_mod = core.quickgroup_common_header;
+    const kg_elem_mod = core.quickgroup_elem;
     const kg_llm_mod = core.quickgroup_llm;
     const kg_ops_mod = core.quickgroup_ops;
     const kg_nax_mod = core.quickgroup_nax;
@@ -1959,9 +1960,9 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/map_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/rope_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/nax_k_fold_hooks.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/nax_gemm_epilogues.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/nax_matmul_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/drf04_hooks.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/fwht256_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/row_quant_core.qkh.hpp"));
@@ -2273,6 +2274,37 @@ pub fn build(b: *std.Build) void {
         precompile_metallibs_step.dependOn(ps);
     }
 
+    // Composable Apple Metal 4.0 NAX INT8 MatmulCore, loaders, scale folds, and epilogues.
+    const kg_nax_int8_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_int8/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+        },
+    });
+    kg_nax_int8_mod.addAnonymousImport("nax_int8_matmul_core.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"),
+    });
+    kg_nax_int8_mod.addAnonymousImport("nax_int8_k_fold_hooks.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"),
+    });
+    kg_nax_int8_mod.addAnonymousImport("nax_int8_epilogues.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp"),
+    });
+    kg_nax_int8_mod.addAnonymousImport("backends.tsv", .{
+        .root_source_file = b.path("packages/groups/nax_int8/backends.tsv"),
+    });
+    const kg_nax_int8_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-nax-int8-test",
+        .root_module = kg_nax_int8_mod,
+    });
+    const run_kg_nax_int8 = b.addRunArtifact(kg_nax_int8_tests);
+    const kg_nax_int8_step = b.step("quickgroup-nax-int8-test", "Run quickgroup-nax-int8 composable NAX INT8 contract and header tests");
+    kg_nax_int8_step.dependOn(&run_kg_nax_int8.step);
+    test_step.dependOn(kg_nax_int8_step);
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),
@@ -2283,6 +2315,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },

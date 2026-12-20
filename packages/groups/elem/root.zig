@@ -6,6 +6,7 @@ const std = @import("std");
 pub const UNARY_BINARY_MSL: []const u8 = @embedFile("kernels/qs_elem_unary_binary.qk.hpp");
 pub const MOVEMENT_MSL: []const u8 = @embedFile("kernels/qs_elem_movement.qk.hpp");
 pub const REDUCE_TILE_MSL: []const u8 = @embedFile("kernels/qs_elem_reduce_tile.qk.hpp");
+pub const INDEX_SORT_QUANT_MSL: []const u8 = @embedFile("kernels/qs_elem_index_sort_quant.qk.hpp");
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 
@@ -91,6 +92,37 @@ pub const REDUCE_TILE_ENTRIES = [_][:0]const u8{
     "qs_cum_axis_i32",
 };
 
+pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{
+    "qs_take_axis_u8",
+    "qs_take_axis_u16",
+    "qs_take_axis_u32",
+    "qs_take_axis_u64",
+    "qs_take_along_u8",
+    "qs_take_along_u16",
+    "qs_take_along_u32",
+    "qs_take_along_u64",
+    "qs_put_along_u8",
+    "qs_put_along_u16",
+    "qs_put_along_u32",
+    "qs_scatter_add_f32",
+    "qs_scatter_add_bf16",
+    "qs_scatter_add_i32",
+    "qs_argsort_small",
+    "qs_bitonic_init",
+    "qs_bitonic_step_global",
+    "qs_bitonic_local_block",
+    "qs_bitonic_extract",
+    "qs_quantize_affine_bf16",
+    "qs_quantize_affine_f32",
+    "qs_dequantize_affine_bf16",
+    "qs_dequantize_affine_f32",
+    "qs_threefry_gen",
+    "qs_random_categorical",
+    "qs_gather_mm_bf16",
+    "qs_gather_qmm_affine_bf16",
+    "qs_qmm_affine_gen_bf16",
+};
+
 /// Returns the single-owner MSL translation unit for a moved elementwise kernel,
 /// or `null` if the kernel still resides in `src/metal/qs_elem_ops.metal`.
 pub fn sourceFor(fn_name: []const u8) ?[]const u8 {
@@ -102,6 +134,9 @@ pub fn sourceFor(fn_name: []const u8) ?[]const u8 {
     }
     for (REDUCE_TILE_ENTRIES) |name| {
         if (std.mem.eql(u8, fn_name, name)) return REDUCE_TILE_MSL;
+    }
+    for (INDEX_SORT_QUANT_ENTRIES) |name| {
+        if (std.mem.eql(u8, fn_name, name)) return INDEX_SORT_QUANT_MSL;
     }
     return null;
 }

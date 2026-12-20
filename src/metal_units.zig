@@ -168,7 +168,7 @@ pub const units = [_]Unit{
     .{
         .id = .qs_mlx_nax_qmm,
         .name = "qs_mlx_nax_qmm.metal",
-        .source = @embedFile("metal/qs_mlx_nax_qmm.metal"),
+        .source = kg_nax.QMM_MSL,
         .modes = &.{.precise},
         .metal_std = .metal4_0,
     },

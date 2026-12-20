@@ -315,6 +315,21 @@ fn implOpCount(out_count: ?*usize) AbiError!c_int {
     return 0;
 }
 
+fn implSetFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque, write_in_mask: u32) AbiError!c_int {
+    if (kernel_ctx == null) {
+        Err.set("qs_mlx_fast_metal_kernel_set_write_mask: null kernel_ctx");
+        return error.InvalidArg;
+    }
+    mlx.setFastMetalKernelWriteMask(kernel_ctx, write_in_mask) catch |err| {
+        Err.setFmt(
+            "qs_mlx_fast_metal_kernel_set_write_mask: invalid write_in_mask 0x{x} ({s})",
+            .{ write_in_mask, @errorName(err) },
+        );
+        return error.InvalidArg;
+    };
+    return 0;
+}
+
 // ── Always-Exported C ABI (`qs_*`, `qs_backend_*`, `qs_ext_*`) ───────────────
 
 pub export fn qs_abi_version() callconv(.c) u32 {
@@ -422,6 +437,15 @@ pub export fn qs_ext_op_count(out_count: ?*usize) callconv(.c) c_int {
     return Err.callStatus("qs_ext_op_count", mapStatus, implOpCount, .{out_count});
 }
 
+pub export fn qs_mlx_fast_metal_kernel_set_write_mask(kernel_ctx: ?*anyopaque, write_in_mask: u32) callconv(.c) c_int {
+    return Err.callStatus(
+        "qs_mlx_fast_metal_kernel_set_write_mask",
+        mapStatus,
+        implSetFastMetalKernelWriteMask,
+        .{ kernel_ctx, write_in_mask },
+    );
+}
+
 /// Exhaustive list of always-exported C-ABI functions enforced by `cabi_error.auditExports`
 /// and the build-time `ext-cabi-audit` binary symbol check.
 pub const exported_symbols = [_][]const u8{
@@ -450,6 +474,7 @@ pub const exported_symbols = [_][]const u8{
     "qs_ext_invoke_op",
     "qs_ext_list_ops",
     "qs_ext_op_count",
+    "qs_mlx_fast_metal_kernel_set_write_mask",
 };
 
 /// Subset of `exported_symbols` declared with prefix `qs_ext_` in `include/quicksilver_ext.h`.

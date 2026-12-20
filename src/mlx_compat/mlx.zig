@@ -274,7 +274,7 @@ pub fn check(ret: c_int) !void {
 
 // ── Auto-Pipelined Single-Queue Stream + 16-Entry Epoch Ring + TinyConstRing ─
 
-const BARRIER_TRACK_CAP: usize = 512;
+const BARRIER_TRACK_CAP: usize = root.wave_engine.BARRIER_TRACK_CAP;
 const INFLIGHT_RING_LEN: usize = 128;
 const INFLIGHT_RING_MASK: usize = INFLIGHT_RING_LEN - 1;
 
@@ -475,363 +475,177 @@ const InflightCb = struct {
 
 const WEIGHT_RESIDENCY_MAX_BYTES: usize = 8 * 1024 * 1024 * 1024; // 8 GiB cap (wires GPU weights/shards, never 38 GiB CPU tables)
 
-/// Returns true iff input slot `idx` is writable under `write_in_mask`.
-/// Critically, when `write_in_mask == 0` (strictly read-only inputs, e.g. 128-way concat),
-/// slots `idx >= ext.types.MAX_METAL_BUFFERS` are read-only rather than spuriously treated as writable.
-inline fn isWriteInputSlot(write_in_mask: u32, idx: usize) bool {
-    if (write_in_mask == 0) return false;
-    if (idx >= ext.types.MAX_METAL_BUFFERS) return write_in_mask == 0xFFFF_FFFF;
-    return ((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0;
+inline fn boxToWaveRef(b: *const ArrayBox, is_write: bool) root.wave_engine.BufferRef {
+    const is_inline = (b.tensor.mtl_buf == null and (b.tensor.inline_ptr != null or b.tensor.elemCount() == 0));
+    const is_managed = (b.rootBoxConst().storage == .managed_payload);
+    return root.wave_engine.BufferRef.fromPtr(b.tensor.mtl_buf, is_inline, is_managed, is_write);
 }
 
-/// Zero-allocation O(1) RAW/WAW/WAR hazard barrier tracker for `MTLDispatchTypeConcurrent` encoders.
-/// Tracks base `mtl_buf` handles read and written since the last `memoryBarrierBuffers()` so
-/// independent dispatches overlap across GPU cores while preserving 0-ULP bit-for-bit determinism.
-pub const ConcurrentBarrierTracker = struct {
-    enabled: bool = false,
-    dirty_writes: [BARRIER_TRACK_CAP]*anyopaque = undefined,
-    dirty_len: u16 = 0,
-    recent_reads: [BARRIER_TRACK_CAP]*anyopaque = undefined,
-    reads_len: u16 = 0,
-    dirty_has_managed: bool = false,
-    read_any_managed: bool = false,
-    barrier_count: u32 = 0,
+fn wavePrepareOp(
+    we: *root.WaveEngine,
+    enc: *ext.Encoder,
+    inputs: []const *ArrayBox,
+    outputs: []const *ArrayBox,
+    write_in_mask: u32,
+) void {
+    if (!we.enabled) return;
+    const total = inputs.len + outputs.len;
+    var stack_refs: [64]root.wave_engine.BufferRef = undefined;
+    var heap_refs: ?[]root.wave_engine.BufferRef = null;
+    defer if (heap_refs) |hr| std.heap.c_allocator.free(hr);
 
-    pub fn reset(self: *ConcurrentBarrierTracker) void {
-        self.dirty_len = 0;
-        self.reads_len = 0;
-        self.dirty_has_managed = false;
-        self.read_any_managed = false;
-    }
-
-    inline fn containsPtr(slice: []const *anyopaque, ptr: *anyopaque) bool {
-        for (slice) |p| {
-            if (p == ptr) return true;
-        }
-        return false;
-    }
-
-    inline fn addUnique(arr: *[BARRIER_TRACK_CAP]*anyopaque, len: *u16, ptr: *anyopaque) bool {
-        const cur: usize = len.*;
-        for (arr[0..cur]) |p| {
-            if (p == ptr) return true;
-        }
-        if (cur >= BARRIER_TRACK_CAP) return false;
-        arr[cur] = ptr;
-        len.* = @intCast(cur + 1);
-        return true;
-    }
-
-    pub fn prepareOp(
-        self: *ConcurrentBarrierTracker,
-        enc: *ext.Encoder,
-        inputs: []const *ArrayBox,
-        outputs: []const *ArrayBox,
-        write_in_mask: u32,
-    ) void {
-        if (!self.enabled) return;
-
-        var need_barrier = false;
-        const dirty_slice = self.dirty_writes[0..self.dirty_len];
-        const reads_slice = self.recent_reads[0..self.reads_len];
-
-        // Conservative barrier for custom kernels with unknown/all-inputs writable mask (`0xFFFF_FFFF`).
-        if (write_in_mask == 0xFFFF_FFFF and inputs.len > 0 and (self.dirty_len > 0 or self.reads_len > 0 or self.read_any_managed or self.dirty_has_managed)) {
-            need_barrier = true;
-        }
-
-        if (!need_barrier) {
-            // Inputs: RAW against `dirty_writes`; writable inputs also check WAR against `recent_reads`.
-            // Read-only `.managed_payload` weight reads skip O(N) `dirty_writes` scans whenever no
-            // `.managed_payload` buffer has been written since the last barrier (`!dirty_has_managed`).
-            for (inputs, 0..) |ib, idx| {
-                const mb = ib.tensor.mtl_buf orelse continue;
-                const is_managed = (ib.rootBox().storage == .managed_payload);
-                const is_in_write = isWriteInputSlot(write_in_mask, idx);
-                if (is_managed and !is_in_write) {
-                    if (self.dirty_has_managed and containsPtr(dirty_slice, mb)) {
-                        need_barrier = true;
-                        break;
-                    }
-                    continue;
-                }
-                if (containsPtr(dirty_slice, mb)) {
-                    need_barrier = true;
-                    break;
-                }
-                if (is_in_write and ((is_managed and self.read_any_managed) or containsPtr(reads_slice, mb))) {
-                    need_barrier = true;
-                    break;
-                }
-            }
-        }
-
-        if (!need_barrier) {
-            // Outputs: WAW against `dirty_writes` and WAR against `recent_reads` (or prior managed reads).
-            for (outputs) |ob| {
-                const mb = ob.tensor.mtl_buf orelse continue;
-                const is_managed = (ob.rootBox().storage == .managed_payload);
-                if ((is_managed and self.read_any_managed) or containsPtr(dirty_slice, mb) or containsPtr(reads_slice, mb)) {
-                    need_barrier = true;
-                    break;
-                }
-            }
-        }
-
-        if (need_barrier) {
+    const refs: []root.wave_engine.BufferRef = if (total <= stack_refs.len)
+        stack_refs[0..total]
+    else blk: {
+        const buf = std.heap.c_allocator.alloc(root.wave_engine.BufferRef, total) catch {
+            // Conservative fallback on OOM: emit barrier and reset wave state.
             enc.memoryBarrierBuffers();
-            self.barrier_count += 1;
-            self.reset();
-        }
+            we.barrier_count += 1;
+            we.reset();
+            return;
+        };
+        heap_refs = buf;
+        break :blk buf;
+    };
 
-        // Record this op's reads and writes; read-only `.managed_payload` weights set the 1-bit
-        // `read_any_managed` flag instead of consuming `recent_reads[256]` slots.
-        var overflow = false;
-        for (inputs, 0..) |ib, idx| {
-            const mb = ib.tensor.mtl_buf orelse continue;
-            const is_managed = (ib.rootBox().storage == .managed_payload);
-            const is_in_write = isWriteInputSlot(write_in_mask, idx);
-            if (is_managed and !is_in_write) {
-                self.read_any_managed = true;
-                continue;
-            }
-            if (is_managed) self.read_any_managed = true;
-            if (!addUnique(&self.recent_reads, &self.reads_len, mb)) {
-                overflow = true;
-                break;
-            }
-            if (is_in_write) {
-                if (is_managed) self.dirty_has_managed = true;
-                if (!addUnique(&self.dirty_writes, &self.dirty_len, mb)) {
-                    overflow = true;
-                    break;
-                }
-            }
-        }
-        if (!overflow) {
-            for (outputs) |ob| {
-                const mb = ob.tensor.mtl_buf orelse continue;
-                if (ob.rootBox().storage == .managed_payload) self.dirty_has_managed = true;
-                if (!addUnique(&self.dirty_writes, &self.dirty_len, mb)) {
-                    overflow = true;
-                    break;
-                }
-            }
-        }
-
-        if (overflow) {
-            if (!need_barrier) {
-                enc.memoryBarrierBuffers();
-                self.barrier_count += 1;
-            }
-            self.reset();
-            for (inputs, 0..) |ib, idx| {
-                const mb = ib.tensor.mtl_buf orelse continue;
-                const is_managed = (ib.rootBox().storage == .managed_payload);
-                const is_in_write = isWriteInputSlot(write_in_mask, idx);
-                if (is_managed and !is_in_write) {
-                    self.read_any_managed = true;
-                    continue;
-                }
-                if (is_managed) self.read_any_managed = true;
-                _ = addUnique(&self.recent_reads, &self.reads_len, mb);
-                if (is_in_write) {
-                    if (is_managed) self.dirty_has_managed = true;
-                    _ = addUnique(&self.dirty_writes, &self.dirty_len, mb);
-                }
-            }
-            for (outputs) |ob| {
-                const mb = ob.tensor.mtl_buf orelse continue;
-                if (ob.rootBox().storage == .managed_payload) self.dirty_has_managed = true;
-                _ = addUnique(&self.dirty_writes, &self.dirty_len, mb);
-            }
-        }
+    var idx: usize = 0;
+    for (inputs, 0..) |ib, i| {
+        refs[idx] = boxToWaveRef(ib, root.op_contract.isWriteInputSlot(write_in_mask, i));
+        idx += 1;
+    }
+    for (outputs) |ob| {
+        refs[idx] = boxToWaveRef(ob, true);
+        idx += 1;
     }
 
-    /// Entry RAW/WAW/WAR check before replaying a `NativeGraph` directly into an open
-    /// `MTLDispatchTypeConcurrent` encoder. Covers dynamic inputs (read/write), fresh
-    /// output buffers (WAR/WAW against LIFO SlabPool reuse), the graph's persistent
-    /// `exec_arena` (prevents same-graph WAW/WAR on back-to-back replays in one CB),
-    /// mutable external buffers, and retained external constant/pool boxes.
-    pub fn prepareGraphReplay(
-        self: *ConcurrentBarrierTracker,
-        enc: *ext.Encoder,
-        in_boxes: []const *ArrayBox,
-        in_is_write: []const bool,
-        fresh_outs: []const ?*ArrayBox,
-        exec_arena_raw: ?*anyopaque,
-        ext_write_bufs: []const *anyopaque,
-        mutable_retained_bufs: []const *anyopaque,
-        has_managed_retained: bool,
-        ext_write_has_managed: bool,
-    ) void {
-        if (!self.enabled) return;
-        if (self.dirty_len == 0 and self.reads_len == 0 and !self.dirty_has_managed and !self.read_any_managed) return;
+    const conservative_all_inputs = (write_in_mask == 0xFFFF_FFFF and inputs.len > 0);
+    if (we.prepareOp(refs, conservative_all_inputs)) {
+        enc.memoryBarrierBuffers();
+    }
+}
 
-        var need_barrier = false;
-        const dirty_slice = self.dirty_writes[0..self.dirty_len];
-        const reads_slice = self.recent_reads[0..self.reads_len];
+fn wavePrepareGraphReplay(
+    we: *root.WaveEngine,
+    enc: *ext.Encoder,
+    in_boxes: []const *ArrayBox,
+    in_is_write: []const bool,
+    fresh_outs: []const ?*ArrayBox,
+    exec_arena_raw: ?*anyopaque,
+    ext_write_bufs: []const *anyopaque,
+    mutable_retained_bufs: []const *anyopaque,
+    has_managed_retained: bool,
+    ext_write_has_managed: bool,
+) void {
+    if (!we.enabled) return;
+    var n_outs: usize = 0;
+    for (fresh_outs) |opt_ob| {
+        if (opt_ob != null) n_outs += 1;
+    }
+    const total = in_boxes.len + n_outs;
+    var stack_refs: [64]root.wave_engine.BufferRef = undefined;
+    var heap_refs: ?[]root.wave_engine.BufferRef = null;
+    defer if (heap_refs) |hr| std.heap.c_allocator.free(hr);
 
-        if ((has_managed_retained and self.dirty_has_managed) or
-            (ext_write_has_managed and self.read_any_managed))
-        {
-            need_barrier = true;
-        }
-        if (!need_barrier) {
-            if (exec_arena_raw) |er| {
-                if (containsPtr(dirty_slice, er) or containsPtr(reads_slice, er)) {
-                    need_barrier = true;
-                }
-            }
-        }
-        if (!need_barrier) {
-            for (in_boxes, 0..) |ib, idx| {
-                const mb = ib.tensor.mtl_buf orelse continue;
-                const is_managed = (ib.rootBox().storage == .managed_payload);
-                const is_w = idx < in_is_write.len and in_is_write[idx];
-                if (containsPtr(dirty_slice, mb)) {
-                    need_barrier = true;
-                    break;
-                }
-                if (is_w and ((is_managed and self.read_any_managed) or containsPtr(reads_slice, mb))) {
-                    need_barrier = true;
-                    break;
-                }
-            }
-        }
-        if (!need_barrier) {
-            for (fresh_outs) |opt_ob| {
-                const ob = opt_ob orelse continue;
-                const mb = ob.tensor.mtl_buf orelse continue;
-                if ((ob.rootBox().storage == .managed_payload and self.read_any_managed) or
-                    containsPtr(dirty_slice, mb) or containsPtr(reads_slice, mb))
-                {
-                    need_barrier = true;
-                    break;
-                }
-            }
-        }
-        if (!need_barrier) {
-            for (ext_write_bufs) |eb| {
-                if (containsPtr(dirty_slice, eb) or containsPtr(reads_slice, eb)) {
-                    need_barrier = true;
-                    break;
-                }
-            }
-        }
-        if (!need_barrier) {
-            for (mutable_retained_bufs) |mb| {
-                if (containsPtr(dirty_slice, mb)) {
-                    need_barrier = true;
-                    break;
-                }
-            }
-        }
-
-        if (need_barrier) {
+    const refs: []root.wave_engine.BufferRef = if (total <= stack_refs.len)
+        stack_refs[0..total]
+    else blk: {
+        const buf = std.heap.c_allocator.alloc(root.wave_engine.BufferRef, total) catch {
             enc.memoryBarrierBuffers();
-            self.barrier_count += 1;
-            self.reset();
-        }
+            we.barrier_count += 1;
+            we.reset();
+            return;
+        };
+        heap_refs = buf;
+        break :blk buf;
+    };
+
+    var idx: usize = 0;
+    for (in_boxes, 0..) |ib, i| {
+        const is_w = i < in_is_write.len and in_is_write[i];
+        refs[idx] = boxToWaveRef(ib, is_w);
+        idx += 1;
+    }
+    for (fresh_outs) |opt_ob| {
+        const ob = opt_ob orelse continue;
+        refs[idx] = boxToWaveRef(ob, true);
+        idx += 1;
     }
 
-    /// Exit state update after replaying a `NativeGraph` into an open concurrent encoder.
-    /// If the graph emitted >= 1 internal `memoryBarrierBuffers()`, earlier pre-graph sets
-    /// are cleared first; all graph-touched buffers are then recorded conservatively so
-    /// subsequent eager ops or graphs see exact RAW/WAW/WAR barriers.
-    pub fn finishGraphReplay(
-        self: *ConcurrentBarrierTracker,
-        enc: *ext.Encoder,
-        internal_barriers: u32,
-        in_boxes: []const *ArrayBox,
-        in_is_write: []const bool,
-        fresh_outs: []const ?*ArrayBox,
-        exec_arena_raw: ?*anyopaque,
-        ext_write_bufs: []const *anyopaque,
-        mutable_retained_bufs: []const *anyopaque,
-        has_managed_retained: bool,
-        ext_write_has_managed: bool,
-    ) void {
-        if (!self.enabled) return;
-        if (internal_barriers > 0) {
-            self.barrier_count += internal_barriers;
-            self.reset();
-        }
+    const exec_raw: usize = if (exec_arena_raw) |er| @intFromPtr(er) else 0;
+    if (we.prepareGraphReplay(
+        refs,
+        ext_write_bufs,
+        mutable_retained_bufs,
+        exec_raw,
+        has_managed_retained,
+        ext_write_has_managed,
+    )) {
+        enc.memoryBarrierBuffers();
+    }
+}
 
-        if (has_managed_retained) self.read_any_managed = true;
-        if (ext_write_has_managed) {
-            self.read_any_managed = true;
-            self.dirty_has_managed = true;
-        }
+fn waveFinishGraphReplay(
+    we: *root.WaveEngine,
+    enc: *ext.Encoder,
+    internal_barriers: u32,
+    in_boxes: []const *ArrayBox,
+    in_is_write: []const bool,
+    fresh_outs: []const ?*ArrayBox,
+    exec_arena_raw: ?*anyopaque,
+    ext_write_bufs: []const *anyopaque,
+    mutable_retained_bufs: []const *anyopaque,
+    has_managed_retained: bool,
+    ext_write_has_managed: bool,
+) void {
+    if (!we.enabled) return;
+    var n_outs: usize = 0;
+    for (fresh_outs) |opt_ob| {
+        if (opt_ob != null) n_outs += 1;
+    }
+    const total = in_boxes.len + n_outs;
+    var stack_refs: [64]root.wave_engine.BufferRef = undefined;
+    var heap_refs: ?[]root.wave_engine.BufferRef = null;
+    defer if (heap_refs) |hr| std.heap.c_allocator.free(hr);
 
-        var overflow = false;
-        if (exec_arena_raw) |er| {
-            if (!addUnique(&self.recent_reads, &self.reads_len, er) or
-                !addUnique(&self.dirty_writes, &self.dirty_len, er))
-            {
-                overflow = true;
-            }
-        }
-        if (!overflow) {
-            for (in_boxes, 0..) |ib, idx| {
-                const mb = ib.tensor.mtl_buf orelse continue;
-                const is_managed = (ib.rootBox().storage == .managed_payload);
-                const is_w = idx < in_is_write.len and in_is_write[idx];
-                if (is_managed) self.read_any_managed = true;
-                if (!addUnique(&self.recent_reads, &self.reads_len, mb)) {
-                    overflow = true;
-                    break;
-                }
-                if (is_w) {
-                    if (is_managed) self.dirty_has_managed = true;
-                    if (!addUnique(&self.dirty_writes, &self.dirty_len, mb)) {
-                        overflow = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (!overflow) {
-            for (fresh_outs) |opt_ob| {
-                const ob = opt_ob orelse continue;
-                const mb = ob.tensor.mtl_buf orelse continue;
-                if (ob.rootBox().storage == .managed_payload) self.dirty_has_managed = true;
-                // `dirty_writes` alone triggers both RAW (subsequent read) and WAW (subsequent write)
-                // barriers; omit adding `fresh_outs` to `recent_reads` so large batched graphs do not
-                // double-count every output buffer and prematurely overflow `BARRIER_TRACK_CAP`.
-                if (!addUnique(&self.dirty_writes, &self.dirty_len, mb)) {
-                    overflow = true;
-                    break;
-                }
-            }
-        }
-        if (!overflow) {
-            for (ext_write_bufs) |eb| {
-                if (!addUnique(&self.recent_reads, &self.reads_len, eb) or
-                    !addUnique(&self.dirty_writes, &self.dirty_len, eb))
-                {
-                    overflow = true;
-                    break;
-                }
-            }
-        }
-        if (!overflow) {
-            for (mutable_retained_bufs) |mb| {
-                if (!addUnique(&self.recent_reads, &self.reads_len, mb)) {
-                    overflow = true;
-                    break;
-                }
-            }
-        }
-
-        if (overflow) {
-            // Post-graph barrier orders everything the graph touched before any subsequent op.
+    const refs: []root.wave_engine.BufferRef = if (total <= stack_refs.len)
+        stack_refs[0..total]
+    else blk: {
+        const buf = std.heap.c_allocator.alloc(root.wave_engine.BufferRef, total) catch {
+            if (internal_barriers > 0) we.barrier_count += internal_barriers;
             enc.memoryBarrierBuffers();
-            self.barrier_count += 1;
-            self.reset();
-        }
+            we.barrier_count += 1;
+            we.reset();
+            return;
+        };
+        heap_refs = buf;
+        break :blk buf;
+    };
+
+    var idx: usize = 0;
+    for (in_boxes, 0..) |ib, i| {
+        const is_w = i < in_is_write.len and in_is_write[i];
+        refs[idx] = boxToWaveRef(ib, is_w);
+        idx += 1;
     }
-};
+    for (fresh_outs) |opt_ob| {
+        const ob = opt_ob orelse continue;
+        refs[idx] = boxToWaveRef(ob, true);
+        idx += 1;
+    }
+
+    const exec_raw: usize = if (exec_arena_raw) |er| @intFromPtr(er) else 0;
+    if (we.finishGraphReplay(
+        internal_barriers,
+        refs,
+        ext_write_bufs,
+        mutable_retained_bufs,
+        exec_raw,
+        has_managed_retained,
+        ext_write_has_managed,
+    )) {
+        enc.memoryBarrierBuffers();
+    }
+}
 
 pub const ExternalKind = enum(u8) {
     session,
@@ -899,7 +713,7 @@ const ActiveStream = struct {
     cb_has_graph_replay: bool = false,
     prefill_early_kicked: bool = false,
     flush_policy: root.FlushPolicy = root.FlushPolicy.defaults,
-    barrier_tracker: ConcurrentBarrierTracker = .{},
+    wave_engine: root.WaveEngine = .{},
     inflight: [INFLIGHT_RING_LEN]InflightCb = @splat(.{}),
     completed_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
     submitted_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
@@ -948,10 +762,9 @@ const ActiveStream = struct {
         self.cb_has_graph_replay = false;
         self.prefill_early_kicked = false;
         self.flush_policy = root.FlushPolicy.defaults;
-        self.barrier_tracker.enabled = false;
-        self.barrier_tracker.dirty_len = 0;
-        self.barrier_tracker.reads_len = 0;
-        self.barrier_tracker.barrier_count = 0;
+        self.wave_engine.enabled = false;
+        self.wave_engine.reset();
+        self.wave_engine.barrier_count = 0;
         @memset(&self.inflight, .{});
         self.completed_epoch = .init(EPOCH_NONE);
         self.submitted_epoch = .init(EPOCH_NONE);
@@ -1060,7 +873,7 @@ const ActiveStream = struct {
             .enc = &ext_slot.h.enc,
             .record_only = false,
             .non_recordable = false,
-            .barrier_tracker = &self.barrier_tracker,
+            .wave_engine = &self.wave_engine,
             .direct_stream = self,
             .direct_token = token,
         };
@@ -1080,7 +893,7 @@ const ActiveStream = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return switch (self.open) {
-            .external => |e| if (e.token == token) self.barrier_tracker.barrier_count else fallback,
+            .external => |e| if (e.token == token) self.wave_engine.barrierCount() else fallback,
             .none, .eager => fallback,
         };
     }
@@ -1089,7 +902,7 @@ const ActiveStream = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return switch (self.open) {
-            .external => |e| e.token == token and e.h.use_concurrent and self.barrier_tracker.enabled,
+            .external => |e| e.token == token and e.h.use_concurrent and self.wave_engine.enabled,
             .none, .eager => false,
         };
     }
@@ -1353,8 +1166,8 @@ const ActiveStream = struct {
         self.pending_dispatches = 0;
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
-        self.barrier_tracker.enabled = barrierTrackingEnabled(use_concurrent);
-        self.barrier_tracker.reset();
+        self.wave_engine.enabled = barrierTrackingEnabled(use_concurrent);
+        self.wave_engine.reset();
     }
 
     /// Open-slot event `openExternal(kind)`:
@@ -1426,9 +1239,9 @@ const ActiveStream = struct {
             if (kind == .session) self.flush_policy.direct_early_kick_dispatches else 0;
         self.session_early_kicked = false;
         self.session_total_dispatches = 0;
-        self.barrier_tracker.enabled = barrierTrackingEnabled(use_concurrent);
-        self.barrier_tracker.reset();
-        self.barrier_tracker.barrier_count = 0;
+        self.wave_engine.enabled = barrierTrackingEnabled(use_concurrent);
+        self.wave_engine.reset();
+        self.wave_engine.barrier_count = 0;
         return token;
     }
 
@@ -1507,7 +1320,7 @@ const ActiveStream = struct {
             .kind = kind,
             .token = token,
         } });
-        self.barrier_tracker.reset();
+        self.wave_engine.reset();
         if (kind == .session) {
             self.external_session.enc = &self.open.external.h.enc;
         }
@@ -1713,8 +1526,8 @@ const ActiveStream = struct {
                 if (was_heavy) {
                     self.prefill_early_kicked = true;
                 }
-                self.barrier_tracker.reset();
-                self.barrier_tracker.barrier_count = 0;
+                self.wave_engine.reset();
+                self.wave_engine.barrier_count = 0;
                 try self.commitAndTrackLocked(&cb, ep);
             },
         }
@@ -2081,7 +1894,7 @@ pub const ActiveSession = struct {
     enc: *ext.Encoder,
     record_only: bool = false,
     non_recordable: bool = false,
-    barrier_tracker: ?*ConcurrentBarrierTracker = null,
+    wave_engine: ?*root.WaveEngine = null,
     direct_stream: ?*ActiveStream = null,
     direct_token: u64 = 0,
     prev: ?*ActiveSession = null,
@@ -2305,6 +2118,16 @@ pub const ArrayBox = struct {
         }
     }
 
+    fn rootBoxConst(self: *const ArrayBox) *const ArrayBox {
+        var cur = self;
+        while (true) {
+            switch (cur.storage) {
+                .view_of => |parent| cur = parent,
+                else => return cur,
+            }
+        }
+    }
+
     fn snapshotWriteEpochs(self: *const ArrayBox) EpochVec {
         var eps: EpochVec = ZERO_EPOCHS;
         inline for (0..MAX_GPU_STREAMS) |k| {
@@ -2500,11 +2323,9 @@ fn snapshotTimelineAvoid(
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
     if (!st.isOpenLocked()) return .{};
-    if (!st.barrier_tracker.enabled) return .{ .has_open = true };
-    const n_dirty = st.barrier_tracker.dirty_len;
-    const n_reads = st.barrier_tracker.reads_len;
-    if (n_dirty > 0) @memcpy(avoid_dirty[0..n_dirty], st.barrier_tracker.dirty_writes[0..n_dirty]);
-    if (n_reads > 0) @memcpy(avoid_reads[0..n_reads], st.barrier_tracker.recent_reads[0..n_reads]);
+    if (!st.wave_engine.enabled) return .{ .has_open = true };
+    const n_dirty = st.wave_engine.copyDirtyPtrs(avoid_dirty);
+    const n_reads = st.wave_engine.copyReadPtrs(avoid_reads);
     return .{ .n_dirty = n_dirty, .n_reads = n_reads, .has_open = true };
 }
 
@@ -2528,12 +2349,16 @@ fn allocFreshPooledBox(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only:
         try rt.pool.acquire(need_bytes)
     else if (tls_session) |sess| blk: {
         if (!sess.record_only) {
-            if (sess.barrier_tracker) |bt| {
-                if (bt.enabled and (bt.dirty_len > 0 or bt.reads_len > 0)) {
+            if (sess.wave_engine) |we| {
+                if (we.enabled and (we.dirty_len > 0 or we.reads_len > 0)) {
+                    var avoid_dirty: [BARRIER_TRACK_CAP]*anyopaque = undefined;
+                    var avoid_reads: [BARRIER_TRACK_CAP]*anyopaque = undefined;
+                    const n_dirty = we.copyDirtyPtrs(&avoid_dirty);
+                    const n_reads = we.copyReadPtrs(&avoid_reads);
                     break :blk try rt.pool.acquireForGpuAvoiding(
                         need_bytes,
-                        bt.dirty_writes[0..bt.dirty_len],
-                        bt.recent_reads[0..bt.reads_len],
+                        avoid_dirty[0..n_dirty],
+                        avoid_reads[0..n_reads],
                     );
                 }
             }
@@ -2587,7 +2412,7 @@ fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox, w
             .tiny_const, .pooled_buf, .managed_payload => {
                 if (rb.storage == .managed_payload) {
                     sess.capture_saw_managed_read = true;
-                    if (isWriteInputSlot(write_mask, idx)) {
+                    if (root.op_contract.isWriteInputSlot(write_mask, idx)) {
                         sess.capture_saw_managed_write = true;
                     }
                 }
@@ -2717,8 +2542,8 @@ fn encodeOpImpl(
         if (sess.record_only) {
             recordCapturedExternalBoxes(sess, inputs, 0);
             recordCapturedExternalBoxes(sess, eff_outputs, 0xFFFF_FFFF);
-        } else if (sess.barrier_tracker) |bt| {
-            bt.prepareOp(sess.enc, inputs, eff_outputs, 0);
+        } else if (sess.wave_engine) |we| {
+            wavePrepareOp(we, sess.enc, inputs, eff_outputs, 0);
         }
         const sess_ep = sess.currentEpoch();
         if (sess_ep != EPOCH_NONE) {
@@ -2779,7 +2604,7 @@ fn encodeOpImpl(
         }
     }
     const enc = st.activeEncoderLocked();
-    st.barrier_tracker.prepareOp(enc, inputs, eff_outputs, 0);
+    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, 0);
     const before = enc.dispatch_count;
     if (comptime has_alloc) {
         try @call(.auto, body, .{ &rt.ctx, enc, eff_outputs } ++ args);
@@ -2818,13 +2643,13 @@ fn encodeCustomOp(
         if (sess.record_only) {
             recordCapturedExternalBoxes(sess, inputs, write_in_mask);
             recordCapturedExternalBoxes(sess, eff_outputs, 0xFFFF_FFFF);
-        } else if (sess.barrier_tracker) |bt| {
-            bt.prepareOp(sess.enc, inputs, eff_outputs, write_in_mask);
+        } else if (sess.wave_engine) |we| {
+            wavePrepareOp(we, sess.enc, inputs, eff_outputs, write_in_mask);
         }
         const sess_ep = sess.currentEpoch();
         if (sess_ep != EPOCH_NONE) {
             for (inputs, 0..) |ib, idx| {
-                const is_in_write = isWriteInputSlot(write_in_mask, idx);
+                const is_in_write = root.op_contract.isWriteInputSlot(write_in_mask, idx);
                 const rb = ib.rootBox();
                 if (is_in_write and rb.storage != .managed_payload) {
                     ib.markWritten(sess_ep);
@@ -2870,7 +2695,7 @@ fn encodeCustomOp(
     try st.openEagerLocked();
     const ep = st.openEpochLocked();
     for (inputs, 0..) |ib, idx| {
-        const is_in_write = isWriteInputSlot(write_in_mask, idx);
+        const is_in_write = root.op_contract.isWriteInputSlot(write_in_mask, idx);
         const rb = ib.rootBox();
         if (is_in_write and rb.storage != .managed_payload) {
             ib.markWritten(ep);
@@ -2885,7 +2710,7 @@ fn encodeCustomOp(
         }
     }
     const enc = st.activeEncoderLocked();
-    st.barrier_tracker.prepareOp(enc, inputs, eff_outputs, write_in_mask);
+    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, write_in_mask);
     const before = enc.dispatch_count;
     try @call(.auto, body, .{ &rt.ctx, enc, eff_outputs } ++ args);
     const added = enc.dispatch_count -| before;
@@ -3181,7 +3006,7 @@ pub const NativeGraph = struct {
             .const_arena = const_ar,
             .rec_enc = .{ .vt = rt.ctx.dev.vt, .raw = null },
         };
-        cs.rec_enc.attachRecorder(&self.graph);
+        try cs.rec_enc.attachRecorder(&self.graph);
 
         _ = rt.ctx.holdContext().addResident(cs.const_arena.?.buf.raw);
 
@@ -3511,7 +3336,7 @@ pub const NativeGraph = struct {
 
         // Precompute `retained_is_write` aligned with `cs.retained` and deduplicated
         // `mutable_retained_bufs` (excluding strictly immutable `.managed_payload` weights)
-        // so `ConcurrentBarrierTracker` skips O(N^2) weight scans and false 256-cap overflows.
+        // so `WaveEngine` skips O(N^2) weight scans and false cap overflows.
         self.retained_is_write.clearRetainingCapacity();
         self.retained_is_write.ensureTotalCapacity(self.allocator, cs.retained.items.len) catch return ext.Error.OutOfMemory;
         self.mutable_retained_bufs.clearRetainingCapacity();
@@ -3666,7 +3491,7 @@ pub const NativeGraph = struct {
     /// `MTLComputeCommandEncoder` with ZERO command-buffer splits and direct output binding
     /// into freshly-allocated refcounted `SlabPool` boxes (zero `encodeTensorCopy` wave for
     /// direct-bound outputs). Tracks exact entry/exit RAW/WAW/WAR barriers via
-    /// `ConcurrentBarrierTracker` (including `exec_arena` so back-to-back replays of the same
+    /// `WaveEngine` (including `exec_arena` so back-to-back replays of the same
     /// graph in one CB are strictly serialized across scratch).
     pub fn replayIntoOpenStream(
         self: *NativeGraph,
@@ -3723,11 +3548,9 @@ pub const NativeGraph = struct {
         if (st0_snap.currentOpenEpochFast() != EPOCH_NONE) {
             _ = std.c.pthread_mutex_lock(&st0_snap.mu);
             defer _ = std.c.pthread_mutex_unlock(&st0_snap.mu);
-            if (st0_snap.isOpenLocked() and st0_snap.barrier_tracker.enabled) {
-                n_dirty = st0_snap.barrier_tracker.dirty_len;
-                n_reads = st0_snap.barrier_tracker.reads_len;
-                if (n_dirty > 0) @memcpy(avoid_dirty[0..n_dirty], st0_snap.barrier_tracker.dirty_writes[0..n_dirty]);
-                if (n_reads > 0) @memcpy(avoid_reads[0..n_reads], st0_snap.barrier_tracker.recent_reads[0..n_reads]);
+            if (st0_snap.isOpenLocked() and st0_snap.wave_engine.enabled) {
+                n_dirty = st0_snap.wave_engine.copyDirtyPtrs(&avoid_dirty);
+                n_reads = st0_snap.wave_engine.copyReadPtrs(&avoid_reads);
             }
         }
         var any_copy_out = false;
@@ -3797,9 +3620,10 @@ pub const NativeGraph = struct {
             }
 
             const exec_raw: ?*anyopaque = if (self.resources) |gr| (if (gr.exec_arena) |ea| ea.buf.raw else null) else null;
-            const bt_enabled = rt.streams[0].barrier_tracker.enabled;
+            const bt_enabled = rt.streams[0].wave_engine.enabled;
 
-            rt.streams[0].barrier_tracker.prepareGraphReplay(
+            wavePrepareGraphReplay(
+                &rt.streams[0].wave_engine,
                 enc,
                 in_boxes,
                 self.input_is_write.items,
@@ -3822,8 +3646,8 @@ pub const NativeGraph = struct {
             self.graph.replayWithMode(enc, pts, barrier_mode) catch |e| {
                 if (bt_enabled) {
                     enc.memoryBarrierBuffers();
-                    rt.streams[0].barrier_tracker.barrier_count += 1;
-                    rt.streams[0].barrier_tracker.reset();
+                    rt.streams[0].wave_engine.barrier_count += 1;
+                    rt.streams[0].wave_engine.reset();
                 }
                 return e;
             };
@@ -3837,8 +3661,8 @@ pub const NativeGraph = struct {
                                 encodeTensorCopy(&rt.ctx, enc, os, fb.tensor) catch |e| {
                                     if (bt_enabled) {
                                         enc.memoryBarrierBuffers();
-                                        rt.streams[0].barrier_tracker.barrier_count += 1;
-                                        rt.streams[0].barrier_tracker.reset();
+                                        rt.streams[0].wave_engine.barrier_count += 1;
+                                        rt.streams[0].wave_engine.reset();
                                     }
                                     return e;
                                 };
@@ -3854,7 +3678,8 @@ pub const NativeGraph = struct {
                 .every_cmd => @intCast(self.graph.cmds.items.len -| 1),
             };
             const copy_barriers: u32 = if (any_copy_out and bt_enabled) 1 else 0;
-            rt.streams[0].barrier_tracker.finishGraphReplay(
+            waveFinishGraphReplay(
+                &rt.streams[0].wave_engine,
                 enc,
                 graph_barriers + copy_barriers,
                 in_boxes,
@@ -11394,6 +11219,26 @@ pub fn mlx_fast_metal_kernel_new(
         .atomic_outputs = atomic_outputs,
     });
     return .{ .ctx = @ptrCast(kb) };
+}
+
+/// Explicitly set the writable-input bitmask on a `mlx_fast_metal_kernel` handle (`KernelBox`),
+/// overriding the source-text `computeWriteInMaskDesc` heuristic.
+/// Accepts `0` (all inputs read-only), `0xFFFF_FFFF` (conservative all-inputs-writable), or any
+/// bitmask using slots `0..30` (`(mask & 0x8000_0000) == 0`).
+pub fn setFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque, write_in_mask: u32) ext.Error!void {
+    const raw = kernel_ctx orelse return ext.Error.InvalidShape;
+    if (write_in_mask != 0xFFFF_FFFF and (write_in_mask & 0x8000_0000) != 0) {
+        return ext.Error.InvalidShape;
+    }
+    const kb: *KernelBox = @ptrCast(@alignCast(raw));
+    kb.write_in_mask = write_in_mask;
+}
+
+/// Read the active writable-input bitmask on a `mlx_fast_metal_kernel` handle (for unit tests).
+pub fn getFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque) ext.Error!u32 {
+    const raw = kernel_ctx orelse return ext.Error.InvalidShape;
+    const kb: *const KernelBox = @ptrCast(@alignCast(raw));
+    return kb.write_in_mask;
 }
 
 pub fn mlx_fast_metal_kernel_free(k: mlx_fast_metal_kernel) callconv(.c) c_int {

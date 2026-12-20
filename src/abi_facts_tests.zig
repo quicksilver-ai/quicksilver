@@ -80,6 +80,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .exempt = "portable qs.llm kernel group package; no Zig/C package semver constant" },
     },
     .{
+        .manifest_rel = "packages/groups/nax_int8/quickpack.yaml",
+        .source = .{ .exempt = "composable Apple10 INT8 NAX kernel group package; no Zig/C package semver constant" },
+    },
+    .{
         .manifest_rel = "packages/groups/ops/quickpack.yaml",
         .source = .{ .exempt = "foundation ops kernel group package; no Zig/C package semver constant" },
     },

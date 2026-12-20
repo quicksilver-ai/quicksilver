@@ -205,6 +205,10 @@ pub const MatmulCore = struct {
     contract: c.NodeContract,
     operand_constraints: c.OperandConstraints,
     tile_config: c.MatmulTileConfig,
+    /// Optional explicit weight-slot output `ValueType` for mixed-precision matmul cores
+    /// (e.g. W8A16 consuming `int8` weights with `bfloat16` activations). When `null`,
+    /// `.weight` must output `core_tp.out` or `core_tp.in`.
+    weight_value_type: ?c.ValueType,
     cpu_ref: CpuRefFn,
     impls: c.BackendImpls,
     slots: GemvSlots,
@@ -244,6 +248,13 @@ pub const Root = union(enum) {
     pub fn cpuRef(self: Root) CpuRefFn {
         return switch (self) {
             inline else => |core| core.cpu_ref,
+        };
+    }
+
+    pub fn weightValueType(self: Root) ?c.ValueType {
+        return switch (self) {
+            .matmul => |core| core.weight_value_type,
+            .gemv, .map, .rope => null,
         };
     }
 };
@@ -773,12 +784,21 @@ pub fn findMatchingEpilogueTypePair(
 }
 
 /// Check that a core's `(in -> out)` TypePair is compatible with an attached slot's matched pair.
-/// For `.weight`, the weight loader outputs into the core's compute/accumulator type (`core_tp.out`).
-fn corePairCompatibleWithSlot(core_tp: c.TypePair, slot_kind: c.SlotKind, child_tp: c.TypePair) bool {
+/// For `.weight`, an explicit `weight_value_type` on the core requires an exact match; otherwise
+/// the weight loader must output the core's compute/accumulator type (`core_tp.out` or `core_tp.in`).
+fn corePairCompatibleWithSlot(
+    core_tp: c.TypePair,
+    weight_value_type: ?c.ValueType,
+    slot_kind: c.SlotKind,
+    child_tp: c.TypePair,
+) bool {
     return switch (slot_kind) {
         .act, .map_in => child_tp.out.eql(core_tp.in),
         .act_prepass => child_tp.in.eql(core_tp.in),
-        .weight => child_tp.out.eql(core_tp.out) or child_tp.out.eql(core_tp.in),
+        .weight => if (weight_value_type) |wt|
+            child_tp.out.eql(wt)
+        else
+            child_tp.out.eql(core_tp.out) or child_tp.out.eql(core_tp.in),
         .k_fold => child_tp.in.eql(core_tp.out) and child_tp.out.eql(core_tp.out),
         .store, .rope_epilogue => child_tp.in.eql(core_tp.out),
         .prologue_chain, .epilogue_chain, .root_core => unreachable,
@@ -1616,6 +1636,7 @@ fn validateRoot(
     // Rule 3: at least one core TypePair must simultaneously satisfy every attached slot
     // AND match every `buffer_rw` output operand declared directly on the core.
     const core_contract = root.contract();
+    const weight_value_type = root.weightValueType();
     var any_core_pair_fits = false;
     var first_mismatch: ?ValidationFailure = null;
     for (core_contract.type_pairs) |core_tp| {
@@ -1625,7 +1646,7 @@ fn validateRoot(
         }
         var all_slots_ok = true;
         for (v.edges[0..v.edge_count]) |edge| {
-            if (!corePairCompatibleWithSlot(core_tp, edge.kind, edge.matched_pair)) {
+            if (!corePairCompatibleWithSlot(core_tp, weight_value_type, edge.kind, edge.matched_pair)) {
                 all_slots_ok = false;
                 if (first_mismatch == null) {
                     first_mismatch = .{
