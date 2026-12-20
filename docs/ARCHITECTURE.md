@@ -209,7 +209,7 @@ Quicksilver treats numerical accuracy and repeatability as hard gates before spe
 ### Verification Suites
 
 - **Headless CPU tests**: `zig build test` runs unit tests for the core runtime and all 7 companion packages without touching GPU APIs.
-- **Live GPU tests**: `zig build gpu-test` runs `src/gpu_tests.zig` on Apple Silicon Metal / NAX hardware to verify ops, quantized GEMMs, `ReplayGraph`, and determinism.
+- **Live GPU tests**: `zig build gpu-test` runs `src/gpu_tests.zig` on Apple Silicon Metal / NAX hardware to verify ops, quantized GEMMs, `ReplayGraph`, and determinism. The root imports one file per area from `src/gpu_tests/`; new tests go in the matching `src/gpu_tests/<area>.zig` file.
 
 ---
 
