@@ -310,15 +310,15 @@ pub fn sourceSha256(src: []const u8) [32]u8 {
     return digest;
 }
 
-/// Returns true iff `source` matches a `.precompiled` static unit in `units`.
+/// Returns true iff `source` matches a `.precompiled` static unit in `units` that declares `mode`.
 /// Checks pointer+length fast path first (covers all `.rodata` slices), then exact byte match
 /// (covers runtime-assembled copies such as `assembleFormatsMsl` / `assembleSmokeMsl`).
-pub fn expectsPrecompiled(source: []const u8) bool {
+pub fn expectsPrecompiled(source: []const u8, mode: MathMode) bool {
     for (units) |u| {
         if (u.aot != .precompiled) continue;
         if (source.len == u.source.len) {
             if (source.ptr == u.source.ptr or std.mem.eql(u8, source, u.source)) {
-                return true;
+                return supportsMode(u.id, mode);
             }
         }
     }
