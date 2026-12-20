@@ -209,4 +209,5 @@ pub const Context = struct {
 
 test {
     _ = mlx_nax_qmm;
+    _ = @import("mlx_compat/gather.zig");
 }
