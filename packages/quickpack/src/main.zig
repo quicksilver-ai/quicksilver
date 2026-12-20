@@ -101,10 +101,6 @@ const INIT_ENTRYPOINTS_COMMENT =
     \\
 ;
 
-fn printUnsupportedBackendMetal(prefix: []const u8) void {
-    std.debug.print("{s}: backend:metal is refused until the versioned backend vtable lands (PG-V3, #531); use the built-in Metal backend\n", .{prefix});
-}
-
 fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
     _ = io;
     const text = fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
@@ -124,8 +120,6 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
     return manifest.Manifest.parseFromYaml(allocator, text) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
             std.debug.print("qpk: AMD backends are excluded from this release\n", .{});
-        } else if (err == error.UnsupportedBackendMetal) {
-            printUnsupportedBackendMetal("qpk");
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk: invalid monorepo 'subdir' path in '{s}' (traversal, absolute path, backslash, NUL, or .git rejected)\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidVersion) {
@@ -385,8 +379,6 @@ fn cmdAdd(
     var dep = manifest.parseShorthandSpec(allocator, spec_str, explicit_name, explicit_kind) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
             std.debug.print("qpk add: AMD backends are excluded from this release\n", .{});
-        } else if (err == error.UnsupportedBackendMetal) {
-            printUnsupportedBackendMetal("qpk add");
         } else if (err == error.InvalidSubdir) {
             std.debug.print("qpk add: invalid monorepo subdir in '{s}' (path traversal, absolute path, backslash, NUL, or .git rejected)\n", .{spec_str});
         } else if (err == error.InvalidVersion) {
@@ -666,8 +658,6 @@ fn cmdInstallWithMode(
             var dep = manifest.parseShorthandSpec(allocator, spec, null, null) catch |err| {
                 if (err == error.UnsupportedBackendRdna) {
                     std.debug.print("qpk install: AMD backends are excluded from this release\n", .{});
-                } else if (err == error.UnsupportedBackendMetal) {
-                    printUnsupportedBackendMetal("qpk install");
                 }
                 return err;
             };

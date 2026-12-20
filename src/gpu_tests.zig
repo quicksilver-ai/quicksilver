@@ -10229,6 +10229,556 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
     }
 }
 
+test "fusion X8-X16: Metal GPU parity for RouteHistogram, FixedPointScatter, MaskedSoftmax, CausalConv, DualLoader, Argmax, BoundedTopK, Int8PerChannel" {
+    const kg_fusion = @import("quickgroup_fusion");
+    const g = kg_fusion.graphs;
+    const fusion_gen = @import("qs_fusion_generated");
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // X8: O(N) atomic per-expert route histogram (8 experts, 18 routes incl. negative & OOB route IDs).
+    {
+        const n_experts: usize = 8;
+        const n_routes: usize = 18;
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x8_route_histogram_metal_fn,
+            .msl_source = fusion_gen.x8_route_histogram_metal_msl,
+            .math_mode = fusion_gen.x8_route_histogram_metal_math_mode,
+        });
+        var b_routes = try qs.Buffer.alloc(ctx.dev, n_routes * 4);
+        defer b_routes.deinit();
+        var b_counts = try qs.Buffer.alloc(ctx.dev, (n_experts + 1) * 4);
+        defer b_counts.deinit();
+
+        const routes_h = b_routes.sliceAs(i32, n_routes).?;
+        const sample = [_]i32{ -1, 0, 2, 2, 5, 0, 7, 2, 1, 5, 5, 5, 3, 0, 6, 2, 7, 8 };
+        @memcpy(routes_h, &sample);
+        const counts_h = b_counts.sliceAs(u32, n_experts + 1).?;
+        @memset(counts_h, 0);
+        counts_h[n_experts] = 0xCAFE; // guard sentinel past num_experts
+
+        const p: g.X8RouteHistogramParams = .{ .total_elems = n_routes, .num_experts = n_experts };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBufferHeld(b_routes.raw, b_routes.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_counts.raw, b_counts.ownerHold().?, 0, 1);
+        try enc.setValue(g.X8RouteHistogramParams, &p, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const want = [_]u32{ 3, 1, 4, 1, 0, 4, 1, 2 };
+        try std.testing.expectEqualSlices(u32, &want, counts_h[0..n_experts]);
+        try std.testing.expectEqual(@as(u32, 0xCAFE), counts_h[n_experts]);
+    }
+
+    // X9: Served DET_I32_MODE == 2 Q31.22 fixed-point atomic scatter (RNE vs trunc/half-up in separate buckets,
+    // |v|>=32 hi/lo split, +inf clamp, per-row dst_row_ovf bitmask, OOB guard).
+    {
+        const n: usize = 10;
+        const n_out: usize = 4; // row 0 = buckets 0..3, row 1 = buckets 4..7
+        const buckets: usize = 8;
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x9_fixed_point_scatter_metal_fn,
+            .msl_source = fusion_gen.x9_fixed_point_scatter_metal_msl,
+            .math_mode = fusion_gen.x9_fixed_point_scatter_metal_math_mode,
+        });
+        var bx = try qs.Buffer.alloc(ctx.dev, n * 2);
+        defer bx.deinit();
+        var bidx = try qs.Buffer.alloc(ctx.dev, n * 4);
+        defer bidx.deinit();
+        var bacc = try qs.Buffer.alloc(ctx.dev, (buckets + 1) * 4);
+        defer bacc.deinit();
+        var bhi = try qs.Buffer.alloc(ctx.dev, (buckets + 1) * 4);
+        defer bhi.deinit();
+        var bovf = try qs.Buffer.alloc(ctx.dev, 4);
+        defer bovf.deinit();
+        var brow_ovf = try qs.Buffer.alloc(ctx.dev, 4);
+        defer brow_ovf.deinit();
+
+        const x_h = bx.sliceAs(u16, n).?;
+        const idx_h = bidx.sliceAs(i32, n).?;
+        const acc_h = bacc.sliceAs(u32, buckets + 1).?;
+        const hi_h = bhi.sliceAs(u32, buckets + 1).?;
+        const ovf_h = bovf.sliceAs(u32, 1).?;
+        const row_ovf_h = brow_ovf.sliceAs(u32, 1).?;
+        @memset(acc_h, 0);
+        @memset(hi_h, 0);
+        ovf_h[0] = 0;
+        row_ovf_h[0] = 0;
+        acc_h[0] = 777;
+        acc_h[buckets] = 777;
+        hi_h[buckets] = 777;
+
+        // OOB entries (-1, buckets) -> untouched.
+        x_h[0] = qs.f32ToBf16(5.0);
+        idx_h[0] = -1;
+        x_h[1] = qs.f32ToBf16(6.0);
+        idx_h[1] = @intCast(buckets);
+        // Bucket 1 (row 0): signed fractional sum (0.375 - 1.125) * 2^22 = -3145728.
+        x_h[2] = qs.f32ToBf16(0.375);
+        idx_h[2] = 1;
+        x_h[3] = qs.f32ToBf16(-1.125);
+        idx_h[3] = 1;
+        // Separate buckets pinning RNE vs trunc vs half-up:
+        //   0x3400 = 2^-23 -> * 2^22 = 0.5  -> rint_rne = 0 (distinguishes RNE from half-up = 1)
+        //   0x3440 = 1.5*2^-23 -> * 2^22 = 0.75 -> rint_rne = 1 (distinguishes RNE from trunc = 0)
+        //   0x34C0 = 1.5*2^-22 -> * 2^22 = 1.5  -> rint_rne = 2 (distinguishes RNE from trunc = 1)
+        x_h[4] = 0x3400;
+        idx_h[4] = 2;
+        x_h[5] = 0x3440;
+        idx_h[5] = 3;
+        x_h[6] = 0x34C0;
+        idx_h[6] = 4;
+        // Bucket 5 (row 1): |v| >= 32 hi/lo split (65.5 -> hi=+2, lo=+1.5*2^22; -100.0 -> hi=-3, lo=-4.0*2^22).
+        x_h[7] = qs.f32ToBf16(65.5);
+        idx_h[7] = 5;
+        x_h[8] = qs.f32ToBf16(-100.0);
+        idx_h[8] = 5;
+        // Bucket 6 (row 1): +inf -> clamped to 2^31 -> hi = 67108864, lo = 0.
+        x_h[9] = 0x7F80;
+        idx_h[9] = 6;
+
+        const p: g.X9FixedPointScatterParams = .{ .total_elems = n, .dst_table_len = buckets, .n_out = n_out };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(bidx.raw, bidx.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(bacc.raw, bacc.ownerHold().?, 0, 2);
+        try enc.setBufferHeld(bhi.raw, bhi.ownerHold().?, 0, 3);
+        try enc.setBufferHeld(bovf.raw, bovf.ownerHold().?, 0, 4);
+        try enc.setBufferHeld(brow_ovf.raw, brow_ovf.ownerHold().?, 0, 5);
+        try enc.setValue(g.X9FixedPointScatterParams, &p, 6);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 777), acc_h[0]);
+        try std.testing.expectEqual(@as(u32, 777), acc_h[buckets]);
+        try std.testing.expectEqual(@as(u32, 777), hi_h[buckets]);
+        try std.testing.expectEqual(@as(i32, -3145728), @as(i32, @bitCast(acc_h[1])));
+        try std.testing.expectEqual(@as(i32, 0), @as(i32, @bitCast(acc_h[2]))); // rint(0.5) == 0
+        try std.testing.expectEqual(@as(i32, 1), @as(i32, @bitCast(acc_h[3]))); // rint(0.75) == 1
+        try std.testing.expectEqual(@as(i32, 2), @as(i32, @bitCast(acc_h[4]))); // rint(1.5) == 2
+        try std.testing.expectEqual(@as(i32, -10485760), @as(i32, @bitCast(acc_h[5]))); // (1.5 - 4.0) * 2^22
+        try std.testing.expectEqual(@as(i32, -1), @as(i32, @bitCast(hi_h[5]))); // +2 + -3 = -1
+        try std.testing.expectEqual(@as(i32, 0), @as(i32, @bitCast(acc_h[6])));
+        try std.testing.expectEqual(@as(i32, 67108864), @as(i32, @bitCast(hi_h[6])));
+        try std.testing.expectEqual(@as(u32, 1), ovf_h[0]); // pure mode-2 overflow flag bit 0
+        try std.testing.expectEqual(@as(u32, 0b10), row_ovf_h[0]); // row 1 overflowed, row 0 clean
+    }
+
+    // X11: 2-D MaskedRowSoftmaxCore with TreeWindowMaskHook at width=2048 (multi-stride > 256 exposes smem races):
+    // row 0 partial mask, row 1 all active, row 2 fully masked -> exact 0.0f, row 3 unmasked NaN propagates.
+    {
+        const rows: usize = 4;
+        const width: usize = 2048;
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x11_tree_window_mask_metal_fn,
+            .msl_source = fusion_gen.x11_tree_window_mask_metal_msl,
+            .math_mode = fusion_gen.x11_tree_window_mask_metal_math_mode,
+        });
+        var bx = try qs.Buffer.alloc(ctx.dev, rows * width * 2);
+        defer bx.deinit();
+        var bm = try qs.Buffer.alloc(ctx.dev, rows * width);
+        defer bm.deinit();
+        var bo = try qs.Buffer.alloc(ctx.dev, rows * width * 2);
+        defer bo.deinit();
+
+        const x_h = bx.sliceAs(u16, rows * width).?;
+        const m_h = bm.sliceAs(u8, rows * width).?;
+        for (0..rows) |r| {
+            for (0..width) |c| {
+                // Keep logits in [-4, 4] across 2048 cols so softmax sums stay well-conditioned in bf16.
+                x_h[r * width + c] = qs.f32ToBf16(@as(f32, @floatFromInt(c % 32)) * 0.25 - 4.0);
+                m_h[r * width + c] = switch (r) {
+                    0 => if ((c % 3) == 0) 1 else 0, // partially masked
+                    1 => 1, // all active
+                    2 => 0, // fully masked -> exact 0.0f, never NaN
+                    else => 1, // unmasked NaN propagates (matching production SDPA)
+                };
+            }
+        }
+        x_h[3 * width + 777] = 0x7FC0; // unmasked qNaN in row 3
+
+        const p: g.X11TreeWindowMaskParams = .{ .num_rows = rows, .row_width = width };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(bm.raw, bm.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(bo.raw, bo.ownerHold().?, 0, 2);
+        try enc.setValue(g.X11TreeWindowMaskParams, &p, 3);
+        try enc.dispatchThreadgroups(.{ rows, 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const o_h = bo.sliceAs(u16, rows * width).?;
+        for (0..3) |r| {
+            var row_max: f32 = -std.math.inf(f32);
+            var any_active = false;
+            for (0..width) |c| {
+                if (m_h[r * width + c] != 0) {
+                    const v = qs.bf16ToF32(x_h[r * width + c]);
+                    if (!any_active or v > row_max) row_max = v;
+                    any_active = true;
+                }
+            }
+            var sum_exp: f32 = 0.0;
+            if (any_active) {
+                for (0..width) |c| {
+                    if (m_h[r * width + c] != 0) {
+                        sum_exp += @exp(qs.bf16ToF32(x_h[r * width + c]) - row_max);
+                    }
+                }
+            }
+            for (0..width) |c| {
+                const got_bf = o_h[r * width + c];
+                if (!any_active or m_h[r * width + c] == 0) {
+                    try std.testing.expectEqual(@as(u16, 0x0000), got_bf);
+                } else {
+                    const ref = @exp(qs.bf16ToF32(x_h[r * width + c]) - row_max) / sum_exp;
+                    const got = qs.bf16ToF32(got_bf);
+                    try std.testing.expectApproxEqAbs(ref, got, 1e-3);
+                }
+            }
+        }
+        // Row 3: unmasked NaN propagates to output (not silently treated as masked).
+        try std.testing.expect(std.math.isNan(qs.bf16ToF32(o_h[3 * width + 777])));
+    }
+
+    // X12: Causal-conv k=4 stencil with channel-major [C, 4] weights + time-major BF16 [3, C] state carry.
+    {
+        const ch: usize = 32;
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x12_causal_conv_stencil_metal_fn,
+            .msl_source = fusion_gen.x12_causal_conv_stencil_metal_msl,
+            .math_mode = fusion_gen.x12_causal_conv_stencil_metal_math_mode,
+        });
+        var bx = try qs.Buffer.alloc(ctx.dev, ch * 2);
+        defer bx.deinit();
+        var bw = try qs.Buffer.alloc(ctx.dev, ch * 4 * 2);
+        defer bw.deinit();
+        var bst = try qs.Buffer.alloc(ctx.dev, 3 * ch * 2);
+        defer bst.deinit();
+        var bo = try qs.Buffer.alloc(ctx.dev, ch * 2);
+        defer bo.deinit();
+
+        const x_h = bx.sliceAs(u16, ch).?;
+        const w_h = bw.sliceAs(u16, ch * 4).?;
+        const st_h = bst.sliceAs(u16, 3 * ch).?;
+        var orig_st: [3 * ch]u16 = undefined;
+        for (0..ch) |c| {
+            x_h[c] = qs.f32ToBf16(@as(f32, @floatFromInt(c + 1)) * 0.25);
+            for (0..4) |t| w_h[c * 4 + t] = qs.f32ToBf16(0.5 * @as(f32, @floatFromInt(t + 1)));
+            for (0..3) |t| {
+                const bf = qs.f32ToBf16(@as(f32, @floatFromInt(t * 2 + c)) * 0.125);
+                st_h[t * ch + c] = bf;
+                orig_st[t * ch + c] = bf;
+            }
+        }
+
+        const p: g.X12CausalConvStencilParams = .{ .total_elems = ch };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(bw.raw, bw.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(bst.raw, bst.ownerHold().?, 0, 2);
+        try enc.setBufferHeld(bo.raw, bo.ownerHold().?, 0, 3);
+        try enc.setValue(g.X12CausalConvStencilParams, &p, 4);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const o_h = bo.sliceAs(u16, ch).?;
+        for (0..ch) |c| {
+            var acc: f32 = 0.0;
+            acc = qs.bf16ToF32(orig_st[0 * ch + c]) * qs.bf16ToF32(w_h[c * 4 + 0]) + acc;
+            acc = qs.bf16ToF32(orig_st[1 * ch + c]) * qs.bf16ToF32(w_h[c * 4 + 1]) + acc;
+            acc = qs.bf16ToF32(orig_st[2 * ch + c]) * qs.bf16ToF32(w_h[c * 4 + 2]) + acc;
+            acc = qs.bf16ToF32(x_h[c]) * qs.bf16ToF32(w_h[c * 4 + 3]) + acc;
+            try std.testing.expectEqual(qs.f32ToBf16(acc), o_h[c]);
+            try std.testing.expectEqual(orig_st[1 * ch + c], st_h[0 * ch + c]);
+            try std.testing.expectEqual(orig_st[2 * ch + c], st_h[1 * ch + c]);
+            try std.testing.expectEqual(x_h[c], st_h[2 * ch + c]);
+        }
+    }
+
+    // X13: Dual-stream loader in one launch.
+    {
+        const n: usize = 32;
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x13_dual_stream_loader_metal_fn,
+            .msl_source = fusion_gen.x13_dual_stream_loader_metal_msl,
+            .math_mode = fusion_gen.x13_dual_stream_loader_metal_math_mode,
+        });
+        var ba = try qs.Buffer.alloc(ctx.dev, n * 2);
+        defer ba.deinit();
+        var bb = try qs.Buffer.alloc(ctx.dev, n * 2);
+        defer bb.deinit();
+        var bo = try qs.Buffer.alloc(ctx.dev, n * 2);
+        defer bo.deinit();
+
+        const a_h = ba.sliceAs(u16, n).?;
+        const b_h = bb.sliceAs(u16, n).?;
+        for (0..n) |i| {
+            a_h[i] = qs.f32ToBf16(@as(f32, @floatFromInt(i)) * 0.5);
+            b_h[i] = qs.f32ToBf16(@as(f32, @floatFromInt(n - i)) * 0.25);
+        }
+        const p: g.X13DualStreamLoaderParams = .{ .total_elems = n, .alpha = 0.75, .beta = 0.25 };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBufferHeld(ba.raw, ba.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(bb.raw, bb.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(bo.raw, bo.ownerHold().?, 0, 2);
+        try enc.setValue(g.X13DualStreamLoaderParams, &p, 3);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const o_h = bo.sliceAs(u16, n).?;
+        for (0..n) |i| {
+            const want = qs.f32ToBf16(qs.bf16ToF32(a_h[i]) * 0.75 + qs.bf16ToF32(b_h[i]) * 0.25);
+            try std.testing.expectEqual(want, o_h[i]);
+        }
+    }
+
+    // X14: 256-thread shared-memory tree Argmax verified bit-exact against production `qs.ext.llm.greedyArgmax`
+    // across ties, tail index, negative rows, leading-NaN row, mid-row NaN (col 137), and all-NaN row.
+    {
+        const rows: usize = 7;
+        const width: usize = 2047; // non-multiple of 256 tail width
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x14_row_argmax_metal_fn,
+            .msl_source = fusion_gen.x14_row_argmax_metal_msl,
+            .math_mode = fusion_gen.x14_row_argmax_metal_math_mode,
+        });
+        var b_logits = try qs.Buffer.alloc(ctx.dev, rows * width * 2);
+        defer b_logits.deinit();
+        var b_ids = try qs.Buffer.alloc(ctx.dev, rows * 4);
+        defer b_ids.deinit();
+        var b_ref_ids = try qs.Buffer.alloc(ctx.dev, rows * 4);
+        defer b_ref_ids.deinit();
+        var b_ref_vals = try qs.Buffer.alloc(ctx.dev, rows * 4);
+        defer b_ref_vals.deinit();
+
+        const lg = b_logits.sliceAs(u16, rows * width).?;
+        for (0..rows * width) |i| lg[i] = qs.f32ToBf16(-2.0);
+        // Row 0: tie across warps (37 vs 1500) -> lowest = 37
+        lg[0 * width + 37] = qs.f32ToBf16(9.5);
+        lg[0 * width + 1500] = qs.f32ToBf16(9.5);
+        // Row 1: unique max at non-multiple tail index 2046
+        lg[1 * width + 2046] = qs.f32ToBf16(12.0);
+        // Row 2: tie across warps at 512, 768, 1024 -> lowest = 512
+        lg[2 * width + 512] = qs.f32ToBf16(6.0);
+        lg[2 * width + 768] = qs.f32ToBf16(6.0);
+        lg[2 * width + 1024] = qs.f32ToBf16(6.0);
+        // Row 3: all negative values, max at 0
+        lg[3 * width + 0] = qs.f32ToBf16(-0.5);
+        // Row 4: leading NaN at col 0 with finite peak at col 500
+        lg[4 * width + 0] = 0x7FC0;
+        lg[4 * width + 500] = qs.f32ToBf16(7.0);
+        // Row 5: all-NaN row
+        for (0..width) |c| lg[5 * width + c] = 0x7FC0;
+        // Row 6: mid-row NaN at col 137 (non-warp-0) with finite peak at col 500
+        lg[6 * width + 137] = 0x7FC0;
+        lg[6 * width + 500] = qs.f32ToBf16(7.0);
+
+        const p: g.X14RowArgmaxParams = .{ .num_rows = rows, .row_width = width };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBufferHeld(b_logits.raw, b_logits.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_ids.raw, b_ids.ownerHold().?, 0, 1);
+        try enc.setValue(g.X14RowArgmaxParams, &p, 2);
+        try enc.dispatchThreadgroups(.{ rows, 1, 1 }, .{ 256, 1, 1 });
+        // Run production owner `qs.ext.llm.greedyArgmax` on the exact same GPU logits buffer.
+        try qs.ext.llm.greedyArgmax(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            try b_logits.asTensor(&.{ rows, width }, .bfloat16),
+            try b_ref_ids.asTensor(&.{rows}, .int32),
+            try b_ref_vals.asTensor(&.{rows}, .float32),
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_ids = b_ids.sliceAs(i32, rows).?;
+        const ref_ids = b_ref_ids.sliceAs(i32, rows).?;
+        // Must match production `qs_llm_greedy_argmax_bf16` on ALL 7 rows including NaN rows!
+        try std.testing.expectEqualSlices(i32, ref_ids, got_ids);
+        try std.testing.expectEqualSlices(i32, &.{ 37, 2046, 512, 0 }, got_ids[0..4]);
+    }
+
+    // X15: 256-thread parallel IEEE order-key bounded top-k per row (edge cases: +inf, -inf skipped matching SMP-05, NaN, ties, mixed-sign ordering).
+    {
+        const rows: usize = 6;
+        const width: usize = 6;
+        const max_k: usize = 5;
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x15_bounded_topk_metal_fn,
+            .msl_source = fusion_gen.x15_bounded_topk_metal_msl,
+            .math_mode = fusion_gen.x15_bounded_topk_metal_math_mode,
+        });
+        var b_scores = try qs.Buffer.alloc(ctx.dev, rows * width * 2);
+        defer b_scores.deinit();
+        var b_bounds = try qs.Buffer.alloc(ctx.dev, rows * 4);
+        defer b_bounds.deinit();
+        var b_ids = try qs.Buffer.alloc(ctx.dev, rows * max_k * 4);
+        defer b_ids.deinit();
+
+        const sc = b_scores.sliceAs(u16, rows * width).?;
+        const bf_pinf: u16 = 0x7F80;
+        const bf_ninf: u16 = 0xFF80;
+        const bf_nan: u16 = 0x7FC0;
+        // Row 0 (bound=3): ties [1, 5, 3, 5, 2, 0] -> [1, 3, 2, -1, -1]
+        const r0 = [_]u16{ qs.f32ToBf16(1.0), qs.f32ToBf16(5.0), qs.f32ToBf16(3.0), qs.f32ToBf16(5.0), qs.f32ToBf16(2.0), qs.f32ToBf16(0.0) };
+        // Row 1 (bound=2): [-1, 0.5, 4, 2, 8, 3] -> [4, 2, -1, -1, -1]
+        const r1 = [_]u16{ qs.f32ToBf16(-1.0), qs.f32ToBf16(0.5), qs.f32ToBf16(4.0), qs.f32ToBf16(2.0), qs.f32ToBf16(8.0), qs.f32ToBf16(3.0) };
+        // Row 2 (bound=3): +inf MUST be selected first: [+inf, 2, 1, -5, -6, -7] -> [0, 1, 2, -1, -1]
+        const r2 = [_]u16{ bf_pinf, qs.f32ToBf16(2.0), qs.f32ToBf16(1.0), qs.f32ToBf16(-5.0), qs.f32ToBf16(-6.0), qs.f32ToBf16(-7.0) };
+        // Row 3 (bound=4): -inf and NaN skipped (matching SMP-05): [-inf, 1, NaN, NaN, NaN, NaN] -> [1, -1, -1, -1, -1]
+        const r3 = [_]u16{ bf_ninf, qs.f32ToBf16(1.0), bf_nan, bf_nan, bf_nan, bf_nan };
+        // Row 4 (bound=4): [NaN, 1, NaN, 2, NaN, NaN] -> [3, 1, -1, -1, -1]
+        const r4 = [_]u16{ bf_nan, qs.f32ToBf16(1.0), bf_nan, qs.f32ToBf16(2.0), bf_nan, bf_nan };
+        // Row 5 (bound=5): small positives vs negatives and zero [0.5, -1, 0.25, -0.5, -2, 0] -> [0, 2, 5, 3, 1]
+        const r5 = [_]u16{ qs.f32ToBf16(0.5), qs.f32ToBf16(-1.0), qs.f32ToBf16(0.25), qs.f32ToBf16(-0.5), qs.f32ToBf16(-2.0), qs.f32ToBf16(0.0) };
+        @memcpy(sc[0 * width .. 1 * width], &r0);
+        @memcpy(sc[1 * width .. 2 * width], &r1);
+        @memcpy(sc[2 * width .. 3 * width], &r2);
+        @memcpy(sc[3 * width .. 4 * width], &r3);
+        @memcpy(sc[4 * width .. 5 * width], &r4);
+        @memcpy(sc[5 * width .. 6 * width], &r5);
+        const bnd = b_bounds.sliceAs(u32, rows).?;
+        bnd[0] = 3;
+        bnd[1] = 2;
+        bnd[2] = 3;
+        bnd[3] = 4;
+        bnd[4] = 4;
+        bnd[5] = 5;
+
+        const p: g.X15BoundedTopKParams = .{ .num_rows = rows, .row_width = width, .max_k = max_k };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBufferHeld(b_scores.raw, b_scores.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_bounds.raw, b_bounds.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(b_ids.raw, b_ids.ownerHold().?, 0, 2);
+        try enc.setValue(g.X15BoundedTopKParams, &p, 3);
+        try enc.dispatchThreadgroups(.{ rows, 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(i32, &.{
+            1, 3, 2, -1, -1,
+            4, 2, -1, -1, -1,
+            0, 1, 2, -1, -1,
+            1, -1, -1, -1, -1,
+            3, 1, -1, -1, -1,
+            0, 2, 5, 3, 1,
+        }, b_ids.sliceAs(i32, rows * max_k).?);
+
+        // Enforce kMaxBoundedK = 64 cap: with width = 80, max_k = 80, row_k_bounds[0] = 80,
+        // slots 0..63 return the top 64 indices (79..16) and slots 64..79 pad with -1.
+        {
+            const cap_width: usize = 80;
+            const cap_max_k: usize = 80;
+            var b_sc_cap = try qs.Buffer.alloc(ctx.dev, cap_width * 2);
+            defer b_sc_cap.deinit();
+            var b_bnd_cap = try qs.Buffer.alloc(ctx.dev, 4);
+            defer b_bnd_cap.deinit();
+            var b_ids_cap = try qs.Buffer.alloc(ctx.dev, cap_max_k * 4);
+            defer b_ids_cap.deinit();
+
+            const sc_cap = b_sc_cap.sliceAs(u16, cap_width).?;
+            for (0..cap_width) |j| {
+                sc_cap[j] = qs.f32ToBf16(@floatFromInt(j));
+            }
+            b_bnd_cap.sliceAs(u32, 1).?[0] = cap_max_k;
+            @memset(b_ids_cap.sliceAs(i32, cap_max_k).?, -99);
+
+            const p_cap: g.X15BoundedTopKParams = .{ .num_rows = 1, .row_width = cap_width, .max_k = cap_max_k };
+            var cb_cap = try ctx.beginCommandBuffer(true);
+            var enc_cap = try cb_cap.beginCompute();
+            enc_cap.setPipeline(pso);
+            try enc_cap.setBufferHeld(b_sc_cap.raw, b_sc_cap.ownerHold().?, 0, 0);
+            try enc_cap.setBufferHeld(b_bnd_cap.raw, b_bnd_cap.ownerHold().?, 0, 1);
+            try enc_cap.setBufferHeld(b_ids_cap.raw, b_ids_cap.ownerHold().?, 0, 2);
+            try enc_cap.setValue(g.X15BoundedTopKParams, &p_cap, 3);
+            try enc_cap.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+            enc_cap.end();
+            _ = try cb_cap.commitAndWait();
+
+            const got_cap = b_ids_cap.sliceAs(i32, cap_max_k).?;
+            for (0..64) |slot| {
+                try std.testing.expectEqual(@as(i32, @intCast(cap_width - 1 - slot)), got_cap[slot]);
+            }
+            for (64..cap_max_k) |slot| {
+                try std.testing.expectEqual(@as(i32, -1), got_cap[slot]);
+            }
+        }
+    }
+
+    // X16: int8 attention operand with per-head per-channel scales and means (num_heads=2, head_dim=8).
+    {
+        const num_heads: usize = 2;
+        const head_dim: usize = 8;
+        const n: usize = 32; // 2 tokens x 2 heads x 8 channels
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.x16_int8_per_channel_metal_fn,
+            .msl_source = fusion_gen.x16_int8_per_channel_metal_msl,
+            .math_mode = fusion_gen.x16_int8_per_channel_metal_math_mode,
+        });
+        var bq = try qs.Buffer.alloc(ctx.dev, n);
+        defer bq.deinit();
+        var bs = try qs.Buffer.alloc(ctx.dev, num_heads * head_dim * 4);
+        defer bs.deinit();
+        var bm = try qs.Buffer.alloc(ctx.dev, num_heads * head_dim * 4);
+        defer bm.deinit();
+        var bo = try qs.Buffer.alloc(ctx.dev, n * 2);
+        defer bo.deinit();
+
+        const q_h = bq.sliceAs(i8, n).?;
+        const s_h = bs.sliceAs(f32, num_heads * head_dim).?;
+        const m_h = bm.sliceAs(f32, num_heads * head_dim).?;
+        for (0..num_heads) |h| {
+            for (0..head_dim) |c| {
+                s_h[h * head_dim + c] = 0.0625 * @as(f32, @floatFromInt((h + 1) * 10 + c + 1));
+                m_h[h * head_dim + c] = 0.125 * @as(f32, @floatFromInt(@as(i32, @intCast(h * 4 + c)) - 5));
+            }
+        }
+        for (0..n) |i| q_h[i] = @as(i8, @intCast(@as(i32, @intCast(i % 15)) - 7));
+
+        const p: g.X16Int8PerChannelParams = .{ .total_elems = n, .head_dim = head_dim, .num_heads = num_heads };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBufferHeld(bq.raw, bq.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(bs.raw, bs.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(bm.raw, bm.ownerHold().?, 0, 2);
+        try enc.setBufferHeld(bo.raw, bo.ownerHold().?, 0, 3);
+        try enc.setValue(g.X16Int8PerChannelParams, &p, 4);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const o_h = bo.sliceAs(u16, n).?;
+        for (0..n) |i| {
+            const ch = i % head_dim;
+            const head = (i / head_dim) % num_heads;
+            const si = head * head_dim + ch;
+            const want = qs.f32ToBf16(@as(f32, @floatFromInt(q_h[i])) * s_h[si] + m_h[si]);
+            try std.testing.expectEqual(want, o_h[i]);
+        }
+    }
+}
+
 test "gpu: residency #528 non-blocking free of in-flight Buffer, Arena, managed_payload, and NativeGraph weight" {
     const m = qs.mlx;
     const gs = m.gpuStream();
@@ -11674,17 +12224,17 @@ const GuardedOutTensor = struct {
     tensor: qs.Tensor,
     out_bytes: usize,
 
-    fn init(dev: qs.Device, dims: []const i32, dtype: qs.DType) !GuardedOutTensor {
+    fn init(ctx: *qs.Context, dims: []const i32, dtype: qs.DType) !GuardedOutTensor {
         var elems: usize = 1;
         for (dims) |d| {
             try std.testing.expect(d >= 0);
             elems *= @intCast(d);
         }
         const out_bytes = elems * dtype.byteSize();
-        var buf = try qs.Buffer.alloc(dev, out_bytes + GUARD_BYTES);
+        var buf = try ctx.allocBuffer(out_bytes + GUARD_BYTES);
         errdefer buf.deinit();
         @memset(buf.bytes().?, SENTINEL);
-        const tensor = try qs.Tensor.initContiguous(buf.raw, 0, buf.ptr, dims, dtype);
+        const tensor = try buf.asTensor(dims, dtype);
         return .{ .buf = buf, .tensor = tensor, .out_bytes = out_bytes };
     }
 
@@ -11709,7 +12259,7 @@ test "gpu: #667 qs_ops_copy concat2 u8/u16/u32/vec16 bit-exact + guard tail" {
     // 1. qs_concat2_u8: outer=3, a_dim=2, b_dim=4, inner=5 (inner_bytes=5, scalar u8 path).
     const u8_a = try arena.allocTensor(&.{ 3, 2, 5 }, .uint8);
     const u8_b = try arena.allocTensor(&.{ 3, 4, 5 }, .uint8);
-    var u8_o = try GuardedOutTensor.init(ctx.dev, &.{ 3, 6, 5 }, .uint8);
+    var u8_o = try GuardedOutTensor.init(&ctx, &.{ 3, 6, 5 }, .uint8);
     defer u8_o.deinit();
     for (u8_a.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((i * 7 + 3) & 0xff);
     for (u8_b.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((i * 11 + 129) & 0xff);
@@ -11718,7 +12268,7 @@ test "gpu: #667 qs_ops_copy concat2 u8/u16/u32/vec16 bit-exact + guard tail" {
     // Guard tail immediately after out_bytes catches u32-for-u16 width overrun.
     const u16_a = try arena.allocTensor(&.{ 3, 2, 5 }, .bfloat16);
     const u16_b = try arena.allocTensor(&.{ 3, 3, 5 }, .bfloat16);
-    var u16_o = try GuardedOutTensor.init(ctx.dev, &.{ 3, 5, 5 }, .bfloat16);
+    var u16_o = try GuardedOutTensor.init(&ctx, &.{ 3, 5, 5 }, .bfloat16);
     defer u16_o.deinit();
     for (u16_a.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x1000 + i * 13);
     for (u16_b.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x4000 + i * 17);
@@ -11726,7 +12276,7 @@ test "gpu: #667 qs_ops_copy concat2 u8/u16/u32/vec16 bit-exact + guard tail" {
     // 3. qs_concat2_u32: outer=2, a_dim=3, b_dim=2, inner=3 (inner_bytes=12, scalar u32 path).
     const u32_a = try arena.allocTensor(&.{ 2, 3, 3 }, .uint32);
     const u32_b = try arena.allocTensor(&.{ 2, 2, 3 }, .uint32);
-    var u32_o = try GuardedOutTensor.init(ctx.dev, &.{ 2, 5, 3 }, .uint32);
+    var u32_o = try GuardedOutTensor.init(&ctx, &.{ 2, 5, 3 }, .uint32);
     defer u32_o.deinit();
     for (u32_a.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x1100_0000 + i * 23);
     for (u32_b.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x2200_0000 + i * 31);
@@ -11735,7 +12285,7 @@ test "gpu: #667 qs_ops_copy concat2 u8/u16/u32/vec16 bit-exact + guard tail" {
     //    so vx=0,1,2 are all exercised and dropping vx in index math fails).
     const v16_a = try arena.allocTensor(&.{ 2, 2, 24 }, .bfloat16);
     const v16_b = try arena.allocTensor(&.{ 2, 3, 24 }, .bfloat16);
-    var v16_o = try GuardedOutTensor.init(ctx.dev, &.{ 2, 5, 24 }, .bfloat16);
+    var v16_o = try GuardedOutTensor.init(&ctx, &.{ 2, 5, 24 }, .bfloat16);
     defer v16_o.deinit();
     for (v16_a.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x3000 + i * 5);
     for (v16_b.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x6000 + i * 7);
@@ -11794,23 +12344,23 @@ test "gpu: #667 qs_ops_copy fill bf16/u32/f32 scalar and vec4/vec8/vec16 bit-exa
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
 
-    var bf16_scalar = try GuardedOutTensor.init(ctx.dev, &.{5}, .bfloat16); // < 8 -> qs_fill_bf16
+    var bf16_scalar = try GuardedOutTensor.init(&ctx, &.{5}, .bfloat16); // < 8 -> qs_fill_bf16
     defer bf16_scalar.deinit();
-    var bf16_vec8 = try GuardedOutTensor.init(ctx.dev, &.{19}, .bfloat16); // >= 8, 2*8+3 -> qs_fill_bf16_vec8 (vec + tail)
+    var bf16_vec8 = try GuardedOutTensor.init(&ctx, &.{19}, .bfloat16); // >= 8, 2*8+3 -> qs_fill_bf16_vec8 (vec + tail)
     defer bf16_vec8.deinit();
 
-    var u32_scalar = try GuardedOutTensor.init(ctx.dev, &.{3}, .uint32); // < 4 -> qs_fill_u32
+    var u32_scalar = try GuardedOutTensor.init(&ctx, &.{3}, .uint32); // < 4 -> qs_fill_u32
     defer u32_scalar.deinit();
-    var u32_vec4 = try GuardedOutTensor.init(ctx.dev, &.{13}, .uint32); // 4..63, 3*4+1 -> qs_fill_u32_vec4 (vec + tail)
+    var u32_vec4 = try GuardedOutTensor.init(&ctx, &.{13}, .uint32); // 4..63, 3*4+1 -> qs_fill_u32_vec4 (vec + tail)
     defer u32_vec4.deinit();
-    var u32_vec16 = try GuardedOutTensor.init(ctx.dev, &.{75}, .uint32); // >= 64, 4*16+2*4+3 -> qs_fill_u32_vec16
+    var u32_vec16 = try GuardedOutTensor.init(&ctx, &.{75}, .uint32); // >= 64, 4*16+2*4+3 -> qs_fill_u32_vec16
     defer u32_vec16.deinit();
 
-    var f32_scalar = try GuardedOutTensor.init(ctx.dev, &.{3}, .float32); // < 4 -> qs_fill_f32
+    var f32_scalar = try GuardedOutTensor.init(&ctx, &.{3}, .float32); // < 4 -> qs_fill_f32
     defer f32_scalar.deinit();
-    var f32_vec4 = try GuardedOutTensor.init(ctx.dev, &.{15}, .float32); // 4..63, 3*4+3 -> qs_fill_f32_vec4 (vec + tail)
+    var f32_vec4 = try GuardedOutTensor.init(&ctx, &.{15}, .float32); // 4..63, 3*4+3 -> qs_fill_f32_vec4 (vec + tail)
     defer f32_vec4.deinit();
-    var f32_vec16 = try GuardedOutTensor.init(ctx.dev, &.{71}, .float32); // >= 64 -> qs_fill_u32_vec16 via fillF32
+    var f32_vec16 = try GuardedOutTensor.init(&ctx, &.{71}, .float32); // >= 64 -> qs_fill_u32_vec16 via fillF32
     defer f32_vec16.deinit();
 
     // Non-exact f32 values whose IEEE-754 RNE bf16 rounding differs from truncation:
@@ -11871,7 +12421,7 @@ test "gpu: #667 qs_ops_copy copyStrided u8/u16/u32 generic N-D bit-exact + guard
     u16_src.ndim = 4;
     u16_src.shape = .{ 2, 3, 2, 3, 0, 0, 0, 0 };
     u16_src.strides = .{ 1, 2, 6, 12, 0, 0, 0, 0 };
-    var u16_dst = try GuardedOutTensor.init(ctx.dev, &.{ 2, 3, 2, 3 }, .uint16);
+    var u16_dst = try GuardedOutTensor.init(&ctx, &.{ 2, 3, 2, 3 }, .uint16);
     defer u16_dst.deinit();
 
     // 2. qs_copy_strided_u8: 3D non-coalescing non-contiguous view [2, 3, 5] with strides [1, 12, 2]
@@ -11882,7 +12432,7 @@ test "gpu: #667 qs_ops_copy copyStrided u8/u16/u32 generic N-D bit-exact + guard
     u8_src.ndim = 3;
     u8_src.shape = .{ 2, 3, 5, 0, 0, 0, 0, 0 };
     u8_src.strides = .{ 1, 12, 2, 0, 0, 0, 0, 0 };
-    var u8_dst = try GuardedOutTensor.init(ctx.dev, &.{ 2, 3, 5 }, .uint8);
+    var u8_dst = try GuardedOutTensor.init(&ctx, &.{ 2, 3, 5 }, .uint8);
     defer u8_dst.deinit();
 
     // 3. qs_copy_strided_u32: 3D non-coalescing non-contiguous view [2, 3, 5] with strides [1, 12, 2].
@@ -11892,7 +12442,7 @@ test "gpu: #667 qs_ops_copy copyStrided u8/u16/u32 generic N-D bit-exact + guard
     u32_src.ndim = 3;
     u32_src.shape = .{ 2, 3, 5, 0, 0, 0, 0, 0 };
     u32_src.strides = .{ 1, 12, 2, 0, 0, 0, 0, 0 };
-    var u32_dst = try GuardedOutTensor.init(ctx.dev, &.{ 2, 3, 5 }, .uint32);
+    var u32_dst = try GuardedOutTensor.init(&ctx, &.{ 2, 3, 5 }, .uint32);
     defer u32_dst.deinit();
 
     var cb = try ctx.beginCommandBuffer(true);
@@ -11950,45 +12500,45 @@ test "gpu: #667 qs_ops_copy cast all 7 dtype pairs bit-exact + guard tail" {
     const u32_vals = [_]u32{ 0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x1234_5678 };
     const i32_as_src = try arena.allocTensor(&.{u32_vals.len}, .int32);
     @memcpy(i32_as_src.hostSlice(u32).?, &u32_vals);
-    var u32_from_i32 = try GuardedOutTensor.init(ctx.dev, &.{u32_vals.len}, .uint32);
+    var u32_from_i32 = try GuardedOutTensor.init(&ctx, &.{u32_vals.len}, .uint32);
     defer u32_from_i32.deinit();
     const u32_as_src = try arena.allocTensor(&.{u32_vals.len}, .uint32);
     @memcpy(u32_as_src.hostSlice(u32).?, &u32_vals);
-    var i32_from_u32 = try GuardedOutTensor.init(ctx.dev, &.{u32_vals.len}, .int32);
+    var i32_from_u32 = try GuardedOutTensor.init(&ctx, &.{u32_vals.len}, .int32);
     defer i32_from_u32.deinit();
 
     // 2. qs_cast_i32_to_f32 (includes 2^24+1 tie-down and 2^24+3=16_777_219 tie-up under RNE).
     const i32_f32_vals = [_]i32{ -16_777_219, -16_777_217, -16_777_216, -42, -1, 0, 1, 42, 16_777_216, 16_777_217, 16_777_219, 2_147_483_520 };
     const i32_src_f = try arena.allocTensor(&.{i32_f32_vals.len}, .int32);
     @memcpy(i32_src_f.hostSlice(i32).?, &i32_f32_vals);
-    var f32_from_i32 = try GuardedOutTensor.init(ctx.dev, &.{i32_f32_vals.len}, .float32);
+    var f32_from_i32 = try GuardedOutTensor.init(&ctx, &.{i32_f32_vals.len}, .float32);
     defer f32_from_i32.deinit();
 
     // 3. qs_cast_f32_to_i32 (truncation toward zero) and qs_cast_f32_to_bf16 (includes 1.01171875 RNE tie-up).
     const f32_i32_vals = [_]f32{ -123.75, -1.9, -0.5, -0.0, 0.0, 0.9, 1.01171875, 1.1, 42.75, 1_000_000.0 };
     const f32_src_i = try arena.allocTensor(&.{f32_i32_vals.len}, .float32);
     @memcpy(f32_src_i.hostSlice(f32).?, &f32_i32_vals);
-    var i32_from_f32 = try GuardedOutTensor.init(ctx.dev, &.{f32_i32_vals.len}, .int32);
+    var i32_from_f32 = try GuardedOutTensor.init(&ctx, &.{f32_i32_vals.len}, .int32);
     defer i32_from_f32.deinit();
 
     // 4. qs_cast_i32_to_bf16 (RNE rounding ties: 257 ties down, 259/-259/511/16_777_215 round up vs truncation).
     const i32_bf_vals = [_]i32{ -1024, -259, -257, -256, -13, -1, 0, 1, 13, 255, 256, 257, 258, 259, 511, 1024, 65536, 16_777_215 };
     const i32_src_bf = try arena.allocTensor(&.{i32_bf_vals.len}, .int32);
     @memcpy(i32_src_bf.hostSlice(i32).?, &i32_bf_vals);
-    var bf16_from_i32 = try GuardedOutTensor.init(ctx.dev, &.{i32_bf_vals.len}, .bfloat16);
+    var bf16_from_i32 = try GuardedOutTensor.init(&ctx, &.{i32_bf_vals.len}, .bfloat16);
     defer bf16_from_i32.deinit();
 
     // 5. qs_cast_bf16_to_i32 (truncation toward zero).
     const bf_i32_floats = [_]f32{ -128.0, -3.5, -0.5, -0.0, 0.0, 0.75, 1.5, 42.0, 1024.0 };
     const bf_src_i = try arena.allocTensor(&.{bf_i32_floats.len}, .bfloat16);
     for (bf_i32_floats, 0..) |fv, i| bf_src_i.hostSlice(u16).?[i] = qs.f32ToBf16(fv);
-    var i32_from_bf16 = try GuardedOutTensor.init(ctx.dev, &.{bf_i32_floats.len}, .int32);
+    var i32_from_bf16 = try GuardedOutTensor.init(&ctx, &.{bf_i32_floats.len}, .int32);
     defer i32_from_bf16.deinit();
 
     // 6 & 7. qs_cast_bf16_to_f32 and qs_cast_f32_to_bf16.
-    var f32_from_bf16 = try GuardedOutTensor.init(ctx.dev, &.{bf_i32_floats.len}, .float32);
+    var f32_from_bf16 = try GuardedOutTensor.init(&ctx, &.{bf_i32_floats.len}, .float32);
     defer f32_from_bf16.deinit();
-    var bf16_from_f32 = try GuardedOutTensor.init(ctx.dev, &.{f32_i32_vals.len}, .bfloat16);
+    var bf16_from_f32 = try GuardedOutTensor.init(&ctx, &.{f32_i32_vals.len}, .bfloat16);
     defer bf16_from_f32.deinit();
 
     var cb = try ctx.beginCommandBuffer(true);
@@ -12063,14 +12613,14 @@ test "gpu: #667 qs_ops_copy takeAxisVec16Bf16 negative wrap and int32/uint32 OOB
     const i32_exp_rows = [_]usize{ 0, 2, 4, 4, 0, 0, 0, 0, 0 };
     const i32_ids = try arena.allocTensor(&.{i32_ids_vals.len}, .int32);
     @memcpy(i32_ids.hostSlice(i32).?, &i32_ids_vals);
-    var i32_out = try GuardedOutTensor.init(ctx.dev, &.{ i32_ids_vals.len, D }, .bfloat16);
+    var i32_out = try GuardedOutTensor.init(&ctx, &.{ i32_ids_vals.len, D }, .bfloat16);
     defer i32_out.deinit();
 
     const u32_ids_vals = [_]u32{ 4, 1, 0, 5, 99, 0xFFFF_FFFF };
     const u32_exp_rows = [_]usize{ 4, 1, 0, 0, 0, 0 };
     const u32_ids = try arena.allocTensor(&.{u32_ids_vals.len}, .uint32);
     @memcpy(u32_ids.hostSlice(u32).?, &u32_ids_vals);
-    var u32_out = try GuardedOutTensor.init(ctx.dev, &.{ u32_ids_vals.len, D }, .bfloat16);
+    var u32_out = try GuardedOutTensor.init(&ctx, &.{ u32_ids_vals.len, D }, .bfloat16);
     defer u32_out.deinit();
 
     var cb = try ctx.beginCommandBuffer(true);
@@ -12091,6 +12641,113 @@ test "gpu: #667 qs_ops_copy takeAxisVec16Bf16 negative wrap and int32/uint32 OOB
         try std.testing.expectEqualSlices(u16, tbl[exp_r * D .. (exp_r + 1) * D], u32_got[m * D .. (m + 1) * D]);
     }
     try u32_out.expectGuardIntact();
+}
+
+test "gpu: restored ops.tileBf16 and ops.elemwiseBroadcast (bf16 + f32 broadcast)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    // 1. ops.tileBf16 (qs_tile_bf16): outer=2, inner=4, reps=3 -> [2, 3, 4] (24 elements)
+    {
+        const outer: u32 = 2;
+        const inner: u32 = 4;
+        const reps: u32 = 3;
+        const src_t = try arena.allocTensor(&.{ @intCast(outer), @intCast(inner) }, .bfloat16);
+        const dst_t = try arena.allocTensor(&.{ @intCast(outer), @intCast(reps), @intCast(inner) }, .bfloat16);
+
+        const src_host = src_t.hostSlice(u16).?;
+        for (src_host, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 1)) * 0.5);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.tileBf16(ctx.dev, &ctx.pipelines, &enc, src_t, dst_t, outer, inner, reps);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const dst_host = dst_t.hostSlice(u16).?;
+        for (0..outer) |o| {
+            for (0..reps) |r| {
+                for (0..inner) |k| {
+                    try std.testing.expectEqual(src_host[o * inner + k], dst_host[(o * reps + r) * inner + k]);
+                }
+            }
+        }
+    }
+
+    // 2. ops.elemwiseBroadcast (qs_elemwise_bcast_bf16): [3, 4] op [1, 4] across all ElemOp variants
+    {
+        const a_t = try arena.allocTensor(&.{ 3, 4 }, .bfloat16);
+        const b_t = try arena.allocTensor(&.{ 1, 4 }, .bfloat16);
+        const out_t = try arena.allocTensor(&.{ 3, 4 }, .bfloat16);
+
+        const a_h = a_t.hostSlice(u16).?;
+        const b_h = b_t.hostSlice(u16).?;
+        for (a_h, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 1)) * 0.25);
+        for (b_h, 0..) |*v, j| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(j + 1)) * 0.5);
+
+        for ([_]qs.ops.ElemOp{ .add, .mul, .sub, .div, .silu_mul }) |op| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_t, b_t, out_t, op);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const out_h = out_t.hostSlice(u16).?;
+            for (0..3) |r| {
+                for (0..4) |c| {
+                    const fa = qs.bf16ToF32(a_h[r * 4 + c]);
+                    const fb = qs.bf16ToF32(b_h[c]);
+                    const ref_f: f32 = switch (op) {
+                        .add => fa + fb,
+                        .mul => fa * fb,
+                        .sub => fa - fb,
+                        .div => fa / fb,
+                        .silu_mul => (fa / (1.0 + @exp(-fa))) * fb,
+                    };
+                    const got = qs.bf16ToF32(out_h[r * 4 + c]);
+                    try std.testing.expect(@abs(got - qs.bf16ToF32(qs.f32ToBf16(ref_f))) <= 2e-2);
+                }
+            }
+        }
+    }
+
+    // 3. ops.elemwiseBroadcast (qs_elemwise_bcast_f32): [3, 4] op [3, 1] across all ElemOp variants
+    {
+        const a_t = try arena.allocTensor(&.{ 3, 4 }, .float32);
+        const b_t = try arena.allocTensor(&.{ 3, 1 }, .float32);
+        const out_t = try arena.allocTensor(&.{ 3, 4 }, .float32);
+
+        const a_h = a_t.hostSlice(f32).?;
+        const b_h = b_t.hostSlice(f32).?;
+        for (a_h, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i + 1)) * 0.5;
+        for (b_h, 0..) |*v, r| v.* = @as(f32, @floatFromInt(r + 1)) * 2.0;
+
+        for ([_]qs.ops.ElemOp{ .add, .mul, .sub, .div, .silu_mul }) |op| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_t, b_t, out_t, op);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const out_h = out_t.hostSlice(f32).?;
+            for (0..3) |r| {
+                for (0..4) |c| {
+                    const fa = a_h[r * 4 + c];
+                    const fb = b_h[r];
+                    const ref_f: f32 = switch (op) {
+                        .add => fa + fb,
+                        .mul => fa * fb,
+                        .sub => fa - fb,
+                        .div => fa / fb,
+                        .silu_mul => (fa / (1.0 + @exp(-fa))) * fb,
+                    };
+                    try std.testing.expect(@abs(out_h[r * 4 + c] - ref_f) <= 1e-5);
+                }
+            }
+        }
+    }
 }
 
 test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, not bf16" {
@@ -12289,4 +12946,487 @@ test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, 
         }
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+// ---------------------------------------------------------------------------
+// #667 Group 3: qs_ops_norm_reduce GPU tests (all 16 non-MLX-order untested /
+// parity-only kernels from #655: ropeDynamic, reduceAxis, softmaxAxis).
+// The 8 MLX-order kernels are tracked in #760 for the stock-MLX parity table (#544).
+// ---------------------------------------------------------------------------
+
+fn normReduceUlpF32(a: f32, b: f32) u32 {
+    if (std.math.isNan(a) or std.math.isNan(b)) return std.math.maxInt(u32);
+    const ua: u32 = @bitCast(a);
+    const ub: u32 = @bitCast(b);
+    const oa: u32 = if ((ua & 0x8000_0000) != 0) ~ua else (ua | 0x8000_0000);
+    const ob: u32 = if ((ub & 0x8000_0000) != 0) ~ub else (ub | 0x8000_0000);
+    return if (oa >= ob) oa - ob else ob - oa;
+}
+
+fn normReduceUlpBf16(a: u16, b: u16) u16 {
+    if ((a & 0x7FFF) > 0x7F80 or (b & 0x7FFF) > 0x7F80) return std.math.maxInt(u16);
+    const oa: u16 = if ((a & 0x8000) != 0) ~a else (a | 0x8000);
+    const ob: u16 = if ((b & 0x8000) != 0) ~b else (b | 0x8000);
+    return if (oa >= ob) oa - ob else ob - oa;
+}
+
+const NormReduceGuarded = struct {
+    buf: qs.Buffer,
+    tensor: qs.Tensor,
+    pad: usize,
+    payload_bytes: usize,
+    sentinel: u8,
+
+    fn init(ctx: *qs.Context, shape: []const i32, dtype: qs.DType, sentinel: u8) !NormReduceGuarded {
+        var elems: usize = 1;
+        for (shape) |d| elems *= @intCast(d);
+        const payload_bytes = elems * dtype.byteSize();
+        const pad: usize = 64;
+        var buf = try ctx.allocBuffer(payload_bytes + 2 * pad);
+        errdefer buf.deinit();
+        @memset(buf.bytes().?, sentinel);
+        const host_ptr: ?[*]u8 = if (buf.ptr) |p| p + pad else null;
+        var t = try qs.Tensor.initContiguous(buf.raw, pad, host_ptr, shape, dtype);
+        t.owner = buf.ownerHold();
+        return .{ .buf = buf, .tensor = t, .pad = pad, .payload_bytes = payload_bytes, .sentinel = sentinel };
+    }
+
+    fn deinit(self: *NormReduceGuarded) void {
+        self.buf.deinit();
+    }
+
+    fn expectGuardsIntact(self: *const NormReduceGuarded) !void {
+        const raw = self.buf.bytes().?;
+        for (raw[0..self.pad]) |b| try std.testing.expectEqual(self.sentinel, b);
+        for (raw[self.pad + self.payload_bytes ..]) |b| try std.testing.expectEqual(self.sentinel, b);
+    }
+};
+
+fn normReduceFastExp(x: f32) f32 {
+    return std.math.exp2(x * @as(f32, std.math.log2e));
+}
+
+fn normReduceExpectEqU32(label: []const u8, idx: usize, got: f32, want: f32) !void {
+    const gb: u32 = @bitCast(got);
+    const wb: u32 = @bitCast(want);
+    if (gb != wb) {
+        std.debug.print("{s} idx={d} got={d} (0x{x:0>8}) want={d} (0x{x:0>8}) ulp={d}\n", .{ label, idx, got, gb, want, wb, normReduceUlpF32(got, want) });
+        return error.TestExpectedEqual;
+    }
+}
+
+fn normReduceExpectEqBf16(label: []const u8, idx: usize, got: u16, want: u16) !void {
+    if (got != want) {
+        std.debug.print("{s} idx={d} got={d} (0x{x:0>4}) want={d} (0x{x:0>4}) ulp={d}\n", .{ label, idx, qs.bf16ToF32(got), got, qs.bf16ToF32(want), want, normReduceUlpBf16(got, want) });
+        return error.TestExpectedEqual;
+    }
+}
+
+fn normReduceExpectUlpF32(label: []const u8, idx: usize, got: f32, want: f32, max_ulp: u32) !void {
+    const ulp = normReduceUlpF32(got, want);
+    if (ulp > max_ulp) {
+        const gb: u32 = @bitCast(got);
+        const wb: u32 = @bitCast(want);
+        std.debug.print("{s} idx={d} got={d} (0x{x:0>8}) want={d} (0x{x:0>8}) ulp={d} > {d}\n", .{ label, idx, got, gb, want, wb, ulp, max_ulp });
+        return error.TestExpectedEqual;
+    }
+}
+
+test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    defer qs.types.setMathOrder(null);
+    qs.types.setMathOrder(.fast_lossless);
+
+    const B: usize = 2;
+    const H: usize = 3;
+    const S: usize = 5;
+    const D: usize = 18;
+    const dims: u32 = 14; // dims < D and half_d = 7 (odd) exercises odd-tail + pass-through
+    const half_d: usize = dims / 2;
+    const base: f32 = 10000.0;
+    const scale: f32 = 0.75;
+    const total = B * H * S * D;
+
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const x_bf = try arena.allocTensor(&.{ B, H, S, D }, .bfloat16);
+    const x_f32 = try arena.allocTensor(&.{ B, H, S, D }, .float32);
+    const off_per_b = try arena.allocTensor(&.{B}, .int32);
+    const off_bcast = try arena.allocTensor(&.{1}, .int32);
+
+    const x_bf_sl = x_bf.hostSlice(u16).?;
+    const x_f32_sl = x_f32.hostSlice(f32).?;
+    for (0..total) |i| {
+        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 23 + 7) % 61)) - 30)) * 0.125;
+        x_bf_sl[i] = qs.f32ToBf16(v);
+        x_f32_sl[i] = v;
+    }
+    const per_b_vals = [B]i32{ 3, 17 };
+    off_per_b.hostSlice(i32).?[0] = per_b_vals[0];
+    off_per_b.hostSlice(i32).?[1] = per_b_vals[1];
+    const bcast_off: i32 = 11;
+    off_bcast.hostSlice(i32).?[0] = bcast_off;
+
+    const inv_freq_scale_f32: f32 = @floatCast(-2.0 * std.math.log2(@as(f64, base)) / @as(f64, @floatFromInt(dims)));
+
+    inline for (.{ false, true }) |traditional| {
+        var out_dyn_bf = try NormReduceGuarded.init(&ctx, &.{ B, H, S, D }, .bfloat16, 0x6A);
+        defer out_dyn_bf.deinit();
+        var out_static_bf = try NormReduceGuarded.init(&ctx, &.{ B, H, S, D }, .bfloat16, 0x6E);
+        defer out_static_bf.deinit();
+        var out_bcast_bf = try NormReduceGuarded.init(&ctx, &.{ B, H, S, D }, .bfloat16, 0x6F);
+        defer out_bcast_bf.deinit();
+        var out_dyn_f32 = try NormReduceGuarded.init(&ctx, &.{ B, H, S, D }, .float32, 0x6B);
+        defer out_dyn_f32.deinit();
+        var out_static_f32 = try NormReduceGuarded.init(&ctx, &.{ B, H, S, D }, .float32, 0x6C);
+        defer out_static_f32.deinit();
+        var out_bcast_f32 = try NormReduceGuarded.init(&ctx, &.{ B, H, S, D }, .float32, 0x6D);
+        defer out_bcast_f32.deinit();
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf, off_per_b, out_dyn_bf.tensor, dims, traditional, base, scale);
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_bf, out_static_bf.tensor, dims, traditional, base, scale, bcast_off);
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf, off_bcast, out_bcast_bf.tensor, dims, traditional, base, scale);
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f32, off_per_b, out_dyn_f32.tensor, dims, traditional, base, scale);
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_f32, out_static_f32.tensor, dims, traditional, base, scale, bcast_off);
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f32, off_bcast, out_bcast_f32.tensor, dims, traditional, base, scale);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try out_dyn_bf.expectGuardsIntact();
+        try out_static_bf.expectGuardsIntact();
+        try out_bcast_bf.expectGuardsIntact();
+        try out_dyn_f32.expectGuardsIntact();
+        try out_static_f32.expectGuardsIntact();
+        try out_bcast_f32.expectGuardsIntact();
+
+        // Static and dynamic broadcast must be 0-ULP bit-identical for both bf16 and f32.
+        try std.testing.expectEqualSlices(u16, out_static_bf.tensor.hostSlice(u16).?, out_bcast_bf.tensor.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u32, out_static_f32.tensor.hostSlice(u32).?, out_bcast_f32.tensor.hostSlice(u32).?);
+
+        const got_bf = out_dyn_bf.tensor.hostSlice(u16).?;
+        const got_f32 = out_dyn_f32.tensor.hostSlice(f32).?;
+        for (0..B) |b_idx| {
+            for (0..H) |h_idx| {
+                for (0..S) |s_idx| {
+                    const row_off = ((b_idx * H + h_idx) * S + s_idx) * D;
+                    const pos: f32 = @as(f32, @floatFromInt(per_b_vals[b_idx] + @as(i32, @intCast(s_idx)))) * scale;
+                    for (0..half_d) |i| {
+                        const th: f32 = pos * std.math.exp2(@as(f32, @floatFromInt(i)) * inv_freq_scale_f32);
+                        const c: f32 = @cos(th);
+                        const sn: f32 = @sin(th);
+                        const ia = if (traditional) 2 * i else i;
+                        const ib = if (traditional) 2 * i + 1 else i + half_d;
+
+                        const xa_bf: f32 = qs.bf16ToF32(x_bf_sl[row_off + ia]);
+                        const xb_bf: f32 = qs.bf16ToF32(x_bf_sl[row_off + ib]);
+                        try normReduceExpectEqBf16("ropeDynamic fast bf16 a", row_off + ia, got_bf[row_off + ia], qs.f32ToBf16(xa_bf * c - xb_bf * sn));
+                        try normReduceExpectEqBf16("ropeDynamic fast bf16 b", row_off + ib, got_bf[row_off + ib], qs.f32ToBf16(xa_bf * sn + xb_bf * c));
+
+                        // Fast-path Metal sin/cos/exp2 can differ from CPU libm by a few f32 ULPs,
+                        // which amplifies in ULP terms when `xa*sin + xb*cos` cancels near zero;
+                        // verify tight absolute error relative to operand magnitude.
+                        const xa_f: f64 = x_f32_sl[row_off + ia];
+                        const xb_f: f64 = x_f32_sl[row_off + ib];
+                        const wa_f: f32 = @floatCast(xa_f * @as(f64, c) - xb_f * @as(f64, sn));
+                        const wb_f: f32 = @floatCast(xa_f * @as(f64, sn) + xb_f * @as(f64, c));
+                        const tol: f64 = 1e-5 * (@abs(xa_f) + @abs(xb_f) + 1.0);
+                        if (@abs(@as(f64, got_f32[row_off + ia]) - @as(f64, wa_f)) > tol) {
+                            std.debug.print("ropeDynamic fast f32 a idx={d} got={d} want={d} tol={d}\n", .{ row_off + ia, got_f32[row_off + ia], wa_f, tol });
+                            return error.TestExpectedEqual;
+                        }
+                        if (@abs(@as(f64, got_f32[row_off + ib]) - @as(f64, wb_f)) > tol) {
+                            std.debug.print("ropeDynamic fast f32 b idx={d} got={d} want={d} tol={d}\n", .{ row_off + ib, got_f32[row_off + ib], wb_f, tol });
+                            return error.TestExpectedEqual;
+                        }
+                    }
+                    for (dims..D) |d_idx| {
+                        try normReduceExpectEqBf16("ropeDynamic fast bf16 passthrough", row_off + d_idx, got_bf[row_off + d_idx], x_bf_sl[row_off + d_idx]);
+                        try normReduceExpectEqU32("ropeDynamic fast f32 passthrough", row_off + d_idx, got_f32[row_off + d_idx], x_f32_sl[row_off + d_idx]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i32)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    defer qs.types.setMathOrder(null);
+
+    // fast_lossless small (R=7 <= 32) and tree (R=601 > 512, exercising r += 256u multi-pass
+    // and all 8 simdgroups including slot 7) for bf16->bf16, bf16->f32, f32->f32 (all 5 ops)
+    // and i32->i32 (sum/mean/max/min).
+    {
+        qs.types.setMathOrder(.fast_lossless);
+        const cfgs = [_]struct { outer: usize, R: usize, inner: usize }{
+            .{ .outer = 2, .R = 7, .inner = 3 }, // small (<= 32)
+            .{ .outer = 2, .R = 601, .inner = 2 }, // tree (> 512: passes 0/1/2 + all 8 simdgroups)
+        };
+        const float_ops = [_]qs.ops.ReduceOp{ .sum, .mean, .max, .min, .logsumexp };
+        const int_ops = [_]qs.ops.ReduceOp{ .sum, .mean, .max, .min };
+
+        for (cfgs) |cfg| {
+            var arena = try ctx.createArena(4 * 1024 * 1024);
+            defer arena.deinit();
+
+            const src_bf = try arena.allocTensor(&.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .bfloat16);
+            const src_f32 = try arena.allocTensor(&.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .float32);
+            const src_i32 = try arena.allocTensor(&.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .int32);
+            const bf_sl = src_bf.hostSlice(u16).?;
+            const f32_sl = src_f32.hostSlice(f32).?;
+            const i32_sl = src_i32.hostSlice(i32).?;
+
+            for (0..cfg.outer) |o| {
+                // Row 1 shifted by +80.0 so logsumexp tests max-shift stability (exp(80) overflows without shift).
+                // Place unique global max at r = R - 1 on row 0 and unique global min at r = R - 1 on row 1
+                // so off-by-one mutants (`r + 1 < R`) in max/min loops fail on both small and tree paths.
+                const shift: f32 = if (o == 1) 80.0 else 0.0;
+                for (0..cfg.R) |r| {
+                    for (0..cfg.inner) |i| {
+                        const idx = (o * cfg.R + r) * cfg.inner + i;
+                        const base_v: f32 = if (r == cfg.R - 1)
+                            (if (o == 0) @as(f32, 6.0) else @as(f32, -6.0))
+                        else
+                            @as(f32, @floatFromInt(@as(i32, @intCast((idx * 19 + 3) % 37)) - 18)) * 0.25;
+                        const v = base_v + shift;
+                        bf_sl[idx] = qs.f32ToBf16(v);
+                        f32_sl[idx] = v;
+                        i32_sl[idx] = if (r == cfg.R - 1)
+                            (if (o == 0) @as(i32, 999) else @as(i32, -999))
+                        else
+                            (@as(i32, @intCast((idx * 31 + 11) % 97)) - 48) * (if (o == 1) @as(i32, -3) else @as(i32, 2));
+                    }
+                }
+            }
+
+            for (float_ops) |op| {
+                var dst_bf = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.inner) }, .bfloat16, 0x71);
+                defer dst_bf.deinit();
+                var dst_bf_f32 = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.inner) }, .float32, 0x72);
+                defer dst_bf_f32.deinit();
+                var dst_f32 = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.inner) }, .float32, 0x73);
+                defer dst_f32.deinit();
+
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf, dst_bf.tensor, 1, op);
+                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf, dst_bf_f32.tensor, 1, op);
+                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_f32, dst_f32.tensor, 1, op);
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                try dst_bf.expectGuardsIntact();
+                try dst_bf_f32.expectGuardsIntact();
+                try dst_f32.expectGuardsIntact();
+
+                const got_bf = dst_bf.tensor.hostSlice(u16).?;
+                const got_bf_f32 = dst_bf_f32.tensor.hostSlice(f32).?;
+                const got_f32 = dst_f32.tensor.hostSlice(f32).?;
+
+                for (0..cfg.outer) |o| {
+                    for (0..cfg.inner) |i| {
+                        const out_idx = o * cfg.inner + i;
+                        var sum_bf: f32 = 0.0;
+                        var sum_f: f32 = 0.0;
+                        var max_bf: f32 = -std.math.inf(f32);
+                        var max_f: f32 = -std.math.inf(f32);
+                        var min_bf: f32 = std.math.inf(f32);
+                        var min_f: f32 = std.math.inf(f32);
+                        for (0..cfg.R) |r| {
+                            const idx = (o * cfg.R + r) * cfg.inner + i;
+                            const vb: f32 = qs.bf16ToF32(bf_sl[idx]);
+                            const vf: f32 = f32_sl[idx];
+                            sum_bf += vb;
+                            sum_f += vf;
+                            max_bf = @max(max_bf, vb);
+                            max_f = @max(max_f, vf);
+                            min_bf = @min(min_bf, vb);
+                            min_f = @min(min_f, vf);
+                        }
+                        var lse_bf: f32 = 0.0;
+                        var lse_f: f32 = 0.0;
+                        if (op == .logsumexp) {
+                            for (0..cfg.R) |r| {
+                                const idx = (o * cfg.R + r) * cfg.inner + i;
+                                lse_bf += @exp(qs.bf16ToF32(bf_sl[idx]) - max_bf);
+                                lse_f += @exp(f32_sl[idx] - max_f);
+                            }
+                            lse_bf = max_bf + @log(lse_bf);
+                            lse_f = max_f + @log(lse_f);
+                        }
+                        const want_bf_f32: f32 = switch (op) {
+                            .sum => sum_bf,
+                            .mean => sum_bf / @as(f32, @floatFromInt(cfg.R)),
+                            .max => max_bf,
+                            .min => min_bf,
+                            .logsumexp => lse_bf,
+                        };
+                        const want_f_f32: f32 = switch (op) {
+                            .sum => sum_f,
+                            .mean => sum_f / @as(f32, @floatFromInt(cfg.R)),
+                            .max => max_f,
+                            .min => min_f,
+                            .logsumexp => lse_f,
+                        };
+                        // All inputs are exact multiples of 0.25, so sum, mean, max, and min are
+                        // 0-ULP bit-exact in f32 across both small (serial) and tree (simd_sum) paths.
+                        if (op != .logsumexp) {
+                            try normReduceExpectEqBf16("reduce fast bf16", out_idx, got_bf[out_idx], qs.f32ToBf16(want_bf_f32));
+                            try normReduceExpectEqU32("reduce fast bf16->f32", out_idx, got_bf_f32[out_idx], want_bf_f32);
+                            try normReduceExpectEqU32("reduce fast f32", out_idx, got_f32[out_idx], want_f_f32);
+                        } else {
+                            // `logsumexp` uses Metal hardware `metal::exp` and `metal::log` (fast-math
+                            // in `.fast_lossless` mode), which can differ from CPU libm by <= 2 f32 ULP.
+                            try normReduceExpectEqBf16("reduce fast lse bf16", out_idx, got_bf[out_idx], qs.f32ToBf16(want_bf_f32));
+                            try normReduceExpectUlpF32("reduce fast lse bf16->f32", out_idx, got_bf_f32[out_idx], want_bf_f32, 2);
+                            try normReduceExpectUlpF32("reduce fast lse f32", out_idx, got_f32[out_idx], want_f_f32, 2);
+                        }
+                    }
+                }
+            }
+
+            for (int_ops) |op| {
+                var dst_i32 = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.inner) }, .int32, 0x74);
+                defer dst_i32.deinit();
+
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_i32, dst_i32.tensor, 1, op);
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                try dst_i32.expectGuardsIntact();
+                const got = dst_i32.tensor.hostSlice(i32).?;
+                for (0..cfg.outer) |o| {
+                    for (0..cfg.inner) |i| {
+                        var acc: i64 = 0;
+                        var mx: i32 = std.math.minInt(i32);
+                        var mn: i32 = std.math.maxInt(i32);
+                        for (0..cfg.R) |r| {
+                            const v = i32_sl[(o * cfg.R + r) * cfg.inner + i];
+                            acc += v;
+                            mx = @max(mx, v);
+                            mn = @min(mn, v);
+                        }
+                        const want: i32 = switch (op) {
+                            .sum => @intCast(acc),
+                            .mean => @intCast(@divTrunc(acc, @as(i64, @intCast(cfg.R)))),
+                            .max => mx,
+                            .min => mn,
+                            .logsumexp => unreachable,
+                        };
+                        try std.testing.expectEqual(want, got[o * cfg.inner + i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "gpu: #667 ops_norm_reduce softmaxAxis fast_lossless small/tree (bf16/f32)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    defer qs.types.setMathOrder(null);
+
+    // fast_lossless small (R=7 <= 32) and tree (R=601 > 512, exercising r += 256u multi-pass
+    // and all 8 simdgroups including slot 7) for bf16->bf16, bf16->f32, f32->f32 (all 6 kernels).
+    {
+        qs.types.setMathOrder(.fast_lossless);
+        const cfgs = [_]struct { outer: usize, R: usize, inner: usize }{
+            .{ .outer = 2, .R = 7, .inner = 3 },
+            .{ .outer = 2, .R = 601, .inner = 2 },
+        };
+        for (cfgs) |cfg| {
+            var arena = try ctx.createArena(4 * 1024 * 1024);
+            defer arena.deinit();
+
+            const src_bf = try arena.allocTensor(&.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .bfloat16);
+            const src_f32 = try arena.allocTensor(&.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .float32);
+            const bf_sl = src_bf.hostSlice(u16).?;
+            const f32_sl = src_f32.hostSlice(f32).?;
+
+            for (0..cfg.outer) |o| {
+                // Row 0 keeps spread logits (max +3.5 at R-1) so all 8 simdgroups contribute
+                // substantially to the normalizer (killing slot-7 drop and stride-512 mutants).
+                // Row 1 shifts by +100.0 and places a unique max (+108.0, i.e. 208.0 exact in bf16
+                // vs <=102.75) at r = R - 1 so dropping max subtraction OR stopping the max loop at
+                // R - 1 (`r + 1 < R`) overflows `exp(>105) -> +inf/NaN` on both small and tree paths
+                // (while `exp(-105.25)` cleanly underflows to 0.0 on both CPU and GPU).
+                const shift: f32 = if (o == 1) 100.0 else 0.0;
+                for (0..cfg.R) |r| {
+                    for (0..cfg.inner) |i| {
+                        const idx = (o * cfg.R + r) * cfg.inner + i;
+                        const delta: f32 = if (r == cfg.R - 1)
+                            (if (o == 1) @as(f32, 108.0) else @as(f32, 3.5))
+                        else
+                            @as(f32, @floatFromInt(@as(i32, @intCast((r * 13 + i * 7 + o * 5) % 23)) - 11)) * 0.25;
+                        const v: f32 = shift + delta;
+                        bf_sl[idx] = qs.f32ToBf16(v);
+                        f32_sl[idx] = v;
+                    }
+                }
+            }
+
+            var dst_bf = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .bfloat16, 0x81);
+            defer dst_bf.deinit();
+            var dst_bf_f32 = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .float32, 0x82);
+            defer dst_bf_f32.deinit();
+            var dst_f32 = try NormReduceGuarded.init(&ctx, &.{ @intCast(cfg.outer), @intCast(cfg.R), @intCast(cfg.inner) }, .float32, 0x83);
+            defer dst_f32.deinit();
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_bf, dst_bf.tensor, 1);
+            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_bf, dst_bf_f32.tensor, 1);
+            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_f32, dst_f32.tensor, 1);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try dst_bf.expectGuardsIntact();
+            try dst_bf_f32.expectGuardsIntact();
+            try dst_f32.expectGuardsIntact();
+
+            const got_bf = dst_bf.tensor.hostSlice(u16).?;
+            const got_bf_f32 = dst_bf_f32.tensor.hostSlice(f32).?;
+            const got_f32 = dst_f32.tensor.hostSlice(f32).?;
+
+            for (0..cfg.outer) |o| {
+                for (0..cfg.inner) |i| {
+                    var m_bf: f32 = -std.math.inf(f32);
+                    var m_f: f32 = -std.math.inf(f32);
+                    for (0..cfg.R) |r| {
+                        const idx = (o * cfg.R + r) * cfg.inner + i;
+                        m_bf = @max(m_bf, qs.bf16ToF32(bf_sl[idx]));
+                        m_f = @max(m_f, f32_sl[idx]);
+                    }
+                    var s_bf: f32 = 0.0;
+                    var s_f: f32 = 0.0;
+                    for (0..cfg.R) |r| {
+                        const idx = (o * cfg.R + r) * cfg.inner + i;
+                        s_bf += normReduceFastExp(qs.bf16ToF32(bf_sl[idx]) - m_bf);
+                        s_f += normReduceFastExp(f32_sl[idx] - m_f);
+                    }
+                    const inv_bf: f32 = 1.0 / s_bf;
+                    const inv_f: f32 = 1.0 / s_f;
+                    for (0..cfg.R) |r| {
+                        const idx = (o * cfg.R + r) * cfg.inner + i;
+                        const wb: f32 = normReduceFastExp(qs.bf16ToF32(bf_sl[idx]) - m_bf) * inv_bf;
+                        const wf: f32 = normReduceFastExp(f32_sl[idx] - m_f) * inv_f;
+                        // Small path (R<=32) is serial f32 with `MathMode.fast` `exp2(x * log2e)` and fast
+                        // reciprocal `1.0f / s` (<= 2 f32 ULP); tree path (R=601) sums 601 `MathMode.fast`
+                        // exps across 8 simdgroups (<= 32 f32 ULP); bf16 output is 0-ULP bit-exact.
+                        const f32_tol: u32 = if (cfg.R <= 32) 2 else 32;
+                        try normReduceExpectEqBf16("softmax fast bf16", idx, got_bf[idx], qs.f32ToBf16(wb));
+                        try normReduceExpectUlpF32("softmax fast bf16->f32", idx, got_bf_f32[idx], wb, f32_tol);
+                        try normReduceExpectUlpF32("softmax fast f32", idx, got_f32[idx], wf, f32_tol);
+                    }
+                }
+            }
+        }
+    }
 }

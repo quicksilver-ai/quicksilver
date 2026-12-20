@@ -13,6 +13,8 @@
 #   C8: PG-Q control — `packages/quickpack/src/manifest.zig` listing `"scripts/qs_aot.zig"` passes `zig build zigcheck`.
 #   C9 (macOS): dropping `-include qs_no_env.h` from `quicksilverModules` `qs_metal.m` flags fails (`MG-1:`).
 #   C10: unresolved `src_path` (`b.path("src/does_not_exist_mg1.zig")`) fails closed (`INCOMPLETE:`).
+#   C11: unsupported `.generated` producer (`addConfigHeader`) fails closed (`INCOMPLETE:`).
+#   C12: unresolved `.cwd_relative` `LazyPath` fails closed (`INCOMPLETE:`).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -160,5 +162,15 @@ restore_work
 inject_before_core_audit '    _ = b.addModule("rogue_missing", .{ .root_source_file = b.path("src/does_not_exist_mg1.zig"), .target = target, .optimize = optimize });'
 run_case "C10: unresolved src_path fails closed" fail "INCOMPLETE:" mg1-graph-audit -Dprecompile-metal=false
 
+# C11 (G): unsupported `.generated` producer (config_header) fails closed (`INCOMPLETE:`).
 restore_work
-echo "PASS MG-1 core resolved-graph suite: all cases verified (C0a-C10)"
+inject_before_core_audit '    const rogue_ch = b.addConfigHeader(.{}, .{ .MG1_PROBE = 1 }); _ = b.addModule("rogue_ch_mod", .{ .root_source_file = rogue_ch.getOutputFile(), .target = target, .optimize = optimize });'
+run_case "C11: unsupported generated producer (config_header) fails closed" fail "INCOMPLETE:" mg1-graph-audit -Dprecompile-metal=false
+
+# C12 (H): unresolved `.cwd_relative` LazyPath fails closed (`INCOMPLETE:`).
+restore_work
+inject_before_core_audit '    _ = b.addModule("rogue_cwd_missing", .{ .root_source_file = .{ .cwd_relative = "/nonexistent/mg1_missing_cwd.zig" }, .target = target, .optimize = optimize });'
+run_case "C12: unresolved cwd_relative LazyPath fails closed" fail "INCOMPLETE:" mg1-graph-audit -Dprecompile-metal=false
+
+restore_work
+echo "PASS MG-1 core resolved-graph suite: all cases verified (C0a-C12)"
