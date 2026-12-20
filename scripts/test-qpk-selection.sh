@@ -979,7 +979,8 @@ libs:
 YAML
 "$qpk" lock
 test "$(cat .quickpack/libs/unborn/data.txt)" = unborn-c1
-grep -Fq "git+https://github.com/fixture/unborn-head.git@$unborn_c1" quickpack.lock
+grep -Fq "resolved: git+https://github.com/fixture/unborn-head.git" quickpack.lock
+grep -Fq "commit: $unborn_c1" quickpack.lock
 "$qpk" verify
 
 # ==============================================================================

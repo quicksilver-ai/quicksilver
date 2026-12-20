@@ -8191,7 +8191,7 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
     const resolution = @import("resolution.zig");
     try std.testing.expectError(
         error.LegacyLockfile,
-        resolution.preflight(io, &lf, &m, "metal", "0000000000000000000000000000000000000000000000000000000000000000".*, false),
+        resolution.preflight(io, &lf, &m, "metal", "0000000000000000000000000000000000000000000000000000000000000000".*, false, &.{}),
     );
 
     // Resolution (`qpk lock`) migrates v2 -> v3 and preserves the full-SHA hf pin.

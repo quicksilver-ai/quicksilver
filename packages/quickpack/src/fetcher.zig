@@ -3570,7 +3570,6 @@ const GraphResolver = struct {
         if (self.staged_cache_root) |dir| return dir;
         const staging_parent = try store.storeSubPath(self.allocator, self.options.store_root, ".staging");
         defer self.allocator.free(staging_parent);
-        std.Io.Dir.cwd().createDirPath(self.io, staging_parent) catch return FetchError.IoFailed;
         const dir = try makeUniqueStagingDirIn(self.allocator, self.io, staging_parent, "walkcache", "slots");
         self.staged_cache_root = dir;
         return dir;
