@@ -3410,10 +3410,19 @@ pub fn build(b: *std.Build) void {
         const otool_cmd = b.addSystemCommand(&.{ "/usr/bin/otool", "-l" });
         otool_cmd.addFileArg(minos15_lib);
         otool_cmd.expectStdOutMatch("minos 15.0");
-        otool_cmd.expectStdOutMatch("current version 1.0.0");
-        otool_cmd.expectStdOutMatch("compatibility version 1.0.0");
         cabi_audit_step.dependOn(&otool_cmd.step);
         test_step.dependOn(&otool_cmd.step);
+
+        // `otool -L` prints the dylib's own LC_ID_DYLIB line with both versions
+        // together, unlike `otool -l` where `libSystem`'s LC_LOAD_DYLIB also
+        // contains `compatibility version 1.0.0` and would mask a dropped flag.
+        const otool_id_cmd = b.addSystemCommand(&.{ "/usr/bin/otool", "-L" });
+        otool_id_cmd.addFileArg(minos15_lib);
+        otool_id_cmd.expectStdOutMatch(
+            "@rpath/libquicksilver_minos15_probe.dylib (compatibility version 1.0.0, current version 1.0.0)",
+        );
+        cabi_audit_step.dependOn(&otool_id_cmd.step);
+        test_step.dependOn(&otool_id_cmd.step);
     }
 
     // C++ shared-library link + runtime test (#863, Part of #562):
