@@ -72,6 +72,7 @@ QS_HIDDEN void qs_queue_make_resident(void* queue, void* buf);
 QS_HIDDEN void qs_queue_evict_resident(void* queue, void* buf);
 QS_HIDDEN void qs_queue_commit_residency(void* queue);
 #ifdef QS_ENABLE_TEST_PROBES
+QS_HIDDEN int qs_device_supports_residency_sets(void* dev);
 QS_HIDDEN int qs_queue_residency_stats(
     void* queue,
     uint32_t* out_refs,

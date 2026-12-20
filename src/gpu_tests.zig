@@ -46,6 +46,53 @@ fn requireNax(info: qs.backend.DeviceInfo, test_label: []const u8) !void {
     }
 }
 
+fn checkResidencySetsWithMode(
+    supported: bool,
+    mode: RequireNaxMode,
+    test_label: []const u8,
+    dev_name: []const u8,
+) !void {
+    if (supported) return;
+    switch (mode) {
+        .required => {
+            std.debug.print("[quicksilver] FAIL {s}: QS_REQUIRE_NAX=1 requires MTLResidencySet support, but device '{s}' lacks it\n", .{ test_label, dev_name });
+            return error.ResidencySetUnsupported;
+        },
+        .optional => {
+            std.debug.print("[quicksilver] Skipping {s} (MTLResidencySet unsupported on device '{s}')\n", .{ test_label, dev_name });
+            return error.SkipZigTest;
+        },
+    }
+}
+
+/// Single owner of the `MTLResidencySet` capability gate for residency-set GPU tests.
+/// Probes `MTLDevice` directly (independent of `qs_queue_create`) so:
+/// - non-macOS, dynamic Metal plugins, macOS < 15, or GPUs without Metal 3
+///   `MTLResidencySet` support (e.g. Apple Paravirtual Apple5 GPU) skip loudly with
+///   a reason (unless `QS_REQUIRE_NAX=1`, which fails closed);
+/// - Metal 3 / Apple Silicon macOS 15+ hardware never skips: if `qs_queue_create`
+///   fails to create `QsQueueState.rs`, the test still fails hard.
+fn requireResidencySets(test_label: []const u8) !void {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .macos) {
+        std.debug.print("[quicksilver] Skipping {s} (MTLResidencySet requires macOS 15+)\n", .{test_label});
+        return error.SkipZigTest;
+    }
+    if (qs.BackendRegistry.isDynamicallyLoaded(.metal)) {
+        std.debug.print("[quicksilver] Skipping {s} (dynamic Metal plugin does not expose internal test probes)\n", .{test_label});
+        return error.SkipZigTest;
+    }
+    var dev = try qs.Device.initBackend(.metal);
+    defer dev.deinit();
+    const mode = try requireNaxFromEnv();
+    try checkResidencySetsWithMode(
+        qs.backend.metal.supportsResidencySetsForTest(dev.raw),
+        mode,
+        test_label,
+        dev.info.name(),
+    );
+}
+
 fn handleMissingDeviceWithMode(err: anyerror, mode: RequireNaxMode) anyerror {
     return switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => switch (mode) {
@@ -84,6 +131,11 @@ test "gpu: QS_REQUIRE_NAX policy fails closed on missing NAX or device and refus
     try std.testing.expectEqual(error.BackendUnavailable, handleMissingDeviceWithMode(error.BackendUnavailable, .required));
     try std.testing.expectEqual(error.OutOfMemory, handleMissingDeviceWithMode(error.OutOfMemory, .optional));
     try std.testing.expectEqual(error.OutOfMemory, handleMissingDeviceWithMode(error.OutOfMemory, .required));
+
+    try checkResidencySetsWithMode(true, .optional, "rset-policy", "Apple M5 Max");
+    try checkResidencySetsWithMode(true, .required, "rset-policy", "Apple M5 Max");
+    try std.testing.expectError(error.SkipZigTest, checkResidencySetsWithMode(false, .optional, "rset-policy", "Apple Paravirtual device"));
+    try std.testing.expectError(error.ResidencySetUnsupported, checkResidencySetsWithMode(false, .required, "rset-policy", "Apple Paravirtual device"));
 }
 
 test "gpu: QS_REQUIRE_NAX env integration obeys process environment" {
@@ -6366,38 +6418,7 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
 }
 
 test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits" {
-    const builtin = @import("builtin");
-    if (comptime builtin.os.tag != .macos) {
-        std.debug.print("T-P0-RSET-LOCK skipped: Metal residency sets require macOS 15+\n", .{});
-        return error.SkipZigTest;
-    }
-    if (qs.BackendRegistry.isDynamicallyLoaded(.metal)) {
-        std.debug.print("T-P0-RSET-LOCK skipped: dynamic Metal plugin does not expose internal test probes\n", .{});
-        return error.SkipZigTest;
-    }
-    const MacOsVer = struct {
-        extern "c" fn sysctlbyname(
-            name: [*:0]const u8,
-            oldp: ?*anyopaque,
-            oldlenp: *usize,
-            newp: ?*anyopaque,
-            newlen: usize,
-        ) c_int;
-
-        fn majorVersion() ?u32 {
-            var buf: [64]u8 = @splat(0);
-            var len: usize = buf.len - 1;
-            if (sysctlbyname("kern.osproductversion", &buf, &len, null, 0) != 0 or len == 0) return null;
-            const s = std.mem.sliceTo(buf[0..len], 0);
-            const dot = std.mem.indexOfScalar(u8, s, '.') orelse s.len;
-            return std.fmt.parseInt(u32, s[0..dot], 10) catch null;
-        }
-    };
-    const macos_major = MacOsVer.majorVersion() orelse return error.MissingMacOsVersion;
-    if (macos_major < 15) {
-        std.debug.print("T-P0-RSET-LOCK skipped: macOS {d} < 15 lacks MTLResidencySet\n", .{macos_major});
-        return error.SkipZigTest;
-    }
+    try requireResidencySets("T-P0-RSET-LOCK");
 
     var dev = try qs.Device.initBackend(.metal);
     defer dev.deinit();
@@ -6406,7 +6427,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     var q_primary_released = false;
     defer if (!q_primary_released) q_primary.deinit();
 
-    // On macOS 15+ with test probes compiled in, a missing residency set is a hard test failure, never a skip.
+    // On devices supporting MTLResidencySet (macOS 15+ Metal 3), a missing residency set is a hard test failure, never a skip.
     const st_before_workers = qs.backend.metal.residencyStatsForTest(q_primary.raw) orelse return error.MissingResidencySet;
     try std.testing.expectEqual(@as(u32, 1), st_before_workers.refs);
 
@@ -10717,8 +10738,7 @@ test "gpu: residency rev3.0 T5 (G020, G021, G023): managed_payload dtor and tiny
 }
 
 test "gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set" {
-    const builtin = @import("builtin");
-    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    try requireResidencySets("residency rev3.0 T13 (#668)");
 
     const m = qs.mlx;
     const gs = m.gpuStream();
