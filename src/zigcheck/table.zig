@@ -3,6 +3,7 @@
 //!
 //! Rows are sorted by `id` (one block per row) to keep rebases mechanical across owner PRs.
 
+const metal_units = @import("metal_units");
 const root = @import("root.zig");
 const Row = root.Row;
 const Allow = root.Allow;
@@ -4231,27 +4232,13 @@ pub const rows = [_]Row{
         .allow = &.{
             .{
                 .site = .{ .path = "src/custom_kernel.zig", .decl = "PRELUDE_MSL" },
-                .name = "@embedFile",
+                .name = "@" ++ "embedFile",
                 .count = 1,
                 .reason = "N01 custom-kernel user-template prelude header (JIT by design)",
                 .remover = "none: N01 custom-kernel prelude",
             },
-            .{
-                .site = .{ .path = "src/ext/llm.zig", .decl = "groupLlmTranscendentalBundle" },
-                .name = "@embedFile",
-                .count = 1,
-                .reason = "CUDA .cu source for fused_gate_up (non-Metal)",
-                .remover = "none: non-Metal CUDA source",
-            },
-            .{
-                .site = .{ .path = "src/ops.zig", .decl = "CUDA_RMS_NORM" },
-                .name = "@embedFile",
-                .count = 1,
-                .reason = "CUDA .cu source for rmsnorm (non-Metal)",
-                .remover = "none: non-Metal CUDA source",
-            },
         },
-        .rule = .{ .no_builtin = &.{"@" ++ "embedFile"} },
+        .rule = .{ .no_embed_suffixes = &metal_units.METAL_SOURCE_SUFFIXES },
     },
     .{
         .id = "OA-V1",

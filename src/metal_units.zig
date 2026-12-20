@@ -348,6 +348,29 @@ pub const units = [_]Unit{
     },
 };
 
+/// Single authoritative list of Metal/kernel source file suffixes owned by `metal_units`.
+/// `zigcheck` rule `MU-1` imports this list directly so non-Metal `@embedFile` targets
+/// (such as `.tsv`, `.cu`, `.md`) pass without allow rows and no second suffix list exists.
+pub const METAL_SOURCE_SUFFIXES = [_][]const u8{
+    ".metal",
+    ".qk.hpp",
+    ".qkh.hpp",
+    ".h",
+};
+
+comptime {
+    for (units) |u| {
+        var matched = false;
+        for (METAL_SOURCE_SUFFIXES) |suf| {
+            if (std.mem.endsWith(u8, u.name, suf)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) @compileError("metal_units: unit '" ++ u.name ++ "' suffix missing from METAL_SOURCE_SUFFIXES");
+    }
+}
+
 pub fn get(id: UnitId) Unit {
     for (units) |u| {
         if (u.id == id) return u;

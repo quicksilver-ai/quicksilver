@@ -976,14 +976,16 @@ pub fn addZigCheck(
     b: *std.Build,
     test_step: *std.Build.Step,
     optimize: std.builtin.OptimizeMode,
+    metal_units_mod: *std.Build.Module,
 ) *std.Build.Step {
-    return addZigCheckHandles(b, test_step, optimize).step;
+    return addZigCheckHandles(b, test_step, optimize, metal_units_mod).step;
 }
 
 fn addZigCheckHandles(
     b: *std.Build,
     test_step: *std.Build.Step,
     optimize: std.builtin.OptimizeMode,
+    metal_units_mod: *std.Build.Module,
 ) ZigCheckHandles {
     const host = b.graph.host;
     // Detect repo root, active Zig std dir, and any unpacked CI toolchain directory under repo root.
@@ -1031,6 +1033,9 @@ fn addZigCheckHandles(
         .root_source_file = b.path("src/zigcheck/tests.zig"),
         .target = host,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "metal_units", .module = metal_units_mod },
+        },
     });
     test_mod.addOptions("zc_test_opts", zc_test_opts);
     const unit_tests = b.addTest(.{
@@ -1044,6 +1049,9 @@ fn addZigCheckHandles(
         .root_source_file = b.path("src/zigcheck/main.zig"),
         .target = host,
         .optimize = .ReleaseSafe,
+        .imports = &.{
+            .{ .name = "metal_units", .module = metal_units_mod },
+        },
     });
     const exe = b.addExecutable(.{
         .name = "zigcheck",
@@ -1390,7 +1398,7 @@ pub fn build(b: *std.Build) void {
         objc_no_env_step.dependOn(&run_grep.step);
     }
 
-    const zc_handles = addZigCheckHandles(b, test_step, optimize);
+    const zc_handles = addZigCheckHandles(b, test_step, optimize, core_host.metal_units);
     const zc_step = zc_handles.step;
 
     const slice_a_test_mod = b.createModule(.{

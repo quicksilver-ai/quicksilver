@@ -167,6 +167,7 @@ pub const LiteralArg = struct {
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
+    no_embed_suffixes: []const []const u8,
     names_only_in_owners: NamesOnlyInOwners,
     strings_only_in_owners: []const []const u8,
     no_binop_on_field: NoBinopOnField,

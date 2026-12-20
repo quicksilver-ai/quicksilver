@@ -4246,3 +4246,57 @@ test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to decl
         try std.testing.expect(!hasFindingId(&r_ok, "CAP-2"));
     }
 }
+
+test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing non-Metal .tsv/.cu embeds" {
+    const a = std.testing.allocator;
+    var mu1 = findLiveRow("MU-1") orelse return error.MissingMu1Row;
+    mu1.allow = &.{};
+    const single = [_]zc.Row{mu1};
+
+    var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st.deinit(a);
+    var r: zc.Report = .{};
+    defer r.deinit(a);
+
+    // Owner (`src/metal_units.zig`) passes for `.metal`.
+    try zc.rules.checkBytes(
+        a,
+        "src/metal_units.zig",
+        "pub const OK = @" ++ "embedFile(\"unit.metal\");\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    // Non-Metal data (`.tsv`) and CUDA (`.cu`) pass outside `metal_units.zig`.
+    try zc.rules.checkBytes(
+        a,
+        "src/mlx_compat/dtype_rules.zig",
+        "const table = @" ++ "embedFile(\"dtype_rules.tsv\");\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try zc.rules.checkBytes(
+        a,
+        "src/ops.zig",
+        "pub const CUDA_SRC = @" ++ "embedFile(\"cuda/rmsnorm.cu\");\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    // Metal source (`.metal`) outside `metal_units.zig` fails `MU-1`.
+    try zc.rules.checkBytes(
+        a,
+        "src/ops.zig",
+        "pub const BAD = @" ++ "embedFile(\"rogue.metal\");\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try st.finalize(a, &single, NO_ALLOW, &r);
+    try expectSingleFinding(&r, "MU-1", 1, 17, "BAD");
+}
