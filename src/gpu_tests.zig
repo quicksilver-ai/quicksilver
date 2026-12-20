@@ -762,18 +762,16 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
         try std.testing.expectApproxEqAbs(nv * 2.0, dv, 0.05);
     }
 
-    // Batched ext.Session + automatic ReplayGraph capture!
+    // Record-only ReplayGraph capture (`live XOR recording`), then explicit replay vs direct execution!
     const ctx = try m.getContext();
     var arena = try ctx.createArena(4 * 1024 * 1024);
     defer arena.deinit();
     var graph = ext.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
 
-    // Retained CB for `ActiveSession` so overwriting a pooled array keeps its `MTLBuffer` alive until completion.
-    var cb = try ctx.beginCommandBuffer(false);
-    var enc = try cb.beginCompute();
-    enc.attachRecorder(&graph);
-    var sess: m.ActiveSession = .{ .ctx = ctx, .arena = &arena, .enc = &enc };
+    var rec_enc: ext.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+    try rec_enc.attachRecorder(&graph);
+    var sess: m.ActiveSession = .{ .ctx = ctx, .arena = &arena, .enc = &rec_enc, .record_only = true };
     const prev = m.beginSession(&sess);
     var s_emb = m.mlx_array_new();
     defer _ = m.mlx_array_free(s_emb);
@@ -787,10 +785,25 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&s_norm, s_emb, w, 1e-6, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&s_out, s_norm, s_norm, s));
     }
+    rec_enc.end();
+
+    try std.testing.expectEqual(@as(usize, 3), graph.cmdCount());
+
+    // Replay the captured graph into a live encoder (and verify attaching a recorder to a live
+    // encoder is refused under `live XOR recording`).
+    const NoopHold = struct {
+        fn drop(_: *ext.Hold) void {}
+    };
+    var graph_hold = ext.Hold.init(NoopHold.drop, ctx.hold_ctx.?);
+    defer graph_hold.release();
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    try std.testing.expectError(ext.Error.UnsupportedOperation, enc.attachRecorder(&graph));
+    try enc.addGraphHold(&graph_hold);
+    try graph.replay(&enc, &.{});
     enc.end();
     _ = try cb.commitAndWait();
 
-    try std.testing.expectEqual(@as(usize, 3), graph.cmdCount());
     const so_ptr = m.mlx_array_data_bfloat16(s_out).?;
     try std.testing.expectEqualSlices(u16, d_ptr[0 .. 4 * 64], so_ptr[0 .. 4 * 64]);
 }
@@ -12851,4 +12864,39 @@ test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, 
         }
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late GPU drop (Rev 2.8 §3.3)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // 1. Healthy CommandBuffer producer: GPU fills Readback(f32), commitAsync, read() awaits + returns 0-ULP slice.
+    var rb = try qs.Readback(f32).init(&ctx, 16);
+    defer rb.deinit();
+    const rb_t = try rb.tensor();
+
+    var cb = try ctx.beginCommandBuffer(true);
+    errdefer cb.release();
+    var enc = try cb.beginCompute();
+    try qs.ops.fillAny(ctx.dev, &ctx.pipelines, &enc, rb_t, 3.25);
+    rb.attachProducer(.{ .command_buffer = &cb });
+    enc.end();
+    try cb.commitAsync();
+
+    const vals = try rb.read();
+    try std.testing.expectEqual(@as(usize, 16), vals.len);
+    for (vals) |v| try std.testing.expectEqual(@as(f32, 3.25), v);
+
+    // 2. Dropping Readback while CB is in flight keeps GPU buffer alive until completion handler finishes.
+    var rb2 = try qs.Readback(f32).init(&ctx, 16);
+    const rb2_t = try rb2.tensor();
+    var cb2 = try ctx.beginCommandBuffer(true);
+    errdefer cb2.release();
+    var enc2 = try cb2.beginCompute();
+    try qs.ops.fillAny(ctx.dev, &ctx.pipelines, &enc2, rb2_t, 7.5);
+    enc2.end();
+    try cb2.commitAsync();
+    rb2.deinit(); // Drop CPU ref while cb2 is in flight!
+    _ = try cb2.wait();
+    ctx.waitForInflightHandlers();
 }

@@ -13,7 +13,7 @@
 
 const std = @import("std");
 
-pub const BARRIER_TRACK_CAP: usize = 256;
+pub const BARRIER_TRACK_CAP: usize = 512;
 
 /// Opaque buffer access descriptor passed to `WaveEngine`.
 /// `buf_raw == 0` with `is_inline == true` represents a CPU-copied `setBytes` inline buffer
@@ -58,6 +58,26 @@ pub const WaveEngine = struct {
 
     pub fn hasPendingActivity(self: *const WaveEngine) bool {
         return self.dirty_len > 0 or self.reads_len > 0 or self.dirty_has_managed or self.read_any_managed;
+    }
+
+    pub fn copyDirtyPtrs(self: *const WaveEngine, dst: []*anyopaque) usize {
+        var n: usize = 0;
+        for (self.dirty_writes[0..self.dirty_len]) |k| {
+            if (k == 0 or n >= dst.len) continue;
+            dst[n] = @ptrFromInt(k);
+            n += 1;
+        }
+        return n;
+    }
+
+    pub fn copyReadPtrs(self: *const WaveEngine, dst: []*anyopaque) usize {
+        var n: usize = 0;
+        for (self.recent_reads[0..self.reads_len]) |k| {
+            if (k == 0 or n >= dst.len) continue;
+            dst[n] = @ptrFromInt(k);
+            n += 1;
+        }
+        return n;
     }
 
     inline fn containsRaw(slice: []const usize, key: usize) bool {
@@ -194,6 +214,8 @@ pub const WaveEngine = struct {
     pub fn prepareGraphReplay(
         self: *WaveEngine,
         refs: []const BufferRef,
+        ext_writes: []const *anyopaque,
+        mutable_reads: []const *anyopaque,
         exec_arena_raw: usize,
         has_managed_retained: bool,
         ext_write_has_managed: bool,
@@ -232,6 +254,24 @@ pub const WaveEngine = struct {
                 }
             }
         }
+        if (!need_barrier) {
+            for (ext_writes) |eb| {
+                const k = @intFromPtr(eb);
+                if (containsRaw(dirty_slice, k) or containsRaw(reads_slice, k)) {
+                    need_barrier = true;
+                    break;
+                }
+            }
+        }
+        if (!need_barrier) {
+            for (mutable_reads) |mb| {
+                const k = @intFromPtr(mb);
+                if (containsRaw(dirty_slice, k)) {
+                    need_barrier = true;
+                    break;
+                }
+            }
+        }
 
         if (need_barrier) {
             self.barrier_count += 1;
@@ -246,6 +286,8 @@ pub const WaveEngine = struct {
         self: *WaveEngine,
         internal_barriers: u32,
         refs: []const BufferRef,
+        ext_writes: []const *anyopaque,
+        mutable_reads: []const *anyopaque,
         exec_arena_raw: usize,
         has_managed_retained: bool,
         ext_write_has_managed: bool,
@@ -289,6 +331,24 @@ pub const WaveEngine = struct {
                         overflow = true;
                         break;
                     }
+                }
+            }
+        }
+        if (!overflow) {
+            for (ext_writes) |eb| {
+                const k = @intFromPtr(eb);
+                if (!addUnique(&self.dirty_writes, &self.dirty_len, k)) {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+        if (!overflow) {
+            for (mutable_reads) |mb| {
+                const k = @intFromPtr(mb);
+                if (!addUnique(&self.recent_reads, &self.reads_len, k)) {
+                    overflow = true;
+                    break;
                 }
             }
         }
@@ -402,18 +462,18 @@ test "WaveEngine: graph replay entry/exit and back-to-back exec_arena barrier" {
     // Graph replay reading X requires an entry barrier.
     try std.testing.expect(w.prepareGraphReplay(&.{
         .{ .buf_raw = 0x5000, .is_write = false },
-    }, arena_ptr, false, false));
+    }, &.{}, &.{}, arena_ptr, false, false));
     try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
 
     // Finish graph replay with 2 internal barriers -> adds to barrierCount and tracks exec_arena.
     try std.testing.expect(!w.finishGraphReplay(2, &.{
         .{ .buf_raw = 0x6000, .is_write = true },
-    }, arena_ptr, false, false));
+    }, &.{}, &.{}, arena_ptr, false, false));
     try std.testing.expectEqual(@as(u32, 3), w.barrierCount());
 
     // Second back-to-back replay of the same graph hits exec_arena -> entry barrier!
     try std.testing.expect(w.prepareGraphReplay(&.{
         .{ .buf_raw = 0x7000, .is_write = false },
-    }, arena_ptr, false, false));
+    }, &.{}, &.{}, arena_ptr, false, false));
     try std.testing.expectEqual(@as(u32, 4), w.barrierCount());
 }
