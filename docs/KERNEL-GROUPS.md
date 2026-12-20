@@ -251,7 +251,7 @@ What the check does not show:
 
 `nax_bf16` and `nax_int8` are two separate groups. Each has its own cores, loaders and epilogues, and both use the fusion graph model.
 
-- **Standard BF16** does the matmul in BF16 on the NAX units. Its loaders decode dense BF16 weights or MLX affine quantized weights (Q2, Q4, Q8 with group size 64) to BF16.
+- **Standard BF16** does the matmul in BF16 on the NAX units. Its loaders read dense BF16 weights or decode quantized weights to BF16.
 - **Fast 8-bit** has two cores. The INT8 core multiplies INT8 activations by INT8 weights, and the `k_fold` hooks apply the per-block float scales. The W8A16 core multiplies BF16 activations by INT8 weights. Its loaders read INT8 tiles and packed 4-bit and 8-bit formats.
 
 INT8 inputs carry less precision than BF16 inputs, so the two groups do not give identical results. No measurement on main compares their speed or accuracy. As [Build matrices and math mode](#build-matrices-and-math-mode) says, most Fast 8-bit graphs carry the `qwen4` tag and compile in `mlx_safe` mode.
@@ -261,12 +261,14 @@ The `weight` slot makes the weight decoder swappable. A new weight format needs 
 <details>
 <summary>Files and graph names for each group</summary>
 
+Each group's `units.zig` lists its `.qkh.hpp` files. The weight formats that a group supports are the loader nodes that `fusion/src/graphs.zig` declares for it, so read that file for the current list. The table names where each kind of part lives.
+
 | | Standard BF16 (`nax_bf16`) | Fast 8-bit (`nax_int8`) |
 |---|---|---|
 | Cores | `NaxBf16MatmulCore` in `nax_bf16_matmul_core.qkh.hpp` | `NaxMatmulCore` and `NaxW8a16Core` in `nax_int8_matmul_core.qkh.hpp` |
-| Weight loaders (`weight` slot) | Dense BF16 (`nax_bf16_matmul_core.qkh.hpp`); MLX affine Q2, Q4 and Q8, group size 64 (`nax_bf16_mlx_affine_loaders.qkh.hpp`) | INT8 tiles, W8A16, paired gate and up (`nax_int8_k_fold_hooks.qkh.hpp`); HINT4L G16 and packed HINT8 (`nax_int8_hint_loaders.qkh.hpp`); GGUF Q8_0 (`nax_int8_q80_loader.qkh.hpp`) |
-| Scale folds (`k_fold` slot) | None | `nax_int8_k_fold_hooks.qkh.hpp`; the HINT8 fold is in `nax_int8_hint_loaders.qkh.hpp` |
-| Epilogues (`store` slot) | Plain store (`nax_bf16_matmul_core.qkh.hpp`); bias, residual add, SiLU (`nax_bf16_epilogues.qkh.hpp`) | `nax_int8_epilogues.qkh.hpp` |
+| Weight loaders (`weight` slot) | The dense loader is in the core file. Quantized loaders are in the other `kernels/*.qkh.hpp` files. | INT8 tile, W8A16 and paired gate and up loaders are in `nax_int8_k_fold_hooks.qkh.hpp`. Packed-format loaders are in `nax_int8_hint_loaders.qkh.hpp` and `nax_int8_q80_loader.qkh.hpp`. |
+| Scale folds (`k_fold` slot) | None | `nax_int8_k_fold_hooks.qkh.hpp`, and the HINT8 fold in `nax_int8_hint_loaders.qkh.hpp` |
+| Epilogues (`store` slot) | The plain store is in the core file; the others are in `nax_bf16_epilogues.qkh.hpp`. | `nax_int8_epilogues.qkh.hpp` |
 | Graph names | `nax_bf16_gemm_*` | `nax_gemm_i8_*`, `nax_w8a16_*`, `nax_int8_gemm_*` |
 
 </details>
