@@ -12655,6 +12655,113 @@ test "gpu: #667 qs_ops_copy takeAxisVec16Bf16 negative wrap and int32/uint32 OOB
     try u32_out.expectGuardIntact();
 }
 
+test "gpu: restored ops.tileBf16 and ops.elemwiseBroadcast (bf16 + f32 broadcast)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    // 1. ops.tileBf16 (qs_tile_bf16): outer=2, inner=4, reps=3 -> [2, 3, 4] (24 elements)
+    {
+        const outer: u32 = 2;
+        const inner: u32 = 4;
+        const reps: u32 = 3;
+        const src_t = try arena.allocTensor(&.{ @intCast(outer), @intCast(inner) }, .bfloat16);
+        const dst_t = try arena.allocTensor(&.{ @intCast(outer), @intCast(reps), @intCast(inner) }, .bfloat16);
+
+        const src_host = src_t.hostSlice(u16).?;
+        for (src_host, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 1)) * 0.5);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.tileBf16(ctx.dev, &ctx.pipelines, &enc, src_t, dst_t, outer, inner, reps);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const dst_host = dst_t.hostSlice(u16).?;
+        for (0..outer) |o| {
+            for (0..reps) |r| {
+                for (0..inner) |k| {
+                    try std.testing.expectEqual(src_host[o * inner + k], dst_host[(o * reps + r) * inner + k]);
+                }
+            }
+        }
+    }
+
+    // 2. ops.elemwiseBroadcast (qs_elemwise_bcast_bf16): [3, 4] op [1, 4] across all ElemOp variants
+    {
+        const a_t = try arena.allocTensor(&.{ 3, 4 }, .bfloat16);
+        const b_t = try arena.allocTensor(&.{ 1, 4 }, .bfloat16);
+        const out_t = try arena.allocTensor(&.{ 3, 4 }, .bfloat16);
+
+        const a_h = a_t.hostSlice(u16).?;
+        const b_h = b_t.hostSlice(u16).?;
+        for (a_h, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 1)) * 0.25);
+        for (b_h, 0..) |*v, j| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(j + 1)) * 0.5);
+
+        for ([_]qs.ops.ElemOp{ .add, .mul, .sub, .div, .silu_mul }) |op| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_t, b_t, out_t, op);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const out_h = out_t.hostSlice(u16).?;
+            for (0..3) |r| {
+                for (0..4) |c| {
+                    const fa = qs.bf16ToF32(a_h[r * 4 + c]);
+                    const fb = qs.bf16ToF32(b_h[c]);
+                    const ref_f: f32 = switch (op) {
+                        .add => fa + fb,
+                        .mul => fa * fb,
+                        .sub => fa - fb,
+                        .div => fa / fb,
+                        .silu_mul => (fa / (1.0 + @exp(-fa))) * fb,
+                    };
+                    const got = qs.bf16ToF32(out_h[r * 4 + c]);
+                    try std.testing.expect(@abs(got - qs.bf16ToF32(qs.f32ToBf16(ref_f))) <= 2e-2);
+                }
+            }
+        }
+    }
+
+    // 3. ops.elemwiseBroadcast (qs_elemwise_bcast_f32): [3, 4] op [3, 1] across all ElemOp variants
+    {
+        const a_t = try arena.allocTensor(&.{ 3, 4 }, .float32);
+        const b_t = try arena.allocTensor(&.{ 3, 1 }, .float32);
+        const out_t = try arena.allocTensor(&.{ 3, 4 }, .float32);
+
+        const a_h = a_t.hostSlice(f32).?;
+        const b_h = b_t.hostSlice(f32).?;
+        for (a_h, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i + 1)) * 0.5;
+        for (b_h, 0..) |*v, r| v.* = @as(f32, @floatFromInt(r + 1)) * 2.0;
+
+        for ([_]qs.ops.ElemOp{ .add, .mul, .sub, .div, .silu_mul }) |op| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc, a_t, b_t, out_t, op);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const out_h = out_t.hostSlice(f32).?;
+            for (0..3) |r| {
+                for (0..4) |c| {
+                    const fa = a_h[r * 4 + c];
+                    const fb = b_h[r];
+                    const ref_f: f32 = switch (op) {
+                        .add => fa + fb,
+                        .mul => fa * fb,
+                        .sub => fa - fb,
+                        .div => fa / fb,
+                        .silu_mul => (fa / (1.0 + @exp(-fa))) * fb,
+                    };
+                    try std.testing.expect(@abs(out_h[r * 4 + c] - ref_f) <= 1e-5);
+                }
+            }
+        }
+    }
+}
+
 test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, not bf16" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
