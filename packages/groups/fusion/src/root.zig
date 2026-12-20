@@ -1118,17 +1118,22 @@ test "fusion: MatmulCore tile_config validation, X7 TwoStage validation, and NAX
 
     // Invalid tile_config checks (every guard in MatmulTileConfig.isValid refused by Rule 2).
     const bad_tiles = [_]contract.MatmulTileConfig{
-        .{ .bm = 0, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 64, .bn = 0, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 64, .bn = 128, .fg = 0, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 0, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 0, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 0, .swz = 2, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 5, .comptime_n = 0, .comptime_k = 0 },
-        .{ .bm = 30, .bn = 30, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0 }, // 900 % 256 != 0
-        .{ .bm = 256, .bn = 256, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0 }, // CAP=256 > 64
-        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 128 }, // comptime_k % fg != 0
-        .{ .bm = 32, .bn = 256, .fg = 256, .nsg = 8, .sg_b = 4, .mode2_pipe = false, .paired_n = true, .split_k = 1, .swz = 0, .comptime_n = 128, .comptime_k = 2048 }, // paired_n comptime_n < 256
+        .{ .bm = 0, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 0, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 128, .fg = 0, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 0, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 0, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 0, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 5, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
+        .{ .bm = 30, .bn = 30, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null }, // 900 % 256 != 0
+        .{ .bm = 256, .bn = 256, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null }, // CAP=256 > 64
+        .{ .bm = 64, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 128, .bf16_layout = null }, // comptime_k % fg != 0
+        .{ .bm = 32, .bn = 256, .fg = 256, .nsg = 8, .sg_b = 4, .mode2_pipe = false, .paired_n = true, .split_k = 1, .swz = 0, .comptime_n = 128, .comptime_k = 2048, .bf16_layout = null }, // paired_n comptime_n < 256
+        .{ .bm = 64, .bn = 64, .fg = 32, .nsg = 4, .sg_b = 1, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = .{ .transpose_b = true, .align_m = false, .align_n = false, .align_k = false, .wm = 0, .wn = 4 } }, // wm == 0
+        .{ .bm = 64, .bn = 64, .fg = 32, .nsg = 4, .sg_b = 1, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = .{ .transpose_b = true, .align_m = false, .align_n = false, .align_k = false, .wm = 4, .wn = 0 } }, // wn == 0
+        .{ .bm = 64, .bn = 64, .fg = 32, .nsg = 4, .sg_b = 1, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = .{ .transpose_b = true, .align_m = false, .align_n = false, .align_k = false, .wm = 2, .wn = 1 } }, // wm * wn != nsg
+        .{ .bm = 30, .bn = 64, .fg = 32, .nsg = 4, .sg_b = 1, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = .{ .transpose_b = true, .align_m = false, .align_n = false, .align_k = false, .wm = 4, .wn = 1 } }, // bm % wm != 0
+        .{ .bm = 64, .bn = 30, .fg = 32, .nsg = 4, .sg_b = 1, .mode2_pipe = false, .paired_n = false, .split_k = 1, .swz = 0, .comptime_n = 0, .comptime_k = 0, .bf16_layout = .{ .transpose_b = true, .align_m = false, .align_n = false, .align_k = false, .wm = 1, .wn = 4 } }, // bn % wn != 0
     };
     for (bad_tiles) |tc| {
         try std.testing.expect(!tc.isValid());
@@ -1227,6 +1232,8 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     // Iterate BOTH DEVICE_SMOKE_GRAPHS and PHASE1_AOT_MATRIX with zero name heuristic.
     var dev_qwen4: usize = 0;
     var dev_smoke: usize = 0;
+    var dev_nax_bf16: usize = 0;
+    var dev_nax_int8: usize = 0;
     inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
         const mode = contract.pipelineMathMode(entry.math_order, entry.group);
         const want = contract.groupMathMode(entry.group) orelse switch (entry.math_order) {
@@ -1236,14 +1243,20 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         try std.testing.expectEqual(want, mode);
         switch (entry.group) {
             .qwen4 => dev_qwen4 += 1,
-            .smoke, .nax_bf16, .nax_int8 => dev_smoke += 1,
+            .smoke => dev_smoke += 1,
+            .nax_bf16 => dev_nax_bf16 += 1,
+            .nax_int8 => dev_nax_int8 += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 17), dev_smoke);
+    try std.testing.expectEqual(@as(usize, 2), dev_nax_bf16);
+    try std.testing.expectEqual(@as(usize, 0), dev_nax_int8);
 
     var aot_qwen4: usize = 0;
     var aot_smoke: usize = 0;
+    var aot_nax_bf16: usize = 0;
+    var aot_nax_int8: usize = 0;
     inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
         const mode = contract.pipelineMathMode(entry.math_order, entry.group);
         const want = contract.groupMathMode(entry.group) orelse switch (entry.math_order) {
@@ -1253,11 +1266,15 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         try std.testing.expectEqual(want, mode);
         switch (entry.group) {
             .qwen4 => aot_qwen4 += 1,
-            .smoke, .nax_bf16, .nax_int8 => aot_smoke += 1,
+            .smoke => aot_smoke += 1,
+            .nax_bf16 => aot_nax_bf16 += 1,
+            .nax_int8 => aot_nax_int8 += 1,
         }
     }
     try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 38), aot_smoke);
+    try std.testing.expectEqual(@as(usize, 2), aot_nax_bf16);
+    try std.testing.expectEqual(@as(usize, 0), aot_nax_int8);
 }
 
 test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizontal validation" {

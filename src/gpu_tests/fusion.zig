@@ -4,6 +4,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const common = @import("common.zig");
+const checkOptionalNaxSection = common.checkOptionalNaxSection;
 const requireNax = common.requireNax;
 const randUniform = common.randUniform;
 
@@ -1496,6 +1497,256 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
                     );
                 }
             }
+        }
+    }
+}
+
+test "nax_bf16: composable NaxBf16MatmulCore NT and NN parity vs qs_bf16_gemm_nax and f64 reference" {
+    const nax_bf16 = @import("quickgroup_nax_bf16");
+    const fusion_gen = @import("qs_fusion_generated");
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!try checkOptionalNaxSection(ctx.dev.info, "nax_bf16 composable parity")) return;
+
+    const pso_fus_nt = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_bf16_gemm_nt_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_bf16_gemm_nt_bf16_metal_math_mode,
+    }) catch |err| {
+        std.debug.print("[quicksilver] nax_bf16 NT compile error: {s}\n", .{qs.lastError()});
+        return err;
+    };
+    const pso_fus_nn = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_bf16_gemm_nn_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_bf16_gemm_nn_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_bf16_gemm_nn_bf16_metal_math_mode,
+    }) catch |err| {
+        std.debug.print("[quicksilver] nax_bf16 NN compile error: {s}\n", .{qs.lastError()});
+        return err;
+    };
+
+    const pso_prod_nt = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_bf16_gemm_nt_nax",
+        .msl_source = qs.ops.NAX_OPS_MSL,
+        .math_mode = .fast,
+    }) catch |err| {
+        std.debug.print("[quicksilver] qs_bf16_gemm_nt_nax compile error: {s}\n", .{qs.lastError()});
+        return err;
+    };
+    const pso_prod_nn = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_bf16_gemm_nn_nax",
+        .msl_source = qs.ops.NAX_OPS_MSL,
+        .math_mode = .fast,
+    }) catch |err| {
+        std.debug.print("[quicksilver] qs_bf16_gemm_nn_nax compile error: {s}\n", .{qs.lastError()});
+        return err;
+    };
+
+    try std.testing.expectEqual(@as(u32, 32), pso_fus_nt.simd_width);
+    try std.testing.expect(pso_fus_nt.max_tg_threads >= 128);
+    try std.testing.expectEqual(@as(u32, 32), pso_fus_nn.simd_width);
+    try std.testing.expect(pso_fus_nn.max_tg_threads >= 128);
+
+    const ProdGemmParams = extern struct {
+        M: u32,
+        N: u32,
+        K: u32,
+        swizzle_log: u32,
+    };
+
+    const Shape = struct { m: u32, n: u32, k: u32 };
+    const shapes = [_]Shape{
+        .{ .m = 64, .n = 128, .k = 256 },
+        .{ .m = 129, .n = 71, .k = 96 }, // multi-tile M > 64 + N tail
+        .{ .m = 37, .n = 71, .k = 40 },  // K-tail (K % 32 != 0) + M/N tails
+        .{ .m = 65, .n = 129, .k = 19 }, // multi-tile M & N + single partial K-tile (K < 32)
+        .{ .m = 1, .n = 64, .k = 128 },
+    };
+
+    const tt = qs.op_contract.mintTestTicket();
+    var st: u64 = 0xBF16_0004_A5A5;
+
+    for (shapes) |sh| {
+        const M: usize = sh.m;
+        const N: usize = sh.n;
+        const K: usize = sh.k;
+
+        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        defer bx.deinit();
+        var bw_nt = try qs.Buffer.alloc(ctx.dev, N * K * 2);
+        defer bw_nt.deinit();
+        var bw_nn = try qs.Buffer.alloc(ctx.dev, K * N * 2);
+        defer bw_nn.deinit();
+
+        var by_fus_nt = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        defer by_fus_nt.deinit();
+        var by_fus_nt_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        defer by_fus_nt_det.deinit();
+        var by_prod_nt = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        defer by_prod_nt.deinit();
+
+        var by_fus_nn = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        defer by_fus_nn.deinit();
+        var by_fus_nn_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        defer by_fus_nn_det.deinit();
+        var by_prod_nn = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        defer by_prod_nn.deinit();
+
+        const x_h = bx.sliceAs(u16, M * K).?;
+        const w_nt_h = bw_nt.sliceAs(u16, N * K).?;
+        const w_nn_h = bw_nn.sliceAs(u16, K * N).?;
+        for (x_h) |*v| v.* = qs.f32ToBf16(randUniform(&st, -1.25, 1.25));
+        for (0..N) |n_idx| {
+            for (0..K) |k_idx| {
+                const wv = qs.f32ToBf16(randUniform(&st, -1.25, 1.25));
+                w_nt_h[n_idx * K + k_idx] = wv;
+                w_nn_h[k_idx * N + n_idx] = wv;
+            }
+        }
+
+        const tx = try bx.asTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
+        const tw_nt = try bw_nt.asTensor(&.{ @intCast(N), @intCast(K) }, .bfloat16);
+        const tw_nn = try bw_nn.asTensor(&.{ @intCast(K), @intCast(N) }, .bfloat16);
+        const ty_fus_nt = try by_fus_nt.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        const ty_fus_nt_det = try by_fus_nt_det.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        const ty_prod_nt = try by_prod_nt.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        const ty_fus_nn = try by_fus_nn.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        const ty_fus_nn_det = try by_fus_nn_det.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        const ty_prod_nn = try by_prod_nn.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+
+        const fus_params: nax_bf16.NaxBf16GemmParams = .{ .m_dim = sh.m, .n_dim = sh.n, .k_dim = sh.k };
+        const prod_params: ProdGemmParams = .{ .M = sh.m, .N = sh.n, .K = sh.k, .swizzle_log = 0 };
+        const geom_nt = nax_bf16.launchGeometry(nax_bf16.graph_gemm_nt_bf16.single.matmul.tile_config, sh.m, sh.n);
+        const geom_nn = nax_bf16.launchGeometry(nax_bf16.graph_gemm_nn_bf16.single.matmul.tile_config, sh.m, sh.n);
+        const prod_tm = (sh.m + 63) / 64;
+        const prod_tn = (sh.n + 63) / 64;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+
+        // Composable NT (run 1 + determinism run 2)
+        inline for (.{ ty_fus_nt, ty_fus_nt_det }) |dst| {
+            try enc.bindPipeline(tt, pso_fus_nt);
+            try enc.setTensorReadOnly(tx, fusionBufSlot(nax_bf16.graph_gemm_nt_bf16.single, "x_in"));
+            try enc.setTensorReadOnly(tw_nt, fusionBufSlot(nax_bf16.graph_gemm_nt_bf16.single, "w_in"));
+            try enc.setTensor(dst, fusionBufSlot(nax_bf16.graph_gemm_nt_bf16.single, "y_out"));
+            try enc.setValue(nax_bf16.NaxBf16GemmParams, &fus_params, fusionParamsSlot(nax_bf16.graph_gemm_nt_bf16.single));
+            try enc.launchThreadgroups(tt, .{ geom_nt.grid_x, geom_nt.grid_y, geom_nt.grid_z }, .{ geom_nt.tg_x, geom_nt.tg_y, geom_nt.tg_z });
+        }
+
+        // Production NT (`qs_bf16_gemm_nt_nax`)
+        try enc.bindPipeline(tt, pso_prod_nt);
+        try enc.setTensorReadOnly(tx, 0);
+        try enc.setTensorReadOnly(tw_nt, 1);
+        try enc.setTensor(ty_prod_nt, 2);
+        try enc.setValue(ProdGemmParams, &prod_params, 3);
+        try enc.launchThreadgroups(tt, .{ prod_tm, prod_tn, 1 }, .{ 128, 1, 1 });
+
+        // Composable NN (run 1 + determinism run 2)
+        inline for (.{ ty_fus_nn, ty_fus_nn_det }) |dst| {
+            try enc.bindPipeline(tt, pso_fus_nn);
+            try enc.setTensorReadOnly(tx, fusionBufSlot(nax_bf16.graph_gemm_nn_bf16.single, "x_in"));
+            try enc.setTensorReadOnly(tw_nn, fusionBufSlot(nax_bf16.graph_gemm_nn_bf16.single, "w_in"));
+            try enc.setTensor(dst, fusionBufSlot(nax_bf16.graph_gemm_nn_bf16.single, "y_out"));
+            try enc.setValue(nax_bf16.NaxBf16GemmParams, &fus_params, fusionParamsSlot(nax_bf16.graph_gemm_nn_bf16.single));
+            try enc.launchThreadgroups(tt, .{ geom_nn.grid_x, geom_nn.grid_y, geom_nn.grid_z }, .{ geom_nn.tg_x, geom_nn.tg_y, geom_nn.tg_z });
+        }
+
+        // Production NN (`qs_bf16_gemm_nn_nax`)
+        try enc.bindPipeline(tt, pso_prod_nn);
+        try enc.setTensorReadOnly(tx, 0);
+        try enc.setTensorReadOnly(tw_nn, 1);
+        try enc.setTensor(ty_prod_nn, 2);
+        try enc.setValue(ProdGemmParams, &prod_params, 3);
+        try enc.launchThreadgroups(tt, .{ prod_tm, prod_tn, 1 }, .{ 128, 1, 1 });
+
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_fus_nt = by_fus_nt.sliceAs(u16, M * N).?;
+        const got_fus_nt_det = by_fus_nt_det.sliceAs(u16, M * N).?;
+        const got_prod_nt = by_prod_nt.sliceAs(u16, M * N).?;
+        const got_fus_nn = by_fus_nn.sliceAs(u16, M * N).?;
+        const got_fus_nn_det = by_fus_nn_det.sliceAs(u16, M * N).?;
+        const got_prod_nn = by_prod_nn.sliceAs(u16, M * N).?;
+
+        var max_err_nt: f64 = 0.0;
+        var max_err_nn: f64 = 0.0;
+        var nt_mismatch_prod: usize = 0;
+        var nn_mismatch_prod: usize = 0;
+        var nt_nn_mismatch: usize = 0;
+
+        for (0..M) |m_idx| {
+            for (0..N) |n_idx| {
+                const idx = m_idx * N + n_idx;
+                try std.testing.expectEqual(got_fus_nt[idx], got_fus_nt_det[idx]);
+                try std.testing.expectEqual(got_fus_nn[idx], got_fus_nn_det[idx]);
+
+                var ref64: f64 = 0.0;
+                for (0..K) |k_idx| {
+                    const xv: f64 = @floatCast(qs.bf16ToF32(x_h[m_idx * K + k_idx]));
+                    const wv: f64 = @floatCast(qs.bf16ToF32(w_nt_h[n_idx * K + k_idx]));
+                    ref64 += xv * wv;
+                }
+                const f_nt: f64 = @floatCast(qs.bf16ToF32(got_fus_nt[idx]));
+                const f_nn: f64 = @floatCast(qs.bf16ToF32(got_fus_nn[idx]));
+                const err_nt = @abs(f_nt - ref64);
+                const err_nn = @abs(f_nn - ref64);
+                if (err_nt > max_err_nt) max_err_nt = err_nt;
+                if (err_nn > max_err_nn) max_err_nn = err_nn;
+
+                // BF16 has 7-bit mantissa (1 ULP ~= 2^-7 = 0.0078125 * |ref|); verify <= 1.5 BF16 ULP vs f64.
+                const tol = 0.012 * @abs(ref64) + 1.0e-3;
+                try std.testing.expect(err_nt <= tol);
+                try std.testing.expect(err_nn <= tol);
+
+                if (got_fus_nt[idx] != got_prod_nt[idx]) nt_mismatch_prod += 1;
+                if (got_fus_nn[idx] != got_prod_nn[idx]) nn_mismatch_prod += 1;
+                if (got_fus_nt[idx] != got_fus_nn[idx]) nt_nn_mismatch += 1;
+            }
+        }
+        std.debug.print(
+            "[nax_bf16] shape=({d},{d},{d}) max_f64_err=(nt={e:.3}, nn={e:.3}) prod_bit_mismatches=(nt={d}, nn={d}) nt_vs_nn={d}\n",
+            .{ M, N, K, max_err_nt, max_err_nn, nt_mismatch_prod, nn_mismatch_prod, nt_nn_mismatch },
+        );
+        // Composable NN matches `qs_bf16_gemm_nn_nax` bit-for-bit (0-ULP); NT matches `qs_bf16_gemm_nt_nax` bit-for-bit (0-ULP).
+        try std.testing.expectEqual(@as(usize, 0), nn_mismatch_prod);
+        try std.testing.expectEqual(@as(usize, 0), nt_mismatch_prod);
+        try std.testing.expectEqual(@as(usize, 0), nt_nn_mismatch);
+    }
+
+    // Empty-shape safety: zero M, N, or K must early-return without touching output buffer.
+    {
+        var bx = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        defer bx.deinit();
+        var bw = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        defer bw.deinit();
+        var by = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        defer by.deinit();
+        const tx = try bx.asTensor(&.{ 4, 4 }, .bfloat16);
+        const tw = try bw.asTensor(&.{ 4, 4 }, .bfloat16);
+        const ty = try by.asTensor(&.{ 4, 4 }, .bfloat16);
+        const out_h = by.sliceAs(u16, 16).?;
+        const sentinel: u16 = qs.f32ToBf16(-42.0);
+
+        for ([_]nax_bf16.NaxBf16GemmParams{
+            .{ .m_dim = 0, .n_dim = 4, .k_dim = 4 },
+            .{ .m_dim = 4, .n_dim = 0, .k_dim = 4 },
+            .{ .m_dim = 4, .n_dim = 4, .k_dim = 0 },
+        }) |empty_p| {
+            @memset(out_h, sentinel);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(tt, pso_fus_nt);
+            try enc.setTensorReadOnly(tx, fusionBufSlot(nax_bf16.graph_gemm_nt_bf16.single, "x_in"));
+            try enc.setTensorReadOnly(tw, fusionBufSlot(nax_bf16.graph_gemm_nt_bf16.single, "w_in"));
+            try enc.setTensor(ty, fusionBufSlot(nax_bf16.graph_gemm_nt_bf16.single, "y_out"));
+            try enc.setValue(nax_bf16.NaxBf16GemmParams, &empty_p, fusionParamsSlot(nax_bf16.graph_gemm_nt_bf16.single));
+            try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 128, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+            for (out_h) |v| try std.testing.expectEqual(sentinel, v);
         }
     }
 }

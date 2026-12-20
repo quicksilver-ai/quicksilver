@@ -1,0 +1,29 @@
+package:
+  name: quickgroup-nax-bf16
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Composable Apple Metal 4.0 NAX BF16 MatmulCore and swappable dense/quantized weight loader hooks"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal
+
+scripts:
+  test: zig build quickgroup-nax-bf16-test
+
+dependencies:
+  quickgroup-common:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/common
+    version: "^0.1.0"
+  quickgroup-fusion:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/fusion
+    version: "^0.1.0"
