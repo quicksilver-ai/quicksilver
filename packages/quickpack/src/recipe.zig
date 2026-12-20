@@ -1137,14 +1137,11 @@ pub fn applyRecipeChain(
     }
     var conflict: devmatch.SealConflict = undefined;
     const sealed = devmatch.seal(entries, &conflict) catch |err| {
-        if (conflict.second_name.len > 0) {
-            std.debug.print("qpk: recipe set refused ({s}): '{s}' conflicts with '{s}'", .{
-                @errorName(err), conflict.first_name, conflict.second_name,
-            });
-            if (conflict.field) |f| std.debug.print(" on field {s}", .{f});
-            std.debug.print("\n", .{});
-        } else {
-            std.debug.print("qpk: recipe set refused ({s}): '{s}'\n", .{ @errorName(err), conflict.first_name });
+        if (devmatch.describeSealConflict(allocator, conflict)) |detail| {
+            defer allocator.free(detail);
+            std.debug.print("qpk: recipe set refused ({s}): {s}\n", .{ @errorName(err), detail });
+        } else |_| {
+            std.debug.print("qpk: recipe set refused ({s}): {s}\n", .{ @errorName(err), conflict.first_name });
         }
         return err;
     };

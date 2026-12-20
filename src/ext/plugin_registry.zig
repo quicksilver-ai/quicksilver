@@ -339,44 +339,18 @@ const KernelState = struct {
 
             var conflict: dm.SealConflict = undefined;
             const sealed_set = dm.seal(slice, &conflict) catch |err| {
-                const field_str: []const u8 = conflict.field orelse "";
-                if (conflict.second_name.len > 0 and field_str.len > 0) {
-                    ErrSlot.setFmt(
-                        "freeze: devmatch seal failed for op '{s}' ({s} v{d}): {s} between '{s}' and '{s}' (field '{s}')",
-                        .{
-                            grp.op_id,
-                            grp.backend.endpointName(),
-                            grp.contract_major,
-                            @errorName(err),
-                            conflict.first_name,
-                            conflict.second_name,
-                            field_str,
-                        },
-                    );
-                } else if (conflict.second_name.len > 0) {
-                    ErrSlot.setFmt(
-                        "freeze: devmatch seal failed for op '{s}' ({s} v{d}): {s} between '{s}' and '{s}'",
-                        .{
-                            grp.op_id,
-                            grp.backend.endpointName(),
-                            grp.contract_major,
-                            @errorName(err),
-                            conflict.first_name,
-                            conflict.second_name,
-                        },
-                    );
-                } else {
-                    ErrSlot.setFmt(
-                        "freeze: devmatch seal failed for op '{s}' ({s} v{d}): {s} on '{s}'",
-                        .{
-                            grp.op_id,
-                            grp.backend.endpointName(),
-                            grp.contract_major,
-                            @errorName(err),
-                            conflict.first_name,
-                        },
-                    );
-                }
+                const detail = dm.describeSealConflict(allocator, conflict) catch return Error.OutOfMemory;
+                defer allocator.free(detail);
+                ErrSlot.setFmt(
+                    "freeze: devmatch seal failed for op '{s}' ({s} v{d}): {s}: {s}",
+                    .{
+                        grp.op_id,
+                        grp.backend.endpointName(),
+                        grp.contract_major,
+                        @errorName(err),
+                        detail,
+                    },
+                );
                 return Error.InvalidShape;
             };
             pending[gi].set = sealed_set;
