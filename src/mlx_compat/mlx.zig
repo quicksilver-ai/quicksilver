@@ -23,6 +23,7 @@ const builtin = @import("builtin");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const kg_elem = @import("quickgroup_elem");
+pub const dtype_rules = @import("dtype_rules.zig");
 
 // ── Exact `mlx-c` ABI Types (matching `include/mlx/c/*.h`) ───────────────────
 

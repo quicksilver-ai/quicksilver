@@ -106,6 +106,29 @@ fn expectQuantRefused(err_buf: []u8, call: anytype, args: anytype) !void {
     try std.testing.expect(msg.len > 0);
 }
 
+test "gpu: concatenate's result dtype is stock's promote_types on every pair of stored dtypes" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const zeros: [8]u8 = @splat(0);
+    const shape = [_]c_int{1};
+    for (std.enums.values(qs.ext.DType)) |a| for (std.enums.values(qs.ext.DType)) |b| {
+        const parts = [_]m.mlx_array{
+            m.mlx_array_new_data(@ptrCast(&zeros), &shape, 1, m.fromQsDType(a)),
+            m.mlx_array_new_data(@ptrCast(&zeros), &shape, 1, m.fromQsDType(b)),
+        };
+        defer for (parts) |p| {
+            _ = m.mlx_array_free(p);
+        };
+        const vec = m.mlx_vector_array_new_data(&parts, parts.len);
+        defer _ = m.mlx_vector_array_free(vec);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&out, vec, 0, s));
+        try std.testing.expectEqual(m.fromQsDType(m.dtype_rules.promote(a, b)), m.mlx_array_dtype(out));
+    };
+}
+
 test "gpu: #579 quantized_matmul refuses x whose last dim is not w.shape[-1] * 32 / bits" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
